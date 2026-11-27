@@ -56,6 +56,8 @@ pub enum OpenMode {
     Read,
     /// Read once front to back, dropping read pages from the page cache.
     ReadOnce,
+    /// Read at scattered offsets, a probe or an index, with no readahead past each read.
+    Random,
     /// Create or replace a file for writing, with its parent directories.
     Create,
 }

@@ -2,6 +2,8 @@
 //! 1.6 GB remux under a 3 GiB cgroup froze about 5 s while reclaim drained dirty pages.
 
 pub const POSIX_FADV_SEQUENTIAL: i32 = libc::POSIX_FADV_SEQUENTIAL;
+/// No readahead, a read brings in its own pages only.
+pub const POSIX_FADV_RANDOM: i32 = libc::POSIX_FADV_RANDOM;
 /// Free the cached pages of a range. Dirty pages stay, so writes kick writeback a window ahead.
 pub const POSIX_FADV_DONTNEED: i32 = libc::POSIX_FADV_DONTNEED;
 pub const SYNC_FILE_RANGE_WRITE: u32 = libc::SYNC_FILE_RANGE_WRITE;
@@ -12,6 +14,7 @@ pub const HYGIENE_WINDOW: u64 = 64 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hint {
     Sequential,
+    Random,
     Drop { at: u64, len: u64 },
     Sync { at: u64, len: u64 },
 }

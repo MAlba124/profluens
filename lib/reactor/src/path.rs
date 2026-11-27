@@ -205,7 +205,8 @@ impl OsReactor {
                 if let Ok(s) = self.slot_mut(handle) {
                     s.ordered = ordered;
                 }
-                self.hint(handle, Hint::Sequential);
+                let hint = if mode == OpenMode::Random { Hint::Random } else { Hint::Sequential };
+                self.hint(handle, hint);
                 IoResult::File { handle, len, in_order: ordered }
             }
             Err(e) => IoResult::Err(e),

@@ -383,8 +383,8 @@ impl SimReactor {
             Op::Open { path, mode } => {
                 let name = path.of(names);
                 let at = match (find(w, name), mode) {
-                    (Some(i), OpenMode::Read | OpenMode::ReadOnce) => i,
-                    (None, OpenMode::Read | OpenMode::ReadOnce) => {
+                    (Some(i), OpenMode::Read | OpenMode::ReadOnce | OpenMode::Random) => i,
+                    (None, OpenMode::Read | OpenMode::ReadOnce | OpenMode::Random) => {
                         return IoResult::Err(IoError::NotFound);
                     }
                     (Some(i), OpenMode::Create) => {

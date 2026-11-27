@@ -20,6 +20,54 @@ pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Resu
     if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// `FS_IOC_FIEMAP`, `_IOWR('f', 11, struct fiemap)` of its 32 byte header.
+const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+/// `FIEMAP_EXTENT_UNKNOWN`, the data has no place on the device yet.
+const FIEMAP_EXTENT_UNKNOWN: u32 = 0x2;
+
+/// `struct fiemap` with room for one `struct fiemap_extent`, linux/fiemap.h.
+#[repr(C)]
+#[derive(Default)]
+struct Fiemap {
+    start: u64,
+    length: u64,
+    flags: u32,
+    mapped: u32,
+    count: u32,
+    reserved: u32,
+    extent: FiemapExtent,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct FiemapExtent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+    reserved64: [u64; 2],
+    flags: u32,
+    reserved: [u32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<Fiemap>() == 32 + 56);
+
+/// The device byte that byte `at` of the file `fd` lies at, None past its end, in a hole or not
+/// yet placed. An error where the file system maps no extents (tmpfs, FUSE).
+pub fn physical(fd: BorrowedFd<'_>, at: u64) -> io::Result<Option<u64>> {
+    let mut map = Fiemap { start: at, length: 1, count: 1, ..Fiemap::default() };
+    // SAFETY: the kernel reads the header and writes at most `count` extents behind it, one fits.
+    let ret = unsafe { libc::ioctl(fd.as_raw_fd(), FS_IOC_FIEMAP as _, &raw mut map) };
+    if ret < 0 {
+        let error = io::Error::last_os_error();
+        // past the largest file the file system holds is past this one's end
+        return if error.raw_os_error() == Some(libc::EFBIG) { Ok(None) } else { Err(error) };
+    }
+    let extent = &map.extent;
+    let inside = at >= extent.logical && at - extent.logical < extent.length;
+    let placed = extent.flags & FIEMAP_EXTENT_UNKNOWN == 0;
+    Ok((map.mapped >= 1 && inside && placed).then(|| extent.physical + (at - extent.logical)))
+}
+
 /// `BTRFS_IOC_FS_INFO`, `_IOR(0x94, 31, 1024 bytes)`.
 const BTRFS_FS_INFO: libc::c_ulong = 0x8400_941F;
 /// `BTRFS_IOC_DEV_INFO`, `_IOWR(0x94, 30, 4096 bytes)`.

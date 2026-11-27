@@ -35,12 +35,12 @@ use stein_io::queue::{self, Cqe, Key, Owned, Queue, Setup};
 
 pub use disk::Reads;
 pub use hygiene::{
-    HYGIENE_WINDOW, Hint, POSIX_FADV_DONTNEED, POSIX_FADV_SEQUENTIAL, SYNC_FILE_RANGE_WRITE,
-    StreamHygiene,
+    HYGIENE_WINDOW, Hint, POSIX_FADV_DONTNEED, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL,
+    SYNC_FILE_RANGE_WRITE, StreamHygiene,
 };
 pub use stein_io::Backend;
 pub use stein_io::queue::Want;
-pub use sys::{fadvise, sync_file_range};
+pub use sys::{fadvise, physical, sync_file_range};
 
 use bell::EventBell;
 use resolve::Resolver;
@@ -535,6 +535,7 @@ impl OsReactor {
             Hint::Sequential => {
                 queue::Op::Fadvise { fd, at: 0, len: 0, advice: POSIX_FADV_SEQUENTIAL }
             }
+            Hint::Random => queue::Op::Fadvise { fd, at: 0, len: 0, advice: POSIX_FADV_RANDOM },
             Hint::Drop { at, len } => {
                 queue::Op::Fadvise { fd, at, len: window(len), advice: POSIX_FADV_DONTNEED }
             }

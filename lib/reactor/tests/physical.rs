@@ -1,0 +1,53 @@
+// Test fixtures write files directly.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types, clippy::unwrap_used)]
+
+use std::io::Write;
+use std::os::fd::AsFd;
+
+/// A file written and synced under the target directory, a block file system on most hosts.
+fn synced(name: &str, len: usize) -> (std::fs::File, std::path::PathBuf) {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let path = dir.join(name);
+    let mut file = std::fs::File::create(&path).unwrap();
+    let body: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+    file.write_all(&body).unwrap();
+    file.sync_all().unwrap();
+    (std::fs::File::open(&path).unwrap(), path)
+}
+
+#[test]
+fn bytes_of_one_extent_lie_as_far_apart_on_the_device() {
+    let (file, path) = synced("physical_extent.bin", 64 << 10);
+    let first = match pf_reactor::physical(file.as_fd(), 0) {
+        Ok(Some(at)) => at,
+        Ok(None) => panic!("a synced byte has a place"),
+        Err(error) => {
+            eprintln!("no extent map here, {error}, skipped");
+            return;
+        }
+    };
+    // a 64 KiB file written in one go is one extent on ext4, xfs and btrfs
+    for offset in [1, 4095, 4096, 40_000, (64 << 10) - 1] {
+        let at = pf_reactor::physical(file.as_fd(), offset).unwrap();
+        assert_eq!(at, Some(first + offset), "byte {offset}");
+    }
+    assert_eq!(pf_reactor::physical(file.as_fd(), 64 << 10).unwrap(), None, "past the end");
+    assert_eq!(pf_reactor::physical(file.as_fd(), u64::MAX >> 1).unwrap(), None, "far past");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn an_empty_file_has_no_place() {
+    let (file, path) = synced("physical_empty.bin", 0);
+    match pf_reactor::physical(file.as_fd(), 0) {
+        Ok(at) => assert_eq!(at, None),
+        Err(error) => eprintln!("no extent map here, {error}, skipped"),
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_file_system_of_no_extents_is_an_error_not_a_place() {
+    let file = std::fs::File::open("/proc/self/stat").unwrap();
+    assert!(!matches!(pf_reactor::physical(file.as_fd(), 0), Ok(Some(_))));
+}

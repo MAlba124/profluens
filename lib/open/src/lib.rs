@@ -1,6 +1,7 @@
 mod at;
 mod avi;
 mod bare;
+mod batch;
 mod es;
 mod flv;
 mod layout;
@@ -20,6 +21,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub use at::OpenAt;
+pub use batch::{BatchError, OpenBatch, Reads};
 pub use pf_probe::Kind;
 use pf_probe::head::{AviHeadError, MkvHeadError, Mp4HeadError};
 use profluens_video::color::{HdrStatic, StreamColor};

@@ -64,6 +64,11 @@ pub struct Caps {
     pub max_picture: u64,
     /// Matroska Cues and Tags in the last this many bytes of the file come in one read.
     pub max_tail: u64,
+    /// An MP4 opened for its tracks alone ([`Want::TRACKS`]) is read without its sample tables,
+    /// see `pf_probe::sparse`. [`Opened::head`] is then a `moov` rebuilt for describing, not
+    /// one a demuxer starts from, a track's bitrate is known only where its entry or a constant
+    /// sample size states it, and its frame duration is that of the first `stts` runs.
+    pub sparse_moov: bool,
 }
 
 impl Default for Caps {
@@ -75,6 +80,7 @@ impl Default for Caps {
             max_tags: 4 << 20,
             max_picture: 16 << 20,
             max_tail: 4 << 20,
+            sparse_moov: false,
         }
     }
 }

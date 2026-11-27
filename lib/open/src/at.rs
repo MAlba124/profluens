@@ -11,6 +11,7 @@ use pf_mkv::walk::{self, MetaOwned};
 use pf_mp4::chapters::{ChapterTrack, TextAt};
 use pf_mp4::frag::{Tail, TailAt};
 use pf_probe::head::{AviHeadAt, MkvHead, MkvHeadAt, Mp4HeadOwned};
+use pf_probe::sparse::{Mp4SparseAt, Sparse};
 use pf_probe::{Kind, PREFIX_LEN, probe};
 use profluens_core::fetch::{Fetch, Need, Step};
 
@@ -35,6 +36,8 @@ enum Stage {
     Cues(CuesAt),
     Meta(Box<MetaOwned<Arc<[u8]>>>),
     Mp4Head(Mp4HeadOwned),
+    /// An MP4's head without its sample tables, [`Caps::sparse_moov`].
+    Mp4Sparse(Box<Mp4SparseAt>),
     /// The `mfra` and the last `moof` of a fragmented MP4 whose head states no length.
     Mp4Tail(Box<TailAt>),
     /// The samples of an MP4's chapter track.
@@ -188,6 +191,18 @@ impl OpenAt {
                         self.mp4(Arc::from(head))
                     }
                 },
+                Stage::Mp4Sparse(m) => match m.poll() {
+                    Ok(Step::Need(n)) => return Ok(Some(n)),
+                    Ok(Step::Done(sparse)) => {
+                        if let Stage::Mp4Sparse(m) =
+                            std::mem::replace(&mut self.stage, Stage::Start)
+                        {
+                            self.window = m.into_window();
+                        }
+                        self.mp4_sparse(sparse)
+                    }
+                    Err(e) => match e {},
+                },
                 Stage::Mp4Tail(m) => match m.poll() {
                     Ok(Step::Need(n)) => return Ok(Some(n)),
                     Ok(Step::Done(tail)) => self.mp4_described(&tail),
@@ -299,8 +314,11 @@ impl OpenAt {
                 Some(n) => self.mp4(Arc::from(&self.window[..n])),
                 None => {
                     self.head_prefix = false;
-                    self.stage =
-                        Stage::Mp4Head(Mp4HeadOwned::new(take(&mut self.window), self.len));
+                    let window = take(&mut self.window);
+                    self.stage = match self.caps.sparse_moov && self.want == Want::TRACKS {
+                        true => Stage::Mp4Sparse(Box::new(Mp4SparseAt::new(window, self.len))),
+                        false => Stage::Mp4Head(Mp4HeadOwned::new(window, self.len)),
+                    };
                     Ok(None)
                 }
             },
@@ -473,10 +491,27 @@ impl OpenAt {
         self.head = head;
         if pf_mp4::frag::length_stated(&self.head) == Some(false) {
             let sidx_at = pf_mp4::frag::sidx_chain(&self.head);
-            self.stage = Stage::Mp4Tail(Box::new(TailAt::new(self.len, sidx_at)));
+            // the fragments are the index's, the length alone needs the last one
+            let tail = TailAt::new(self.len, sidx_at);
+            let tail = if self.want.index { tail } else { tail.length_only() };
+            self.stage = Stage::Mp4Tail(Box::new(tail));
             return Ok(None);
         }
         self.mp4_described(&Tail::default())
+    }
+
+    /// The sparse head described, or the whole head read where the walk gave none or the
+    /// tracks of its head do not parse.
+    fn mp4_sparse(&mut self, sparse: Sparse) -> Result<Option<Need>, OpenError> {
+        if let Sparse::Head(head) = sparse
+            && let Ok(next) = self.mp4(Arc::from(head))
+        {
+            return Ok(next);
+        }
+        self.desc = Desc::default();
+        self.keys.clear();
+        self.stage = Stage::Mp4Head(Mp4HeadOwned::new(take(&mut self.window), self.len));
+        Ok(None)
     }
 
     fn mp4_described(&mut self, tail: &Tail) -> Result<Option<Need>, OpenError> {
@@ -858,6 +893,7 @@ impl Fetch for OpenAt {
             Stage::Cues(m) => m.buf(),
             Stage::Meta(m) => m.buf(),
             Stage::Mp4Head(m) => m.buf(),
+            Stage::Mp4Sparse(m) => m.buf(),
             Stage::Mp4Tail(m) => m.buf(),
             Stage::Chapters(m) => m.buf(),
             Stage::AviHead(m) => m.buf(),
@@ -877,6 +913,7 @@ impl Fetch for OpenAt {
             Stage::Cues(m) => m.filled(n),
             Stage::Meta(m) => m.filled(n),
             Stage::Mp4Head(m) => m.filled(n),
+            Stage::Mp4Sparse(m) => m.filled(n),
             Stage::Mp4Tail(m) => m.filled(n),
             Stage::Chapters(m) => m.filled(n),
             Stage::AviHead(m) => m.filled(n),

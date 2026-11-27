@@ -524,6 +524,24 @@ pub const MAX_SIDX_READS: u32 = 1024;
 const SIDX_READ: u64 = 4 << 10;
 /// The largest `sidx` read whole.
 const MAX_SIDX: u64 = 1 << 20;
+/// The first read of the scan back from the end of the file for its last `moof`.
+const SCAN_FIRST: u64 = 256 << 10;
+/// The scan reads this many times what it holds each time it finds none.
+const SCAN_GROW: u64 = 3;
+/// The most the scan reads where no `sidx` tells how large a fragment is.
+const SCAN_PLAIN: u64 = 16 << 20;
+/// The scan reads to this many of the first fragment's bytes, within these bounds. Past them
+/// the `sidx` chain is the fewer bytes.
+const SCAN_FRAGMENTS: u64 = 4;
+const SCAN_MIN: u64 = 4 << 20;
+const SCAN_MAX: u64 = 64 << 20;
+/// Atoms that lie between the last `moof` and the end of a file.
+const BEHIND_MOOF: [&[u8; 4]; 10] =
+    [b"moof", b"mdat", b"sidx", b"styp", b"free", b"skip", b"emsg", b"prft", b"mfra", b"uuid"];
+/// Atoms a chain from a `moof` is followed for before it is no fragment's.
+const MAX_BEHIND: usize = 4096;
+/// The most `sidx` atoms taken ahead of the last `moof`, one a track.
+const MAX_LEADING: usize = 32;
 
 /// What [`TailAt`] read, each empty where the file has none.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -553,11 +571,19 @@ enum TailStep {
     Sidx {
         at: u64,
     },
+    /// A read of the scan back from the end, into the front of the window.
+    Scan,
 }
 
 /// Reads the `mfra` a fragmented file of `len` bytes ends in (8.8.9), then the last `moof` its
 /// rows name, where the length of a movie its `mehd` does not state ends. Without an `mfra` it
 /// follows the `sidx` chain from `sidx_at` (see [`sidx_chain`]) by the sizes each names.
+///
+/// [`TailAt::length_only`] scans back from the end of the file for the last `moof` first, a few
+/// reads however many fragments the file has, and takes the steps above where the scan finds
+/// none. It gives what those steps end on, so the length is the same either way. That is the
+/// last `moof` of a file that ends in an `mfra` or whose fragments no `sidx` leads, else the
+/// `sidx` atoms that lead the last fragment.
 #[derive(Debug)]
 pub struct TailAt {
     len: u64,
@@ -570,6 +596,12 @@ pub struct TailAt {
     next: Option<u64>,
     reads: u32,
     win: Vec<u8>,
+    /// The caller wants the movie's length and not its fragments.
+    length_only: bool,
+    /// The file offset the scan's window starts at, it ends with the file.
+    scan_at: u64,
+    /// Bytes at the front of the window the read in flight fills.
+    fresh: usize,
 }
 
 impl TailAt {
@@ -586,7 +618,80 @@ impl TailAt {
             next: None,
             reads: 0,
             win: Vec::new(),
+            length_only: false,
+            scan_at: 0,
+            fresh: 0,
         }
+    }
+
+    /// For a caller that wants the movie's length alone, see [`TailAt`]. The `mfra` and the
+    /// `sidx` chain are read only where the scan for the last fragment finds none.
+    pub fn length_only(mut self) -> Self {
+        self.length_only = true;
+        self
+    }
+
+    /// The most the scan reads, a few fragments of the size the first one has.
+    fn scan_cap(&self) -> u64 {
+        let cap = match self.sidx_at {
+            Some(first) => first.saturating_mul(SCAN_FRAGMENTS).clamp(SCAN_MIN, SCAN_MAX),
+            None => SCAN_PLAIN,
+        };
+        cap.min(self.len)
+    }
+
+    /// The next read of the scan, `grow` bytes ahead of what the window holds.
+    // Cold path, a few reads per open.
+    #[allow(clippy::disallowed_methods)]
+    fn scan_read(&mut self, grow: u64) -> Step<Tail> {
+        let held = std::mem::take(&mut self.win);
+        self.win = vec![0; grow as usize + held.len()];
+        self.win[grow as usize..].copy_from_slice(&held);
+        (self.scan_at, self.fresh) = (self.len - self.win.len() as u64, grow as usize);
+        self.step = TailStep::Scan;
+        Step::Need(Need { at: self.scan_at, len: grow as usize })
+    }
+
+    /// The last fragment of what the scan holds, or its next read, or the other steps past its
+    /// cap.
+    // Cold path, a few reads per open.
+    #[allow(clippy::disallowed_methods)]
+    fn scan_step(&mut self) -> Step<Tail> {
+        let held = self.win.len() as u64;
+        let grow = (held * SCAN_GROW).min(self.scan_cap().saturating_sub(held));
+        if self.got == self.fresh
+            && let Some(moof) = last_moof_in(&self.win)
+        {
+            // the atoms that lead a moof at the window's start are not held yet
+            if moof.start < SIDX_READ as usize && grow > 0 {
+                return self.scan_read(grow);
+            }
+            // the mfra a file ends in names the moof, the chain of one without ends on a sidx
+            let indexed = mfra_size(&self.win).is_some();
+            let leading = if indexed { Vec::new() } else { sidx_ahead(&self.win, moof.start) };
+            for atom in &leading {
+                self.tail.sidx.extend_from_slice(&self.win[atom.clone()]);
+                self.tail.sidx_ends.push(self.scan_at + atom.end as u64);
+            }
+            if leading.is_empty() {
+                self.tail.moof = self.win[moof].to_vec();
+            }
+            self.win.clear();
+            return self.done();
+        }
+        if self.got == self.fresh && grow > 0 {
+            return self.scan_read(grow);
+        }
+        self.win.clear();
+        match self.length_only {
+            true => self.mfro_read(),
+            false => self.done(),
+        }
+    }
+
+    fn mfro_read(&mut self) -> Step<Tail> {
+        self.step = TailStep::Mfro;
+        Step::Need(Need { at: self.len - 16, len: 16 })
     }
 
     /// The read of `want` bytes at `at` in the `sidx` chain, the end without one or past the
@@ -719,6 +824,78 @@ fn box_head(b: &[u8], left: u64) -> Option<(boxes::FourCc, u64, u64)> {
     (size >= header && size <= left).then_some((kind, header, size))
 }
 
+/// The last `moof` in `win`, bytes that end where the file does. It is one whose atoms run on to
+/// the end of the file exactly, each of a kind that lies behind a `moof`, and that holds a
+/// `traf` with a `tfdt`, the time a length is told by. Sample data that spells `moof` fails one
+/// of those.
+fn last_moof_in(win: &[u8]) -> Option<std::ops::Range<usize>> {
+    let mut end = win.len();
+    while let Some(kind_at) = win[..end].windows(4).rposition(|kind| kind == b"moof") {
+        end = kind_at + 3;
+        let Some(at) = kind_at.checked_sub(4) else { break };
+        if let Some(size) = moof_to_end(&win[at..]) {
+            return Some(at..at + size);
+        }
+    }
+    None
+}
+
+/// The `sidx` atoms of `win` that lead the fragment whose `moof` starts at `moof`, back to back
+/// up to it, in file order.
+// Cold path, once per open.
+#[allow(clippy::disallowed_methods)]
+fn sidx_ahead(win: &[u8], moof: usize) -> Vec<std::ops::Range<usize>> {
+    let mut atoms = Vec::new();
+    let mut start = moof;
+    while atoms.len() < MAX_LEADING {
+        let kind_at = win[..start].windows(4).rposition(|kind| kind == b"sidx");
+        let Some(at) = kind_at.and_then(|kind_at| kind_at.checked_sub(4)) else { break };
+        let whole = box_head(&win[at..], (win.len() - at) as u64)
+            .filter(|&(_, header, size)| {
+                at as u64 + size == start as u64
+                    && parse_sidx(&win[at + header as usize..start]).is_ok()
+            })
+            .is_some();
+        if !whole {
+            break;
+        }
+        atoms.push(at..start);
+        start = at;
+    }
+    atoms.reverse();
+    atoms
+}
+
+/// The size of the `moof` `b` starts with when the atoms from it end with `b`, see
+/// [`last_moof_in`].
+fn moof_to_end(b: &[u8]) -> Option<usize> {
+    let (_, header, size) = box_head(b, b.len() as u64).filter(|h| h.0 == boxtype::MOOF)?;
+    if size - header > MAX_FRAGMENT_HEAD {
+        return None;
+    }
+    let mut at = 0usize;
+    for _ in 0..MAX_BEHIND {
+        if at == b.len() {
+            let body = &b[header as usize..size as usize];
+            let mut timed = false;
+            boxes::for_each_child(body, |child| {
+                let traf = child.body(body);
+                timed |= child.kind == boxtype::TRAF
+                    && boxes::find_child(traf, boxtype::TFDT)?.is_some();
+                Ok(())
+            })
+            .ok()?;
+            return timed.then_some(size as usize);
+        }
+        let (kind, _, size) = box_head(&b[at..], (b.len() - at) as u64)?;
+        if !BEHIND_MOOF.contains(&&kind) {
+            return None;
+        }
+        at += usize::try_from(size).ok()?;
+    }
+    None
+}
+
 /// The largest `moof` offset any `tfra` of an `mfra` atom names, below `len`.
 fn last_moof(mfra: &[u8], len: u64) -> Option<u64> {
     let h = boxes::read_box_header(mfra, 0).ok().filter(|h| h.kind == boxtype::MFRA)?;
@@ -742,19 +919,16 @@ impl Fetch for TailAt {
     fn poll(&mut self) -> Result<Step<Tail>, Infallible> {
         let len = self.len;
         Ok(match self.step {
-            TailStep::Start => match len.checked_sub(16) {
-                Some(at) => {
-                    self.step = TailStep::Mfro;
-                    Step::Need(Need { at, len: 16 })
-                }
-                None => Step::Done(Tail::default()),
-            },
+            TailStep::Start if len < 16 => Step::Done(Tail::default()),
+            TailStep::Start if self.length_only => self.scan_read(SCAN_FIRST.min(len)),
+            TailStep::Start => self.mfro_read(),
             TailStep::Mfro => match mfra_size(&self.mfro[..self.got]) {
                 Some(size) if (16..=MAX_MFRA.min(len)).contains(&size) => {
                     self.read(TailStep::Mfra, len - size, size, false)
                 }
                 _ => self.sidx_from(self.sidx_at, SIDX_READ),
             },
+            TailStep::Scan => self.scan_step(),
             TailStep::Mfra => {
                 self.tail.mfra.truncate(self.got);
                 match last_moof(&self.tail.mfra, len) {
@@ -784,6 +958,7 @@ impl Fetch for TailAt {
             TailStep::Mfra => &mut self.tail.mfra,
             TailStep::Moof { .. } | TailStep::Whole => &mut self.tail.moof,
             TailStep::Sidx { .. } => &mut self.win,
+            TailStep::Scan => &mut self.win[..self.fresh],
             TailStep::Start => &mut [],
         }
     }
@@ -927,6 +1102,181 @@ mod tests {
         assert_eq!(reads, 4, "the mfro, the first, the big sidx again, the second fragment");
         assert_eq!(tail.sidx_ends, [44, (44 + big.len()) as u64, (first.len() + 44) as u64]);
         assert_eq!(&tail.sidx[..small.len()], &small[..]);
+    }
+
+    /// A `moof` of one `traf` whose `tfdt` states `time`.
+    fn timed_moof(time: u32) -> Vec<u8> {
+        let traf = [atom(b"tfhd", &be32(&[0, 1])), atom(b"tfdt", &be32(&[0, time]))].concat();
+        atom(b"moof", &atom(b"traf", &traf))
+    }
+
+    /// The `sidx` that leads fragment `n` of [`fragments`], of `data` sample bytes.
+    fn leading(n: u32, data: usize) -> Vec<u8> {
+        sidx(n * 1000, &[((timed_moof(0).len() + 8 + data) as u32, 1000)])
+    }
+
+    /// `count` fragments of a `moof` and `data` bytes of samples, a `sidx` ahead of each where
+    /// `led`, a head in front.
+    fn fragments(count: u32, data: usize, led: bool) -> Vec<u8> {
+        let mut file = atom(b"ftyp", b"iso5");
+        for n in 0..count {
+            if led {
+                file.extend(leading(n, data));
+            }
+            file.extend(timed_moof(n * 1000));
+            file.extend(atom(b"mdat", &vec![n as u8; data]));
+        }
+        file
+    }
+
+    fn length_of(file: &[u8], sidx_at: Option<u64>) -> (Tail, Vec<Need>) {
+        let mut log = Vec::new();
+        let mut at = TailAt::new(file.len() as u64, sidx_at).length_only();
+        let tail = profluens_core::fetch::drive_slice_log(&mut at, file, &mut log).unwrap();
+        let end = |need: &Need| need.at + need.len as u64;
+        assert!(log.iter().all(|need| need.len > 0 && end(need) <= file.len() as u64));
+        (tail, log)
+    }
+
+    /// Where the last fragment of [`fragments`] starts in a file of `len` bytes.
+    fn last_at(len: usize, data: usize, led: bool) -> usize {
+        len - 8 - data - timed_moof(0).len() - if led { leading(0, data).len() } else { 0 }
+    }
+
+    #[test]
+    fn the_length_alone_reads_the_last_fragment_however_many_there_are() {
+        for count in [1, 7, 400] {
+            let file = fragments(count, 100_000, false);
+            let (tail, log) = length_of(&file, None);
+            assert_eq!(tail.moof, timed_moof((count - 1) * 1000), "{count} fragments");
+            assert!(tail.sidx_ends.is_empty() && tail.mfra.is_empty());
+            assert_eq!(log.len(), 1, "{count} fragments: {log:?}");
+            assert_eq!(log[0].len as u64, SCAN_FIRST.min(file.len() as u64));
+
+            // a sidx ahead of each fragment, the chain's last is what the scan gives
+            let file = fragments(count, 100_000, true);
+            let (tail, log) = length_of(&file, Some(12));
+            let last = leading(count - 1, 100_000);
+            let end = last_at(file.len(), 100_000, true) + last.len();
+            assert_eq!((tail.sidx, tail.sidx_ends), (last, vec![end as u64]), "{count} fragments");
+            assert!(tail.moof.is_empty() && log.len() == 1, "{count} fragments: {log:?}");
+        }
+        // a fragment larger than the first read is reached by the reads ahead of it
+        let file = fragments(3, 700_000, true);
+        let (tail, log) = length_of(&file, Some(12));
+        assert_eq!(tail.sidx, leading(2, 700_000));
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log[1].at + log[1].len as u64, log[0].at, "back to back, nothing read twice");
+    }
+
+    /// The `sidx` ahead of a `moof` that starts the scan's window is read for, not left out.
+    #[test]
+    fn a_moof_at_the_start_of_what_is_held_has_its_sidx_read() {
+        let data = SCAN_FIRST as usize - 8 - timed_moof(0).len() - 10;
+        let file = fragments(2, data, true);
+        assert_eq!(file.len() - last_at(file.len(), data, false), SCAN_FIRST as usize - 10);
+        let (tail, log) = length_of(&file, Some(12));
+        assert_eq!((tail.sidx, log.len()), (leading(1, data), 2), "{log:?}");
+        assert!(tail.moof.is_empty());
+    }
+
+    /// Both tracks' `sidx` atoms lead a fragment, each is given, in the file's order.
+    #[test]
+    fn every_sidx_ahead_of_the_last_moof_is_given() {
+        let mdat = atom(b"mdat", &[3; 500]);
+        let (first, second) = (sidx(4000, &[(700, 1000)]), sidx(4000, &[(700, 990)]));
+        let head = [atom(b"ftyp", b"iso5"), sidx(0, &[(1, 1)]), timed_moof(0), mdat.clone()];
+        let file = [head.concat(), first.clone(), second.clone(), timed_moof(4000), mdat].concat();
+        let (tail, _) = length_of(&file, Some(12));
+        assert_eq!(tail.sidx, [first.clone(), second].concat());
+        let at = file.len() - 508 - timed_moof(0).len();
+        assert_eq!(tail.sidx_ends, [(at - first.len()) as u64, at as u64]);
+    }
+
+    /// A file that ends in an `mfra` has its length by the `moof` that names, the `sidx` atoms
+    /// ahead of it or not. The scan gives the `moof` and reads no `mfra`.
+    #[test]
+    fn an_mfra_behind_the_last_fragment_is_stepped_over_not_read() {
+        for led in [false, true] {
+            let mut file = fragments(4, 50_000, led);
+            let mfro = atom(b"mfro", &be32(&[0, 24 + 16]));
+            file.extend(atom(b"mfra", &[atom(b"tfra", &[0; 8]), mfro].concat()));
+            let (tail, log) = length_of(&file, None);
+            assert_eq!(tail.moof, timed_moof(3000), "led {led}");
+            assert_eq!((log.len(), tail.mfra.len(), tail.sidx.len()), (1, 0, 0), "led {led}");
+        }
+    }
+
+    /// Sample bytes that spell a `moof`, one whose atoms do not end with the file and one that
+    /// holds no time, are passed over for the fragment's own.
+    #[test]
+    fn sample_data_that_spells_moof_is_not_the_last_moof() {
+        let mut data = vec![7u8; 9000];
+        data[100..108].copy_from_slice(&[0, 0, 0, 64, b'm', b'o', b'o', b'f']);
+        data[5000..5004].copy_from_slice(b"moof");
+        // a whole untimed moof whose atoms do run to the end
+        let behind = [
+            atom(b"moof", &atom(b"traf", &atom(b"tfhd", &be32(&[0, 1])))),
+            atom(b"free", &[0; 40]),
+        ];
+        let behind = behind.concat();
+        let at = data.len() - behind.len();
+        data[at..].copy_from_slice(&behind);
+        let mdat = atom(b"mdat", &data);
+        let file = [atom(b"ftyp", b"iso5"), timed_moof(5000), mdat].concat();
+        let (tail, log) = length_of(&file, None);
+        assert_eq!(tail.moof, timed_moof(5000));
+        assert_eq!(log.len(), 1);
+        assert!(last_moof_in(&data).is_none());
+        assert!(last_moof_in(b"moof").is_none() && last_moof_in(&[]).is_none());
+    }
+
+    /// No timed `moof` within the scan's reach, the `mfra` and the `sidx` chain tell the length
+    /// as they do without the scan.
+    #[test]
+    fn a_scan_that_finds_no_moof_falls_back_to_the_index() {
+        // fragments of no tfdt, the chain is walked
+        let mdat = atom(b"mdat", &[0; 64]);
+        let untimed = atom(b"moof", &atom(b"traf", &atom(b"tfhd", &be32(&[0, 1]))));
+        let size = (untimed.len() + mdat.len()) as u32;
+        let fragment = |n: u32| [sidx(n * 1000, &[(size, 1000)]), untimed.clone(), mdat.clone()];
+        let file: Vec<u8> = (0..5).flat_map(fragment).flatten().collect();
+        let (tail, log) = length_of(&file, Some(0));
+        assert!(tail.moof.is_empty());
+        assert_eq!((tail.sidx_ends.len(), log.len()), (5, 1 + 1 + 5), "the scan, the mfro, five");
+
+        // a last fragment past the scan's cap
+        let file = fragments(2, SCAN_MIN as usize + 4096, true);
+        let (tail, log) = length_of(&file, Some(12));
+        assert!(tail.moof.is_empty());
+        assert_eq!(tail.sidx_ends.len(), 2);
+        let scanned: u64 = log.iter().take_while(|need| need.len > 16).map(|n| n.len as u64).sum();
+        assert_eq!(scanned, SCAN_MIN, "{log:?}");
+    }
+
+    /// A file with neither an `mfra` nor a `sidx` chain has a length by its last `moof` alone.
+    /// A caller that wants the fragments reads as before, the `mfro` and no more.
+    #[test]
+    fn a_file_of_no_index_has_a_length_by_the_scan_alone() {
+        let file = fragments(6, 3000, false);
+        let mut log = Vec::new();
+        let mut at = TailAt::new(file.len() as u64, None);
+        let tail = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
+        assert_eq!((tail, log.len()), (Tail::default(), 1), "{log:?}");
+
+        let mut at = TailAt::new(file.len() as u64, None).length_only();
+        let mut log = Vec::new();
+        let tail = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
+        assert_eq!((&tail.moof, log.len()), (&timed_moof(5000), 1));
+        // the machine is reusable, a second run reads the same
+        let again = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
+        assert_eq!((again, log.len()), (tail, 2));
+        // nothing found, the mfro is asked and the walk ends
+        let none = vec![0u8; 5000];
+        let (tail, log) = length_of(&none, None);
+        assert_eq!((tail, log.len()), (Tail::default(), 2));
+        let (short, log) = length_of(&file[..10], None);
+        assert_eq!((short, log.len()), (Tail::default(), 0));
     }
 
     #[test]

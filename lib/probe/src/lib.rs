@@ -3,6 +3,7 @@
 //! machines.
 
 pub mod head;
+pub mod sparse;
 
 use std::fmt;
 

@@ -1,6 +1,8 @@
 // Vector bodies for the decoder's pack loops. Each entry packs the leading part of a row it can do
 // whole and returns how many samples or sites it wrote. The caller's scalar code does the rest, and
 // all of it where the CPU has no AVX2.
+// Off x86 the entries are stubs that leave their arguments unread.
+#![cfg_attr(not(any(target_arch = "x86", target_arch = "x86_64")), allow(unused_variables))]
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use fearless_simd::x86::Avx2;

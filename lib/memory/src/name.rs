@@ -1,10 +1,17 @@
+//! Names of anonymous mappings in the process's maps, `PR_SET_VMA_ANON_NAME`. Linux only, naming
+//! does nothing elsewhere.
+
 use std::ffi::CStr;
 
-use crate::error::{MemoryError, errno};
+use crate::error::MemoryError;
+#[cfg(target_os = "linux")]
+use crate::error::errno;
+#[cfg(target_os = "linux")]
 use crate::mmap::page_size;
 
 pub const HEAP_NAMED_MIN: usize = 64 << 10;
 
+#[cfg(target_os = "linux")]
 pub fn name_anon(base: usize, len: usize, name: Option<&CStr>) -> Result<(), MemoryError> {
     let ptr = name.map_or(std::ptr::null(), CStr::as_ptr);
     let (set, anon) = (libc::PR_SET_VMA, libc::PR_SET_VMA_ANON_NAME as libc::c_ulong);
@@ -13,6 +20,12 @@ pub fn name_anon(base: usize, len: usize, name: Option<&CStr>) -> Result<(), Mem
     if rc < 0 { Err(MemoryError::Name { errno: errno() }) } else { Ok(()) }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn name_anon(_base: usize, _len: usize, _name: Option<&CStr>) -> Result<(), MemoryError> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn interior(base: usize, len: usize) -> (usize, usize) {
     let page = page_size();
     let start = base.next_multiple_of(page);
@@ -20,15 +33,19 @@ fn interior(base: usize, len: usize) -> (usize, usize) {
     (start, end.saturating_sub(start))
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn heap_namer(base: *mut u8, len: usize, name: Option<&CStr>) -> bool {
     let (start, len) = interior(base as usize, len);
     len >= HEAP_NAMED_MIN && name_anon(start, len, name).is_ok()
 }
 
+/// Names the heap regions of named pools, nothing off Linux.
 pub fn install() {
+    #[cfg(target_os = "linux")]
     profluens_core::memory::set_namer(heap_namer);
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn udmabuf_name<'a>(buf: &'a mut [u8; 96], region: &CStr) -> &'a CStr {
     let rest = region.to_bytes().strip_prefix(b"pf:pool:").unwrap_or(b"");
     let head: &[u8] = if rest.is_empty() { b"pf:udmabuf" } else { b"pf:udmabuf:" };
@@ -39,7 +56,7 @@ pub(crate) fn udmabuf_name<'a>(buf: &'a mut [u8; 96], region: &CStr) -> &'a CStr
     CStr::from_bytes_until_nul(&buf[..]).unwrap_or(c"pf:udmabuf")
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

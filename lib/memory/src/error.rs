@@ -13,6 +13,7 @@ pub enum MemoryError {
     Dup { errno: i32 },
     NotDmabuf,
     Name { errno: i32 },
+    Unsupported,
 }
 
 impl fmt::Display for MemoryError {
@@ -44,12 +45,14 @@ impl fmt::Display for MemoryError {
             MemoryError::Dup { errno } => write!(f, "dup of the dmabuf fd failed ({})", os(*errno)),
             MemoryError::NotDmabuf => write!(f, "the memory is not a udmabuf slot"),
             MemoryError::Name { errno } => write!(f, "naming the mapping failed ({})", os(*errno)),
+            MemoryError::Unsupported => write!(f, "udmabuf exists on Linux only"),
         }
     }
 }
 
 impl std::error::Error for MemoryError {}
 
+#[cfg(target_os = "linux")]
 pub(crate) fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }

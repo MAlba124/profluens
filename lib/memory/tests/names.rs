@@ -1,3 +1,6 @@
+//! Mapping names are read back from procfs, Linux only.
+#![cfg(target_os = "linux")]
+
 use pf_memory::mmap::{self, page_size};
 use pf_memory::smaps::{self, Kind};
 use pf_memory::{MemoryError, name, udmabuf};

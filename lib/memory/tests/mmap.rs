@@ -1,5 +1,5 @@
 use pf_memory::mmap::{self, HUGE_PAGE, page_size};
-use profluens_core::memory::{Memory, Pool, PoolConfig, REGION_SLOTS};
+use profluens_core::memory::{Memory, Pool, PoolConfig};
 
 #[test]
 fn anonymous_regions_serve_slots_page_aligned() {
@@ -42,12 +42,13 @@ fn an_alignment_above_the_page_is_met_by_trimming() {
     drop(pool);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn huge_pages_are_mapped_or_refused_cleanly() {
     let config = PoolConfig {
         slot_size: 4096,
-        slots: REGION_SLOTS,
-        bytes: 4096 * REGION_SLOTS as u64,
+        slots: profluens_core::memory::REGION_SLOTS,
+        bytes: 4096 * profluens_core::memory::REGION_SLOTS as u64,
         align: 4096,
         allocator: mmap::HUGE,
     };
@@ -67,5 +68,24 @@ fn huge_pages_are_mapped_or_refused_cleanly() {
             assert_eq!(pool.stats().bytes_mapped, 0);
         }
     }
+    drop(pool);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn huge_maps_plain_pages_off_linux() {
+    let page = page_size();
+    let config = PoolConfig {
+        slot_size: 4096,
+        slots: 4,
+        bytes: 4 * 4096,
+        align: page,
+        allocator: mmap::HUGE,
+    };
+    let pool = Pool::with_config(config);
+    let m = pool.try_acquire().expect("plain pages");
+    assert_eq!(m.data().as_ptr() as usize % page, 0, "page aligned");
+    assert!(pool.stats().bytes_mapped < HUGE_PAGE as u64, "not rounded to a huge page");
+    drop(m);
     drop(pool);
 }

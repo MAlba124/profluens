@@ -1,5 +1,5 @@
 //! Anonymous mappings as pool regions. Alignment above a page maps extra and trims the head and
-//! tail.
+//! tail. Huge pages are Linux only, [`HUGE`] maps plain pages elsewhere.
 
 use std::ffi::CStr;
 
@@ -15,13 +15,23 @@ pub fn page_size() -> usize {
 
 pub const HUGE_PAGE: usize = 2 << 20;
 
+#[cfg(target_os = "linux")]
+const HUGETLB: libc::c_int = libc::MAP_HUGETLB;
+#[cfg(not(target_os = "linux"))]
+const HUGETLB: libc::c_int = 0;
+
+/// A context of [`HUGE`] on a target with huge pages.
+const fn huge(ctx: *mut ()) -> bool {
+    cfg!(target_os = "linux") && !ctx.is_null()
+}
+
 const fn flags(ctx: *mut ()) -> libc::c_int {
     let base = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-    if ctx.is_null() { base } else { base | libc::MAP_HUGETLB }
+    if huge(ctx) { base | HUGETLB } else { base }
 }
 
 unsafe fn map(ctx: *mut (), len: usize, align: usize, name: &CStr) -> *mut u8 {
-    let (page, huge) = (page_size(), !ctx.is_null());
+    let (page, huge) = (page_size(), huge(ctx));
     let unit = if huge { HUGE_PAGE } else { page };
     let len = len.div_ceil(unit) * unit;
     let spare = if align > unit { align } else { 0 };
@@ -50,7 +60,7 @@ unsafe fn map(ctx: *mut (), len: usize, align: usize, name: &CStr) -> *mut u8 {
 }
 
 unsafe fn unmap(ctx: *mut (), base: *mut u8, len: usize, _align: usize, _token: u64) {
-    let unit = if ctx.is_null() { page_size() } else { HUGE_PAGE };
+    let unit = if huge(ctx) { HUGE_PAGE } else { page_size() };
     // SAFETY: `base` and the rounded `len` are the mapping `map` left after trimming.
     unsafe { libc::munmap(base as *mut libc::c_void, len.div_ceil(unit) * unit) };
 }

@@ -19,6 +19,7 @@ use crate::convert::{convert_interleaved, converted_len};
 use crate::error::{AudioErrorKind as K, failed};
 use crate::format::{
     AudioFormat, FAMILY, FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE, SampleFormat, announce_raw,
+    negotiated_audio_format,
 };
 use crate::layout::negotiated_layout;
 use crate::trim::{position_at, time_at};
@@ -858,8 +859,16 @@ impl Element for AudioStretch {
                 self.carry.clear();
             }
             Event::FormatChange(_) => {
-                log!(&*ctx, Level::Debug, "format_change", fed = self.fed);
-                if !self.fed {
+                let now = negotiated_audio_format(ctx, Self::IN);
+                let moved = self.fed && now.is_some() && now != self.input.or(self.refused);
+                log!(&*ctx, Level::Debug, "format_change", fed = self.fed, moved = moved);
+                if moved {
+                    // What is held plays out at the format it came in, the stamps start over
+                    self.drain(ctx, true)?;
+                    self.carry.clear();
+                    (self.next_in, self.restate) = (None, true);
+                }
+                if !self.fed || moved {
                     self.unlearn();
                 }
                 self.learn_from_sink(ctx);

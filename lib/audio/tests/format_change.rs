@@ -7,13 +7,13 @@
 use pf_harness::Harness;
 use profluens_audio::format::{FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE};
 use profluens_audio::layout::{FC, FIELD_LAYOUT, FL, FR, LFE};
-use profluens_audio::{AudioDownmix, AudioResample};
+use profluens_audio::{AudioDownmix, AudioResample, AudioStretch, position_at};
 use profluens_core::buffer::Buffer;
 use profluens_core::element::Element;
 use profluens_core::event::Event;
 use profluens_core::format::{Value, ValueDesc};
 use profluens_core::id::{SinkPad, SrcPad};
-use profluens_core::time::Timestamp;
+use profluens_core::time::{Rate, Timestamp};
 
 const IN: SinkPad = SinkPad(0);
 
@@ -174,4 +174,42 @@ fn resample_puts_out_the_filter_tail_at_eos() {
     assert_eq!(last.pts.0 + last.duration.0, 100_000_000);
     let tail = f32s(&out);
     assert!((tail[4700] - 0.25).abs() < 0.01, "the tail is the signal, {}", tail[4700]);
+}
+
+fn said_rate(h: &Harness) -> Option<Value> {
+    h.announced()?.get(h.vocabulary().field_id(FIELD_RATE)?)
+}
+
+#[test]
+fn stretch_plays_out_what_it_holds_then_follows_a_rate_change() {
+    let mut h = rig(AudioStretch::new(Rate::new(3, 2).expect("rate")), 44_100, 2, None);
+    let tone = |rate: usize, frames: usize| -> Vec<f32> {
+        (0..frames).flat_map(|n| [((n * 440 % rate) as f32 / rate as f32) - 0.5; 2]).collect()
+    };
+    let mut first = feed(&mut h, &tone(44_100, 44_100), Timestamp::ZERO);
+    change(&mut h, 48_000, 2, None);
+    first.extend(h.drain_outputs());
+    // The last window short of a splice plays out at one, a third of it is slack
+    let before = frames(&first, 2);
+    assert!(before.abs_diff(29_400) < 1_000, "one second at 44.1 kHz plays out at 3/2, {before}");
+    let second = feed(&mut h, &tone(48_000, 48_000), Timestamp::from_secs(1));
+    assert_eq!(said_rate(&h), Some(Value::Int(48_000)), "the new rate is said downstream");
+    let mut after = second;
+    after.extend(h.eos().expect("eos"));
+    let played = frames(&after, 2);
+    assert!(played.abs_diff(32_000) < 1_000, "one second at 48 kHz plays at 3/2, {played}");
+    let start = after.first().map(|b| position_at(b.pts, 48_000));
+    assert_eq!(start, Some(48_000), "stamped on the new rate from where it came in");
+}
+
+#[test]
+fn stretch_at_rate_one_passes_both_formats_untouched() {
+    let mut h = rig(AudioStretch::new(Rate::ONE), 44_100, 2, None);
+    let a: Vec<f32> = (0..4410 * 2).map(|n| n as f32 / 9000.0).collect();
+    assert_eq!(f32s(&feed(&mut h, &a, Timestamp::ZERO)), a);
+    change(&mut h, 48_000, 2, None);
+    let b: Vec<f32> = (0..4800 * 2).map(|n| -(n as f32) / 9000.0).collect();
+    let out = feed(&mut h, &b, Timestamp::from_millis(100));
+    assert_eq!(f32s(&out), b, "bit exact after the change");
+    assert_eq!(said_rate(&h), Some(Value::Int(48_000)));
 }

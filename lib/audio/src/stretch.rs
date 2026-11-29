@@ -403,6 +403,8 @@ pub struct AudioStretch {
     next_in: Option<u64>,
     restate: bool,
     resyncs: u64,
+    /// Claims and retimes the pipeline timeline, off for a stretcher of one branch among several.
+    retimes: bool,
 }
 
 /// Whether the element plays `rate`, [`RATE_MIN`] to [`RATE_MAX`].
@@ -444,7 +446,16 @@ impl AudioStretch {
             next_in: None,
             restate: true,
             resyncs: 0,
+            retimes: true,
         }
+    }
+
+    /// Leaves the pipeline timeline alone, the output stamps still map to the input. Several
+    /// such stretchers run in one pipeline, one per branch, each at its own rate, where a sink
+    /// that keeps no clock places the output by its stamps.
+    pub fn leave_timeline(mut self) -> Self {
+        self.retimes = false;
+        self
     }
 
     /// A stretcher with the input format pinned at construction.
@@ -586,9 +597,15 @@ impl AudioStretch {
         }
         if self.restate && self.next_in.is_some() {
             self.restate = false;
-            ctx.retime(self.stamp(self.head()), self.rate);
+            self.retime(ctx, self.stamp(self.head()));
         }
         Ok(())
+    }
+
+    fn retime(&self, ctx: &mut Ctx, start: Timestamp) {
+        if self.retimes {
+            ctx.retime(start, self.rate);
+        }
     }
 
     fn switch(&mut self, ctx: &mut Ctx) {
@@ -615,7 +632,7 @@ impl AudioStretch {
         );
         self.rate = self.asked;
         if !self.restate {
-            ctx.retime(self.stamp(self.head().map(|head| head + ahead as u64)), self.rate);
+            self.retime(ctx, self.stamp(self.head().map(|head| head + ahead as u64)));
         }
     }
 
@@ -740,7 +757,7 @@ impl AudioStretch {
             error: failed(ctx, DESC.name, kind),
         });
         self.switch(ctx);
-        ctx.retime(self.stamp(self.head()), self.rate);
+        self.retime(ctx, self.stamp(self.head()));
     }
 }
 
@@ -752,7 +769,9 @@ impl Element for AudioStretch {
     }
 
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        ctx.claim_timeline()?;
+        if self.retimes {
+            ctx.claim_timeline()?;
+        }
         let parked = ctx.prop("rate").and_then(|v| Self::rate_from_value(ctx, v));
         if let Some(rate) = parked.filter(|rate| rate_supported(*rate)) {
             (self.rate, self.asked) = (rate, rate);

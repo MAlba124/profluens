@@ -840,6 +840,43 @@ fn play(seconds: usize, script: &[(usize, Act)], rate: Option<Value>) -> Played 
     Played { rows, answers, warnings }
 }
 
+/// Two branches, each with its own stretcher and rate, as a player runs one per track.
+fn two_branches(leave: bool) -> Result<[u64; 2], profluens_core::error::Error> {
+    let seconds = 2;
+    let pcm = f32_bytes(&gen_input(48_000, 2, 48_000 * seconds));
+    let mut p = Pipeline::new();
+    p.set_pool(1 << 13, 64);
+    let mut logs = Vec::new();
+    for rate in [r(2, 1), r(1, 2)] {
+        let src = p.add(raw_src::RawAudioSrc::new(pcm.clone()));
+        let stretch = AudioStretch::new(rate);
+        let stretch = p.add(if leave { stretch.leave_timeline() } else { stretch });
+        let (sink, log) = record_sink::RecordSink::new();
+        let snk = p.add(sink);
+        p.link(src.src(raw_src::RawAudioSrc::OUT), stretch.sink(AudioStretch::IN))?;
+        p.link(stretch.src(AudioStretch::OUT), snk.sink(record_sink::RecordSink::IN))?;
+        logs.push(log);
+    }
+    p.run()?;
+    let bytes = |log: &record_sink::Log| -> u64 {
+        let rows = log.lock().unwrap();
+        rows.iter()
+            .map(|row| if let Row::Buffer { bytes, .. } = row { *bytes as u64 } else { 0 })
+            .sum()
+    };
+    Ok([bytes(&logs[0]) / 8, bytes(&logs[1]) / 8])
+}
+
+#[test]
+fn stretchers_that_leave_the_timeline_run_one_per_branch_each_at_its_rate() {
+    let [fast, slow] = two_branches(true).expect("both branches run");
+    let input = 48_000 * 2;
+    assert!(fast.abs_diff(input / 2) < 2_000, "2x plays {fast} frames of {input}");
+    assert!(slow.abs_diff(input * 2) < 2_000, "0.5x plays {slow} frames of {input}");
+    let refused = two_branches(false).expect_err("one timeline takes one retimer");
+    assert!(refused.to_string().contains("retimes"), "{refused}");
+}
+
 const HOP_NS: u64 = 1_000_000_000 / 65 + 1_000_000;
 
 fn held_to_the_device(rows: &[Row]) -> (u64, usize) {

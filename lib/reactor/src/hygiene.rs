@@ -1,12 +1,31 @@
 //! Page cache hygiene for files streamed once (`posix_fadvise`, `sync_file_range`). Without it a
 //! 1.6 GB remux under a 3 GiB cgroup froze about 5 s while reclaim drained dirty pages.
+//!
+//! Off Linux the advice keeps Linux's numbers, which stein-io's kqueue backend and
+//! [`crate::fadvise`] map to the closest Darwin call.
 
+#[cfg(target_os = "linux")]
 pub const POSIX_FADV_SEQUENTIAL: i32 = libc::POSIX_FADV_SEQUENTIAL;
 /// No readahead, a read brings in its own pages only.
+#[cfg(target_os = "linux")]
 pub const POSIX_FADV_RANDOM: i32 = libc::POSIX_FADV_RANDOM;
 /// Free the cached pages of a range. Dirty pages stay, so writes kick writeback a window ahead.
+#[cfg(target_os = "linux")]
 pub const POSIX_FADV_DONTNEED: i32 = libc::POSIX_FADV_DONTNEED;
+#[cfg(target_os = "linux")]
 pub const SYNC_FILE_RANGE_WRITE: u32 = libc::SYNC_FILE_RANGE_WRITE;
+
+#[cfg(not(target_os = "linux"))]
+pub const POSIX_FADV_SEQUENTIAL: i32 = 2;
+/// No readahead, a read brings in its own pages only.
+#[cfg(not(target_os = "linux"))]
+pub const POSIX_FADV_RANDOM: i32 = 1;
+/// Does nothing on Darwin.
+#[cfg(not(target_os = "linux"))]
+pub const POSIX_FADV_DONTNEED: i32 = 4;
+/// A whole file `fsync(2)` on Darwin.
+#[cfg(not(target_os = "linux"))]
+pub const SYNC_FILE_RANGE_WRITE: u32 = 2;
 
 /// Forward progress between hints, far above any readahead window so dropping never races it.
 pub const HYGIENE_WINDOW: u64 = 64 << 20;

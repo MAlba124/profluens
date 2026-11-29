@@ -1,6 +1,7 @@
 //! OS backend of core's reactor contract over `stein-io`, io_uring where allowed and epoll
-//! otherwise. An op holds its `Buffer` from push to last completion, and a cancel completes only
-//! once the kernel lets go, so a slot is never handed back while the kernel may still write it.
+//! otherwise on Linux, kqueue on Apple targets. An op holds its `Buffer` from push to last
+//! completion, and a cancel completes only once the kernel lets go, so a slot is never handed back
+//! while the kernel may still write it.
 #![deny(unsafe_code)]
 #![allow(clippy::disallowed_types)]
 
@@ -63,7 +64,7 @@ pub const HOLD: u8 = 2;
 /// Passes epoll leaves a receive armed before unpolled, in a group that never parks.
 const ARMED_HOLD: u8 = 16;
 
-/// The OS reactor factory, the ring where it can be set up and epoll otherwise.
+/// The OS reactor factory, the ring where it can be set up and the readiness backend otherwise.
 // Cold path, once per pipeline.
 #[allow(clippy::disallowed_methods)]
 pub fn factory() -> ReactorFactory {
@@ -580,7 +581,7 @@ impl OsReactor {
     fn owed(&mut self) -> (bool, bool) {
         match self.q.backend() {
             Backend::Uring => (self.queued, self.queued),
-            Backend::Epoll => {
+            Backend::Epoll | Backend::Kqueue => {
                 let owed = self.q.in_flight() > self.bell_flying as usize;
                 self.queued &= owed;
                 (owed, self.queued)
@@ -608,15 +609,11 @@ impl OsReactor {
     }
 
     fn arm_bell(&mut self) {
-        let Some(fd) = self.bell.as_ref().map(|b| b.raw()) else {
+        let Some(bell) = self.bell.as_ref() else {
             return;
         };
-        let read = queue::Op::Read {
-            fd: queue::Fd::Raw(fd),
-            mem: sys::word(&mut self.word),
-            at: queue::POSITION,
-        };
-        if self.q.push(read, BELL).is_ok() {
+        let wait = bell.wait(&mut self.word);
+        if self.q.push(wait, BELL).is_ok() {
             self.bell_flying = true;
             self.queued = true;
         }
@@ -650,24 +647,26 @@ enum Waits {
 }
 
 /// The ring is single issuer and needs no descriptor table, and reads files in the kernel's
-/// workers, a page cache miss would otherwise hold the group's wait for the disk. Epoll sizes
-/// a table up to [`MAX_FDS`].
+/// workers, a page cache miss would otherwise hold the group's wait for the disk. Epoll and
+/// kqueue size a table up to [`MAX_FDS`]. Apple targets have no ring.
 fn queue(want: Want, ops: usize, waits: Waits) -> Result<Queue, IoError> {
     let ring = || {
         let setup =
             Setup { want: Want::Uring, single_issuer: true, fixed_buffers: 0, punt_reads: true };
         Queue::new(Owned::new(ops, 0), setup).map_err(|r| setup_error(&r.error))
     };
-    let epoll = || {
-        let setup =
-            Setup { want: Want::Epoll, single_issuer: false, fixed_buffers: 0, punt_reads: false };
+    let ready = |want: Want| {
+        let setup = Setup { want, single_issuer: false, fixed_buffers: 0, punt_reads: false };
         let fds = if waits == Waits::Any { fd_room() } else { 0 };
         Queue::new(Owned::new(ops, fds), setup).map_err(|r| setup_error(&r.error))
     };
     match want {
         Want::Uring => ring(),
-        Want::Epoll => epoll(),
-        Want::Any => ring().or_else(|_| epoll()),
+        Want::Epoll | Want::Kqueue => ready(want),
+        #[cfg(target_os = "linux")]
+        Want::Any => ring().or_else(|_| ready(Want::READINESS)),
+        #[cfg(not(target_os = "linux"))]
+        Want::Any => ready(Want::READINESS),
     }
 }
 

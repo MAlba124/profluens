@@ -176,6 +176,9 @@ impl OsReactor {
     pub(crate) fn landed(&mut self, c: Cqe) {
         if c.user == BELL {
             self.bell_flying = false;
+            if let Some(bell) = &self.bell {
+                bell.heard();
+            }
             return;
         }
         if c.user & HINT != 0 {
@@ -335,12 +338,10 @@ impl OsReactor {
             SocketAddr::V4(_) => rustix::net::AddressFamily::INET,
             SocketAddr::V6(_) => rustix::net::AddressFamily::INET6,
         };
-        let flags = rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC;
-        let fd =
-            match rustix::net::socket_with(family, rustix::net::SocketType::STREAM, flags, None) {
-                Ok(fd) => fd,
-                Err(e) => return self.complete(s, IoResult::Err(errno(e))),
-            };
+        let fd = match stream_socket(family) {
+            Ok(fd) => fd,
+            Err(e) => return self.complete(s, IoResult::Err(errno(e))),
+        };
         let raw = fd.as_raw_fd();
         let on = match self.insert(Kind::Connecting, fd) {
             Ok(on) => on,
@@ -542,4 +543,19 @@ fn tag(kind: &Kind) -> Tag {
         Kind::Listener => Tag::Listener,
         Kind::Connecting | Kind::Free => Tag::Other,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn stream_socket(family: rustix::net::AddressFamily) -> Result<OwnedFd, Errno> {
+    let flags = rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC;
+    rustix::net::socket_with(family, rustix::net::SocketType::STREAM, flags, None)
+}
+
+/// Darwin takes no socket flags, so they are set after. A fork racing it may inherit the socket.
+#[cfg(target_vendor = "apple")]
+fn stream_socket(family: rustix::net::AddressFamily) -> Result<OwnedFd, Errno> {
+    let fd = rustix::net::socket(family, rustix::net::SocketType::STREAM, None)?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK)?;
+    Ok(fd)
 }

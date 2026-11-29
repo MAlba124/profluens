@@ -46,6 +46,7 @@ fn an_empty_file_has_no_place() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_file_system_of_no_extents_is_an_error_not_a_place() {
     let file = std::fs::File::open("/proc/self/stat").unwrap();

@@ -12,7 +12,9 @@ pub(crate) const LENT: usize = 256;
 const CONTROL: u32 = 64;
 pub(crate) const HEAD: usize = 16 + ADDR_LEN + CONTROL as usize;
 const _: () = assert!(HEAD <= LEND_HEAD);
-/// `SOL_UDP` options, absent from libc.
+/// `SOL_UDP` is the UDP protocol number, unnamed in Darwin's libc.
+const SOL_UDP: i32 = libc::IPPROTO_UDP;
+/// `SOL_UDP` options, absent from libc. Linux only, Darwin has neither.
 const UDP_SEGMENT: i32 = 103;
 const UDP_GRO: i32 = 104;
 
@@ -89,7 +91,7 @@ impl OsReactor {
             lent.small = true;
             if lent.gro {
                 lent.gro = false;
-                sys::set_sockopt(fd, libc::SOL_UDP, UDP_GRO, 0);
+                sys::set_sockopt(fd, SOL_UDP, UDP_GRO, 0);
             }
         }
         let Some(p) = self.ops[idx as usize].as_mut() else {
@@ -122,7 +124,7 @@ impl OsReactor {
                 let gro = udp && !lent.small;
                 if gro != lent.gro {
                     lent.gro = gro;
-                    sys::set_sockopt(fd, libc::SOL_UDP, UDP_GRO, i32::from(gro));
+                    sys::set_sockopt(fd, SOL_UDP, UDP_GRO, i32::from(gro));
                 }
                 for bid in 0..LENT {
                     let at = lent.bids[bid];
@@ -314,10 +316,13 @@ impl OsReactor {
             };
             return self.push(idx, op);
         }
+        // No segmentation offload off Linux.
+        if cfg!(not(target_os = "linux")) {
+            return Started::Done(IoResult::Err(IoError::Unsupported));
+        }
         let mut room = [0u8; stein_io::msg::CONTROL_ROOM];
         let size = segment.to_ne_bytes();
-        let control =
-            stein_io::msg::Control { level: libc::SOL_UDP, kind: UDP_SEGMENT, data: &size };
+        let control = stein_io::msg::Control { level: SOL_UDP, kind: UDP_SEGMENT, data: &size };
         let Some(n) = stein_io::msg::encode(&mut room, control) else {
             return Started::Done(IoResult::Err(IoError::Unsupported));
         };
@@ -343,7 +348,7 @@ fn datagram(bytes: &[u8]) -> (IoResult, usize) {
     let control =
         bytes.get(16 + ADDR_LEN..16 + ADDR_LEN + word(4).min(CONTROL as usize)).unwrap_or(&[]);
     let segment = match stein_io::msg::first(control) {
-        Some(c) if c.level == libc::SOL_UDP && c.kind == UDP_GRO && c.data.len() >= 4 => {
+        Some(c) if c.level == SOL_UDP && c.kind == UDP_GRO && c.data.len() >= 4 => {
             u16::try_from(i32::from_ne_bytes([c.data[0], c.data[1], c.data[2], c.data[3]]))
                 .unwrap_or(0)
         }
@@ -369,7 +374,11 @@ mod tests {
 
     fn sockaddr_in(port: u16, ip: [u8; 4]) -> Vec<u8> {
         let mut v = vec![0u8; 16];
+        #[cfg(target_os = "linux")]
         v[0..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
+        // Darwin's length byte, then a family byte.
+        #[cfg(target_vendor = "apple")]
+        v[0..2].copy_from_slice(&[16, libc::AF_INET as u8]);
         v[2..4].copy_from_slice(&port.to_be_bytes());
         v[4..8].copy_from_slice(&ip);
         v
@@ -390,7 +399,7 @@ mod tests {
     fn a_coalesced_receive_says_its_segment() {
         let mut control = [0u8; 64];
         let size = 1200i32.to_ne_bytes();
-        let c = stein_io::msg::Control { level: libc::SOL_UDP, kind: UDP_GRO, data: &size };
+        let c = stein_io::msg::Control { level: SOL_UDP, kind: UDP_GRO, data: &size };
         let n = stein_io::msg::encode(&mut control, c).unwrap();
         let b = laid_out(&sockaddr_in(1, [127, 0, 0, 1]), &control[..n], &[7u8; 3000]);
         let (r, _) = datagram(&b);

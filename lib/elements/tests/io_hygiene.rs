@@ -26,15 +26,8 @@ fn tmp_path(tag: &str) -> PathBuf {
 fn shims_propagate_errors_without_panicking() {
     let fa = fadvise(-1, 0, 0, POSIX_FADV_SEQUENTIAL);
     let sfr = sync_file_range(-1, 0, 0, SYNC_FILE_RANGE_WRITE);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        assert_eq!(fa.unwrap_err().raw_os_error(), Some(9), "fadvise(-1) => EBADF");
-        assert_eq!(sfr.unwrap_err().raw_os_error(), Some(9), "sync_file_range(-1) => EBADF");
-    }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    {
-        assert!(fa.is_ok() && sfr.is_ok(), "no-op shims report success");
-    }
+    assert_eq!(fa.unwrap_err().raw_os_error(), Some(libc::EBADF), "fadvise(-1) => EBADF");
+    assert_eq!(sfr.unwrap_err().raw_os_error(), Some(libc::EBADF), "sync_file_range(-1) => EBADF");
 }
 
 #[test]
@@ -113,8 +106,8 @@ fn sync_reactor_hygiene_preserves_data() {
 
     let path = tmp_path("reactor");
     let pool = Pool::new(SLOT);
-    // Epoll file ops run at submission, so one pass completes what was submitted.
-    let mut r = OsReactor::on(pf_reactor::Want::Epoll).expect("a reactor");
+    // Readiness backend file ops run at submission, so one pass completes what was submitted.
+    let mut r = OsReactor::on(pf_reactor::Want::READINESS).expect("a reactor");
     r.set_hygiene_window(32 * 1024); // trip the windows every other op
 
     let writer = ElementId(1);
@@ -185,7 +178,8 @@ fn sync_reactor_hygiene_preserves_data() {
 fn resident(path: &std::path::Path) -> (usize, usize) {
     let f = File::open(path).expect("open");
     let len = f.metadata().expect("meta").len() as usize;
-    let page = 4096;
+    // SAFETY: a query, no pointer. 16 KiB on Apple silicon.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     let pages = len.div_ceil(page);
     let mut vec = vec![0u8; pages];
     // SAFETY: a private read-only map of a file this test made, unmapped below.
@@ -194,13 +188,14 @@ fn resident(path: &std::path::Path) -> (usize, usize) {
     };
     assert_ne!(at, libc::MAP_FAILED);
     // SAFETY: `vec` holds a byte for each page of the map.
-    assert_eq!(unsafe { libc::mincore(at, len, vec.as_mut_ptr()) }, 0);
+    assert_eq!(unsafe { libc::mincore(at, len, vec.as_mut_ptr().cast()) }, 0);
     // SAFETY: mapped above with this length.
     unsafe { libc::munmap(at, len) };
     (vec.iter().filter(|b| **b & 1 != 0).count(), pages)
 }
 
 // tmpfs ignores DONTNEED, its pages are the file.
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn drops_pages(path: &std::path::Path) -> bool {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
@@ -208,6 +203,12 @@ fn drops_pages(path: &std::path::Path) -> bool {
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: as above.
     unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_type != libc::TMPFS_MAGIC }
+}
+
+// DONTNEED does nothing on Darwin.
+#[cfg(not(target_os = "linux"))]
+fn drops_pages(_path: &std::path::Path) -> bool {
+    false
 }
 
 fn read_through(
@@ -249,7 +250,7 @@ fn only_a_file_read_once_is_dropped_from_the_page_cache() {
     f.sync_all().expect("sync");
     drop(f);
     let pool = Pool::new(SLOT);
-    let mut r = OsReactor::on(pf_reactor::Want::Epoll).expect("a reactor");
+    let mut r = OsReactor::on(pf_reactor::Want::READINESS).expect("a reactor");
     r.set_hygiene_window(4 << 20);
 
     read_through(&mut r, &pool, &path, OpenMode::Read, SLOT, SLOTS);

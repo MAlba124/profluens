@@ -1,4 +1,4 @@
-//! Teardown and cancel refusal under injected faults, on both backends.
+//! Teardown and cancel refusal under injected faults, on every backend of the target.
 #![allow(clippy::disallowed_methods)]
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -13,7 +13,10 @@ use profluens_core::time::Timestamp;
 use crate::{OsReactor, Want};
 
 const PATIENCE: Duration = Duration::from_secs(10);
-const BOTH: [Want; 2] = [Want::Uring, Want::Epoll];
+#[cfg(target_os = "linux")]
+const BACKENDS: &[Want] = &[Want::Uring, Want::Epoll];
+#[cfg(not(target_os = "linux"))]
+const BACKENDS: &[Want] = &[Want::READINESS];
 
 fn loopback() -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
@@ -76,7 +79,7 @@ fn torn_down(want: Want, drain_fails: bool) -> (u64, Duration) {
 
 #[test]
 fn a_drained_teardown_frees_and_a_failed_one_keeps_what_the_kernel_may_use() {
-    for want in BOTH {
+    for &want in BACKENDS {
         let (out, _) = torn_down(want, false);
         assert_eq!(out, 0, "{want:?}: a drained queue gives the receive's buffer back");
         let (out, took) = torn_down(want, true);
@@ -87,7 +90,7 @@ fn a_drained_teardown_frees_and_a_failed_one_keeps_what_the_kernel_may_use() {
 
 #[test]
 fn a_refused_cancel_is_asked_again_and_the_receive_ends() {
-    for want in BOTH {
+    for &want in BACKENDS {
         let pool = Pool::new(2048);
         let mut r = OsReactor::on(want).expect("the backend");
         let mut seen = Vec::new();
@@ -105,7 +108,7 @@ fn a_refused_cancel_is_asked_again_and_the_receive_ends() {
 
 #[test]
 fn a_second_cancel_after_a_refused_one_is_asked() {
-    for want in BOTH {
+    for &want in BACKENDS {
         let pool = Pool::new(2048);
         let mut r = OsReactor::on(want).expect("the backend");
         let mut seen = Vec::new();
@@ -137,7 +140,7 @@ fn a_second_cancel_after_a_refused_one_is_asked() {
 
 #[test]
 fn a_dry_receive_whose_cancel_was_refused_ends_dry() {
-    for want in BOTH {
+    for &want in BACKENDS {
         let pool = Pool::new(2048);
         let mut r = OsReactor::on(want).expect("the backend");
         let mut seen = Vec::new();

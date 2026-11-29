@@ -4,21 +4,29 @@
 //! reach the storage in any order and share one readahead state. FUSE then splits them into small
 //! requests its threads serve in the order they take them, and a disk head seeks back for every
 //! one that lost the race. Under a block file system the reads a seek left behind keep the head
-//! from the seek's. A fast disk wants the depth.
+//! from the seek's. A fast disk wants the depth. Off Linux there is no ring, so no read races.
 
+#[cfg(target_os = "linux")]
 use std::ffi::CStr;
+#[cfg(target_os = "linux")]
 use std::io::Write;
 use std::os::fd::BorrowedFd;
 
+#[cfg(target_os = "linux")]
 use rustix::fs::{Mode, OFlags};
 
+#[cfg(target_os = "linux")]
 use crate::sys;
 
+#[cfg(target_os = "linux")]
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+#[cfg(target_os = "linux")]
 const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 /// The device ids of a btrfs asked, ids are sparse after a device was removed.
+#[cfg(target_os = "linux")]
 const BTRFS_IDS: u64 = 64;
 /// Room for `/sys/dev/block/<major>:<minor>/../queue/rotational`.
+#[cfg(target_os = "linux")]
 const PATH: usize = 64;
 
 /// How reads of one file go out, see [`crate::OsReactor::set_reads`].
@@ -44,6 +52,7 @@ impl Reads {
 }
 
 // `f_type` is narrower than i64 on some targets.
+#[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
 fn slow(fd: BorrowedFd<'_>, dev: u64) -> bool {
     match rustix::fs::fstatfs(fd).map(|st| st.f_type as i64) {
@@ -53,8 +62,14 @@ fn slow(fd: BorrowedFd<'_>, dev: u64) -> bool {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn slow(_fd: BorrowedFd<'_>, _dev: u64) -> bool {
+    false
+}
+
 /// A btrfs file's device number names no block device, the file system tells its devices. In
 /// order when any of them is rotational.
+#[cfg(target_os = "linux")]
 fn btrfs_rotational(fd: BorrowedFd<'_>) -> bool {
     let Ok(max_id) = sys::btrfs_max_id(fd) else {
         return false;
@@ -69,6 +84,7 @@ fn btrfs_rotational(fd: BorrowedFd<'_>) -> bool {
 
 /// The block device's `rotational` flag, a partition's from its disk. False for a device of no
 /// block queue (tmpfs, network file systems), which keep the free reads.
+#[cfg(target_os = "linux")]
 pub(crate) fn rotational(dev: u64) -> bool {
     let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
     if major == 0 {
@@ -92,7 +108,7 @@ pub(crate) fn rotational(dev: u64) -> bool {
     false
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 // Test fixtures open files directly.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {

@@ -340,6 +340,7 @@ fn a_burst_lands_in_the_lent_buffers_at_one_wake() {
     assert_eq!(r.wait(many).result, IoResult::Err(IoError::Dry));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_segmented_send_is_received_coalesced_into_a_large_lent_buffer() {
     let mut r = rig(70_000);
@@ -361,6 +362,7 @@ fn a_segmented_send_is_received_coalesced_into_a_large_lent_buffer() {
     assert_eq!(r.wait(many).result, IoResult::Cancelled);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_segmented_send_reaches_a_small_receiver_as_its_datagrams() {
     let mut r = rig(4096);
@@ -380,6 +382,24 @@ fn a_segmented_send_reaches_a_small_receiver_as_its_datagrams() {
     assert_eq!(sizes, [1000, 1000, 500]);
     let one = r.submit(Op::SendMany { handle: tx, addr: to, segment: 0 }, Some(r.buf(b"whole")));
     assert_eq!(r.wait(one).result, IoResult::Ok(5));
+    assert_eq!(rx.recv(&mut got).expect("a datagram"), 5);
+}
+
+/// No segmentation offload off Linux. A send that fits one datagram still goes.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_segmented_send_is_unsupported_and_a_whole_one_goes() {
+    let mut r = rig(4096);
+    let (tx, _) = r.bound();
+    let rx = UdpSocket::bind(loopback()).expect("bind");
+    rx.set_read_timeout(Some(PATIENCE)).expect("timeout");
+    let to = Some(rx.local_addr().expect("addr"));
+    let send =
+        r.submit(Op::SendMany { handle: tx, addr: to, segment: 1000 }, Some(r.buf(&[9u8; 2500])));
+    assert_eq!(r.wait(send).result, IoResult::Err(IoError::Unsupported));
+    let one = r.submit(Op::SendMany { handle: tx, addr: to, segment: 0 }, Some(r.buf(b"whole")));
+    assert_eq!(r.wait(one).result, IoResult::Ok(5));
+    let mut got = [0u8; 64];
     assert_eq!(rx.recv(&mut got).expect("a datagram"), 5);
 }
 
@@ -425,7 +445,8 @@ fn a_stream_fills_lent_buffers_and_its_close_ends_the_receive() {
 /// Whether every page of `len` bytes at `at` of `f` is in the page cache.
 fn resident(f: &std::fs::File, at: usize, len: usize) -> bool {
     use std::os::fd::AsRawFd;
-    let page = 4096;
+    // SAFETY: a query, no pointer. 16 KiB on Apple silicon.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
     // SAFETY: a read-only shared map of an open file, unmapped below, read by `mincore` alone.
     unsafe {
         let map = libc::mmap(
@@ -438,7 +459,7 @@ fn resident(f: &std::fs::File, at: usize, len: usize) -> bool {
         );
         assert_ne!(map, libc::MAP_FAILED, "a map");
         let mut v = vec![0u8; (at + len).div_ceil(page)];
-        assert_eq!(libc::mincore(map, at + len, v.as_mut_ptr()), 0, "mincore");
+        assert_eq!(libc::mincore(map, at + len, v.as_mut_ptr().cast()), 0, "mincore");
         libc::munmap(map, at + len);
         v[at / page..].iter().all(|b| b & 1 == 1)
     }
@@ -446,11 +467,8 @@ fn resident(f: &std::fs::File, at: usize, len: usize) -> bool {
 
 fn drop_cached(f: &std::fs::File, at: u64, len: u64) {
     use std::os::fd::AsRawFd;
-    // SAFETY: integers only.
-    let r = unsafe {
-        libc::posix_fadvise(f.as_raw_fd(), at as i64, len as i64, libc::POSIX_FADV_DONTNEED)
-    };
-    assert_eq!(r, 0, "advice");
+    let advice = pf_reactor::fadvise(f.as_raw_fd(), at, len, pf_reactor::POSIX_FADV_DONTNEED);
+    assert!(advice.is_ok(), "advice");
 }
 
 /// A read lands whole however much of its range the page cache holds, all of it, the front

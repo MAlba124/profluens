@@ -11,14 +11,15 @@ fn temp_path(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("pf-reactor-pipe-{}-{tag}", std::process::id()))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn copies_bytes_identically_over_the_ring() {
     copies_bytes_identically(Want::Uring, "uring");
 }
 
 #[test]
-fn copies_bytes_identically_over_epoll() {
-    copies_bytes_identically(Want::Epoll, "epoll");
+fn copies_bytes_identically_over_the_readiness_backend() {
+    copies_bytes_identically(Want::READINESS, "ready");
 }
 
 fn copies_bytes_identically(want: Want, tag: &str) {
@@ -41,6 +42,7 @@ fn copies_bytes_identically(want: Want, tag: &str) {
     let _ = std::fs::remove_file(&outp);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn copies_an_empty_file_over_the_ring() {
     let inp = temp_path("empty_in");

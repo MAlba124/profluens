@@ -137,7 +137,11 @@ fn round(
 
 #[test]
 fn steady_state_ops_allocate_nothing() {
-    for want in [Want::Uring, Want::Epoll] {
+    #[cfg(target_os = "linux")]
+    let backends = [Want::Uring, Want::Epoll];
+    #[cfg(not(target_os = "linux"))]
+    let backends = [Want::READINESS];
+    for want in backends {
         steady(want);
     }
 }

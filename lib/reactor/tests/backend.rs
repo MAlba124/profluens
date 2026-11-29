@@ -1,4 +1,5 @@
 //! The shared backend suite in `suite/` on io_uring.
+#![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use pf_reactor::Want;

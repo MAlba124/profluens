@@ -2,17 +2,36 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use profluens_core::buffer::Buffer;
 use stein_io::queue::{Group, Mem, Queue, RingPage};
 
+#[cfg(target_os = "linux")]
 pub fn fadvise(fd: RawFd, offset: u64, len: u64, advice: i32) -> io::Result<()> {
     // SAFETY: integers only.
     let ret = unsafe { libc::posix_fadvise(fd, offset as libc::off_t, len as libc::off_t, advice) };
     if ret != 0 { Err(io::Error::from_raw_os_error(ret)) } else { Ok(()) }
 }
 
+/// Linux's advice numbers mapped as stein-io's kqueue backend maps them. `SEQUENTIAL` turns
+/// read-ahead on with `F_RDAHEAD`, `RANDOM` turns it off, others do nothing.
+#[cfg(target_vendor = "apple")]
+pub fn fadvise(fd: RawFd, _offset: u64, _len: u64, advice: i32) -> io::Result<()> {
+    use crate::hygiene::{POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL};
+    let ahead = match advice {
+        POSIX_FADV_SEQUENTIAL => 1,
+        POSIX_FADV_RANDOM => 0,
+        _ => return Ok(()),
+    };
+    // SAFETY: integers only.
+    let ret = unsafe { libc::fcntl(fd, libc::F_RDAHEAD, ahead) };
+    if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(target_os = "linux")]
 pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
     // SAFETY: integers only.
     let ret =
@@ -20,12 +39,23 @@ pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Resu
     if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// `fsync(2)` of the whole file, more than asked, as stein-io's kqueue backend runs it.
+#[cfg(target_vendor = "apple")]
+pub fn sync_file_range(fd: RawFd, _offset: u64, _len: u64, _flags: u32) -> io::Result<()> {
+    // SAFETY: integers only.
+    let ret = unsafe { libc::fsync(fd) };
+    if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// `FS_IOC_FIEMAP`, `_IOWR('f', 11, struct fiemap)` of its 32 byte header.
+#[cfg(target_os = "linux")]
 const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
 /// `FIEMAP_EXTENT_UNKNOWN`, the data has no place on the device yet.
+#[cfg(target_os = "linux")]
 const FIEMAP_EXTENT_UNKNOWN: u32 = 0x2;
 
 /// `struct fiemap` with room for one `struct fiemap_extent`, linux/fiemap.h.
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default)]
 struct Fiemap {
@@ -38,6 +68,7 @@ struct Fiemap {
     extent: FiemapExtent,
 }
 
+#[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Default)]
 struct FiemapExtent {
@@ -49,10 +80,12 @@ struct FiemapExtent {
     reserved: [u32; 3],
 }
 
+#[cfg(target_os = "linux")]
 const _: () = assert!(std::mem::size_of::<Fiemap>() == 32 + 56);
 
 /// The device byte that byte `at` of the file `fd` lies at, None past its end, in a hole or not
 /// yet placed. An error where the file system maps no extents (tmpfs, FUSE).
+#[cfg(target_os = "linux")]
 pub fn physical(fd: BorrowedFd<'_>, at: u64) -> io::Result<Option<u64>> {
     let mut map = Fiemap { start: at, length: 1, count: 1, ..Fiemap::default() };
     // SAFETY: the kernel reads the header and writes at most `count` extents behind it, one fits.
@@ -68,16 +101,27 @@ pub fn physical(fd: BorrowedFd<'_>, at: u64) -> io::Result<Option<u64>> {
     Ok((map.mapped >= 1 && inside && placed).then(|| extent.physical + (at - extent.logical)))
 }
 
+/// No extent map is asked off Linux, an `Unsupported` error.
+#[cfg(not(target_os = "linux"))]
+pub fn physical(_fd: BorrowedFd<'_>, _at: u64) -> io::Result<Option<u64>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// `BTRFS_IOC_FS_INFO`, `_IOR(0x94, 31, 1024 bytes)`.
+#[cfg(target_os = "linux")]
 const BTRFS_FS_INFO: libc::c_ulong = 0x8400_941F;
 /// `BTRFS_IOC_DEV_INFO`, `_IOWR(0x94, 30, 4096 bytes)`.
+#[cfg(target_os = "linux")]
 const BTRFS_DEV_INFO: libc::c_ulong = 0xD000_941E;
 /// Where `path` lies in `btrfs_ioctl_dev_info_args`, in u64 words.
+#[cfg(target_os = "linux")]
 const BTRFS_DEV_PATH: usize = 384;
 
 /// `btrfs_ioctl_dev_info_args`, the device id first and the path last.
+#[cfg(target_os = "linux")]
 pub(crate) struct BtrfsDev([u64; 512]);
 
+#[cfg(target_os = "linux")]
 impl Default for BtrfsDev {
     fn default() -> Self {
         BtrfsDev([0; 512])
@@ -85,6 +129,7 @@ impl Default for BtrfsDev {
 }
 
 /// The highest device id of the btrfs `fd` is on, an error on any other file system.
+#[cfg(target_os = "linux")]
 pub(crate) fn btrfs_max_id(fd: BorrowedFd<'_>) -> io::Result<u64> {
     // `btrfs_ioctl_fs_info_args`, `max_id` first
     let mut info = [0u64; 128];
@@ -94,6 +139,7 @@ pub(crate) fn btrfs_max_id(fd: BorrowedFd<'_>) -> io::Result<u64> {
 }
 
 /// The path of device `id` of the btrfs `fd` is on, none for an id the file system does not hold.
+#[cfg(target_os = "linux")]
 pub(crate) fn btrfs_dev_path<'a>(
     fd: BorrowedFd<'_>,
     id: u64,
@@ -169,6 +215,7 @@ pub(crate) fn set_sockopt(fd: RawFd, level: i32, name: i32, value: i32) {
     let _ = unsafe { libc::setsockopt(fd, level, name, v.as_ptr().cast(), 4) };
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn word(w: &mut [u8; 8]) -> Mem {
     // SAFETY: the reactor's drop drains its queue before the box goes, or leaks both.
     unsafe { Mem::raw(w.as_mut_ptr(), 8) }
@@ -183,15 +230,21 @@ pub(crate) fn drop_queue(q: &mut std::mem::ManuallyDrop<Queue>) {
 /// Class IN (RFC 1035 section 3.2.4).
 const C_IN: libc::c_int = 1;
 
-/// Opaque glibc `res_ninit` state (568 bytes on x86_64 in 2.42), over-allocated, no layout.
+/// Opaque `res_ninit` state (568 bytes on x86_64 in glibc 2.42, 552 on Darwin), over-allocated,
+/// no layout.
 #[cfg(not(target_env = "musl"))]
 #[repr(C, align(16))]
 struct ResState([u8; 4096]);
 
-// In libc.so.6 since glibc 2.34. `resolv.h` macros map `res_ninit` and `res_nclose` here.
+// In libc.so.6 since glibc 2.34, and in Darwin's libresolv under `res_9_` names. `resolv.h`
+// macros map the plain names here. Darwin's `res_ndestroy` also frees what its init allocated.
 #[cfg(not(target_env = "musl"))]
+#[cfg_attr(target_vendor = "apple", link(name = "resolv"))]
 unsafe extern "C" {
-    fn __res_ninit(state: *mut ResState) -> libc::c_int;
+    #[cfg_attr(target_os = "linux", link_name = "__res_ninit")]
+    #[cfg_attr(target_vendor = "apple", link_name = "res_9_ninit")]
+    fn res_ninit(state: *mut ResState) -> libc::c_int;
+    #[cfg_attr(target_vendor = "apple", link_name = "res_9_nquery")]
     fn res_nquery(
         state: *mut ResState,
         dname: *const libc::c_char,
@@ -200,7 +253,9 @@ unsafe extern "C" {
         answer: *mut u8,
         anslen: libc::c_int,
     ) -> libc::c_int;
-    fn __res_nclose(state: *mut ResState);
+    #[cfg_attr(target_os = "linux", link_name = "__res_nclose")]
+    #[cfg_attr(target_vendor = "apple", link_name = "res_9_ndestroy")]
+    fn res_nclose(state: *mut ResState);
 }
 
 /// One blocking query of `host` for `kind` records (RFC 1035 4.1.2). `None` on any failure.
@@ -210,7 +265,7 @@ pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<
     let len = libc::c_int::try_from(out.len()).unwrap_or(libc::c_int::MAX);
     // SAFETY: zeroed state larger than the struct, a terminated name and `len` bytes of room.
     let n = unsafe {
-        if __res_ninit(&mut state) != 0 {
+        if res_ninit(&mut state) != 0 {
             return None;
         }
         let n = res_nquery(
@@ -221,7 +276,7 @@ pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<
             out.as_mut_ptr(),
             len,
         );
-        __res_nclose(&mut state);
+        res_nclose(&mut state);
         n
     };
     usize::try_from(n).ok().filter(|n| *n > 0).map(|n| n.min(out.len()))
@@ -243,4 +298,46 @@ pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<
     let n =
         unsafe { res_query(host.as_ptr(), C_IN, libc::c_int::from(kind), out.as_mut_ptr(), len) };
     usize::try_from(n).ok().filter(|n| *n > 0).map(|n| n.min(out.len()))
+}
+
+/// A kqueue of its own with one `EVFILT_USER` event, readable once fired. The bell on Apple.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn user_event() -> Result<OwnedFd, rustix::io::Errno> {
+    use rustix::event::kqueue::{self, EventFlags, UserFlags};
+    let kq = kqueue::kqueue()?;
+    rustix::io::fcntl_setfd(&kq, rustix::io::FdFlags::CLOEXEC)?;
+    let add = user(EventFlags::ADD | EventFlags::CLEAR, UserFlags::empty());
+    let mut none: [std::mem::MaybeUninit<kqueue::Event>; 0] = [];
+    // SAFETY: a user event names no descriptor.
+    unsafe { kqueue::kevent(&kq, &[add], &mut none, Some(std::time::Duration::ZERO)) }?;
+    Ok(kq)
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn fire_user_event(kq: &OwnedFd) {
+    use rustix::event::kqueue::{self, EventFlags, UserFlags};
+    let fire = user(EventFlags::empty(), UserFlags::TRIGGER);
+    let mut none: [std::mem::MaybeUninit<kqueue::Event>; 0] = [];
+    // SAFETY: as in `user_event`. A failure leaves the next backstop to find the work.
+    let _ = unsafe { kqueue::kevent(kq, &[fire], &mut none, Some(std::time::Duration::ZERO)) };
+}
+
+/// Takes a fired event, so the kqueue polls quiet until the next fire.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn take_user_event(kq: &OwnedFd) {
+    use rustix::event::kqueue;
+    let mut sink = [std::mem::MaybeUninit::<kqueue::Event>::uninit(); 1];
+    // SAFETY: as in `user_event`.
+    let _ = unsafe { kqueue::kevent(kq, &[], &mut sink, Some(std::time::Duration::ZERO)) };
+}
+
+#[cfg(target_vendor = "apple")]
+fn user(
+    flags: rustix::event::kqueue::EventFlags,
+    user_flags: rustix::event::kqueue::UserFlags,
+) -> rustix::event::kqueue::Event {
+    use rustix::event::kqueue::{Event, EventFilter, UserDefinedFlags};
+    let filter =
+        EventFilter::User { ident: 1, flags: user_flags, user_flags: UserDefinedFlags::new(0) };
+    Event::new(filter, flags, std::ptr::null_mut())
 }

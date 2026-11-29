@@ -405,8 +405,8 @@ fn a_superseded_extent_is_released_before_the_next_is_read() {
 fn a_scanner_on_epoll_costs_one_files_heap() {
     let dir = Dir::new("epoll");
     let factory: ReactorFactory = Arc::new(|| {
-        let reactor = OsReactor::files(pf_reactor::Want::Epoll, 32)?;
-        assert_eq!(reactor.backend(), pf_reactor::Backend::Epoll);
+        let reactor = OsReactor::files(pf_reactor::Want::READINESS, 32)?;
+        assert_eq!(reactor.backend(), pf_reactor::Backend::READINESS);
         Ok(Box::new(reactor) as Box<dyn Reactor>)
     });
     let cfg = ScanConfig { in_flight: 16, tail_len: 64 * 1024 };

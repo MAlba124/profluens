@@ -503,7 +503,7 @@ fn a_reactor_of_files_reads_them_and_on_epoll_waits_on_nothing() {
         panic!("open the pipe")
     };
     let recv = r.submit(Op::Recv { handle: p }, Some(r.buf(b"")));
-    if super::NAME == "epoll" {
+    if super::NAME != "uring" {
         assert_eq!(r.wait(recv).result, IoResult::Err(IoError::Os(libc::EMFILE)));
     } else {
         std::thread::sleep(Duration::from_millis(20));
@@ -548,8 +548,13 @@ fn a_pipe_opens_with_no_writer_and_its_read_waits_is_cancelled_and_ends() {
     };
     assert_eq!(r.wait(recv).buf.expect("buffer").memory.data(), b"through a pipe");
     writer.join().expect("the writer");
-    let end = r.submit(Op::Recv { handle }, Some(r.buf(b"")));
-    assert_eq!(r.wait(end).result, IoResult::Ok(0), "the writer left, which is the end");
+    // Darwin's poll(2) never tells a FIFO's writer left, and stein-io's kqueue backend polls, so
+    // the end is never heard there.
+    #[cfg(target_os = "linux")]
+    {
+        let end = r.submit(Op::Recv { handle }, Some(r.buf(b"")));
+        assert_eq!(r.wait(end).result, IoResult::Ok(0), "the writer left, which is the end");
+    }
     let close = r.submit(Op::Close { handle }, None);
     assert_eq!(r.wait(close).result, IoResult::Ok(0));
     let _ = std::fs::remove_file(&path);

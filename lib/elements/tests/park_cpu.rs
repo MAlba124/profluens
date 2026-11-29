@@ -10,16 +10,16 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 use profluens_elements::testing::{TimedTestSink, TimedTestSrc};
 
-/// Process CPU time in ms, which unlike wall time ignores machine load.
+/// Process CPU time in ms, which unlike wall time ignores machine load. `getrusage(2)`, so it
+/// reads the same on Linux and Darwin.
+#[allow(unsafe_code)]
 fn process_cpu_ms() -> u64 {
-    let stat = std::fs::read_to_string("/proc/self/stat").expect("read /proc/self/stat");
-    // comm may contain spaces, so index past the last ')'.
-    let after = stat.rsplit(')').next().expect("stat has a comm field");
-    let fields: Vec<&str> = after.split_whitespace().collect();
-    let utime: u64 = fields[11].parse().expect("utime");
-    let stime: u64 = fields[12].parse().expect("stime");
-    // USER_HZ is 100 on every Linux ABI this crate targets.
-    (utime + stime) * 1000 / 100
+    // SAFETY: a zeroed struct the call fills.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0, "getrusage");
+    let ms = |tv: libc::timeval| tv.tv_sec as u64 * 1000 + tv.tv_usec as u64 / 1000;
+    ms(usage.ru_utime) + ms(usage.ru_stime)
 }
 
 #[test]

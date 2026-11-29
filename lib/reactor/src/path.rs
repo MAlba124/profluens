@@ -21,6 +21,11 @@ pub(crate) const SMALL_NAME: usize = (SMALL - STATX_LEN) / 2 - 1;
 const MAX_NAME: usize = 4095;
 const LARGE: usize = 2 * (MAX_NAME + 1) + STATX_LEN;
 const MAX_BLOCKS: usize = 256;
+// `mode_t` is u16 on Darwin, the bits are the same.
+#[allow(clippy::unnecessary_cast)]
+const S_IFMT: u32 = libc::S_IFMT as u32;
+#[allow(clippy::unnecessary_cast)]
+const S_IFREG: u32 = libc::S_IFREG as u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Step {
@@ -198,7 +203,7 @@ impl OsReactor {
         let pipe = matches!(kind, Kind::Pipe);
         let ordered = !pipe
             && self.q.backend() == stein_io::Backend::Uring
-            && self.reads.in_order(fd.as_fd(), st.st_dev);
+            && self.reads.in_order(fd.as_fd(), dev(&st));
         match self.insert(kind, fd) {
             Ok(handle) if pipe => IoResult::File { handle, len: NO_LEN, in_order: false },
             Ok(handle) => {
@@ -220,7 +225,7 @@ impl OsReactor {
         match step {
             Step::First => {
                 let regular = c.result().is_ok()
-                    && self.statx(idx).is_some_and(|st| st.0 & libc::S_IFMT == libc::S_IFREG);
+                    && self.statx(idx).is_some_and(|st| st.0 & S_IFMT == S_IFREG);
                 self.next_step(idx, if regular { Step::Unlink } else { Step::Create });
             }
             // An unlink that failed leaves the open to truncate.
@@ -295,4 +300,10 @@ impl OsReactor {
             self.free_block(block);
         }
     }
+}
+
+/// The device number, an `i32` on Darwin.
+#[allow(clippy::unnecessary_cast)]
+fn dev(st: &rustix::fs::Stat) -> u64 {
+    st.st_dev as u64
 }

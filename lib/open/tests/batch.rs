@@ -129,7 +129,7 @@ fn a_batch_opens_each_file_as_a_lone_open_does() {
     {
         let expect = sequential(&paths, want, caps);
         assert!(expect.iter().filter(|seen| matches!(seen, Seen::Opened(_))).count() >= 20);
-        for backend in [pf_reactor::Want::Uring, pf_reactor::Want::Epoll] {
+        for backend in [pf_reactor::Want::Uring, pf_reactor::Want::READINESS] {
             let Ok(mut reactor) = pf_reactor::OsReactor::files(backend, 256) else {
                 eprintln!("no {backend:?} reactor, skipped");
                 continue;

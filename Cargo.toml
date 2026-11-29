@@ -45,6 +45,11 @@ stein-arena = { git = "https://github.com/MAlba124/steinlibs.git", rev = "517939
 # No default driver feature.
 stein-io = { git = "https://github.com/MAlba124/steinlibs.git", rev = "517939932cb875f010fa32aeee292c435c45e4c9", default-features = false }
 
+# steinlibs checked out beside profluens, for the kqueue backend not yet at a pushed rev.
+[patch."https://github.com/MAlba124/steinlibs.git"]
+stein-arena = { path = "../steinlibs/crates/stein-arena" }
+stein-io = { path = "../steinlibs/crates/stein-io" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

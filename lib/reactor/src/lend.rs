@@ -374,7 +374,7 @@ mod tests {
 
     fn sockaddr_in(port: u16, ip: [u8; 4]) -> Vec<u8> {
         let mut v = vec![0u8; 16];
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         v[0..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
         // Darwin's length byte, then a family byte.
         #[cfg(target_vendor = "apple")]

@@ -545,7 +545,7 @@ fn tag(kind: &Kind) -> Tag {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn stream_socket(family: rustix::net::AddressFamily) -> Result<OwnedFd, Errno> {
     let flags = rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC;
     rustix::net::socket_with(family, rustix::net::SocketType::STREAM, flags, None)

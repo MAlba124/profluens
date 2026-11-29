@@ -1,6 +1,6 @@
 //! The group's bell, whose wait stays in flight on the queue. Its count latches a ring that lands
-//! before the wait begins. An eventfd read on Linux. On Apple targets a kqueue of its own with an
-//! `EVFILT_USER` event, polled for readable, as stein-io's driver wakes there.
+//! before the wait begins. An eventfd read on Linux and Android. On Apple targets a kqueue of its
+//! own with an `EVFILT_USER` event, polled for readable, as stein-io's driver wakes there.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
@@ -12,7 +12,7 @@ pub(crate) struct EventBell {
 }
 
 impl EventBell {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn new() -> Result<EventBell, Errno> {
         use rustix::event::{EventfdFlags, eventfd};
         let fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
@@ -29,7 +29,7 @@ impl EventBell {
     }
 
     /// The op that lands once the bell rang. Linux reads the count into `word`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn wait(&self, word: &mut [u8; 8]) -> queue::Op {
         let fd = queue::Fd::Raw(self.raw());
         queue::Op::Read { fd, mem: crate::sys::word(word), at: queue::POSITION }
@@ -52,7 +52,7 @@ impl EventBell {
     pub(crate) fn ring(&self) {
         // A full counter is rung already, and a failed write leaves the next
         // backstop to find the work.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let _ = rustix::io::write(&self.fd, &1u64.to_ne_bytes());
         #[cfg(target_vendor = "apple")]
         crate::sys::fire_user_event(&self.fd);

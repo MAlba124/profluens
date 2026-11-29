@@ -9,7 +9,7 @@ use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use profluens_core::buffer::Buffer;
 use stein_io::queue::{Group, Mem, Queue, RingPage};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn fadvise(fd: RawFd, offset: u64, len: u64, advice: i32) -> io::Result<()> {
     // SAFETY: integers only.
     let ret = unsafe { libc::posix_fadvise(fd, offset as libc::off_t, len as libc::off_t, advice) };
@@ -36,6 +36,15 @@ pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Resu
     // SAFETY: integers only.
     let ret =
         unsafe { libc::sync_file_range(fd, offset as libc::off64_t, len as libc::off64_t, flags) };
+    if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Bionic wraps it from API 26, the libc crate does not bind it.
+#[cfg(target_os = "android")]
+pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
+    let (offset, len) = (offset as libc::off64_t, len as libc::off64_t);
+    // SAFETY: integers only.
+    let ret = unsafe { libc::syscall(libc::SYS_sync_file_range, fd, offset, len, flags) };
     if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -215,7 +224,7 @@ pub(crate) fn set_sockopt(fd: RawFd, level: i32, name: i32, value: i32) {
     let _ = unsafe { libc::setsockopt(fd, level, name, v.as_ptr().cast(), 4) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn word(w: &mut [u8; 8]) -> Mem {
     // SAFETY: the reactor's drop drains its queue before the box goes, or leaks both.
     unsafe { Mem::raw(w.as_mut_ptr(), 8) }
@@ -228,17 +237,18 @@ pub(crate) fn drop_queue(q: &mut std::mem::ManuallyDrop<Queue>) {
 }
 
 /// Class IN (RFC 1035 section 3.2.4).
+#[cfg(not(target_os = "android"))]
 const C_IN: libc::c_int = 1;
 
 /// Opaque `res_ninit` state (568 bytes on x86_64 in glibc 2.42, 552 on Darwin), over-allocated,
 /// no layout.
-#[cfg(not(target_env = "musl"))]
+#[cfg(not(any(target_env = "musl", target_os = "android")))]
 #[repr(C, align(16))]
 struct ResState([u8; 4096]);
 
 // In libc.so.6 since glibc 2.34, and in Darwin's libresolv under `res_9_` names. `resolv.h`
 // macros map the plain names here. Darwin's `res_ndestroy` also frees what its init allocated.
-#[cfg(not(target_env = "musl"))]
+#[cfg(not(any(target_env = "musl", target_os = "android")))]
 #[cfg_attr(target_vendor = "apple", link(name = "resolv"))]
 unsafe extern "C" {
     #[cfg_attr(target_os = "linux", link_name = "__res_ninit")]
@@ -259,7 +269,7 @@ unsafe extern "C" {
 }
 
 /// One blocking query of `host` for `kind` records (RFC 1035 4.1.2). `None` on any failure.
-#[cfg(not(target_env = "musl"))]
+#[cfg(not(any(target_env = "musl", target_os = "android")))]
 pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<usize> {
     let mut state = ResState([0; 4096]);
     let len = libc::c_int::try_from(out.len()).unwrap_or(libc::c_int::MAX);
@@ -280,6 +290,12 @@ pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<
         n
     };
     usize::try_from(n).ok().filter(|n| *n > 0).map(|n| n.min(out.len()))
+}
+
+/// Bionic exports no resolver to apps, so no records are found.
+#[cfg(target_os = "android")]
+pub(crate) fn query(_host: &std::ffi::CStr, _kind: u16, _out: &mut [u8]) -> Option<usize> {
+    None
 }
 
 #[cfg(target_env = "musl")]

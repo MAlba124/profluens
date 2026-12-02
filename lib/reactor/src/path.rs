@@ -9,11 +9,12 @@ use std::path::Path;
 use profluens_core::io::{Handle, IoError, IoResult, NO_LEN, Op, OpenMode, Submission};
 use rustix::io::Errno;
 use stein_io::queue::{self, Cqe, Mem, STATX_LEN};
-use stein_io::{CWD, Mode, OFlags};
+use stein_io::{Backend, CWD, Mode, OFlags};
 
+use crate::file_pool::{FileStat, FileType, FileWork, Lane, path_lane};
 use crate::hygiene::Hint;
 use crate::ops::Started;
-use crate::{Kind, NONE, OsReactor, StreamHygiene, errno, sys};
+use crate::{Kind, NONE, OsReactor, StreamHygiene, errno, punt, sys};
 
 const SMALL: usize = 1024;
 pub(crate) const SMALL_NAME: usize = (SMALL - STATX_LEN) / 2 - 1;
@@ -21,11 +22,15 @@ pub(crate) const SMALL_NAME: usize = (SMALL - STATX_LEN) / 2 - 1;
 const MAX_NAME: usize = 4095;
 const LARGE: usize = 2 * (MAX_NAME + 1) + STATX_LEN;
 const MAX_BLOCKS: usize = 256;
-// `mode_t` is u16 on Darwin, the bits are the same.
+// `mode_t` is u16 on Darwin and 32-bit Android, the bits are the same.
 #[allow(clippy::unnecessary_cast)]
 const S_IFMT: u32 = libc::S_IFMT as u32;
 #[allow(clippy::unnecessary_cast)]
 const S_IFREG: u32 = libc::S_IFREG as u32;
+#[allow(clippy::unnecessary_cast)]
+const S_IFDIR: u32 = libc::S_IFDIR as u32;
+#[allow(clippy::unnecessary_cast)]
+const S_IFIFO: u32 = libc::S_IFIFO as u32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Step {
@@ -63,7 +68,9 @@ impl OsReactor {
         let Some(block) = self.take_block(a.len().max(b.len()) > SMALL_NAME) else {
             return self.complete(s, IoResult::Err(IoError::Full));
         };
-        let room = &mut self.blocks[block as usize];
+        let Some(room) = self.blocks[block as usize].as_deref_mut() else {
+            return self.complete(s, IoResult::Err(IoError::Full));
+        };
         let (half, _) = layout(room.len());
         room[..a.len()].copy_from_slice(a);
         room[a.len()] = 0;
@@ -82,20 +89,20 @@ impl OsReactor {
     #[allow(clippy::disallowed_methods)]
     fn take_block(&mut self, large: bool) -> Option<u32> {
         let size = if large { LARGE } else { SMALL };
-        if let Some(at) =
-            self.free_blocks.iter().rposition(|b| self.blocks[*b as usize].len() == size)
-        {
+        if let Some(at) = self.free_blocks.iter().rposition(|b| {
+            self.blocks[*b as usize].as_ref().is_some_and(|room| room.len() == size)
+        }) {
             return Some(self.free_blocks.swap_remove(at));
         }
         if self.blocks.len() < MAX_BLOCKS {
-            self.blocks.push(vec![0; size].into_boxed_slice());
+            self.blocks.push(Some(vec![0; size].into_boxed_slice()));
             return Some(self.blocks.len() as u32 - 1);
         }
         // Only the other class is free. A large block holds a short name as it is, a small
         // one is replaced by a large. A free block is no op's, so the kernel holds none.
         let block = self.free_blocks.pop()?;
-        if large {
-            self.blocks[block as usize] = vec![0; LARGE].into_boxed_slice();
+        if large || self.blocks[block as usize].is_none() {
+            self.blocks[block as usize] = Some(vec![0; size].into_boxed_slice());
         }
         Some(block)
     }
@@ -109,12 +116,18 @@ impl OsReactor {
             return Started::Wait;
         };
         let (kind, step, block) = (p.kind, p.step, p.block);
-        let room = &mut self.blocks[block as usize];
+        if self.q.backend() != Backend::Uring {
+            return self.start_path_pool(idx, kind, block);
+        }
+        let Some(room) = self.blocks[block as usize].as_deref_mut() else {
+            return Started::Done(IoResult::Err(IoError::Os(Errno::INVAL.raw_os_error())));
+        };
         let (half, at) = layout(room.len());
         let (first, second) = (name(room, 0), name(room, half));
         let out = sys::block(room, at, STATX_LEN);
         let read = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let create = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC;
+        let create =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let op = match (kind, step) {
             (Op::Open { mode: OpenMode::Create, .. }, Step::First) => {
                 queue::Op::Statx { dir: CWD, path: first, out, follow: false }
@@ -139,6 +152,24 @@ impl OsReactor {
             _ => return Started::Done(IoResult::Err(IoError::Unsupported)),
         };
         self.push(idx, op)
+    }
+
+    fn start_path_pool(&mut self, idx: u32, kind: Op, block: u32) -> Started {
+        let Some(room) = self.blocks[block as usize].take() else {
+            return Started::Done(IoResult::Err(IoError::Os(Errno::INVAL.raw_os_error())));
+        };
+        let (half, _) = layout(room.len());
+        let (lane, work) = match kind {
+            Op::Open { mode, .. } => (path_lane(&room, None), FileWork::Open { mode }),
+            Op::Stat { .. } => (path_lane(&room, None), FileWork::Stat),
+            Op::Unlink { .. } => (path_lane(&room, None), FileWork::Unlink),
+            Op::Rename { .. } => (path_lane(&room, Some(half)), FileWork::Rename { half }),
+            _ => {
+                self.blocks[block as usize] = Some(room);
+                return Started::Done(IoResult::Err(IoError::Unsupported));
+            }
+        };
+        self.submit_pool_op(idx, lane, Some((block, room)), work)
     }
 
     pub(crate) fn landed_path(&mut self, idx: u32, c: &Cqe) {
@@ -168,16 +199,77 @@ impl OsReactor {
 
     /// A file the element holds open, served on a duplicate so the reactor owns what it closes.
     pub(crate) fn adopt(&mut self, s: Submission, fd: RawFd, mode: OpenMode) {
-        let result = match (mode, sys::dup(fd)) {
-            (OpenMode::Create, _) => IoResult::Err(IoError::Unsupported),
-            (_, Ok(fd)) => self.file_of(fd, mode),
-            (_, Err(e)) => IoResult::Err(errno(e)),
+        if mode == OpenMode::Create {
+            return self.complete(s, IoResult::Err(IoError::Unsupported));
+        }
+        let dup_fd = match sys::dup(fd) {
+            Ok(fd) => fd,
+            Err(e) => return self.complete(s, IoResult::Err(errno(e))),
         };
+        if self.q.backend() != Backend::Uring {
+            let Some(idx) = self.pend(s, Handle::NONE) else {
+                return;
+            };
+            match self.submit_pool_op(idx, Lane::Any, None, FileWork::Adopt { fd: dup_fd, mode }) {
+                Started::Flying => {}
+                Started::Wait => self.finish(idx, IoResult::Err(IoError::Full)),
+                Started::Done(result) => self.finish(idx, result),
+            }
+            return;
+        }
+        let result = self.file_of(dup_fd, mode);
         self.complete(s, result);
     }
 
     fn opened(&mut self, idx: u32, fd: OwnedFd, mode: OpenMode) {
         let result = self.file_of(fd, mode);
+        self.finish(idx, result);
+    }
+
+    /// Completes a readiness-pool open without running any syscalls on the reactor thread.
+    pub(crate) fn opened_pool(
+        &mut self,
+        idx: u32,
+        fd: OwnedFd,
+        mode: OpenMode,
+        stat: Option<FileStat>,
+    ) {
+        if mode == OpenMode::Create {
+            let mut hygiene = StreamHygiene::with_window(self.hygiene_window);
+            hygiene.disable_read();
+            let result = match self.insert(Kind::File { hygiene }, fd) {
+                Ok(handle) => IoResult::File { handle, len: 0, in_order: false },
+                Err(err) => IoResult::Err(err),
+            };
+            return self.finish(idx, result);
+        }
+        let Some(stat) = stat else {
+            return self.finish(idx, IoResult::Err(IoError::Os(Errno::IO.raw_os_error())));
+        };
+        let pipe = stat.file_type == FileType::Pipe;
+        let kind = if pipe {
+            Kind::Pipe
+        } else {
+            let mut hygiene = StreamHygiene::with_window(self.hygiene_window);
+            if mode != OpenMode::ReadOnce {
+                hygiene.disable_read();
+            }
+            Kind::File { hygiene }
+        };
+        let result = match self.insert(kind, fd) {
+            Ok(handle) if pipe => IoResult::File { handle, len: NO_LEN, in_order: false },
+            Ok(handle) => {
+                if let Ok(slot) = self.slot_mut(handle) {
+                    slot.ordered = false;
+                    slot.dev = stat.dev;
+                    slot.punt = punt::ReadPunt::Always;
+                    slot.device_probe = false;
+                    slot.last_read_end = 0;
+                }
+                IoResult::File { handle, len: stat.len, in_order: false }
+            }
+            Err(err) => IoResult::Err(err),
+        };
         self.finish(idx, result);
     }
 
@@ -187,9 +279,11 @@ impl OsReactor {
             Err(e) => return IoResult::Err(errno(e)),
         };
         let len = st.st_size as u64;
-        let kind = match st.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => return IoResult::Err(IoError::NotAFile),
-            libc::S_IFIFO => Kind::Pipe,
+        #[allow(clippy::unnecessary_cast)]
+        let file_bits = (st.st_mode as u32) & S_IFMT;
+        let kind = match file_bits {
+            S_IFDIR => return IoResult::Err(IoError::NotAFile),
+            S_IFIFO => Kind::Pipe,
             _ => {
                 let mut hygiene = StreamHygiene::with_window(self.hygiene_window);
                 // Only a read-once file drops pages behind the read, a rerun would otherwise go to
@@ -201,14 +295,27 @@ impl OsReactor {
             }
         };
         let pipe = matches!(kind, Kind::Pipe);
-        let ordered = !pipe
-            && self.q.backend() == stein_io::Backend::Uring
-            && self.reads.in_order(fd.as_fd(), dev(&st));
+        let file_dev = dev(&st);
+        let (ordered, read_punt, device_probe) =
+            if !pipe && self.q.backend() == stein_io::Backend::Uring {
+                let storage = self.devices.classify(fd.as_fd(), file_dev);
+                let in_order = self.reads.resolve_in_order(storage.slow);
+                let random = mode == OpenMode::Random;
+                let (read_punt, device_probe) =
+                    self.devices.initial_punt(file_dev, storage.nowait, random, self.punting);
+                (in_order, read_punt, device_probe)
+            } else {
+                (false, punt::ReadPunt::Always, false)
+            };
         match self.insert(kind, fd) {
             Ok(handle) if pipe => IoResult::File { handle, len: NO_LEN, in_order: false },
             Ok(handle) => {
-                if let Ok(s) = self.slot_mut(handle) {
-                    s.ordered = ordered;
+                if let Ok(slot) = self.slot_mut(handle) {
+                    slot.ordered = ordered;
+                    slot.dev = file_dev;
+                    slot.punt = read_punt;
+                    slot.device_probe = device_probe;
+                    slot.last_read_end = 0;
                 }
                 let hint = if mode == OpenMode::Random { Hint::Random } else { Hint::Sequential };
                 self.hint(handle, hint);
@@ -258,7 +365,9 @@ impl OsReactor {
         let Some(block) = self.ops[idx as usize].as_ref().map(|p| p.block) else {
             return false;
         };
-        let room = &self.blocks[block as usize];
+        let Some(room) = self.blocks[block as usize].as_deref() else {
+            return false;
+        };
         let len = room.iter().position(|b| *b == 0).unwrap_or(0);
         let path = Path::new(OsStr::from_bytes(&room[..len]));
         path.parent()
@@ -274,7 +383,7 @@ impl OsReactor {
 
     fn statx(&self, idx: u32) -> Option<(u32, u64)> {
         let block = self.ops[idx as usize].as_ref()?.block;
-        let room = self.blocks.get(block as usize)?;
+        let room = self.blocks.get(block as usize)?.as_deref()?;
         let st = queue::statx_of(&room[layout(room.len()).1..])?;
         Some((u32::from(st.stx_mode), st.stx_size))
     }

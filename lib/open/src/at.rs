@@ -493,7 +493,13 @@ impl OpenAt {
             let sidx_at = pf_mp4::frag::sidx_chain(&self.head);
             // the fragments are the index's, the length alone needs the last one
             let tail = TailAt::new(self.len, sidx_at);
-            let tail = if self.want.index { tail } else { tail.length_only() };
+            let tail = if self.want.index {
+                tail
+            } else {
+                tail.with_sidx_tracks(pf_mp4::frag::sidx_tracks(&self.head))
+                    .with_movie_tracks(pf_mp4::frag::movie_tracks(&self.head))
+                    .length_only()
+            };
             self.stage = Stage::Mp4Tail(Box::new(tail));
             return Ok(None);
         }

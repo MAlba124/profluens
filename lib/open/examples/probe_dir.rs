@@ -283,10 +283,13 @@ fn wave_pass(entries: &[Entry], batch: usize, want: Want, caps: Caps, sort: bool
                     match slot.machine.poll() {
                         Ok(Step::Need(need)) if need.len == 0 => slot.machine.filled(0),
                         Ok(Step::Need(need)) => {
-                            let place = pf_reactor::physical(slot.file.as_fd(), need.at);
-                            let key = match (sort, place) {
-                                (true, Ok(Some(at))) => at,
-                                _ => u64::MAX - batch as u64 + slot_index as u64,
+                            let key = if sort {
+                                match pf_reactor::physical(slot.file.as_fd(), need.at) {
+                                    Ok(Some(at)) => at,
+                                    _ => u64::MAX - batch as u64 + slot_index as u64,
+                                }
+                            } else {
+                                slot_index as u64
                             };
                             wave.push(WaveRead { key, slot: slot_index as u32, need });
                             break None;
@@ -314,7 +317,9 @@ fn wave_pass(entries: &[Entry], batch: usize, want: Want, caps: Caps, sort: bool
             if wave.is_empty() {
                 break;
             }
-            wave.sort_unstable_by_key(|read| read.key);
+            if sort {
+                wave.sort_unstable_by_key(|read| read.key);
+            }
             for read in &wave {
                 let slot = &mut slots[read.slot as usize];
                 match read_full(&slot.file, read.need.at, slot.machine.buf()) {

@@ -401,15 +401,17 @@ fn a_group_that_never_parks_has_its_pushes_entered_within_hold_passes() {
     };
     let before = r.enters().submits;
     one(&mut r, 2, Op::Read { handle, offset: 0, at: 0, len: u32::MAX }, Some(bare(&pool)));
-    let mut passes = 0;
     out.clear();
-    while r.enters().submits == before && out.is_empty() {
-        passes += 1;
-        assert!(passes <= pf_reactor::HOLD as usize + 1, "a read waited past the hold");
-        r.run_once(&mut out);
+    if super::NAME == "uring" {
+        let mut passes = 0;
+        while r.enters().submits == before && out.is_empty() {
+            passes += 1;
+            assert!(passes <= pf_reactor::HOLD as usize + 1, "a read waited past the hold");
+            r.run_once(&mut out);
+        }
+        assert!(r.enters().submits - before <= 1, "one enter for the pass that handed it over");
     }
-    assert!(r.enters().submits - before <= 1, "one enter for the pass that handed it over");
-    // entered, a read lands once the kernel's worker is done with it
+    // entered (or dispatched on the readiness file pool), a read lands without ever parking
     let start = Instant::now();
     while out.is_empty() {
         assert!(start.elapsed() < PATIENCE, "the read never completed");

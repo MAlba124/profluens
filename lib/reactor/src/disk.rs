@@ -22,12 +22,35 @@ use crate::sys;
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 #[cfg(target_os = "linux")]
 const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+#[cfg(target_os = "linux")]
+const SMB2_SUPER_MAGIC: i64 = 0xFE53_4D42;
+#[cfg(target_os = "linux")]
+const CIFS_SUPER_MAGIC: i64 = 0xFF53_4D42;
+#[cfg(target_os = "linux")]
+const NFS_SUPER_MAGIC: i64 = 0x6969;
+#[cfg(target_os = "linux")]
+const MSDOS_SUPER_MAGIC: i64 = 0x4D44;
+#[cfg(target_os = "linux")]
+const EXFAT_SUPER_MAGIC: i64 = 0x2011_BAB0;
+#[cfg(target_os = "linux")]
+const NTFS3_SUPER_MAGIC: i64 = 0x7366_746E;
+#[cfg(target_os = "linux")]
+const NTFS_SB_MAGIC: i64 = 0x5346_544E;
 /// The device ids of a btrfs asked, ids are sparse after a device was removed.
 #[cfg(target_os = "linux")]
 const BTRFS_IDS: u64 = 64;
 /// Room for `/sys/dev/block/<major>:<minor>/../queue/rotational`.
 #[cfg(target_os = "linux")]
 const PATH: usize = 64;
+
+/// Storage traits probed once per device via `fstatfs` and sysfs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Storage {
+    /// Reads should be serialized one at a time (rotational disk or FUSE).
+    pub(crate) slow: bool,
+    /// Filesystem supports non-blocking buffered `RWF_NOWAIT` reads.
+    pub(crate) nowait: bool,
+}
 
 /// How reads of one file go out, see [`crate::OsReactor::set_reads`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,29 +65,57 @@ pub enum Reads {
 }
 
 impl Reads {
-    pub(crate) fn in_order(self, fd: BorrowedFd<'_>, dev: u64) -> bool {
+    pub(crate) const fn resolve_in_order(self, slow: bool) -> bool {
         match self {
-            Reads::Auto => slow(fd, dev),
+            Reads::Auto => slow,
             Reads::InOrder => true,
             Reads::Free => false,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn in_order(self, fd: BorrowedFd<'_>, dev: u64) -> bool {
+        self.resolve_in_order(probe_storage(fd, dev).slow)
+    }
+}
+
+/// Whether `fs_type` supports non-blocking buffered `RWF_NOWAIT` reads.
+#[cfg(target_os = "linux")]
+pub(crate) const fn fs_supports_nowait(fs_type: i64) -> bool {
+    !matches!(
+        fs_type,
+        FUSE_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+            | NFS_SUPER_MAGIC
+            | MSDOS_SUPER_MAGIC
+            | EXFAT_SUPER_MAGIC
+            | NTFS3_SUPER_MAGIC
+            | NTFS_SB_MAGIC
+    )
 }
 
 // `f_type` is narrower than i64 on some targets.
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
-fn slow(fd: BorrowedFd<'_>, dev: u64) -> bool {
-    match rustix::fs::fstatfs(fd).map(|st| st.f_type as i64) {
-        Ok(FUSE_SUPER_MAGIC) => true,
-        Ok(BTRFS_SUPER_MAGIC) => btrfs_rotational(fd),
-        _ => rotational(dev),
+pub(crate) fn probe_storage(fd: BorrowedFd<'_>, dev: u64) -> Storage {
+    match rustix::fs::fstatfs(fd).map(|stat| stat.f_type as i64) {
+        Ok(FUSE_SUPER_MAGIC) => Storage { slow: true, nowait: false },
+        Ok(BTRFS_SUPER_MAGIC) => {
+            let slow = btrfs_rotational(fd);
+            Storage { slow, nowait: !slow }
+        }
+        Ok(fs_type) => {
+            let slow = rotational(dev);
+            Storage { slow, nowait: !slow && fs_supports_nowait(fs_type) }
+        }
+        Err(_) => Storage { slow: rotational(dev), nowait: false },
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn slow(_fd: BorrowedFd<'_>, _dev: u64) -> bool {
-    false
+pub(crate) fn probe_storage(_fd: BorrowedFd<'_>, _dev: u64) -> Storage {
+    Storage { slow: false, nowait: false }
 }
 
 /// A btrfs file's device number names no block device, the file system tells its devices. In
@@ -137,5 +188,25 @@ mod tests {
         assert!(sys::btrfs_max_id(f.as_fd()).is_err());
         assert!(sys::btrfs_dev_path(f.as_fd(), 1, &mut sys::BtrfsDev::default()).is_none());
         assert!(!btrfs_rotational(f.as_fd()));
+    }
+
+    #[test]
+    fn filesystem_nowait_classification_matches_known_magics() {
+        for punted in [
+            FUSE_SUPER_MAGIC,
+            SMB2_SUPER_MAGIC,
+            CIFS_SUPER_MAGIC,
+            NFS_SUPER_MAGIC,
+            MSDOS_SUPER_MAGIC,
+            EXFAT_SUPER_MAGIC,
+            NTFS3_SUPER_MAGIC,
+            NTFS_SB_MAGIC,
+        ] {
+            assert!(!fs_supports_nowait(punted), "expected punted for {punted:#x}");
+        }
+        // ext4, btrfs, xfs, tmpfs
+        for inline in [0xEF53, BTRFS_SUPER_MAGIC, 0x5846_5342, 0x0102_1994] {
+            assert!(fs_supports_nowait(inline), "expected nowait for {inline:#x}");
+        }
     }
 }

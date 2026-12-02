@@ -764,7 +764,8 @@ fn ac3_and_eac3_5_1_fold_to_stereo_where_asked() {
         let mut whole = Harness::with_slot_size(LibavAudioDec::ac3(), SLOT);
         let (all, _) = decode(&mut whole, &chunks(&bytes, 1500));
         assert_eq!(all.len(), got.len() * 3, "{name}: as many sample frames folded as whole");
-        let fronts: Vec<i16> = s16(&all).chunks_exact(6).flat_map(|f| [f[0], f[1]]).collect();
+        let fronts: Vec<i16> =
+            s16(&all).as_chunks::<6>().0.iter().flat_map(|frame| [frame[0], frame[1]]).collect();
         let apart = s16(&got).iter().zip(&fronts).filter(|(a, b)| a.abs_diff(**b) > 64).count();
         assert!(apart > fronts.len() / 2, "{name}: the fold is the front pair, {apart} apart");
     }

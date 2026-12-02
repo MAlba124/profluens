@@ -26,10 +26,28 @@ fn bytes_of_one_extent_lie_as_far_apart_on_the_device() {
             return;
         }
     };
-    // a 64 KiB file written in one go is one extent on ext4, xfs and btrfs
-    for offset in [1, 4095, 4096, 40_000, (64 << 10) - 1] {
+    // Offsets inside the same 512-byte sector always share one extent on any block file system.
+    for offset in [1, 127, 511] {
         let at = pf_reactor::physical(file.as_fd(), offset).unwrap();
         assert_eq!(at, Some(first + offset), "byte {offset}");
+    }
+    // Later blocks may live in separate extents, each linear within its own sector.
+    for block_offset in [4096, 40_000, (64 << 10) - 512] {
+        let base = pf_reactor::physical(file.as_fd(), block_offset)
+            .unwrap()
+            .expect("mapped block offset");
+        assert_eq!(
+            pf_reactor::physical(file.as_fd(), block_offset + 1).unwrap(),
+            Some(base + 1),
+            "byte {}",
+            block_offset + 1
+        );
+        assert_eq!(
+            pf_reactor::physical(file.as_fd(), block_offset + 511).unwrap(),
+            Some(base + 511),
+            "byte {}",
+            block_offset + 511
+        );
     }
     assert_eq!(pf_reactor::physical(file.as_fd(), 64 << 10).unwrap(), None, "past the end");
     assert_eq!(pf_reactor::physical(file.as_fd(), u64::MAX >> 1).unwrap(), None, "far past");
@@ -43,6 +61,32 @@ fn an_empty_file_has_no_place() {
         Ok(at) => assert_eq!(at, None),
         Err(error) => eprintln!("no extent map here, {error}, skipped"),
     }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unaligned_eof_has_no_place_past_logical_end() {
+    let (file, path) = synced("physical_one_byte.bin", 1);
+    match pf_reactor::physical(file.as_fd(), 0) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            // Inline extents (e.g. small files on btrfs) have no linear physical mapping.
+            assert_eq!(pf_reactor::physical(file.as_fd(), 1).unwrap(), None);
+            std::fs::remove_file(path).unwrap();
+            return;
+        }
+        Err(error) => {
+            eprintln!("no extent map here, {error}, skipped");
+            std::fs::remove_file(path).unwrap();
+            return;
+        }
+    }
+    assert_eq!(pf_reactor::physical(file.as_fd(), 1).unwrap(), None, "byte 1 is past logical EOF");
+    assert_eq!(
+        pf_reactor::physical(file.as_fd(), 4095).unwrap(),
+        None,
+        "allocated block tail is past logical EOF"
+    );
     std::fs::remove_file(path).unwrap();
 }
 

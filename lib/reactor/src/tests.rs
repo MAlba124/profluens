@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{Completion, Handle, IoError, IoResult, Op, OpId, Reactor, Submission};
+#[cfg(target_os = "linux")]
+use profluens_core::io::{Name, OpenMode};
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
 
+#[cfg(target_os = "linux")]
+use crate::ReadPunting;
 use crate::{OsReactor, Want};
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -156,4 +160,677 @@ fn a_dry_receive_whose_cancel_was_refused_ends_dry() {
         assert_eq!(r.faults.refuse_cancels, 0, "{want:?}: the dry cancel was asked");
         assert_eq!(wait(&mut r, &mut seen, 3).result, IoResult::Err(IoError::Dry), "{want:?}");
     }
+}
+
+#[cfg(target_os = "linux")]
+fn open_file(
+    reactor: &mut OsReactor,
+    seen: &mut Vec<Completion>,
+    op_id: u64,
+    path: &std::path::Path,
+    mode: OpenMode,
+) -> Handle {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let name = Name { off: 0, len: bytes.len() as u32 };
+    let mut subs = vec![Submission {
+        op: OpId(op_id),
+        element: ElementId(1),
+        kind: Op::Open { path: name, mode },
+        buf: None,
+        user: op_id,
+    }];
+    reactor.submit(&mut subs, bytes);
+    match wait(reactor, seen, op_id).result {
+        IoResult::File { handle, .. } => handle,
+        other => panic!("open gave {other:?}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn test_dir() -> std::path::PathBuf {
+    let dir = std::env::var_os("PF_REACTOR_TEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn warm_cached_reads_complete_inline_with_nowait() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = test_dir().join(format!("pf-reactor-warm-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..16 * 1024u32).map(|index| (index % 251) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let storage =
+        crate::disk::probe_storage(probe_file.as_fd(), probe_file.metadata().expect("meta").dev());
+    drop(probe_file);
+    let pool = Pool::new(4096);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+    for round in 0..8u64 {
+        let offset = (round % 4) * 4096;
+        let op_id = 10 + round;
+        one(
+            &mut reactor,
+            op_id,
+            Op::Read { handle, offset, at: 0, len: 4096 },
+            Some(bare(&pool)),
+        );
+        let comp = wait(&mut reactor, &mut seen, op_id);
+        assert_eq!(comp.result, IoResult::Ok(4096));
+        let buf = comp.buf.expect("read buffer");
+        assert_eq!(buf.memory.data(), &payload[offset as usize..offset as usize + 4096]);
+    }
+    let stats = reactor.punt_stats();
+    if storage.nowait {
+        assert!(stats.nowait_hits >= 4, "expected inline hits, got {stats:?}");
+        assert_eq!(stats.nowait_unsupported, 0);
+    } else {
+        assert_eq!(stats.nowait_hits, 0, "expected punted fallback on non-nowait storage");
+        assert_eq!(stats.punted_direct, 8);
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_cache_boundary_read_returns_full_range_without_false_eof() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::unix::fs::MetadataExt;
+
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const HALF: usize = 2 * 1024 * 1024;
+    const READ_LEN: usize = 128 * 1024;
+    const READ_OFF: usize = HALF - 64 * 1024;
+
+    let fixture = test_dir().join(format!("pf-reactor-partial-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..(HALF * 2) as u32).map(|index| (index % 239) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let file = std::fs::File::open(&fixture).expect("open fixture");
+    file.sync_all().expect("sync fixture");
+    let storage = crate::disk::probe_storage(file.as_fd(), file.metadata().expect("meta").dev());
+    #[allow(clippy::unnecessary_cast)]
+    let is_tmpfs = rustix::fs::fstatfs(&file).is_ok_and(|stat| stat.f_type as i64 == TMPFS_MAGIC);
+    // Warm the full 4 MiB file, then evict the upper 2 MiB folio so the read crosses resident
+    // into non-resident pages.
+    let mut sink = vec![0u8; 64 * 1024];
+    let chunk_len = sink.len();
+    for chunk in 0..(payload.len() / chunk_len) {
+        std::os::unix::fs::FileExt::read_exact_at(&file, &mut sink, (chunk * chunk_len) as u64)
+            .expect("warm");
+    }
+    crate::fadvise(file.as_raw_fd(), HALF as u64, HALF as u64, crate::POSIX_FADV_DONTNEED)
+        .expect("fadvise dontneed");
+    drop(file);
+
+    let pool = Pool::new(READ_LEN);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Random);
+    one(
+        &mut reactor,
+        2,
+        Op::Read { handle, offset: READ_OFF as u64, at: 0, len: READ_LEN as u32 },
+        Some(bare(&pool)),
+    );
+    let comp = wait(&mut reactor, &mut seen, 2);
+    assert_eq!(comp.result, IoResult::Ok(READ_LEN));
+    let buf = comp.buf.expect("read buffer");
+    assert_eq!(buf.memory.data(), &payload[READ_OFF..READ_OFF + READ_LEN]);
+    let stats = reactor.punt_stats();
+    if storage.nowait && !is_tmpfs {
+        assert!(stats.nowait_partials >= 1, "expected a real partial cache hit, got {stats:?}");
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deterministic_partial_nowait_continuation_and_error_prefix_preservation() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = test_dir().join(format!("pf-reactor-partial-det-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..16 * 1024u32).map(|index| (index % 211) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let storage =
+        crate::disk::probe_storage(probe_file.as_fd(), probe_file.metadata().expect("meta").dev());
+    drop(probe_file);
+    if !storage.nowait {
+        let _ = std::fs::remove_file(&fixture);
+        return;
+    }
+
+    let pool = Pool::new(16 * 1024);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+
+    // Part 1: forced short nowait completes the remainder on a worker and counts as partial.
+    reactor.faults.short_nowait_bytes = Some(4096);
+    one(&mut reactor, 2, Op::Read { handle, offset: 0, at: 0, len: 16 * 1024 }, Some(bare(&pool)));
+    let comp = wait(&mut reactor, &mut seen, 2);
+    assert_eq!(comp.result, IoResult::Ok(16 * 1024));
+    assert_eq!(comp.buf.expect("buf").memory.data(), payload.as_slice());
+    assert_eq!(reactor.punt_stats().nowait_partials, 1);
+
+    // Part 2: forced short nowait whose worker continuation hits EIO preserves the copied prefix.
+    let second = open_file(&mut reactor, &mut seen, 3, &fixture, OpenMode::Read);
+    reactor.faults.refuse_retry_errno = Some(rustix::io::Errno::IO);
+    one(
+        &mut reactor,
+        4,
+        Op::Read { handle: second, offset: 0, at: 0, len: 16 * 1024 },
+        Some(bare(&pool)),
+    );
+    let comp = wait(&mut reactor, &mut seen, 4);
+    assert_eq!(comp.result, IoResult::Ok(4096));
+    let buf = comp.buf.expect("buf");
+    assert_eq!(buf.memory.len(), 4096);
+    assert_eq!(buf.memory.data(), &payload[..4096]);
+    assert_eq!(reactor.punt_stats().nowait_partials, 2);
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_read_updates_buffer_len_to_at_offset() {
+    let fixture = test_dir().join(format!("pf-reactor-empty-read-{}.bin", std::process::id()));
+    std::fs::write(&fixture, b"0123456789abcdef").expect("write fixture");
+    let pool = Pool::new(64);
+    for &want in BACKENDS {
+        let mut reactor = OsReactor::on(want).expect("backend");
+        let mut seen = Vec::new();
+        let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+        let mut buf = bare(&pool);
+        buf.memory.set_len(32);
+        one(&mut reactor, 2, Op::Read { handle, offset: 0, at: 8, len: 0 }, Some(buf));
+        let comp = wait(&mut reactor, &mut seen, 2);
+        assert_eq!(comp.result, IoResult::Ok(0), "{want:?}");
+        assert_eq!(comp.buf.expect("buf").memory.len(), 8, "{want:?}: stale length must be cleared");
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn simulated_nowait_eopnotsupp_latches_always_on_slot_and_device() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = test_dir().join(format!("pf-reactor-eopnotsupp-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..8192u32).map(|index| (index % 199) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let storage =
+        crate::disk::probe_storage(probe_file.as_fd(), probe_file.metadata().expect("meta").dev());
+    drop(probe_file);
+    if !storage.nowait {
+        let _ = std::fs::remove_file(&fixture);
+        return;
+    }
+
+    let pool = Pool::new(4096);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    reactor.faults.refuse_nowait = true;
+    let mut seen = Vec::new();
+    let first = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+    // Open a sibling handle BEFORE the first read hits EOPNOTSUPP to verify sibling latching.
+    let sibling = open_file(&mut reactor, &mut seen, 2, &fixture, OpenMode::Read);
+    for round in 0..3u64 {
+        let op_id = 10 + round;
+        one(
+            &mut reactor,
+            op_id,
+            Op::Read { handle: first, offset: 0, at: 0, len: 4096 },
+            Some(bare(&pool)),
+        );
+        let comp = wait(&mut reactor, &mut seen, op_id);
+        assert_eq!(comp.result, IoResult::Ok(4096));
+        assert_eq!(comp.buf.expect("buf").memory.data(), &payload[..4096]);
+    }
+    one(&mut reactor, 15, Op::Read { handle: sibling, offset: 0, at: 0, len: 4096 }, Some(bare(&pool)));
+    let comp = wait(&mut reactor, &mut seen, 15);
+    assert_eq!(comp.result, IoResult::Ok(4096));
+
+    let third = open_file(&mut reactor, &mut seen, 3, &fixture, OpenMode::Random);
+    for round in 0..2u64 {
+        let op_id = 20 + round;
+        one(
+            &mut reactor,
+            op_id,
+            Op::Read { handle: third, offset: 4096, at: 0, len: 4096 },
+            Some(bare(&pool)),
+        );
+        let comp = wait(&mut reactor, &mut seen, op_id);
+        assert_eq!(comp.result, IoResult::Ok(4096));
+        assert_eq!(comp.buf.expect("buf").memory.data(), &payload[4096..8192]);
+    }
+    let stats = reactor.punt_stats();
+    assert_eq!(stats.nowait_unsupported, 1, "only first read probes nowait ({stats:?})");
+    assert_eq!(stats.punted_direct, 5, "later reads on all three handles punt directly ({stats:?})");
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn invalid_read_einval_does_not_disable_nowait_on_device() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = test_dir().join(format!("pf-reactor-einval-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..8192u32).map(|index| (index % 181) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let storage =
+        crate::disk::probe_storage(probe_file.as_fd(), probe_file.metadata().expect("meta").dev());
+    drop(probe_file);
+    if !storage.nowait {
+        let _ = std::fs::remove_file(&fixture);
+        return;
+    }
+
+    let pool = Pool::new(4096);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let first = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+    reactor.faults.refuse_nowait_errno = Some(rustix::io::Errno::INVAL);
+    reactor.faults.refuse_retry_errno = Some(rustix::io::Errno::INVAL);
+    one(&mut reactor, 2, Op::Read { handle: first, offset: 0, at: 0, len: 4096 }, Some(bare(&pool)));
+    let comp = wait(&mut reactor, &mut seen, 2);
+    assert_eq!(comp.result, IoResult::Err(IoError::Os(libc::EINVAL)));
+    assert_eq!(reactor.punt_stats().nowait_unsupported, 0);
+
+    // Clear faults: a newly opened handle on the same device must still support NOWAIT.
+    reactor.faults.refuse_nowait_errno = None;
+    reactor.faults.refuse_retry_errno = None;
+    let second = open_file(&mut reactor, &mut seen, 3, &fixture, OpenMode::Read);
+    one(&mut reactor, 4, Op::Read { handle: second, offset: 0, at: 0, len: 4096 }, Some(bare(&pool)));
+    let comp = wait(&mut reactor, &mut seen, 4);
+    assert_eq!(comp.result, IoResult::Ok(4096));
+    assert!(reactor.punt_stats().nowait_hits >= 1);
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readiness_file_ops_run_on_background_pool_without_blocking_submit() {
+    let fixture = test_dir().join(format!("pf-reactor-pool-{}.bin", std::process::id()));
+    let payload = b"async readiness file pool payload";
+    std::fs::write(&fixture, payload).expect("write fixture");
+    let pool = Pool::new(128);
+    for mut reactor in [
+        OsReactor::on(Want::READINESS).expect("readiness"),
+        OsReactor::files(Want::READINESS, 64).expect("readiness files"),
+    ] {
+        let mut seen = Vec::new();
+        let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+        one(&mut reactor, 2, Op::Read { handle, offset: 0, at: 0, len: 64 }, Some(bare(&pool)));
+        assert!(!reactor.is_idle(), "read must be flying asynchronously after submit");
+        let comp = wait(&mut reactor, &mut seen, 2);
+        assert_eq!(comp.result, IoResult::Ok(payload.len()));
+        assert_eq!(comp.buf.expect("buf").memory.data(), payload);
+        one(&mut reactor, 3, Op::Close { handle }, None);
+        assert_eq!(wait(&mut reactor, &mut seen, 3).result, IoResult::Ok(0));
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn punting_always_mode_bypasses_nowait() {
+    let fixture = test_dir().join(format!("pf-reactor-always-{}.bin", std::process::id()));
+    let payload = [0x5Au8; 4096];
+    std::fs::write(&fixture, payload).expect("write fixture");
+    let pool = Pool::new(4096);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    reactor.set_punting(ReadPunting::Always);
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+    for round in 0..4u64 {
+        let op_id = 10 + round;
+        one(
+            &mut reactor,
+            op_id,
+            Op::Read { handle, offset: 0, at: 0, len: 4096 },
+            Some(bare(&pool)),
+        );
+        let comp = wait(&mut reactor, &mut seen, op_id);
+        assert_eq!(comp.result, IoResult::Ok(4096));
+    }
+    let stats = reactor.punt_stats();
+    assert_eq!(stats.nowait_hits, 0);
+    assert_eq!(stats.nowait_misses, 0);
+    assert_eq!(stats.punted_direct, 4);
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readiness_path_ops_preserve_submission_order() {
+    let dir = test_dir();
+    let src_path = dir.join(format!("pf-reactor-order-a-{}.bin", std::process::id()));
+    let dst_path = dir.join(format!("pf-reactor-order-b-{}.bin", std::process::id()));
+    std::fs::write(&src_path, b"ordered").expect("write");
+    let _ = std::fs::remove_file(&dst_path);
+
+    let mut reactor = OsReactor::on(Want::READINESS).expect("readiness");
+    let mut seen = Vec::new();
+    let mut next_op = 1u64;
+    for round in 0..100usize {
+        let (from_path, to_path) =
+            if round % 2 == 0 { (&src_path, &dst_path) } else { (&dst_path, &src_path) };
+        let from_bytes = from_path.as_os_str().as_encoded_bytes();
+        let to_bytes = to_path.as_os_str().as_encoded_bytes();
+        let mut names = Vec::with_capacity(from_bytes.len() + to_bytes.len());
+        names.extend_from_slice(from_bytes);
+        names.extend_from_slice(to_bytes);
+        let from_name = Name { off: 0, len: from_bytes.len() as u32 };
+        let to_name = Name { off: from_bytes.len() as u32, len: to_bytes.len() as u32 };
+        let rename_op = next_op;
+        let stat_op = next_op + 1;
+        next_op += 2;
+        let mut subs = vec![
+            Submission {
+                op: OpId(rename_op),
+                element: ElementId(1),
+                kind: Op::Rename { from: from_name, to: to_name },
+                buf: None,
+                user: rename_op,
+            },
+            Submission {
+                op: OpId(stat_op),
+                element: ElementId(1),
+                kind: Op::Stat { path: to_name },
+                buf: None,
+                user: stat_op,
+            },
+        ];
+        reactor.submit(&mut subs, &names);
+        assert_eq!(wait(&mut reactor, &mut seen, rename_op).result, IoResult::Ok(0));
+        assert_eq!(
+            wait(&mut reactor, &mut seen, stat_op).result,
+            IoResult::File { handle: Handle::NONE, len: 7, in_order: false },
+            "round {round}: stat overtook rename"
+        );
+    }
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&dst_path);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readiness_file_reads_preserve_submission_order() {
+    let fixture = test_dir().join(format!("pf-reactor-read-order-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..16 * 4096usize).map(|idx| (idx / 4096) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let pool = Pool::new(4096);
+    for policy in [crate::Reads::InOrder, crate::Reads::Auto] {
+        let mut reactor = OsReactor::on(Want::READINESS).expect("readiness");
+        reactor.set_reads(policy);
+        let mut seen = Vec::new();
+        let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::ReadOnce);
+        let mut subs = Vec::with_capacity(16);
+        for chunk in 0..16u64 {
+            subs.push(Submission {
+                op: OpId(10 + chunk),
+                element: ElementId(1),
+                kind: Op::Read { handle, offset: chunk * 4096, at: 0, len: 4096 },
+                buf: Some(bare(&pool)),
+                user: chunk,
+            });
+        }
+        reactor.submit(&mut subs, &[]);
+        let mut order = Vec::with_capacity(16);
+        let started = Instant::now();
+        let mut out = Vec::new();
+        while order.len() < 16 {
+            assert!(started.elapsed() < PATIENCE, "reads stalled");
+            reactor.run_once(&mut out);
+            for (_, comp) in out.drain(..) {
+                assert_eq!(comp.result, IoResult::Ok(4096));
+                let buf = comp.buf.expect("buf");
+                assert_eq!(buf.memory.data()[0], comp.user as u8);
+                order.push(comp.user);
+            }
+            if order.len() < 16 {
+                reactor.park(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(order, (0..16u64).collect::<Vec<_>>(), "{policy:?}: reads reordered");
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn four_cancelled_blocked_opens_do_not_starve_readiness_stat() {
+    use std::sync::Arc;
+
+    let dir = test_dir();
+    let blocked_paths: Vec<std::path::PathBuf> = (1..=4u64)
+        .map(|idx| dir.join(format!("pf-reactor-starve-{idx}-{}.bin", std::process::id())))
+        .collect();
+    let other_path = dir.join(format!("pf-reactor-starve-other-{}.bin", std::process::id()));
+    for path in &blocked_paths {
+        std::fs::write(path, b"slow").expect("write blocked fixture");
+    }
+    std::fs::write(&other_path, b"alive").expect("write other fixture");
+
+    let mut reactor = OsReactor::on(Want::READINESS).expect("readiness");
+    let gate = Arc::new(crate::file_pool::TestGate::new());
+    reactor.file_pool.set_test_path_gate(Some(Arc::clone(&gate)));
+
+    for (index, path) in blocked_paths.iter().enumerate() {
+        let op_num = (index + 1) as u64;
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let name = Name { off: 0, len: bytes.len() as u32 };
+        let mut subs = vec![Submission {
+            op: OpId(op_num),
+            element: ElementId(1),
+            kind: Op::Open { path: name, mode: OpenMode::Read },
+            buf: None,
+            user: op_num,
+        }];
+        reactor.submit(&mut subs, bytes);
+        assert!(
+            gate.wait_until_blocked(index + 1, Duration::from_secs(2)),
+            "open {op_num} did not reach worker"
+        );
+        one(&mut reactor, 100 + op_num, Op::Cancel { target: OpId(op_num) }, None);
+    }
+
+    // All four base workers are blocked in cancelled opens so an unrelated stat must still finish.
+    let other_bytes = other_path.as_os_str().as_encoded_bytes();
+    let other_name = Name { off: 0, len: other_bytes.len() as u32 };
+    let mut stat_subs = vec![Submission {
+        op: OpId(200),
+        element: ElementId(1),
+        kind: Op::Stat { path: other_name },
+        buf: None,
+        user: 200,
+    }];
+    reactor.submit(&mut stat_subs, other_bytes);
+    let mut seen = Vec::new();
+    let stat_comp = wait(&mut reactor, &mut seen, 200);
+    assert_eq!(
+        stat_comp.result,
+        IoResult::File { handle: Handle::NONE, len: 5, in_order: false }
+    );
+
+    gate.release();
+    for idx in 1..=4u64 {
+        assert_eq!(wait(&mut reactor, &mut seen, idx).result, IoResult::Cancelled);
+    }
+    let retired_by = std::time::Instant::now() + Duration::from_secs(2);
+    while reactor.file_pool.live_workers() > 4 && std::time::Instant::now() < retired_by {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(reactor.file_pool.live_workers(), 4, "idle rescue worker did not retire");
+    for path in &blocked_paths {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_file(&other_path);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_running_create_still_orders_same_path_stat() {
+    use std::sync::Arc;
+
+    let target = test_dir().join(format!("pf-reactor-cancel-order-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&target);
+    let bytes = target.as_os_str().as_encoded_bytes();
+    let name = Name { off: 0, len: bytes.len() as u32 };
+
+    let mut reactor = OsReactor::on(Want::READINESS).expect("readiness");
+    let gate = Arc::new(crate::file_pool::TestGate::new());
+    reactor.file_pool.set_test_path_gate(Some(Arc::clone(&gate)));
+
+    let mut open_subs = vec![Submission {
+        op: OpId(1),
+        element: ElementId(1),
+        kind: Op::Open { path: name, mode: OpenMode::Create },
+        buf: None,
+        user: 1,
+    }];
+    reactor.submit(&mut open_subs, bytes);
+    assert!(gate.wait_until_blocked(1, Duration::from_secs(2)));
+    one(&mut reactor, 2, Op::Cancel { target: OpId(1) }, None);
+
+    // Same-path Stat must wait until the cancelled Create finishes rather than overtaking it.
+    let mut stat_subs = vec![Submission {
+        op: OpId(3),
+        element: ElementId(1),
+        kind: Op::Stat { path: name },
+        buf: None,
+        user: 3,
+    }];
+    reactor.submit(&mut stat_subs, bytes);
+    let mut out = Vec::new();
+    std::thread::sleep(Duration::from_millis(20));
+    reactor.run_once(&mut out);
+    assert!(out.is_empty(), "same-path stat overtook cancelled running create ({} done)", out.len());
+
+    gate.release();
+    let mut seen = Vec::new();
+    assert_eq!(wait(&mut reactor, &mut seen, 1).result, IoResult::Cancelled);
+    assert_eq!(
+        wait(&mut reactor, &mut seen, 3).result,
+        IoResult::File { handle: Handle::NONE, len: 0, in_order: false }
+    );
+    let _ = std::fs::remove_file(&target);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn short_readiness_write_keeps_slot_lane_against_overlapping_write() {
+    let fixture = test_dir().join(format!("pf-reactor-short-write-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&fixture);
+    let pool = Pool::new(64);
+    let mut reactor = OsReactor::on(Want::READINESS).expect("readiness");
+    reactor.file_pool.set_test_max_write_chunk(Some(4));
+
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Create);
+    let mut first = bare(&pool);
+    first.memory.as_mut_full()[..32].fill(b'A');
+    first.memory.set_len(32);
+    let mut second = bare(&pool);
+    second.memory.as_mut_full()[..32].fill(b'B');
+    second.memory.set_len(32);
+
+    let mut subs = vec![
+        Submission {
+            op: OpId(2),
+            element: ElementId(1),
+            kind: Op::Write { handle, offset: 0 },
+            buf: Some(first),
+            user: 2,
+        },
+        Submission {
+            op: OpId(3),
+            element: ElementId(1),
+            kind: Op::Write { handle, offset: 0 },
+            buf: Some(second),
+            user: 3,
+        },
+    ];
+    reactor.submit(&mut subs, &[]);
+    assert_eq!(wait(&mut reactor, &mut seen, 2).result, IoResult::Ok(32));
+    assert_eq!(wait(&mut reactor, &mut seen, 3).result, IoResult::Ok(32));
+    one(&mut reactor, 4, Op::Close { handle }, None);
+    assert_eq!(wait(&mut reactor, &mut seen, 4).result, IoResult::Ok(0));
+    assert_eq!(std::fs::read(&fixture).expect("read back"), vec![b'B'; 32]);
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn timed_out_path_worker_still_closes_unrelated_handles() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    let fixture = test_dir().join(format!("pf-reactor-drop-leak-{}.bin", std::process::id()));
+    std::fs::write(&fixture, b"x").expect("write fixture");
+    let bytes = fixture.as_os_str().as_encoded_bytes();
+    let name = Name { off: 0, len: bytes.len() as u32 };
+
+    let listener = TcpListener::bind(loopback()).expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut reactor = OsReactor::on(Want::READINESS).expect("readiness");
+    let mut seen = Vec::new();
+    one(&mut reactor, 1, Op::Connect { addr }, None);
+    assert!(matches!(wait(&mut reactor, &mut seen, 1).result, IoResult::Socket { .. }));
+    let (mut peer, _) = listener.accept().expect("accept");
+    peer.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+
+    // Stall one pathname open on the pool and force quiesce to time out immediately.
+    let gate = Arc::new(crate::file_pool::TestGate::new());
+    reactor.file_pool.set_test_path_gate(Some(Arc::clone(&gate)));
+    let mut subs = vec![Submission {
+        op: OpId(2),
+        element: ElementId(1),
+        kind: Op::Open { path: name, mode: OpenMode::Read },
+        buf: None,
+        user: 2,
+    }];
+    reactor.submit(&mut subs, bytes);
+    assert!(gate.wait_until_blocked(1, Duration::from_secs(2)));
+    reactor.faults.drain_fails = true;
+    drop(reactor);
+
+    // Even while the path worker is still blocked, the unrelated TCP socket must be closed.
+    let mut buf = [0u8; 1];
+    assert_eq!(peer.read(&mut buf).expect("peer sees EOF"), 0);
+    gate.release();
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[test]
+fn android_dns_validator_rejects_nxdomain_and_nodata() {
+    let mut packet = [0u8; 32];
+    // DNS header with ANCOUNT = 1.
+    packet[6..8].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(crate::sys::validate_dns_answer(0, 24, &packet), Ok(24));
+    // Clamped to buffer length when wire response exceeded buffer.
+    assert_eq!(crate::sys::validate_dns_answer(0, 64, &packet), Ok(32));
+    // NXDOMAIN (rcode = 3) with a positive wire response must map to NoRecord.
+    assert_eq!(crate::sys::validate_dns_answer(3, 24, &packet), Err(crate::sys::QueryError::NoRecord));
+    // SERVFAIL (rcode = 2) must map to NoRecord.
+    assert_eq!(crate::sys::validate_dns_answer(2, 24, &packet), Err(crate::sys::QueryError::NoRecord));
+    // NOERROR with ANCOUNT = 0 (NODATA) must map to NoRecord.
+    packet[6..8].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(crate::sys::validate_dns_answer(0, 24, &packet), Err(crate::sys::QueryError::NoRecord));
+    // Truncated header or negative return must map to NoRecord.
+    packet[6..8].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(crate::sys::validate_dns_answer(0, 8, &packet), Err(crate::sys::QueryError::NoRecord));
+    assert_eq!(crate::sys::validate_dns_answer(0, -1, &packet), Err(crate::sys::QueryError::NoRecord));
 }

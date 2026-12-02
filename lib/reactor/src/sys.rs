@@ -40,7 +40,34 @@ pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Resu
 }
 
 /// Bionic wraps it from API 26, the libc crate does not bind it.
-#[cfg(target_os = "android")]
+/// ARM32 EABI uses `arm_sync_file_range(fd, flags, offset, len)` with 64-bit values split into
+/// 32-bit words explicitly to avoid AAPCS variadic padding in `r3`.
+#[cfg(all(target_os = "android", target_arch = "arm"))]
+pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
+    #[cfg(target_endian = "little")]
+    let (off_lo, off_hi, len_lo, len_hi) =
+        (offset as u32, (offset >> 32) as u32, len as u32, (len >> 32) as u32);
+    #[cfg(target_endian = "big")]
+    let (off_lo, off_hi, len_lo, len_hi) =
+        ((offset >> 32) as u32, offset as u32, (len >> 32) as u32, len as u32);
+    // SAFETY: integers only.
+    let ret = unsafe {
+        libc::syscall(libc::SYS_arm_sync_file_range, fd, flags, off_lo, off_hi, len_lo, len_hi)
+    };
+    if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(all(target_os = "android", target_arch = "x86"))]
+pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
+    let (off_lo, off_hi) = (offset as u32, (offset >> 32) as u32);
+    let (len_lo, len_hi) = (len as u32, (len >> 32) as u32);
+    // SAFETY: integers only.
+    let ret =
+        unsafe { libc::syscall(libc::SYS_sync_file_range, fd, off_lo, off_hi, len_lo, len_hi, flags) };
+    if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+#[cfg(all(target_os = "android", target_pointer_width = "64"))]
 pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Result<()> {
     let (offset, len) = (offset as libc::off64_t, len as libc::off64_t);
     // SAFETY: integers only.
@@ -59,9 +86,29 @@ pub fn sync_file_range(fd: RawFd, _offset: u64, _len: u64, _flags: u32) -> io::R
 /// `FS_IOC_FIEMAP`, `_IOWR('f', 11, struct fiemap)` of its 32 byte header.
 #[cfg(target_os = "linux")]
 const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
-/// `FIEMAP_EXTENT_UNKNOWN`, the data has no place on the device yet.
+/// `FIEMAP_EXTENT_*` flags from `<linux/fiemap.h>` where `physical + (at - logical)` is invalid.
 #[cfg(target_os = "linux")]
-const FIEMAP_EXTENT_UNKNOWN: u32 = 0x2;
+const FIEMAP_EXTENT_UNKNOWN: u32 = 0x0002;
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_DELALLOC: u32 = 0x0004;
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_ENCODED: u32 = 0x0008;
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_DATA_ENCRYPTED: u32 = 0x0080;
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x0100;
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x0200;
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_DATA_TAIL: u32 = 0x0400;
+#[cfg(target_os = "linux")]
+const FIEMAP_EXTENT_NONLINEAR: u32 = FIEMAP_EXTENT_UNKNOWN
+    | FIEMAP_EXTENT_DELALLOC
+    | FIEMAP_EXTENT_ENCODED
+    | FIEMAP_EXTENT_DATA_ENCRYPTED
+    | FIEMAP_EXTENT_NOT_ALIGNED
+    | FIEMAP_EXTENT_DATA_INLINE
+    | FIEMAP_EXTENT_DATA_TAIL;
 
 /// `struct fiemap` with room for one `struct fiemap_extent`, linux/fiemap.h.
 #[cfg(target_os = "linux")]
@@ -92,8 +139,9 @@ struct FiemapExtent {
 #[cfg(target_os = "linux")]
 const _: () = assert!(std::mem::size_of::<Fiemap>() == 32 + 56);
 
-/// The device byte that byte `at` of the file `fd` lies at, None past its end, in a hole or not
-/// yet placed. An error where the file system maps no extents (tmpfs, FUSE).
+/// The device byte that byte `at` of the file `fd` lies at, None past its logical end, in a hole,
+/// not yet placed, or inside a non-linear extent. An error where the file system maps no extents
+/// (tmpfs, FUSE).
 #[cfg(target_os = "linux")]
 pub fn physical(fd: BorrowedFd<'_>, at: u64) -> io::Result<Option<u64>> {
     let mut map = Fiemap { start: at, length: 1, count: 1, ..Fiemap::default() };
@@ -104,10 +152,17 @@ pub fn physical(fd: BorrowedFd<'_>, at: u64) -> io::Result<Option<u64>> {
         // past the largest file the file system holds is past this one's end
         return if error.raw_os_error() == Some(libc::EFBIG) { Ok(None) } else { Err(error) };
     }
+    if map.mapped == 0 {
+        return Ok(None);
+    }
+    let stat = rustix::fs::fstat(fd).map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+    if at >= stat.st_size.max(0) as u64 {
+        return Ok(None);
+    }
     let extent = &map.extent;
     let inside = at >= extent.logical && at - extent.logical < extent.length;
-    let placed = extent.flags & FIEMAP_EXTENT_UNKNOWN == 0;
-    Ok((map.mapped >= 1 && inside && placed).then(|| extent.physical + (at - extent.logical)))
+    let linear = extent.flags & FIEMAP_EXTENT_NONLINEAR == 0;
+    Ok((inside && linear).then(|| extent.physical.checked_add(at - extent.logical)).flatten())
 }
 
 /// No extent map is asked off Linux, an `Unsupported` error.
@@ -180,6 +235,21 @@ pub(crate) fn adopt(fd: RawFd) -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(fd) }
 }
 
+/// Positioned read on a reactor-owned descriptor kept open until the worker job completes.
+pub(crate) fn pread_raw(fd: RawFd, buf: &mut [u8], offset: u64) -> rustix::io::Result<usize> {
+    // SAFETY: `OsReactor` keeps `Slot::fd` open while `slot.flying > 0` and leaks `slots` if
+    // teardown quiesce times out.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    rustix::io::pread(borrowed, buf, offset)
+}
+
+/// Positioned write on a reactor-owned descriptor kept open until the worker job completes.
+pub(crate) fn pwrite_raw(fd: RawFd, buf: &[u8], offset: u64) -> rustix::io::Result<usize> {
+    // SAFETY: same lifetime invariant as `pread_raw`.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    rustix::io::pwrite(borrowed, buf, offset)
+}
+
 /// The whole of a buffer, for the kernel to read or receive into. The op table keeps it until
 /// the op's last completion, and moving a `Memory` view moves no byte.
 pub(crate) fn into(buf: &mut Buffer) -> Mem {
@@ -236,8 +306,15 @@ pub(crate) fn drop_queue(q: &mut std::mem::ManuallyDrop<Queue>) {
     unsafe { std::mem::ManuallyDrop::drop(q) }
 }
 
+/// Why a DNS record query produced no response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueryError {
+    NoRecord,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Unsupported,
+}
+
 /// Class IN (RFC 1035 section 3.2.4).
-#[cfg(not(target_os = "android"))]
 const C_IN: libc::c_int = 1;
 
 /// Opaque `res_ninit` state (568 bytes on x86_64 in glibc 2.42, 552 on Darwin), over-allocated,
@@ -268,15 +345,19 @@ unsafe extern "C" {
     fn res_nclose(state: *mut ResState);
 }
 
-/// One blocking query of `host` for `kind` records (RFC 1035 4.1.2). `None` on any failure.
+/// One blocking query of `host` for `kind` records (RFC 1035 4.1.2).
 #[cfg(not(any(target_env = "musl", target_os = "android")))]
-pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<usize> {
+pub(crate) fn query(
+    host: &std::ffi::CStr,
+    kind: u16,
+    out: &mut [u8],
+) -> Result<usize, QueryError> {
     let mut state = ResState([0; 4096]);
     let len = libc::c_int::try_from(out.len()).unwrap_or(libc::c_int::MAX);
     // SAFETY: zeroed state larger than the struct, a terminated name and `len` bytes of room.
     let n = unsafe {
         if res_ninit(&mut state) != 0 {
-            return None;
+            return Err(QueryError::NoRecord);
         }
         let n = res_nquery(
             &mut state,
@@ -289,18 +370,122 @@ pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<
         res_nclose(&mut state);
         n
     };
-    usize::try_from(n).ok().filter(|n| *n > 0).map(|n| n.min(out.len()))
+    usize::try_from(n).ok().filter(|n| *n > 0).map(|n| n.min(out.len())).ok_or(QueryError::NoRecord)
 }
 
-/// Bionic exports no resolver to apps, so no records are found.
+/// Validates an Android NDK DNS wire response. Non-zero rcode (such as NXDOMAIN or SERVFAIL),
+/// truncated headers, and empty answer sections (NODATA) all map to `QueryError::NoRecord`.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) fn validate_dns_answer(
+    rcode: libc::c_int,
+    raw_len: libc::c_int,
+    packet: &[u8],
+) -> Result<usize, QueryError> {
+    if rcode != 0 {
+        return Err(QueryError::NoRecord);
+    }
+    let len = usize::try_from(raw_len)
+        .ok()
+        .map(|count| count.min(packet.len()))
+        .filter(|&count| count >= 12)
+        .ok_or(QueryError::NoRecord)?;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+    if ancount == 0 {
+        return Err(QueryError::NoRecord);
+    }
+    Ok(len)
+}
+
+/// Android NDK multinetwork DNS lookup (API 29+), loaded dynamically from `libandroid.so`.
+/// Returns `QueryError::Unsupported` on older Android versions without `android_res_nquery`.
 #[cfg(target_os = "android")]
-pub(crate) fn query(_host: &std::ffi::CStr, _kind: u16, _out: &mut [u8]) -> Option<usize> {
-    None
+pub(crate) fn query(
+    host: &std::ffi::CStr,
+    kind: u16,
+    out: &mut [u8],
+) -> Result<usize, QueryError> {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    type NQueryFn =
+        unsafe extern "C" fn(u64, *const libc::c_char, libc::c_int, libc::c_int, u32) -> libc::c_int;
+    type NResultFn =
+        unsafe extern "C" fn(libc::c_int, *mut libc::c_int, *mut u8, libc::size_t) -> libc::c_int;
+    type CancelFn = unsafe extern "C" fn(libc::c_int);
+
+    struct AndroidDns {
+        nquery: NQueryFn,
+        nresult: NResultFn,
+        cancel: CancelFn,
+    }
+
+    static API: OnceLock<Option<AndroidDns>> = OnceLock::new();
+    let api = API
+        .get_or_init(|| {
+            // SAFETY: `libandroid.so` stays resident for the process lifetime.
+            unsafe {
+                let handle = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_LAZY);
+                if handle.is_null() {
+                    return None;
+                }
+                let q = libc::dlsym(handle, c"android_res_nquery".as_ptr());
+                let r = libc::dlsym(handle, c"android_res_nresult".as_ptr());
+                let c = libc::dlsym(handle, c"android_res_cancel".as_ptr());
+                if q.is_null() || r.is_null() || c.is_null() {
+                    return None;
+                }
+                Some(AndroidDns {
+                    nquery: std::mem::transmute::<*mut libc::c_void, NQueryFn>(q),
+                    nresult: std::mem::transmute::<*mut libc::c_void, NResultFn>(r),
+                    cancel: std::mem::transmute::<*mut libc::c_void, CancelFn>(c),
+                })
+            }
+        })
+        .as_ref()
+        .ok_or(QueryError::Unsupported)?;
+
+    // SAFETY: terminated host string, default network (NETWORK_UNSPECIFIED = 0).
+    let fd = unsafe { (api.nquery)(0, host.as_ptr(), C_IN, libc::c_int::from(kind), 0) };
+    if fd < 0 {
+        return Err(QueryError::NoRecord);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    loop {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as libc::c_int;
+        if remaining_ms == 0 {
+            // SAFETY: `fd` was returned by `android_res_nquery` and has not been closed.
+            unsafe { (api.cancel)(fd) };
+            return Err(QueryError::NoRecord);
+        }
+        // SAFETY: valid `pollfd` pointer for one descriptor.
+        let ready = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+        if ready > 0 {
+            break;
+        }
+        if ready < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        // SAFETY: `fd` was returned by `android_res_nquery` and has not been closed.
+        unsafe { (api.cancel)(fd) };
+        return Err(QueryError::NoRecord);
+    }
+    let mut rcode: libc::c_int = 0;
+    // SAFETY: `android_res_nresult` reads into `out` and unconditionally closes `fd`.
+    let raw_len = unsafe { (api.nresult)(fd, &mut rcode, out.as_mut_ptr(), out.len()) };
+    validate_dns_answer(rcode, raw_len, out)
 }
 
 #[cfg(target_env = "musl")]
-pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<usize> {
-    extern "C" {
+pub(crate) fn query(
+    host: &std::ffi::CStr,
+    kind: u16,
+    out: &mut [u8],
+) -> Result<usize, QueryError> {
+    unsafe extern "C" {
         fn res_query(
             dname: *const libc::c_char,
             class: libc::c_int,
@@ -313,7 +498,7 @@ pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Option<
     // SAFETY: a terminated name and `len` bytes of answer room.
     let n =
         unsafe { res_query(host.as_ptr(), C_IN, libc::c_int::from(kind), out.as_mut_ptr(), len) };
-    usize::try_from(n).ok().filter(|n| *n > 0).map(|n| n.min(out.len()))
+    usize::try_from(n).ok().filter(|n| *n > 0).map(|n| n.min(out.len())).ok_or(QueryError::NoRecord)
 }
 
 /// A kqueue of its own with one `EVFILT_USER` event, readable once fired. The bell on Apple.

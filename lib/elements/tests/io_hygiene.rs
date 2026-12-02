@@ -14,7 +14,9 @@ use pf_reactor::{
 };
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
-use profluens_core::io::{Handle, IoResult, Name, Op, OpId, OpenMode, Reactor, Submission};
+use profluens_core::io::{
+    Completion, Handle, IoResult, Name, Op, OpId, OpenMode, Reactor, Submission,
+};
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
 
@@ -99,6 +101,20 @@ fn open(r: &mut OsReactor, path: &std::path::Path, mode: OpenMode) -> Handle {
     }
 }
 
+fn drain_until_idle(reactor: &mut OsReactor, out: &mut Vec<(ElementId, Completion)>) {
+    let start = std::time::Instant::now();
+    let mut step = Vec::new();
+    loop {
+        reactor.run_once(&mut step);
+        out.append(&mut step);
+        if reactor.is_idle() {
+            return;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "reactor never went idle");
+        reactor.park(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn sync_reactor_hygiene_preserves_data() {
     const SLOT: usize = 16 * 1024;
@@ -106,13 +122,13 @@ fn sync_reactor_hygiene_preserves_data() {
 
     let path = tmp_path("reactor");
     let pool = Pool::new(SLOT);
-    // Readiness backend file ops run at submission, so one pass completes what was submitted.
     let mut r = OsReactor::on(pf_reactor::Want::READINESS).expect("a reactor");
     r.set_hygiene_window(32 * 1024); // trip the windows every other op
 
     let writer = ElementId(1);
     let file = open(&mut r, &path, OpenMode::Create);
     let expect: Vec<u8> = (0..SLOT * SLOTS).map(|i| (i % 251) as u8).collect();
+    let mut write_done = Vec::new();
     for (i, chunk) in expect.chunks(SLOT).enumerate() {
         r.submit(
             &mut vec![Submission {
@@ -125,20 +141,14 @@ fn sync_reactor_hygiene_preserves_data() {
             &[],
         );
         if i % 3 == 2 {
-            for (_, c) in {
-                let mut completions = Vec::new();
-                r.run_once(&mut completions);
-                completions
-            } {
-                assert!(matches!(c.result, IoResult::Ok(SLOT)), "write completion ok");
-            }
+            let mut completions = Vec::new();
+            r.run_once(&mut completions);
+            write_done.append(&mut completions);
         }
     }
-    for (_, c) in {
-        let mut completions = Vec::new();
-        r.run_once(&mut completions);
-        completions
-    } {
+    drain_until_idle(&mut r, &mut write_done);
+    assert_eq!(write_done.len(), SLOTS);
+    for (_, c) in write_done {
         assert!(matches!(c.result, IoResult::Ok(SLOT)), "write completion ok");
     }
     assert!(r.is_idle());
@@ -163,7 +173,8 @@ fn sync_reactor_hygiene_preserves_data() {
         );
     }
     let mut completions = Vec::new();
-    r.run_once(&mut completions);
+    drain_until_idle(&mut r, &mut completions);
+    assert_eq!(completions.len(), SLOTS);
     completions.sort_by_key(|(_, c)| c.user);
     for (_, c) in completions {
         assert!(matches!(c.result, IoResult::Ok(SLOT)), "read completion ok");
@@ -232,9 +243,17 @@ fn read_through(
             &[],
         );
         let mut done = Vec::new();
-        r.run_once(&mut done);
-        assert!(matches!(done[0].1.result, IoResult::Ok(n) if n == slot));
+        let start = std::time::Instant::now();
+        while done.is_empty() && start.elapsed() < std::time::Duration::from_secs(10) {
+            r.run_once(&mut done);
+            if done.is_empty() {
+                r.park(std::time::Duration::from_millis(5));
+            }
+        }
+        assert!(matches!(done.first().map(|(_, c)| c.result), Some(IoResult::Ok(n)) if n == slot));
     }
+    let mut trailing = Vec::new();
+    drain_until_idle(r, &mut trailing);
 }
 
 #[test]

@@ -7,10 +7,12 @@
 
 mod bell;
 mod disk;
+mod file_pool;
 mod hygiene;
 mod lend;
 mod ops;
 mod path;
+mod punt;
 mod resolve;
 mod sys;
 #[cfg(test)]
@@ -39,6 +41,7 @@ pub use hygiene::{
     HYGIENE_WINDOW, Hint, POSIX_FADV_DONTNEED, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL,
     SYNC_FILE_RANGE_WRITE, StreamHygiene,
 };
+pub use punt::{PuntStats, ReadPunting};
 pub use stein_io::Backend;
 pub use stein_io::queue::Want;
 pub use sys::{fadvise, physical, sync_file_range};
@@ -173,6 +176,14 @@ struct Slot {
     lent: Option<Box<lend::Lent>>,
     /// Reads of the file go out one at a time in submission order, see [`Reads`].
     ordered: bool,
+    /// Backing device id (`st_dev`) for per-device cache state, zero for non-files.
+    dev: u64,
+    /// Per-file adaptive `RWF_NOWAIT` punting state.
+    punt: punt::ReadPunt,
+    /// Whether this open reserved a device-level probe that has not yet reported a hit or miss.
+    device_probe: bool,
+    /// End offset of the last submitted read, for sequential seek detection.
+    last_read_end: u64,
 }
 
 impl Slot {
@@ -207,11 +218,13 @@ struct Pending {
     buf: Option<Buffer>,
     on: Handle,
     key: Option<Key>,
+    pool_flying: bool,
     state: State,
     progress: usize,
     block: u32,
     step: path::Step,
     bid: u16,
+    read_try: punt::ReadTry,
 }
 
 #[derive(PartialEq, Eq)]
@@ -242,6 +255,7 @@ pub struct OsReactor {
     word: Box<[u8; 8]>,
     bell: Option<Arc<EventBell>>,
     bell_flying: bool,
+    can_arm_bell: bool,
     ops: Vec<Option<Pending>>,
     free_ops: Vec<u32>,
     waiting: VecDeque<u32>,
@@ -250,20 +264,26 @@ pub struct OsReactor {
     timers: BinaryHeap<Timer>,
     timer_seq: u64,
     resolver: Resolver,
-    blocks: Vec<Box<[u8]>>,
+    file_pool: file_pool::FilePool,
+    file_done: Vec<file_pool::FileDone>,
+    blocks: Vec<Option<Box<[u8]>>>,
     free_blocks: Vec<u32>,
     done: Vec<(ElementId, Completion)>,
     waker: Option<Waker>,
     queued: bool,
+    nowait_devs: punt::PendingNowaitDevs,
     held: u8,
     urgent: bool,
     tells: bool,
-    /// File ops on the queue. They complete on their own, so teardown waits for them.
+    /// File ops on the queue or readiness file pool. Teardown waits for them.
     file_flying: u32,
     /// Ops left in [`State::CancelOwed`], an upper bound.
     cancels_owed: u32,
     hygiene_window: u64,
     reads: Reads,
+    devices: punt::DeviceCache,
+    punting: ReadPunting,
+    punt_stats: PuntStats,
     enters: Enters,
     #[cfg(test)]
     faults: Faults,
@@ -277,6 +297,14 @@ struct Faults {
     drain_fails: bool,
     /// Cancel requests the queue refuses next.
     refuse_cancels: u32,
+    /// Treat `RWF_NOWAIT` read completions as `EOPNOTSUPP`.
+    refuse_nowait: bool,
+    /// Treat `RWF_NOWAIT` read completions as this specific errno.
+    refuse_nowait_errno: Option<Errno>,
+    /// Treat `RetryUnsupported` or `PartialPunted` continuation reads as this errno.
+    refuse_retry_errno: Option<Errno>,
+    /// Clamp `RWF_NOWAIT` `Ok(n)` completions to this byte count to force partial continuation.
+    short_nowait_bytes: Option<usize>,
 }
 
 /// How long teardown waits for the kernel to let go, as long as the queue's own drop would.
@@ -287,8 +315,15 @@ impl Drop for OsReactor {
         SUBMITS.fetch_add(self.enters.submits, Ordering::Relaxed);
         WAITS.fetch_add(self.enters.waits, Ordering::Relaxed);
         let limit = self.drain();
+        let busy = self.file_pool.quiesce(limit);
+        for &slot_idx in busy.as_slice() {
+            if let Some(fd) = self.slots.get_mut(slot_idx as usize).and_then(|slot| slot.fd.take())
+            {
+                self.file_pool.defer_close_fd(fd);
+            }
+        }
         if self.q.quiesce(limit) {
-            // Nothing in flight, the fields below drop as they please.
+            // Nothing in flight on the ring, the fields below drop as they please.
             sys::drop_queue(&mut self.q);
             return;
         }
@@ -326,6 +361,7 @@ impl OsReactor {
             word: Box::new([0; 8]),
             bell: None,
             bell_flying: false,
+            can_arm_bell: waits == Waits::Any,
             ops: Vec::with_capacity(TABLE),
             free_ops: Vec::with_capacity(TABLE),
             waiting: VecDeque::with_capacity(TABLE),
@@ -334,17 +370,23 @@ impl OsReactor {
             timers: BinaryHeap::with_capacity(TABLE),
             timer_seq: 0,
             resolver: Resolver::new(),
+            file_pool: file_pool::FilePool::new(),
+            file_done: Vec::with_capacity(TABLE),
             blocks: Vec::with_capacity(16),
             free_blocks: Vec::with_capacity(16),
             done: Vec::with_capacity(TABLE),
             waker: None,
             queued: false,
+            nowait_devs: punt::PendingNowaitDevs::default(),
             held: 0,
             urgent: false,
             file_flying: 0,
             cancels_owed: 0,
             hygiene_window: HYGIENE_WINDOW,
             reads: Reads::Auto,
+            devices: punt::DeviceCache::new(),
+            punting: ReadPunting::Adaptive,
+            punt_stats: PuntStats::default(),
             enters: Enters::default(),
             tells,
             #[cfg(test)]
@@ -398,6 +440,15 @@ impl OsReactor {
         self.reads = reads;
     }
 
+    /// How positioned file reads use `io_uring` workers for files opened from now on.
+    pub fn set_punting(&mut self, punting: ReadPunting) {
+        self.punting = punting;
+    }
+
+    pub fn punt_stats(&self) -> PuntStats {
+        self.punt_stats
+    }
+
     fn slot(&self, h: Handle) -> Result<&Slot, IoError> {
         match self.slots.get(h.slot() as usize) {
             Some(s) if s.generation == h.generation() && !matches!(s.kind, Kind::Free) => Ok(s),
@@ -412,11 +463,15 @@ impl OsReactor {
         }
     }
 
+    // Cold path, once per open or accept.
+    #[allow(clippy::disallowed_methods)]
     fn insert(&mut self, kind: Kind, fd: OwnedFd) -> Result<Handle, IoError> {
         if let Some(i) = self.free_slots.pop() {
             let s = &mut self.slots[i as usize];
             (s.kind, s.fd, s.busy_read, s.busy_write, s.flying, s.closing, s.ordered) =
                 (kind, Some(fd), false, false, 0, NONE, false);
+            (s.dev, s.punt, s.device_probe, s.last_read_end) =
+                (0, punt::ReadPunt::Always, false, 0);
             if let Some(lent) = s.lent.as_mut() {
                 lent.reset();
             }
@@ -435,22 +490,35 @@ impl OsReactor {
             closing: NONE,
             lent: None,
             ordered: false,
+            dev: 0,
+            punt: punt::ReadPunt::Always,
+            device_probe: false,
+            last_read_end: 0,
         };
         self.slots.push(s);
         Ok(Handle::new(self.slots.len() as u32 - 1, 0))
     }
 
-    fn release(&mut self, h: Handle) {
-        let Ok(s) = self.slot_mut(h) else { return };
-        s.kind = Kind::Free;
-        s.generation = s.generation.wrapping_add(1);
-        let fd = s.fd.take();
+    pub(crate) fn release_take_fd(&mut self, handle: Handle) -> Option<OwnedFd> {
+        let Ok(slot) = self.slot_mut(handle) else { return None };
+        let release_dev = slot.device_probe.then_some(slot.dev);
+        slot.device_probe = false;
+        slot.kind = Kind::Free;
+        slot.generation = slot.generation.wrapping_add(1);
+        let fd = slot.fd.take();
         if let Some(fd) = &fd {
             // Epoll watched it by number, which the kernel reuses.
             self.q.forget(fd.as_raw_fd());
         }
-        drop(fd);
-        self.free_slots.push(h.slot());
+        if let Some(file_dev) = release_dev {
+            self.devices.release_probe(file_dev);
+        }
+        self.free_slots.push(handle.slot());
+        fd
+    }
+
+    fn release(&mut self, h: Handle) {
+        drop(self.release_take_fd(h));
     }
 
     fn socket(&mut self, kind: Kind, fd: OwnedFd, addr: io::Result<SocketAddr>) -> IoResult {
@@ -484,11 +552,13 @@ impl OsReactor {
             buf: s.buf,
             on,
             key: None,
+            pool_flying: false,
             state: State::Waiting,
             progress: 0,
             block: NONE,
             step: path::Step::First,
             bid: 0,
+            read_try: punt::ReadTry::Fresh,
         };
         self.ops[idx as usize] = Some(p);
         Some(idx)
@@ -529,6 +599,33 @@ impl OsReactor {
 
     /// Advise the kernel on the file at `on`. Dropped when the queue has no room.
     fn hint(&mut self, on: Handle, hint: Hint) {
+        // Darwin maps SyncFileRange to a blocking whole-file fsync and ignores DONTNEED.
+        #[cfg(target_vendor = "apple")]
+        if matches!(hint, Hint::Sync { .. } | Hint::Drop { .. }) {
+            return;
+        }
+        if self.q.backend() != Backend::Uring {
+            let Ok(slot) = self.slot(on) else { return };
+            let fd = slot.raw();
+            if fd < 0 {
+                return;
+            }
+            self.ensure_pool_bell();
+            let job = file_pool::FileJob {
+                tag: file_pool::JobTag::Hint(on.slot()),
+                lane: file_pool::Lane::Slot(on.slot()),
+                block: None,
+                work: file_pool::FileWork::Hint { fd, hint },
+            };
+            if self.file_pool.submit(job).is_err() {
+                return;
+            }
+            self.file_flying += 1;
+            if let Ok(slot) = self.slot_mut(on) {
+                slot.flying += 1;
+            }
+            return;
+        }
         let Ok(s) = self.slot(on) else { return };
         let fd = queue::Fd::Raw(s.raw());
         let window = |len: u64| len.min(u64::from(u32::MAX)) as u32;
@@ -589,6 +686,72 @@ impl OsReactor {
         }
     }
 
+    fn has_nowait_queued(&self) -> bool {
+        !self.nowait_devs.is_empty()
+    }
+
+    // The backend reads the clock only when guarding a `nowait` submission against storage stalls.
+    #[allow(clippy::disallowed_methods)]
+    fn submit_ring(&mut self) {
+        let started = (!self.nowait_devs.is_empty()).then(Instant::now);
+        self.enters.submits += 1;
+        // A refused enter (EAGAIN, EBUSY are Ok) leaves entries in the SQ, so they stay owed.
+        let _ = self.q.submit();
+        self.queued = self.q.unsubmitted();
+        if let Some(started) = started {
+            let elapsed = started.elapsed();
+            let pending = std::mem::take(&mut self.nowait_devs);
+            self.guard_nowait_latency(elapsed, &pending);
+            self.nowait_devs = pending;
+        }
+        if !self.queued {
+            self.nowait_devs.clear();
+        }
+    }
+
+    fn guard_nowait_latency(&mut self, elapsed: Duration, pending: &punt::PendingNowaitDevs) {
+        if elapsed < punt::SLOW_SUBMIT_BACKOFF {
+            return;
+        }
+        let latch = elapsed >= punt::SLOW_SUBMIT_LATCH;
+        self.devices.on_slow_submit(pending, latch);
+        for slot in &mut self.slots {
+            if matches!(slot.kind, Kind::File { .. }) && pending.contains(slot.dev) {
+                slot.punt.on_slow_submit(latch);
+            }
+        }
+    }
+
+    // Lazily arms an internal bell for readiness file-pool wakeups when `set_waker` was not called.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn ensure_pool_bell(&mut self) {
+        if self.bell.is_some() || !self.can_arm_bell {
+            return;
+        }
+        if let Ok(bell) = EventBell::new() {
+            let bell = Arc::new(bell);
+            self.bell = Some(Arc::clone(&bell));
+            self.arm_bell();
+            if self.bell_flying {
+                self.file_pool.set_wake(Some(bell), self.waker.clone());
+            } else {
+                self.bell = None;
+            }
+        }
+    }
+
+    fn reap_file_pool(&mut self) {
+        if !self.file_pool.ready() {
+            return;
+        }
+        let mut ready = std::mem::take(&mut self.file_done);
+        self.file_pool.take(&mut ready);
+        for done in ready.drain(..) {
+            self.landed_file_done(done);
+        }
+        self.file_done = ready;
+    }
+
     /// Enter once if the pass needs it, else leave the enter to the park.
     fn flush(&mut self) {
         let (owed, fresh) = self.owed();
@@ -600,12 +763,14 @@ impl OsReactor {
             return;
         }
         (self.held, self.urgent) = (0, false);
-        self.enters.submits += 1;
-        // A refused enter (EAGAIN, EBUSY are Ok) leaves entries in the SQ, so they stay owed.
-        let _ = self.q.submit();
-        self.queued = self.q.unsubmitted();
+        self.submit_ring();
         self.harvest();
         self.pump();
+        // Push punted retries immediately when completions are about to be returned to the caller.
+        if self.urgent && self.queued && !self.done.is_empty() {
+            (self.held, self.urgent) = (0, false);
+            self.submit_ring();
+        }
     }
 
     fn arm_bell(&mut self) {
@@ -646,13 +811,13 @@ enum Waits {
     Nothing,
 }
 
-/// The ring is single issuer and needs no descriptor table, and reads files in the kernel's
-/// workers, a page cache miss would otherwise hold the group's wait for the disk. Epoll and
-/// kqueue size a table up to [`MAX_FDS`]. Apple targets have no ring.
+/// The ring is single issuer and needs no descriptor table. File reads dispatch per-op with
+/// `RWF_NOWAIT` or `IOSQE_ASYNC` via adaptive punting, so page cache misses never stall
+/// `io_uring_enter`. Epoll and kqueue size a table up to [`MAX_FDS`]. Apple targets have no ring.
 fn queue(want: Want, ops: usize, waits: Waits) -> Result<Queue, IoError> {
     let ring = || {
         let setup =
-            Setup { want: Want::Uring, single_issuer: true, fixed_buffers: 0, punt_reads: true };
+            Setup { want: Want::Uring, single_issuer: true, fixed_buffers: 0, punt_reads: false };
         Queue::new(Owned::new(ops, 0), setup).map_err(|r| setup_error(&r.error))
     };
     let ready = |want: Want| {
@@ -722,6 +887,7 @@ impl Reactor for OsReactor {
     fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
         out.clear();
         self.resolver.take(&mut self.done);
+        self.reap_file_pool();
         self.harvest();
         self.pump();
         self.flush();
@@ -745,7 +911,10 @@ impl Reactor for OsReactor {
     // Once per group.
     #[allow(clippy::disallowed_methods)]
     fn set_waker(&mut self, waker: Waker) {
-        if let Ok(bell) = EventBell::new() {
+        if let Some(bell) = self.bell.as_ref() {
+            let bell = Arc::clone(bell);
+            waker.set_bell(Arc::new(move || bell.ring()));
+        } else if let Ok(bell) = EventBell::new() {
             let bell = Arc::new(bell);
             self.bell = Some(Arc::clone(&bell));
             self.arm_bell();
@@ -756,17 +925,31 @@ impl Reactor for OsReactor {
             }
         }
         self.waker = Some(waker);
+        self.file_pool.set_wake(self.bell.clone(), self.waker.clone());
     }
 
+    // The backend reads the clock only when guarding a `nowait` submission.
+    #[allow(clippy::disallowed_methods)]
     fn park(&mut self, timeout: Duration) -> bool {
-        if !self.done.is_empty() {
+        if !self.done.is_empty() || self.file_pool.ready() {
             return true;
         }
+        if self.has_nowait_queued() {
+            (self.held, self.urgent) = (0, false);
+            self.submit_ring();
+            if self.q.ready() {
+                return true;
+            }
+        }
         (self.held, self.urgent) = (0, false);
+        if self.bell.is_none() && self.q.backend() != Backend::Uring && self.file_flying > 0 {
+            self.enters.waits += 1;
+            return self.file_pool.wait(timeout);
+        }
         self.enters.waits += 1;
         // A signal cut wait is a spurious wake. A refused enter keeps its entries owed.
         let _ = self.q.tick(Some(timeout));
         self.queued = self.q.unsubmitted();
-        self.q.ready()
+        self.q.ready() || self.file_pool.ready()
     }
 }

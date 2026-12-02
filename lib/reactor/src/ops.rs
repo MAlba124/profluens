@@ -4,8 +4,11 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 
 use profluens_core::io::{Handle, IoError, IoResult, Op, OpId, Submission};
 use rustix::io::Errno;
+use stein_io::Backend;
 use stein_io::queue::{self, Cqe, Fd, Key};
 
+use crate::file_pool::{FileDone, FileJob, FileOutcome, FileWork, JobTag, Lane};
+use crate::punt::{CONCURRENT_INLINE_MAX_BYTES, ReadDispatch, ReadTry};
 use crate::{BELL, HINT, Kind, NONE, OsReactor, Slot, State, errno, io_error, sys};
 
 pub(crate) enum Started {
@@ -66,6 +69,14 @@ impl OsReactor {
         if (read && busy_read) || (write && busy_write) {
             return Started::Wait;
         }
+        if let (Op::Read { offset, at, len, .. }, Tag::File) = (kind, tag) {
+            return self.start_file_read(idx, on, fd, offset, at, len);
+        }
+        if let (Op::Write { offset, .. }, Tag::File) = (kind, tag)
+            && self.q.backend() != Backend::Uring
+        {
+            return self.start_file_write_pool(idx, on, offset);
+        }
         let Some(p) = self.ops[idx as usize].as_mut() else {
             return Started::Wait;
         };
@@ -86,9 +97,6 @@ impl OsReactor {
         };
         let fd = Fd::Raw(fd);
         let op = match (kind, tag) {
-            (Op::Read { offset, at, len, .. }, Tag::File) => {
-                queue::Op::Read { fd, mem: sys::into_range(buf, at, len), at: offset }
-            }
             (Op::Write { offset, .. }, Tag::File) => {
                 queue::Op::Write { fd, mem: sys::from(buf, progress), at: offset + progress as u64 }
             }
@@ -127,6 +135,177 @@ impl OsReactor {
         }
     }
 
+    fn start_file_read(
+        &mut self,
+        idx: u32,
+        on: Handle,
+        raw_fd: RawFd,
+        offset: u64,
+        at: u32,
+        len: u32,
+    ) -> Started {
+        let Some(pending) = self.ops[idx as usize].as_mut() else {
+            return Started::Wait;
+        };
+        let progress = pending.progress;
+        let read_try = pending.read_try;
+        let Some(buf) = pending.buf.as_mut() else {
+            return Started::Done(IoResult::Err(IoError::Unsupported));
+        };
+        let buf_cap = buf.memory.capacity();
+        let start_at = (at as usize).min(buf_cap);
+        let total_want = (len as usize).min(buf_cap - start_at);
+        let remaining = total_want.saturating_sub(progress);
+        if remaining == 0 {
+            buf.memory.set_len(start_at + progress);
+            return Started::Done(IoResult::Ok(progress));
+        }
+        if self.q.backend() != Backend::Uring {
+            if raw_fd < 0 {
+                return Started::Done(IoResult::Err(IoError::BadHandle));
+            }
+            let Some(buf) = self.ops[idx as usize].as_mut().and_then(|pending| pending.buf.take())
+            else {
+                return Started::Done(IoResult::Err(IoError::Unsupported));
+            };
+            return self.submit_pool_op(
+                idx,
+                Lane::Slot(on.slot()),
+                None,
+                FileWork::Read {
+                    fd: raw_fd,
+                    offset: offset + progress as u64,
+                    at: start_at + progress,
+                    len: remaining,
+                    buf,
+                },
+            );
+        }
+        let mem = sys::into_range(buf, (start_at + progress) as u32, remaining as u32);
+        let op = queue::Op::Read { fd: Fd::Raw(raw_fd), mem, at: offset + progress as u64 };
+        let is_retry = matches!(
+            read_try,
+            ReadTry::RetryPunted | ReadTry::RetryUnsupported | ReadTry::PartialPunted
+        );
+        let prefer_parallel = remaining > CONCURRENT_INLINE_MAX_BYTES && self.file_flying > 0;
+        let dispatch = if is_retry || prefer_parallel {
+            ReadDispatch::Punted
+        } else {
+            match self.slot_mut(on) {
+                Ok(slot) => {
+                    if slot.last_read_end != 0 && offset != slot.last_read_end {
+                        slot.punt.on_seek();
+                    }
+                    slot.punt.decide()
+                }
+                Err(error) => return Started::Done(IoResult::Err(error)),
+            }
+        };
+        let pushed = match dispatch {
+            ReadDispatch::Nowait => self.q.push_nowait(op, idx as u64),
+            ReadDispatch::Punted => self.q.push_punted(op, idx as u64),
+        };
+        match pushed {
+            Ok(key) => {
+                if dispatch == ReadDispatch::Nowait {
+                    let file_dev = self.slot(on).map_or(0, |slot| slot.dev);
+                    self.nowait_devs.record(file_dev);
+                }
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    pending.read_try = match (read_try, dispatch) {
+                        (ReadTry::PartialPunted, _) => ReadTry::PartialPunted,
+                        (ReadTry::RetryUnsupported, _) => ReadTry::RetryUnsupported,
+                        (_, ReadDispatch::Nowait) => ReadTry::Nowait,
+                        (_, ReadDispatch::Punted) => ReadTry::Punted,
+                    };
+                }
+                if !is_retry {
+                    if let Ok(slot) = self.slot_mut(on) {
+                        if !prefer_parallel {
+                            slot.punt.commit_dispatch(dispatch);
+                        }
+                        slot.last_read_end = offset.saturating_add(total_want as u64);
+                    }
+                    if dispatch == ReadDispatch::Punted {
+                        self.punt_stats.punted_direct += 1;
+                    }
+                }
+                self.flying(idx, key);
+                Started::Flying
+            }
+            Err(error) => refused(error),
+        }
+    }
+
+    fn start_file_write_pool(&mut self, idx: u32, on: Handle, offset: u64) -> Started {
+        let raw_fd = match self.slot(on) {
+            Ok(slot) if slot.raw() >= 0 => slot.raw(),
+            _ => return Started::Done(IoResult::Err(IoError::BadHandle)),
+        };
+        let Some(pending) = self.ops[idx as usize].as_mut() else {
+            return Started::Wait;
+        };
+        let progress = pending.progress;
+        let Some(buf) = pending.buf.take() else {
+            return Started::Done(IoResult::Err(IoError::Unsupported));
+        };
+        self.submit_pool_op(
+            idx,
+            Lane::Slot(on.slot()),
+            None,
+            FileWork::Write { fd: raw_fd, offset: offset + progress as u64, skip: progress, buf },
+        )
+    }
+
+    pub(crate) fn submit_pool_op(
+        &mut self,
+        idx: u32,
+        lane: Lane,
+        block: Option<(u32, Box<[u8]>)>,
+        work: FileWork,
+    ) -> Started {
+        self.ensure_pool_bell();
+        let job = FileJob { tag: JobTag::Op(idx), lane, block, work };
+        match self.file_pool.submit(job) {
+            Ok(()) => {
+                self.pool_flying(idx);
+                Started::Flying
+            }
+            Err(rejected) => {
+                if let Some((block_id, room)) = rejected.block
+                    && let Some(slot) = self.blocks.get_mut(block_id as usize)
+                {
+                    *slot = Some(room);
+                }
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    match rejected.work {
+                        FileWork::Read { buf, .. } | FileWork::Write { buf, .. } => {
+                            pending.buf = Some(buf);
+                        }
+                        _ => {}
+                    }
+                }
+                Started::Wait
+            }
+        }
+    }
+
+    fn pool_flying(&mut self, idx: u32) {
+        let Some(pending) = self.ops[idx as usize].as_mut() else {
+            return;
+        };
+        pending.pool_flying = true;
+        pending.state = State::Flying;
+        let (kind, on) = (pending.kind, pending.on);
+        self.file_flying += 1;
+        if let Ok(slot) = self.slot_mut(on) {
+            let (read, write) = side(&kind, slot.ordered);
+            slot.busy_read |= read;
+            slot.busy_write |= write;
+            slot.flying += 1;
+        }
+    }
+
     pub(crate) fn flying(&mut self, idx: u32, key: Key) {
         let Some(p) = self.ops[idx as usize].as_mut() else {
             return;
@@ -150,10 +329,11 @@ impl OsReactor {
         let Some(p) = self.ops[idx as usize].as_mut() else {
             return (Op::Close { handle: Handle::NONE }, Handle::NONE, State::Waiting);
         };
-        let (kind, on, state) = (p.kind, p.on, p.state);
+        let (kind, on, state, was_pool) = (p.kind, p.on, p.state, p.pool_flying);
         p.key = None;
+        p.pool_flying = false;
         p.state = State::Waiting;
-        if is_file(&kind) {
+        if was_pool || is_file(&kind) {
             self.file_flying = self.file_flying.saturating_sub(1);
         }
         if let Ok(s) = self.slot_mut(on) {
@@ -163,6 +343,93 @@ impl OsReactor {
             s.flying = s.flying.saturating_sub(1);
         }
         (kind, on, state)
+    }
+
+    pub(crate) fn landed_file_done(&mut self, done: FileDone) {
+        if let Some((block_id, room)) = done.block
+            && let Some(slot) = self.blocks.get_mut(block_id as usize)
+        {
+            *slot = Some(room);
+        }
+        let idx = match done.tag {
+            JobTag::Hint(slot_idx) => return self.landed_hint(slot_idx),
+            JobTag::Detached => return,
+            JobTag::Op(idx) => idx,
+        };
+        if !self.ops.get(idx as usize).and_then(Option::as_ref).is_some_and(|p| p.pool_flying) {
+            return;
+        }
+        let (kind, on, state) = self.grounded(idx);
+        let outcome = match done.outcome {
+            FileOutcome::Read { buf, bytes } => {
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    pending.buf = Some(buf);
+                }
+                if state.cancelled() {
+                    self.finish(idx, IoResult::Cancelled);
+                    return self.closable(on);
+                }
+                match (kind, bytes) {
+                    (Op::Read { handle, offset, at, .. }, Ok(count)) => {
+                        let (progress, start_at) = self.ops[idx as usize]
+                            .as_ref()
+                            .map_or((0, 0), |pending| {
+                                let cap = pending.buf.as_ref().map_or(0, |b| b.memory.capacity());
+                                (pending.progress, (at as usize).min(cap))
+                            });
+                        let total = progress + count;
+                        if let Some(buf) =
+                            self.ops[idx as usize].as_mut().and_then(|pending| pending.buf.as_mut())
+                        {
+                            buf.memory.set_len(start_at + total);
+                        }
+                        let hint = match self.slot_mut(handle) {
+                            Ok(Slot { kind: Kind::File { hygiene }, .. }) => {
+                                hygiene.on_read(offset, total)
+                            }
+                            _ => None,
+                        };
+                        if let Some(hint) = hint {
+                            self.hint(handle, hint);
+                        }
+                        self.finish(idx, IoResult::Ok(total));
+                    }
+                    (_, Err(err)) => self.finish(idx, IoResult::Err(errno(err))),
+                    _ => self.finish(idx, IoResult::Err(IoError::Unsupported)),
+                }
+                return self.closable(on);
+            }
+            FileOutcome::Write { buf, bytes } => {
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    pending.buf = Some(buf);
+                }
+                if state.cancelled() {
+                    self.finish(idx, IoResult::Cancelled);
+                    return self.closable(on);
+                }
+                self.finish_write_step(idx, bytes);
+                return self.closable(on);
+            }
+            other => other,
+        };
+        if state.cancelled() {
+            if let FileOutcome::Opened { fd, .. } = outcome {
+                self.file_pool.close_detached(fd);
+            }
+            self.finish(idx, IoResult::Cancelled);
+            return self.closable(on);
+        }
+        match outcome {
+            FileOutcome::Opened { fd, mode, stat } => self.opened_pool(idx, fd, mode, stat),
+            FileOutcome::NotAFile => self.finish(idx, IoResult::Err(IoError::NotAFile)),
+            FileOutcome::Stat { len } => {
+                self.finish(idx, IoResult::File { handle: Handle::NONE, len, in_order: false });
+            }
+            FileOutcome::Unit => self.finish(idx, IoResult::Ok(0)),
+            FileOutcome::Err(err) => self.finish(idx, IoResult::Err(errno(err))),
+            FileOutcome::Read { .. } | FileOutcome::Write { .. } => {}
+        }
+        self.closable(on);
     }
 
     pub(crate) fn closable(&mut self, on: Handle) {
@@ -196,6 +463,9 @@ impl OsReactor {
         }
         let (kind, on, state) = self.grounded(idx);
         if state.cancelled() {
+            if matches!(kind, Op::Read { .. }) {
+                self.abort_pending_read_probe(idx, on);
+            }
             if matches!(kind, Op::Connect { .. }) {
                 self.release(on);
             }
@@ -214,7 +484,9 @@ impl OsReactor {
             return self.closable(on);
         }
         match kind {
-            Op::Read { handle, offset, at, .. } => self.landed_read(idx, &c, handle, offset, at),
+            Op::Read { handle, offset, at, len } => {
+                self.landed_read(idx, &c, handle, offset, at, len)
+            }
             Op::Write { .. } => self.landed_write(idx, &c),
             Op::Connect { addr } => self.landed_connect(idx, &c, on, addr),
             Op::Accept { .. } => self.landed_accept(idx, &c),
@@ -235,28 +507,208 @@ impl OsReactor {
         self.closable(on);
     }
 
-    fn landed_read(&mut self, idx: u32, c: &Cqe, handle: Handle, offset: u64, at: u32) {
-        let n = match c.result() {
-            Ok(n) => n as usize,
-            Err(e) => return self.finish(idx, IoResult::Err(errno(e))),
+    fn landed_read(
+        &mut self,
+        idx: u32,
+        cqe: &Cqe,
+        handle: Handle,
+        offset: u64,
+        at: u32,
+        len: u32,
+    ) {
+        let Some(pending) = self.ops[idx as usize].as_ref() else {
+            return;
         };
-        if let Some(b) = self.ops[idx as usize].as_mut().and_then(|p| p.buf.as_mut()) {
-            b.memory.set_len(at as usize + n);
+        let (read_try, progress) = (pending.read_try, pending.progress);
+        let (start_at, total_want) = pending.buf.as_ref().map_or((0, 0), |buf| {
+            let cap = buf.memory.capacity();
+            let from = (at as usize).min(cap);
+            (from, (len as usize).min(cap - from))
+        });
+        let result = self.read_result(read_try, cqe);
+        if read_try == ReadTry::Nowait && self.handle_nowait_read(idx, result, handle, total_want) {
+            return;
+        }
+        let bytes = match result {
+            Ok(count) => {
+                let count = count as usize;
+                match read_try {
+                    ReadTry::PartialPunted => {
+                        if count == 0 {
+                            self.record_read_hit(handle);
+                        } else {
+                            self.punt_stats.nowait_partials += 1;
+                            self.record_read_miss(handle);
+                        }
+                    }
+                    ReadTry::RetryUnsupported => self.latch_nowait_unsupported(handle),
+                    _ => {}
+                }
+                count
+            }
+            Err(_) if read_try == ReadTry::PartialPunted && progress > 0 => {
+                // Linux buffered reads return the copied prefix before surfacing a later error.
+                self.punt_stats.nowait_partials += 1;
+                self.record_read_miss(handle);
+                0
+            }
+            Err(error) => {
+                if matches!(
+                    read_try,
+                    ReadTry::Nowait | ReadTry::RetryUnsupported | ReadTry::PartialPunted
+                ) {
+                    self.abort_read_probe(handle);
+                }
+                return self.finish(idx, IoResult::Err(errno(error)));
+            }
+        };
+        let total = progress + bytes;
+        if let Some(buf) = self.ops[idx as usize].as_mut().and_then(|pending| pending.buf.as_mut())
+        {
+            buf.memory.set_len(start_at + total);
         }
         let hint = match self.slot_mut(handle) {
-            Ok(Slot { kind: Kind::File { hygiene }, .. }) => hygiene.on_read(offset, n),
+            Ok(Slot { kind: Kind::File { hygiene }, .. }) => hygiene.on_read(offset, total),
             _ => None,
         };
         if let Some(hint) = hint {
             self.hint(handle, hint);
         }
-        self.finish(idx, IoResult::Ok(n));
+        self.finish(idx, IoResult::Ok(total));
+    }
+
+    fn read_result(&self, read_try: ReadTry, cqe: &Cqe) -> Result<u32, Errno> {
+        #[cfg(test)]
+        {
+            if read_try == ReadTry::Nowait {
+                if let Some(err) = self.faults.refuse_nowait_errno {
+                    return Err(err);
+                }
+                if self.faults.refuse_nowait {
+                    return Err(Errno::OPNOTSUPP);
+                }
+                if let (Some(limit), Ok(count)) = (self.faults.short_nowait_bytes, cqe.result()) {
+                    return Ok(count.min(limit as u32));
+                }
+            }
+            if matches!(read_try, ReadTry::RetryUnsupported | ReadTry::PartialPunted)
+                && let Some(err) = self.faults.refuse_retry_errno
+            {
+                return Err(err);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = read_try;
+        cqe.result()
+    }
+
+    fn handle_nowait_read(
+        &mut self,
+        idx: u32,
+        result: Result<u32, Errno>,
+        handle: Handle,
+        total_want: usize,
+    ) -> bool {
+        match result {
+            Ok(count) if count == 0 || count as usize >= total_want => {
+                self.record_read_hit(handle);
+                false
+            }
+            Ok(count) => {
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    pending.progress = count as usize;
+                    pending.read_try = ReadTry::PartialPunted;
+                }
+                self.urgent = true;
+                self.restart(idx);
+                true
+            }
+            Err(Errno::AGAIN) => {
+                self.punt_stats.nowait_misses += 1;
+                self.record_read_miss(handle);
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    pending.read_try = ReadTry::RetryPunted;
+                }
+                self.urgent = true;
+                self.restart(idx);
+                true
+            }
+            Err(Errno::OPNOTSUPP | Errno::INVAL) => {
+                // Retry unflagged first before downgrading the device so invalid requests do not
+                // disable NOWAIT for unrelated opens.
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    pending.read_try = ReadTry::RetryUnsupported;
+                }
+                self.urgent = true;
+                self.restart(idx);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn latch_nowait_unsupported(&mut self, handle: Handle) {
+        self.punt_stats.nowait_unsupported += 1;
+        let Ok(slot) = self.slot_mut(handle) else { return };
+        let file_dev = slot.dev;
+        slot.device_probe = false;
+        slot.punt.latch_always();
+        self.devices.mark_no_nowait(file_dev);
+        if file_dev != 0 {
+            for sibling in &mut self.slots {
+                if matches!(sibling.kind, Kind::File { .. }) && sibling.dev == file_dev {
+                    sibling.device_probe = false;
+                    sibling.punt.latch_always();
+                }
+            }
+        }
+    }
+
+    fn abort_read_probe(&mut self, handle: Handle) {
+        if let Ok(slot) = self.slot_mut(handle) {
+            slot.punt.on_probe_aborted();
+        }
+    }
+
+    fn abort_pending_read_probe(&mut self, idx: u32, handle: Handle) {
+        let is_probe = self.ops[idx as usize].as_ref().is_some_and(|pending| {
+            matches!(
+                pending.read_try,
+                ReadTry::Nowait | ReadTry::PartialPunted | ReadTry::RetryUnsupported
+            )
+        });
+        if is_probe {
+            self.abort_read_probe(handle);
+        }
+    }
+
+    fn record_read_hit(&mut self, handle: Handle) {
+        self.punt_stats.nowait_hits += 1;
+        if let Ok(slot) = self.slot_mut(handle) {
+            let file_dev = slot.dev;
+            slot.device_probe = false;
+            slot.punt.on_hit();
+            self.devices.on_hit(file_dev);
+        }
+    }
+
+    fn record_read_miss(&mut self, handle: Handle) {
+        if let Ok(slot) = self.slot_mut(handle) {
+            let file_dev = slot.dev;
+            slot.device_probe = false;
+            slot.punt.on_miss();
+            self.devices.on_miss(file_dev);
+        }
     }
 
     fn landed_write(&mut self, idx: u32, c: &Cqe) {
-        let n = match c.result() {
+        self.finish_write_step(idx, c.result().map(|count| count as usize));
+    }
+
+    fn finish_write_step(&mut self, idx: u32, result: Result<usize, Errno>) {
+        let n = match result {
             Ok(0) => return self.finish(idx, IoResult::Err(errno(Errno::NOSPC))),
-            Ok(n) => n as usize,
+            Ok(n) => n,
             Err(e) => return self.finish(idx, IoResult::Err(errno(e))),
         };
         let Some(p) = self.ops[idx as usize].as_mut() else {
@@ -323,7 +775,7 @@ impl OsReactor {
         let Some(buf) = self.ops[idx as usize].as_mut().and_then(|p| p.buf.as_mut()) else {
             return;
         };
-        match rustix::io::read(pipe, buf.memory.as_mut_full()) {
+        match rustix::io::read(pipe.as_fd(), buf.memory.as_mut_full()) {
             Ok(n) => {
                 buf.memory.set_len(n);
                 self.finish(idx, IoResult::Ok(n));
@@ -417,6 +869,12 @@ impl OsReactor {
                 self.cancel_at(i);
             }
         }
+        let is_pool_file = self.q.backend() != Backend::Uring
+            && self.slot(handle).is_ok_and(|slot| matches!(slot.kind, Kind::File { .. }));
+        if !is_pool_file && self.slot(handle).is_ok_and(|slot| slot.flying == 0) {
+            self.release(handle);
+            return self.complete(s, IoResult::Ok(0));
+        }
         let Some(idx) = self.pend(s, Handle::NONE) else {
             return;
         };
@@ -427,7 +885,18 @@ impl OsReactor {
     }
 
     pub(crate) fn close_now(&mut self, handle: Handle, close: u32) {
-        self.release(handle);
+        let is_pool_file = self.q.backend() != Backend::Uring
+            && self.slot(handle).is_ok_and(|slot| matches!(slot.kind, Kind::File { .. }));
+        if is_pool_file && let Some(fd) = self.release_take_fd(handle) {
+            if matches!(
+                self.submit_pool_op(close, Lane::Any, None, FileWork::Close { fd }),
+                Started::Flying
+            ) {
+                return;
+            }
+        } else {
+            self.release(handle);
+        }
         self.finish(close, IoResult::Ok(0));
     }
 
@@ -497,26 +966,54 @@ impl OsReactor {
             return;
         };
         let many = matches!(p.kind, Op::RecvMany { .. });
+        let is_read = matches!(p.kind, Op::Read { .. });
+        let on = p.on;
+        if p.pool_flying && p.state == State::Flying {
+            if let Some(job) = self.file_pool.cancel(idx) {
+                if let Some((block_id, room)) = job.block
+                    && let Some(slot) = self.blocks.get_mut(block_id as usize)
+                {
+                    *slot = Some(room);
+                }
+                if let Some(pending) = self.ops[idx as usize].as_mut() {
+                    match job.work {
+                        FileWork::Read { buf, .. } | FileWork::Write { buf, .. } => {
+                            pending.buf = Some(buf);
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = self.grounded(idx);
+                if is_read {
+                    self.abort_pending_read_probe(idx, on);
+                }
+                self.finish(idx, IoResult::Cancelled);
+                self.closable(on);
+            } else if let Some(pending) = self.ops[idx as usize].as_mut() {
+                pending.state = State::Cancelling;
+            }
+            return;
+        }
         match (p.state, p.key) {
             (State::Flying | State::CancelOwed, Some(_)) => {
                 // An explicit cancel ends a drying receive as cancelled, not dry.
                 if many {
-                    let on = p.on;
                     self.undry(on);
                 }
                 self.ask_cancel(idx);
             }
             (State::Waiting, _) => {
-                let on = p.on;
                 self.waiting.retain(|w| *w != idx);
                 if many {
                     self.unarm(idx, on);
+                }
+                if is_read {
+                    self.abort_pending_read_probe(idx, on);
                 }
                 self.finish(idx, IoResult::Cancelled);
             }
             (State::Lent, _) => self.unlend(idx),
             (State::Cancelling, _) if many => {
-                let on = p.on;
                 self.undry(on);
             }
             _ => {}

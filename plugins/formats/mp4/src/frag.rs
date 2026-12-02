@@ -432,6 +432,87 @@ pub fn length_stated(head: &[u8]) -> Option<bool> {
     None
 }
 
+/// Distinct `reference_ID`s of `sidx` atoms behind the `moov` of a head.
+// Cold path, once per open.
+#[allow(clippy::disallowed_methods)]
+pub fn sidx_tracks(head: &[u8]) -> Vec<u32> {
+    let mut at = 0usize;
+    let mut moov = false;
+    let mut tracks = Vec::new();
+    while let Ok(h) = boxes::read_box_header(head, at) {
+        match h.kind {
+            boxtype::MOOV => moov = true,
+            boxtype::MOOF | boxtype::MDAT => break,
+            boxtype::SIDX if moov => {
+                if let Ok(sidx) = parse_sidx(h.body(head))
+                    && !tracks.contains(&sidx.reference_id)
+                {
+                    tracks.push(sidx.reference_id);
+                }
+            }
+            _ => {}
+        }
+        at = h.end;
+    }
+    tracks
+}
+
+/// Fragmented track IDs declared by `moov` (`mvex -> trex`, falling back to `trak -> tkhd`).
+// Cold path, once per open.
+#[allow(clippy::disallowed_methods)]
+pub fn movie_tracks(head: &[u8]) -> Vec<u32> {
+    let mut at = 0usize;
+    let mut tracks = Vec::new();
+    while let Ok(header) = boxes::read_box_header(head, at) {
+        if header.kind == boxtype::MOOV {
+            let moov = header.body(head);
+            if let Ok(Some(mvex)) = boxes::find_child(moov, boxtype::MVEX) {
+                let mvex_body = mvex.body(moov);
+                let _ = boxes::for_each_child(mvex_body, |child| {
+                    if child.kind == boxtype::TREX
+                        && let Ok(trex) = parse_trex(child.body(mvex_body))
+                        && !tracks.contains(&trex.track_id)
+                    {
+                        tracks.push(trex.track_id);
+                    }
+                    Ok(())
+                });
+            }
+            if tracks.is_empty() {
+                let _ = boxes::for_each_child(moov, |child| {
+                    if child.kind == boxtype::TRAK
+                        && let Ok(Some(tkhd)) = boxes::find_child(child.body(moov), boxtype::TKHD)
+                        && let Some(track_id) = parse_tkhd_id(tkhd.body(child.body(moov)))
+                        && !tracks.contains(&track_id)
+                    {
+                        tracks.push(track_id);
+                    }
+                    Ok(())
+                });
+            }
+            break;
+        }
+        at = header.end;
+    }
+    tracks
+}
+
+fn parse_tkhd_id(body: &[u8]) -> Option<u32> {
+    let mut cursor = Cursor::new(body);
+    let version = read_full_box_head(&mut cursor).ok()?.version;
+    match version {
+        0 => {
+            cursor.skip(8, "tkhd times").ok()?;
+            cursor.u32("tkhd track_ID").ok()
+        }
+        1 => {
+            cursor.skip(16, "tkhd times").ok()?;
+            cursor.u32("tkhd track_ID").ok()
+        }
+        _ => None,
+    }
+}
+
 /// The byte the `sidx` atoms behind the `moov` of a head point past, where the chain goes on,
 /// None without one.
 pub fn sidx_chain(head: &[u8]) -> Option<u64> {
@@ -598,6 +679,10 @@ pub struct TailAt {
     win: Vec<u8>,
     /// The caller wants the movie's length and not its fragments.
     length_only: bool,
+    /// Track IDs seen in head `sidx` atoms that the tail scan must cover before stopping early.
+    sidx_tracks: Vec<u32>,
+    /// Fragmented track IDs declared in `moov` that must appear in tail `sidx` or `moof`.
+    movie_tracks: Vec<u32>,
     /// The file offset the scan's window starts at, it ends with the file.
     scan_at: u64,
     /// Bytes at the front of the window the read in flight fills.
@@ -619,6 +704,8 @@ impl TailAt {
             reads: 0,
             win: Vec::new(),
             length_only: false,
+            sidx_tracks: Vec::new(),
+            movie_tracks: Vec::new(),
             scan_at: 0,
             fresh: 0,
         }
@@ -628,6 +715,20 @@ impl TailAt {
     /// `sidx` chain are read only where the scan for the last fragment finds none.
     pub fn length_only(mut self) -> Self {
         self.length_only = true;
+        self
+    }
+
+    /// Track IDs indexed by leading `sidx` atoms in the head. The backward scan expands or falls
+    /// back to the full walk if any of these tracks is absent from the tail window.
+    pub fn with_sidx_tracks(mut self, tracks: Vec<u32>) -> Self {
+        self.sidx_tracks = tracks;
+        self
+    }
+
+    /// Fragmented track IDs declared in `moov`. A track absent from both the tail `sidx` chain and
+    /// the last `moof` forces the backward scan to expand or fall back to the full walk.
+    pub fn with_movie_tracks(mut self, tracks: Vec<u32>) -> Self {
+        self.movie_tracks = tracks;
         self
     }
 
@@ -668,7 +769,19 @@ impl TailAt {
             }
             // the mfra a file ends in names the moof, the chain of one without ends on a sidx
             let indexed = mfra_size(&self.win).is_some();
-            let leading = if indexed { Vec::new() } else { sidx_ahead(&self.win, moof.start) };
+            let leading = if indexed {
+                Vec::new()
+            } else {
+                sidx_chain_in_win(&self.win, self.scan_at, moof.start)
+            };
+            let needs_sidx_coverage = !indexed && (!leading.is_empty() || self.sidx_at.is_some());
+            if needs_sidx_coverage && !self.tracks_covered(&leading) {
+                if grow > 0 {
+                    return self.scan_read(grow);
+                }
+                self.win.clear();
+                return self.mfro_read();
+            }
             for atom in &leading {
                 self.tail.sidx.extend_from_slice(&self.win[atom.clone()]);
                 self.tail.sidx_ends.push(self.scan_at + atom.end as u64);
@@ -687,6 +800,19 @@ impl TailAt {
             true => self.mfro_read(),
             false => self.done(),
         }
+    }
+
+    fn tracks_covered(&self, leading: &[std::ops::Range<usize>]) -> bool {
+        let sidx_has = |track_id: u32| {
+            leading.iter().any(|atom| {
+                boxes::read_box_header(&self.win, atom.start)
+                    .ok()
+                    .and_then(|header| parse_sidx(header.body(&self.win)).ok())
+                    .is_some_and(|sidx| sidx.reference_id == track_id)
+            })
+        };
+        self.sidx_tracks.iter().all(|&track_id| sidx_has(track_id))
+            && self.movie_tracks.iter().all(|&track_id| sidx_has(track_id))
     }
 
     fn mfro_read(&mut self) -> Step<Tail> {
@@ -838,6 +964,78 @@ fn last_moof_in(win: &[u8]) -> Option<std::ops::Range<usize>> {
         }
     }
     None
+}
+
+/// Whether `win` bridges from `from` to `target` solely via segment-prefix metadata atoms.
+fn bridges_to(win: &[u8], from: usize, target: usize) -> bool {
+    let mut cursor = from;
+    for _ in 0..MAX_LEADING {
+        if cursor == target {
+            return true;
+        }
+        if cursor > target {
+            return false;
+        }
+        let Some((kind, _, size)) = box_head(&win[cursor..], (target - cursor) as u64) else {
+            return false;
+        };
+        if !matches!(&kind, b"styp" | b"free" | b"skip" | b"emsg" | b"prft") {
+            return false;
+        }
+        let Ok(step) = usize::try_from(size) else { return false };
+        cursor = match cursor.checked_add(step) {
+            Some(next) => next,
+            None => return false,
+        };
+    }
+    false
+}
+
+/// All `sidx` atoms in `win` forming a verified chain reaching `moof`, in file order.
+// Cold path, once per open.
+#[allow(clippy::disallowed_methods)]
+fn sidx_chain_in_win(win: &[u8], scan_at: u64, moof: usize) -> Vec<std::ops::Range<usize>> {
+    let mut groups: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
+    let first = sidx_ahead(win, moof);
+    let mut target = first.first().map_or(moof, |atom| atom.start);
+    if !first.is_empty() {
+        groups.push(first);
+    }
+    let mut total = groups.first().map_or(0, Vec::len);
+    while total < MAX_BEHIND && target > 0 {
+        let mut cursor = target;
+        let mut linked = None;
+        while let Some(kind_at) = win[..cursor].windows(4).rposition(|kind| kind == b"sidx") {
+            cursor = kind_at + 3;
+            let Some(at) = kind_at.checked_sub(4) else { break };
+            let Some((_, header, size)) = box_head(&win[at..], (target - at) as u64) else {
+                continue;
+            };
+            let Ok(end) = usize::try_from(at as u64 + size) else { continue };
+            let Ok(sidx) = parse_sidx(&win[at + header as usize..end]) else { continue };
+            let past = sidx_past(&sidx, scan_at + end as u64);
+            let Some(past_in_win) = past.checked_sub(scan_at).and_then(|off| usize::try_from(off).ok())
+            else {
+                continue;
+            };
+            if past_in_win <= target && bridges_to(win, past_in_win, target) {
+                linked = Some(at..end);
+                break;
+            }
+        }
+        let Some(atom) = linked else { break };
+        let mut group = sidx_ahead(win, atom.start);
+        group.push(atom);
+        let next_target = group[0].start;
+        total += group.len();
+        groups.push(group);
+        if next_target >= target {
+            break;
+        }
+        target = next_target;
+    }
+    groups.reverse();
+    groups.into_iter().flatten().collect()
 }
 
 /// The `sidx` atoms of `win` that lead the fragment whose `moof` starts at `moof`, back to back
@@ -1158,13 +1356,15 @@ mod tests {
             let (tail, log) = length_of(&file, Some(12));
             let last = leading(count - 1, 100_000);
             let end = last_at(file.len(), 100_000, true) + last.len();
-            assert_eq!((tail.sidx, tail.sidx_ends), (last, vec![end as u64]), "{count} fragments");
+            assert!(tail.sidx.ends_with(&last), "{count} fragments");
+            assert_eq!(tail.sidx_ends.last().copied(), Some(end as u64), "{count} fragments");
             assert!(tail.moof.is_empty() && log.len() == 1, "{count} fragments: {log:?}");
         }
         // a fragment larger than the first read is reached by the reads ahead of it
         let file = fragments(3, 700_000, true);
         let (tail, log) = length_of(&file, Some(12));
-        assert_eq!(tail.sidx, leading(2, 700_000));
+        assert!(tail.sidx.ends_with(&leading(2, 700_000)));
+        assert!(tail.moof.is_empty());
         assert_eq!(log.len(), 2, "{log:?}");
         assert_eq!(log[1].at + log[1].len as u64, log[0].at, "back to back, nothing read twice");
     }
@@ -1176,8 +1376,206 @@ mod tests {
         let file = fragments(2, data, true);
         assert_eq!(file.len() - last_at(file.len(), data, false), SCAN_FIRST as usize - 10);
         let (tail, log) = length_of(&file, Some(12));
-        assert_eq!((tail.sidx, log.len()), (leading(1, data), 2), "{log:?}");
+        assert!(tail.sidx.ends_with(&leading(1, data)));
         assert!(tail.moof.is_empty());
+        assert_eq!(log.len(), 2, "{log:?}");
+    }
+
+    /// Earlier fragments carrying `sidx` atoms for other tracks with later ends are retained by
+    /// the tail shortcut, matching the forward walk's duration.
+    #[test]
+    fn tail_shortcut_retains_longer_earlier_track_sidx() {
+        let sidx_for = |track_id: u32, earliest: u32, refs: &[(u32, u32)]| -> Vec<u8> {
+            let mut body = be32(&[0, track_id, 1000, earliest, 0, refs.len() as u32]);
+            for &(size, duration) in refs {
+                body.extend(be32(&[size, duration, 0x9000_0000]));
+            }
+            atom(b"sidx", &body)
+        };
+        let timed_for = |track_id: u32, time: u32| -> Vec<u8> {
+            let traf =
+                [atom(b"tfhd", &be32(&[0, track_id])), atom(b"tfdt", &be32(&[0, time]))].concat();
+            atom(b"moof", &atom(b"traf", &traf))
+        };
+        let max_sidx_end = |tail: &Tail| -> u64 {
+            let (mut at, mut best) = (0usize, 0u64);
+            while at < tail.sidx.len() {
+                let header = boxes::read_box_header(&tail.sidx, at).unwrap();
+                at = header.end;
+                let parsed = parse_sidx(header.body(&tail.sidx)).unwrap();
+                best = best.max(sidx_end(&parsed));
+            }
+            best
+        };
+
+        // Case 1: both fragments fit in SCAN_FIRST, no track hints supplied.
+        let mdat_small = atom(b"mdat", &[1; 2000]);
+        let moof_one = timed_for(1, 10_000);
+        let moof_two = timed_for(2, 2_000);
+        let frag_one = [
+            sidx_for(1, 10_000, &[((moof_one.len() + mdat_small.len()) as u32, 1_000)]),
+            moof_one,
+            mdat_small.clone(),
+        ]
+        .concat();
+        let frag_two = [
+            sidx_for(2, 2_000, &[((moof_two.len() + mdat_small.len()) as u32, 1_000)]),
+            moof_two,
+            mdat_small,
+        ]
+        .concat();
+        let file = [atom(b"ftyp", b"iso5"), frag_one, frag_two].concat();
+        let (walked, _) = walk(&file, 12);
+        let (shortcut, _) = length_of(&file, Some(12));
+        assert_eq!(max_sidx_end(&walked), 11_000);
+        assert_eq!(max_sidx_end(&shortcut), 11_000);
+
+        // Case 2: track 1 ended before SCAN_FIRST, track hints force expansion to cover track 1.
+        let mdat_big = atom(b"mdat", &[2; 300_000]);
+        let moof_one = timed_for(1, 10_000);
+        let moof_two = timed_for(2, 2_000);
+        let frag_one = [
+            sidx_for(1, 10_000, &[((moof_one.len() + mdat_big.len()) as u32, 1_000)]),
+            moof_one,
+            mdat_big.clone(),
+        ]
+        .concat();
+        let frag_two = [
+            sidx_for(2, 2_000, &[((moof_two.len() + mdat_big.len()) as u32, 1_000)]),
+            moof_two,
+            mdat_big,
+        ]
+        .concat();
+        let file = [atom(b"ftyp", b"iso5"), frag_one, frag_two].concat();
+        let mut at = TailAt::new(file.len() as u64, Some(12))
+            .with_sidx_tracks(vec![1, 2])
+            .length_only();
+        let mut log = Vec::new();
+        let expanded = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
+        assert_eq!(max_sidx_end(&expanded), 11_000);
+        assert!(log.len() >= 2);
+    }
+
+    /// A track declared in `moov` that first appears after the head forces the tail shortcut to
+    /// expand past the final fragment so its longer duration is not missed.
+    #[test]
+    fn tail_shortcut_expands_for_track_first_appearing_after_head() {
+        let sidx_for = |track_id: u32, earliest: u32, refs: &[(u32, u32)]| -> Vec<u8> {
+            let mut body = be32(&[0, track_id, 1000, earliest, 0, refs.len() as u32]);
+            for &(size, duration) in refs {
+                body.extend(be32(&[size, duration, 0x9000_0000]));
+            }
+            atom(b"sidx", &body)
+        };
+        let timed_for = |track_id: u32, time: u32| -> Vec<u8> {
+            let traf =
+                [atom(b"tfhd", &be32(&[0, track_id])), atom(b"tfdt", &be32(&[0, time]))].concat();
+            atom(b"moof", &atom(b"traf", &traf))
+        };
+        let max_sidx_end = |tail: &Tail| -> u64 {
+            let (mut at, mut best) = (0usize, 0u64);
+            while at < tail.sidx.len() {
+                let header = boxes::read_box_header(&tail.sidx, at).unwrap();
+                at = header.end;
+                let parsed = parse_sidx(header.body(&tail.sidx)).unwrap();
+                best = best.max(sidx_end(&parsed));
+            }
+            best
+        };
+        let trex = |track_id: u32| atom(b"trex", &be32(&[0, track_id, 1, 0, 0, 0]));
+        let moov = atom(b"moov", &atom(b"mvex", &[trex(1), trex(2)].concat()));
+        let mdat_mid = atom(b"mdat", &[3; 300_000]);
+        let moof_a = timed_for(2, 0);
+        let moof_b = timed_for(1, 10_000);
+        let moof_c = timed_for(2, 2_000);
+        let frag_a = [
+            sidx_for(2, 0, &[((moof_a.len() + mdat_mid.len()) as u32, 1_000)]),
+            moof_a,
+            mdat_mid.clone(),
+        ]
+        .concat();
+        let frag_b = [
+            sidx_for(1, 10_000, &[((moof_b.len() + mdat_mid.len()) as u32, 1_000)]),
+            moof_b,
+            mdat_mid.clone(),
+        ]
+        .concat();
+        let frag_c = [
+            sidx_for(2, 2_000, &[((moof_c.len() + mdat_mid.len()) as u32, 1_000)]),
+            moof_c,
+            mdat_mid,
+        ]
+        .concat();
+        let head = [atom(b"ftyp", b"iso5"), moov, frag_a].concat();
+        assert_eq!(sidx_tracks(&head), vec![2]);
+        assert_eq!(movie_tracks(&head), vec![1, 2]);
+        let sidx_at = sidx_chain(&head);
+        let file = [head, frag_b, frag_c].concat();
+        let (walked, _) = walk(&file, sidx_at.unwrap());
+        assert_eq!(max_sidx_end(&walked), 11_000);
+        let mut at = TailAt::new(file.len() as u64, sidx_at)
+            .with_sidx_tracks(vec![2])
+            .with_movie_tracks(vec![1, 2])
+            .length_only();
+        let mut log = Vec::new();
+        let shortcut = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
+        assert_eq!(max_sidx_end(&shortcut), 11_000);
+        assert!(log.len() >= 2);
+    }
+
+    /// A final `moof` mentioning track 1 does not suppress expansion when `leading` only has a
+    /// `sidx` for track 2, because the shortcut discards `moof` whenever `leading` is non-empty.
+    #[test]
+    fn tail_shortcut_does_not_trust_discarded_moof_for_missing_sidx_track() {
+        let sidx_for = |track_id: u32, earliest: u32, refs: &[(u32, u32)]| -> Vec<u8> {
+            let mut body = be32(&[0, track_id, 1000, earliest, 0, refs.len() as u32]);
+            for &(size, duration) in refs {
+                body.extend(be32(&[size, duration, 0x9000_0000]));
+            }
+            atom(b"sidx", &body)
+        };
+        let traf_for = |track_id: u32, time: u32| -> Vec<u8> {
+            atom(
+                b"traf",
+                &[atom(b"tfhd", &be32(&[0, track_id])), atom(b"tfdt", &be32(&[0, time]))].concat(),
+            )
+        };
+        let max_sidx_end = |tail: &Tail| -> u64 {
+            let (mut at, mut best) = (0usize, 0u64);
+            while at < tail.sidx.len() {
+                let header = boxes::read_box_header(&tail.sidx, at).unwrap();
+                at = header.end;
+                let parsed = parse_sidx(header.body(&tail.sidx)).unwrap();
+                best = best.max(sidx_end(&parsed));
+            }
+            best
+        };
+        let mdat = atom(b"mdat", &[4; 300_000]);
+        let moof_one = atom(b"moof", &traf_for(1, 10_000));
+        let moof_two = atom(b"moof", &[traf_for(1, 1_000), traf_for(2, 2_000)].concat());
+        let frag_one = [
+            sidx_for(1, 10_000, &[((moof_one.len() + mdat.len()) as u32, 1_000)]),
+            moof_one,
+            mdat.clone(),
+        ]
+        .concat();
+        let frag_two = [
+            sidx_for(2, 2_000, &[((moof_two.len() + mdat.len()) as u32, 1_000)]),
+            moof_two,
+            mdat,
+        ]
+        .concat();
+        let file = [atom(b"ftyp", b"iso5"), frag_one, frag_two].concat();
+        let (walked, _) = walk(&file, 12);
+        assert_eq!(max_sidx_end(&walked), 11_000);
+        let mut at = TailAt::new(file.len() as u64, Some(12))
+            .with_sidx_tracks(vec![2])
+            .with_movie_tracks(vec![1, 2])
+            .length_only();
+        let mut log = Vec::new();
+        let shortcut = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
+        assert_eq!(max_sidx_end(&shortcut), 11_000);
+        assert!(log.len() >= 2);
     }
 
     /// Both tracks' `sidx` atoms lead a fragment, each is given, in the file's order.

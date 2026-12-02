@@ -1421,19 +1421,15 @@ impl Pool {
         let (max, size64) = (inner.max_slots.load(Ordering::Relaxed) as u64, size as u64);
         let over =
             |c: &Counts| budget.is_some_and(|b| c.bytes_out + size64 > b || c.buffers_out() >= max);
-        let high = |c: &Counts| {
-            c.bytes_out + size64 > c.bytes_high
-                || (budget.is_some() && c.buffers_out() >= c.high_water)
-        };
         let keep = inner.keep();
-        let own = |reg: &mut Regions| {
+        let take_own = |reg: &mut Regions| {
             let Regions { small, small_cursor, counts, .. } = reg;
             next_slot(&mut small[class], &mut small_cursor[class], counts, keep, |c| !over(c))
         };
         // The class's own regions, then every return, so a refusal is exact.
-        let own = own(reg).or_else(|| {
+        let own = take_own(reg).or_else(|| {
             inner.reclaim(reg);
-            own(reg)
+            take_own(reg)
         });
         if own.is_none() && over(&reg.counts) {
             return None;
@@ -1446,6 +1442,7 @@ impl Pool {
         let held = own
             .or_else(|| kept(&mut reg.small))
             .or_else(|| from_reserve(&mut reg.small, above, size as u32));
+        let mut redundant: Option<NonNull<Region>> = None;
         let (region, slot) = match held {
             Some(taken) => taken,
             None => {
@@ -1464,50 +1461,50 @@ impl Pool {
                 drop(regions);
                 unmap_closed(idle.into_iter().flatten(), &inner.bytes_mapped);
                 let region =
-                    Region::map(Allocator::HEAP, size, slots, MIN_ALIGN, kind, locked, pool);
+                    Region::map(Allocator::HEAP, size, slots, MIN_ALIGN, kind, locked, pool)?;
                 regions = inner.lock();
                 let reg = &mut *regions;
-                let region = region?;
                 if reg.retired {
+                    drop(regions);
                     // SAFETY: just mapped, nothing names it and no count went out.
                     unsafe { unmap(region, None) };
                     return None;
                 }
-                inner.slot_allocations.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: just mapped.
-                let len = unsafe { region.as_ref() }.len;
-                inner.bytes_mapped.fetch_add(len as u64, Ordering::Relaxed);
-                reg.class_bytes += len;
-                let mut h = Held::new(region, locked, keep);
-                let slot = pop(&mut h).expect("a fresh region's slot");
-                reg.small[class].push(h);
-                reg.classes |= 1u128 << class;
-                (region, slot)
+                let retry_own = take_own(reg).or_else(|| {
+                    inner.reclaim(reg);
+                    take_own(reg)
+                });
+                if retry_own.is_none() && over(&reg.counts) {
+                    drop(regions);
+                    // SAFETY: just mapped, nothing names it and no count went out.
+                    unsafe { unmap(region, None) };
+                    return None;
+                }
+                let retry = retry_own
+                    .or_else(|| if above != 0 { from_bursts(&mut reg.small, class) } else { None })
+                    .or_else(|| from_reserve(&mut reg.small, above, size as u32));
+                if let Some(taken) = retry {
+                    redundant = Some(region);
+                    taken
+                } else {
+                    attach_class_region(inner, reg, class, region, slots, above != 0, keep)
+                }
             }
         };
-        let reg = &mut *regions;
-        reg.since_take += 1;
-        if high(&reg.counts) {
-            inner.water(reg, Some(class), high);
-        }
-        let c = &mut reg.counts;
-        c.bytes_out += size64;
-        c.bytes_high = c.bytes_high.max(c.bytes_out);
-        // SAFETY: just taken, under the seat.
-        let entry = &unsafe { region.as_ref() }.sized[slot as usize];
-        let charge = size as u32 | if budget.is_some() { COUNTED } else { 0 };
-        if entry.charge.load(Ordering::Relaxed) != charge {
-            entry.charge.store(charge, Ordering::Relaxed);
-        }
-        if entry.touched.load(Ordering::Relaxed) < size as u32 {
-            entry.touched.store(size as u32, Ordering::Relaxed);
-        }
-        if budget.is_some() {
-            c.sized_out += 1;
-            c.high_water = c.high_water.max(c.buffers_out());
-        }
+        let memory = commit_class_take(
+            inner,
+            &mut regions,
+            class,
+            (region, slot),
+            size,
+            budget.is_some(),
+        );
         drop(regions);
-        Some(Memory { region: Some(region), slot, offset: 0, len: 0, side: 0 })
+        if let Some(unused) = redundant {
+            // SAFETY: just mapped, never attached to the pool and no count went out.
+            unsafe { unmap(unused, None) };
+        }
+        Some(memory)
     }
 
     /// Takes a slot, or past the cap an unpooled heap buffer of the slot size.
@@ -1558,6 +1555,67 @@ impl Clone for Pool {
     fn clone(&self) -> Self {
         Self { inner: Arc::clone(&self.inner) }
     }
+}
+
+fn attach_class_region(
+    inner: &PoolInner,
+    reg: &mut Regions,
+    class: usize,
+    mut region: NonNull<Region>,
+    slots: u32,
+    has_reserve: bool,
+    keep: Keep,
+) -> (NonNull<Region>, u32) {
+    inner.slot_allocations.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: just mapped, exclusive to this thread until attached below.
+    let len = unsafe { region.as_ref() }.len;
+    let past_now = (reg.class_bytes + len) as u64 > inner.bytes_budget;
+    let locked_now = has_reserve || (!reg.small[class].is_empty() && (past_now || slots == 1));
+    // SAFETY: still unattached and exclusive to this thread.
+    unsafe { region.as_mut() }.locked = locked_now;
+    inner.bytes_mapped.fetch_add(len as u64, Ordering::Relaxed);
+    reg.class_bytes += len;
+    let mut held_region = Held::new(region, locked_now, keep);
+    let slot = pop(&mut held_region).expect("a fresh region's slot");
+    reg.small[class].push(held_region);
+    reg.classes |= 1u128 << class;
+    (region, slot)
+}
+
+fn commit_class_take(
+    inner: &PoolInner,
+    reg: &mut Regions,
+    class: usize,
+    (region, slot): (NonNull<Region>, u32),
+    size: usize,
+    counted: bool,
+) -> Memory {
+    let size64 = size as u64;
+    let high = |counts: &Counts| {
+        counts.bytes_out + size64 > counts.bytes_high
+            || (counted && counts.buffers_out() >= counts.high_water)
+    };
+    reg.since_take += 1;
+    if high(&reg.counts) {
+        inner.water(reg, Some(class), high);
+    }
+    let counts = &mut reg.counts;
+    counts.bytes_out += size64;
+    counts.bytes_high = counts.bytes_high.max(counts.bytes_out);
+    // SAFETY: just taken, under the seat.
+    let entry = &unsafe { region.as_ref() }.sized[slot as usize];
+    let charge = size as u32 | if counted { COUNTED } else { 0 };
+    if entry.charge.load(Ordering::Relaxed) != charge {
+        entry.charge.store(charge, Ordering::Relaxed);
+    }
+    if entry.touched.load(Ordering::Relaxed) < size as u32 {
+        entry.touched.store(size as u32, Ordering::Relaxed);
+    }
+    if counted {
+        counts.sized_out += 1;
+        counts.high_water = counts.high_water.max(counts.buffers_out());
+    }
+    Memory { region: Some(region), slot, offset: 0, len: 0, side: 0 }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3108,9 +3166,16 @@ mod tests {
         const SLOTS: u32 = 256;
         let pool = Pool::bounded(1024, SLOTS);
         let (tx, rx) = spsc::<Memory>(64);
+        // Fill the 64-slot ring and acquire one extra slot before starting the consumer so the
+        // pool deterministically maps a second region even when the consumer drains fast.
+        for _ in 0..64 {
+            assert!(tx.push(pool.try_acquire().expect("prefill slot")).is_ok());
+        }
+        let overflow = pool.try_acquire().expect("second-region slot");
         std::thread::scope(|s| {
             s.spawn(move || while rx.pop().is_some() {});
-            for i in 0..100_000u32 {
+            assert!(tx.push(overflow).is_ok());
+            for i in 65..100_000u32 {
                 let m = loop {
                     match pool.try_acquire() {
                         Some(m) => break m,

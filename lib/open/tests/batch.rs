@@ -196,6 +196,7 @@ impl Reactor for Scrambled {
                     self.closes += 1;
                     IoResult::Ok(0)
                 }
+                Op::Cancel { .. } => continue,
                 other => panic!("unexpected {other:?}"),
             };
             self.done.push((sub.element, Completion { op: sub.op, user: sub.user, result, buf }));
@@ -297,11 +298,388 @@ fn ops_that_never_answer_fail_after_the_patience() {
     let paths = inputs();
     let mut reactor = Scrambled::new(in_memory(&paths), 1 << 20, u32::MAX);
     let mut batch = OpenBatch::new(4, Want::TRACKS, Caps::default());
-    batch.set_patience(Duration::from_secs(3));
+    batch.set_patience(Duration::from_millis(30));
     let mut emitted = vec![0; paths.len()];
     batch.run(&mut reactor, &paths, |input, result, _| {
         assert_eq!(result.unwrap_err(), BatchError::Stalled);
         emitted[input] += 1;
     });
     assert_eq!(emitted, vec![1; paths.len()]);
+}
+
+/// An open that times out is cancelled, and if it still races and succeeds during cleanup its
+/// handle is closed rather than leaked.
+#[test]
+fn late_open_during_drain_cancels_and_closes_handle() {
+    struct LateOpen {
+        pending_open: Option<(ElementId, profluens_core::io::OpId, u64)>,
+        cancels: usize,
+        closes: Vec<Handle>,
+        ready: Vec<(ElementId, Completion)>,
+    }
+
+    impl Reactor for LateOpen {
+        fn submit(&mut self, subs: &mut Vec<Submission>, _names: &[u8]) {
+            for sub in subs.drain(..) {
+                match sub.kind {
+                    Op::Open { .. } => {
+                        self.pending_open = Some((sub.element, sub.op, sub.user));
+                    }
+                    Op::Cancel { .. } => {
+                        self.cancels += 1;
+                        if let Some((element, op, user)) = self.pending_open.take() {
+                            self.ready.push((
+                                element,
+                                Completion {
+                                    op,
+                                    user,
+                                    result: IoResult::File {
+                                        handle: Handle::new(7, 1),
+                                        len: 128,
+                                        in_order: false,
+                                    },
+                                    buf: None,
+                                },
+                            ));
+                        }
+                    }
+                    Op::Close { handle } => {
+                        self.closes.push(handle);
+                        self.ready.push((
+                            sub.element,
+                            Completion {
+                                op: sub.op,
+                                user: sub.user,
+                                result: IoResult::Ok(0),
+                                buf: None,
+                            },
+                        ));
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            out.clear();
+            out.append(&mut self.ready);
+        }
+
+        fn due_in(&self) -> Option<Duration> {
+            None
+        }
+
+        fn is_idle(&self) -> bool {
+            self.pending_open.is_none() && self.ready.is_empty()
+        }
+
+        fn park(&mut self, timeout: Duration) -> bool {
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+            false
+        }
+    }
+
+    let mut reactor =
+        LateOpen { pending_open: None, cancels: 0, closes: Vec::new(), ready: Vec::new() };
+    let mut batch = OpenBatch::new(1, Want::TRACKS, Caps::default());
+    batch.set_patience(Duration::from_millis(15));
+    let paths = [PathBuf::from("/slow/video.mkv")];
+    let mut errors = Vec::new();
+    batch.run(&mut reactor, &paths, |_, result, _| {
+        errors.push(result.unwrap_err());
+    });
+    assert_eq!(errors, vec![BatchError::Stalled]);
+    assert_eq!(reactor.cancels, 1);
+    assert_eq!(reactor.closes, vec![Handle::new(7, 1)]);
+}
+
+/// An empty batch does not touch the reactor, and foreign completions are never closed.
+#[test]
+fn unrelated_completions_are_not_consumed_by_empty_batch_or_closed() {
+    struct Foreign {
+        ready: Vec<(ElementId, Completion)>,
+        closes: Vec<Handle>,
+        run_once_calls: usize,
+    }
+
+    impl Reactor for Foreign {
+        fn submit(&mut self, subs: &mut Vec<Submission>, _names: &[u8]) {
+            for sub in subs.drain(..) {
+                match sub.kind {
+                    Op::Open { .. } => {
+                        // Inject a foreign file completion on the same slot index first.
+                        self.ready.push((
+                            sub.element,
+                            Completion {
+                                op: profluens_core::io::OpId(999_999),
+                                user: 0,
+                                result: IoResult::File {
+                                    handle: Handle::new(42, 3),
+                                    len: 64,
+                                    in_order: false,
+                                },
+                                buf: None,
+                            },
+                        ));
+                        self.ready.push((
+                            sub.element,
+                            Completion {
+                                op: sub.op,
+                                user: sub.user,
+                                result: IoResult::Err(IoError::NotFound),
+                                buf: None,
+                            },
+                        ));
+                    }
+                    Op::Close { handle } => self.closes.push(handle),
+                    _ => {}
+                }
+            }
+        }
+
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            self.run_once_calls += 1;
+            out.clear();
+            out.append(&mut self.ready);
+        }
+
+        fn due_in(&self) -> Option<Duration> {
+            None
+        }
+
+        fn is_idle(&self) -> bool {
+            self.ready.is_empty()
+        }
+    }
+
+    let foreign = (
+        ElementId(99),
+        Completion {
+            op: profluens_core::io::OpId(123),
+            user: 77,
+            result: IoResult::Ok(1),
+            buf: None,
+        },
+    );
+    let mut reactor = Foreign { ready: vec![foreign], closes: Vec::new(), run_once_calls: 0 };
+    let mut batch = OpenBatch::new(2, Want::TRACKS, Caps::default());
+    batch.run(&mut reactor, &[] as &[PathBuf], |_, _, _| panic!("empty batch emitted"));
+    assert_eq!(reactor.run_once_calls, 0);
+    assert_eq!(reactor.ready.len(), 1, "empty batch must not drain unrelated completions");
+
+    reactor.ready.clear();
+    let paths = [PathBuf::from("/missing.mkv")];
+    batch.run(&mut reactor, &paths, |_, result, _| {
+        assert_eq!(result.unwrap_err(), BatchError::Open(IoError::NotFound));
+    });
+    assert!(reactor.closes.is_empty(), "foreign handle must never be closed");
+}
+
+/// Spurious wakes from `park` and unrelated completions do not extend patience indefinitely.
+#[test]
+fn periodic_park_wakes_do_not_extend_patience_indefinitely() {
+    struct Noisy {
+        turns: usize,
+        wakes: usize,
+    }
+
+    impl Reactor for Noisy {
+        fn submit(&mut self, subs: &mut Vec<Submission>, _names: &[u8]) {
+            subs.clear();
+        }
+
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            self.turns += 1;
+            out.clear();
+            out.push((
+                ElementId(77),
+                Completion {
+                    op: profluens_core::io::OpId(self.turns as u64),
+                    user: 0,
+                    result: IoResult::Ok(0),
+                    buf: None,
+                },
+            ));
+        }
+
+        fn due_in(&self) -> Option<Duration> {
+            None
+        }
+
+        fn is_idle(&self) -> bool {
+            false
+        }
+
+        fn park(&mut self, timeout: Duration) -> bool {
+            self.wakes += 1;
+            std::thread::sleep(timeout.min(Duration::from_millis(2)));
+            true
+        }
+    }
+
+    let mut reactor = Noisy { turns: 0, wakes: 0 };
+    let mut batch = OpenBatch::new(1, Want::TRACKS, Caps::default());
+    batch.set_patience(Duration::from_millis(20));
+    let started = std::time::Instant::now();
+    let paths = [PathBuf::from("/stuck.mkv")];
+    let mut stalled = 0usize;
+    batch.run(&mut reactor, &paths, |_, result, _| {
+        assert_eq!(result.unwrap_err(), BatchError::Stalled);
+        stalled += 1;
+    });
+    assert_eq!(stalled, 1);
+    assert!(started.elapsed() < Duration::from_secs(1), "patience dragged out: {:?}", started.elapsed());
+    assert!(reactor.turns < 500, "too many progress-free turns: {}", reactor.turns);
+}
+
+/// A close refused with `IoError::Full` is retried until accepted, and a post-deadline late open
+/// can be explicitly reclaimed via `OpenBatch::drain`.
+#[test]
+fn refused_close_retries_and_lingering_open_drains() {
+    struct FlakyClose {
+        refuse_closes: usize,
+        close_attempts: usize,
+        closed: Vec<Handle>,
+        ready: Vec<(ElementId, Completion)>,
+    }
+
+    impl Reactor for FlakyClose {
+        fn submit(&mut self, subs: &mut Vec<Submission>, _names: &[u8]) {
+            for sub in subs.drain(..) {
+                let result = match sub.kind {
+                    Op::Open { .. } => {
+                        IoResult::File { handle: Handle::new(3, 1), len: 0, in_order: false }
+                    }
+                    Op::Close { handle } => {
+                        self.close_attempts += 1;
+                        if self.refuse_closes > 0 {
+                            self.refuse_closes -= 1;
+                            IoResult::Err(IoError::Full)
+                        } else {
+                            self.closed.push(handle);
+                            IoResult::Ok(0)
+                        }
+                    }
+                    Op::Cancel { .. } => continue,
+                    other => panic!("unexpected {other:?}"),
+                };
+                self.ready.push((
+                    sub.element,
+                    Completion { op: sub.op, user: sub.user, result, buf: sub.buf },
+                ));
+            }
+        }
+
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            out.clear();
+            out.append(&mut self.ready);
+        }
+
+        fn due_in(&self) -> Option<Duration> {
+            None
+        }
+
+        fn is_idle(&self) -> bool {
+            self.ready.is_empty()
+        }
+    }
+
+    let mut reactor =
+        FlakyClose { refuse_closes: 2, close_attempts: 0, closed: Vec::new(), ready: Vec::new() };
+    let mut batch = OpenBatch::new(1, Want::TRACKS, Caps::default());
+    batch.set_patience(Duration::from_millis(50));
+    let paths = [PathBuf::from("/empty.bin")];
+    batch.run(&mut reactor, &paths, |_, _, _| {});
+    assert_eq!(reactor.close_attempts, 3, "retried Full closes until accepted");
+    assert_eq!(reactor.closed, vec![Handle::new(3, 1)]);
+    assert_eq!(batch.lingering(), 0);
+
+    // Permanently Full reactor stops at patience and exposes lingering cleanup via `drain`.
+    let mut stuck = FlakyClose {
+        refuse_closes: usize::MAX,
+        close_attempts: 0,
+        closed: Vec::new(),
+        ready: Vec::new(),
+    };
+    let mut batch = OpenBatch::new(1, Want::TRACKS, Caps::default());
+    batch.set_patience(Duration::from_millis(15));
+    batch.run(&mut stuck, &paths, |_, _, _| {});
+    assert!(batch.lingering() > 0);
+    stuck.refuse_closes = 0;
+    assert!(batch.drain(&mut stuck));
+    assert_eq!(stuck.closed, vec![Handle::new(3, 1)]);
+    assert_eq!(batch.lingering(), 0);
+}
+
+/// An idle reactor may still hold an open waiting on an outside event. Cleanup must keep tracking
+/// it so `lingering()` stays nonzero and a later `drain` closes the handle once it arrives.
+#[test]
+fn idle_reactor_late_open_stays_lingering_until_reclaimed() {
+    struct IdleLate {
+        pending: Option<(ElementId, profluens_core::io::OpId, u64)>,
+        ready: Vec<(ElementId, Completion)>,
+        closed: Vec<Handle>,
+    }
+
+    impl Reactor for IdleLate {
+        fn submit(&mut self, subs: &mut Vec<Submission>, _names: &[u8]) {
+            for sub in subs.drain(..) {
+                match sub.kind {
+                    Op::Open { .. } => self.pending = Some((sub.element, sub.op, sub.user)),
+                    Op::Close { handle } => {
+                        self.closed.push(handle);
+                        self.ready.push((
+                            sub.element,
+                            Completion {
+                                op: sub.op,
+                                user: sub.user,
+                                result: IoResult::Ok(0),
+                                buf: None,
+                            },
+                        ));
+                    }
+                    Op::Cancel { .. } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            out.clear();
+            out.append(&mut self.ready);
+        }
+
+        fn due_in(&self) -> Option<Duration> {
+            None
+        }
+
+        fn is_idle(&self) -> bool {
+            self.ready.is_empty()
+        }
+    }
+
+    let mut reactor = IdleLate { pending: None, ready: Vec::new(), closed: Vec::new() };
+    let mut batch = OpenBatch::new(1, Want::TRACKS, Caps::default());
+    batch.set_patience(Duration::from_millis(20));
+    let paths = [PathBuf::from("/outside/event.mkv")];
+    batch.run(&mut reactor, &paths, |_, result, _| {
+        assert_eq!(result.unwrap_err(), BatchError::Stalled);
+    });
+    assert_eq!(batch.lingering(), 1, "unsettled open must remain tracked after idle turns");
+    assert!(!batch.drain(&mut reactor), "drain must not claim success while open is unsettled");
+
+    // Outside event later delivers the late open completion so drain reclaims and closes it.
+    let (element, op, user) = reactor.pending.take().unwrap();
+    reactor.ready.push((
+        element,
+        Completion {
+            op,
+            user,
+            result: IoResult::File { handle: Handle::new(9, 2), len: 64, in_order: false },
+            buf: None,
+        },
+    ));
+    assert!(batch.drain(&mut reactor));
+    assert_eq!(batch.lingering(), 0);
+    assert_eq!(reactor.closed, vec![Handle::new(9, 2)]);
 }

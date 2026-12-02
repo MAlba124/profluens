@@ -152,11 +152,12 @@ fn lookup(host: &str, kind: u16, buf: Option<&mut profluens_core::buffer::Buffer
         return IoResult::Err(IoError::NoRecord);
     };
     match crate::sys::query(&name, kind, buf.memory.as_mut_full()) {
-        Some(n) => {
+        Ok(n) => {
             buf.memory.set_len(n);
             IoResult::Record(n)
         }
-        None => IoResult::Err(IoError::NoRecord),
+        Err(crate::sys::QueryError::NoRecord) => IoResult::Err(IoError::NoRecord),
+        Err(crate::sys::QueryError::Unsupported) => IoResult::Err(IoError::Unsupported),
     }
 }
 

@@ -13,8 +13,11 @@ pub struct Buffer {
     pub sync: Option<SyncPoint>,
 }
 
-// A batch row is a whole Buffer, kept at one cache line.
+// A batch row is a whole Buffer, kept within one cache line.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(core::mem::size_of::<Buffer>() == 64);
+#[cfg(not(target_pointer_width = "64"))]
+const _: () = assert!(core::mem::size_of::<Buffer>() <= 64);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct BufferFlags(pub u32);

@@ -5612,6 +5612,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(loom))]
     fn a_take_between_the_look_at_a_full_level_and_the_raise_still_sends_the_staged_batch() {
         let mut r = rig(vec![Probe { pts_step: MS(10), ..source(100) }], &[], &[0]);
         limit(&mut r, Limit::time(MS(25)));

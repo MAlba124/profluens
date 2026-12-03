@@ -88,3 +88,7 @@ mod bitrate;
 #[allow(clippy::disallowed_methods)]
 #[path = "wake.rs"]
 mod wake;
+
+#[allow(clippy::disallowed_methods)]
+#[path = "stress_pool.rs"]
+mod stress_pool;

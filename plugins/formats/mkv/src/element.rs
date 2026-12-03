@@ -1699,6 +1699,29 @@ impl MkvDemux {
         }
     }
 
+    fn send_rewritten(&mut self, ctx: &mut Ctx, stamp: Stamp, block: &[u8], side: &[u8]) {
+        if block.is_empty() {
+            return;
+        }
+        if self.pending.is_empty() {
+            match Self::pooled(ctx, block.len()) {
+                Pooled::Buffer(mut buf) => {
+                    let annex_b = &mut buf.memory.as_mut_full()[..block.len()];
+                    annex_b.copy_from_slice(block);
+                    codec::start_codes_in_place(annex_b);
+                    return Self::push_stamped(ctx, buf, stamp, block.len(), side);
+                }
+                Pooled::Starved => {
+                    Self::starved(ctx, block.len(), 0);
+                }
+                Pooled::Refused => return,
+            }
+        }
+        let mut parked = own_remainder(&mut self.park_free, block);
+        codec::start_codes_in_place(&mut parked);
+        self.park(stamp, parked, side);
+    }
+
     fn park(&mut self, stamp: Stamp, mut bytes: Vec<u8>, side: &[u8]) {
         bytes.extend_from_slice(side);
         self.pending.push_back(Carry { stamp, bytes, off: 0, view: None, side: side.len() });
@@ -2047,6 +2070,7 @@ impl MkvDemux {
             Bytes::Owned(data) => &data[..],
             Bytes::View(view, _) => view.data(),
         };
+        let in_pool = !as_is && !webvtt && how == Emit::Bounded && reframer.rewrites_in_place(data);
         // An Opus packet times itself, less the Block's DiscardPadding, so the decoder cuts the
         // padding off the end.
         let duration_ns = match opus {
@@ -2060,7 +2084,7 @@ impl MkvDemux {
             };
             codec::webm_vtt(data, addition, &mut reframe_buf);
             Ok(&reframe_buf[..])
-        } else if as_is {
+        } else if as_is || in_pool {
             Ok(&data[..0])
         } else {
             reframer.reframe_into(data, &mut reframe_buf)
@@ -2081,7 +2105,9 @@ impl MkvDemux {
                 let flags = if keyframe { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
                 let pad = self.pad_tracks[idx].pad;
                 let stamp = Stamp { pad, pts_ns, duration_ns, flags };
-                if !as_is {
+                if in_pool {
+                    self.send_rewritten(ctx, stamp, data, &side[..side_len]);
+                } else if !as_is {
                     self.send(ctx, stamp, reframed, how, &side[..side_len]);
                 } else if let Bytes::View(view, _) =
                     std::mem::replace(&mut bytes, Bytes::Owned(empty()))

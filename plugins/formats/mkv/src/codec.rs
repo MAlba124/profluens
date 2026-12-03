@@ -507,6 +507,10 @@ impl Reframer {
         }
     }
 
+    pub fn rewrites_in_place(&self, block: &[u8]) -> bool {
+        matches!(self, Reframer::Nal { length_size } if nal_lengths_fit(block, *length_size))
+    }
+
     /// Reframes `block` in place when lengths are four octets and no NAL is empty, else returns
     /// `false`.
     pub fn reframe_in_place(&self, block: &mut [u8]) -> bool {
@@ -561,7 +565,7 @@ fn nal_lengths_fit(block: &[u8], length_size: usize) -> bool {
     true
 }
 
-fn start_codes_in_place(block: &mut [u8]) {
+pub(crate) fn start_codes_in_place(block: &mut [u8]) {
     let mut at = 0usize;
     while let Some(nal_len) = nal_length_at(block, at) {
         block[at..at + 4].copy_from_slice(&START_CODE);

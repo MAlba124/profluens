@@ -181,7 +181,7 @@ fn churn(want: Want, name: &str, seed: u64) {
             let at = (pick % 3) as u32 * 512;
             let mut memory = pool.acquire();
             memory.as_mut_full().fill(0x11);
-            let shared = (pick % 9 == 0).then(|| {
+            let shared = pick.is_multiple_of(9).then(|| {
                 let copy = memory.as_mut_full().to_vec();
                 let len = copy.len();
                 memory.set_len(len);
@@ -202,7 +202,7 @@ fn churn(want: Want, name: &str, seed: u64) {
                 }
                 _ => {}
             }
-            if pick % 3 == 0 {
+            if pick.is_multiple_of(3) {
                 rig.turn();
                 rig.settle();
             }

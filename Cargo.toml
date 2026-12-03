@@ -41,9 +41,9 @@ members = [
 ]
 
 [workspace.dependencies]
-stein-arena = { git = "https://github.com/MAlba124/steinlibs.git", rev = "a06011511fd0de685e3e8e04b8c784386456175a" }
+stein-arena = { git = "https://github.com/MAlba124/steinlibs.git", rev = "9b3ce8b4668edc10154645f3b80c9da2d9c3aa25" }
 # No default driver feature.
-stein-io = { git = "https://github.com/MAlba124/steinlibs.git", rev = "a06011511fd0de685e3e8e04b8c784386456175a", default-features = false }
+stein-io = { git = "https://github.com/MAlba124/steinlibs.git", rev = "9b3ce8b4668edc10154645f3b80c9da2d9c3aa25", default-features = false }
 
 [workspace.package]
 version = "0.1.0"

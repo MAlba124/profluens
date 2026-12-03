@@ -657,7 +657,9 @@ impl Fences {
             .unwrap_or_default();
         match fds.fd(0) {
             Some(fd) => {
-                ctx.io().adopt(fd, OpenMode::Read, adopt_tag(self.epoch, slot));
+                // SAFETY: `fds` moves into `self.fds[slot]` below and stays open while the slot
+                // is adopted.
+                unsafe { ctx.io().adopt(fd, OpenMode::Read, adopt_tag(self.epoch, slot)) };
                 self.exports += 1;
                 self.fds[slot] = fds;
                 self.watch[slot] = Watch::Adopting;

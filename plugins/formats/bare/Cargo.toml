@@ -20,5 +20,15 @@ profluens-audio = { path = "../../../lib/audio" }
 # The Matroska remux of each fixture the bare units are checked against.
 pf-mkv = { path = "../mkv" }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+too_many_lines = "deny"
+excessive_nesting = "warn"

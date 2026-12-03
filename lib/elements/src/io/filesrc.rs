@@ -323,7 +323,8 @@ impl Element for FileSrc {
         self.ranges.iter_mut().for_each(|r| *r = None);
         let mode = if self.once { OpenMode::ReadOnce } else { OpenMode::Read };
         match &self.held {
-            Some(file) => ctx.io().adopt(file.as_fd(), mode, OPEN),
+            // SAFETY: `held` keeps the file open for the element's life, past this op.
+            Some(file) => unsafe { ctx.io().adopt(file.as_fd(), mode, OPEN) },
             None => ctx.io().open(&self.path, mode, OPEN),
         };
         // Cold, sized once per run to the in-flight read budget.

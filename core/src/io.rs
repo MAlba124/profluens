@@ -337,8 +337,21 @@ impl<'c> Io<'c> {
         self.push(Op::Open { path, mode }, None, user)
     }
 
-    /// Serve `file` as if opened with `mode`. It must stay open until this op completes.
-    pub fn adopt(&mut self, file: BorrowedFd<'_>, mode: OpenMode, user: u64) -> OpId {
+    /// Serve `file` as if opened with `mode`.
+    ///
+    /// # Safety
+    ///
+    /// `file` must stay open, and its number must name it, until this op completes: the reactor
+    /// dups the number when it submits the op, not here.
+    ///
+    /// ```compile_fail,E0133
+    /// fn serve(io: &mut profluens_core::io::Io<'_>, file: &std::fs::File) {
+    ///     use std::os::fd::AsFd;
+    ///     io.adopt(file.as_fd(), profluens_core::io::OpenMode::Read, 0);
+    /// }
+    /// ```
+    #[allow(unsafe_code)]
+    pub unsafe fn adopt(&mut self, file: BorrowedFd<'_>, mode: OpenMode, user: u64) -> OpId {
         self.push(Op::Adopt { fd: file.as_raw_fd(), mode }, None, user)
     }
 

@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -64,7 +64,7 @@ fn sized_and_main_slots_across_threads_are_never_shared_by_two_owners() {
         while let Ok(item) = receiver.recv() {
             stamp_check(&item.0, item.1);
             held.push(item);
-            if held.len() > 64 || xorshift(&mut state) % 3 == 0 {
+            if held.len() > 64 || xorshift(&mut state).is_multiple_of(3) {
                 let at = (xorshift(&mut state) as usize) % held.len();
                 let (memory, stamp) = held.swap_remove(at);
                 stamp_check(&memory, stamp);
@@ -84,7 +84,7 @@ fn sized_and_main_slots_across_threads_are_never_shared_by_two_owners() {
                 let mut local: Vec<(Memory, u64)> = Vec::new();
                 for round in 0..ROUNDS {
                     let pick = xorshift(&mut state);
-                    let taken = if pick % 4 == 0 {
+                    let taken = if pick.is_multiple_of(4) {
                         pool.try_acquire().map(|memory| (memory, 16 << 10))
                     } else {
                         let size = size_for(pick >> 8);
@@ -92,7 +92,7 @@ fn sized_and_main_slots_across_threads_are_never_shared_by_two_owners() {
                     };
                     if let Some((mut memory, len)) = taken {
                         let stamp = stamp_fill(&mut memory, len);
-                        if pick % 5 == 0 {
+                        if pick.is_multiple_of(5) {
                             let _ = memory.set_side(&[stamp as u8; 16]);
                         }
                         match pick % 7 {
@@ -116,7 +116,7 @@ fn sized_and_main_slots_across_threads_are_never_shared_by_two_owners() {
                         let at = (xorshift(&mut state) as usize) % local.len();
                         let (mut memory, stamp) = local.swap_remove(at);
                         stamp_check(&memory, stamp);
-                        if pick % 11 == 0 {
+                        if pick.is_multiple_of(11) {
                             let refill = memory.len();
                             let fresh = stamp_fill(&mut memory, refill);
                             bytes_check(&memory, fresh);

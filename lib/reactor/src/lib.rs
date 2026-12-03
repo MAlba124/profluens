@@ -408,7 +408,8 @@ impl OsReactor {
 
     /// The drain timed out, so the kernel may still read or write what the queue's entries name.
     /// The queue, the bell's word, the op table with its buffers and path blocks, and the
-    /// provided buffer pages are leaked. Descriptors close, an op holds its own reference.
+    /// provided buffer pages are leaked. On the ring a descriptor with ops in flight is leaked
+    /// too, a punted op looks its number up when a worker issues it. The rest close.
     // Teardown, once.
     #[allow(clippy::disallowed_methods)]
     fn abandon(&mut self) {
@@ -416,8 +417,12 @@ impl OsReactor {
         std::mem::forget(word);
         std::mem::forget(std::mem::take(&mut self.ops));
         std::mem::forget(std::mem::take(&mut self.blocks));
+        let ring = self.q.backend() == Backend::Uring;
         for s in &mut self.slots {
             std::mem::forget(s.lent.take());
+            if ring && s.flying > 0 {
+                std::mem::forget(s.fd.take());
+            }
         }
     }
 

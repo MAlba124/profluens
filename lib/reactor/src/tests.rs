@@ -772,6 +772,44 @@ fn short_readiness_write_keeps_slot_lane_against_overlapping_write() {
 }
 
 #[cfg(target_os = "linux")]
+fn socket_links(r: &OsReactor, in_flight: bool) -> Vec<(i32, std::path::PathBuf)> {
+    use std::os::fd::AsRawFd;
+    r.slots
+        .iter()
+        .filter(|slot| (slot.flying > 0) == in_flight)
+        .filter_map(|slot| slot.fd.as_ref().map(AsRawFd::as_raw_fd))
+        .filter_map(|fd| {
+            std::fs::read_link(format!("/proc/self/fd/{fd}")).ok().map(|link| (fd, link))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_ring_teardown_keeps_the_numbers_of_sockets_with_ops_in_flight_and_closes_the_rest() {
+    let pool = Pool::new(2048);
+    let mut r = OsReactor::on(Want::Uring).expect("the ring");
+    let mut seen = Vec::new();
+    let (busy, _) = bound(&mut r, &mut seen, 1);
+    bound(&mut r, &mut seen, 2);
+    one(&mut r, 3, Op::Recv { handle: busy }, Some(bare(&pool)));
+    r.park(Duration::ZERO);
+    let flying = socket_links(&r, true);
+    let idle = socket_links(&r, false);
+    assert_eq!((flying.len(), idle.len()), (1, 1), "one socket with a receive out, one idle");
+    r.faults.drain_fails = true;
+    drop(r);
+
+    let now = |fd: i32| std::fs::read_link(format!("/proc/self/fd/{fd}")).ok();
+    for (fd, link) in &flying {
+        assert_eq!(now(*fd).as_ref(), Some(link), "a punted op may still look up number {fd}");
+    }
+    for (fd, link) in &idle {
+        assert_ne!(now(*fd).as_ref(), Some(link), "the idle socket on {fd} closes");
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn timed_out_path_worker_still_closes_unrelated_handles() {
     use std::io::Read;

@@ -1111,6 +1111,12 @@ fn taken(pads: &[PadTrack], number: u64) -> bool {
     pads.iter().any(|pt| pt.linked && pt.track_number == number)
 }
 
+enum Pooled {
+    Buffer(Buffer),
+    Starved,
+    Refused,
+}
+
 struct Carry {
     stamp: Stamp,
     bytes: Vec<u8>,
@@ -1627,29 +1633,42 @@ impl MkvDemux {
         if rest.is_empty() {
             return bytes.len();
         }
-        let mut buf = match ctx.try_alloc_sized(rest.len()) {
-            Ok(Some(buf)) => buf,
-            Ok(None) if grow_pool(ctx).is_some() => match ctx.try_alloc_sized(rest.len()) {
-                Ok(Some(buf)) => buf,
-                _ => return Self::starved(ctx, rest.len(), off),
-            },
-            Ok(None) => return Self::starved(ctx, rest.len(), off),
-            Err(e) => {
-                let element = ctx.element();
-                ctx.post(BusMessage::Warning { element, error: Error::element_failed(element, e) });
-                return bytes.len();
-            }
+        let mut buf = match Self::pooled(ctx, rest.len()) {
+            Pooled::Buffer(buf) => buf,
+            Pooled::Starved => return Self::starved(ctx, rest.len(), off),
+            Pooled::Refused => return bytes.len(),
         };
         buf.memory.as_mut_full()[..rest.len()].copy_from_slice(rest);
-        buf.memory.set_len(rest.len());
+        Self::push_stamped(ctx, buf, stamp, rest.len(), side);
+        bytes.len()
+    }
+
+    fn pooled(ctx: &mut Ctx, len: usize) -> Pooled {
+        match ctx.try_alloc_sized(len) {
+            Ok(Some(buf)) => Pooled::Buffer(buf),
+            Ok(None) if grow_pool(ctx).is_some() => match ctx.try_alloc_sized(len) {
+                Ok(Some(buf)) => Pooled::Buffer(buf),
+                _ => Pooled::Starved,
+            },
+            Ok(None) => Pooled::Starved,
+            Err(too_large) => {
+                let element = ctx.element();
+                let error = Error::element_failed(element, too_large);
+                ctx.post(BusMessage::Warning { element, error });
+                Pooled::Refused
+            }
+        }
+    }
+
+    fn push_stamped(ctx: &mut Ctx, mut buf: Buffer, stamp: Stamp, len: usize, side: &[u8]) {
+        buf.memory.set_len(len);
         buf.pts = Timestamp::from_nanos(stamp.pts_ns);
-        if let Some(d) = stamp.duration_ns {
-            buf.duration = Timestamp::from_nanos(d);
+        if let Some(duration_ns) = stamp.duration_ns {
+            buf.duration = Timestamp::from_nanos(duration_ns);
         }
         buf.flags = stamp.flags;
         attach_side(&mut buf.memory, side);
         ctx.out(stamp.pad).push(buf);
-        bytes.len()
     }
 
     fn emit_exact(ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], side: &[u8]) {
@@ -1662,14 +1681,7 @@ impl MkvDemux {
             return;
         };
         buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
-        buf.memory.set_len(bytes.len());
-        buf.pts = Timestamp::from_nanos(stamp.pts_ns);
-        if let Some(d) = stamp.duration_ns {
-            buf.duration = Timestamp::from_nanos(d);
-        }
-        buf.flags = stamp.flags;
-        attach_side(&mut buf.memory, side);
-        ctx.out(stamp.pad).push(buf);
+        Self::push_stamped(ctx, buf, stamp, bytes.len(), side);
     }
 
     fn send(&mut self, ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], how: Emit, side: &[u8]) {
@@ -1682,10 +1694,14 @@ impl MkvDemux {
             false => 0,
         };
         if off < bytes.len() {
-            let mut bytes = own_remainder(&mut self.park_free, &bytes[off..]);
-            bytes.extend_from_slice(side);
-            self.pending.push_back(Carry { stamp, bytes, off: 0, view: None, side: side.len() });
+            let parked = own_remainder(&mut self.park_free, &bytes[off..]);
+            self.park(stamp, parked, side);
         }
+    }
+
+    fn park(&mut self, stamp: Stamp, mut bytes: Vec<u8>, side: &[u8]) {
+        bytes.extend_from_slice(side);
+        self.pending.push_back(Carry { stamp, bytes, off: 0, view: None, side: side.len() });
     }
 
     fn send_view(&mut self, ctx: &mut Ctx, stamp: Stamp, view: Memory, how: Emit) {

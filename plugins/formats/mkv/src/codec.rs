@@ -531,26 +531,41 @@ impl Reframer {
             }
             Reframer::Nal { length_size } => length_size,
         };
-        let unit = |b: &[u8], at: usize| {
-            b.get(at..at + 4).map(|l| u32::from_be_bytes([l[0], l[1], l[2], l[3]]) as usize)
-        };
         // Checked whole before a byte changes, so a block that fails is left for the copy.
-        let mut at = 0usize;
-        while at < block.len() {
-            let Some(n) = unit(block, at).filter(|n| *length_size == 4 && *n > 0) else {
-                return false;
-            };
-            match (at + 4).checked_add(n) {
-                Some(end) if end <= block.len() => at = end,
-                _ => return false,
-            }
+        if !nal_lengths_fit(block, *length_size) {
+            return false;
         }
-        at = 0;
-        while let Some(n) = unit(block, at) {
-            block[at..at + 4].copy_from_slice(&START_CODE);
-            at += 4 + n;
-        }
+        start_codes_in_place(block);
         true
+    }
+}
+
+fn nal_length_at(block: &[u8], at: usize) -> Option<usize> {
+    block
+        .get(at..at + 4)
+        .map(|field| u32::from_be_bytes([field[0], field[1], field[2], field[3]]) as usize)
+}
+
+fn nal_lengths_fit(block: &[u8], length_size: usize) -> bool {
+    let mut at = 0usize;
+    while at < block.len() {
+        let Some(nal_len) = nal_length_at(block, at).filter(|len| length_size == 4 && *len > 0)
+        else {
+            return false;
+        };
+        match (at + 4).checked_add(nal_len) {
+            Some(end) if end <= block.len() => at = end,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn start_codes_in_place(block: &mut [u8]) {
+    let mut at = 0usize;
+    while let Some(nal_len) = nal_length_at(block, at) {
+        block[at..at + 4].copy_from_slice(&START_CODE);
+        at += 4 + nal_len;
     }
 }
 

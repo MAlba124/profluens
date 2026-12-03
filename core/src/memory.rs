@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 #[cfg(loom)]
@@ -1737,7 +1737,7 @@ impl Drop for Memory {
         let count = &r.counts[self.slot as usize];
         // The one view goes back with no atomic write, the push's release ordering our use.
         if count.load(Ordering::Acquire) == 1 || count.fetch_sub(1, Ordering::Release) == 1 {
-            fence(Ordering::Acquire);
+            let _ = count.load(Ordering::Acquire);
             release(region, self.slot);
         }
     }

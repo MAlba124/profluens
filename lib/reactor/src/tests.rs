@@ -1064,6 +1064,33 @@ fn a_file_op_waiting_to_go_out_is_not_idle() {
     }
 }
 
+/// An adopt of a number that names no open descriptor fails as EBADF, and the group goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_adopt_of_no_open_descriptor_fails_as_a_bad_fd() {
+    use std::os::fd::AsRawFd;
+
+    let fixture = test_dir().join(format!("pf-reactor-adopt-bad-{}.bin", std::process::id()));
+    std::fs::write(&fixture, b"adopted").expect("write fixture");
+    let bad_fd = IoResult::Err(crate::errno(rustix::io::Errno::BADF));
+    for &want in BACKENDS {
+        let mut reactor = OsReactor::on(want).expect("the backend");
+        let mut seen = Vec::new();
+        // Past any descriptor limit, so never open whatever other tests do.
+        for (op_id, number) in [(1, -1), (2, -7), (3, i32::MAX)] {
+            one(&mut reactor, op_id, Op::Adopt { fd: number, mode: OpenMode::Read }, None);
+            let result = wait(&mut reactor, &mut seen, op_id).result;
+            assert_eq!(result, bad_fd, "{want:?}: adopt of {number}");
+        }
+        let file = std::fs::File::open(&fixture).expect("open fixture");
+        let kept = Op::Adopt { fd: file.as_raw_fd(), mode: OpenMode::Read };
+        one(&mut reactor, 4, kept, None);
+        let result = wait(&mut reactor, &mut seen, 4).result;
+        assert!(matches!(result, IoResult::File { len: 7, .. }), "{want:?}: {result:?}");
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
 #[cfg(target_os = "linux")]
 fn socket_links(r: &OsReactor, in_flight: bool) -> Vec<(i32, std::path::PathBuf)> {
     use std::os::fd::AsRawFd;

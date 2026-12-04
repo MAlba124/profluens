@@ -222,10 +222,15 @@ pub(crate) fn btrfs_dev_path<'a>(
     std::ffi::CStr::from_bytes_until_nul(bytes).ok()
 }
 
-/// A descriptor of its own on the open file description `fd` names, no path resolved.
+/// A descriptor of its own on the open file description `fd` names, no path resolved. A number
+/// that names none fails as EBADF.
 pub(crate) fn dup(fd: RawFd) -> rustix::io::Result<OwnedFd> {
-    // SAFETY: the element that submitted `fd` keeps it open until its op completes, and the op
-    // completes within this submit.
+    if fd < 0 {
+        return Err(rustix::io::Errno::BADF);
+    }
+    // SAFETY: `fd` is not -1, checked above. The borrow lives for this one fcntl. The submitter
+    // vouches the number stays open until the adopt completes (`Io::adopt` is unsafe for it), and
+    // one that is closed anyway fails the fcntl with EBADF, touching no memory.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     rustix::io::fcntl_dupfd_cloexec(fd, 0)
 }

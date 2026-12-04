@@ -229,12 +229,16 @@ fn resync_step(b: &[u8], expect: &Expect, end: bool) -> Step {
 pub struct Reader {
     state: State,
     carry: Vec<u8>,
+    /// Read cursor into `carry`, the bytes before it are dropped once they outweigh the rest.
+    head: usize,
     need: usize,
     largest: u32,
-    /// File byte of `carry[0]`, or of the next input when nothing is carried.
+    /// File byte of `carry[head]`, or of the next input when nothing is carried.
     pos: u64,
     pub expect: Expect,
     pub stats: Stats,
+    /// Carried bytes moved down to drop the ones read, depends on how the input is cut.
+    pub moved: u64,
 }
 
 impl Default for Reader {
@@ -250,11 +254,13 @@ impl Reader {
         Reader {
             state: State::File,
             carry: Vec::new(),
+            head: 0,
             need: 0,
             largest: 0,
             pos: 0,
             expect: Expect::default(),
             stats: Stats::default(),
+            moved: 0,
         }
     }
 
@@ -263,49 +269,70 @@ impl Reader {
     }
 
     pub fn next_byte(&self) -> u64 {
-        self.pos + self.carry.len() as u64
+        self.pos + self.carried() as u64
     }
 
     /// Input resumes at file byte `at`, a resync unless that is the file's start.
     pub fn restart(&mut self, at: u64) {
-        self.carry.clear();
+        self.drop_carry();
         (self.need, self.pos) = (0, at);
         self.state = if at == 0 { State::File } else { State::Resync };
     }
 
     /// Input goes on from somewhere unknown, read on from the next tag a resync finds.
     pub fn resync(&mut self) {
-        self.carry.clear();
+        self.drop_carry();
         self.need = 0;
         self.state = State::Resync;
     }
 
+    fn carried(&self) -> usize {
+        self.carry.len() - self.head
+    }
+
+    fn drop_carry(&mut self) {
+        self.carry.clear();
+        self.head = 0;
+    }
+
+    /// Moves the unread bytes down once the read ones outweigh them, the bytes moved stay under
+    /// the bytes read.
+    fn compact(&mut self) {
+        if self.head > self.carried() {
+            self.carry.drain(..self.head);
+            self.head = 0;
+            self.moved += self.carry.len() as u64;
+        }
+    }
+
     pub fn push(&mut self, mut data: &[u8], sink: &mut impl FnMut(Tag<'_>)) {
         loop {
-            if self.carry.is_empty() {
+            if self.carried() == 0 {
+                self.drop_carry();
                 let used = self.run(data, false, sink);
                 self.carry.extend_from_slice(&data[used..]);
                 return;
             }
-            let want = self.need.saturating_sub(self.carry.len()).min(data.len());
+            let want = self.need.saturating_sub(self.carried()).min(data.len());
+            self.compact();
             self.carry.extend_from_slice(&data[..want]);
             data = &data[want..];
-            if self.carry.len() < self.need {
+            if self.carried() < self.need {
                 return;
             }
             let carry = std::mem::take(&mut self.carry);
-            let used = self.run(&carry, false, sink);
+            let used = self.run(&carry[self.head..], false, sink);
             self.carry = carry;
-            self.carry.drain(..used);
+            self.head += used;
         }
     }
 
     /// The end of input, what is carried is read as the file's last bytes.
     pub fn finish(&mut self, sink: &mut impl FnMut(Tag<'_>)) {
         let carry = std::mem::take(&mut self.carry);
-        self.run(&carry, true, sink);
+        self.run(&carry[self.head..], true, sink);
         self.carry = carry;
-        self.carry.clear();
+        self.drop_carry();
         self.need = 0;
     }
 

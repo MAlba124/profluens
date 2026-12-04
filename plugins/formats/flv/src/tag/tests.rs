@@ -134,6 +134,34 @@ fn a_cut_last_tag_is_dropped() {
 }
 
 #[test]
+fn headers_claiming_4_mib_move_the_carry_once_not_per_header() {
+    // Each copy claims 4 MiB, fails its back pointer and next header, resync lands on the next.
+    let junk = [0x08, 0x3F, 0xFF, 0xF0, 0, 0, 0, 0, 0, 0, 0, 0xAF];
+    let (f, at) = file();
+    let mut data = f[..13].to_vec();
+    let copies = (RESYNC_MAX as usize + (64 << 10)) / junk.len();
+    for _ in 0..copies {
+        data.extend_from_slice(&junk);
+    }
+    let start = data.len() as u64;
+    data.extend_from_slice(&f[13..]);
+    let mut reader = Reader::new();
+    let mut got = Vec::new();
+    let mut sink = |tag: Tag<'_>| got.push(tag.pos);
+    for piece in data.chunks(4096) {
+        reader.push(piece, &mut sink);
+    }
+    reader.finish(&mut sink);
+    assert!(reader.moved <= data.len() as u64, "moved {} of {}", reader.moved, data.len());
+    let real: Vec<u64> = at.iter().map(|pos| pos + start - 13).collect();
+    // The junk header one claimed size before at[2] chains onto it, swallowing at[0] and at[1].
+    let claimed = (TAG_HEADER + 0x3F_FFF0 + BACK) as u64;
+    assert!(got.contains(&(real[2] - claimed)));
+    let tail: Vec<u64> = got.iter().copied().filter(|pos| *pos >= start).collect();
+    assert_eq!(tail, real[2..]);
+}
+
+#[test]
 fn what_a_tag_body_starts_with_is_checked() {
     let e = Expect { audio: Some(10), video: Some(7) };
     assert!(e.fits(AUDIO, 0xAF) && !e.fits(AUDIO, 0x2F));

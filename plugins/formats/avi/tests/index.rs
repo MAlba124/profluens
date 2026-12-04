@@ -71,6 +71,11 @@ struct Film {
 const GOP: u32 = 25;
 
 fn film(secs: u32, preload: u64, tail: Tail) -> Film {
+    film_led(secs, preload, tail, 0)
+}
+
+/// A film whose `movi` opens with a `JUNK` of `lead` octets, its header counted.
+fn film_led(secs: u32, preload: u64, tail: Tail, lead: usize) -> Film {
     let (frames, audio) = (secs * 25, secs * 1_000 / 32);
     let mut avih = vec![0u8; 56];
     avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
@@ -104,7 +109,10 @@ fn film(secs: u32, preload: u64, tail: Tail) -> Film {
     order.sort();
     let head = [b"RIFF".to_vec(), 0u32.to_le_bytes().to_vec(), b"AVI ".to_vec(), hdrl].concat();
     let movi_data = head.len() as u64 + 12;
-    let mut movi = Vec::new();
+    let mut movi = match lead {
+        0 => Vec::new(),
+        _ => chunk(b"JUNK", &vec![0; lead - 8]),
+    };
     let mut chunks = Vec::new();
     for (_, stream, ordinal) in order {
         let at = movi_data + movi.len() as u64;
@@ -449,6 +457,125 @@ fn a_seek_restarts_at_the_audio_ahead_of_the_keyframe_with_exact_stamps() {
     assert_eq!((restart.stream, restart.ordinal), (1, 93));
     assert_eq!(audio.0, Some(93 * 32 * MS), "stamped as from the start");
     assert_eq!(&audio.2[..3], &[0xA0, 0, 93]);
+}
+
+/// The head an opener hands on, through the `movi` four-CC and no further.
+fn head_to_movi(data: &[u8]) -> &[u8] {
+    let movi = pf_avi::probe_header(data).unwrap().1.unwrap();
+    &data[..movi.movi_data_start as usize]
+}
+
+/// The film with its `idx1` offsets from the file's start, as some muxers write them.
+fn absolute(mut film: Film) -> Film {
+    let movi = pf_avi::probe_header(&film.data).unwrap().1.unwrap();
+    let at = movi.movi_end as usize;
+    assert_eq!(&film.data[at..at + 4], b"idx1");
+    let size = u32::from_le_bytes(film.data[at + 4..at + 8].try_into().unwrap()) as usize;
+    let base = movi.movi_data_start as u32 - 4;
+    for e in film.data[at + 8..at + 8 + size].as_chunks_mut::<16>().0 {
+        let off = u32::from_le_bytes(e[8..12].try_into().unwrap());
+        e[8..12].copy_from_slice(&(off + base).to_le_bytes());
+    }
+    film
+}
+
+/// The index the opener builds, `idx1` read through [`Idx1At`] behind a head ending at `movi`.
+fn opened(data: &[u8]) -> AviIndex {
+    let head = head_to_movi(data);
+    let movi = pf_avi::probe_header(head).unwrap().1.unwrap();
+    let len = data.len() as u64;
+    let mut read = Idx1At::new(movi.movi_end, len).with_odml(head);
+    let body = drive_slice_log(&mut read, data, &mut Vec::new()).unwrap();
+    AviIndex::build(head, body.as_ref(), Some(len)).unwrap()
+}
+
+/// The first video and audio rows behind a keyframe seek to 3.5 s.
+fn seek_behind(path: &str, head: &[u8], len: u64, shared: Option<Arc<AviIndex>>) -> (Row, Row) {
+    let mut p = pf_reactor::pipeline();
+    let src = p.add(FileSrc::new(path));
+    let mut demux = AviDemux::new(head.to_vec()).with_len(Some(len));
+    if let Some(index) = shared {
+        demux = demux.with_index(index);
+    }
+    let (demux, rows) = build(&mut p, src, demux, Duration::from_millis(4));
+    let (control, tap) = (p.control(), p.tap_handle());
+    let run = std::thread::spawn(move || p.run());
+    until("the index", || tap.index(demux).is_some_and(|index| index.complete));
+    until("the first frames", || rows.iter().all(|r| r.lock().unwrap().len() > 4));
+    let plan = control.seek(Timestamp(3_500 * MS), SeekMode::Keyframe).expect("a seek");
+    assert!(
+        matches!(plan, SeekPlan::Seek { key: Timestamp(k), .. } if k == 3_000 * MS),
+        "{plan:?}"
+    );
+    let first = |r: &Arc<Mutex<Vec<Row>>>| {
+        let rows = r.lock().unwrap();
+        let flush = rows.iter().rposition(|row| row.is_none())?;
+        rows.get(flush + 1).cloned().flatten()
+    };
+    until("both pads behind the seek", || rows.iter().all(|r| first(r).is_some()));
+    control.stop();
+    let _ = run.join().expect("the run thread");
+    (first(&rows[0]), first(&rows[1]))
+}
+
+/// The head lib/open hands on ends at `movi`, no chunk of it is known. An `idx1` of absolute
+/// offsets and one of movi-relative offsets seek to the same keyframe, the chunk's own place.
+#[test]
+fn absolute_and_relative_idx1_seek_alike_behind_a_head_ending_at_movi() {
+    let relative = film(8, 300, Tail::Idx1);
+    let want = keyframes(&relative);
+    let key = relative.chunks.iter().find(|c| c.stream == 0 && c.ordinal == 75).unwrap();
+    assert_eq!((want[3].time_ns, want[3].byte), (3_000 * MS, key.at));
+    assert_eq!(&relative.data[key.at as usize..][..4], b"00dc", "the chunk's own place");
+    let absolute = absolute(film(8, 300, Tail::Idx1));
+    // relative, its first chunk further into movi than the header is long
+    let deep = film_led(8, 300, Tail::Idx1, 1024);
+    let movi_data = pf_avi::probe_header(&deep.data).unwrap().1.unwrap().movi_data_start;
+    assert!(deep.chunks[0].at - (movi_data - 4) >= movi_data, "an absolute offset too");
+    let want_deep = keyframes(&deep);
+    assert_eq!(want_deep[3].byte, want[3].byte + 1024);
+    for (name, f) in [("relative", &relative), ("absolute", &absolute), ("deep", &deep)] {
+        let want = keyframes(f);
+        let index = Arc::new(opened(&f.data));
+        assert_eq!(index.scan.entries, want, "{name}, opened");
+        let head = head_to_movi(&f.data);
+        let path = write(&format!("base_{name}.avi"), &f.data);
+        let (_, published) = play(&path, head, f.len, false);
+        assert_eq!(published.entries, want, "{name}, the demuxer reading idx1 itself");
+        for shared in [None, Some(Arc::clone(&index))] {
+            let (video, audio) = seek_behind(&path, head, f.len, shared);
+            let (video, audio) = (video.unwrap(), audio.unwrap());
+            assert_eq!((video.0, &video.2[..3]), (Some(3_000 * MS), &[0xD0, 0, 75][..]), "{name}");
+            assert_eq!((audio.0, &audio.2[..3]), (Some(93 * 32 * MS), &[0xA0, 0, 93][..]));
+        }
+    }
+}
+
+/// An `idx1` whose first entry finds its chunk at neither base, and entries past `movi`. The
+/// index holds no byte outside the list.
+#[test]
+fn a_lying_idx1_indexes_no_byte_outside_movi() {
+    let mut f = absolute(film(8, 300, Tail::Idx1));
+    let movi = pf_avi::probe_header(&f.data).unwrap().1.unwrap();
+    let first = f.chunks[0].at as usize;
+    f.data[first..first + 4].copy_from_slice(b"XXXX");
+    let as_relative = (movi.movi_data_start - 4) as usize + first;
+    assert_ne!(&f.data[as_relative..as_relative + 4], b"01wb", "no chunk read relative either");
+    let idx1 = movi.movi_end as usize + 8;
+    let last_key = f.chunks.iter().rposition(|c| c.stream == 0 && c.key).unwrap();
+    for k in [last_key, f.chunks.len() - 1] {
+        f.data[idx1 + k * 16 + 8..][..4].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+    }
+    let index = opened(&f.data);
+    let want = keyframes(&f);
+    assert_eq!(index.scan.entries[..want.len() - 1], want[..want.len() - 1], "judged absolute");
+    let inside = movi.movi_data_start..movi.movi_end;
+    for e in &index.scan.entries {
+        assert!(inside.contains(&e.byte) && inside.contains(&e.restart), "{e:?}");
+    }
+    let path = write("lying.avi", &f.data);
+    let (_, published) = play(&path, head_to_movi(&f.data), f.len, false);
+    assert_eq!(published.entries, index.scan.entries, "the demuxer judges alike");
 }
 
 #[test]

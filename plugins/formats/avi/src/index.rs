@@ -63,7 +63,8 @@ pub struct Scan {
     slot: [u8; MAX_STREAMS],
     video: Option<usize>,
     movi_base: u64,
-    file_len: u64,
+    /// Where the chunks `idx1` names may end, see [`riff::movi_bound`].
+    end: u64,
     first_chunk: Option<u64>,
     relative: Option<bool>,
     clocks: Vec<u64>,
@@ -100,7 +101,7 @@ impl Scan {
     pub fn new(
         tracks: Vec<Track>,
         video: usize,
-        movi_data_start: u64,
+        movi: &MoviLocation,
         first_chunk: Option<u64>,
         file_len: Option<u64>,
     ) -> Scan {
@@ -116,8 +117,8 @@ impl Scan {
             clocks: tracks.iter().map(|t| t.start).collect(),
             tracks,
             slot,
-            movi_base: movi_data_start.saturating_sub(4),
-            file_len: file_len.unwrap_or(u64::MAX),
+            movi_base: movi.movi_data_start.saturating_sub(4),
+            end: riff::movi_bound(movi, file_len),
             first_chunk,
             relative: None,
             back: vec![0; n],
@@ -186,14 +187,33 @@ impl Scan {
         self.key_clocks.get(k * w..(k + 1) * w)
     }
 
+    /// The places of the chunk head of `first`, the first `idx1` entry, read movi-relative and
+    /// read absolute, when only the heads there tell which offsets `idx1` holds. Settled by them,
+    /// or by where the walk finds `movi`'s first chunk, before the entries are pushed.
+    pub fn places(&self, first: &Idx1Entry) -> Option<[u64; 2]> {
+        let places = riff::base_places(first.offset, self.movi_base, self.first_chunk, self.end);
+        places.filter(|_| self.relative.is_none())
+    }
+
+    /// Whether `idx1` offsets are movi-relative, once and before the first entry.
+    pub fn settle(&mut self, relative: bool) {
+        self.relative.get_or_insert(relative);
+    }
+
+    /// The base settled by where `movi`'s first chunk lies, absolute where that tells nothing.
+    pub fn settle_by(&mut self, first: &Idx1Entry, first_chunk: Option<u64>) {
+        let judged = riff::anchored(first.offset, self.movi_base, first_chunk, self.end);
+        self.settle(judged.unwrap_or(false));
+    }
+
     fn entry(&mut self, e: Idx1Entry) {
         self.read += 1;
         let relative = match self.relative {
             Some(relative) => relative,
             None => {
-                let relative =
-                    riff::anchored(e.offset, self.movi_base, self.first_chunk, self.file_len);
-                *self.relative.insert(relative)
+                // unread heads leave it absolute, see riff::offsets_relative
+                let judged = riff::anchored(e.offset, self.movi_base, self.first_chunk, self.end);
+                *self.relative.insert(judged.unwrap_or(false))
             }
         };
         let Some(place) = e
@@ -208,6 +228,9 @@ impl Scan {
             true => self.movi_base.saturating_add(e.offset as u64),
             false => e.offset as u64,
         };
+        if !riff::in_movi(byte, self.movi_base, self.end) {
+            return;
+        }
         self.chunk(place, byte, e.size, e.keyframe);
     }
 
@@ -391,7 +414,7 @@ pub(crate) fn scan_for(
         .zip(&tracks)
         .position(|(s, t)| s.kind == StreamKind::Video && t.clock.timed())?;
     let first = riff::first_chunk(prefix, movi.movi_data_start);
-    Some(Scan::new(tracks, video, movi.movi_data_start, first, len))
+    Some(Scan::new(tracks, video, movi, first, len))
 }
 
 /// The `idx1` entries of a file, read once and handed to each [`crate::AviDemux`] over it
@@ -418,6 +441,9 @@ impl AviIndex {
             }
         }
         let mut scan = scan_for(&avi, &movi, header, len)?;
+        if let Some(relative) = idx1.and_then(|i| i.relative) {
+            scan.settle(relative);
+        }
         scan.push(idx1.map_or(&[][..], |i| &i.body));
         let whole = idx1.is_some_and(|i| i.whole) && !riff::segmented(header, &movi, len);
         Some(AviIndex { scan, whole })

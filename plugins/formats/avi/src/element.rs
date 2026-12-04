@@ -299,6 +299,11 @@ pub struct AviDemux {
     feed: Option<Feed>,
     read: Idx1Read,
     scan: Option<Scan>,
+    /// None until the walk reaches `movi`, then its first chunk where the window held it, which
+    /// tells the base of `idx1` offsets when the bounds do not.
+    movi_first: Option<Option<u64>>,
+    /// The first `idx1` piece, held until the walk reaches `movi` when only that tells its base.
+    first_piece: Option<Buffer>,
     /// The index read once for the file, so this run reads no `idx1`.
     shared: Option<Arc<AviIndex>>,
     whole: bool,
@@ -341,6 +346,8 @@ impl AviDemux {
             feed: None,
             read: Idx1Read::Off,
             scan: None,
+            movi_first: None,
+            first_piece: None,
             shared: None,
             whole: false,
             segmented: false,
@@ -748,6 +755,8 @@ impl AviDemux {
         }
         let cut = (self.movi_data_start.saturating_sub(self.skipped)) as usize;
         let cut = cut.min(data.len());
+        let first = riff::first_chunk(&data[cut..], 0).map(|at| at + self.movi_data_start);
+        self.movi_first.get_or_insert(first);
         self.walker.push(&data[cut..]);
         self.skipped = end;
         self.in_movi = true;
@@ -771,7 +780,10 @@ impl AviDemux {
             Some(byte) if byte < self.movi_data_start => {
                 (self.in_movi, self.skipped) = (false, byte)
             }
-            _ => self.in_movi = true,
+            _ => {
+                self.in_movi = true;
+                self.movi_first.get_or_insert(None);
+            }
         }
     }
 
@@ -780,6 +792,7 @@ impl AviDemux {
             feed.restart(byte);
         }
         self.restart_at(Some(byte));
+        self.first_piece = None;
         if let Idx1Read::Asked { at, body, hops, .. } = self.read {
             self.read = Idx1Read::Want { at, body, hops };
         }
@@ -824,6 +837,34 @@ impl AviDemux {
         }
         if feed.aside(ctx, Self::IN, at, len, IDX1_TAG) {
             self.read = Idx1Read::Asked { at, len, body, hops };
+        }
+    }
+
+    /// An `idx1` piece, the first held while only where the walk finds the first chunk of `movi`
+    /// tells the base of its offsets.
+    fn aside_in(&mut self, ctx: &Ctx, buf: Buffer) {
+        if self.waits_for_movi(buf.memory.data()) {
+            self.first_piece = Some(buf);
+            return;
+        }
+        self.idx1_in(ctx, buf.memory.data());
+    }
+
+    fn waits_for_movi(&mut self, data: &[u8]) -> bool {
+        let (Idx1Read::Asked { body: None, .. }, Some(scan)) = (self.read, &mut self.scan) else {
+            return false;
+        };
+        let first = data.get(8..).and_then(<[u8]>::first_chunk).map(riff::idx1_entry);
+        let Some(first) = first.filter(|_| data.get(..4) == Some(b"idx1".as_slice())) else {
+            return false;
+        };
+        match (scan.places(&first), self.movi_first) {
+            (None, _) => false,
+            (Some(_), Some(at)) => {
+                scan.settle_by(&first, at);
+                false
+            }
+            (Some(_), None) => true,
         }
     }
 
@@ -872,6 +913,7 @@ impl AviDemux {
     }
 
     fn idx1_over(&mut self, ctx: &Ctx, whole: bool) {
+        self.first_piece = None;
         let whole = whole && !self.segmented;
         (self.read, self.whole) = (Idx1Read::Off, whole);
         if let Some(scan) = &self.scan {
@@ -907,8 +949,13 @@ impl AviDemux {
                     drop(buf);
                     held = held || !self.drain(ctx);
                 }
-                Fed::Aside { buf, .. } => self.idx1_in(ctx, buf.memory.data()),
+                Fed::Aside { buf, .. } => self.aside_in(ctx, buf),
             }
+        }
+        if self.movi_first.is_some()
+            && let Some(buf) = self.first_piece.take()
+        {
+            self.aside_in(ctx, buf);
         }
         self.ask_idx1(ctx, &mut feed);
         match held {
@@ -1042,6 +1089,7 @@ impl Element for AviDemux {
         let mut feed = Feed::new(WINDOW, depth);
         feed.set_end(self.file_len);
         self.feed = Some(feed);
+        (self.movi_first, self.first_piece) = (None, None);
         if let Idx1Read::Asked { at, body, hops, .. } = self.read {
             self.read = Idx1Read::Want { at, body, hops };
         }

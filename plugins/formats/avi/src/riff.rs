@@ -670,31 +670,86 @@ impl Idx1 {
     }
 }
 
-/// Whether `idx1` offsets are movi-relative, judged from the `first` entry's raw offset.
-pub fn offsets_relative(first: u32, movi_base: u64, file_len: u64) -> bool {
-    let as_abs = first as u64;
-    let as_rel = movi_base.saturating_add(first as u64);
-    if as_abs >= file_len {
-        return true;
+/// Where the chunks `idx1` names may lie, the `movi` list's data from `movi_base` + 4 up to its
+/// end, or the file's end for a list of no size.
+pub fn movi_bound(movi: &MoviLocation, len: Option<u64>) -> u64 {
+    let len = len.unwrap_or(u64::MAX);
+    match movi.movi_end > movi.movi_data_start {
+        true => movi.movi_end.min(len),
+        false => len,
     }
-    if as_abs < movi_base {
-        return true;
-    }
-    as_rel < file_len
 }
 
-/// Whether `idx1` offsets are movi-relative, judged by where the `first` entry lands.
-pub fn anchored(first: u32, movi_base: u64, first_chunk: Option<u64>, file_len: u64) -> bool {
+/// A chunk head of 8 octets at `byte` lies in the `movi` data from `movi_base` + 4 to `end`.
+pub fn in_movi(byte: u64, movi_base: u64, end: u64) -> bool {
+    byte >= movi_base.saturating_add(4) && byte.saturating_add(8) <= end
+}
+
+/// Whether `idx1` offsets are movi-relative from the `first` entry's raw offset, where one
+/// reading puts its chunk outside `movi` and the other inside. None when both lie inside, an
+/// absolute offset past the four-CC is also a relative one of a chunk that far in.
+pub fn relative_by_bounds(first: u32, movi_base: u64, end: u64) -> Option<bool> {
+    let relative = in_movi(movi_base.saturating_add(u64::from(first)), movi_base, end);
+    match (relative, in_movi(u64::from(first), movi_base, end)) {
+        (true, true) => None,
+        (false, true) => Some(false),
+        (_, false) => Some(true),
+    }
+}
+
+/// Whether `idx1` offsets are movi-relative where no chunk head was read. With both readings
+/// inside `movi` they are absolute, a relative first chunk lies a few octets past the four-CC,
+/// never as far in as the whole header before it.
+pub fn offsets_relative(first: u32, movi_base: u64, end: u64) -> bool {
+    relative_by_bounds(first, movi_base, end).unwrap_or(false)
+}
+
+/// Whether `idx1` offsets are movi-relative, by the bounds or by the `first_chunk` of `movi`
+/// the header bytes reach. None when only the chunk heads at both readings tell.
+pub fn anchored(first: u32, movi_base: u64, first_chunk: Option<u64>, end: u64) -> Option<bool> {
     if let Some(at) = first_chunk {
         let hits = |byte: u64| byte == at || byte == at.saturating_add(12);
         if hits(movi_base.saturating_add(first as u64)) {
-            return true;
+            return Some(true);
         }
         if hits(first as u64) {
-            return false;
+            return Some(false);
         }
     }
-    offsets_relative(first, movi_base, file_len)
+    relative_by_bounds(first, movi_base, end)
+}
+
+/// The places of the first entry's chunk head read movi-relative and read absolute, when
+/// [`anchored`] leaves only those heads to tell.
+pub fn base_places(
+    first: u32,
+    movi_base: u64,
+    first_chunk: Option<u64>,
+    end: u64,
+) -> Option<[u64; 2]> {
+    let relative = movi_base.saturating_add(u64::from(first));
+    anchored(first, movi_base, first_chunk, end).is_none().then_some([relative, u64::from(first)])
+}
+
+/// Octets read at each reading of the first entry, a `LIST rec ` head with its type.
+pub const BASE_PROBE: usize = 12;
+
+/// `head`, read at one reading of the `first` entry, is that entry's chunk head, its id and
+/// size, or the `LIST` of a `rec ` entry.
+pub fn heads_entry(first: &Idx1Entry, head: &[u8]) -> bool {
+    let field = |from: usize| head.get(from..from + 4);
+    let size = first.size.to_le_bytes();
+    match &first.ckid {
+        b"rec " => field(0) == Some(b"LIST".as_slice()) && field(8) == Some(b"rec ".as_slice()),
+        id => field(0) == Some(id.as_slice()) && field(4) == Some(size.as_slice()),
+    }
+}
+
+/// Whether `idx1` offsets are movi-relative by the chunk heads at both readings of the first
+/// entry. Relative only where that reading alone holds its head, else absolute as
+/// [`offsets_relative`] judges.
+pub fn relative_by_heads(relative: bool, absolute: bool) -> bool {
+    relative && !absolute
 }
 
 /// Absolute offset of the first `movi` chunk in `prefix`, past any `JUNK`.

@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::element::{IDX1_PIECE, MAX_HOPS, MAX_IDX1};
-use crate::riff::{self, IX_HEAD, IxAt};
+use crate::riff::{self, BASE_PROBE, IDX1_ENTRY, IX_HEAD, IxAt, MoviLocation};
 
 /// The entries of an `idx1` chunk as [`Idx1At`] reads them, or the OpenDML standard indexes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,19 +15,22 @@ pub struct Idx1Body {
     /// The OpenDML standard index chunks, each whole from its header, one after another. Empty
     /// when `idx1` was read instead.
     pub ix: Vec<u8>,
+    /// Whether the `idx1` offsets are movi-relative, where the chunk heads at the first entry's
+    /// two readings were read to tell.
+    pub relative: Option<bool>,
 }
 
 impl Idx1Body {
     // An empty Vec allocates nothing.
     #[allow(clippy::disallowed_methods)]
     fn of_idx1(body: Vec<u8>, whole: bool) -> Self {
-        Idx1Body { body, whole, ix: Vec::new() }
+        Idx1Body { body, whole, ix: Vec::new(), relative: None }
     }
 
     // An empty Vec allocates nothing.
     #[allow(clippy::disallowed_methods)]
     fn of_ix(ix: Vec<u8>) -> Self {
-        Idx1Body { body: Vec::new(), whole: true, ix }
+        Idx1Body { body: Vec::new(), whole: true, ix, relative: None }
     }
 }
 
@@ -51,6 +54,13 @@ enum Idx1State {
         k: usize,
         held: usize,
     },
+    /// The `len` octets at the reading numbered `reading` of the first entry, `hit` whether the
+    /// first held its chunk head.
+    Probe {
+        reading: usize,
+        hit: bool,
+        len: usize,
+    },
 }
 
 /// The `idx1` chunk behind the `movi` list ending at `movi_end` in a file of `len` bytes, the
@@ -67,6 +77,11 @@ pub struct Idx1At {
     /// The standard index chunks the super indexes name, and those read so far.
     ix: Vec<IxAt>,
     ix_read: Vec<u8>,
+    movi: Option<MoviLocation>,
+    /// The body read while the first entry's readings are probed, and the two places.
+    held: Idx1Body,
+    places: [u64; 2],
+    probe: [u8; BASE_PROBE],
 }
 
 impl Idx1At {
@@ -81,19 +96,65 @@ impl Idx1At {
             got: 0,
             ix: Vec::new(),
             ix_read: Vec::new(),
+            movi: None,
+            held: Idx1Body::default(),
+            places: [0; 2],
+            probe: [0; BASE_PROBE],
         }
     }
 
     /// Reads the standard indexes the OpenDML super indexes in `head`, the file's header
     /// through `movi`, name, all of them instead of `idx1`, which covers the first RIFF only.
-    /// `idx1` when one cannot be read.
+    /// `idx1` when one cannot be read. Where `movi` starts tells the base of `idx1` offsets,
+    /// the chunk heads at the first entry's two readings are read when the bounds do not.
     // Cold path, once per open.
     #[allow(clippy::disallowed_methods)]
     pub fn with_odml(mut self, head: &[u8]) -> Self {
-        if let Ok((h, _)) = riff::probe_header(head) {
+        if let Ok((h, movi)) = riff::probe_header(head) {
             self.ix = h.streams.iter().flat_map(|s| s.super_index.iter().copied()).collect();
+            self.movi = movi;
         }
         self
+    }
+
+    /// The `idx1` body read, its base probed first when only the chunk heads tell it.
+    fn judge(&mut self, body: Vec<u8>, whole: bool) -> Step<Option<Idx1Body>> {
+        let first = body.first_chunk::<IDX1_ENTRY>().map(riff::idx1_entry);
+        let places = self.movi.zip(first).and_then(|(movi, first)| {
+            let base = movi.movi_data_start.saturating_sub(4);
+            riff::base_places(first.offset, base, None, riff::movi_bound(&movi, Some(self.len)))
+        });
+        self.held = Idx1Body::of_idx1(body, whole);
+        match places {
+            Some(places) => {
+                self.places = places;
+                self.probe_at(0, false)
+            }
+            None => {
+                let body = std::mem::take(&mut self.held);
+                self.done(Some(body))
+            }
+        }
+    }
+
+    fn probe_at(&mut self, reading: usize, hit: bool) -> Step<Option<Idx1Body>> {
+        let at = self.places[reading];
+        let len = self.len.saturating_sub(at).min(BASE_PROBE as u64) as usize;
+        self.got = 0;
+        self.state = Idx1State::Probe { reading, hit, len };
+        Step::Need(Need { at, len })
+    }
+
+    fn probed(&mut self, reading: usize, hit: bool, len: usize) -> Step<Option<Idx1Body>> {
+        let first = self.held.body.first_chunk::<IDX1_ENTRY>().map(riff::idx1_entry);
+        let here =
+            first.is_some_and(|entry| riff::heads_entry(&entry, &self.probe[..self.got.min(len)]));
+        if reading == 0 {
+            return self.probe_at(1, here);
+        }
+        let mut body = std::mem::take(&mut self.held);
+        body.relative = Some(riff::relative_by_heads(hit, here));
+        self.done(Some(body))
     }
 
     fn ix_at(&mut self, k: usize, held: usize) -> Step<Option<Idx1Body>> {
@@ -195,8 +256,7 @@ impl Idx1At {
             self.buf.drain(..from);
             if held == want {
                 let body = std::mem::take(&mut self.buf);
-                let whole = end == declared;
-                return self.done(Some(Idx1Body::of_idx1(body, whole)));
+                return self.judge(body, end == declared);
             }
             self.buf.resize(want, 0);
             self.state = Idx1State::Body { held, want, whole: end == declared };
@@ -221,15 +281,17 @@ impl Fetch for Idx1At {
                 self.buf.truncate(held + self.got);
                 let body = std::mem::take(&mut self.buf);
                 let whole = whole && held + self.got == want;
-                self.done(Some(Idx1Body::of_idx1(body, whole)))
+                self.judge(body, whole)
             }
             Idx1State::Ix { k, held } => self.ix_in(k, held),
+            Idx1State::Probe { reading, hit, len } => self.probed(reading, hit, len),
         })
     }
 
     fn buf(&mut self) -> &mut [u8] {
         match self.state {
             Idx1State::Body { held, .. } | Idx1State::Ix { held, .. } => &mut self.buf[held..],
+            Idx1State::Probe { len, .. } => &mut self.probe[..len],
             _ => &mut self.buf,
         }
     }
@@ -283,7 +345,7 @@ mod tests {
         let body = entries(10);
         let f = file(&[chunk(b"idx1", &body)]);
         let (got, log) = read(&f);
-        assert_eq!(got, Some(Idx1Body { body, whole: true, ix: Vec::new() }));
+        assert_eq!(got, Some(Idx1Body { body, whole: true, ix: Vec::new(), relative: None }));
         assert_eq!(log, [need(MOVI_END, f.len() - MOVI_END)]);
     }
 
@@ -292,7 +354,10 @@ mod tests {
         let body = entries(10_000);
         let f = file(&[chunk(b"idx1", &body)]);
         let (got, log) = read(&f);
-        assert_eq!(got, Some(Idx1Body { body: body.clone(), whole: true, ix: Vec::new() }));
+        assert_eq!(
+            got,
+            Some(Idx1Body { body: body.clone(), whole: true, ix: Vec::new(), relative: None })
+        );
         let piece = IDX1_PIECE as usize;
         assert_eq!(log, [need(MOVI_END, piece), need(MOVI_END + piece, body.len() + 8 - piece)]);
         assert_eq!((body.len() + 8).div_ceil(piece), 3, "the demuxer reads it in 3");
@@ -336,7 +401,12 @@ mod tests {
         let (got, _) = read(&f);
         assert_eq!(
             got,
-            Some(Idx1Body { body: body[..body.len() - 20].to_vec(), whole: false, ix: Vec::new() })
+            Some(Idx1Body {
+                body: body[..body.len() - 20].to_vec(),
+                whole: false,
+                ix: Vec::new(),
+                relative: None
+            })
         );
         let mut long = file(&[chunk(b"idx1", &entries(10_000))]);
         long.truncate(long.len() - 5);

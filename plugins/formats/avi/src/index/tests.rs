@@ -6,6 +6,9 @@ use super::*;
 const MS: u64 = 1_000_000;
 const MOVI_DATA: u64 = 2_048;
 const BASE: u64 = MOVI_DATA - 4;
+/// A `movi` of no stated size, its chunks bound by the file's length.
+const MOVI: MoviLocation =
+    MoviLocation { movi_data_start: MOVI_DATA, movi_chunk_start: MOVI_DATA - 12, movi_end: 0 };
 const FPS25: Clock = Clock { scale: 1, rate: 25 };
 const AC3: Clock = Clock { scale: 1_536, rate: 48_000 };
 
@@ -17,7 +20,7 @@ fn tracks() -> Vec<Track> {
 }
 
 fn scan(file_len: u64) -> Scan {
-    Scan::new(tracks(), 0, MOVI_DATA, Some(MOVI_DATA), Some(file_len))
+    Scan::new(tracks(), 0, &MOVI, Some(MOVI_DATA), Some(file_len))
 }
 
 fn body(rows: &[(&[u8; 4], u32, u32, u32)]) -> Vec<u8> {
@@ -66,12 +69,48 @@ fn absolute_offsets_are_taken_as_they_are() {
 fn without_the_first_chunk_the_file_length_judges() {
     let rows: Vec<_> =
         lagging().into_iter().map(|(id, f, off, size)| (id, f, off + BASE as u32, size)).collect();
-    let mut s = Scan::new(tracks(), 0, MOVI_DATA, None, Some(BASE + 600));
+    let mut s = Scan::new(tracks(), 0, &MOVI, None, Some(BASE + 600));
     s.push(&body(&rows));
     assert_eq!(s.entries[1].byte, BASE + 336);
-    let mut s = Scan::new(tracks(), 0, MOVI_DATA, None, Some(100_000));
+    let mut s = Scan::new(tracks(), 0, &MOVI, None, Some(100_000));
     s.push(&body(&lagging()));
     assert_eq!(s.entries[1].byte, BASE + 336);
+}
+
+#[test]
+fn with_both_readings_inside_movi_the_heads_there_tell() {
+    let shifted = |by: u64| -> Vec<_> {
+        let rows = lagging().into_iter();
+        rows.map(|(id, f, off, size)| (id, f, off + by as u32, size)).collect()
+    };
+    let absolute = body(&shifted(BASE));
+    let first = riff::idx1_entry(absolute.first_chunk().unwrap());
+    let s = Scan::new(tracks(), 0, &MOVI, None, Some(100_000));
+    assert_eq!(s.places(&first), Some([BASE + BASE + 4, BASE + 4]));
+    let mut unread = Scan::new(tracks(), 0, &MOVI, None, Some(100_000));
+    unread.push(&absolute);
+    assert_eq!(unread.entries[1].byte, BASE + 336, "absolute unless a head says otherwise");
+    let header = Scan::new(tracks(), 0, &MOVI, Some(MOVI_DATA), Some(100_000));
+    assert_eq!(header.places(&first), None, "the header reaches the first chunk");
+    // a relative index whose first chunk lies past a JUNK as long as the header
+    let mut deep = Scan::new(tracks(), 0, &MOVI, None, Some(100_000));
+    deep.settle(true);
+    deep.push(&body(&shifted(MOVI_DATA)));
+    assert_eq!(deep.entries[1].byte, MOVI_DATA + BASE + 336);
+    assert_eq!(deep.places(&first), None, "settled");
+}
+
+#[test]
+fn entries_outside_movi_are_not_indexed() {
+    let mut rows = lagging();
+    rows[4].2 = 100_000;
+    let sized = MoviLocation { movi_end: BASE + 444 + 8, ..MOVI };
+    let mut s = Scan::new(tracks(), 0, &sized, Some(MOVI_DATA), Some(100_000));
+    s.push(&body(&rows));
+    assert_eq!((s.read, &s.entries[..]), (6, &[IndexEntry::key(0, BASE + 4)][..]));
+    let mut s = Scan::new(tracks(), 0, &sized, Some(MOVI_DATA), Some(BASE + 340));
+    s.push(&body(&lagging()));
+    assert_eq!(s.entries.len(), 1, "the file ends before the second keyframe's head");
 }
 
 #[test]
@@ -187,7 +226,7 @@ fn the_clocks_start_at_each_streams_start() {
     let mut tracks = tracks();
     tracks[0].start = 5;
     tracks[1].start = 2;
-    let mut s = Scan::new(tracks, 0, MOVI_DATA, Some(MOVI_DATA), Some(100_000));
+    let mut s = Scan::new(tracks, 0, &MOVI, Some(MOVI_DATA), Some(100_000));
     s.push(&body(&lagging()));
     assert_eq!(s.entries[0], IndexEntry::key(200 * MS, BASE + 4));
     assert_eq!(s.clocks_at(BASE + 336), Some(&[7, 4][..]));
@@ -203,7 +242,7 @@ fn key_times_do_not_drift() {
     let mut rows: Vec<(&[u8; 4], u32, u32, u32)> =
         (0..frames).map(|n| (b"00dc", 0, 4 + n * 18, 10)).collect();
     rows.push((b"00dc", K, 4 + frames * 18, 10));
-    let mut s = Scan::new(t, 0, MOVI_DATA, Some(MOVI_DATA), Some(1 << 30));
+    let mut s = Scan::new(t, 0, &MOVI, Some(MOVI_DATA), Some(1 << 30));
     s.push(&body(&rows));
     assert_eq!(s.entries.last().map(|e| e.time_ns), Some(3_599_996_400_000));
 }
@@ -258,7 +297,7 @@ fn an_uncoverable_stream_costs_each_keyframe_a_bounded_look() {
     let mut rows: Vec<(&[u8; 4], u32, u32, u32)> =
         (0..RING as u32).map(|n| (b"19wb", 0, 4 + n * 18, 10)).collect();
     rows.extend((0..keys).map(|n| (b"00dc", K, 4 + (RING as u32 + n) * 18, 10)));
-    let mut s = Scan::new(tracks, 0, MOVI_DATA, Some(MOVI_DATA), Some(1 << 30));
+    let mut s = Scan::new(tracks, 0, &MOVI, Some(MOVI_DATA), Some(1 << 30));
     s.push(&body(&rows));
     assert_eq!((s.entries.len(), s.cut), (keys as usize, keys));
     let bound = s.read + 2 * u64::from(keys) * s.tracks.len() as u64;
@@ -276,7 +315,7 @@ fn many_streams_keep_the_stored_clocks_within_the_budget() {
     let keys = 3 * (CLOCK_WORDS / width) as u32;
     let rows: Vec<(&[u8; 4], u32, u32, u32)> =
         (0..keys).map(|n| (b"00dc", K, 4 + n * 18, 10)).collect();
-    let mut s = Scan::new(tracks, 0, MOVI_DATA, Some(MOVI_DATA), Some(1 << 30));
+    let mut s = Scan::new(tracks, 0, &MOVI, Some(MOVI_DATA), Some(1 << 30));
     s.push(&body(&rows));
     assert!(s.key_clocks.len() <= CLOCK_WORDS, "{} key clocks", s.key_clocks.len());
     assert!(s.mark_clocks.len() <= CLOCK_WORDS, "{} mark clocks", s.mark_clocks.len());
@@ -400,7 +439,7 @@ fn the_walk_lands_where_a_walk_over_the_whole_ring_does() {
             })
             .collect();
         let want = walked(&tracks, &chunks);
-        let mut s = Scan::new(tracks.clone(), 0, MOVI_DATA, Some(MOVI_DATA), Some(1 << 40));
+        let mut s = Scan::new(tracks.clone(), 0, &MOVI, Some(MOVI_DATA), Some(1 << 40));
         for &(place, at, size, keyframe) in &chunks {
             s.chunk(place, at, size, keyframe);
         }

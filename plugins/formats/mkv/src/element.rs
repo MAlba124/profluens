@@ -29,6 +29,7 @@ use crate::error::{DemuxError, MkvError, MuxError};
 use crate::extras::{Extras, MkvExtras, parse_attachments, parse_chapters};
 use crate::false_keys::{FalseCues, near};
 use crate::index::{CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of, placed, up_at};
+use crate::mux_multi::HeldPools;
 use crate::parsed::Parsed;
 use crate::pull::{Need, Plan, Planned, Room, Span, State, Step, Walk, Window};
 use crate::reader::{Frame, MatroskaReader, PTS_NONE, Track, cues_typical, seek_head_pos};
@@ -624,6 +625,17 @@ impl Element for MkvMux {
 
             if !self.drain_out(ctx) {
                 return Ok(Flow::Ok); // pool dry mid-drain, stop consuming input
+            }
+        }
+        // The open Cluster keeps its frames' slots, a short pool gets them now.
+        if let Some(writer) = self.writer.as_mut() {
+            let mut held = HeldPools::default();
+            for memory in writer.held() {
+                held.add(memory);
+            }
+            if held.short() {
+                writer.cut_cluster_scatter(&mut self.out);
+                self.drain_out(ctx);
             }
         }
         Ok(Flow::Ok)

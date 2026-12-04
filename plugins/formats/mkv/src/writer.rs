@@ -608,6 +608,18 @@ impl MatroskaWriter {
         Ok(())
     }
 
+    /// The frames of the open Cluster, whose slots the writer holds until it closes.
+    pub fn held(&self) -> impl Iterator<Item = &Memory> {
+        self.cluster.iter().flat_map(|cluster| cluster.pieces.iter().map(|(_, memory)| memory))
+    }
+
+    /// Closes the open Cluster now, so its frames go out and the next one opens another.
+    pub fn cut_cluster_scatter(&mut self, out: &mut MuxOut) {
+        if self.cluster.is_some() {
+            self.spare = self.close_cluster_scatter(out);
+        }
+    }
+
     pub fn write_header_scatter(&mut self, out: &mut MuxOut) -> Result<(), WriteError> {
         let stream_at = out.emitted();
         let mut local_start = 0u64;

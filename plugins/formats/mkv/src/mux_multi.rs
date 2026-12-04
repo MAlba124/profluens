@@ -16,6 +16,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, FixedFormat, OfferDesc, 
 use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
+use profluens_core::memory::{Memory, PoolId};
 use profluens_core::time::Timestamp;
 
 use crate::config::{ParamSets, SampleError};
@@ -39,6 +40,50 @@ pub const STALL_NS: u64 = 1_000_000_000;
 /// muxer holds may be what its upstream waits on.
 pub const HELD_BUFS: usize = 48;
 pub const HELD_BYTES: usize = 4 << 20;
+
+/// Free slots of a pool of `cap` at or below which a mux writes what it holds, a quarter and at
+/// least one. What it holds keeps its slots, so a pool smaller than its wait would send no more.
+pub const fn short_free(cap: u64) -> u64 {
+    if cap / 4 > 1 { cap / 4 } else { 1 }
+}
+
+/// Distinct pools a mux tells apart in one pass, a pool past them is not looked at.
+const POOLS_MAX: usize = MAX_TRACKS + 1;
+
+/// The pools a mux holds slots of this pass, how many of each and one buffer to read it by.
+#[derive(Default)]
+pub(crate) struct HeldPools<'a> {
+    pools: [Option<(PoolId, usize, &'a Memory)>; POOLS_MAX],
+}
+
+impl<'a> HeldPools<'a> {
+    /// Counts a held slot of the pool `memory` came from.
+    pub(crate) fn add(&mut self, memory: &'a Memory) {
+        let Some(pool) = memory.pool_id() else { return };
+        for entry in &mut self.pools {
+            match entry {
+                Some((id, held, _)) if *id == pool => *held += 1,
+                Some(_) => continue,
+                None => *entry = Some((pool, 1, memory)),
+            }
+            return;
+        }
+    }
+
+    /// Whether a held pool has at most [`short_free`] slots free while the mux holds half of it
+    /// or more, read live once per pool. What is held keeps its slots, and the element that
+    /// fills the pool may keep slots the mux never sees, so the mux lets go while some are still
+    /// free. Slots out elsewhere, a sink's writes or a tee's other branch, come back alone. At
+    /// the default 64 slots a pushed demuxer's second of AAC makes the pool short near 32 held,
+    /// where the 48 bound waited on, so that file is written earlier with the same frames.
+    pub(crate) fn short(&self) -> bool {
+        self.pools.iter().flatten().any(|(_, held, memory)| {
+            memory.pool_in_use().is_some_and(|(out, cap)| {
+                *held as u64 >= cap / 2 && cap.saturating_sub(out) <= short_free(cap)
+            })
+        })
+    }
+}
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 
@@ -466,10 +511,24 @@ impl MkvMuxN {
         self.writer = Some(writer);
     }
 
+    /// Whether a pool the mux holds of, in its lanes or its open Cluster, runs short. Each frame
+    /// counts by its own pool, an Annex B copy beside frames rewritten in place hides no slot.
+    /// Before the header nothing can be written, so nothing is looked at.
+    fn short(&self) -> bool {
+        let Some(writer) = &self.writer else { return false };
+        let mut held = HeldPools::default();
+        let queued =
+            self.lanes.iter().flat_map(|lane| lane.queue.iter().map(|(_, buf)| &buf.memory));
+        for memory in queued.chain(writer.held()) {
+            held.add(memory);
+        }
+        held.short()
+    }
+
     /// Feed queued frames to the writer in global timestamp order, ties to the earliest lane. An
     /// open pad with an empty queue may still deliver an earlier pts, so the merge waits for
-    /// it.
-    fn merge(&mut self, ctx: &mut Ctx, at_eos: bool) {
+    /// it, unless `short` says what is held starves the pools it came from.
+    fn merge(&mut self, ctx: &mut Ctx, at_eos: bool, short: bool) {
         if self.writer.is_none() {
             return; // header pending, frames stay queued, bounded by `accept`
         }
@@ -488,7 +547,7 @@ impl MkvMuxN {
             let pressed = self.held_bufs >= HELD_BUFS || self.held_bytes >= HELD_BYTES;
             // `None` waits for no pad. A `u64::MAX` sentinel would hold everything until the end.
             let mut floor: Option<u64> = None;
-            if !at_eos {
+            if !at_eos && !short {
                 for lane in
                     self.lanes.iter().filter(|l| l.queue.is_empty() && !ctx.is_pad_closed(l.pad))
                 {
@@ -527,6 +586,16 @@ impl MkvMuxN {
         }
     }
 
+    /// The merge of a pass. A short pool gets what is held now, queued or in the open Cluster.
+    fn merge_pass(&mut self, ctx: &mut Ctx) {
+        let short = self.short();
+        self.merge(ctx, false, short);
+        if short && let Some(writer) = self.writer.as_mut() {
+            writer.cut_cluster_scatter(&mut self.out);
+            self.drain_out(ctx);
+        }
+    }
+
     fn finish_stream(&mut self, ctx: &mut Ctx) {
         self.done = true;
         // A second call must not rebuild the taken writer and emit a second header.
@@ -541,7 +610,7 @@ impl MkvMuxN {
             }
             self.build_writer(); // from the Ready lanes only (no-op when none)
         }
-        self.merge(ctx, true);
+        self.merge(ctx, true, false);
         let (seek, duration) = match self.writer.take() {
             Some(mut writer) => {
                 let duration = writer.duration_patch(self.end_ns);
@@ -835,7 +904,7 @@ impl Element for MkvMuxN {
         if !was && self.header_done {
             log!(&*ctx, Level::Info, "header", tracks = self.lanes.len());
         }
-        self.merge(ctx, false);
+        self.merge_pass(ctx);
         self.wake_at_stall(ctx, now);
         Ok(Flow::Ok)
     }
@@ -877,6 +946,105 @@ mod tests {
     use crate::element::annexb_tests::{
         H264, IDR, P_REFUSED, P_SLICE, PPS, SPS, buffer, ctx_of, length_prefixed, unit,
     };
+    use profluens_core::memory::Pool;
+
+    /// `lanes` AAC lanes past their header.
+    fn aac_lanes(lanes: u32) -> (MkvMuxN, Ctx) {
+        let mut ctx = ctx_of(lanes);
+        let mut mux = MkvMuxN::new();
+        mux.start(&mut ctx).unwrap();
+        for lane in mux.lanes.iter_mut() {
+            let config = TrackConfig::audio(lane.track, "A_AAC", vec![0x11, 0x90], 48_000.0, 2, 0);
+            MkvMuxN::lane_ready(lane, config);
+        }
+        mux.maybe_write_header(&mut ctx);
+        assert!(mux.header_done);
+        (mux, ctx)
+    }
+
+    /// 21 ms frames `from..to` from `upstream` on lane 0, the merge of a pass after each. Lane 1,
+    /// open and empty, is waited for.
+    fn frames_upto(mux: &mut MkvMuxN, ctx: &mut Ctx, upstream: &Pool, from: u64, to: u64) {
+        for index in from..to {
+            feed(mux, ctx, upstream.try_acquire().unwrap(), index);
+            mux.merge_pass(ctx);
+        }
+    }
+
+    /// Frame `index` of lane 0 in `memory`, with no pass after it.
+    fn feed(mux: &mut MkvMuxN, ctx: &mut Ctx, mut memory: Memory, index: u64) {
+        memory.as_mut_full()[..3].copy_from_slice(&[0x21, index as u8, 0x5A]);
+        memory.set_len(3);
+        let mut buf = ctx.buffer_of(memory);
+        buf.pts = Timestamp::from_nanos(index * 1024 * 1_000_000_000 / 48_000);
+        mux.accept(ctx, 0, buf).unwrap();
+    }
+
+    /// An Annex B lane copies a frame with a 3 byte start code and rewrites one with only 4 byte
+    /// codes in place. A copy as the newest frame, on the heap or in the mux's own pool, hides
+    /// none of the frames before it that hold the upstream pool short.
+    #[test]
+    fn a_copied_newest_frame_hides_no_upstream_slot() {
+        const SLOTS: u32 = 16;
+        let upstream = Pool::bounded(4096, SLOTS);
+        for (copy_len, pooled) in [(64 << 10, false), (2048, true)] {
+            let (mut mux, mut ctx) = aac_lanes(2);
+            for index in 0..12 {
+                feed(&mut mux, &mut ctx, upstream.try_acquire().unwrap(), index);
+            }
+            assert_eq!(upstream.free_slots(), 4, "at the short mark");
+            let copy = ctx.alloc_exact(copy_len).unwrap().memory;
+            assert_eq!(copy.pool_id().is_some(), pooled, "a copy of {copy_len} bytes");
+            feed(&mut mux, &mut ctx, copy, 12);
+            mux.merge_pass(&mut ctx);
+            assert_eq!(mux.held_bufs, 0, "{copy_len} byte copy: the 12 upstream frames count");
+            assert_eq!(upstream.free_slots(), SLOTS);
+        }
+    }
+
+    fn in_cluster(mux: &MkvMuxN) -> usize {
+        mux.writer.as_ref().map_or(0, |writer| writer.held().count())
+    }
+
+    #[test]
+    fn a_short_upstream_pool_ends_the_wait_and_the_cluster() {
+        const SLOTS: u32 = 16;
+        assert_eq!(short_free(u64::from(SLOTS)), 4);
+        assert_eq!((short_free(0), short_free(1), short_free(7), short_free(8)), (1, 1, 1, 2));
+        let upstream = Pool::bounded(4096, SLOTS);
+        let (mut mux, mut ctx) = aac_lanes(2);
+        frames_upto(&mut mux, &mut ctx, &upstream, 0, 11);
+        assert_eq!(upstream.free_slots(), 5, "one past the short mark");
+        assert_eq!(mux.held_bufs, 11, "the empty lane is still waited for");
+        frames_upto(&mut mux, &mut ctx, &upstream, 11, 12);
+        assert_eq!(mux.held_bufs, 0, "at 4 free of 16 and 12 held the wait ends");
+        assert_eq!(in_cluster(&mux), 0, "and the Cluster is closed");
+        assert_eq!(upstream.free_slots(), SLOTS, "every slot back, the small frames copied out");
+
+        // Slots out elsewhere, a sink's writes in flight, make the pool short with no stall near.
+        let writes: Vec<Memory> = (0..6).map(|_| upstream.try_acquire().unwrap()).collect();
+        frames_upto(&mut mux, &mut ctx, &upstream, 12, 19);
+        assert_eq!(upstream.free_slots(), 3, "past the short mark");
+        assert_eq!(mux.held_bufs, 7, "7 held, under half of 16, the wait goes on");
+        frames_upto(&mut mux, &mut ctx, &upstream, 19, 20);
+        assert_eq!(mux.held_bufs, 0, "at 8 held, half of 16, the wait ends");
+        drop(writes);
+    }
+
+    /// One lane is never waited for, what it holds sits in the open Cluster.
+    #[test]
+    fn the_open_cluster_counts_toward_the_hold() {
+        const SLOTS: u32 = 16;
+        let upstream = Pool::bounded(4096, SLOTS);
+        let (mut mux, mut ctx) = aac_lanes(1);
+        frames_upto(&mut mux, &mut ctx, &upstream, 0, 11);
+        assert_eq!((mux.held_bufs, in_cluster(&mux)), (0, 11), "written to the open Cluster");
+        frames_upto(&mut mux, &mut ctx, &upstream, 11, 12);
+        assert_eq!(in_cluster(&mux), 0, "at 4 free of 16 the Cluster is closed early");
+        assert_eq!(upstream.free_slots(), SLOTS);
+        frames_upto(&mut mux, &mut ctx, &upstream, 12, 13);
+        assert_eq!(in_cluster(&mux), 1, "the next frame opens another");
+    }
 
     fn send(mux: &mut MkvMuxN, ctx: &mut Ctx, bytes: &[u8], pts: u64) -> Result<(), MuxError> {
         let buf = buffer(ctx, bytes, pts);

@@ -238,6 +238,8 @@ pub struct Ctx {
     station: Option<Arc<crate::station::Station>>,
     starved: bool,
     map_failures_seen: u64,
+    /// A refusal of the allocator no return can lift, the run fails on it.
+    map_refused: Option<crate::memory::Refused>,
     end_held: bool,
     room_asked: bool,
     full_pads: Vec<bool>,
@@ -322,6 +324,7 @@ impl Ctx {
             station: None,
             starved: false,
             map_failures_seen: 0,
+            map_refused: None,
             end_held: false,
             room_asked: false,
             full_pads: Vec::new(),
@@ -667,38 +670,55 @@ impl Ctx {
     }
 
     pub fn alloc(&mut self) -> Buffer {
+        self.map_refused = None;
         self.buffer(self.pool.acquire())
     }
 
-    /// Allocates within the pool cap, `None` is the backpressure signal.
+    /// Allocates within the pool cap, `None` is the backpressure signal. A refusal of the
+    /// allocator with nothing out to wait for also reads `None`, and fails the run once the
+    /// element returns.
     pub fn try_alloc(&mut self) -> Option<Buffer> {
-        let memory = match &self.station {
-            Some(station) => self.pool.try_acquire_or_enlist(station),
-            None => self.pool.try_acquire(),
-        };
-        if memory.is_none() {
-            self.starved = true;
-            // A region the allocator refused is no backpressure, nothing frees it.
-            let failures = self.pool.map_failures();
-            if failures > self.map_failures_seen {
-                self.map_failures_seen = failures;
-                let slot_size = self.pool.slot_size();
-                crate::log!(&*self, Level::Error, "map_failed", slot_size = slot_size);
-            }
-        }
-        Some(self.buffer(memory?))
+        let taken = self.pool.try_acquire_or_enlist(self.station.as_ref());
+        let memory = self.short_of(taken, None)?;
+        Some(self.buffer(memory))
     }
 
-    /// A buffer of at least `n` bytes within the pool budgets, `Ok(None)` is backpressure.
+    /// A buffer of at least `n` bytes within the pool budgets, `Ok(None)` is backpressure. A
+    /// refusal of the allocator with nothing out to wait for also reads `Ok(None)`, and fails the
+    /// run once the element returns.
     pub fn try_alloc_sized(&mut self, n: usize) -> Result<Option<Buffer>, crate::memory::TooLarge> {
-        let memory = match &self.station {
-            Some(station) => self.pool.try_acquire_sized_or_enlist(n, station)?,
-            None => self.pool.try_acquire_sized(n)?,
+        use crate::memory::SizedError;
+        let taken = match self.pool.try_acquire_sized_or_enlist(n, self.station.as_ref()) {
+            Ok(memory) => Ok(memory),
+            Err(SizedError::TooLarge(too_large)) => return Err(too_large),
+            Err(SizedError::Refused(refused)) => Err(refused),
         };
-        if memory.is_none() {
-            self.starved = true;
+        Ok(self.short_of(taken, Some(n)).map(|memory| self.buffer(memory)))
+    }
+
+    /// The memory taken, else marks the wait or the refusal that stood in its place. `bytes` is
+    /// what was asked, the slot size when `None`.
+    fn short_of(
+        &mut self,
+        taken: Result<Option<crate::memory::Memory>, crate::memory::Refused>,
+        bytes: Option<usize>,
+    ) -> Option<crate::memory::Memory> {
+        match taken {
+            Ok(Some(memory)) => {
+                // The run fails only on a refused last take.
+                self.map_refused = None;
+                return Some(memory);
+            }
+            Ok(None) => self.starved = true,
+            Err(refused) => self.map_refused = Some(refused),
         }
-        Ok(memory.map(|m| self.buffer(m)))
+        let failures = self.pool.map_failures();
+        if failures > self.map_failures_seen {
+            self.map_failures_seen = failures;
+            let bytes = bytes.unwrap_or_else(|| self.pool.slot_size());
+            crate::log!(&*self, Level::Error, "map_failed", bytes = bytes);
+        }
+        None
     }
 
     /// Whether the ring src pad `pad` feeds has room for a batch.
@@ -830,6 +850,10 @@ impl Ctx {
         std::mem::take(&mut self.starved)
     }
 
+    pub(crate) fn take_map_refused(&mut self) -> Option<crate::memory::Refused> {
+        self.map_refused.take()
+    }
+
     pub fn pool_stats(&self) -> crate::memory::PoolStats {
         self.pool.stats()
     }
@@ -850,7 +874,9 @@ impl Ctx {
     /// A buffer of at least `n` bytes for cold paths, not zeroed. `None` past
     /// [`crate::memory::EXACT_MAX`] or when the heap refuses it.
     pub fn alloc_exact(&mut self, n: usize) -> Option<Buffer> {
-        self.pool.acquire_exact(n).map(|m| self.buffer(m))
+        let memory = self.pool.acquire_exact(n)?;
+        self.map_refused = None;
+        Some(self.buffer(memory))
     }
 
     /// A copy of `b` in an exact buffer of its own with `room` bytes past its data, its stamps,
@@ -1959,5 +1985,177 @@ mod tests {
         assert_eq!(want, next, "every delivered completion was drained");
         assert!(ctx.inbox_empty());
         assert!(ctx.io().next_completion().is_none());
+    }
+
+    mod refused {
+        use super::*;
+        use crate::batch::Inputs;
+        use crate::clock::MockClock;
+        use crate::element::{
+            Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
+        };
+        use crate::format::OfferDesc;
+        use crate::memory::{REFUSE_HEAP, Refused};
+        use crate::pipeline::Pipeline;
+        use crate::sched::Outcome;
+
+        const SAMPLE: usize = 1000;
+        const PASSES: u32 = 64;
+
+        static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
+        static ONE_IN: [PadDesc; 1] = [PadDesc { name: "sink", offers: &BYTES }];
+        static ONE_OUT: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];
+
+        const fn desc(
+            name: &'static str,
+            sinks: &'static [PadDesc],
+            srcs: &'static [PadDesc],
+        ) -> ElementDesc {
+            ElementDesc {
+                name,
+                sinks,
+                srcs,
+                props: &[],
+                sched: SchedHint::Active,
+                inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Single },
+                latency: LatencyDesc::NONE,
+                make_default: None,
+                io: false,
+                couplings: &[],
+            }
+        }
+
+        static DEMUX: ElementDesc = desc("zrefused", &[], &ONE_OUT);
+        static SINK: ElementDesc = desc("zsink", &ONE_IN, &[]);
+
+        /// Puts out sized samples, and on `Ok(None)` waits for a return as a demuxer does.
+        struct Demux;
+
+        impl Element for Demux {
+            fn desc(&self) -> &'static ElementDesc {
+                &DEMUX
+            }
+
+            fn process(&mut self, ctx: &mut Ctx, _: Inputs<'_>) -> Result<Flow, Error> {
+                while let Some(mut buf) = ctx.try_alloc_sized(SAMPLE).expect("within the budget") {
+                    buf.memory.set_len(SAMPLE);
+                    ctx.out(SrcPad(0)).push(buf);
+                }
+                Ok(Flow::Ok)
+            }
+        }
+
+        struct Sink;
+
+        impl Element for Sink {
+            fn desc(&self) -> &'static ElementDesc {
+                &SINK
+            }
+
+            fn process(&mut self, _: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+                while inputs.pop().is_some() {}
+                Ok(Flow::Ok)
+            }
+        }
+
+        #[test]
+        fn a_heap_refusal_with_nothing_out_fails_the_run_and_does_not_rest_on_the_pool() {
+            let mut pipeline = Pipeline::new();
+            let demux = pipeline.add(Demux);
+            let sink = pipeline.add(Sink);
+            pipeline.link(demux.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("link");
+            pipeline.set_element_pool_bytes(demux, 64, 16, 64 << 10);
+            let clock = MockClock::new();
+            let mut run = pipeline.step(Arc::new(clock)).expect("step");
+            REFUSE_HEAP.set(true);
+            let mut failed = None;
+            for _ in 0..PASSES {
+                let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
+                    break;
+                };
+                if let Err(error) = run.pass(group) {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            REFUSE_HEAP.set(false);
+            let Some(Error::ElementFailed { element, source, scope }) = failed else {
+                let rests: Vec<_> = (0..run.groups()).map(|group| run.outcome(group)).collect();
+                panic!("the run rested with no error, {failed:?}, groups at {rests:?}");
+            };
+            assert_eq!((element, scope), (demux, Scope::Pipeline));
+            let refused = source.downcast_ref::<Refused>();
+            assert_eq!(refused, Some(&Refused { bytes: 1024 }), "the cause is the refusal");
+            assert!(run.finish().is_err(), "the run fails with it");
+        }
+
+        static RETRY: ElementDesc = desc("zretry", &[], &ONE_OUT);
+        const SENT: u32 = 4;
+
+        /// A take refused at start or first in the first pass, then takes the heap maps.
+        struct Retry {
+            at_start: bool,
+            in_pass: bool,
+            sent: u32,
+        }
+
+        fn refused_take(ctx: &mut Ctx) -> bool {
+            REFUSE_HEAP.set(true);
+            let taken = ctx.try_alloc_sized(SAMPLE).expect("within the budget");
+            REFUSE_HEAP.set(false);
+            taken.is_none()
+        }
+
+        impl Element for Retry {
+            fn desc(&self) -> &'static ElementDesc {
+                &RETRY
+            }
+
+            fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+                if self.at_start {
+                    assert!(refused_take(ctx), "the start take is refused");
+                }
+                Ok(())
+            }
+
+            fn process(&mut self, ctx: &mut Ctx, _: Inputs<'_>) -> Result<Flow, Error> {
+                while self.sent < SENT {
+                    if self.in_pass && self.sent == 0 {
+                        assert!(refused_take(ctx), "the first take is refused");
+                    }
+                    let Some(mut buf) = ctx.try_alloc_sized(SAMPLE).expect("within the budget")
+                    else {
+                        return Ok(Flow::Ok);
+                    };
+                    buf.memory.set_len(SAMPLE);
+                    ctx.out(SrcPad(0)).push(buf);
+                    self.sent += 1;
+                }
+                Ok(Flow::Eos)
+            }
+        }
+
+        #[test]
+        fn a_refused_take_followed_by_one_the_heap_maps_does_not_fail_the_run() {
+            for (at_start, in_pass) in [(true, false), (false, true)] {
+                let mut pipeline = Pipeline::new();
+                let retry = pipeline.add(Retry { at_start, in_pass, sent: 0 });
+                let sink = pipeline.add(Sink);
+                pipeline.link(retry.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("link");
+                pipeline.set_element_pool_bytes(retry, 64, 16, 64 << 10);
+                let mut run = pipeline.step(Arc::new(MockClock::new())).expect("step");
+                for _ in 0..PASSES {
+                    let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
+                        break;
+                    };
+                    let pass = run.pass(group);
+                    assert!(pass.is_ok(), "start {at_start}, pass {in_pass}, {pass:?}");
+                }
+                let ended =
+                    (0..run.groups()).all(|group| run.outcome(group) == Some(Outcome::Exit));
+                assert!(ended, "start {at_start}, pass {in_pass}, the run ended");
+                assert!(run.finish().is_ok(), "start {at_start}, pass {in_pass}");
+            }
+        }
     }
 }

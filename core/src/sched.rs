@@ -849,7 +849,7 @@ impl Group {
         }
         self.weave.measure(&self.downstream);
         self.drive_io(&mut progressed);
-        let rest = self.settle(progressed);
+        let rest = self.settle(progressed)?;
         Ok(if self.terminate()? { Outcome::Progressed } else { rest })
     }
 
@@ -1393,7 +1393,7 @@ impl Group {
             }
         }
         self.drive_io(progressed);
-        Ok(Some(self.settle(*progressed)))
+        self.settle(*progressed).map(Some)
     }
 
     fn tell_taken(&mut self) {
@@ -1938,12 +1938,17 @@ impl Group {
         self.phase = Phase::Ended;
     }
 
-    fn settle(&mut self, progressed: bool) -> Outcome {
+    /// What the group rests on, or the failure of a member the allocator refused with nothing out
+    /// to wait for, since resting on the pool would never wake.
+    fn settle(&mut self, progressed: bool) -> Result<Outcome, Error> {
         let mut until = Timestamp::NONE;
         let mut within = Duration::MAX;
         let mut starved = None;
         self.end_held = false;
         for (ctx, id) in self.ctxs.iter_mut().zip(&self.ids) {
+            if let Some(refused) = ctx.take_map_refused() {
+                return Err(Error::element_failed(*id, refused));
+            }
             if let Some(at) = ctx.take_wake_at() {
                 until = until.min(at);
             }
@@ -1954,12 +1959,12 @@ impl Group {
             self.end_held |= ctx.take_end_held();
         }
         if progressed {
-            return Outcome::Progressed;
+            return Ok(Outcome::Progressed);
         }
         let flying = self.ctxs.iter().any(|c| c.io_flying() > 0);
         let due = self.reactor.as_ref().and_then(|r| r.due_in());
         let within = within.min(due.filter(|_| flying).unwrap_or(Duration::MAX));
-        match starved {
+        Ok(match starved {
             _ if flying && until.is_none() && within == Duration::MAX => {
                 Outcome::Blocked { on: BlockedOn::Io }
             }
@@ -1967,7 +1972,7 @@ impl Group {
                 Outcome::Blocked { on: BlockedOn::Pool { element } }
             }
             _ => Outcome::Idle { until, within },
-        }
+        })
     }
 
     fn held(&self) -> usize {

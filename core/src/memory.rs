@@ -104,6 +104,40 @@ impl std::fmt::Display for TooLarge {
 
 impl std::error::Error for TooLarge {}
 
+/// The allocator refused a region for a buffer of `bytes`, and no buffer out of the pool comes
+/// back to serve the request, so waiting cannot help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = self.bytes;
+        write!(formatter, "the allocator refused a buffer of {bytes} bytes with none out to wait")
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Why a sized acquire put out no buffer where waiting for a return cannot help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizedError {
+    TooLarge(TooLarge),
+    Refused(Refused),
+}
+
+impl std::fmt::Display for SizedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SizedError::TooLarge(too_large) => too_large.fmt(formatter),
+            SizedError::Refused(refused) => refused.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for SizedError {}
+
 /// Why [`Pool::reserve_sized`] reserved nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReserveError {
@@ -279,8 +313,18 @@ fn region_name<'a>(buf: &'a mut [u8; NAME_MAX], owner: &Owner, class: usize) -> 
 /// The most alignment `calloc` serves, past it `alloc_zeroed` writes every byte.
 const CALLOC_ALIGN: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    /// Refuses every heap map on this thread, a test's heap out of memory.
+    pub(crate) static REFUSE_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // The word before the base keeps the start to free, its low bit set once named.
 unsafe fn heap_map(_: *mut (), len: usize, align: usize, name: &CStr) -> *mut u8 {
+    #[cfg(test)]
+    if REFUSE_HEAP.get() {
+        return std::ptr::null_mut();
+    }
     let Some(total) = len.checked_add(align).and_then(|n| n.checked_add(8)) else {
         return std::ptr::null_mut();
     };
@@ -1191,11 +1235,17 @@ impl Pool {
     /// [`acquire`](Self::acquire) bounded by the cap, `None` when full or when no region can be
     /// mapped.
     pub fn try_acquire(&self) -> Option<Memory> {
+        self.take_main().ok().flatten()
+    }
+
+    /// A slot, `Ok(None)` while a return can serve it and `Err` when the allocator refused and
+    /// nothing out comes back.
+    fn take_main(&self) -> Result<Option<Memory>, Refused> {
         let inner = &*self.inner;
         let mut regions = inner.lock();
         let reg = &mut *regions;
         if reg.retired {
-            return None;
+            return Ok(None);
         }
         let max = inner.max_slots.load(Ordering::Relaxed) as u64;
         let keep = inner.keep();
@@ -1213,56 +1263,44 @@ impl Pool {
             Some(taken) => taken,
             None => {
                 if reg.counts.buffers_out() >= max {
-                    return None;
+                    return Ok(None);
                 }
                 let attached: u64 = reg.main.iter().map(|h| h.out as u64).sum();
                 let draining = reg.counts.out.saturating_sub(attached);
                 let room = max.saturating_sub(reg.mapped as u64 + draining);
                 let slots = room.min(region_slots(reg.slot_size) as u64) as u32;
                 if slots == 0 {
-                    return None;
+                    return Ok(None);
                 }
                 // The slots are reserved, then mapped and registered with no waiter spinning.
                 reg.mapped += slots;
                 let slot_size = reg.slot_size;
                 drop(regions);
                 let pool = Arc::downgrade(&self.inner);
-                let region = Region::map(
-                    inner.allocator,
-                    slot_size,
-                    slots,
-                    inner.align,
-                    Kind::Main,
-                    false,
-                    pool,
-                );
+                let (allocator, align) = (inner.allocator, inner.align);
+                let mapped = map_or_least(&inner.map_failures, slots, |slots| {
+                    Region::map(allocator, slot_size, slots, align, Kind::Main, false, pool.clone())
+                });
                 regions = inner.lock();
                 let reg = &mut *regions;
                 // A resize or retire in between dropped the reservation with the regions.
-                let kept = !reg.retired && reg.slot_size == slot_size;
-                if kept {
-                    reg.mapped = reg.mapped.saturating_sub(slots);
+                if reg.retired || reg.slot_size != slot_size {
+                    drop(regions);
+                    unmap_unattached(mapped);
+                    return Ok(None);
                 }
-                let Some(region) = region else {
-                    inner.map_failures.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                };
-                if !kept {
-                    // SAFETY: just mapped, nothing names it and no count went out.
-                    unsafe { unmap(region, None) };
-                    return None;
+                reg.mapped = reg.mapped.saturating_sub(slots);
+                match mapped {
+                    Some((region, slots)) => attach_main_region(inner, reg, region, slots),
+                    // A return while the lock was free serves it, else the refusal is weighed.
+                    None => {
+                        inner.reclaim(reg);
+                        match next(reg) {
+                            Some(taken) => taken,
+                            None => return main_refusal(reg, max, slot_size),
+                        }
+                    }
                 }
-                inner.slot_allocations.fetch_add(1, Ordering::Relaxed);
-                // SAFETY: just mapped.
-                inner
-                    .bytes_mapped
-                    .fetch_add(unsafe { region.as_ref() }.len as u64, Ordering::Relaxed);
-                reg.mapped += slots;
-                let mut h = Held::new(region, false, Keep::Budget);
-                let slot = pop(&mut h).expect("a fresh region's slot");
-                reg.main.push(h);
-                reg.cursor = reg.main.len() as u32 - 1;
-                (region, slot)
             }
         };
         let reg = &mut *regions;
@@ -1274,16 +1312,21 @@ impl Pool {
             reg.counts.high_water = reg.counts.high_water.max(reg.counts.buffers_out());
         }
         drop(regions);
-        Some(Memory { region: Some(region), slot, offset: 0, len: 0, side: 0 })
+        Ok(Some(Memory { region: Some(region), slot, offset: 0, len: 0, side: 0 }))
     }
 
     /// Enlists the station before a second attempt, so a slot returned after it signals the group.
-    pub(crate) fn try_acquire_or_enlist(&self, station: &Arc<Station>) -> Option<Memory> {
-        if let Some(m) = self.try_acquire() {
-            return Some(m);
+    /// `Err` when the allocator refused and nothing out comes back to wake it.
+    pub(crate) fn try_acquire_or_enlist(
+        &self,
+        station: Option<&Arc<Station>>,
+    ) -> Result<Option<Memory>, Refused> {
+        if let Some(memory) = self.take_main()? {
+            return Ok(Some(memory));
         }
+        let Some(station) = station else { return Ok(None) };
         self.inner.enlist(station);
-        self.try_acquire()
+        self.take_main()
     }
 
     pub(crate) fn enlist(&self, station: &Arc<Station>) {
@@ -1302,13 +1345,13 @@ impl Pool {
         unmap_closed(closed, &self.inner.bytes_mapped);
     }
 
-    /// Changes the slot size for later acquires, existing views stay valid.
-    /// Regions the allocator refused to map. A `try_acquire` that returned `None` while this
-    /// moved was a map failure, not backpressure.
+    /// Regions the allocator refused to map, slot and sized ones, each try counted. A `None` from
+    /// `try_acquire` while this moved was a refusal, not backpressure.
     pub fn map_failures(&self) -> u64 {
         self.inner.map_failures.load(Ordering::Relaxed)
     }
 
+    /// Changes the slot size for later acquires, existing views stay valid.
     pub fn resize(&self, slot_size: usize) {
         let mut regions = self.inner.lock();
         let slot_size = slot_size.max(1);
@@ -1350,14 +1393,15 @@ impl Pool {
         if size >= self.slot_size() {
             return None;
         }
-        self.take_class(class, size, None)
+        self.take_class(class, size, None).ok().flatten()
     }
 
     /// A class-sized buffer of at least `n` stale bytes, `Ok(None)` when the byte budget or the
-    /// count is spent.
-    pub fn try_acquire_sized(&self, n: usize) -> Result<Option<Memory>, TooLarge> {
-        let (class, size) = self.sized_class(n)?;
-        Ok(self.take_class(class, size, Some(self.inner.bytes_budget)))
+    /// count is spent, or when the allocator refused while a return can serve it.
+    pub fn try_acquire_sized(&self, n: usize) -> Result<Option<Memory>, SizedError> {
+        let (class, size) = self.sized_class(n).map_err(SizedError::TooLarge)?;
+        let budget = Some(self.inner.bytes_budget);
+        self.take_class(class, size, budget).map_err(SizedError::Refused)
     }
 
     fn sized_class(&self, n: usize) -> Result<(usize, usize), TooLarge> {
@@ -1402,21 +1446,27 @@ impl Pool {
     pub(crate) fn try_acquire_sized_or_enlist(
         &self,
         n: usize,
-        station: &Arc<Station>,
-    ) -> Result<Option<Memory>, TooLarge> {
+        station: Option<&Arc<Station>>,
+    ) -> Result<Option<Memory>, SizedError> {
         if let Some(m) = self.try_acquire_sized(n)? {
             return Ok(Some(m));
         }
+        let Some(station) = station else { return Ok(None) };
         self.inner.enlist(station);
         self.try_acquire_sized(n)
     }
 
-    fn take_class(&self, class: usize, size: usize, budget: Option<u64>) -> Option<Memory> {
+    fn take_class(
+        &self,
+        class: usize,
+        size: usize,
+        budget: Option<u64>,
+    ) -> Result<Option<Memory>, Refused> {
         let inner = &*self.inner;
         let mut regions = inner.lock();
         let reg = &mut *regions;
         if reg.retired {
-            return None;
+            return Ok(None);
         }
         let (max, size64) = (inner.max_slots.load(Ordering::Relaxed) as u64, size as u64);
         let over =
@@ -1432,7 +1482,7 @@ impl Pool {
             take_own(reg)
         });
         if own.is_none() && over(&reg.counts) {
-            return None;
+            return Ok(None);
         }
         let above = match size >= RESERVE_FLOOR {
             true => reg.reserves & !((1u128 << class) - 1),
@@ -1442,7 +1492,7 @@ impl Pool {
         let held = own
             .or_else(|| kept(&mut reg.small))
             .or_else(|| from_reserve(&mut reg.small, above, size as u32));
-        let mut redundant: Option<NonNull<Region>> = None;
+        let mut redundant = None;
         let (region, slot) = match held {
             Some(taken) => taken,
             None => {
@@ -1460,34 +1510,38 @@ impl Pool {
                 };
                 drop(regions);
                 unmap_closed(idle.into_iter().flatten(), &inner.bytes_mapped);
-                let region =
-                    Region::map(Allocator::HEAP, size, slots, MIN_ALIGN, kind, locked, pool)?;
+                let mapped = map_or_least(&inner.map_failures, slots, |slots| {
+                    Region::map(Allocator::HEAP, size, slots, MIN_ALIGN, kind, locked, pool.clone())
+                });
                 regions = inner.lock();
                 let reg = &mut *regions;
                 if reg.retired {
                     drop(regions);
-                    // SAFETY: just mapped, nothing names it and no count went out.
-                    unsafe { unmap(region, None) };
-                    return None;
+                    unmap_unattached(mapped);
+                    return Ok(None);
                 }
+                // Also what a refused map weighs, a return while the lock was free.
                 let retry_own = take_own(reg).or_else(|| {
                     inner.reclaim(reg);
                     take_own(reg)
                 });
                 if retry_own.is_none() && over(&reg.counts) {
                     drop(regions);
-                    // SAFETY: just mapped, nothing names it and no count went out.
-                    unsafe { unmap(region, None) };
-                    return None;
+                    unmap_unattached(mapped);
+                    return Ok(None);
                 }
                 let retry = retry_own
                     .or_else(|| if above != 0 { from_bursts(&mut reg.small, class) } else { None })
                     .or_else(|| from_reserve(&mut reg.small, above, size as u32));
-                if let Some(taken) = retry {
-                    redundant = Some(region);
-                    taken
-                } else {
-                    attach_class_region(inner, reg, class, region, slots, above != 0, keep)
+                match (retry, mapped) {
+                    (Some(taken), mapped) => {
+                        redundant = mapped;
+                        taken
+                    }
+                    (None, Some((region, slots))) => {
+                        attach_class_region(inner, reg, class, region, slots, above != 0, keep)
+                    }
+                    (None, None) => return class_refusal(&reg.small, class, above, size),
                 }
             }
         };
@@ -1500,11 +1554,8 @@ impl Pool {
             budget.is_some(),
         );
         drop(regions);
-        if let Some(unused) = redundant {
-            // SAFETY: just mapped, never attached to the pool and no count went out.
-            unsafe { unmap(unused, None) };
-        }
-        Some(memory)
+        unmap_unattached(redundant);
+        Ok(Some(memory))
     }
 
     /// Takes a slot, or past the cap an unpooled heap buffer of the slot size.
@@ -1555,6 +1606,72 @@ impl Clone for Pool {
     fn clone(&self) -> Self {
         Self { inner: Arc::clone(&self.inner) }
     }
+}
+
+fn attach_main_region(
+    inner: &PoolInner,
+    reg: &mut Regions,
+    region: NonNull<Region>,
+    slots: u32,
+) -> (NonNull<Region>, u32) {
+    inner.slot_allocations.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: just mapped.
+    inner.bytes_mapped.fetch_add(unsafe { region.as_ref() }.len as u64, Ordering::Relaxed);
+    reg.mapped += slots;
+    let mut held = Held::new(region, false, Keep::Budget);
+    let slot = pop(&mut held).expect("a fresh region's slot");
+    reg.main.push(held);
+    reg.cursor = reg.main.len() as u32 - 1;
+    (region, slot)
+}
+
+/// Maps a region of `slots`, then once more of one slot when that is less, so a refusal stands
+/// only once the least region is refused too. Each refusal is counted in `failures`.
+fn map_or_least(
+    failures: &AtomicU64,
+    slots: u32,
+    map: impl Fn(u32) -> Option<NonNull<Region>>,
+) -> Option<(NonNull<Region>, u32)> {
+    let tries = if slots > 1 { 2 } else { 1 };
+    for slots in [slots, 1].into_iter().take(tries) {
+        if let Some(region) = map(slots) {
+            return Some((region, slots));
+        }
+        failures.fetch_add(1, Ordering::Relaxed);
+    }
+    None
+}
+
+/// Unmaps a region just mapped and never attached.
+fn unmap_unattached(mapped: Option<(NonNull<Region>, u32)>) {
+    if let Some((region, _)) = mapped {
+        // SAFETY: just mapped, nothing names it and no count went out.
+        unsafe { unmap(region, None) };
+    }
+}
+
+/// A main take the allocator refused. A slot out of a main region comes back to serve it and
+/// at the cap any return lets it map again, so either waits. With neither nothing wakes it.
+fn main_refusal(reg: &Regions, max: u64, bytes: usize) -> Result<Option<Memory>, Refused> {
+    let waits = reg.counts.buffers_out() >= max || reg.main.iter().any(|held| held.out > 0);
+    if waits { Ok(None) } else { Err(Refused { bytes }) }
+}
+
+/// A class take the allocator refused. A buffer out of a region the take walks comes back to
+/// serve it, so it waits. With none out nothing wakes it.
+fn class_refusal(
+    small: &[Vec<Held>; SMALL_CLASSES],
+    class: usize,
+    above: u128,
+    bytes: usize,
+) -> Result<Option<Memory>, Refused> {
+    let out = |held: &Held, keep: Keep| held.keep == keep && held.out > 0;
+    let own = small[class].iter().any(|held| held.keep != Keep::Reserved && held.out > 0);
+    let mut near = small.iter().skip(class + 1).take(4).flatten();
+    let burst = above != 0 && near.any(|held| out(held, Keep::Burst));
+    let mut reserves = small.iter().enumerate().filter(|(at, _)| (above >> at) & 1 != 0);
+    let reserved = reserves.any(|(_, list)| list.iter().any(|held| out(held, Keep::Reserved)));
+    if own || burst || reserved { Ok(None) } else { Err(Refused { bytes }) }
 }
 
 fn attach_class_region(
@@ -2759,18 +2876,18 @@ mod tests {
         assert!(pool.try_acquire_sized(1000).unwrap().is_some(), "and the budget serves again");
         assert_eq!(
             pool.try_acquire_sized(2561).err(),
-            Some(TooLarge { n: 2561, max: 2560 }),
+            Some(SizedError::TooLarge(TooLarge { n: 2561, max: 2560 })),
             "past the budget"
         );
         assert_eq!(
-            pool.try_acquire_sized(SIZED_TOP + 1).err().map(|e| e.n),
-            Some(SIZED_TOP + 1),
+            pool.try_acquire_sized(SIZED_TOP + 1).err(),
+            Some(SizedError::TooLarge(TooLarge { n: SIZED_TOP + 1, max: 2560 })),
             "past the top class"
         );
         let wide = Pool::with_config(PoolConfig { bytes: u64::MAX, ..PoolConfig::heap(64, 64) });
         assert_eq!(
             wide.try_acquire_sized(SIZED_TOP + 1).err(),
-            Some(TooLarge { n: SIZED_TOP + 1, max: SIZED_TOP })
+            Some(SizedError::TooLarge(TooLarge { n: SIZED_TOP + 1, max: SIZED_TOP }))
         );
         drop(b);
         assert_eq!(pool.free_slots(), 64, "the count is whole again");
@@ -2834,16 +2951,61 @@ mod tests {
     fn a_group_starved_of_bytes_is_woken_by_a_release() {
         let pool = Pool::with_config(PoolConfig { bytes: 1024, ..PoolConfig::heap(64, 4) });
         let station = Arc::new(Station::new());
-        let held =
-            pool.try_acquire_sized_or_enlist(1000, &station).unwrap().expect("within the budget");
+        let held = pool
+            .try_acquire_sized_or_enlist(1000, Some(&station))
+            .unwrap()
+            .expect("within the budget");
         let seen = station.epoch();
         assert!(
-            pool.try_acquire_sized_or_enlist(1000, &station).unwrap().is_none(),
+            pool.try_acquire_sized_or_enlist(1000, Some(&station)).unwrap().is_none(),
             "starved and enlisted"
         );
         assert_eq!(station.epoch(), seen);
         drop(held);
         assert_ne!(station.epoch(), seen, "the release signals the station");
+    }
+
+    /// One slot to a region, so a second buffer of the class has to map.
+    const ONE_SLOT: usize = CLASS_REGION_BYTES;
+
+    #[test]
+    fn a_heap_refusal_with_nothing_out_is_refused_and_not_waited_on() {
+        let pool = Pool::with_config(PoolConfig { bytes: 1 << 20, ..PoolConfig::heap(64, 128) });
+        let station = Arc::new(Station::new());
+        REFUSE_HEAP.set(true);
+        let sized = pool.try_acquire_sized_or_enlist(ONE_SLOT, Some(&station));
+        let slot = pool.try_acquire_or_enlist(Some(&station));
+        let exact = pool.acquire_exact(100);
+        REFUSE_HEAP.set(false);
+        assert_eq!(sized.err(), Some(SizedError::Refused(Refused { bytes: ONE_SLOT })));
+        assert_eq!(slot.err(), Some(Refused { bytes: 64 }));
+        assert!(exact.is_none(), "an exact buffer is refused, never waited on");
+        assert_eq!(pool.map_failures(), 3, "the slot tried its least region once more");
+        assert!(pool.try_acquire_sized(ONE_SLOT).unwrap().is_some(), "mapped once the heap maps");
+    }
+
+    #[test]
+    fn a_heap_refusal_with_a_buffer_out_that_serves_it_waits_for_the_return() {
+        let pool = Pool::with_config(PoolConfig { bytes: 1 << 20, ..PoolConfig::heap(64, 128) });
+        let station = Arc::new(Station::new());
+        let held = pool.try_acquire_sized(ONE_SLOT).unwrap().expect("mapped");
+        let mut slots: Vec<Memory> =
+            (0..region_slots(64)).map(|_| pool.try_acquire().expect("a slot")).collect();
+        REFUSE_HEAP.set(true);
+        let sized = pool.try_acquire_sized_or_enlist(ONE_SLOT, Some(&station));
+        let slot = pool.try_acquire_or_enlist(Some(&station));
+        let seen = station.epoch();
+        drop(held);
+        let woken = station.epoch() != seen;
+        let sized_again = pool.try_acquire_sized(ONE_SLOT);
+        drop(slots.pop());
+        let slot_again = pool.try_acquire();
+        REFUSE_HEAP.set(false);
+        assert!(matches!(sized, Ok(None)) && matches!(slot, Ok(None)), "both read as backpressure");
+        assert!(woken, "the return wakes the waiter");
+        assert!(matches!(sized_again, Ok(Some(_))), "the return serves it, nothing mapped");
+        assert!(slot_again.is_some(), "a returned slot serves it, nothing mapped");
+        assert_eq!(pool.map_failures(), 6, "both refused before and after the enlist");
     }
 
     #[test]
@@ -3016,7 +3178,9 @@ mod tests {
     fn a_return_from_another_thread_wakes_a_starved_acquirer() {
         let pool = Pool::bounded(64, 2);
         let (a, b) = (pool.try_acquire().unwrap(), pool.try_acquire().unwrap());
-        park_for_a_return(&pool, a, |st| pool.try_acquire_or_enlist(st).is_some());
+        park_for_a_return(&pool, a, |st| {
+            pool.try_acquire_or_enlist(Some(st)).is_ok_and(|memory| memory.is_some())
+        });
         assert!(pool.try_acquire().is_some());
         drop(b);
     }
@@ -3032,7 +3196,7 @@ mod tests {
             "the second region of the class releases under the lock"
         );
         park_for_a_return(&pool, b, |st| {
-            pool.try_acquire_sized_or_enlist(400 << 10, st).unwrap().is_some()
+            pool.try_acquire_sized_or_enlist(400 << 10, Some(st)).unwrap().is_some()
         });
         assert!(pool.try_acquire_sized(400 << 10).unwrap().is_some());
         drop(a);
@@ -3044,7 +3208,9 @@ mod tests {
         let old = pool.try_acquire().unwrap();
         pool.resize(128);
         assert!(pool.try_acquire().is_none(), "the draining slot still holds the cap");
-        park_for_a_return(&pool, old, |st| pool.try_acquire_or_enlist(st).is_some());
+        park_for_a_return(&pool, old, |st| {
+            pool.try_acquire_or_enlist(Some(st)).is_ok_and(|memory| memory.is_some())
+        });
         assert_eq!(pool.try_acquire().unwrap().capacity(), 128);
         assert_eq!(pool.stats().bytes_mapped, 128, "the old region went with its slot");
     }

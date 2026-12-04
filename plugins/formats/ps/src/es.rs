@@ -72,6 +72,9 @@ pub struct Au<'a> {
 pub struct Framer {
     kind: Video,
     buf: Vec<u8>,
+    /// Where the unit being gathered starts in `buf`, the bytes before it are dropped once they
+    /// outweigh the rest.
+    start: usize,
     max: usize,
     scanned: usize,
     started: bool,
@@ -83,6 +86,8 @@ pub struct Framer {
     pes: [(usize, u64); 2],
     offset: u64,
     pub overflows: u64,
+    /// Bytes moved down to drop the units cut, depends on how the payloads are cut.
+    pub moved: u64,
 }
 
 impl Framer {
@@ -91,6 +96,7 @@ impl Framer {
         Framer {
             kind,
             buf: Vec::with_capacity(reserve.min(max)),
+            start: 0,
             max,
             scanned: 0,
             started: false,
@@ -101,6 +107,7 @@ impl Framer {
             pes: [(0, 0); 2],
             offset: 0,
             overflows: 0,
+            moved: 0,
         }
     }
 
@@ -110,7 +117,7 @@ impl Framer {
 
     pub fn reset(&mut self) {
         self.buf.clear();
-        (self.scanned, self.started, self.pic, self.key) = (0, false, false, false);
+        (self.start, self.scanned, self.started, self.pic, self.key) = (0, 0, false, false, false);
         (self.stamp, self.pending) = (None, None);
     }
 
@@ -118,8 +125,16 @@ impl Framer {
         if at >= self.pes[1].0 { self.pes[1].1 } else { self.pes[0].1 }
     }
 
-    fn cut(&mut self, at: usize) {
+    /// Moves the unit being gathered down once the bytes ahead of it outweigh it, the bytes moved
+    /// stay under the bytes dropped.
+    fn compact(&mut self) {
+        let at = self.start;
+        if at <= self.buf.len() - at {
+            return;
+        }
         self.buf.drain(..at);
+        self.moved += self.buf.len() as u64;
+        self.start = 0;
         self.scanned = self.scanned.saturating_sub(at);
         if let Some((_, from)) = &mut self.pending {
             *from = from.saturating_sub(at);
@@ -136,10 +151,11 @@ impl Framer {
         offset: u64,
         emit: &mut impl FnMut(Au<'_>),
     ) {
-        if self.buf.len() + payload.len() > self.max {
+        if self.buf.len() - self.start + payload.len() > self.max {
             self.overflows += 1;
             self.reset();
         }
+        self.compact();
         let base = self.buf.len();
         if let Some(stamp) = stamp {
             self.pending = Some((stamp, base));
@@ -162,31 +178,28 @@ impl Framer {
                 i = j;
                 break;
             };
-            let mut j = j;
             // The leading zero of a four byte start code goes with the unit it starts.
             let at = match self.kind {
-                Video::H264 | Video::Hevc if j > 0 && self.buf[j - 1] == 0 => j - 1,
+                Video::H264 | Video::Hevc if j > self.start && self.buf[j - 1] == 0 => j - 1,
                 _ => j,
             };
             if class != Class::Other && self.pic {
                 emit(Au {
-                    bytes: &self.buf[..at],
+                    bytes: &self.buf[self.start..at],
                     stamp: self.stamp.take(),
                     key: self.key,
                     offset: self.offset,
                 });
                 self.offset = self.offset_at(at);
-                self.cut(at);
-                (self.pic, self.key, j) = (false, false, j - at);
+                (self.start, self.pic, self.key) = (at, false, false);
             }
             if class != Class::Other && !self.started {
                 self.offset = self.offset_at(at);
-                self.cut(at);
-                (self.started, j) = (true, j - at);
+                (self.start, self.started) = (at, true);
             }
             // H.222.0 2.4.3.7 stamps the picture start code, FFmpeg's muxers the unit's first
             // byte, so a stamp from at or before either is the unit's.
-            let first = class != Class::Other && j <= 1 && !self.pic;
+            let first = class != Class::Other && j - self.start <= 1 && !self.pic;
             let open = (first || class == Class::Picture) && self.started && self.stamp.is_none();
             if open && self.pending.is_some_and(|(_, from)| from <= j) {
                 self.stamp = self.pending.take().map(|(s, _)| s);
@@ -197,14 +210,15 @@ impl Framer {
             i = j + 3;
         }
         self.scanned = i;
-        if !self.started && i > 0 {
-            self.cut(i);
+        if !self.started {
+            self.start = i;
         }
     }
 
     pub fn flush(&mut self, emit: &mut impl FnMut(Au<'_>)) {
         if self.pic {
-            emit(Au { bytes: &self.buf, stamp: self.stamp, key: self.key, offset: self.offset });
+            let bytes = &self.buf[self.start..];
+            emit(Au { bytes, stamp: self.stamp, key: self.key, offset: self.offset });
         }
         self.reset();
     }
@@ -367,6 +381,27 @@ mod tests {
             got.iter().map(|u| (u.0.len(), u.2)).collect::<Vec<_>>(),
             [(10, true), (5, false)]
         );
+    }
+
+    #[test]
+    fn small_pictures_move_the_buffer_once_not_per_picture() {
+        // Every picture cuts the one before, a drain per cut moves the rest of the payload.
+        let mut es = [&SEQ[..], &I].concat();
+        while es.len() < 64 << 10 {
+            es.extend_from_slice(&P);
+        }
+        let want = (es.len() - 12) / 6;
+        for piece in [es.len(), 2048, 7] {
+            let mut f = Framer::new(Video::Mpeg12, 0, 1 << 20);
+            let (mut units, mut bytes) = (0, 0);
+            let mut emit = |au: Au<'_>| (units, bytes) = (units + 1, bytes + au.bytes.len());
+            for chunk in es.chunks(piece) {
+                f.push(chunk, None, 0, &mut emit);
+            }
+            let moved = f.moved;
+            assert!(moved <= es.len() as u64, "pieces of {piece}: moved {moved} of {}", es.len());
+            assert_eq!((units, bytes), (want, es.len() - 6), "pieces of {piece}");
+        }
     }
 
     #[test]

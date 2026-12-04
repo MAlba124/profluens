@@ -1,5 +1,6 @@
 //! Sans-IO program stream demuxer. A state machine of two states, scanning for a start code and
-//! gathering an item cut by the input into `carry`. Whole items in the input are read in place.
+//! gathering an item cut by the input into `carry`. Whole items in the input are read in place,
+//! and so is what follows a carried item once the carry holds only bytes of the current input.
 //! PES headers go through pf-mpegts, MPEG-2 syntax or MPEG-1 by the bits past the length.
 
 use std::fmt;
@@ -107,11 +108,18 @@ pub struct Stats {
 
 pub struct Demux {
     carry: Vec<u8>,
+    /// Read cursor into `carry`, the bytes before it are dropped once they outweigh the rest.
+    head: usize,
+    /// File byte of `carry[head]`.
     carry_at: u64,
     pos: u64,
     psm: Psm,
     in_junk: bool,
     stats: Stats,
+    /// Bytes copied into `carry` and bytes moved down within it, both depend on how the input is
+    /// cut, so they stay out of `Stats`.
+    copied: u64,
+    moved: u64,
 }
 
 impl Default for Demux {
@@ -142,11 +150,14 @@ impl Demux {
     pub fn new() -> Demux {
         Demux {
             carry: Vec::with_capacity(ITEM_MAX + 3),
+            head: 0,
             carry_at: 0,
             pos: 0,
             psm: Psm::default(),
             in_junk: false,
             stats: Stats::default(),
+            copied: 0,
+            moved: 0,
         }
     }
 
@@ -162,10 +173,56 @@ impl Demux {
         self.pos
     }
 
+    /// Bytes copied into the carry and bytes moved down within it, the cost of cut input.
+    pub fn carry_traffic(&self) -> (u64, u64) {
+        (self.copied, self.moved)
+    }
+
     /// The next byte pushed is at `at`, what is held goes.
     pub fn set_position(&mut self, at: u64) {
-        self.carry.clear();
+        self.drop_carry();
         (self.pos, self.in_junk) = (at, false);
+    }
+
+    fn carried(&self) -> usize {
+        self.carry.len() - self.head
+    }
+
+    fn drop_carry(&mut self) {
+        self.carry.clear();
+        self.head = 0;
+    }
+
+    /// Moves the unread bytes down once the read ones outweigh them, the bytes moved stay under
+    /// the bytes read. The carry stays under twice the longest item and its next start code.
+    fn extend_carry(&mut self, bytes: &[u8]) {
+        if self.head > self.carried() {
+            self.carry.drain(..self.head);
+            self.head = 0;
+            self.moved += self.carry.len() as u64;
+        }
+        self.carry.extend_from_slice(bytes);
+        self.copied += bytes.len() as u64;
+    }
+
+    /// Steps past `count` carried bytes, emptying the carry when they were all it held.
+    fn advance(&mut self, count: usize) {
+        self.head += count;
+        self.carry_at += count as u64;
+        if self.head == self.carry.len() {
+            self.drop_carry();
+        }
+    }
+
+    /// After the last `take` bytes of the input went into the carry, what is left of it when all
+    /// of it came from those goes back to the input. Returns the input bytes used.
+    fn give_back(&mut self, take: usize) -> usize {
+        let left = self.carried();
+        if left > take {
+            return take;
+        }
+        self.drop_carry();
+        take - left
     }
 
     fn note(&mut self, kind: AnomalyKind, offset: u64, sink: &mut impl FnMut(Event<'_>)) {
@@ -218,7 +275,7 @@ impl Demux {
                     at += p + 1;
                 }
                 _ => {
-                    self.carry.extend_from_slice(start);
+                    self.extend_carry(start);
                     self.carry_at = offset;
                     return;
                 }
@@ -227,26 +284,27 @@ impl Demux {
     }
 
     fn fill(&mut self, data: &[u8], sink: &mut impl FnMut(Event<'_>)) -> usize {
-        match pack::item_len(&self.carry) {
+        match pack::item_len(&self.carry[self.head..]) {
             // The item and the three bytes past it, which start the next.
             Need::Len(n) => {
-                let take = (n + 3 - self.carry.len().min(n + 3)).min(data.len());
-                self.carry.extend_from_slice(&data[..take]);
-                if self.carry.len() < n + 3 {
+                let take = (n + 3 - self.carried().min(n + 3)).min(data.len());
+                self.extend_carry(&data[..take]);
+                if self.carried() < n + 3 {
                     return take;
                 }
-                if !is_prefix(&self.carry[n..n + 3]) {
+                let next = self.head + n;
+                if is_prefix(&self.carry[next..next + 3]) {
+                    self.emit_carry(n, sink);
+                } else {
                     let offset = self.carry_at;
                     self.note(AnomalyKind::Length, offset, sink);
                     self.resync_carry(sink);
-                    return take;
                 }
-                self.emit_carry(n, sink);
-                take
+                self.give_back(take)
             }
             Need::More => {
-                let take = (PEEK - self.carry.len().min(PEEK)).max(1).min(data.len());
-                self.carry.extend_from_slice(&data[..take]);
+                let take = (PEEK - self.carried().min(PEEK)).max(1).min(data.len());
+                self.extend_carry(&data[..take]);
                 take
             }
             Need::Junk => {
@@ -257,35 +315,33 @@ impl Demux {
     }
 
     fn resync_carry(&mut self, sink: &mut impl FnMut(Event<'_>)) {
-        let skip = 1 + find_code(&self.carry[1..]).unwrap_or(self.carry.len() - 1);
+        let skip = 1 + find_code(&self.carry[self.head + 1..]).unwrap_or(self.carried() - 1);
         let offset = self.carry_at;
         self.junk(skip, offset, sink);
-        self.carry.drain(..skip);
-        self.carry_at += skip as u64;
+        self.advance(skip);
     }
 
     fn emit_carry(&mut self, n: usize, sink: &mut impl FnMut(Event<'_>)) {
-        let mut carry = std::mem::take(&mut self.carry);
+        let carry = std::mem::take(&mut self.carry);
         self.in_junk = false;
-        self.item(&carry[..n], self.carry_at, sink);
-        carry.drain(..n);
+        self.item(&carry[self.head..self.head + n], self.carry_at, sink);
         self.carry = carry;
-        self.carry_at += n as u64;
+        self.advance(n);
     }
 
     /// The end of the input. A whole item carried is read, a partial one reported.
     pub fn flush(&mut self, sink: &mut impl FnMut(Event<'_>)) {
         while !self.carry.is_empty() {
-            match pack::item_len(&self.carry) {
-                Need::Len(n) if self.carry.len() >= n + 3 => _ = self.fill(&[], sink),
-                Need::Len(n) if self.carry.len() >= n => self.emit_carry(n, sink),
+            match pack::item_len(&self.carry[self.head..]) {
+                Need::Len(n) if self.carried() >= n + 3 => _ = self.fill(&[], sink),
+                Need::Len(n) if self.carried() >= n => self.emit_carry(n, sink),
                 Need::Junk => self.resync_carry(sink),
                 _ => break,
             }
         }
         if !self.carry.is_empty() {
             let offset = self.carry_at;
-            self.carry.clear();
+            self.drop_carry();
             self.note(AnomalyKind::Truncated, offset, sink);
         }
     }

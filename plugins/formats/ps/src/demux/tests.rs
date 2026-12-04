@@ -65,25 +65,30 @@ enum Ev {
     Anomaly(AnomalyKind),
 }
 
-fn run(chunks: &[&[u8]]) -> (Vec<Ev>, Stats) {
+fn ev(e: Event<'_>) -> Option<Ev> {
+    Some(match e {
+        Event::Pack { offset, pack } => Ev::Pack(offset, pack.scr, pack.mpeg2),
+        Event::Psm(p) => Ev::Psm(p.types[0xE0]),
+        Event::Unit(u) => Ev::Unit(u.key, u.pts, u.header.to_vec(), u.payload.to_vec(), u.offset),
+        Event::End { .. } => Ev::End,
+        Event::Anomaly(a) => Ev::Anomaly(a.kind),
+        Event::SystemHeader(_) => return None,
+    })
+}
+
+fn feed<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> (Vec<Ev>, Demux) {
     let mut d = Demux::new();
     let mut evs = Vec::new();
-    let mut sink = |e: Event<'_>| {
-        evs.push(match e {
-            Event::Pack { offset, pack } => Ev::Pack(offset, pack.scr, pack.mpeg2),
-            Event::Psm(p) => Ev::Psm(p.types[0xE0]),
-            Event::Unit(u) => {
-                Ev::Unit(u.key, u.pts, u.header.to_vec(), u.payload.to_vec(), u.offset)
-            }
-            Event::End { .. } => Ev::End,
-            Event::Anomaly(a) => Ev::Anomaly(a.kind),
-            Event::SystemHeader(_) => return,
-        })
-    };
+    let mut sink = |e: Event<'_>| evs.extend(ev(e));
     for c in chunks {
         d.push(c, &mut sink);
     }
     d.flush(&mut sink);
+    (evs, d)
+}
+
+fn run(chunks: &[&[u8]]) -> (Vec<Ev>, Stats) {
+    let (evs, d) = feed(chunks.iter().copied());
     (evs, d.stats())
 }
 
@@ -226,4 +231,78 @@ fn a_bad_length_found_in_what_was_carried_at_the_end_reads_the_same() {
     let chunks: Vec<&[u8]> = outer.chunks(1).collect();
     assert_eq!(run(&chunks).0, want);
     assert_eq!(want.iter().filter(|e| matches!(e, Ev::Anomaly(AnomalyKind::Length))).count(), 2);
+}
+
+/// `count` packs, each a pack header and a video PES packet of `payload` bytes, 28 more.
+fn packs(count: u64, payload: usize) -> Vec<u8> {
+    let mut s = Vec::new();
+    for at in 0..count {
+        s.extend(pack2(1000 + at * 90));
+        s.extend(pes2(0xE0, Some(4000 + at * 90), &vec![0x55; payload]));
+    }
+    s
+}
+
+/// A start code claiming the largest PES packet, which runs past the next one 6 bytes on.
+const CLAIM: [u8; 6] = [0, 0, 1, 0xE0, 0xFF, 0xFF];
+
+/// The packs and units read from file byte `from` on, offsets made relative to it.
+fn from(evs: &[Ev], from: u64) -> Vec<Ev> {
+    evs.iter()
+        .filter_map(|e| match e {
+            Ev::Pack(at, scr, mpeg2) if *at >= from => Some(Ev::Pack(at - from, *scr, *mpeg2)),
+            Ev::Unit(key, pts, header, payload, at) if *at >= from => {
+                Some(Ev::Unit(*key, *pts, header.clone(), payload.clone(), at - from))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn start_codes_claiming_64_kib_move_the_carry_once_not_per_code() {
+    // Each claim fails its length, the resync steps 6 bytes into a carry of 64 KiB.
+    let mut data = stream();
+    for _ in 0..20_000 {
+        data.extend_from_slice(&CLAIM);
+    }
+    let tail_at = data.len() as u64;
+    // Longer than a claim, a multiple of 6 a pack, so no claim lands on one of its start codes.
+    let tail = packs(40, 2000);
+    data.extend_from_slice(&tail);
+    let (evs, d) = feed(data.chunks(64));
+    let (copied, moved) = d.carry_traffic();
+    assert!(moved <= data.len() as u64, "moved {moved} of {}", data.len());
+    assert!(copied <= 2 * data.len() as u64, "copied {copied} of {}", data.len());
+    let (want, _) = feed([&tail[..]]);
+    assert_eq!(want.len(), 80);
+    assert_eq!(from(&evs, tail_at), want);
+}
+
+#[test]
+fn an_item_cut_by_the_input_is_the_only_one_carried() {
+    // A carry left holding the next start code takes every later item through it.
+    let data = packs(512, 2000);
+    let (evs, d) = feed(data.chunks(64 << 10));
+    let (copied, moved) = d.carry_traffic();
+    let through = copied + moved;
+    assert!(through <= data.len() as u64 / 16, "{through} of {} through the carry", data.len());
+    assert_eq!(evs.iter().filter(|e| matches!(e, Ev::Unit(..))).count(), 512);
+}
+
+#[test]
+fn claims_and_packs_read_the_same_whole_and_in_pieces() {
+    let mut data = packs(4, 2000);
+    for _ in 0..12_000 {
+        data.extend_from_slice(&CLAIM);
+    }
+    data.extend(packs(40, 2000));
+    data.extend(stream());
+    let (want, whole) = feed([&data[..]]);
+    assert!(from(&want, 0).len() > 80, "{} packs and units", from(&want, 0).len());
+    for piece in [1, 7, 4096] {
+        let (got, d) = feed(data.chunks(piece));
+        assert!(got == want, "pieces of {piece}");
+        assert_eq!(d.stats(), whole.stats(), "pieces of {piece}");
+    }
 }

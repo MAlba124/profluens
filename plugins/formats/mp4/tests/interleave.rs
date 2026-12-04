@@ -147,6 +147,42 @@ fn movie_with(seconds: i64, layout: Layout, cues: bool, late: (usize, u64)) -> V
     file
 }
 
+/// The EBML magic a Matroska file opens with, and a Cluster's id, where its head ends.
+const MKV_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+const MKV_CLUSTER: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
+
+/// [`movie`] interleaved as Matroska, a second of pictures then a second of audio frames.
+fn mkv_movie(seconds: i64) -> Vec<u8> {
+    let video = pf_mkv::TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 128, 96);
+    let audio = pf_mkv::TrackConfig::audio(2, "A_AAC", vec![0x11, 0x90], RATE as f64, 2, 0);
+    let mut writer = pf_mkv::MatroskaWriter::new(vec![video, audio]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).unwrap();
+    for (second, track) in (0..seconds).flat_map(|second| [(second, 0), (second, 1)]) {
+        for number in per_second(track, second, seconds) {
+            let key = number % (2 * FPS) == 0;
+            let (size, pts_ns) = match track {
+                0 => (300 + (number % 7) as u32, number as u64 * FRAME_NS),
+                _ => {
+                    let ns = number as u64 * AUDIO_TICKS as u64 * 1_000_000_000 / RATE as u64;
+                    (100 + (number % 5) as u32, ns)
+                }
+            };
+            let byte = |at: u32| 1 + ((number as u32 * 7 + at + track as u32 * 101) % 255) as u8;
+            let mut frame: Vec<u8> = (0..size).map(byte).collect();
+            if track == 0 {
+                frame[..4].copy_from_slice(&(size - 4).to_be_bytes());
+                frame[4] = if key { 0x65 } else { 0x41 };
+            }
+            let number = track as u64 + 1;
+            writer.write_frame(&mut file, number, pts_ns, &frame, track != 0 || key).unwrap();
+        }
+    }
+    writer.finalize(&mut file);
+    file
+}
+
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];
@@ -392,21 +428,40 @@ struct Played {
     written: Vec<u8>,
     /// Every group exited within the pass budget.
     ended: bool,
+    /// The demuxer's pool at the end of the run.
+    pool: profluens_core::memory::PoolStats,
 }
 
 /// Plays `file` into `shape`, pulled or pushed, seeking to `seek.1` once `seek.0` pictures were
 /// taken.
 fn play(file: &Arc<Vec<u8>>, shape: Shape, pulled: bool, seek: Option<(usize, u64)>) -> Played {
+    // room for the copies of a second or more of interleave beside the ranges read ahead
+    let slots = if shape == Shape::Holding && !pulled { 1 << 14 } else { 512 };
+    play_on(file, (shape, pulled, seek), Some((64 << 10, slots, 32 << 20)))
+}
+
+/// [`play`] with the demuxer on a pool of `pool`, slot size, slots and bytes, or the
+/// pipeline's default. A Matroska `file` goes through `mkvdemux`.
+fn play_on(
+    file: &Arc<Vec<u8>>,
+    (shape, pulled, seek): (Shape, bool, Option<(usize, u64)>),
+    pool: Option<(usize, u32, u64)>,
+) -> Played {
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
     let asks: Asks = Arc::default();
     let pulls = pulled.then(|| Arc::clone(&asks));
     let src = pipeline.add(Src { data: Arc::clone(file), asks: pulls, at: 0 });
-    let demux = pipeline.add(Mp4Demux::new(file.to_vec()));
-    // room for the copies of a second or more of interleave beside the ranges read ahead
-    let slots = if shape == Shape::Holding && !pulled { 1 << 14 } else { 512 };
-    pipeline.set_element_pool_bytes(demux, 64 << 10, slots, 32 << 20);
+    let demux = match file.windows(4).position(|word| word == MKV_CLUSTER) {
+        Some(cluster) if file.starts_with(&MKV_MAGIC) => {
+            pipeline.add(pf_mkv::MkvDemux::new(file[..cluster].to_vec()))
+        }
+        _ => pipeline.add(Mp4Demux::new(file.to_vec())),
+    };
+    if let Some((slot, slots, bytes)) = pool {
+        pipeline.set_element_pool_bytes(demux, slot, slots, bytes);
+    }
     pipeline.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let added = pipeline.preroll().expect("preroll").srcs;
     assert_eq!(added.len(), 2);
@@ -445,6 +500,7 @@ fn play(file: &Arc<Vec<u8>>, shape: Shape, pulled: bool, seek: Option<(usize, u6
     }
     let control = pipeline.control();
     let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let tap = pipeline.tap_handle();
     let mut seek = seek;
     let ended = drive(&mut run, &clock, || {
         if let Some((after, to)) = seek
@@ -456,6 +512,7 @@ fn play(file: &Arc<Vec<u8>>, shape: Shape, pulled: bool, seek: Option<(usize, u6
         }
         false
     });
+    let pool = tap.pool_of(demux).unwrap_or_default();
     run.control().stop();
     Played {
         took: std::mem::take(&mut *took.lock().unwrap()),
@@ -463,6 +520,7 @@ fn play(file: &Arc<Vec<u8>>, shape: Shape, pulled: bool, seek: Option<(usize, u6
         firsts: firsts.iter().map(|first| *first.lock().unwrap()).collect(),
         written: std::mem::take(&mut *written.lock().unwrap()),
         ended,
+        pool,
     }
 }
 
@@ -643,6 +701,68 @@ fn a_far_apart_file_remuxes_interleaved() {
         let spread = spread_ms(&played.written);
         assert!(spread <= REMUX_SPREAD_MS, "the remux holds {spread} ms of one track ahead");
     }
+}
+
+/// Each track of what a muxer wrote, its samples' stamps and bytes.
+fn remuxed(written: &[u8]) -> Vec<Vec<(i64, Vec<u8>)>> {
+    let reader = pf_mp4::Mp4Reader::new(written).expect("the remux resolves");
+    let mut tracks = vec![Vec::new(); reader.tracks().len()];
+    for sample in reader.samples() {
+        let from = sample.offset() as usize;
+        let bytes = written[from..from + sample.size() as usize].to_vec();
+        tracks[sample.track()].push((sample.pts(), bytes));
+    }
+    tracks
+}
+
+/// Plays `file` pulled into a consumer that holds what it took until its other pad is fed, a
+/// `shape` of it on each pool of `sweep` slots, 0 the default 64. Each run ends as on a large
+/// pool, and the demuxer's pool grows by no more than three quarters of its slots, what its
+/// ranges and windows may hold.
+fn small_pools(file: &Arc<Vec<u8>>, shape: Shape, sweep: &[u32]) {
+    let large = Some((64 << 10, 1024, 32 << 20));
+    let pool = |slots: u32| (slots != 0).then_some((128 << 10, slots, u64::from(slots) << 17));
+    let whole = play_on(file, (shape, true, None), large);
+    assert!(whole.ended, "a large pool ends");
+    let what = if shape == Shape::Remux { "remux" } else { "holder" };
+    for slots in sweep.iter().copied() {
+        let played = play_on(file, (shape, true, None), pool(slots));
+        let (took, written) = (counts(&played.took), played.written.len());
+        assert!(played.ended, "{what} on {slots} slots took {took:?}, wrote {written}");
+        match shape {
+            Shape::Remux => assert!(remuxed(&played.written) == remuxed(&whole.written)),
+            _ => assert!(played.took.pads == whole.took.pads, "{what} on {slots} slots"),
+        }
+        let start = if slots == 0 { 64 } else { u64::from(slots) };
+        let (bound, grown) = (start + (start - start / 4).max(1), played.pool.max_slots);
+        assert!(grown <= bound, "{what} on {slots} slots grew the pool to {grown}");
+    }
+}
+
+/// The remux sweep, down to a pool of one slot.
+const REMUX_SLOTS: [u32; 8] = [0, 1, 2, 4, 8, 16, 32, 128];
+/// A holder of every buffer needs a second of pictures and an audio frame at once, the floor of
+/// a pushed run too.
+const HOLDER_SLOTS: [u32; 4] = [0, 32, 48, 128];
+
+/// A pulled `mp4demux` on a pool of few slots, the default 64 among them, feeds an ordinary
+/// interleaved file to `mp4mux` and to a holder of every buffer. The ranges read ahead took up
+/// to three quarters of the slots, the consumer the rest, `mp4mux` let go of what it held only
+/// with half of them, and the sample both waited for had no slot.
+#[test]
+fn a_small_pool_feeds_a_consumer_that_holds_what_it_took() {
+    let file = Arc::new(movie(60, Layout::Interleaved));
+    small_pools(&file, Shape::Remux, &REMUX_SLOTS);
+    small_pools(&file, Shape::Holding, &HOLDER_SLOTS);
+}
+
+/// A pulled `mkvdemux` on a pool of few slots does as `mp4demux`. Its windows took three of four
+/// slots and five of eight, and `mp4mux` held the rest.
+#[test]
+fn a_small_pool_feeds_a_consumer_of_a_matroska_file() {
+    let file = Arc::new(mkv_movie(60));
+    small_pools(&file, Shape::Remux, &REMUX_SLOTS);
+    small_pools(&file, Shape::Holding, &HOLDER_SLOTS);
 }
 
 /// The walk of a far-apart file read by ranges keeps its pictures and audio within the pacing

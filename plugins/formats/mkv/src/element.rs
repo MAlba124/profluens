@@ -1918,6 +1918,23 @@ impl MkvDemux {
         true
     }
 
+    /// A frame that waits for a slot while the demuxer holds some itself, windows and ranges of
+    /// the plan or views parked behind it, grows the pool by those, to the slots of the start
+    /// beside them. What it holds never takes the slots the frames put out need, so a consumer
+    /// that holds what it took until its other pad is fed, as a muxer does, gets them as from a
+    /// pushed run. Whether the pool grew.
+    fn make_room(&self, ctx: &mut Ctx) -> bool {
+        let stats = ctx.pool_stats();
+        let parked = self.pending.iter().filter(|carry| carry.view.is_some()).count() as u64;
+        let own = u64::from(self.pull.plan.ranges) + parked;
+        let want = (self.pull.pool.1 + own).min(u64::from(u32::MAX)) as u32;
+        let grew = stats.outstanding >= stats.max_slots && own > 0 && ctx.grow_slot_cap(want);
+        if grew {
+            log!(&*ctx, Level::Debug, "pool_room", slots = want, held = own);
+        }
+        grew
+    }
+
     fn pop_frame(&mut self, pulled: bool) -> Option<Out> {
         if let Some(out) = self.front.pop_front() {
             return Some(out);
@@ -2865,7 +2882,7 @@ impl MkvDemux {
         let mut left = usize::MAX;
         loop {
             if !self.drain(ctx) {
-                if self.unpark(ctx) {
+                if self.unpark(ctx) || self.make_room(ctx) {
                     continue;
                 }
                 self.reserve_when_held(ctx);

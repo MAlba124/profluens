@@ -264,6 +264,8 @@ struct AskCaps {
     bytes: u64,
     ranges: u32,
     small: u32,
+    /// The pool's slots at the start, what the samples put out may hold whatever is read ahead.
+    slots: u32,
 }
 
 /// The most the pool charges for a buffer of `n` bytes, its size class. Powers of two up
@@ -906,7 +908,7 @@ impl Mp4Demux {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
-        let AskCaps { bytes, ranges, small: most } = self.ask_caps;
+        let AskCaps { bytes, ranges, small: most, .. } = self.ask_caps;
         // A source that reads in order is asked few long ranges, the samples of every track
         // copied out of them. One that reads them at once keeps a sample that is reframed in a
         // buffer of its own, rewritten where it lies.
@@ -982,6 +984,25 @@ impl Mp4Demux {
         }
     }
 
+    /// A sample that waits for a slot while the demuxer holds some itself, ranges read past it or
+    /// samples parked behind it, grows the pool by those, to the slots of the start beside them.
+    /// What it holds never takes the slots the samples put out need, so a consumer that holds
+    /// what it took until its other pad is fed, as a muxer does, gets them as from a pushed run.
+    /// Whether the pool grew.
+    fn make_room(&self, ctx: &mut Ctx) -> bool {
+        let stats = ctx.pool_stats();
+        let slice = |carry: &&Carry| matches!(carry.payload, CarryPayload::Slice(_));
+        let parked = self.pending.iter().filter(slice);
+        let own = self.plan.ranges.saturating_add(parked.count() as u32);
+        let want = self.ask_caps.slots.saturating_add(own);
+        let out_of_slots = stats.outstanding >= stats.max_slots;
+        let grew = out_of_slots && own > 0 && ctx.grow_slot_cap(want);
+        if grew {
+            log!(&*ctx, Level::Debug, "pool_room", slots = want, held = own);
+        }
+        grew
+    }
+
     fn pull(&mut self, ctx: &mut Ctx, inputs: &mut Inputs<'_>) -> Result<Flow, Error> {
         while let Some((tag, buf)) = ctx.next_served(Self::IN, inputs) {
             if let (Err(short), false) = (self.plan.served(tag, buf.memory), self.plan.warned) {
@@ -996,6 +1017,9 @@ impl Mp4Demux {
         // A full plan of samples that read nothing waits on no range, so it drains here
         loop {
             if !self.drain(ctx) {
+                if self.make_room(ctx) {
+                    continue;
+                }
                 ctx.hold_end();
                 return Ok(Flow::Ok);
             }
@@ -1384,7 +1408,8 @@ impl Element for Mp4Demux {
             let bytes = most(stats.bytes_budget).clamp(1, profluens_core::memory::IO_DEPTH_BYTES);
             let beside = within(stats.bytes_budget.saturating_sub(bytes));
             let small = if self.passthrough { SMALL } else { SMALL.min(beside) };
-            self.ask_caps = AskCaps { bytes, ranges: most(stats.max_slots).max(1) as u32, small };
+            let (ranges, slots) = (most(stats.max_slots).max(1) as u32, stats.max_slots as u32);
+            self.ask_caps = AskCaps { bytes, ranges, small, slots };
         }
         for (i, pt) in self.pad_tracks.iter_mut().enumerate() {
             let pad = ctx.stream_pad(pt.stream);

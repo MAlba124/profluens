@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::boxes::{self, BoxError, Cursor, boxtype, read_full_box_head};
-use crate::reader::{Mp4Error, Sample, Tally, Track, ticks_to_ns};
+use crate::reader::{MAX_TRACKS, Mp4Error, Sample, Tally, Track, ticks_to_ns};
 
 pub const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
 
@@ -432,7 +432,8 @@ pub fn length_stated(head: &[u8]) -> Option<bool> {
     None
 }
 
-/// Distinct `reference_ID`s of `sidx` atoms behind the `moov` of a head.
+/// Distinct `reference_ID`s of `sidx` atoms behind the `moov` of a head, the first
+/// [`MAX_TRACKS`].
 // Cold path, once per open.
 #[allow(clippy::disallowed_methods)]
 pub fn sidx_tracks(head: &[u8]) -> Vec<u32> {
@@ -443,7 +444,7 @@ pub fn sidx_tracks(head: &[u8]) -> Vec<u32> {
         match h.kind {
             boxtype::MOOV => moov = true,
             boxtype::MOOF | boxtype::MDAT => break,
-            boxtype::SIDX if moov => {
+            boxtype::SIDX if moov && tracks.len() < MAX_TRACKS => {
                 if let Ok(sidx) = parse_sidx(h.body(head))
                     && !tracks.contains(&sidx.reference_id)
                 {
@@ -457,7 +458,8 @@ pub fn sidx_tracks(head: &[u8]) -> Vec<u32> {
     tracks
 }
 
-/// Fragmented track IDs declared by `moov` (`mvex -> trex`, falling back to `trak -> tkhd`).
+/// Fragmented track IDs declared by `moov` (`mvex -> trex`, falling back to `trak -> tkhd`),
+/// the first [`MAX_TRACKS`].
 // Cold path, once per open.
 #[allow(clippy::disallowed_methods)]
 pub fn movie_tracks(head: &[u8]) -> Vec<u32> {
@@ -469,7 +471,8 @@ pub fn movie_tracks(head: &[u8]) -> Vec<u32> {
             if let Ok(Some(mvex)) = boxes::find_child(moov, boxtype::MVEX) {
                 let mvex_body = mvex.body(moov);
                 let _ = boxes::for_each_child(mvex_body, |child| {
-                    if child.kind == boxtype::TREX
+                    if tracks.len() < MAX_TRACKS
+                        && child.kind == boxtype::TREX
                         && let Ok(trex) = parse_trex(child.body(mvex_body))
                         && !tracks.contains(&trex.track_id)
                     {
@@ -480,7 +483,8 @@ pub fn movie_tracks(head: &[u8]) -> Vec<u32> {
             }
             if tracks.is_empty() {
                 let _ = boxes::for_each_child(moov, |child| {
-                    if child.kind == boxtype::TRAK
+                    if tracks.len() < MAX_TRACKS
+                        && child.kind == boxtype::TRAK
                         && let Ok(Some(tkhd)) = boxes::find_child(child.body(moov), boxtype::TKHD)
                         && let Some(track_id) = parse_tkhd_id(tkhd.body(child.body(moov)))
                         && !tracks.contains(&track_id)
@@ -1316,6 +1320,23 @@ mod tests {
         out.extend_from_slice(kind);
         out.extend_from_slice(body);
         out
+    }
+
+    /// A head of 20000 `trex` and `sidx` atoms, each of its own track, names the first
+    /// [`MAX_TRACKS`] of each and holds no more.
+    #[test]
+    fn a_head_of_many_tracks_names_a_bounded_number_of_them() {
+        const FLOOD: u32 = 20_000;
+        let of = |kind: &[u8; 4], body: fn(u32) -> Vec<u32>| -> Vec<u8> {
+            (1..=FLOOD).flat_map(|track_id| atom(kind, &be32(&body(track_id)))).collect()
+        };
+        let trex = of(b"trex", |track_id| vec![0, track_id, 1, 0, 0, 0]);
+        let sidx = of(b"sidx", |track_id| vec![0, track_id, 1000, 0, 0, 0]);
+        let head = [atom(b"ftyp", b"iso5"), atom(b"moov", &atom(b"mvex", &trex)), sidx].concat();
+        for named in [movie_tracks(&head), sidx_tracks(&head)] {
+            assert_eq!((named.len(), named[MAX_TRACKS - 1]), (MAX_TRACKS, MAX_TRACKS as u32));
+            assert!(named.capacity() <= MAX_TRACKS, "{} held", named.capacity());
+        }
     }
 
     /// A version 0 `sidx` of track 1 at 1000 ticks a second, `refs` as size and duration.

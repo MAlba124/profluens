@@ -1340,7 +1340,9 @@ impl Element for Mp4Demux {
         }
         let tables = reader.tables();
         if tables.skipped_tracks() > 0 {
-            log!(&*ctx, Level::Warn, "tracks_skipped", count = tables.skipped_tracks());
+            // Traks are left unread only once MAX_TRACKS of them are skipped, so it rides here.
+            let (count, unread) = (tables.skipped_tracks(), tables.traks_unread());
+            log!(&*ctx, Level::Warn, "tracks_skipped", count = count, unread = unread);
         }
         // No pad is linked at the open, the start publishes again for the caption tracks that are
         let aside = !reader.is_fragmented();

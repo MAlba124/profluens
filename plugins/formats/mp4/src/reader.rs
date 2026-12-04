@@ -63,6 +63,10 @@ impl Default for Limits {
 
 pub const MAX_TRACKS: usize = 256;
 
+/// The most `trak` boxes a `moov` walk looks at, resolved or not. Leaves room for broken or
+/// unsupported ones beside [`MAX_TRACKS`], a flood of them ends the walk.
+pub const MAX_TRAKS: usize = 2 * MAX_TRACKS;
+
 /// An audio track has a sync sample every packet, so its index is thinned to this.
 pub const MAX_INDEX_ENTRIES: usize = 8_192;
 
@@ -349,6 +353,8 @@ pub struct Tables {
     frag: Option<FragTables>,
     /// Tracks left out for a missing sample table.
     skipped: u32,
+    /// `trak` boxes past [`MAX_TRAKS`] were not looked at.
+    unread: bool,
 }
 
 struct FragTables {
@@ -470,6 +476,20 @@ fn index_steps(steps: u64) {
 #[cfg(not(test))]
 fn index_steps(_steps: u64) {}
 
+#[cfg(test)]
+thread_local! {
+    /// `trak` boxes a `moov` walk looked at on this thread, for a test to bound.
+    static TRAKS_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn trak_seen() {
+    TRAKS_SEEN.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn trak_seen() {}
+
 /// Every sample of the tables in file order, see [`Tables::samples`].
 pub struct Samples<'a> {
     stbl: &'a [TrackTable],
@@ -530,9 +550,9 @@ impl Tables {
             let duration_ns = if movie.duration_ns != 0 { movie.duration_ns } else { indexed_to };
             FragTables { trex, fragments, start: moov.end as u64, duration_ns }
         });
-        let skipped = movie.skipped;
+        let (skipped, unread) = (movie.skipped, movie.unread);
         let (stbl, count) = (movie.stbl, movie.count);
-        Ok(Tables { tracks: movie.tracks, stbl, count, rules, frag, skipped })
+        Ok(Tables { tracks: movie.tracks, stbl, count, rules, frag, skipped, unread })
     }
 
     /// The tracks of a head through `moov` with no sample folded, for a caller that only
@@ -553,6 +573,11 @@ impl Tables {
     /// Tracks of the movie left out for a missing sample table, chapter and metadata ones often.
     pub fn skipped_tracks(&self) -> u32 {
         self.skipped
+    }
+
+    /// Whether the `moov` holds more `trak` boxes than were looked at, see [`MAX_TRAKS`].
+    pub fn traks_unread(&self) -> bool {
+        self.unread
     }
 
     /// Every sample in file order, each read out of its track's tables as the walk reaches it.
@@ -2003,6 +2028,7 @@ impl Mp4Reader {
             rules,
             frag: Some(frag),
             skipped: movie.skipped,
+            unread: movie.unread,
         });
     }
     /// Media ticks to non-negative ns via i128. A negative time clamps to 0, a zero timescale
@@ -2071,6 +2097,7 @@ struct Movie {
     trex: Option<Vec<Trex>>,
     duration_ns: u64,
     skipped: u32,
+    unread: bool,
 }
 
 /// The tracks of a `moov` that resolve, each with its sample tables as the boxes hold them.
@@ -2078,6 +2105,8 @@ struct Traks<'a> {
     tracks: Vec<Track>,
     stbls: Vec<Option<Stbl<'a>>>,
     skipped: u32,
+    /// `trak` boxes past [`MAX_TRAKS`] were not looked at.
+    unread: bool,
     /// A fragmented movie carries `mvex` in `moov` (8.8.1).
     mvex: Option<BoxHeader>,
     movie_scale: u32,
@@ -2092,22 +2121,25 @@ fn resolve_traks(moov_body: &[u8]) -> Result<Traks<'_>, Mp4Error> {
         None => 0,
     };
 
-    // `for_each_child`'s closure carries only BoxError, so tracks resolve outside it.
-    let mut trak_boxes = Vec::new();
-    boxes::for_each_child(moov_body, |child| {
-        if child.kind == boxes::boxtype::TRAK {
-            trak_boxes.push(*child);
-        }
-        Ok(())
-    })?;
-
     let mut tracks = Vec::new();
     let mut stbls = Vec::new();
-    let mut skipped = 0u32;
+    let (mut skipped, mut seen, mut unread) = (0u32, 0usize, false);
     // A trak that does not resolve is skipped like one with no tables, its error said when no
     // track is left.
     let mut first_error = None;
-    for trak in &trak_boxes {
+    let mut at = 0usize;
+    while at + 8 <= moov_body.len() {
+        let trak = boxes::read_box_header(moov_body, at)?;
+        at = trak.end;
+        if trak.kind != boxes::boxtype::TRAK {
+            continue;
+        }
+        if seen == MAX_TRAKS {
+            unread = true;
+            break;
+        }
+        seen += 1;
+        trak_seen();
         let trak_body = trak.body(moov_body);
         let resolved = resolve_track(trak_body, tracks.len(), mvex.is_some(), movie_scale);
         let (track, stbl) = match resolved {
@@ -2128,10 +2160,13 @@ fn resolve_traks(moov_body: &[u8]) -> Result<Traks<'_>, Mp4Error> {
         stbls.push(stbl);
     }
 
+    if tracks.is_empty() && unread {
+        return Err(Mp4Error::TooManyTracks { limit: MAX_TRAKS });
+    }
     if tracks.is_empty() {
         return Err(first_error.unwrap_or(Mp4Error::Missing("no resolvable track in moov")));
     }
-    Ok(Traks { tracks, stbls, skipped, mvex, movie_scale })
+    Ok(Traks { tracks, stbls, skipped, unread, mvex, movie_scale })
 }
 
 /// The samples of a head as the flat index held them, see [`crate::flat`].
@@ -2192,7 +2227,7 @@ pub(crate) fn fold_tables(
 // Cold path, once per movie and per init segment.
 #[allow(clippy::disallowed_methods)]
 fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Error> {
-    let Traks { mut tracks, stbls, skipped, mvex, movie_scale } = resolve_traks(moov_body)?;
+    let Traks { mut tracks, stbls, skipped, unread, mvex, movie_scale } = resolve_traks(moov_body)?;
 
     let (mut stbl, mut count) = (tracks.iter().map(|_| TrackTable::default()).collect(), 0);
     if let Some(limits) = limits {
@@ -2204,7 +2239,7 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
     }
 
     let Some(mvex) = mvex else {
-        return Ok(Movie { tracks, stbl, count, trex: None, duration_ns: 0, skipped });
+        return Ok(Movie { tracks, stbl, count, trex: None, duration_ns: 0, skipped, unread });
     };
     let mvex_body = mvex.body(moov_body);
     let mut trex: Vec<Trex> =
@@ -2229,7 +2264,7 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
     for track in tracks.iter_mut().filter(|track| track.duration_ns == 0) {
         track.duration_ns = duration_ns;
     }
-    Ok(Movie { tracks, stbl, count, trex: Some(trex), duration_ns, skipped })
+    Ok(Movie { tracks, stbl, count, trex: Some(trex), duration_ns, skipped, unread })
 }
 
 // Cold path, once per movie.
@@ -3037,6 +3072,69 @@ mod tests {
             .collect();
         writer::moov(&mut file, &tracks, false);
         file
+    }
+
+    /// A movie of one H.264 track of 8 samples and `flood` empty `trak` boxes in its `moov`,
+    /// the good one before them or after.
+    // Test code.
+    #[allow(clippy::disallowed_methods)]
+    fn flooded_movie(flood: usize, good_first: bool) -> Vec<u8> {
+        let file = false_keyed_movie(8, &[(1, 1)], 0);
+        let moov = find_moov(&file).unwrap().unwrap();
+        let moov_at = moov.body_start - 8;
+        assert_eq!((&file[moov_at + 4..moov.body_start], moov.end), (&b"moov"[..], file.len()));
+        let body = moov.body(&file);
+        let (mut rest, mut good) = (Vec::new(), Vec::new());
+        let mut at = 0;
+        while at < body.len() {
+            let child = boxes::read_box_header(body, at).unwrap();
+            let out = if child.kind == boxes::boxtype::TRAK { &mut good } else { &mut rest };
+            out.extend_from_slice(&body[at..child.end]);
+            at = child.end;
+        }
+        let empty = [0, 0, 0, 8, b't', b'r', b'a', b'k'].repeat(flood);
+        let traks = if good_first { [good, empty] } else { [empty, good] }.concat();
+        rest.extend_from_slice(&traks);
+        let mut out = file[..moov_at].to_vec();
+        out.extend_from_slice(&(rest.len() as u32 + 8).to_be_bytes());
+        out.extend_from_slice(b"moov");
+        out.extend_from_slice(&rest);
+        out
+    }
+
+    /// A `moov` of 300000 empty `trak` boxes, 2.4 MB, is looked at only up to a bound and holds
+    /// nothing per box. The good track before them plays, one behind them is not reached and
+    /// the open fails as for too many tracks.
+    #[test]
+    fn a_flood_of_empty_traks_is_looked_at_up_to_a_bound() {
+        const FLOOD: usize = 300_000;
+        for good_first in [true, false] {
+            let file = flooded_movie(FLOOD, good_first);
+            let moov = find_moov(&file).unwrap().unwrap();
+            TRAKS_SEEN.with(|count| count.set(0));
+            let traks = resolve_traks(moov.body(&file));
+            let seen = TRAKS_SEEN.with(std::cell::Cell::get);
+            assert!(seen <= MAX_TRAKS as u64, "{seen} traks looked at, good first {good_first}");
+            if !good_first {
+                assert_eq!(traks.err(), Some(Mp4Error::TooManyTracks { limit: MAX_TRAKS }));
+                continue;
+            }
+            let traks = traks.unwrap();
+            assert_eq!((traks.tracks.len(), traks.skipped), (1, MAX_TRAKS as u32 - 1));
+            assert!(traks.unread, "the traks past the bound are said to be unread");
+            assert!(traks.tracks.capacity() <= MAX_TRACKS && traks.stbls.capacity() <= MAX_TRACKS);
+        }
+        let file = flooded_movie(FLOOD, true);
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        let tables = reader.tables();
+        assert_eq!((tables.tracks().len(), tables.skipped_tracks()), (1, MAX_TRAKS as u32 - 1));
+        assert!(tables.traks_unread());
+        reader.push_bytes(&file);
+        let mut samples = 0;
+        while reader.next_sample().is_some() {
+            samples += 1;
+        }
+        assert_eq!(samples, 8, "the good track plays");
     }
 
     /// Each false key found leaves the published index at a cost of what it changes, not a

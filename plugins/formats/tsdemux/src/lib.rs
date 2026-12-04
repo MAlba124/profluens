@@ -212,6 +212,8 @@ struct Track {
     resume: Option<u64>,
     /// The next unit's discontinuity is the restart's, not the stream's.
     quiet: bool,
+    /// A unit was dropped here, the next one put out carries the discontinuity.
+    owed: bool,
 }
 
 enum Parked {
@@ -566,11 +568,12 @@ impl TsDemux {
                 log!(&*ctx, Level::Warn, "scrambled", pid = unit.pid, at = unit.offset);
             }
             track.scrambled += 1;
+            track.owed = true;
             return;
         }
         let file = grown.placed == Placed::File;
         let stamps = clock.place(unit, &mut track.last_dts, track.lead_ns, file);
-        let broke = bits & UF_DISCONTINUITY != 0;
+        let broke = bits & UF_DISCONTINUITY != 0 || std::mem::take(&mut track.owed);
         let mut flags = if broke { BufferFlags::DISCONT } else { BufferFlags::empty() };
         let keys = grown.keys(unit.pid);
         // Every unit of audio decodes alone.
@@ -599,6 +602,7 @@ impl TsDemux {
             if track.need_key {
                 if !key {
                     log!(&*ctx, Level::Trace, "unit_before_key", pid = unit.pid, at = unit.offset);
+                    track.owed = broke;
                     return;
                 }
                 track.need_key = false;
@@ -757,7 +761,7 @@ impl TsDemux {
             track.need_key = track.kind == StreamKind::Video;
             track.pages_due |= flushed;
             track.carry.clear();
-            (track.read, track.resume, track.quiet) = (None, None, false);
+            (track.read, track.resume, track.quiet, track.owed) = (None, None, false, false);
         }
     }
 
@@ -852,7 +856,7 @@ impl TsDemux {
         let track = &mut self.tracks[at];
         track.pad = on.then_some(pad);
         (track.started, track.run) = (false, None);
-        track.need_key = track.kind == StreamKind::Video;
+        (track.need_key, track.owed) = (track.kind == StreamKind::Video, false);
         track.pages_due = on;
         track.carry.clear();
         if let Some(demux) = self.demux.as_mut() {
@@ -1091,6 +1095,7 @@ impl Element for TsDemux {
                 read: None,
                 resume: None,
                 quiet: false,
+                owed: false,
             });
             if info.dovi_len > 0 && self.tracks.last().is_some_and(|t| t.dovi.is_none()) {
                 log!(&*ctx, Level::Warn, "dovi_config_bad", pid = pid, bytes = info.dovi_len);

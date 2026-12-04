@@ -250,7 +250,7 @@ pub struct Program {
 }
 
 pub const UF_RANDOM_ACCESS: u8 = 0x01;
-/// First unit after a continuity break or a discontinuity_indicator.
+/// First unit after a continuity break, a discontinuity_indicator or a unit dropped whole.
 pub const UF_DISCONTINUITY: u8 = 0x02;
 pub const UF_DATA_ALIGNED: u8 = 0x04;
 /// Packets were lost inside the unit, the payload is the part before the loss.
@@ -532,6 +532,7 @@ fn pes_drop<F: FnMut(Event<'_>)>(
     note(stats, sink, kind, s.pid, s.offset, detail);
     s.buf.clear();
     s.state = PesState::Skip;
+    s.pending |= UF_DISCONTINUITY;
 }
 
 fn pes_first_body<F: FnMut(Event<'_>)>(
@@ -556,6 +557,7 @@ fn pes_first_body<F: FnMut(Event<'_>)>(
             } else if n > max {
                 note(stats, sink, AnomalyKind::PesTooLarge, s.pid, s.offset, n as u32);
                 s.state = PesState::Skip;
+                s.pending |= UF_DISCONTINUITY;
             } else {
                 match push_bytes(&mut s.buf, body, max) {
                     Ok(()) => {
@@ -591,6 +593,7 @@ fn pes_header_more<F: FnMut(Event<'_>)>(
             note(stats, sink, pes_error_kind(e), s.pid, s.offset, 0);
             s.buf.clear();
             s.state = PesState::Skip;
+            s.pending |= UF_DISCONTINUITY;
             return;
         }
     };
@@ -613,6 +616,7 @@ fn pes_header_more<F: FnMut(Event<'_>)>(
             note(stats, sink, AnomalyKind::PesTooLarge, s.pid, s.offset, n as u32);
             s.buf.clear();
             s.state = PesState::Skip;
+            s.pending |= UF_DISCONTINUITY;
         } else {
             s.remaining = (n - s.buf.len()) as u32;
         }
@@ -640,7 +644,11 @@ fn pes_packet<F: FnMut(Event<'_>)>(
                 }
                 emit_unit(s, &s.buf, extra, stats, sink);
             }
-            PesState::Header => note(stats, sink, AnomalyKind::PesHeader, s.pid, s.offset, 0),
+            // The unit is lost whole, the one starting here may build on it.
+            PesState::Header => {
+                note(stats, sink, AnomalyKind::PesHeader, s.pid, s.offset, 0);
+                s.pending |= UF_DISCONTINUITY;
+            }
             _ => {}
         }
         s.buf.clear();
@@ -661,6 +669,7 @@ fn pes_packet<F: FnMut(Event<'_>)>(
             Err(e) => {
                 note(stats, sink, pes_error_kind(e), s.pid, offset, 0);
                 s.state = PesState::Skip;
+                s.pending |= UF_DISCONTINUITY;
             }
         }
         return;

@@ -851,6 +851,103 @@ fn bad_pes_start_is_skipped() {
     assert_eq!(stats.orphan_packets, 2);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    Unbounded,
+    Bounded,
+    SplitBounded,
+    BadHeader,
+    BadStart,
+    SplitBadHeader,
+    CutHeader,
+}
+
+/// The unit's first `head` bytes alone in a packet, so its header waits for the next one.
+fn split_unit(ts: &mut Ts, pes: &[u8], head: usize) {
+    ts.packet(VIDEO, true, 0, None, &pes[..head], Fill::Adaptation);
+    for chunk in pes[head..].chunks(184) {
+        ts.packet(VIDEO, false, 0, None, chunk, Fill::Adaptation);
+    }
+}
+
+/// Five video units with an audio unit behind each, the third video unit lost to `loss`.
+fn lossy_video(loss: Option<Loss>) -> Vec<u8> {
+    let mut ts = av();
+    for pts in 1..=5u64 {
+        let video = pes_bytes(0xE0, Some(pts), None, &pattern(pts as u8, 300), false);
+        let big = |bounded| pes_bytes(0xE0, Some(pts), None, &pattern(9, 3000), bounded);
+        let mut bad = video.clone();
+        match loss.filter(|_| pts == 3) {
+            None => {
+                ts.pes(VIDEO, 0, &video);
+            }
+            Some(Loss::Unbounded) => {
+                ts.pes(VIDEO, 0, &big(false));
+            }
+            Some(Loss::Bounded) => {
+                ts.pes(VIDEO, 0, &big(true));
+            }
+            Some(Loss::SplitBounded) => split_unit(&mut ts, &big(true), 8),
+            Some(Loss::BadHeader) => {
+                bad[6] = 0x40;
+                ts.pes(VIDEO, 0, &bad);
+            }
+            Some(Loss::BadStart) => {
+                bad[2] = 2;
+                ts.pes(VIDEO, 0, &bad);
+            }
+            Some(Loss::SplitBadHeader) => {
+                bad[6] = 0x40;
+                split_unit(&mut ts, &bad, 5);
+            }
+            Some(Loss::CutHeader) => {
+                ts.packet(VIDEO, true, 0, None, &video[..8], Fill::Adaptation);
+            }
+        }
+        ts.pes(AUDIO, 0, &pes_bytes(0xC0, Some(pts), None, &pattern(pts as u8, 100), true));
+    }
+    ts.tail();
+    ts.out
+}
+
+/// A unit dropped whole leaves the next one of its PID marked, as a continuity break does, so a
+/// decoder does not take what follows as building on it. The other PID is untouched.
+#[test]
+fn a_dropped_unit_marks_the_next_one_of_its_pid() {
+    let cfg = limits(|l| {
+        l.max_pes_bytes = 1024;
+        l.pes_reserve_bytes = 512;
+    });
+    let marks = |events: &[Owned], pid| {
+        units_of(events, pid).iter().map(|unit| (unit.pts, unit.flags)).collect::<Vec<_>>()
+    };
+    let audio: Vec<_> = (1..=5).map(|pts| (Some(pts), 0)).collect();
+    let (clean, _) = run(cfg, &lossy_video(None));
+    assert_eq!(anomalies(&clean), []);
+    assert_eq!(marks(&clean, VIDEO), (1..=5).map(|pts| (Some(pts), 0)).collect::<Vec<_>>());
+    assert_eq!(marks(&clean, AUDIO), audio);
+    for (loss, kind) in [
+        (Loss::Unbounded, K::PesTooLarge),
+        (Loss::Bounded, K::PesTooLarge),
+        (Loss::SplitBounded, K::PesTooLarge),
+        (Loss::BadHeader, K::PesHeader),
+        (Loss::BadStart, K::PesStartCode),
+        (Loss::SplitBadHeader, K::PesHeader),
+        (Loss::CutHeader, K::PesHeader),
+    ] {
+        let (events, _) = run(cfg, &lossy_video(Some(loss)));
+        let list = anomalies(&events);
+        let found: Vec<_> = list.iter().map(|anomaly| (anomaly.kind, anomaly.pid)).collect();
+        assert_eq!(found, [(kind, VIDEO)], "{loss:?}");
+        assert_eq!(
+            marks(&events, VIDEO),
+            [(Some(1), 0), (Some(2), 0), (Some(4), UF_DISCONTINUITY), (Some(5), 0)],
+            "{loss:?}"
+        );
+        assert_eq!(marks(&events, AUDIO), audio, "{loss:?}");
+    }
+}
+
 #[test]
 fn short_bounded_unit_is_flagged_truncated() {
     let mut ts = av();

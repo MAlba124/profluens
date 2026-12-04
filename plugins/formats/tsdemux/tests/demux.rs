@@ -1221,3 +1221,103 @@ fn the_played_programs_own_pcr_break_reanchors() {
         assert_eq!(pair[1] - pair[0], 24_000_000, "on from the new anchor, {stamps:?}");
     }
 }
+
+/// A PES packet with a PTS, the length set when `bounded`.
+fn pes_with_pts(stream_id: u8, pts: u64, payload: &[u8], bounded: bool) -> Vec<u8> {
+    let stamp = [
+        0x21 | ((pts >> 29) as u8 & 0x0E),
+        (pts >> 22) as u8,
+        (pts >> 14) as u8 | 1,
+        (pts >> 7) as u8,
+        (pts << 1) as u8 | 1,
+    ];
+    let length = if bounded { 3 + stamp.len() + payload.len() } else { 0 };
+    let head = [0, 0, 1, stream_id, (length >> 8) as u8, length as u8, 0x80, 0x80, 5];
+    [head.as_slice(), &stamp, payload].concat()
+}
+
+/// The start of `pes` in a packet of its own, the rest 160 bytes a packet.
+fn pes_packets(out: &mut Vec<u8>, pid: u16, counter: &mut u8, pes: &[u8]) {
+    for (at, chunk) in pes.chunks(160).enumerate() {
+        out.extend(ts_packet(pid, at == 0, *counter, 0, None, chunk));
+        *counter = counter.wrapping_add(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    /// Past the demuxer's 4 MiB unit limit.
+    Oversized,
+    BadHeader,
+    /// PES level scrambling, read by the demuxer and dropped here.
+    Scrambled,
+}
+
+const LOSSY_KEY: usize = 3;
+
+/// H.264 on 0x100 and MPEG audio on 0x101, eight units each. Units 0, 3 and 6 are IDR pictures,
+/// the rest are not, and video unit `LOSSY_KEY` is lost to `lost`. Video unit `n` holds 400 + n
+/// bytes.
+fn lossy_gops(lost: Option<Lost>) -> Vec<u8> {
+    let mut out = ts_section(0, &[0, 0, 0, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0x00]);
+    let map = [
+        [2, 0, 0, 0, 1, 0xC1, 0, 0, 0xE1, 0x00, 0xF0, 0].as_slice(),
+        &[0x1B, 0xE1, 0x00, 0xF0, 0],
+        &[0x03, 0xE1, 0x01, 0xF0, 0],
+    ]
+    .concat();
+    out.extend(ts_section(0x1000, &map));
+    let (mut video_counter, mut audio_counter) = (0u8, 0u8);
+    for unit in 0..8usize {
+        let pts = 900_000 + unit as u64 * 3600;
+        let nal = if unit % 3 == 0 { 0x65 } else { 0x41 };
+        let mut picture = vec![0, 0, 0, 1, nal];
+        picture.resize(400 + unit, 0xAB);
+        let mut video = pes_with_pts(0xE0, pts, &picture, false);
+        match lost.filter(|_| unit == LOSSY_KEY) {
+            None => {}
+            Some(Lost::Oversized) => video.resize(video.len() + (4 << 20), 0xAB),
+            Some(Lost::BadHeader) => video[6] = 0x40,
+            Some(Lost::Scrambled) => video[6] |= 0x10,
+        }
+        pes_packets(&mut out, 0x100, &mut video_counter, &video);
+        let sound = pes_with_pts(0xC0, pts, &[unit as u8; 100], true);
+        pes_packets(&mut out, 0x101, &mut audio_counter, &sound);
+    }
+    out
+}
+
+/// A lost key unit leaves the next unit of its PID marked. Video waits for the next key unit, which
+/// goes out as a key and a discontinuity, and the audio is untouched.
+#[test]
+fn a_lost_key_unit_holds_video_to_the_next_key_and_marks_it() {
+    let (key, discont) = (BufferFlags::KEYFRAME.0, BufferFlags::DISCONT.0);
+    let shape = |out: &[(StreamKind, &'static str, Recorded)]| {
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (out[0].0, out[0].1, out[1].0),
+            (StreamKind::Video, "h264/annexb", StreamKind::Audio)
+        );
+        let marks = |rec: &Recorded| -> Vec<(usize, u32)> {
+            rec.units.iter().map(|unit| (unit.1, unit.2)).collect()
+        };
+        (marks(&out[0].2), marks(&out[1].2))
+    };
+    let clean = lossy_gops(None);
+    let (video, audio) = shape(&run(PieceSrc::file(clean.clone(), 4096), &clean, None));
+    assert_eq!(
+        video,
+        (0..8).map(|unit| (400 + unit, if unit == 0 { key } else { 0 })).collect::<Vec<_>>()
+    );
+    assert_eq!(audio, vec![(100, 0); 8]);
+    for lost in [Lost::Oversized, Lost::BadHeader, Lost::Scrambled] {
+        let data = lossy_gops(Some(lost));
+        let (video, lossy_audio) = shape(&run(PieceSrc::file(data.clone(), 4096), &data, None));
+        assert_eq!(
+            video,
+            [(400, key), (401, 0), (402, 0), (406, key | discont), (407, 0)],
+            "{lost:?}"
+        );
+        assert_eq!(lossy_audio, audio, "{lost:?}");
+    }
+}

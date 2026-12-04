@@ -441,6 +441,8 @@ pub(crate) struct Group {
     io_woke: bool,
     restart: Restart,
     weave: Weave,
+    /// Rows and bytes of the tail's output already counted, held unrouted by a resting pass.
+    tail_counted: (u64, u64),
 }
 
 /// Queue `link` behind the last of those behind `up`.
@@ -709,6 +711,7 @@ impl Group {
             io_woke: false,
             restart: Restart::Idle,
             weave,
+            tail_counted: (0, 0),
         })
     }
 
@@ -821,6 +824,8 @@ impl Group {
         if let Some(pad) = rest {
             self.tell_taken();
             let blocked = Outcome::Blocked { on: BlockedOn::Ring { pad } };
+            // Nothing routes here, so a keeper tail's rows on a pad with room wait for the next
+            // pass that routes, and pile up there if it keeps writing.
             let kept = self.run_keepers(&mut progressed)?;
             if kept.is_none() {
                 self.drive_io(&mut progressed);
@@ -1117,6 +1122,9 @@ impl Group {
                     }
                     self.elements[i].event(ctx, &Event::FlushStart)?;
                     ctx.clear_outputs();
+                    if i == tail {
+                        self.tail_counted = (0, 0);
+                    }
                     if i < tail {
                         self.ctxs[i + 1].discard_input(None);
                         self.reset_pull(i);
@@ -1252,6 +1260,7 @@ impl Group {
             c.discard_buffers();
             counters.forget_pts_out();
         }
+        self.tail_counted = (0, 0);
         (0..self.elements.len()).for_each(|i| self.reset_pull(i));
         let tail = self.elements.len() - 1;
         self.weave.restart();
@@ -1346,8 +1355,11 @@ impl Group {
         dense.map(|d| d.level.room()).min().unwrap_or(Timestamp::NONE)
     }
 
-    fn tell_room(&mut self, cap: usize) {
-        let at_cap = |d: &DownLink| d.staged.is_some() || d.data.len() >= d.data.capacity();
+    /// A resting group's full level is no room either. A restart runs the tail past it.
+    fn tell_room(&mut self, cap: usize, resting: bool) {
+        let at_cap = |d: &DownLink| {
+            d.staged.is_some() || d.data.len() >= d.data.capacity() || (resting && d.level.full())
+        };
         let tail = self.elements.len() - 1;
         let (ctxs, downstream) = (&mut self.ctxs, &self.downstream);
         ctxs[tail].clear_full_pads();
@@ -1374,7 +1386,7 @@ impl Group {
         if !self.ctxs.iter().any(Ctx::asks_room) {
             return Ok(None);
         }
-        self.tell_room(INLINE_INPUT_CAP);
+        self.tell_room(INLINE_INPUT_CAP, true);
         for i in 0..self.elements.len() {
             if self.ctxs[i].asks_room() {
                 self.run_member(i, Timestamp::NONE, progressed)?;
@@ -1605,7 +1617,7 @@ impl Group {
         }
         let cap = if room.is_some() { 1 } else { INLINE_INPUT_CAP };
         if self.ctxs.iter().any(Ctx::asks_room) {
-            self.tell_room(cap);
+            self.tell_room(cap, false);
         }
         for i in 0..m {
             if i + 1 < m && self.ctxs[i + 1].input_len() >= cap && !self.ctxs[i].asks_room() {
@@ -1622,6 +1634,9 @@ impl Group {
         room: Timestamp,
         progressed: &mut bool,
     ) -> Result<(), Error> {
+        let tail = i + 1 == self.elements.len();
+        // A resting tail keeps its output unrouted, what an earlier call counted is no progress.
+        let (held_bufs, held_bytes) = if tail { self.tail_counted } else { (0, 0) };
         if let Some(up) = self.ctxs.get_mut(i + 1).and_then(|c| c.take_published(SinkPad(0))) {
             let hop = self.ctxs[i].hop_pad();
             self.tell(i, hop, up)?;
@@ -1656,7 +1671,12 @@ impl Group {
         after_process(&mut self.ctxs[i], &self.shared.vocabulary, |ctx, pad, at, fixed| {
             ctx.output_on(pad).push_event_at(at, Event::FormatChange(fixed));
         });
-        let (nbuf, nbytes) = self.ctxs[i].total_output();
+        let (total_bufs, total_bytes) = self.ctxs[i].total_output();
+        if tail {
+            self.tail_counted = (total_bufs, total_bytes);
+        }
+        let (nbuf, nbytes) =
+            (total_bufs.saturating_sub(held_bufs), total_bytes.saturating_sub(held_bytes));
         if nbuf > 0 {
             self.counters[i].record_out(nbuf, nbytes);
             let counters = &self.counters[i];
@@ -1670,7 +1690,7 @@ impl Group {
         if i == 0 && nbuf > 0 && self.restart == Restart::Handed {
             self.restart = Restart::Reading;
         }
-        if i + 1 < self.elements.len() {
+        if !tail {
             self.hand_off_inline(i, nbuf, nbytes);
         }
         Ok(())
@@ -1813,6 +1833,7 @@ impl Group {
             self.counters[tail].record_drops(unrouted);
         }
         self.ctxs[tail].clear_outputs();
+        self.tail_counted = (0, 0);
     }
 
     /// Queue `out` behind the batch link `j`'s ring refused, which only a restart runs the tail
@@ -1910,6 +1931,7 @@ impl Group {
             out.eos = true;
             send(d, out, self.ctxs[tail].bus());
         }
+        self.tail_counted = (0, 0);
         if self.downstream.is_empty() {
             self.cursor.end(self.seek_gen);
         }
@@ -2476,6 +2498,8 @@ mod tests {
         gate: Option<Arc<AtomicBool>>,
         backlog: u32,
         tail: u32,
+        /// Rows it puts out on Eos, from the event itself.
+        eos_rows: u32,
         lay: Option<fn(u64) -> (u32, Timestamp)>,
     }
 
@@ -2504,6 +2528,7 @@ mod tests {
             gate: None,
             backlog: 0,
             tail: 0,
+            eos_rows: 0,
             lay: None,
         }
     }
@@ -2683,6 +2708,10 @@ mod tests {
                 Event::Eos => {
                     self.mark_order();
                     (self.backlog, self.tail) = (self.tail, 0);
+                    for _ in 0..self.eos_rows {
+                        let row = ctx.alloc();
+                        ctx.out(OUT).push(row);
+                    }
                     &self.seen.eos
                 }
                 _ => return Ok(()),
@@ -5775,6 +5804,61 @@ mod tests {
         assert!(r.down[0].0.try_pop().is_some());
         assert_eq!(r.group.pass().unwrap(), Outcome::Progressed);
         assert_eq!(r.group.counters[0].snapshot().buffers_out, 5);
+    }
+
+    #[test]
+    fn a_tail_that_asks_for_room_rests_on_a_full_level_and_puts_nothing_past_it() {
+        let src = Probe { polite: true, pts_step: MS(10), ..source(100) };
+        // The ring has slots to spare, so only the level bounds the link.
+        let mut r = rig_sized(vec![src], &[], &[0], 64, Leaky::Block, 16);
+        limit(&mut r, Limit::time(MS(25)));
+        let outcomes: Vec<Outcome> = (0..12).map(|_| r.group.pass().unwrap()).collect();
+        assert_eq!(r.group.ctxs[0].total_output().0, 0, "nothing piles up unrouted");
+        assert_eq!(r.group.counters[0].snapshot().buffers_out, 4);
+        assert_eq!(outcomes[4..], [ring(0); 8], "it parks on the level, {outcomes:?}");
+        assert_eq!(r.group.downstream[0].level.held().time, MS(30));
+        assert_eq!(n(&r.seen[0].calls), 12, "it still runs, to receive into its store");
+        let mut taken = 0;
+        assert_eq!(drain(&r, 0, &mut taken), 4);
+        assert!(r.group.downstream[0].room.take(), "the flag is up, so the take signals");
+        assert_eq!(r.group.pass().unwrap(), Outcome::Progressed);
+        assert_eq!(settle(&mut r), ring(0));
+        assert_eq!(r.group.counters[0].snapshot().buffers_out, 7);
+        assert_eq!(r.group.downstream[0].level.held().time, MS(30));
+        assert_eq!(drain(&r, 0, &mut taken), 3, "the rows it held back, in order");
+    }
+
+    #[test]
+    fn rows_a_resting_tail_put_out_count_as_progress_once() {
+        // Its backlog goes out past `room()`, two rows of it while the group rests.
+        let src = Probe { polite: true, pts_step: MS(10), backlog: 6, ..source(100) };
+        let mut r = rig_sized(vec![src], &[], &[0], 64, Leaky::Block, 16);
+        limit(&mut r, Limit::time(MS(25)));
+        let outcomes: Vec<Outcome> = (0..12).map(|_| r.group.pass().unwrap()).collect();
+        assert_eq!(outcomes[6..], [ring(0); 6], "it parks on the level, {outcomes:?}");
+        assert_eq!(r.group.ctxs[0].total_output().0, 2, "held for the next route");
+        assert_eq!(r.group.counters[0].snapshot().buffers_out, 10, "each row counted once");
+        let mut taken = 0;
+        assert_eq!(drain(&r, 0, &mut taken), 8);
+        assert_eq!(r.group.pass().unwrap(), Outcome::Progressed);
+        assert_eq!(drain(&r, 0, &mut taken), 3, "the held rows go out with the next");
+    }
+
+    #[test]
+    fn rows_put_out_on_eos_are_counted() {
+        let src = Probe { eos_rows: 3, ..source(2) };
+        let inline = Probe { outs: &[0], eos_rows: 1, ..probe(&FILTER) };
+        let mut r = rig(vec![src, inline], &[], &[0]);
+        let mut taken = 0;
+        let mut rows = 0;
+        for _ in 0..16 {
+            let _ = r.group.pass().unwrap();
+            rows += drain(&r, 0, &mut taken);
+        }
+        assert_eq!(r.group.phase, Phase::Ended);
+        assert_eq!(rows, 6);
+        let (head, tail) = (r.group.counters[0].snapshot(), r.group.counters[1].snapshot());
+        assert_eq!((head.buffers_out, tail.buffers_in, tail.buffers_out), (5, 5, 6));
     }
 
     #[test]

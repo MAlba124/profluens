@@ -687,6 +687,29 @@ pub struct TailAt {
     scan_at: u64,
     /// Bytes at the front of the window the read in flight fills.
     fresh: usize,
+    /// What the scan spent weighing the atoms its window holds.
+    work: Work,
+}
+
+/// Atoms stepped and rows read by the scan, `spent` of at most `limit`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    spent: usize,
+    limit: usize,
+}
+
+/// Takes `cost` from what `work` has left, false and all of it where less is left.
+fn spend(work: &mut Work, cost: usize) -> bool {
+    match work.spent.checked_add(cost).filter(|&total| total <= work.limit) {
+        Some(total) => {
+            work.spent = total;
+            true
+        }
+        None => {
+            work.spent = work.limit;
+            false
+        }
+    }
 }
 
 impl TailAt {
@@ -708,6 +731,7 @@ impl TailAt {
             movie_tracks: Vec::new(),
             scan_at: 0,
             fresh: 0,
+            work: Work::default(),
         }
     }
 
@@ -760,8 +784,10 @@ impl TailAt {
     fn scan_step(&mut self) -> Step<Tail> {
         let held = self.win.len() as u64;
         let grow = (held * SCAN_GROW).min(self.scan_cap().saturating_sub(held));
+        // a byte read pays for one unit of weighing what the window holds, a grow and all
+        self.work.limit = self.win.len();
         if self.got == self.fresh
-            && let Some(moof) = last_moof_in(&self.win)
+            && let Some(moof) = last_moof_in(&self.win, &mut self.work)
         {
             // the atoms that lead a moof at the window's start are not held yet
             if moof.start < SIDX_READ as usize && grow > 0 {
@@ -772,10 +798,12 @@ impl TailAt {
             let leading = if indexed {
                 Vec::new()
             } else {
-                sidx_chain_in_win(&self.win, self.scan_at, moof.start)
+                sidx_chain_in_win(&self.win, self.scan_at, moof.start, &mut self.work)
             };
+            // a chain the work ran out on is not whole
+            let cut = self.work.spent >= self.work.limit;
             let needs_sidx_coverage = !indexed && (!leading.is_empty() || self.sidx_at.is_some());
-            if needs_sidx_coverage && !self.tracks_covered(&leading) {
+            if cut || (needs_sidx_coverage && !self.tracks_covered(&leading)) {
                 if grow > 0 {
                     return self.scan_read(grow);
                 }
@@ -802,17 +830,30 @@ impl TailAt {
         }
     }
 
-    fn tracks_covered(&self, leading: &[std::ops::Range<usize>]) -> bool {
-        let sidx_has = |track_id: u32| {
-            leading.iter().any(|atom| {
-                boxes::read_box_header(&self.win, atom.start)
-                    .ok()
-                    .and_then(|header| parse_sidx(header.body(&self.win)).ok())
-                    .is_some_and(|sidx| sidx.reference_id == track_id)
+    /// Whether every track the head names has a `sidx` in `leading`, each atom's reference_ID
+    /// read once. Not where the work runs out.
+    // Cold path, once a window.
+    #[allow(clippy::disallowed_methods)]
+    fn tracks_covered(&mut self, leading: &[std::ops::Range<usize>]) -> bool {
+        let tracks = self.sidx_tracks.len() + self.movie_tracks.len();
+        if !spend(&mut self.work, leading.len() + tracks) {
+            return false;
+        }
+        // the chain parsed each, reference_ID follows the version and flags
+        let mut ids: Vec<u32> = leading
+            .iter()
+            .filter_map(|atom| {
+                let (_, header, _) = box_head(&self.win[atom.clone()], atom.len() as u64)?;
+                let id_at = atom.start + header as usize + 4;
+                let id = self.win.get(id_at..id_at + 4)?;
+                Some(u32::from_be_bytes([id[0], id[1], id[2], id[3]]))
             })
-        };
-        self.sidx_tracks.iter().all(|&track_id| sidx_has(track_id))
-            && self.movie_tracks.iter().all(|&track_id| sidx_has(track_id))
+            .collect();
+        ids.sort_unstable();
+        self.sidx_tracks
+            .iter()
+            .chain(&self.movie_tracks)
+            .all(|track_id| ids.binary_search(track_id).is_ok())
     }
 
     fn mfro_read(&mut self) -> Step<Tail> {
@@ -953,27 +994,30 @@ fn box_head(b: &[u8], left: u64) -> Option<(boxes::FourCc, u64, u64)> {
 /// The last `moof` in `win`, bytes that end where the file does. It is one whose atoms run on to
 /// the end of the file exactly, each of a kind that lies behind a `moof`, and that holds a
 /// `traf` with a `tfdt`, the time a length is told by. Sample data that spells `moof` fails one
-/// of those.
-fn last_moof_in(win: &[u8]) -> Option<std::ops::Range<usize>> {
+/// of those. None too where `work` runs out.
+fn last_moof_in(win: &[u8], work: &mut Work) -> Option<std::ops::Range<usize>> {
     let mut end = win.len();
     while let Some(kind_at) = win[..end].windows(4).rposition(|kind| kind == b"moof") {
         end = kind_at + 3;
         let Some(at) = kind_at.checked_sub(4) else { break };
-        if let Some(size) = moof_to_end(&win[at..]) {
+        if let Some(size) = moof_to_end(&win[at..], work) {
             return Some(at..at + size);
+        }
+        if work.spent >= work.limit {
+            break;
         }
     }
     None
 }
 
 /// Whether `win` bridges from `from` to `target` solely via segment-prefix metadata atoms.
-fn bridges_to(win: &[u8], from: usize, target: usize) -> bool {
+fn bridges_to(win: &[u8], from: usize, target: usize, work: &mut Work) -> bool {
     let mut cursor = from;
     for _ in 0..MAX_LEADING {
         if cursor == target {
             return true;
         }
-        if cursor > target {
+        if cursor > target || !spend(work, 1) {
             return false;
         }
         let Some((kind, _, size)) = box_head(&win[cursor..], (target - cursor) as u64) else {
@@ -991,12 +1035,18 @@ fn bridges_to(win: &[u8], from: usize, target: usize) -> bool {
     false
 }
 
-/// All `sidx` atoms in `win` forming a verified chain reaching `moof`, in file order.
+/// All `sidx` atoms in `win` forming a verified chain reaching `moof`, in file order, cut short
+/// where `work` runs out.
 // Cold path, once per open.
 #[allow(clippy::disallowed_methods)]
-fn sidx_chain_in_win(win: &[u8], scan_at: u64, moof: usize) -> Vec<std::ops::Range<usize>> {
+fn sidx_chain_in_win(
+    win: &[u8],
+    scan_at: u64,
+    moof: usize,
+    work: &mut Work,
+) -> Vec<std::ops::Range<usize>> {
     let mut groups: Vec<Vec<std::ops::Range<usize>>> = Vec::new();
-    let first = sidx_ahead(win, moof);
+    let first = sidx_ahead(win, moof, work);
     let mut target = first.first().map_or(moof, |atom| atom.start);
     if !first.is_empty() {
         groups.push(first);
@@ -1012,19 +1062,23 @@ fn sidx_chain_in_win(win: &[u8], scan_at: u64, moof: usize) -> Vec<std::ops::Ran
                 continue;
             };
             let Ok(end) = usize::try_from(at as u64 + size) else { continue };
+            // a row is twelve octets
+            if !spend(work, 1 + (end - at) / 12) {
+                break;
+            }
             let Ok(sidx) = parse_sidx(&win[at + header as usize..end]) else { continue };
             let past = sidx_past(&sidx, scan_at + end as u64);
             let Some(past_in_win) = past.checked_sub(scan_at).and_then(|off| usize::try_from(off).ok())
             else {
                 continue;
             };
-            if past_in_win <= target && bridges_to(win, past_in_win, target) {
+            if past_in_win <= target && bridges_to(win, past_in_win, target, work) {
                 linked = Some(at..end);
                 break;
             }
         }
         let Some(atom) = linked else { break };
-        let mut group = sidx_ahead(win, atom.start);
+        let mut group = sidx_ahead(win, atom.start, work);
         group.push(atom);
         let next_target = group[0].start;
         total += group.len();
@@ -1042,7 +1096,7 @@ fn sidx_chain_in_win(win: &[u8], scan_at: u64, moof: usize) -> Vec<std::ops::Ran
 /// up to it, in file order.
 // Cold path, once per open.
 #[allow(clippy::disallowed_methods)]
-fn sidx_ahead(win: &[u8], moof: usize) -> Vec<std::ops::Range<usize>> {
+fn sidx_ahead(win: &[u8], moof: usize, work: &mut Work) -> Vec<std::ops::Range<usize>> {
     let mut atoms = Vec::new();
     let mut start = moof;
     while atoms.len() < MAX_LEADING {
@@ -1051,6 +1105,7 @@ fn sidx_ahead(win: &[u8], moof: usize) -> Vec<std::ops::Range<usize>> {
         let whole = box_head(&win[at..], (win.len() - at) as u64)
             .filter(|&(_, header, size)| {
                 at as u64 + size == start as u64
+                    && spend(work, 1 + (start - at) / 12)
                     && parse_sidx(&win[at + header as usize..start]).is_ok()
             })
             .is_some();
@@ -1066,15 +1121,22 @@ fn sidx_ahead(win: &[u8], moof: usize) -> Vec<std::ops::Range<usize>> {
 
 /// The size of the `moof` `b` starts with when the atoms from it end with `b`, see
 /// [`last_moof_in`].
-fn moof_to_end(b: &[u8]) -> Option<usize> {
+fn moof_to_end(b: &[u8], work: &mut Work) -> Option<usize> {
     let (_, header, size) = box_head(b, b.len() as u64).filter(|h| h.0 == boxtype::MOOF)?;
     if size - header > MAX_FRAGMENT_HEAD {
         return None;
     }
     let mut at = 0usize;
     for _ in 0..MAX_BEHIND {
+        if !spend(work, 1) {
+            return None;
+        }
         if at == b.len() {
             let body = &b[header as usize..size as usize];
+            // its children and theirs, eight octets the least each
+            if !spend(work, body.len() / 4) {
+                return None;
+            }
             let mut timed = false;
             boxes::for_each_child(body, |child| {
                 let traf = child.body(body);
@@ -1118,7 +1180,10 @@ impl Fetch for TailAt {
         let len = self.len;
         Ok(match self.step {
             TailStep::Start if len < 16 => Step::Done(Tail::default()),
-            TailStep::Start if self.length_only => self.scan_read(SCAN_FIRST.min(len)),
+            TailStep::Start if self.length_only => {
+                self.work = Work::default();
+                self.scan_read(SCAN_FIRST.min(len))
+            }
             TailStep::Start => self.mfro_read(),
             TailStep::Mfro => match mfra_size(&self.mfro[..self.got]) {
                 Some(size) if (16..=MAX_MFRA.min(len)).contains(&size) => {
@@ -1625,8 +1690,69 @@ mod tests {
         let (tail, log) = length_of(&file, None);
         assert_eq!(tail.moof, timed_moof(5000));
         assert_eq!(log.len(), 1);
-        assert!(last_moof_in(&data).is_none());
-        assert!(last_moof_in(b"moof").is_none() && last_moof_in(&[]).is_none());
+        let free = &mut Work { spent: 0, limit: usize::MAX };
+        assert!(last_moof_in(&data, free).is_none());
+        assert!(last_moof_in(b"moof", free).is_none() && last_moof_in(&[], free).is_none());
+    }
+
+    /// The scan of `file` for its length, what it gave, the bytes it read and the work it spent.
+    fn scan_work(file: &[u8], sidx_at: Option<u64>) -> (Tail, u64, usize) {
+        let mut log = Vec::new();
+        let mut at = TailAt::new(file.len() as u64, sidx_at).length_only();
+        let tail = profluens_core::fetch::drive_slice_log(&mut at, file, &mut log).unwrap();
+        let read = log.iter().filter(|need| need.len > 16).map(|need| need.len as u64).sum();
+        (tail, read, at.work.spent)
+    }
+
+    /// A tail packed with atoms that pass for a `moof` or a `sidx` until late costs the scan no
+    /// more work than the bytes it read, a grow of the window and all.
+    #[test]
+    fn a_tail_of_candidates_that_fail_late_costs_the_scan_its_bytes() {
+        // empty moofs, each runs over the ones behind it, then holds no time
+        let spam: Vec<u8> = (0..8192).flat_map(|_| atom(b"moof", &[])).collect();
+        let samples = atom(b"mdat", &vec![0; SCAN_FIRST as usize]);
+        let file = [atom(b"ftyp", b"iso5"), samples, spam].concat();
+        let (tail, read, spent) = scan_work(&file, None);
+        assert_eq!((tail, read), (Tail::default(), file.len() as u64), "two reads, the whole file");
+        assert!(spent as u64 <= read, "{spent} for {read} bytes");
+
+        // sidx atoms of a size to the moof and 65535 rows, each reads the ones behind it
+        let mut head = be32(&[0]);
+        head.extend(b"sidx");
+        head.extend(be32(&[0, 1, 1000, 0, 0, 0xFFFF]));
+        let spam: Vec<u8> = (0..4096).flat_map(|_| head.clone()).collect();
+        let file = [atom(b"ftyp", b"iso5"), spam, timed_moof(0), atom(b"mdat", &[0; 8])].concat();
+        let (tail, read, spent) = scan_work(&file, None);
+        assert!(spent as u64 <= read, "{spent} for {read} bytes");
+        assert_eq!(tail, Tail::default(), "a chain cut short is not taken, the index is asked");
+
+        // an ordinary file spends a small part of it
+        let file = fragments(400, 1000, true);
+        let (tail, read, spent) = scan_work(&file, Some(12));
+        assert!(tail.sidx.ends_with(&leading(399, 1000)));
+        assert!(spent as u64 * 8 <= read, "{spent} for {read} bytes");
+
+        // a chain of many tracks, big atoms of a track none plays read first for each
+        let sidx_of = |track_id: u32, rows: u32| {
+            let mut body = be32(&[0, track_id, 1000, 0, 0, rows]);
+            body.extend((0..rows).flat_map(|_| be32(&[0, 0, 0x9000_0000])));
+            atom(b"sidx", &body)
+        };
+        let tracks: Vec<u32> = (1..=500).collect();
+        let big: Vec<u8> = (0..2).flat_map(|_| sidx_of(9999, 2000)).collect();
+        let small: Vec<u8> = tracks.iter().flat_map(|&track_id| sidx_of(track_id, 0)).collect();
+        let moof = [timed_moof(0), atom(b"mdat", &[0; 8])].concat();
+        let file = [atom(b"ftyp", b"iso5"), big.clone(), small.clone(), moof].concat();
+        let mut log = Vec::new();
+        let mut at = TailAt::new(file.len() as u64, None)
+            .with_sidx_tracks(tracks.clone())
+            .with_movie_tracks(tracks)
+            .length_only();
+        let tail = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
+        assert_eq!(tail.sidx, [big, small].concat(), "every track covered, the chain whole");
+        let read = log.iter().map(|need| need.len).sum::<usize>();
+        assert_eq!(read, file.len(), "one read");
+        assert!(at.work.spent <= read, "{} for {read} bytes", at.work.spent);
     }
 
     /// No timed `moof` within the scan's reach, the `mfra` and the `sidx` chain tell the length

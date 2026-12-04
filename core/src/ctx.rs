@@ -1403,8 +1403,9 @@ impl Ctx {
         self.input.due_event()
     }
 
-    pub(crate) fn any_input_event_on(&mut self, pad: SinkPad) -> Option<Event> {
-        self.pad_inputs.get_mut(pad.0 as usize)?.next_event_any()
+    /// The next event on sink pad `pad` once the rows queued before it are taken.
+    pub(crate) fn due_input_event_on(&mut self, pad: SinkPad) -> Option<Event> {
+        self.pad_inputs.get_mut(pad.0 as usize)?.due_event()
     }
 
     pub fn input_len(&self) -> usize {
@@ -1445,21 +1446,24 @@ impl Ctx {
         self.pad_inputs[i].append(other);
     }
 
-    /// Takes a sink pad's accumulated input, for an aggregating element.
+    /// Takes a sink pad's accumulated rows up to its next event, for an aggregating element. The
+    /// event and the rows behind it wait for the next pass, as on a single input.
     pub fn take_input_on(&mut self, pad: SinkPad) -> Batch {
         let i = pad.0 as usize;
         if self.pad_inputs.len() <= i {
             self.pad_inputs.resize_with(i + 1, || Batch::new(self.out_format));
         }
-        let fmt = self.out_format;
-        let replacement = match self.spare_inputs.pop() {
+        let waiting = &mut self.pad_inputs[i];
+        let mut taken = match self.spare_inputs.pop() {
             Some(mut shell) => {
-                shell.format = fmt;
+                shell.format = waiting.format;
                 shell
             }
-            None => Batch::new(fmt),
+            None => Batch::new(waiting.format),
         };
-        std::mem::replace(&mut self.pad_inputs[i], replacement)
+        // without an event this swaps the storage, so a whole take moves no row
+        waiting.take_front(usize::MAX, &mut taken);
+        taken
     }
 
     pub fn front_input_on(&self, pad: SinkPad) -> Option<&Buffer> {

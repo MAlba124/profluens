@@ -1712,7 +1712,7 @@ impl Group {
         let vocabulary = &self.shared.vocabulary;
         if i == 0 && self.fan_in {
             for up in &self.upstream {
-                while let Some(ev) = self.ctxs[0].any_input_event_on(up.pad) {
+                while let Some(ev) = self.ctxs[0].due_input_event_on(up.pad) {
                     let pad = Some(up.pad);
                     deliver_event(&mut *self.elements[0], &mut self.ctxs[0], pad, ev, vocabulary)?;
                     *progressed = true;
@@ -2776,9 +2776,25 @@ mod tests {
             p.stamp = Arc::clone(&stamp);
         }
         let seen: Vec<Arc<Seen>> = probes.iter().map(|p| Arc::clone(&p.seen)).collect();
-        let m = probes.len();
-        let pad_counts: Vec<(usize, usize)> =
-            probes.iter().map(|p| (p.desc.srcs.len(), p.desc.sinks.len())).collect();
+        let elements =
+            probes.into_iter().map(|probe| Box::new(probe) as Box<dyn Element>).collect();
+        rig_elements(elements, seen, ups, downs, slots, leaky, cap)
+    }
+
+    fn rig_elements(
+        elements: Vec<Box<dyn Element>>,
+        seen: Vec<Arc<Seen>>,
+        ups: &[u32],
+        downs: &[u32],
+        slots: u32,
+        leaky: Leaky,
+        cap: usize,
+    ) -> Rig {
+        let m = elements.len();
+        let pad_counts: Vec<(usize, usize)> = elements
+            .iter()
+            .map(|element| (element.desc().srcs.len(), element.desc().sinks.len()))
+            .collect();
         let station = Arc::new(Station::new());
         let (mut upstream, mut up, mut up_peers) = (Vec::new(), Vec::new(), Vec::new());
         for &pad in ups {
@@ -2863,7 +2879,7 @@ mod tests {
             logs: (0..m).map(|_| None).collect(),
             formats: (0..m).map(|_| PadFormats::default()).collect(),
             ids: (0..m as u32).map(ElementId).collect(),
-            elements: probes.into_iter().map(|p| Box::new(p) as Box<dyn Element>).collect(),
+            elements,
             stream_pads: (0..m).map(|_| Vec::new()).collect(),
             join: None,
         };
@@ -4813,6 +4829,151 @@ mod tests {
         assert_eq!(r.group.ctxs[0].input_len_on(SinkPad(1)), 4);
         assert!(r.group.ctxs[0].is_pad_closed(SinkPad(1)));
         assert!(!r.group.head_done, "pad 0 is still open");
+    }
+
+    /// How a [`PadLog`] takes the rows of pad A.
+    #[derive(Clone, Copy, Debug)]
+    enum TakeA {
+        /// All it may, with `take_input_on`.
+        Whole,
+        /// One row a pass, with `pop_input_on`.
+        OneAPass,
+    }
+
+    type PadSaw = Arc<std::sync::Mutex<Vec<(u32, Saw)>>>;
+
+    /// A two-pad head that logs the rows and events it sees on each pad, pad A only while open.
+    struct PadLog {
+        take_a: TakeA,
+        open: Arc<AtomicBool>,
+        log: PadSaw,
+    }
+
+    impl Element for PadLog {
+        fn desc(&self) -> &'static ElementDesc {
+            &MUX
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            let mut log = self.log.lock().unwrap();
+            let mut batch = ctx.take_input_on(MUX_B);
+            while batch.pop_front().is_some() {
+                log.push((MUX_B.0, Saw::Buffer));
+            }
+            ctx.recycle_input(batch);
+            if !self.open.load(Ordering::Acquire) {
+                return Ok(Flow::Ok);
+            }
+            match self.take_a {
+                TakeA::Whole => {
+                    let mut batch = ctx.take_input_on(IN);
+                    while batch.pop_front().is_some() {
+                        log.push((IN.0, Saw::Buffer));
+                    }
+                    ctx.recycle_input(batch);
+                }
+                TakeA::OneAPass => {
+                    if ctx.pop_input_on(IN).is_some() {
+                        log.push((IN.0, Saw::Buffer));
+                    }
+                }
+            }
+            Ok(Flow::Ok)
+        }
+
+        fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+            let saw = match event {
+                Event::FormatChange(format) => Saw::Format(rate_of(format)),
+                Event::Tags(list) => Saw::Tags(list.get("TITLE").unwrap_or("").into()),
+                Event::Segment { .. } | Event::Gap { .. } => Saw::Positional,
+                Event::Eos => Saw::Eos,
+                Event::FlushStart => Saw::Flush,
+                _ => return Ok(()),
+            };
+            let pad = ctx.event_pad().map_or(u32::MAX, |pad| pad.0);
+            self.log.lock().unwrap().push((pad, saw));
+            Ok(())
+        }
+    }
+
+    fn pad_log(take_a: TakeA, open: bool) -> (Rig, PadSaw, Arc<AtomicBool>) {
+        let (log, open) = (PadSaw::default(), Arc::new(AtomicBool::new(open)));
+        let head = PadLog { take_a, open: Arc::clone(&open), log: Arc::clone(&log) };
+        let elements: Vec<Box<dyn Element>> = vec![Box::new(head)];
+        let rig = rig_elements(elements, vec![Arc::default()], &[0, 1], &[], 64, Leaky::Block, 4);
+        (rig, log, open)
+    }
+
+    /// Pad A as row, row, FormatChange, row, Gap, Tags, row, Eos, and three rows on pad B.
+    fn feed_pads(rig: &Rig) {
+        let mut pad_a = batch(&rig.pool, 2);
+        pad_a.push_event(format(48_000));
+        pad_a.push(buf(&rig.pool));
+        pad_a.push_event(Event::Gap { until: Timestamp::from_millis(5) });
+        pad_a.push_event(tags("t"));
+        pad_a.push(buf(&rig.pool));
+        pad_a.push_event(Event::Eos);
+        assert!(rig.up[0].0.try_push(pad_a).is_ok());
+        assert!(rig.up[1].0.try_push(batch(&rig.pool, 3)).is_ok());
+    }
+
+    fn on_pad(log: &PadSaw, pad: u32) -> Vec<Saw> {
+        let log = log.lock().unwrap();
+        log.iter().filter(|(on, _)| *on == pad).map(|(_, saw)| saw.clone()).collect()
+    }
+
+    fn pad_a_in_order() -> Vec<Saw> {
+        let tags = Saw::Tags("t".into());
+        let (row, rate) = (Saw::Buffer, Saw::Format(48_000));
+        vec![row.clone(), row.clone(), rate, row.clone(), Saw::Positional, tags, row, Saw::Eos]
+    }
+
+    #[test]
+    fn a_fan_in_head_sees_each_event_on_a_pad_after_the_rows_before_it() {
+        for take_a in [TakeA::Whole, TakeA::OneAPass] {
+            let (mut rig, log, _) = pad_log(take_a, true);
+            feed_pads(&rig);
+            assert_eq!(settle(&mut rig), IDLE, "{take_a:?}");
+            assert_eq!(on_pad(&log, 0), pad_a_in_order(), "{take_a:?}");
+            assert_eq!(on_pad(&log, 1), vec![Saw::Buffer; 3], "{take_a:?}");
+            assert!(rig.group.ctxs[0].inputs_empty(), "{take_a:?}");
+            assert_eq!(rig.pool.stats().outstanding, 0, "{take_a:?}");
+        }
+    }
+
+    #[test]
+    fn a_fan_in_event_waits_behind_rows_the_head_leaves_alone_without_spinning() {
+        for take_a in [TakeA::Whole, TakeA::OneAPass] {
+            let (mut rig, log, open) = pad_log(take_a, false);
+            feed_pads(&rig);
+            assert_eq!(settle(&mut rig), IDLE, "{take_a:?}");
+            for _ in 0..3 {
+                assert_eq!(rig.group.pass().unwrap(), IDLE, "a waiting pad is no work, {take_a:?}");
+            }
+            assert_eq!(on_pad(&log, 0), Vec::<Saw>::new(), "nothing of pad A, {take_a:?}");
+            assert_eq!(on_pad(&log, 1), vec![Saw::Buffer; 3], "{take_a:?}");
+            open.store(true, Ordering::Release);
+            assert_eq!(settle(&mut rig), IDLE, "{take_a:?}");
+            assert_eq!(on_pad(&log, 0), pad_a_in_order(), "{take_a:?}");
+        }
+    }
+
+    #[test]
+    fn a_flush_overtakes_the_rows_and_events_queued_on_a_fan_in_pad() {
+        let (mut rig, log, open) = pad_log(TakeA::Whole, false);
+        feed_pads(&rig);
+        assert_eq!(settle(&mut rig), IDLE);
+        seek(&rig);
+        assert_eq!(settle(&mut rig), IDLE);
+        open.store(true, Ordering::Release);
+        assert_eq!(settle(&mut rig), IDLE);
+        let seen: Vec<(u32, Saw)> = log.lock().unwrap().clone();
+        let flush = seen.iter().position(|(_, saw)| *saw == Saw::Flush).expect("a flush");
+        assert!(seen[..flush].iter().all(|(pad, _)| *pad == MUX_B.0), "{seen:?}");
+        // the rows and positional events are dropped, the state events stay for what comes next
+        let kept = vec![Saw::Format(48_000), Saw::Tags("t".into())];
+        assert_eq!(on_pad(&log, 0), kept, "{seen:?}");
+        assert_eq!(rig.pool.stats().outstanding, 0);
     }
 
     #[test]

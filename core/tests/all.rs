@@ -92,3 +92,8 @@ mod wake;
 #[allow(clippy::disallowed_methods)]
 #[path = "stress_pool.rs"]
 mod stress_pool;
+
+// Test fixtures and assertions allocate freely.
+#[allow(clippy::disallowed_methods)]
+#[path = "stall.rs"]
+mod stall;

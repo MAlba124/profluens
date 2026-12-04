@@ -555,7 +555,9 @@ impl Control {
         }
     }
 
-    /// Has every group run a pass. A wake during a pass ends the park that follows it.
+    /// Has every group run a pass. A wake during a pass ends the park that follows it. An element
+    /// that waits on what the app changes says so with
+    /// [`Ctx::await_outside`](crate::ctx::Ctx::await_outside).
     pub fn wake(&self) {
         self.signal_all();
     }
@@ -990,6 +992,33 @@ impl Control {
         for station in &relock(&self.stations).live {
             station.signal();
         }
+    }
+
+    /// Nothing the app or a change sent waits to be applied and nothing holds the run, so only
+    /// its groups can move it. A paused, stopped or changing run, or one with a held seek, is not.
+    pub(crate) fn quiet(&self) -> bool {
+        !self.is_stopped()
+            && !self.is_paused()
+            && !self.holding.load(Ordering::Acquire)
+            && !self.topology.changing()
+            && self.settled()
+    }
+
+    /// What a look found at each live group in `into`. True when the run is quiet and every group
+    /// parks on a rest only another group ends, signaled by nothing since its pass.
+    pub(crate) fn resting(&self, into: &mut Vec<crate::station::Rested>) -> bool {
+        into.clear();
+        if !self.quiet() {
+            return false;
+        }
+        for station in &relock(&self.stations).live {
+            match station.at_rest() {
+                Some(rest) => into.push(rest),
+                None => return false,
+            }
+        }
+        // Again past the parks, so a command or change sent before the last of them is seen.
+        !into.is_empty() && self.quiet()
     }
 
     pub fn scheduler_stats(&self) -> SchedulerStats {

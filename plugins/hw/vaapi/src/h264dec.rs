@@ -1380,7 +1380,9 @@ impl Element for VaapiH264Dec {
             while self.surfaces_exhausted() {
                 // Surfaces out at the sink come back with their lease, which wakes this group.
                 if !self.in_flight.is_empty() {
+                    // The sink's app drops the frame on any thread.
                     ctx.await_recycle();
+                    ctx.await_outside();
                     self.drain_presentation_releases();
                     if self.surfaces_exhausted() {
                         return Ok(Flow::Ok);

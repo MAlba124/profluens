@@ -1,6 +1,10 @@
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64 as Tally;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::error::RestOn;
+use crate::id::{ElementId, SrcPad};
 
 #[cfg(loom)]
 use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -27,13 +31,65 @@ pub(crate) enum Wake {
     Timeout,
 }
 
+/// What a parked group rests on, [`REST_NONE`] when a timer, IO or the outside can end it.
+pub(crate) const REST_NONE: u64 = 0;
+const REST_INPUT: u64 = 1 << 62;
+const REST_RING: u64 = 2 << 62;
+const REST_POOL: u64 = 3 << 62;
+const REST_KIND: u64 = 3 << 62;
+const REST_PAD: u64 = (1 << 30) - 1;
+
+/// The rest word of `on`, a pad past 30 bits named by its low bits.
+pub(crate) fn rest_word(on: Option<RestOn>) -> u64 {
+    match on {
+        None => REST_NONE,
+        Some(RestOn::Input) => REST_INPUT,
+        Some(RestOn::Ring { element, pad }) => {
+            REST_RING | (pad.0 as u64 & REST_PAD) << 32 | element.0 as u64
+        }
+        Some(RestOn::Pool { element }) => REST_POOL | element.0 as u64,
+    }
+}
+
+pub(crate) fn rest_of(word: u64) -> Option<RestOn> {
+    let element = ElementId(word as u32);
+    match word & REST_KIND {
+        REST_INPUT => Some(RestOn::Input),
+        REST_RING => Some(RestOn::Ring { element, pad: SrcPad((word >> 32 & REST_PAD) as u32) }),
+        REST_POOL => Some(RestOn::Pool { element }),
+        _ => None,
+    }
+}
+
+/// What a look at one parked group found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Rested {
+    /// The epoch the group sampled before its pass, plus one.
+    pub(crate) park: u64,
+    pub(crate) rest: u64,
+    pub(crate) head: u32,
+    /// Its parks that ran out the backstop, each followed by a pass.
+    pub(crate) ticks: u64,
+}
+
+impl Rested {
+    /// The same park on the same rest, its backstop passes aside.
+    pub(crate) fn same(&self, other: &Rested) -> bool {
+        (self.park, self.rest, self.head) == (other.park, other.rest, other.head)
+    }
+}
+
 /// One group's wake station, an eventcount with one parker and any number of signalers.
 pub(crate) struct Station {
     epoch: AtomicU64,
-    parked: AtomicBool,
+    /// Zero while awake, the epoch the parker saw plus one while it parks.
+    parked: AtomicU64,
     gate: Mutex<()>,
     cond: Condvar,
     pub(crate) bell: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// The rest word of the group's last pass, stored before it parks.
+    rest: Tally,
+    head: AtomicU32,
     parks: Tally,
     tick_expiries: Tally,
     late_wakes: Tally,
@@ -45,10 +101,12 @@ impl Station {
     pub(crate) fn new() -> Station {
         Station {
             epoch: AtomicU64::new(0),
-            parked: AtomicBool::new(false),
+            parked: AtomicU64::new(0),
             gate: Mutex::new(()),
             cond: Condvar::new(),
             bell: OnceLock::new(),
+            rest: Tally::new(REST_NONE),
+            head: AtomicU32::new(u32::MAX),
             parks: Tally::new(0),
             tick_expiries: Tally::new(0),
             late_wakes: Tally::new(0),
@@ -66,7 +124,7 @@ impl Station {
         // Dekker with `park`, bump then load `parked`, so the parker sees the bump or is notified.
         self.epoch.fetch_add(1, Ordering::SeqCst);
         store_before_load();
-        if self.parked.load(Ordering::SeqCst) {
+        if self.parked.load(Ordering::SeqCst) != 0 {
             if let Some(ring) = self.bell.get() {
                 return ring();
             }
@@ -85,7 +143,7 @@ impl Station {
         sleep: Option<&mut dyn FnMut(Duration) -> bool>,
     ) -> Wake {
         // Dekker with `signal`, raise `parked` then load the epoch.
-        self.parked.store(true, Ordering::SeqCst);
+        self.parked.store(seen.saturating_add(1), Ordering::SeqCst);
         store_before_load();
         let guard =
             self.bell.get().is_none().then(|| self.gate.lock().unwrap_or_else(|e| e.into_inner()));
@@ -103,8 +161,30 @@ impl Station {
             self.parks.fetch_add(1, Ordering::Relaxed);
             self.parked_ns.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        self.parked.store(false, Ordering::SeqCst);
+        self.parked.store(0, Ordering::SeqCst);
         wake
+    }
+
+    /// Names the group by its head, once as it is built.
+    pub(crate) fn set_head(&self, head: ElementId) {
+        self.head.store(head.0, Ordering::Relaxed);
+    }
+
+    /// What the pass before the next park rested on, the one store a park costs the group.
+    pub(crate) fn set_rest(&self, word: u64) {
+        self.rest.store(word, Ordering::Relaxed);
+    }
+
+    /// A group parked on a rest only another group ends, signaled by nothing since it sampled the
+    /// epoch for its pass. None otherwise.
+    pub(crate) fn at_rest(&self) -> Option<Rested> {
+        let park = self.parked.load(Ordering::SeqCst);
+        // After the park word, so the rest and the ticks are those before that park or later.
+        let (rest, ticks) =
+            (self.rest.load(Ordering::Relaxed), self.tick_expiries.load(Ordering::Relaxed));
+        let unsignaled = park != 0 && self.epoch.load(Ordering::SeqCst) == park - 1;
+        let head = self.head.load(Ordering::Relaxed);
+        (unsignaled && rest != REST_NONE).then_some(Rested { park, rest, head, ticks })
     }
 
     pub(crate) fn count_tick_expiry(&self) {

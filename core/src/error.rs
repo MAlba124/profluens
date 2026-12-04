@@ -33,6 +33,40 @@ pub enum Error {
         source: Arc<dyn std::error::Error + Send + Sync>,
         scope: Scope,
     },
+    /// No group of the run can make progress again, each rests on what only another could end.
+    /// One row per group.
+    Stalled(Box<[Stall]>),
+}
+
+/// What a group of a stalled run rested on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RestOn {
+    /// A signal, input from upstream or a word from downstream.
+    Input,
+    /// Room on the ring `pad` of `element`, the group's tail, feeds.
+    Ring { element: ElementId, pad: SrcPad },
+    /// A slot of `element`'s pool.
+    Pool { element: ElementId },
+}
+
+/// One group of a stalled run, named by its head.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stall {
+    pub head: ElementId,
+    pub on: RestOn,
+}
+
+impl fmt::Display for Stall {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "the group of element {} waits for ", self.head.0)?;
+        match self.on {
+            RestOn::Input => out.write_str("input"),
+            RestOn::Ring { element, pad } => {
+                write!(out, "room on the ring of element {} pad {}", element.0, pad.0)
+            }
+            RestOn::Pool { element } => write!(out, "a slot of the pool of element {}", element.0),
+        }
+    }
 }
 
 /// How far a failure reaches, narrowest first.
@@ -373,6 +407,14 @@ impl fmt::Display for Error {
             ),
             Error::ElementFailed { element, source, .. } => {
                 write!(f, "element {} failed: {source}", element.0)
+            }
+            Error::Stalled(groups) => {
+                f.write_str("the run stalled, no group can make progress again")?;
+                for (at, stall) in groups.iter().enumerate() {
+                    f.write_str(if at == 0 { ": " } else { ", " })?;
+                    stall.fmt(f)?;
+                }
+                Ok(())
             }
         }
     }
@@ -765,6 +807,14 @@ mod tests {
             offer(true, OfferFault::Frozen),
             offer(true, OfferFault::ReservedFamily),
             offer(false, OfferFault::OverLimit { what: "values in a set", found: 200, limit: 128 }),
+            Error::Stalled(
+                [
+                    Stall { head: b, on: RestOn::Input },
+                    Stall { head: a, on: RestOn::Ring { element: a, pad: SrcPad(1) } },
+                    Stall { head: a, on: RestOn::Pool { element: b } },
+                ]
+                .into(),
+            ),
         ]
     }
 
@@ -827,6 +877,12 @@ mod tests {
             &["src pad 1", "in preroll", "frozen after"],
             &["src pad 1", "reserved family"],
             &["sink pad 1", "200 values in a set", "limit is 128"],
+            &[
+                "the run stalled",
+                "group of element 7 waits for input",
+                "room on the ring of element 3 pad 1",
+                "a slot of the pool of element 7",
+            ],
         ];
         assert_eq!(text.len(), needles.len(), "one needle row per sample");
         for (s, row) in text.iter().zip(needles) {

@@ -74,9 +74,12 @@ impl Element for Gate {
         &GATE
     }
 
-    fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
         while self.open.load(Ordering::Acquire) && inputs.pop().is_some() {
             self.taken.fetch_add(1, Ordering::Relaxed);
+        }
+        if !self.open.load(Ordering::Acquire) {
+            ctx.await_outside();
         }
         Ok(Flow::Ok)
     }
@@ -101,6 +104,7 @@ fn a_wake_has_a_held_sink_look_again() {
     };
     settle(&mut run);
     assert_eq!(taken.load(Ordering::Relaxed), 0);
+    run.check_stall().expect("a gate shut by the app is no stall");
     open.store(true, Ordering::Release);
     assert!((0..run.groups()).all(|g| !run.ready(g)), "nothing tells the run the gate opened");
     run.control().wake();

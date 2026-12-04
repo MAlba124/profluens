@@ -34,12 +34,12 @@ use crate::props::{PropHandle, PropTable, validate_and_set};
 use crate::publish::{Publisher, published};
 use crate::ring::{Producer, spsc};
 use crate::sched::{
-    DownLink, GROUP_PARK_BACKSTOP, GroupSetup, GroupShared, Stepped, Tag, UpLink, judge,
-    retire_group, run_group,
+    DownLink, GROUP_PARK_BACKSTOP, GroupSetup, GroupShared, StallWatch, Stepped, Tag, UpLink,
+    judge, retire_group, run_group,
 };
 use crate::slots::Slots;
 use crate::solve::{Fail, FailKind, List, NONE, Reason, Scope, Solver};
-use crate::station::{Room, Station};
+use crate::station::{Room, Station, Wake};
 use crate::time::Timestamp;
 use crate::topology::{Flight, Join, Joining, Leave, PadEdit, Part};
 
@@ -602,6 +602,7 @@ pub struct Pipeline {
     latency_policy: LatencyPolicy,
     pool_cap: u64,
     pub(crate) backstop: Duration,
+    stall_look: Option<Duration>,
     dyn_pads: Vec<DynPads>,
     offers: Vec<Vec<PadOffers>>,
     menus: HashMap<(usize, usize), u32>,
@@ -700,6 +701,7 @@ impl Pipeline {
             latency_policy: LatencyPolicy::Grow,
             pool_cap: u64::MAX,
             backstop: GROUP_PARK_BACKSTOP,
+            stall_look: None,
         };
         p.control.set_view(p.view.reader());
         p
@@ -922,6 +924,22 @@ impl Pipeline {
     /// Cap the bytes the pools of a run hold together, cutting each pool proportionally.
     pub fn set_pool_cap(&mut self, bytes: u64) {
         self.pool_cap = bytes;
+    }
+
+    /// How often [`run`](Self::run) looks for a stall while it waits, `None` never, the default.
+    /// A look ends the run with [`Error::Stalled`] when the run is quiet and every group is parked
+    /// on a rest only another group ends, as at an earlier look, signaled by nothing since and
+    /// with a pass on its backstop since. The time only spaces the looks.
+    ///
+    /// Turning it on is a contract. Every element that waits on state outside the pipeline
+    /// without a timer, or hands a buffer to another thread whose drop it waits on, says so with
+    /// [`Ctx::await_outside`] while it does, or a run that only waits on the app is failed. In
+    /// tree the VA-API decoders and vpp and `VideoDec` in dmabuf mode, which the libav and dav1d
+    /// decoders wrap, say so while their frames are out. A source that has not ended and asks for
+    /// nothing, a run paused or still after a Key seek, a held seek, a change in flight, timers
+    /// and IO in flight are never a stall.
+    pub fn set_stall_look(&mut self, every: Option<Duration>) {
+        self.stall_look = every.map(|every| every.max(Duration::from_millis(1)));
     }
 
     pub fn set_element_pool(&mut self, el: ElementId, slot_size: usize, slots: u32) {
@@ -2101,6 +2119,7 @@ impl Pipeline {
         let mut guard =
             RunGuard { control: Arc::clone(&control), threads: Vec::new(), armed: true };
         let mut first_err = None;
+        let (mut watch, mut timed_out) = (StallWatch::new(self.stall_look), false);
         loop {
             // Sampled first, so whatever is signaled from here on ends the park.
             let seen = control.topology.driver.epoch();
@@ -2141,9 +2160,15 @@ impl Pipeline {
             control.topology.advance(&control, &self.bus_sender);
             // Pools of elements a committed change removed go back as soon as their group is out.
             self.settle();
+            if let Some(error) = watch.look(&control, timed_out) {
+                self.plog(Level::Warn, format_args!("{error}"));
+                first_err.get_or_insert(error);
+                control.abort();
+            }
             // A backstop, the groups signal the steps a change waits on.
-            let within = control.topology.in_flight().then_some(Duration::from_millis(20));
-            control.topology.driver.park(seen, within, None);
+            let flight = control.topology.in_flight().then_some(Duration::from_millis(20));
+            let within = flight.into_iter().chain(watch.every()).min();
+            timed_out = control.topology.driver.park(seen, within, None) == Wake::Timeout;
         }
         guard.armed = false;
         let (report, result) = end.finish(first_err);
@@ -3703,6 +3728,10 @@ impl RunEnd {
         if let Some(lane) = &self.logs {
             crate::log::sweep_lane(lane);
         }
+    }
+
+    pub(crate) fn warn(&self, msg: std::fmt::Arguments<'_>) {
+        plog(self.writer.as_deref(), self.log_rank, Level::Warn, msg);
     }
 
     /// Takes the drains back from the drain thread, so no record of the run is lost.

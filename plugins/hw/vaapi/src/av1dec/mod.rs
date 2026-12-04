@@ -1168,7 +1168,9 @@ impl Element for VaapiAv1Dec {
                 return Ok(Flow::Ok);
             }
             while self.free_surfaces() < need && !self.in_flight.is_empty() {
+                // The sink's app drops the frame on any thread.
                 ctx.await_recycle();
+                ctx.await_outside();
                 self.drain_presentation_releases();
                 if self.free_surfaces() < need {
                     return Ok(Flow::Ok);

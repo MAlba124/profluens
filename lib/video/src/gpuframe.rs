@@ -265,6 +265,8 @@ pub const FRAMES_OUT: usize = 64;
 pub struct Lease {
     slot: u8,
     back: Arc<AtomicU64>,
+    /// Counts the leases alive across resets.
+    _alive: Arc<()>,
     _slot_of_pool: Memory,
 }
 
@@ -310,6 +312,7 @@ pub struct FrameTx {
     back: Arc<AtomicU64>,
     out: u64,
     tokens: [FrameToken; FRAMES_OUT],
+    alive: Arc<()>,
 }
 
 impl FrameTx {
@@ -323,6 +326,7 @@ impl FrameTx {
         frame.lease = Some(Lease {
             slot: slot as u8,
             back: Arc::clone(&self.back),
+            _alive: Arc::clone(&self.alive),
             _slot_of_pool: slot_of_pool,
         });
         let token = frame.token;
@@ -345,6 +349,11 @@ impl FrameTx {
         tokens.extend(
             (0..FRAMES_OUT).filter(|slot| back >> slot & 1 == 1).map(|slot| self.tokens[slot]),
         );
+    }
+
+    /// Whether a frame leased to the sink has not come back, one from before a reset too.
+    pub fn frames_out(&self) -> bool {
+        Arc::strong_count(&self.alive) > 1
     }
 
     /// Forget every frame that is out. Old leases still return their pool slots.
@@ -449,8 +458,13 @@ impl GpuFrameChannel {
     #[allow(clippy::disallowed_methods)]
     pub fn with_handoff(handoff: Handoff) -> Arc<Self> {
         let (frames, taken) = spsc(FRAMES_OUT);
-        let tx =
-            FrameTx { frames, back: Arc::new(AtomicU64::new(0)), out: 0, tokens: [0; FRAMES_OUT] };
+        let tx = FrameTx {
+            frames,
+            back: Arc::new(AtomicU64::new(0)),
+            out: 0,
+            tokens: [0; FRAMES_OUT],
+            alive: Arc::new(()),
+        };
         Arc::new(Self {
             ends: Mutex::new((Some(tx), Some(FrameRx { frames: taken, ahead: None }))),
             handoff,

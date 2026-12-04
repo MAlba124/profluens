@@ -741,6 +741,10 @@ impl VaapiPostProc {
                 let Some(&s) = g.free.last() else {
                     log!(&*ctx, Level::Trace, "wait_surface", out = g.out.len() as u64);
                     ctx.await_recycle();
+                    // The sink's app drops the frame on any thread, one of a session before too.
+                    if g.tx.as_ref().is_some_and(FrameTx::frames_out) {
+                        ctx.await_outside();
+                    }
                     return Ok(Prepared::Wait);
                 };
                 Some(s)
@@ -761,6 +765,11 @@ impl VaapiPostProc {
         else {
             log!(&*ctx, Level::Trace, "wait_slot");
             ctx.await_recycle();
+            // A frame's header slot goes out with its lease.
+            let leased = |gpu: &GpuOut| gpu.tx.as_ref().is_some_and(FrameTx::frames_out);
+            if self.gpu_out.as_ref().is_some_and(leased) {
+                ctx.await_outside();
+            }
             return Ok(Prepared::Wait);
         };
         let sink = match surface {

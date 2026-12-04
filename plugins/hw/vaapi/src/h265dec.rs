@@ -1498,7 +1498,9 @@ impl Element for VaapiH265Dec {
             }
             while self.surfaces_exhausted() {
                 if !self.in_flight.is_empty() {
+                    // The sink's app drops the frame on any thread.
                     ctx.await_recycle();
+                    ctx.await_outside();
                     self.drain_presentation_releases();
                     if self.surfaces_exhausted() {
                         return Ok(Flow::Ok);

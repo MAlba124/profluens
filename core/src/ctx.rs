@@ -244,6 +244,8 @@ pub struct Ctx {
     /// the run fails on it even after a later take maps.
     emptied: Option<crate::memory::Refused>,
     end_held: bool,
+    /// Rests this pass on what only the outside changes, so the run is never stalled on it.
+    outside: bool,
     room_asked: bool,
     full_pads: Vec<bool>,
     /// A track of this element starves behind another in its output.
@@ -330,6 +332,7 @@ impl Ctx {
             map_refused: None,
             emptied: None,
             end_held: false,
+            outside: false,
             room_asked: false,
             full_pads: Vec::new(),
             behind: false,
@@ -862,6 +865,21 @@ impl Ctx {
 
     pub fn take_end_held(&mut self) -> bool {
         std::mem::take(&mut self.end_held)
+    }
+
+    /// Rests this pass on what only something outside the pipeline changes, a handle another
+    /// thread moves, a property, or a buffer handed to another thread whose drop it waits on.
+    /// The app calls [`Control::wake`](crate::command::Control::wake) for the first. A run with the
+    /// stall look on, see [`Pipeline::set_stall_look`](crate::pipeline::Pipeline::set_stall_look),
+    /// is failed as [`Error::Stalled`](crate::error::Error::Stalled) when every group rests on
+    /// another and no element said this, so an element that waits so and does not say it breaks
+    /// the contract an embedder accepts by turning the look on.
+    pub fn await_outside(&mut self) {
+        self.outside = true;
+    }
+
+    pub(crate) fn take_outside(&mut self) -> bool {
+        std::mem::take(&mut self.outside)
     }
 
     pub(crate) fn set_station(&mut self, station: Arc<crate::station::Station>) {

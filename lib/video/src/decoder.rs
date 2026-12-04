@@ -1514,6 +1514,15 @@ impl<C: Codec> VideoDec<C> {
         Ok(true)
     }
 
+    /// A slot leased to the sink comes back when the app drops the frame, on any thread, so a
+    /// wait for one while a frame is out is a wait on the outside.
+    fn await_leases(&self, ctx: &mut Ctx) {
+        let out = self.dmabuf.as_ref().and_then(|dmabuf| dmabuf.tx.as_ref());
+        if out.is_some_and(FrameTx::frames_out) {
+            ctx.await_outside();
+        }
+    }
+
     fn fatal(&mut self, ctx: &Ctx, error: VideoDecError) -> Error {
         self.drop_front();
         Error::element_failed(ctx.element(), error)
@@ -1585,6 +1594,7 @@ impl<C: Codec> VideoDec<C> {
                         recycles = s.recycles,
                     );
                 }
+                self.await_leases(ctx);
                 return Ok(false);
             };
             self.stalled = false;
@@ -1920,6 +1930,7 @@ impl<C: Codec> Element for VideoDec<C> {
                     Ok(false) => {}
                     Err(error) => return Err(Error::element_failed(ctx.element(), error)),
                 }
+                self.await_leases(ctx);
                 ctx.hold_end();
                 return Ok(Flow::Ok);
             }

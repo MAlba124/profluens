@@ -10,7 +10,7 @@ use crate::command::{Command, Control, Cursor, Finish, PLAYING};
 use crate::counters::ElementCounters;
 use crate::ctx::{AnnouncePayload, Ctx, PadFormats, PadOffers, SeekTarget, StopReason};
 use crate::element::{Element, Flow};
-use crate::error::{Error, FormatError, GraphError, RejectedFormat, Scope};
+use crate::error::{Error, FormatError, GraphError, RejectedFormat, RestOn, Scope, Stall};
 use crate::event::Event;
 use crate::feedback::{Slot, UNSEEN, Upstream};
 use crate::format::{FixedFormat, Vocabulary};
@@ -23,7 +23,7 @@ use crate::pipeline::{BYTES, RunEnd, RunReport, SeekMode};
 use crate::props::PropTable;
 use crate::pull::{Mode, START};
 use crate::ring::{Consumer, Leaky, Producer};
-use crate::station::{Room, Station, Wake};
+use crate::station::{Rested, Room, Station, Wake};
 use crate::time::{Rate, Timestamp};
 use crate::topology::{Join, Joining, Leave, PadEdit, Part};
 use crate::weave::{Full, Weave};
@@ -422,6 +422,8 @@ pub(crate) struct Group {
     phase: Phase,
     head_done: bool,
     end_held: bool,
+    /// A member rests on the outside, see [`Ctx::await_outside`].
+    outside: bool,
     seek_gen: u64,
     /// Splices applied, so a feed loop sees its links change under a batch.
     splices: u32,
@@ -678,6 +680,7 @@ impl Group {
             let _ = up.level.restarted(seek_gen);
         }
         debug_assert!(!elements.is_empty(), "a group has at least its head");
+        station.set_head(ids[0]);
         Ok(Group {
             ctxs,
             reactor: None,
@@ -697,6 +700,7 @@ impl Group {
             phase: Phase::Running,
             head_done: false,
             end_held: false,
+            outside: false,
             seek_gen,
             splices: 0,
             prerolling: false,
@@ -1977,7 +1981,7 @@ impl Group {
         let mut until = Timestamp::NONE;
         let mut within = Duration::MAX;
         let mut starved = None;
-        self.end_held = false;
+        (self.end_held, self.outside) = (false, false);
         for (ctx, id) in self.ctxs.iter_mut().zip(&self.ids) {
             if let Some(refused) = ctx.take_map_refused() {
                 return Err(Error::element_failed(*id, refused));
@@ -1990,6 +1994,7 @@ impl Group {
                 starved = Some(*id);
             }
             self.end_held |= ctx.take_end_held();
+            self.outside |= ctx.take_outside();
         }
         if progressed {
             return Ok(Outcome::Progressed);
@@ -2006,6 +2011,30 @@ impl Group {
             }
             _ => Outcome::Idle { until, within },
         })
+    }
+
+    /// What the group rests on after `outcome` when only another group can end the rest, None
+    /// when a timer, IO in flight, the outside or the app can. A source that has not ended and asks
+    /// for nothing may wait on the app, which feeds it or seeks it.
+    fn rest_on(&self, outcome: Outcome) -> Option<RestOn> {
+        let flying = self.ctxs.iter().any(|ctx| ctx.io_flying() > 0)
+            || self.reactor.as_ref().is_some_and(|reactor| !reactor.is_idle());
+        // A run parked on a still picture after a Key seek waits on the app's next seek.
+        if self.outside || flying || self.ctxs.iter().any(Ctx::still) {
+            return None;
+        }
+        let tail = self.ids[self.ids.len() - 1];
+        match outcome {
+            Outcome::Idle { .. } if self.is_source && self.phase != Phase::Ended => None,
+            Outcome::Idle { until, within } if until.is_none() && within == Duration::MAX => {
+                Some(RestOn::Input)
+            }
+            Outcome::Blocked { on: BlockedOn::Ring { pad } } => {
+                Some(RestOn::Ring { element: tail, pad })
+            }
+            Outcome::Blocked { on: BlockedOn::Pool { element } } => Some(RestOn::Pool { element }),
+            _ => None,
+        }
     }
 
     fn held(&self) -> usize {
@@ -2083,6 +2112,7 @@ fn drive(group: &mut Group) -> Result<(), Error> {
             Outcome::Idle { until, within } => (until, within),
         };
         parked = seen;
+        station.set_rest(crate::station::rest_word(group.rest_on(outcome)));
         last = wait_idle(group, &station, seen, until, within, last == Woke::Ripe);
         unsignaled = last == Woke::Signal && station.epoch() == seen;
         if last == Woke::Backstop {
@@ -2132,6 +2162,57 @@ fn wait_idle(
             return Woke::Signal;
         }
     }
+}
+
+/// The run thread's stall check, a state predicate. A look counts after a park of the run thread
+/// that ran out. It ends the run when it finds every group parked as at the look it compares
+/// with, on the same rest with the same park word, and each one has run out its backstop since.
+/// A group parks with the epoch it sampled before its pass, so the same park word with that epoch
+/// unmoved says no signal reached it, and every wake another group, the app, a clock or IO sends
+/// is a signal. The backstops say each group ran a pass since with nothing signaled and rested
+/// the same way again. With nothing the app or a change sent pending, no wake can end such rests.
+pub(crate) struct StallWatch {
+    every: Option<Duration>,
+    last: Vec<Rested>,
+    now: Vec<Rested>,
+}
+
+impl StallWatch {
+    // Two lists per run, grown to its groups.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn new(every: Option<Duration>) -> StallWatch {
+        StallWatch { every, last: Vec::new(), now: Vec::new() }
+    }
+
+    pub(crate) fn every(&self) -> Option<Duration> {
+        self.every
+    }
+
+    /// The stall, when this look past a park that ran out agrees with the one before it.
+    pub(crate) fn look(&mut self, control: &Control, timed_out: bool) -> Option<Error> {
+        if self.every.is_none() || !(timed_out && control.resting(&mut self.now)) {
+            self.last.clear();
+            return None;
+        }
+        let same = self.now.len() == self.last.len()
+            && self.now.iter().zip(&self.last).all(|(now, last)| now.same(last));
+        if !same {
+            std::mem::swap(&mut self.now, &mut self.last);
+            return None;
+        }
+        // The look compared with stays until every group has passed on its backstop since.
+        if !self.now.iter().zip(&self.last).all(|(now, last)| now.ticks > last.ticks) {
+            return None;
+        }
+        let rests = self.now.iter().map(|rested| (ElementId(rested.head), rested.rest));
+        Some(stalled(rests.filter_map(|(head, rest)| Some((head, crate::station::rest_of(rest)?)))))
+    }
+}
+
+/// The failure of a run whose groups rest as `rests` says.
+#[cold]
+fn stalled(rests: impl Iterator<Item = (ElementId, RestOn)>) -> Error {
+    Error::Stalled(rests.map(|(head, on)| Stall { head, on }).collect())
 }
 
 struct Seat {
@@ -2353,6 +2434,35 @@ impl Stepped {
 
     pub fn control(&self) -> &Control {
         &self.control
+    }
+
+    /// Ends the run with [`Error::Stalled`] and returns it when no group can make progress again:
+    /// none ready, every one resting on what only another ends, nothing the app or a change sent
+    /// pending and the run not paused. For a driver with no ready group and no deadline.
+    pub fn check_stall(&mut self) -> Result<(), Error> {
+        if self.failed.is_some() || self.open.is_empty() || !self.control.quiet() {
+            return Ok(());
+        }
+        for (handle, seat) in self.open.iter().copied().zip(&self.seats) {
+            let rest = match (&seat.group, seat.last) {
+                (Some(group), Some(last)) if seat.at.is_none() => group.rest_on(last),
+                _ => None,
+            };
+            if rest.is_none() || self.ready(handle) {
+                return Ok(());
+            }
+        }
+        let rests = self.seats.iter().filter_map(|seat| {
+            let rest = seat.group.as_ref()?.rest_on(seat.last?)?;
+            Some((seat.tag.ids[0], rest))
+        });
+        let error = stalled(rests);
+        if let Some(end) = &self.end {
+            end.warn(format_args!("{error}"));
+        }
+        self.failed = Some(error.clone());
+        self.control.abort();
+        Err(error)
     }
 
     /// End the run and return the first element error, as `run()` does.
@@ -2668,6 +2778,7 @@ mod tests {
                 ctx.wake_within(interval);
             }
             if self.gate.as_ref().is_some_and(|open| !open.load(Ordering::Acquire)) {
+                ctx.await_outside();
                 return Ok(Flow::Ok);
             }
             for &pad in self.reads {

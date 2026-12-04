@@ -565,7 +565,11 @@ impl MatroskaReader {
         }
         let (ds, de) = (header.data_start, data_end);
         // A bad body costs that element alone, its bounds are sound.
-        if let Err(e) = self.body(id, ds, de) {
+        if let Err(mut e) = self.body(id, ds, de) {
+            // The body is all here, so it never waits on more input.
+            if e == ReadError::Incomplete {
+                e = ReadError::Malformed("child runs past its master");
+            }
             if !self.tracks_ready {
                 return Err(e);
             }
@@ -685,7 +689,7 @@ pub(crate) fn parse_info(data: &[u8]) -> Result<(Option<u64>, Option<f64>), Read
     let mut scale = None;
     let mut duration_ticks = None;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Info"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("Info child runs past its master"));
@@ -714,7 +718,7 @@ fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
     let (mut undone, mut entries) = (0usize, 0usize);
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Tracks"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("Tracks child runs past its master"));
@@ -778,7 +782,7 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
     let mut private_steps = Vec::new();
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in TrackEntry"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("TrackEntry child runs past its master"));
@@ -860,7 +864,7 @@ fn parse_addition_mapping(data: &[u8], track: &mut Track) -> Result<(), ReadErro
     let (mut value, mut kind, mut extra) = (0u64, 0u64, &[][..]);
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h
             .data_end()?
             .ok_or(ReadError::Malformed("unknown-size child in BlockAdditionMapping"))?;
@@ -930,7 +934,7 @@ fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     (track.sampling_frequency, track.channels) = (8_000.0, 1);
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Audio"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("Audio child runs past its master"));
@@ -960,7 +964,7 @@ fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
 fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Video"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("Video child runs past its master"));
@@ -993,7 +997,7 @@ fn projection_turn(data: &[u8]) -> Result<u16, ReadError> {
     let (mut kind, mut pose) = (0, [0.0f64; 3]);
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Projection"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("Projection child runs past its master"));
@@ -1022,7 +1026,7 @@ fn projection_turn(data: &[u8]) -> Result<u16, ReadError> {
 fn parse_colour(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Colour"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("Colour child runs past its master"));
@@ -1061,7 +1065,7 @@ fn parse_mastering(
     let nits = |v: f64| (v * 10_000.0).round().clamp(0.0, u32::MAX as f64) as u32;
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end =
             h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in MasteringMetadata"))?;
         if end > data.len() {
@@ -1131,7 +1135,7 @@ pub(crate) fn block_group_parts(data: &[u8], scale: u64) -> Result<GroupParts, R
     let mut additions = None;
     let mut discard_ns = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in BlockGroup"))?;
         if end > data.len() {
             return Err(ReadError::Malformed("BlockGroup child runs past its master"));
@@ -1266,7 +1270,10 @@ pub(crate) fn block_frames(
 }
 
 pub(crate) fn parse_block_header(data: &[u8]) -> Result<(u64, i16, u8, usize), ReadError> {
-    let (track, track_len, _ao) = ebml::read_vint(data, 0)?;
+    let (track, track_len, _ao) = ebml::read_vint(data, 0).map_err(|error| match error {
+        ReadError::Incomplete => ReadError::Malformed("block header truncated (track number)"),
+        other => other,
+    })?;
     let after_track = track_len;
     if after_track + 3 > data.len() {
         return Err(ReadError::Malformed("block header truncated (timestamp/flags)"));
@@ -1396,7 +1403,13 @@ fn ebml_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, Read
     if n_coded == 0 {
         return Ok(at);
     }
-    let (first, len, _ao) = ebml::read_vint(payload, at)?;
+    let lace_vint = |at| {
+        ebml::read_vint(payload, at).map_err(|error| match error {
+            ReadError::Incomplete => ReadError::Malformed("EBML lace: size runs past the block"),
+            other => other,
+        })
+    };
+    let (first, len, _ao) = lace_vint(at)?;
     at += len;
     let mut prev = first as i64;
     sizes.push(
@@ -1404,7 +1417,7 @@ fn ebml_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, Read
             .map_err(|_| ReadError::Malformed("EBML lace: negative first size"))?,
     );
     for _ in 1..n_coded {
-        let (raw, len, _ao) = ebml::read_vint(payload, at)?;
+        let (raw, len, _ao) = lace_vint(at)?;
         let bias = (1i64 << (7 * len - 1)) - 1; // subtract 2^((7n)-1)-1, section 10.3.3
         let delta = raw as i64 - bias;
         prev = prev
@@ -2891,5 +2904,134 @@ mod tests {
         // One past the cap, an entry too short to parse, which the cap refuses first.
         tracks.extend_from_slice(&[0xAE, 0x81, 0xD7]);
         assert!(matches!(parse_tracks(&tracks), Err(ReadError::Malformed(_))));
+    }
+
+    /// A sound TrackEntry of number 1, then `rest` in it.
+    fn entry_with(rest: &[u8]) -> Vec<u8> {
+        let mut entry = vec![0xD7, 0x81, 1];
+        ebml::write_string(&mut entry, id::CODEC_ID, "A_PCM/INT/LIT");
+        entry.extend_from_slice(rest);
+        entry
+    }
+
+    /// A Segment of unknown size holding `bad`, then a sound Info and Tracks and a Cluster of
+    /// 64 one KiB SimpleBlocks.
+    fn stream_after(bad: &[u8]) -> (Vec<u8>, usize) {
+        let mut stream = vec![0x18, 0x53, 0x80, 0x67, 0xFF];
+        stream.extend_from_slice(bad);
+        let head_len = stream.len();
+        let mut info = Vec::new();
+        ebml::write_uint(&mut info, id::TIMESTAMP_SCALE, 1_000_000);
+        ebml::write_binary(&mut stream, id::INFO, &info);
+        let mut tracks = Vec::new();
+        ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &entry_with(&[]));
+        ebml::write_binary(&mut stream, id::TRACKS, &tracks);
+        stream.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0x00]);
+        let mut block = vec![0x81, 0x00, 0x00, 0x80];
+        block.resize(1024, 0x5A);
+        for _ in 0..64 {
+            ebml::write_binary(&mut stream, id::SIMPLE_BLOCK, &block);
+        }
+        (stream, head_len)
+    }
+
+    /// `stream` pushed in 1 KiB pieces up to the first refusal, with the most the reader held.
+    fn pushed_in_pieces(stream: &[u8]) -> (Result<(), ReadError>, usize, MatroskaReader) {
+        let mut reader = MatroskaReader::new();
+        let mut most = 0;
+        for piece in stream.chunks(1024) {
+            let pushed = reader.push(piece);
+            most = most.max(reader.held());
+            if pushed.is_err() {
+                return (pushed, most, reader);
+            }
+        }
+        (Ok(()), most, reader)
+    }
+
+    #[test]
+    fn a_short_child_in_a_whole_master_is_damage_and_never_a_wait() {
+        let master = |master_id: &[u8], body: &[u8]| {
+            let mut out = Vec::new();
+            ebml::write_binary(&mut out, master_id, body);
+            out
+        };
+        let in_tracks = |entry_body: &[u8]| {
+            let mut tracks = Vec::new();
+            ebml::write_binary(&mut tracks, id::TRACK_ENTRY, entry_body);
+            master(id::TRACKS, &tracks)
+        };
+        let in_entry = |child_id: &[u8], body: &[u8]| {
+            let mut child = Vec::new();
+            ebml::write_binary(&mut child, child_id, body);
+            in_tracks(&entry_with(&child))
+        };
+        let sound = entry_with(&[]);
+        let cases: [(&str, Vec<u8>); 10] = [
+            ("a Tracks body of AE 81 D7", master(id::TRACKS, &[0xAE, 0x81, 0xD7])),
+            ("a TrackEntry sized past Tracks", master(id::TRACKS, &[0xAE, 0x85, 0xD7, 0x81, 1])),
+            ("an ID cut in half at the end of Tracks", {
+                let mut tracks = Vec::new();
+                ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &sound);
+                tracks.push(0x55);
+                master(id::TRACKS, &tracks)
+            }),
+            ("a TrackEntry child with no size", in_tracks(&[sound.as_slice(), &[0x86]].concat())),
+            ("an Info child cut", master(id::INFO, &[0x2A, 0xD7])),
+            ("a ContentEncodings child cut", in_entry(id::CONTENT_ENCODINGS, &[0x62, 0x40])),
+            (
+                "a ContentEncoding child cut",
+                in_entry(id::CONTENT_ENCODINGS, &[0x62, 0x40, 0x81, 0x50]),
+            ),
+            ("a Video child cut", in_entry(id::VIDEO, &[0xB0])),
+            ("an Audio child cut", in_entry(id::AUDIO, &[0xB5, 0x88, 0x40])),
+            ("an empty SimpleBlock before the Tracks", vec![0xA3, 0x80]),
+        ];
+        for (what, bad) in cases {
+            let (stream, head_len) = stream_after(&bad);
+            let (pushed, most, reader) = pushed_in_pieces(&stream);
+            assert!(matches!(pushed, Err(ReadError::Malformed(_))), "{what}: {pushed:?}");
+            assert!(!reader.tracks_ready(), "{what}");
+            assert!(most <= head_len + 1024, "{what}: held {most} of {}", stream.len());
+        }
+    }
+
+    #[test]
+    fn a_master_cut_short_still_waits_for_its_end() {
+        let mut tracks = Vec::new();
+        ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &entry_with(&[]));
+        let mut whole = Vec::new();
+        ebml::write_binary(&mut whole, id::TRACKS, &tracks);
+        let (stream, head_len) = stream_after(&whole);
+        for cut in 1..whole.len() {
+            let mut reader = MatroskaReader::new();
+            assert_eq!(reader.push(&stream[..head_len - cut]), Ok(()), "cut {cut} waits");
+            assert!(!reader.tracks_ready());
+            assert_eq!(reader.push(&stream[head_len - cut..]), Ok(()), "cut {cut} completes");
+            assert!(reader.tracks_ready(), "cut {cut}");
+            let mut frames = 0;
+            while reader.next_frame().is_some() {
+                frames += 1;
+            }
+            assert_eq!(frames, 64, "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn a_short_child_in_a_block_group_past_the_tracks_costs_that_group() {
+        let (mut stream, _) = stream_after(&[]);
+        let mut group = Vec::new();
+        ebml::write_binary(&mut group, id::BLOCK_GROUP, &[0xA1]);
+        let mut block = Vec::new();
+        ebml::write_binary(&mut block, id::SIMPLE_BLOCK, &[0x81, 0x00, 0x01, 0x80, 7]);
+        stream.extend_from_slice(&[group.as_slice(), &block].concat());
+        let mut reader = MatroskaReader::new();
+        reader.push(&stream).unwrap();
+        assert!(matches!(reader.take_damage(), Some(ReadError::Malformed(_))));
+        let mut frames = Vec::new();
+        while let Some(frame) = reader.next_frame() {
+            frames.push(frame.data);
+        }
+        assert_eq!((frames.len(), frames.last().cloned()), (65, Some(vec![7])));
     }
 }

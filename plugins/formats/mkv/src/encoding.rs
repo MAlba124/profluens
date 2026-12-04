@@ -150,7 +150,7 @@ fn for_each<'a>(
 ) -> Result<(), ReadError> {
     let mut at = 0;
     while at < data.len() {
-        let h = ebml::read_element_header(data, at)?;
+        let h = ebml::read_child_header(data, at)?;
         let end = h
             .data_end()?
             .ok_or(ReadError::Malformed("unknown-size child in a ContentEncodings master"))?;

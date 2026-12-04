@@ -333,6 +333,14 @@ pub fn read_element_header(data: &[u8], at: usize) -> Result<ElementHeader<'_>, 
     Ok(ElementHeader { id, data_start: at + id_len + size_len, size })
 }
 
+/// A child's header in a master body held whole, where running out is damage and never a wait.
+pub(crate) fn read_child_header(data: &[u8], at: usize) -> Result<ElementHeader<'_>, ReadError> {
+    read_element_header(data, at).map_err(|error| match error {
+        ReadError::Incomplete => ReadError::Malformed("child header runs past its master"),
+        other => other,
+    })
+}
+
 /// The value ends at the first NUL (RFC 8794 section 13), dropping padding other muxers write.
 pub fn read_string(data: &[u8]) -> &[u8] {
     let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());

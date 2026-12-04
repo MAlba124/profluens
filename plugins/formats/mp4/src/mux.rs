@@ -23,7 +23,7 @@ use profluens_core::format::{
 use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::memory::Memory;
+use profluens_core::memory::{Memory, Pool, SIZED_TOP};
 
 use crate::writer::{
     self, Edit, Entry, Handler, Run, Sample, Table, TrackHead, TrackMoov, WriteError,
@@ -300,6 +300,9 @@ pub struct Mp4Mux {
     durations: Vec<u32>,
     cts: Vec<i64>,
     sync: Vec<bool>,
+    /// Holds the copies of what waits for the init, made on the first and let go at the init.
+    /// Its classes serve every size below its slot.
+    spill: Option<Pool>,
 }
 
 impl Mp4Mux {
@@ -341,6 +344,7 @@ impl Mp4Mux {
             durations: Vec::new(),
             cts: Vec::new(),
             sync: Vec::new(),
+            spill: None,
         }
     }
 
@@ -592,6 +596,9 @@ impl Mp4Mux {
     }
 
     fn enqueue(&mut self, ctx: &mut Ctx, idx: usize, buf: Buffer) {
+        // Nothing goes out before the fragmented init, and the upstream slots held for it may be
+        // what the late lane waits on, so what waits is copied out.
+        let spill = self.mode == Mode::Fragmented && !self.started && self.waiting(ctx);
         let lane = &mut self.lanes[idx];
         let mut mem = buf.memory;
         match lane.framing {
@@ -636,6 +643,14 @@ impl Mp4Mux {
         }
         if mem.is_empty() {
             return;
+        }
+        if spill {
+            let pool = self.spill.get_or_insert_with(|| Pool::new(SIZED_TOP << 1));
+            if let Some(mut copy) = pool.acquire_exact(mem.len()) {
+                copy.as_mut_full()[..mem.len()].copy_from_slice(mem.data());
+                copy.set_len(mem.len());
+                mem = copy;
+            }
         }
         let ts = lane.timescale();
         let pts = match buf.pts.nanos() {
@@ -923,19 +938,26 @@ impl Mp4Mux {
         covered.then_some(cut)
     }
 
+    /// Whether an open pad still has no track.
+    fn waiting(&self, ctx: &Ctx) -> bool {
+        self.lanes.iter().any(|l| {
+            l.head.is_none() && !matches!(l.setup, Setup::Dropped) && !ctx.is_pad_closed(l.pad)
+        })
+    }
+
     /// Write the init segment once every pad has its track. `false` while it waits.
     // Cold path, once per file.
     #[allow(clippy::disallowed_methods)]
     fn init_segment(&mut self, ctx: &mut Ctx, now: bool) -> bool {
-        let waiting = self.lanes.iter().any(|l| {
-            l.head.is_none() && !matches!(l.setup, Setup::Dropped) && !ctx.is_pad_closed(l.pad)
-        });
+        let waiting = self.waiting(ctx);
         let full = self.held_bufs > PRECONFIG_MAX_BUFS || self.held_bytes > PRECONFIG_MAX_BYTES;
         if waiting && !now && !full {
             return false;
         }
         self.drop_unset(ctx);
         self.started = true;
+        // Nothing is spilled from here on, the copies still held unmap at their last release.
+        self.spill = None;
         self.zero_ns = self.lanes.iter().filter_map(|l| l.first_ns).min().unwrap_or(0);
         // The reorder shift from the first fragment, fixed from here on as the edit.
         for l in self.lanes.iter_mut().filter(|l| l.handler() == Handler::Video) {

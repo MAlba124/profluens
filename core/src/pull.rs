@@ -164,9 +164,11 @@ impl Feed {
     }
 
     /// Asks windows while the pad has credits, the pool a slot and fewer than the depth are out or
-    /// served early. A late window otherwise lets the early ones take the whole pool.
+    /// served early. A late window otherwise lets the early ones take the whole pool. The pool's
+    /// last slot is left to the consumer for what it puts out, whatever the depth.
     pub fn ask(&mut self, ctx: &mut Ctx, pad: SinkPad) {
-        while self.out + (self.early.len() as u32) < self.depth
+        let most = self.depth.min(ctx.pool_slots().saturating_sub(1).max(1));
+        while self.out + (self.early.len() as u32) < most
             && self.end.is_none_or(|end| self.asked < end)
             && ctx.asks_left(pad) > 0
         {
@@ -229,6 +231,11 @@ impl Feed {
             if tag == self.next {
                 return Some(self.hand(tag, buf));
             }
+            // past a short window nothing is handed, the slot goes back to the pool
+            if self.end.is_some_and(|end| tag >= end) {
+                self.asks.retain(|(offset, _)| *offset != tag);
+                continue;
+            }
             self.early.push_back((tag, buf));
         }
     }
@@ -241,6 +248,9 @@ impl Feed {
         };
         if len < want && self.end.is_none_or(|end| at + len < end) {
             self.end = Some(at + len);
+            // every window held early or still asked lies past the short one
+            self.early.clear();
+            self.asks.retain(|(offset, _)| *offset < at + len);
         }
         self.next = at + len;
         Fed::Window { at, buf }

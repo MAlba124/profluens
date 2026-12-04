@@ -882,6 +882,11 @@ impl Ctx {
         self.pool.slot_size()
     }
 
+    /// The most buffers this element's pool has out at once.
+    pub fn pool_slots(&self) -> u32 {
+        self.pool.max_slots()
+    }
+
     /// Grows this element's pool slots to `n` bytes when smaller, `true` when it grew. Past
     /// [`SLOT_MAX`] nothing grows, and the next acquire fails on capacity instead of stalling.
     pub fn grow_slots(&mut self, n: usize) -> bool {

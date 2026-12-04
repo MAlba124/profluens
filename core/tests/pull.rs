@@ -1,10 +1,12 @@
 //! The request port of a source's pad under the stepped driver.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::Buffer;
 use profluens_core::clock::{Clock, MockClock};
 use profluens_core::ctx::{Ctx, SeekTarget};
 use profluens_core::element::{
@@ -729,4 +731,531 @@ fn a_feed_waiting_on_its_first_window_holds_no_more_windows_than_its_depth() {
     // and the parser behind it has no slot left to put out what it cuts.
     let peak = *peak.lock().unwrap();
     assert!(peak <= u64::from(DEPTH), "{peak} buffers out for a depth of {DEPTH}");
+}
+
+// The matrix below drives a Feed against a scripted source. The contract it holds Feed to, from
+// its doc comments: windows come back in file order, each once. A window served shorter than
+// asked marks the end of the file there, so it is the last handed and nothing past it is. A
+// restart starts the windows over at its byte. Asking stops at `depth` windows out or held early,
+// and short of the pool's last slot.
+
+const SLOT: u32 = 1024;
+const FILE_LEN: usize = 10 * SLOT as usize + 300;
+const FRAME: usize = 384;
+const CUTS_PER_PASS: u32 = 2;
+const SEEK_TO: u64 = 3 * SLOT as u64 + 100;
+const MAX_PASSES: u32 = 20_000;
+
+static CUTTER: ElementDesc = desc("cutter", &ONE_IN, &ONE_OUT, SchedHint::Passive);
+static TAKER: ElementDesc = desc("taker", &ONE_IN, &[], SchedHint::Passive);
+
+/// How the scripted source serves the ranges it holds.
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    Ascending,
+    /// Held while fresh asks come, then served last first.
+    Reversed,
+    /// The lowest held back while any other is held or newly asked.
+    FirstLast,
+    /// Odd windows held a pass longer than even ones.
+    EveryOther,
+    Seeded(u64),
+}
+
+const ORDERS: [Order; 7] = [
+    Order::Ascending,
+    Order::Reversed,
+    Order::FirstLast,
+    Order::EveryOther,
+    Order::Seeded(1),
+    Order::Seeded(2),
+    Order::Seeded(3),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restart {
+    Never,
+    /// A seek once two windows were handed, with windows out.
+    WhileOut,
+    /// A seek once two windows wait early behind a late one.
+    WhileEarly,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    slots: u32,
+    depth: u32,
+    order: Order,
+    /// The range asked at this offset comes back this many bytes long.
+    short: Option<(u64, u32)>,
+    /// The feed is told the file's length, else it learns it from the short window at the end.
+    told_end: bool,
+    restart: Restart,
+    parse: bool,
+}
+
+/// Counts both ends of a run keep, read by the driver.
+#[derive(Default)]
+struct Tally {
+    served: AtomicU64,
+    handed: AtomicU64,
+    early: AtomicU64,
+    pos: AtomicU64,
+    made: AtomicU64,
+    received: AtomicU64,
+    worst: AtomicU64,
+    left: AtomicU64,
+    misplaced: AtomicU64,
+    ended: AtomicU64,
+    /// Windows served past a short one when it was handed.
+    beyond: AtomicU64,
+    bytes: Mutex<Vec<u8>>,
+}
+
+fn count(cell: &AtomicU64) -> u64 {
+    cell.load(Ordering::Relaxed)
+}
+
+fn bump(cell: &AtomicU64) {
+    cell.fetch_add(1, Ordering::Relaxed);
+}
+
+fn lcg(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    *state >> 33
+}
+
+struct Held {
+    ask: Ask,
+    age: u64,
+    wait: u64,
+}
+
+/// A source that serves ranges out of an array in a scripted order.
+struct ScriptSrc {
+    data: Arc<Vec<u8>>,
+    order: Order,
+    short: Option<(u64, u32)>,
+    held: Vec<Held>,
+    state: u64,
+    tally: Arc<Tally>,
+}
+
+impl ScriptSrc {
+    /// Indices of `held`, sorted by offset, to serve this pass in the order served.
+    fn pick(&mut self, fresh: usize) -> Vec<usize> {
+        let all = 0..self.held.len();
+        match self.order {
+            Order::Ascending => all.collect(),
+            Order::Reversed if fresh > 0 => Vec::new(),
+            Order::Reversed => all.rev().collect(),
+            Order::FirstLast if self.held.len() > 1 || fresh > 0 => (1..self.held.len()).collect(),
+            Order::FirstLast => all.collect(),
+            Order::EveryOther => all
+                .filter(|index| {
+                    let held = &self.held[*index];
+                    (held.ask.offset / u64::from(SLOT)).is_multiple_of(2) || held.age > 0
+                })
+                .collect(),
+            Order::Seeded(_) => {
+                let mut ready: Vec<usize> =
+                    all.filter(|index| self.held[*index].age >= self.held[*index].wait).collect();
+                for slot in (1..ready.len()).rev() {
+                    let other = (lcg(&mut self.state) % (slot as u64 + 1)) as usize;
+                    ready.swap(slot, other);
+                }
+                ready
+            }
+        }
+    }
+
+    fn fill(&self, ask: &mut Ask) {
+        let from = (ask.offset as usize).min(self.data.len());
+        let mut len = (ask.len as usize).min(self.data.len() - from);
+        if let Some((at, got)) = self.short
+            && at == ask.offset
+        {
+            len = len.min(got as usize);
+        }
+        ask.buf.memory.as_mut_full()[..len].copy_from_slice(&self.data[from..from + len]);
+        ask.buf.memory.set_len(len);
+    }
+}
+
+impl Element for ScriptSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.offer_ranges(OUT);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        let mut fresh = 0;
+        while let Some(ask) = ctx.next_ask(OUT) {
+            let wait = match self.order {
+                Order::Seeded(_) => lcg(&mut self.state) % 3,
+                _ => 0,
+            };
+            self.held.push(Held { ask, age: 0, wait });
+            fresh += 1;
+        }
+        self.held.sort_by_key(|held| held.ask.offset);
+        let picked = self.pick(fresh);
+        let mut taken: Vec<Option<Held>> = self.held.drain(..).map(Some).collect();
+        for index in picked {
+            let Some(mut held) = taken[index].take() else { continue };
+            self.fill(&mut held.ask);
+            ctx.serve(OUT, held.ask.tag, held.ask.buf);
+            bump(&self.tally.served);
+        }
+        self.held
+            .extend(taken.into_iter().flatten().map(|held| Held { age: held.age + 1, ..held }));
+        if !self.held.is_empty() {
+            ctx.wake_within(Duration::ZERO);
+            return Ok(Flow::Ok);
+        }
+        Ok(if ctx.asks_over(OUT) { Flow::Eos } else { Flow::Ok })
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            self.held.clear();
+            self.tally.served.store(0, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// A [`Feed`] consumer. Plain, it copies each window out and drops it. Parsing, it holds a
+/// window and cuts it into frames from its own pool, a few a pass, as a demuxer does.
+struct Cutter {
+    feed: Feed,
+    parse: bool,
+    hand: Option<(Buffer, usize)>,
+    next: u64,
+    tally: Arc<Tally>,
+}
+
+enum Cut {
+    Done,
+    Yield,
+}
+
+impl Cutter {
+    fn cut(&mut self, ctx: &mut Ctx, cuts: &mut u32) -> Cut {
+        let Some((window, at)) = self.hand.as_mut() else { return Cut::Done };
+        let data = window.memory.data();
+        if !self.parse {
+            self.tally.bytes.lock().unwrap().extend_from_slice(&data[*at..]);
+            self.hand = None;
+            return Cut::Done;
+        }
+        while *at < data.len() {
+            if *cuts == CUTS_PER_PASS {
+                return Cut::Yield;
+            }
+            let Some(mut frame) = ctx.try_alloc() else {
+                ctx.await_recycle();
+                return Cut::Yield;
+            };
+            let len = FRAME.min(data.len() - *at);
+            frame.memory.as_mut_full()[..len].copy_from_slice(&data[*at..*at + len]);
+            frame.memory.set_len(len);
+            ctx.out(OUT).push(frame);
+            bump(&self.tally.made);
+            (*at, *cuts) = (*at + len, *cuts + 1);
+        }
+        self.hand = None;
+        Cut::Done
+    }
+
+    fn note_pool(&self, ctx: &Ctx, drained: bool) {
+        let out = ctx.pool_stats().outstanding;
+        let frames = count(&self.tally.made) - count(&self.tally.received);
+        let windows = out - u64::from(self.hand.is_some()) - frames;
+        self.tally.worst.fetch_max(windows, Ordering::Relaxed);
+        self.tally.pos.store(self.feed.pos(), Ordering::Relaxed);
+        if drained {
+            let early = count(&self.tally.served) - count(&self.tally.handed);
+            self.tally.early.store(early, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Element for Cutter {
+    fn desc(&self) -> &'static ElementDesc {
+        &CUTTER
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.want_ranges(IN);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if let Some(from) = ctx.pull_reset(IN) {
+            self.feed.restart(from.to_byte);
+            (self.hand, self.next) = (None, from.to_byte);
+            self.tally.handed.store(0, Ordering::Relaxed);
+        }
+        let mut cuts = 0;
+        let mut drained = false;
+        loop {
+            if let Cut::Yield = self.cut(ctx, &mut cuts) {
+                ctx.hold_end();
+                break;
+            }
+            match self.feed.take(ctx, IN, &mut inputs) {
+                Some(Fed::Window { at, buf }) => {
+                    bump(&self.tally.handed);
+                    if at != self.next {
+                        bump(&self.tally.misplaced);
+                    }
+                    if buf.memory.len() < SLOT as usize {
+                        let beyond = count(&self.tally.served) - count(&self.tally.handed);
+                        self.tally.beyond.fetch_max(beyond, Ordering::Relaxed);
+                    }
+                    self.next = at + buf.memory.len() as u64;
+                    self.hand = Some((buf, 0));
+                }
+                Some(Fed::Aside { .. }) => bump(&self.tally.misplaced),
+                None => {
+                    drained = true;
+                    break;
+                }
+            }
+        }
+        self.feed.ask(ctx, IN);
+        self.note_pool(ctx, drained);
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            // frames in the link are dropped with the flush
+            self.hand = None;
+            self.tally.made.store(count(&self.tally.received), Ordering::Relaxed);
+            self.tally.bytes.lock().unwrap().clear();
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, ctx: &mut Ctx) {
+        self.tally.left.store(ctx.pool_stats().outstanding, Ordering::Relaxed);
+        self.tally.ended.store(u64::from(self.feed.ended()), Ordering::Relaxed);
+    }
+}
+
+/// Takes the frames a [`Cutter`] puts out and drops them.
+struct Taker {
+    tally: Arc<Tally>,
+}
+
+impl Element for Taker {
+    fn desc(&self) -> &'static ElementDesc {
+        &TAKER
+    }
+
+    fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(frame) = inputs.pop() {
+            self.tally.bytes.lock().unwrap().extend_from_slice(frame.memory.data());
+            bump(&self.tally.received);
+        }
+        Ok(Flow::Ok)
+    }
+}
+
+struct Ran {
+    passes: u32,
+    sought: bool,
+    ended: bool,
+    tally: Arc<Tally>,
+}
+
+fn run_case(case: Case) -> Ran {
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    pipeline.set_pool(SLOT as usize, 4);
+    let tally = Arc::new(Tally::default());
+    let seed = match case.order {
+        Order::Seeded(seed) => seed,
+        _ => 0,
+    };
+    let src = pipeline.add(ScriptSrc {
+        data: Arc::new(ramp(FILE_LEN)),
+        order: case.order,
+        short: case.short,
+        held: Vec::new(),
+        state: seed,
+        tally: Arc::clone(&tally),
+    });
+    let mut feed = Feed::new(SLOT, case.depth);
+    feed.set_end(case.told_end.then_some(FILE_LEN as u64));
+    let cutter = pipeline.add(Cutter {
+        feed,
+        parse: case.parse,
+        hand: None,
+        next: 0,
+        tally: Arc::clone(&tally),
+    });
+    let taker = pipeline.add(Taker { tally: Arc::clone(&tally) });
+    pipeline.set_element_pool(cutter, SLOT as usize, case.slots);
+    pipeline.set_element_credits(cutter, 32);
+    pipeline.link(src.src(OUT), cutter.sink(IN)).expect("link");
+    pipeline.link(cutter.src(OUT), taker.sink(IN)).expect("link");
+    let control = pipeline.control();
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let (mut passes, mut sought) = (0, false);
+    while passes < MAX_PASSES {
+        let due = match case.restart {
+            Restart::Never => false,
+            Restart::WhileOut => count(&tally.pos) >= 2 * u64::from(SLOT),
+            Restart::WhileEarly => count(&tally.early) >= 2,
+        };
+        if due && !sought {
+            let to = [(profluens_core::command::ALL, SEEK_TO, Timestamp::ZERO)];
+            control.seek_bytes(Timestamp::ZERO, &to).expect("seek");
+            sought = true;
+        }
+        let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
+            match run.next_deadline() {
+                Some(at) if at > clock.now() => clock.advance(Timestamp(at.0 - clock.now().0)),
+                Some(_) => {}
+                None => break,
+            }
+            continue;
+        };
+        run.pass(group).expect("pass");
+        passes += 1;
+    }
+    let ended = (0..run.groups()).all(|group| matches!(run.outcome(group), Some(Outcome::Exit)));
+    run.finish().expect("finish");
+    Ran { passes, sought, ended, tally }
+}
+
+/// What a run broke of the contract, empty when it held.
+fn check(case: Case) -> (Ran, Vec<String>) {
+    let ran = run_case(case);
+    let mut broke = Vec::new();
+    if !ran.ended {
+        broke.push(format!("stalled after {} passes", ran.passes));
+    }
+    let data = ramp(FILE_LEN);
+    let tally = &ran.tally;
+    let from = if ran.sought { SEEK_TO as usize } else { 0 };
+    let upto = case.short.map_or(FILE_LEN, |(at, got)| at as usize + got as usize);
+    let bytes = tally.bytes.lock().unwrap().clone();
+    if count(&tally.misplaced) > 0 {
+        broke.push(format!("{} windows out of file order", count(&tally.misplaced)));
+    }
+    if ran.ended && bytes[..] != data[from..upto] {
+        broke.push(format!("{} bytes for the {} from {from}", bytes.len(), upto - from));
+    }
+    let bound = u64::from(case.depth.min(case.slots - 1));
+    let worst = count(&tally.worst);
+    if worst > bound {
+        broke.push(format!("{worst} windows of the pool for a bound of {bound}"));
+    }
+    if ran.ended && count(&tally.ended) != 1 {
+        broke.push("the feed did not end".into());
+    }
+    if ran.ended && count(&tally.left) != 0 {
+        broke.push(format!("{} buffers out of the pool at the stop", count(&tally.left)));
+    }
+    (ran, broke)
+}
+
+/// Runs every case, failing with each one that broke. The runs where a short window was handed
+/// after windows past it were served come back.
+fn sweep(cases: impl Iterator<Item = Case>) -> u32 {
+    let mut failed = Vec::new();
+    let (mut runs, mut beyond) = (0, 0);
+    for case in cases {
+        runs += 1;
+        let (ran, broke) = check(case);
+        let sure = case.restart == Restart::WhileOut
+            || (case.restart == Restart::WhileEarly
+                && matches!(case.order, Order::FirstLast)
+                && case.depth >= 3);
+        let mut broke = broke;
+        if sure && ran.ended && !ran.sought {
+            broke.push("the restart never came".into());
+        }
+        beyond += u32::from(count(&ran.tally.beyond) > 0);
+        if !broke.is_empty() {
+            failed.push(format!("{case:?}: {}", broke.join(", ")));
+        }
+    }
+    assert!(failed.is_empty(), "{} of {runs} runs broke\n{}", failed.len(), failed.join("\n"));
+    beyond
+}
+
+/// Pool slots from the fewest a byte consumer pulls with, depths from 1 to past the slots.
+fn pools() -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+    for slots in [4, 6, 8, 16] {
+        let mut depths = vec![1, 2, slots / 4, slots - 2, slots - 1, slots, slots + 2];
+        depths.sort_unstable();
+        depths.dedup();
+        pairs.extend(depths.into_iter().map(|depth| (slots, depth)));
+    }
+    pairs
+}
+
+const WHOLE: Case = Case {
+    slots: 4,
+    depth: 1,
+    order: Order::Ascending,
+    short: None,
+    told_end: true,
+    restart: Restart::Never,
+    parse: false,
+};
+
+fn each(parses: &[bool], each: impl Fn(u32, u32, Order, bool) -> Vec<Case>) -> Vec<Case> {
+    let mut cases = Vec::new();
+    for (slots, depth) in pools() {
+        for order in ORDERS {
+            for parse in parses {
+                cases.extend(each(slots, depth, order, *parse));
+            }
+        }
+    }
+    cases
+}
+
+#[test]
+fn a_feed_hands_back_the_file_in_order_for_any_pool_depth_and_serve_order() {
+    let cases = each(&[false, true], |slots, depth, order, parse| {
+        let case = Case { slots, depth, order, parse, ..WHOLE };
+        vec![case, Case { told_end: false, ..case }]
+    });
+    let _ = sweep(cases.into_iter());
+}
+
+#[test]
+fn a_short_window_is_the_last_a_feed_hands_back() {
+    let mid = 4 * u64::from(SLOT);
+    let cases = each(&[false, true], |slots, depth, order, parse| {
+        let case = Case { slots, depth, order, parse, ..WHOLE };
+        vec![Case { short: Some((mid, 100)), ..case }, Case { short: Some((mid, 0)), ..case }]
+    });
+    let beyond = sweep(cases.into_iter());
+    assert!(beyond >= 100, "{beyond} runs handed a short window with windows past it served");
+}
+
+#[test]
+fn a_restart_drops_the_windows_out_and_held_early() {
+    let cases = each(&[false, true], |slots, depth, order, parse| {
+        let case = Case { slots, depth, order, parse, ..WHOLE };
+        vec![
+            Case { restart: Restart::WhileOut, ..case },
+            Case { restart: Restart::WhileEarly, ..case },
+        ]
+    });
+    let _ = sweep(cases.into_iter());
 }

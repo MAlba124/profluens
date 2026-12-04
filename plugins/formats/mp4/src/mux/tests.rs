@@ -247,4 +247,49 @@ mod annexb {
         assert_eq!(refused, Err(MuxError::SampleRefused { pad: 0, len: 4 + P_SLICE.len() }));
         assert_eq!(mux.held_bufs, 2, "nothing went in behind the refused picture");
     }
+
+    /// Picture `index` in a slot of `upstream`, 40 ms apart, with no pass after it.
+    fn feed(mux: &mut Mp4Mux, ctx: &mut Ctx, upstream: &Pool, bytes: &[u8], index: u64) {
+        let mut memory = upstream.try_acquire().unwrap();
+        memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+        memory.set_len(bytes.len());
+        let mut buf = ctx.buffer_of(memory);
+        buf.pts = Timestamp::from_nanos(index * 40_000_000);
+        if index != 0 {
+            buf.flags |= BufferFlags::DELTA;
+        }
+        mux.accept(ctx, 0, buf).unwrap();
+    }
+
+    /// A picture with a 3 byte start code is copied, one with only 4 byte codes is rewritten in
+    /// place. A copy as the newest sample, on the heap or in the mux's own pool, hides none of
+    /// the samples before it that hold the upstream pool short.
+    #[test]
+    fn a_copied_newest_picture_hides_no_upstream_slot() {
+        const SLOTS: u32 = 16;
+        let upstream = Pool::bounded(8192, SLOTS);
+        for (copy_len, pooled) in [(6000usize, false), (2000, true)] {
+            let (tx, _bus) = Bus::channel();
+            let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
+            ctx.configure_pads(1, 1);
+            ctx.set_negotiated_sink(SinkPad(0), FixedFormat::new(FormatId(1)));
+            let mut mux = Mp4Mux::tracks(Mode::Progressive, 1);
+            mux.start(&mut ctx).unwrap();
+            mux.lanes[0].setup = Setup::AnnexB(ParamSets::new(NalCodec::H264));
+            feed(&mut mux, &mut ctx, &upstream, &unit(4, &[&SPS, &PPS, &IDR]), 0);
+            for index in 1..12 {
+                feed(&mut mux, &mut ctx, &upstream, &unit(4, &[&P_SLICE]), index);
+            }
+            assert_eq!(upstream.free_slots(), 4, "at the short mark");
+            let mut slice = vec![0x5A; copy_len];
+            slice[0] = 0x41;
+            feed(&mut mux, &mut ctx, &upstream, &unit(3, &[&slice]), 12);
+            let newest = mux.lanes[0].queue.back().and_then(|held| held.mem.as_ref()).unwrap();
+            assert_eq!(newest.pool_id().is_some(), pooled, "a copy of {copy_len} bytes");
+            assert_eq!(mux.held_bufs, 13, "{copy_len} byte copy: 480 ms, short of a chunk");
+            mux.step_pass(&mut ctx).unwrap();
+            assert_eq!(mux.held_bufs, 0, "{copy_len} byte copy: the 12 upstream samples count");
+            assert_eq!(upstream.free_slots(), SLOTS, "{copy_len} byte copy: every slot back");
+        }
+    }
 }

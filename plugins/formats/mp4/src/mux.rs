@@ -23,7 +23,7 @@ use profluens_core::format::{
 use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::memory::{Memory, Pool, SIZED_TOP};
+use profluens_core::memory::{Memory, Pool, PoolId, SIZED_TOP};
 
 use crate::writer::{
     self, Edit, Entry, Handler, Run, Sample, Table, TrackHead, TrackMoov, WriteError,
@@ -44,6 +44,10 @@ pub const FRAG_AUDIO_NS: u64 = 1_000_000_000;
 pub const fn short_free(cap: u64) -> u64 {
     if cap / 4 > 1 { cap / 4 } else { 1 }
 }
+
+/// Distinct pools the mux tells apart in one pass, a lane's upstream each, its own and the spill
+/// pool. A pool past them is not looked at.
+const POOLS_MAX: usize = MAX_TRACKS + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -736,33 +740,31 @@ impl Mp4Mux {
         Ok(())
     }
 
-    /// Whether a pool the lanes' newest held samples came from has at most [`short_free`] slots
-    /// free while the mux holds half of it or more. What is held keeps its slots, and the element
-    /// that fills the pool may keep slots the mux never sees, so the mux lets go while some are
-    /// still free. Slots out elsewhere, a sink's writes or a tee's other branch, come back alone.
+    /// Whether a pool the held samples came from has at most [`short_free`] slots free while the
+    /// mux holds half of it or more. What is held keeps its slots, and the element that fills the
+    /// pool may keep slots the mux never sees, so the mux lets go while some are still free.
+    /// Slots out elsewhere, a sink's writes or a tee's other branch, come back alone. Each sample
+    /// counts by its own pool, an Annex B copy beside samples rewritten in place hides no slot.
     fn short(&self) -> bool {
-        let newest = |other: &Lane| other.queue.back()?.mem.as_ref().and_then(Memory::pool_id);
-        for (at, lane) in self.lanes.iter().enumerate() {
-            let Some(pool) = newest(lane) else { continue };
-            if self.lanes[..at].iter().any(|other| newest(other) == Some(pool)) {
-                continue;
-            }
-            // Every sample of a lane counts, a slice of a shared slot only errs toward writing.
-            let held: usize = self.lanes[at..]
-                .iter()
-                .filter(|other| newest(other) == Some(pool))
-                .map(|other| other.queue.len())
-                .sum();
-            let Some((out, cap)) =
-                lane.queue.back().and_then(|held| held.mem.as_ref()?.pool_in_use())
-            else {
-                continue;
-            };
-            if held as u64 >= cap / 2 && cap.saturating_sub(out) <= short_free(cap) {
-                return true;
+        let mut pools: [Option<(PoolId, u64, &Memory)>; POOLS_MAX] = [None; POOLS_MAX];
+        let held = self.lanes.iter().flat_map(|lane| lane.queue.iter());
+        // A slice of a shared slot counts once per sample, which only errs toward writing.
+        for memory in held.filter_map(|sample| sample.mem.as_ref()) {
+            let Some(pool) = memory.pool_id() else { continue };
+            for entry in &mut pools {
+                match entry {
+                    Some((id, count, _)) if *id == pool => *count += 1,
+                    Some(_) => continue,
+                    None => *entry = Some((pool, 1, memory)),
+                }
+                break;
             }
         }
-        false
+        pools.iter().flatten().any(|(_, count, memory)| {
+            memory.pool_in_use().is_some_and(|(out, cap)| {
+                *count >= cap / 2 && cap.saturating_sub(out) <= short_free(cap)
+            })
+        })
     }
 
     /// The step of a pass, written as if pressed when a held pool runs short.

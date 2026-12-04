@@ -808,6 +808,10 @@ enum Lanes {
     VideoAudio,
     /// Cues that stop after the first until the pictures end, as a live subtitle track.
     VideoSparse,
+    /// Pictures alone, every keyframe and every third behind a 3 byte start code, which the mux
+    /// copies, the rest behind 4 byte codes it rewrites in place, as x264 sends. No other lane
+    /// moves the mux on while the pictures' pool is dry.
+    AnnexB,
 }
 
 /// What sits between each source's pool and the mux, past the mux's own hold.
@@ -846,6 +850,14 @@ fn lane_feeds(lanes: Lanes, slots: u32, between: Between) -> (Vec<Feed>, Samples
             vec![feed(video_src(pictures)), feed(audio_src(sound))],
             vec![want_pictures, want_sound],
         ),
+        Lanes::AnnexB => {
+            let coded = pictures.into_iter().enumerate().map(|(index, frame)| {
+                let copied = frame.key || index % 3 == 0;
+                let bytes = if copied { frame.bytes[1..].to_vec() } else { frame.bytes.clone() };
+                Frame { bytes, ..frame }
+            });
+            (vec![feed(video_src(coded.collect()))], vec![want_pictures])
+        }
         Lanes::VideoSparse => {
             let done = Arc::new(AtomicBool::new(false));
             let mut video = video_src(pictures);
@@ -880,7 +892,8 @@ fn assert_samples(at: &str, file: &[u8], mode: Mode, lanes: Lanes, want: &Sample
 /// slots at the default 500 ms chunk, and below 65 at 2 s, past the default pool. A pool held
 /// from that runs short makes the mux write what it holds at once, so every pool size ends with
 /// no timed wait, also with slots kept out of the mux's sight, and a pool the hold never makes
-/// short gives the same bytes as a large one.
+/// short gives the same bytes as a large one. Annex B pictures the mux copies, held beside
+/// pictures kept in place, hide none of their slots.
 #[test]
 fn a_pool_smaller_than_the_wait_never_stalls_mp4mux() {
     const SLOTS: [u32; 12] = [1, 2, 4, 8, 16, 24, 32, 47, 48, 64, 128, 256];
@@ -888,12 +901,13 @@ fn a_pool_smaller_than_the_wait_never_stalls_mp4mux() {
     const IN_FLIGHT: u64 = 8;
     let mut runs = Vec::new();
     for chunk_ms in [500u64, 1000, 2000] {
-        for lanes in [Lanes::Audio, Lanes::VideoAudio, Lanes::VideoSparse] {
+        for lanes in [Lanes::Audio, Lanes::VideoAudio, Lanes::VideoSparse, Lanes::AnnexB] {
             runs.push((Mode::Progressive, chunk_ms, lanes));
         }
     }
     runs.push((Mode::Fragmented, 500, Lanes::Audio));
     runs.push((Mode::Fragmented, 500, Lanes::VideoSparse));
+    runs.push((Mode::Fragmented, 500, Lanes::AnnexB));
     for (mode, chunk_ms, lanes) in runs {
         let mux = |tracks: usize| Mp4Mux::tracks(mode, tracks).chunk_ns(chunk_ms * 1_000_000);
         let feeds_of = |lanes, slots, between| lane_feeds(lanes, slots, between).0;

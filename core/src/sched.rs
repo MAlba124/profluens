@@ -4228,6 +4228,59 @@ mod tests {
         assert_eq!((n(&r.seen[1].stops), n(&r.seen[0].stops)), (1, 1), "stopped all the same");
     }
 
+    /// A backend as the OS one is at teardown, one file read in flight and the bell's wait owed to
+    /// the kernel. The read lands in the park that enters, the bell's wait only on a ring, so it
+    /// leaves the backend idle. Counts rounds, parks and parks that ran out their nap.
+    struct Landing {
+        flying: bool,
+        done: Vec<(ElementId, Completion)>,
+        seen: Arc<[AtomicU32; 3]>,
+    }
+
+    impl Reactor for Landing {
+        fn submit(&mut self, subs: &mut Vec<crate::io::Submission>, _names: &[u8]) {
+            subs.clear();
+        }
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            out.clear();
+            out.append(&mut self.done);
+            self.seen[0].fetch_add(1, Ordering::Relaxed);
+        }
+        fn due_in(&self) -> Option<Duration> {
+            None
+        }
+        fn is_idle(&self) -> bool {
+            self.done.is_empty() && !self.flying
+        }
+        fn park(&mut self, _timeout: Duration) -> bool {
+            self.seen[1].fetch_add(1, Ordering::Relaxed);
+            if !std::mem::replace(&mut self.flying, false) {
+                self.seen[2].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let result = crate::io::IoResult::Ok(0);
+            let landed = Completion { op: crate::io::OpId(1), user: 0, result, buf: None };
+            self.done.push((ElementId(0), landed));
+            true
+        }
+    }
+
+    #[test]
+    fn teardown_parks_only_while_a_file_op_flies_and_its_landing_ends_the_park() {
+        let mut rigged = rig(vec![probe(&FILTER), probe(&FILTER)], &[0], &[0]);
+        rigged.group.start().unwrap();
+        let seen = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
+        let done = Vec::new();
+        let landing = Landing { flying: true, done, seen: Arc::clone(&seen) };
+        rigged.group.reactor = Some(Box::new(landing));
+        rigged.group.close();
+        let [rounds, parks, naps] = [0, 1, 2].map(|slot| seen[slot].load(Ordering::Relaxed));
+        assert_eq!(naps, 0, "no park ran out its nap");
+        assert_eq!(parks, 1, "only the read in flight is waited for");
+        assert_eq!(rounds, 3, "the read's round and its landing's, then one round after the stop");
+        assert_eq!((n(&rigged.seen[1].stops), n(&rigged.seen[0].stops)), (1, 1));
+    }
+
     fn step_ctx() -> (Ctx, Bus, Arc<Vocabulary>) {
         let (tx, bus) = Bus::channel();
         let vocabulary = vocabulary();

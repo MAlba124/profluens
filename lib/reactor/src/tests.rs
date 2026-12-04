@@ -92,6 +92,22 @@ fn a_drained_teardown_frees_and_a_failed_one_keeps_what_the_kernel_may_use() {
     }
 }
 
+/// What a group's teardown left after its bell rang, the bell's wait armed again and owed to the
+/// kernel with nothing else on the queue. Only a ring lands it, so a park sleeps its whole nap.
+#[test]
+fn a_bell_wait_owed_to_the_kernel_leaves_the_reactor_idle() {
+    for &want in BACKENDS {
+        let mut reactor = OsReactor::on(want).expect("the backend");
+        reactor.ensure_pool_bell();
+        assert!(reactor.bell_flying && reactor.queued, "{want:?}: the bell's wait is owed");
+        assert_eq!(reactor.file_flying, 0, "{want:?}");
+        assert!(reactor.is_idle(), "{want:?}: an owed bell wait completes only on a ring");
+        let mut out = Vec::new();
+        reactor.run_once(&mut out);
+        assert!(out.is_empty() && reactor.is_idle(), "{want:?}: and stays idle across a pass");
+    }
+}
+
 #[test]
 fn a_refused_cancel_is_asked_again_and_the_receive_ends() {
     for &want in BACKENDS {

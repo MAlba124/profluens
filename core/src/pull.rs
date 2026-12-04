@@ -163,9 +163,10 @@ impl Feed {
         self.end.is_some_and(|end| self.next >= end)
     }
 
-    /// Asks windows while the pad has credits, the pool a slot and fewer than the depth are out.
+    /// Asks windows while the pad has credits, the pool a slot and fewer than the depth are out or
+    /// served early. A late window otherwise lets the early ones take the whole pool.
     pub fn ask(&mut self, ctx: &mut Ctx, pad: SinkPad) {
-        while self.out < self.depth
+        while self.out + (self.early.len() as u32) < self.depth
             && self.end.is_none_or(|end| self.asked < end)
             && ctx.asks_left(pad) > 0
         {

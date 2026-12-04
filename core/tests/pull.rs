@@ -618,3 +618,115 @@ fn a_feed_starts_over_where_a_seek_restarts_the_pull() {
         assert_eq!(bytes, data[4_200..], "seed {seed}");
     }
 }
+
+/// A source that keeps back the first range it holds while any other is held or newly asked, a
+/// read stuck behind a slow disk while the ones after it land.
+struct LaggingSrc {
+    data: Arc<Vec<u8>>,
+    held: Vec<Ask>,
+}
+
+impl Element for LaggingSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.offer_ranges(OUT);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        let mut fresh = 0;
+        while let Some(ask) = ctx.next_ask(OUT) {
+            self.held.push(ask);
+            fresh += 1;
+        }
+        self.held.sort_by_key(|ask| ask.offset);
+        let keep = usize::from(self.held.len() > 1 || fresh > 0).min(self.held.len());
+        for mut ask in self.held.drain(keep..).collect::<Vec<_>>() {
+            let from = (ask.offset as usize).min(self.data.len());
+            let count = (ask.len as usize).min(self.data.len() - from);
+            ask.buf.memory.as_mut_full()[..count].copy_from_slice(&self.data[from..from + count]);
+            ask.buf.memory.set_len(count);
+            ctx.serve(OUT, ask.tag, ask.buf);
+        }
+        if !self.held.is_empty() {
+            ctx.wake_within(Duration::ZERO);
+            return Ok(Flow::Ok);
+        }
+        Ok(if ctx.asks_over(OUT) { Flow::Eos } else { Flow::Ok })
+    }
+}
+
+/// A [`Feed`] consumer that keeps the most buffers its pool had out after a pass.
+struct PeakPuller {
+    feed: Feed,
+    bytes: Arc<Mutex<Vec<u8>>>,
+    peak: Arc<Mutex<u64>>,
+}
+
+impl Element for PeakPuller {
+    fn desc(&self) -> &'static ElementDesc {
+        &PULLER
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.want_ranges(IN);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if let Some(from) = ctx.pull_reset(IN) {
+            self.feed.restart(from.to_byte);
+        }
+        while let Some(fed) = self.feed.take(ctx, IN, &mut inputs) {
+            if let Fed::Window { buf, .. } = fed {
+                self.bytes.lock().unwrap().extend_from_slice(buf.memory.data());
+            }
+        }
+        self.feed.ask(ctx, IN);
+        let out = ctx.pool_stats().outstanding;
+        let mut peak = self.peak.lock().unwrap();
+        *peak = (*peak).max(out);
+        Ok(Flow::Ok)
+    }
+}
+
+#[test]
+fn a_feed_waiting_on_its_first_window_holds_no_more_windows_than_its_depth() {
+    const DEPTH: u32 = 3;
+    let data = Arc::new(ramp(BASE.len));
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    pipeline.set_pool(4096, 16);
+    let src = pipeline.add(LaggingSrc { data: Arc::clone(&data), held: Vec::new() });
+    let (bytes, peak) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+    let mut feed = Feed::new(700, DEPTH);
+    feed.set_end(Some(BASE.len as u64));
+    let consumer =
+        pipeline.add(PeakPuller { feed, bytes: Arc::clone(&bytes), peak: Arc::clone(&peak) });
+    pipeline.set_element_credits(consumer, 4);
+    pipeline.link(src.src(OUT), consumer.sink(IN)).expect("link");
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    for _ in 0..100_000 {
+        let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
+            match run.next_deadline() {
+                Some(at) if at > clock.now() => clock.advance(Timestamp(at.0 - clock.now().0)),
+                Some(_) => {}
+                None => break,
+            }
+            continue;
+        };
+        run.pass(group).expect("pass");
+    }
+    let stalled = (0..run.groups()).any(|group| !matches!(run.outcome(group), Some(Outcome::Exit)));
+    assert!(!stalled, "the run ended");
+    run.finish().expect("finish");
+    assert_eq!(*bytes.lock().unwrap(), *data, "the file in order");
+    // Windows served past the late first one wait in the feed, a pool's worth of them otherwise,
+    // and the parser behind it has no slot left to put out what it cuts.
+    let peak = *peak.lock().unwrap();
+    assert!(peak <= u64::from(DEPTH), "{peak} buffers out for a depth of {DEPTH}");
+}

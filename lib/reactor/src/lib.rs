@@ -909,8 +909,10 @@ impl Reactor for OsReactor {
         Some(next.saturating_duration_since(Instant::now()))
     }
 
+    /// A file op counts from its push, so entries owed to the kernel only count through it. The
+    /// rest, the bell's wait among them, land on an outside event.
     fn is_idle(&self) -> bool {
-        self.done.is_empty() && self.file_flying == 0 && !self.queued
+        self.done.is_empty() && self.file_flying == 0
     }
 
     // Once per group.

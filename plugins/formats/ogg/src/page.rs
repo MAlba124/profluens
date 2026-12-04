@@ -79,6 +79,8 @@ impl<'a> PageHeader<'a> {
         }
         let bytes = &data[..page_len];
 
+        #[cfg(test)]
+        CRC_CHECKED.with(|checked| checked.set(checked.get() + page_len as u64));
         let computed = page_crc(bytes);
         let stored = u32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
         if stored != computed {
@@ -165,6 +167,74 @@ impl<'a> PageHeader<'a> {
     pub fn raw(&self) -> &'a [u8] {
         self.bytes
     }
+}
+
+/// The CRC bytes a read by range may spend on failed candidates ahead of the bytes it passed.
+pub(crate) const RANGE_CRC_MAX: usize = 2 * MAX_PAGE_SIZE;
+
+/// CRC bytes spent on candidates that failed, less the input bytes passed over since. Over its
+/// allowance only a candidate ending where a capture pattern or the input ends is checked, and
+/// one failing is passed over whole. The CRC work then stays within the allowance, two pages and
+/// twice the input, however false candidates and good pages interleave.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CrcDebt {
+    owed: usize,
+    allowance: usize,
+    /// The offset repaid up to, in a read by range.
+    passed: usize,
+}
+
+impl CrcDebt {
+    pub(crate) const fn new(allowance: usize) -> CrcDebt {
+        CrcDebt { owed: 0, allowance, passed: 0 }
+    }
+
+    pub(crate) fn over(&self) -> bool {
+        self.owed > self.allowance
+    }
+
+    pub(crate) fn repay(&mut self, bytes: usize) {
+        self.owed = self.owed.saturating_sub(bytes);
+    }
+
+    /// Repays the bytes of a read by range up to offset `at`.
+    pub(crate) fn pass_to(&mut self, at: usize) {
+        self.repay(at.saturating_sub(self.passed));
+        self.passed = self.passed.max(at);
+    }
+
+    /// Counts a candidate of `len` bytes failing its CRC, the bytes to step over it by.
+    pub(crate) fn failed(&mut self, len: usize) -> usize {
+        self.owed = self.owed.saturating_add(len);
+        if self.over() { len } else { 1 }
+    }
+
+    /// Whether the candidate at `candidate[0]` of a read by range is worth its CRC, under the
+    /// allowance or followed at its stated end by a capture pattern or the read's end. One cut by
+    /// the read's end costs no CRC.
+    pub(crate) fn checks(&self, candidate: &[u8]) -> bool {
+        if !self.over() {
+            return true;
+        }
+        match stated_len(candidate).and_then(|len| candidate.get(len..)) {
+            Some(after) => {
+                let n = after.len().min(CAPTURE_PATTERN.len());
+                after[..n] == CAPTURE_PATTERN[..n]
+            }
+            _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CRC_CHECKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes [`PageHeader::parse`] has checksummed on this thread, the CRC work a test bounds.
+#[cfg(test)]
+pub(crate) fn crc_checked() -> u64 {
+    CRC_CHECKED.with(std::cell::Cell::get)
 }
 
 /// The length the page header at `data[0]` states, `None` while the header is cut.

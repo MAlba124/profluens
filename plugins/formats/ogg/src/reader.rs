@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
-use crate::page::{CAPTURE_PATTERN, HEADER_FIXED_LEN, PageError, PageHeader, stated_len};
+use crate::page::{CAPTURE_PATTERN, CrcDebt, HEADER_FIXED_LEN, PageError, PageHeader, stated_len};
 
 /// A reassembled packet handed out by the demuxer.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -57,10 +57,11 @@ const SPARE_MAX_COUNT: usize = 512;
 /// How far the page parser runs ahead of the consumer, in queued packets.
 const READY_AHEAD: usize = 32;
 
-/// The bytes of candidate pages failing their CRC since the last good page after which only a
-/// candidate followed by a capture pattern or the end is checked, and one failing is skipped
-/// whole. Capture patterns every few bytes, each naming a page of up to 64 KiB, would otherwise
-/// cost a CRC of that page per byte.
+/// The bytes of candidate pages failing their CRC, less the input passed over since, after which
+/// only a candidate followed by a capture pattern or the end is checked, and one failing is
+/// skipped whole. Capture patterns every few bytes, each naming a page of up to 64 KiB, would
+/// otherwise cost a CRC of that page per byte. A good page repays only its own bytes, so false
+/// candidates between good pages stay bounded too.
 const RESYNC_CRC_MAX: usize = 1 << 20;
 
 // Cold, only reached when the recycle list is empty.
@@ -93,8 +94,8 @@ pub struct OggReader {
     pages_parsed: u64,
     dropped: u64,
     max_packet: usize,
-    /// Bytes of failed candidates since the last good page.
-    crc_gap: usize,
+    /// Bytes of failed candidates not yet repaid by input passed over.
+    crc_debt: CrcDebt,
     /// Bytes of failed candidates in all.
     crc_wasted: u64,
     /// No more input comes, a candidate is not waited on.
@@ -115,7 +116,7 @@ impl OggReader {
             pages_parsed: 0,
             dropped: 0,
             max_packet: MAX_PACKET_BYTES,
-            crc_gap: 0,
+            crc_debt: CrcDebt::new(RESYNC_CRC_MAX),
             crc_wasted: 0,
             ended: false,
         }
@@ -155,7 +156,7 @@ impl OggReader {
     pub fn reset(&mut self) {
         self.buf.clear();
         self.pos = 0;
-        self.crc_gap = 0;
+        self.crc_debt = CrcDebt::new(RESYNC_CRC_MAX);
         self.streams.clear();
         while let Some(p) = self.ready.pop_front() {
             self.recycle(p.data);
@@ -225,14 +226,15 @@ impl OggReader {
                 break; // wait for more bytes
             }
             // past the budget a candidate is checked only when a page or the end follows it
-            if self.crc_gap > RESYNC_CRC_MAX
+            if self.crc_debt.over()
                 && let Some(len) = stated_len(remaining).filter(|len| *len <= remaining.len())
             {
                 let next = remaining.get(len..len + CAPTURE_PATTERN.len());
                 match (next, len == remaining.len()) {
                     (Some(n), _) if n == CAPTURE_PATTERN => {}
-                    (None, true) => {}
-                    (None, false) if !self.ended => break,
+                    // the buffer's end is the input's only once no more comes
+                    (None, true) if self.ended => {}
+                    (None, _) if !self.ended => break,
                     _ => {
                         self.resync_one();
                         self.maybe_compact();
@@ -255,7 +257,7 @@ impl OggReader {
                         &mut self.dropped,
                     );
                     self.pos += len;
-                    self.crc_gap = 0;
+                    self.crc_debt.repay(len);
                 }
                 Err(PageError::NeedMoreHeader) | Err(PageError::NeedMoreBody) => {
                     // Wait only when byte 0 really is a capture pattern, else resync.
@@ -266,11 +268,8 @@ impl OggReader {
                 }
                 Err(PageError::BadCrc { len, .. }) => {
                     self.crc_wasted += len as u64;
-                    self.crc_gap = self.crc_gap.saturating_add(len);
-                    match self.crc_gap > RESYNC_CRC_MAX {
-                        true => self.resync_from(self.pos + len),
-                        false => self.resync_one(),
-                    }
+                    let step = self.crc_debt.failed(len);
+                    self.resync_from(self.pos + step);
                 }
                 Err(PageError::BadCapturePattern) | Err(PageError::BadVersion(_)) => {
                     self.resync_one();
@@ -289,6 +288,7 @@ impl OggReader {
     fn resync_from(&mut self, start: usize) {
         self.resyncs += 1;
         let hay = &self.buf[start..];
+        let from = self.pos;
         match find_capture(hay) {
             Some(rel) => self.pos = start + rel,
             None => {
@@ -296,6 +296,7 @@ impl OggReader {
                 self.pos = keep_from.max(start);
             }
         }
+        self.crc_debt.repay(self.pos - from);
     }
 
     /// Reclaim consumed bytes, only when the moved tail is small so a large push stays O(n).
@@ -468,6 +469,45 @@ mod tests {
         assert_eq!(packets.iter().map(|p| p.data.as_slice()).collect::<Vec<_>>(), [[1, 2, 3]]);
         let wasted = reader.crc_wasted();
         assert!(wasted < 4 << 20, "{wasted} bytes checked for 1 MiB of patterns");
+    }
+
+    /// A capture pattern every 9 bytes, each stating a page of about 39 KiB.
+    const FALSE_CANDIDATE: [u8; 9] = *b"OggS\x00\xFF\xFF\xFF\xFF";
+
+    /// Runs of false candidates between valid empty pages. A good page once restored the whole
+    /// CRC allowance, so each run cost about 1 MiB of CRC for its few hundred bytes.
+    #[test]
+    fn false_candidates_between_good_pages_cost_crc_in_proportion_to_the_input() {
+        use crate::page::{MAX_PAGE_SIZE, crc_checked, write_page};
+        for per_page in [4usize, 27] {
+            let mut stream = Vec::new();
+            while stream.len() < 512 << 10 {
+                for _ in 0..per_page {
+                    stream.extend_from_slice(&FALSE_CANDIDATE);
+                }
+                write_page(&mut stream, 0, 0, 5, 0, &[], &[]);
+            }
+            // every candidate is whole, so each one is a CRC to decide on
+            stream.resize(stream.len() + MAX_PAGE_SIZE, 0);
+            stream.extend_from_slice(&mux_packets(7, &[(&[1, 2, 3], 10)]));
+            let before = crc_checked();
+            let mut reader = OggReader::new();
+            let mut packets = Vec::new();
+            for chunk in stream.chunks(4096) {
+                reader.push(chunk);
+                packets.extend(std::iter::from_fn(|| reader.next_packet()).map(|p| p.data));
+            }
+            reader.finish();
+            packets.extend(std::iter::from_fn(|| reader.next_packet()).map(|p| p.data));
+            let checked = crc_checked() - before;
+            let bound = RESYNC_CRC_MAX + 2 * MAX_PAGE_SIZE + 2 * stream.len();
+            assert!(
+                checked <= bound as u64,
+                "{checked} bytes checksummed for {} input bytes, {per_page} a page",
+                stream.len()
+            );
+            assert_eq!(packets, [[1, 2, 3]], "{per_page} a page");
+        }
     }
 
     #[test]

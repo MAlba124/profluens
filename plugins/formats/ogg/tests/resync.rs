@@ -88,6 +88,62 @@ fn corruption_in_the_middle_drops_one_page_recovers_after() {
     assert_eq!(got, expected, "all packets except the corrupted page's survive");
 }
 
+/// Damaged pages, pages cut short and junk with stray capture patterns, more failed CRC than the
+/// resync allowance of 1 MiB, and every good page after them is still read. A clean stream
+/// checks no candidate it does not read.
+#[test]
+fn every_good_page_after_a_long_corrupt_stretch_is_read() {
+    let pkts: Vec<Vec<u8>> =
+        (0..700u32).map(|i| payload(300 + u64::from(i), 3000 + (i as usize * 7) % 900)).collect();
+    let mut w = pf_ogg::OggWriter::new(4);
+    let mut good = Vec::new();
+    for (i, p) in pkts.iter().enumerate() {
+        if i > 0 {
+            w.flush(&mut good);
+        }
+        w.write_packet(&mut good, p, i as u64).unwrap();
+    }
+    w.finish(&mut good);
+
+    let mut clean = OggReader::new();
+    clean.push(&good);
+    clean.finish();
+    assert_eq!(std::iter::from_fn(|| clean.next_packet()).count(), pkts.len());
+    assert_eq!((clean.crc_wasted(), clean.resync_count()), (0, 0), "a clean stream");
+
+    use pf_ogg::PageHeader;
+    let mut input = Vec::new();
+    let (mut off, mut page) = (0, 0usize);
+    while off < good.len() {
+        let len = PageHeader::parse(&good[off..]).unwrap().len();
+        let mut bytes = good[off..off + len].to_vec();
+        if (50..450).contains(&page) {
+            bytes[len - 1 - page % 900] ^= 0x5A;
+            if page % 50 == 7 {
+                bytes.truncate(len / 2);
+            }
+            if page % 37 == 3 {
+                bytes.extend_from_slice(b"junk OggS\x00\xFF\xFF\xFF\xFF stray capture");
+            }
+        }
+        input.extend_from_slice(&bytes);
+        (off, page) = (off + len, page + 1);
+    }
+
+    let mut reader = OggReader::new();
+    let mut got = Vec::new();
+    for chunk in input.chunks(5000) {
+        reader.push(chunk);
+        got.extend(std::iter::from_fn(|| reader.next_packet()).map(|p| p.data));
+    }
+    reader.finish();
+    got.extend(std::iter::from_fn(|| reader.next_packet()).map(|p| p.data));
+    assert!(reader.crc_wasted() > 1 << 20, "{} bytes of failed CRC", reader.crc_wasted());
+    let expected: Vec<Vec<u8>> = pkts[..50].iter().chain(&pkts[450..]).cloned().collect();
+    assert_eq!(got.len(), expected.len());
+    assert!(got == expected, "every good page after the damage");
+}
+
 #[test]
 fn truncated_final_page_is_dropped_not_fatal() {
     let (stream, pkts) = good_stream();

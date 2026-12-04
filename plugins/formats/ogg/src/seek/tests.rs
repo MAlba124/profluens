@@ -78,6 +78,23 @@ fn check(data: &[u8], pages: &[(u64, u64)], target_ms: u64) -> u32 {
     probes
 }
 
+/// A probe of capture patterns every 9 bytes, each stating a page of about 39 KiB, once cost a
+/// CRC of that page per candidate.
+#[test]
+fn a_probe_of_false_candidates_costs_crc_in_proportion_to_its_bytes() {
+    use crate::page::{RANGE_CRC_MAX, crc_checked};
+    let mut data: Vec<u8> =
+        b"OggS\x00\xFF\xFF\xFF\xFF".iter().copied().cycle().take(32 << 10).collect();
+    data.resize(data.len() + MAX_PAGE_SIZE, 0);
+    let mut bisect = Bisect::new(KEY, CLOCK, 1_000_000, data.len() as u64);
+    let before = crc_checked();
+    bisect.served(0, &data);
+    let checked = crc_checked() - before;
+    let bound = RANGE_CRC_MAX + 2 * MAX_PAGE_SIZE + data.len();
+    assert!(checked <= bound as u64, "{checked} bytes checksummed for {} read", data.len());
+    assert_eq!(bisect.step(), Step::Land(None));
+}
+
 #[test]
 fn every_target_lands_on_the_last_page_ending_by_it() {
     let (data, pages) = stream(400, 20, |i| 300 + (i as usize * 37) % 900, 0, 0);

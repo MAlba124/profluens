@@ -8,7 +8,7 @@ use profluens_core::fetch::{Fetch, Need, Step as FetchStep};
 use crate::duration::{
     GranuleClock, OGG_TAIL_LEN, TAIL_CRC_MAX, granule_clock, stream_duration_ns,
 };
-use crate::page::{CAPTURE_PATTERN, MAX_PAGE_SIZE, PageError, PageHeader};
+use crate::page::{CAPTURE_PATTERN, CrcDebt, MAX_PAGE_SIZE, PageError, PageHeader, RANGE_CRC_MAX};
 
 /// The bytes read at a link's start for its bos pages, and of a probe, two pages of the largest
 /// size, so the first page starting in it is whole.
@@ -227,7 +227,8 @@ impl ChainScan {
         let mut from = 0;
         let mut group_end = None;
         let mut first = true;
-        while let Some((c, page)) = page_from(data, from) {
+        let mut debt = CrcDebt::new(RANGE_CRC_MAX);
+        while let Some((c, page)) = page_from(data, from, &mut debt) {
             // a boundary is a page start, the file's own start may have junk ahead
             if first && at > 0 && c != 0 {
                 break;
@@ -280,7 +281,8 @@ impl ChainScan {
     fn probe(&mut self, at: u64, data: &[u8], mut lo: u64, mut hi: u64, near: bool) {
         let mut from = 0;
         let mut found = false;
-        while let Some((c, page)) = page_from(data, from) {
+        let mut debt = CrcDebt::new(RANGE_CRC_MAX);
+        while let Some((c, page)) = page_from(data, from, &mut debt) {
             let start = at + c as u64;
             if start >= hi {
                 break;
@@ -303,7 +305,8 @@ impl ChainScan {
 
     fn walk(&mut self, lo: u64, data: &[u8]) {
         let mut from = 0;
-        while let Some((c, page)) = page_from(data, from) {
+        let mut debt = CrcDebt::new(RANGE_CRC_MAX);
+        while let Some((c, page)) = page_from(data, from, &mut debt) {
             if !self.member(page.serial()) {
                 return match page.is_bos() {
                     true => self.phase = Phase::End { next: lo + c as u64 },
@@ -369,13 +372,24 @@ impl Fetch for ChainScan {
     }
 }
 
-/// The first whole page at or after `from`, and where it starts.
-fn page_from(data: &[u8], mut from: usize) -> Option<(usize, PageHeader<'_>)> {
+/// The first whole page at or after `from`, and where it starts. `debt` is the read's, the CRC
+/// of failed candidates it bounds.
+fn page_from<'a>(
+    data: &'a [u8],
+    mut from: usize,
+    debt: &mut CrcDebt,
+) -> Option<(usize, PageHeader<'a>)> {
     loop {
         let rest = data.get(from..)?;
         let c = from + rest.windows(CAPTURE_PATTERN.len()).position(|w| w == CAPTURE_PATTERN)?;
+        debt.pass_to(c);
+        if !debt.checks(&data[c..]) {
+            from = c + 1;
+            continue;
+        }
         match PageHeader::parse(&data[c..]) {
             Ok(page) => return Some((c, page)),
+            Err(PageError::BadCrc { len, .. }) => from = c + debt.failed(len),
             Err(_) => from = c + 1,
         }
     }
@@ -383,7 +397,7 @@ fn page_from(data: &[u8], mut from: usize) -> Option<(usize, PageHeader<'_>)> {
 
 /// Where the first page of `data` starts.
 fn group_start(data: &[u8]) -> u64 {
-    page_from(data, 0).map_or(0, |(c, _)| c as u64)
+    page_from(data, 0, &mut CrcDebt::new(RANGE_CRC_MAX)).map_or(0, |(c, _)| c as u64)
 }
 
 /// The first packet of a page, the identification packet on a bos page.

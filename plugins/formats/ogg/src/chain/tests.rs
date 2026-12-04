@@ -47,6 +47,24 @@ fn ns(packets: u64) -> u64 {
     (packets * 960 - PRE_SKIP) * 1_000_000_000 / 48_000
 }
 
+/// A read of capture patterns every 9 bytes, each stating a page of about 39 KiB, once cost a
+/// CRC of that page per candidate.
+#[test]
+fn a_read_of_false_candidates_costs_crc_in_proportion_to_its_bytes() {
+    use crate::page::{RANGE_CRC_MAX, crc_checked};
+    let mut data: Vec<u8> =
+        b"OggS\x00\xFF\xFF\xFF\xFF".iter().copied().cycle().take(32 << 10).collect();
+    data.resize(data.len() + MAX_PAGE_SIZE, 0);
+    let mut scan = ChainScan::new(data.len() as u64);
+    scan.phase = Phase::Walk { lo: 0, hi: data.len() as u64 };
+    let before = crc_checked();
+    scan.served(&data);
+    let checked = crc_checked() - before;
+    let bound = RANGE_CRC_MAX + 2 * MAX_PAGE_SIZE + data.len();
+    assert!(checked <= bound as u64, "{checked} bytes checksummed for {} read", data.len());
+    assert_eq!(scan.links(), None, "a read of no page leaves the file untimed");
+}
+
 #[test]
 fn every_link_is_found_with_its_start_and_time() {
     let sizes = [(1000u64, 400usize), (50, 300), (600, 500), (3, 10)];

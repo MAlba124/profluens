@@ -2,7 +2,9 @@
 //! bitstream.
 
 use crate::duration::GranuleClock;
-use crate::page::{CAPTURE_PATTERN, GRANULE_NONE, MAX_PAGE_SIZE, PageError, PageHeader};
+use crate::page::{
+    CAPTURE_PATTERN, CrcDebt, GRANULE_NONE, MAX_PAGE_SIZE, PageError, PageHeader, RANGE_CRC_MAX,
+};
 
 /// The bytes of a probe, at least a page of the largest size, so a probe mostly holds a whole one
 /// and is seldom read again. On a disk the seek costs more than the bytes.
@@ -195,11 +197,17 @@ impl Bisect {
         let mut found = false;
         let mut covered = at + data.len() as u64 >= self.hi;
         let mut from = 0;
+        let mut debt = CrcDebt::new(RANGE_CRC_MAX);
         while let Some(c) = capture(data, from) {
             let start = at + c as u64;
             if start >= self.hi {
                 covered = true;
                 break;
+            }
+            debt.pass_to(c);
+            if !debt.checks(&data[c..]) {
+                from = c + 1;
+                continue;
             }
             let page = match PageHeader::parse(&data[c..]) {
                 Ok(page) => page,
@@ -212,6 +220,10 @@ impl Bisect {
                         false => self.whole = Some(start),
                     }
                     return;
+                }
+                Err(PageError::BadCrc { len, .. }) => {
+                    from = c + debt.failed(len);
+                    continue;
                 }
                 Err(_) => {
                     from = c + 1;

@@ -310,7 +310,8 @@ fn pcm_entry<'a>(
         Some(enda.body(wave).iter().any(|&b| b != 0))
     };
     let le = || little().unwrap_or(false);
-    let depth = payload.get(18..20).map_or(0, |b| u32::from(u16::from_be_bytes([b[0], b[1]])));
+    // The v0 samplesize, or the v2 constBitsPerChannel.
+    let depth = entry.bit_depth;
     // Bits, float, little-endian, signed.
     let shape = match &entry.kind {
         b"raw " => Some((depth, false, true, false)),
@@ -320,12 +321,8 @@ fn pcm_entry<'a>(
         b"in32" => Some((32, false, le(), true)),
         b"fl32" => Some((32, true, le(), true)),
         b"fl64" => Some((64, true, le(), true)),
+        // Rate and channels come from the v2 fields in `qt_v2_fields`.
         b"lpcm" if version == 2 => {
-            let rate = payload.get(32..40).and_then(|b| b.try_into().ok()).map(f64::from_be_bytes);
-            entry.sample_rate = rate.filter(|r| (1.0..1e7).contains(r)).map_or(0, |r| r as u32);
-            // A count past what any mixer takes is a broken entry, said as no channels.
-            let most = u32::from(profluens_audio::MAX_CHANNELS);
-            entry.channels = be32(40).filter(|&c| c <= most).unwrap_or(0);
             let flags = be32(52).unwrap_or(0);
             Some((be32(48).unwrap_or(0), flags & 1 != 0, flags & 2 == 0, flags & 4 != 0))
         }
@@ -433,12 +430,16 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
     entry.bit_depth = u32::from(u16::from_be_bytes([payload[18], payload[19]]));
     let children_off = match version {
         1 => CHILDREN_OFF + 16,
-        2 => CHILDREN_OFF + 36,
+        2 => {
+            qt_v2_fields(payload, entry);
+            CHILDREN_OFF + 36
+        }
         _ => CHILDREN_OFF,
     };
+    // QTFF puts the codec atoms of a .mov entry (esds, alac, dac3) in its `wave`.
     let child = |kind: &[u8; 4]| {
         let children = payload.get(children_off..)?;
-        boxes::find_child(children, boxes::fourcc(kind)).ok().flatten().map(|h| h.body(children))
+        child_body(children, kind).or_else(|| child_body(child_body(children, b"wave")?, kind))
     };
     match &entry.kind {
         b"fLaC" => {
@@ -468,23 +469,14 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
         }
         b"alac" => {
             if let Some(cookie) = child(b"alac").and_then(|b| b.get(4..)) {
-                // ALACSpecificConfig bitDepth, behind frameLength and compatibleVersion
-                entry.bit_depth = cookie.get(5).map_or(entry.bit_depth, |&d| u32::from(d));
-                entry.config_record = cookie.to_vec();
-                entry.codec_head = cookie.to_vec();
+                alac_cookie(cookie, entry);
             }
         }
         _ => {}
     }
     if &entry.kind == b"mp4a" {
         // A broken esds keeps the `bytes` fallback.
-        let esds = payload.get(children_off..).and_then(|children| {
-            boxes::find_child(children, boxes::fourcc(b"esds"))
-                .ok()
-                .flatten()
-                .map(|h| h.body(children).to_vec())
-        });
-        if let Some((oti, asc, avg)) = esds.as_deref().and_then(parse_esds) {
+        if let Some((oti, asc, avg)) = child(b"esds").and_then(parse_esds) {
             entry.avg_bitrate = avg;
             // 14496-1 7.2.6.6 Table 8. 0x40 and 0x66-0x68 are AAC and need the ASC. 0x6B and 0x69
             // are MPEG audio with no DecoderSpecificInfo.
@@ -518,6 +510,52 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
         entry.avg_bitrate = avg;
     }
     Ok(())
+}
+
+/// The body of the first `kind` child in `data`, None past a malformed sibling.
+fn child_body<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+    boxes::find_child(data, boxes::fourcc(kind)).ok().flatten().map(|h| h.body(data))
+}
+
+/// Rates at or past this are a broken entry, said as no rate.
+const MAX_RATE: u32 = 10_000_000;
+
+/// A rate in range, else 0 for unknown.
+fn rate_in_range(rate: f64) -> u32 {
+    if (1.0..f64::from(MAX_RATE)).contains(&rate) { rate as u32 } else { 0 }
+}
+
+fn channels_in_range(channels: u32) -> Option<u32> {
+    (1..=u32::from(profluens_audio::MAX_CHANNELS)).contains(&channels).then_some(channels)
+}
+
+/// The QTFF v2 sound description fields (QTFF Sound Sample Description Version 2, FFmpeg
+/// `mov_parse_stsd_audio`). sizeOfStructOnly at 28, the f64 rate at 32, channels at 40,
+/// constBitsPerChannel at 48. The v0 fields are fixed placeholders, a cut entry states none.
+fn qt_v2_fields(payload: &[u8], entry: &mut SampleEntry) {
+    let be32 = |o: usize| payload.get(o..o + 4).and_then(|b| b.try_into().ok());
+    let rate = payload.get(32..40).and_then(|b| b.try_into().ok()).map(f64::from_be_bytes);
+    entry.sample_rate = rate.map_or(0, rate_in_range);
+    entry.channels = be32(40).map(u32::from_be_bytes).and_then(channels_in_range).unwrap_or(0);
+    if let Some(bits) = be32(48).map(u32::from_be_bytes).filter(|b| (1..=64).contains(b)) {
+        entry.bit_depth = bits;
+    }
+}
+
+/// An ALACSpecificConfig (Apple ALAC magic cookie), bitDepth at 5, numChannels at 9 and
+/// sampleRate at 20. The cookie is what the decoder runs on, so its rate and channels win over
+/// the entry's, as FFmpeg's mov.c takes them. A value out of range leaves the entry's.
+fn alac_cookie(cookie: &[u8], entry: &mut SampleEntry) {
+    entry.bit_depth = cookie.get(5).map_or(entry.bit_depth, |&d| u32::from(d));
+    if let Some(channels) = cookie.get(9).and_then(|&c| channels_in_range(u32::from(c))) {
+        entry.channels = channels;
+    }
+    let rate = cookie.get(20..24).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
+    if let Some(rate) = rate.filter(|r| (1..MAX_RATE).contains(r)) {
+        entry.sample_rate = rate;
+    }
+    entry.config_record = cookie.to_vec();
+    entry.codec_head = cookie.to_vec();
 }
 
 /// Full bandwidth channels by `acmod`, 1+1 dual mono counted as two (A/52 Table 5.8).
@@ -1274,5 +1312,163 @@ mod tests {
         assert_eq!((e.pcm, e.channels), (None, 0));
         let e = parse_stsd(&lpcm_stsd(48_000.0, 64, 32, 0x4)).unwrap();
         assert_eq!(e.pcm, Some(Pcm { sample: "s32", frame: 256 }));
+    }
+
+    /// A QTFF sound description, `version` 0, 1 or 2, the v0 channels and rate, then `children`.
+    /// A v1 entry adds the 16 octets of packet fields, a v2 one the 36 octets from
+    /// sizeOfStructOnly with the `v2` rate and channels, the v0 fields fixed at 3, 16, -2, 0, 1.0.
+    fn qt_entry(version: u16, v0: (u16, u32), v2: (f64, u32), children: &[u8]) -> Vec<u8> {
+        let mut ae = vec![0u8; 28];
+        ae[8..10].copy_from_slice(&version.to_be_bytes());
+        let (channels, rate16) = if version == 2 { (3, 0x0001_0000) } else { (v0.0, v0.1 << 16) };
+        ae[16..18].copy_from_slice(&channels.to_be_bytes());
+        ae[18..20].copy_from_slice(&16u16.to_be_bytes());
+        if version == 2 {
+            ae[20..22].copy_from_slice(&(-2i16).to_be_bytes());
+        }
+        ae[24..28].copy_from_slice(&rate16.to_be_bytes());
+        match version {
+            1 => {
+                for v in [1024u32, 0, 0, 2] {
+                    ae.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            2 => {
+                ae.extend_from_slice(&72u32.to_be_bytes());
+                ae.extend_from_slice(&v2.0.to_be_bytes());
+                for v in [v2.1, 0x7F00_0000, 0, 0, 0, 1024] {
+                    ae.extend_from_slice(&v.to_be_bytes());
+                }
+            }
+            _ => {}
+        }
+        ae.extend_from_slice(children);
+        ae
+    }
+
+    /// A full 24 octet ALACSpecificConfig in its `alac` atom (Apple ALAC magic cookie).
+    fn alac_atom(bits: u8, channels: u8, rate: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut cookie = vec![0u8; 24];
+        cookie[..4].copy_from_slice(&4096u32.to_be_bytes());
+        cookie[5] = bits;
+        (cookie[6], cookie[7], cookie[8], cookie[9]) = (40, 10, 14, channels);
+        cookie[10..12].copy_from_slice(&255u16.to_be_bytes());
+        cookie[20..24].copy_from_slice(&rate.to_be_bytes());
+        (box_bytes(b"alac", &[&[0u8; 4][..], &cookie].concat()), cookie)
+    }
+
+    /// QTFF `wave` as QuickTime and FFmpeg's mov muxer write it, `frma`, a 4 octet `mp4a`,
+    /// the codec atom, an 8 octet terminator.
+    fn wave_of(format: &[u8; 4], codec_atom: &[u8]) -> Vec<u8> {
+        let inner = [
+            box_bytes(b"frma", format),
+            box_bytes(b"mp4a", &[0u8; 4]),
+            codec_atom.to_vec(),
+            box_bytes(&[0; 4], &[]),
+        ]
+        .concat();
+        box_bytes(b"wave", &inner)
+    }
+
+    #[test]
+    fn mp4a_takes_its_esds_from_a_quicktime_wave() {
+        let asc = [0x12u8, 0x10]; // LC, 44.1 kHz, stereo
+        let wave = wave_of(b"mp4a", &box_bytes(b"esds", &esds_body(0x40, &asc, true)));
+        for version in [0u16, 1] {
+            let e = stsd_of(b"mp4a", &qt_entry(version, (2, 44_100), (0.0, 0), &wave));
+            assert_eq!(e.family, "aac", "v{version}");
+            assert_eq!((e.sample_rate, e.channels), (44_100, 2), "v{version}");
+            assert_eq!((&e.config_record[..], &e.codec_head[..]), (&asc[..], &asc[..]));
+        }
+        // a direct esds still wins over one in wave
+        let direct = [box_bytes(b"esds", &esds_body(0x40, &[0x11, 0x90], false)), wave].concat();
+        let e = stsd_of(b"mp4a", &qt_entry(1, (2, 48_000), (0.0, 0), &direct));
+        assert_eq!(e.config_record, [0x11, 0x90]);
+        // AC-3 in a .mov keeps its dac3 in wave too
+        let wave = wave_of(b"ac-3", &box_bytes(b"dac3", &[0x10, 0x3D, 0xE0]));
+        let e = stsd_of(b"ac-3", &qt_entry(1, (2, 48_000), (0.0, 0), &wave));
+        assert_eq!((e.family, e.channels), ("ac3", 6));
+        // a wave with no esds, or a broken one, stays bytes
+        for bad in [wave_of(b"mp4a", &[]), box_bytes(b"wave", &[0, 0, 0, 0x7F, b'e'])] {
+            let e = stsd_of(b"mp4a", &qt_entry(1, (2, 48_000), (0.0, 0), &bad));
+            assert_eq!(e.family, "bytes");
+        }
+    }
+
+    #[test]
+    fn a_v2_sound_description_states_its_rate_and_channels_in_the_v2_fields() {
+        // an ASC with a program config element leaves the channels to the entry
+        let asc = [0x11u8, 0x80];
+        let wave = wave_of(b"mp4a", &box_bytes(b"esds", &esds_body(0x40, &asc, false)));
+        let e = stsd_of(b"mp4a", &qt_entry(2, (0, 0), (48_000.0, 2), &wave));
+        assert_eq!((e.family, e.sample_rate, e.channels), ("aac", 48_000, 2));
+        assert_eq!(e.config_record, asc);
+        // a short cookie states no rate or channels, the v2 fields stand
+        let short = box_bytes(b"alac", &[&[0u8; 4][..], &[0, 0, 0x10, 0, 0, 16]].concat());
+        let e = stsd_of(b"alac", &qt_entry(2, (0, 0), (48_000.0, 2), &short));
+        assert_eq!((e.family, e.sample_rate, e.channels, e.bit_depth), ("alac", 48_000, 2, 16));
+        // a v2 entry cut inside its fixed fields states nothing, not 1 Hz and 3 channels
+        let cut = qt_entry(2, (0, 0), (48_000.0, 2), &[]);
+        let e = stsd_of(b"alac", &cut[..36]);
+        assert_eq!((e.sample_rate, e.channels), (0, 0));
+    }
+
+    #[test]
+    fn hi_res_alac_takes_rate_and_channels_from_its_cookie() {
+        for rate in [96_000u32, 192_000] {
+            let (atom, cookie) = alac_atom(24, 2, rate);
+            // a v0 or v1 entry cannot hold the rate in 16.16
+            for version in [0u16, 1] {
+                let entry = qt_entry(version, (2, rate & 0xFFFF), (0.0, 0), &atom);
+                let e = stsd_of(b"alac", &entry);
+                assert_eq!((e.family, e.sample_rate, e.channels), ("alac", rate, 2), "v{version}");
+                assert_eq!((e.bit_depth, &e.config_record[..]), (24, &cookie[..]));
+                assert_eq!(e.codec_head, cookie);
+            }
+            let e = stsd_of(b"alac", &qt_entry(2, (0, 0), (f64::from(rate), 2), &atom));
+            assert_eq!((e.sample_rate, e.channels), (rate, 2));
+        }
+        // the cookie wins when it disagrees with the entry, as FFmpeg's mov.c does
+        let (atom, _) = alac_atom(16, 6, 48_000);
+        let e = stsd_of(b"alac", &qt_entry(1, (2, 44_100), (0.0, 0), &atom));
+        assert_eq!((e.sample_rate, e.channels), (48_000, 6));
+        // QuickTime keeps the cookie in wave
+        let (atom, cookie) = alac_atom(24, 2, 96_000);
+        let e = stsd_of(b"alac", &qt_entry(1, (2, 0), (0.0, 0), &wave_of(b"alac", &atom)));
+        assert_eq!((e.sample_rate, e.channels, &e.config_record[..]), (96_000, 2, &cookie[..]));
+        // a cookie rate of 0 or a channel count past the cap leaves the entry's
+        for (channels, rate) in [(0u8, 0u32), (65, 0), (255, u32::MAX)] {
+            let (atom, _) = alac_atom(16, channels, rate);
+            let e = stsd_of(b"alac", &qt_entry(0, (2, 44_100), (0.0, 0), &atom));
+            assert_eq!((e.sample_rate, e.channels), (44_100, 2), "{channels} {rate}");
+        }
+    }
+
+    #[test]
+    fn hostile_v2_rate_and_channels_state_nothing() {
+        let short = box_bytes(b"alac", &[0u8; 8]);
+        for rate in [
+            0.0,
+            -0.0,
+            -48_000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MIN_POSITIVE,
+            0.5,
+            1e300,
+            f64::MAX,
+        ] {
+            for kind in [b"alac", b"mp4a"] {
+                let e = stsd_of(kind, &qt_entry(2, (0, 0), (rate, 2), &short));
+                assert_eq!((e.sample_rate, e.channels), (0, 2), "{rate}");
+            }
+        }
+        for channels in [0u32, 65, 1 << 26, u32::MAX] {
+            let e = stsd_of(b"alac", &qt_entry(2, (0, 0), (48_000.0, channels), &short));
+            assert_eq!((e.sample_rate, e.channels), (48_000, 0), "{channels}");
+        }
+        let e = stsd_of(b"alac", &qt_entry(2, (0, 0), (48_000.0, 64), &short));
+        assert_eq!(e.channels, 64, "the cap itself is taken");
     }
 }

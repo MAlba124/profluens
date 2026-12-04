@@ -18,7 +18,7 @@ use crate::id::{ElementId, GroupId, LinkId, SinkPad, SrcPad};
 use crate::io::{Completion, Reactor, ReactorFactory, Waker};
 use crate::level::Gauge;
 use crate::log::{Level, Log};
-use crate::memory::Pool;
+use crate::memory::{Pool, Refused};
 use crate::pipeline::{BYTES, RunEnd, RunReport, SeekMode};
 use crate::props::PropTable;
 use crate::pull::{Mode, START};
@@ -492,6 +492,8 @@ pub(crate) fn run_group(setup: GroupSetup, tag: &Tag) -> (Result<(), Error>, (bo
             return (Err(e), verdict);
         }
     };
+    // A refusal left on this thread before the run is no member's of this group.
+    let _ = crate::memory::take_heap_refused();
     // A panic in a pass still closes the group, so elements stop and free what they hold.
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive(&mut group)))
     {
@@ -1651,7 +1653,7 @@ impl Group {
         if let Some(t0) = trace_t0 {
             self.counters[i].process_ns.record(self.shared.trace_ns().saturating_sub(t0));
         }
-        let flow = match flow {
+        let flow = match self.checked(i, flow) {
             Err(error) if error.scope() == Scope::Buffer => {
                 self.counters[i].record_drops(1);
                 self.ctxs[i].post(BusMessage::Warning { element: self.ids[i], error });
@@ -1918,12 +1920,40 @@ impl Group {
         };
         debug_assert!(next <= m, "Draining counts delivered Eos, at most one per element");
         if next < m {
-            self.elements[next].event(&mut self.ctxs[next], &Event::Eos)?;
+            let told = self.elements[next].event(&mut self.ctxs[next], &Event::Eos);
+            self.checked(next, told)?;
             self.phase = Phase::Draining { next: next + 1 };
             return Ok(true);
         }
         self.mark_ended();
         Ok(true)
+    }
+
+    /// What member `i` returned, or the refusal it follows from. A view the heap left empty fails
+    /// it whatever it returned, before its output leaves the member, a refused take when it failed.
+    #[inline]
+    fn checked<T>(&mut self, i: usize, told: Result<T, Error>) -> Result<T, Error> {
+        if let Some(refused) = crate::memory::take_heap_refused() {
+            self.ctxs[i].note_emptied(refused);
+        }
+        if told.is_ok() && !self.ctxs[i].emptied() {
+            return told;
+        }
+        match self.ctxs[i].take_map_refused() {
+            Some(refused) => Err(self.refused_in_place(i, refused, told.err())),
+            None => told,
+        }
+    }
+
+    /// The failure of member `i` on `refused`, its own error logged in its place.
+    #[cold]
+    #[inline(never)]
+    fn refused_in_place(&self, i: usize, refused: Refused, own: Option<Error>) -> Error {
+        if let Some(own) = own {
+            let bytes = refused.bytes as u64;
+            crate::log!(&self.ctxs[i], Level::Warn, "refused_cause", bytes = bytes; "{own}");
+        }
+        Error::element_failed(self.ids[i], refused)
     }
 
     fn mark_ended(&mut self) {

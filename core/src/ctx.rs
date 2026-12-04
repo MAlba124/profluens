@@ -240,6 +240,9 @@ pub struct Ctx {
     map_failures_seen: u64,
     /// A refusal of the allocator no return can lift, the run fails on it.
     map_refused: Option<crate::memory::Refused>,
+    /// A take or a copy the heap refused that put out a view of no slot. Its bytes are lost, so
+    /// the run fails on it even after a later take maps.
+    emptied: Option<crate::memory::Refused>,
     end_held: bool,
     room_asked: bool,
     full_pads: Vec<bool>,
@@ -325,6 +328,7 @@ impl Ctx {
             starved: false,
             map_failures_seen: 0,
             map_refused: None,
+            emptied: None,
             end_held: false,
             room_asked: false,
             full_pads: Vec::new(),
@@ -669,9 +673,27 @@ impl Ctx {
         self.vocabulary.as_ref()?.value_name(id)
     }
 
+    /// A slot, or past the cap a heap buffer of the slot size. When the heap refuses that buffer
+    /// it is a view of no capacity, and the run fails with the refusal once the element returns.
     pub fn alloc(&mut self) -> Buffer {
-        self.map_refused = None;
-        self.buffer(self.pool.acquire())
+        match self.pool.acquire_or_refused() {
+            Ok(memory) => {
+                self.map_refused = None;
+                self.buffer(memory)
+            }
+            Err(refused) => self.refused_alloc(refused),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refused_alloc(&mut self, refused: crate::memory::Refused) -> Buffer {
+        if self.emptied.is_none() {
+            let bytes = refused.bytes;
+            crate::log!(&*self, Level::Error, "map_failed", bytes = bytes);
+        }
+        self.note_emptied(refused);
+        self.buffer(crate::memory::Memory::EMPTY)
     }
 
     /// Allocates within the pool cap, `None` is the backpressure signal. A refusal of the
@@ -850,8 +872,18 @@ impl Ctx {
         std::mem::take(&mut self.starved)
     }
 
+    /// The refusal the run fails on, a view put out empty before a take that could wait.
     pub(crate) fn take_map_refused(&mut self) -> Option<crate::memory::Refused> {
-        self.map_refused.take()
+        let refused = self.map_refused.take();
+        self.emptied.take().or(refused)
+    }
+
+    pub(crate) fn emptied(&self) -> bool {
+        self.emptied.is_some()
+    }
+
+    pub(crate) fn note_emptied(&mut self, refused: crate::memory::Refused) {
+        self.emptied = Some(refused);
     }
 
     pub fn pool_stats(&self) -> crate::memory::PoolStats {
@@ -2009,7 +2041,7 @@ mod tests {
             Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
         };
         use crate::format::OfferDesc;
-        use crate::memory::{REFUSE_HEAP, Refused};
+        use crate::memory::{REFUSE_HEAP, Refused, SIDE_CAP};
         use crate::pipeline::Pipeline;
         use crate::sched::Outcome;
 
@@ -2170,6 +2202,240 @@ mod tests {
                 assert!(ended, "start {at_start}, pass {in_pass}, the run ended");
                 assert!(run.finish().is_ok(), "start {at_start}, pass {in_pass}");
             }
+        }
+
+        static EMIT: ElementDesc = desc("zemit", &[], &ONE_OUT);
+        static COUNT: ElementDesc = passive(desc("zcount", &ONE_IN, &[]));
+        const SLOT: usize = 64;
+
+        /// Runs inline in the group of the member before it.
+        const fn passive(active: ElementDesc) -> ElementDesc {
+            ElementDesc { sched: SchedHint::Passive, ..active }
+        }
+
+        /// Where the heap refuses the takes of [`Emit`].
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Take {
+            /// Every take maps.
+            Mapped,
+            /// Every take is refused, the element writes as if it had its slot.
+            Blind,
+            /// Every take is refused, the element fails on the empty buffer with its own error.
+            Checks,
+            /// The first take is refused, the rest map.
+            Recovers,
+            /// Every take maps, the copy before a write to a shared view is refused.
+            Shared,
+            /// Every take maps, the side area is refused and the element drops the error.
+            Side,
+        }
+
+        /// Puts out `SENT` slots taken with `alloc`, as an encoder flushes a tail.
+        struct Emit {
+            take: Take,
+            sent: u32,
+        }
+
+        impl Element for Emit {
+            fn desc(&self) -> &'static ElementDesc {
+                &EMIT
+            }
+
+            fn process(&mut self, ctx: &mut Ctx, _: Inputs<'_>) -> Result<Flow, Error> {
+                while self.sent < SENT {
+                    let refused = match self.take {
+                        Take::Mapped | Take::Shared | Take::Side => false,
+                        Take::Blind | Take::Checks => true,
+                        Take::Recovers => self.sent == 0,
+                    };
+                    REFUSE_HEAP.set(refused);
+                    let mut buf = ctx.alloc();
+                    REFUSE_HEAP.set(false);
+                    if self.take == Take::Checks && buf.memory.capacity() < SLOT {
+                        let short = crate::memory::TooLarge { n: SLOT, max: 0 };
+                        return Err(Error::element_failed(ctx.element(), short));
+                    }
+                    let kept = (self.take == Take::Shared).then(|| buf.memory.clone());
+                    REFUSE_HEAP.set(kept.is_some());
+                    buf.memory.as_mut_full().fill(7);
+                    REFUSE_HEAP.set(self.take == Take::Side);
+                    let _ = buf.memory.set_side(&[1, 2]);
+                    REFUSE_HEAP.set(false);
+                    drop(kept);
+                    buf.memory.set_len(SLOT);
+                    ctx.out(SrcPad(0)).push(buf);
+                    self.sent += 1;
+                }
+                Ok(Flow::Eos)
+            }
+        }
+
+        static RELAY: ElementDesc = passive(desc("zrelay", &ONE_IN, &ONE_OUT));
+
+        /// Passes its input on, and puts out one take the heap refuses first in its process or
+        /// in its Eos, returning `Ok` as an element that does not look at what it took.
+        struct Relay {
+            at_eos: bool,
+            refused: bool,
+        }
+
+        fn push_refused(ctx: &mut Ctx) {
+            REFUSE_HEAP.set(true);
+            let mut buf = ctx.alloc();
+            REFUSE_HEAP.set(false);
+            buf.memory.set_len(SLOT);
+            ctx.out(SrcPad(0)).push(buf);
+        }
+
+        impl Element for Relay {
+            fn desc(&self) -> &'static ElementDesc {
+                &RELAY
+            }
+
+            fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+                while let Some(buf) = inputs.pop() {
+                    if !self.at_eos && !self.refused {
+                        self.refused = true;
+                        push_refused(ctx);
+                    }
+                    ctx.out(SrcPad(0)).push(buf);
+                }
+                Ok(Flow::Ok)
+            }
+
+            fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+                if self.at_eos && matches!(event, Event::Eos) {
+                    push_refused(ctx);
+                }
+                Ok(())
+            }
+        }
+
+        /// What reached the sink, the bytes of 7 and the buffers with none.
+        #[derive(Default)]
+        struct Tally {
+            sevens: std::sync::atomic::AtomicUsize,
+            empty: std::sync::atomic::AtomicUsize,
+        }
+
+        struct Count {
+            tally: Arc<Tally>,
+        }
+
+        impl Element for Count {
+            fn desc(&self) -> &'static ElementDesc {
+                &COUNT
+            }
+
+            fn process(&mut self, _: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+                while let Some(buf) = inputs.pop() {
+                    let sevens = buf.memory.data().iter().filter(|byte| **byte == 7).count();
+                    self.tally.sevens.fetch_add(sevens, Ordering::Relaxed);
+                    let empty = usize::from(buf.memory.is_empty());
+                    self.tally.empty.fetch_add(empty, Ordering::Relaxed);
+                }
+                Ok(Flow::Ok)
+            }
+        }
+
+        /// What a stepped run into [`Count`] came to.
+        struct Ran {
+            failed: Option<Error>,
+            ended: bool,
+            sevens: usize,
+            empty: usize,
+        }
+
+        /// [`Emit`] into [`Count`], with a [`Relay`] between when given. One slot in each pool,
+        /// so every take past the first is a heap buffer.
+        fn step_emit(take: Take, relay: Option<Relay>) -> (Ran, ElementId, Option<ElementId>) {
+            let mut pipeline = Pipeline::new();
+            let emit = pipeline.add(Emit { take, sent: 0 });
+            pipeline.set_element_pool_bytes(emit, SLOT, 1, 64 << 10);
+            let tally = Arc::new(Tally::default());
+            let sink = pipeline.add(Count { tally: tally.clone() });
+            let relay = relay.map(|relay| pipeline.add(relay));
+            let from = match relay {
+                Some(relay) => {
+                    pipeline.link(emit.src(SrcPad(0)), relay.sink(SinkPad(0))).expect("link");
+                    pipeline.set_element_pool_bytes(relay, SLOT, 1, 64 << 10);
+                    relay
+                }
+                None => emit,
+            };
+            pipeline.link(from.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("link");
+            let mut run = pipeline.step(Arc::new(MockClock::new())).expect("step");
+            assert_eq!(run.groups(), 1, "the sink takes what the members hand on in the pass");
+            let mut failed = None;
+            for _ in 0..PASSES {
+                let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
+                    break;
+                };
+                if let Err(error) = run.pass(group) {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            let ended = failed.is_none()
+                && (0..run.groups()).all(|group| run.outcome(group) == Some(Outcome::Exit))
+                && run.finish().is_ok();
+            let sevens = tally.sevens.load(Ordering::Relaxed);
+            let empty = tally.empty.load(Ordering::Relaxed);
+            (Ran { failed, ended, sevens, empty }, emit, relay)
+        }
+
+        /// The element that failed and the bytes it was refused, else what the run came to.
+        fn refusal(ran: Ran) -> (ElementId, Scope, Option<Refused>) {
+            let Some(Error::ElementFailed { element, source, scope }) = ran.failed else {
+                panic!("rested or ended with no refusal, {:?}", ran.failed);
+            };
+            (element, scope, source.downcast_ref::<Refused>().copied())
+        }
+
+        #[test]
+        fn an_alloc_the_heap_refuses_fails_the_run_with_the_refusal() {
+            let takes = [Take::Blind, Take::Checks, Take::Recovers, Take::Shared, Take::Side];
+            for take in takes {
+                let (ran, emit, _) = step_emit(take, None);
+                assert_eq!(ran.empty, 0, "{take:?} the sink never sees an emptied buffer");
+                let bytes = if take == Take::Side { SIDE_CAP } else { SLOT };
+                let failed = (emit, Scope::Pipeline, Some(Refused { bytes }));
+                assert_eq!(refusal(ran), failed, "{take:?}");
+            }
+        }
+
+        #[test]
+        fn a_refused_take_fails_its_member_before_the_members_after_it_see_its_output() {
+            for at_eos in [false, true] {
+                let relay = Relay { at_eos, refused: false };
+                let (ran, _, relay) = step_emit(Take::Mapped, Some(relay));
+                assert_eq!(ran.empty, 0, "eos {at_eos}, the sink never sees the empty buffer");
+                let failed =
+                    (relay.expect("a relay"), Scope::Pipeline, Some(Refused { bytes: SLOT }));
+                assert_eq!(refusal(ran), failed, "eos {at_eos}");
+            }
+        }
+
+        #[test]
+        fn a_refusal_left_on_the_thread_before_a_run_does_not_fail_it() {
+            let pool = Pool::bounded(SLOT, 1);
+            let mut shared = pool.acquire();
+            let kept = shared.clone();
+            REFUSE_HEAP.set(true);
+            let window = shared.as_mut_full().len();
+            REFUSE_HEAP.set(false);
+            drop(kept);
+            assert_eq!(window, 0, "a copy refused on the app thread, outside any run");
+            let (ran, ..) = step_emit(Take::Mapped, None);
+            assert!(ran.ended, "{:?}", ran.failed);
+            assert_eq!((ran.sevens, ran.empty), (SENT as usize * SLOT, 0), "every slot arrived");
+        }
+
+        #[test]
+        fn an_alloc_the_heap_maps_puts_out_what_was_written() {
+            let (ran, ..) = step_emit(Take::Mapped, None);
+            assert!(ran.ended, "{:?}", ran.failed);
+            assert_eq!((ran.sevens, ran.empty), (SENT as usize * SLOT, 0), "every slot arrived");
         }
     }
 }

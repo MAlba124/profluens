@@ -219,6 +219,10 @@ impl OggMuxN {
         let mut off = 0;
         while off < self.scratch.len() {
             let mut buf = ctx.alloc();
+            // A take the heap refused, the run fails on it.
+            if buf.memory.capacity() == 0 {
+                break;
+            }
             let n = buf.memory.capacity().min(self.scratch.len() - off);
             buf.memory.as_mut_full()[..n].copy_from_slice(&self.scratch[off..off + n]);
             buf.memory.set_len(n);

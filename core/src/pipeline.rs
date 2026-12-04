@@ -2157,6 +2157,8 @@ impl Pipeline {
 
     /// Build a run driven one pass at a time on the caller's thread.
     pub fn step(&mut self, clock: Arc<dyn Clock>) -> Result<Stepped, Error> {
+        // A refusal left on this thread by an earlier run or the app is no member's of this run.
+        let _ = crate::memory::take_heap_refused();
         self.set_clock(Arc::clone(&clock));
         let (setups, end) = self.build_run(false)?;
         Stepped::open(setups, clock, Arc::clone(&self.control), end)

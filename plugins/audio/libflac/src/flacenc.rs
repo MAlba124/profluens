@@ -165,7 +165,10 @@ impl FlacEnc {
         while off < bytes.len() {
             let mut buf = ctx.alloc();
             let cap = buf.memory.capacity();
-            debug_assert!(cap > 0, "flacenc: zero-capacity pool slot");
+            // A take the heap refused, the run fails on it.
+            if cap == 0 {
+                break;
+            }
             let n = cap.min(bytes.len() - off);
             buf.memory.as_mut_full()[..n].copy_from_slice(&bytes[off..off + n]);
             buf.memory.set_len(n);

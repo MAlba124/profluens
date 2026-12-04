@@ -105,7 +105,8 @@ impl std::fmt::Display for TooLarge {
 impl std::error::Error for TooLarge {}
 
 /// The allocator refused a region for a buffer of `bytes`, and no buffer out of the pool comes
-/// back to serve the request, so waiting cannot help.
+/// back to serve the request, so waiting cannot help. Also a take that never waits, or the copy
+/// before a write to a shared view, the heap refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refused {
     pub bytes: usize,
@@ -114,7 +115,7 @@ pub struct Refused {
 impl std::fmt::Display for Refused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let bytes = self.bytes;
-        write!(formatter, "the allocator refused a buffer of {bytes} bytes with none out to wait")
+        write!(formatter, "the allocator refused a buffer of {bytes} bytes, waiting cannot serve")
     }
 }
 
@@ -317,6 +318,24 @@ const CALLOC_ALIGN: usize = 16;
 thread_local! {
     /// Refuses every heap map on this thread, a test's heap out of memory.
     pub(crate) static REFUSE_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// The bytes of the last heap refusal on this thread that a caller may drop unseen, a copy
+    /// before a write or a side area, 0 for none.
+    static HEAP_REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The copy before a write or the side area the heap refused on this thread since the last call,
+/// which left a view with no slot or no side data.
+#[inline]
+pub(crate) fn take_heap_refused() -> Option<Refused> {
+    let bytes = HEAP_REFUSED.get();
+    if bytes == 0 {
+        return None;
+    }
+    HEAP_REFUSED.set(0);
+    Some(Refused { bytes })
 }
 
 // The word before the base keeps the start to free, its low bit set once named.
@@ -1558,14 +1577,22 @@ impl Pool {
         Ok(Some(memory))
     }
 
-    /// Takes a slot, or past the cap an unpooled heap buffer of the slot size.
+    /// Takes a slot, or past the cap an unpooled heap buffer of the slot size. An empty view of
+    /// no capacity when the heap refuses that buffer.
     pub fn acquire(&self) -> Memory {
+        self.acquire_or_refused().unwrap_or(Memory::EMPTY)
+    }
+
+    /// [`acquire`](Self::acquire), `Err` where it puts out the empty view.
+    pub(crate) fn acquire_or_refused(&self) -> Result<Memory, Refused> {
         if let Some(m) = self.try_acquire() {
-            return m;
+            return Ok(m);
         }
+        let bytes = self.slot_size();
+        let memory = exact(bytes).ok_or(Refused { bytes })?;
         self.inner.slot_allocations.fetch_add(1, Ordering::Relaxed);
         self.inner.lock().counts.acquires += 1;
-        exact(self.slot_size()).expect("the heap maps a slot sized buffer")
+        Ok(memory)
     }
 
     /// Buffers out now and the cap, the two [`stats`](Self::stats) numbers a per-pass check reads.
@@ -1777,6 +1804,8 @@ pub enum SideError {
     TooLarge { len: usize },
     /// Another view of the slot holds the area, or the view is an empty husk.
     Taken,
+    /// The heap refused the region's side area of `bytes`.
+    Refused { bytes: usize },
 }
 
 impl std::fmt::Display for SideError {
@@ -1785,6 +1814,9 @@ impl std::fmt::Display for SideError {
             SideError::Empty => write!(f, "no side data"),
             SideError::TooLarge { len } => write!(f, "{len} bytes of side data, past {SIDE_CAP}"),
             SideError::Taken => write!(f, "the slot's side area is another view's"),
+            SideError::Refused { bytes } => {
+                write!(f, "the heap refused a side area of {bytes} bytes")
+            }
         }
     }
 }
@@ -1800,22 +1832,34 @@ struct SideArena {
 unsafe impl Sync for SideArena {}
 
 impl SideArena {
-    // Once per region that carries side data.
+    // Once per region that carries side data. `Err` with the bytes when the heap refuses them,
+    // noted for the group too since callers may drop the error.
     #[allow(clippy::disallowed_methods)]
-    fn new(slots: usize) -> SideArena {
-        let n = slots.max(1) * SIDE_CAP;
-        let layout = std::alloc::Layout::array::<std::cell::UnsafeCell<u8>>(n)
-            .expect("a region's side area fits the address space");
+    fn new(slots: usize) -> Result<SideArena, SideError> {
+        let n = slots.max(1).saturating_mul(SIDE_CAP);
+        let refused = || {
+            HEAP_REFUSED.set(n);
+            SideError::Refused { bytes: n }
+        };
+        #[cfg(test)]
+        if REFUSE_HEAP.get() {
+            return Err(refused());
+        }
+        let layout =
+            std::alloc::Layout::array::<std::cell::UnsafeCell<u8>>(n).map_err(|_| refused())?;
+        let mut claims = Vec::new();
+        claims.try_reserve_exact(slots).map_err(|_| refused())?;
         // SAFETY: `n` is nonzero, so the layout is.
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         if raw.is_null() {
-            std::alloc::handle_alloc_error(layout);
+            return Err(refused());
         }
         let cells = std::ptr::slice_from_raw_parts_mut(raw.cast::<std::cell::UnsafeCell<u8>>(), n);
         // SAFETY: allocated just above by the global allocator with the layout of `[UnsafeCell<u8>;
         // n]`.
         let bytes = unsafe { Box::from_raw(cells) };
-        SideArena { claims: (0..slots).map(|_| AtomicU32::new(0)).collect(), bytes }
+        claims.extend((0..slots).map(|_| AtomicU32::new(0)));
+        Ok(SideArena { claims: claims.into_boxed_slice(), bytes })
     }
 
     fn len(&self) -> u64 {
@@ -1861,6 +1905,9 @@ impl Drop for Memory {
 }
 
 impl Memory {
+    /// A view of no slot, what a take the heap refused puts out.
+    pub(crate) const EMPTY: Memory = Memory { region: None, slot: 0, offset: 0, len: 0, side: 0 };
+
     #[inline]
     fn region(&self) -> Option<&Region> {
         // SAFETY: this view's count on its slot keeps the region mapped.
@@ -1882,7 +1929,7 @@ impl Memory {
 
     #[inline]
     pub fn data(&self) -> &[u8] {
-        let r = self.region().expect("memory is live");
+        let Some(r) = self.region() else { return &[] };
         // SAFETY: the window lies inside the mapping, and a write needs the one view, which `&self`
         // excludes.
         unsafe {
@@ -1928,17 +1975,18 @@ impl Memory {
 
     /// The whole window for filling, copied into a fresh slot first when shared. That copy is
     /// a heap buffer when the pool has no slot to spare, so a shared device slot written
-    /// through here may come back with `device()` of `None`.
+    /// through here may come back with `device()` of `None`. Empty for a view of no slot, and
+    /// for a shared one whose copy the heap refused, which is left a view of no slot.
     #[inline]
     pub fn as_mut_full(&mut self) -> &mut [u8] {
-        let region = self.region.expect("memory is live");
+        let Some(region) = self.region else { return &mut [] };
         // SAFETY: this view's count on its slot keeps the region mapped.
         let r = unsafe { region.as_ref() };
         // We hold one count, and a count only grows through a view, so one is ours alone.
         if r.counts[self.slot as usize].load(Ordering::Acquire) != 1 {
-            self.unshare();
+            self.unshare(region);
         }
-        let r = self.region().expect("memory is live");
+        let Some(r) = self.region() else { return &mut [] };
         let (ptr, len) = (r.slot_ptr(self.slot), r.slot_size - self.offset as usize);
         // SAFETY: the one view, checked or just made, and `&mut self` for its lifetime.
         unsafe { std::slice::from_raw_parts_mut(ptr.add(self.offset as usize), len) }
@@ -1946,8 +1994,7 @@ impl Memory {
 
     #[cold]
     #[inline(never)]
-    fn unshare(&mut self) {
-        let region = self.region.expect("memory is live");
+    fn unshare(&mut self, region: NonNull<Region>) {
         // SAFETY: this view's count on its slot keeps the region mapped.
         let r = unsafe { region.as_ref() };
         let want = r.slot_size;
@@ -1959,7 +2006,12 @@ impl Memory {
             (Kind::Main, Some(inner)) => Pool { inner }.acquire_exact(want).or_else(|| exact(want)),
             _ => exact(want),
         };
-        let mut fresh = fresh.expect("the heap maps a copy of a slot");
+        let Some(mut fresh) = fresh else {
+            // The other views keep the bytes, this one has nothing to write to.
+            HEAP_REFUSED.set(want);
+            *self = Memory::EMPTY;
+            return;
+        };
         let n = want.min(fresh.capacity());
         // SAFETY: a read of the whole slot, which other views may read too.
         let whole = unsafe { std::slice::from_raw_parts(r.slot_ptr(self.slot), n) };
@@ -1978,7 +2030,8 @@ impl Memory {
         let bytes = self.data();
         let address = bytes.as_ptr() as usize;
         if !address.is_multiple_of(align_of::<u16>()) {
-            return Err(Misaligned { address });
+            // A view of no slot has no words, and its dangling start is no u16's.
+            return if bytes.is_empty() { Ok(&[]) } else { Err(Misaligned { address }) };
         }
         // SAFETY: aligned just above, in bounds of `bytes`, and every bit pattern is a u16.
         Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), bytes.len() / 2) })
@@ -1990,7 +2043,7 @@ impl Memory {
         let bytes = self.as_mut_full();
         let address = bytes.as_ptr() as usize;
         if !address.is_multiple_of(align_of::<u16>()) {
-            return Err(Misaligned { address });
+            return if bytes.is_empty() { Ok(&mut []) } else { Err(Misaligned { address }) };
         }
         let n = bytes.len() / 2;
         // SAFETY: aligned just above, in bounds of the one exclusive view, any bit pattern is a
@@ -2023,13 +2076,23 @@ impl Memory {
             return Err(SideError::TooLarge { len: bytes.len() });
         }
         let r = self.region().ok_or(SideError::Taken)?;
-        let side = r.side.get_or_init(|| {
-            let side = SideArena::new(r.counts.len());
-            if let Some(pool) = r.pool.upgrade() {
-                pool.bytes_mapped.fetch_add(side.len(), Ordering::Relaxed);
+        let side = match r.side.get() {
+            Some(side) => side,
+            None => {
+                let arena = SideArena::new(r.counts.len())?;
+                let len = arena.len();
+                // A view of the region racing here may set its area first, then this one drops.
+                let mut placed = false;
+                let side = r.side.get_or_init(|| {
+                    placed = true;
+                    arena
+                });
+                if let Some(pool) = r.pool.upgrade().filter(|_| placed) {
+                    pool.bytes_mapped.fetch_add(len, Ordering::Relaxed);
+                }
+                side
             }
-            side
-        });
+        };
         let claim = &side.claims[self.slot as usize];
         if claim.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
             return Err(SideError::Taken);
@@ -3006,6 +3069,61 @@ mod tests {
         assert!(matches!(sized_again, Ok(Some(_))), "the return serves it, nothing mapped");
         assert!(slot_again.is_some(), "a returned slot serves it, nothing mapped");
         assert_eq!(pool.map_failures(), 6, "both refused before and after the enlist");
+    }
+
+    #[test]
+    fn an_acquire_past_the_cap_the_heap_refuses_is_an_empty_view() {
+        let pool = Pool::bounded(64, 1);
+        let held = pool.acquire();
+        let acquires = pool.stats().acquires;
+        REFUSE_HEAP.set(true);
+        let mut empty = pool.acquire();
+        let refused = pool.acquire_or_refused().err();
+        REFUSE_HEAP.set(false);
+        assert_eq!(refused, Some(Refused { bytes: 64 }));
+        assert_eq!((empty.capacity(), empty.len()), (0, 0), "no window to write");
+        assert!(empty.as_mut_full().is_empty() && empty.data().is_empty());
+        assert_eq!(empty.as_mut_full_words().map(|words| words.len()), Ok(0));
+        empty.set_len(10);
+        assert_eq!(empty.len(), 0);
+        assert_eq!(pool.stats().acquires, acquires, "nothing was handed out");
+        drop(empty);
+        let past = pool.acquire();
+        assert_eq!(past.capacity(), 64, "with the heap mapping again a heap buffer past the cap");
+        drop((held, past));
+    }
+
+    #[test]
+    fn a_copy_before_a_write_the_heap_refuses_empties_the_view_and_leaves_the_others() {
+        let pool = Pool::bounded(64, 1);
+        let mut shared = pool.acquire();
+        shared.as_mut_full()[..3].copy_from_slice(&[1, 2, 3]);
+        shared.set_len(3);
+        let other = shared.clone();
+        REFUSE_HEAP.set(true);
+        let window = shared.as_mut_full().len();
+        REFUSE_HEAP.set(false);
+        assert_eq!((window, shared.capacity(), shared.len()), (0, 0, 0));
+        assert_eq!(take_heap_refused(), Some(Refused { bytes: 64 }), "noted for the group");
+        assert_eq!(take_heap_refused(), None, "and taken once");
+        assert_eq!(other.data(), &[1, 2, 3], "the other view keeps its bytes");
+        assert!(other.is_unique(), "the emptied view let go of the slot");
+    }
+
+    #[test]
+    fn a_side_area_the_heap_refuses_is_an_error() {
+        let pool = Pool::bounded(64, 1);
+        let mut memory = pool.acquire();
+        let mapped = pool.stats().bytes_mapped;
+        REFUSE_HEAP.set(true);
+        let refused = memory.set_side(&[1, 2]);
+        REFUSE_HEAP.set(false);
+        assert_eq!(refused, Err(SideError::Refused { bytes: SIDE_CAP }), "one slot's area");
+        assert_eq!(take_heap_refused(), Some(Refused { bytes: SIDE_CAP }), "noted for the group");
+        assert_eq!((memory.side(), pool.stats().bytes_mapped), (&[][..], mapped));
+        assert_eq!(memory.set_side(&[1, 2]), Ok(()), "mapped once the heap maps");
+        assert_eq!(memory.side(), &[1, 2]);
+        assert_eq!(pool.stats().bytes_mapped, mapped + SIDE_CAP as u64);
     }
 
     #[test]

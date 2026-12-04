@@ -126,10 +126,7 @@ impl Udmabuf {
         if !stride.is_multiple_of(page) {
             return self.fail(MemoryError::Unaligned { stride, page });
         }
-        let memfd = {
-            let mappings = self.mappings.lock().unwrap_or_else(|e| e.into_inner());
-            mappings.iter().find(|(b, _)| *b == base).map(|(_, fd)| *fd)?
-        };
+        let memfd = memfd_of(&self.mappings, base)?;
         let slots = (len / stride) as u32;
         let mut fds = Vec::with_capacity(slots as usize);
         for slot in 0..slots {
@@ -159,14 +156,34 @@ impl Udmabuf {
             let export = unsafe { Box::from_raw(token as *mut Export) };
             close_all(&export.fds);
         }
-        // SAFETY: the mapping `map` made.
-        unsafe { libc::munmap(base as *mut libc::c_void, len) };
-        let mut mappings = self.mappings.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(at) = mappings.iter().position(|(b, _)| *b == base) {
-            let (_, memfd) = mappings.swap_remove(at);
-            // SAFETY: our own fd, closed once.
-            unsafe { libc::close(memfd) };
-        }
+        release(&self.mappings, base, len, |base, len| {
+            // SAFETY: the mapping `map` made.
+            unsafe { libc::munmap(base as *mut libc::c_void, len) };
+        });
+    }
+}
+
+fn memfd_of(mappings: &Mutex<Vec<(usize, RawFd)>>, base: usize) -> Option<RawFd> {
+    let mappings = mappings.lock().unwrap_or_else(|e| e.into_inner());
+    mappings.iter().find(|(mapped, _)| *mapped == base).map(|(_, fd)| *fd)
+}
+
+// The entry goes before the pages do, so a map handed `base` back never meets it.
+fn release(
+    mappings: &Mutex<Vec<(usize, RawFd)>>,
+    base: usize,
+    len: usize,
+    unmap_pages: impl FnOnce(usize, usize),
+) {
+    let memfd = {
+        let mut mappings = mappings.lock().unwrap_or_else(|e| e.into_inner());
+        let at = mappings.iter().position(|(mapped, _)| *mapped == base);
+        at.map(|at| mappings.swap_remove(at).1)
+    };
+    unmap_pages(base, len);
+    if let Some(memfd) = memfd {
+        // SAFETY: the fd `map` paired with this mapping, closed once.
+        unsafe { libc::close(memfd) };
     }
 }
 
@@ -253,5 +270,36 @@ mod tests {
         assert_eq!(std::mem::size_of::<UdmabufCreate>(), 24);
         assert_eq!(UDMABUF_CREATE, 0x4018_7542);
         assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);
+    }
+
+    fn memfd() -> RawFd {
+        // SAFETY: a NUL-terminated name, memfd_create(2).
+        let fd = unsafe { libc::memfd_create(c"pf-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd ({})", std::io::Error::last_os_error());
+        fd
+    }
+
+    fn is_open(fd: RawFd) -> bool {
+        // SAFETY: F_GETFD only asks, any fd number is fine.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+    }
+
+    // A map on another thread that is handed the address back as soon as the pages go must find
+    // its own memfd, and the unmap closes only the old one.
+    #[test]
+    fn an_address_reused_mid_unmap_pairs_with_its_new_memfd() {
+        let (base, other, len) = (0x7f00_0000_0000usize, 0x7f00_1000_0000usize, 4096);
+        let (old_fd, new_fd, other_fd) = (memfd(), memfd(), memfd());
+        let mappings = Mutex::new(vec![(base, old_fd), (other, other_fd)]);
+        release(&mappings, base, len, |freed, _| {
+            mappings.lock().unwrap_or_else(|e| e.into_inner()).push((freed, new_fd));
+            assert_eq!(memfd_of(&mappings, freed), Some(new_fd), "register finds the new memfd");
+        });
+        let left = mappings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.contains(&(base, new_fd)) && left.contains(&(other, other_fd)), "{left:?}");
+        assert!(!is_open(old_fd), "the unmapped region's memfd is closed");
+        assert!(is_open(new_fd) && is_open(other_fd), "the live memfds stay open");
+        close_all(&[new_fd, other_fd]);
     }
 }

@@ -8,9 +8,10 @@ use std::time::Duration;
 use pf_mkv::config::{NalCodec, ParamSets};
 use pf_mkv::{MatroskaReader, MkvMux, MkvMuxN};
 use pf_mp4::Mp4Reader;
-use pf_mp4::mux::{Mode, Mp4Mux};
+use pf_mp4::mux::{HELD_BUFS, Mode, Mp4Mux, short_free};
 use profluens_core::batch::Inputs;
-use profluens_core::buffer::BufferFlags;
+use profluens_core::buffer::{Buffer, BufferFlags};
+use profluens_core::clock::{Clock, MockClock};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -73,6 +74,11 @@ struct Src {
     /// Passes in a row on a dry pool before the source fails, so a stall ends the run.
     give_up: Option<u32>,
     dry: u32,
+    /// Working slots taken before each frame and let go once it is out, as an encoder's own.
+    keep: usize,
+    kept: Vec<Buffer>,
+    /// Looks again each ms on a dry pool, else only when a slot comes back.
+    poll: bool,
 }
 
 #[derive(Debug)]
@@ -110,6 +116,16 @@ impl Src {
             signal: None,
             give_up: None,
             dry: 0,
+            keep: 0,
+            kept: Vec::new(),
+            poll: true,
+        }
+    }
+
+    /// A dry pool, the slot's return wakes the source, a poll looks again besides.
+    fn dry(&self, ctx: &mut Ctx) {
+        if self.poll {
+            ctx.wake_within(Duration::from_millis(1));
         }
     }
 
@@ -145,12 +161,13 @@ impl Element for Src {
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
         if !self.head_sent {
             if !self.head.is_empty() && !Self::emit(ctx, &self.head.clone(), None) {
-                ctx.wake_within(Duration::from_millis(1));
+                self.dry(ctx);
                 return Ok(Flow::Ok);
             }
             self.head_sent = true;
         }
         if self.at >= self.frames.len() {
+            self.kept.clear();
             if let Some(d) = &self.done {
                 d.store(true, Ordering::Release);
             }
@@ -168,8 +185,16 @@ impl Element for Src {
         {
             seen.store(sink.load(Ordering::Acquire), Ordering::Release);
         }
+        while self.kept.len() < self.keep {
+            let Some(buf) = ctx.try_alloc() else {
+                self.dry(ctx);
+                return Ok(Flow::Ok);
+            };
+            self.kept.push(buf);
+        }
         let f = self.frames[self.at].clone();
         if Self::emit(ctx, &f.bytes, Some(&f)) {
+            self.kept.clear();
             if let Some((i, flag)) = &self.signal
                 && self.at == *i
             {
@@ -182,7 +207,7 @@ impl Element for Src {
             if self.give_up.is_some_and(|most| self.dry > most) {
                 return Err(Error::element_failed(ctx.element(), Starved { at: self.at }));
             }
-            ctx.wake_within(Duration::from_millis(1));
+            self.dry(ctx);
         }
         Ok(Flow::Ok)
     }
@@ -581,6 +606,352 @@ fn a_head_sent_again_on_a_ready_lane_is_not_a_sample() {
     }
 }
 
+static HOLD_OFFERS: [OfferDesc; 1] = [OfferDesc::wildcard()];
+static HOLD_SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &HOLD_OFFERS }];
+static HOLD_SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &HOLD_OFFERS }];
+static HOLD_DESC: ElementDesc = ElementDesc {
+    name: "hold",
+    sinks: &HOLD_SINKS,
+    srcs: &HOLD_SRCS,
+    props: &[],
+    sched: SchedHint::Active,
+    inputs: InputPolicy::Single,
+    latency: LatencyDesc::NONE,
+    make_default: None,
+    io: false,
+    couplings: &[],
+};
+
+/// A queue between source and mux that sends in batches of `depth`, so slots of the source's
+/// pool go out where the mux cannot see them and without a pass of the mux.
+struct Hold {
+    depth: usize,
+    held: std::collections::VecDeque<Buffer>,
+}
+
+impl Hold {
+    const IN: SinkPad = SinkPad(0);
+    const OUT: SrcPad = SrcPad(0);
+}
+
+impl Element for Hold {
+    fn desc(&self) -> &'static ElementDesc {
+        &HOLD_DESC
+    }
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(buf) = inputs.pop() {
+            self.held.push_back(buf);
+        }
+        if self.held.len() >= self.depth {
+            while let Some(buf) = self.held.pop_front() {
+                ctx.out(Self::OUT).push(buf);
+            }
+        }
+        Ok(Flow::Ok)
+    }
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        match event {
+            Event::FormatChange(format) => ctx.forward_format(Self::OUT, format.clone()),
+            Event::Eos => {
+                while let Some(buf) = self.held.pop_front() {
+                    ctx.out(Self::OUT).push(buf);
+                }
+            }
+            Event::Gap { .. } => ctx.push_event(Self::OUT, event.clone()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// A sink whose writes end one a ms in order, with up to `depth` in flight on the slots they
+/// came in, as filesink on slow storage.
+struct SlowSink {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    depth: usize,
+    writes: std::collections::VecDeque<Buffer>,
+    /// Mock clock ns the oldest write ends at.
+    next_done: u64,
+}
+
+impl Element for SlowSink {
+    fn desc(&self) -> &'static ElementDesc {
+        &SINK_DESC
+    }
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        const MS: u64 = 1_000_000;
+        let now = ctx.steady();
+        while !self.writes.is_empty() && self.next_done <= now {
+            self.writes.pop_front();
+            self.next_done += MS;
+        }
+        if self.writes.is_empty() {
+            self.next_done = now + MS;
+        }
+        let mut file = self.bytes.lock().unwrap();
+        while let Some(buf) = inputs.pop() {
+            file.extend_from_slice(buf.memory.data());
+            self.writes.push_back(buf);
+            if self.writes.len() > self.depth {
+                self.writes.pop_front();
+            }
+        }
+        if !self.writes.is_empty() {
+            ctx.wake_within(Duration::from_nanos(self.next_done.saturating_sub(now).max(1)));
+        }
+        Ok(Flow::Ok)
+    }
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        match event {
+            Event::Patch { offset, data } => {
+                let mut file = self.bytes.lock().unwrap();
+                let at = *offset as usize;
+                file[at..at + data.len()].copy_from_slice(data.data());
+            }
+            Event::Eos => self.writes.clear(),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// One source of a stepped run, its pool's slots and the depth of a [`Hold`] behind it, 0 for
+/// none.
+struct Feed {
+    src: Src,
+    slots: u32,
+    hold: usize,
+}
+
+/// What a stepped run gave. `ended` is false when the pass budget ran out first.
+struct Stepped {
+    file: Vec<u8>,
+    ended: bool,
+    passes: usize,
+    /// Mock clock ns from start to end, what any timed wait shows in.
+    elapsed: u64,
+    /// The most buffers out of each source's pool at once.
+    peak: Vec<u64>,
+}
+
+/// Runs `feeds` into `mux` one pass at a time on a mock clock, for at most `budget` passes.
+/// `downstream_first` passes the last ready group, so the mux looks after each buffer and before
+/// its source runs on, else the first, so a source runs until it blocks. `writes` above 0 puts
+/// a [`SlowSink`] of that depth behind the mux.
+fn run_stepped(
+    feeds: Vec<Feed>,
+    mux: Mp4Mux,
+    budget: usize,
+    downstream_first: bool,
+    writes: usize,
+) -> Stepped {
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut pipeline = Pipeline::new();
+    let muxer = pipeline.add(mux);
+    let sink = match writes {
+        0 => pipeline.add(Collect { bytes: Arc::clone(&bytes), count }),
+        depth => pipeline.add(SlowSink {
+            bytes: Arc::clone(&bytes),
+            depth,
+            writes: Default::default(),
+            next_done: 0,
+        }),
+    };
+    let mut sources = Vec::new();
+    for (lane, feed) in feeds.into_iter().enumerate() {
+        let source = pipeline.add(feed.src);
+        pipeline.set_element_pool(source, 8192, feed.slots);
+        let into = muxer.sink(Mp4Mux::INS[lane]);
+        if feed.hold == 0 {
+            pipeline.link(source.src(Src::OUT), into).expect("src -> mux");
+        } else {
+            let hold = pipeline.add(Hold { depth: feed.hold, held: Default::default() });
+            pipeline.link(source.src(Src::OUT), hold.sink(Hold::IN)).expect("src -> hold");
+            pipeline.link(hold.src(Hold::OUT), into).expect("hold -> mux");
+        }
+        sources.push(source);
+    }
+    pipeline.link(muxer.src(Mp4Mux::OUT), sink.sink(Collect::IN)).expect("mux -> sink");
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let tap = pipeline.tap_handle();
+    let mut run = pipeline.step(shared).expect("step");
+    let (mut peak, mut passes) = (vec![0u64; sources.len()], 0usize);
+    while passes < budget && !run.running().is_empty() {
+        run.service();
+        let mut ready = (0..run.groups()).filter(|group| run.ready(*group));
+        let next = if downstream_first { ready.next_back() } else { ready.next() };
+        if let Some(group) = next {
+            run.pass(group).expect("pass");
+            passes += 1;
+            for (most, source) in peak.iter_mut().zip(&sources) {
+                let out = tap.pool_of(*source).map_or(0, |stats| stats.outstanding);
+                *most = (*most).max(out);
+            }
+            continue;
+        }
+        let Some(due) = run.next_deadline() else { break };
+        clock.advance(Timestamp(due.0.saturating_sub(clock.now().0).max(1)));
+    }
+    let ended = run.running().is_empty();
+    if ended {
+        run.finish().expect("the run ends clean");
+    }
+    let file = bytes.lock().unwrap().clone();
+    Stepped { file, ended, passes, elapsed: clock.now().0, peak }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Lanes {
+    Audio,
+    VideoAudio,
+    /// Cues that stop after the first until the pictures end, as a live subtitle track.
+    VideoSparse,
+}
+
+/// What sits between each source's pool and the mux, past the mux's own hold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Between {
+    Nothing,
+    /// The source takes a quarter of its pool to make each frame.
+    Keeps,
+    /// A queue sends in batches of a quarter of the pool.
+    Queue,
+}
+
+/// Each track's sample bytes in order.
+type Samples = Vec<Vec<Vec<u8>>>;
+
+/// The feeds of `lanes` on pools of `slots`, and the samples each track must give back.
+fn lane_feeds(lanes: Lanes, slots: u32, between: Between) -> (Vec<Feed>, Samples) {
+    let quarter = slots as usize / 4;
+    let feed = |mut src: Src| {
+        // Woken by the slots that come back, so no clock step passes the mux for nothing.
+        src.poll = false;
+        let hold = if between == Between::Queue { quarter } else { 0 };
+        if between == Between::Keeps {
+            src.keep = quarter;
+        }
+        Feed { src, slots, hold }
+    };
+    let pictures = video(125);
+    let want_pictures: Vec<Vec<u8>> =
+        pictures.iter().map(|frame| length_prefixed(&frame.bytes)).collect();
+    let sound = audio(188);
+    let want_sound: Vec<Vec<u8>> = sound.iter().map(|frame| frame.bytes.clone()).collect();
+    match lanes {
+        Lanes::Audio => (vec![feed(audio_src(sound))], vec![want_sound]),
+        Lanes::VideoAudio => (
+            vec![feed(video_src(pictures)), feed(audio_src(sound))],
+            vec![want_pictures, want_sound],
+        ),
+        Lanes::VideoSparse => {
+            let done = Arc::new(AtomicBool::new(false));
+            let mut video = video_src(pictures);
+            video.done = Some(Arc::clone(&done));
+            let mut cues = text_src(vec![cue(1000, 500, "one"), cue(4800, 100, "two")]);
+            cues.stall = Some((1, done));
+            let text =
+                |line: &str| [&(line.len() as u16).to_be_bytes()[..], line.as_bytes()].concat();
+            (vec![feed(video), feed(cues)], vec![want_pictures, vec![text("one"), text("two")]])
+        }
+    }
+}
+
+fn assert_samples(at: &str, file: &[u8], mode: Mode, lanes: Lanes, want: &Samples) {
+    let (_, got) = read(file, mode == Mode::Fragmented);
+    assert_eq!(got.len(), want.len(), "{at}: tracks");
+    for (track, (samples, expected)) in got.iter().zip(want).enumerate() {
+        let samples: Vec<&Vec<u8>> = samples
+            .iter()
+            .map(|sample| &sample.0)
+            .filter(|bytes| !matches!(lanes, Lanes::VideoSparse) || track == 0 || bytes.len() > 2)
+            .collect();
+        assert_eq!(samples.len(), expected.len(), "{at}: track {track} samples");
+        for (index, (sample, bytes)) in samples.iter().zip(expected).enumerate() {
+            assert_eq!(*sample, bytes, "{at}: track {track} sample {index}");
+        }
+    }
+}
+
+/// A progressive mux holds its upstream's slots while it waits for a chunk's span, or by the lead
+/// for a sparse lane. A pool too small for that wait sent nothing more and the run hung: below 25
+/// slots at the default 500 ms chunk, and below 65 at 2 s, past the default pool. A pool held
+/// from that runs short makes the mux write what it holds at once, so every pool size ends with
+/// no timed wait, also with slots kept out of the mux's sight, and a pool the hold never makes
+/// short gives the same bytes as a large one.
+#[test]
+fn a_pool_smaller_than_the_wait_never_stalls_mp4mux() {
+    const SLOTS: [u32; 12] = [1, 2, 4, 8, 16, 24, 32, 47, 48, 64, 128, 256];
+    // The link and the source's pass, past what the mux holds.
+    const IN_FLIGHT: u64 = 8;
+    let mut runs = Vec::new();
+    for chunk_ms in [500u64, 1000, 2000] {
+        for lanes in [Lanes::Audio, Lanes::VideoAudio, Lanes::VideoSparse] {
+            runs.push((Mode::Progressive, chunk_ms, lanes));
+        }
+    }
+    runs.push((Mode::Fragmented, 500, Lanes::Audio));
+    runs.push((Mode::Fragmented, 500, Lanes::VideoSparse));
+    for (mode, chunk_ms, lanes) in runs {
+        let mux = |tracks: usize| Mp4Mux::tracks(mode, tracks).chunk_ns(chunk_ms * 1_000_000);
+        let feeds_of = |lanes, slots, between| lane_feeds(lanes, slots, between).0;
+        let want = lane_feeds(lanes, 1024, Between::Nothing).1;
+        let packets: usize = want.iter().map(Vec::len).sum();
+        let budget = 128 * packets;
+        // The stalled cues poll each ms, the sources wake on a slot's return.
+        let paced = packets as u64 * 1_000_000;
+        for downstream_first in [false, true] {
+            let reference = run_stepped(
+                feeds_of(lanes, 1024, Between::Nothing),
+                mux(want.len()),
+                budget,
+                downstream_first,
+                0,
+            );
+            let reference_peak = reference.peak.iter().copied().max().unwrap_or(0);
+            let mut same = 0;
+            for between in [Between::Nothing, Between::Keeps, Between::Queue] {
+                for slots in SLOTS {
+                    let (feeds, want) = lane_feeds(lanes, slots, between);
+                    let tracks = feeds.len();
+                    let run = run_stepped(feeds, mux(tracks), budget, downstream_first, 0);
+                    let at = format!(
+                        "{mode:?} {chunk_ms} ms, {lanes:?}, {between:?}, {slots} slots, downstream first {downstream_first}"
+                    );
+                    assert!(
+                        run.ended,
+                        "{at}: stalled after {} passes, {:?} out",
+                        run.passes, run.peak
+                    );
+                    assert!(
+                        run.elapsed <= paced,
+                        "{at}: {} ns on the clock, past {paced}",
+                        run.elapsed
+                    );
+                    let scale = chunk_ms / 500;
+                    let most = u64::from(slots).min(HELD_BUFS as u64 * scale + IN_FLIGHT);
+                    if between == Between::Nothing {
+                        assert!(
+                            run.peak.iter().all(|&out| out <= most),
+                            "{at}: {:?} out, past {most}",
+                            run.peak
+                        );
+                    }
+                    assert_samples(&at, &run.file, mode, lanes, &want);
+                    let roomy = reference_peak < u64::from(slots) - short_free(u64::from(slots));
+                    if between == Between::Nothing && roomy {
+                        assert!(run.file == reference.file, "{at}: bytes differ from a large pool");
+                        same += 1;
+                    }
+                }
+            }
+            assert!(same > 0, "{mode:?} {chunk_ms} ms, {lanes:?}: no pool above the hold");
+        }
+    }
+}
+
 /// A fragmented init waits on a lane whose first packet comes only after the other lane has sent
 /// more than its pool holds, as one demuxer feeding a video encoder and a late audio branch. What
 /// the mux holds before its init is its own, so the source runs on and the late lane arrives.
@@ -621,5 +992,61 @@ fn a_late_first_packet_never_holds_the_other_lanes_pool_before_init() {
     assert_eq!(got[1].len(), a.len(), "every audio frame");
     for (i, (g, f)) in got[1].iter().zip(&a).enumerate() {
         assert_eq!(g.0, f.bytes, "audio {i} bytes");
+    }
+}
+
+/// A sink's writes in flight hold slots of the source's pool that come back on their own, as
+/// filesink on slow storage with its 64 credits. Payloads past `COALESCE_MAX` go out on their
+/// own slots, so the writes make the pool short with the mux holding little, which once wrote
+/// one chunk a pass. The bytes stay those of a large pool.
+#[test]
+fn writes_in_flight_behind_mp4mux_leave_its_chunks_as_they_are() {
+    const PAYLOAD: usize = 5000;
+    let big = |lanes: Lanes, slots: u32| {
+        let mut feeds = lane_feeds(lanes, slots, Between::Nothing).0;
+        let mut want = Vec::new();
+        for feed in feeds.iter_mut() {
+            let video = feed.src.family == "h264/annexb";
+            let mut samples = Vec::new();
+            for frame in feed.src.frames.iter_mut() {
+                frame.bytes.resize(PAYLOAD, 0xA5);
+                samples.push(if video {
+                    length_prefixed(&frame.bytes)
+                } else {
+                    frame.bytes.clone()
+                });
+            }
+            want.push(samples);
+        }
+        (feeds, want)
+    };
+    for lanes in [Lanes::Audio, Lanes::VideoAudio] {
+        let want = big(lanes, 1024).1;
+        let budget = 128 * want.iter().map(Vec::len).sum::<usize>();
+        let mux = || Mp4Mux::tracks(Mode::Progressive, want.len());
+        for downstream_first in [false, true] {
+            let reference = run_stepped(big(lanes, 1024).0, mux(), budget, downstream_first, 0);
+            // Two lanes on 64 slots each block their sources at other times than on 1024, so
+            // their interleave differs with no early write at all.
+            let pools: &[u32] = if matches!(lanes, Lanes::Audio) { &[64, 128] } else { &[128] };
+            for &slots in pools {
+                let run = run_stepped(
+                    big(lanes, slots).0,
+                    mux(),
+                    budget,
+                    downstream_first,
+                    slots as usize,
+                );
+                let at = format!("{lanes:?}, {slots} slots, downstream first {downstream_first}");
+                assert!(run.ended, "{at}: stalled after {} passes, {:?} out", run.passes, run.peak);
+                assert!(
+                    run.peak.iter().any(|&out| out == u64::from(slots)),
+                    "{at}: never short, {:?}",
+                    run.peak
+                );
+                assert_samples(&at, &run.file, Mode::Progressive, lanes, &want);
+                assert!(run.file == reference.file, "{at}: bytes differ from a large pool");
+            }
+        }
     }
 }

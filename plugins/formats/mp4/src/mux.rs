@@ -39,6 +39,12 @@ use pf_mkv::mux_multi::{PRECONFIG_MAX_BUFS, PRECONFIG_MAX_BYTES};
 pub const FRAG_NS: u64 = 2_000_000_000;
 pub const FRAG_AUDIO_NS: u64 = 1_000_000_000;
 
+/// Free slots of a pool of `cap` at or below which the mux writes what it holds, a quarter and
+/// at least one. What it holds keeps its slots, so a pool smaller than a chunk would send no more.
+pub const fn short_free(cap: u64) -> u64 {
+    if cap / 4 > 1 { cap / 4 } else { 1 }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// One `mdat`, the `moov` at the end, the `mdat` size patched.
@@ -303,6 +309,8 @@ pub struct Mp4Mux {
     /// Holds the copies of what waits for the init, made on the first and let go at the init.
     /// Its classes serve every size below its slot.
     spill: Option<Pool>,
+    /// A pool held from runs short this pass, so the step writes as if pressed.
+    short: bool,
 }
 
 impl Mp4Mux {
@@ -345,6 +353,7 @@ impl Mp4Mux {
             cts: Vec::new(),
             sync: Vec::new(),
             spill: None,
+            short: false,
         }
     }
 
@@ -646,10 +655,14 @@ impl Mp4Mux {
         }
         if spill {
             let pool = self.spill.get_or_insert_with(|| Pool::new(SIZED_TOP << 1));
-            if let Some(mut copy) = pool.acquire_exact(mem.len()) {
-                copy.as_mut_full()[..mem.len()].copy_from_slice(mem.data());
-                copy.set_len(mem.len());
-                mem = copy;
+            match pool.acquire_exact(mem.len()) {
+                Some(mut copy) => {
+                    copy.as_mut_full()[..mem.len()].copy_from_slice(mem.data());
+                    copy.set_len(mem.len());
+                    mem = copy;
+                }
+                // Held as it came, a short pool then writes the init without the late lanes.
+                None => log!(&*ctx, Level::Warn, "spill_refused", bytes = mem.len()),
             }
         }
         let ts = lane.timescale();
@@ -699,12 +712,51 @@ impl Mp4Mux {
         lane.queue.push_back(Held { key: lane.key, pts, mem: Some(mem), sync, hint });
     }
 
+    /// Whether a pool the lanes' newest held samples came from has at most [`short_free`] slots
+    /// free while the mux holds half of it or more. What is held keeps its slots, and the element
+    /// that fills the pool may keep slots the mux never sees, so the mux lets go while some are
+    /// still free. Slots out elsewhere, a sink's writes or a tee's other branch, come back alone.
+    fn short(&self) -> bool {
+        let newest = |other: &Lane| other.queue.back()?.mem.as_ref().and_then(Memory::pool_id);
+        for (at, lane) in self.lanes.iter().enumerate() {
+            let Some(pool) = newest(lane) else { continue };
+            if self.lanes[..at].iter().any(|other| newest(other) == Some(pool)) {
+                continue;
+            }
+            // Every sample of a lane counts, a slice of a shared slot only errs toward writing.
+            let held: usize = self.lanes[at..]
+                .iter()
+                .filter(|other| newest(other) == Some(pool))
+                .map(|other| other.queue.len())
+                .sum();
+            let Some((out, cap)) =
+                lane.queue.back().and_then(|held| held.mem.as_ref()?.pool_in_use())
+            else {
+                continue;
+            };
+            if held as u64 >= cap / 2 && cap.saturating_sub(out) <= short_free(cap) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The step of a pass, written as if pressed when a held pool runs short.
+    fn step_pass(&mut self, ctx: &mut Ctx) -> Result<(), MuxError> {
+        self.short = self.short();
+        let stepped = self.step(ctx, false);
+        self.short = false;
+        stepped
+    }
+
     fn ahead(&self) -> Option<u64> {
         self.lanes.iter().filter_map(|l| l.queue.back().map(|h| h.key)).max()
     }
 
     fn pressed(&self) -> bool {
-        self.held_bufs >= HELD_BUFS * self.scale() || self.held_bytes >= HELD_BYTES * self.scale()
+        self.short
+            || self.held_bufs >= HELD_BUFS * self.scale()
+            || self.held_bytes >= HELD_BYTES * self.scale()
     }
 
     /// The key a sample must be below to go out ahead of what empty open pads may still bring.
@@ -887,10 +939,13 @@ impl Mp4Mux {
                     None => return Ok(()),
                 },
             };
-            if !self.started && !self.init_segment(ctx, at_eos) {
+            // A short pool writes the init now, a lane still without its head is dropped.
+            if !self.started && !self.init_segment(ctx, at_eos || self.short) {
                 return Ok(());
             }
             self.fragment(cut);
+            // One fragment at the clean cut gives the slots back, the rest waits as before.
+            self.short = false;
             if !at_eos && !self.drain_out(ctx) {
                 return Ok(());
             }
@@ -1253,6 +1308,7 @@ impl Element for Mp4Mux {
         }
         (self.started, self.done, self.held_bufs, self.held_bytes, self.sequence) =
             (false, false, 0, 0, 0);
+        (self.spill, self.short) = (None, false);
         self.out.clear();
         self.out_off = 0;
         self.out_fmt = ctx.out_format();
@@ -1276,7 +1332,7 @@ impl Element for Mp4Mux {
             ctx.recycle_input(batch);
         }
         if !self.done {
-            self.step(ctx, false).map_err(|e| failed(ctx, e))?;
+            self.step_pass(ctx).map_err(|error| failed(ctx, error))?;
         }
         Ok(Flow::Ok)
     }
@@ -1304,6 +1360,8 @@ impl Element for Mp4Mux {
         }
         self.out = MuxOut::new();
         self.out_off = 0;
+        // The copies still held unmap at their last release.
+        self.spill = None;
     }
 }
 

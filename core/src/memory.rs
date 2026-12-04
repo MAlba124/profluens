@@ -1788,6 +1788,13 @@ impl Memory {
         (r.pool.strong_count() > 0).then_some(PoolId(r.pool.as_ptr() as usize))
     }
 
+    /// [`Pool::in_use`] of the pool the slot belongs to, so a holder sees how short it runs.
+    /// `None` for an empty husk, a buffer of no pool or of a pool gone since.
+    pub fn pool_in_use(&self) -> Option<(u64, u64)> {
+        let inner = self.region()?.pool.upgrade()?;
+        Some(Pool { inner }.in_use())
+    }
+
     /// Whether this is the one view of its slot, so writing to it copies nothing.
     #[inline]
     pub fn is_unique(&self) -> bool {
@@ -2439,6 +2446,22 @@ mod tests {
         let _c = pool.try_acquire().expect("slot freed after drop");
         assert!(pool.try_acquire().is_none());
         drop(b);
+    }
+
+    #[test]
+    fn a_buffer_reads_the_use_of_its_pool() {
+        let pool = Pool::bounded(64, 4);
+        let first = pool.try_acquire().expect("slot 1");
+        let second = pool.try_acquire().expect("slot 2");
+        let view = first.slice(0, 0).expect("a view");
+        assert_eq!(view.pool_in_use(), Some((2, 4)), "a view reads its slot's pool");
+        drop(second);
+        assert_eq!(first.pool_in_use(), Some((1, 4)), "a return is counted at once");
+        assert_eq!(first.pool_in_use(), Some(pool.in_use()));
+        let loose = exact(16).expect("an exact buffer");
+        assert_eq!(loose.pool_in_use(), None, "a buffer of no pool");
+        drop(pool);
+        assert_eq!(first.pool_in_use(), None, "the pool is gone");
     }
 
     #[test]

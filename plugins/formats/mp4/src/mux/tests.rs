@@ -104,4 +104,69 @@ mod spill {
         assert!(mux.started, "the init is written");
         assert!(mux.spill.is_none(), "no spill pool was made");
     }
+
+    /// One sample from `upstream` on the one lane, then the step of the pass that took it.
+    fn feed(mux: &mut Mp4Mux, ctx: &mut Ctx, upstream: &Pool, bytes: &[u8], pts: u64) {
+        let mut mem = upstream.try_acquire().unwrap();
+        mem.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+        mem.set_len(bytes.len());
+        let mut buf = ctx.buffer_of(mem);
+        buf.pts = Timestamp::from_nanos(pts);
+        mux.accept(ctx, 0, buf).unwrap();
+        mux.step_pass(ctx).unwrap();
+    }
+
+    /// One progressive AAC lane, its head taken from `upstream`.
+    fn one_lane(upstream: &Pool) -> (Mp4Mux, Ctx) {
+        let (tx, _bus) = Bus::channel();
+        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
+        ctx.configure_pads(1, 1);
+        ctx.set_negotiated_sink(SinkPad(0), FixedFormat::new(FormatId(1)));
+        let mut mux = Mp4Mux::tracks(Mode::Progressive, 1);
+        mux.start(&mut ctx).unwrap();
+        (mux.lanes[0].setup, mux.lanes[0].rate, mux.lanes[0].channels) = (Setup::Aac, 48_000, 2);
+        feed(&mut mux, &mut ctx, upstream, &[0x11, 0x90], 0);
+        (mux, ctx)
+    }
+
+    /// 21 ms frames `from..to`, far short of a 500 ms chunk.
+    fn frames_upto(mux: &mut Mp4Mux, ctx: &mut Ctx, upstream: &Pool, from: u64, to: u64) {
+        for index in from..to {
+            let pts = index * 1024 * 1_000_000_000 / 48_000;
+            feed(mux, ctx, upstream, &[0x21, index as u8, 0x5A], pts);
+        }
+    }
+
+    #[test]
+    fn a_short_upstream_pool_writes_what_is_held_without_a_copy() {
+        const SLOTS: u32 = 16;
+        assert_eq!(short_free(u64::from(SLOTS)), 4);
+        assert_eq!((short_free(0), short_free(1), short_free(7), short_free(8)), (1, 1, 1, 2));
+        let upstream = Pool::bounded(4096, SLOTS);
+        let (mut mux, mut ctx) = one_lane(&upstream);
+        frames_upto(&mut mux, &mut ctx, &upstream, 0, 11);
+        assert_eq!(upstream.free_slots(), 5, "one past the short mark");
+        assert_eq!(mux.held_bufs, 11, "the chunk still waits");
+        assert!(!mux.started, "nothing written");
+        frames_upto(&mut mux, &mut ctx, &upstream, 11, 12);
+        assert_eq!(mux.held_bufs, 0, "at 4 free of 16 and 12 held the chunk is written early");
+        assert!(mux.started, "the mdat is open");
+        assert!(mux.spill.is_none(), "written as they came, no spill pool to copy into");
+    }
+
+    /// Slots out elsewhere, a sink's writes in flight, make the pool short with no stall near.
+    #[test]
+    fn a_pool_short_by_slots_the_mux_does_not_hold_waits_for_the_chunk() {
+        const SLOTS: u32 = 16;
+        let upstream = Pool::bounded(4096, SLOTS);
+        let (mut mux, mut ctx) = one_lane(&upstream);
+        let writes: Vec<Memory> = (0..6).map(|_| upstream.try_acquire().unwrap()).collect();
+        frames_upto(&mut mux, &mut ctx, &upstream, 0, 7);
+        assert_eq!(upstream.free_slots(), 3, "past the short mark");
+        assert_eq!(mux.held_bufs, 7, "7 held, under half of 16, the chunk still waits");
+        assert!(!mux.started, "nothing written");
+        frames_upto(&mut mux, &mut ctx, &upstream, 7, 8);
+        assert_eq!(mux.held_bufs, 0, "at 8 held, half of 16, the chunk is written early");
+        drop(writes);
+    }
 }

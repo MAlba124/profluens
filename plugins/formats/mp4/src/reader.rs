@@ -412,6 +412,64 @@ fn false_key(false_keys: &[SampleId], id: SampleId) -> bool {
     false_keys.binary_search(&id).is_ok()
 }
 
+/// What [`Mp4Reader::drop_false_keys`] did to the index it was given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndexDrop {
+    /// Nothing it holds changed.
+    Same,
+    /// Its entries changed in place.
+    Patched,
+    /// It is thinned and worn down, see [`Built::worn`], [`Mp4Reader::seek_index`] builds it
+    /// again.
+    Rebuild,
+}
+
+/// The lead track of the index [`Mp4Reader::seek_index`] built last, and what its false keys
+/// found since took of it.
+#[derive(Clone, Copy, Default)]
+struct Built {
+    /// Its sync samples not known false, and the entries taken of them.
+    keys: u64,
+    entries: u64,
+    /// Its false keys found since, and the entries they took out.
+    found: u64,
+    dropped: u64,
+}
+
+impl Built {
+    /// A thinned index, its entries taken of every few keys, holds none in place of an entry
+    /// taken out. It is built again once a quarter of its keys are found false, which leaves
+    /// a thinned index at most log 4/3 of the keys over a file. Else once a quarter of its
+    /// entries are, of at least 1024 false keys each time.
+    fn worn(&self) -> bool {
+        let thinned = self.keys > MAX_INDEX_ENTRIES as u64;
+        let entries = self.entries.max(MAX_INDEX_ENTRIES as u64 / 2);
+        thinned && (4 * self.found >= self.keys || 4 * self.dropped >= entries)
+    }
+}
+
+/// A false key of a track and the last sync sample before it that is none, the answer a
+/// walk back past the false key takes, see [`Tables::key_before`].
+#[derive(Clone, Copy)]
+struct Prior {
+    of: SampleId,
+    key: Option<(SampleId, Sample)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Keys and entries the seek index visited on this thread, for a test to bound.
+    static INDEX_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn index_steps(steps: u64) {
+    INDEX_STEPS.with(|count| count.set(count.get() + steps));
+}
+
+#[cfg(not(test))]
+fn index_steps(_steps: u64) {}
+
 /// Every sample of the tables in file order, see [`Tables::samples`].
 pub struct Samples<'a> {
     stbl: &'a [TrackTable],
@@ -634,18 +692,32 @@ impl Tables {
     }
 
     /// The last sync sample of `track` before sample `from`, in the tables and in the file,
-    /// that `false_keys` does not name.
+    /// that `false_keys` does not name. A walk that reaches the false key of `known` takes its
+    /// answer.
     fn key_before(
         &self,
         track: usize,
         from: SampleId,
         false_keys: &[SampleId],
+        known: Option<Prior>,
     ) -> Option<(SampleId, Sample)> {
-        self.stbl.get(track)?.keys_before(from.number()).find_map(|n| {
-            let (id, s) = self.of_track(track).at_sample(n).next()?;
-            let key = id.number() == n && id < from && s.sync() && !false_key(false_keys, id);
-            key.then_some((id, s))
-        })
+        for number in self.stbl.get(track)?.keys_before(from.number()) {
+            index_steps(1);
+            let own = self.of_track(track).at_sample(number).next();
+            let Some((id, sample)) = own else { continue };
+            if id.number() != number || id >= from || !sample.sync() {
+                continue;
+            }
+            match known.filter(|prior| prior.of == id) {
+                Some(Prior { key: Some((key, _)), .. }) if false_key(false_keys, key) => {
+                    return self.key_before(track, key, false_keys, None);
+                }
+                Some(prior) => return prior.key,
+                None if !false_key(false_keys, id) => return Some((id, sample)),
+                None => {}
+            }
+        }
+        None
     }
 
     pub fn is_fragmented(&self) -> bool {
@@ -733,28 +805,84 @@ impl Tables {
     /// per indexed fragment. An entry restarts ahead for audio pre-roll and for the sample up
     /// on a caption track `on`.
     pub fn seek_index(&self, on: &dyn Fn(usize) -> bool) -> Index {
-        self.index_without(on, &[], true)
+        self.index_without(on, &[], true).0
+    }
+
+    /// The track the seek index takes its entries from, the first video track else the first
+    /// audio track.
+    fn lead(&self) -> Option<usize> {
+        let of = |kind| self.tracks.iter().position(|track| track.kind() == kind);
+        of(TrackKind::Video).or(of(TrackKind::Audio))
+    }
+
+    /// Takes video sync sample `key`, found no random access point, out of `index`, an
+    /// [`Self::index_without`] of these tables. The lead track's entry at it leaves. Another
+    /// track's restarts that took it go back to its sync sample before, `prior` the track's
+    /// last such answer. True when the index changed.
+    fn unkey(
+        &self,
+        index: &mut Index,
+        key: SampleId,
+        false_keys: &[SampleId],
+        prior: &mut Option<Prior>,
+    ) -> bool {
+        let track = key.track();
+        let video = self.rules.get(track).is_some_and(|rule| rule.kind == TrackKind::Video);
+        let (Some(own_track), true, None) = (self.tracks.get(track), video, &self.frag) else {
+            return false;
+        };
+        let own = self.of_track(track).at_sample(key.number()).next();
+        let Some((_, sample)) = own.filter(|(id, _)| *id == key) else { return false };
+        index_steps(1);
+        let time_ns = own_track.stamp_ns(sample.pts());
+        let from = index.entries.partition_point(|entry| entry.time_ns < time_ns);
+        if self.lead() == Some(track) {
+            let at = index.entries.get(from);
+            if at.is_none_or(|entry| (entry.time_ns, entry.byte) != (time_ns, key.offset())) {
+                return false;
+            }
+            index.entries.remove(from);
+            index.complete &= !index.entries.is_empty();
+            return true;
+        }
+        let before = self.key_before(track, key, false_keys, *prior);
+        *prior = Some(Prior { of: key, key: before });
+        let Some((_, before)) = before else { return false };
+        // The restarts from the false key up to the next sync sample took it.
+        let next = Keys::new(self.table(track), track, key.offset())
+            .inspect(|_| index_steps(1))
+            .find(|(id, _)| *id > key && !false_key(false_keys, *id));
+        let until = next.map_or(u64::MAX, |(_, after)| own_track.stamp_ns(after.pts()));
+        let (byte, ns) = (before.offset(), own_track.stamp_ns(before.pts()));
+        let mut changed = false;
+        for entry in index.entries[from..].iter_mut().take_while(|entry| entry.time_ns < until) {
+            index_steps(1);
+            changed |= entry.restart > byte || entry.restart_ns > ns;
+            entry.restart = entry.restart.min(byte);
+            entry.restart_ns = entry.restart_ns.min(ns);
+        }
+        changed
     }
 
     /// [`Self::seek_index`] without the sync samples `false_keys` names, see
-    /// [`Mp4Reader::keyed`], and without captions unless `captions`.
-    // Cold path, once per open, link change and false key found.
+    /// [`Mp4Reader::keyed`], and without captions unless `captions`. With the count of the lead
+    /// track's sync samples it took its entries of.
+    // Cold path, once per open, link change and thinned index worn down.
     #[allow(clippy::disallowed_methods)]
     fn index_without(
         &self,
         on: &dyn Fn(usize) -> bool,
         false_keys: &[SampleId],
         captions: bool,
-    ) -> Index {
+    ) -> (Index, usize) {
         let longest = self.tracks.iter().map(|t| t.duration_ns).max().unwrap_or(0);
         let ns = match (longest, &self.frag) {
             (0, Some(frag)) => frag.duration_ns,
             _ => longest,
         };
         let duration = if ns > 0 { Timestamp(ns) } else { Timestamp::NONE };
-        let of = |kind| self.tracks.iter().position(|t| t.kind() == kind);
-        let Some(track) = of(TrackKind::Video).or(of(TrackKind::Audio)) else {
-            return Index { duration, ..Index::default() };
+        let Some(track) = self.lead() else {
+            return (Index { duration, ..Index::default() }, 0);
         };
         let (stream, grouped) = (Some(track as u32), self.tracks[track].kind() == TrackKind::Video);
         let (captions, uncued) = if captions { self.captions() } else { Default::default() };
@@ -776,7 +904,7 @@ impl Tables {
                     });
                 }
             }
-            return Index {
+            let index = Index {
                 complete: true,
                 entries,
                 file_len: None,
@@ -787,6 +915,7 @@ impl Tables {
                 uncued,
                 ..Index::default()
             };
+            return (index, 0);
         }
         let keys = || {
             let true_key = |(id, _): &(SampleId, Sample)| !false_key(false_keys, *id);
@@ -796,6 +925,7 @@ impl Tables {
         // them is a step of the walk's place.
         let listed = Keys::new(self.table(track), track, 0).len().filter(|_| false_keys.is_empty());
         let count = listed.unwrap_or_else(|| keys().count());
+        index_steps(listed.map_or(count as u64, |_| 0));
         let stride = count.div_ceil(MAX_INDEX_ENTRIES).max(1);
         let seeker = |(i, rule): (usize, &Rule)| {
             Seeker::new(self.table(i), i, rule.kind == TrackKind::Video, 0)
@@ -805,6 +935,7 @@ impl Tables {
         let every = listed.map(|_| Keys::new(self.table(track), track, 0).step_by(stride));
         let thinned = listed.is_none().then(|| keys().step_by(stride));
         for (_, s) in every.into_iter().flatten().chain(thinned.into_iter().flatten()) {
+            index_steps(1);
             let time_ns = self.tracks[track].stamp_ns(s.pts());
             if ascends(&entries, time_ns, s.offset()) {
                 let r = sweep.restart(time_ns, on);
@@ -816,7 +947,7 @@ impl Tables {
                 });
             }
         }
-        Index {
+        let index = Index {
             complete: !entries.is_empty(),
             entries,
             file_len: None,
@@ -826,7 +957,8 @@ impl Tables {
             captions,
             uncued,
             ..Index::default()
-        }
+        };
+        (index, count)
     }
 
     /// Every sample of every text track as a caption up until the track's next, the stream its
@@ -1046,8 +1178,11 @@ pub struct Mp4Reader {
     /// shared and stay as read.
     false_keys: Vec<SampleId>,
     landing: [Land; MAX_TRACKS],
-    /// A false key was found since [`Self::keys_changed`] last said so.
-    found: bool,
+    /// The false keys found since [`Self::drop_false_keys`] last took them.
+    found: Vec<SampleId>,
+    /// Each track's last false key its index restarts went back past, see [`Tables::unkey`].
+    priors: Vec<Option<Prior>>,
+    built: Built,
 }
 
 const SHUT: u64 = u64::MAX;
@@ -1123,6 +1258,7 @@ impl Mp4Reader {
     pub fn shared(tables: Arc<Tables>) -> Self {
         let walk = tables.frag.as_ref().map(|_| Walk::new(tables.tracks.len()));
         let cursor = Cursor::new(&tables.stbl);
+        let priors = vec![None; tables.tracks.len()];
         let mut reader = Self {
             tables,
             cursor,
@@ -1135,7 +1271,9 @@ impl Mp4Reader {
             walk,
             false_keys: Vec::new(),
             landing: [Land::Off; MAX_TRACKS],
-            found: false,
+            found: Vec::new(),
+            priors,
+            built: Built::default(),
         };
         reader.reset_stream();
         reader
@@ -1446,7 +1584,7 @@ impl Mp4Reader {
             && let Err(at) = self.false_keys.binary_search(&i)
         {
             self.false_keys.insert(at, i);
-            self.found = true;
+            self.found.push(i);
         }
         let land = self.landing.get(track).copied().unwrap_or(Land::Off);
         let step = match (land, key, false_sync) {
@@ -1474,7 +1612,7 @@ impl Mp4Reader {
         if self.walk.is_some() {
             return false;
         }
-        let Some((id, s)) = self.tables.key_before(track, from, &self.false_keys) else {
+        let Some((id, s)) = self.tables.key_before(track, from, &self.false_keys, None) else {
             return false;
         };
         let past = from.offset().saturating_add(1);
@@ -1484,15 +1622,36 @@ impl Mp4Reader {
         true
     }
 
-    /// Whether a false key was found since last asked, so the index is published again.
-    pub fn keys_changed(&mut self) -> bool {
-        std::mem::take(&mut self.found)
+    /// Takes the false keys found since last asked out of `index`, the [`Self::seek_index`]
+    /// built last, each at the cost of the entries it changes.
+    pub fn drop_false_keys(&mut self, index: &mut Index) -> IndexDrop {
+        let Self { tables, false_keys, found, priors, built, .. } = self;
+        let lead = tables.lead();
+        let mut changed = false;
+        for key in found.drain(..) {
+            let Some(prior) = priors.get_mut(key.track()) else { continue };
+            let patched = tables.unkey(index, key, false_keys, prior);
+            if lead == Some(key.track()) {
+                built.found += 1;
+                built.dropped += u64::from(patched);
+            }
+            changed |= patched;
+        }
+        match (built.worn(), changed) {
+            (true, _) => IndexDrop::Rebuild,
+            (false, true) => IndexDrop::Patched,
+            (false, false) => IndexDrop::Same,
+        }
     }
 
     /// The seek index of the tables without the false keys found so far, naming the captions
-    /// of the text tracks where `captions`.
-    pub fn seek_index(&self, on: &dyn Fn(usize) -> bool, captions: bool) -> Index {
-        self.tables.index_without(on, &self.false_keys, captions)
+    /// of the text tracks where `captions`. The false keys found are in it.
+    pub fn seek_index(&mut self, on: &dyn Fn(usize) -> bool, captions: bool) -> Index {
+        let (index, keys) = self.tables.index_without(on, &self.false_keys, captions);
+        self.found.clear();
+        let entries = index.entries.len() as u64;
+        self.built = Built { keys: keys as u64, entries, ..Built::default() };
+        index
     }
 
     pub fn next_wanted(&mut self) -> Option<(SampleId, Sample)> {
@@ -2805,6 +2964,332 @@ mod tests {
                     assert!(s.hidden() && s.sync() == sync && s.offset() == offset);
                 }
             }
+        }
+    }
+
+    /// H.264 tracks at 25 fps in chunks of four samples taken in turn, and `captions` empty
+    /// tx3g samples spread over a last track where there are any. Video track `t` lists every
+    /// `video[t].0`th sample in its stss and every `video[t].1`th is an IDR, its other sync
+    /// samples are I slices of trailing pictures.
+    // Test code.
+    #[allow(clippy::disallowed_methods)]
+    fn false_keyed_movie(frames: usize, video: &[(usize, usize)], captions: usize) -> Vec<u8> {
+        use crate::writer::{self, Entry, Handler, Table, TrackHead, TrackMoov};
+        const AVCC: [u8; 39] = [
+            0x01, 0x42, 0xC0, 0x0A, 0xFF, 0xE1, 0x00, 0x17, 0x67, 0x42, 0xC0, 0x0A, 0xD9, 0x02,
+            0x0D, 0xB0, 0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x1E, 0x0F,
+            0x12, 0x26, 0x48, 0x01, 0x00, 0x05, 0x68, 0xCB, 0x83, 0xCB, 0x20,
+        ];
+        let id = |track: usize| track as u32 + 1;
+        let mut heads: Vec<TrackHead> = (0..video.len())
+            .map(|track| writer::video_head(id(track), Entry::Avc(AVCC.to_vec()), 128, 96))
+            .collect();
+        if captions > 0 {
+            let text = writer::video_head(id(video.len()), Entry::Tx3g, 0, 0);
+            heads.push(TrackHead { handler: Handler::Text, timescale: 1000, ..text });
+        }
+        let mut tables: Vec<Table> =
+            (0..heads.len()).map(|track| Table::new(id(track)).unwrap()).collect();
+        let mut file = Vec::new();
+        writer::ftyp(&mut file, false);
+        let patch = writer::mdat_head(&mut file);
+        let (idr_nal, slice_nal) = ([0x65, 0x88, 0x84], [0x41, 0x9a, 0]);
+        for first in (0..frames).step_by(4) {
+            for (track, &(sync, idr)) in video.iter().enumerate() {
+                for frame in first..(first + 4).min(frames) {
+                    let pts = frame as i64 * 3600;
+                    let row =
+                        writer::Sample { size: 7, pts, hint: 0, sync: frame.is_multiple_of(sync) };
+                    let chunk = (frame == first).then_some(file.len() as u64);
+                    tables[track].push(id(track), row, chunk).unwrap();
+                    file.extend_from_slice(&[0, 0, 0, 3]);
+                    let nal = if frame.is_multiple_of(idr) { idr_nal } else { slice_nal };
+                    file.extend_from_slice(&nal);
+                }
+            }
+            let (from, to) =
+                (first * captions / frames, ((first + 4) * captions / frames).min(captions));
+            for caption in from..to {
+                let pts = (caption * frames * 40 / captions) as i64;
+                let row = writer::Sample { size: 2, pts, hint: 0, sync: true };
+                let chunk = (caption == from).then_some(file.len() as u64);
+                tables[video.len()].push(id(video.len()), row, chunk).unwrap();
+                file.extend_from_slice(&[0, 0]);
+            }
+        }
+        let mdat_len = file.len() as u64 - (patch as u64 - 8);
+        file[patch..patch + 8].copy_from_slice(&mdat_len.to_be_bytes());
+        let mut dts: Vec<Vec<i64>> = tables.iter().map(|table| vec![0i64; table.len()]).collect();
+        let mut moovs = Vec::new();
+        for ((head, table), dts) in heads.iter().zip(&tables).zip(dts.iter_mut()) {
+            let (pts, hints) = (&table.pts, &table.hints);
+            writer::decode_times(head.handler, head.timescale, pts, hints, None, None, dts);
+            moovs.push(writer::progressive_edit(head, table, dts, 0, 0));
+        }
+        let tracks: Vec<TrackMoov<'_>> = (0..heads.len())
+            .map(|track| TrackMoov {
+                head: &heads[track],
+                edit: moovs[track].0,
+                table: Some(&tables[track]),
+                dts: &dts[track],
+                media_duration: moovs[track].1,
+            })
+            .collect();
+        writer::moov(&mut file, &tracks, false);
+        file
+    }
+
+    /// Each false key found leaves the published index at a cost of what it changes, not a
+    /// rebuild of the index. The lead track's leaves its entry, the other video track's moves
+    /// the restarts behind it back to its sync sample before, as a rebuild would.
+    #[test]
+    fn a_false_key_found_costs_what_it_changes_in_the_index() {
+        let file = false_keyed_movie(2400, &[(8, 64), (12, 48)], 0);
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        let on = |_: usize| true;
+        let mut index = reader.seek_index(&on, false);
+        assert_eq!(index.entries.len(), 300, "every sync sample of the lead track");
+        reader.push_bytes(&file);
+        let (mut found, mut steps) = (0u64, 0u64);
+        while let Some(sample) = reader.next_sample() {
+            let id = reader.last_index();
+            let data = sample.payload.data();
+            let keyed = reader.keyed(sample.track_index, id, sample.sync, data, false);
+            let before = INDEX_STEPS.with(std::cell::Cell::get);
+            reader.drop_false_keys(&mut index);
+            steps += INDEX_STEPS.with(std::cell::Cell::get) - before;
+            if sample.sync && keyed == (Keyed::Put { key: false }) {
+                found += 1;
+                assert_eq!(index, reader.seek_index(&on, false), "as a rebuild, {found} found");
+            }
+        }
+        assert_eq!(found, 262 + 150, "the sync samples that are no IDR");
+        assert_eq!(index.entries.len(), 38, "the IDRs of the lead track");
+        // a rebuild for each walks every lead sync sample again, 138870 steps here
+        assert!(steps <= 4 * found, "{steps} steps for {found} false keys");
+        // 3 s is inside the group of the false key at 2.88 s, the IDR before is at 2.56 s and
+        // the other track's at 1.92 s
+        let key = index.keyframe(Timestamp(3_000_000_000)).unwrap();
+        assert_eq!((key.time_ns, key.restart_ns), (2_560_000_000, 1_920_000_000));
+    }
+
+    /// A lead track of more sync samples than the index holds is indexed every few. Its false
+    /// keys found leave their entries with none in their place, so the index is built again
+    /// once a quarter of its keys or entries are gone, a few times over the whole file, and
+    /// ends holding every true key as a rebuild does.
+    #[test]
+    fn a_thinned_index_is_built_again_a_few_times_and_keeps_the_true_keys() {
+        let file = false_keyed_movie(40_000, &[(1, 48)], 0);
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        let on = |_: usize| true;
+        let mut index = reader.seek_index(&on, false);
+        assert_eq!(index.entries.len(), 8000, "every fifth of the sync samples");
+        reader.push_bytes(&file);
+        let mut rebuilds = 0u32;
+        while let Some(sample) = reader.next_sample() {
+            let id = reader.last_index();
+            reader.keyed(sample.track_index, id, sample.sync, sample.payload.data(), false);
+            if reader.drop_false_keys(&mut index) == IndexDrop::Rebuild {
+                index = reader.seek_index(&on, false);
+                rebuilds += 1;
+            }
+        }
+        assert_eq!(index.entries.len(), 834, "every IDR");
+        assert_eq!(index, reader.seek_index(&on, false), "as a rebuild");
+        // a quarter of the keys gone each time from 40000 to 8192, log 4/3 of 4.9 is 5.5
+        assert_eq!(rebuilds, 6);
+    }
+
+    /// False keys found in the order that takes an entry out each time, as seeks to them would,
+    /// build the index again at most once per 1024 of them beside the log 4/3 of its keys.
+    // Test code.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn false_keys_that_are_each_an_entry_build_a_thinned_index_a_bounded_number_of_times() {
+        let (frames, gop) = (40_000usize, 48usize);
+        let file = false_keyed_movie(frames, &[(1, gop)], 0);
+        let mut read = Mp4Reader::new(&file).unwrap();
+        read.push_bytes(&file);
+        let mut samples = Vec::new();
+        while let Some(sample) = read.next_sample() {
+            samples.push((read.last_index(), sample.payload.data().to_vec()));
+        }
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        let on = |_: usize| true;
+        let mut index = reader.seek_index(&on, false);
+        let (mut rebuilds, mut found) = (0u64, 0u64);
+        let frame_of = |entry: &IndexEntry| (entry.time_ns / 40_000_000) as usize;
+        while let Some(frame) =
+            index.entries.iter().map(frame_of).find(|frame| !frame.is_multiple_of(gop))
+        {
+            let (id, data) = &samples[frame];
+            reader.keyed(0, *id, true, data, false);
+            found += 1;
+            if reader.drop_false_keys(&mut index) == IndexDrop::Rebuild {
+                index = reader.seek_index(&on, false);
+                rebuilds += 1;
+            }
+        }
+        assert_eq!(found, (frames - frames.div_ceil(gop)) as u64, "every false key");
+        assert_eq!(index, reader.seek_index(&on, false), "as a rebuild");
+        assert!(rebuilds <= 6 + found / 1024, "{rebuilds} rebuilds for {found} false keys");
+    }
+
+    /// A source that pushes the bytes it holds, `chunk` at a time.
+    struct PushSrc(Vec<u8>, usize);
+
+    /// A sink that takes what it is given and keeps none of it.
+    struct Drain;
+
+    static SRC_OFFERS: [profluens_core::format::OfferDesc; 1] =
+        [profluens_core::format::OfferDesc::any("bytes")];
+    static ANY: [profluens_core::format::OfferDesc; 1] =
+        [profluens_core::format::OfferDesc::wildcard()];
+    static SRC_PADS: [profluens_core::element::PadDesc; 1] =
+        [profluens_core::element::PadDesc { name: "src", offers: &SRC_OFFERS }];
+    static SINK_PADS: [profluens_core::element::PadDesc; 1] =
+        [profluens_core::element::PadDesc { name: "sink", offers: &ANY }];
+
+    const fn test_desc(
+        name: &'static str,
+        sinks: &'static [profluens_core::element::PadDesc],
+        srcs: &'static [profluens_core::element::PadDesc],
+        inputs: profluens_core::element::InputPolicy,
+    ) -> profluens_core::element::ElementDesc {
+        profluens_core::element::ElementDesc {
+            name,
+            sinks,
+            srcs,
+            props: &[],
+            sched: profluens_core::element::SchedHint::Active,
+            inputs,
+            latency: profluens_core::element::LatencyDesc::NONE,
+            make_default: None,
+            io: false,
+            couplings: &[],
+        }
+    }
+
+    static PUSH_DESC: profluens_core::element::ElementDesc =
+        test_desc("pushsrc", &[], &SRC_PADS, profluens_core::element::InputPolicy::None);
+    static DRAIN_DESC: profluens_core::element::ElementDesc =
+        test_desc("drain", &SINK_PADS, &[], profluens_core::element::InputPolicy::Single);
+
+    impl profluens_core::element::Element for PushSrc {
+        fn desc(&self) -> &'static profluens_core::element::ElementDesc {
+            &PUSH_DESC
+        }
+
+        fn process(
+            &mut self,
+            ctx: &mut profluens_core::ctx::Ctx,
+            _inputs: profluens_core::batch::Inputs<'_>,
+        ) -> Result<profluens_core::element::Flow, profluens_core::error::Error> {
+            if self.1 >= self.0.len() {
+                return Ok(profluens_core::element::Flow::Eos);
+            }
+            let Some(mut buf) = ctx.try_alloc() else {
+                return Ok(profluens_core::element::Flow::Ok);
+            };
+            let len = buf.memory.capacity().min(self.0.len() - self.1).min(512);
+            buf.memory.as_mut_full()[..len].copy_from_slice(&self.0[self.1..self.1 + len]);
+            buf.memory.set_len(len);
+            ctx.out(profluens_core::id::SrcPad(0)).push(buf);
+            self.1 += len;
+            Ok(profluens_core::element::Flow::Ok)
+        }
+    }
+
+    impl profluens_core::element::Element for Drain {
+        fn desc(&self) -> &'static profluens_core::element::ElementDesc {
+            &DRAIN_DESC
+        }
+
+        fn process(
+            &mut self,
+            _ctx: &mut profluens_core::ctx::Ctx,
+            mut inputs: profluens_core::batch::Inputs<'_>,
+        ) -> Result<profluens_core::element::Flow, profluens_core::error::Error> {
+            while inputs.pop().is_some() {}
+            Ok(profluens_core::element::Flow::Ok)
+        }
+    }
+
+    /// A pushed run of `captions` over 2400 frames, 262 of its sync samples false keys. The
+    /// index it published last, the entries and captions copied to publish false keys, and the
+    /// times it left them out of the published index for now.
+    fn pushed_run(captions: usize) -> (std::sync::Arc<Index>, u64, u64) {
+        use profluens_core::id::{SinkPad, SrcPad};
+        use std::sync::atomic::Ordering;
+        let file = false_keyed_movie(2400, &[(8, 64)], captions);
+        let mut pipeline = profluens_core::pipeline::Pipeline::new();
+        let src = pipeline.add(PushSrc(file.clone(), 0));
+        let demux = crate::element::Mp4Demux::new(file);
+        let (copied, deferred) =
+            (std::sync::Arc::clone(&demux.copied), std::sync::Arc::clone(&demux.deferred));
+        let demux = pipeline.add(demux);
+        pipeline.link(src.src(SrcPad(0)), demux.sink(crate::element::Mp4Demux::IN)).unwrap();
+        for pad in pipeline.preroll().unwrap().srcs {
+            let sink = pipeline.add(Drain);
+            pipeline.link(pad.element.src(pad.pad), sink.sink(SinkPad(0))).unwrap();
+        }
+        pipeline.run().unwrap();
+        let index = pipeline.index(demux).unwrap();
+        assert_eq!(index.entries.len(), 38, "the IDRs, the false keys left");
+        assert_eq!(index.captions.len(), captions);
+        (index, copied.load(Ordering::Relaxed), deferred.load(Ordering::Relaxed))
+    }
+
+    /// A pushed run whose index and captions are many publishes the false keys it found once
+    /// the samples read since pay for the copy, not each time it finds one.
+    #[test]
+    fn a_pushed_run_copies_the_index_by_the_samples_it_reads() {
+        let captions = 20_000;
+        let (_, copied, deferred) = pushed_run(captions);
+        let (read, size) = ((2400 + captions) as u64, (38 + captions) as u64);
+        // a copy for each false key found is 262 of up to 20038
+        assert!(copied <= 4 * read + size, "{copied} copied for {read} samples read");
+        assert!(deferred > 0, "the copy waited");
+    }
+
+    /// A pushed run of few captions publishes each false key it found at once, so a seek
+    /// planned next lands on the true key before it.
+    #[test]
+    fn a_pushed_run_of_a_small_index_publishes_its_false_keys_at_once() {
+        let (index, copied, deferred) = pushed_run(100);
+        assert_eq!(deferred, 0, "never left out of the published index");
+        assert!(copied > 0, "the false keys were published");
+        // 2.96 s is inside the group of the false key at 2.88 s, the IDR before is at 2.56 s
+        let key = index.keyframe(Timestamp(2_960_000_000)).unwrap();
+        assert_eq!(key.time_ns, 2_560_000_000);
+    }
+
+    /// False keys found in any order, as seeks back find them, leave the index as a rebuild
+    /// would.
+    // Test code.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn false_keys_found_out_of_order_leave_the_index_as_a_rebuild() {
+        let file = false_keyed_movie(960, &[(8, 64), (12, 48)], 0);
+        let mut read = Mp4Reader::new(&file).unwrap();
+        read.push_bytes(&file);
+        let mut syncs = Vec::new();
+        while let Some(sample) = read.next_sample() {
+            if sample.sync {
+                syncs.push((sample.track_index, read.last_index(), sample.payload.data().to_vec()));
+            }
+        }
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        let on = |_: usize| true;
+        let mut index = reader.seek_index(&on, false);
+        let mut state = 0x9e37_79b9_u32;
+        for round in 0..syncs.len() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let at = (state >> 8) as usize % syncs.len();
+            let (track, id, data) = syncs.swap_remove(at);
+            reader.keyed(track, id, true, &data, false);
+            reader.drop_false_keys(&mut index);
+            assert_eq!(index, reader.seek_index(&on, false), "as a rebuild, round {round}");
         }
     }
 }

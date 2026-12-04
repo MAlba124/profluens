@@ -24,7 +24,7 @@ use profluens_video::format::COLOR_OFFER_FIELDS;
 use crate::boxes::FourCc;
 use crate::codec::{self, Reframer};
 use crate::pull::{GAP, Plan, RUN, SMALL, State};
-use crate::reader::{Keyed, Limits, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload};
+use crate::reader::{IndexDrop, Keyed, Limits, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload};
 
 static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 
@@ -247,6 +247,16 @@ pub struct Mp4Demux {
     teller: rate::Teller,
     /// Samples dropped as malformed since start.
     dropped: u64,
+    /// Samples read since the index was published.
+    read_since: u64,
+    /// `rated` leaves out false keys the published index names.
+    stale: bool,
+    /// Entries and captions copied to publish the false keys found, for a test to bound.
+    #[cfg(test)]
+    pub(crate) copied: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Times the false keys found were left out of the published index for now.
+    #[cfg(test)]
+    pub(crate) deferred: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -262,6 +272,14 @@ fn charge_of(n: u32) -> u64 {
     let n = u64::from(n);
     if n <= 256 { n.next_power_of_two().max(64) } else { n + n / 4 }
 }
+
+/// An index of more entries and captions than this is copied to publish its false keys at
+/// most once per a quarter of their count in samples read.
+const READS_PER_COPY: u64 = 4;
+
+/// Entries and captions an index is copied at once with to publish its false keys, twice
+/// what a pulled run's entries reach.
+const PUBLISH_AT_ONCE: u64 = 2 * crate::reader::MAX_INDEX_ENTRIES as u64;
 
 fn within(n: u64) -> u32 {
     (n - n / 5).min(u64::from(u32::MAX)) as u32
@@ -308,6 +326,12 @@ impl Mp4Demux {
             pushed: false,
             teller: rate::Teller::default(),
             dropped: 0,
+            read_since: 0,
+            stale: false,
+            #[cfg(test)]
+            copied: std::sync::Arc::default(),
+            #[cfg(test)]
+            deferred: std::sync::Arc::default(),
         }
     }
 
@@ -578,6 +602,7 @@ impl Mp4Demux {
     ) -> Option<(ResolvedSample, Own)> {
         loop {
             let (mut s, own, index) = self.read_sample(ctx, pulled)?;
+            self.read_since = self.read_since.saturating_add(1);
             let Some(reader) = self.reader.as_mut() else { return Some((s, own)) };
             match reader.keyed(s.track_index, index, s.sync, s.payload.data(), back) {
                 Keyed::Put { key } => {
@@ -1099,16 +1124,43 @@ impl Mp4Demux {
         index
     }
 
-    /// A sync sample read was no random access point, the index goes without it from now on.
+    /// A sync sample read was no random access point, the index published last goes without it
+    /// from now on.
     fn keys_found(&mut self, ctx: &Ctx) {
-        if self.reader.as_mut().is_some_and(Mp4Reader::keys_changed) {
-            self.republish(ctx);
+        let (Some(reader), Some(index)) = (self.reader.as_mut(), self.rated.as_mut()) else {
+            return;
+        };
+        match reader.drop_false_keys(index) {
+            IndexDrop::Same => {}
+            IndexDrop::Patched => self.stale = true,
+            IndexDrop::Rebuild => return self.republish(ctx),
+        }
+        self.publish_stale(ctx, false);
+    }
+
+    /// Publishes `rated` where it leaves out false keys the published index names, at once
+    /// where the copy of its entries and captions is within [`PUBLISH_AT_ONCE`]. A larger one,
+    /// a pushed run's that names its captions, is published once the samples read since pay
+    /// for the copy, or `now`. Until then a seek planned on a false key found lands on the
+    /// next true key past its target, not on the one before.
+    fn publish_stale(&mut self, ctx: &Ctx, now: bool) {
+        let Some(index) = self.rated.as_ref().filter(|_| self.stale) else { return };
+        let size = (index.entries.len() + index.captions.len()) as u64;
+        let paid = self.read_since.saturating_mul(READS_PER_COPY) >= size;
+        if now || size <= PUBLISH_AT_ONCE || paid {
+            #[cfg(test)]
+            self.copied.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            ctx.publish_index(index.clone());
+            (self.stale, self.read_since) = (false, 0);
+        } else {
+            #[cfg(test)]
+            self.deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// Publishes the index again for the tracks selected now.
     fn republish(&mut self, ctx: &Ctx) {
-        let Some(reader) = self.reader.as_ref() else {
+        let Some(reader) = self.reader.as_mut() else {
             return;
         };
         let on: Vec<bool> = (0..self.pad_tracks.len()).map(|i| reader.is_on(i)).collect();
@@ -1120,6 +1172,7 @@ impl Mp4Demux {
             log!(ctx, Level::Warn, "captions_uncued", tracks = index.uncued.len());
         }
         ctx.publish_index(index);
+        (self.stale, self.read_since) = (false, 0);
     }
 
     /// A restart drops what the track parked for a full pool, it was read ahead of the restart
@@ -1208,7 +1261,7 @@ impl Element for Mp4Demux {
     }
 
     fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        let reader = match self.reader.take() {
+        let mut reader = match self.reader.take() {
             Some(reader) => reader,
             None => {
                 let r = Mp4Reader::bounded(&self.head, &[], self.limits)
@@ -1389,6 +1442,7 @@ impl Element for Mp4Demux {
         match event {
             Event::Eos => {
                 self.flush_exact(ctx);
+                self.publish_stale(ctx, true);
                 match self.dropped {
                     0 => log!(&*ctx, Level::Info, "eos", tracks = self.pad_tracks.len()),
                     n => {
@@ -1398,6 +1452,7 @@ impl Element for Mp4Demux {
             }
             Event::FlushStart => {
                 log!(&*ctx, Level::Debug, "flush", seek = ctx.seek_target().is_some());
+                self.publish_stale(ctx, true);
                 self.teller.restart();
                 self.restart(ctx, ctx.seek_target())?;
             }

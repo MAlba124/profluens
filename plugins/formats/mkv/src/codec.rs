@@ -4,6 +4,7 @@
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
 use crate::reader::Track;
+use crate::restate::Head;
 
 /// The announce family of each CodecID (RFC 9559 section 12), matching the decoders' sink offers.
 pub static CODEC_IDS: [(&str, &str); 35] = [
@@ -570,6 +571,135 @@ pub(crate) fn start_codes_in_place(block: &mut [u8]) {
     while let Some(nal_len) = nal_length_at(block, at) {
         block[at..at + 4].copy_from_slice(&START_CODE);
         at += 4 + nal_len;
+    }
+}
+
+/// Whether a unit's header is sound, its forbidden bit clear and for HEVC a temporal id, and
+/// then whether it is a sequence parameter set.
+fn unit_header(nal: &[u8], hevc: bool) -> Option<bool> {
+    let header = *nal.first().filter(|header| *header & 0x80 == 0)?;
+    match hevc {
+        true => nal.get(1).filter(|second| *second & 0x07 != 0).map(|_| (header >> 1) & 0x3F == 33),
+        false => Some(header & 0x1F == 7),
+    }
+}
+
+/// `block` read as units behind lengths of `length_size` octets, None unless they tile it
+/// exactly with sound headers, else whether one is a sequence parameter set.
+fn prefixed_units(block: &[u8], length_size: usize, hevc: bool) -> Option<bool> {
+    if !(1..=4).contains(&length_size) || block.is_empty() {
+        return None;
+    }
+    let (mut at, mut sps) = (0usize, false);
+    while at < block.len() {
+        let field = block.get(at..at + length_size)?;
+        let nal_len = field.iter().fold(0usize, |len, &octet| (len << 8) | usize::from(octet));
+        let start = at + length_size;
+        let nal = start.checked_add(nal_len).and_then(|end| block.get(start..end))?;
+        sps |= unit_header(nal, hevc)?;
+        at = start + nal_len;
+    }
+    Some(sps)
+}
+
+/// `block` read as Annex B, None unless it opens with a start code and every unit is sound,
+/// else whether one is a sequence parameter set.
+fn annex_b_units(block: &[u8], hevc: bool) -> Option<bool> {
+    if !opens_annex_b(block) {
+        return None;
+    }
+    let (mut any, mut sps) = (false, false);
+    for (begin, end) in crate::config::nals(block) {
+        sps |= unit_header(&block[begin..end], hevc)?;
+        any = true;
+    }
+    any.then_some(sps)
+}
+
+/// Whether `data` opens with an Annex B start code.
+pub(crate) fn opens_annex_b(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&START_CODE)
+}
+
+/// The NAL length size a record that does not parse still states, read where its version and
+/// reserved bits are as written and the size is one of 1, 2 or 4, else 4, what muxers write.
+pub(crate) fn stated_length_size(codec_private: &[u8], hevc: bool) -> usize {
+    let (head, at) = if hevc { (Head::Hvcc, 21) } else { (Head::Avcc, 4) };
+    match codec_private.get(at).map(|octet| octet & 0x03) {
+        Some(minus_one @ (0 | 1 | 3)) if head.leads(codec_private) => usize::from(minus_one) + 1,
+        _ => 4,
+    }
+}
+
+/// Blocks a track with no usable record drops before it is given up on, untold or no longer
+/// matching what it was told. Blocks ahead of the first parameter set do not decode anyway.
+pub(crate) const UNTOLD_MOST: u16 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NalFraming {
+    /// Not told yet, `missed` blocks dropped.
+    Untold { missed: u16 },
+    /// Units behind lengths, `missed` blocks in a row dropped that were not.
+    Prefixed { missed: u16 },
+    /// Units behind start codes, `missed` blocks in a row dropped that were not.
+    AnnexB { missed: u16 },
+    /// Given up on, every block dropped.
+    Refused,
+}
+
+/// How the blocks of an AVC or HEVC track whose record does not parse are framed. The first
+/// block that shows a sequence parameter set, which the decoder needs before any picture, read
+/// one way only tells it for the track. A block that does not match is dropped, so none
+/// leaves as other than the Annex B the track announces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unstated {
+    pub(crate) length_size: usize,
+    pub(crate) hevc: bool,
+    pub(crate) framing: NalFraming,
+}
+
+impl Unstated {
+    pub(crate) fn new(codec_private: &[u8], hevc: bool) -> Unstated {
+        let length_size = stated_length_size(codec_private, hevc);
+        Unstated { length_size, hevc, framing: NalFraming::Untold { missed: 0 } }
+    }
+
+    /// What turns `block` into Annex B, None to drop it.
+    pub(crate) fn step(&mut self, block: &[u8]) -> Option<Reframer> {
+        let prefixed = prefixed_units(block, self.length_size, self.hevc);
+        let annex_b = annex_b_units(block, self.hevc);
+        let nal = Reframer::Nal { length_size: self.length_size };
+        let (framing, reframer) = match (self.framing, prefixed, annex_b) {
+            (NalFraming::Untold { .. }, Some(true), None | Some(false))
+            | (NalFraming::Prefixed { .. }, Some(_), _) => {
+                (NalFraming::Prefixed { missed: 0 }, Some(nal))
+            }
+            (NalFraming::Untold { .. }, None | Some(false), Some(true))
+            | (NalFraming::AnnexB { .. }, _, Some(_)) => {
+                (NalFraming::AnnexB { missed: 0 }, Some(Reframer::Passthrough))
+            }
+            (NalFraming::Untold { missed }, ..) => {
+                (NalFraming::Untold { missed: missed + 1 }, None)
+            }
+            (NalFraming::Prefixed { missed }, ..) => {
+                (NalFraming::Prefixed { missed: missed + 1 }, None)
+            }
+            (NalFraming::AnnexB { missed }, ..) => {
+                (NalFraming::AnnexB { missed: missed + 1 }, None)
+            }
+            (NalFraming::Refused, ..) => (NalFraming::Refused, None),
+        };
+        self.framing = match framing {
+            NalFraming::Untold { missed }
+            | NalFraming::Prefixed { missed }
+            | NalFraming::AnnexB { missed }
+                if missed >= UNTOLD_MOST =>
+            {
+                NalFraming::Refused
+            }
+            framing => framing,
+        };
+        reframer
     }
 }
 
@@ -1183,6 +1313,105 @@ mod tests {
         want.extend_from_slice(&START_CODE);
         want.extend_from_slice(&nal);
         assert_eq!(out, want);
+    }
+
+    /// Units behind four octet lengths.
+    fn behind_lengths(units: &[&[u8]]) -> Vec<u8> {
+        let lead = |unit: &&[u8]| [&(unit.len() as u32).to_be_bytes()[..], unit].concat();
+        units.iter().flat_map(lead).collect()
+    }
+
+    /// Units behind four octet start codes.
+    fn behind_start_codes(units: &[&[u8]]) -> Vec<u8> {
+        units.iter().flat_map(|unit| [&START_CODE[..], unit].concat()).collect()
+    }
+
+    const AVC_SPS: &[u8] = &[0x67, 0x42, 0x00, 0x0A];
+    const AVC_IDR: &[u8] = &[0x65, 0x88, 0x84];
+
+    #[test]
+    fn a_track_with_no_record_is_told_its_framing_once_by_a_block_with_its_sps() {
+        let mut told = Unstated::new(&[], false);
+        let picture = behind_lengths(&[&[0x41, 0x9A]]);
+        assert_eq!(told.step(&picture), None, "no SPS, nothing told yet");
+        let key = behind_lengths(&[AVC_SPS, AVC_IDR]);
+        assert_eq!(told.step(&key), Some(Reframer::Nal { length_size: 4 }));
+        assert_eq!(told.framing, NalFraming::Prefixed { missed: 0 });
+        assert_eq!(told.step(&picture), Some(Reframer::Nal { length_size: 4 }));
+        let other = behind_start_codes(&[AVC_IDR]);
+        assert_eq!(told.step(&other), None, "Annex B on a track told otherwise is dropped");
+        // a prefixed block of a first unit of 258 octets opens 00 00 01 02, a damaged later unit
+        // must not let it pass as Annex B
+        let mut long = vec![0x41; 258];
+        long[1] = 0x9A;
+        let damaged = [behind_lengths(&[&long]), vec![0, 0, 0, 2, 0xE5, 0x00]].concat();
+        assert!(damaged.starts_with(&[0, 0, 1, 2]));
+        assert_eq!(told.step(&damaged), None);
+        assert_eq!(told.framing, NalFraming::Prefixed { missed: 2 });
+        let mut annex_b = Unstated::new(&[], false);
+        assert_eq!(annex_b.step(&damaged), None, "neither reading carries an SPS");
+        let key = behind_start_codes(&[AVC_SPS, AVC_IDR]);
+        assert_eq!(annex_b.step(&key), Some(Reframer::Passthrough));
+        assert_eq!(annex_b.step(&behind_lengths(&[AVC_IDR])), None, "lengths on Annex B dropped");
+    }
+
+    #[test]
+    fn a_block_that_reads_both_ways_tells_nothing() {
+        // HEVC TRAIL_R of 260 octets behind a 3 octet start code, which also tiles as one 4
+        // octet length of 258 with a sound header
+        let mut block = vec![0, 0, 1, 0x02, 0x01];
+        block.resize(262, 0x11);
+        assert_eq!(prefixed_units(&block, 4, true), Some(false));
+        assert_eq!(annex_b_units(&block, true), Some(false));
+        let mut told = Unstated::new(&[], true);
+        assert_eq!(told.step(&block), None);
+        assert_eq!(told.framing, NalFraming::Untold { missed: 1 });
+        // a key block led by an SEI of 300 octets opens 00 00 01 2C, one sound unit with no SPS
+        // read as Annex B, the SPS only behind lengths tells the framing
+        let mut sei = vec![0x06; 300];
+        sei[1] = 0x05;
+        let key = behind_lengths(&[&sei, AVC_SPS, &[0x68, 0xCE], AVC_IDR]);
+        assert!(key.starts_with(&[0, 0, 1, 0x2C]));
+        assert_eq!(annex_b_units(&key, false), Some(false));
+        let mut told = Unstated::new(&[], false);
+        assert_eq!(told.step(&key), Some(Reframer::Nal { length_size: 4 }));
+        assert_eq!(told.framing, NalFraming::Prefixed { missed: 0 });
+    }
+
+    #[test]
+    fn a_track_never_told_or_no_longer_matching_is_given_up_after_a_bound() {
+        let mut told = Unstated::new(&[], false);
+        let garbage = [0x80, 1, 2, 3];
+        for _ in 0..UNTOLD_MOST {
+            assert_eq!(told.step(&garbage), None);
+        }
+        assert_eq!(told.framing, NalFraming::Refused);
+        assert_eq!(told.step(&behind_lengths(&[AVC_SPS, AVC_IDR])), None, "given up for good");
+        let mut told = Unstated::new(&[], false);
+        told.step(&behind_lengths(&[AVC_SPS, AVC_IDR]));
+        for _ in 0..UNTOLD_MOST {
+            told.step(&garbage);
+        }
+        assert_eq!(told.framing, NalFraming::Refused);
+    }
+
+    #[test]
+    fn the_length_size_of_a_broken_record_is_read_only_where_it_is_recognised() {
+        assert_eq!(stated_length_size(&[], false), 4);
+        let avc = [1, 0x42, 0, 0x0A, 0xFD, 0xE1];
+        assert_eq!(stated_length_size(&avc, false), 2);
+        assert_eq!(stated_length_size(&[2, 0x42, 0, 0x0A, 0xFD, 0xE1], false), 4, "version 2");
+        assert_eq!(stated_length_size(&[1, 0x42, 0, 0x0A, 0x01, 0xE1], false), 4, "reserved");
+        assert_eq!(stated_length_size(&[1, 0x42, 0, 0x0A, 0xFE, 0xE1], false), 4, "3 octets");
+        let mut hevc = [0u8; 23];
+        hevc[0] = 1;
+        for (at, ones) in [(13, 0xF0), (15, 0xFC), (16, 0xFC), (17, 0xF8), (18, 0xF8)] {
+            hevc[at] = ones;
+        }
+        hevc[21] = 0x01;
+        assert_eq!(stated_length_size(&hevc, true), 2, "the low bits of octet 21");
+        hevc[15] = 0;
+        assert_eq!(stated_length_size(&hevc, true), 4, "reserved bits clear");
     }
 
     #[test]

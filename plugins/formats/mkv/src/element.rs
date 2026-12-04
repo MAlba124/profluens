@@ -21,7 +21,7 @@ use profluens_core::time::Timestamp;
 
 use profluens_video::rap::{NalSyntax, length_size, random_access};
 
-use crate::codec::{self, Reframer};
+use crate::codec::{self, NalFraming, Reframer, Unstated};
 use crate::config::{self, ConfigError, NalCodec, ParamSets};
 use crate::cued::{Cued, CuedFrame};
 use crate::cues::Cues;
@@ -678,6 +678,8 @@ struct PadTrack {
     kind: Kind,
     /// Its packets are timed by their TOC, so a DiscardPadding reaches the decoder.
     opus: bool,
+    /// An AVC or HEVC track whose record does not parse, its blocks' framing as told so far.
+    unstated: Option<Unstated>,
     /// `S_TEXT/WEBVTT`, its cues go in `D_WEBVTT` block form with their settings and identifier.
     webvtt: bool,
     pre_roll_ns: u64,
@@ -1643,11 +1645,11 @@ impl MkvDemux {
 
     // Cold path, once per track.
     #[allow(clippy::disallowed_methods)]
-    fn head_and_reframer(track: &Track) -> (Vec<u8>, Reframer) {
+    fn head_and_reframer(track: &Track) -> (Vec<u8>, Reframer, Option<Unstated>) {
         if track.coding.refused.is_some() {
-            return (Vec::new(), Reframer::Passthrough);
+            return (Vec::new(), Reframer::Passthrough, None);
         }
-        match track.codec_id.as_str() {
+        let (head, reframer) = match track.codec_id.as_str() {
             CODEC_A_FLAC => (track.codec_private.clone(), Reframer::Passthrough),
             "A_AAC" => (track.codec_private.clone(), Reframer::Passthrough),
             // `opusdec` needs the `OpusHead` for the pre-skip.
@@ -1668,12 +1670,21 @@ impl MkvDemux {
                 let is_hevc = track.codec_id == "V_MPEGH/ISO/HEVC";
                 match codec::nal_head_from_config(&track.codec_private, is_hevc) {
                     Ok((head, length_size)) => (head, Reframer::Nal { length_size }),
-                    // Untrusted CodecPrivate, a broken record falls back to a bare pad.
-                    Err(_) => (Vec::new(), Reframer::Passthrough),
+                    // Annex B sets as the record, the muxer took the whole track in Annex B
+                    Err(_) if codec::opens_annex_b(&track.codec_private) => {
+                        (track.codec_private.clone(), Reframer::Passthrough)
+                    }
+                    // the blocks' own framing is told by the first that reads one way only
+                    Err(_) => {
+                        let unstated = Unstated::new(&track.codec_private, is_hevc);
+                        let nal = Reframer::Nal { length_size: unstated.length_size };
+                        return (Vec::new(), nal, Some(unstated));
+                    }
                 }
             }
             _ => (Vec::new(), Reframer::Passthrough),
-        }
+        };
+        (head, reframer, None)
     }
 
     /// One right-sized buffer within the pool's byte budget. `off` unchanged means the budget is
@@ -2099,6 +2110,40 @@ impl MkvDemux {
         }
     }
 
+    /// What turns the pad's block into a frame, None to drop it. A track whose record does not
+    /// parse is told its framing by its blocks, and reported once when it is given up on.
+    fn reframer_for(&mut self, ctx: &mut Ctx, idx: usize, bytes: &Bytes) -> Option<Reframer> {
+        let pt = &mut self.pad_tracks[idx];
+        let Some(unstated) = pt.unstated.as_mut().filter(|_| !pt.stored) else {
+            return Some(pt.framer());
+        };
+        let block = match bytes {
+            Bytes::Owned(data) => &data[..],
+            Bytes::View(view, _) => view.data(),
+        };
+        let was = unstated.framing;
+        let reframer = unstated.step(block);
+        let framing = unstated.framing;
+        // told Annex B, the key check reads start codes and not lengths
+        if let (NalFraming::AnnexB { .. }, Some((syntax, _))) = (framing, pt.nal) {
+            pt.nal = Some((syntax, 0));
+        }
+        if framing == NalFraming::Refused && was != NalFraming::Refused {
+            let (element, track) = (ctx.element(), pt.track_number);
+            let error = demux_failed(ctx, DemuxError::Unframed { track });
+            ctx.post(BusMessage::Warning { element, error });
+        }
+        reframer
+    }
+
+    fn drop_unframed(&mut self, bytes: Bytes, t35: Bytes) {
+        for dropped in [bytes, t35] {
+            if let Bytes::Owned(data) = dropped {
+                self.reader.recycle(data);
+            }
+        }
+    }
+
     /// A Block that fails to reframe is dropped, since input is untrusted.
     fn emit_frame(&mut self, ctx: &mut Ctx, idx: usize, frame: Out, how: Emit) {
         let Out { track_number, pts_ns, duration_ns, keyframe, mut bytes, t35, discard_ns } = frame;
@@ -2106,7 +2151,10 @@ impl MkvDemux {
             // ahead of the frame the pad starts with, which the answer frames
             self.pad_tracks[idx].stored = self.pad_tracks[idx].takes_stored(ctx);
         }
-        let (reframer, opus) = (self.pad_tracks[idx].framer(), self.pad_tracks[idx].opus);
+        let Some(reframer) = self.reframer_for(ctx, idx, &bytes) else {
+            return self.drop_unframed(bytes, t35);
+        };
+        let opus = self.pad_tracks[idx].opus;
         let webvtt = self.pad_tracks[idx].webvtt;
         let mut side = std::mem::take(&mut self.side_buf);
         let side_len = if webvtt { 0 } else { side_records(&t35, &mut side) };
@@ -3380,7 +3428,7 @@ impl Element for MkvDemux {
                 );
                 ctx.post(BusMessage::Warning { element, error });
             }
-            let (codec_head, reframer) = Self::head_and_reframer(track);
+            let (codec_head, reframer, unstated) = Self::head_and_reframer(track);
             let nal = matches!(track.codec_id.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC");
             if nal && track.coding.refused.is_none() && codec_head.is_empty() {
                 // A broken record leaves the decoder to find parameter sets in band.
@@ -3431,9 +3479,13 @@ impl Element for MkvDemux {
                 started: false,
                 kind,
                 opus: family == "opus",
+                unstated,
                 webvtt: track.codec_id == "S_TEXT/WEBVTT",
                 pre_roll_ns: codec::lead_of(track).pre_roll,
-                nal: nal_of(track),
+                // the key check reads units as the reframer does
+                nal: nal_of(track).map(|(syntax, size)| {
+                    (syntax, unstated.map_or(size, |told| told.length_size as u8))
+                }),
                 read_to: None,
                 over: false,
                 gate: Gate::Open,

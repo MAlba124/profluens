@@ -49,7 +49,7 @@ impl Head {
 
     /// Whether an unflagged `data` opens as this head does. A record by its version and reserved
     /// bits.
-    fn leads(self, data: &[u8]) -> bool {
+    pub(crate) fn leads(self, data: &[u8]) -> bool {
         let ones = |at: usize, mask: u8| data.get(at).is_some_and(|b| b & mask == mask);
         match self {
             Head::Avcc => data.first() == Some(&1) && ones(4, 0xFC) && ones(5, 0xE0),

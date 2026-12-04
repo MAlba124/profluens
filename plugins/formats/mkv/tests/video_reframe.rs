@@ -134,6 +134,8 @@ struct Recorded {
     flags: Vec<BufferFlags>,
     /// The family of each format the pad was told.
     families: Vec<String>,
+    /// The warnings on the bus.
+    warnings: Vec<String>,
 }
 
 struct RecSink {
@@ -199,9 +201,17 @@ fn run_into(stream: Vec<u8>, chunk: usize, desc: &'static ElementDesc) -> Record
     let ap = &added[0];
     p.link(ap.element.src(ap.pad), sink.sink(RecSink::IN)).expect("pad -> sink");
     p.run().expect("run");
+    let mut warnings = Vec::new();
+    while let Some(message) = p.bus().try_recv() {
+        if let profluens_core::bus::BusMessage::Warning { error, .. } = message {
+            warnings.push(error.to_string());
+        }
+    }
     drop(p);
 
-    Arc::try_unwrap(rec).unwrap().into_inner().unwrap()
+    let mut rec = Arc::try_unwrap(rec).unwrap().into_inner().unwrap();
+    rec.warnings = warnings;
+    rec
 }
 
 fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
@@ -341,7 +351,7 @@ fn malformed_avcc_degrades_without_panic() {
     w.finalize(&mut stream);
 
     let bufs = run(stream, 500);
-    assert_eq!(bufs, vec![f0.to_vec()], "malformed record → passthrough, no panic");
+    assert!(bufs.is_empty(), "no record and no SPS in band, nothing told and nothing sent");
 }
 
 const SPS: [u8; 6] = [0x67, 0x42, 0x00, 0x0A, 0x11, 0x22];
@@ -431,9 +441,9 @@ fn every_other_consumer_takes_annex_b_as_before() {
 
 #[test]
 fn a_record_that_does_not_parse_leaves_nothing_as_stored() {
-    let stream = nal_stream(false, vec![1u8], 1);
+    let (stream, units) = in_band(false, vec![1u8], length_prefixed);
     let got = run_into(stream, 500, &STORED_DESC);
-    assert_eq!(got.buffers, [length_prefixed(&pictures(false)[0])], "passed on as before, no head");
+    assert_eq!(got.buffers, units, "reframed, no head");
     assert_eq!(told(&got), Some("h264/annexb"));
 }
 
@@ -544,4 +554,113 @@ fn a_pad_two_consumers_share_leaves_as_stored_only_while_both_name_it_first() {
     let head = second.buffers.iter().position(|b| *b == annex_b[0]).expect("its head");
     assert!(annex_b.ends_with(&second.buffers[head + 1..]), "the one that joined reads Annex B");
     assert!(second.buffers[..head].is_empty(), "and nothing as stored ahead of it");
+}
+
+/// A stream of one AVC or HEVC track of `cfg` whose first block carries the parameter sets in
+/// band, framed by `frame`, and the units of each block.
+fn in_band(hevc: bool, cfg: Vec<u8>, frame: fn(&[&[u8]]) -> Vec<u8>) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let codec_id = if hevc { "V_MPEGH/ISO/HEVC" } else { "V_MPEG4/ISO/AVC" };
+    let sets: Vec<&[u8]> = if hevc { HEVC_SETS.to_vec() } else { vec![&SPS, &PPS] };
+    let [key, delta] = pictures(hevc);
+    let blocks = [[sets, key].concat(), delta.clone(), delta];
+    let mut writer = MatroskaWriter::new(vec![TrackConfig::video(1, codec_id, cfg, 320, 240)]);
+    let mut stream = Vec::new();
+    writer.write_header(&mut stream).unwrap();
+    for (index, nals) in blocks.iter().enumerate() {
+        let at = index as u64 * 40_000_000;
+        writer.write_frame(&mut stream, 1, at, &frame(nals), index == 0).unwrap();
+    }
+    writer.finalize(&mut stream);
+    (stream, blocks.iter().map(|nals| annex_b(nals)).collect())
+}
+
+#[test]
+fn a_record_that_does_not_parse_still_sends_what_it_announces() {
+    for (hevc, family) in [(false, "h264/annexb"), (true, "h265/annexb")] {
+        let whole = record(hevc);
+        let cut = whole[..whole.len() - 2].to_vec();
+        let mut other_version = whole.clone();
+        other_version[0] = 2;
+        for (what, cfg) in [("empty", Vec::new()), ("cut", cut), ("version 2", other_version)] {
+            let (stream, units) = in_band(hevc, cfg, length_prefixed);
+            let got = run_into(stream, 500, &SINK_DESC);
+            assert_eq!(got.buffers, units, "{family} {what}: every unit after a start code");
+            assert_eq!(told(&got), Some(family), "{family} {what}");
+        }
+        // Annex B as a muxer took it in, the record and the blocks go out as they are
+        let sets: Vec<&[u8]> = if hevc { HEVC_SETS.to_vec() } else { vec![&SPS, &PPS] };
+        let (stream, units) = in_band(hevc, annex_b(&sets), annex_b);
+        let got = run_into(stream, 500, &SINK_DESC);
+        assert_eq!(got.buffers[0], annex_b(&sets), "{family} the Annex B record leads");
+        assert_eq!(got.buffers[1..], units, "{family} Annex B blocks as they are");
+        assert_eq!(told(&got), Some(family));
+    }
+}
+
+/// A one track stream of `cfg` holding `blocks` as they are, 40 ms apart, the first a key.
+fn blocks_stream(hevc: bool, cfg: Vec<u8>, blocks: &[Vec<u8>]) -> Vec<u8> {
+    let codec_id = if hevc { "V_MPEGH/ISO/HEVC" } else { "V_MPEG4/ISO/AVC" };
+    let mut writer = MatroskaWriter::new(vec![TrackConfig::video(1, codec_id, cfg, 320, 240)]);
+    let mut stream = Vec::new();
+    writer.write_header(&mut stream).unwrap();
+    for (index, block) in blocks.iter().enumerate() {
+        let at = index as u64 * 40_000_000;
+        writer.write_frame(&mut stream, 1, at, block, index == 0).unwrap();
+    }
+    writer.finalize(&mut stream);
+    stream
+}
+
+#[test]
+fn an_annex_b_record_keeps_every_block_as_it_is() {
+    // a TRAIL_R behind a 3 octet start code whose first octets also read as a length of 258
+    let mut trail = vec![0, 0, 1, 0x02, 0x01];
+    trail.resize(262, 0x11);
+    let key = annex_b(&[&[0x26, 0x01, 0xAF]]);
+    let blocks = [key, trail];
+    let got = run_into(blocks_stream(true, annex_b(&HEVC_SETS), &blocks), 500, &SINK_DESC);
+    assert_eq!(got.buffers, [&[annex_b(&HEVC_SETS)][..], &blocks].concat());
+    assert_eq!(told(&got), Some("h265/annexb"));
+}
+
+#[test]
+fn a_track_told_its_framing_drops_blocks_of_another() {
+    let key = length_prefixed(&[&SPS, &PPS, &[0x65, 0xAA, 0xBB]]);
+    // a prefixed block whose first unit of 258 octets opens 00 00 01 02, then a damaged unit
+    let mut long = vec![0x41; 258];
+    long[1] = 0x9A;
+    let damaged = [length_prefixed(&[&long]), vec![0, 0, 0, 2, 0xE5, 0x00]].concat();
+    let other = annex_b(&[&[0x41, 0xDD]]);
+    let delta = length_prefixed(&[&[0x41, 0xEE]]);
+    let blocks = [key, damaged, other, delta];
+    let got = run_into(blocks_stream(false, Vec::new(), &blocks), 500, &SINK_DESC);
+    let want = [annex_b(&[&SPS, &PPS, &[0x65, 0xAA, 0xBB]]), annex_b(&[&[0x41, 0xEE]])];
+    assert_eq!(got.buffers, want, "the damaged and the Annex B block dropped, not passed");
+    assert_eq!(told(&got), Some("h264/annexb"));
+}
+
+#[test]
+fn a_track_never_told_its_framing_is_reported_once() {
+    // two octet lengths and no record, which read as neither framing at four
+    let two = |nal: &[u8]| [&(nal.len() as u16).to_be_bytes()[..], nal].concat();
+    let block = [two(&SPS), two(&PPS), two(&[0x65, 0xAA])].concat();
+    let blocks = vec![block; 300];
+    let got = run_into(blocks_stream(false, Vec::new(), &blocks), 4096, &SINK_DESC);
+    assert!(got.buffers.is_empty(), "nothing sent mislabelled");
+    let about = |warning: &&String| warning.contains("no configuration record");
+    assert_eq!(got.warnings.iter().filter(about).count(), 1, "{:?}", got.warnings);
+    assert_eq!(got.warnings.len(), 1, "and no warning a block: {:?}", got.warnings);
+}
+
+#[test]
+fn a_key_block_led_by_a_long_sei_plays_from_the_first_block() {
+    // 300 octets of SEI open the block 00 00 01 2C, which also reads as one Annex B unit
+    let mut sei = vec![0x06; 300];
+    sei[1] = 0x05;
+    let key = length_prefixed(&[&sei, &SPS, &PPS, &[0x65, 0xAA, 0xBB]]);
+    let delta = length_prefixed(&[&[0x41, 0xEE]]);
+    let got = run_into(blocks_stream(false, Vec::new(), &[key, delta]), 500, &SINK_DESC);
+    let want = [annex_b(&[&sei, &SPS, &PPS, &[0x65, 0xAA, 0xBB]]), annex_b(&[&[0x41, 0xEE]])];
+    assert_eq!(got.buffers, want, "the key block plays, the SPS behind lengths tells");
+    assert_eq!(told(&got), Some("h264/annexb"));
 }

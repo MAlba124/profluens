@@ -39,6 +39,11 @@ pub enum DemuxError {
         codec: Box<str>,
         why: Refusal,
     },
+    /// An AVC or HEVC track whose record does not parse and whose blocks are told neither length
+    /// prefixed nor Annex B, or stop reading as the framing they were told by. Its blocks drop.
+    Unframed {
+        track: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,6 +225,11 @@ impl fmt::Display for DemuxError {
             DemuxError::TrackRefused { track, codec, why } => {
                 write!(f, "track {track} ({codec}) is {why} and cannot be read")
             }
+            DemuxError::Unframed { track } => write!(
+                f,
+                "track {track} has no configuration record and its blocks read as no one framing, \
+                 they are dropped"
+            ),
         }
     }
 }

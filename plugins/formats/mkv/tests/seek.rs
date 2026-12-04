@@ -307,6 +307,40 @@ fn seek_to_keyframe_cluster_resyncs_and_regates() {
 }
 
 #[test]
+fn an_avc_track_whose_record_does_not_parse_stays_annex_b_past_a_seek() {
+    // each key picture carries its SPS in band, as a track with no record has to
+    let sps: &[u8] = &[0x67, 0x42, 0x00, 0x0A];
+    let lead = |nal: &[u8]| [&(nal.len() as u32).to_be_bytes()[..], nal].concat();
+    let unit = |nal: &[u8]| match nal[0] {
+        0x65 => [lead(sps), lead(nal)].concat(),
+        _ => lead(nal),
+    };
+    let annex_b = |nal: &[u8]| [&[0, 0, 0, 1][..], sps, &[0, 0, 0, 1], nal].concat();
+    let pictures: [(u64, bool, &[u8]); 4] = [
+        (0, true, &[0x65, 1, 1]),
+        (40_000_000, true, &[0x65, 2, 2]),
+        (60_000_000, false, &[0x41, 3]),
+        (80_000_000, true, &[0x65, 4, 4, 4]),
+    ];
+    let track = TrackConfig::video(1, "V_MPEG4/ISO/AVC", Vec::new(), 320, 240);
+    let mut writer = MatroskaWriter::new(vec![track]);
+    writer.enable_cues();
+    let mut stream = Vec::new();
+    writer.write_header(&mut stream).unwrap();
+    for (at, key, nal) in pictures {
+        writer.write_frame(&mut stream, 1, at, &unit(nal), key).unwrap();
+    }
+    writer.finalize(&mut stream);
+    let index = seek_index(&stream);
+    let (seek_time, seek_byte) = index[2];
+    assert_eq!(seek_time, 80_000_000);
+    let rec = run_seek(stream, 64, index[1].1 as usize, seek_byte as usize);
+    assert!(rec.bufs.iter().all(|buf| buf.0.starts_with(&[0, 0, 0, 1])), "{:?}", rec.bufs);
+    let after = rec.bufs.iter().rev().find(|buf| buf.1 == Some(80_000_000)).expect("80 ms");
+    assert_eq!(after.0, annex_b(pictures[3].2), "reframed past the seek");
+}
+
+#[test]
 fn seek_gate_drops_leading_delta_until_keyframe() {
     // Frame 2 is a delta past the 16-bit tick window, so it opens a cluster with a delta first.
     let stream = build_cued_video(&[

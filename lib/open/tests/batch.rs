@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pf_open::{BatchError, Caps, OpenAt, OpenBatch, Opened, Want};
-use profluens_core::fetch::{FileError, drive_file};
+use profluens_core::fetch::{FileError, drive_file, drive_slice};
 use profluens_core::id::ElementId;
 use profluens_core::io::{Completion, Handle, IoError, IoResult, Op, Reactor, Submission};
 
@@ -145,11 +145,18 @@ fn a_batch_opens_each_file_as_a_lone_open_does() {
     }
 }
 
+/// More reads than a batch of every fixture makes, many times over.
+const MAX_READS: usize = 1 << 20;
+
 /// Files in memory, each read cut to `chunk` bytes and every turn's completions handed back
 /// last first, so short reads and reordering are both exercised. `lag` empty turns go by before
 /// each delivery, a busy seeking disk.
 struct Scrambled {
     files: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The length each file's open reports, its own unless a test states another.
+    told: Vec<u64>,
+    /// Reads answered, past [`MAX_READS`] a file is read forever.
+    reads: usize,
     chunk: usize,
     lag: u32,
     waited: u32,
@@ -160,7 +167,18 @@ struct Scrambled {
 
 impl Scrambled {
     fn new(files: Vec<(Vec<u8>, Vec<u8>)>, chunk: usize, lag: u32) -> Scrambled {
-        Scrambled { files, chunk, lag, waited: 0, done: Vec::new(), opens: 0, closes: 0 }
+        let told = files.iter().map(|(_, bytes)| bytes.len() as u64).collect();
+        Scrambled {
+            files,
+            told,
+            reads: 0,
+            chunk,
+            lag,
+            waited: 0,
+            done: Vec::new(),
+            opens: 0,
+            closes: 0,
+        }
     }
 }
 
@@ -174,13 +192,15 @@ impl Reactor for Scrambled {
                     match self.files.iter().position(|(name, _)| name == path.of(names)) {
                         Some(index) => IoResult::File {
                             handle: Handle::new(index as u32, 0),
-                            len: self.files[index].1.len() as u64,
+                            len: self.told[index],
                             in_order: false,
                         },
                         None => IoResult::Err(IoError::NotFound),
                     }
                 }
                 Op::Read { handle, offset, at, len } => {
+                    self.reads += 1;
+                    assert!(self.reads <= MAX_READS, "a file read forever");
                     let bytes = &self.files[handle.slot() as usize].1;
                     let memory = &mut buf.as_mut().unwrap().memory;
                     let from = (offset as usize).min(bytes.len());
@@ -248,6 +268,52 @@ fn short_reads_and_reordered_completions_open_the_same() {
             "every opened file closed, the missing one not"
         );
     }
+}
+
+/// Files cut short of the length their opens report, as files truncated after their stat, end
+/// as opens told their real length do, one refused and one opened, within the patience. The
+/// other files open as alone.
+#[test]
+fn files_shorter_than_their_stated_length_end_and_the_rest_open() {
+    let paths = inputs();
+    let mut expect = sequential(&paths, Want::ALL, Caps::default());
+    let mut reactor = Scrambled::new(in_memory(&paths), 1000, 0);
+    // a transport stream whose streams' heads are cut off, a Matroska file cut inside its head
+    let cuts = [
+        ("plugins/formats/ts/tests/fixtures/h264_aac.ts", 6000),
+        ("fixtures/out/chapters.mkv", 100),
+    ];
+    let mut alone = Vec::new();
+    for (name, cut) in cuts {
+        let path = root().join(name);
+        let input = paths.iter().position(|p| *p == path).unwrap();
+        let file = reactor.files.iter().position(|f| f.0 == path.as_os_str().as_encoded_bytes());
+        let bytes = &mut reactor.files[file.unwrap()].1;
+        assert!(bytes.len() > 4 * cut, "{name}");
+        bytes.truncate(cut);
+        let mut machine = OpenAt::new(cut as u64, Want::ALL, Caps::default());
+        expect[input] = match drive_slice(&mut machine, bytes) {
+            Ok(opened) => seen(&opened),
+            Err(error) => Seen::Refused(error.to_string()),
+        };
+        alone.push(input);
+    }
+    assert!(matches!(expect[alone[0]], Seen::Opened(_)), "{:?}", expect[alone[0]]);
+    assert!(matches!(expect[alone[1]], Seen::Refused(_)), "{:?}", expect[alone[1]]);
+    let mut batch = OpenBatch::new(7, Want::ALL, Caps::default());
+    batch.set_patience(Duration::from_millis(200));
+    let mut got: Vec<Option<Seen>> = (0..paths.len()).map(|_| None).collect();
+    batch.run(&mut reactor, &paths, |input, result, _| {
+        let seen = match result {
+            Ok(opened) => seen(&opened),
+            Err(BatchError::Fetch(error)) => Seen::Refused(error.to_string()),
+            Err(BatchError::Open(IoError::NotFound)) => Seen::Missing,
+            Err(error) => panic!("{}: {error}", paths[input].display()),
+        };
+        assert!(got[input].replace(seen).is_none(), "{} emitted twice", paths[input].display());
+    });
+    let got: Vec<Seen> = got.into_iter().map(|seen| seen.expect("every path emitted")).collect();
+    assert_same(&paths, &expect, &got, "cut short of the stated length");
 }
 
 /// A reactor that never completes fails every file in flight as stalled, and each is emitted once.

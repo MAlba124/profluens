@@ -148,15 +148,18 @@ impl OpenAt {
             let next = match &mut self.stage {
                 Stage::Start => self.start(),
                 Stage::Window => {
+                    self.short_ends(0, self.window.len());
                     self.window.truncate(self.got);
                     self.sniff()
                 }
                 Stage::Grow { from } => {
                     let from = *from;
+                    self.short_ends(from as u64, self.window.len() - from);
                     self.window.truncate(from + self.got);
                     self.grown(from)
                 }
                 Stage::Tail => {
+                    self.short_ends(self.tail_at, self.tail.len());
                     self.tail.truncate(self.got);
                     match self.kind {
                         Kind::Ogg => self.ogg_done(),
@@ -240,6 +243,14 @@ impl OpenAt {
             if next.is_some() {
                 return Ok(next);
             }
+        }
+    }
+
+    /// A read of `asked` bytes from `at` that came back short is the file's end, the length
+    /// stated past it was stale or wrong and nothing past it is asked again.
+    fn short_ends(&mut self, at: u64, asked: usize) {
+        if self.got < asked {
+            self.len = self.len.min(at.saturating_add(self.got as u64));
         }
     }
 
@@ -880,6 +891,8 @@ impl Fetch for OpenAt {
                     self.stage = Stage::Done;
                     return Err(e);
                 }
+                // past the end, a short read found it or the length stated it
+                Ok(Some(need)) if need.at >= self.len => self.filled(0),
                 Ok(Some(need)) if self.serve(need) => {}
                 Ok(Some(need)) => return Ok(Step::Need(need)),
                 Ok(None) => return Ok(Step::Done(self.opened())),

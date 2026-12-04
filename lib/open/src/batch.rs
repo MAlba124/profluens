@@ -392,7 +392,8 @@ impl OpenBatch {
         }
     }
 
-    /// Processes one completion, returning `true` only when it advanced an active slot.
+    /// Processes one completion, returning `true` only when it advanced an active slot, bytes
+    /// read or the file done.
     fn complete<E>(&mut self, idx: usize, completion: Completion, emit: &mut E) -> bool
     where
         E: FnMut(usize, Result<Opened, BatchError>, Reads),
@@ -439,6 +440,8 @@ impl OpenBatch {
                 slot.reads.needs += 1;
                 slot.reads.bytes += landed as u64;
                 self.pump(idx, emit);
+                // an empty read that asks another is no progress, a file read past its end stalls
+                return landed > 0 || self.slots[idx].phase == Phase::Idle;
             }
             (Phase::Reading { need, .. }, IoResult::Err(error)) => {
                 self.finish(idx, Err(BatchError::Read { need, error }), emit)

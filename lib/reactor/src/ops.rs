@@ -72,6 +72,13 @@ impl OsReactor {
         if let (Op::Read { offset, at, len, .. }, Tag::File) = (kind, tag) {
             return self.start_file_read(idx, on, fd, offset, at, len);
         }
+        // Nothing left to write skips the kernel, whose 0 would read as a full disk.
+        if let (Op::Write { .. }, Tag::File) = (kind, tag)
+            && let Some(pending) = self.ops[idx as usize].as_ref()
+            && pending.buf.as_ref().is_some_and(|buf| buf.memory.len() <= pending.progress)
+        {
+            return Started::Done(IoResult::Ok(pending.progress));
+        }
         if let (Op::Write { offset, .. }, Tag::File) = (kind, tag)
             && self.q.backend() != Backend::Uring
         {

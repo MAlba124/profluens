@@ -788,6 +788,45 @@ fn short_readiness_write_keeps_slot_lane_against_overlapping_write() {
 }
 
 #[cfg(target_os = "linux")]
+fn filled(pool: &Pool, bytes: &[u8]) -> Buffer {
+    let mut buf = bare(pool);
+    buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+    buf.memory.set_len(bytes.len());
+    buf
+}
+
+/// An empty write is a write of nothing, not a full disk, and the file keeps taking writes after.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_empty_write_completes_with_nothing_written() {
+    for &want in BACKENDS {
+        let fixture =
+            test_dir().join(format!("pf-reactor-empty-write-{want:?}-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&fixture);
+        let pool = Pool::new(64);
+        let mut reactor = OsReactor::on(want).expect("the backend");
+        let mut seen = Vec::new();
+        let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Create);
+        one(&mut reactor, 2, Op::Write { handle, offset: 0 }, Some(filled(&pool, b"abcd")));
+        assert_eq!(wait(&mut reactor, &mut seen, 2).result, IoResult::Ok(4), "{want:?}");
+        for (op_id, offset) in [(3, 2), (4, 4), (5, 64)] {
+            one(&mut reactor, op_id, Op::Write { handle, offset }, Some(bare(&pool)));
+            let done = wait(&mut reactor, &mut seen, op_id);
+            assert_eq!(done.result, IoResult::Ok(0), "{want:?}: empty write at {offset}");
+            let back = done.buf.expect("the empty buffer rides back");
+            assert!(back.memory.data().is_empty(), "{want:?}");
+        }
+        assert_eq!(std::fs::read(&fixture).expect("read back"), b"abcd", "{want:?}");
+        one(&mut reactor, 6, Op::Write { handle, offset: 4 }, Some(filled(&pool, b"ef")));
+        assert_eq!(wait(&mut reactor, &mut seen, 6).result, IoResult::Ok(2), "{want:?}");
+        one(&mut reactor, 7, Op::Close { handle }, None);
+        assert_eq!(wait(&mut reactor, &mut seen, 7).result, IoResult::Ok(0), "{want:?}");
+        assert_eq!(std::fs::read(&fixture).expect("read back"), b"abcdef", "{want:?}");
+        let _ = std::fs::remove_file(&fixture);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn socket_links(r: &OsReactor, in_flight: bool) -> Vec<(i32, std::path::PathBuf)> {
     use std::os::fd::AsRawFd;
     r.slots

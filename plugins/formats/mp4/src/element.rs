@@ -894,7 +894,11 @@ impl Mp4Demux {
             s.size() <= most && (in_order || as_is)
         };
         let gap = if in_order { GAP } else { 0 };
-        while ctx.asks_left(Self::IN) > 0 && self.plan.held < bytes && self.plan.ranges < ranges {
+        while ctx.asks_left(Self::IN) > 0
+            && self.plan.held < bytes
+            && self.plan.ranges < ranges
+            && !self.plan.full()
+        {
             let Some(first) = reader.next_wanted() else {
                 // a landing may go back for an earlier sample while one is planned
                 let held = reader.is_landing() && !self.plan.items.is_empty();
@@ -960,12 +964,17 @@ impl Mp4Demux {
                 });
             }
         }
-        if !self.drain(ctx) {
-            ctx.hold_end();
-            return Ok(Flow::Ok);
+        // A full plan of samples that read nothing waits on no range, so it drains here
+        loop {
+            if !self.drain(ctx) {
+                ctx.hold_end();
+                return Ok(Flow::Ok);
+            }
+            self.plan_ranges(ctx);
+            if !self.plan.front_ready() {
+                return Ok(Flow::Ok);
+            }
         }
-        self.plan_ranges(ctx);
-        Ok(Flow::Ok)
     }
 
     fn unplan_all(&mut self) {

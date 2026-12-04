@@ -191,6 +191,90 @@ fn samples_read_in_shared_ranges_or_alone_come_out_as_pushed() {
     assert!(u64::from(asks) >= pictures, "{asks} ranges at once, {pictures} pictures");
 }
 
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+fn full(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    boxed(kind, &[&[0u8; 4], body].concat())
+}
+
+fn be32(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// One track of raw samples a millisecond apart, every one in a single chunk behind the `moov`.
+fn raw_movie(samples: &[Vec<u8>]) -> Vec<u8> {
+    let n = samples.len() as u32;
+    let moov = |offset: u32| {
+        let mut tkhd = vec![0u8; 8];
+        tkhd.extend(be32(&[1, 0, 0]));
+        tkhd.extend([0u8; 60]);
+        let mut hdlr = vec![0u8; 4];
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend([0u8; 13]);
+        let stsd = [be32(&[1]), boxed(b"raw ", &[0u8; 8])].concat();
+        let stsz = [be32(&[0, n]), samples.iter().flat_map(|s| be32(&[s.len() as u32])).collect()];
+        let stbl = [
+            full(b"stsd", &stsd),
+            full(b"stts", &be32(&[1, n, 1])),
+            full(b"stsz", &stsz.concat()),
+            full(b"stsc", &be32(&[1, 1, n, 1])),
+            full(b"stco", &be32(&[1, offset])),
+        ]
+        .concat();
+        let mut mdhd = vec![0u8; 8];
+        mdhd.extend(be32(&[1000, n, 0]));
+        let mdia =
+            [full(b"mdhd", &mdhd), full(b"hdlr", &hdlr), boxed(b"minf", &boxed(b"stbl", &stbl))]
+                .concat();
+        let trak = boxed(b"trak", &[full(b"tkhd", &tkhd), boxed(b"mdia", &mdia)].concat());
+        let mut mvhd = vec![0u8; 8];
+        mvhd.extend(be32(&[1000, n]));
+        mvhd.extend([0u8; 80]);
+        boxed(b"moov", &[full(b"mvhd", &mvhd), trak].concat())
+    };
+    let ftyp = boxed(b"ftyp", b"isom\0\0\0\0isom");
+    let head_len = (ftyp.len() + moov(0).len()) as u32;
+    [ftyp, moov(head_len + 8), boxed(b"mdat", &samples.concat())].concat()
+}
+
+/// Runs of samples of no bytes and of one byte, each longer than a plan holds at once, are
+/// walked in full and in order. Those of no bytes put nothing out, the samples between them
+/// come out at their own times as pushed.
+#[test]
+fn long_runs_of_samples_of_few_or_no_bytes_come_out_whole_and_in_order() {
+    const RUN_LEN: usize = 40_000;
+    let mut samples = Vec::new();
+    for k in 0..4u8 {
+        samples.extend(std::iter::repeat_n(Vec::new(), RUN_LEN));
+        samples.push(vec![k; 100 + usize::from(k)]);
+    }
+    samples.extend((0..RUN_LEN).map(|n| vec![(n % 251) as u8]));
+    let want: Vec<(Option<u64>, Vec<u8>)> = samples
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(n, s)| (Some(n as u64 * 1_000_000), s.clone()))
+        .collect();
+    let file = Arc::new(raw_movie(&samples));
+    let times = |out: &[Out]| -> Vec<(Option<u64>, Vec<u8>)> {
+        out.iter().map(|(pts, _, data)| (*pts, data.clone())).collect()
+    };
+    for remux in [false, true] {
+        let (pushed, _) = pads(&file, Read::Pushed, remux);
+        assert_eq!(pushed.len(), 1);
+        assert!(times(&pushed[0]) == want, "pushed, remux {remux}");
+        for read in [Read::InOrder, Read::AtOnce] {
+            let (pulled, _) = pads(&file, read, remux);
+            assert!(pulled == pushed, "remux {remux} in order {}", read == Read::InOrder);
+        }
+    }
+}
+
 /// A remux puts its samples out as views of their ranges, long from the first whatever the
 /// source, so few buffers hold many samples.
 #[test]

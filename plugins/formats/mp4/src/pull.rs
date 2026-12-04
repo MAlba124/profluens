@@ -23,6 +23,9 @@ const RAMP: u64 = 64;
 /// The most bytes between two samples of a range a source reads in order, a track that is off
 /// stored there. Reading them costs less than a read of its own.
 pub(crate) const GAP: u32 = 64 << 10;
+/// The most samples planned at once. One of few or no bytes charges its range next to nothing,
+/// so the bytes held do not bound their count.
+pub(crate) const PLANNED: usize = 16 << 10;
 
 pub(crate) enum State {
     Waiting,
@@ -62,14 +65,22 @@ impl Plan {
         first
     }
 
+    /// Whether [`PLANNED`] samples are planned.
+    pub(crate) fn full(&self) -> bool {
+        self.items.len() >= PLANNED
+    }
+
     /// The most a range read in order and copied out of reads now, see [`RAMP`].
     pub(crate) fn run(&self) -> u32 {
         (self.asked / RAMP).min(u64::from(RUN)) as u32
     }
 
     /// Plans `first` and the samples behind it that share its range, each `small`, no more than
-    /// `gap` past the one before and the range within `room`. Gives the range's length and the
-    /// sample taken from `next` that did not join, for the walk to go back to.
+    /// `gap` past the one before and the range within `room`, while the plan is not [`full`].
+    /// Gives the range's length and the sample taken from `next` that did not join, for the
+    /// walk to go back to.
+    ///
+    /// [`full`]: Self::full
     pub(crate) fn join(
         &mut self,
         (index, first): (SampleId, Sample),
@@ -83,7 +94,9 @@ impl Plan {
         if !small(&first) {
             return (len, None);
         }
-        while let Some((i, s)) = next() {
+        while !self.full()
+            && let Some((i, s)) = next()
+        {
             let past = s.offset().checked_sub(first.offset() + u64::from(len));
             let at = match past {
                 Some(past) if past <= u64::from(gap) && small(&s) => u64::from(len) + past,
@@ -153,8 +166,13 @@ impl Plan {
         Ok(())
     }
 
+    /// Whether the first sample planned waits for no range.
+    pub(crate) fn front_ready(&self) -> bool {
+        self.items.front().is_some_and(|p| !matches!(p.state, State::Waiting))
+    }
+
     pub(crate) fn pop_ready(&mut self) -> Option<Planned> {
-        if self.items.front().is_none_or(|p| matches!(p.state, State::Waiting)) {
+        if !self.front_ready() {
             return None;
         }
         let p = self.items.pop_front()?;
@@ -320,6 +338,32 @@ mod tests {
         assert_eq!((plan.held, plan.ranges), (0, 0), "a range never asked is never let go");
         assert_eq!(std::iter::from_fn(|| plan.pop_ready()).count(), 8);
         assert_eq!((plan.held, plan.ranges), (0, 0));
+    }
+
+    #[test]
+    fn a_full_plan_joins_no_more_and_takes_nothing_more_from_the_walk() {
+        // a walk of its own length, so a plan without a bound takes some 6 MiB and stops
+        const WALK: u32 = 1 << 16;
+        assert!(PLANNED < WALK as usize);
+        for size in [0, 1] {
+            let mut plan = Plan::default();
+            let at = |n: u32| 10 + u64::from(n * size);
+            let (mut taken, mut walk) = (0, (1..WALK).map(|n| (id(n), sample(at(n), size))));
+            let first = (id(0), sample(10, size));
+            let (len, past) = plan.join(
+                first,
+                (RUN, GAP),
+                |_| true,
+                || {
+                    taken += 1;
+                    walk.next()
+                },
+            );
+            assert_eq!((len, past), (PLANNED as u32 * size, None), "size {size}");
+            assert_eq!((plan.items.len(), taken), (PLANNED, PLANNED - 1), "size {size}");
+            plan.asked(len);
+            assert!(plan.full(), "size {size}");
+        }
     }
 
     #[test]

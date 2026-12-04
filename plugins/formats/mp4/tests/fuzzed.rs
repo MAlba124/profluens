@@ -206,3 +206,24 @@ fn pulled_samples_of_no_bytes_hold_no_range() {
         play(&hex("01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"), &file).expect("the run ends");
     assert_eq!(ran.buffers, 2, "the codec head and the sample");
 }
+
+/// Samples of no bytes charge no range and of one byte next to none, so only a count bounds how
+/// many are planned. A plan entry is some 90 bytes, 2^18 of them 23 MiB and more. Bounded the
+/// heap holds the file and its head a few times over and the 8 MiB of ranges a plan may hold.
+#[test]
+fn a_pulled_plan_of_samples_of_few_or_no_bytes_holds_a_bounded_count() {
+    const SAMPLES: usize = 1 << 18;
+    for size in [0, 1] {
+        let samples = vec![vec![7u8; size]; SAMPLES];
+        let (_, file) = one_chunk_movie(&boxed(b"raw ", &[0u8; 8]), &samples);
+        // pulled with the largest demuxer pool, resolved then passthrough
+        for control in ["19", "1f"] {
+            let control = hex(&format!("{control} 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"));
+            let ran = play(&control, &file).expect("the run ends");
+            assert_eq!(ran.buffers, (SAMPLES * size) as u64, "size {size} control {control:?}");
+            let limit =
+                4 * file.len() + (profluens_core::memory::IO_DEPTH_BYTES as usize) + (4 << 20);
+            assert!(ran.grew < limit, "size {size}: the heap grew {} past {limit}", ran.grew);
+        }
+    }
+}

@@ -27,6 +27,7 @@ use crate::cued::{Cued, CuedFrame};
 use crate::cues::Cues;
 use crate::error::{DemuxError, MkvError, MuxError};
 use crate::extras::{Extras, MkvExtras, parse_attachments, parse_chapters};
+use crate::false_keys::{FalseCues, near};
 use crate::index::{CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of, placed, up_at};
 use crate::parsed::Parsed;
 use crate::pull::{Need, Plan, Planned, Room, Span, State, Step, Walk, Window};
@@ -745,6 +746,22 @@ enum Gate {
     },
 }
 
+/// The cues a seek walks back past false keyframes of the key track before the video gate takes
+/// the container's flag, as ffmpeg trusts it. A false key with a random access point read this
+/// many cues before it leaves the index.
+pub const MAX_KEY_BACKS: usize = 2;
+
+/// What became of a false keyframe of the key track.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FalseKey {
+    /// Went out as a delta, the video gate open or not at its point.
+    Delta,
+    /// Would have opened the video gate, held for the walk to go back.
+    Held,
+    /// Opened the video gate on the container's flag, the steps back spent.
+    Taken,
+}
+
 /// Pictures are stamped out of order by less than this.
 const RESUME_SLACK: u64 = 10_000_000_000;
 
@@ -962,6 +979,8 @@ struct Seek {
     source_len: Option<u64>,
     duration: Timestamp,
     due: bool,
+    /// The key track's cues judged false keyframes, left out of the index.
+    false_cues: FalseCues,
     reserve: Option<u64>,
     /// The read under way is of a SeekHead past the header, to find the Cues in.
     hop: bool,
@@ -1054,8 +1073,12 @@ pub struct MkvDemux {
     key_bytes: u32,
     hold: Hold,
     /// A keyframe of the key track the container flagged and its NAL types deny, at this stamp,
-    /// and whether it would have opened the video gate.
-    false_key: Option<(u64, bool)>,
+    /// and what became of it.
+    false_key: Option<(u64, FalseKey)>,
+    /// The newest random access point of the key track read since the last restart.
+    rap_read: Option<u64>,
+    /// The cues walked back past false keyframes since the last seek, see [`MAX_KEY_BACKS`].
+    key_backs: usize,
     /// The newest stamp read of any linked picture or sound track since the last restart, and
     /// the restart's time, where a track with nothing read yet is taken to stand.
     read_to: u64,
@@ -1215,6 +1238,7 @@ impl MkvDemux {
                 source_len: None,
                 duration: Timestamp::NONE,
                 due: false,
+                false_cues: FalseCues::default(),
                 reserve: None,
                 hop: false,
             },
@@ -1230,6 +1254,8 @@ impl MkvDemux {
             key_bytes: 0,
             hold: Hold::Off,
             false_key: None,
+            rap_read: None,
+            key_backs: 0,
             read_to: 0,
             restart_ns: 0,
         }
@@ -1430,12 +1456,28 @@ impl MkvDemux {
         of.sets[0].1.clone()
     }
 
+    /// The entries of the Cues less the key track's cues judged false keyframes.
+    fn true_entries(&mut self, ctx: &Ctx) -> Vec<IndexEntry> {
+        let mut entries = self.cued_entries(ctx);
+        let seek = &mut self.seek;
+        seek.false_cues.told();
+        let Some(key) = seek.of_cues.key.filter(|&key| seek.false_cues.any(key)) else {
+            return entries;
+        };
+        if let Some(view) = seek.cues.track(key) {
+            let times = view.times();
+            let first = |time: u64| times.partition_point(|&t| t < time);
+            entries.retain(|e| !seek.false_cues.is_marked(key, first(e.time_ns)));
+        }
+        entries
+    }
+
     // Cold path, at the head and every few dozen keyframes.
     #[allow(clippy::disallowed_methods)]
     fn publish(&mut self, ctx: &Ctx) {
         self.seek.due = false;
         let (entries, unread, complete, key) = match self.seek.cues.is_empty() {
-            false => (self.cued_entries(ctx), Vec::new(), self.seek.whole, self.seek.of_cues.key),
+            false => (self.true_entries(ctx), Vec::new(), self.seek.whole, self.seek.of_cues.key),
             true => {
                 let (entries, unread) = self.seek.grown.publish();
                 (entries, unread, false, self.seek.grown.key)
@@ -1549,6 +1591,7 @@ impl MkvDemux {
         log!(&*ctx, Level::Info, "cues", positions = cues.len(), whole = whole);
         self.seek.reserve = Some(at);
         (self.seek.cues, self.seek.whole) = (std::sync::Arc::new(cues), whole);
+        self.seek.false_cues.clear();
         self.cues_changed(ctx);
         self.reader.mark(None);
         self.publish(ctx);
@@ -1953,19 +1996,26 @@ impl MkvDemux {
             let pt = &mut self.pad_tracks[idx];
             if let Some(rap) = pt.nal.and_then(|(s, n)| random_access(s, n, frame.data())) {
                 let opens = matches!(pt.gate, Gate::Keyframe { from } if frame.pts_ns.saturating_add(tick) >= from);
-                if frame.keyframe
-                    && !rap
-                    && Some(number) == self.key_track
-                    && frame.pts_ns != PTS_NONE
-                {
-                    self.false_key = Some((frame.pts_ns, opens));
-                    if opens {
+                let key = Some(number) == self.key_track && frame.pts_ns != PTS_NONE;
+                if key && rap {
+                    self.rap_read = Some(frame.pts_ns);
+                }
+                let mut taken = false;
+                if frame.keyframe && !rap && key {
+                    let verdict = match (opens, self.key_backs < MAX_KEY_BACKS) {
+                        (true, true) => FalseKey::Held,
+                        (true, false) => FalseKey::Taken,
+                        (false, _) => FalseKey::Delta,
+                    };
+                    self.false_key = Some((frame.pts_ns, verdict));
+                    if verdict == FalseKey::Held {
                         // Judged once the walk went back, nothing of it went out.
                         Self::recycle(&mut self.reader, frame);
                         return None;
                     }
+                    taken = verdict == FalseKey::Taken;
                 }
-                frame.keyframe = rap;
+                frame.keyframe = rap || taken;
             }
             let held = (pt.held.first().map(|h| h.pts_ns), pt.held.len());
             match pass(&mut pt.gate, pt.kind, (frame.pts_ns, frame.keyframe), held, tick) {
@@ -2235,45 +2285,75 @@ impl MkvDemux {
         ended
     }
 
-    /// Drops a false keyframe from the index. One that would have opened the video gate walks
-    /// back to the entry before it when `back`, so the decode starts at a random access point.
-    /// False when there was none.
+    /// Drops a false keyframe from the index. One held back from the video gate walks back to
+    /// the entry before it when `back`, so the decode starts at a random access point. Past
+    /// [`MAX_KEY_BACKS`] the gate takes the next one on the container's flag. False when there
+    /// was none.
     fn judged(&mut self, ctx: &Ctx, back: bool) -> bool {
-        let Some((pts, opened)) = self.false_key.take() else { return false };
+        let Some((pts, verdict)) = self.false_key.take() else { return false };
         let (key, tick) = (self.key_track, self.tick(back));
-        let near = |t: u64| t.abs_diff(pts) <= tick;
+        let held = back && verdict == FalseKey::Held && ctx.pulls(Self::IN);
         let before = match self.seek.cues.is_empty() {
-            false => {
-                let dropped = key
-                    .and_then(|k| self.seek.cues.track(k))
-                    .is_some_and(|v| v.times().iter().any(|&t| near(t)));
-                if let Some(k) = key.filter(|_| dropped) {
-                    self.seek.cues = std::sync::Arc::new(self.seek.cues.without(k, &near));
-                    self.cues_changed(ctx);
-                }
-                let prior = key.and_then(|k| self.seek.cues.track(k)).and_then(|v| {
-                    let i = v.times().partition_point(|&t| t < pts).checked_sub(1)?;
-                    Some((v.clusters()[i], v.times()[i]))
-                });
-                dropped.then_some(prior)
-            }
+            false => self.false_cue(key, pts, tick, held),
             true => {
                 let grown = &mut self.seek.grown;
-                let dropped = grown.drop_near(near);
+                let dropped = grown.drop_near(|t: u64| t.abs_diff(pts) <= tick);
                 let prior = grown.entries.iter().rev().find(|e| e.time_ns < pts);
-                dropped.then(|| prior.map(|e| (e.byte, e.time_ns)))
+                let before = dropped.then(|| prior.map(|e| (e.byte, e.time_ns)));
+                if dropped {
+                    self.publish(ctx);
+                }
+                before
             }
         };
-        log!(ctx, Level::Warn, "false_key", pts = pts, indexed = before.is_some());
-        if before.is_some() {
+        let taken = verdict == FalseKey::Taken;
+        log!(ctx, Level::Warn, "false_key", pts = pts, indexed = before.is_some(), taken = taken);
+        if self.seek.false_cues.due() {
             self.publish(ctx);
         }
-        if let Some(prior) = before.filter(|_| back && opened && ctx.pulls(Self::IN)) {
+        // one held with no walk back counts too, pushed or without Cues it is dropped
+        if verdict == FalseKey::Held {
+            self.key_backs = self.key_backs.saturating_add(1);
+        }
+        if let Some(prior) = before.filter(|_| held) {
+            // the file start read again takes the same keyframe, so it spends the steps
+            if prior.is_none() {
+                self.key_backs = MAX_KEY_BACKS;
+            }
             let (byte, at) = prior.unwrap_or((self.seek.parsed.first_cluster, 0));
-            log!(ctx, Level::Debug, "key_back", at = byte, pts = at);
+            log!(ctx, Level::Debug, "key_back", at = byte, pts = at, backs = self.key_backs);
             self.step_back(byte, at);
         }
         true
+    }
+
+    /// The last cue of the key track not judged false before the false keyframe at `pts` when it
+    /// is `held` for a walk back, none when no cue is there. The cue leaves the index when a
+    /// random access point was read within [`MAX_KEY_BACKS`] cues before it, so a walk back from
+    /// it finds one.
+    fn false_cue(
+        &mut self,
+        key: Option<u64>,
+        pts: u64,
+        tick: u64,
+        held: bool,
+    ) -> Option<Option<(u64, u64)>> {
+        let (seek, track) = (&mut self.seek, key?);
+        let view = seek.cues.track(track)?;
+        let times = view.times();
+        let cued = near(times, pts, tick);
+        if cued.is_empty() {
+            return None;
+        }
+        let within = times[cued.start.saturating_sub(MAX_KEY_BACKS)].saturating_sub(tick);
+        if self.rap_read.is_some_and(|read| read >= within) {
+            seek.false_cues.mark(track, times.len(), cued.clone());
+        }
+        if !held {
+            return Some(None);
+        }
+        let prior = seek.false_cues.prior(track, cued.start);
+        Some(prior.map(|at| (view.clusters()[at], times[at])))
     }
 
     /// The walk restarts at `byte`, an earlier keyframe's at `at`, as after a seek there. Video
@@ -2284,7 +2364,7 @@ impl MkvDemux {
         (pull.win, pull.stash) = (None, None);
         pull.walk.restart(byte, byte != 0 && byte != self.seek.segment_data_start);
         self.seek.grown.jump(false);
-        self.walk_from = byte;
+        (self.walk_from, self.rap_read) = (byte, None);
         while let Some(frame) = self.front.pop_front() {
             Self::recycle(&mut self.reader, frame);
         }
@@ -2335,6 +2415,8 @@ impl MkvDemux {
         }
         let (pulled, point) = (ctx.pulls(Self::IN), Self::point(ctx));
         self.up = None;
+        // nothing more is read to walk back to, a false key opens the gate
+        self.key_backs = MAX_KEY_BACKS;
         self.emit_all(ctx, pulled, point);
         // A track that ended at or before its line ends with its last block held.
         for pt in &mut self.pad_tracks {
@@ -2346,6 +2428,10 @@ impl MkvDemux {
             if let Some(cue) = self.pad_tracks[idx].cue.take() {
                 self.emit_frame(ctx, idx, cue, Emit::Exact);
             }
+        }
+        // the false keys judged since the last publish
+        if self.seek.false_cues.untold() {
+            self.publish(ctx);
         }
     }
 
@@ -2399,7 +2485,7 @@ impl MkvDemux {
             };
         }
         self.video_from = ctx.seek_target().and_then(|target| target.at.nanos());
-        self.read_to = 0;
+        (self.read_to, self.rap_read, self.key_backs) = (0, None, 0);
         self.restart_ns = self.video_from.or(point).unwrap_or(0);
     }
 
@@ -2436,7 +2522,7 @@ impl MkvDemux {
                 }
                 pt.read_to = None;
             }
-            self.read_to = 0;
+            (self.read_to, self.rap_read, self.key_backs) = (0, None, 0);
             self.restart_ns = restart.and_then(|t| t.at.nanos()).unwrap_or(0);
         }
         let pt = &mut self.pad_tracks[idx];
@@ -2597,6 +2683,7 @@ impl MkvDemux {
         self.walk_from = byte;
         self.up = self.up_from(from.to_byte);
         (self.read_to, self.restart_ns) = (0, from.at.nanos().unwrap_or(0));
+        (self.rap_read, self.key_backs) = (None, 0);
         self.pad_tracks.iter_mut().for_each(|pt| pt.read_to = None);
         let resync = self.mid_segment(byte);
         self.seek.grown.jump(!resync);
@@ -3387,6 +3474,7 @@ impl Element for MkvDemux {
         (self.cued, self.cued_off, self.cued_from, self.walk_from) = (None, false, 0, 0);
         self.up = None;
         (self.read_to, self.restart_ns, self.false_key) = (0, 0, None);
+        (self.rap_read, self.key_backs) = (None, 0);
         self.lost = 0;
         if !self.seek.cues.is_empty() {
             self.publish(ctx);
@@ -3606,6 +3694,35 @@ mod tests {
             MuxError::VideoSizeMissing,
             "PixelWidth 0 is no Matroska, H.264 needs the caps to say"
         );
+    }
+
+    /// An uncued IDR before each cued false key marks every cue. A false key that goes out as a
+    /// delta finds no prior cue, so the marked run is never scanned per key.
+    #[test]
+    fn false_keys_in_play_scan_no_marks_and_a_walk_back_scans_once() {
+        const CUES: u64 = 4096;
+        let mut demux = MkvDemux::with_parsed(std::sync::Arc::new(Parsed::default()));
+        let cue = |n: u64| crate::reader::Cue {
+            time_ns: n * 200 * MS,
+            track: 1,
+            byte: n * 4096,
+            duration_ns: None,
+            relative: None,
+        };
+        let cues: Vec<crate::reader::Cue> = (0..CUES).map(cue).collect();
+        demux.seek.cues = std::sync::Arc::new(Cues::of(&cues));
+        for n in 0..CUES {
+            demux.rap_read = Some(n * 200 * MS);
+            assert_eq!(demux.false_cue(Some(1), n * 200 * MS, MS, false), Some(None));
+        }
+        assert_eq!(demux.seek.false_cues.visited, 0, "no scan in play");
+        assert!((0..CUES as usize).all(|at| demux.seek.false_cues.is_marked(1, at)));
+        let back = demux.false_cue(Some(1), CUES * 200 * MS, MS, true);
+        assert_eq!(back, None, "not cued");
+        demux.rap_read = None;
+        let back = demux.false_cue(Some(1), (CUES - 1) * 200 * MS, MS, true);
+        assert_eq!(back, Some(None), "every cue before marked");
+        assert!(demux.seek.false_cues.visited <= CUES / 64, "{}", demux.seek.false_cues.visited);
     }
 
     #[test]

@@ -169,6 +169,8 @@ struct Ran {
     index: Option<Arc<Index>>,
     /// Every group ran to its end.
     ended: bool,
+    /// The times the demuxer published its index.
+    published: usize,
 }
 
 impl Ran {
@@ -217,16 +219,18 @@ fn play(
     play_seeks(file, link, &seeks)
 }
 
-/// The demuxer's pool as `(slot, slots, bytes)`, and the passes the source holds an ask at most,
-/// drawn by `seed`.
+/// The demuxer's pool as `(slot, slots, bytes)`, the passes the source holds an ask at most,
+/// drawn by `seed`, and the passes the run may take.
 #[derive(Clone, Copy, Debug)]
 struct Setup {
     pool: (usize, u32, u64),
     delay: u8,
     seed: u64,
+    passes: u64,
 }
 
-const ROOMY: Setup = Setup { pool: (128 << 10, 1024, 64 << 20), delay: 0, seed: 0 };
+const ROOMY: Setup =
+    Setup { pool: (128 << 10, 1024, 64 << 20), delay: 0, seed: 0, passes: 20_000_000 };
 
 /// [`play`] with a seek for each condition in turn.
 fn play_seeks(
@@ -262,8 +266,20 @@ fn play_set(
     let mut run = p.step(Arc::clone(&shared)).unwrap();
     let control = p.control();
     let mut next = 0;
+    let mut published = 0;
+    // drained each pass, a full bus folds index publishes into one
+    let mut drain_bus = |p: &Pipeline| {
+        while let Some(m) = p.bus().try_recv() {
+            match m {
+                BusMessage::Error { error, .. } => panic!("an error on the bus, {error}"),
+                BusMessage::IndexPublished { .. } => published += 1,
+                _ => {}
+            }
+        }
+    };
     for passes in 0u64.. {
-        assert!(passes < 20_000_000, "the run did not end");
+        assert!(passes < set.passes, "the run did not end");
+        drain_bus(&p);
         if let Some((to, mode, when)) = seeks.get(next)
             && when(&out.lock().unwrap())
         {
@@ -284,14 +300,10 @@ fn play_set(
     let ended = (0..run.groups()).all(|g| run.outcome(g) == Some(Outcome::Exit));
     let _ = run.finish();
     let index = p.index(demux);
-    while let Some(m) = p.bus().try_recv() {
-        if let BusMessage::Error { error, .. } = m {
-            panic!("an error on the bus, {error}");
-        }
-    }
+    drain_bus(&p);
     drop(p);
     let seen = Arc::try_unwrap(out).unwrap().into_inner().unwrap();
-    Ran { seen, index, ended }
+    Ran { seen, index, ended, published }
 }
 
 /// A film by its name, none when ffmpeg could not make it.
@@ -452,6 +464,112 @@ fn a_grown_index_takes_random_access_points_by_their_nal_types() {
     let times: Vec<u64> = index.entries.iter().map(|e| e.time_ns).collect();
     assert!(!times.contains(&trail), "no false keyframe in {times:?}");
     assert!(times.contains(&(3 * S)) && times.contains(&(5 * S)), "the CRAs in {times:?}");
+}
+
+/// Pictures 40 ms apart, a flagged and cued key each `per` of them, `rap` of the key's count
+/// saying whether it is an IDR or a non-IDR I slice with no recovery point SEI.
+fn avc_keyed(keys: u64, per: u64, rap: &dyn Fn(u64) -> bool) -> Vec<u8> {
+    const AVCC: [u8; 21] = [
+        1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 5, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 1, 0, 5, 0x68, 0xCB,
+        0x83, 0xCB, 0x20,
+    ];
+    let mut w =
+        MatroskaWriter::new(vec![TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 96, 64)]);
+    w.enable_cues();
+    let mut out = Vec::new();
+    w.write_header(&mut out).unwrap();
+    // 2 KB pictures, a lead read holds a dozen cues and not the file
+    let unit = |header: u8| {
+        let mut unit = vec![0, 0, 0x07, 0xD0, header];
+        unit.resize(2004, 0x5A);
+        unit
+    };
+    for n in 0..keys * per {
+        let key = n % per == 0;
+        let header = if key && rap(n / per) { 0x65 } else { 0x41 };
+        w.write_frame(&mut out, 1, n * 40 * MS, &unit(header), key).unwrap();
+    }
+    w.finalize(&mut out);
+    sized(out)
+}
+
+/// Each false key between IDRs judged once, the index told of them a logarithmic number of
+/// times. Each used to rebuild the Cues and the entries and publish them.
+#[test]
+fn false_keys_between_idrs_publish_the_index_a_bounded_number_of_times() {
+    let (keys, per) = (400, 5);
+    let file = avc_keyed(keys, per, &|k| k % 2 == 0);
+    let ran = play(&file, &|_| true, None, &|_| false);
+    let out = ran.after_flush(0);
+    let time = |k: u64| k * per * 40 * MS;
+    let key = |t: u64| out.iter().find(|f| f.0 == t).map(|f| f.1);
+    assert_eq!(key(time(1)), Some(false), "a false key as a delta");
+    assert_eq!(key(time(2)), Some(true));
+    assert!(ran.published <= 16, "published {} times for {} false keys", ran.published, keys / 2);
+    let index = ran.index.expect("an index");
+    let times: Vec<u64> = index.entries.iter().map(|e| e.time_ns).collect();
+    assert_eq!(times, (0..keys).step_by(2).map(time).collect::<Vec<_>>(), "only the IDRs");
+}
+
+/// Where the source was asked to read after the last flush.
+fn asks_after_flush(ran: &Ran) -> Vec<u64> {
+    let from = ran.seen.iter().rposition(|(p, s)| *p == SOURCE && *s == Seen::Flush);
+    ran.seen[from.map_or(0, |i| i + 1)..]
+        .iter()
+        .filter_map(|(_, s)| match s {
+            Seen::Ask { offset, .. } => Some(*offset),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`play`] with an accurate seek to `target` once a picture went out, in few enough passes
+/// that a walk back to the file start per cue fails fast.
+fn play_capped(file: &[u8], target: u64) -> Ran {
+    let playing: &When = &|s| s.iter().any(|(p, s)| *p == 0 && matches!(s, Seen::Frame { .. }));
+    let seek = [(Timestamp(target), SeekMode::Accurate, playing)];
+    play_set(file, &|_| true, &seek, Setup { passes: 100_000, ..ROOMY })
+}
+
+/// Every key a non-IDR I slice without a recovery point, as a broadcast capture remuxed. The
+/// seek walks back a bounded number of cues, then opens the video on the container's flag, as
+/// ffmpeg does. It used to walk back a cue at a time to the file start and never open.
+#[test]
+fn a_seek_where_every_cued_key_is_false_opens_the_video_within_the_steps_back() {
+    let (keys, per) = (100, 5);
+    let file = avc_keyed(keys, per, &|_| false);
+    let cues = parsed(&file).cues;
+    let v = cues.track(1).expect("cued");
+    assert_eq!(v.len() as u64, keys);
+    let target = v.times()[80] + 100 * MS;
+    let ran = play_capped(&file, target);
+    let out = ran.after_flush(0);
+    let back = 80 - pf_mkv::element::MAX_KEY_BACKS;
+    let first = *out.first().expect("the video opened");
+    assert!(first.1, "opens on a flagged key");
+    assert!((v.times()[back]..=v.times()[80]).contains(&first.0), "opened at {}", first.0);
+    let lowest = asks_after_flush(&ran).into_iter().min().expect("read again");
+    assert!(lowest >= v.clusters()[back], "read from {lowest}, cue {}", v.clusters()[back]);
+    assert!(out.last().is_some_and(|f| f.0 >= time_of_last(keys, per)), "played to the end");
+}
+
+fn time_of_last(keys: u64, per: u64) -> u64 {
+    (keys * per - 1) * 40 * MS
+}
+
+/// An IDR every third key, a fresh seek past two false ones still walks back to it.
+#[test]
+fn a_seek_past_false_keys_walks_back_to_the_idr_within_the_steps_back() {
+    let (keys, per) = (100, 5);
+    let file = avc_keyed(keys, per, &|k| k % 3 == 0);
+    let cues = parsed(&file).cues;
+    let v = cues.track(1).expect("cued");
+    let target = v.times()[80] + 100 * MS;
+    let ran = play_capped(&file, target);
+    let out = ran.after_flush(0);
+    assert_eq!(out.first(), Some(&(v.times()[78], true)), "the IDR two cues back first");
+    let at = |t: u64| out.iter().find(|f| f.0 == t).map(|f| f.1);
+    assert_eq!((at(v.times()[79]), at(v.times()[80])), (Some(false), Some(false)));
 }
 
 /// 10 s of pictures, a keyframe each 2 s, beside 120 s of sound.
@@ -618,7 +736,7 @@ const TIGHT: (usize, u32, u64) = (4096, 6, 128 << 10);
 #[test]
 fn a_walk_stopped_for_room_its_frames_hold_drains_them_and_reads_on() {
     let file = paced(2, 6_000);
-    let ran = play_set(&file, &|_| true, &[], Setup { pool: TIGHT, delay: 0, seed: 0 });
+    let ran = play_set(&file, &|_| true, &[], Setup { pool: TIGHT, ..ROOMY });
     assert!(ran.ended, "the run ended");
     assert_eq!(ran.after_flush(0).len(), 50, "every picture");
     assert_eq!(ran.after_flush(1).len(), 100, "every packet");
@@ -631,7 +749,7 @@ fn a_walk_stopped_for_room_its_frames_hold_drains_them_and_reads_on() {
 fn the_walks_reads_leave_the_pool_room_for_its_frames_copies() {
     let file = paced(4, 2_000);
     for seed in [1, 3] {
-        let ran = play_set(&file, &|n| n == 0, &[], Setup { pool: TIGHT, delay: 7, seed });
+        let ran = play_set(&file, &|n| n == 0, &[], Setup { pool: TIGHT, delay: 7, seed, ..ROOMY });
         assert!(ran.ended, "seed {seed}, the run ended");
         assert_eq!(ran.after_flush(0).len(), 100, "seed {seed}, every picture");
     }
@@ -643,7 +761,7 @@ const RIG: [(usize, u32, u64); 4] =
 
 /// Plays `file` with every pad linked in each of the rig's pools, asserting the run ended.
 fn play_rig(file: &[u8]) -> Vec<((usize, u32, u64), Ran)> {
-    let ran = |pool| (pool, play_set(file, &|_| true, &[], Setup { pool, delay: 0, seed: 0 }));
+    let ran = |pool| (pool, play_set(file, &|_| true, &[], Setup { pool, ..ROOMY }));
     let runs: Vec<_> = RIG.into_iter().map(ran).collect();
     runs.iter().for_each(|(pool, ran)| assert!(ran.ended, "{pool:?}, the run ended"));
     runs

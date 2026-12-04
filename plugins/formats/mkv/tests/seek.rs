@@ -136,8 +136,12 @@ impl Element for SeekSrc {
     }
 }
 
-static SINK_OFFERS: [OfferDesc; 3] =
-    [OfferDesc::any("vp8"), OfferDesc::any("flac"), OfferDesc::any("bytes")];
+static SINK_OFFERS: [OfferDesc; 4] = [
+    OfferDesc::any("vp8"),
+    OfferDesc::any("flac"),
+    OfferDesc::any("h264/annexb"),
+    OfferDesc::any("bytes"),
+];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &SINK_OFFERS }];
 static SINK_DESC: ElementDesc = ElementDesc {
     name: "recsink",
@@ -623,4 +627,50 @@ fn the_frames_of_a_lace_are_held_and_handed_on_together() {
     let at = |n: u8, frame: u8| (frame == 0).then_some(u64::from(n) * 80);
     let lace = |n: u8| (0..4u8).map(move |frame| (vec![n, frame], at(n, frame)));
     assert_eq!(behind, lace(1).chain(lace(2)).collect::<Vec<_>>());
+}
+
+/// 2 KB pictures 40 ms apart, a flagged and cued key each 5, an IDR where `rap` says, else a
+/// non-IDR I slice with no recovery point SEI.
+fn avc_keyed(keys: u64, rap: &dyn Fn(u64) -> bool) -> Vec<u8> {
+    const AVCC: [u8; 21] = [
+        1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 5, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 1, 0, 5, 0x68, 0xCB,
+        0x83, 0xCB, 0x20,
+    ];
+    let mut w =
+        MatroskaWriter::new(vec![TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 96, 64)]);
+    w.enable_cues();
+    let mut out = Vec::new();
+    w.write_header(&mut out).unwrap();
+    for n in 0..keys * 5 {
+        let key = n % 5 == 0;
+        let mut unit = vec![0, 0, 0x07, 0xD0, if key && rap(n / 5) { 0x65 } else { 0x41 }];
+        unit.resize(2004, 0x5A);
+        w.write_frame(&mut out, 1, n * 40_000_000, &unit, key).unwrap();
+    }
+    w.finalize(&mut out);
+    out
+}
+
+/// The pictures after the last flush as `(pts, keyframe)`, the codec head left out.
+fn after_flush(rec: &Recorded) -> Vec<(u64, bool)> {
+    let from = rec.flushes.last().copied().unwrap_or(0);
+    rec.bufs[from..].iter().filter(|b| b.0.len() > 2000).filter_map(|b| Some((b.1?, b.2))).collect()
+}
+
+/// Pushed bytes cannot be walked back. A false key held from the gate counts toward the steps
+/// back, so an all-false stream opens on the third, and a lone false key still waits for the
+/// IDR after it.
+#[test]
+fn a_pushed_seek_opens_the_video_past_the_false_keys_it_held() {
+    let stream = avc_keyed(20, &|_| false);
+    let index = seek_index(&stream);
+    let rec = run_seek(stream, 4096, index[2].1 as usize, index[10].1 as usize);
+    let out = after_flush(&rec);
+    assert_eq!(out.first(), Some(&(index[12].0, true)), "two held, the third opens");
+
+    let stream = avc_keyed(20, &|k| k != 10);
+    let index = seek_index(&stream);
+    let rec = run_seek(stream, 4096, index[2].1 as usize, index[10].1 as usize);
+    let out = after_flush(&rec);
+    assert_eq!(out.first(), Some(&(index[11].0, true)), "the IDR after the false key");
 }

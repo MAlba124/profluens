@@ -121,16 +121,6 @@ impl<'a> TrackView<'a> {
         let v = *self;
         (0..v.len()).map(move |i| v.cue(i))
     }
-
-    fn raw(&self, i: usize) -> Raw {
-        Raw {
-            time_ns: self.times[i],
-            track: self.track,
-            byte: self.clusters[i],
-            ticks: self.ticks(i),
-            relative: self.relative(i),
-        }
-    }
 }
 
 impl Cues {
@@ -149,16 +139,6 @@ impl Cues {
             for c in cues {
                 let (time_ns, track, byte) = (c.time_ns, c.track, c.byte);
                 f(Raw { time_ns, track, byte, ticks: c.duration_ns, relative: c.relative });
-            }
-        })
-    }
-
-    /// These without the cues of `track` whose time `dropped` names.
-    pub fn without(&self, track: u64, dropped: &dyn Fn(u64) -> bool) -> Cues {
-        build(self.tick, &|f| {
-            for v in self.tracks() {
-                let kept = |i: &usize| v.track != track || !dropped(v.times[*i]);
-                (0..v.len()).filter(kept).for_each(|i| f(v.raw(i)));
             }
         })
     }
@@ -737,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn cues_given_by_value_and_cues_without_some_are_the_same_tables() {
+    fn cues_given_by_value_are_the_same_tables() {
         let points = [
             (0, vec![(1, 0, Some(1), None), (3, 0, Some(40), Some(u64::from(u32::MAX) + 5))]),
             (2_000, vec![(1, 500, Some(1), None)]),
@@ -752,14 +732,7 @@ mod tests {
         shuffled.reverse();
         assert_eq!(Cues::of(&shuffled).iter().collect::<Vec<_>>(), all, "by value, any order");
         assert_eq!(Cues::of(&[]), Cues::default());
-        let kept = cues.without(1, &|t| t == 2_000 * MS);
-        let want: Vec<Cue> =
-            all.iter().filter(|c| (c.track, c.time_ns) != (1, 2_000 * MS)).copied().collect();
-        assert_eq!(kept.iter().collect::<Vec<_>>(), want);
-        assert_eq!(cues.without(9, &|_| true), cues, "another track's are kept");
-        assert_eq!(cues.without(3, &|_| true).tracks().count(), 1, "a track left empty goes");
-        let none = cues.without(1, &|_| true).without(3, &|_| true);
-        assert_eq!(none, Cues::default());
+        assert_eq!(cues.iter().collect::<Vec<_>>(), all);
     }
 
     /// The Cues of a file of many cued tracks take the bytes the plan gives them.

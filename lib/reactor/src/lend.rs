@@ -327,12 +327,15 @@ impl OsReactor {
             return Started::Done(IoResult::Err(IoError::Unsupported));
         };
         let op = queue::Op::SendMsg { fd, mem, control: queue::Mem::EMPTY, to: addr };
+        if let Some(error) = self.refusal() {
+            return self.refused(error);
+        }
         match self.q.push_control(op, &room[..n], idx as u64) {
             Ok(key) => {
                 self.flying(idx, key);
                 Started::Flying
             }
-            Err(e) => crate::ops::refused(e),
+            Err(error) => self.refused(error),
         }
     }
 }

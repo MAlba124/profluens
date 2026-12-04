@@ -826,6 +826,244 @@ fn an_empty_write_completes_with_nothing_written() {
     }
 }
 
+/// An enter the kernel turned away for now leaves the op waiting, started again on the next
+/// pass. Only the ring enters on a push, readiness runs its file ops on the pool.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_push_refused_for_now_waits_and_is_started_again() {
+    use rustix::io::Errno;
+
+    let fixture = test_dir().join(format!("pf-reactor-refused-push-{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&fixture);
+    let pool = Pool::new(64);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Create);
+    let started_again = |reactor: &mut OsReactor, seen: &mut Vec<Completion>, op_id: u64| {
+        assert_eq!(reactor.faults.refuse_push, None, "op {op_id}: the refusal was met");
+        let early = reactor.done.first().map(|(_, done)| done.result);
+        assert_eq!(early, None, "op {op_id}: completed at the refusal");
+        assert_eq!(reactor.waiting.len(), 1, "op {op_id}: waits to start again");
+        assert!(!reactor.is_idle(), "op {op_id}: a waiting file op keeps teardown waiting");
+        let mut out = Vec::new();
+        reactor.run_once(&mut out);
+        seen.extend(out.drain(..).map(|(_, done)| done));
+        assert!(reactor.waiting.is_empty(), "op {op_id}: started on the next pass");
+    };
+    for (op_id, refusal, bytes) in
+        [(2, Errno::BUSY, b"ab"), (3, Errno::AGAIN, b"cd"), (4, Errno::INTR, b"ef")]
+    {
+        reactor.faults.refuse_push = Some(refusal);
+        let offset = (op_id - 2) * 2;
+        one(&mut reactor, op_id, Op::Write { handle, offset }, Some(filled(&pool, bytes)));
+        started_again(&mut reactor, &mut seen, op_id);
+        assert_eq!(wait(&mut reactor, &mut seen, op_id).result, IoResult::Ok(2), "{refusal:?}");
+    }
+    let reader = open_file(&mut reactor, &mut seen, 8, &fixture, OpenMode::Read);
+    reactor.faults.refuse_push = Some(Errno::BUSY);
+    let whole = Op::Read { handle: reader, offset: 0, at: 0, len: 6 };
+    one(&mut reactor, 5, whole, Some(bare(&pool)));
+    started_again(&mut reactor, &mut seen, 5);
+    let read = wait(&mut reactor, &mut seen, 5);
+    assert_eq!(read.result, IoResult::Ok(6));
+    assert_eq!(read.buf.expect("the read's buffer").memory.data(), b"abcdef");
+    reactor.faults.refuse_push = Some(Errno::BADF);
+    one(&mut reactor, 6, Op::Write { handle, offset: 6 }, Some(filled(&pool, b"gh")));
+    let refused = wait(&mut reactor, &mut seen, 6);
+    assert_eq!(refused.result, IoResult::Err(crate::errno(Errno::BADF)), "a lasting refusal");
+    assert!(refused.buf.is_some(), "the refused write's buffer rides back");
+    one(&mut reactor, 7, Op::Close { handle }, None);
+    assert_eq!(wait(&mut reactor, &mut seen, 7).result, IoResult::Ok(0));
+    assert_eq!(std::fs::read(&fixture).expect("read back"), b"abcdef");
+    let _ = std::fs::remove_file(&fixture);
+}
+
+/// Submit `ops` in one batch, each with its buffer.
+#[cfg(target_os = "linux")]
+fn batch(reactor: &mut OsReactor, ops: Vec<(u64, Op, Buffer)>) {
+    let mut subs: Vec<Submission> = ops
+        .into_iter()
+        .map(|(op_id, kind, buf)| Submission {
+            op: OpId(op_id),
+            element: ElementId(1),
+            kind,
+            buf: Some(buf),
+            user: op_id,
+        })
+        .collect();
+    reactor.submit(&mut subs, &[]);
+}
+
+/// The next `count` completions, in the order they land.
+#[cfg(target_os = "linux")]
+fn arrivals(reactor: &mut OsReactor, count: usize) -> Vec<(u64, IoResult)> {
+    let (start, mut out, mut landed) = (Instant::now(), Vec::new(), Vec::new());
+    while landed.len() < count {
+        assert!(start.elapsed() < PATIENCE, "only {landed:?} landed");
+        reactor.run_once(&mut out);
+        landed.extend(out.drain(..).map(|(_, done)| (done.op.0, done.result)));
+        reactor.park(Duration::from_millis(5));
+    }
+    landed
+}
+
+/// Sends on a stream go out one at a time in the order submitted, a refused push among them.
+/// The refusal shuts the pump, so the send behind it waits rather than going first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_send_keeps_its_place_ahead_of_the_next() {
+    use std::io::Read;
+
+    for &want in BACKENDS {
+        let pool = Pool::new(64);
+        let mut reactor = OsReactor::on(want).expect("the backend");
+        let mut seen = Vec::new();
+        let listener = std::net::TcpListener::bind(loopback()).expect("listen");
+        let addr = listener.local_addr().expect("addr");
+        one(&mut reactor, 1, Op::Connect { addr }, None);
+        let IoResult::Socket { handle, .. } = wait(&mut reactor, &mut seen, 1).result else {
+            panic!("{want:?}: connect failed");
+        };
+        let (mut peer, _) = listener.accept().expect("accept");
+        reactor.faults.refuse_push = Some(rustix::io::Errno::AGAIN);
+        batch(
+            &mut reactor,
+            vec![
+                (2, Op::Send { handle, skip: 0 }, filled(&pool, b"first")),
+                (3, Op::Send { handle, skip: 0 }, filled(&pool, b"second")),
+            ],
+        );
+        let held = reactor.waiting.len();
+        let landed = arrivals(&mut reactor, 2);
+        let mut wire = [0u8; 11];
+        peer.set_read_timeout(Some(PATIENCE)).expect("timeout");
+        peer.read_exact(&mut wire).expect("both sends");
+        assert_eq!(&wire, b"firstsecond", "{want:?}: landed {landed:?}");
+        assert_eq!(held, 2, "{want:?}: the second send never reached the shut queue");
+        assert_eq!(landed, [(2, IoResult::Ok(5)), (3, IoResult::Ok(6))], "{want:?}");
+    }
+}
+
+/// Reads of an in-order file keep their order across a refused push.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_in_order_read_keeps_its_place_ahead_of_the_next() {
+    let fixture = test_dir().join(format!("pf-reactor-refused-order-{}.bin", std::process::id()));
+    std::fs::write(&fixture, b"abcdefgh").expect("write fixture");
+    let pool = Pool::new(64);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    reactor.set_reads(crate::Reads::InOrder);
+    let mut seen = Vec::new();
+    let opened = Name { off: 0, len: fixture.as_os_str().len() as u32 };
+    let mut subs = vec![Submission {
+        op: OpId(1),
+        element: ElementId(1),
+        kind: Op::Open { path: opened, mode: OpenMode::Read },
+        buf: None,
+        user: 1,
+    }];
+    reactor.submit(&mut subs, fixture.as_os_str().as_encoded_bytes());
+    let IoResult::File { handle, in_order: true, .. } = wait(&mut reactor, &mut seen, 1).result
+    else {
+        panic!("not an in-order file");
+    };
+    reactor.faults.refuse_push = Some(rustix::io::Errno::BUSY);
+    batch(
+        &mut reactor,
+        vec![
+            (2, Op::Read { handle, offset: 0, at: 0, len: 4 }, bare(&pool)),
+            (3, Op::Read { handle, offset: 4, at: 0, len: 4 }, bare(&pool)),
+        ],
+    );
+    let held = reactor.waiting.len();
+    let landed = arrivals(&mut reactor, 2);
+    assert_eq!(landed, [(2, IoResult::Ok(4)), (3, IoResult::Ok(4))]);
+    assert_eq!(held, 2, "the second read never reached the shut queue");
+    let _ = std::fs::remove_file(&fixture);
+}
+
+/// A read whose continuation off a short landing is refused goes out again ahead of the read
+/// behind it on an in-order file, which waited on it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_continuation_keeps_its_place_ahead_of_the_next_read() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = test_dir().join(format!("pf-reactor-refused-cont-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..16 * 1024u32).map(|index| (index % 223) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let storage =
+        crate::disk::probe_storage(probe_file.as_fd(), probe_file.metadata().expect("meta").dev());
+    drop(probe_file);
+    if !storage.nowait {
+        let _ = std::fs::remove_file(&fixture);
+        return;
+    }
+    let pool = Pool::new(16 * 1024);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    reactor.set_reads(crate::Reads::InOrder);
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+    reactor.faults.short_nowait_bytes = Some(4096);
+    batch(
+        &mut reactor,
+        vec![
+            (2, Op::Read { handle, offset: 0, at: 0, len: 8192 }, bare(&pool)),
+            (3, Op::Read { handle, offset: 8192, at: 0, len: 8192 }, bare(&pool)),
+        ],
+    );
+    assert_eq!(reactor.waiting.len(), 1, "the second read waits on the first");
+    reactor.faults.refuse_push = Some(rustix::io::Errno::BUSY);
+    let (start, mut out, mut landed) = (Instant::now(), Vec::new(), Vec::new());
+    while landed.len() < 2 {
+        assert!(start.elapsed() < PATIENCE, "only {} landed", landed.len());
+        reactor.run_once(&mut out);
+        landed.extend(out.drain(..).map(|(_, done)| done));
+        reactor.park(Duration::from_millis(5));
+    }
+    assert_eq!(reactor.faults.refuse_push, None, "the continuation was refused");
+    assert!(reactor.punt_stats().nowait_partials >= 1, "the first read landed short");
+    let order: Vec<(u64, IoResult)> = landed.iter().map(|done| (done.op.0, done.result)).collect();
+    assert_eq!(order, [(2, IoResult::Ok(8192)), (3, IoResult::Ok(8192))]);
+    for (done, from) in landed.iter().zip([0usize, 8192]) {
+        let buf = done.buf.as_ref().expect("the read's buffer");
+        assert_eq!(buf.memory.data(), &payload[from..from + 8192], "op {}", done.op.0);
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
+/// A file op waiting to go out, its push refused or the table full, is not idle, so teardown
+/// waits for it rather than dropping it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_op_waiting_to_go_out_is_not_idle() {
+    for &want in BACKENDS {
+        let fixture =
+            test_dir().join(format!("pf-reactor-waiting-idle-{want:?}-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&fixture);
+        let pool = Pool::new(64);
+        let mut reactor = OsReactor::on(want).expect("the backend");
+        let mut seen = Vec::new();
+        let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Create);
+        let write = Submission {
+            op: OpId(2),
+            element: ElementId(1),
+            kind: Op::Write { handle, offset: 0 },
+            buf: Some(filled(&pool, b"kept")),
+            user: 2,
+        };
+        let idx = reactor.pend(write, handle).expect("a table entry");
+        reactor.wait_at(idx, false);
+        assert!(!reactor.is_idle(), "{want:?}: the write is owed");
+        assert_eq!(wait(&mut reactor, &mut seen, 2).result, IoResult::Ok(4), "{want:?}");
+        assert!(reactor.is_idle(), "{want:?}: and idle once it landed");
+        assert_eq!(reactor.file_waiting, 0, "{want:?}");
+        let _ = std::fs::remove_file(&fixture);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn socket_links(r: &OsReactor, in_flight: bool) -> Vec<(i32, std::path::PathBuf)> {
     use std::os::fd::AsRawFd;

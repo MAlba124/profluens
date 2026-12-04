@@ -9,7 +9,7 @@ use stein_io::queue::{self, Cqe, Fd, Key};
 
 use crate::file_pool::{FileDone, FileJob, FileOutcome, FileWork, JobTag, Lane};
 use crate::punt::{CONCURRENT_INLINE_MAX_BYTES, ReadDispatch, ReadTry};
-use crate::{BELL, HINT, Kind, NONE, OsReactor, Slot, State, errno, io_error, sys};
+use crate::{BELL, Gate, HINT, Kind, NONE, OsReactor, Slot, State, errno, io_error, sys};
 
 pub(crate) enum Started {
     Flying,
@@ -27,20 +27,12 @@ fn side(kind: &Op, ordered: bool) -> (bool, bool) {
     }
 }
 
-fn is_file(kind: &Op) -> bool {
+pub(crate) fn is_file(kind: &Op) -> bool {
     matches!(kind, Op::Read { .. } | Op::Write { .. }) || is_path(kind)
 }
 
 fn is_path(kind: &Op) -> bool {
     matches!(kind, Op::Open { .. } | Op::Stat { .. } | Op::Rename { .. } | Op::Unlink { .. })
-}
-
-pub(crate) fn refused(e: stein_io::IoError) -> Started {
-    match e {
-        stein_io::IoError::OpsFull => Started::Wait,
-        stein_io::IoError::Kernel(e) => Started::Done(IoResult::Err(errno(e))),
-        _ => Started::Done(IoResult::Err(IoError::Unsupported)),
-    }
 }
 
 pub(crate) fn moved(c: &Cqe) -> IoResult {
@@ -132,13 +124,55 @@ impl OsReactor {
         self.push(idx, op)
     }
 
+    /// The enter refusal a test injected in place of the next push, taken once.
+    #[cfg(test)]
+    pub(crate) fn injected_refusal(&mut self) -> Option<stein_io::IoError> {
+        self.faults.refuse_push.take().map(stein_io::IoError::Kernel)
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn injected_refusal(&mut self) -> Option<stein_io::IoError> {
+        None
+    }
+
+    /// What stands in for the next push, the refusal of a shut pump or one a test injected.
+    pub(crate) fn refusal(&mut self) -> Option<stein_io::IoError> {
+        if self.gate == Gate::Shut {
+            return Some(stein_io::IoError::OpsFull);
+        }
+        self.injected_refusal()
+    }
+
+    /// A push the queue refused. A full table, or a full SQ whose enter the kernel turned away
+    /// for now, waits for a later pump and shuts this one. The flush enters and pumps once more.
+    pub(crate) fn refused(&mut self, error: stein_io::IoError) -> Started {
+        match error {
+            stein_io::IoError::OpsFull => {}
+            stein_io::IoError::Kernel(Errno::AGAIN | Errno::BUSY | Errno::INTR) => {
+                self.urgent = true;
+            }
+            stein_io::IoError::Kernel(kernel) => {
+                return Started::Done(IoResult::Err(errno(kernel)));
+            }
+            _ => return Started::Done(IoResult::Err(IoError::Unsupported)),
+        }
+        if self.gate == Gate::Open {
+            self.gate = Gate::Shut;
+        }
+        Started::Wait
+    }
+
     pub(crate) fn push(&mut self, idx: u32, op: queue::Op) -> Started {
+        if let Some(error) = self.refusal() {
+            return self.refused(error);
+        }
         match self.q.push(op, idx as u64) {
             Ok(key) => {
                 self.flying(idx, key);
                 Started::Flying
             }
-            Err(e) => refused(e),
+            Err(error) => self.refused(error),
         }
     }
 
@@ -208,9 +242,10 @@ impl OsReactor {
                 Err(error) => return Started::Done(IoResult::Err(error)),
             }
         };
-        let pushed = match dispatch {
-            ReadDispatch::Nowait => self.q.push_nowait(op, idx as u64),
-            ReadDispatch::Punted => self.q.push_punted(op, idx as u64),
+        let pushed = match (self.refusal(), dispatch) {
+            (Some(error), _) => Err(error),
+            (None, ReadDispatch::Nowait) => self.q.push_nowait(op, idx as u64),
+            (None, ReadDispatch::Punted) => self.q.push_punted(op, idx as u64),
         };
         match pushed {
             Ok(key) => {
@@ -240,7 +275,7 @@ impl OsReactor {
                 self.flying(idx, key);
                 Started::Flying
             }
-            Err(error) => refused(error),
+            Err(error) => self.refused(error),
         }
     }
 
@@ -1010,7 +1045,7 @@ impl OsReactor {
                 self.ask_cancel(idx);
             }
             (State::Waiting, _) => {
-                self.waiting.retain(|w| *w != idx);
+                self.drop_wait(idx);
                 if many {
                     self.unarm(idx, on);
                 }

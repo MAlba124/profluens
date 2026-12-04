@@ -82,7 +82,7 @@ impl OsReactor {
         if let Some(p) = self.ops[idx as usize].as_mut() {
             p.block = block;
         }
-        self.waiting.push_back(idx);
+        self.wait_at(idx, false);
     }
 
     // Made once and kept, a small one grown at the limit.

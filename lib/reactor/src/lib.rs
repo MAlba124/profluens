@@ -277,6 +277,10 @@ pub struct OsReactor {
     tells: bool,
     /// File ops on the queue or readiness file pool. Teardown waits for them.
     file_flying: u32,
+    /// File ops in `waiting`, not yet out. Teardown waits for them too.
+    file_waiting: u32,
+    /// Whether the pump's pushes still reach the queue.
+    gate: Gate,
     /// Ops left in [`State::CancelOwed`], an upper bound.
     cancels_owed: u32,
     hygiene_window: u64,
@@ -289,6 +293,15 @@ pub struct OsReactor {
     faults: Faults,
 }
 
+/// A pump's pushes. Shut after the queue refused one, so the waiters behind it keep their order
+/// and the queue is not asked again that pass. Off outside a pump.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Off,
+    Open,
+    Shut,
+}
+
 /// Failures the tests inject.
 #[cfg(test)]
 #[derive(Default)]
@@ -297,6 +310,8 @@ struct Faults {
     drain_fails: bool,
     /// Cancel requests the queue refuses next.
     refuse_cancels: u32,
+    /// The next op push is refused with this enter errno, once.
+    refuse_push: Option<Errno>,
     /// Treat `RWF_NOWAIT` read completions as `EOPNOTSUPP`.
     refuse_nowait: bool,
     /// Treat `RWF_NOWAIT` read completions as this specific errno.
@@ -381,6 +396,8 @@ impl OsReactor {
             held: 0,
             urgent: false,
             file_flying: 0,
+            file_waiting: 0,
+            gate: Gate::Off,
             cancels_owed: 0,
             hygiene_window: HYGIENE_WINDOW,
             reads: Reads::Auto,
@@ -586,19 +603,62 @@ impl OsReactor {
         if self.cancels_owed > 0 {
             self.ask_owed();
         }
+        // One turn of the list, so what waits again keeps its place among the rest.
+        self.gate = Gate::Open;
         for _ in 0..self.waiting.len() {
-            let Some(idx) = self.waiting.pop_front() else {
+            let Some(idx) = self.unwait() else {
                 break;
             };
-            self.restart(idx);
+            match self.start(idx) {
+                ops::Started::Flying => {}
+                ops::Started::Wait => self.wait_at(idx, false),
+                ops::Started::Done(result) => self.finish(idx, result),
+            }
         }
+        self.gate = Gate::Off;
     }
 
+    /// Start `idx` again off its landing. A wait puts it ahead of the rest, which it went out
+    /// before.
     fn restart(&mut self, idx: u32) {
         match self.start(idx) {
             ops::Started::Flying => {}
-            ops::Started::Wait => self.waiting.push_back(idx),
+            ops::Started::Wait => self.wait_at(idx, true),
             ops::Started::Done(result) => self.finish(idx, result),
+        }
+    }
+
+    /// Put `idx` on the waiting list, a file op counted so teardown waits for it.
+    fn wait_at(&mut self, idx: u32, front: bool) {
+        if self.ops[idx as usize].as_ref().is_some_and(|pending| ops::is_file(&pending.kind)) {
+            self.file_waiting += 1;
+        }
+        if front {
+            self.waiting.push_front(idx);
+        } else {
+            self.waiting.push_back(idx);
+        }
+    }
+
+    /// The first waiting op, off the list and its count.
+    fn unwait(&mut self) -> Option<u32> {
+        let idx = self.waiting.pop_front()?;
+        self.uncount_wait(idx);
+        Some(idx)
+    }
+
+    /// Take `idx` off the waiting list, cancelled before it went out.
+    pub(crate) fn drop_wait(&mut self, idx: u32) {
+        let Some(at) = self.waiting.iter().position(|waiter| *waiter == idx) else {
+            return;
+        };
+        self.waiting.remove(at);
+        self.uncount_wait(idx);
+    }
+
+    fn uncount_wait(&mut self, idx: u32) {
+        if self.ops[idx as usize].as_ref().is_some_and(|pending| ops::is_file(&pending.kind)) {
+            self.file_waiting = self.file_waiting.saturating_sub(1);
         }
     }
 
@@ -874,7 +934,7 @@ impl Reactor for OsReactor {
                 | Op::SendMany { handle, .. }
                 | Op::Ready { handle } => {
                     if let Some(idx) = self.pend(s, handle) {
-                        self.waiting.push_back(idx);
+                        self.wait_at(idx, false);
                     }
                 }
                 Op::Timer { after } if self.timers.len() < MAX_TIMERS => {
@@ -909,10 +969,10 @@ impl Reactor for OsReactor {
         Some(next.saturating_duration_since(Instant::now()))
     }
 
-    /// A file op counts from its push, so entries owed to the kernel only count through it. The
-    /// rest, the bell's wait among them, land on an outside event.
+    /// A file op counts from its submit, waiting or pushed, so entries owed to the kernel only
+    /// count through it. The rest, the bell's wait among them, land on an outside event.
     fn is_idle(&self) -> bool {
-        self.done.is_empty() && self.file_flying == 0
+        self.done.is_empty() && self.file_flying == 0 && self.file_waiting == 0
     }
 
     // Once per group.

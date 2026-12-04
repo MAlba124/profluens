@@ -7,6 +7,7 @@ use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
 use profluens_core::error::Error;
+use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 
@@ -50,5 +51,17 @@ impl Element for PassThrough {
             ctx.out(Self::OUT).push(buf);
         }
         Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        // In-band events end here, so they go on in place like the buffers.
+        match event {
+            Event::FormatChange(f) => ctx.forward_format(Self::OUT, f.clone()),
+            Event::Gap { .. } | Event::Segment { .. } | Event::Tags(_) | Event::Patch { .. } => {
+                ctx.push_event(Self::OUT, event.clone());
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }

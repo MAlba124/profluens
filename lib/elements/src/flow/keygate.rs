@@ -140,11 +140,19 @@ impl Element for KeyGate {
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
-        if let Event::FlushStart | Event::SkippedTo { .. } = event
-            && let Some(point) = ctx.presentation_point().and_then(Timestamp::nanos)
-        {
-            self.gate = Gate::Open;
-            self.point = Some(point);
+        match event {
+            Event::FlushStart | Event::SkippedTo { .. } => {
+                if let Some(point) = ctx.presentation_point().and_then(Timestamp::nanos) {
+                    self.gate = Gate::Open;
+                    self.point = Some(point);
+                }
+            }
+            // In-band events end here, so they go on in place. A FormatChange goes with the next
+            // buffer let through, in `process`.
+            Event::Gap { .. } | Event::Segment { .. } | Event::Tags(_) | Event::Patch { .. } => {
+                ctx.push_event(Self::OUT, event.clone());
+            }
+            _ => {}
         }
         Ok(())
     }

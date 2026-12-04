@@ -60,14 +60,16 @@ impl Element for Queue {
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
-        // A FormatChange terminates here, so a pure transport re-announces it onward. Gaps go on
-        // too.
+        // In-band events end here, so a pure transport passes each on in place. The rest are
+        // the core's own to deliver to each element.
         match event {
             Event::FormatChange(f) => {
                 log!(&*ctx, Level::Debug, "format_change");
                 ctx.forward_format(Self::OUT, f.clone());
             }
-            Event::Gap { .. } => ctx.push_event(Self::OUT, event.clone()),
+            Event::Gap { .. } | Event::Segment { .. } | Event::Tags(_) | Event::Patch { .. } => {
+                ctx.push_event(Self::OUT, event.clone());
+            }
             _ => {}
         }
         Ok(())

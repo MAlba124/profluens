@@ -94,9 +94,8 @@ impl Element for Tee {
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
-        // A FormatChange terminates here, so re-announce it onward or every branch decodes the
-        // new format as the old one.
-        // Gaps go to every branch too.
+        // In-band events end here, so each goes on to every branch in place. Each branch carries
+        // the whole stream, so a Patch to it is every branch's own.
         match event {
             Event::FormatChange(f) => {
                 log!(&*ctx, Level::Debug, "format_change", branches = self.n);
@@ -104,7 +103,7 @@ impl Element for Tee {
                     ctx.forward_format(out, f.clone());
                 }
             }
-            Event::Gap { .. } => {
+            Event::Gap { .. } | Event::Segment { .. } | Event::Tags(_) | Event::Patch { .. } => {
                 for &out in &Self::OUTS[..self.n] {
                     ctx.push_event(out, event.clone());
                 }

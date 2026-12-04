@@ -138,6 +138,9 @@ pub fn cue_entries_of(
         }
         text[i] = up.peek().and_then(|Reverse((block, _, _))| below(*block));
     }
+    if uncued {
+        uncued_back(&keys, video, &mut text);
+    }
     keys.iter()
         .zip(text)
         .map(|(&(time, byte), text)| {
@@ -153,20 +156,60 @@ pub fn cue_entries_of(
             if let Some(at) = text {
                 earliest = earliest.min(at);
             }
-            if uncued {
-                let reach = time.saturating_sub(CAPTION_REACH);
-                let from = keys.partition_point(|k| k.0 <= reach).saturating_sub(1);
-                let within = |k: &&(u64, u64)| {
-                    k.0 <= time && (!video || byte.saturating_sub(k.1) <= CAPTION_BYTES)
-                };
-                if let Some(at) = keys[from..].iter().take_while(|k| k.0 <= time).find(within) {
-                    earliest = earliest.min(*at);
-                }
-            }
             let (restart_ns, restart) = if earliest.0 < time { earliest } else { (time, byte) };
             IndexEntry { time_ns: time, byte, restart, restart_ns }
         })
         .collect()
+}
+
+/// Takes into `text` what a linked caption track the Cues leave out asks of each of `keys`,
+/// ascending by time. That is the first key from the last at or before the reach, else the
+/// first, beside video the first whose byte is at most [`CAPTION_BYTES`] below the key's. A
+/// scan per key was O(keys x keys in reach), minutes on a crafted Cues.
+// Cold path, once per linked set.
+#[allow(clippy::disallowed_methods)]
+fn uncued_back(keys: &[(u64, u64)], video: bool, text: &mut [Option<(u64, u64)>]) {
+    // The keys from `pushed` on that lie over every byte before them from there, nearest on
+    // top. Each pushed and popped once, the reach only moves back as the keys are walked back.
+    let mut chain: Vec<usize> = Vec::new();
+    let mut pushed = keys.len();
+    for (place, &(time, byte)) in keys.iter().enumerate().rev() {
+        let reach = time.saturating_sub(CAPTION_REACH);
+        let from = keys.partition_point(|key| key.0 <= reach).saturating_sub(1);
+        while pushed > from {
+            pushed -= 1;
+            while chain.last().is_some_and(|&top| keys[top].1 <= keys[pushed].1) {
+                uncued_step();
+                chain.pop();
+            }
+            uncued_step();
+            chain.push(pushed);
+        }
+        // The first key from `from` at or over the floor lies over all before it, so on the
+        // chain, the nearest of those at or over it. The key itself is one.
+        let least = if video { byte.saturating_sub(CAPTION_BYTES) } else { 0 };
+        let over = chain.partition_point(|&link| {
+            uncued_step();
+            keys[link].1 >= least
+        });
+        if let Some(&at) = over.checked_sub(1).and_then(|below| chain.get(below))
+            && let Some(slot) = text.get_mut(place)
+        {
+            *slot = Some(slot.map_or(keys[at], |own| own.min(keys[at])));
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys looked at going back for an uncued caption track, for the bound test.
+    static UNCUED_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn uncued_step() {
+    #[cfg(test)]
+    UNCUED_STEPS.with(|steps| steps.set(steps.get() + 1));
 }
 
 fn is_caption(t: &Track) -> bool {
@@ -814,6 +857,186 @@ mod tests {
             assert_eq!(e.restart, want.min(e.byte), "key {n}");
         };
         [0, 1, 99, 1_000, 12_345, N / 2, N - 151, N - 1].into_iter().for_each(check);
+    }
+
+    /// Keys 10 ms apart and each over [`CAPTION_BYTES`] past the one before, 2000 in every
+    /// reach, beside an uncued caption track. A scan per key back the reach was 4e7 steps
+    /// here and 4e10 on a crafted 32 MiB Cues.
+    #[test]
+    fn an_uncued_caption_track_goes_back_in_steps_near_the_key_count() {
+        const N: u64 = 20_000;
+        let cues: Vec<Cue> =
+            (0..N).map(|n| cue(1, n * S / 100, 1_000 + n * (CAPTION_BYTES + 1), None)).collect();
+        let tracks = vec![track(1, "V_VP9"), track(3, "S_TEXT/UTF8")];
+        UNCUED_STEPS.with(|steps| steps.set(0));
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        let steps = UNCUED_STEPS.with(std::cell::Cell::get);
+        assert_eq!(entries.len(), N as usize);
+        assert!(entries.iter().all(|e| (e.restart, e.restart_ns) == (e.byte, e.time_ns)));
+        // a push, a pop and a binary search over the keys per key
+        assert!(steps <= 32 * N, "{steps} steps for {N} keys");
+    }
+
+    /// A splitmix64 step.
+    fn next(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = *state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
+    }
+
+    /// Seeded Cues over a minute on 250 ms steps, so times repeat, in any order, with bytes
+    /// near and far within and past the caps and out of time order.
+    fn random_cues(state: &mut u64, cued: &[u64]) -> Vec<Cue> {
+        let count = 4 + next(state) % 60;
+        let far = 3 * CAPTION_BYTES;
+        (0..count)
+            .map(|_| {
+                let track = cued[(next(state) % cued.len() as u64) as usize];
+                let time_ns = (next(state) % 240) * S / 4;
+                // on grids of the caps too, so a byte lies right on one from another
+                let byte = match next(state) % 4 {
+                    0 => (next(state) % 8) * (PRE_ROLL_BYTES / 2),
+                    1 => (next(state) % 12) * (CAPTION_BYTES / 4),
+                    2 => next(state) % (2 * PRE_ROLL_BYTES),
+                    _ => next(state) % far,
+                };
+                let duration_ns = next(state).is_multiple_of(2).then(|| (next(state) % 30) * S);
+                cue(track, time_ns, byte, duration_ns)
+            })
+            .collect()
+    }
+
+    /// The new [`cue_entries_of`] gives what the scan per key gave, on seeded Cues with and
+    /// without video, captions cued and left out, and keys from every track.
+    #[test]
+    fn cue_entries_match_the_scan_per_key_on_random_cues() {
+        let tracks = vec![
+            track(1, "V_VP9"),
+            track(2, "A_OPUS"),
+            track(3, "S_TEXT/UTF8"),
+            track(4, "S_HDMV/PGS"),
+            track(5, "A_AAC"),
+            track(6, "S_TEXT/ASS"),
+        ];
+        let mut state = 7;
+        let mut uncued_runs = 0;
+        for seed in 0..400 {
+            // a mask over the six tracks for those the Cues name, the rest left out
+            let named = next(&mut state) % 64;
+            let cued: Vec<u64> = (1..=6).filter(|t| named & (1 << (t - 1)) != 0).collect();
+            if cued.is_empty() {
+                continue;
+            }
+            let cues = Cues::of(&random_cues(&mut state, &cued));
+            let (spans, left_out) = captions(&cues, &tracks);
+            let key = key_track(&cues, &tracks);
+            for _ in 0..4 {
+                let mask = next(&mut state) % 64;
+                let linked = |t: u64| (1..=6).contains(&t) && mask & (1 << (t - 1)) != 0;
+                uncued_runs += usize::from(left_out.iter().any(|&t| linked(t)));
+                let args = (&spans[..], &left_out[..]);
+                let got = cue_entries_of(&cues, &tracks, args, key, &linked, 1_000_000);
+                let want = cue_entries_before(&cues, &tracks, args, key, &linked, 1_000_000);
+                assert_eq!(got, want, "seed {seed} named {named:b} linked {mask:b}");
+            }
+        }
+        assert!(uncued_runs > 200, "{uncued_runs} runs with an uncued caption linked");
+    }
+
+    /// [`cue_entries_of`] as it was, an uncued caption track scanning back the reach per key.
+    fn cue_entries_before(
+        cues: &Cues,
+        tracks: &[Track],
+        (spans, left_out): (&[CaptionSpan], &[u64]),
+        key: Option<u64>,
+        linked: &dyn Fn(u64) -> bool,
+        tick: u64,
+    ) -> Vec<IndexEntry> {
+        let of = |track: u64| cues.track(track).into_iter().flat_map(points);
+        let mut keys: Vec<(u64, u64)> = match key {
+            Some(k) => of(k).collect(),
+            None => cues.iter().map(|c| (c.time_ns, c.byte)).collect(),
+        };
+        keys.dedup_by_key(|k| k.0);
+        let on = |t: &&Track| linked(t.track_number);
+        let video = tracks.iter().filter(on).any(|t| is_video_family(family_for(&t.codec_id)));
+        let audio: Vec<(Vec<(u64, u64)>, u64)> = tracks
+            .iter()
+            .filter(on)
+            .filter(|t| is_audio_family(family_for(&t.codec_id)))
+            .filter(|t| !video || lead_of(t).pre_roll > SHORT_PRE_ROLL)
+            .map(|t| (of(t.track_number).collect(), audio_lead(t, tick)))
+            .collect();
+        let mut captions: Vec<(u64, u64, u64)> = spans
+            .iter()
+            .filter(|c| linked(c.0))
+            .map(|&(_, start, end, byte)| (start, end, byte))
+            .collect();
+        captions.sort_unstable();
+        let uncued = left_out.iter().any(|&t| linked(t));
+        let floor = |list: &[(u64, u64)], ns: u64| {
+            list[..list.partition_point(|p| p.0 <= ns)].last().copied()
+        };
+        let mut by_byte: Vec<(u64, u64)> = keys.iter().map(|&(t, b)| (b, t)).collect();
+        by_byte.sort_unstable();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by_key(|&i| keys[i].0);
+        let mut text: Vec<Option<(u64, u64)>> = vec![None; keys.len()];
+        let mut up: BinaryHeap<Reverse<(u64, u64, u64)>> = BinaryHeap::new();
+        let mut next = 0;
+        for (n, &i) in order.iter().enumerate() {
+            let time = keys[i].0;
+            let until = order.get(n + 1).map_or(u64::MAX, |&k| keys[k].0);
+            while let Some(&(start, end, byte)) = captions.get(next).filter(|c| c.0 < until) {
+                up.push(Reverse((byte, start, end)));
+                next += 1;
+            }
+            let reach = time.saturating_sub(CAPTION_REACH);
+            let byte = keys[i].1;
+            let below = |block: u64| {
+                let n = by_byte.partition_point(|k| k.0 <= block);
+                by_byte[..n].last().map(|&(b, t)| (t, b))
+            };
+            let far = |block: u64| {
+                video && below(block).is_some_and(|at| byte.saturating_sub(at.1) > CAPTION_BYTES)
+            };
+            while let Some(Reverse((block, start, end))) = up.peek()
+                && (*start < reach || *end <= time || far(*block))
+            {
+                up.pop();
+            }
+            text[i] = up.peek().and_then(|Reverse((block, _, _))| below(*block));
+        }
+        keys.iter()
+            .zip(text)
+            .map(|(&(time, byte), text)| {
+                let mut earliest = (time, byte);
+                let near = |at: &(u64, u64)| !video || byte.saturating_sub(at.1) <= PRE_ROLL_BYTES;
+                for (own, lead) in &audio {
+                    let list = if own.is_empty() { &keys[..] } else { &own[..] };
+                    if let Some(at) = floor(list, time.saturating_sub(*lead)).filter(near) {
+                        earliest = earliest.min(at);
+                    }
+                }
+                if let Some(at) = text {
+                    earliest = earliest.min(at);
+                }
+                if uncued {
+                    let reach = time.saturating_sub(CAPTION_REACH);
+                    let from = keys.partition_point(|k| k.0 <= reach).saturating_sub(1);
+                    let within = |k: &&(u64, u64)| {
+                        k.0 <= time && (!video || byte.saturating_sub(k.1) <= CAPTION_BYTES)
+                    };
+                    if let Some(at) = keys[from..].iter().take_while(|k| k.0 <= time).find(within) {
+                        earliest = earliest.min(*at);
+                    }
+                }
+                let (restart_ns, restart) = if earliest.0 < time { earliest } else { (time, byte) };
+                IndexEntry { time_ns: time, byte, restart, restart_ns }
+            })
+            .collect()
     }
 
     #[test]

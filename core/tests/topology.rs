@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
-use profluens_core::command::{ALL, Command};
+use profluens_core::command::{ALL, Command, CommandError, Control};
 use profluens_core::ctx::{Ctx, Disposition, StopReason, Stream, StreamKind};
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -2663,4 +2663,126 @@ fn a_stop_says_whether_a_change_removed_the_element_or_was_taken_back() {
             "seed {seed}"
         );
     }
+}
+
+type Answers = Arc<Mutex<Vec<(u32, Result<(), CommandError>)>>>;
+
+/// Queues an edit whose answer is noted under `tag`. The run is over, so it is refused at once.
+fn requeue(control: &Arc<Control>, answers: &Answers, tag: u32) {
+    let answers = Arc::clone(answers);
+    let note = move |answer| answers.lock().unwrap().push((tag, answer));
+    control.edit_then(|_: &mut Pipeline| (), note);
+}
+
+/// A sink whose drop queues an edit, which waits on itself where the drop runs under a lock
+/// the edit takes.
+struct Requeues {
+    node: Node,
+    control: Arc<Control>,
+    answers: Answers,
+}
+
+impl Drop for Requeues {
+    fn drop(&mut self) {
+        requeue(&self.control, &self.answers, 2);
+    }
+}
+
+impl Element for Requeues {
+    fn desc(&self) -> &'static ElementDesc {
+        self.node.desc()
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        self.node.start(ctx)
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, inputs: Inputs<'_>) -> Result<Flow, Error> {
+        self.node.process(ctx, inputs)
+    }
+
+    fn stop(&mut self, ctx: &mut Ctx) {
+        self.node.stop(ctx);
+    }
+}
+
+/// Runs a long pipeline on its own thread and unwinds `run()` from an edit that calls `stage`
+/// and then waits for `queue` to return. True when `run()` came back by unwinding. The bounded
+/// wait only keeps a deadlocked run from hanging the test, the answers decide it.
+fn unwind_run(
+    stage: impl FnOnce(&mut Pipeline, ElementId) + Send + 'static,
+    queue: impl FnOnce(&Arc<Control>),
+) -> Option<bool> {
+    let mut rig = Rig::new();
+    let mut long = rig.node(&SRC2, Role::Source);
+    long.total = 1_000_000;
+    let (src, sink) = (rig.p.add(long), rig.add(&SINK, Role::Sink));
+    rig.link(src.src(OUT), sink.sink(IN));
+    let control = rig.p.control();
+    let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+    let mut pipeline = rig.p;
+    std::thread::spawn(move || {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipeline.run()));
+        drop(pipeline);
+        ended_tx.send(ran.is_err()).unwrap_or(());
+    });
+    let up = (0..1_000_000).any(|_| {
+        let up = control.edit(|_: &mut Pipeline| ()).is_ok();
+        up || {
+            std::thread::yield_now();
+            false
+        }
+    });
+    assert!(up, "the run serves edits");
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel::<()>();
+    let unwinds = move |staged: &mut Pipeline| {
+        stage(staged, src);
+        queued_rx.recv().expect("queued");
+        panic!("an edit that unwinds run()");
+    };
+    control.edit_then(unwinds, |_| {});
+    queue(&control);
+    queued_tx.send(()).expect("the edit waits");
+    ended_rx.recv_timeout(std::time::Duration::from_secs(30)).ok()
+}
+
+/// `run()` unwinding answers a queued edit after the staging lock is released, so its callback
+/// queues again and is refused at once.
+#[test]
+fn an_unwinding_run_answers_queued_edits_outside_the_lock() {
+    let answers = Answers::default();
+    let (again, noted) = (Arc::clone(&answers), Arc::clone(&answers));
+    let ended = unwind_run(
+        |_, _| {},
+        move |control| {
+            let control_again = Arc::clone(control);
+            let answered = move |answer| {
+                noted.lock().unwrap().push((1, answer));
+                requeue(&control_again, &again, 3);
+            };
+            control.edit_then(|_: &mut Pipeline| (), answered);
+        },
+    );
+    let over = Err(CommandError::Finished);
+    assert_eq!(*answers.lock().unwrap(), [(1, over), (3, over)], "each once, in order");
+    assert_eq!(ended, Some(true), "run() unwound and returned");
+}
+
+/// `run()` unwinding drops a group staged by a commit after the staging lock is released, so
+/// an element's drop may queue an edit.
+#[test]
+fn an_unwinding_run_drops_staged_groups_outside_the_lock() {
+    let answers = Answers::default();
+    let joiner_answers = Arc::clone(&answers);
+    let ended = unwind_run(
+        move |staged, src| {
+            let (node, control) = (Node::sink(&SINK, Tape::default()), staged.control());
+            let joined = staged.add(Requeues { node, control, answers: joiner_answers });
+            staged.link(src.src(OUT_B), joined.sink(IN)).expect("link");
+            staged.commit().expect("commit");
+        },
+        |_| {},
+    );
+    assert_eq!(*answers.lock().unwrap(), [(2, Err(CommandError::Finished))], "dropped once");
+    assert_eq!(ended, Some(true), "run() unwound and returned");
 }

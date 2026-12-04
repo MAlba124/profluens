@@ -133,6 +133,25 @@ struct Staging {
     runner: Option<std::thread::ThreadId>,
     exited: Vec<std::thread::ThreadId>,
     gone: Vec<ElementId>,
+    /// A run served and ended, so an edit comes too late rather than too early.
+    over: bool,
+}
+
+/// What a locked step lets go, dropped once the lock is released, as a drop may run element
+/// code, and the peers signaled after, so one that wakes finds its ring closed.
+#[derive(Default)]
+struct Spill {
+    parts: Vec<Part>,
+    peers: Vec<Arc<Station>>,
+    flight: Option<Flight>,
+}
+
+impl Spill {
+    fn release(self) {
+        let Spill { parts, peers, flight } = self;
+        drop((parts, flight));
+        peers.iter().for_each(|peer| peer.signal());
+    }
 }
 
 pub(crate) struct Topology {
@@ -150,30 +169,22 @@ fn cancelled(change: u32) -> Error {
     Error::Topology(TopologyError::Cancelled { change })
 }
 
-/// Drop the parts whose group is gone, sealing each link such a part would have added.
-fn drop_gone(parts: &mut Vec<Part>, gone: impl Fn(ElementId) -> bool) {
-    let mut k = 0;
-    while k < parts.len() {
-        if !gone(parts[k].head) {
-            k += 1;
+/// Spill the parts whose group is gone, sealing each link such a part would have added.
+fn drop_gone(parts: &mut Vec<Part>, gone: impl Fn(ElementId) -> bool, spill: &mut Spill) {
+    let mut at = 0;
+    while at < parts.len() {
+        if !gone(parts[at].head) {
+            at += 1;
             continue;
         }
-        let part = parts.swap_remove(k);
-        let ends = part
-            .down_add
-            .iter()
-            .map(|d| (&d.slot, &d.peer))
-            .chain(part.up_add.iter().map(|u| (&u.slot, &u.peer)));
-        let peers: Vec<Arc<Station>> = ends
-            .map(|(slot, peer)| {
-                slot.seal();
-                slot.write(&Upstream::default(), part.seek_gen);
-                Arc::clone(peer)
-            })
-            .collect();
-        // The ends close first, so a peer that wakes finds its ring closed.
-        drop(part);
-        peers.iter().for_each(|peer| peer.signal());
+        let part = parts.swap_remove(at);
+        let downs = part.down_add.iter().map(|down| (&down.slot, &down.peer));
+        for (slot, peer) in downs.chain(part.up_add.iter().map(|up| (&up.slot, &up.peer))) {
+            slot.seal();
+            slot.write(&Upstream::default(), part.seek_gen);
+            spill.peers.push(Arc::clone(peer));
+        }
+        spill.parts.push(part);
     }
 }
 
@@ -197,16 +208,20 @@ impl Topology {
         setups: Vec<GroupSetup>,
         heads: &[u32],
     ) {
+        let mut spill = Spill::default();
         let mut st = relock(&self.inner);
         st.outbox.extend(flight.attach);
         let gone = &st.gone;
-        steps.iter_mut().for_each(|(_, parts)| drop_gone(parts, |head| gone.contains(&head)));
+        for (_, parts) in &mut steps {
+            drop_gone(parts, |head| gone.contains(&head), &mut spill);
+        }
         st.gone.retain(|head| heads.binary_search(&head.0).is_ok());
         st.steps.extend(steps.into_iter().filter(|(_, parts)| !parts.is_empty()));
         st.setups.extend(setups);
         st.flight = Some(flight);
         self.busy.store(true, Ordering::Release);
         drop(st);
+        spill.release();
         self.driver.signal();
     }
 
@@ -227,12 +242,15 @@ impl Topology {
     }
 
     pub(crate) fn forget(&self, head: ElementId) {
+        let mut spill = Spill::default();
         let mut st = relock(&self.inner);
         for (_, parts) in st.steps.iter_mut() {
-            drop_gone(parts, |h| h == head);
+            drop_gone(parts, |other| other == head, &mut spill);
         }
         st.steps.retain(|(_, parts)| !parts.is_empty());
         st.gone.push(head);
+        drop(st);
+        spill.release();
         self.driver.signal();
     }
 
@@ -265,11 +283,14 @@ impl Topology {
 
     pub(crate) fn over(&self, bus: &BusSender) {
         let mut st = relock(&self.inner);
-        if let Some(flight) = st.flight.take() {
-            let error = cancelled(flight.change);
-            bus.send(BusMessage::ChangeFailed { change: flight.change, error: error.clone() });
-            st.ended = Some((flight.change, Err(error)));
-        }
+        let Some(flight) = st.flight.take() else {
+            return;
+        };
+        let error = cancelled(flight.change);
+        st.ended = Some((flight.change, Err(error.clone())));
+        drop(st);
+        // After the lock, as a post rings the bus owner's bell.
+        bus.send(BusMessage::ChangeFailed { change: flight.change, error });
     }
 
     /// Move the change in flight forward without waiting. Both drivers call it between passes.
@@ -288,9 +309,21 @@ impl Topology {
             drop(st);
             return control.signal_all();
         }
-        let Some(mut flight) = st.flight.take() else {
+        let mut spill = Spill::default();
+        let told = Self::fly(&mut st, control, &mut spill);
+        drop(st);
+        spill.release();
+        let Some(told) = told else {
             return;
         };
+        // After the lock, as a post rings the bus owner's bell, and before the splice is posted.
+        bus.send(told);
+        Self::post(&mut relock(&self.inner), control);
+    }
+
+    /// The locked half of `advance`, giving what to tell the bus once the lock is released.
+    fn fly(st: &mut Staging, control: &Control, spill: &mut Spill) -> Option<BusMessage> {
+        let mut flight = st.flight.take()?;
         if control.over_but(&flight.cursors) {
             flight.joining.fail(&cancelled(flight.change));
         }
@@ -298,18 +331,20 @@ impl Topology {
         if let Some(error) = failed {
             let ours = |id: &u32| *id == flight.splice || Some(*id) == flight.attach;
             st.outbox.retain(|id| !ours(id));
-            st.steps.retain(|(id, _)| *id != flight.splice);
+            let splice = st.steps.extract_if(.., |(id, _)| *id == flight.splice);
+            spill.parts.extend(splice.flat_map(|(_, parts)| parts));
             st.next += 1;
             let step = st.next;
             let mut rollback = std::mem::take(&mut flight.rollback);
-            rollback.retain(|p| !st.gone.contains(&p.head));
+            spill.parts.extend(rollback.extract_if(.., |part| st.gone.contains(&part.head)));
             if !rollback.is_empty() {
                 st.steps.push((step, rollback));
                 st.outbox.push_back(step);
             }
-            bus.send(BusMessage::ChangeFailed { change: flight.change, error: error.clone() });
-            st.ended = Some((flight.change, Err(error)));
-            return Self::post(&mut st, control);
+            st.ended = Some((flight.change, Err(error.clone())));
+            let change = flight.change;
+            spill.flight = Some(flight);
+            return Some(BusMessage::ChangeFailed { change, error });
         }
         let attached = flight.attach.is_none_or(|a| !st.outbox.contains(&a));
         let started = flight.joining.started.load(Ordering::Acquire) >= flight.groups;
@@ -320,19 +355,20 @@ impl Topology {
         };
         if !(attached && started && flight.wait.iter().all(ready)) || control.is_stopped() {
             st.flight = Some(flight);
-            return;
+            return None;
         }
         flight.joining.spliced.store(true, Ordering::Release);
         // Pairs with `fail` reading `spliced`, so a failure in between rolls back next call.
         if relock(&flight.joining.failed).is_some() {
             flight.joining.spliced.store(false, Ordering::Release);
             st.flight = Some(flight);
-            return;
+            return None;
         }
         st.outbox.push_back(flight.splice);
         st.ended = Some((flight.change, Ok(())));
-        bus.send(BusMessage::Changed { change: flight.change });
-        Self::post(&mut st, control);
+        let change = flight.change;
+        spill.flight = Some(flight);
+        Some(BusMessage::Changed { change })
     }
 
     fn post(st: &mut Staging, control: &Control) {
@@ -346,18 +382,27 @@ impl Topology {
 
     pub(crate) fn serve(&self, on: bool) {
         let mut st = relock(&self.inner);
-        st.serving = on;
+        (st.serving, st.over) = (on, false);
         st.runner = on.then(|| std::thread::current().id());
-        if !on {
-            *st = Staging { next: st.next, ended: st.ended.take(), ..Staging::default() };
-            self.busy.store(false, Ordering::Release);
+        if on {
+            return;
         }
+        let (next, ended) = (st.next, st.ended.take());
+        let fresh = Staging { next, ended, over: true, ..Staging::default() };
+        let mut left = std::mem::replace(&mut *st, fresh);
+        self.busy.store(false, Ordering::Release);
+        drop(st);
+        // In queue order after the lock, so a callback that queues again is refused at once and
+        // a staged group's drop runs no element code under it.
+        left.edits.drain(..).for_each(|edit| edit(Err(CommandError::Finished)));
+        drop(left);
     }
 
     pub(crate) fn push_edit(&self, edit: Edit) -> Result<(), (CommandError, Edit)> {
         let mut st = relock(&self.inner);
         if !st.serving {
-            return Err((CommandError::NotRunning, edit));
+            let late = if st.over { CommandError::Finished } else { CommandError::NotRunning };
+            return Err((late, edit));
         }
         // The run thread executes the edits, so one made from it would wait on itself.
         if st.runner == Some(std::thread::current().id()) {
@@ -380,5 +425,11 @@ impl Topology {
 
     pub(crate) fn take_exited(&self) -> Vec<std::thread::ThreadId> {
         std::mem::take(&mut relock(&self.inner).exited)
+    }
+
+    /// Whether the staging lock is held, by the caller when nothing else runs.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> bool {
+        matches!(self.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock))
     }
 }

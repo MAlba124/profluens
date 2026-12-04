@@ -574,7 +574,8 @@ impl Control {
 
     /// Queue `edit` for the `run()` thread and return at once. `done` runs exactly once: on the
     /// run thread with the result, with `Finished` where the run drops it unrun, here with the
-    /// refusal when it cannot be queued.
+    /// refusal when it cannot be queued, `Finished` once a run is over. It never runs under a
+    /// core lock, so it may queue again, and each retry it makes is answered before it returns.
     // One box per edit, off the media path.
     #[allow(clippy::disallowed_methods)]
     pub fn edit_then<T: Send + 'static, F>(
@@ -1059,8 +1060,79 @@ mod tests {
         control.topology.serve(false);
         assert_eq!(rx.try_recv(), Ok(Err(CommandError::Finished)), "the run ended first");
         assert!(rx.try_recv().is_err(), "each answered once");
-        // the blocking edit is the same path
-        assert_eq!(control.edit(|_: &mut Pipeline| 4), Err(CommandError::NotRunning));
+        // the blocking edit is the same path, refused as late once a run is over
+        assert_eq!(control.edit(|_: &mut Pipeline| 4), Err(CommandError::Finished));
+    }
+
+    /// A run's end answers its queued edits in queue order after the staging lock is released,
+    /// so a callback that queues again is refused at once instead of waiting on the lock.
+    #[test]
+    fn a_run_end_answers_queued_edits_outside_the_lock() {
+        type Answers = Arc<std::sync::Mutex<Vec<(u32, bool, Result<(), CommandError>)>>>;
+        let control = Control::new(Arc::new(AtomicI64::new(0)));
+        let serving = Arc::clone(&control);
+        std::thread::spawn(move || serving.topology.serve(true)).join().unwrap();
+        let answers = Answers::default();
+        let answer = |control: &Arc<Control>, answers: &Answers, tag: u32| {
+            let (control, answers) = (Arc::clone(control), Arc::clone(answers));
+            move |result| {
+                let held = control.topology.held();
+                answers.lock().unwrap().push((tag, held, result));
+                held
+            }
+        };
+        for queued in 0..2 {
+            let first = answer(&control, &answers, queued);
+            let retry = answer(&control, &answers, queued + 10);
+            let again = Arc::clone(&control);
+            let retried = move |result| {
+                retry(result);
+            };
+            let answered = move |result| {
+                // Queueing again under the lock would wait on itself.
+                if !first(result) {
+                    again.edit_then(|_: &mut Pipeline| (), retried);
+                }
+            };
+            control.edit_then(|_: &mut Pipeline| (), answered);
+        }
+        control.topology.serve(false);
+        let over = Err(CommandError::Finished);
+        let want = [(0, false, over), (10, false, over), (1, false, over), (11, false, over)];
+        assert_eq!(*answers.lock().unwrap(), want, "each once, in order, none under the lock");
+    }
+
+    /// A change that fails or is cut by the end of the run is told on the bus after the staging
+    /// lock is released, as the bus rings its owner's bell.
+    #[test]
+    fn a_failed_change_rings_the_bell_outside_the_lock() {
+        use crate::bus::{Bus, BusMessage};
+        use crate::topology::{Flight, Joining};
+        let control = Control::new(Arc::new(AtomicI64::new(0)));
+        let (sender, bus) = Bus::channel();
+        let (rang, held) = (Arc::new(Plain::new(0)), Arc::new(Plain::new(0)));
+        let (probe, rings, under) = (Arc::clone(&control), Arc::clone(&rang), Arc::clone(&held));
+        let bell = move || {
+            rings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let locked = u64::from(probe.topology.held());
+            under.fetch_add(locked, std::sync::atomic::Ordering::Relaxed);
+        };
+        bus.set_bell(Arc::new(bell)).unwrap();
+        let flight = |change| {
+            let (cursors, wait, rollback) = (Vec::new(), Vec::new(), Vec::new());
+            let joining = Joining::new();
+            Flight { change, attach: None, splice: 0, groups: 0, cursors, joining, wait, rollback }
+        };
+        // No group joins and nothing else runs, so the change fails at once.
+        control.topology.stage(flight(1), Vec::new(), Vec::new(), &[]);
+        control.topology.advance(&control, &sender);
+        control.topology.stage(flight(2), Vec::new(), Vec::new(), &[]);
+        control.topology.over(&sender);
+        let told: Vec<_> = std::iter::from_fn(|| bus.try_recv()).collect();
+        let failed = |message: &BusMessage| matches!(message, BusMessage::ChangeFailed { .. });
+        assert!(told.len() == 2 && told.iter().all(failed), "both told as failed");
+        let count = |counter: &Plain| counter.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((count(&rang), count(&held)), (2, 0), "rung outside the lock");
     }
 
     #[test]

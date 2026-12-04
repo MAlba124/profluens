@@ -21,6 +21,7 @@ pub mod mux_multi;
 pub mod parsed;
 pub(crate) mod pull;
 pub mod reader;
+mod restate;
 pub mod tags;
 pub mod walk;
 pub mod writer;
@@ -36,7 +37,7 @@ pub fn track_colour(track: &Track) -> profluens_video::color::StreamColor {
     color_map::colour_of(track)
 }
 pub use encoding::{Coding, Refusal};
-pub use error::{DemuxError, MkvError, MuxError, SinkPads};
+pub use error::{DemuxError, HeaderChange, MkvError, MuxError, SinkPads};
 pub use extras::{
     Attachment, Chapter, ChapterTagTitle, ChapterTitle, Chapters, Edition, Extras, MkvExtras,
     chapter_tag_titles, parse_attachments, parse_chapters,

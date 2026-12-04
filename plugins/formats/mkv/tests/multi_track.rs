@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::{MatroskaReader, MkvError, MkvMux, MkvMuxN, MuxError, mux_multi};
+use pf_mkv::{HeaderChange, MatroskaReader, MkvError, MkvMux, MkvMuxN, MuxError, mux_multi};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
@@ -31,9 +31,10 @@ static ANN_FIELDS: [FieldDesc; 5] = [
     FieldDesc { field: "channels", allowed: ConstraintDesc::Any, preferred: None },
     FieldDesc { field: "duration", allowed: ConstraintDesc::Any, preferred: None },
 ];
-static SRC_OFFERS: [OfferDesc; 2] = [
+static SRC_OFFERS: [OfferDesc; 3] = [
     OfferDesc { family: "h264/avcc", fields: &ANN_FIELDS },
     OfferDesc { family: "aac", fields: &ANN_FIELDS },
+    OfferDesc { family: "opus", fields: &ANN_FIELDS },
 ];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
 static SRC_DESC: ElementDesc = ElementDesc {
@@ -711,4 +712,384 @@ fn a_slow_track_beside_a_fast_one_interleaves_and_the_duration_is_patched() {
     );
     let step = 1024 * 1_000_000_000 / 48_000;
     assert_eq!(r.duration_ns(), Some(last_audio + step), "the last audio frame ends the stream");
+}
+
+type Fields = Vec<(&'static str, ValueDesc)>;
+
+enum Step {
+    Announce(Fields),
+    Send(Option<u64>, BufferFlags, Vec<u8>),
+}
+
+/// An avcc source that plays a script, a re-announcement in it as an encoder restart does.
+struct ScriptSrc {
+    family: &'static str,
+    first: Fields,
+    steps: Vec<Step>,
+    at: usize,
+}
+
+impl Element for ScriptSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC_DESC
+    }
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        self.at = 0;
+        ctx.announce_format(AnnSrc::OUT, self.family, &self.first);
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        let Some(step) = self.steps.get(self.at) else {
+            return Ok(Flow::Eos);
+        };
+        match step {
+            Step::Announce(fields) => ctx.announce_format(AnnSrc::OUT, self.family, fields),
+            Step::Send(pts, flags, bytes) => {
+                if !AnnSrc::emit(ctx, bytes, *pts, *flags) {
+                    return Ok(Flow::Ok);
+                }
+            }
+        }
+        self.at += 1;
+        Ok(Flow::Ok)
+    }
+}
+
+fn avcc_record_of(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    let mut rec = vec![1u8, sps[1], sps[2], sps[3], 0xFF, 0xE1];
+    rec.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    rec.extend_from_slice(sps);
+    rec.push(1);
+    rec.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    rec.extend_from_slice(pps);
+    rec
+}
+
+/// The record of a second encoder session, another profile and level.
+fn second_record() -> Vec<u8> {
+    avcc_record_of(&[0x67, 0x64, 0x00, 0x28, 0xAC], &[0x68, 0xEE, 0x3C, 0x80])
+}
+
+fn picture(i: u64, mark: u8) -> Vec<u8> {
+    let body = [if i.is_multiple_of(5) { 0x65u8 } else { 0x41 }, i as u8, mark, 0xBB];
+    let mut f = (body.len() as u32).to_be_bytes().to_vec();
+    f.extend_from_slice(&body);
+    f
+}
+
+fn picture_step(i: u64, mark: u8) -> Step {
+    let flags = if i.is_multiple_of(5) { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
+    Step::Send(Some(i * 40_000_000), flags, picture(i, mark))
+}
+
+fn dims(width: i64, height: i64) -> Fields {
+    vec![("width", ValueDesc::Int(width)), ("height", ValueDesc::Int(height))]
+}
+
+/// Five pictures, then `second` announced with the record an encoder restart sends, unstamped,
+/// then five more pictures marked `mark`. `None` leaves the restart out.
+fn restart_script(second: Option<(Fields, Vec<u8>)>, mark: u8) -> Vec<Step> {
+    let mut steps = vec![Step::Send(None, BufferFlags::empty(), avcc_record())];
+    steps.extend((0..5).map(|i| picture_step(i, 0xAA)));
+    if let Some((fields, record)) = second {
+        steps.push(Step::Announce(fields));
+        steps.push(Step::Send(None, BufferFlags::KEYFRAME, record));
+    }
+    steps.extend((5..10).map(|i| picture_step(i, mark)));
+    steps
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Muxer {
+    Single,
+    /// Beside an audio lane, so the pad's events reach the muxer ahead of its queued buffers.
+    Multi,
+}
+
+fn run_script(muxer: Muxer, steps: Vec<Step>) -> (Result<(), Error>, Vec<u8>) {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let mut p = Pipeline::new();
+    let v = p.add(ScriptSrc { family: "h264/avcc", first: dims(320, 240), steps, at: 0 });
+    let sink = p.add(CollectSink { bytes: Arc::clone(&out) });
+    match muxer {
+        Muxer::Single => {
+            let mux = p.add(MkvMux::from_caps());
+            p.link(v.src(AnnSrc::OUT), mux.sink(MkvMux::IN)).expect("v -> mux");
+            p.link(mux.src(MkvMux::OUT), sink.sink(CollectSink::IN)).expect("mux -> sink");
+        }
+        Muxer::Multi => {
+            let afields = vec![("rate", ValueDesc::Int(48_000)), ("channels", ValueDesc::Int(2))];
+            let a = p.add(AnnSrc::new("aac", afields, asc(), audio_frames()));
+            let mux = p.add(MkvMux::multi(2));
+            p.link(v.src(AnnSrc::OUT), mux.sink(MkvMuxN::INS[0])).expect("v -> mux.sink_0");
+            p.link(a.src(AnnSrc::OUT), mux.sink(MkvMuxN::INS[1])).expect("a -> mux.sink_1");
+            p.link(mux.src(MkvMuxN::OUT), sink.sink(CollectSink::IN)).expect("mux -> sink");
+        }
+    }
+    let run = p.run().map(|_| ());
+    let bytes = out.lock().unwrap().clone();
+    (run, bytes)
+}
+
+fn mux_error(err: &Error) -> &MuxError {
+    match mkv_error(err) {
+        MkvError::Mux(e) | MkvError::MuxN(e) => e,
+        other => panic!("expected a muxer failure, got {other:?}"),
+    }
+}
+
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Nothing of the second session reaches the file, neither its record nor a picture of it.
+fn assert_second_session_absent(muxer: Muxer, bytes: &[u8]) {
+    assert!(!holds(bytes, &second_record()), "{muxer:?}: the new record was muxed");
+    for i in 5..10 {
+        assert!(!holds(bytes, &picture(i, 0x77)), "{muxer:?}: picture {i} of the new session");
+    }
+}
+
+/// An encoder restart on a new picture size, the vaapi reinit, cannot be muxed under the
+/// TrackEntry of the first session.
+#[test]
+fn a_new_picture_size_after_the_header_is_loud_and_writes_nothing_of_it() {
+    for muxer in [Muxer::Single, Muxer::Multi] {
+        let script = restart_script(Some((dims(640, 480), second_record())), 0x77);
+        let (run, bytes) = run_script(muxer, script);
+        let err = run.expect_err("a changed picture size must not be muxed silently");
+        let change = HeaderChange::Width { from: 320, to: 640 };
+        let want = MuxError::FormatChangeAfterHeader { track: 1, change };
+        assert_eq!(mux_error(&err), &want, "{muxer:?}");
+        assert!(format!("{err}").contains("track 1 changed its width from 320 to 640"), "{err}");
+        assert_second_session_absent(muxer, &bytes);
+    }
+}
+
+/// A restart that keeps the picture size still brings a record unlike the CodecPrivate.
+#[test]
+fn a_new_codec_private_after_the_header_is_loud_and_writes_nothing_of_it() {
+    for muxer in [Muxer::Single, Muxer::Multi] {
+        // The duration is no TrackEntry field, it only makes the announcement differ.
+        let mut fields = dims(320, 240);
+        fields.push(("duration", ValueDesc::Int(400_000_000)));
+        let (run, bytes) = run_script(muxer, restart_script(Some((fields, second_record())), 0x77));
+        let err = run.expect_err("a changed CodecPrivate must not be muxed silently");
+        let change =
+            HeaderChange::CodecPrivate { from: avcc_record().len(), to: second_record().len() };
+        let want = MuxError::FormatChangeAfterHeader { track: 1, change };
+        assert_eq!(mux_error(&err), &want, "{muxer:?}");
+        assert_second_session_absent(muxer, &bytes);
+    }
+}
+
+/// A restatement of what the header says, its record repeated, writes nothing.
+#[test]
+fn a_restated_format_after_the_header_writes_nothing() {
+    for muxer in [Muxer::Single, Muxer::Multi] {
+        let (run, plain) = run_script(muxer, restart_script(None, 0xAA));
+        run.expect("the plain run");
+        let mut fields = dims(320, 240);
+        fields.push(("duration", ValueDesc::Int(400_000_000)));
+        let (run, restated) =
+            run_script(muxer, restart_script(Some((fields, avcc_record())), 0xAA));
+        run.expect("a restatement is accepted");
+        assert!(restated == plain, "{muxer:?}: the restatement changed the output");
+    }
+}
+
+fn harness_run(multi: bool, repeat: bool) -> Result<Vec<u8>, Error> {
+    use profluens_core::event::Event;
+    let fields = dims(320, 240);
+    let mut harness = match multi {
+        true => pf_harness::Harness::new(MkvMuxN::new()),
+        false => pf_harness::Harness::new(MkvMux::from_caps()),
+    };
+    if multi {
+        harness.fix_sink_format(MkvMuxN::INS[0], "h264/avcc", &fields);
+    }
+    let format = harness.vocabulary().build_fixed("h264/avcc", &fields).expect("avcc caps");
+    let mut bytes = Vec::new();
+    let mut feed = |harness: &mut pf_harness::Harness, data: &[u8], pts: Option<u64>| {
+        let mut buf = harness.alloc(data);
+        if let Some(t) = pts {
+            buf.pts = Timestamp::from_nanos(t);
+        }
+        harness.push(buf)?;
+        harness.drain_outputs().iter().for_each(|b| bytes.extend_from_slice(b.memory.data()));
+        Ok::<(), Error>(())
+    };
+    harness.push_event(Event::FormatChange(format.clone()))?;
+    feed(&mut harness, &avcc_record(), None)?;
+    for i in 0..10u64 {
+        if repeat && i == 5 {
+            // Exactly the format the header was built from, as a flush re-announces it.
+            harness.push_event(Event::FormatChange(format.clone()))?;
+            feed(&mut harness, &avcc_record(), None)?;
+        }
+        feed(&mut harness, &picture(i, 0xAA), Some(i * 40_000_000))?;
+    }
+    harness.eos()?.iter().for_each(|b| bytes.extend_from_slice(b.memory.data()));
+    Ok(bytes)
+}
+
+#[test]
+fn a_repeat_of_the_header_format_and_record_writes_nothing() {
+    for multi in [false, true] {
+        let plain = harness_run(multi, false).expect("the plain run");
+        let repeated = harness_run(multi, true).expect("a repeat is accepted");
+        assert!(repeated == plain, "multi {multi}: the repeat changed the output");
+    }
+}
+
+/// Two announcements before anything is built, the second one is what the TrackEntry states.
+#[test]
+fn a_second_announcement_before_the_track_is_built_configures_it() {
+    for muxer in [Muxer::Single, Muxer::Multi] {
+        let mut steps = vec![Step::Announce(dims(640, 480))];
+        steps.push(Step::Send(None, BufferFlags::empty(), avcc_record()));
+        steps.extend((0..10).map(|i| picture_step(i, 0xAA)));
+        let (run, bytes) = run_script(muxer, steps);
+        run.expect("nothing was written under the first announcement");
+        let mut reader = MatroskaReader::new();
+        reader.push(&bytes).expect("output parses as Matroska");
+        let video = reader.tracks().iter().find(|t| t.track_number == 1).expect("video track");
+        assert_eq!((video.pixel_width, video.pixel_height), (640, 480), "{muxer:?}");
+        let mut pictures = 0;
+        while let Some(frame) = reader.next_frame() {
+            pictures += usize::from(frame.track_number == 1);
+        }
+        assert_eq!(pictures, 10, "{muxer:?}: every picture");
+    }
+}
+
+/// With 2-octet NAL lengths a NAL of 256 to 511 octets opens its sample with 0x01. A stamped
+/// sample is media even while a restatement left the record due.
+#[test]
+fn a_stamped_sample_that_opens_like_a_record_is_muxed() {
+    let mut record = avcc_record();
+    record[4] = 0xFD; // lengthSizeMinusOne 1
+    let sample = |i: u64| {
+        let mut body = vec![if i == 0 { 0x65u8 } else { 0x41 }, i as u8];
+        if i == 6 {
+            // A record's reserved bits where they sit, so only the stamp tells it apart.
+            body = vec![0x41, 0x06, 0xFF, 0xE1];
+            body.resize(272, 0x5A);
+        }
+        let mut f = (body.len() as u16).to_be_bytes().to_vec();
+        f.extend_from_slice(&body);
+        f
+    };
+    let send = |i: u64| {
+        let flags = if i == 0 { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
+        Step::Send(Some(i * 40_000_000), flags, sample(i))
+    };
+    for muxer in [Muxer::Single, Muxer::Multi] {
+        let mut steps = vec![Step::Send(None, BufferFlags::empty(), record.clone())];
+        steps.extend((0..4).map(send));
+        let mut fields = dims(320, 240);
+        fields.push(("duration", ValueDesc::Int(400_000_000)));
+        steps.push(Step::Announce(fields));
+        steps.extend((4..10).map(send));
+        let (run, bytes) = run_script(muxer, steps);
+        run.expect("a stamped sample is no record");
+        assert_eq!(sample(6)[0], 1, "the sample opens as a record does");
+        let mut reader = MatroskaReader::new();
+        reader.push(&bytes).expect("output parses as Matroska");
+        let pictures: Vec<Vec<u8>> = std::iter::from_fn(|| reader.next_frame())
+            .filter(|f| f.track_number == 1)
+            .map(|f| f.data)
+            .collect();
+        assert_eq!(pictures.len(), 10, "{muxer:?}: every picture");
+        assert!(pictures[6] == sample(6), "{muxer:?}: the sample is muxed bit exact");
+    }
+}
+
+fn opus_head() -> Vec<u8> {
+    let mut head = b"OpusHead".to_vec();
+    head.extend_from_slice(&[1, 2]);
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&[0, 0, 0]);
+    head
+}
+
+fn opus_tags() -> Vec<u8> {
+    let mut tags = b"OpusTags".to_vec();
+    tags.extend_from_slice(&2u32.to_le_bytes());
+    tags.extend_from_slice(b"pf");
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    tags
+}
+
+/// An Ogg demuxer flags both Opus header packets. The tags are no head of the track and no
+/// frame. `mkvmux` takes no Opus, so only `mkvmuxn` is run.
+#[test]
+fn opus_tags_flagged_as_a_header_are_neither_a_block_nor_a_failure() {
+    let mut steps = vec![
+        Step::Send(None, BufferFlags::HEADER, opus_head()),
+        Step::Send(None, BufferFlags::HEADER, opus_tags()),
+    ];
+    let packet = |i: u64| vec![0xFC, 0xFF, 0xFE, i as u8];
+    steps.extend(
+        (0..8u64).map(|i| Step::Send(Some(i * 20_000_000), BufferFlags::empty(), packet(i))),
+    );
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let mut p = Pipeline::new();
+    let fields = vec![("rate", ValueDesc::Int(48_000)), ("channels", ValueDesc::Int(2))];
+    let a = p.add(ScriptSrc { family: "opus", first: fields, steps, at: 0 });
+    let mux = p.add(MkvMuxN::new());
+    let sink = p.add(CollectSink { bytes: Arc::clone(&out) });
+    p.link(a.src(AnnSrc::OUT), mux.sink(MkvMuxN::INS[0])).expect("a -> mux.sink_0");
+    p.link(mux.src(MkvMuxN::OUT), sink.sink(CollectSink::IN)).expect("mux -> sink");
+    p.run().expect("the tags packet fails nothing");
+    let bytes = out.lock().unwrap().clone();
+    assert!(!holds(&bytes, &opus_tags()), "the tags packet was written");
+    let mut reader = MatroskaReader::new();
+    reader.push(&bytes).expect("output parses as Matroska");
+    assert_eq!(reader.tracks()[0].codec_private, opus_head(), "CodecPrivate is the OpusHead");
+    let packets: Vec<Vec<u8>> =
+        std::iter::from_fn(|| reader.next_frame()).map(|f| f.data).collect();
+    assert_eq!(packets, (0..8).map(packet).collect::<Vec<_>>(), "every packet and only them");
+}
+
+/// A record with its reserved bits left clear, as some writers leave them.
+fn cleared(mut record: Vec<u8>) -> Vec<u8> {
+    record[4] &= 0x03;
+    record[5] &= 0x1F;
+    record
+}
+
+/// Pictures around a record sent again flagged as a header, as a demuxer's greet does.
+fn greet_script(again: Option<Vec<u8>>, mark: u8) -> Vec<Step> {
+    let mut steps = vec![Step::Send(None, BufferFlags::empty(), cleared(avcc_record()))];
+    steps.extend((0..5).map(|i| picture_step(i, 0xAA)));
+    if let Some(record) = again {
+        steps.push(Step::Send(None, BufferFlags::HEADER, record));
+    }
+    steps.extend((5..10).map(|i| picture_step(i, mark)));
+    steps
+}
+
+/// A flagged record is told by its version alone, cleared reserved bits do not hide it.
+#[test]
+fn a_flagged_record_with_cleared_reserved_bits_is_still_a_head() {
+    for muxer in [Muxer::Single, Muxer::Multi] {
+        let second = cleared(second_record());
+        let (run, bytes) = run_script(muxer, greet_script(Some(second.clone()), 0x77));
+        let err = run.expect_err("a changed flagged record must not be dropped silently");
+        let change = HeaderChange::CodecPrivate { from: avcc_record().len(), to: second.len() };
+        let want = MuxError::FormatChangeAfterHeader { track: 1, change };
+        assert_eq!(mux_error(&err), &want, "{muxer:?}");
+        assert!(!holds(&bytes, &second), "{muxer:?}: the new record was muxed");
+        for i in 5..10 {
+            assert!(!holds(&bytes, &picture(i, 0x77)), "{muxer:?}: picture {i} of the new record");
+        }
+
+        let (run, plain) = run_script(muxer, greet_script(None, 0xAA));
+        run.expect("the plain run");
+        let (run, again) = run_script(muxer, greet_script(Some(cleared(avcc_record())), 0xAA));
+        run.expect("the same record again is a repeat");
+        assert!(again == plain, "{muxer:?}: the repeated record changed the output");
+    }
 }

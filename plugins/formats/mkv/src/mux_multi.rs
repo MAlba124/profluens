@@ -20,7 +20,8 @@ use profluens_core::time::Timestamp;
 
 use crate::config::ParamSets;
 use crate::element::{BuiltVideo, Framing, MkvMux};
-use crate::error::{MkvError, MuxError, SinkPads};
+use crate::error::{HeaderChange, MkvError, MuxError, SinkPads};
+use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
 
 /// The sink pad menu size, the most input tracks one `MkvMuxN` muxes.
@@ -149,6 +150,8 @@ struct Lane {
     fed: Option<u64>,
     step: u64,
     framing: Framing,
+    /// What the TrackEntry was built from, a later announcement is weighed against it.
+    guard: Guard,
 }
 
 impl Lane {
@@ -278,7 +281,12 @@ impl MkvMuxN {
         let track = self.lanes[lane_idx].track;
         let lane = &mut self.lanes[lane_idx];
         match &mut lane.state {
-            LaneState::Ready(_) => {
+            LaneState::Ready(cfg) => {
+                match lane.guard.repeat(&buf, &cfg.codec_private) {
+                    Ok(true) => return Ok(()), // the head again, already the CodecPrivate
+                    Ok(false) => {}
+                    Err(change) => return Err(MuxError::FormatChangeAfterHeader { track, change }),
+                }
                 if !self.header_done {
                     self.prebuf_bytes += buf.memory.len();
                     self.prebuf_bufs += 1;
@@ -587,24 +595,43 @@ impl MkvMuxN {
     // Cold path, once per lane.
     #[allow(clippy::disallowed_methods)]
     fn on_format_change(&mut self, ctx: &mut Ctx, f: &FixedFormat) -> Result<(), Error> {
-        let matches = |l: &Lane| ctx.negotiated_sink(l.pad).is_some_and(|g| fixed_eq(g, f));
+        let carries = |l: &Lane| ctx.negotiated_sink(l.pad).is_some_and(|g| fixed_eq(g, f));
+        let awaits = |l: &Lane| matches!(l.state, LaneState::AwaitCaps);
+        // Without a pad, an awaiting lane whose format it is goes first, then a built one.
         let by_pad = ctx.event_pad().and_then(|p| self.lanes.iter().position(|l| l.pad == p));
-        let by_pad = by_pad.filter(|&i| matches!(self.lanes[i].state, LaneState::AwaitCaps));
-        let Some(idx) = by_pad.or_else(|| {
-            self.lanes.iter().position(|l| matches!(l.state, LaneState::AwaitCaps) && matches(l))
-        }) else {
-            // A repeat of a lane's own format is harmless, a flush or seek re-announces it.
-            // Anything else is unattributable, guessing a pad could weld the wrong
-            // CodecPrivate to a track, and a changed format past the header cannot be muxed.
-            if self.lanes.iter().any(|l| !matches!(l.state, LaneState::AwaitCaps) && matches(l)) {
-                return Ok(());
-            }
-            if self.header_done {
-                return Err(muxn_failed(ctx, MuxError::FormatChangeAfterHeader));
-            }
+        let found = by_pad
+            .or_else(|| self.lanes.iter().position(|l| awaits(l) && carries(l)))
+            .or_else(|| self.lanes.iter().position(carries));
+        let Some(idx) = found else {
+            // Guessing a pad could weld the wrong CodecPrivate to a track.
             return Err(muxn_failed(ctx, MuxError::FormatChangeUnattributed));
         };
+        let stated = Stated::of(ctx, f);
+        let lane = &mut self.lanes[idx];
+        if awaits(lane) {
+            lane.guard = Guard::built(stated);
+            return self.configure_lane(ctx, idx, f);
+        }
+        // Core already put `f` on the pad, so the lane's own announcement is the reference. A
+        // restatement of it, a flush or seek re-announces, is harmless.
+        let (track, built) = (lane.track, matches!(lane.state, LaneState::Ready(_)));
+        let changed = |change: HeaderChange| MuxError::FormatChangeAfterHeader { track, change };
+        match lane.guard.restated(ctx, stated, built) {
+            Ok(Restated::Same) => Ok(()),
+            Ok(Restated::Rebuild) => {
+                // Nothing is built yet, what came in band so far is kept.
+                let carried = std::mem::replace(&mut lane.state, LaneState::AwaitCaps);
+                self.configure_lane(ctx, idx, f)?;
+                carry(&mut self.lanes[idx].state, carried);
+                Ok(())
+            }
+            Err(change) => Err(muxn_failed(ctx, changed(change))),
+        }
+    }
 
+    // Cold path, once per lane.
+    #[allow(clippy::disallowed_methods)]
+    fn configure_lane(&mut self, ctx: &mut Ctx, idx: usize, f: &FixedFormat) -> Result<(), Error> {
         let family = ctx.family_name(f.family).unwrap_or("?").to_owned();
         let get = |name: &str| {
             ctx.field_id(name).and_then(|id| f.get(id)).and_then(|v| match v {
@@ -679,6 +706,21 @@ impl MkvMuxN {
     }
 }
 
+/// Moves a head absorbed under an earlier announcement into the state built from the next.
+fn carry(state: &mut LaneState, carried: LaneState) {
+    match (state, carried) {
+        (LaneState::FlacHead { head, scanned }, LaneState::FlacHead { head: h, scanned: s }) => {
+            (*head, *scanned) = (h, s);
+        }
+        (LaneState::Built { video, sets }, LaneState::Built { video: was, sets: had })
+            if video.framing == was.framing =>
+        {
+            *sets = had;
+        }
+        _ => {}
+    }
+}
+
 // Cold path, once per lane.
 #[allow(clippy::disallowed_methods)]
 fn opus_head(channels: u32, delay_ns: u64) -> Vec<u8> {
@@ -727,6 +769,7 @@ impl Element for MkvMuxN {
                     fed: None,
                     step: 0,
                     framing: Framing::Verbatim,
+                    guard: Guard::default(),
                 });
             }
         }

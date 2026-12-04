@@ -32,6 +32,7 @@ use crate::index::{CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of
 use crate::parsed::Parsed;
 use crate::pull::{Need, Plan, Planned, Room, Span, State, Step, Walk, Window};
 use crate::reader::{Frame, MatroskaReader, PTS_NONE, Track, cues_typical, seek_head_pos};
+use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
 
 const TRACK: u64 = 1;
@@ -225,6 +226,8 @@ pub struct MkvMux {
     out_off: usize,
     out_fmt: FormatId,
     framing: Framing,
+    /// What the TrackEntry was built from, a later announcement is weighed against it.
+    guard: Guard,
     /// Frames the writer refused, lost from the file.
     lost: u64,
 }
@@ -266,6 +269,7 @@ impl MkvMux {
             out_off: 0,
             out_fmt: FormatId(0), // probed at `start`
             framing: Framing::Verbatim,
+            guard: Guard::default(),
             lost: 0,
         }
     }
@@ -285,6 +289,7 @@ impl MkvMux {
             out_off: 0,
             out_fmt: FormatId(0), // probed at `start`
             framing: Framing::Verbatim,
+            guard: Guard::default(),
             lost: 0,
         }
     }
@@ -376,6 +381,56 @@ impl MkvMux {
     /// Coalescing, a block header and its payload share a slot where they fit.
     fn drain_out(&mut self, ctx: &mut Ctx) -> bool {
         crate::drain::drain(&mut self.out, &mut self.out_off, ctx, Self::OUT, self.out_fmt)
+    }
+
+    /// Configures the track from an announcement.
+    // Cold path, once per stream.
+    #[allow(clippy::disallowed_methods)]
+    fn on_caps(&mut self, ctx: &Ctx, f: &FixedFormat) -> Result<(), Error> {
+        let family = ctx.family_name(f.family).unwrap_or("?").to_owned();
+        let dim = |name: &str| {
+            ctx.field_id(name).and_then(|id| f.get(id)).and_then(|v| match v {
+                Value::Int(n) if n > 0 => Some(n as u32),
+                _ => None,
+            })
+        };
+        let duration_ns = ctx.field_id("duration").and_then(|id| f.get(id)).and_then(|v| match v {
+            Value::Int(n) if n > 0 => Some(n as u64),
+            _ => None,
+        });
+        let colour = crate::color_map::colour_from_format(ctx, f);
+        match family.as_str() {
+            "flac" => self.setup = Setup::FlacHead { head: Vec::new(), scanned: 0 },
+            "vp8" | "vp9" => {
+                let (Some(w), Some(h)) = (dim("width"), dim("height")) else {
+                    return Err(mux_failed(ctx, MuxError::VideoSizeMissing));
+                };
+                let id = if family == "vp8" { "V_VP8" } else { "V_VP9" };
+                let mut tc = TrackConfig::video(TRACK, id, Vec::new(), w, h);
+                if let Some(v) = tc.video.as_mut() {
+                    v.colour = colour;
+                }
+                self.configure(tc, duration_ns);
+            }
+            "h264/avcc" | "h265/hvcc" => {
+                let (Some(w), Some(h)) = (dim("width"), dim("height")) else {
+                    return Err(mux_failed(ctx, MuxError::VideoSizeMissing));
+                };
+                let codec_id =
+                    if family == "h264/avcc" { "V_MPEG4/ISO/AVC" } else { "V_MPEGH/ISO/HEVC" };
+                self.setup = Setup::NalHead { codec_id, width: w, height: h, duration_ns, colour };
+            }
+            fam if Framing::of(fam).is_some() => {
+                let framing = Framing::of(fam).expect("matched");
+                let (width, height) = (dim("width").unwrap_or(0), dim("height").unwrap_or(0));
+                let video = BuiltVideo { framing, width, height, duration_ns, colour };
+                self.setup = Setup::Built { video, sets: None };
+            }
+            other => {
+                return Err(mux_failed(ctx, MuxError::UnsupportedFamily { family: other.into() }));
+            }
+        }
+        Ok(())
     }
 
     fn drain_out_exact(&mut self, ctx: &mut Ctx) {
@@ -495,6 +550,12 @@ impl Element for MkvMux {
                     Setup::Fixed => break, // unreachable: Fixed builds the writer at start
                 }
             }
+            let written = self.track.as_ref().map_or(&[][..], |track| &track.codec_private[..]);
+            match self.guard.repeat(&buf, written) {
+                Ok(true) => continue, // the head again, already the CodecPrivate
+                Ok(false) => {}
+                Err(change) => return Err(changed(ctx, change)),
+            }
             let (pts, flags, duration) = (buf.pts, buf.flags, buf.duration);
             let Some(block) = self.framing.block(ctx, buf.memory) else {
                 log!(&*ctx, Level::Trace, "block_empty", pts = pts);
@@ -547,80 +608,26 @@ impl Element for MkvMux {
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         match event {
             Event::Eos => self.finish_stream(ctx),
-            // Only the first announcement configures, a track is fixed once the header is written.
-            Event::FormatChange(f) => match &self.setup {
-                Setup::AwaitCaps => {
-                    let family = ctx.family_name(f.family).unwrap_or("?").to_owned();
-                    let dim = |name: &str| {
-                        ctx.field_id(name).and_then(|id| f.get(id)).and_then(|v| match v {
-                            Value::Int(n) if n > 0 => Some(n as u32),
-                            _ => None,
-                        })
-                    };
-                    let duration_ns =
-                        ctx.field_id("duration").and_then(|id| f.get(id)).and_then(|v| match v {
-                            Value::Int(n) if n > 0 => Some(n as u64),
-                            _ => None,
-                        });
-                    let colour = crate::color_map::colour_from_format(ctx, f);
-                    match family.as_str() {
-                        "flac" => self.setup = Setup::FlacHead { head: Vec::new(), scanned: 0 },
-                        "vp8" | "vp9" => {
-                            let (Some(w), Some(h)) = (dim("width"), dim("height")) else {
-                                return Err(mux_failed(ctx, MuxError::VideoSizeMissing));
-                            };
-                            let id = if family == "vp8" { "V_VP8" } else { "V_VP9" };
-                            let mut tc = TrackConfig::video(TRACK, id, Vec::new(), w, h);
-                            if let Some(v) = tc.video.as_mut() {
-                                v.colour = colour;
-                            }
-                            self.configure(tc, duration_ns);
-                        }
-                        "h264/avcc" | "h265/hvcc" => {
-                            let (Some(w), Some(h)) = (dim("width"), dim("height")) else {
-                                return Err(mux_failed(ctx, MuxError::VideoSizeMissing));
-                            };
-                            let codec_id = if family == "h264/avcc" {
-                                "V_MPEG4/ISO/AVC"
-                            } else {
-                                "V_MPEGH/ISO/HEVC"
-                            };
-                            self.setup = Setup::NalHead {
-                                codec_id,
-                                width: w,
-                                height: h,
-                                duration_ns,
-                                colour,
-                            };
-                        }
-                        fam if Framing::of(fam).is_some() => {
-                            let framing = Framing::of(fam).expect("matched");
-                            let (width, height) =
-                                (dim("width").unwrap_or(0), dim("height").unwrap_or(0));
-                            let video = BuiltVideo { framing, width, height, duration_ns, colour };
-                            self.setup = Setup::Built { video, sets: None };
-                        }
-                        other => {
-                            return Err(mux_failed(
-                                ctx,
-                                MuxError::UnsupportedFamily { family: other.into() },
-                            ));
-                        }
-                    }
+            // The first announcement configures, later ones are weighed against it.
+            Event::FormatChange(f) => {
+                let stated = Stated::of(ctx, f);
+                if matches!(self.setup, Setup::AwaitCaps) {
+                    self.guard = Guard::built(stated);
+                    return self.on_caps(ctx, f);
                 }
-                Setup::Fixed
-                | Setup::FlacHead { .. }
-                | Setup::NalHead { .. }
-                | Setup::Built { .. } => {
-                    // A repeat of the negotiated format, a flush or seek re-announces, is harmless.
-                    let same = ctx
-                        .negotiated_sink(Self::IN)
-                        .is_some_and(|g| crate::mux_multi::fixed_eq(g, f));
-                    if self.header_done && !same {
-                        return Err(mux_failed(ctx, MuxError::FormatChangeAfterHeader));
+                // Core already put `f` on the pad, so the track's own announcement is the
+                // reference. A restatement of it, a flush or seek re-announces, is harmless.
+                match self.guard.restated(ctx, stated, self.writer.is_some()) {
+                    Ok(Restated::Same) => {}
+                    Ok(Restated::Rebuild) => {
+                        // Nothing is built yet, what came in band so far is kept.
+                        let carried = std::mem::replace(&mut self.setup, Setup::AwaitCaps);
+                        self.on_caps(ctx, f)?;
+                        carry(&mut self.setup, carried);
                     }
+                    Err(change) => return Err(changed(ctx, change)),
                 }
-            },
+            }
             _ => {}
         }
         Ok(())
@@ -3245,6 +3252,25 @@ fn asked_again(read: &mut CuesRead) {
 
 fn mux_failed(ctx: &Ctx, e: MuxError) -> Error {
     Error::element_failed(ctx.element(), MkvError::Mux(e))
+}
+
+/// Moves a head absorbed under an earlier announcement into the setup built from the next.
+fn carry(setup: &mut Setup, carried: Setup) {
+    match (setup, carried) {
+        (Setup::FlacHead { head, scanned }, Setup::FlacHead { head: h, scanned: s }) => {
+            (*head, *scanned) = (h, s);
+        }
+        (Setup::Built { video, sets }, Setup::Built { video: was, sets: had })
+            if video.framing == was.framing =>
+        {
+            *sets = had;
+        }
+        _ => {}
+    }
+}
+
+fn changed(ctx: &Ctx, change: crate::error::HeaderChange) -> Error {
+    mux_failed(ctx, MuxError::FormatChangeAfterHeader { track: TRACK, change })
 }
 
 fn demux_failed(ctx: &Ctx, e: DemuxError) -> Error {

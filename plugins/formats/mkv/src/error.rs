@@ -76,7 +76,11 @@ pub enum MuxError {
     UnsupportedFamily {
         family: Box<str>,
     },
-    FormatChangeAfterHeader,
+    /// A later announcement or codec head of `track` that its written TrackEntry contradicts.
+    FormatChangeAfterHeader {
+        track: u64,
+        change: HeaderChange,
+    },
     FormatChangeUnattributed,
     PrebufferFull {
         buffers: usize,
@@ -91,6 +95,58 @@ pub enum MuxError {
         expected: usize,
         linked: usize,
     },
+}
+
+/// What a track's stream changed of what its TrackEntry states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeaderChange {
+    Codec {
+        from: Box<str>,
+        to: Box<str>,
+    },
+    Width {
+        from: i64,
+        to: i64,
+    },
+    Height {
+        from: i64,
+        to: i64,
+    },
+    SampleRate {
+        from: i64,
+        to: i64,
+    },
+    Channels {
+        from: i64,
+        to: i64,
+    },
+    CodecDelay {
+        from: i64,
+        to: i64,
+    },
+    Colour,
+    /// Octet lengths of the written CodecPrivate and of the head that differs from it.
+    CodecPrivate {
+        from: usize,
+        to: usize,
+    },
+}
+
+impl fmt::Display for HeaderChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HeaderChange::Codec { from, to } => write!(f, "codec from {from} to {to}"),
+            HeaderChange::Width { from, to } => write!(f, "width from {from} to {to}"),
+            HeaderChange::Height { from, to } => write!(f, "height from {from} to {to}"),
+            HeaderChange::SampleRate { from, to } => write!(f, "sample rate from {from} to {to}"),
+            HeaderChange::Channels { from, to } => write!(f, "channels from {from} to {to}"),
+            HeaderChange::CodecDelay { from, to } => write!(f, "codec delay from {from} to {to}"),
+            HeaderChange::Colour => f.write_str("colour"),
+            HeaderChange::CodecPrivate { from, to } => {
+                write!(f, "codec head from the {from} octet CodecPrivate to another of {to}")
+            }
+        }
+    }
 }
 
 /// A set of `mkvmuxn` sink pads. Bit `i` is `sink_i`.
@@ -217,9 +273,10 @@ impl fmt::Display for MuxError {
                  h264/h265 use the demuxer's passthrough mode, which announces h264/avcc \
                  or h265/hvcc)"
             ),
-            MuxError::FormatChangeAfterHeader => f.write_str(
-                "mid-stream format change cannot be muxed (track is fixed once the header \
-                 is written)",
+            MuxError::FormatChangeAfterHeader { track, change } => write!(
+                f,
+                "track {track} changed its {change} mid-stream, which cannot be muxed (a \
+                 track is fixed once its TrackEntry is built)"
             ),
             MuxError::FormatChangeUnattributed => f.write_str(
                 "cannot attribute a FormatChange to any linked sink pad (no awaiting pad's \
@@ -276,6 +333,7 @@ impl fmt::Display for WriteError {
 impl std::error::Error for MkvError {}
 impl std::error::Error for DemuxError {}
 impl std::error::Error for MuxError {}
+impl std::error::Error for HeaderChange {}
 impl std::error::Error for ReadError {}
 impl std::error::Error for ReframeError {}
 impl std::error::Error for WriteError {}
@@ -327,7 +385,14 @@ mod tests {
             MuxError::VideoSizeMissing,
             MuxError::AacParamsMissing,
             MuxError::UnsupportedFamily { family: "av1".into() },
-            MuxError::FormatChangeAfterHeader,
+            MuxError::FormatChangeAfterHeader {
+                track: 1,
+                change: HeaderChange::Width { from: 320, to: 640 },
+            },
+            MuxError::FormatChangeAfterHeader {
+                track: 2,
+                change: HeaderChange::CodecPrivate { from: 30, to: 31 },
+            },
             MuxError::FormatChangeUnattributed,
             MuxError::PrebufferFull { buffers: 4096, bytes: 1 << 20, waiting },
             MuxError::TracksDropped { pads: waiting },

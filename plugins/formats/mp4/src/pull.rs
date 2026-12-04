@@ -58,11 +58,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn reset(&mut self) -> Option<SampleId> {
-        let first = self.items.front().map(|p| p.index);
-        self.items.clear();
+    /// Forgets the plan, the samples it held given back in the order planned.
+    pub(crate) fn reset(&mut self) -> impl Iterator<Item = SampleId> + '_ {
         (self.held, self.ranges, self.asked_all, self.asked) = (0, 0, false, 0);
-        first
+        self.items.drain(..).map(|planned| planned.index)
     }
 
     /// Whether [`PLANNED`] samples are planned.
@@ -77,8 +76,9 @@ impl Plan {
 
     /// Plans `first` and the samples behind it that share its range, each `small`, no more than
     /// `gap` past the one before and the range within `room`, while the plan is not [`full`].
-    /// Gives the range's length and the sample taken from `next` that did not join, for the
-    /// walk to go back to.
+    /// `next` gives each, told where the range ends, with whether the bytes up to it are clear
+    /// to read, holding no sample read on its own. Gives the range's length and the sample taken
+    /// from `next` that did not join, for the walk to go back to.
     ///
     /// [`full`]: Self::full
     pub(crate) fn join(
@@ -86,7 +86,7 @@ impl Plan {
         (index, first): (SampleId, Sample),
         (room, gap): (u32, u32),
         small: impl Fn(&Sample) -> bool,
-        mut next: impl FnMut() -> Option<(SampleId, Sample)>,
+        mut next: impl FnMut(u64) -> Option<((SampleId, Sample), bool)>,
     ) -> (u32, Option<SampleId>) {
         self.push(index, first, 0);
         let room = u64::from(room);
@@ -95,11 +95,11 @@ impl Plan {
             return (len, None);
         }
         while !self.full()
-            && let Some((i, s)) = next()
+            && let Some(((i, s), clear)) = next(first.offset() + u64::from(len))
         {
             let past = s.offset().checked_sub(first.offset() + u64::from(len));
             let at = match past {
-                Some(past) if past <= u64::from(gap) && small(&s) => u64::from(len) + past,
+                Some(past) if past <= u64::from(gap) && small(&s) && clear => u64::from(len) + past,
                 _ => return (len, Some(i)),
             };
             if at + u64::from(s.size()) > room {
@@ -126,12 +126,10 @@ impl Plan {
         self.next_tag += 1;
     }
 
-    pub(crate) fn unplan(&mut self) -> Option<SampleId> {
-        let mut first = None;
-        while self.items.back().is_some_and(|p| p.tag == self.next_tag) {
-            first = self.items.pop_back().map(|p| p.index);
-        }
-        first
+    /// Forgets the range not asked, its samples given back in the order planned.
+    pub(crate) fn unplan(&mut self) -> impl Iterator<Item = SampleId> + '_ {
+        let from = self.items.partition_point(|planned| planned.tag < self.next_tag);
+        self.items.drain(from..).map(|planned| planned.index)
     }
 
     pub(crate) fn drop_range(&mut self) {
@@ -245,7 +243,8 @@ mod tests {
         let mut all =
             walk.iter().enumerate().map(|(n, &(at, size))| (id(n as u32), sample(at, size)));
         let (first, before) = (all.next().expect("a first sample"), plan.items.len());
-        let (len, past) = plan.join(first, (room, GAP), |s| s.size() <= small, || all.next());
+        let mut next = |_| all.next().map(|taken| (taken, true));
+        let (len, past) = plan.join(first, (room, GAP), |sample| sample.size() <= small, &mut next);
         let left = walk.len() - (plan.items.len() - before);
         assert_eq!(past.is_some(), left > 0 && walk[0].1 <= small, "one not joined is given back");
         (len, left)
@@ -286,8 +285,16 @@ mod tests {
         assert_eq!(joined(&mut plan, &back, SMALL, RUN), (10, 1), "nor one stored before");
         let mut plan = Plan::default();
         let (first, mut rest) = ((id(0), sample(0, 10)), [(id(1), sample(11, 10))].into_iter());
-        let (len, past) = plan.join(first, (RUN, 0), |_| true, || rest.next());
+        let (len, past) =
+            plan.join(first, (RUN, 0), |_| true, |_| rest.next().map(|taken| (taken, true)));
         assert_eq!((len, past), (10, Some(id(1))), "nor one past a gap where none is read");
+        let mut plan = Plan::default();
+        let ahead = [(id(1), sample(20, 10)), (id(2), sample(30, 10)), (id(3), sample(45, 10))];
+        let (first, mut rest) = ((id(0), sample(0, 10)), ahead.into_iter());
+        // the bytes from 40 to 45 hold a sample read on its own
+        let mut next = |from: u64| rest.next().map(|taken| (taken, from != 40));
+        let (len, past) = plan.join(first, (RUN, GAP), |_| true, &mut next);
+        assert_eq!((len, past), (40, Some(id(3))), "nor one past a gap that is not clear");
     }
 
     #[test]
@@ -310,7 +317,7 @@ mod tests {
             assert_eq!(alone as u64, 2 * RAMP, "round {round}, each alone until two fit the share");
             assert!(lens.windows(2).all(|w| w[0] <= w[1]), "round {round}");
             assert_eq!(lens.last(), Some(&RUN), "round {round}");
-            plan.reset();
+            plan.reset().for_each(drop);
         }
     }
 
@@ -354,9 +361,9 @@ mod tests {
                 first,
                 (RUN, GAP),
                 |_| true,
-                || {
+                |_| {
                     taken += 1;
-                    walk.next()
+                    walk.next().map(|next| (next, true))
                 },
             );
             assert_eq!((len, past), (PLANNED as u32 * size, None), "size {size}");
@@ -373,8 +380,8 @@ mod tests {
         plan.push(id(7), sample(10, 4), 0);
         plan.asked(4);
         plan.push(id(8), sample(14, 4), 0);
-        assert_eq!(plan.unplan(), Some(id(8)), "a range not asked walks back");
-        assert_eq!(plan.reset(), Some(id(7)));
+        assert!(plan.unplan().eq([id(8)]), "a range not asked walks back");
+        assert!(plan.reset().eq([id(7)]));
         plan.served(0, filled(&pool, b"abcd")).expect("a late range is no error");
         assert!(plan.pop_ready().is_none() && plan.items.is_empty());
     }

@@ -937,7 +937,11 @@ impl Mp4Demux {
             // a remux puts samples out as views of their range, a small pool needs many to one
             let run = if in_order && !remux { self.plan.run() } else { RUN };
             let (offset, room) = (first.1.offset(), run.min(within(bytes - self.plan.held)));
-            let (len, past) = self.plan.join(first, (room, gap), small, || reader.next_wanted());
+            let next = |from: u64| {
+                let next = reader.next_wanted()?;
+                Some((next, reader.clear(from, &next.1)))
+            };
+            let (len, past) = self.plan.join(first, (room, gap), small, next);
             past.inspect(|at| reader.rewind_to(*at));
             if len == 0 {
                 self.plan.asked(0);
@@ -946,7 +950,7 @@ impl Mp4Demux {
             // A range past what the plan may hold waits for the plan to empty, so the rest of
             // the pool always holds a codec head or a reframed copy.
             if self.plan.held > 0 && self.plan.held + charge_of(len) > bytes {
-                self.plan.unplan().inspect(|at| reader.rewind_to(*at));
+                reader.rewind(self.plan.unplan());
                 return;
             }
             match ctx.try_alloc_sized(len as usize) {
@@ -955,13 +959,13 @@ impl Mp4Demux {
                     let ask = Ask { offset, len, tag: self.plan.next_tag, buf };
                     if ctx.ask(Self::IN, ask).is_err() {
                         log!(&*ctx, Level::Debug, "ask_refused", at = offset, bytes = len);
-                        self.plan.unplan().inspect(|at| reader.rewind_to(*at));
+                        reader.rewind(self.plan.unplan());
                         return;
                     }
                     self.plan.asked(charge);
                 }
                 Ok(None) => {
-                    self.plan.unplan().inspect(|at| reader.rewind_to(*at));
+                    reader.rewind(self.plan.unplan());
                     let Some(more) = grow(ctx) else { return };
                     log!(&*ctx, Level::Debug, "pool_grown", slots = more);
                     self.ask_caps.ranges = (more - more / 4).max(1);
@@ -1003,8 +1007,10 @@ impl Mp4Demux {
     }
 
     fn unplan_all(&mut self) {
-        if let (Some(at), Some(reader)) = (self.plan.reset(), self.reader.as_mut()) {
-            reader.rewind_to(at);
+        let unread = self.plan.reset();
+        match self.reader.as_mut() {
+            Some(reader) => reader.rewind(unread),
+            None => unread.for_each(drop),
         }
     }
 
@@ -1092,7 +1098,7 @@ impl Mp4Demux {
             pt.codec_head = wiring.map(|(_, head, _)| head).unwrap_or_default();
         }
         self.pending.clear();
-        self.plan.reset();
+        self.plan.reset().for_each(drop);
         Ok(())
     }
 }
@@ -1398,6 +1404,10 @@ impl Element for Mp4Demux {
                 self.restart(ctx, ctx.seek_target())?;
             }
         }
+        // ranges are read in any order, a pushed file in the order stored
+        if let Some(reader) = self.reader.as_mut() {
+            reader.pace(ctx.pulls(Self::IN));
+        }
         if ctx.pulls(Self::IN) {
             let flow = self.pull(ctx, &mut inputs);
             self.check(ctx)?;
@@ -1477,7 +1487,7 @@ impl Element for Mp4Demux {
             reader.reset_stream();
         }
         self.pending.clear();
-        self.plan.reset();
+        self.plan.reset().for_each(drop);
     }
 }
 

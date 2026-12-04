@@ -5,7 +5,9 @@
 
 use crate::boxes::{self, SampleSizes};
 use crate::edit::{self, Edit, EditList};
-use crate::reader::{MAX_SAMPLES, Mp4Error, PCM_GROUP, Room, Sample, Stbl, TrackKind};
+use crate::reader::{
+    MAX_SAMPLES, Mp4Error, PACE_RESUME, PACE_SLACK, PCM_GROUP, Room, Sample, Stbl, TrackKind,
+};
 
 /// A sample of the tables, ordered as the file stores them, by offset then track.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -915,6 +917,55 @@ impl TrackTable {
         Some((from..to).map(|n| self.sizes.get(n)))
     }
 
+    /// Whether bytes of the track's samples lie from byte `from` up to `to`, by a search of its
+    /// chunks. The sizes of the chunk before `from` are summed when they are listed one by one,
+    /// at most `budget` of them a call, `summed` carrying the sum on to the next. A chunk not yet
+    /// summed, or one of no samples, is taken to reach on.
+    fn reaches(
+        &self,
+        (from, to): (u64, u64),
+        summed: &mut Option<Summed>,
+        budget: &mut u32,
+    ) -> bool {
+        let ords = self.ords();
+        let start = |ord: usize| self.chunks.get(self.chunk_of(ord as u32));
+        let after = bisect(ords, |ord| start(ord) < from);
+        gap_checks(1 + u64::from(usize::BITS - ords.leading_zeros()));
+        if after < ords && start(after) < to {
+            return true;
+        }
+        let Some(at) =
+            after.checked_sub(1).and_then(|ord| self.chunk(self.chunk_of(ord as u32), &mut 0))
+        else {
+            return false;
+        };
+        let end = match (self.group, &self.sizes) {
+            _ if at.count == 0 => return true,
+            (0, Sizes::Constant(size)) => at.offset + u64::from(at.count) * u64::from(*size),
+            (0, _) => {
+                let mut sum = match *summed {
+                    Some(sum) if sum.chunk == at.chunk => sum,
+                    _ => Summed { chunk: at.chunk, k: 0, end: at.offset },
+                };
+                while sum.k < at.count && sum.end <= from && *budget > 0 {
+                    sum.end += u64::from(self.sizes.get(at.first + sum.k));
+                    (sum.k, *budget) = (sum.k + 1, *budget - 1);
+                    gap_checks(1);
+                }
+                *summed = Some(sum);
+                if sum.k < at.count && sum.end <= from {
+                    return true;
+                }
+                sum.end
+            }
+            (group, _) => {
+                let frames = at.count.saturating_mul(PCM_GROUP).min(at.per);
+                at.offset + u64::from(frames) * u64::from(group)
+            }
+        };
+        end > from
+    }
+
     /// The numbers of the sync samples below `n`, the latest first.
     pub(crate) fn keys_before(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
         let listed = self.sync.as_ref().map(|sync| {
@@ -1191,15 +1242,65 @@ impl<'a> Seeker<'a> {
 struct Front {
     head: Head,
     next: Option<(SampleId, Sample)>,
+    /// The ticks of a window of a track held to the pace of the walk, 0 for one that is not.
+    span: u64,
+    /// The window `next` is presented in, for a track held to the pace.
+    window: u64,
+    /// It sets the pace, a sparse track is held to it and holds no other back.
+    paces: bool,
+    /// It ran [`PACE_SLACK`] windows ahead and waits until it is [`PACE_RESUME`] ahead.
+    held: bool,
+    /// The end of a chunk of the track as summed so far, see [`TrackTable::reaches`].
+    summed: Option<Summed>,
+}
+
+/// The end of a chunk's samples summed up to sample `k` of it.
+#[derive(Clone, Copy)]
+struct Summed {
+    chunk: u32,
+    k: u32,
+    end: u64,
+}
+
+/// The sizes a check of a gap sums at most, over every track, before it calls the gap taken.
+/// What it summed is kept, so a chunk is summed once whatever its size.
+const GAP_STEPS: u32 = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Chunks looked up and sizes summed to check gaps on this thread, for a test to bound.
+    static GAP_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn gap_checks(steps: u64) {
+    GAP_CHECKS.with(|count| count.set(count.get() + steps));
+}
+
+#[cfg(not(test))]
+fn gap_checks(_steps: u64) {}
+
+impl Front {
+    fn settle(&mut self) {
+        if let (Some((_, sample)), span @ 1..) = (self.next, self.span) {
+            self.window = sample.pts().max(0) as u64 / span;
+        }
+    }
 }
 
 /// The walk of every track's samples in file order, a merge of the tracks by offset. The
 /// track that leads is kept while its samples stay below every other track's next.
+///
+/// A paced walk holds a track whose next lies more than [`PACE_SLACK`] windows past the least
+/// window of the tracks that set the pace until it is within [`PACE_RESUME`] of it, so those
+/// stay within one window more than the slack of each other in time wherever the file stores
+/// them, and each takes some windows a turn. It is the walk in file order for a file whose
+/// tracks lie within the slack.
 #[derive(Clone, Default)]
 pub(crate) struct Cursor {
     fronts: Vec<Front>,
     lead: usize,
-    /// The least next sample of the tracks that do not lead.
+    /// The least next sample of the tracks that do not lead and may.
     bound: Option<SampleId>,
 }
 
@@ -1210,7 +1311,8 @@ impl Cursor {
     pub(crate) fn new(tables: &[TrackTable]) -> Cursor {
         let front = |(track, table): (usize, &TrackTable)| {
             let mut head = table.first();
-            Front { next: table.kept(track as u16, &mut head), head }
+            let next = table.kept(track as u16, &mut head);
+            Front { head, next, span: 0, window: 0, paces: false, held: false, summed: None }
         };
         let mut cursor =
             Cursor { fronts: tables.iter().enumerate().map(front).collect(), lead: 0, bound: None };
@@ -1219,10 +1321,74 @@ impl Cursor {
     }
 
     fn elect(&mut self) {
-        let id = |f: &Front| f.next.map(|next| next.0);
+        let pacing = |front: &&Front| front.paces && front.next.is_some();
+        let reach = self.fronts.iter().filter(pacing).map(|front| front.window).min();
+        // the slowest is never held, it is within any slack of itself
+        for front in &mut self.fronts {
+            let ahead = |slack: u64| reach.is_some_and(|least| front.window > least + slack);
+            let slack = if front.held { PACE_RESUME } else { PACE_SLACK };
+            front.held = front.span != 0 && front.next.is_some() && ahead(slack);
+        }
+        let id = |front: &Front| front.next.filter(|_| !front.held).map(|next| next.0);
         let ids = || self.fronts.iter().enumerate().filter_map(|(t, f)| Some((id(f)?, t)));
         self.lead = ids().min().map_or(0, |least| least.1);
         self.bound = ids().filter(|&(_, t)| t != self.lead).map(|(id, _)| id).min();
+    }
+
+    /// Whether a track held to the pace has bytes of a sample from byte `from` up to `to`,
+    /// read already or still to be, the track of the sample at `to` too. A range that read
+    /// those bytes would read them twice. Each track costs a search of its chunks, and the
+    /// sizes summed are at most [`GAP_STEPS`] over all of them.
+    pub(crate) fn holds(&mut self, tables: &[TrackTable], gap: (u64, u64)) -> bool {
+        let mut budget = GAP_STEPS;
+        let mut paced = self.fronts.iter_mut().zip(tables).filter(|(front, _)| front.span != 0);
+        paced.any(|(front, table)| table.reaches(gap, &mut front.summed, &mut budget))
+    }
+
+    /// No track is held, the walk stands where its tracks were put.
+    fn unhold(&mut self) {
+        self.fronts.iter_mut().for_each(|front| front.held = false);
+        self.elect();
+    }
+
+    /// Paces the walk by the tracks `pace` gives the ticks of a window and whether they set
+    /// the pace, a track it gives 0 ticks taken as it lies.
+    pub(crate) fn pace(&mut self, pace: impl Fn(usize) -> (u64, bool)) {
+        for (track, front) in self.fronts.iter_mut().enumerate() {
+            let (span, paces) = pace(track);
+            (front.span, front.window, front.paces) = (span, 0, paces && span != 0);
+            front.settle();
+        }
+        self.unhold();
+    }
+
+    /// Each track back at the first of `ids` of it that lies before its next, the others where
+    /// they are. The place of a paced walk, which no one sample names. A held track stays held
+    /// until it is within the resume of the slowest, the slowest never is.
+    pub(crate) fn rewind(&mut self, tables: &[TrackTable], ids: impl Iterator<Item = SampleId>) {
+        for id in ids {
+            let track = id.track();
+            let (Some(front), Some(table)) = (self.fronts.get_mut(track), tables.get(track)) else {
+                continue;
+            };
+            if front.next.is_none_or(|(next, _)| id < next) {
+                table.to_sample(&mut front.head, id.n);
+                front.next = table.kept(track as u16, &mut front.head);
+                front.settle();
+            }
+        }
+        self.elect();
+    }
+
+    /// `track` at its first sample at or past `byte`, the others where they are.
+    pub(crate) fn seek_track(&mut self, tables: &[TrackTable], track: usize, byte: u64) {
+        let (Some(front), Some(table)) = (self.fronts.get_mut(track), tables.get(track)) else {
+            return;
+        };
+        table.to_byte(&mut front.head, byte);
+        front.next = table.kept(track as u16, &mut front.head);
+        front.settle();
+        self.unhold();
     }
 
     /// The next sample of the file.
@@ -1249,12 +1415,15 @@ impl Cursor {
         };
         table.step(&mut front.head);
         front.next = table.kept(self.lead as u16, &mut front.head);
+        let window = front.window;
+        front.settle();
         let leads = match (front.next, self.bound) {
             (Some((id, _)), Some(bound)) => id < bound,
             (Some(_), None) => true,
             (None, _) => false,
         };
-        if !leads {
+        // a track in a new window may let others in or itself out
+        if !leads || front.window != window {
             self.elect();
         }
     }
@@ -1264,8 +1433,9 @@ impl Cursor {
         for (track, (front, table)) in self.fronts.iter_mut().zip(tables).enumerate() {
             table.to_byte(&mut front.head, byte);
             front.next = table.kept(track as u16, &mut front.head);
+            front.settle();
         }
-        self.elect();
+        self.unhold();
     }
 
     /// At sample `id`, each other track at its first behind it in file order.
@@ -1280,8 +1450,9 @@ impl Cursor {
                 std::cmp::Ordering::Greater => table.to_byte(&mut front.head, id.offset()),
             }
             front.next = table.kept(track as u16, &mut front.head);
+            front.settle();
         }
-        self.elect();
+        self.unhold();
     }
 }
 
@@ -1618,7 +1789,166 @@ mod tests {
         for (t, table) in stbl.iter().enumerate() {
             seeks(table, t, &all, rng, seed);
         }
+        paced(&stbl, &all, rng, seed);
         flat.len()
+    }
+
+    /// A walk paced by windows wider than the file is the walk in file order. One paced by
+    /// narrow windows takes every sample once, each track's in its order, a pacing track's at
+    /// most the slack past the next of every other, and goes on from any place it stood once
+    /// the samples it gave past it are given back, as a plan that unplans does.
+    fn paced(stbl: &[TrackTable], all: &[(SampleId, Sample)], rng: &mut Rng, seed: u64) {
+        let mut cursor = Cursor::new(stbl);
+        cursor.pace(|track| (u64::MAX, track % 2 == 0));
+        assert!(walked(stbl, &mut cursor) == all, "seed {seed}, wide windows");
+        // some tracks taken as they lie, some held to the pace and not setting it
+        let paces: Vec<(u64, bool)> = (0..stbl.len())
+            .map(|_| match rng.below(4) {
+                0 => (0, false),
+                1 => (1 + rng.below(300), false),
+                _ => (1 + rng.below(300), true),
+            })
+            .collect();
+        let window = |sample: &Sample| sample.pts().max(0) as u64 / paces[sample.track()].0.max(1);
+        let own = |track: usize| -> Vec<(SampleId, Sample)> {
+            all.iter().copied().rev().filter(|taken| taken.1.track() == track).collect()
+        };
+        let check = |taken: &[(SampleId, Sample)], what: &str| {
+            let mut left: Vec<Vec<(SampleId, Sample)>> = (0..stbl.len()).map(own).collect();
+            for &(id, sample) in taken {
+                let track = sample.track();
+                let next = left[track].pop().map(|taken| taken.0);
+                assert_eq!(next, Some(id), "seed {seed}, {what}, track {track} in order");
+                let behind = (0..stbl.len())
+                    .filter(|&other| other != track && paces[other].1)
+                    .filter_map(|other| left[other].last().map(|ahead| window(&ahead.1)))
+                    .min();
+                if let Some(least) = behind.filter(|_| paces[track].0 != 0) {
+                    let ran = window(&sample) > least + PACE_SLACK;
+                    assert!(!ran, "seed {seed}, {what}, track {track} ran ahead at {id:?}");
+                }
+            }
+            assert!(left.iter().all(Vec::is_empty), "seed {seed}, {what}, every sample once");
+        };
+        let mut cursor = Cursor::new(stbl);
+        cursor.pace(|track| paces[track]);
+        check(&walked(stbl, &mut cursor), "walked");
+        for _ in 0..4 {
+            let at = rng.below(all.len() as u64 + 1) as usize;
+            let mut cursor = Cursor::new(stbl);
+            cursor.pace(|track| paces[track]);
+            let mut taken = Vec::new();
+            for _ in 0..at {
+                taken.extend(cursor.peek());
+                cursor.advance(stbl);
+            }
+            let mut ahead = Vec::new();
+            for _ in 0..rng.below(40) {
+                ahead.extend(cursor.peek().map(|next| next.0));
+                cursor.advance(stbl);
+            }
+            cursor.rewind(stbl, ahead.into_iter());
+            taken.extend(walked(stbl, &mut cursor));
+            check(&taken, &format!("back at {at}"));
+        }
+    }
+
+    /// Two tracks of a sample a tick stored one behind the other, paced by windows of a tick. A
+    /// track that ran the slack ahead waits until it is within the resume of the other, so
+    /// each takes the slack less the resume and one a turn, not one sample.
+    #[test]
+    fn a_held_track_waits_until_it_is_near_the_slowest() {
+        const N: u32 = 200;
+        let track = |at: u32| Boxes {
+            count: N as usize,
+            stts: be32(&[1, N, 1]),
+            sizes: be32(&[10, N]),
+            stsc: be32(&[1, 1, N, 1]),
+            offsets: be32(&[1, at]),
+            co64: false,
+            pcm_frame: 0,
+            ctts: None,
+            stss: None,
+            edits: None,
+            kind: TrackKind::Audio,
+        };
+        let boxes = [track(100), track(100 + 10 * N)];
+        let stbls: Vec<Option<Stbl<'_>>> = boxes.iter().map(|boxed| Some(boxed.stbl())).collect();
+        let (stbl, ..) = fold_tables(&stbls, Limits::default()).expect("two tracks");
+        let mut cursor = Cursor::new(&stbl);
+        cursor.pace(|_| (1, true));
+        let order = walked(&stbl, &mut cursor);
+        assert_eq!(order.len(), 2 * N as usize);
+        let mut turns: Vec<(usize, u64)> = Vec::new();
+        for (_, sample) in &order {
+            match turns.last_mut() {
+                Some(turn) if turn.0 == sample.track() => turn.1 += 1,
+                _ => turns.push((sample.track(), 1)),
+            }
+        }
+        let each = PACE_SLACK - PACE_RESUME + 1;
+        assert_eq!(turns[0], (0, PACE_SLACK + 1), "the first runs the slack");
+        let middle = &turns[1..turns.len() - 2];
+        assert!(middle.iter().all(|turn| turn.1 == each), "{turns:?}");
+    }
+
+    /// The bytes before each picture of a file of all its audio in one chunk ahead of pictures
+    /// a chunk each a byte apart are checked by a search of the chunks of each track, the audio
+    /// chunk summed once, not walked again for every picture.
+    #[test]
+    fn a_gap_is_checked_by_chunks_and_a_large_chunk_is_summed_once() {
+        const N: u32 = 20_000;
+        let sizes: Vec<u32> = (0..N).map(|nth| 1 + nth % 7).collect();
+        let audio_bytes: u32 = sizes.iter().sum();
+        let audio = Boxes {
+            count: N as usize,
+            stts: be32(&[1, N, 1]),
+            sizes: be32(&[&[0, N][..], &sizes].concat()),
+            stsc: be32(&[1, 1, N, 1]),
+            offsets: be32(&[1, 100]),
+            co64: false,
+            pcm_frame: 0,
+            ctts: None,
+            stss: None,
+            edits: None,
+            kind: TrackKind::Audio,
+        };
+        let first = 100 + audio_bytes;
+        let chunks: Vec<u32> = (0..N).map(|nth| first + nth * 11).collect();
+        let video = Boxes {
+            count: N as usize,
+            stts: be32(&[1, N, 1]),
+            sizes: be32(&[10, N]),
+            stsc: be32(&[1, 1, 1, 1]),
+            offsets: be32(&[&[N][..], &chunks].concat()),
+            co64: false,
+            pcm_frame: 0,
+            ctts: None,
+            stss: None,
+            edits: None,
+            kind: TrackKind::Video,
+        };
+        let boxes = [audio, video];
+        let stbls: Vec<Option<Stbl<'_>>> = boxes.iter().map(|boxed| Some(boxed.stbl())).collect();
+        let (stbl, count, _) = fold_tables(&stbls, Limits::default()).expect("two tracks");
+        assert_eq!(count, 2 * N as usize);
+        let mut cursor = Cursor::new(&stbl);
+        cursor.pace(|_| (50, true));
+        let before = GAP_CHECKS.with(std::cell::Cell::get);
+        let (mut gaps, mut clear, mut last) = (0u64, 0u64, None::<Sample>);
+        while let Some((_, sample)) = cursor.peek() {
+            cursor.advance(&stbl);
+            if let Some(end) = last.map(|prior| prior.offset() + u64::from(prior.size()))
+                && end < sample.offset()
+            {
+                gaps += 1;
+                clear += u64::from(!cursor.holds(&stbl, (end, sample.offset())));
+            }
+            last = Some(sample);
+        }
+        let steps = GAP_CHECKS.with(std::cell::Cell::get) - before;
+        assert!(gaps > u64::from(N) / 2 && clear + 4 > u64::from(N) / 2, "{gaps} gaps, {clear}");
+        assert!(steps < 32 * u64::from(2 * N), "{steps} steps for {gaps} gaps");
     }
 
     /// The sync samples, the sizes and the landings of a seek come out of the lists and the

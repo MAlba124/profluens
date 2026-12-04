@@ -63,6 +63,21 @@ impl Default for Limits {
 
 pub const MAX_TRACKS: usize = 256;
 
+/// The window a pulled walk paces its video and audio tracks by. A track is taken while its
+/// next lies within [`PACE_SLACK`] windows past the slowest one's, so they stay under
+/// [`PACE_BOUND_NS`] apart wherever the file stores them, below what core's links grow to. A
+/// file whose tracks lie within 4 s, chunks a second apart or a few seconds of edit between
+/// them, is walked in file order, the links carry that.
+pub(crate) const PACE_NS: u64 = 500_000_000;
+/// The windows a track may lead the slowest one by before the walk holds it.
+pub(crate) const PACE_SLACK: u64 = 8;
+/// The windows a held track leads the slowest one by when it runs again, so each side reads
+/// some 2.5 s a turn.
+pub(crate) const PACE_RESUME: u64 = 4;
+/// The most the tracks of a paced walk lie apart in time. Public for the tests.
+pub const PACE_BOUND_NS: u64 = (PACE_SLACK + 1) * PACE_NS;
+const _: () = assert!(PACE_BOUND_NS < profluens_core::weave::MAX_INTERLEAVE.0);
+
 /// The most `trak` boxes a `moov` walk looks at, resolved or not. Leaves room for broken or
 /// unsupported ones beside [`MAX_TRACKS`], a flood of them ends the walk.
 pub const MAX_TRAKS: usize = 2 * MAX_TRACKS;
@@ -1208,6 +1223,8 @@ pub struct Mp4Reader {
     /// Each track's last false key its index restarts went back past, see [`Tables::unkey`].
     priors: Vec<Option<Prior>>,
     built: Built,
+    /// The walk is paced, see [`PACE_NS`].
+    paced: bool,
 }
 
 const SHUT: u64 = u64::MAX;
@@ -1299,6 +1316,7 @@ impl Mp4Reader {
             found: Vec::new(),
             priors,
             built: Built::default(),
+            paced: false,
         };
         reader.reset_stream();
         reader
@@ -1336,6 +1354,29 @@ impl Mp4Reader {
         }
     }
 
+    /// Paces the walk of the tables by [`PACE_NS`], for a source that reads ranges in any
+    /// order. A pushed file comes in the order it is stored and is walked so. Public for the
+    /// tests, the demuxer paces its own reader.
+    pub fn pace(&mut self, on: bool) {
+        if self.paced != on && self.walk.is_none() {
+            self.paced = on;
+            self.repace();
+        }
+    }
+
+    /// The selected video and audio tracks set the pace of a paced walk, the other selected
+    /// ones are held to it. A track not selected is skipped as it lies.
+    fn repace(&mut self) {
+        let Self { cursor, tables, off, paced, .. } = self;
+        cursor.pace(|track| match tables.rules.get(track) {
+            Some(rule) if *paced && !off[track] => {
+                let ticks = u128::from(PACE_NS) * u128::from(rule.timescale) / 1_000_000_000;
+                (ticks.clamp(1, u128::from(u64::MAX)) as u64, rule.kind != TrackKind::Other)
+            }
+            _ => (0, false),
+        });
+    }
+
     /// Whether `track` is selected, every track is until deselected.
     pub fn is_on(&self, track: usize) -> bool {
         self.off.get(track).is_some_and(|off| !off)
@@ -1347,6 +1388,9 @@ impl Mp4Reader {
         };
         *off = !on;
         self.land(track, on);
+        if self.paced {
+            self.repace();
+        }
         if let Some(gate) = self.walk.as_mut().and_then(|walk| walk.gates.get_mut(track)) {
             *gate = if on { Gate::NextSync } else { Gate::Shut };
             return;
@@ -1402,8 +1446,11 @@ impl Mp4Reader {
             (self.buffered, self.stream_base) = (0, to_byte);
             return;
         }
-        let resume = self.cursor.peek().map_or(SHUT, |(_, s)| s.offset());
-        self.gates.iter_mut().for_each(|gate| *gate = (*gate).max(resume));
+        // a paced walk stands at no one place, the others go on where they are
+        if !self.paced {
+            let resume = self.cursor.peek().map_or(SHUT, |(_, s)| s.offset());
+            self.gates.iter_mut().for_each(|gate| *gate = (*gate).max(resume));
+        }
         let mut fresh = [0u64; MAX_TRACKS];
         let off = self.off;
         let keys = &self.false_keys;
@@ -1413,7 +1460,13 @@ impl Mp4Reader {
         self.chunks.clear();
         self.buffered = 0;
         self.stream_base = to_byte;
-        self.cursor.seek_byte(&self.tables.stbl, to_byte);
+        match self.paced {
+            true => {
+                self.repace();
+                self.cursor.seek_track(&self.tables.stbl, track, to_byte);
+            }
+            false => self.cursor.seek_byte(&self.tables.stbl, to_byte),
+        }
     }
 
     /// Caption track `track`, rejoined, reads from its sample up at `point` where that lies
@@ -1426,7 +1479,11 @@ impl Mp4Reader {
         let Some(from) = self.tables.caption_from(track, point) else { return };
         if from < self.gates[track] {
             self.gates[track] = from;
-            if self.cursor.peek().is_none_or(|(_, s)| from <= s.offset()) {
+            if self.paced {
+                if self.cursor.front(track).is_none_or(|(_, next)| from <= next.offset()) {
+                    self.cursor.seek_track(&self.tables.stbl, track, from);
+                }
+            } else if self.cursor.peek().is_none_or(|(_, s)| from <= s.offset()) {
                 self.cursor.seek_byte(&self.tables.stbl, from);
             }
         }
@@ -1640,6 +1697,13 @@ impl Mp4Reader {
         let Some((id, s)) = self.tables.key_before(track, from, &self.false_keys, None) else {
             return false;
         };
+        // a paced walk takes the track back alone, the others go back to what was not read
+        // with the plan
+        if self.paced {
+            self.gates[track] = s.offset();
+            self.cursor.rewind(&self.tables.stbl, std::iter::once(id));
+            return true;
+        }
         let past = from.offset().saturating_add(1);
         self.gates.iter_mut().for_each(|gate| *gate = (*gate).max(past));
         self.gates[track] = s.offset();
@@ -1688,8 +1752,26 @@ impl Mp4Reader {
         Some(next)
     }
 
+    /// Whether a range may read the bytes from `from` up to `sample`, they hold no sample of
+    /// another selected track. The walk in file order went past any such already, a paced one
+    /// may have read it or have it still to read.
+    pub(crate) fn clear(&mut self, from: u64, sample: &Sample) -> bool {
+        let gap = (from, sample.offset());
+        !self.paced || gap.1 <= from || !self.cursor.holds(&self.tables.stbl, gap)
+    }
+
     /// The walk back at sample `id`, when it is past it.
     pub fn rewind_to(&mut self, id: SampleId) {
+        self.rewind(std::iter::once(id));
+    }
+
+    /// The walk back at the first of `ids`, samples it gave and that were not read, in the order
+    /// given, when it is past it. A paced walk takes each track back to its first of them.
+    pub(crate) fn rewind(&mut self, mut ids: impl Iterator<Item = SampleId>) {
+        if self.paced {
+            return self.cursor.rewind(&self.tables.stbl, ids);
+        }
+        let Some(id) = ids.next() else { return };
         if self.cursor.peek().is_none_or(|(next, _)| id < next) {
             self.cursor.seek_id(&self.tables.stbl, id);
         }

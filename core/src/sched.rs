@@ -34,6 +34,9 @@ pub(crate) const PARK_BACKSTOP: Duration = Duration::from_millis(10);
 /// The group park bound when nothing is scheduled, a safety net. Every wait has its signal or
 /// its own timer, `late_wakes` in the scheduler stats counts the ones that had not.
 pub(crate) const GROUP_PARK_BACKSTOP: Duration = Duration::from_secs(1);
+/// How long each teardown settle waits for IO in flight, as long as the reactor's own drain. The
+/// reactor's drop cancels what is left and abandons what the kernel still holds.
+const IO_DRAIN: Duration = Duration::from_secs(2);
 
 pub(crate) fn deliver_event(
     elem: &mut dyn Element,
@@ -428,6 +431,8 @@ pub(crate) struct Group {
     cursor: Arc<Cursor>,
     station: Arc<Station>,
     backstop: Duration,
+    /// The bound of each teardown settle, [`IO_DRAIN`].
+    drain: Duration,
     leaving: Option<Leave>,
     undone: bool,
     cut_head: bool,
@@ -695,6 +700,7 @@ impl Group {
             cursor,
             station,
             backstop,
+            drain: IO_DRAIN,
             leaving: None,
             undone: false,
             cut_head: false,
@@ -1953,18 +1959,25 @@ impl Group {
         crate::time::deadline(base, until, Timestamp::ZERO)
     }
 
+    // Teardown waits on the wall clock, a hung mount never completes.
+    #[allow(clippy::disallowed_methods)]
     fn settle_io(&mut self) {
         for i in 0..self.elements.len() {
             let _ = self.forward_io(i);
         }
+        let started = Instant::now();
         while let Some(reactor) = &mut self.reactor {
             reactor.run_once(&mut self.completions);
             let idle = reactor.is_idle();
             self.deliver_completions();
-            if idle {
+            let left = self.drain.saturating_sub(started.elapsed());
+            if idle || left.is_zero() {
                 break;
             }
-            wait_yield();
+            let nap = left.min(self.backstop);
+            if let Some(reactor) = &mut self.reactor {
+                reactor.park(nap);
+            }
         }
     }
 
@@ -2059,10 +2072,6 @@ fn wait_idle(
             return Woke::Signal;
         }
     }
-}
-
-fn wait_yield() {
-    std::thread::yield_now();
 }
 
 struct Seat {
@@ -4144,6 +4153,50 @@ mod tests {
         assert!(down[0].0.is_closed() && up[0].0.is_closed());
         let now = (station.epoch(), up_peers[0].epoch(), down_peers[0].epoch());
         assert_eq!(now, seen);
+    }
+
+    /// A backend with an op that never lands, a hung mount. Counts its rounds and parks, and lets
+    /// go after `HUNG_ROUNDS` rounds so a teardown that never gives up still ends.
+    struct Hung(Arc<[AtomicU32; 2]>);
+
+    const HUNG_ROUNDS: u32 = 100_000;
+
+    impl Reactor for Hung {
+        fn submit(&mut self, subs: &mut Vec<crate::io::Submission>, _names: &[u8]) {
+            subs.clear();
+        }
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            out.clear();
+            self.0[0].fetch_add(1, Ordering::Relaxed);
+        }
+        fn due_in(&self) -> Option<Duration> {
+            None
+        }
+        fn is_idle(&self) -> bool {
+            self.0[0].load(Ordering::Relaxed) >= HUNG_ROUNDS
+        }
+        fn park(&mut self, timeout: Duration) -> bool {
+            self.0[1].fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(timeout);
+            false
+        }
+    }
+
+    #[test]
+    fn teardown_gives_up_on_an_op_that_never_lands_and_parks_while_it_waits() {
+        let mut r = rig(vec![probe(&FILTER), probe(&FILTER)], &[0], &[0]);
+        r.group.start().unwrap();
+        let seen = Arc::new([AtomicU32::new(0), AtomicU32::new(0)]);
+        r.group.reactor = Some(Box::new(Hung(Arc::clone(&seen))));
+        r.group.drain = Duration::from_millis(20);
+        r.group.close();
+        let (rounds, parks) = (seen[0].load(Ordering::Relaxed), seen[1].load(Ordering::Relaxed));
+        assert!(rounds < HUNG_ROUNDS, "the settle never gave up, {rounds} rounds");
+        // A park sleeps at least its nap, so each of the two settles parks at most this often.
+        let most = (r.group.drain.as_nanos() / r.group.backstop.as_nanos()) as u32 + 1;
+        assert!((1..=2 * most).contains(&parks), "it parked between rounds, {parks} parks");
+        assert_eq!(rounds, parks + 2, "one round per park and the last one per settle");
+        assert_eq!((n(&r.seen[1].stops), n(&r.seen[0].stops)), (1, 1), "stopped all the same");
     }
 
     fn step_ctx() -> (Ctx, Bus, Arc<Vocabulary>) {

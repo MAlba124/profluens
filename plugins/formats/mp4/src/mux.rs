@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use pf_mkv::MkvMux;
-use pf_mkv::config::{self, ConfigError, NalCodec, ParamSets};
+use pf_mkv::config::{self, ConfigError, NalCodec, ParamSets, SampleError};
 use pf_mkv::drain;
 use pf_mkv::writer::MuxOut;
 use profluens_core::batch::Inputs;
@@ -89,6 +89,12 @@ pub enum MuxError {
     TracksDropped {
         pads: u8,
     },
+    /// The length-prefixed copy of a picture, `len` bytes, was refused. Leaving it out would
+    /// break the pictures after it, so the run fails.
+    SampleRefused {
+        pad: u32,
+        len: usize,
+    },
 }
 
 impl std::fmt::Display for MuxError {
@@ -119,6 +125,9 @@ impl std::fmt::Display for MuxError {
             Self::TracksDropped { pads } => {
                 write!(f, "mp4mux: pads {pads:#010b} had no track and are left out")
             }
+            Self::SampleRefused { pad, len } => {
+                write!(f, "mp4mux: sink_{pad} picture of {len} bytes refused its sample copy")
+            }
         }
     }
 }
@@ -127,6 +136,15 @@ impl std::error::Error for MuxError {}
 
 fn failed(ctx: &Ctx, e: MuxError) -> Error {
     Error::element_failed(ctx.element(), e)
+}
+
+/// An exact buffer for a sample's length-prefixed copy, refused on demand under test.
+fn sample_copy(ctx: &mut Ctx, len: usize) -> Option<Memory> {
+    #[cfg(test)]
+    if tests::REFUSE_SAMPLE_COPY.get() {
+        return None;
+    }
+    ctx.alloc_exact(len).map(|buffer| buffer.memory)
 }
 
 static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
@@ -600,11 +618,10 @@ impl Mp4Mux {
                 Self::ready(lane, head, Framing::Verbatim, Hint::Mp3, mode)?;
             }
         }
-        self.enqueue(ctx, idx, buf);
-        Ok(())
+        self.enqueue(ctx, idx, buf)
     }
 
-    fn enqueue(&mut self, ctx: &mut Ctx, idx: usize, buf: Buffer) {
+    fn enqueue(&mut self, ctx: &mut Ctx, idx: usize, buf: Buffer) -> Result<(), MuxError> {
         // Nothing goes out before the fragmented init, and the upstream slots held for it may be
         // what the late lane waits on, so what waits is copied out.
         let spill = self.mode == Mode::Fragmented && !self.started && self.waiting(ctx);
@@ -612,19 +629,25 @@ impl Mp4Mux {
         let mut mem = buf.memory;
         match lane.framing {
             Framing::Verbatim => {}
-            Framing::AnnexB(codec) => match config::length_prefixed_sample(ctx, codec, mem) {
-                Some(m) => mem = m,
-                None => {
-                    // Parameter sets again, a head sent once more.
-                    log!(&*ctx, Level::Trace, "sample_empty", track = lane.id);
-                    return;
+            Framing::AnnexB(codec) => {
+                match config::annexb_sample(codec, mem, |len| sample_copy(ctx, len)) {
+                    Ok(sample) => mem = sample,
+                    Err(SampleError::NoPicture) => {
+                        // Parameter sets again, a head sent once more.
+                        log!(&*ctx, Level::Trace, "sample_empty", track = lane.id);
+                        return Ok(());
+                    }
+                    // A picture left out breaks every one after it up to the next keyframe.
+                    Err(SampleError::CopyRefused { len }) => {
+                        return Err(MuxError::SampleRefused { pad: lane.pad.0, len });
+                    }
                 }
-            },
+            }
             Framing::Av1 => match config::av1_sample(mem) {
                 Some(m) => mem = m,
                 None => {
                     log!(&*ctx, Level::Trace, "sample_empty", track = lane.id);
-                    return;
+                    return Ok(());
                 }
             },
             Framing::Adts => {
@@ -632,7 +655,7 @@ impl Mp4Mux {
                 let head = if d.len() >= 7 && d[1] & 1 == 0 { 9 } else { 7 };
                 let Some(rest) = mem.slice(head.min(mem.len()), mem.len().saturating_sub(head))
                 else {
-                    return;
+                    return Ok(());
                 };
                 mem = rest;
             }
@@ -651,7 +674,7 @@ impl Mp4Mux {
             }
         }
         if mem.is_empty() {
-            return;
+            return Ok(());
         }
         if spill {
             let pool = self.spill.get_or_insert_with(|| Pool::new(SIZED_TOP << 1));
@@ -710,6 +733,7 @@ impl Mp4Mux {
         self.held_bytes += mem.len();
         self.held_bufs += 1;
         lane.queue.push_back(Held { key: lane.key, pts, mem: Some(mem), sync, hint });
+        Ok(())
     }
 
     /// Whether a pool the lanes' newest held samples came from has at most [`short_free`] slots

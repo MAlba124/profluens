@@ -170,3 +170,81 @@ mod spill {
         drop(writes);
     }
 }
+
+use std::cell::Cell;
+
+thread_local! {
+    /// Makes `sample_copy` refuse, as a heap out of memory or a length past the exact cap does.
+    pub(super) static REFUSE_SAMPLE_COPY: Cell<bool> = const { Cell::new(false) };
+}
+
+mod annexb {
+    use super::*;
+    use profluens_core::bus::Bus;
+    use profluens_core::id::ElementId;
+    use profluens_core::time::Timestamp;
+
+    const SPS: [u8; 23] = [
+        0x67, 0x42, 0xC0, 0x0A, 0xD9, 0x02, 0x0D, 0xB0, 0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00,
+        0x00, 0x03, 0x00, 0x1E, 0x0F, 0x12, 0x26, 0x48,
+    ];
+    const PPS: [u8; 5] = [0x68, 0xCB, 0x83, 0xCB, 0x20];
+    const IDR: [u8; 5] = [0x65, 0x88, 0x84, 0x00, 0x21];
+    const P_SLICE: [u8; 4] = [0x41, 0x9A, 0x02, 0x03];
+
+    /// Each NAL behind a start code of `code` bytes.
+    fn unit(code: usize, nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(&[0, 0, 0, 1][4 - code..]);
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    fn send(mux: &mut Mp4Mux, ctx: &mut Ctx, bytes: &[u8], pts: u64) -> Result<(), MuxError> {
+        let mut buf = ctx.alloc_exact(bytes.len()).unwrap();
+        buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+        buf.memory.set_len(bytes.len());
+        buf.pts = Timestamp::from_nanos(pts);
+        if pts != 0 {
+            buf.flags |= BufferFlags::DELTA;
+        }
+        mux.accept(ctx, 0, buf)
+    }
+
+    /// One progressive H.264 lane past its first picture.
+    fn rig() -> (Mp4Mux, Ctx) {
+        let (tx, _bus) = Bus::channel();
+        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
+        ctx.configure_pads(1, 1);
+        ctx.set_negotiated_sink(SinkPad(0), FixedFormat::new(FormatId(1)));
+        let mut mux = Mp4Mux::tracks(Mode::Progressive, 1);
+        mux.start(&mut ctx).unwrap();
+        mux.lanes[0].setup = Setup::AnnexB(ParamSets::new(NalCodec::H264));
+        send(&mut mux, &mut ctx, &unit(4, &[&SPS, &PPS, &IDR]), 0).unwrap();
+        assert_eq!(mux.held_bufs, 1, "the first picture is held");
+        (mux, ctx)
+    }
+
+    #[test]
+    fn a_refused_picture_copy_fails_the_run_and_lone_sets_stay_quiet() {
+        let (mut mux, mut ctx) = rig();
+        send(&mut mux, &mut ctx, &unit(4, &[&SPS, &PPS]), 40_000_000).unwrap();
+        send(&mut mux, &mut ctx, &unit(3, &[&SPS, &PPS]), 40_000_000).unwrap();
+        assert_eq!(mux.held_bufs, 1, "parameter sets alone are no sample and no failure");
+
+        send(&mut mux, &mut ctx, &unit(3, &[&P_SLICE]), 40_000_000).unwrap();
+        assert_eq!(mux.held_bufs, 2, "a picture behind a 3 byte start code is copied");
+        let held = mux.lanes[0].queue.back().and_then(|held| held.mem.as_ref()).unwrap();
+        assert_eq!(held.data(), [&[0, 0, 0, 4][..], &P_SLICE].concat());
+
+        REFUSE_SAMPLE_COPY.set(true);
+        let sets = send(&mut mux, &mut ctx, &unit(3, &[&SPS, &PPS]), 80_000_000);
+        let refused = send(&mut mux, &mut ctx, &unit(3, &[&P_SLICE]), 80_000_000);
+        REFUSE_SAMPLE_COPY.set(false);
+        assert_eq!(sets, Ok(()), "lone sets need no copy and stay quiet");
+        assert_eq!(refused, Err(MuxError::SampleRefused { pad: 0, len: 4 + P_SLICE.len() }));
+        assert_eq!(mux.held_bufs, 2, "nothing went in behind the refused picture");
+    }
+}

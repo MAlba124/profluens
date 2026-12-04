@@ -18,7 +18,7 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
 
-use crate::config::ParamSets;
+use crate::config::{ParamSets, SampleError};
 use crate::element::{BuiltVideo, Framing, MkvMux};
 use crate::error::{HeaderChange, MkvError, MuxError, SinkPads};
 use crate::restate::{Guard, Restated, Stated};
@@ -300,8 +300,7 @@ impl MkvMuxN {
                         });
                     }
                 }
-                self.enqueue(ctx, lane_idx, buf);
-                Ok(())
+                self.enqueue(ctx, lane_idx, buf)
             }
             LaneState::AwaitCaps => Err(MuxError::DataBeforeFormat),
             LaneState::Built { video, sets } => {
@@ -311,8 +310,7 @@ impl MkvMuxN {
                 };
                 Self::lane_ready(lane, tc);
                 lane.framing = video.framing;
-                self.enqueue(ctx, lane_idx, buf);
-                Ok(())
+                self.enqueue(ctx, lane_idx, buf)
             }
             LaneState::OpusHead { channels, delay_ns } => {
                 let (channels, delay_ns) = (*channels, *delay_ns);
@@ -333,7 +331,7 @@ impl MkvMuxN {
                 tc.seek_pre_roll_ns = 80_000_000;
                 Self::lane_ready(lane, tc);
                 if !led {
-                    self.enqueue(ctx, lane_idx, buf);
+                    self.enqueue(ctx, lane_idx, buf)?;
                 }
                 Ok(())
             }
@@ -391,17 +389,24 @@ impl MkvMuxN {
         }
     }
 
-    fn enqueue(&mut self, ctx: &mut Ctx, lane_idx: usize, buf: Buffer) {
+    fn enqueue(&mut self, ctx: &mut Ctx, lane_idx: usize, buf: Buffer) -> Result<(), MuxError> {
         let lane = &mut self.lanes[lane_idx];
         let ts = lane.effective_ts(&buf);
         let Buffer { memory, pts, dts, duration, flags, format, sync } = buf;
-        let Some(memory) = lane.framing.block(ctx, memory) else {
-            log!(&*ctx, Level::Trace, "block_empty", track = lane.track);
-            return;
+        let memory = match lane.framing.block(ctx, memory) {
+            Ok(memory) => memory,
+            Err(SampleError::NoPicture) => {
+                log!(&*ctx, Level::Trace, "block_empty", track = lane.track);
+                return Ok(());
+            }
+            Err(SampleError::CopyRefused { len }) => {
+                return Err(MuxError::PictureCopyRefused { track: lane.track, len });
+            }
         };
         self.held_bufs += 1;
         self.held_bytes += memory.len();
         lane.queue.push_back((ts, Buffer { memory, pts, dts, duration, flags, format, sync }));
+        Ok(())
     }
 
     fn lane_ready(lane: &mut Lane, cfg: TrackConfig) {
@@ -860,5 +865,47 @@ impl Element for MkvMuxN {
         self.finish_stream(ctx);
         self.out = MuxOut::new();
         self.out_off = 0;
+    }
+}
+
+#[cfg(test)]
+// Test fixtures allocate freely.
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use crate::element::REFUSE_SAMPLE_COPY;
+    use crate::element::annexb_tests::{
+        H264, IDR, P_REFUSED, P_SLICE, PPS, SPS, buffer, ctx_of, length_prefixed, unit,
+    };
+
+    fn send(mux: &mut MkvMuxN, ctx: &mut Ctx, bytes: &[u8], pts: u64) -> Result<(), MuxError> {
+        let buf = buffer(ctx, bytes, pts);
+        mux.accept(ctx, 0, buf)
+    }
+
+    #[test]
+    fn mkvmuxn_fails_on_a_refused_picture_copy_and_skips_lone_sets_quietly() {
+        let mut ctx = ctx_of(1);
+        let mut mux = MkvMuxN::new();
+        mux.start(&mut ctx).unwrap();
+        mux.lanes[0].state = LaneState::Built { video: H264, sets: None };
+        send(&mut mux, &mut ctx, &unit(4, &[&SPS, &PPS, &IDR]), 0).unwrap();
+        assert_eq!(mux.held_bufs, 1, "the first picture is held");
+        send(&mut mux, &mut ctx, &unit(3, &[&SPS, &PPS]), 40_000_000).unwrap();
+        assert_eq!(mux.held_bufs, 1, "parameter sets alone are no block");
+
+        send(&mut mux, &mut ctx, &unit(3, &[&P_SLICE]), 40_000_000).unwrap();
+        assert_eq!(mux.held_bufs, 2, "a picture behind a 3 byte start code is copied");
+        let held = &mux.lanes[0].queue.back().unwrap().1.memory;
+        assert_eq!(held.data(), length_prefixed(&P_SLICE));
+
+        REFUSE_SAMPLE_COPY.set(true);
+        let sets = send(&mut mux, &mut ctx, &unit(3, &[&SPS, &PPS]), 80_000_000);
+        let refused = send(&mut mux, &mut ctx, &unit(3, &[&P_REFUSED]), 80_000_000);
+        REFUSE_SAMPLE_COPY.set(false);
+        assert_eq!(sets, Ok(()), "lone sets need no copy and stay quiet");
+        assert_eq!(mux.held_bufs, 2, "nothing held for the refused picture");
+        let want = MuxError::PictureCopyRefused { track: 1, len: 4 + P_REFUSED.len() };
+        assert_eq!(refused, Err(want));
     }
 }

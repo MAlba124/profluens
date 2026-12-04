@@ -539,3 +539,27 @@ fn walk_throughput() {
         );
     }
 }
+
+#[test]
+fn a_unit_with_no_picture_and_a_refused_copy_are_told_apart() {
+    let pool = profluens_core::memory::Pool::new(4096);
+    let memory_of = |bytes: &[u8]| {
+        let mut mem = pool.acquire_exact(bytes.len()).unwrap();
+        mem.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+        mem.set_len(bytes.len());
+        mem
+    };
+    let (head, _) = nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
+    let refuse = |_: usize| None;
+    let lone_sets = annexb_sample(NalCodec::H264, memory_of(&head), refuse);
+    assert_eq!(lone_sets.err(), Some(SampleError::NoPicture));
+    let short_code = [0u8, 0, 1, 0x41, 0x9A, 0x02];
+    let refused = annexb_sample(NalCodec::H264, memory_of(&short_code), refuse);
+    assert_eq!(refused.err(), Some(SampleError::CopyRefused { len: 7 }));
+    let copied =
+        annexb_sample(NalCodec::H264, memory_of(&short_code), |len| pool.acquire_exact(len));
+    assert_eq!(copied.unwrap().data(), [0, 0, 0, 3, 0x41, 0x9A, 0x02]);
+    let four_byte_code = [0u8, 0, 0, 1, 0x41, 0x9A, 0x02];
+    let in_place = annexb_sample(NalCodec::H264, memory_of(&four_byte_code), refuse);
+    assert_eq!(in_place.unwrap().data(), [0, 0, 0, 3, 0x41, 0x9A, 0x02], "no copy needed");
+}

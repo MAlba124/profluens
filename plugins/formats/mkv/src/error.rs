@@ -100,6 +100,12 @@ pub enum MuxError {
         expected: usize,
         linked: usize,
     },
+    /// The length-prefixed copy of a picture on `track`, `len` bytes, was refused. Leaving it
+    /// out would break the pictures after it, so the run fails.
+    PictureCopyRefused {
+        track: u64,
+        len: usize,
+    },
 }
 
 /// What a track's stream changed of what its TrackEntry states.
@@ -307,6 +313,11 @@ impl fmt::Display for MuxError {
             MuxError::LinkedCount { expected, linked } => {
                 write!(f, "constructed for {expected} track(s) but {linked} sink pad(s) are linked")
             }
+            MuxError::PictureCopyRefused { track, len } => write!(
+                f,
+                "the {len} byte length-prefixed copy of a picture on track {track} was refused, \
+                 the pictures after it would not decode without it"
+            ),
         }
     }
 }

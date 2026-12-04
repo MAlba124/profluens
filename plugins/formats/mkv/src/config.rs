@@ -5,7 +5,6 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use memchr::memmem::Finder;
-use profluens_core::ctx::Ctx;
 use profluens_core::memory::Memory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,22 +159,49 @@ pub fn to_length_prefixed(data: &[u8], out: &mut [u8]) -> usize {
     w
 }
 
-/// An Annex B access unit as a length-prefixed sample, `None` for a unit with no picture or one
-/// past the exact cap.
-pub fn length_prefixed_sample(ctx: &mut Ctx, codec: NalCodec, mut mem: Memory) -> Option<Memory> {
+/// Why an Annex B access unit gave no sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleError {
+    /// No picture in it, parameter sets or other units alone. Nothing to store.
+    NoPicture,
+    /// A picture whose start codes cannot be rewritten in place, and the copy of `len` bytes was
+    /// refused.
+    CopyRefused { len: usize },
+}
+
+impl fmt::Display for SampleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPicture => f.write_str("an access unit with no picture"),
+            Self::CopyRefused { len } => {
+                write!(f, "the {len} byte length-prefixed copy of a picture was refused")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SampleError {}
+
+/// An Annex B access unit as a length-prefixed sample, rewritten in place when every unit sits
+/// behind a four byte start code, else copied into what `alloc` gives for the length.
+pub fn annexb_sample(
+    codec: NalCodec,
+    mut mem: Memory,
+    alloc: impl FnOnce(usize) -> Option<Memory>,
+) -> Result<Memory, SampleError> {
     let s = scan(codec, mem.data());
     if !s.vcl {
-        return None;
+        return Err(SampleError::NoPicture);
     }
     if s.in_place {
         let n = mem.len();
         to_length_prefixed_in_place(&mut mem.as_mut_full()[..n]);
-        return Some(mem);
+        return Ok(mem);
     }
-    let mut out = ctx.alloc_exact(s.out_len)?;
-    let n = to_length_prefixed(mem.data(), out.memory.as_mut_full());
-    out.memory.set_len(n);
-    Some(out.memory)
+    let mut out = alloc(s.out_len).ok_or(SampleError::CopyRefused { len: s.out_len })?;
+    let n = to_length_prefixed(mem.data(), out.as_mut_full());
+    out.set_len(n);
+    Ok(out)
 }
 
 fn is_param_set(codec: NalCodec, b0: u8) -> bool {

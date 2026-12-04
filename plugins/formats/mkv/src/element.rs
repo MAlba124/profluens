@@ -22,7 +22,7 @@ use profluens_core::time::Timestamp;
 use profluens_video::rap::{NalSyntax, length_size, random_access};
 
 use crate::codec::{self, NalFraming, Reframer, Unstated};
-use crate::config::{self, ConfigError, NalCodec, ParamSets};
+use crate::config::{self, ConfigError, NalCodec, ParamSets, SampleError};
 use crate::cued::{Cued, CuedFrame};
 use crate::cues::Cues;
 use crate::error::{DemuxError, MkvError, MuxError};
@@ -138,6 +138,22 @@ pub(crate) struct BuiltVideo {
     pub(crate) colour: Option<crate::writer::ColourConfig>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes `sample_copy` refuse, as a heap out of memory or a length past the exact cap does.
+    pub(crate) static REFUSE_SAMPLE_COPY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// An exact buffer for a block's length-prefixed copy, refused on demand under test.
+fn sample_copy(ctx: &mut Ctx, len: usize) -> Option<Memory> {
+    #[cfg(test)]
+    if REFUSE_SAMPLE_COPY.get() {
+        return None;
+    }
+    ctx.alloc_exact(len).map(|buffer| buffer.memory)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Framing {
     Verbatim,
@@ -146,11 +162,14 @@ pub(crate) enum Framing {
 }
 
 impl Framing {
-    pub(crate) fn block(self, ctx: &mut Ctx, mem: Memory) -> Option<Memory> {
+    /// A frame as its block, `NoPicture` for one with nothing to store.
+    pub(crate) fn block(self, ctx: &mut Ctx, mem: Memory) -> Result<Memory, SampleError> {
         match self {
-            Framing::Verbatim => Some(mem),
-            Framing::AnnexB(codec) => config::length_prefixed_sample(ctx, codec, mem),
-            Framing::Av1 => config::av1_sample(mem),
+            Framing::Verbatim => Ok(mem),
+            Framing::AnnexB(codec) => {
+                config::annexb_sample(codec, mem, |len| sample_copy(ctx, len))
+            }
+            Framing::Av1 => config::av1_sample(mem).ok_or(SampleError::NoPicture),
         }
     }
 
@@ -557,9 +576,16 @@ impl Element for MkvMux {
                 Err(change) => return Err(changed(ctx, change)),
             }
             let (pts, flags, duration) = (buf.pts, buf.flags, buf.duration);
-            let Some(block) = self.framing.block(ctx, buf.memory) else {
-                log!(&*ctx, Level::Trace, "block_empty", pts = pts);
-                continue;
+            let block = match self.framing.block(ctx, buf.memory) {
+                Ok(block) => block,
+                Err(SampleError::NoPicture) => {
+                    log!(&*ctx, Level::Trace, "block_empty", pts = pts);
+                    continue;
+                }
+                Err(SampleError::CopyRefused { len }) => {
+                    let refused = MuxError::PictureCopyRefused { track: TRACK, len };
+                    return Err(mux_failed(ctx, refused));
+                }
             };
 
             let ts_ns = match pts.nanos() {
@@ -3866,5 +3892,122 @@ mod tests {
         let (verdicts, _) =
             run(gate, Kind::Other, &[(150 * MS, true), (N, true), (201 * MS, true)]);
         assert_eq!(verdicts, [Drop, Drop, Out], "a sparse track passes anything later");
+    }
+}
+
+#[cfg(test)]
+// Test fixtures allocate freely.
+#[allow(clippy::disallowed_methods)]
+pub(crate) mod annexb_tests {
+    use super::*;
+    use profluens_core::batch::Batch;
+    use profluens_core::bus::Bus;
+    use profluens_core::error::Scope;
+    use profluens_core::id::ElementId;
+    use profluens_core::memory::Pool;
+
+    pub(crate) const SPS: [u8; 23] = [
+        0x67, 0x42, 0xC0, 0x0A, 0xD9, 0x02, 0x0D, 0xB0, 0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00,
+        0x00, 0x03, 0x00, 0x1E, 0x0F, 0x12, 0x26, 0x48,
+    ];
+    pub(crate) const PPS: [u8; 5] = [0x68, 0xCB, 0x83, 0xCB, 0x20];
+    pub(crate) const IDR: [u8; 5] = [0x65, 0x88, 0x84, 0x00, 0x21];
+    pub(crate) const P_SLICE: [u8; 4] = [0x41, 0x9A, 0x02, 0x03];
+    /// A picture told apart from `P_SLICE` in the output.
+    pub(crate) const P_REFUSED: [u8; 4] = [0x41, 0x9A, 0x05, 0x07];
+
+    /// Each NAL behind a start code of `code` bytes.
+    pub(crate) fn unit(code: usize, nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(&[0, 0, 0, 1][4 - code..]);
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    /// `nal` behind its length, as a block carries it.
+    pub(crate) fn length_prefixed(nal: &[u8]) -> Vec<u8> {
+        [&(nal.len() as u32).to_be_bytes()[..], nal].concat()
+    }
+
+    /// A buffer of `bytes` at `pts`, a delta past zero.
+    pub(crate) fn buffer(ctx: &mut Ctx, bytes: &[u8], pts: u64) -> Buffer {
+        let mut buf = ctx.alloc_exact(bytes.len()).unwrap();
+        buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+        buf.memory.set_len(bytes.len());
+        buf.pts = Timestamp::from_nanos(pts);
+        if pts != 0 {
+            buf.flags |= BufferFlags::DELTA;
+        }
+        buf
+    }
+
+    /// A ctx with `sinks` sink pads negotiated.
+    pub(crate) fn ctx_of(sinks: u32) -> Ctx {
+        let (tx, _bus) = Bus::channel();
+        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
+        ctx.configure_pads(1, sinks as usize);
+        for pad in 0..sinks {
+            ctx.set_negotiated_sink(SinkPad(pad), FixedFormat::new(FormatId(1)));
+        }
+        ctx
+    }
+
+    pub(crate) const H264: BuiltVideo = BuiltVideo {
+        framing: Framing::AnnexB(NalCodec::H264),
+        width: 320,
+        height: 240,
+        duration_ns: None,
+        colour: None,
+    };
+
+    fn send(mux: &mut MkvMux, ctx: &mut Ctx, bytes: &[u8], pts: u64) -> Result<Flow, Error> {
+        let mut batch = Batch::new(FormatId(1));
+        batch.push(buffer(ctx, bytes, pts));
+        mux.process(ctx, Inputs::owned(&mut batch))
+    }
+
+    /// Every byte the mux put out, in order.
+    fn written(ctx: &mut Ctx) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut batch = ctx.take_output(MkvMux::OUT);
+        while let Some(buf) = batch.pop_front() {
+            out.extend_from_slice(buf.memory.data());
+        }
+        out
+    }
+
+    fn count(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack.windows(needle.len()).filter(|window| *window == needle).count()
+    }
+
+    #[test]
+    fn mkvmux_fails_on_a_refused_picture_copy_and_skips_lone_sets_quietly() {
+        let mut ctx = ctx_of(1);
+        let mut mux = MkvMux::from_caps();
+        mux.start(&mut ctx).unwrap();
+        mux.setup = Setup::Built { video: H264, sets: None };
+        send(&mut mux, &mut ctx, &unit(4, &[&SPS, &PPS, &IDR]), 0).unwrap();
+        send(&mut mux, &mut ctx, &unit(3, &[&SPS, &PPS]), 40_000_000).unwrap();
+        send(&mut mux, &mut ctx, &unit(3, &[&P_SLICE]), 40_000_000).unwrap();
+        REFUSE_SAMPLE_COPY.set(true);
+        let sets = send(&mut mux, &mut ctx, &unit(3, &[&SPS, &PPS]), 80_000_000);
+        let refused = send(&mut mux, &mut ctx, &unit(3, &[&P_REFUSED]), 80_000_000);
+        REFUSE_SAMPLE_COPY.set(false);
+        assert!(sets.is_ok(), "lone sets need no copy and stay quiet");
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.scope(), Scope::Pipeline, "the run fails");
+        let cause = match &refused {
+            Error::ElementFailed { source, .. } => source.downcast_ref::<MkvError>(),
+            _ => None,
+        };
+        let want = MuxError::PictureCopyRefused { track: TRACK, len: 4 + P_REFUSED.len() };
+        assert_eq!(cause, Some(&MkvError::Mux(want)));
+        mux.event(&mut ctx, &Event::Eos).unwrap();
+        let file = written(&mut ctx);
+        assert_eq!(count(&file, &length_prefixed(&P_SLICE)), 1, "copied and written");
+        assert_eq!(count(&file, &P_REFUSED), 0, "nothing written for the refused picture");
+        assert_eq!(count(&file, &SPS), 2, "the CodecPrivate and the first block, lone sets none");
     }
 }

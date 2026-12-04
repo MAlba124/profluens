@@ -1083,6 +1083,7 @@ impl Mp4Demux {
     ) -> profluens_core::pipeline::Index {
         if aside {
             index.captions.clear();
+            index.uncued.clear();
         }
         let stream = |track: u32| self.pad_tracks.get(track as usize).map(|pt| pt.stream);
         index.stream = index.stream.and_then(stream);
@@ -1093,6 +1094,7 @@ impl Mp4Demux {
             }
             None => false,
         });
+        index.uncued.retain_mut(|track| stream(*track).map(|s| *track = s).is_some());
         self.rated = Some(index.clone());
         index
     }
@@ -1110,9 +1112,13 @@ impl Mp4Demux {
             return;
         };
         let on: Vec<bool> = (0..self.pad_tracks.len()).map(|i| reader.is_on(i)).collect();
-        let index = reader.seek_index(&|i| on.get(i).is_some_and(|on| *on));
         let aside = !self.pushed && !reader.is_fragmented();
+        let index = reader.seek_index(&|i| on.get(i).is_some_and(|on| *on), !aside);
+        let was_uncued = self.rated.as_ref().is_some_and(|rated| !rated.uncued.is_empty());
         let index = self.indexed(index, aside);
+        if !was_uncued && !index.uncued.is_empty() {
+            log!(ctx, Level::Warn, "captions_uncued", tracks = index.uncued.len());
+        }
         ctx.publish_index(index);
     }
 
@@ -1284,7 +1290,8 @@ impl Element for Mp4Demux {
             log!(&*ctx, Level::Warn, "tracks_skipped", count = tables.skipped_tracks());
         }
         // No pad is linked at the open, the start publishes again for the caption tracks that are
-        let index = self.indexed(reader.seek_index(&|_| false), !reader.is_fragmented());
+        let aside = !reader.is_fragmented();
+        let index = self.indexed(reader.seek_index(&|_| false, !aside), aside);
         log!(
             &*ctx,
             Level::Info,
@@ -1297,6 +1304,9 @@ impl Element for Mp4Demux {
         match index.entries.len() {
             0 => log!(&*ctx, Level::Warn, "index_empty", complete = index.complete),
             n => log!(&*ctx, Level::Info, "index", entries = n, complete = index.complete),
+        }
+        if !index.uncued.is_empty() {
+            log!(&*ctx, Level::Warn, "captions_uncued", tracks = index.uncued.len());
         }
         ctx.publish_index(index);
         self.reader = Some(reader);

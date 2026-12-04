@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use pf_mp4::reader::MAX_CAPTIONS;
 use pf_mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
@@ -262,6 +263,8 @@ struct Ran {
     restart: Option<(u64, Timestamp)>,
     /// The captions the index named when the run ended.
     captions: usize,
+    /// The caption streams the index named uncued when the run ended.
+    uncued: Vec<u32>,
 }
 
 impl Ran {
@@ -353,6 +356,7 @@ fn run(file: &[u8], pushed: bool, text_ms: Option<u64>, seek_ms: Option<u64>) ->
     }
     go(&mut run, None);
     let captions = p.index(demux).map_or(0, |ix| ix.captions.len());
+    let uncued = p.index(demux).map(|ix| ix.uncued.clone()).unwrap_or_default();
     let _ = run.finish();
     while let Some(m) = p.bus().try_recv() {
         if let BusMessage::Error { error, .. } = m {
@@ -362,7 +366,7 @@ fn run(file: &[u8], pushed: bool, text_ms: Option<u64>, seek_ms: Option<u64>) ->
     drop(p);
     let seen = std::mem::take(&mut *out.lock().unwrap());
     let asked = std::mem::take(&mut *asked.lock().unwrap());
-    Ran { seen, asked, restart, captions }
+    Ran { seen, asked, restart, captions, uncued }
 }
 
 /// Where sample `n` of track `track` lies and its size.
@@ -444,4 +448,96 @@ fn a_pushed_run_keeps_the_captions_in_its_index_and_a_pulled_one_names_none() {
     let file = film(false);
     assert_eq!(run(&file, true, None, None).captions, CAPTIONS.len() + 4, "every text sample");
     assert_eq!(play(&file, None, None).captions, 0);
+}
+
+/// A `trak` of `stbl`, `handler` stated where given, `ms` long.
+fn trak_of(id: u32, handler: Option<&[u8; 4]>, dims: [u32; 2], ms: u32, stbl: &[u8]) -> Vec<u8> {
+    let mut mdhd = vec![0u8; 8];
+    mdhd.extend(be32(&[1000, ms, 0x55c4_0000]));
+    let mut mdia = full(b"mdhd", &mdhd);
+    if let Some(h) = handler {
+        let mut hdlr = vec![0u8; 4];
+        hdlr.extend_from_slice(h);
+        hdlr.extend([0u8; 13]);
+        mdia.extend(full(b"hdlr", &hdlr));
+    }
+    mdia.extend(boxed(b"minf", &boxed(b"stbl", stbl)));
+    let mut tkhd = vec![0u8; 8];
+    tkhd.extend(be32(&[id, 0, ms]));
+    tkhd.extend([0u8; 52]);
+    tkhd.extend(be32(&[dims[0] << 16, dims[1] << 16]));
+    boxed(b"trak", &[full(b"tkhd", &tkhd), boxed(b"mdia", &mdia)].concat())
+}
+
+/// Four keyframes a second beside a `tx3g` track of a cue, `empties` empty samples a
+/// millisecond each and a last cue, in one chunk. An empty sample costs the file no octet.
+fn crowded(empties: u32) -> Vec<u8> {
+    let mut vp09 = vec![0u8; 78];
+    vp09[7] = 1;
+    vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
+    let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    entry.extend([0u8; 30]);
+    entry.extend(boxed(b"ftab", &[0, 1, 0, 1, 5, b'A', b'r', b'i', b'a', b'l']));
+    let (cue, last) = (tx3g("first"), tx3g("last"));
+    let text_ms = 2_000 + empties;
+    let build = |video_at: u32| {
+        let text_at = video_at + 4 * 16;
+        let video = [
+            full(b"stsd", &[&be32(&[1])[..], &boxed(b"vp09", &vp09)].concat()),
+            full(b"stts", &be32(&[1, 4, 1000])),
+            full(b"stsz", &be32(&[16, 4])),
+            full(b"stsc", &be32(&[1, 1, 4, 1])),
+            full(b"stco", &be32(&[1, video_at])),
+        ]
+        .concat();
+        let mut stsz = be32(&[0, empties + 2, cue.len() as u32]);
+        stsz.resize(stsz.len() + 4 * empties as usize, 0);
+        stsz.extend(be32(&[last.len() as u32]));
+        let text = [
+            full(b"stsd", &[&be32(&[1])[..], &boxed(b"tx3g", &entry)].concat()),
+            full(b"stts", &be32(&[3, 1, 1000, empties, 1, 1, 1000])),
+            full(b"stsz", &stsz),
+            full(b"stsc", &be32(&[1, 1, empties + 2, 1])),
+            full(b"stco", &be32(&[1, text_at])),
+        ]
+        .concat();
+        let mut mvhd = vec![0u8; 8];
+        mvhd.extend(be32(&[1000, text_ms]));
+        mvhd.extend([0u8; 80]);
+        let moov = [
+            full(b"mvhd", &mvhd),
+            trak_of(1, None, [64, 48], 4_000, &video),
+            trak_of(2, Some(b"text"), [0, 0], text_ms, &text),
+        ]
+        .concat();
+        [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"moov", &moov)].concat()
+    };
+    let video_at = build(0).len() as u32 + 8;
+    let data = [vec![b'V'; 4 * 16], cue.clone(), last.clone()].concat();
+    [build(video_at), boxed(b"mdat", &data)].concat()
+}
+
+/// Empty text samples cost the file nothing, so the captions an index names are held to
+/// `MAX_CAPTIONS`. A track up to it keeps every caption, one past it goes uncued and restarts
+/// the reach back.
+#[test]
+fn captions_of_empty_text_samples_are_held_to_a_count() {
+    // at most 8 MiB of captions unbounded, a few more for the tables
+    let full_track = crowded(MAX_CAPTIONS as u32 - 2);
+    let index = Mp4Reader::new(&full_track).expect("resolves").tables().seek_index(&|_| true);
+    assert_eq!(index.captions.len(), MAX_CAPTIONS, "every text sample");
+    assert!(index.uncued.is_empty());
+    let (first, last) = (index.captions[0], index.captions[MAX_CAPTIONS - 1]);
+    assert_eq!((first.stream, first.time_ns, first.end_ns), (1, 0, 1_000 * MS));
+    let last_ns = (1_000 + MAX_CAPTIONS as u64 - 2) * MS;
+    assert_eq!((last.time_ns, last.end_ns), (last_ns, last_ns + 20_000 * MS));
+    assert!(index.captions.windows(2).all(|w| w[0].end_ns == w[1].time_ns));
+    let over = crowded(MAX_CAPTIONS as u32 - 1);
+    let index = Mp4Reader::new(&over).expect("resolves").tables().seek_index(&|_| true);
+    assert_eq!(index.captions.len(), 0, "a track past the count names none");
+    assert_eq!(index.uncued, [1]);
+    let pushed = run(&over, true, None, None);
+    assert_eq!((pushed.captions, pushed.uncued), (0, vec![1]), "the text stream goes uncued");
+    let pulled = play(&over, None, None);
+    assert_eq!((pulled.captions, pulled.uncued), (0, vec![]), "a pulled run reads it aside");
 }

@@ -66,6 +66,10 @@ pub const MAX_TRACKS: usize = 256;
 /// An audio track has a sync sample every packet, so its index is thinned to this.
 pub const MAX_INDEX_ENTRIES: usize = 8_192;
 
+/// The most captions an index names across its text tracks, 8 MiB of them. An empty sample
+/// costs the file no octet, so the file length does not bound them.
+pub const MAX_CAPTIONS: usize = 1 << 18;
+
 impl std::fmt::Display for Mp4Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -729,14 +733,19 @@ impl Tables {
     /// per indexed fragment. An entry restarts ahead for audio pre-roll and for the sample up
     /// on a caption track `on`.
     pub fn seek_index(&self, on: &dyn Fn(usize) -> bool) -> Index {
-        self.index_without(on, &[])
+        self.index_without(on, &[], true)
     }
 
     /// [`Self::seek_index`] without the sync samples `false_keys` names, see
-    /// [`Mp4Reader::keyed`].
+    /// [`Mp4Reader::keyed`], and without captions unless `captions`.
     // Cold path, once per open, link change and false key found.
     #[allow(clippy::disallowed_methods)]
-    fn index_without(&self, on: &dyn Fn(usize) -> bool, false_keys: &[SampleId]) -> Index {
+    fn index_without(
+        &self,
+        on: &dyn Fn(usize) -> bool,
+        false_keys: &[SampleId],
+        captions: bool,
+    ) -> Index {
         let longest = self.tracks.iter().map(|t| t.duration_ns).max().unwrap_or(0);
         let ns = match (longest, &self.frag) {
             (0, Some(frag)) => frag.duration_ns,
@@ -748,7 +757,7 @@ impl Tables {
             return Index { duration, ..Index::default() };
         };
         let (stream, grouped) = (Some(track as u32), self.tracks[track].kind() == TrackKind::Video);
-        let captions = self.captions();
+        let (captions, uncued) = if captions { self.captions() } else { Default::default() };
         let mut entries: Vec<IndexEntry> = Vec::new();
         let ascends = |entries: &[IndexEntry], time_ns: u64, byte: u64| {
             entries.last().is_none_or(|last| time_ns > last.time_ns && byte >= last.byte)
@@ -775,6 +784,7 @@ impl Tables {
                 stream,
                 grouped,
                 captions,
+                uncued,
                 ..Index::default()
             };
         }
@@ -814,22 +824,35 @@ impl Tables {
             stream,
             grouped,
             captions,
+            uncued,
             ..Index::default()
         }
     }
 
     /// Every sample of every text track as a caption up until the track's next, the stream its
-    /// track index, ascending by time.
+    /// track index, ascending by time. A track past what is left of [`MAX_CAPTIONS`] names none
+    /// and is in the uncued tracks after, a restart goes the reach back for it.
     // Cold path, once per open and link change.
     #[allow(clippy::disallowed_methods)]
-    fn captions(&self) -> Vec<Caption> {
-        let mut captions: Vec<Caption> = Vec::new();
+    fn captions(&self) -> (Vec<Caption>, Vec<u32>) {
+        let (mut named, mut uncued, mut left) = (Vec::new(), Vec::new(), MAX_CAPTIONS);
         for (i, t) in self.tracks.iter().enumerate() {
             if t.kind() != TrackKind::Other || !t.is_text() {
                 continue;
             }
-            let first = captions.len();
-            for (_, s) in self.of_track(i) {
+            // counted first, so a track past the count takes no memory
+            let count = self.of_track(i).take(left + 1).count();
+            if count <= left {
+                named.push((i, count));
+                left -= count;
+            } else {
+                uncued.push(i as u32);
+            }
+        }
+        let mut captions: Vec<Caption> = Vec::with_capacity(MAX_CAPTIONS - left);
+        for (i, count) in named {
+            let (first, t) = (captions.len(), &self.tracks[i]);
+            for (_, s) in self.of_track(i).take(count) {
                 let time_ns = t.stamp_ns(s.pts());
                 let end_ns = time_ns.saturating_add(CAPTION_REACH_NS);
                 if let Some(last) = captions.get_mut(first..).and_then(<[Caption]>::last_mut) {
@@ -839,7 +862,7 @@ impl Tables {
             }
         }
         captions.sort_unstable_by_key(|c| c.time_ns);
-        captions
+        (captions, uncued)
     }
 
     pub fn track_restart(&self, track: usize, point: u64, on: &dyn Fn(usize) -> bool) -> Restart {
@@ -1466,9 +1489,10 @@ impl Mp4Reader {
         std::mem::take(&mut self.found)
     }
 
-    /// The seek index of the tables without the false keys found so far.
-    pub fn seek_index(&self, on: &dyn Fn(usize) -> bool) -> Index {
-        self.tables.index_without(on, &self.false_keys)
+    /// The seek index of the tables without the false keys found so far, naming the captions
+    /// of the text tracks where `captions`.
+    pub fn seek_index(&self, on: &dyn Fn(usize) -> bool, captions: bool) -> Index {
+        self.tables.index_without(on, &self.false_keys, captions)
     }
 
     pub fn next_wanted(&mut self) -> Option<(SampleId, Sample)> {

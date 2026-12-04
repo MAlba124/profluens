@@ -2786,3 +2786,33 @@ fn an_unwinding_run_drops_staged_groups_outside_the_lock() {
     assert_eq!(*answers.lock().unwrap(), [(2, Err(CommandError::Finished))], "dropped once");
     assert_eq!(ended, Some(true), "run() unwound and returned");
 }
+
+/// A change that fails while the log is too full to post its attach leaves no step staged that
+/// nothing will post or take, so the run still finishes at EOS.
+#[test]
+fn a_change_failed_before_its_attach_is_posted_lets_the_run_finish() {
+    for seed in scaled(8) {
+        let (mut rig, src, sink) = fan_out();
+        let (mut run, mut rng) = (rig.step(), Rng(seed));
+        assert!(!rig.run(&mut run, &mut rng, Some(60)), "seed {seed}");
+        drop(bus(&rig.p));
+        let mut sent = 0;
+        while run.control().append(Command::SetOffset { element: sink, by: 0 }).is_ok() {
+            sent += 1;
+        }
+        assert!(sent > 0, "seed {seed}: the log filled");
+        let joined = rig.add(&SINK, Role::Sink);
+        rig.link(src.src(OUT_B), joined.sink(IN));
+        let change = rig.p.commit().expect("commit");
+        assert_eq!(rig.p.cancel(), Some(change), "seed {seed}: nothing spliced");
+        assert!(rig.run(&mut run, &mut rng, Some(200_000)), "seed {seed}: the run ends");
+        assert!(!rig.p.changing(), "seed {seed}");
+        let failed = |message: &BusMessage| match message {
+            BusMessage::ChangeFailed { change: failed, .. } => *failed == change,
+            _ => false,
+        };
+        assert_eq!(bus(&rig.p).iter().filter(|message| failed(message)).count(), 1, "seed {seed}");
+        run.finish().expect("finish");
+        assert_eq!(rig.rows(sink).len(), 400, "seed {seed}: the stream that played is whole");
+    }
+}

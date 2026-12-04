@@ -144,12 +144,13 @@ struct Spill {
     parts: Vec<Part>,
     peers: Vec<Arc<Station>>,
     flight: Option<Flight>,
+    setups: Vec<GroupSetup>,
 }
 
 impl Spill {
     fn release(self) {
-        let Spill { parts, peers, flight } = self;
-        drop((parts, flight));
+        let Spill { parts, peers, flight, setups } = self;
+        drop((parts, flight, setups));
         peers.iter().for_each(|peer| peer.signal());
     }
 }
@@ -169,7 +170,18 @@ fn cancelled(change: u32) -> Error {
     Error::Topology(TopologyError::Cancelled { change })
 }
 
-/// Spill the parts whose group is gone, sealing each link such a part would have added.
+/// Spill a part no group will take, sealing each link it would have added.
+fn spill_part(part: Part, spill: &mut Spill) {
+    let downs = part.down_add.iter().map(|down| (&down.slot, &down.peer));
+    for (slot, peer) in downs.chain(part.up_add.iter().map(|up| (&up.slot, &up.peer))) {
+        slot.seal();
+        slot.write(&Upstream::default(), part.seek_gen);
+        spill.peers.push(Arc::clone(peer));
+    }
+    spill.parts.push(part);
+}
+
+/// Spill the parts whose group is gone.
 fn drop_gone(parts: &mut Vec<Part>, gone: impl Fn(ElementId) -> bool, spill: &mut Spill) {
     let mut at = 0;
     while at < parts.len() {
@@ -177,14 +189,7 @@ fn drop_gone(parts: &mut Vec<Part>, gone: impl Fn(ElementId) -> bool, spill: &mu
             at += 1;
             continue;
         }
-        let part = parts.swap_remove(at);
-        let downs = part.down_add.iter().map(|down| (&down.slot, &down.peer));
-        for (slot, peer) in downs.chain(part.up_add.iter().map(|up| (&up.slot, &up.peer))) {
-            slot.seal();
-            slot.write(&Upstream::default(), part.seek_gen);
-            spill.peers.push(Arc::clone(peer));
-        }
-        spill.parts.push(part);
+        spill_part(parts.swap_remove(at), spill);
     }
 }
 
@@ -282,15 +287,27 @@ impl Topology {
     }
 
     pub(crate) fn over(&self, bus: &BusSender) {
+        let mut spill = Spill::default();
         let mut st = relock(&self.inner);
-        let Some(flight) = st.flight.take() else {
-            return;
-        };
-        let error = cancelled(flight.change);
-        st.ended = Some((flight.change, Err(error.clone())));
+        // No group is left to post to or take a part, so nothing staged waits any more.
+        let steps = std::mem::take(&mut st.steps);
+        for part in steps.into_iter().flat_map(|(_, parts)| parts) {
+            spill_part(part, &mut spill);
+        }
+        (spill.setups, spill.flight) = (std::mem::take(&mut st.setups), st.flight.take());
+        st.outbox.clear();
+        st.gone.clear();
+        self.busy.store(false, Ordering::Release);
+        let error = spill.flight.as_ref().map(|flight| (flight.change, cancelled(flight.change)));
+        if let Some((change, error)) = &error {
+            st.ended = Some((*change, Err(error.clone())));
+        }
         drop(st);
+        spill.release();
         // After the lock, as a post rings the bus owner's bell.
-        bus.send(BusMessage::ChangeFailed { change: flight.change, error });
+        if let Some((change, error)) = error {
+            bus.send(BusMessage::ChangeFailed { change, error });
+        }
     }
 
     /// Move the change in flight forward without waiting. Both drivers call it between passes.
@@ -329,10 +346,14 @@ impl Topology {
         }
         let failed = relock(&flight.joining.failed).take();
         if let Some(error) = failed {
+            // The splice and an attach the log had no room for are never posted, so no group
+            // takes their parts.
             let ours = |id: &u32| *id == flight.splice || Some(*id) == flight.attach;
+            let attach = flight.attach.filter(|attach| st.outbox.contains(attach));
+            let unposted = |id: &u32| *id == flight.splice || Some(*id) == attach;
             st.outbox.retain(|id| !ours(id));
-            let splice = st.steps.extract_if(.., |(id, _)| *id == flight.splice);
-            spill.parts.extend(splice.flat_map(|(_, parts)| parts));
+            let left = st.steps.extract_if(.., |(id, _)| unposted(id));
+            left.flat_map(|(_, parts)| parts).for_each(|part| spill_part(part, spill));
             st.next += 1;
             let step = st.next;
             let mut rollback = std::mem::take(&mut flight.rollback);

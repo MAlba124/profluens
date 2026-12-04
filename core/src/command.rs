@@ -1135,6 +1135,119 @@ mod tests {
         assert_eq!((count(&rang), count(&held)), (2, 0), "rung outside the lock");
     }
 
+    /// Ids of a staged change whose attach waits for room in a full log, and the far end of the
+    /// one link its attach would add.
+    struct Unposted {
+        control: Arc<Control>,
+        peer: Arc<Station>,
+        far: crate::sched::UpLink,
+        ids: [u32; 3],
+        sender: crate::bus::BusSender,
+        bus: crate::bus::Bus,
+    }
+
+    const HEAD: ElementId = ElementId(0);
+
+    fn unposted() -> Unposted {
+        use crate::id::{LinkId, SinkPad, SrcPad};
+        use crate::ring::{Leaky, spsc};
+        use crate::sched::{DownLink, UpLink};
+        use crate::station::Room;
+        use crate::topology::{Flight, Joining, Part};
+        let (control, _, _) = running(1);
+        let mut filled = 0;
+        while control.append(seek(filled + 1)).is_ok() {
+            filled += 1;
+        }
+        assert!(filled > 0, "the log is full");
+        let (peer, room) = (Arc::new(Station::new()), Arc::new(Room::new()));
+        let (data, data_far) = spsc(2);
+        let (shells_far, shells) = spsc(2);
+        let (level, slot): (Arc<crate::level::Gauge>, Arc<crate::feedback::Slot>) =
+            (Arc::default(), Arc::default());
+        let down = DownLink {
+            pad: SrcPad(0),
+            link: LinkId(0),
+            data,
+            shells,
+            leaky: Leaky::Block,
+            peer: Arc::clone(&peer),
+            room: Arc::clone(&room),
+            staged: None,
+            level: Arc::clone(&level),
+            base: Timestamp::NONE,
+            sparse: false,
+            mark: None,
+            slot: Arc::clone(&slot),
+            seen: 0,
+        };
+        let from = Arc::new(Station::new());
+        let far = UpLink::new(SinkPad(0), data_far, shells_far, from, room, level, slot);
+        let topology = &control.topology;
+        let ids = [topology.number(), topology.number(), topology.number()];
+        let [change, attach, splice] = ids;
+        let mut early = Part::new(HEAD, 0);
+        early.down_add.push(down);
+        let steps = vec![(splice, vec![Part::new(HEAD, 0)]), (attach, vec![early])];
+        let (cursors, joining, wait, rollback) =
+            (Vec::new(), Joining::new(), Vec::new(), Vec::new());
+        let flight = Flight {
+            change,
+            attach: Some(attach),
+            splice,
+            groups: 0,
+            cursors,
+            joining,
+            wait,
+            rollback,
+        };
+        let (sender, bus) = crate::bus::Bus::channel();
+        topology.stage(flight, steps, Vec::new(), &[HEAD.0]);
+        topology.advance(&control, &sender);
+        assert!(topology.changing(), "the attach waits for room");
+        Unposted { control, peer, far, ids, sender, bus }
+    }
+
+    impl Unposted {
+        /// Nothing of the change is staged, its link is sealed and closed, and the bus told of
+        /// its failure once.
+        fn gone(&self, signals: u64) {
+            let topology = &self.control.topology;
+            let [change, attach, splice] = self.ids;
+            assert!(topology.take_part(attach, HEAD).is_none(), "the attach is taken back");
+            assert!(topology.take_part(splice, HEAD).is_none(), "the splice is taken back");
+            assert!(self.far.slot.sealed() && self.far.shells.is_closed(), "the link ends");
+            assert_eq!(self.peer.epoch(), signals, "its peer told as often");
+            topology.advance(&self.control, &self.sender);
+            assert!(!topology.changing(), "nothing is left to post or take");
+            let failed = |message: &crate::bus::BusMessage| {
+                matches!(message, crate::bus::BusMessage::ChangeFailed { change: failed, .. }
+                    if *failed == change)
+            };
+            assert_eq!(std::iter::from_fn(|| self.bus.try_recv()).filter(failed).count(), 1);
+        }
+    }
+
+    /// A change that fails while its attach waits for room in the log takes the attach back with
+    /// its splice, so nothing is left that no group will take and the run can finish.
+    #[test]
+    fn a_failed_change_takes_back_an_attach_the_log_had_no_room_for() {
+        let staged = unposted();
+        let [change, ..] = staged.ids;
+        assert_eq!(staged.control.topology.cancel(), Some(change));
+        staged.control.topology.advance(&staged.control, &staged.sender);
+        staged.gone(1);
+    }
+
+    /// A run that ends with a change waiting leaves nothing of it staged.
+    #[test]
+    fn a_run_that_ends_mid_change_leaves_nothing_staged() {
+        let staged = unposted();
+        staged.control.topology.over(&staged.sender);
+        assert!(!staged.control.topology.changing(), "over at once");
+        staged.gone(1);
+    }
+
     #[test]
     fn an_edit_then_from_the_run_thread_is_refused_once_and_never_queued() {
         let control = Control::new(Arc::new(AtomicI64::new(0)));

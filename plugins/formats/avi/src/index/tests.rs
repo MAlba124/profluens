@@ -245,3 +245,172 @@ fn the_rate_is_the_slope_of_idx1_else_what_was_measured_else_the_average() {
     let unknown = Index { file_len: None, ..bare };
     assert_eq!(rate_at(&unknown, &ByteRate::default(), Timestamp::ZERO), None);
 }
+
+/// A stream the ring can never cover, placed behind many covered ones, costs each keyframe a
+/// look at the ring's front, not a walk over every step that checks every stream.
+#[test]
+fn an_uncoverable_stream_costs_each_keyframe_a_bounded_look() {
+    let mut tracks = tracks();
+    let audio = tracks[1];
+    tracks.extend((2..20).map(|number| Track { number, ..audio }));
+    tracks[19].start = u64::from(u32::MAX);
+    let keys = 500u32;
+    let mut rows: Vec<(&[u8; 4], u32, u32, u32)> =
+        (0..RING as u32).map(|n| (b"19wb", 0, 4 + n * 18, 10)).collect();
+    rows.extend((0..keys).map(|n| (b"00dc", K, 4 + (RING as u32 + n) * 18, 10)));
+    let mut s = Scan::new(tracks, 0, MOVI_DATA, Some(MOVI_DATA), Some(1 << 30));
+    s.push(&body(&rows));
+    assert_eq!((s.entries.len(), s.cut), (keys as usize, keys));
+    let bound = s.read + 2 * u64::from(keys) * s.tracks.len() as u64;
+    assert!(s.checks <= bound, "{} checks over a bound of {bound}", s.checks);
+}
+
+/// Many declared streams thin the index to every other keyframe, and again, so the clocks it
+/// keeps per stream stay within [`CLOCK_WORDS`] while the entries still span the file.
+#[test]
+fn many_streams_keep_the_stored_clocks_within_the_budget() {
+    let mut tracks = tracks();
+    let audio = tracks[1];
+    tracks.extend((2..100).map(|number| Track { number, ..audio }));
+    let width = tracks.len();
+    let keys = 3 * (CLOCK_WORDS / width) as u32;
+    let rows: Vec<(&[u8; 4], u32, u32, u32)> =
+        (0..keys).map(|n| (b"00dc", K, 4 + n * 18, 10)).collect();
+    let mut s = Scan::new(tracks, 0, MOVI_DATA, Some(MOVI_DATA), Some(1 << 30));
+    s.push(&body(&rows));
+    assert!(s.key_clocks.len() <= CLOCK_WORDS, "{} key clocks", s.key_clocks.len());
+    assert!(s.mark_clocks.len() <= CLOCK_WORDS, "{} mark clocks", s.mark_clocks.len());
+    assert!(s.entries.len() >= CLOCK_WORDS / width / 2, "{} entries", s.entries.len());
+    assert_eq!(s.entries.first().map(|e| e.time_ns), Some(0));
+    let last = s.entries.last().map_or(0, |e| e.time_ns);
+    assert!(last >= u64::from(keys - 8) * 40 * MS, "the last entry at {last} ns");
+    for (n, entry) in s.entries.iter().enumerate() {
+        let frame = (entry.byte - BASE - 4) / 18;
+        let clocks = s.clocks_at(entry.byte).map(|c| c[0]);
+        assert_eq!(clocks, Some(frame), "entry {n}");
+        assert_eq!(s.clocks_at(entry.restart).map(|c| c[0]), Some(frame), "entry {n}");
+    }
+}
+
+/// The keyframe walk as it was, each keyframe stepping back over the ring and checking every
+/// stream at each step. The scan has to land on the same restarts with the same clocks.
+struct Walked {
+    entries: Vec<IndexEntry>,
+    marks: Vec<u64>,
+    mark_clocks: Vec<u64>,
+    key_clocks: Vec<u64>,
+    cut: u32,
+}
+
+fn walked(tracks: &[Track], chunks: &[(usize, u64, u32, bool)]) -> Walked {
+    let mut out = Walked {
+        entries: Vec::new(),
+        marks: Vec::new(),
+        mark_clocks: Vec::new(),
+        key_clocks: Vec::new(),
+        cut: 0,
+    };
+    let mut clocks: Vec<u64> = tracks.iter().map(|t| t.start).collect();
+    let mut ring: VecDeque<(usize, u64, u64)> = VecDeque::new();
+    let mut last = 0;
+    for &(place, byte, size, keyframe) in chunks {
+        if byte < last {
+            ring.clear();
+        }
+        last = byte;
+        let time = tracks[0].clock.ns(clocks[0]);
+        let fresh = out.entries.last().is_none_or(|e| e.time_ns < time);
+        if keyframe && place == 0 && fresh {
+            let fits = |back: &[u64]| {
+                tracks
+                    .iter()
+                    .zip(back)
+                    .filter(|(t, _)| t.audio && t.clock.timed())
+                    .all(|(t, c)| t.clock.ns(*c) <= time.saturating_sub(t.lead_ns))
+            };
+            let (mut back, mut at) = (clocks.clone(), byte);
+            let mut found = fits(&back);
+            for &(stepped, step_byte, step_ticks) in ring.iter().rev() {
+                if found {
+                    break;
+                }
+                back[stepped] = back[stepped].saturating_sub(step_ticks);
+                at = step_byte;
+                found = fits(&back);
+            }
+            if !found {
+                out.cut += 1;
+                (back, at) = (clocks.clone(), byte);
+            }
+            let restart_ns = tracks
+                .iter()
+                .zip(&back)
+                .filter(|(t, _)| t.audio && t.clock.timed())
+                .map(|(t, c)| t.clock.ns(*c))
+                .fold(time, u64::min);
+            let restart_ns = if at < byte { restart_ns } else { time };
+            out.entries.push(IndexEntry { time_ns: time, byte, restart: at, restart_ns });
+            out.key_clocks.extend_from_slice(&clocks);
+            if out.marks.last().is_none_or(|m| *m < at) {
+                out.marks.push(at);
+                out.mark_clocks.extend_from_slice(&back);
+            }
+        }
+        let track = &tracks[place];
+        let inc = ticks(track.sample_size, !track.audio, size as usize);
+        clocks[place] = clocks[place].saturating_add(inc);
+        if ring.len() == RING {
+            ring.pop_front();
+        }
+        ring.push_back((place, byte, inc));
+    }
+    out
+}
+
+#[test]
+fn the_walk_lands_where_a_walk_over_the_whole_ring_does() {
+    let pcm = Clock { scale: 1, rate: 48_000 };
+    let mp3 = Clock { scale: 1_152, rate: 44_100 };
+    let mut tracks = tracks();
+    tracks.push(Track { number: 2, sample_size: 4, clock: pcm, start: 0, audio: true, lead_ns: 0 });
+    tracks.push(Track { number: 3, sample_size: 0, clock: mp3, start: 0, audio: true, lead_ns: 0 });
+    tracks.push(Track { number: 4, sample_size: 4, clock: pcm, start: 0, audio: true, lead_ns: 0 });
+    tracks[4].start = 48_000 * 60;
+    tracks[3].lead_ns = 26 * MS;
+    let mut cuts = 0;
+    for seed in 1..=4u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut byte = MOVI_DATA;
+        let chunks: Vec<(usize, u64, u32, bool)> = (0..20_000)
+            .map(|_| {
+                let roll = next();
+                let place = if roll % 3 == 0 { 0 } else { (roll % 5) as usize };
+                let size = (next() % 40_000) as u32;
+                byte = match next() % 600 {
+                    0 => byte.saturating_sub(next() % 100_000),
+                    _ => byte + 8 + u64::from(size),
+                };
+                (place, byte, size, next() % 4 == 0)
+            })
+            .collect();
+        let want = walked(&tracks, &chunks);
+        let mut s = Scan::new(tracks.clone(), 0, MOVI_DATA, Some(MOVI_DATA), Some(1 << 40));
+        for &(place, at, size, keyframe) in &chunks {
+            s.chunk(place, at, size, keyframe);
+        }
+        assert!(want.entries.iter().any(|e| e.restart < e.byte), "seed {seed} walks back");
+        assert_eq!(s.entries, want.entries, "seed {seed}");
+        assert_eq!(s.cut, want.cut, "seed {seed}");
+        assert_eq!(s.marks, want.marks, "seed {seed}");
+        assert_eq!(s.mark_clocks, want.mark_clocks, "seed {seed}");
+        assert_eq!(s.key_clocks, want.key_clocks, "seed {seed}");
+        cuts += want.cut;
+    }
+    assert!(cuts > 0, "the late stream cuts");
+}

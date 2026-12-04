@@ -16,6 +16,10 @@ use crate::riff::{
 /// Chunks a keyframe restart may walk back over, about 30 s of film with one audio stream.
 pub const RING: usize = 1024;
 
+/// Stream clocks the entries keep at their keyframes, as many again at their restarts. More
+/// keyframes than this holds over the stream count thin the index to every other one.
+pub const CLOCK_WORDS: usize = 1 << 21;
+
 const NONE: u8 = u8::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,9 +67,21 @@ pub struct Scan {
     first_chunk: Option<u64>,
     relative: Option<bool>,
     clocks: Vec<u64>,
+    /// Every stream's clock at `anchor`, or where a walk got to.
     back: Vec<u64>,
     ring: VecDeque<Step>,
+    /// Each stream's ticks over the steps in the ring.
+    ring_ticks: Vec<u64>,
+    /// The count of steps the ring dropped from its front.
+    front: u64,
+    /// The step the last restart found lies before, it covers any later keyframe too.
+    anchor: Option<u64>,
     last: u64,
+    /// Keyframes past the time check, every `stride`th of them is indexed.
+    keys: u64,
+    stride: u64,
+    /// The entries the clocks budget holds, the index thins at this many.
+    cap: usize,
     pub entries: Vec<IndexEntry>,
     marks: Vec<u64>,
     mark_clocks: Vec<u64>,
@@ -74,6 +90,8 @@ pub struct Scan {
     /// Keyframes whose audio lay further ahead than the ring, restarted at their byte.
     pub cut: u32,
     pub read: u64,
+    /// Stream clocks held against a keyframe's time, the walk's work.
+    checks: u64,
 }
 
 impl Scan {
@@ -104,13 +122,20 @@ impl Scan {
             relative: None,
             back: vec![0; n],
             ring: VecDeque::new(),
+            ring_ticks: vec![0; n],
+            front: 0,
+            anchor: None,
             last: 0,
+            keys: 0,
+            stride: 1,
+            cap: (CLOCK_WORDS / n.max(1)).max(2),
             entries: Vec::new(),
             marks: Vec::new(),
             mark_clocks: Vec::new(),
             key_clocks: Vec::new(),
             cut: 0,
             read: 0,
+            checks: 0,
         }
     }
 
@@ -189,7 +214,10 @@ impl Scan {
     /// The chunk of the track at `place` whose header is at `byte`.
     fn chunk(&mut self, place: usize, byte: u64, size: u32, keyframe: bool) {
         if byte < self.last {
+            self.front += self.ring.len() as u64;
             self.ring.clear();
+            self.ring_ticks.fill(0);
+            self.anchor = None;
         }
         self.last = byte;
         if keyframe && Some(place) == self.video {
@@ -198,10 +226,15 @@ impl Scan {
         let t = &self.tracks[place];
         let inc = ticks(t.sample_size, !t.audio, size as usize);
         self.clocks[place] = self.clocks[place].saturating_add(inc);
-        if self.ring.len() == RING {
-            self.ring.pop_front();
+        if self.ring.len() == RING
+            && let Some(old) = self.ring.pop_front()
+        {
+            self.front += 1;
+            let evicted = old.place as usize;
+            self.ring_ticks[evicted] = self.ring_ticks[evicted].saturating_sub(old.ticks);
         }
         self.ring.push_back(Step { place: place as u8, byte, ticks: inc });
+        self.ring_ticks[place] = self.ring_ticks[place].saturating_add(inc);
     }
 
     fn key(&mut self, video: usize, byte: u64) {
@@ -209,27 +242,26 @@ impl Scan {
         if self.entries.last().is_some_and(|e| e.time_ns >= time) {
             return;
         }
-        self.back.copy_from_slice(&self.clocks);
-        let mut at = byte;
-        let mut found = covered(&self.tracks, &self.back, time);
-        for step in self.ring.iter().rev() {
-            if found {
-                break;
+        let seen = self.keys;
+        self.keys += 1;
+        if !seen.is_multiple_of(self.stride) {
+            return;
+        }
+        let (at, back) = match self.walk(time) {
+            Some(step) => {
+                let at =
+                    step.checked_sub(self.front).and_then(|offset| self.ring.get(offset as usize));
+                (at.map_or(byte, |found| found.byte), &self.back)
             }
-            let p = step.place as usize;
-            self.back[p] = self.back[p].saturating_sub(step.ticks);
-            at = step.byte;
-            found = covered(&self.tracks, &self.back, time);
-        }
-        if !found {
-            self.cut += 1;
-            at = byte;
-            self.back.copy_from_slice(&self.clocks);
-        }
+            None => {
+                self.cut += 1;
+                (byte, &self.clocks)
+            }
+        };
         let restart_ns = self
             .tracks
             .iter()
-            .zip(&self.back)
+            .zip(back)
             .filter(|(t, _)| t.audio && t.clock.timed())
             .map(|(t, c)| t.clock.ns(*c))
             .fold(time, u64::min);
@@ -242,8 +274,84 @@ impl Scan {
         self.key_clocks.extend_from_slice(&self.clocks);
         if self.marks.last().is_none_or(|m| *m < at) {
             self.marks.push(at);
-            self.mark_clocks.extend_from_slice(&self.back);
+            self.mark_clocks.extend_from_slice(back);
         }
+        if self.entries.len() >= self.cap {
+            self.thin();
+        }
+    }
+
+    /// The step the latest restart covering every audio stream by `time` lies before, the
+    /// ring's end for the keyframe itself, `back` then holds the clocks there. None when not
+    /// even the ring's front covers. Covering only grows going back and with time, so the walk
+    /// goes forward from the last restart found, each step once.
+    fn walk(&mut self, time: u64) -> Option<u64> {
+        let mut at = match self.anchor.filter(|step| *step >= self.front) {
+            Some(anchor) => anchor,
+            None => {
+                let ahead = self.clocks.iter().zip(&self.ring_ticks);
+                for (back, (clock, ring)) in self.back.iter_mut().zip(ahead) {
+                    *back = clock.saturating_sub(*ring);
+                }
+                self.front
+            }
+        };
+        if !(0..self.tracks.len()).all(|place| self.fits(place, time)) {
+            return None;
+        }
+        while let Some(step) =
+            at.checked_sub(self.front).and_then(|offset| self.ring.get(offset as usize))
+        {
+            let (place, before) = (step.place as usize, self.back[step.place as usize]);
+            self.back[place] = before.saturating_add(step.ticks);
+            if !self.fits(place, time) {
+                self.back[place] = before;
+                break;
+            }
+            at += 1;
+        }
+        self.anchor = Some(at);
+        Some(at)
+    }
+
+    /// The stream at `place` is no audio, or its clock in `back` is due by `time`.
+    fn fits(&mut self, place: usize, time: u64) -> bool {
+        let track = &self.tracks[place];
+        if !(track.audio && track.clock.timed()) {
+            return true;
+        }
+        self.checks += 1;
+        track.clock.ns(self.back[place]) <= time.saturating_sub(track.lead_ns)
+    }
+
+    /// Drops every other entry with the marks only they restarted at, and takes every other
+    /// keyframe from here on.
+    fn thin(&mut self) {
+        let width = self.tracks.len();
+        let (mut kept, mut kept_marks, mut old_mark) = (0, 0, 0);
+        for old in (0..self.entries.len()).step_by(2) {
+            let entry = self.entries[old];
+            self.entries[kept] = entry;
+            self.key_clocks.copy_within(old * width..(old + 1) * width, kept * width);
+            kept += 1;
+            if kept_marks > 0 && self.marks[kept_marks - 1] >= entry.restart {
+                continue;
+            }
+            while self.marks.get(old_mark).is_some_and(|mark| *mark < entry.restart) {
+                old_mark += 1;
+            }
+            if self.marks.get(old_mark) == Some(&entry.restart) {
+                self.marks[kept_marks] = entry.restart;
+                let from = old_mark * width..(old_mark + 1) * width;
+                self.mark_clocks.copy_within(from, kept_marks * width);
+                (kept_marks, old_mark) = (kept_marks + 1, old_mark + 1);
+            }
+        }
+        self.entries.truncate(kept);
+        self.key_clocks.truncate(kept * width);
+        self.marks.truncate(kept_marks);
+        self.mark_clocks.truncate(kept_marks * width);
+        self.stride = self.stride.saturating_mul(2);
     }
 }
 
@@ -314,14 +422,6 @@ impl AviIndex {
         let whole = idx1.is_some_and(|i| i.whole) && !riff::segmented(header, &movi, len);
         Some(AviIndex { scan, whole })
     }
-}
-
-fn covered(tracks: &[Track], clocks: &[u64], time: u64) -> bool {
-    tracks
-        .iter()
-        .zip(clocks)
-        .filter(|(t, _)| t.audio && t.clock.timed())
-        .all(|(t, c)| t.clock.ns(*c) <= time.saturating_sub(t.lead_ns))
 }
 
 /// The bitrate the demuxer tells at stream time `at`.

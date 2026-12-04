@@ -8,6 +8,8 @@ use crate::boxes::{self, BoxError, boxtype, fourcc, read_box_header};
 pub const MAX_SAMPLES: usize = 1024;
 /// Bytes read of a chapter sample, its length prefix and a title of any sane size.
 pub const MAX_SAMPLE_READ: u32 = 2048;
+/// Ids of a `tref/chap` tried in turn, the rest are left out.
+pub const MAX_CHAP_IDS: usize = 16;
 
 const CHAP: [u8; 4] = fourcc(b"chap");
 const CHPL: [u8; 4] = fourcc(b"chpl");
@@ -89,26 +91,46 @@ fn body_of(boxed: &[u8]) -> Option<&[u8]> {
     Some(h.body(boxed))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Box walks taken, one per `trak` header and per child search.
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn walked() {
+    #[cfg(test)]
+    WALKS.with(|walks| walks.set(walks.get() + 1));
+}
+
 fn child(body: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+    walked();
     boxes::find_child(body, kind).ok().flatten().map(|h| h.body(body))
 }
 
-/// The `tkhd` id of a `trak` body and the ids its `tref/chap` names.
-fn ids(trak: &[u8]) -> (Option<u32>, &[u8]) {
-    let id = child(trak, boxtype::TKHD).and_then(|t| boxes::parse_tkhd(t).ok()).map(|t| t.track_id);
-    let chap = child(trak, TREF).and_then(|t| child(t, CHAP)).unwrap_or_default();
-    (id, chap)
+/// The `tkhd` id of a `trak` body.
+fn track_id(trak: &[u8]) -> Option<u32> {
+    child(trak, boxtype::TKHD)
+        .and_then(|body| boxes::parse_tkhd(body).ok())
+        .map(|head| head.track_id)
+}
+
+/// The ids a `trak` body's `tref/chap` names.
+fn chap_ids(trak: &[u8]) -> &[u8] {
+    child(trak, TREF).and_then(|tref| child(tref, CHAP)).unwrap_or_default()
 }
 
 /// The chapter track of a whole `moov` box, the first track a `tref/chap` names whose handler
-/// is text or subtitles, image chapter tracks passed over. None when there is none or its
-/// tables do not parse.
+/// is text or subtitles, image chapter tracks passed over. Only the first [`MAX_CHAP_IDS`] ids
+/// are tried, each against the first trak of that id. None when there is none or its tables
+/// do not parse.
 pub fn chapter_track(moov: &[u8]) -> Option<ChapterTrack> {
     let body = body_of(moov)?;
     let traks = || {
         let mut at = 0usize;
         std::iter::from_fn(move || {
             while at + 8 <= body.len() {
+                walked();
                 let h = read_box_header(body, at).ok()?;
                 at = h.end;
                 if h.kind == boxtype::TRAK {
@@ -118,12 +140,23 @@ pub fn chapter_track(moov: &[u8]) -> Option<ChapterTrack> {
             None
         })
     };
-    let chap = traks().map(|t| ids(t).1).find(|c| !c.is_empty())?;
-    chap.as_chunks::<4>().0.iter().find_map(|&id| {
-        let id = u32::from_be_bytes(id);
-        let trak = traks().find(|t| ids(t).0 == Some(id))?;
-        text_track(trak, id).ok().flatten()
-    })
+    let chap = traks().map(chap_ids).find(|c| !c.is_empty())?;
+    let chap = chap.as_chunks::<4>().0;
+    let wanted = &chap[..chap.len().min(MAX_CHAP_IDS)];
+    // the first trak of each wanted id, found in one walk
+    let mut found: [Option<&[u8]>; MAX_CHAP_IDS] = [None; MAX_CHAP_IDS];
+    for trak in traks() {
+        let Some(id) = track_id(trak) else { continue };
+        for (slot, want) in found.iter_mut().zip(wanted) {
+            if slot.is_none() && u32::from_be_bytes(*want) == id {
+                *slot = Some(trak);
+            }
+        }
+    }
+    wanted
+        .iter()
+        .zip(found)
+        .find_map(|(&id, trak)| text_track(trak?, u32::from_be_bytes(id)).ok().flatten())
 }
 
 // Cold path, once per item.

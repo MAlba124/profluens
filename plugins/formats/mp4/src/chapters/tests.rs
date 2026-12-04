@@ -121,6 +121,52 @@ fn the_chapter_track_is_the_text_track_chap_names() {
     assert_eq!(chapter_track(&none), None, "an image track alone");
 }
 
+/// The chapter track of `moov` and the box walks it took.
+fn walked_for(moov: &[u8]) -> (Option<ChapterTrack>, usize) {
+    WALKS.with(|walks| walks.set(0));
+    let track = chapter_track(moov);
+    (track, WALKS.with(std::cell::Cell::get))
+}
+
+#[test]
+fn many_chap_ids_over_many_traks_walk_each_trak_once() {
+    // 200 ids none of which resolves, over 200 empty traks
+    let ids: Vec<u32> = (100..300).collect();
+    let empty = boxed(b"trak", &[]);
+    let traks = 200;
+    let moov = boxed(b"moov", &[audio_trak(&ids), empty.repeat(traks)].concat());
+    let (track, walks) = walked_for(&moov);
+    assert_eq!(track, None);
+    // three walks a trak, up to eleven a kept id for its text track
+    let bound = 3 * (traks + 1) + 10 * MAX_CHAP_IDS;
+    assert!(walks <= bound, "{walks} walks over {traks} traks, bound {bound}");
+
+    // an ordinary file walks as little and picks the same track
+    let image = text_trak(3, b"vide", &[&[1, 10]], &[4], &[900]);
+    let text = text_trak(2, b"text", &[&[1, 1500], &[2, 1750]], &[7, 8, 9], &[100]);
+    let moov = boxed(b"moov", &[audio_trak(&[3, 2]), image, text].concat());
+    let (track, walks) = walked_for(&moov);
+    assert_eq!(track.map(|t| (t.track_id, t.samples.len())), Some((2, 3)));
+    assert!(walks <= 3 * 3 + 10 * 2, "{walks} walks");
+}
+
+#[test]
+fn chap_ids_past_the_cap_are_not_tried() {
+    let text = || text_trak(2, b"text", &[&[1, 10]], &[4], &[900]);
+    let mut ids = vec![9u32; MAX_CHAP_IDS];
+    ids[MAX_CHAP_IDS - 1] = 2;
+    let moov = boxed(b"moov", &[audio_trak(&ids), text()].concat());
+    assert_eq!(chapter_track(&moov).map(|t| t.track_id), Some(2), "the last kept id");
+    ids[MAX_CHAP_IDS - 1] = 9;
+    ids.push(2);
+    let moov = boxed(b"moov", &[audio_trak(&ids), text()].concat());
+    assert_eq!(chapter_track(&moov), None, "an id past the cap");
+    // the first trak of an id is the one tried, a later text trak of the same id is not
+    let image = text_trak(2, b"vide", &[&[1, 10]], &[4], &[900]);
+    let moov = boxed(b"moov", &[audio_trak(&[2]), image, text()].concat());
+    assert_eq!(chapter_track(&moov), None);
+}
+
 #[test]
 fn adjacent_samples_are_one_read_and_a_cut_file_reads_zeros() {
     let mut file = vec![0u8; 64];

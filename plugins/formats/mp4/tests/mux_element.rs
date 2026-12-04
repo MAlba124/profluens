@@ -1009,6 +1009,258 @@ fn a_late_first_packet_never_holds_the_other_lanes_pool_before_init() {
     }
 }
 
+/// How a stamp reaches the mux, rounded from the frame's exact time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stamped {
+    /// To the ns, an mp4 at the rate's own timescale or AVI with a 1001 scale.
+    Ns,
+    /// To the ms, Matroska's default `TimestampScale`.
+    Ms,
+    /// To a 90 kHz tick, MPEG-TS or an mp4 at 90 kHz, then to ns as a demuxer turns it.
+    Tick90k,
+}
+
+impl Stamped {
+    /// How far a stamp lies from its frame's exact time, at most.
+    fn off(self) -> u64 {
+        match self {
+            Self::Ns => 1,
+            Self::Ms => 500_000,
+            Self::Tick90k => 5_556,
+        }
+    }
+}
+
+/// Frame `frame` at `num`/`den` a second, stamped as `by` gives it.
+fn stamp_of(frame: u64, num: u64, den: u64, by: Stamped) -> u64 {
+    let at = |unit: u64| (frame * den * unit + num / 2) / num;
+    match by {
+        Stamped::Ns => at(1_000_000_000),
+        Stamped::Ms => at(1000) * 1_000_000,
+        Stamped::Tick90k => at(90_000) * 1_000_000_000 / 90_000,
+    }
+}
+
+/// `count` pictures at `num`/`den` a second stamped as `by` gives them, a keyframe every 25.
+/// With `reorder`, two B-frames in decode order, I0 P3 B1 B2 P6 B4 B5, `count` one past a
+/// multiple of 3 so the last group closes.
+fn paced_video(num: u64, den: u64, count: usize, reorder: bool, by: Stamped) -> Vec<Frame> {
+    assert!(!reorder || count % 3 == 1, "{count} pictures leave a group open");
+    let shown = |index: usize| match index % 3 {
+        _ if !reorder || index == 0 => index,
+        1 => index + 2,
+        _ => index - 1,
+    };
+    (0..count)
+        .map(|index| {
+            let key = index % 25 == 0;
+            Frame {
+                pts: stamp_of(shown(index) as u64, num, den, by),
+                dur: 0,
+                key,
+                head: false,
+                bytes: picture(index, key),
+            }
+        })
+        .collect()
+}
+
+/// The top level box `kind` of `file`.
+fn top_box<'a>(file: &'a [u8], kind: &[u8; 4]) -> &'a [u8] {
+    let mut at = 0usize;
+    while at + 8 <= file.len() {
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let size = match size {
+            1 => u64::from_be_bytes(file[at + 8..at + 16].try_into().unwrap()) as usize,
+            0 => file.len() - at,
+            size => size,
+        };
+        if &file[at + 4..at + 8] == kind {
+            return &file[at..at + size];
+        }
+        at += size.max(8);
+    }
+    panic!("no {} box", String::from_utf8_lossy(kind))
+}
+
+/// The (count, value) entries of the one `stts` or `ctts` in `moov`, empty for none.
+fn time_table(moov: &[u8], kind: &[u8; 4]) -> Vec<(u32, i32)> {
+    let Some(at) = moov.windows(4).position(|window| window == kind) else {
+        return Vec::new();
+    };
+    let word = |offset: usize| u32::from_be_bytes(moov[offset..offset + 4].try_into().unwrap());
+    let entries = word(at + 8) as usize;
+    (0..entries)
+        .map(|entry| (word(at + 12 + entry * 8), word(at + 16 + entry * 8) as i32))
+        .collect()
+}
+
+fn mux_one(sent: &[Frame], mode: Mode) -> Vec<u8> {
+    let src = video_src(sent.to_vec());
+    run(vec![src], Box::new(Mp4Mux::tracks(mode, 1)), Mp4Mux::INS, Mp4Mux::OUT, None).0
+}
+
+/// Each sample's (pts, dts) in ticks and the track, read back from `file`.
+fn read_times(file: &[u8], mode: Mode) -> (Mp4Reader, Vec<(i64, i64)>) {
+    let head = match mode {
+        Mode::Fragmented => {
+            let moof = file.windows(4).position(|w| w == b"moof").expect("a fragment") - 4;
+            &file[..moof]
+        }
+        Mode::Progressive => file,
+    };
+    let mut reader = Mp4Reader::new(head).expect("the moov resolves");
+    reader.push_bytes(file);
+    let mut read = Vec::new();
+    while let Some(sample) = reader.next_sample() {
+        read.push((sample.pts, sample.dts));
+    }
+    (reader, read)
+}
+
+/// A 23.976, 29.97 or 59.94 fps stream was timed in 90 kHz ticks, a frame 3753 or 3754 of them at
+/// 23.976, so `stts` broke its run every few samples and `ctts` its runs with them, thousands of
+/// entries for a few minutes. The track now takes the rate's own timescale with every frame on
+/// its grid, also from stamps a Matroska ms or a 90 kHz tick rounded, so each frame lasts the
+/// same whole ticks and every stamp reads back within its rounding.
+#[test]
+fn ntsc_rates_time_every_frame_alike() {
+    // 3001 frames so the B-frame groups close, two minutes at 23.976.
+    const FRAMES: usize = 3001;
+    // Within 1 KiB of the same pictures at 25 fps, timed whole at 90 kHz, which differ in chunks
+    // alone. One stts run a sample would be some 16 KiB past.
+    let bounds: Vec<usize> = [false, true]
+        .iter()
+        .map(|&reorder| {
+            let even =
+                mux_one(&paced_video(25, 1, FRAMES, reorder, Stamped::Ns), Mode::Progressive);
+            top_box(&even, b"moov").len() + 1024
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for rate in [(24_000u64, 1001u64), (30_000, 1001), (60_000, 1001)] {
+        for by in [Stamped::Ns, Stamped::Ms, Stamped::Tick90k] {
+            rows.push((rate, by, Mode::Progressive));
+        }
+        // What a fragmented init holds spans under 2.5 s, so only exact stamps fit there.
+        rows.push((rate, Stamped::Ns, Mode::Fragmented));
+    }
+    for ((num, den), by, mode) in rows {
+        for reorder in [false, true] {
+            let at = format!("{num}/{den}, {by:?}, reorder {reorder}, {mode:?}");
+            let sent = paced_video(num, den, FRAMES, reorder, by);
+            let file = mux_one(&sent, mode);
+            let frame = den as i64;
+            if mode == Mode::Progressive {
+                let moov = top_box(&file, b"moov");
+                let stts = time_table(moov, b"stts");
+                assert_eq!(stts.len(), 1, "{at}: stts runs");
+                assert_eq!(stts[0], (FRAMES as u32, frame as i32), "{at}: the one stts run");
+                let ctts = time_table(moov, b"ctts");
+                assert_eq!(ctts.is_empty(), !reorder, "{at}: a ctts only for B-frames");
+                // A P-frame shows 3 frames late, two B-frames on time, 2 runs a group of 3.
+                let groups = (FRAMES as u32 - 1) / 3;
+                if reorder {
+                    assert_eq!(ctts.len() as u32, 1 + 2 * groups, "{at}: ctts runs");
+                    let whole = ctts.iter().all(|&(_, offset)| offset % frame as i32 == 0);
+                    assert!(whole, "{at}: ctts offsets in whole frames");
+                }
+                let bound = bounds[usize::from(reorder)];
+                assert!(moov.len() <= bound, "{at}: moov of {} bytes, past {bound}", moov.len());
+            }
+            let (reader, read) = read_times(&file, mode);
+            assert_eq!(reader.tracks()[0].timescale, num as u32, "{at}: the rate's timescale");
+            assert_eq!(read.len(), FRAMES, "{at}: every picture");
+            for (index, pair) in read.windows(2).enumerate() {
+                assert_eq!(pair[1].1 - pair[0].1, frame, "{at}: duration of sample {index}");
+            }
+            for (index, ((pts, _), sent)) in read.iter().zip(&sent).enumerate() {
+                assert_eq!(pts % frame, 0, "{at}: sample {index} on the grid");
+                let back = reader.tracks()[0].stamp_ns(*pts);
+                let off = back.abs_diff(sent.pts);
+                assert!(off <= by.off() + 1, "{at}: sample {index} {off} ns from its stamp");
+            }
+        }
+    }
+}
+
+/// Frames dropped from a 23.976 stream in Matroska ms leave gaps of whole frames on its grid.
+#[test]
+fn dropped_ntsc_frames_leave_whole_frame_gaps() {
+    let mut sent = paced_video(24_000, 1001, 600, false, Stamped::Ms);
+    sent.drain(100..104);
+    let file = mux_one(&sent, Mode::Progressive);
+    let (reader, read) = read_times(&file, Mode::Progressive);
+    assert_eq!(reader.tracks()[0].timescale, 24_000);
+    let steps: Vec<i64> = read.windows(2).map(|pair| pair[1].1 - pair[0].1).collect();
+    assert!(steps.iter().all(|step| step % 1001 == 0), "whole frames");
+    let gaps: Vec<i64> = steps.iter().filter(|&&step| step != 1001).copied().collect();
+    assert_eq!(gaps, [5 * 1001], "the 4 frames dropped and the one after them");
+    assert_eq!(time_table(top_box(&file, b"moov"), b"stts").len(), 3);
+}
+
+/// 25 fps, 24, 30 and 60 fps in Matroska ms, and a variable rate keep 90 kHz, which holds the
+/// first and does not round the others further. Over 2.5 s an integer rate drifts 2.5 ms off
+/// the NTSC grid nearest it, past the ms a fit allows.
+#[test]
+fn other_rates_keep_the_90_khz_timescale() {
+    let mut rows = vec![("25 fps", paced_video(25, 1, 301, true, Stamped::Ns))];
+    for (name, num) in [("24 fps in ms", 24), ("30 fps in ms", 30), ("60 fps in ms", 60)] {
+        rows.push((name, paced_video(num, 1, 10 * num as usize, false, Stamped::Ms)));
+    }
+    // A phone's variable rate, frames 30 and 36 ms apart in turn.
+    let mut variable = paced_video(30, 1, 300, false, Stamped::Ns);
+    for (index, frame) in variable.iter_mut().enumerate() {
+        frame.pts = (index as u64 / 2 * 66 + index as u64 % 2 * 30) * 1_000_000;
+    }
+    rows.push(("variable", variable));
+    for (name, sent) in rows {
+        let file = mux_one(&sent, Mode::Progressive);
+        let (reader, got) = read(&file, false);
+        assert_eq!(reader.tracks()[0].timescale, 90_000, "{name}");
+        for (index, (got, sent)) in got[0].iter().zip(&sent).enumerate() {
+            assert!(got.1.abs_diff(sent.pts) <= 12_000, "{name}: sample {index} at {} ns", got.1);
+        }
+        if name == "25 fps" {
+            assert_eq!(time_table(top_box(&file, b"moov"), b"stts").len(), 1, "{name}");
+        }
+    }
+}
+
+fn which(tool: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|dir| dir.join(tool)).find(|candidate| candidate.is_file())
+}
+
+/// ffprobe reads a muxed 23.976 file's frame rate as the exact fraction, from stamps to the ns
+/// and from stamps in Matroska ms.
+#[test]
+fn ffprobe_reads_a_23_976_file_at_24000_over_1001() {
+    let Some(ffprobe) = which("ffprobe") else {
+        eprintln!("ffprobe not found, skipping the optional oracle");
+        return;
+    };
+    for by in [Stamped::Ns, Stamped::Ms] {
+        let file = mux_one(&paced_video(24_000, 1001, 601, true, by), Mode::Progressive);
+        let name = format!("pf-mp4-ntsc-{by:?}-{}.mp4", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, &file).expect("write the probed file");
+        let output = std::process::Command::new(&ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .args(["stream=time_base,r_frame_rate,avg_frame_rate", "-of", "compact=p=0"])
+            .arg(&path)
+            .output()
+            .expect("run ffprobe");
+        let _ = std::fs::remove_file(&path);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{by:?} ffprobe: {error}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("r_frame_rate=24000/1001"), "{by:?}: {text}");
+        assert!(text.contains("avg_frame_rate=24000/1001"), "{by:?}: {text}");
+        assert!(text.contains("time_base=1/24000"), "{by:?}: {text}");
+    }
+}
+
 /// A sink's writes in flight hold slots of the source's pool that come back on their own, as
 /// filesink on slow storage with its 64 credits. Payloads past `COALESCE_MAX` go out on their
 /// own slots, so the writes make the pool short with the mux holding little, which once wrote

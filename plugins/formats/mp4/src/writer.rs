@@ -8,8 +8,19 @@
 use stein_arena::Grow;
 
 pub const MOVIE_TIMESCALE: u32 = 1000;
-/// The MPEG 90 kHz, which holds a millisecond and the common frame rates exactly.
+/// The MPEG 90 kHz, which holds a millisecond and the integer frame rates exactly, but not the
+/// NTSC rates, whose frames it times 3753 and 3754 ticks in turn at 24000/1001.
 pub const VIDEO_TIMESCALE: u32 = 90_000;
+/// The NTSC frame rates, frames over seconds. Each one's numerator times its frame in whole ticks.
+const NTSC_RATES: [(u32, u32); 3] = [(24_000, 1001), (30_000, 1001), (60_000, 1001)];
+/// Stamps a video track needs before they say its frame rate.
+const RATE_STAMPS: usize = 4;
+/// The span of stamps a fit within [`FIT_NS`] needs. An integer rate drifts off the NTSC grid
+/// nearest it by 1 ms a second, so past 2.5 s it no longer fits.
+const RATE_SPAN_NS: i64 = 2_500_000_000;
+/// How far a stamp may lie from its frame and still be on the grid, half a ms of Matroska
+/// rounding at each end. It also holds stamps of a 90 kHz clock, off by 5.6 us at most.
+const FIT_NS: i64 = 1_000_000;
 pub const TEXT_TIMESCALE: u32 = 1000;
 pub const TABLE_SAMPLES: usize = 1 << 22;
 
@@ -84,6 +95,75 @@ pub fn video_head(id: u32, entry: Entry, width: u32, height: u32) -> TrackHead {
         channels: 0,
         rate: 0,
     }
+}
+
+/// The media clock of a video track. A stamp on its grid is timed whole frames past the grid's
+/// origin, any other rounds to the nearest tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoClock {
+    pub timescale: u32,
+    grid: Option<Grid>,
+}
+
+/// Frames of an NTSC rate from the earliest stamp, each `frame` ticks of the rate's numerator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grid {
+    origin_ns: i64,
+    origin_ticks: i64,
+    frame: u32,
+    /// How far in ns a stamp may lie from its frame.
+    within: i64,
+}
+
+impl Grid {
+    /// The frames past the origin `ns` lies on at `timescale`, `None` off the grid. Both sides
+    /// are times `timescale`, so the test is exact in integers.
+    fn frames(&self, ns: i64, timescale: u32) -> Option<i64> {
+        let scaled = (i128::from(ns) - i128::from(self.origin_ns)) * i128::from(timescale);
+        let frame = i128::from(self.frame) * 1_000_000_000;
+        let half = if scaled >= 0 { frame / 2 } else { -frame / 2 };
+        let frames = (scaled + half) / frame;
+        let off = (scaled - frames * frame).abs();
+        (off <= i128::from(self.within) * i128::from(timescale)).then_some(frames as i64)
+    }
+}
+
+impl VideoClock {
+    pub fn ticks(&self, ns: i64) -> i64 {
+        let on_grid = self.grid.and_then(|grid| Some((grid, grid.frames(ns, self.timescale)?)));
+        match on_grid {
+            Some((grid, frames)) => grid.origin_ticks + frames * i64::from(grid.frame),
+            None => ticks(ns, self.timescale),
+        }
+    }
+}
+
+/// The clock of a video track whose stamps in ns, in decode order, are `stamps`. It looks at
+/// them up to the first that lies [`RATE_SPAN_NS`] from the earliest, else at all of them. Where
+/// each lies on the grid of an NTSC rate from the earliest, within [`FIT_NS`] over that span or
+/// a ns over a shorter one, the rate's numerator times its frame whole. A short clip at an
+/// integer rate with ms stamps could fit within a ms, so only exact stamps fit there. Else
+/// [`VIDEO_TIMESCALE`], also for fewer than [`RATE_STAMPS`] stamps.
+pub fn video_clock(stamps: impl Iterator<Item = i64> + Clone) -> VideoClock {
+    let plain = VideoClock { timescale: VIDEO_TIMESCALE, grid: None };
+    let (mut earliest, mut latest, mut count) = (i64::MAX, i64::MIN, 0usize);
+    for stamp in stamps.clone() {
+        (earliest, latest, count) = (earliest.min(stamp), latest.max(stamp), count + 1);
+        if latest.saturating_sub(earliest) >= RATE_SPAN_NS {
+            break;
+        }
+    }
+    if count < RATE_STAMPS {
+        return plain;
+    }
+    let within = if latest.saturating_sub(earliest) >= RATE_SPAN_NS { FIT_NS } else { 1 };
+    let fit = |&(num, den): &(u32, u32)| {
+        let grid =
+            Grid { origin_ns: earliest, origin_ticks: ticks(earliest, num), frame: den, within };
+        let fits = stamps.clone().take(count).all(|stamp| grid.frames(stamp, num).is_some());
+        fits.then_some(VideoClock { timescale: num, grid: Some(grid) })
+    };
+    NTSC_RATES.iter().find_map(fit).unwrap_or(plain)
 }
 
 /// An audio track timed in its own samples.

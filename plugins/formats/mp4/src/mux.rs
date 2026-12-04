@@ -26,7 +26,7 @@ use profluens_core::log::Level;
 use profluens_core::memory::{Memory, Pool, PoolId, SIZED_TOP};
 
 use crate::writer::{
-    self, Edit, Entry, Handler, Run, Sample, Table, TrackHead, TrackMoov, WriteError,
+    self, Edit, Entry, Handler, Run, Sample, Table, TrackHead, TrackMoov, VideoClock, WriteError,
 };
 
 /// The most tracks one muxer takes, its static sink pads.
@@ -285,7 +285,10 @@ struct Lane {
     first_ns: Option<u64>,
     next_ns: u64,
     cue_end: Option<u64>,
+    /// Progressive, its stamps in ns until the moov, when the track's clock is chosen.
     table: Option<Table>,
+    /// A video track's clock once chosen, the rest tick at their timescale.
+    clock: Option<VideoClock>,
     shift: Option<i64>,
     last_dts: Option<i64>,
     last_dur: u32,
@@ -302,6 +305,26 @@ impl Lane {
 
     fn known(&self) -> u64 {
         self.gap.max(self.last.unwrap_or(0))
+    }
+
+    /// Ticks of `ns` on the lane's clock.
+    fn tick(&self, ns: i64) -> i64 {
+        tick_on(self.clock, self.timescale(), ns)
+    }
+
+    /// Sets a video lane's clock, its timescale with it.
+    fn set_clock(&mut self, clock: VideoClock) {
+        if let Some(head) = self.head.as_mut().filter(|head| head.handler == Handler::Video) {
+            head.timescale = clock.timescale;
+            self.clock = Some(clock);
+        }
+    }
+}
+
+fn tick_on(clock: Option<VideoClock>, timescale: u32, ns: i64) -> i64 {
+    match clock {
+        Some(clock) => clock.ticks(ns),
+        None => writer::ticks(ns, timescale),
     }
 }
 
@@ -919,9 +942,8 @@ impl Mp4Mux {
             let h = lane.queue.pop_front().expect("front just seen");
             let at = self.out.emitted();
             let size = Self::put_sample(&mut self.out, lane.handler(), h.mem.as_ref());
-            let (len, ts, id) = (h.mem.as_ref().map_or(0, Memory::len), lane.timescale(), lane.id);
-            let sample =
-                Sample { size, pts: writer::ticks(h.pts as i64, ts), hint: h.hint, sync: h.sync };
+            let (len, id) = (h.mem.as_ref().map_or(0, Memory::len), lane.id);
+            let sample = Sample { size, pts: h.pts as i64, hint: h.hint, sync: h.sync };
             if let Some(t) = lane.table.as_mut() {
                 t.push(id, sample, first.then_some(at)).map_err(MuxError::Table)?;
             }
@@ -1042,8 +1064,9 @@ impl Mp4Mux {
         self.zero_ns = self.lanes.iter().filter_map(|l| l.first_ns).min().unwrap_or(0);
         // The reorder shift from the first fragment, fixed from here on as the edit.
         for l in self.lanes.iter_mut().filter(|l| l.handler() == Handler::Video) {
+            l.set_clock(writer::video_clock(l.queue.iter().map(|held| held.pts as i64)));
             let ts = l.timescale();
-            let pts: Vec<i64> = l.queue.iter().map(|h| writer::ticks(h.pts as i64, ts)).collect();
+            let pts: Vec<i64> = l.queue.iter().map(|held| l.tick(held.pts as i64)).collect();
             let mut dts = vec![0i64; pts.len()];
             let hints = vec![0u32; pts.len()];
             l.shift =
@@ -1125,7 +1148,7 @@ impl Mp4Mux {
                 let size =
                     if handler == Handler::Text { 2 + len.min(u16::MAX as usize - 2) } else { len };
                 self.sizes.push(size as u32);
-                self.pts.push(writer::ticks(h.pts as i64, ts));
+                self.pts.push(l.tick(h.pts as i64));
                 self.hints.push(h.hint);
                 self.sync.push(h.sync);
             }
@@ -1153,7 +1176,7 @@ impl Mp4Mux {
             }
             l.last_dts = self.dts.last().copied();
             l.last_dur = self.durations.last().copied().unwrap_or(fallback);
-            let zero = writer::ticks(self.zero_ns as i64, ts);
+            let zero = l.tick(self.zero_ns as i64);
             let lift = if handler == Handler::Video { l.shift.unwrap_or(0) } else { 0 };
             ranges[k] = (at, at + n, (self.dts[at] + lift - zero).max(0) as u64);
         }
@@ -1194,6 +1217,23 @@ impl Mp4Mux {
         }
     }
 
+    /// Each progressive table's stamps from ns to ticks, a video track's on the clock its whole
+    /// track chooses. One pass a track, in place.
+    fn time_tables(&mut self) {
+        for lane in self.lanes.iter_mut() {
+            let Some(table) = lane.table.as_ref() else { continue };
+            if lane.handler() == Handler::Video {
+                lane.set_clock(writer::video_clock(table.pts.iter().copied()));
+            }
+            let (clock, timescale) = (lane.clock, lane.timescale());
+            if let Some(table) = lane.table.as_mut() {
+                for pts in table.pts.as_mut_slice() {
+                    *pts = tick_on(clock, timescale, *pts);
+                }
+            }
+        }
+    }
+
     // Cold path, once per file.
     #[allow(clippy::disallowed_methods)]
     fn finish(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
@@ -1214,6 +1254,7 @@ impl Mp4Mux {
             return Ok(());
         }
         self.drop_unset(ctx);
+        self.time_tables();
         let zero = self.lanes.iter().filter_map(|l| l.first_ns).min().unwrap_or(0);
         let mut dts: Vec<Vec<i64>> = Vec::with_capacity(self.lanes.len());
         let mut edits = Vec::with_capacity(self.lanes.len());
@@ -1311,6 +1352,7 @@ impl Element for Mp4Mux {
                 next_ns: 0,
                 cue_end: None,
                 table: None,
+                clock: None,
                 shift: None,
                 last_dts: None,
                 last_dur: 0,

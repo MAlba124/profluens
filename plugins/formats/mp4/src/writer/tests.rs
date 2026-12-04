@@ -281,6 +281,121 @@ fn decode_times_clamp_and_snap() {
     assert_eq!(rescale(90_000, 90_000, 1000), 1000);
 }
 
+/// How a stamp reaches the mux, rounded from the frame's exact time.
+#[derive(Clone, Copy, Debug)]
+enum Stamped {
+    /// To the ns, an mp4 at the rate's own timescale or AVI with a 1001 scale.
+    Ns,
+    /// To the ms, Matroska's default `TimestampScale`.
+    Ms,
+    /// To a 90 kHz tick, MPEG-TS or an mp4 at 90 kHz, then to ns as a demuxer turns it.
+    Tick90k,
+}
+
+/// Frame `frame` at `num`/`den` a second past `start` ns, stamped as `stamped` gives it.
+fn stamp(frame: u64, num: u64, den: u64, start: i64, stamped: Stamped) -> i64 {
+    let at = |unit: u64| (frame * den * unit + num / 2) / num;
+    let ns = match stamped {
+        Stamped::Ns => at(1_000_000_000),
+        Stamped::Ms => at(1000) * 1_000_000,
+        Stamped::Tick90k => at(90_000) * 1_000_000_000 / 90_000,
+    };
+    start + ns as i64
+}
+
+fn stamps(num: u64, den: u64, start: i64, frames: std::ops::Range<u64>, by: Stamped) -> Vec<i64> {
+    frames.map(|frame| stamp(frame, num, den, start, by)).collect()
+}
+
+/// Two B-frames, the stamps as they come in decode order, I0 P3 B1 B2.
+fn decode_order(shown: &[i64]) -> Vec<i64> {
+    let mut decode = shown.to_vec();
+    for group in decode[1..].as_chunks_mut::<3>().0 {
+        group.rotate_right(1);
+    }
+    decode
+}
+
+#[test]
+fn ntsc_stamps_time_every_frame_in_the_same_whole_ticks() {
+    // Three hours in, near 259k frames at 23.976 and 648k at 59.94.
+    let hours = 3 * 3600;
+    let styles = [(Stamped::Ns, 1), (Stamped::Ms, 1_000_000), (Stamped::Tick90k, 6_000)];
+    for (num, den) in [(24_000u64, 1001u64), (30_000, 1001), (60_000, 1001)] {
+        let late = hours * num / den;
+        for (by, off) in styles {
+            for start in [0, 7_000_000_000, 123_456_789] {
+                for first in [0, late] {
+                    let at = format!("{num}/{den} {by:?} from frame {first} past {start} ns");
+                    let sent = stamps(num, den, start, first..first + 3001, by);
+                    let clock = video_clock(decode_order(&sent).into_iter());
+                    assert_eq!(clock.timescale, num as u32, "{at}");
+                    let times: Vec<i64> = sent.iter().map(|&ns| clock.ticks(ns)).collect();
+                    let frame = den as i64;
+                    assert!(times.windows(2).all(|pair| pair[1] - pair[0] == frame), "{at}");
+                    // Off the stamp by its rounding and the origin's, and half a tick.
+                    let most = 2 * off + 1_000_000_000 / (2 * num as i64) + 1;
+                    for (ns, ticks) in sent.iter().zip(&times) {
+                        let back = i128::from(*ticks) * 1_000_000_000 / i128::from(num);
+                        assert!((back - i128::from(*ns)).abs() <= i128::from(most), "{at}");
+                    }
+                }
+            }
+        }
+    }
+    // A frame is 3753.75 or 1501.5 ticks at 90 kHz, so these alternate there.
+    let at_90k: Vec<i64> = stamps(24_000, 1001, 0, 0..5, Stamped::Ns)
+        .iter()
+        .map(|&ns| ticks(ns, VIDEO_TIMESCALE))
+        .collect();
+    assert_eq!(at_90k, [0, 3754, 7508, 11_261, 15_015]);
+}
+
+/// Frames dropped leave gaps of whole frames, and stamps off the grid past the first 2.5 s
+/// round to the nearest tick.
+#[test]
+fn a_fitted_clock_keeps_its_grid_over_gaps_and_rounds_the_rest() {
+    let mut sent = stamps(24_000, 1001, 0, 0..240, Stamped::Ms);
+    sent.drain(100..104);
+    let clock = video_clock(sent.iter().copied());
+    assert_eq!(clock.timescale, 24_000);
+    let times: Vec<i64> = sent.iter().map(|&ns| clock.ticks(ns)).collect();
+    let gaps: Vec<i64> = times.windows(2).map(|pair| (pair[1] - pair[0]) / 1001).collect();
+    assert!(times.windows(2).all(|pair| (pair[1] - pair[0]) % 1001 == 0), "whole frames");
+    assert_eq!(gaps.iter().filter(|&&frames| frames != 1).copied().collect::<Vec<_>>(), [5]);
+    // 7 ms late at 6 s, off the grid.
+    let late = stamp(144, 24_000, 1001, 0, Stamped::Ms) + 7_000_000;
+    assert_eq!(clock.ticks(late), ticks(late, 24_000), "rounded to the nearest tick");
+}
+
+#[test]
+fn other_stamps_keep_the_90_khz_timescale() {
+    let integer = [(25, 1), (24, 1), (30, 1), (50, 1), (60, 1)];
+    for (num, den) in integer {
+        for by in [Stamped::Ns, Stamped::Ms] {
+            let sent = stamps(num, den, 0, 0..600, by);
+            let clock = video_clock(sent.into_iter());
+            assert_eq!(clock.timescale, VIDEO_TIMESCALE, "{num}/{den} {by:?}");
+        }
+    }
+    // Under 2.5 s only exact stamps fit, 24 fps in ms lies within a ms of 23.976 for a second.
+    let short = stamps(24, 1, 0, 0..24, Stamped::Ms);
+    assert_eq!(video_clock(short.into_iter()).timescale, VIDEO_TIMESCALE, "a second at 24 fps");
+    let short = stamps(24_000, 1001, 0, 0..48, Stamped::Ms);
+    assert_eq!(video_clock(short.into_iter()).timescale, VIDEO_TIMESCALE, "2 s in ms");
+    let short = stamps(24_000, 1001, 0, 0..48, Stamped::Ns);
+    assert_eq!(video_clock(short.into_iter()).timescale, 24_000, "2 s to the ns");
+    let few = stamps(24_000, 1001, 0, 0..3, Stamped::Ns);
+    assert_eq!(video_clock(few.into_iter()).timescale, VIDEO_TIMESCALE, "three stamps");
+    assert_eq!(video_clock(std::iter::empty()).timescale, VIDEO_TIMESCALE);
+    // A phone's variable rate, frames 30 and 36 ms apart in turn.
+    let variable = (0..300i64).map(|frame| frame / 2 * 66_000_000 + frame % 2 * 30_000_000);
+    assert_eq!(video_clock(variable).timescale, VIDEO_TIMESCALE, "variable rate");
+    // 120000/1001 is no candidate.
+    let fast = stamps(120_000, 1001, 0, 0..600, Stamped::Ns);
+    assert_eq!(video_clock(fast.into_iter()).timescale, VIDEO_TIMESCALE, "119.88 fps");
+}
+
 #[test]
 fn vp9_entry_reads_back_with_its_vpcc() {
     // Profile 0, level 3.0, 8 bit 4:2:0 collocated, full range, BT.709.

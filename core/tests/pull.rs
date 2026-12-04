@@ -1259,3 +1259,329 @@ fn a_restart_drops_the_windows_out_and_held_early() {
     });
     let _ = sweep(cases.into_iter());
 }
+
+// An aside asked once the windows reach the end, the index or tail a demuxer reads last, holds the
+// end of the run until it is answered. The consumer here never calls `hold_end`.
+
+const LAST_WINDOW: u64 = FILE_LEN as u64 / SLOT as u64 * SLOT as u64;
+/// Ranges asked aside, at offsets no window starts at, tagged by their place here plus one.
+const ASIDES: [(u64, u32); 2] = [(FILE_LEN as u64 - 100, 100), (1000, 200)];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    /// In the pass the last window is handed, the one the source says Eos in when it serves at
+    /// once.
+    AtEnd,
+    /// The pass after the last window is handed.
+    PassAfter,
+    /// Once the windows before the last are handed, the last still out.
+    InFlight,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AsideCase {
+    when: When,
+    count: usize,
+    /// Each aside asked once the one before it is answered.
+    chained: bool,
+}
+
+#[derive(Default)]
+struct Answers {
+    bytes: Mutex<Vec<u8>>,
+    asides: Mutex<Vec<(u32, Vec<u8>)>>,
+    asked: AtomicU64,
+    eos: AtomicU64,
+    /// Asides answered after the consumer was told Eos.
+    late: AtomicU64,
+    left: AtomicU64,
+}
+
+struct AsideTaker {
+    feed: Feed,
+    case: AsideCase,
+    asked: usize,
+    answered: usize,
+    ended_passes: u32,
+    answers: Arc<Answers>,
+}
+
+impl Element for AsideTaker {
+    fn desc(&self) -> &'static ElementDesc {
+        &PULLER
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.want_ranges(IN);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if let Some(from) = ctx.pull_reset(IN) {
+            self.feed.restart(from.to_byte);
+            (self.asked, self.answered, self.ended_passes) = (0, 0, 0);
+            self.answers.bytes.lock().unwrap().clear();
+            self.answers.asides.lock().unwrap().clear();
+        }
+        while let Some(fed) = self.feed.take(ctx, IN, &mut inputs) {
+            match fed {
+                Fed::Window { buf, .. } => {
+                    self.answers.bytes.lock().unwrap().extend_from_slice(buf.memory.data())
+                }
+                Fed::Aside { tag, buf } => {
+                    self.answered += 1;
+                    if count(&self.answers.eos) > 0 {
+                        bump(&self.answers.late);
+                    }
+                    self.answers.asides.lock().unwrap().push((tag, buf.memory.data().to_vec()));
+                }
+            }
+        }
+        let due = match self.case.when {
+            When::AtEnd => self.feed.ended(),
+            When::PassAfter => self.feed.ended() && self.ended_passes > 0,
+            When::InFlight => self.feed.pos() >= LAST_WINDOW,
+        };
+        self.ended_passes += u32::from(self.feed.ended());
+        while due
+            && self.asked < self.case.count
+            && (!self.case.chained || self.answered == self.asked)
+        {
+            let (offset, len) = ASIDES[self.asked];
+            if !self.feed.aside(ctx, IN, offset, len, self.asked as u32 + 1) {
+                break;
+            }
+            self.asked += 1;
+            bump(&self.answers.asked);
+        }
+        self.feed.ask(ctx, IN);
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::Eos) {
+            bump(&self.answers.eos);
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, ctx: &mut Ctx) {
+        self.answers.left.store(ctx.pool_stats().outstanding, Ordering::Relaxed);
+    }
+}
+
+/// Serves windows at once and holds every aside while deaf, until a flush when `until_flush`.
+struct DeafSrc {
+    data: Arc<Vec<u8>>,
+    deaf: bool,
+    until_flush: bool,
+    held: Vec<Ask>,
+}
+
+impl Element for DeafSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.offer_ranges(OUT);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(mut ask) = ctx.next_ask(OUT) {
+            if self.deaf && ask.offset % u64::from(SLOT) != 0 {
+                self.held.push(ask);
+                continue;
+            }
+            let from = (ask.offset as usize).min(self.data.len());
+            let len = (ask.len as usize).min(self.data.len() - from);
+            ask.buf.memory.as_mut_full()[..len].copy_from_slice(&self.data[from..from + len]);
+            ask.buf.memory.set_len(len);
+            ctx.serve(OUT, ask.tag, ask.buf);
+        }
+        if !self.held.is_empty() {
+            return Ok(Flow::Ok);
+        }
+        Ok(if ctx.asks_over(OUT) { Flow::Eos } else { Flow::Ok })
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            self.held.clear();
+            self.deaf &= !self.until_flush;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Run,
+    /// A seek once the first aside is asked.
+    SeekOnAsk,
+    /// A stop once the run rests with an aside asked.
+    StopOnStall,
+}
+
+struct AsideRan {
+    ended: bool,
+    /// The seek or stop came with an aside out.
+    acted: bool,
+    passes: u32,
+    answers: Arc<Answers>,
+}
+
+fn run_asides(case: AsideCase, src: impl Element + 'static, act: Act) -> AsideRan {
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    pipeline.set_pool(SLOT as usize, 4);
+    let answers = Arc::new(Answers::default());
+    let src = pipeline.add(src);
+    let mut feed = Feed::new(SLOT, 2);
+    feed.set_end(Some(FILE_LEN as u64));
+    let taker = pipeline.add(AsideTaker {
+        feed,
+        case,
+        asked: 0,
+        answered: 0,
+        ended_passes: 0,
+        answers: Arc::clone(&answers),
+    });
+    pipeline.set_element_pool(taker, SLOT as usize, 6);
+    pipeline.set_element_credits(taker, 8);
+    pipeline.link(src.src(OUT), taker.sink(IN)).expect("link");
+    let control = pipeline.control();
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let (mut passes, mut acted) = (0, false);
+    while passes < MAX_PASSES {
+        let asked = count(&answers.asked) > 0;
+        if act == Act::SeekOnAsk && asked && !acted {
+            let to = [(profluens_core::command::ALL, SEEK_TO, Timestamp::ZERO)];
+            control.seek_bytes(Timestamp::ZERO, &to).expect("seek");
+            acted = true;
+        }
+        let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
+            match run.next_deadline() {
+                Some(at) if at > clock.now() => clock.advance(Timestamp(at.0 - clock.now().0)),
+                Some(_) => {}
+                None if act == Act::StopOnStall && asked && !acted => {
+                    control.stop();
+                    acted = true;
+                    for group in 0..run.groups() {
+                        run.pass(group).expect("pass");
+                        passes += 1;
+                    }
+                }
+                None => break,
+            }
+            continue;
+        };
+        run.pass(group).expect("pass");
+        passes += 1;
+    }
+    let ended = (0..run.groups()).all(|group| matches!(run.outcome(group), Some(Outcome::Exit)));
+    run.finish().expect("finish");
+    AsideRan { ended, acted, passes, answers }
+}
+
+/// What a run of `case` broke, the windows read from `from`, empty when it held.
+fn check_asides(case: AsideCase, ran: &AsideRan, from: usize) -> Vec<String> {
+    let data = ramp(FILE_LEN);
+    let answers = &ran.answers;
+    let mut broke = Vec::new();
+    if !ran.ended {
+        broke.push(format!("stalled after {} passes", ran.passes));
+    }
+    let bytes = answers.bytes.lock().unwrap().clone();
+    if bytes[..] != data[from..] {
+        broke.push(format!(
+            "{} bytes of windows for the {} from {from}",
+            bytes.len(),
+            FILE_LEN - from
+        ));
+    }
+    let mut asides = answers.asides.lock().unwrap().clone();
+    asides.sort_by_key(|(tag, _)| *tag);
+    let want: Vec<(u32, Vec<u8>)> = ASIDES[..case.count]
+        .iter()
+        .enumerate()
+        .map(|(index, (offset, len))| {
+            let at = *offset as usize;
+            (index as u32 + 1, data[at..at + *len as usize].to_vec())
+        })
+        .collect();
+    if asides != want {
+        let tags: Vec<(u32, usize)> = asides.iter().map(|(tag, b)| (*tag, b.len())).collect();
+        broke.push(format!("asides answered {tags:?} of {} asked", count(&answers.asked)));
+    }
+    if count(&answers.late) > 0 {
+        broke.push(format!("{} asides answered after the Eos", count(&answers.late)));
+    }
+    if count(&answers.left) != 0 {
+        broke.push(format!("{} buffers out of the pool at the stop", count(&answers.left)));
+    }
+    broke
+}
+
+#[test]
+fn an_aside_asked_as_the_windows_end_is_answered_before_the_run_ends() {
+    let mut failed = Vec::new();
+    let mut runs = 0;
+    for order in ORDERS {
+        for when in [When::AtEnd, When::PassAfter, When::InFlight] {
+            for (count, chained) in [(1, false), (2, false), (2, true)] {
+                let case = AsideCase { when, count, chained };
+                let seed = match order {
+                    Order::Seeded(seed) => seed,
+                    _ => 0,
+                };
+                let src = ScriptSrc {
+                    data: Arc::new(ramp(FILE_LEN)),
+                    order,
+                    short: None,
+                    held: Vec::new(),
+                    state: seed,
+                    tally: Arc::new(Tally::default()),
+                };
+                let ran = run_asides(case, src, Act::Run);
+                let broke = check_asides(case, &ran, 0);
+                runs += 1;
+                if !broke.is_empty() {
+                    failed.push(format!("{order:?} {case:?}: {}", broke.join(", ")));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} of {runs} runs broke\n{}", failed.len(), failed.join("\n"));
+}
+
+#[test]
+fn a_seek_with_an_aside_outstanding_ends_the_run() {
+    let case = AsideCase { when: When::InFlight, count: 1, chained: false };
+    let src =
+        DeafSrc { data: Arc::new(ramp(FILE_LEN)), deaf: true, until_flush: true, held: Vec::new() };
+    let ran = run_asides(case, src, Act::SeekOnAsk);
+    let broke = check_asides(case, &ran, SEEK_TO as usize);
+    assert!(broke.is_empty(), "{}", broke.join(", "));
+    assert!(ran.acted, "the seek came with the aside out");
+    assert!(count(&ran.answers.asked) >= 2, "the aside is asked again after the seek");
+}
+
+#[test]
+fn a_stop_with_an_aside_never_served_ends_the_run() {
+    let case = AsideCase { when: When::AtEnd, count: 1, chained: false };
+    let src = DeafSrc {
+        data: Arc::new(ramp(FILE_LEN)),
+        deaf: true,
+        until_flush: false,
+        held: Vec::new(),
+    };
+    let ran = run_asides(case, src, Act::StopOnStall);
+    assert!(ran.ended, "stalled after {} passes", ran.passes);
+    assert!(ran.acted, "the run rests on the aside until the stop");
+    assert!(ran.passes < 1_000, "{} passes", ran.passes);
+    assert_eq!(count(&ran.answers.asked), 1);
+    assert!(ran.answers.asides.lock().unwrap().is_empty(), "a deaf source answers nothing");
+}

@@ -1899,8 +1899,11 @@ impl Group {
             self.head_done || self.phase == Phase::Running,
             "only a seek clears head_done, and it returns the phase to Running"
         );
+        // A range asked and not yet taken holds the end, the source serves it after its Eos.
         let quiescent = self.staged_pad().is_none()
-            && self.ctxs.iter().all(|c| c.io_flying() == 0 && c.inbox_empty() && c.inputs_empty());
+            && self.ctxs.iter().all(|ctx| {
+                ctx.io_flying() == 0 && ctx.inbox_empty() && ctx.inputs_empty() && !ctx.asks_out()
+            });
         if !(self.head_done && quiescent) || self.end_held {
             return Ok(false);
         }

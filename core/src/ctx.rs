@@ -1046,6 +1046,11 @@ impl Ctx {
         }
     }
 
+    /// Whether a range this element asked is not yet served, or served and not yet taken.
+    pub(crate) fn asks_out(&self) -> bool {
+        self.pulling.is_on() && self.pulling.out > 0
+    }
+
     /// The next served range in `inputs` and its tag, in the order served.
     pub fn next_served(&mut self, pad: SinkPad, inputs: &mut Inputs<'_>) -> Option<(u64, Buffer)> {
         if !self.pulls(pad) {
@@ -1506,6 +1511,11 @@ impl Ctx {
         let mut n = 0;
         while input.pop_front().is_some() {
             n += 1;
+        }
+        // a served range dropped is no longer out, its tag goes with it
+        if !fan_in && self.pulling.is_on() {
+            self.pulling.out = self.pulling.out.saturating_sub(n as u32);
+            self.pulling.tags.drain(..(n as usize).min(self.pulling.tags.len()));
         }
         n
     }

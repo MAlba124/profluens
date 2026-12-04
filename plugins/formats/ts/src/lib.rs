@@ -17,9 +17,10 @@ pub mod time;
 pub use crc::crc32;
 pub use demux::{
     ANOMALY_KINDS, Anomaly, AnomalyKind, Config, ConfigError, Demux, Event, Limits, MIN_PES_BYTES,
-    PesUnit, Program, RESYNC_BUDGET, SYNC_CONFIRM_DEFAULT, SYNC_CONFIRM_MAX, Stats, UF_CORRUPT,
-    UF_DATA_ALIGNED, UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED, UF_TRUNCATED,
-    anomaly_count, anomaly_total,
+    PesUnit, Program, RESYNC_BUDGET, SYNC_CONFIRM_DEFAULT, SYNC_CONFIRM_MAX, Stats,
+    TABLE_WORK_ALLOWANCE, TABLE_WORK_BASE, TABLE_WORK_PER_PACKET, UF_CORRUPT, UF_DATA_ALIGNED,
+    UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED, UF_TRUNCATED, anomaly_count,
+    anomaly_total,
 };
 pub use psi::{Codec, Encryption, Media, StreamInfo, language_str, media_of};
 pub use sync::{PacketSize, framed_len};

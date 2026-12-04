@@ -36,6 +36,14 @@ pub const RESYNC_BUDGET: u32 = 16 * 1024;
 const _: () =
     assert!(RESYNC_BUDGET as usize > SYNC_CONFIRM_MAX as usize * FRAMED_MAX + EXTRA_HEADER_LEN);
 
+/// Charged per PAT or PMT applied on top of its loops, for the walk of its event downstream.
+pub const TABLE_WORK_BASE: u64 = 4096;
+/// Table work each packet read repays, two per byte.
+pub const TABLE_WORK_PER_PACKET: u64 = 2 * PACKET_LEN as u64;
+/// Table work owed past which a new PAT or PMT is held, the latest per PID, until packets repay
+/// it. Work charged stays under this, plus what the packets read repaid, plus one table.
+pub const TABLE_WORK_ALLOWANCE: u64 = 1 << 20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// 1 to 1024, the rest raise [`AnomalyKind::ProgramLimit`] and are ignored.
@@ -430,6 +438,13 @@ pub struct Demux {
     free_blocks: Vec<u16>,
     pes: Vec<PesSlot>,
     stats: Stats,
+    /// Table work charged and not yet repaid, see [`TABLE_WORK_ALLOWANCE`].
+    table_debt: u64,
+    /// The latest current section per PSI slot held while in debt, its PID and length, zero
+    /// when none.
+    held: Vec<(u16, u16)>,
+    held_buf: Vec<u8>,
+    held_count: usize,
 }
 
 #[inline]
@@ -795,6 +810,10 @@ impl Demux {
             free_blocks: Vec::with_capacity(programs),
             pes,
             stats: Stats::default(),
+            table_debt: 0,
+            held: vec![(0, 0); psi_slots],
+            held_buf: vec![0; psi_slots * usize::from(l.max_section_bytes)],
+            held_count: 0,
         };
         d.reset();
         Ok(d)
@@ -833,6 +852,9 @@ impl Demux {
         }
         self.stats = Stats::default();
         self.map_dirty = false;
+        self.table_debt = 0;
+        self.held.fill((0, 0));
+        self.held_count = 0;
         if let (Some(e), Some(s)) =
             (self.pids.get_mut(usize::from(PID_PAT)), self.psi_slots.get_mut(0))
         {
@@ -934,6 +956,7 @@ impl Demux {
     pub fn push<F: FnMut(Event<'_>)>(&mut self, mut data: &[u8], sink: &mut F) {
         if self.map_dirty {
             self.rebuild(self.pos, sink);
+            self.table_debt += self.table_cost(0);
         }
         self.stats.bytes += data.len() as u64;
         loop {
@@ -1031,6 +1054,8 @@ impl Demux {
         if self.map_dirty {
             self.rebuild(self.pos, sink);
         }
+        // The last tables read hold at the end, whatever is owed.
+        self.release_held(self.pos, true, sink);
         let leftover = if self.locked { self.carry_len } else { self.hunt.len() } as u64;
         let dropped = self.skipped + leftover;
         if dropped > 0 {
@@ -1164,6 +1189,10 @@ impl Demux {
     #[inline]
     fn packet<F: FnMut(Event<'_>)>(&mut self, raw: &[u8; PACKET_LEN], offset: u64, sink: &mut F) {
         self.stats.packets += 1;
+        self.table_debt = self.table_debt.saturating_sub(TABLE_WORK_PER_PACKET);
+        if self.held_count > 0 && self.table_debt <= TABLE_WORK_ALLOWANCE {
+            self.release_held(offset, false, sink);
+        }
         let pkt = match parse_packet(raw) {
             Ok(pkt) => pkt,
             Err(e) => {
@@ -1423,33 +1452,119 @@ impl Demux {
         if !h.current {
             return;
         }
-        if slot == 0 {
-            self.pat(sec, &h, offset, sink);
-        } else {
-            self.pmt(sec, &h, pid, offset, sink);
+        if self.table_debt > TABLE_WORK_ALLOWANCE {
+            self.hold(slot, pid, sec);
+            return;
+        }
+        self.apply_table(slot, pid, sec, &h, offset, sink);
+    }
+
+    fn apply_table<F: FnMut(Event<'_>)>(
+        &mut self,
+        slot: usize,
+        pid: u16,
+        sec: &[u8],
+        h: &SectionHeader,
+        offset: u64,
+        sink: &mut F,
+    ) {
+        let applied = match slot {
+            0 => self.pat(sec, h, offset, sink),
+            _ => self.pmt(sec, h, pid, offset, sink),
+        };
+        if let Some(entries) = applied {
+            self.table_debt += self.table_cost(entries);
         }
     }
 
+    /// An upper bound on the loop steps and anomaly events of a table of `entries` rows in
+    /// `pat` or `pmt`, `follow` and `rebuild`, plus [`TABLE_WORK_BASE`]. Taken after the rebuild,
+    /// which ran on the programs and streams it leaves.
+    fn table_cost(&self, entries: usize) -> u64 {
+        let limits = &self.cfg.limits;
+        let (per, max_programs) =
+            (usize::from(limits.max_streams_per_program), usize::from(limits.max_programs));
+        let (programs, pes, psi) = (self.programs.len(), self.pes.len(), self.psi_slots.len());
+        let streams: usize =
+            self.programs.iter().map(|program| usize::from(program.stream_count)).sum();
+        // A PAT row scans the programs three times and may report, the old programs are swept
+        // twice, a PMT looks up its program and keeps its old map, and the section is read once
+        // for its CRC and descriptors.
+        let section = usize::from(limits.max_section_bytes);
+        let rows = entries * (3 * max_programs + 2) + 2 * max_programs + per + section;
+        // Each slot scans both maps and may end a unit, each old stream scans three times.
+        let follow = pes * (2 * per + 1) + per * (3 * per + 1);
+        // The old route list, the sweeps, the dropped map sweep and two slot scans per program,
+        // and per stream two PES slot scans and a report.
+        let rebuild = self.routed.capacity()
+            + 2 * (psi + pes)
+            + 3 * psi * programs
+            + programs
+            + streams * (2 * pes + 2);
+        TABLE_WORK_BASE + (rows + follow + rebuild) as u64
+    }
+
+    /// Keeps `sec` as the latest of its slot, so the last table read wins once the debt allows.
+    fn hold(&mut self, slot: usize, pid: u16, sec: &[u8]) {
+        let max = usize::from(self.cfg.limits.max_section_bytes);
+        let start = slot * max;
+        let (Some(area), Some(held)) =
+            (self.held_buf.get_mut(start..start + sec.len()), self.held.get_mut(slot))
+        else {
+            return;
+        };
+        area.copy_from_slice(sec);
+        if held.1 == 0 {
+            self.held_count += 1;
+        }
+        *held = (pid, sec.len() as u16);
+    }
+
+    /// Applies held tables, the PAT first, while the debt allows or every one with `all`.
+    fn release_held<F: FnMut(Event<'_>)>(&mut self, offset: u64, all: bool, sink: &mut F) {
+        let max = usize::from(self.cfg.limits.max_section_bytes);
+        let buf = std::mem::take(&mut self.held_buf);
+        for slot in 0..self.held.len() {
+            if self.held_count == 0 || (!all && self.table_debt > TABLE_WORK_ALLOWANCE) {
+                break;
+            }
+            let (pid, len) = self.held[slot];
+            if len == 0 {
+                continue;
+            }
+            self.held[slot] = (0, 0);
+            self.held_count -= 1;
+            // A map PID the PAT has since dropped has no table to apply.
+            let routed = self.psi_slots.get(slot).is_some_and(|psi| psi.used && psi.pid == pid);
+            let sec = buf.get(slot * max..slot * max + usize::from(len)).unwrap_or(&[]);
+            if let (true, Ok(h)) = (slot == 0 || routed, check_section(sec)) {
+                self.apply_table(slot, pid, sec, &h, offset, sink);
+            }
+        }
+        self.held_buf = buf;
+    }
+
     /// H.222.0 2.4.4.3.
+    /// The rows of a table applied, `None` when nothing changed.
     fn pat<F: FnMut(Event<'_>)>(
         &mut self,
         sec: &[u8],
         h: &SectionHeader,
         offset: u64,
         sink: &mut F,
-    ) {
+    ) -> Option<usize> {
         if h.section_number != 0 {
             let detail = u32::from(h.section_number);
             note(&mut self.stats, sink, AnomalyKind::PatSectionIgnored, PID_PAT, offset, detail);
-            return;
+            return None;
         }
         // The CRC is compared too, some sources change the table without a new version.
         if self.pat_seen && self.pat_version == h.version && self.pat_crc == h.crc {
-            return;
+            return None;
         }
         let Ok(rows) = pat_rows(sec) else {
             note(&mut self.stats, sink, AnomalyKind::PsiMalformed, PID_PAT, offset, 0);
-            return;
+            return None;
         };
         self.pat_seen = true;
         self.pat_version = h.version;
@@ -1543,9 +1658,10 @@ impl Demux {
             version: h.version,
             programs: &self.programs,
         });
+        Some(rows.len())
     }
 
-    /// H.222.0 2.4.4.8.
+    /// H.222.0 2.4.4.8. The streams of a table applied, `None` when nothing changed.
     fn pmt<F: FnMut(Event<'_>)>(
         &mut self,
         sec: &[u8],
@@ -1553,15 +1669,15 @@ impl Demux {
         pid: u16,
         offset: u64,
         sink: &mut F,
-    ) {
+    ) -> Option<usize> {
         let Some(index) = self.programs.iter().position(|p| p.number == h.id && p.pmt_pid == pid)
         else {
             self.stats.other_sections += 1;
-            return;
+            return None;
         };
         let p = &mut self.programs[index];
         if p.seen && p.seen_version == h.version && p.seen_crc == h.crc {
-            return;
+            return None;
         }
         // Remembered even when rejected below, so a broken table is reported once.
         p.seen = true;
@@ -1579,22 +1695,24 @@ impl Demux {
                     offset,
                     u32::from(h.id),
                 );
-                return;
+                return None;
             }
         };
         let per = usize::from(self.cfg.limits.max_streams_per_program);
         let start = usize::from(p.block) * per;
-        let Some(area) = self.streams.get_mut(start..start + per) else { return };
+        let area = self.streams.get_mut(start..start + per)?;
         self.was.clear();
         if p.mapped {
             let old = &area[..usize::from(p.stream_count).min(per)];
             self.was.extend(old.iter().map(|s| (s.pid, s.stream_type)));
         }
         let mut count = 0;
+        let mut parsed = 0;
         let mut ignored = 0u32;
         let mut truncated = false;
         let mut rest = head.streams;
         while let Some(es) = next_es(&mut rest) {
+            parsed += 1;
             if !pid_is_assignable(es.pid) {
                 note(
                     &mut self.stats,
@@ -1644,6 +1762,7 @@ impl Demux {
         {
             sink(Event::Pmt { program, streams });
         }
+        Some(parsed)
     }
 
     /// A selected stream the new map at `start` moved to another PID is selected there, the one

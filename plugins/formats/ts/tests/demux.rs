@@ -9,9 +9,9 @@ use common::{
     pat_section, pattern, pes_bytes, pmt_section, pmts, run, start, units, units_of,
 };
 use pf_mpegts::{
-    AnomalyKind as K, Codec, Config, ConfigError, Demux, Encryption, Limits, UF_CORRUPT,
-    UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED, UF_TRUNCATED, anomaly_count,
-    anomaly_total, crc32,
+    AnomalyKind as K, Codec, Config, ConfigError, Demux, Encryption, Limits, TABLE_WORK_ALLOWANCE,
+    TABLE_WORK_BASE, TABLE_WORK_PER_PACKET, UF_CORRUPT, UF_DISCONTINUITY, UF_ENCRYPTED,
+    UF_RANDOM_ACCESS, UF_SCRAMBLED, UF_TRUNCATED, anomaly_count, anomaly_total, crc32,
 };
 
 const VIDEO: u16 = 0x100;
@@ -1288,4 +1288,106 @@ fn a_private_stream_type_in_the_atsc_range_is_not_taken_for_encrypted() {
     let streams = pmts(&events)[0].1;
     assert_eq!((streams[1].codec, streams[1].encryption), (Codec::Eac3, Encryption::SampleAes));
     assert_eq!(units(&events).len(), 0);
+}
+
+/// What tables one packet after another may run to at most, by the stated bound.
+fn tables_allowed(bytes: usize) -> u64 {
+    let packets = (bytes / 188) as u64;
+    (TABLE_WORK_ALLOWANCE + packets * TABLE_WORK_PER_PACKET) / TABLE_WORK_BASE + 2
+}
+
+fn pat_events(events: &[Owned]) -> u64 {
+    events.iter().filter(|event| matches!(event, Owned::Pat { .. })).count() as u64
+}
+
+const CHURN: usize = 4000;
+
+/// Two PATs taking turns on every packet cost table work in step with the bytes read, and the
+/// one read last is the one that holds once they stop.
+#[test]
+fn pats_taking_turns_every_packet_are_held_to_the_work_bound() {
+    let first = pat_section(1, 0, &[(1, PMT)]);
+    let second = pat_section(1, 1, &[(2, PMT + 1)]);
+    let mut ts = Ts::new();
+    for round in 0..CHURN {
+        ts.section(0, if round % 2 == 0 { &first } else { &second });
+    }
+    let map = pmt_section(2, 0, AUDIO, &[], &[(0x0F, AUDIO, &[])]);
+    for pts in 0..60 {
+        ts.section(0, &second);
+        ts.section(PMT + 1, &map);
+        ts.pes(AUDIO, 0, &pes_bytes(0xC0, Some(pts), None, &pattern(pts as u8, 100), true));
+    }
+    ts.tail();
+    let mut demux = Demux::new(Config::default()).unwrap();
+    let mut events = Vec::new();
+    demux.push(&ts.out, &mut |event| events.push(own(event)));
+    let applied = pat_events(&events);
+    assert!(applied <= tables_allowed(ts.out.len()), "{applied} PATs applied");
+    assert_eq!(demux.programs().iter().map(|program| program.number).collect::<Vec<_>>(), [2]);
+    let got: Vec<u64> = units_of(&events, AUDIO).iter().filter_map(|unit| unit.pts).collect();
+    assert!(got.ends_with(&(40..60).collect::<Vec<_>>()), "{got:?}");
+}
+
+/// Two maps of one program taking turns on every packet, the stream that both list goes on
+/// whole and the map read last is the one that holds.
+#[test]
+fn pmts_taking_turns_every_packet_are_held_to_the_work_bound() {
+    const MOVED: u16 = VIDEO + 2;
+    let first = pmt_section(1, 0, VIDEO, &[], &[(0x1B, VIDEO, &[]), (0x0F, AUDIO, &[])]);
+    let second = pmt_section(1, 1, MOVED, &[], &[(0x1B, MOVED, &[]), (0x0F, AUDIO, &[])]);
+    let mut ts = Ts::new();
+    ts.section(0, &pat_section(1, 0, &[(1, PMT)]));
+    let mut sound = 0u64;
+    for round in 0..CHURN {
+        ts.section(PMT, if round % 2 == 0 { &first } else { &second });
+        if round % 8 == 7 {
+            ts.pes(AUDIO, 0, &pes_bytes(0xC0, Some(sound), None, &pattern(1, 100), true));
+            sound += 1;
+        }
+    }
+    for pts in 0..60 {
+        ts.section(PMT, &second);
+        ts.pes(MOVED, 0, &pes_bytes(0xE0, Some(pts), None, &pattern(pts as u8, 100), true));
+    }
+    ts.tail();
+    let (events, _) = run(Config::default(), &ts.out);
+    let applied = pmts(&events).len() as u64;
+    assert!(applied <= tables_allowed(ts.out.len()), "{applied} PMTs applied");
+    let heard: Vec<u64> = units_of(&events, AUDIO).iter().filter_map(|unit| unit.pts).collect();
+    assert_eq!(heard, (0..sound).collect::<Vec<_>>());
+    let seen: Vec<u64> = units_of(&events, MOVED).iter().filter_map(|unit| unit.pts).collect();
+    assert!(seen.ends_with(&(40..60).collect::<Vec<_>>()), "{seen:?}");
+    assert_eq!(pmts(&events).last().map(|(program, _)| program.version), Some(1));
+}
+
+/// A map that changes once mid stream takes effect at its own packet, the units before it go
+/// out from the old PID and the ones after from the new.
+#[test]
+fn a_single_map_change_takes_effect_at_its_packet() {
+    const MOVED: u16 = VIDEO + 2;
+    let mut ts = av();
+    for pts in 0..10 {
+        ts.pes(VIDEO, 0, &pes_bytes(0xE0, Some(pts), None, &pattern(1, 300), true));
+    }
+    ts.section(PMT, &pmt_section(1, 1, MOVED, &[], &[(0x1B, MOVED, &[]), (0x0F, AUDIO, &[])]));
+    for pts in 10..20 {
+        ts.pes(MOVED, 0, &pes_bytes(0xE0, Some(pts), None, &pattern(2, 300), true));
+    }
+    ts.tail();
+    let (events, _) = run(Config::default(), &ts.out);
+    assert_eq!(anomalies(&events), []);
+    let order: Vec<(u16, Option<u64>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            Owned::Pmt { program, .. } => Some((PMT, Some(u64::from(program.version)))),
+            Owned::Pes(unit) => Some((unit.pid, unit.pts)),
+            _ => None,
+        })
+        .collect();
+    let mut expected = vec![(PMT, Some(0))];
+    expected.extend((0..10).map(|pts| (VIDEO, Some(pts))));
+    expected.push((PMT, Some(1)));
+    expected.extend((10..20).map(|pts| (MOVED, Some(pts))));
+    assert_eq!(order, expected);
 }

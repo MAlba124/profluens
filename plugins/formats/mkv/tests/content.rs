@@ -606,10 +606,13 @@ fn frames_out(file: &[u8]) -> (MatroskaReader, usize, usize) {
 
 #[test]
 fn a_strip_prefix_past_the_cap_refuses_the_track_and_lets_no_lace_multiply_it() {
-    let cap = pf_mkv::encoding::MAX_STRIP;
-    let (r, n, octets) = frames_out(&strip_laced(&vec![0x0B; cap]));
+    let (cap, gain) = (pf_mkv::encoding::MAX_STRIP, pf_mkv::encoding::STRIP_GAIN);
+    let (mut r, n, octets) = frames_out(&strip_laced(&vec![0x0B; cap]));
     assert!(r.tracks()[0].coding.transforms());
-    assert_eq!((n, octets), (16 * 256, 16 * 256 * cap), "a prefix up to the cap is undone");
+    assert_eq!((n, octets), (0, 0), "a prefix up to the cap goes before no empty frame");
+    assert!(r.take_undecoded().is_some());
+    let (_, n, octets) = frames_out(&strip_laced(&vec![0x0B; gain]));
+    assert_eq!((n, octets), (16 * 256, 16 * 256 * gain), "a sync word goes before every one");
     let bomb = strip_laced(&vec![0; 1 << 20]);
     let (r, n, octets) = frames_out(&bomb);
     assert_eq!(r.tracks()[0].coding.refused, Some(Refusal::Strip(1 << 20)));

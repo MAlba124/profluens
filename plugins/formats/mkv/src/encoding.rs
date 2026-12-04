@@ -19,6 +19,10 @@ pub const MAX_PRIVATE_TOTAL: usize = 16 << 20;
 /// Longest header stripping prefix taken. Real ones are a few octets of a codec's sync word, a
 /// longer one is put before every frame, so a laced block of empty frames multiplies it.
 pub const MAX_STRIP: usize = 4 << 10;
+/// Octets of stripped prefix a frame takes per octet it stores and one more, so a prefix of a
+/// real sync word goes before any frame, empty ones too, and a block of empty laced frames grows
+/// by a small factor and not by [`MAX_STRIP`] a frame.
+pub const STRIP_GAIN: usize = 16;
 
 const MAX_STEPS: usize = 4;
 
@@ -34,13 +38,15 @@ pub enum Refusal {
     Algo(u64),
     /// A header stripping prefix of this many octets, past [`MAX_STRIP`].
     Strip(usize),
+    /// More than one zlib or strip step, or a strip step undone before another step.
+    Chain,
 }
 
 impl Refusal {
     pub fn family(self) -> &'static str {
         match self {
             Refusal::Encrypted => "encrypted",
-            Refusal::Algo(_) | Refusal::Strip(_) => "compressed",
+            Refusal::Algo(_) | Refusal::Strip(_) | Refusal::Chain => "compressed",
         }
     }
 }
@@ -55,6 +61,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Strip(n) => {
                 write!(f, "header stripping of {n} octets, past the {MAX_STRIP} the reader takes")
             }
+            Refusal::Chain => f.write_str("a chain of ContentEncodings the reader does not undo"),
         }
     }
 }
@@ -106,7 +113,18 @@ pub(crate) fn parse(data: &[u8]) -> Result<(Coding, Vec<Step>), ReadError> {
             }
         }
     }
+    if !undoable(&coding.frames) || !undoable(&private) {
+        coding.refused = coding.refused.or(Some(Refusal::Chain));
+    }
     Ok((coding, private))
+}
+
+/// One zlib step at most and one strip step at most, undone last, so no prefix is inflated and
+/// no step multiplies what another one gives.
+fn undoable(steps: &[Step]) -> bool {
+    let strips = steps.iter().filter(|step| matches!(step, Step::Strip(_))).count();
+    let strip_last = strips == 0 || matches!(steps.last(), Some(Step::Strip(_)));
+    strips <= 1 && steps.len() - strips <= 1 && strip_last
 }
 
 // Cold path, once per track.
@@ -179,10 +197,10 @@ pub fn decode(
     // The first step writes where the last one ends up in `out`.
     let (mut a, mut b) = if steps.len() % 2 == 1 { (out, scratch) } else { (scratch, out) };
     a.clear();
-    apply(first, src, a, limit)?;
+    apply(first, src, a, limit, src.len())?;
     for step in rest {
         b.clear();
-        apply(step, a, b, limit)?;
+        apply(step, a, b, limit, src.len())?;
         std::mem::swap(&mut a, &mut b);
     }
     Ok(())
@@ -195,10 +213,21 @@ pub fn decoded_hint(steps: &[Step], len: usize) -> usize {
     })
 }
 
-fn apply(step: &Step, src: &[u8], dst: &mut Vec<u8>, limit: usize) -> Result<(), InflateError> {
+/// `stored` is the frame as the block holds it, what a strip prefix is measured against so an
+/// earlier step's output does not raise the bound.
+fn apply(
+    step: &Step,
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    limit: usize,
+    stored: usize,
+) -> Result<(), InflateError> {
     match step {
         Step::Zlib => zlib_inflate(src, dst, limit.min(MAX_INFLATED)),
         Step::Strip(prefix) => {
+            if prefix.len() > STRIP_GAIN.saturating_mul(stored.saturating_add(1)) {
+                return Err(InflateError::Stripped { prefix: prefix.len(), stored });
+            }
             let total = prefix.len().saturating_add(src.len());
             if total > limit {
                 return Err(InflateError::TooLarge { limit });
@@ -287,6 +316,46 @@ mod tests {
         assert_eq!(coding.refused, Some(Refusal::Strip(MAX_STRIP + 1)));
         assert!(!coding.transforms() && coding.frames.is_empty() && private.is_empty());
         assert_eq!(Refusal::Strip(5000).family(), "compressed");
+    }
+
+    #[test]
+    fn chained_strips_are_refused_and_measured_against_the_stored_frame() {
+        let prefixes = [vec![1; 16], vec![2; 272], vec![3; MAX_STRIP], vec![4; MAX_STRIP]];
+        let strip = |order: usize| encoding(order as u64, 1, 0, 3, &prefixes[order]);
+        let chain: Vec<Vec<u8>> = (0..4).map(strip).collect();
+        let (coding, _) = parse(&body(&chain)).unwrap();
+        assert_eq!(coding.refused, Some(Refusal::Chain));
+        assert!(!coding.transforms());
+        let two = body(&[encoding(0, 1, 0, 3, b"\x0b"), encoding(1, 1, 0, 3, b"\x77")]);
+        assert_eq!(parse(&two).unwrap().0.refused, Some(Refusal::Chain), "two sync words");
+        // undone 16 then 272, each within 16 times the step before it
+        let steps: Vec<Step> = prefixes.iter().cloned().map(Step::Strip).collect();
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        let undone = decode(&steps, &[], &mut out, &mut scratch, MAX_DECODED);
+        assert_eq!(undone, Err(InflateError::Stripped { prefix: 272, stored: 0 }));
+    }
+
+    #[test]
+    fn a_strip_prefix_is_never_inflated() {
+        // the prefix a whole zlib stream, the stored octets junk it would ignore
+        let empty_zlib = [0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let strip_first = body(&[encoding(1, 1, 0, 3, &empty_zlib), encoding(0, 1, 0, 0, &[])]);
+        let (coding, _) = parse(&strip_first).unwrap();
+        assert_eq!((coding.refused, coding.transforms()), (Some(Refusal::Chain), false));
+        let zlib_first = body(&[encoding(1, 1, 0, 0, &[]), encoding(0, 1, 0, 3, b"\x0b\x77")]);
+        let (coding, _) = parse(&zlib_first).unwrap();
+        assert_eq!(coding.frames, [Step::Zlib, Step::Strip(vec![0x0b, 0x77])]);
+        assert!(coding.transforms());
+        // 1 KiB of zeros, a prefix within 16 times that but not of the 17 octets stored
+        let stored = [
+            0x78, 0xda, 0x63, 0x60, 0x18, 0x05, 0xa3, 0x60, 0x14, 0x8c, 0x54, 0x00, 0x00, 0x04,
+            0x00, 0x00, 0x01,
+        ];
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        let steps = [Step::Zlib, Step::Strip(vec![9; MAX_STRIP])];
+        let undone = decode(&steps, &stored, &mut out, &mut scratch, MAX_DECODED);
+        let refused = InflateError::Stripped { prefix: MAX_STRIP, stored: stored.len() };
+        assert_eq!(undone, Err(refused), "measured against the stored octets");
     }
 
     #[test]

@@ -3034,4 +3034,88 @@ mod tests {
         }
         assert_eq!((frames.len(), frames.last().cloned()), (65, Some(vec![7])));
     }
+
+    /// A head whose track 1 strips `prefix` off every frame and a Cluster of SimpleBlocks of
+    /// `blocks` bodies, with the octets the blocks take.
+    fn stripped_stream(prefix: &[u8], blocks: &[Vec<u8>]) -> (Vec<u8>, usize) {
+        let mut compression = Vec::new();
+        ebml::write_uint(&mut compression, id::CONTENT_COMP_ALGO, 3);
+        ebml::write_binary(&mut compression, id::CONTENT_COMP_SETTINGS, prefix);
+        let mut encoding_body = Vec::new();
+        ebml::write_uint(&mut encoding_body, id::CONTENT_ENCODING_SCOPE, 1);
+        ebml::write_binary(&mut encoding_body, id::CONTENT_COMPRESSION, &compression);
+        let mut encodings = Vec::new();
+        ebml::write_binary(&mut encodings, id::CONTENT_ENCODING, &encoding_body);
+        let mut coded = Vec::new();
+        ebml::write_binary(&mut coded, id::CONTENT_ENCODINGS, &encodings);
+        let mut tracks = Vec::new();
+        ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &entry_with(&coded));
+        let mut stream = vec![0x18, 0x53, 0x80, 0x67, 0xFF];
+        ebml::write_binary(&mut stream, id::TRACKS, &tracks);
+        stream.extend_from_slice(&[0x1F, 0x43, 0xB6, 0x75, 0xFF, 0xE7, 0x81, 0x00]);
+        let before = stream.len();
+        for block in blocks {
+            ebml::write_binary(&mut stream, id::SIMPLE_BLOCK, block);
+        }
+        let block_bytes = stream.len() - before;
+        (stream, block_bytes)
+    }
+
+    /// A keyframe SimpleBlock body of track 1 laced as `lacing`, `lace` after its header.
+    fn laced(lacing: u8, lace: &[u8]) -> Vec<u8> {
+        [&[0x81, 0x00, 0x00, 0x80 | lacing << 1][..], lace].concat()
+    }
+
+    /// Every frame the reader gives for `stream`, recycled as it comes, as a count and octets.
+    fn frames_out(stream: &[u8]) -> (usize, usize) {
+        let mut reader = MatroskaReader::new();
+        reader.push(stream).unwrap();
+        let (mut count, mut octets) = (0, 0);
+        while let Some(frame) = reader.next_frame() {
+            (count, octets) = (count + 1, octets + frame.data.len());
+            reader.recycle(frame.data);
+        }
+        (count, octets)
+    }
+
+    #[test]
+    fn a_strip_prefix_grows_a_block_by_a_small_factor_at_most() {
+        let prefix = vec![0x0B; encoding::MAX_STRIP];
+        let xiph = laced(0b01, &[[255].as_slice(), &[0; 255]].concat());
+        let ebml_lace = laced(0b11, &[[255, 0x80].as_slice(), &[0xBF; 254]].concat());
+        let fixed = laced(0b10, &[[255].as_slice(), &[0x33; 256]].concat());
+        let unlaced = laced(0b00, &[]);
+        for (what, block) in
+            [("xiph", xiph), ("ebml", ebml_lace), ("fixed", fixed), ("none", unlaced)]
+        {
+            let (stream, block_bytes) = stripped_stream(&prefix, &vec![block; 16]);
+            let (_, octets) = frames_out(&stream);
+            let most = (2 * encoding::STRIP_GAIN + 1) * block_bytes;
+            assert!(octets <= most, "{what}: {octets} out of {block_bytes} in");
+        }
+        let mut reader = MatroskaReader::new();
+        assert_eq!(reader.decode_frame(1, &[encoding::Step::Strip(prefix)], &[]), None);
+        assert!(reader.take_undecoded().is_some(), "the pulled frame is refused by name");
+    }
+
+    #[test]
+    fn an_honest_strip_prefix_comes_back_on_every_frame() {
+        let payload = [[2, 0x00, 0x05].as_slice(), &[1; 5], &[2; 300]].concat();
+        let (stream, _) = stripped_stream(&[0x0B, 0x77], &[laced(0b01, &payload)]);
+        let mut reader = MatroskaReader::new();
+        reader.push(&stream).unwrap();
+        let mut frames = Vec::new();
+        while let Some(frame) = reader.next_frame() {
+            frames.push(frame.data);
+        }
+        let want = [vec![0x0B, 0x77], [[0x0B, 0x77].as_slice(), &[1; 5]].concat()];
+        assert_eq!(frames[..2], want);
+        assert_eq!(frames[2], [[0x0B, 0x77].as_slice(), &[2; 300]].concat());
+        let sync = vec![0x5A; encoding::STRIP_GAIN];
+        let (stream, _) = stripped_stream(&sync, &[laced(0b00, &[])]);
+        assert_eq!(frames_out(&stream), (1, encoding::STRIP_GAIN), "a frame of the prefix alone");
+        let mut reader = MatroskaReader::new();
+        let steps = [encoding::Step::Strip(sync.clone())];
+        assert_eq!(reader.decode_frame(1, &steps, &[]), Some(sync));
+    }
 }

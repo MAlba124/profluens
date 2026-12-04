@@ -13,6 +13,7 @@ pub enum InflateError {
     Distance,
     TooLarge { limit: usize },
     Checksum,
+    Stripped { prefix: usize, stored: usize },
 }
 
 impl std::fmt::Display for InflateError {
@@ -27,6 +28,9 @@ impl std::fmt::Display for InflateError {
             InflateError::Distance => f.write_str("deflate distance past the start of the output"),
             InflateError::TooLarge { limit } => write!(f, "inflated frame passes {limit} bytes"),
             InflateError::Checksum => f.write_str("zlib Adler-32 mismatch"),
+            InflateError::Stripped { prefix, stored } => {
+                write!(f, "a stripped header of {prefix} octets on a frame of {stored}")
+            }
         }
     }
 }

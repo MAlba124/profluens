@@ -1075,3 +1075,149 @@ fn a_stream_moved_to_another_pid_goes_on_there() {
     assert_eq!(units(&out), units(&same), "every picture");
     assert_eq!(out[1].2, same[1].2, "the audio stayed");
 }
+
+/// From unit `at` on, a program's PCR and stamps are `ticks` later, with discontinuity_indicator
+/// on its PCR there when `flagged`.
+#[derive(Clone, Copy)]
+struct Jump {
+    at: usize,
+    ticks: u64,
+    flagged: bool,
+}
+
+const UNIT_TICKS: u64 = 2160;
+const UNITS: usize = 40;
+const BREAK_AT: usize = 20;
+
+/// One packet, behind an adaptation field stuffed to fill, `payload` under 170 bytes.
+fn ts_packet(
+    pid: u16,
+    start: bool,
+    cc: u8,
+    af_flags: u8,
+    pcr: Option<u64>,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut packet = vec![0xFFu8; 188];
+    let room = 184 - payload.len();
+    packet[..4].copy_from_slice(&[
+        0x47,
+        u8::from(start) << 6 | (pid >> 8) as u8 & 0x1F,
+        pid as u8,
+        0x20 | u8::from(!payload.is_empty()) << 4 | cc & 0x0F,
+    ]);
+    packet[4] = (room - 1) as u8;
+    packet[5] = af_flags | if pcr.is_some() { 0x10 } else { 0 };
+    if let Some(pcr) = pcr {
+        let (base, ext) = (pcr / 300, pcr % 300);
+        packet[6..10].copy_from_slice(&((base >> 1) as u32).to_be_bytes());
+        packet[10] = ((base & 1) as u8) << 7 | 0x7E | (ext >> 8) as u8;
+        packet[11] = ext as u8;
+    }
+    packet[4 + room..].copy_from_slice(payload);
+    packet
+}
+
+fn ts_section(pid: u16, body: &[u8]) -> Vec<u8> {
+    let mut section = body.to_vec();
+    let length = section.len() - 3 + 4;
+    section[1] = 0xB0 | (length >> 8) as u8;
+    section[2] = length as u8;
+    let crc = pf_mpegts::crc32(&section);
+    section.extend_from_slice(&crc.to_be_bytes());
+    ts_packet(pid, true, 0, 0, None, &[[0].as_slice(), &section].concat())
+}
+
+/// Programs 1 and 2, each an MPEG audio stream with its PCR on a PID of its own, a unit every
+/// 24 ms on both. With `split` each unit of program 1 spans two packets, program 2's between.
+fn two_programs(jump_a: Option<Jump>, jump_b: Option<Jump>, split: bool) -> Vec<u8> {
+    let mut out = ts_section(0, &[0, 0, 0, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0x00, 0, 2, 0xF0, 0x01]);
+    for (number, pmt, pcr, audio) in
+        [(1u16, 0x1000u16, 0x100u16, 0x101u16), (2, 0x1001, 0x200, 0x201)]
+    {
+        let body = [
+            [2, 0, 0, (number >> 8) as u8, number as u8, 0xC1, 0, 0].as_slice(),
+            &[0xE0 | (pcr >> 8) as u8, pcr as u8, 0xF0, 0],
+            &[0x03, 0xE0 | (audio >> 8) as u8, audio as u8, 0xF0, 0],
+        ]
+        .concat();
+        out.extend(ts_section(pmt, &body));
+    }
+    let programs = [(0x100u16, 0x101u16, 900_000u64, jump_a), (0x200, 0x201, 5_000_000, jump_b)];
+    let mut counters = [0u8; 2];
+    for unit in 0..UNITS {
+        let mut tail = None;
+        for (at, &(pcr_pid, audio, base, jump)) in programs.iter().enumerate() {
+            let moved = jump.filter(|jump| unit >= jump.at).map_or(0, |jump| jump.ticks);
+            let flagged = jump.is_some_and(|jump| jump.flagged && unit == jump.at);
+            let pts = base + unit as u64 * UNIT_TICKS + moved;
+            let flags = if flagged { 0x80 } else { 0 };
+            out.extend(ts_packet(pcr_pid, false, 0, flags, Some((pts - 9000) * 300), &[]));
+            let stamp = [
+                0x21 | ((pts >> 29) as u8 & 0x0E),
+                (pts >> 22) as u8,
+                (pts >> 14) as u8 | 1,
+                (pts >> 7) as u8,
+                (pts << 1) as u8 | 1,
+            ];
+            let payload = vec![unit as u8; if split && at == 0 { 300 } else { 100 }];
+            let length = 3 + stamp.len() + payload.len();
+            let head = [0, 0, 1, 0xC0, (length >> 8) as u8, length as u8, 0x80, 0x80, 5];
+            let pes = [head.as_slice(), &stamp, &payload].concat();
+            let (first, rest) = pes.split_at(pes.len().min(160));
+            out.extend(ts_packet(audio, true, counters[at], 0, None, first));
+            counters[at] = counters[at].wrapping_add(1);
+            if !rest.is_empty() {
+                tail = Some(ts_packet(audio, false, counters[at], 0, None, rest));
+                counters[at] = counters[at].wrapping_add(1);
+            }
+        }
+        out.extend(tail.unwrap_or_default());
+    }
+    out
+}
+
+fn program_one(data: Vec<u8>) -> Recorded {
+    let out = run(PieceSrc::file(data.clone(), 4096), &data, None);
+    assert_eq!(out.len(), 1, "program 1 alone is played");
+    assert_eq!((out[0].0, out[0].1), (StreamKind::Audio, "mp3"));
+    out[0].2.clone()
+}
+
+/// Another program's time base is not the played one's (H.222.0 2.4.4.9 PCR_PID per program), so
+/// its PCR jumping, announced or not, moves no stamp of the program played.
+#[test]
+fn another_programs_pcr_break_moves_nothing_of_the_one_played() {
+    // Split, a unit of program 1 is in progress when program 2's PCR breaks.
+    for split in [false, true] {
+        let reference = program_one(two_programs(None, None, split));
+        assert_eq!(reference.units.len(), UNITS);
+        let stamps: Vec<u64> = reference.units.iter().map(|u| u.0.expect("stamped")).collect();
+        let expected: Vec<u64> = (0..UNITS as u64).map(|n| n * 24_000_000).collect();
+        assert_eq!(stamps, expected, "24 ms apart from zero, split {split}");
+        for flagged in [false, true] {
+            let jump = Jump { at: BREAK_AT, ticks: 90_000 * 3600, flagged };
+            let out = program_one(two_programs(None, Some(jump), split));
+            let case = format!("program 2 jumped, indicator {flagged}, split {split}");
+            assert_eq!(out.units, reference.units, "{case}");
+        }
+    }
+}
+
+/// A break on the played program's own PCR_PID still lands its next unit where the stream was.
+#[test]
+fn the_played_programs_own_pcr_break_reanchors() {
+    let jump = Jump { at: BREAK_AT, ticks: 3 * 90_000, flagged: true };
+    let out = program_one(two_programs(Some(jump), None, false));
+    assert_eq!(out.units.len(), UNITS);
+    let stamps: Vec<u64> = out.units.iter().map(|u| u.0.expect("stamped")).collect();
+    assert_eq!(
+        stamps[..BREAK_AT],
+        (0..BREAK_AT as u64).map(|n| n * 24_000_000).collect::<Vec<_>>()
+    );
+    let last = stamps[BREAK_AT - 1];
+    assert!(stamps[BREAK_AT] >= last && stamps[BREAK_AT] <= last + 24_000_000, "{stamps:?}");
+    for pair in stamps[BREAK_AT..].windows(2) {
+        assert_eq!(pair[1] - pair[0], 24_000_000, "on from the new anchor, {stamps:?}");
+    }
+}

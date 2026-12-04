@@ -139,6 +139,9 @@ const WINDOW: u32 = 256 << 10;
 const WINDOW_DEPTH: u32 = 4;
 const PROBE_TAG: u32 = 1;
 
+/// The PCR_PID of a program without a PCR (2.4.4.9).
+const PID_NONE: u16 = 0x1FFF;
+
 /// Slack below a file's first decode time for a stamp behind a seek, streams start within 1 s.
 const ORIGIN_SLACK: i64 = 10 * 90_000;
 
@@ -315,9 +318,10 @@ pub struct TsDemux {
     ending: bool,
     /// First decode time in the head and the earliest stream's first one, in ticks.
     opening: Option<(i64, i64)>,
-    /// The program played, found at preroll, and the PIDs its streams moved from and to in the
-    /// piece being read.
+    /// The program played, found at preroll, its PCR_PID, and the PIDs its streams moved from
+    /// and to in the piece being read.
     number: u16,
+    pcr_pid: u16,
     moved: Vec<(u16, u16)>,
     grown: Grown,
     heads: Option<Arc<AacHeads>>,
@@ -368,6 +372,7 @@ impl TsDemux {
             ending: false,
             opening: None,
             number: 0,
+            pcr_pid: PID_NONE,
             moved: Vec::with_capacity(usize::from(limits().max_streams_per_program)),
             grown: Grown::new(),
             heads: None,
@@ -769,6 +774,7 @@ impl TsDemux {
             teller,
             anomalies,
             number,
+            pcr_pid,
             moved,
             ..
         } = self;
@@ -787,7 +793,8 @@ impl TsDemux {
                 exact,
                 &unit,
             ),
-            pf_mpegts::Event::Pcr { discontinuity: true, pid, offset, .. } => {
+            // Another program's PCR is another time base (2.4.4.9), it moves nothing played.
+            pf_mpegts::Event::Pcr { discontinuity: true, pid, offset, .. } if pid == *pcr_pid => {
                 log!(&*ctx, Level::Debug, "pcr_break", pid = pid, at = offset);
                 clock.broke = true
             }
@@ -799,6 +806,7 @@ impl TsDemux {
                 let n = streams.len();
                 log!(&*ctx, Level::Debug, "pmt", program = of, version = version, streams = n);
                 if of == *number {
+                    *pcr_pid = program.pcr_pid;
                     let from = moved.len();
                     follow(tracks, streams, moved);
                     for &(from, to) in &moved[from..] {
@@ -929,6 +937,7 @@ struct Found {
     clock: Option<Unwrapper>,
     opening: Option<(i64, i64)>,
     program: u16,
+    pcr_pid: u16,
     /// MPEG-1 or MPEG-2 video by the first sequence header, under either stream type.
     mpeg12: Vec<(u16, Codec)>,
 }
@@ -948,6 +957,7 @@ impl Element for TsDemux {
             pf_mpegts::Event::Pmt { program, streams } if !found.mapped => {
                 if want.is_none_or(|number| number == program.number) {
                     (found.mapped, found.program) = (true, program.number);
+                    found.pcr_pid = program.pcr_pid;
                     found.streams = streams.to_vec();
                 }
             }
@@ -991,6 +1001,7 @@ impl Element for TsDemux {
         self.head = Vec::new();
         self.opening = found.opening;
         self.number = found.program;
+        self.pcr_pid = found.pcr_pid;
         self.tracks.clear();
         for (at, info) in found.streams.iter().enumerate() {
             let same = |s: &&StreamInfo| s.stream_type == info.stream_type;

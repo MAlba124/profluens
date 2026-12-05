@@ -38,6 +38,7 @@ enum Slot {
     Asked { tag: u64, len: u32 },
     Ready { mem: Memory, pts_ns: u64, duration_ns: Option<u64> },
     Dropped,
+    Refused,
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +220,20 @@ impl Cued {
         self.proposal = None;
     }
 
+    /// No buffer holds what was proposed. A block is dropped with the Cues still trusted, a head
+    /// leaves its blocks unread.
+    pub(crate) fn refused(&mut self) {
+        match self.proposal.take() {
+            Some(Proposal::Block(i)) => {
+                if let Some(slot) = self.slots.get_mut(i) {
+                    *slot = Slot::Refused;
+                }
+            }
+            Some(Proposal::Head(h)) => self.heads[h].1 = Head::Bad,
+            None => {}
+        }
+    }
+
     pub(crate) fn owns(&self, tag: u64) -> bool {
         self.asked_heads.iter().any(|a| a.0 == tag)
             || self.slots.iter().any(|s| matches!(s, Slot::Asked { tag: t, .. } if *t == tag))
@@ -281,7 +296,7 @@ impl Cued {
     }
 
     pub(crate) fn pop(&mut self) -> Option<CuedFrame> {
-        if !matches!(self.slots.front()?, Slot::Ready { .. } | Slot::Dropped) {
+        if !matches!(self.slots.front()?, Slot::Ready { .. } | Slot::Dropped | Slot::Refused) {
             return None;
         }
         let r = self.refs[self.first];
@@ -291,8 +306,8 @@ impl Cued {
                 self.read += 1;
                 Some(CuedFrame { track: r.track, pts_ns, duration_ns, mem: Some(mem) })
             }
-            _ => {
-                self.untrusted |= self.read == 0;
+            slot => {
+                self.untrusted |= self.read == 0 && !matches!(slot, Slot::Refused);
                 self.dropped += 1;
                 Some(CuedFrame {
                     track: r.track,
@@ -354,28 +369,38 @@ mod tests {
         (out, cues)
     }
 
-    fn read(c: &mut Cued, file: &[u8]) -> Vec<(u64, Option<String>)> {
+    fn read(cued: &mut Cued, file: &[u8]) -> Vec<(u64, Option<String>)> {
+        read_within(cued, file, u32::MAX)
+    }
+
+    /// [`read`] with no buffer for a read past `most`.
+    fn read_within(cued: &mut Cued, file: &[u8], most: u32) -> Vec<(u64, Option<String>)> {
         let pool = Pool::new(1 << 16);
         let mut tag = 0;
         let mut out = Vec::new();
-        while !c.done() {
+        while !cued.done() {
             let mut asked = Vec::new();
-            while let Some((offset, len)) = c.want() {
-                c.asked(tag);
+            while let Some((offset, len)) = cued.want() {
+                if len > most {
+                    cued.refused();
+                    continue;
+                }
+                cued.asked(tag);
                 asked.push((tag, offset, len));
                 tag += 1;
             }
-            for (t, offset, len) in asked.into_iter().rev() {
+            for (asked_tag, offset, len) in asked.into_iter().rev() {
                 let from = (offset as usize).min(file.len());
                 let bytes = &file[from..(from + len as usize).min(file.len())];
                 let mut mem = pool.acquire_exact(len as usize).expect("exact");
                 mem.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
                 mem.set_len(bytes.len());
-                assert!(c.owns(t));
-                c.served(t, mem);
+                assert!(cued.owns(asked_tag));
+                cued.served(asked_tag, mem);
             }
-            while let Some(f) = c.pop() {
-                out.push((f.pts_ns, f.mem.map(|m| String::from_utf8_lossy(m.data()).into_owned())));
+            while let Some(frame) = cued.pop() {
+                let text = frame.mem.map(|view| String::from_utf8_lossy(view.data()).into_owned());
+                out.push((frame.pts_ns, text));
             }
         }
         out
@@ -449,6 +474,19 @@ mod tests {
         let mut c = Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), 1_000_000, 0);
         read(&mut c, &f);
         assert!(c.untrusted(), "the first dropped");
+    }
+
+    #[test]
+    fn a_block_no_buffer_holds_is_dropped_and_the_cues_stay_trusted() {
+        let long = "x".repeat(BLOCK_FIRST as usize * 2);
+        let (bytes, cues) = file(&[(0, &[(0, &long), (100, "b")])], 0);
+        let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
+        let mut cued = Cued::new(refs, 1_000_000, 0);
+        let got = read_within(&mut cued, &bytes, BLOCK_FIRST);
+        let texts: Vec<_> = got.iter().map(|frame| frame.1.as_deref()).collect();
+        assert_eq!(texts, [None, Some("b")]);
+        assert_eq!(cued.dropped, 1);
+        assert!(!cued.untrusted(), "the first dropped for its size and not its place");
     }
 
     /// Each bogus Cluster costs one head read, and finding the read among the in-flight asks

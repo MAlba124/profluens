@@ -4,13 +4,13 @@
 
 use std::collections::VecDeque;
 
-use profluens_core::memory::Memory;
+use profluens_core::memory::{Memory, SIZED_TOP};
 
 use crate::ebml::{self, ReadError, id};
 use crate::reader::{
-    MAX_BLOCK, MAX_HELD_ELEMENT, Track, block_addition, block_frames, block_group_parts,
-    block_pts_ns, cluster_led, cluster_tick, find_subslice, lace_stamp, parse_block_header,
-    parse_info, parsed_max,
+    MAX_HELD_ELEMENT, Track, block_addition, block_frames, block_group_parts, block_pts_ns,
+    cluster_led, cluster_tick, find_subslice, lace_stamp, parse_block_header, parse_info,
+    parsed_max,
 };
 
 /// The first window after a start or a seek, so the first frames wait on no more.
@@ -28,6 +28,32 @@ pub(crate) const AHEAD: usize = 2;
 /// A jump past the asked bytes shorter than this is read through. Reading it costs a disk about
 /// what the seek would, and the kernel's readahead stays on a sequential stream.
 pub(crate) const SKIP_MIN: u64 = 1 << 20;
+
+/// Octets read at a block's declared end past the pool's sized budget, its last one, the head
+/// of an element after it and a SimpleBlock's track number.
+pub(crate) const PROBE: u32 = 1 + 12 + 8;
+
+/// What may follow a block inside its Cluster (RFC 9559 section 5.1.3), SimpleBlock, BlockGroup,
+/// EncryptedBlock, Void, Position and PrevSize. CRC-32 is a first child and Timestamp should be,
+/// SilentTracks is left out.
+const IN_CLUSTER: [&[u8]; 6] =
+    [id::SIMPLE_BLOCK, id::BLOCK_GROUP, &[0xAF], id::VOID, id::POSITION, id::PREV_SIZE];
+/// Of those the uints, 8 octets at most.
+const IN_CLUSTER_UINTS: [&[u8]; 2] = [id::POSITION, id::PREV_SIZE];
+/// What may follow a Cluster in its Segment (RFC 9559 section 5.1), CRC-32 being a first child.
+const AFTER_CLUSTER: [&[u8]; 9] = [
+    id::CLUSTER,
+    id::CUES,
+    id::TAGS,
+    id::CHAPTERS,
+    id::ATTACHMENTS,
+    id::SEEK_HEAD,
+    id::INFO,
+    id::TRACKS,
+    id::VOID,
+];
+/// What follows the end of a Segment, a chained one.
+const AFTER_SEGMENT: [&[u8]; 2] = [id::EBML, id::SEGMENT];
 
 /// What the walk passes unread at Segment or Cluster level (RFC 9559 section 5.1), the raw ones
 /// CRC-32, Position, PrevSize, SilentTracks and EncryptedBlock, and a chained Segment's EBML head.
@@ -47,6 +73,71 @@ pub(crate) const PASSED: [&[u8]; 13] = [
     id::EBML,
 ];
 
+/// Whether `after`, the octets past a block ending at `at`, are the end of the file or start an
+/// element that may follow it and ends within `(cluster_end, segment_end)`, a SimpleBlock of one
+/// of `tracks`. `eof` when the file ends within them.
+fn followed(
+    after: &[u8],
+    eof: bool,
+    at: u64,
+    (cluster_end, segment_end): (Option<u64>, Option<u64>),
+    tracks: &[Track],
+) -> bool {
+    // the block's last octet is there, a file cut in what follows ends with it
+    let (id, id_len) = match ebml::read_id(after, 0) {
+        Ok(read) => read,
+        Err(ReadError::Incomplete) => return eof,
+        Err(_) => return false,
+    };
+    let child = IN_CLUSTER.contains(&id);
+    // in a sized Cluster only its children, in an unknown-size one what follows it too
+    let chained = segment_end.is_none() && AFTER_SEGMENT.contains(&id);
+    let sibling = cluster_end.is_none() && (AFTER_CLUSTER.contains(&id) || chained);
+    if !child && !sibling {
+        return false;
+    }
+    let (size, size_len) = match ebml::read_size(after, id_len) {
+        Ok(read) => read,
+        Err(ReadError::Incomplete) => return eof,
+        Err(_) => return false,
+    };
+    let Some(size) = size else {
+        return id == id::CLUSTER || id == id::SEGMENT;
+    };
+    if IN_CLUSTER_UINTS.contains(&id) && size > 8 {
+        return false;
+    }
+    let ends = (at + (id_len + size_len) as u64).checked_add(size);
+    let within =
+        |bound: Option<u64>| bound.is_none_or(|bound| ends.is_some_and(|end| end <= bound));
+    if !within(segment_end) || !within(cluster_end) {
+        return false;
+    }
+    if id != id::SIMPLE_BLOCK {
+        return true;
+    }
+    match ebml::read_vint(after, id_len + size_len) {
+        Ok((track, track_len, _)) => {
+            let known = tracks.is_empty() || tracks.iter().any(|kept| kept.track_number == track);
+            known && size >= track_len as u64 + 3
+        }
+        Err(ReadError::Incomplete) => eof,
+        Err(_) => false,
+    }
+}
+
+/// A block past the pool's sized budget probed at its declared end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Vetted {
+    /// Where it starts.
+    at: u64,
+    /// Where it ends.
+    end: u64,
+    /// Whether its last octet is there with an end or an element that may follow after it,
+    /// None while the probe is out.
+    sound: Option<bool>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Step {
     Window {
@@ -56,6 +147,11 @@ pub(crate) enum Step {
     },
     Skip {
         to: u64,
+    },
+    /// The [`PROBE`] octets from `offset`, the one before the declared end of a block past the
+    /// pool's sized budget, read before the block is.
+    Probe {
+        offset: u64,
     },
     Block {
         from: u64,
@@ -105,6 +201,7 @@ pub(crate) struct Walk {
     pub(crate) lead: u32,
     /// Bytes were passed unread scanning for a Cluster since asked.
     pub(crate) skipped: bool,
+    vetted: Option<Vetted>,
 }
 
 impl Walk {
@@ -127,12 +224,13 @@ impl Walk {
             damage_at: 0,
             lead: 0,
             skipped: false,
+            vetted: None,
         }
     }
 
     pub(crate) fn restart(&mut self, pos: u64, resync: bool) {
         (self.pos, self.resync, self.cluster_base_tick, self.window) = (pos, resync, 0, WINDOW);
-        (self.cluster_at, self.cluster_end) = (None, None);
+        (self.cluster_at, self.cluster_end, self.vetted) = (None, None, None);
     }
 
     /// Damage at `pos` is noted and the walk scans on from the next octet for a Cluster.
@@ -224,8 +322,16 @@ impl Walk {
             return self.lost(ReadError::Malformed("element runs past its Segment"));
         }
         let block = id == id::SIMPLE_BLOCK || id == id::BLOCK_GROUP;
-        if block && size > MAX_BLOCK {
-            return self.lost(ReadError::Malformed("block larger than any the reader sends on"));
+        // one flipped size bit would read up to the most a block holds, so a large one is read
+        // once an element follows where it ends
+        if block && size > SIZED_TOP as u64 && size <= MAX_HELD_ELEMENT {
+            match self.vet(elem_end) {
+                Some(true) => {}
+                Some(false) => {
+                    return self.lost(ReadError::Malformed("no element where a large block ends"));
+                }
+                None => return Step::Probe { offset: elem_end - 1 },
+            }
         }
         if id != id::TRACKS && parsed_max(id).is_some_and(|max| size > max) {
             return self.lost(ReadError::Malformed("element larger than its kind holds"));
@@ -295,6 +401,36 @@ impl Walk {
             };
         }
         Step::Skip { to: elem_end }
+    }
+
+    /// Whether a block past the pool's sized budget ending at `elem_end` is sound, None until
+    /// its [`Step::Probe`] is served.
+    fn vet(&mut self, elem_end: u64) -> Option<bool> {
+        let (at, end) = (self.pos, elem_end);
+        match self.vetted.filter(|vetted| (vetted.at, vetted.end) == (at, end)) {
+            Some(vetted) => vetted.sound,
+            None => {
+                self.vetted = Some(Vetted { at, end, sound: None });
+                None
+            }
+        }
+    }
+
+    /// The octets a [`Step::Probe`] read, fewer than asked where the file ends. A declared size
+    /// ending the Cluster or the Segment is no proof, so the last octet is read there too and
+    /// waives only what follows.
+    pub(crate) fn probed(&mut self, data: &[u8], tracks: &[Track]) {
+        let Some(vetted) = self.vetted.filter(|vetted| vetted.at == self.pos) else {
+            return;
+        };
+        let bounds = (self.cluster_end, self.end);
+        let closes = bounds.0 == Some(vetted.end) || bounds.1 == Some(vetted.end);
+        let eof = data.len() < PROBE as usize;
+        // none, the file ends before the block's last octet
+        let sound = data
+            .split_first()
+            .is_some_and(|(_, after)| closes || followed(after, eof, vetted.end, bounds, tracks));
+        self.vetted = Some(Vetted { sound: Some(sound), ..vetted });
     }
 
     /// An unlaced SimpleBlock frame is joined from what the chain holds of it, or passed unread
@@ -468,6 +604,8 @@ pub(crate) struct Plan {
     pub(crate) walking: Option<(u64, u32)>,
     pub(crate) asked_all: bool,
     pub(crate) warned: bool,
+    /// The tag of a [`Step::Probe`] in flight.
+    pub(crate) probe: Option<u64>,
     links: VecDeque<Link>,
     /// Where the chain's next window starts, None before the first.
     chain_end: Option<u64>,
@@ -479,7 +617,7 @@ impl Plan {
         self.links.clear();
         (self.held, self.ranges, self.window, self.walking, self.asked_all) =
             (0, 0, None, None, false);
-        self.chain_end = None;
+        (self.chain_end, self.probe) = (None, None);
     }
 
     /// What serves the walk's ask of `len` bytes at `offset`, `whole` the end of an element read
@@ -778,6 +916,7 @@ mod tests {
         Link,
         Alone,
         Frame,
+        Probe,
     }
 
     struct Run {
@@ -922,6 +1061,12 @@ mod tests {
                 match step {
                     Step::Skip { to } | Step::Block { next: to, .. } => self.w.pos = to,
                     Step::End => return run,
+                    Step::Probe { offset } => {
+                        run.reads.push((Read::Probe, offset, PROBE));
+                        let from = (offset as usize).min(self.file.len());
+                        let to = (from + PROBE as usize).min(self.file.len());
+                        self.w.probed(&self.file[from..to], &[]);
+                    }
                     Step::Frame { track, offset, len, to, .. } => {
                         if !self.unlinked.contains(&track) {
                             let at = win.as_ref().expect("a frame starts in the window walked");
@@ -1139,18 +1284,139 @@ mod tests {
     }
 
     #[test]
-    fn a_block_larger_than_any_sent_on_is_damage_not_a_skip() {
+    fn a_large_block_with_no_element_where_it_ends_is_damage_not_a_read() {
         let mut file = Vec::new();
         cluster(&mut file, 0, &[100]);
-        // an unlaced block on track 9 whose size bit flipped to 17 MiB
+        // an unlaced block whose size bit flipped to 17 MiB, its end inside a block's frame
         ebml::write_id(&mut file, id::SIMPLE_BLOCK);
         ebml::write_size_fixed(&mut file, 17 << 20, 4);
         file.extend_from_slice(&[0x89, 0, 0, 0x80]);
+        let end = file.len() as u64 + (17 << 20) - 4;
         clusters(&mut file, 1, 60);
-        let mut d = Drive::new(&file, None);
-        d.unlinked = &[9];
-        let run = d.walk(0, false);
+        let run = walk(&file, 0, false);
         assert_eq!(run.blocks() + run.joined.len(), 1 + 60 * 100, "every Cluster after it");
+        let probes: Vec<_> = run.reads.iter().filter(|read| read.0 == Read::Probe).collect();
+        assert_eq!(probes, [&(Read::Probe, end - 1, PROBE)], "the octets at its end alone");
+        let most = run.reads.iter().all(|read| read.2 <= WINDOW_MAX);
+        assert!(most, "{:?}", run.lens(Read::Frame));
+    }
+
+    #[test]
+    fn a_large_block_an_element_follows_is_read_whole_in_an_unknown_size_cluster() {
+        let large = (SIZED_TOP + 1000) as u32;
+        let mut file = Vec::new();
+        cluster(&mut file, 0, &[100]);
+        block(&mut file, VIDEO as u8, large as usize);
+        let end = file.len() as u64;
+        cluster(&mut file, 1, &[100; 20]);
+        let run = walk(&file, 0, false);
+        let probes: Vec<_> = run.reads.iter().filter(|read| read.0 == Read::Probe).collect();
+        assert_eq!(probes, [&(Read::Probe, end - 1, PROBE)]);
+        let frames = run.reads.iter().filter(|read| read.0 == Read::Frame);
+        let ends: Vec<_> = frames.map(|read| read.1 + u64::from(read.2)).collect();
+        assert_eq!(ends, [end], "the frame's rest up to its end");
+        assert!(run.joined.is_empty());
+        assert_eq!(run.blocks(), 21, "and the blocks after it");
+    }
+
+    #[test]
+    fn a_large_group_an_element_follows_is_read_whole_once_probed() {
+        let mut file = Vec::new();
+        cluster(&mut file, 0, &[100]);
+        let group_at = file.len() as u64;
+        let mut group = Vec::new();
+        let mut body = vec![0x81, 0, 1, 0];
+        body.extend(std::iter::repeat_n(3, SIZED_TOP + 1000));
+        element(&mut group, id::BLOCK, &body);
+        ebml::write_uint(&mut group, id::BLOCK_DURATION, 5);
+        element(&mut file, id::BLOCK_GROUP, &group);
+        let end = file.len() as u64;
+        cluster(&mut file, 1, &[100; 3]);
+        let run = walk(&file, 0, false);
+        let kinds: Vec<_> = run.reads.iter().filter(|read| read.0 != Read::Link).collect();
+        let whole = (Read::Alone, group_at, (end - group_at) as u32);
+        assert_eq!(kinds, [&(Read::Probe, end - 1, PROBE), &whole], "probed once, read once");
+        let grouped =
+            run.steps.iter().any(|step| matches!(step, Step::Block { duration_ns: Some(_), .. }));
+        assert!(grouped && run.blocks() == 5, "{} blocks", run.blocks());
+    }
+
+    /// Tracks of `numbers`.
+    fn tracks_of(numbers: &[u64]) -> Vec<Track> {
+        let mut body = Vec::new();
+        for &number in numbers {
+            let mut entry = Vec::new();
+            ebml::write_uint(&mut entry, id::TRACK_NUMBER, number);
+            element(&mut body, id::TRACK_ENTRY, &entry);
+        }
+        crate::reader::parse_tracks(&body).expect("tracks")
+    }
+
+    /// The Cluster's and the Segment's ends when known.
+    type Bounds = (Option<u64>, Option<u64>);
+
+    /// What a probe of `data` finds for a block at 7 ending at 100 within `bounds`, in a file of
+    /// tracks 1 and 2.
+    fn vetted(data: &[u8], bounds: Bounds) -> Option<bool> {
+        let mut walker = Walk::new();
+        (walker.pos, walker.cluster_end, walker.end) = (7, bounds.0, bounds.1);
+        assert_eq!(walker.vet(100), None, "a probe out");
+        walker.probed(data, &tracks_of(&[1, 2]));
+        walker.vet(100)
+    }
+
+    /// A probe mid-file, the block's last octet, `next` and more.
+    fn mid(next: &[u8]) -> Vec<u8> {
+        let mut data = vec![9];
+        data.extend_from_slice(next);
+        data.resize(PROBE as usize, 0x55);
+        data
+    }
+
+    #[test]
+    fn a_probe_takes_the_last_octet_and_what_may_follow_a_block_there() {
+        const SIZED: Bounds = (Some(1000), Some(5000));
+        const OPEN: Bounds = (None, Some(5000));
+        const CHAINED: Bounds = (None, None);
+        let unknown = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let with = |id: &[u8], size: &[u8]| [id, size].concat();
+        let cases: [(&str, Vec<u8>, Bounds, bool); 27] = [
+            ("the file ends before the block", vec![], SIZED, false),
+            ("its declared Cluster end, the last octet there", vec![9], (Some(100), None), true),
+            ("its declared Cluster end, the file cut short", vec![], (Some(100), None), false),
+            ("its declared Segment end, the file cut short", vec![], (None, Some(100)), false),
+            ("the file ends with it", vec![9], OPEN, true),
+            ("a SimpleBlock of track 1", mid(&[0xA3, 0x84, 0x81]), SIZED, true),
+            ("a SimpleBlock of no track", mid(&[0xA3, 0x84, 0x83]), SIZED, false),
+            ("a SimpleBlock too short for its head", mid(&[0xA3, 0x82, 0x81]), SIZED, false),
+            ("a SimpleBlock past the Cluster", mid(&[0xA3, 0x50, 0x00, 0x81]), SIZED, false),
+            ("a BlockGroup", mid(&[0xA0, 0x88]), SIZED, true),
+            ("an EncryptedBlock", mid(&[0xAF, 0x88]), SIZED, true),
+            ("a Void", mid(&[0xEC, 0x88]), SIZED, true),
+            ("a Timestamp", mid(&[0xE7, 0x81]), OPEN, false),
+            ("a CRC-32", mid(&[0xBF, 0x84]), OPEN, false),
+            ("a Position", mid(&[0xA7, 0x88]), SIZED, true),
+            ("a PrevSize", mid(&[0xAB, 0x81]), OPEN, true),
+            ("a Position past a uint", mid(&[0xA7, 0x89]), SIZED, false),
+            ("a PrevSize past a uint", mid(&[0xAB, 0x89]), OPEN, false),
+            ("a SilentTracks", mid(&[0x58, 0x54, 0x81]), OPEN, false),
+            ("a Cluster inside a sized one", mid(&with(id::CLUSTER, &unknown)), SIZED, false),
+            ("a Cluster after an unknown-size one", mid(&with(id::CLUSTER, &unknown)), OPEN, true),
+            ("Cues after an unknown-size Cluster", mid(&with(id::CUES, &[0x84])), OPEN, true),
+            ("Cues past the Segment", mid(&with(id::CUES, &[0x21, 0, 0])), OPEN, false),
+            ("an EBML head inside a sized Segment", mid(&with(id::EBML, &[0x84])), OPEN, false),
+            ("an EBML head past an unknown-size one", mid(&with(id::EBML, &[0x84])), CHAINED, true),
+            ("an EBMLVersion", mid(&[0x42, 0x86, 0x81]), CHAINED, false),
+            ("the file cut in a Cluster's id", [&[9], &id::CLUSTER[..2]].concat(), OPEN, true),
+        ];
+        for (what, data, bounds, sound) in cases {
+            assert_eq!(vetted(&data, bounds), Some(sound), "{what}");
+        }
+        assert_eq!(vetted(&mid(&[0x00]), CHAINED), Some(false), "no element");
+        assert_eq!(vetted(&mid(&[0xA3, 0x00]), SIZED), Some(false), "a block with no size");
+        assert_eq!(vetted(&[9, 0xA3, 0x84], SIZED), Some(true), "a block the file ends in");
+        let cut = &id::CLUSTER[..2];
+        assert!(!followed(cut, false, 100, OPEN, &[]), "a Cluster's id cut short not at the end");
     }
 
     #[test]

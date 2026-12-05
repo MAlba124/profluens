@@ -101,6 +101,8 @@ pub mod id {
 
     pub const CLUSTER: &[u8] = &[0x1F, 0x43, 0xB6, 0x75];
     pub const TIMESTAMP: &[u8] = &[0xE7];
+    pub const POSITION: &[u8] = &[0xA7];
+    pub const PREV_SIZE: &[u8] = &[0xAB];
     pub const SIMPLE_BLOCK: &[u8] = &[0xA3];
 
     pub const BLOCK_GROUP: &[u8] = &[0xA0];

@@ -108,8 +108,10 @@ const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 /// Largest element buffered whole. A declared size is untrusted.
 pub(crate) const MAX_HELD_ELEMENT: u64 = 256 << 20;
 
-/// Largest block taken, what the pool sends on mid-stream. Inside an unknown-size Cluster one
-/// flipped size bit would otherwise buffer up to [`MAX_HELD_ELEMENT`] of the media after it.
+/// Largest block the push reader takes. It buffers a block before it can look where the block
+/// ends, so inside an unknown-size Cluster one flipped size bit would otherwise buffer up to
+/// [`MAX_HELD_ELEMENT`] of the media after it. The pull walk reads the octets there first and
+/// takes larger ones.
 pub(crate) const MAX_BLOCK: u64 = profluens_core::memory::SIZED_TOP as u64;
 
 /// A block's 1-octet track VINT reaches 126, so this is well above any real file.
@@ -712,7 +714,7 @@ pub(crate) fn parse_info(data: &[u8]) -> Result<(Option<u64>, Option<f64>), Read
 
 // Cold path, once per stream.
 #[allow(clippy::disallowed_methods)]
-fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
+pub(crate) fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
     let mut tracks: Vec<Track> = Vec::new();
     // Undone CodecPrivate octets so far, a bound on what a header of zlib bombs costs.
     let (mut undone, mut entries) = (0usize, 0usize);

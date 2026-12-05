@@ -31,7 +31,7 @@ use crate::false_keys::{FalseCues, near};
 use crate::index::{CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of, placed, up_at};
 use crate::mux_multi::HeldPools;
 use crate::parsed::Parsed;
-use crate::pull::{Need, Plan, Planned, Room, Span, State, Step, Walk, Window};
+use crate::pull::{Need, PROBE, Plan, Planned, Room, Span, State, Step, Walk, Window};
 use crate::reader::{Frame, MatroskaReader, PTS_NONE, Track, cues_typical, seek_head_pos};
 use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
@@ -2976,6 +2976,10 @@ impl MkvDemux {
                 c.served(tag, buf.memory);
                 continue;
             }
+            if self.pull.plan.probe.take_if(|probe| *probe == tag).is_some() {
+                self.pull.walk.probed(buf.memory.data(), &self.seek.parsed.tracks);
+                continue;
+            }
             let Some(mem) = self.pull.plan.link_in(tag, buf.memory) else {
                 continue;
             };
@@ -3115,33 +3119,40 @@ impl MkvDemux {
     }
 
     fn ask_cued(&mut self, ctx: &mut Ctx) {
-        if let Some(c) = self.cued.as_mut() {
-            Self::ask_by(c, &mut self.pull, ctx);
+        if let Some(cued) = self.cued.as_mut() {
+            Self::ask_by(cued, &mut self.pull, ctx, self.exact_max);
         }
     }
 
-    /// Asks what `c` wants while the source and the pool allow. False when the pool had no
+    /// Asks what `cued` wants while the source and the pool allow. False when the pool had no
     /// buffer for a block.
-    fn ask_by(c: &mut Cued, pull: &mut Pulled, ctx: &mut Ctx) -> bool {
+    fn ask_by(cued: &mut Cued, pull: &mut Pulled, ctx: &mut Ctx, exact_max: usize) -> bool {
         let most = (pull.caps.1 / 2).max(1) as usize;
-        while ctx.asks_left(Self::IN) > 0 && c.held() < most {
-            let Some((offset, len)) = c.want() else { break };
-            // a caption past the pool's sized budget is read into a buffer of its own
+        while ctx.asks_left(Self::IN) > 0 && cued.held() < most {
+            let Some((offset, len)) = cued.want() else { break };
+            // a caption past the pool's sized budget is read into a buffer of its own, one past
+            // what that holds is dropped
             let buf = match ctx.try_alloc_sized(len as usize) {
-                Ok(buf) => buf,
-                Err(_) => exact_for(ctx, len as usize, EXACT_MAX),
-            };
-            let Some(buf) = buf else {
-                c.unasked();
-                return false;
+                Ok(Some(buf)) => buf,
+                Ok(None) => {
+                    cued.unasked();
+                    return false;
+                }
+                Err(_) => match exact_for(ctx, len as usize, exact_max) {
+                    Some(buf) => buf,
+                    None => {
+                        cued.refused();
+                        continue;
+                    }
+                },
             };
             let tag = pull.plan.next_tag;
             if ctx.ask(Self::IN, Ask { offset, len, tag, buf }).is_err() {
-                c.unasked();
+                cued.unasked();
                 break;
             }
             pull.plan.next_tag += 1;
-            c.asked(tag);
+            cued.asked(tag);
         }
         true
     }
@@ -3150,8 +3161,11 @@ impl MkvDemux {
     /// those frames going out. So a pool the walk filled before a block was asked would never
     /// have a buffer for it, and the captions are let go.
     fn ask_up(&mut self, ctx: &mut Ctx) {
-        let Some(c) = self.up.as_mut() else { return };
-        if !Self::ask_by(c, &mut self.pull, ctx) && c.held() == 0 && self.pull.plan.held > 0 {
+        let Some(cued) = self.up.as_mut() else { return };
+        if !Self::ask_by(cued, &mut self.pull, ctx, self.exact_max)
+            && cued.held() == 0
+            && self.pull.plan.held > 0
+        {
             log!(&*ctx, Level::Warn, "captions_up_starved", from = self.cued_from);
             self.up = None;
         }
@@ -3277,6 +3291,24 @@ impl MkvDemux {
                     return Ok(false);
                 }
                 Step::Window { .. } if pull.plan.window.is_some() => return Ok(false),
+                Step::Probe { .. } if pull.plan.probe.is_some() => return Ok(false),
+                // the walk goes on once the octets are served
+                Step::Probe { offset } => {
+                    let Ok(Some(buf)) = ctx.try_alloc_sized(PROBE as usize) else {
+                        pull.stash = Some(step);
+                        if grow_pool(ctx).is_none() {
+                            return Ok(false);
+                        }
+                        continue;
+                    };
+                    let tag = pull.plan.next_tag;
+                    if ctx.ask(Self::IN, Ask { offset, len: PROBE, tag, buf }).is_err() {
+                        pull.stash = Some(step);
+                        return Ok(false);
+                    }
+                    (pull.plan.next_tag, pull.plan.probe) = (tag + 1, Some(tag));
+                    return Ok(false);
+                }
                 Step::Frame { track, pts_ns, keyframe, to, .. }
                     if !self.pad_tracks.iter().any(|pt| pt.linked && pt.track_number == track) =>
                 {

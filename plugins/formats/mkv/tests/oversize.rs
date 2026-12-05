@@ -5,8 +5,10 @@
 // Tests own their fixtures and their recordings.
 #![allow(clippy::disallowed_methods)]
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pf_mkv::ebml::{self, id};
 use pf_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
@@ -20,6 +22,7 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
+use profluens_core::memory::SIZED_TOP;
 use profluens_core::pipeline::Pipeline;
 use profluens_core::pull::Ask;
 use profluens_core::sched::{Outcome, Stepped};
@@ -57,19 +60,33 @@ fn movie(sizes: &[u32]) -> Vec<u8> {
     movie_laced(sizes, None)
 }
 
+/// Picture `number` of `size` bytes, one NAL unit.
+fn picture(number: usize, size: u32) -> Vec<u8> {
+    let byte = |at: u32| 1 + ((number as u32 * 7 + at) % 251) as u8;
+    let mut frame: Vec<u8> = (0..size).map(byte).collect();
+    frame[..4].copy_from_slice(&(size - 4).to_be_bytes());
+    frame[4] = if number.is_multiple_of(10) { 0x65 } else { 0x41 };
+    frame
+}
+
 /// [`movie`] with picture `laced` in a Xiph lace of one frame, a block read whole.
 fn movie_laced(sizes: &[u32], laced: Option<usize>) -> Vec<u8> {
+    movie_with(sizes, laced, None)
+}
+
+/// [`movie_laced`] with Clusters cut past `cluster_bytes`, the writer's own cap without.
+fn movie_with(sizes: &[u32], laced: Option<usize>, cluster_bytes: Option<u64>) -> Vec<u8> {
     let video = TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 128, 96);
     let mut writer = MatroskaWriter::new(vec![video]);
     writer.enable_cues();
+    if let Some(bytes) = cluster_bytes {
+        writer.set_cluster_bytes_max(bytes);
+    }
     let mut file = Vec::new();
     writer.write_header(&mut file).unwrap();
     for (number, &size) in sizes.iter().enumerate() {
         let key = number % 10 == 0;
-        let byte = |at: u32| 1 + ((number as u32 * 7 + at) % 251) as u8;
-        let mut frame: Vec<u8> = (0..size).map(byte).collect();
-        frame[..4].copy_from_slice(&(size - 4).to_be_bytes());
-        frame[4] = if key { 0x65 } else { 0x41 };
+        let mut frame = picture(number, size);
         if laced == Some(number) {
             // the lace's count of frames less one, its flags set once the block is written
             frame.insert(0, 0);
@@ -127,6 +144,8 @@ struct Src {
     data: Arc<Vec<u8>>,
     pulled: bool,
     at: usize,
+    /// The largest ask served.
+    largest: Arc<AtomicU32>,
 }
 
 impl Element for Src {
@@ -156,6 +175,7 @@ impl Element for Src {
             return Ok(Flow::Ok);
         }
         while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(SrcPad(0)) {
+            self.largest.fetch_max(len, Ordering::Relaxed);
             let from = (offset as usize).min(self.data.len());
             let to = (from + len as usize).min(self.data.len());
             buf.memory.as_mut_full()[..to - from].copy_from_slice(&self.data[from..to]);
@@ -217,6 +237,8 @@ struct Played {
     out: u64,
     /// The warnings of a sample refused for its size.
     warnings: Vec<String>,
+    /// The largest read the demuxer asked.
+    largest: u32,
 }
 
 fn play(
@@ -229,7 +251,9 @@ fn play(
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
-    let src = pipeline.add(Src { data: Arc::clone(file), pulled, at: 0 });
+    let largest = Arc::new(AtomicU32::new(0));
+    let src =
+        pipeline.add(Src { data: Arc::clone(file), pulled, at: 0, largest: Arc::clone(&largest) });
     let demux = pipeline.add(demux);
     let (slot, slots, bytes) = pool;
     pipeline.set_element_pool_bytes(demux, slot, slots, bytes);
@@ -255,7 +279,7 @@ fn play(
         }
     }
     let took = std::mem::take(&mut *took.lock().unwrap());
-    Played { took, ended, out, warnings }
+    Played { took, ended, out, warnings, largest: largest.load(Ordering::Relaxed) }
 }
 
 /// Passes the groups of `run` in turn until nothing is left to do. Whether every group exited.
@@ -386,4 +410,222 @@ fn a_laced_block_past_the_budget_is_read_whole_and_goes_out() {
         assert_eq!(lens(&played.took), lens(&want), "pulled {pulled}, every frame out");
         assert!(played.took == want, "pulled {pulled}, the bytes, stamps and flags as roomy");
     }
+}
+
+/// A picture a little past the pool's sized top, the most a pooled buffer holds.
+const PAST_TOP: u32 = SIZED_TOP as u32 + 4096;
+/// A Cluster cap that keeps a GOP of these files in one Cluster.
+const ONE_CLUSTER: u64 = 64 << 20;
+
+/// Twelve pictures, the sixth [`PAST_TOP`] with four more after it in its Cluster.
+fn past_top_movie() -> (Vec<u32>, Arc<Vec<u8>>) {
+    let mut sizes = vec![SMALL; 12];
+    sizes[5] = PAST_TOP;
+    let file = Arc::new(movie_with(&sizes, None, Some(ONE_CLUSTER)));
+    (sizes, file)
+}
+
+/// A pulled picture past the pool's sized top, not at its Cluster's end, was walked past as
+/// damage with the rest of its Cluster.
+#[test]
+fn a_frame_past_the_sized_top_goes_out_whole_pulled() {
+    let (sizes, file) = past_top_movie();
+    let played = play(&file, demuxer(&file), true, DEFAULT_POOL, Take::All);
+    assert!(played.ended);
+    let want: Vec<usize> = sizes.iter().map(|size| *size as usize).collect();
+    assert_eq!(lens(&played.took), want, "every picture out");
+    for (number, (pts, _, data)) in played.took.iter().enumerate() {
+        let mut stored = picture(number, sizes[number]);
+        // a NAL unit goes out behind a start code
+        stored[..4].copy_from_slice(&[0, 0, 0, 1]);
+        assert!(*data == stored, "picture {number}, the bytes as stored");
+        assert_eq!(*pts, Some(number as u64 * FRAME_NS), "picture {number}");
+    }
+    assert!(played.warnings.is_empty(), "{:?}", played.warnings);
+}
+
+/// A size bit flipped past the sized top lands a block's end inside its Cluster where no
+/// element starts. The walk resyncs at the next Cluster as for any damage, and reads only the
+/// few octets at that end, never the block's claimed bytes.
+#[test]
+fn a_block_whose_size_claims_past_the_sized_top_is_damage_and_not_read() {
+    let mut sizes = vec![SMALL; 20];
+    sizes[2] = 3 << 20;
+    sizes[3..10].fill(5 << 19);
+    let mut file = movie_with(&sizes, None, Some(ONE_CLUSTER));
+    let lead = picture(2, sizes[2]);
+    let body = file.windows(16).position(|word| word == &lead[..16]).expect("picture 2") - 4;
+    assert_eq!((file[body - 5], file[body - 4]), (0xA3, 0x10), "a 4 octet size under 16 MiB");
+    // 3 MiB claims 19 MiB, its end within pictures 3 to 9
+    file[body - 4] |= 0x01;
+    let file = Arc::new(file);
+    let played = play(&file, demuxer(&file), true, DEFAULT_POOL, Take::All);
+    assert!(played.ended);
+    let kept: Vec<u64> = (0..20).filter(|number| *number < 2 || *number >= 10).collect();
+    let want = vec![SMALL as usize; kept.len()];
+    assert_eq!(lens(&played.took), want, "the pictures before it and from the next Cluster");
+    let stamps: Vec<_> = played.took.iter().map(|taken| taken.0).collect();
+    let kept_stamps: Vec<_> = kept.iter().map(|number| Some(number * FRAME_NS)).collect();
+    assert_eq!(stamps, kept_stamps);
+    assert!(played.largest < SIZED_TOP as u32, "a read of {} bytes", played.largest);
+}
+
+/// A pulled picture past the sized top and the demuxer's exact buffer ceiling is refused as one
+/// past it under the sized top is, dropped with a warning and the next marked, unread.
+#[test]
+fn a_frame_past_the_sized_top_and_the_exact_ceiling_is_refused_unread() {
+    let (_, file) = past_top_movie();
+    let mut want = play(&file, demuxer(&file), true, DEFAULT_POOL, Take::All).took;
+    want.remove(5);
+    want[5].1 |= BufferFlags::DISCONT;
+    let demux = demuxer(&file).exact_max(1 << 20);
+    let played = play(&file, demux, true, DEFAULT_POOL, Take::All);
+    assert!(played.ended);
+    assert_eq!(lens(&played.took), lens(&want));
+    assert!(played.took == want, "the next marked and the rest as with room");
+    let told = played.warnings.iter().filter(|warning| warning.contains(&PAST_TOP.to_string()));
+    assert_eq!((told.count(), played.warnings.len()), (1, 1), "{:?}", played.warnings);
+    assert!(played.largest < SIZED_TOP as u32, "a read of {} bytes", played.largest);
+}
+
+/// The push reader holds a block before it sees where it ends, so one past the sized top is
+/// damage there and its Cluster's rest is walked past.
+#[test]
+fn a_pushed_block_past_the_sized_top_is_damage() {
+    let (_, file) = past_top_movie();
+    let played = play(&file, demuxer(&file), false, DEFAULT_POOL, Take::All);
+    assert!(played.ended);
+    assert_eq!(lens(&played.took), [SMALL as usize; 7], "five before it, two in the next Cluster");
+}
+
+/// A declared size this far past the sized top, 40 MiB.
+const CLAIMED: u64 = 40 << 20;
+
+/// The head of a file of [`movie`]'s track, no Cues, its Segment of unknown size.
+fn head() -> Vec<u8> {
+    let video = TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 128, 96);
+    let mut head = Vec::new();
+    MatroskaWriter::new(vec![video]).write_header(&mut head).unwrap();
+    head
+}
+
+/// A SimpleBlock of picture `number` of `size` bytes, its size `claimed` octets, the picture's
+/// own without.
+fn simple_block(out: &mut Vec<u8>, (number, size): (usize, u32), claimed: Option<u64>) {
+    let frame = picture(number, size);
+    out.push(id::SIMPLE_BLOCK[0]);
+    ebml::write_size_fixed(out, claimed.unwrap_or(frame.len() as u64 + 4), 4);
+    out.push(0x81);
+    out.extend_from_slice(&(number as i16 * 40).to_be_bytes());
+    out.push(0x80);
+    out.extend_from_slice(&frame);
+}
+
+/// A Cluster's body of pictures 0 and 1 and a third whose size claims [`CLAIMED`], the file
+/// ending 1 MiB into it past the walk's first windows, and how far the third's declared end
+/// lies past the body.
+fn claiming_body() -> (Vec<u8>, u64) {
+    let mut body = Vec::new();
+    ebml::write_uint(&mut body, id::TIMESTAMP, 0);
+    simple_block(&mut body, (0, SMALL), None);
+    simple_block(&mut body, (1, SMALL), None);
+    let at = body.len() as u64;
+    simple_block(&mut body, (2, 1 << 20), Some(CLAIMED));
+    (body.clone(), at + 5 + CLAIMED - body.len() as u64)
+}
+
+/// Pictures 0 and 1 out of `file`, the declared block never read.
+fn claim_unread(file: Vec<u8>) {
+    let file = Arc::new(file);
+    let played = play(&file, demuxer(&file), true, DEFAULT_POOL, Take::All);
+    assert!(played.ended);
+    assert_eq!(lens(&played.took), [SMALL as usize; 2], "the pictures before it");
+    assert!(played.largest < SIZED_TOP as u32, "a read of {} bytes", played.largest);
+}
+
+/// A sized Cluster declared to end where a block it holds the start of declares its own end, in
+/// a file far shorter. Both sizes ending together are no proof the bytes are there.
+#[test]
+fn a_cluster_ending_with_a_claimed_block_past_the_file_is_not_read() {
+    let (body, past) = claiming_body();
+    let mut file = head();
+    file.extend_from_slice(id::CLUSTER);
+    ebml::write_size_fixed(&mut file, body.len() as u64 + past, 8);
+    file.extend_from_slice(&body);
+    claim_unread(file);
+}
+
+/// The same with a sized Segment and an unknown-size Cluster.
+#[test]
+fn a_segment_ending_with_a_claimed_block_past_the_file_is_not_read() {
+    let (body, past) = claiming_body();
+    let open_head = head();
+    let size_at = open_head.windows(4).position(|word| word == id::SEGMENT).expect("a Segment") + 4;
+    assert_eq!(open_head[size_at], 0xFF, "an unknown size");
+    let mut tail = open_head[size_at + 1..].to_vec();
+    tail.extend_from_slice(id::CLUSTER);
+    ebml::write_unknown_size(&mut tail);
+    tail.extend_from_slice(&body);
+    let mut file = open_head[..size_at].to_vec();
+    ebml::write_size_fixed(&mut file, tail.len() as u64 + past, 8);
+    file.extend_from_slice(&tail);
+    claim_unread(file);
+}
+
+/// A finalized file cut inside a picture past the sized top that ends its sized Cluster.
+#[test]
+fn a_file_cut_inside_a_large_block_that_ends_its_cluster_is_not_read_past_the_cut() {
+    let mut sizes = vec![SMALL; 12];
+    sizes[5] = PAST_TOP;
+    let mut file = movie(&sizes);
+    let lead = picture(5, PAST_TOP);
+    let at = file.windows(16).position(|word| word == &lead[..16]).expect("picture 5");
+    file.truncate(at + (PAST_TOP / 2) as usize);
+    let file = Arc::new(file);
+    let played = play(&file, demuxer(&file), true, DEFAULT_POOL, Take::All);
+    assert!(played.ended);
+    assert_eq!(lens(&played.took), [SMALL as usize; 5], "the pictures before it");
+    assert!(played.largest < SIZED_TOP as u32, "a read of {} bytes", played.largest);
+}
+
+/// A Cluster's body of a Timestamp and picture 0, then picture 1 [`PAST_TOP`].
+fn large_second() -> Vec<u8> {
+    let mut body = Vec::new();
+    ebml::write_uint(&mut body, id::TIMESTAMP, 0);
+    simple_block(&mut body, (0, SMALL), None);
+    simple_block(&mut body, (1, PAST_TOP), None);
+    body
+}
+
+/// Pulled, the pictures of `file` are `want` long.
+fn pulled_lens(file: Vec<u8>, want: &[u32]) {
+    let file = Arc::new(file);
+    let played = play(&file, demuxer(&file), true, DEFAULT_POOL, Take::All);
+    assert!(played.ended);
+    let want: Vec<usize> = want.iter().map(|size| *size as usize).collect();
+    assert_eq!(lens(&played.took), want);
+}
+
+/// A large block whose last octet is there, the file cut inside the next Cluster's id.
+#[test]
+fn a_large_block_the_file_ends_after_goes_out_though_cut_in_the_next_id() {
+    let mut file = head();
+    file.extend_from_slice(id::CLUSTER);
+    ebml::write_unknown_size(&mut file);
+    file.extend_from_slice(&large_second());
+    file.extend_from_slice(&id::CLUSTER[..2]);
+    pulled_lens(file, &[SMALL, PAST_TOP]);
+}
+
+/// A PrevSize after a large block in a sized Cluster, RFC 9559 placing it nowhere in particular.
+#[test]
+fn a_large_block_a_prev_size_follows_goes_out() {
+    let mut body = large_second();
+    ebml::write_uint(&mut body, id::PREV_SIZE, 300);
+    simple_block(&mut body, (2, SMALL), None);
+    let mut file = head();
+    file.extend_from_slice(id::CLUSTER);
+    ebml::write_size_fixed(&mut file, body.len() as u64, 8);
+    file.extend_from_slice(&body);
+    pulled_lens(file, &[SMALL, PAST_TOP, SMALL]);
 }

@@ -14,6 +14,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
+use profluens_core::memory::EXACT_MAX;
 use profluens_core::pipeline::Index;
 use profluens_core::pull::{Fed, Feed, RangeError};
 use profluens_core::rate;
@@ -149,6 +150,8 @@ struct Track {
     offset: u64,
     /// Its link is the one being read, a bos page behind data clears it until the next takes it.
     renewed: bool,
+    /// A packet of the track was dropped, the next one out is marked.
+    discont: bool,
 }
 
 /// What a chained link keeps of the one before for its packets to go on in the same track, the
@@ -206,6 +209,16 @@ impl Track {
             clock: None,
             offset: 0,
             renewed: true,
+            discont: false,
+        }
+    }
+
+    /// The flags of the track's next buffer, a drop before it marked once.
+    fn flags(&mut self, head: bool) -> BufferFlags {
+        let flags = if head { BufferFlags::HEADER } else { BufferFlags::empty() };
+        match std::mem::take(&mut self.discont) {
+            true => flags.union(BufferFlags::DISCONT),
+            false => flags,
         }
     }
 
@@ -232,7 +245,8 @@ impl Track {
     fn send_kept(&self, ctx: &mut Ctx, pad: SrcPad) {
         let mut from = 0;
         for &end in &self.kept_ends {
-            OggDemux::emit_exact(ctx, pad, &self.kept[from..end], Timestamp::NONE, true);
+            let head = &self.kept[from..end];
+            OggDemux::emit_exact(ctx, pad, head, Timestamp::NONE, BufferFlags::HEADER);
             from = end;
         }
     }
@@ -386,6 +400,17 @@ impl Run {
     }
 }
 
+/// What putting a packet out came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sent {
+    /// Out in a pool buffer, or dropped on a refusal.
+    Out,
+    /// Out in an exact buffer past the pool, the pass ends.
+    Exact,
+    /// No room in the pool, the packet parks.
+    Wait,
+}
+
 /// Where a seek pulled goes.
 enum Plan {
     Bisect(Bisect),
@@ -466,6 +491,8 @@ pub struct OggDemux {
     seek_base: (u64, u64),
     /// The key stream and clock of the first link.
     learnt_first: Option<(u32, GranuleClock)>,
+    /// The most an exact buffer holds, a packet past it is dropped.
+    exact_max: usize,
 }
 
 impl Default for OggDemux {
@@ -515,6 +542,7 @@ impl Default for OggDemux {
             links: None,
             seek_base: (0, 0),
             learnt_first: None,
+            exact_max: EXACT_MAX,
         }
     }
 }
@@ -823,35 +851,80 @@ impl OggDemux {
         self.publish_kept(ctx);
     }
 
-    fn emit_packet(ctx: &mut Ctx, pad: SrcPad, data: &[u8], pts: Timestamp, head: bool) -> bool {
-        let buf = match ctx.try_alloc_sized(data.len()) {
-            Ok(Some(buf)) => buf,
-            Ok(None) => return false,
-            Err(e) => {
-                let element = ctx.element();
-                ctx.post(BusMessage::Warning { element, error: Error::element_failed(element, e) });
-                return true;
+    /// Puts `data` of track `at` out on `pad`. One past the pool's sized budget goes out in an
+    /// exact buffer and ends the pass.
+    fn emit_packet(
+        &mut self,
+        ctx: &mut Ctx,
+        at: usize,
+        pad: SrcPad,
+        data: &[u8],
+        pts: Timestamp,
+        head: bool,
+    ) -> Sent {
+        match ctx.try_alloc_sized(data.len()) {
+            Ok(Some(buf)) => {
+                let flags = self.tracks[at].flags(head);
+                ctx.out(pad).push(Self::fill(buf, data, pts, flags));
+                Sent::Out
             }
-        };
-        Self::put(ctx, pad, buf, data, pts, head);
-        true
+            Ok(None) => Sent::Wait,
+            Err(_) => self.emit_unpooled(ctx, at, pad, data, pts, head),
+        }
     }
 
-    fn emit_exact(ctx: &mut Ctx, pad: SrcPad, data: &[u8], pts: Timestamp, head: bool) {
+    /// A packet past the pool's sized budget in an exact buffer, at most one a pass so each batch
+    /// out carries at most one. Core's room bounds what is out. In the group the demuxer is not
+    /// run while the next member holds `INLINE_INPUT_CAP` (8) rows. Across groups the ring holds
+    /// `queue_cap` batches (4 by default) and one staged before the group rests on room, and the
+    /// consumer's group takes up to 8 rows off it. So at most 8 in a group and 13 across one,
+    /// each up to the reader's 64 MiB packet cap, beside the packet the reader assembles. One the
+    /// heap refuses is dropped with a warning as a buffer's failure, and the track's next buffer
+    /// is marked a discontinuity.
+    fn emit_unpooled(
+        &mut self,
+        ctx: &mut Ctx,
+        at: usize,
+        pad: SrcPad,
+        data: &[u8],
+        pts: Timestamp,
+        head: bool,
+    ) -> Sent {
+        let track = &mut self.tracks[at];
+        let len = data.len();
+        let Some(buf) = (len <= self.exact_max).then(|| ctx.alloc_exact(len)).flatten() else {
+            let (element, error) = (ctx.element(), ctx.exact_refused(len));
+            ctx.post(BusMessage::Warning { element, error });
+            track.discont = true;
+            return Sent::Out;
+        };
+        log!(&*ctx, Level::Debug, "unpooled", serial = track.serial.unwrap_or(0), bytes = len);
+        ctx.out(pad).push(Self::fill(buf, data, pts, track.flags(head)));
+        Sent::Exact
+    }
+
+    /// False when the heap refused the buffer.
+    fn emit_exact(
+        ctx: &mut Ctx,
+        pad: SrcPad,
+        data: &[u8],
+        pts: Timestamp,
+        flags: BufferFlags,
+    ) -> bool {
         let Some(buf) = ctx.alloc_exact(data.len()) else {
             let (element, error) = (ctx.element(), ctx.exact_refused(data.len()));
             ctx.post(BusMessage::Warning { element, error });
-            return;
+            return false;
         };
-        Self::put(ctx, pad, buf, data, pts, head);
+        ctx.out(pad).push(Self::fill(buf, data, pts, flags));
+        true
     }
 
-    fn put(ctx: &mut Ctx, pad: SrcPad, mut buf: Buffer, data: &[u8], pts: Timestamp, head: bool) {
+    fn fill(mut buf: Buffer, data: &[u8], pts: Timestamp, flags: BufferFlags) -> Buffer {
         buf.memory.as_mut_full()[..data.len()].copy_from_slice(data);
         buf.memory.set_len(data.len());
-        buf.pts = pts;
-        buf.flags = if head { BufferFlags::HEADER } else { BufferFlags::empty() };
-        ctx.out(pad).push(buf);
+        (buf.pts, buf.flags) = (pts, flags);
+        buf
     }
 
     /// The stamp of `packet` on track `at`. A header goes out unstamped and leaves the track's
@@ -1019,14 +1092,19 @@ impl OggDemux {
         self.note_reader(ctx);
         // A parked packet precedes everything queued behind it.
         if let Some(c) = self.pending.take() {
+            let mut sent = Sent::Out;
             if let Some(pad) = self.out_pad(ctx, c.track, c.head, &c.data) {
-                if !Self::emit_packet(ctx, pad, &c.data, c.pts, c.head) {
+                sent = self.emit_packet(ctx, c.track, pad, &c.data, c.pts, c.head);
+                if sent == Sent::Wait {
                     self.pending = Some(c);
                     return false; // budget still spent
                 }
                 self.tracks[c.track].keep_head(c.head, &c.data);
             }
             self.reader.recycle(c.data);
+            if sent == Sent::Exact {
+                return false;
+            }
         }
         let mut budget = EMIT_BUDGET;
         while let Some(packet) = self.reader.next_packet() {
@@ -1045,15 +1123,17 @@ impl OggDemux {
                 continue;
             };
             self.lead_out(ctx, packet.serial, pad);
-            if !Self::emit_packet(ctx, pad, &packet.data, pts, head) {
+            let sent = self.emit_packet(ctx, at, pad, &packet.data, pts, head);
+            if sent == Sent::Wait {
                 self.pending = Some(Carry { data: packet.data, track: at, head, pts });
                 return false;
             }
             self.tracks[at].keep_head(head, &packet.data);
             self.reader.recycle(packet.data);
             budget -= 1;
-            if budget == 0 {
-                return false; // yield, the rest stays queued for the next pass
+            // yield, the rest stays queued for the next pass
+            if budget == 0 || sent == Sent::Exact {
+                return false;
             }
         }
         true
@@ -1093,8 +1173,7 @@ impl OggDemux {
     fn flush(&mut self, ctx: &mut Ctx) {
         if let Some(c) = self.pending.take() {
             if let Some(pad) = self.out_pad(ctx, c.track, c.head, &c.data) {
-                Self::emit_exact(ctx, pad, &c.data, c.pts, c.head);
-                self.tracks[c.track].keep_head(c.head, &c.data);
+                self.flush_one(ctx, c.track, pad, &c.data, c.pts, c.head);
             }
             self.reader.recycle(c.data);
         }
@@ -1109,13 +1188,29 @@ impl OggDemux {
             let pts = self.pts(at, &packet, head);
             if let Some(pad) = self.out_pad(ctx, at, head, &packet.data) {
                 self.lead_out(ctx, packet.serial, pad);
-                Self::emit_exact(ctx, pad, &packet.data, pts, head);
-                self.tracks[at].keep_head(head, &packet.data);
+                self.flush_one(ctx, at, pad, &packet.data, pts, head);
             }
             self.reader.recycle(packet.data);
         }
         self.note_reader(ctx);
         self.publish_kept(ctx);
+    }
+
+    /// A packet of track `at` out in an exact buffer at the end, the track's next marked when
+    /// the heap refused it.
+    fn flush_one(
+        &mut self,
+        ctx: &mut Ctx,
+        at: usize,
+        pad: SrcPad,
+        data: &[u8],
+        pts: Timestamp,
+        head: bool,
+    ) {
+        let track = &mut self.tracks[at];
+        let flags = track.flags(head);
+        track.discont = !Self::emit_exact(ctx, pad, data, pts, flags);
+        track.keep_head(head, data);
     }
 
     fn skips(&mut self, serial: u32, granule: u64) -> bool {
@@ -1147,7 +1242,7 @@ impl OggDemux {
             return;
         }
         if let Some(lead) = self.lead.take() {
-            Self::emit_exact(ctx, pad, &lead, Timestamp::NONE, false);
+            Self::emit_exact(ctx, pad, &lead, Timestamp::NONE, BufferFlags::empty());
             self.reader.recycle(lead);
         }
     }
@@ -1456,6 +1551,7 @@ impl Element for OggDemux {
         self.unlock();
         for t in &mut self.tracks {
             (t.stamp, t.heads, t.greet) = (Timestamp::NONE, 0, false);
+            t.discont = false;
             t.run.stop();
             t.rewind();
             if self.streams {
@@ -1818,5 +1914,63 @@ mod tests {
         r.identify(b"\x01vorbis");
         assert_eq!(r.stamp(Timestamp(7), b"x", 100, true), Timestamp(7));
         assert_eq!(r.stamp(Timestamp::NONE, b"x", 200, true), Timestamp::NONE);
+    }
+
+    /// A packet past the pool's 64 KiB budget and past what an exact buffer holds, cut to 80 KiB
+    /// here, between ones that fit either. It is dropped with a warning, the next is marked.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_packet_no_exact_buffer_holds_is_dropped_and_the_next_marked() {
+        use profluens_core::memory::PoolConfig;
+        let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
+        let audio = |len: usize, seed: u8| -> Vec<u8> {
+            (0..len).map(|index| if index == 0 { 31 << 3 } else { seed }).collect()
+        };
+        let packets = [
+            head,
+            b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+            audio(100, 1),
+            audio(96 << 10, 2),
+            audio(72 << 10, 3),
+            audio(100, 4),
+        ];
+        let mut writer = OggWriter::new(7);
+        let mut file = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let granule = if index < 2 { 0 } else { 960 * index as u64 };
+            writer.write_packet(&mut file, packet, granule).expect("write");
+            writer.flush(&mut file);
+        }
+        let demux = OggDemux { exact_max: 80 << 10, ..OggDemux::new() };
+        let mut harness = pf_harness::Harness::with_pool_config(demux, PoolConfig::heap(4096, 16));
+        let mut got = Vec::new();
+        for chunk in file.chunks(8192) {
+            let input = harness.alloc(chunk);
+            harness.push(input).expect("push");
+            while let Some(buf) = harness.pull(OggDemux::OUT) {
+                got.push((buf.memory.data().to_vec(), buf.flags));
+            }
+        }
+        got.extend(
+            harness.eos().expect("eos").iter().map(|buf| (buf.memory.data().to_vec(), buf.flags)),
+        );
+        let (head, none, discont) =
+            (BufferFlags::HEADER, BufferFlags::empty(), BufferFlags::DISCONT);
+        let want = [
+            (packets[0].clone(), head),
+            (packets[1].clone(), head),
+            (packets[2].clone(), none),
+            (packets[4].clone(), discont),
+            (packets[5].clone(), none),
+        ];
+        assert!(
+            got == want,
+            "{:?}",
+            got.iter().map(|(data, flags)| (data.len(), *flags)).collect::<Vec<_>>()
+        );
+        let warned = harness.bus_messages().into_iter().any(|message| {
+            matches!(message, BusMessage::Warning { error, .. } if error.to_string().contains("98304"))
+        });
+        assert!(warned, "the drop is told");
     }
 }

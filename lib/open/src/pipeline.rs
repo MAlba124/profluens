@@ -16,13 +16,15 @@ use pf_ps::PsDemux;
 use pf_tsdemux::TsDemux;
 use profluens_core::error::Error;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
+use profluens_core::memory::EXACT_MAX;
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::FileSrc;
 
 use crate::{Index, Kind, Opened, TrackDesc, TrackKind};
 
-/// The bytes a demuxer's buffers may hold at once. A sample past it never goes out, an intra
-/// coded 4K frame of 10 MB stalls the default 8 MB.
+/// The bytes a demuxer's buffers may hold at once. An intra coded 4K frame of 10 MB stalls the
+/// default 8 MB. A Matroska or MP4 sample past the pool's sized budget goes out in a buffer of
+/// its own, see [`demuxer_with`].
 pub const DEMUX_BYTES: u64 = 64 << 20;
 const POOL_SLOT: usize = 128 << 10;
 /// Buffers out at once. A sink holding a window of small frames read ahead, 20 ms audio for a
@@ -72,77 +74,100 @@ impl Out {
     }
 }
 
-/// `filesrc ! demuxer` for `o`, or the `baresrc` that reads a bare file itself for a decoder (see
-/// [`BareSrc::for_decoder`]), the element the tracks come out of. The demuxer starts from the
+/// `filesrc ! demuxer` for `opened`, or the `baresrc` that reads a bare file itself for a decoder
+/// (see [`BareSrc::for_decoder`]), the element the tracks come out of. The demuxer starts from the
 /// head, the Cues, the idx1 index, the MP4 tables and the duration the open read, so it reads
 /// and folds none of them, a Matroska one parses no head. A `held` Matroska demuxer reads nothing
 /// until the seek that follows its start.
 pub fn demuxer(
-    p: &mut Pipeline,
+    pipeline: &mut Pipeline,
     file: File,
     path: &Path,
-    o: &Opened,
+    opened: &Opened,
     held: bool,
 ) -> Result<ElementId, BuildError> {
-    let (demux, input) = match (o.kind, &o.index) {
-        (k, Index::Bare(h)) if k.is_elementary() => {
-            return Ok(p.add(BareSrc::new(file, (**h).clone(), o.len).for_decoder()));
+    demuxer_with(pipeline, file, path, opened, held, EXACT_MAX)
+}
+
+/// [`demuxer`] whose Matroska or MP4 demuxer puts a sample past the pool's sized budget in a
+/// buffer of its own of at most `exact_max` bytes, [`EXACT_MAX`] at most. One past it is dropped
+/// with a warning and its track's next buffer marked a discontinuity.
+pub fn demuxer_with(
+    pipeline: &mut Pipeline,
+    file: File,
+    path: &Path,
+    opened: &Opened,
+    held: bool,
+    exact_max: usize,
+) -> Result<ElementId, BuildError> {
+    let (demux, input) = match (opened.kind, &opened.index) {
+        (kind, Index::Bare(head)) if kind.is_elementary() => {
+            return Ok(pipeline.add(BareSrc::new(file, (**head).clone(), opened.len).for_decoder()));
         }
         (Kind::Mkv, index) => {
-            let d = match index {
+            let built = match index {
                 Index::Mkv(parsed) => MkvDemux::with_parsed(Arc::clone(parsed)),
-                _ => MkvDemux::with_shared_head(Arc::clone(&o.head)),
+                _ => MkvDemux::with_shared_head(Arc::clone(&opened.head)),
             };
             // tags and chapters come from the open, attachments have no user
-            let mut d = d.without_extras().with_len(o.len);
+            let mut built = built.without_extras().with_len(opened.len).exact_max(exact_max);
             if held {
-                d = d.with_held_start();
+                built = built.with_held_start();
             }
-            (p.add(d), MkvDemux::IN)
+            (pipeline.add(built), MkvDemux::IN)
         }
         (Kind::Mp4, Index::Mp4(tables)) => {
-            (p.add(Mp4Demux::resolved(Mp4Reader::shared(Arc::clone(tables)))), Mp4Demux::IN)
+            let built =
+                Mp4Demux::resolved(Mp4Reader::shared(Arc::clone(tables))).exact_max(exact_max);
+            (pipeline.add(built), Mp4Demux::IN)
         }
         (Kind::Mp4, _) => {
-            let limits = Limits { file_len: Some(o.len), ..Limits::default() };
-            (p.add(Mp4Demux::new(o.head.to_vec()).limits(limits)), Mp4Demux::IN)
+            let limits = Limits { file_len: Some(opened.len), ..Limits::default() };
+            let built = Mp4Demux::new(opened.head.to_vec()).limits(limits).exact_max(exact_max);
+            (pipeline.add(built), Mp4Demux::IN)
         }
         (Kind::Avi, index) => {
-            let mut d = AviDemux::new(o.head.to_vec()).with_len(Some(o.len));
+            let mut built = AviDemux::new(opened.head.to_vec()).with_len(Some(opened.len));
             if let Index::Avi(ix) = index {
-                d = d.with_index(Arc::clone(ix));
+                built = built.with_index(Arc::clone(ix));
             }
             // the VOL the open read past the header, the demuxer sends it ahead of each start. A
             // head without one leaves the demuxer what it finds itself
-            let vols = o.tracks.iter().filter(|t| t.family == "mpeg4/asp");
-            for (t, vol) in vols.filter_map(|t| Some((t, pf_avi::vol_prefix(o.codec_head(t))?))) {
-                d = d.with_codec_head(t.stream as usize, vol.to_vec());
+            let vols = opened.tracks.iter().filter(|track| track.family == "mpeg4/asp");
+            for (track, vol) in vols
+                .filter_map(|track| Some((track, pf_avi::vol_prefix(opened.codec_head(track))?)))
+            {
+                built = built.with_codec_head(track.stream as usize, vol.to_vec());
             }
-            (p.add(d), AviDemux::IN)
+            (pipeline.add(built), AviDemux::IN)
         }
         (Kind::Ogg, _) => {
-            let mut d = OggDemux::with_len(Some(o.len)).with_head(o.head.to_vec());
-            if o.duration_ns > 0 {
-                d = d.with_duration(o.duration_ns);
+            let mut built = OggDemux::with_len(Some(opened.len)).with_head(opened.head.to_vec());
+            if opened.duration_ns > 0 {
+                built = built.with_duration(opened.duration_ns);
             }
-            (p.add(d), OggDemux::IN)
+            (pipeline.add(built), OggDemux::IN)
         }
-        (Kind::Flv, _) => (p.add(FlvDemux::new(o.head.to_vec()).with_len(o.len)), FlvDemux::IN),
+        (Kind::Flv, _) => {
+            (pipeline.add(FlvDemux::new(opened.head.to_vec()).with_len(opened.len)), FlvDemux::IN)
+        }
         (Kind::Ts, _) => {
-            let d = TsDemux::new(o.head.to_vec()).with_len(o.len).with_duration(o.duration_ns);
-            (p.add(d), TsDemux::IN)
+            let built = TsDemux::new(opened.head.to_vec())
+                .with_len(opened.len)
+                .with_duration(opened.duration_ns);
+            (pipeline.add(built), TsDemux::IN)
         }
         (Kind::Ps, _) => {
-            let d = PsDemux::new(o.head.to_vec());
-            let d = match o.duration_ns {
-                0 => d.with_len(Some(o.len)),
-                ns => d.with_duration(o.len, ns),
+            let built = PsDemux::new(opened.head.to_vec());
+            let built = match opened.duration_ns {
+                0 => built.with_len(Some(opened.len)),
+                ns => built.with_duration(opened.len, ns),
             };
-            (p.add(d), PsDemux::IN)
+            (pipeline.add(built), PsDemux::IN)
         }
-        (k, _) => return Err(BuildError::Unsupported(k)),
+        (kind, _) => return Err(BuildError::Unsupported(kind)),
     };
-    link(p, file, path, demux, input)?;
+    link(pipeline, file, path, demux, input)?;
     Ok(demux)
 }
 

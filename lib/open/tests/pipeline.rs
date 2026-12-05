@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use pf_libav::LibavAudioDec;
 use pf_libflac::{FlacDec, FlacEncoder, SampleFormat};
-use pf_open::pipeline::{BuildError, DEMUX_BYTES, Out, demuxer, route};
+use pf_mkv::{MatroskaWriter, TrackConfig};
+use pf_mp4::writer::{self, Entry, Table, TrackMoov};
+use pf_open::pipeline::{BuildError, DEMUX_BYTES, Out, demuxer, demuxer_with, route};
 use pf_open::{Caps, Kind, OpenAt, Opened, TrackKind, Want};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
@@ -30,6 +32,7 @@ use profluens_core::event::Event;
 use profluens_core::fetch::drive_file_log;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
+use profluens_core::memory::{EXACT_MAX, SIZED_TOP};
 use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan, Seekable};
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
@@ -347,6 +350,105 @@ fn an_mp4_sheds_its_head_and_plays_from_its_tables() {
         std::fs::write(&path, &bytes).unwrap();
         sheds(&path);
         std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// An `avcC` of one SPS and one PPS, 128x96 Baseline.
+const AVCC: [u8; 39] = [
+    0x01, 0x42, 0xC0, 0x0A, 0xFF, 0xE1, 0x00, 0x17, 0x67, 0x42, 0xC0, 0x0A, 0xD9, 0x02, 0x0D, 0xB0,
+    0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x1E, 0x0F, 0x12, 0x26, 0x48, 0x01,
+    0x00, 0x05, 0x68, 0xCB, 0x83, 0xCB, 0x20,
+];
+/// Twelve pictures, the sixth a little past the pool's sized top, the most a pooled buffer
+/// holds.
+const PICTURES: [u32; 12] = {
+    let mut sizes = [300; 12];
+    sizes[5] = SIZED_TOP as u32 + 4096;
+    sizes
+};
+const FRAME_TICKS: i64 = 90_000 / 25;
+
+/// Picture `number` of `size` bytes, one NAL unit, an IDR every ten.
+fn picture(number: usize, size: u32) -> Vec<u8> {
+    let byte = |at: u32| 1 + ((number as u32 * 7 + at) % 251) as u8;
+    let mut frame: Vec<u8> = (0..size).map(byte).collect();
+    frame[..4].copy_from_slice(&(size - 4).to_be_bytes());
+    frame[4] = if number.is_multiple_of(10) { 0x65 } else { 0x41 };
+    frame
+}
+
+/// [`PICTURES`] as an MP4.
+fn pictures_mp4() -> Vec<u8> {
+    let head = writer::video_head(1, Entry::Avc(AVCC.to_vec()), 128, 96);
+    let mut table = Table::new(1).unwrap();
+    let mut file = Vec::new();
+    writer::ftyp(&mut file, false);
+    let patch = writer::mdat_head(&mut file);
+    for (number, &size) in PICTURES.iter().enumerate() {
+        let pts = number as i64 * FRAME_TICKS;
+        let sync = number.is_multiple_of(10);
+        let row = writer::Sample { size, pts, hint: FRAME_TICKS as u32, sync };
+        table.push(1, row, Some(file.len() as u64)).unwrap();
+        file.extend_from_slice(&picture(number, size));
+    }
+    let mdat_len = file.len() as u64 - (patch as u64 - 8);
+    file[patch..patch + 8].copy_from_slice(&mdat_len.to_be_bytes());
+    let mut dts = vec![0i64; table.len()];
+    let (handler, timescale) = (head.handler, head.timescale);
+    writer::decode_times(handler, timescale, &table.pts, &table.hints, None, None, &mut dts);
+    let (edit, media_duration) = writer::progressive_edit(&head, &table, &dts, 0, 0);
+    let track = TrackMoov { head: &head, edit, table: Some(&table), dts: &dts, media_duration };
+    writer::moov(&mut file, &[track], false);
+    file
+}
+
+/// [`PICTURES`] as Matroska.
+fn pictures_mkv() -> Vec<u8> {
+    let video = TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 128, 96);
+    let mut writer = MatroskaWriter::new(vec![video]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).unwrap();
+    for (number, &size) in PICTURES.iter().enumerate() {
+        let frame = picture(number, size);
+        let (pts, key) = (number as u64 * 40_000_000, number.is_multiple_of(10));
+        writer.write_frame(&mut file, 1, pts, &frame, key).unwrap();
+    }
+    writer.finalize(&mut file);
+    file
+}
+
+/// The buffers the one track of the open `opened` of `path` sends through [`demuxer_with`].
+fn counted_within(path: &Path, opened: &Opened, exact_max: usize) -> u64 {
+    let mut pipeline = pf_reactor::pipeline();
+    let file = File::open(path).unwrap();
+    let demux = demuxer_with(&mut pipeline, file, path, opened, false, exact_max).unwrap();
+    pipeline.preroll().unwrap();
+    let out = route(&pipeline, demux, opened, &opened.tracks[0]).unwrap();
+    let pad = out.pad(&mut pipeline, demux).unwrap();
+    let count = Arc::new(AtomicU64::new(0));
+    let sink = pipeline.add(Count(Arc::clone(&count)));
+    pipeline.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+    pipeline.run().unwrap();
+    count.load(Ordering::Relaxed)
+}
+
+/// The ceiling given reaches the Matroska and MP4 demuxer built. A picture past the pool's sized
+/// top and past the ceiling is dropped, the rest go out.
+#[test]
+fn the_exact_ceiling_given_reaches_the_demuxer() {
+    for (kind, bytes) in [(Kind::Mp4, pictures_mp4()), (Kind::Mkv, pictures_mkv())] {
+        let name = format!("pf_open_{}_past_top_{kind:?}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        drop(bytes);
+        let opened = opened_at(&path);
+        assert_eq!(opened.kind, kind);
+        let whole = counted_within(&path, &opened, EXACT_MAX);
+        let capped = counted_within(&path, &opened, 1 << 20);
+        std::fs::remove_file(&path).unwrap();
+        assert!(whole >= PICTURES.len() as u64, "{kind:?}, {whole} out");
+        assert_eq!(capped + 1, whole, "{kind:?}, the large picture alone dropped");
     }
 }
 

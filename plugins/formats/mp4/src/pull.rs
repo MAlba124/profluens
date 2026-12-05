@@ -33,6 +33,8 @@ pub(crate) enum State {
     Ready(Memory, bool),
     Empty,
     Dropped,
+    /// Past what an exact buffer holds, its track's next sample is marked a discontinuity.
+    Refused,
 }
 
 pub(crate) struct Planned {
@@ -132,9 +134,10 @@ impl Plan {
         self.items.drain(from..).map(|planned| planned.index)
     }
 
+    /// The range not asked is refused, its samples dropped.
     pub(crate) fn drop_range(&mut self) {
         for p in self.items.iter_mut().rev().take_while(|p| p.tag == self.next_tag) {
-            p.state = State::Dropped;
+            p.state = State::Refused;
         }
         self.next_tag += 1;
     }

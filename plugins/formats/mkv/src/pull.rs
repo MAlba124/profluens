@@ -401,6 +401,8 @@ pub(crate) enum State {
     },
     Ready(Memory, bool),
     Dropped,
+    /// Past what an exact buffer holds, its track's next frame is marked a discontinuity.
+    Refused,
 }
 
 pub(crate) struct Planned {

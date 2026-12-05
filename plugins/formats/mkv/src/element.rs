@@ -13,7 +13,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, FixedFormat, OfferDesc, 
 use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::memory::{Memory, RESERVE_FLOOR, SIZED_TOP};
+use profluens_core::memory::{EXACT_MAX, Memory, RESERVE_FLOOR, SIZED_TOP};
 use profluens_core::pipeline::{Caption, Index, IndexEntry};
 use profluens_core::pull::Ask;
 use profluens_core::rate;
@@ -732,6 +732,8 @@ struct PadTrack {
     gap: Option<u64>,
     /// A caption without a duration, waiting for its track's next block to end it.
     cue: Option<Out>,
+    /// A frame of the track was dropped, the next one out is marked a discontinuity.
+    discont: bool,
 }
 
 impl PadTrack {
@@ -1130,6 +1132,10 @@ pub struct MkvDemux {
     /// the restart's time, where a track with nothing read yet is taken to stand.
     read_to: u64,
     restart_ns: u64,
+    /// The most a frame past the pool's sized budget takes in an exact buffer.
+    exact_max: usize,
+    /// An exact buffer went out this pass, which then ends.
+    exact_out: bool,
 }
 
 /// A pulled start that a seek follows reads nothing until that seek, the bytes at the head of
@@ -1184,7 +1190,42 @@ fn taken(pads: &[PadTrack], number: u64) -> bool {
 enum Pooled {
     Buffer(Buffer),
     Starved,
+    /// Past the pool's sized budget.
+    Over,
+}
+
+/// How a frame's bytes went out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// In a pooled buffer, or there were none.
+    Out,
+    /// The pool is short, the bytes wait.
+    Wait,
+    /// Past the pool's sized budget, in an exact buffer. The pass ends.
+    Exact,
+    /// Past what an exact buffer holds, dropped with a warning.
+    Dropped,
+}
+
+/// Why the walk has no buffer for a read.
+enum NoBuf {
+    Starved,
+    /// Past the pool's sized budget and what an exact buffer holds, told as a buffer's failure.
     Refused,
+}
+
+/// An exact buffer of `len` bytes for one past the pool's sized budget. None past `exact_max` or
+/// when the heap refuses it, told as a buffer's failure.
+fn exact_for(ctx: &mut Ctx, len: usize, exact_max: usize) -> Option<Buffer> {
+    let buf = (len <= exact_max).then(|| ctx.alloc_exact(len)).flatten();
+    match buf.is_some() {
+        true => log!(&*ctx, Level::Debug, "unpooled", bytes = len),
+        false => {
+            let (element, error) = (ctx.element(), ctx.exact_refused(len));
+            ctx.post(BusMessage::Warning { element, error });
+        }
+    }
+    buf
 }
 
 struct Carry {
@@ -1305,6 +1346,8 @@ impl MkvDemux {
             key_backs: 0,
             read_to: 0,
             restart_ns: 0,
+            exact_max: EXACT_MAX,
+            exact_out: false,
         }
     }
 
@@ -1443,6 +1486,14 @@ impl MkvDemux {
     /// earlier one. [`MkvDemux::extras`] then settles empty at preroll.
     pub fn without_extras(mut self) -> Self {
         self.extras = false;
+        self
+    }
+
+    /// The most a frame past the pool's sized budget takes in a buffer of its own, [`EXACT_MAX`]
+    /// and no more. One past it is dropped with a warning and the track's next buffer is marked a
+    /// discontinuity.
+    pub fn exact_max(mut self, bytes: usize) -> Self {
+        self.exact_max = bytes.min(EXACT_MAX);
         self
     }
 
@@ -1725,21 +1776,32 @@ impl MkvDemux {
         (head, reframer, None)
     }
 
-    /// One right-sized buffer within the pool's byte budget. `off` unchanged means the budget is
-    /// spent.
-    fn emit_bounded(ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], off: usize, side: &[u8]) -> usize {
+    /// One right-sized buffer within the pool's byte budget, one past its sized budget an exact
+    /// buffer of at most `exact_max`.
+    fn emit_bounded(
+        ctx: &mut Ctx,
+        stamp: Stamp,
+        (bytes, off, side): (&[u8], usize, &[u8]),
+        exact_max: usize,
+    ) -> Sent {
         let rest = &bytes[off..];
         if rest.is_empty() {
-            return bytes.len();
+            return Sent::Out;
         }
-        let mut buf = match Self::pooled(ctx, rest.len()) {
-            Pooled::Buffer(buf) => buf,
-            Pooled::Starved => return Self::starved(ctx, rest.len(), off),
-            Pooled::Refused => return bytes.len(),
+        let (mut buf, sent) = match Self::pooled(ctx, rest.len()) {
+            Pooled::Buffer(buf) => (buf, Sent::Out),
+            Pooled::Starved => {
+                Self::starved(ctx, rest.len(), off);
+                return Sent::Wait;
+            }
+            Pooled::Over => match exact_for(ctx, rest.len(), exact_max) {
+                Some(buf) => (buf, Sent::Exact),
+                None => return Sent::Dropped,
+            },
         };
         buf.memory.as_mut_full()[..rest.len()].copy_from_slice(rest);
         Self::push_stamped(ctx, buf, stamp, rest.len(), side);
-        bytes.len()
+        sent
     }
 
     fn pooled(ctx: &mut Ctx, len: usize) -> Pooled {
@@ -1750,11 +1812,22 @@ impl MkvDemux {
                 _ => Pooled::Starved,
             },
             Ok(None) => Pooled::Starved,
-            Err(too_large) => {
-                let element = ctx.element();
-                let error = Error::element_failed(element, too_large);
-                ctx.post(BusMessage::Warning { element, error });
-                Pooled::Refused
+            Err(_) => Pooled::Over,
+        }
+    }
+
+    /// Nothing waits and the pass goes on.
+    fn free(&self) -> bool {
+        self.pending.is_empty() && !self.exact_out
+    }
+
+    /// Bytes of `pad` were dropped, its next buffer is marked a discontinuity.
+    fn mark_next(&mut self, pad: SrcPad) {
+        match self.pending.iter_mut().find(|carry| carry.stamp.pad == pad) {
+            Some(next) => next.stamp.flags |= BufferFlags::DISCONT,
+            None => {
+                let track = self.pad_tracks.iter_mut().find(|pt| pt.linked && pt.pad == pad);
+                track.into_iter().for_each(|pt| pt.discont = true);
             }
         }
     }
@@ -1770,31 +1843,41 @@ impl MkvDemux {
         ctx.out(stamp.pad).push(buf);
     }
 
-    fn emit_exact(ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], side: &[u8]) {
+    /// False when the heap refused the buffer.
+    fn emit_exact(ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], side: &[u8]) -> bool {
         if bytes.is_empty() {
-            return;
+            return true;
         }
         let Some(mut buf) = ctx.alloc_exact(bytes.len()) else {
             let (element, error) = (ctx.element(), ctx.exact_refused(bytes.len()));
             ctx.post(BusMessage::Warning { element, error });
-            return;
+            return false;
         };
         buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
         Self::push_stamped(ctx, buf, stamp, bytes.len(), side);
+        true
     }
 
     fn send(&mut self, ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], how: Emit, side: &[u8]) {
         if how == Emit::Exact {
-            return Self::emit_exact(ctx, stamp, bytes, side);
+            if !Self::emit_exact(ctx, stamp, bytes, side) {
+                self.mark_next(stamp.pad);
+            }
+            return;
         }
         // Nothing overtakes a parked blob, or a pad's bytes would leave out of order.
-        let off = match self.pending.is_empty() {
-            true => Self::emit_bounded(ctx, stamp, bytes, 0, side),
-            false => 0,
+        let sent = match self.free() {
+            true => Self::emit_bounded(ctx, stamp, (bytes, 0, side), self.exact_max),
+            false => Sent::Wait,
         };
-        if off < bytes.len() {
-            let parked = own_remainder(&mut self.park_free, &bytes[off..]);
-            self.park(stamp, parked, side);
+        match sent {
+            Sent::Out => {}
+            Sent::Wait => {
+                let parked = own_remainder(&mut self.park_free, bytes);
+                self.park(stamp, parked, side);
+            }
+            Sent::Exact => self.exact_out = true,
+            Sent::Dropped => self.mark_next(stamp.pad),
         }
     }
 
@@ -1802,20 +1885,28 @@ impl MkvDemux {
         if block.is_empty() {
             return;
         }
-        if self.pending.is_empty() {
-            match Self::pooled(ctx, block.len()) {
-                Pooled::Buffer(mut buf) => {
-                    let annex_b = &mut buf.memory.as_mut_full()[..block.len()];
-                    annex_b.copy_from_slice(block);
-                    codec::start_codes_in_place(annex_b);
-                    return Self::push_stamped(ctx, buf, stamp, block.len(), side);
-                }
+        if self.free() {
+            let (mut buf, exact) = match Self::pooled(ctx, block.len()) {
+                Pooled::Buffer(buf) => (buf, false),
                 Pooled::Starved => {
                     Self::starved(ctx, block.len(), 0);
+                    return self.park_rewritten(stamp, block, side);
                 }
-                Pooled::Refused => return,
-            }
+                Pooled::Over => match exact_for(ctx, block.len(), self.exact_max) {
+                    Some(buf) => (buf, true),
+                    None => return self.mark_next(stamp.pad),
+                },
+            };
+            let annex_b = &mut buf.memory.as_mut_full()[..block.len()];
+            annex_b.copy_from_slice(block);
+            codec::start_codes_in_place(annex_b);
+            self.exact_out |= exact;
+            return Self::push_stamped(ctx, buf, stamp, block.len(), side);
         }
+        self.park_rewritten(stamp, block, side);
+    }
+
+    fn park_rewritten(&mut self, stamp: Stamp, block: &[u8], side: &[u8]) {
         let mut parked = own_remainder(&mut self.park_free, block);
         codec::start_codes_in_place(&mut parked);
         self.park(stamp, parked, side);
@@ -1830,7 +1921,7 @@ impl MkvDemux {
         if view.is_empty() {
             return;
         }
-        if how == Emit::Exact || self.pending.is_empty() {
+        if how == Emit::Exact || self.free() {
             return Self::emit_view(ctx, stamp, view);
         }
         let bytes = own_remainder(&mut self.park_free, &[]);
@@ -1872,6 +1963,7 @@ impl MkvDemux {
         off
     }
 
+    /// False while the front waits on the pool or once an exact buffer ended the pass.
     fn drain_pending(&mut self, ctx: &mut Ctx) -> bool {
         while let Some(mut c) = self.pending.pop_front() {
             if let Some(view) = c.view.take() {
@@ -1880,14 +1972,19 @@ impl MkvDemux {
                 continue;
             }
             let (payload, side) = c.payload();
-            let (off, len) =
-                (Self::emit_bounded(ctx, c.stamp, payload, c.off, side), payload.len());
-            c.off = off;
-            if c.off < len {
-                self.pending.push_front(c);
-                return false;
+            match Self::emit_bounded(ctx, c.stamp, (payload, c.off, side), self.exact_max) {
+                Sent::Out => {}
+                Sent::Wait => {
+                    self.pending.push_front(c);
+                    return false;
+                }
+                Sent::Exact => self.exact_out = true,
+                Sent::Dropped => self.mark_next(c.stamp.pad),
             }
             recycle_park(&mut self.park_free, c.bytes);
+            if self.exact_out {
+                return false;
+            }
         }
         true
     }
@@ -1925,7 +2022,9 @@ impl MkvDemux {
         };
         let (payload, side) = c.payload();
         log!(&*ctx, Level::Debug, "unpooled", bytes = n, held = plan.held, budget = budget);
-        Self::emit_exact(ctx, c.stamp, &payload[c.off..], side);
+        if !Self::emit_exact(ctx, c.stamp, &payload[c.off..], side) {
+            self.mark_next(c.stamp.pad);
+        }
         recycle_park(&mut self.park_free, c.bytes);
         true
     }
@@ -1974,8 +2073,16 @@ impl MkvDemux {
         }
         loop {
             let p = self.pull.plan.pop_ready()?;
-            let State::Ready(view, whole) = p.state else {
-                continue;
+            let (view, whole) = match p.state {
+                State::Ready(view, whole) => (view, whole),
+                State::Refused => {
+                    let of = |pt: &&mut PadTrack| pt.linked && pt.track_number == p.track;
+                    if let Some(pt) = self.pad_tracks.iter_mut().find(of) {
+                        pt.discont = true;
+                    }
+                    continue;
+                }
+                State::Waiting { .. } | State::Dropped => continue,
             };
             let t35 = p.t35.map_or(Bytes::Owned(empty()), |v| Bytes::View(v, false));
             let (track_number, pts_ns, duration_ns, keyframe, discard_ns) =
@@ -2262,7 +2369,10 @@ impl MkvDemux {
                     _ => Some((pts_ns, 1)),
                 };
                 // An untagged buffer reads as unknown, which a muxer takes for a keyframe.
-                let flags = if keyframe { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
+                let mut flags = if keyframe { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
+                if std::mem::take(&mut self.pad_tracks[idx].discont) {
+                    flags |= BufferFlags::DISCONT;
+                }
                 let pad = self.pad_tracks[idx].pad;
                 let stamp = Stamp { pad, pts_ns, duration_ns, flags };
                 if in_pool {
@@ -2351,8 +2461,10 @@ impl MkvDemux {
         *self.pad_tracks[idx].head() = head;
     }
 
+    /// False while something waits on the pool or once an exact buffer ended the pass.
     fn drain(&mut self, ctx: &mut Ctx) -> bool {
         self.warn_undecoded(ctx);
+        self.exact_out = false;
         if !self.drain_pending(ctx) {
             return false;
         }
@@ -2368,6 +2480,10 @@ impl MkvDemux {
                 }
                 if Some(track) == self.key_track && pts != PTS_NONE {
                     self.key_out(ctx, pulled, pts);
+                }
+                if self.exact_out {
+                    self.warn_undecoded(ctx);
+                    return false;
                 }
             }
             let judged = self.judged(ctx, pulled);
@@ -2518,7 +2634,9 @@ impl MkvDemux {
                 Some(view) => Self::emit_view(ctx, c.stamp, view),
                 None => {
                     let (payload, side) = c.payload();
-                    Self::emit_exact(ctx, c.stamp, &payload[c.off..], side)
+                    if !Self::emit_exact(ctx, c.stamp, &payload[c.off..], side) {
+                        self.mark_next(c.stamp.pad);
+                    }
                 }
             }
             recycle_park(&mut self.park_free, c.bytes);
@@ -2894,7 +3012,8 @@ impl MkvDemux {
         let mut left = usize::MAX;
         loop {
             if !self.drain(ctx) {
-                if self.unpark(ctx) || self.make_room(ctx) {
+                // a pass an exact buffer ended puts out no more
+                if !self.exact_out && (self.unpark(ctx) || self.make_room(ctx)) {
                     continue;
                 }
                 self.reserve_when_held(ctx);
@@ -3007,7 +3126,12 @@ impl MkvDemux {
         let most = (pull.caps.1 / 2).max(1) as usize;
         while ctx.asks_left(Self::IN) > 0 && c.held() < most {
             let Some((offset, len)) = c.want() else { break };
-            let Ok(Some(buf)) = ctx.try_alloc_sized(len as usize) else {
+            // a caption past the pool's sized budget is read into a buffer of its own
+            let buf = match ctx.try_alloc_sized(len as usize) {
+                Ok(buf) => buf,
+                Err(_) => exact_for(ctx, len as usize, EXACT_MAX),
+            };
+            let Some(buf) = buf else {
                 c.unasked();
                 return false;
             };
@@ -3199,21 +3323,35 @@ impl MkvDemux {
                         }
                         Room::Over => {}
                     }
-                    let bufs = walk_buf(ctx, at > offset, len)
-                        .and_then(|f| Ok((f, walk_buf(ctx, rest > 0, rest)?)));
+                    let max = self.exact_max;
+                    let bufs = walk_buf(ctx, at > offset, len, max)
+                        .and_then(|f| Ok((f, walk_buf(ctx, rest > 0, rest, max)?)));
                     let (frame, read) = match bufs {
                         Ok(bufs) => bufs,
-                        Err(None) => {
+                        Err(NoBuf::Starved) => {
                             pull.stash = Some(step);
                             if grow_pool(ctx).is_none() {
                                 return Ok(false);
                             }
                             continue;
                         }
-                        Err(Some(e)) => {
-                            refused(ctx, e);
+                        // in the plan, so the track's next frame out is marked
+                        Err(NoBuf::Refused) => {
                             pull.win = None;
                             pull.plan.leave_window();
+                            let tag = pull.plan.next_tag;
+                            pull.plan.next_tag += 1;
+                            pull.plan.items.push_back(Planned {
+                                track,
+                                pts_ns,
+                                duration_ns: None,
+                                keyframe,
+                                tag,
+                                last_of: 0,
+                                state: State::Refused,
+                                t35: None,
+                                discard_ns: 0,
+                            });
                             pull.walk.pos = to;
                             continue;
                         }
@@ -3299,14 +3437,21 @@ impl MkvDemux {
                             }
                             continue;
                         }
-                        Some(Err(e)) => {
-                            refused(ctx, e);
-                            match whole {
-                                Some(to) => pull.walk.pos = to,
-                                None => return Ok(false),
+                        // a laced block or a BlockGroup past the pool's sized budget is read whole
+                        // into a buffer of its own
+                        Some(Err(e)) => match whole {
+                            Some(to) => match exact_for(ctx, len as usize, self.exact_max) {
+                                Some(buf) => buf,
+                                None => {
+                                    pull.walk.pos = to;
+                                    continue;
+                                }
+                            },
+                            None => {
+                                refused(ctx, e);
+                                return Ok(false);
                             }
-                            continue;
-                        }
+                        },
                     };
                     let tag = pull.plan.next_tag;
                     if ctx.ask(Self::IN, Ask { offset, len, tag, buf }).is_err() {
@@ -3326,19 +3471,21 @@ impl MkvDemux {
     }
 }
 
-/// A pool buffer of `len` for the walk when `want`. `Err(None)` when the pool is out.
+/// A pool buffer of `len` for the walk when `want`, one past the pool's sized budget an exact
+/// buffer of at most `exact_max`.
 fn walk_buf(
     ctx: &mut Ctx,
     want: bool,
     len: u32,
-) -> Result<Option<Buffer>, Option<profluens_core::memory::TooLarge>> {
+    exact_max: usize,
+) -> Result<Option<Buffer>, NoBuf> {
     if !want {
         return Ok(None);
     }
     match ctx.try_alloc_sized(len as usize) {
         Ok(Some(buf)) => Ok(Some(buf)),
-        Ok(None) => Err(None),
-        Err(e) => Err(Some(e)),
+        Ok(None) => Err(NoBuf::Starved),
+        Err(_) => exact_for(ctx, len as usize, exact_max).map(Some).ok_or(NoBuf::Refused),
     }
 }
 
@@ -3546,6 +3693,7 @@ impl Element for MkvDemux {
                 gate: Gate::Open,
                 held: Vec::new(),
                 cue: None,
+                discont: false,
             });
         }
         self.index_head(ctx);
@@ -3583,6 +3731,7 @@ impl Element for MkvDemux {
         for pt in &mut self.pad_tracks {
             (pt.started, pt.gate, pt.last, pt.read_to, pt.over) =
                 (false, Gate::Open, None, None, false);
+            pt.discont = false;
             pt.held.clear();
             let pad = ctx.stream_pad(pt.stream);
             (pt.pad, pt.linked) =

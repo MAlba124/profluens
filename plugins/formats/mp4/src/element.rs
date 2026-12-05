@@ -14,7 +14,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
 use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::memory::Memory;
+use profluens_core::memory::{EXACT_MAX, Memory};
 use profluens_core::pull::Ask;
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
@@ -150,6 +150,8 @@ struct PadTrack {
     /// Its units leave as stored, wired as in remux mode, as `h264/avcc` or `h265/hvcc`. Read
     /// off the pad's consumers each time the pad starts.
     stored: bool,
+    /// A sample of the track was dropped, the next one out is marked a discontinuity.
+    discont: bool,
 }
 
 /// A sample entry of length prefixed NAL units led by an `avcC` or `hvcC` record.
@@ -216,6 +218,110 @@ enum CarryPayload {
     Slice(Memory),
 }
 
+/// How bytes copied out went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// In a pooled buffer, or there were none.
+    Out,
+    /// The pool is short, the bytes wait.
+    Wait,
+    /// Past the pool's sized budget, in an exact buffer. The pass ends.
+    Exact,
+    /// Past what an exact buffer holds, dropped with a warning.
+    Dropped,
+}
+
+/// Bytes to put out, kept as they are when they wait.
+enum Bytes<'a> {
+    Lent(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl Bytes<'_> {
+    fn data(&self) -> &[u8] {
+        match self {
+            Bytes::Lent(data) => data,
+            Bytes::Owned(data) => data,
+        }
+    }
+
+    fn owned(self) -> Vec<u8> {
+        match self {
+            Bytes::Lent(data) => own_remainder(data, 0),
+            Bytes::Owned(data) => data,
+        }
+    }
+}
+
+/// What the samples of a pass go out through, the bytes parked on a short pool and whether an
+/// exact buffer ended the pass.
+struct Outbox<'a> {
+    pending: &'a mut std::collections::VecDeque<Carry>,
+    ended: &'a mut bool,
+    exact_max: usize,
+}
+
+impl Outbox<'_> {
+    /// Nothing waits and the pass goes on.
+    fn free(&self) -> bool {
+        self.pending.is_empty() && !*self.ended
+    }
+
+    /// `bytes` out on `pad`, parked while anything waits before them or the pass ended. One past
+    /// the pool's sized budget goes out in an exact buffer and ends the pass.
+    fn send(
+        &mut self,
+        ctx: &mut Ctx,
+        (pad, stamps, flags): (SrcPad, (Option<u64>, Option<u64>), BufferFlags),
+        bytes: Bytes<'_>,
+    ) -> Sent {
+        let sent = match self.free() {
+            true => {
+                Mp4Demux::emit_bounded(ctx, pad, stamps, flags, bytes.data(), 0, self.exact_max)
+            }
+            false => Sent::Wait,
+        };
+        match sent {
+            Sent::Wait => {
+                let (pts_ns, dur_ns, payload) = (stamps.0, stamps.1, bytes.owned());
+                let payload = CarryPayload::Owned(payload);
+                self.pending.push_back(Carry { pad, pts_ns, dur_ns, flags, payload, off: 0 });
+            }
+            Sent::Exact => *self.ended = true,
+            Sent::Out | Sent::Dropped => {}
+        }
+        sent
+    }
+
+    fn send_slice(
+        &mut self,
+        ctx: &mut Ctx,
+        (pad, pts_ns, flags): (SrcPad, Option<u64>, BufferFlags),
+        mem: Memory,
+        (format, how): (FormatId, Emit),
+    ) {
+        if how == Emit::Exact || self.free() {
+            return Mp4Demux::emit_slice(ctx, pad, pts_ns, flags, mem, format);
+        }
+        let payload = CarryPayload::Slice(mem);
+        self.pending.push_back(Carry { pad, pts_ns, dur_ns: None, flags, payload, off: 0 });
+    }
+}
+
+/// An exact buffer of `len` bytes for one past the pool's sized budget. None past `exact_max` or
+/// when the heap refuses it, told as a buffer's failure.
+fn exact_for(ctx: &mut Ctx, len: usize, exact_max: usize) -> Option<Buffer> {
+    let buf = (len <= exact_max).then(|| ctx.alloc_exact(len)).flatten();
+    match buf.is_some() {
+        true => log!(&*ctx, Level::Debug, "unpooled", bytes = len),
+        false => {
+            let (element, error) = (ctx.element(), ctx.exact_refused(len));
+            ctx.post(BusMessage::Warning { element, error });
+        }
+    }
+    buf
+}
+
 /// The most buffers the pool grows to for a track starving behind another in a far-apart file.
 const GROWN_SLOTS: u64 = 1024;
 
@@ -247,6 +353,10 @@ pub struct Mp4Demux {
     teller: rate::Teller,
     /// Samples dropped as malformed since start.
     dropped: u64,
+    /// The most a sample past the pool's sized budget takes in an exact buffer.
+    exact_max: usize,
+    /// An exact buffer went out this pass, which then ends.
+    exact_out: bool,
     /// Samples read since the index was published.
     read_since: u64,
     /// `rated` leaves out false keys the published index names.
@@ -328,6 +438,8 @@ impl Mp4Demux {
             pushed: false,
             teller: rate::Teller::default(),
             dropped: 0,
+            exact_max: EXACT_MAX,
+            exact_out: false,
             read_since: 0,
             stale: false,
             #[cfg(test)]
@@ -359,6 +471,14 @@ impl Mp4Demux {
         self
     }
 
+    /// The most a sample past the pool's sized budget takes in a buffer of its own, [`EXACT_MAX`]
+    /// and no more. One past it is dropped with a warning and the track's next buffer is marked a
+    /// discontinuity.
+    pub fn exact_max(mut self, bytes: usize) -> Self {
+        self.exact_max = bytes.min(EXACT_MAX);
+        self
+    }
+
     /// The tracks discovered during `preroll`, empty before it.
     pub fn track_count(&self) -> usize {
         self.pad_tracks.len()
@@ -369,65 +489,69 @@ impl Mp4Demux {
         self.pad_tracks.get(track_index).map(|pt| pt.pad)
     }
 
-    /// Returns the new offset. `off` unchanged means the pool budget is spent and the caller
-    /// parks the blob.
+    /// `bytes` from `off` out in a pooled buffer, one past the pool's sized budget in an exact
+    /// buffer of at most `exact_max`.
     fn emit_bounded(
         ctx: &mut Ctx,
         pad: SrcPad,
-        (pts_ns, dur_ns): (Option<u64>, Option<u64>),
+        stamps: (Option<u64>, Option<u64>),
         flags: BufferFlags,
         bytes: &[u8],
         off: usize,
-    ) -> usize {
+        exact_max: usize,
+    ) -> Sent {
         let rest = &bytes[off..];
         if rest.is_empty() {
-            return bytes.len();
+            return Sent::Out;
         }
-        let mut buf = match ctx.try_alloc_sized(rest.len()) {
-            Ok(Some(buf)) => buf,
+        let (buf, sent) = match ctx.try_alloc_sized(rest.len()) {
+            Ok(Some(buf)) => (buf, Sent::Out),
             Ok(None) if grow(ctx).is_some() => match ctx.try_alloc_sized(rest.len()) {
-                Ok(Some(buf)) => buf,
-                _ => return off,
+                Ok(Some(buf)) => (buf, Sent::Out),
+                _ => return Sent::Wait,
             },
-            Ok(None) => return off,
-            Err(e) => {
-                let element = ctx.element();
-                ctx.post(BusMessage::Warning { element, error: Error::element_failed(element, e) });
-                return bytes.len();
-            }
+            Ok(None) => return Sent::Wait,
+            Err(_) => match exact_for(ctx, rest.len(), exact_max) {
+                Some(buf) => (buf, Sent::Exact),
+                None => return Sent::Dropped,
+            },
         };
-        buf.memory.as_mut_full()[..rest.len()].copy_from_slice(rest);
-        buf.memory.set_len(rest.len());
-        if let Some(t) = pts_ns {
-            buf.pts = Timestamp::from_nanos(t);
-        }
-        if let Some(d) = dur_ns {
-            buf.duration = Timestamp::from_nanos(d);
-        }
-        buf.flags = flags;
-        ctx.out(pad).push(buf);
-        bytes.len()
+        Self::fill(ctx, pad, buf, stamps, flags, rest);
+        sent
     }
 
+    /// False when the heap refused the buffer.
     fn emit_exact(
         ctx: &mut Ctx,
         pad: SrcPad,
-        (pts_ns, dur_ns): (Option<u64>, Option<u64>),
+        stamps: (Option<u64>, Option<u64>),
         flags: BufferFlags,
         bytes: &[u8],
         off: usize,
-    ) {
+    ) -> bool {
         let rest = &bytes[off..];
         if rest.is_empty() {
-            return;
+            return true;
         }
-        let Some(mut buf) = ctx.alloc_exact(rest.len()) else {
+        let Some(buf) = ctx.alloc_exact(rest.len()) else {
             let (element, error) = (ctx.element(), ctx.exact_refused(rest.len()));
             ctx.post(BusMessage::Warning { element, error });
-            return;
+            return false;
         };
-        buf.memory.as_mut_full()[..rest.len()].copy_from_slice(rest);
-        buf.memory.set_len(rest.len());
+        Self::fill(ctx, pad, buf, stamps, flags, rest);
+        true
+    }
+
+    fn fill(
+        ctx: &mut Ctx,
+        pad: SrcPad,
+        mut buf: Buffer,
+        (pts_ns, dur_ns): (Option<u64>, Option<u64>),
+        flags: BufferFlags,
+        bytes: &[u8],
+    ) {
+        buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+        buf.memory.set_len(bytes.len());
         if let Some(t) = pts_ns {
             buf.pts = Timestamp::from_nanos(t);
         }
@@ -457,49 +581,31 @@ impl Mp4Demux {
         });
     }
 
-    fn emit_or_park(
-        pending: &mut std::collections::VecDeque<Carry>,
-        ctx: &mut Ctx,
-        pad: SrcPad,
-        pts_ns: Option<u64>,
-        flags: BufferFlags,
-        bytes: Vec<u8>,
-    ) {
-        let off = Self::emit_bounded(ctx, pad, (pts_ns, None), flags, &bytes, 0);
-        if off < bytes.len() {
-            pending.push_back(Carry {
-                pad,
-                pts_ns,
-                dur_ns: None,
-                flags,
-                payload: CarryPayload::Owned(bytes),
-                off,
-            });
-        }
-    }
-
+    /// False while the front waits on the pool or once an exact buffer ended the pass.
     fn drain_pending(&mut self, ctx: &mut Ctx) -> bool {
         while let Some(c) = self.pending.pop_front() {
             match c.payload {
                 CarryPayload::Owned(bytes) => {
-                    let off = Self::emit_bounded(
-                        ctx,
-                        c.pad,
-                        (c.pts_ns, c.dur_ns),
-                        c.flags,
-                        &bytes,
-                        c.off,
-                    );
-                    if off < bytes.len() {
-                        self.pending.push_front(Carry {
-                            pad: c.pad,
-                            pts_ns: c.pts_ns,
-                            dur_ns: c.dur_ns,
-                            flags: c.flags,
-                            payload: CarryPayload::Owned(bytes),
-                            off,
-                        });
-                        return false;
+                    let stamps = (c.pts_ns, c.dur_ns);
+                    let max = self.exact_max;
+                    match Self::emit_bounded(ctx, c.pad, stamps, c.flags, &bytes, c.off, max) {
+                        Sent::Out => {}
+                        Sent::Wait => {
+                            self.pending.push_front(Carry {
+                                pad: c.pad,
+                                pts_ns: c.pts_ns,
+                                dur_ns: c.dur_ns,
+                                flags: c.flags,
+                                payload: CarryPayload::Owned(bytes),
+                                off: c.off,
+                            });
+                            return false;
+                        }
+                        Sent::Exact => {
+                            self.exact_out = true;
+                            return false;
+                        }
+                        Sent::Dropped => self.mark_next(c.pad),
                     }
                 }
                 CarryPayload::Slice(mem) => {
@@ -508,6 +614,17 @@ impl Mp4Demux {
             }
         }
         true
+    }
+
+    /// Bytes of `pad` were dropped, its next buffer is marked a discontinuity.
+    fn mark_next(&mut self, pad: SrcPad) {
+        match self.pending.iter_mut().find(|carry| carry.pad == pad) {
+            Some(next) => next.flags |= BufferFlags::DISCONT,
+            None => {
+                let track = self.pad_tracks.iter_mut().find(|pt| pt.pad == pad);
+                track.into_iter().for_each(|pt| pt.discont = true);
+            }
+        }
     }
 
     // Cold path, once per track.
@@ -635,6 +752,11 @@ impl Mp4Demux {
                     State::Ready(mem, true) => (SamplePayload::Slice(mem), Own::Whole),
                     State::Ready(mem, false) => (SamplePayload::Slice(mem), Own::Shared),
                     State::Empty => (SamplePayload::Copied(empty()), Own::Pushed),
+                    State::Refused => {
+                        let track = self.pad_tracks.get_mut(s.track());
+                        track.into_iter().for_each(|pt| pt.discont = true);
+                        continue;
+                    }
                     State::Dropped | State::Waiting => continue,
                 };
                 let (track_index, pts, dts, sync, hidden) =
@@ -657,7 +779,9 @@ impl Mp4Demux {
         Some((s, Own::Pushed, reader.last_index()))
     }
 
+    /// False while something waits on the pool or once an exact buffer ended the pass.
     fn drain(&mut self, ctx: &mut Ctx) -> bool {
+        self.exact_out = false;
         if !self.drain_pending(ctx) {
             return false;
         }
@@ -671,7 +795,7 @@ impl Mp4Demux {
     }
 
     /// While anything is parked a sample parks behind it, so a pad's bytes never leave out of
-    /// order.
+    /// order. False while something waits or once an exact buffer ended the pass.
     fn put_sample(&mut self, ctx: &mut Ctx, s: ResolvedSample, own: Own, how: Emit) -> bool {
         let fmt = self.out_fmt;
         let turned = match self.pad_tracks.get(s.track_index) {
@@ -679,18 +803,33 @@ impl Mp4Demux {
             Some(pt) if !pt.started => self.wire(ctx, s.track_index),
             _ => false,
         };
-        let Self { reader, pad_tracks, pending, reframe_buf, passthrough, dropped, .. } = self;
+        let Self {
+            reader,
+            pad_tracks,
+            pending,
+            reframe_buf,
+            passthrough,
+            dropped,
+            exact_out,
+            exact_max,
+            ..
+        } = self;
+        let (ended, exact_max) = (exact_out, *exact_max);
         let shift = reader.as_ref().map_or(0, |r| r.shift_ns());
         let (idx, sync) = (s.track_index, s.sync);
         let Some(pt) = pad_tracks.get_mut(idx) else {
             return true;
         };
+        let mut out = Outbox { pending, ended, exact_max };
         let pts_ns = crate::reader::ticks_to_ns(s.pts.saturating_add(pt.delay_ticks), pt.timescale);
         let pts_ns = Some(shifted(pts_ns, shift));
         // DELTA is explicit. Untagged reads as unknown, which a muxer defaults to keyframe.
         let mut flags = if sync { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
         if s.hidden {
             flags |= BufferFlags::DECODE_ONLY;
+        }
+        if std::mem::take(&mut pt.discont) {
+            flags |= BufferFlags::DISCONT;
         }
         if !pt.started {
             pt.started = true;
@@ -700,7 +839,7 @@ impl Mp4Demux {
             if !head.is_empty() && how == Emit::Exact {
                 Self::emit_exact(ctx, pad, (pts_ns, None), BufferFlags::HEADER, &head, 0);
             } else if !head.is_empty() {
-                Self::emit_or_park(pending, ctx, pad, pts_ns, BufferFlags::HEADER, head);
+                out.send(ctx, (pad, (pts_ns, None), BufferFlags::HEADER), Bytes::Owned(head));
             }
         }
         let (pad, reframer) = (pt.pad, pt.reframer);
@@ -710,14 +849,16 @@ impl Mp4Demux {
             let end =
                 pts_ns.filter(|_| pt.duration_ns != 0).map(|at| pt.duration_ns.saturating_sub(at));
             let dur_ns = span.or(end).filter(|d| *d != 0);
-            return Self::put_cues(
+            let data = s.payload.data();
+            pt.discont |= Self::put_cues(
                 ctx,
-                pending,
+                &mut out,
                 (pad, kind),
                 (pts_ns, dur_ns),
-                s.payload.data(),
+                data,
                 (how, reframe_buf),
             );
+            return out.free();
         }
         let mut payload = s.payload;
         let as_is = match (&payload, own) {
@@ -733,117 +874,47 @@ impl Mp4Demux {
             }
         };
         let copy = !as_is && matches!(payload, SamplePayload::Slice(_));
-        let payload = match (reframer, payload) {
-            (_, payload) if as_is => payload,
-            (_, payload) if copy => match reframer.reframe_into(payload.data(), reframe_buf) {
+        let stamp = (pad, (pts_ns, None), flags);
+        if !as_is && (copy || !matches!(reframer, Reframer::Passthrough)) {
+            return match reframer.reframe_into(payload.data(), reframe_buf) {
                 Ok(bytes) if how == Emit::Exact => {
-                    Self::emit_exact(ctx, pad, (pts_ns, None), flags, bytes, 0);
-                    return true;
+                    pt.discont |= !Self::emit_exact(ctx, pad, (pts_ns, None), flags, bytes, 0);
+                    true
                 }
                 Ok(bytes) => {
-                    let off = if pending.is_empty() {
-                        Self::emit_bounded(ctx, pad, (pts_ns, None), flags, bytes, 0)
-                    } else {
-                        0
-                    };
-                    if off < bytes.len() {
-                        let payload = CarryPayload::Owned(own_remainder(bytes, off));
-                        pending.push_back(Carry {
-                            pad,
-                            pts_ns,
-                            dur_ns: None,
-                            flags,
-                            payload,
-                            off: 0,
-                        });
-                    }
-                    return pending.is_empty();
+                    pt.discont |= out.send(ctx, stamp, Bytes::Lent(bytes)) == Sent::Dropped;
+                    out.free()
                 }
-                Err(e) => return Self::reframe_failed(ctx, dropped, idx, e, how),
-            },
-            (
-                Reframer::Nal { .. }
-                | Reframer::Swap { .. }
-                | Reframer::Narrow { .. }
-                | Reframer::Flip { .. },
-                payload,
-            ) => match reframer.reframe_into(payload.data(), reframe_buf) {
-                Ok(bytes) if how == Emit::Exact => {
-                    Self::emit_exact(ctx, pad, (pts_ns, None), flags, bytes, 0);
-                    return true;
-                }
-                Ok(bytes) => {
-                    let off = if pending.is_empty() {
-                        Self::emit_bounded(ctx, pad, (pts_ns, None), flags, bytes, 0)
-                    } else {
-                        0
-                    };
-                    if off < bytes.len() {
-                        let payload = CarryPayload::Owned(own_remainder(bytes, off));
-                        pending.push_back(Carry {
-                            pad,
-                            pts_ns,
-                            dur_ns: None,
-                            flags,
-                            payload,
-                            off: 0,
-                        });
-                    }
-                    return pending.is_empty();
-                }
-                Err(e) => return Self::reframe_failed(ctx, dropped, idx, e, how),
-            },
-            (Reframer::Passthrough, payload) => payload,
-        };
+                Err(e) => Self::reframe_failed(ctx, dropped, idx, e, how),
+            };
+        }
         match payload {
-            SamplePayload::Slice(mem) if how == Emit::Exact || pending.is_empty() => {
-                Self::emit_slice(ctx, pad, pts_ns, flags, mem, fmt);
-            }
             SamplePayload::Slice(mem) => {
-                pending.push_back(Carry {
-                    pad,
-                    pts_ns,
-                    dur_ns: None,
-                    flags,
-                    payload: CarryPayload::Slice(mem),
-                    off: 0,
-                });
+                out.send_slice(ctx, (pad, pts_ns, flags), mem, (fmt, how));
             }
             SamplePayload::Copied(owned) if how == Emit::Exact => {
-                Self::emit_exact(ctx, pad, (pts_ns, None), flags, &owned, 0);
+                pt.discont |= !Self::emit_exact(ctx, pad, (pts_ns, None), flags, &owned, 0);
             }
             SamplePayload::Copied(owned) => {
-                let off = if pending.is_empty() {
-                    Self::emit_bounded(ctx, pad, (pts_ns, None), flags, &owned, 0)
-                } else {
-                    0
-                };
-                if off < owned.len() {
-                    pending.push_back(Carry {
-                        pad,
-                        pts_ns,
-                        dur_ns: None,
-                        flags,
-                        payload: CarryPayload::Owned(owned),
-                        off,
-                    });
-                }
+                pt.discont |= out.send(ctx, stamp, Bytes::Owned(owned)) == Sent::Dropped;
             }
         }
-        pending.is_empty()
+        out.free()
     }
 
+    /// Whether a cue was dropped.
     fn put_cues(
         ctx: &mut Ctx,
-        pending: &mut std::collections::VecDeque<Carry>,
+        out: &mut Outbox<'_>,
         (pad, kind): (SrcPad, FourCc),
-        (pts_ns, dur_ns): (Option<u64>, Option<u64>),
+        stamps: (Option<u64>, Option<u64>),
         data: &[u8],
         (how, vtt): (Emit, &mut Vec<u8>),
     ) -> bool {
         let mut cues: [core::ops::Range<usize>; codec::MAX_CUES] = Default::default();
         let n = codec::text_cues(kind, data, &mut cues);
         let flags = BufferFlags::KEYFRAME;
+        let mut dropped = false;
         for cue in &cues[..n] {
             let text = match &kind {
                 b"wvtt" => {
@@ -852,21 +923,14 @@ impl Mp4Demux {
                 }
                 _ => &data[cue.clone()],
             };
-            if how == Emit::Exact {
-                Self::emit_exact(ctx, pad, (pts_ns, dur_ns), flags, text, 0);
-                continue;
-            }
-            let off = if pending.is_empty() {
-                Self::emit_bounded(ctx, pad, (pts_ns, dur_ns), flags, text, 0)
-            } else {
-                0
+            dropped |= match how {
+                Emit::Exact => !Self::emit_exact(ctx, pad, stamps, flags, text, 0),
+                Emit::Bounded => {
+                    out.send(ctx, (pad, stamps, flags), Bytes::Lent(text)) == Sent::Dropped
+                }
             };
-            if off < text.len() {
-                let payload = CarryPayload::Owned(own_remainder(text, off));
-                pending.push_back(Carry { pad, pts_ns, dur_ns, flags, payload, off: 0 });
-            }
         }
-        pending.is_empty()
+        dropped
     }
 
     fn reframe_failed(
@@ -890,7 +954,10 @@ impl Mp4Demux {
         while let Some(c) = self.pending.pop_front() {
             match c.payload {
                 CarryPayload::Owned(bytes) => {
-                    Self::emit_exact(ctx, c.pad, (c.pts_ns, c.dur_ns), c.flags, &bytes, c.off)
+                    let stamps = (c.pts_ns, c.dur_ns);
+                    if !Self::emit_exact(ctx, c.pad, stamps, c.flags, &bytes, c.off) {
+                        self.mark_next(c.pad);
+                    }
                 }
                 CarryPayload::Slice(mem) => {
                     Self::emit_slice(ctx, c.pad, c.pts_ns, c.flags, mem, fmt)
@@ -955,32 +1022,34 @@ impl Mp4Demux {
                 reader.rewind(self.plan.unplan());
                 return;
             }
-            match ctx.try_alloc_sized(len as usize) {
-                Ok(Some(buf)) => {
-                    let charge = buf.memory.capacity().min(u32::MAX as usize) as u32;
-                    let ask = Ask { offset, len, tag: self.plan.next_tag, buf };
-                    if ctx.ask(Self::IN, ask).is_err() {
-                        log!(&*ctx, Level::Debug, "ask_refused", at = offset, bytes = len);
-                        reader.rewind(self.plan.unplan());
-                        return;
-                    }
-                    self.plan.asked(charge);
-                }
+            let buf = match ctx.try_alloc_sized(len as usize) {
+                Ok(Some(buf)) => buf,
                 Ok(None) => {
                     reader.rewind(self.plan.unplan());
                     let Some(more) = grow(ctx) else { return };
                     log!(&*ctx, Level::Debug, "pool_grown", slots = more);
                     self.ask_caps.ranges = (more - more / 4).max(1);
+                    continue;
                 }
-                Err(e) => {
-                    let element = ctx.element();
-                    ctx.post(BusMessage::Warning {
-                        element,
-                        error: Error::element_failed(element, e),
-                    });
-                    self.plan.drop_range();
-                }
+                // A sample past the pool's sized budget is read into a buffer of its own. It
+                // is read alone and its charge is past what the plan holds, so it is the only
+                // one planned.
+                Err(_) => match exact_for(ctx, len as usize, self.exact_max) {
+                    Some(buf) => buf,
+                    None => {
+                        self.plan.drop_range();
+                        continue;
+                    }
+                },
+            };
+            let charge = buf.memory.capacity().min(u32::MAX as usize) as u32;
+            let ask = Ask { offset, len, tag: self.plan.next_tag, buf };
+            if ctx.ask(Self::IN, ask).is_err() {
+                log!(&*ctx, Level::Debug, "ask_refused", at = offset, bytes = len);
+                reader.rewind(self.plan.unplan());
+                return;
             }
+            self.plan.asked(charge);
         }
     }
 
@@ -1017,7 +1086,8 @@ impl Mp4Demux {
         // A full plan of samples that read nothing waits on no range, so it drains here
         loop {
             if !self.drain(ctx) {
-                if self.make_room(ctx) {
+                // a pass an exact buffer ended puts out no more
+                if !self.exact_out && self.make_room(ctx) {
                     continue;
                 }
                 ctx.hold_end();
@@ -1115,7 +1185,7 @@ impl Mp4Demux {
             }
         }
         for pt in &mut self.pad_tracks {
-            pt.started = false;
+            (pt.started, pt.discont) = (false, false);
         }
         for (pt, t) in self.pad_tracks.iter_mut().zip(reader.tracks()) {
             let wiring = Self::track_wiring(t, self.passthrough || pt.stored);
@@ -1357,6 +1427,7 @@ impl Element for Mp4Demux {
                 duration_ns: track.duration_ns,
                 can_store,
                 stored: false,
+                discont: false,
             });
             if let Some(refused) = track.edit_refused {
                 let element = ctx.element();

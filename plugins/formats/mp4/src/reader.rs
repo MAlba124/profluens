@@ -403,6 +403,18 @@ impl Room {
         file_len.map_or(Room::default(), |end| Room { end, left: end })
     }
 
+    pub(crate) fn end(&self) -> u64 {
+        self.end
+    }
+
+    pub(crate) fn left(&self) -> u64 {
+        self.left
+    }
+
+    pub(crate) fn take(&mut self, bytes: u64) {
+        self.left -= bytes;
+    }
+
     /// False for a sample past the end, a truncated file's tail. Past the octets left, the
     /// samples overlap, so the index never holds more samples than the file has octets.
     pub(crate) fn admits(&mut self, offset: u64, size: u32) -> Result<bool, Mp4Error> {
@@ -962,11 +974,21 @@ impl Tables {
             Keys::new(self.table(track), track, 0).filter(true_key)
         };
         // With every sample a key and none left out, their count is known and a step over
-        // them is a step of the walk's place.
+        // them is a step of the walk's place. When `stss` itself fits in MAX_INDEX_ENTRIES,
+        // stride is 1 and we count keys in the single index pass.
         let listed = Keys::new(self.table(track), track, 0).len().filter(|_| false_keys.is_empty());
-        let count = listed.unwrap_or_else(|| keys().count());
-        index_steps(listed.map_or(count as u64, |_| 0));
-        let stride = count.div_ceil(MAX_INDEX_ENTRIES).max(1);
+        let fits_unthinned =
+            self.table(track).sync_upper_bound().is_some_and(|bound| bound <= MAX_INDEX_ENTRIES);
+        let known_count = match (listed, fits_unthinned) {
+            (Some(total), _) => Some(total),
+            (None, true) => None,
+            (None, false) => {
+                let total = keys().count();
+                index_steps(total as u64);
+                Some(total)
+            }
+        };
+        let stride = known_count.map_or(1, |total| total.div_ceil(MAX_INDEX_ENTRIES).max(1));
         let seeker = |(i, rule): (usize, &Rule)| {
             Seeker::new(self.table(i), i, rule.kind == TrackKind::Video, 0)
         };
@@ -974,7 +996,9 @@ impl Tables {
         let mut sweep = Sweep { tables: self, cursors, false_keys };
         let every = listed.map(|_| Keys::new(self.table(track), track, 0).step_by(stride));
         let thinned = listed.is_none().then(|| keys().step_by(stride));
+        let mut seen = 0usize;
         for (_, s) in every.into_iter().flatten().chain(thinned.into_iter().flatten()) {
+            seen += 1;
             index_steps(1);
             let time_ns = self.tracks[track].stamp_ns(s.pts());
             if ascends(&entries, time_ns, s.offset()) {
@@ -987,6 +1011,7 @@ impl Tables {
                 });
             }
         }
+        let count = known_count.unwrap_or(seen);
         let index = Index {
             complete: !entries.is_empty(),
             entries,
@@ -2196,7 +2221,7 @@ struct Traks<'a> {
 
 // Cold path, once per movie and per init segment.
 #[allow(clippy::disallowed_methods)]
-fn resolve_traks(moov_body: &[u8]) -> Result<Traks<'_>, Mp4Error> {
+fn resolve_traks(moov_body: &[u8], collect_stats: bool) -> Result<Traks<'_>, Mp4Error> {
     let mvex = boxes::find_child(moov_body, boxes::boxtype::MVEX)?;
     let movie_scale = match boxes::find_child(moov_body, boxes::boxtype::MVHD)? {
         Some(mvhd) => boxes::parse_mvhd(mvhd.body(moov_body))?.timescale,
@@ -2223,7 +2248,8 @@ fn resolve_traks(moov_body: &[u8]) -> Result<Traks<'_>, Mp4Error> {
         seen += 1;
         trak_seen();
         let trak_body = trak.body(moov_body);
-        let resolved = resolve_track(trak_body, tracks.len(), mvex.is_some(), movie_scale);
+        let resolved =
+            resolve_track(trak_body, tracks.len(), mvex.is_some(), movie_scale, collect_stats);
         let (track, stbl) = match resolved {
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
@@ -2255,7 +2281,7 @@ fn resolve_traks(moov_body: &[u8]) -> Result<Traks<'_>, Mp4Error> {
 #[cfg(test)]
 pub(crate) fn flat_of(head: &[u8], limits: Limits) -> Result<Vec<Sample>, Mp4Error> {
     let moov = find_moov(head)?.ok_or(Mp4Error::Missing("moov"))?;
-    let traks = resolve_traks(moov.body(head))?;
+    let traks = resolve_traks(moov.body(head), true)?;
     Ok(crate::flat::fold(&traks.stbls, limits)?.0)
 }
 
@@ -2309,7 +2335,8 @@ pub(crate) fn fold_tables(
 // Cold path, once per movie and per init segment.
 #[allow(clippy::disallowed_methods)]
 fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Error> {
-    let Traks { mut tracks, stbls, skipped, unread, mvex, movie_scale } = resolve_traks(moov_body)?;
+    let Traks { mut tracks, stbls, skipped, unread, mvex, movie_scale } =
+        resolve_traks(moov_body, limits.is_some())?;
 
     let (mut stbl, mut count) = (tracks.iter().map(|_| TrackTable::default()).collect(), 0);
     if let Some(limits) = limits {
@@ -2562,6 +2589,7 @@ fn resolve_track(
     track_index: usize,
     fragmented: bool,
     movie_scale: u32,
+    collect_stats: bool,
 ) -> Result<Option<(Track, Option<Stbl<'_>>)>, Mp4Error> {
     let tkhd = match boxes::find_child(trak_body, boxes::boxtype::TKHD)? {
         Some(h) => Some(boxes::parse_tkhd(h.body(trak_body))?),
@@ -2622,8 +2650,19 @@ fn resolve_track(
     let media_time = edits.as_ref().map_or(0, EditList::first_media);
     let kind = track_kind(entry.family);
 
-    let bytes =
-        sizes_box.and_then(|b| sizes_total(b.body(stbl_body), b.kind == boxes::boxtype::STZ2));
+    let (bytes, size_stats) = if collect_stats {
+        let stats = sizes_box.and_then(|box_hdr| {
+            sizes_stats(box_hdr.body(stbl_body), box_hdr.kind == boxes::boxtype::STZ2)
+        });
+        (stats.map(|stats| stats.total), stats)
+    } else if entry.avg_bitrate == 0 {
+        let total = sizes_box.and_then(|box_hdr| {
+            sizes_total(box_hdr.body(stbl_body), box_hdr.kind == boxes::boxtype::STZ2)
+        });
+        (total, None)
+    } else {
+        (None, None)
+    };
     let bitrate = match entry.avg_bitrate {
         0 => bytes.map_or(0, |b| bits_per_second(b, mdhd.duration, mdhd.timescale)),
         avg => u64::from(avg),
@@ -2647,6 +2686,7 @@ fn resolve_track(
                 stts: stts.body(stbl_body),
                 sizes,
                 stz2,
+                size_stats,
                 stsc: stsc.body(stbl_body),
                 offsets,
                 co64: chunk_offsets_box.kind == boxes::boxtype::CO64,
@@ -2701,10 +2741,20 @@ fn resolve_track(
     Ok(Some((track, stbl)))
 }
 
-/// The bytes an `stsz` or `stz2` body's samples sum to, walked in place. None for a table the
-/// box does not hold whole.
+/// Summary of an `stsz` or `stz2` box collected in a single scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SizeStats {
+    pub(crate) total: u64,
+    pub(crate) max: u32,
+    pub(crate) has_zero: bool,
+}
+
+/// Total bytes an `stsz` or `stz2` body states, walked in place without extra stats.
 fn sizes_total(body: &[u8], stz2: bool) -> Option<u64> {
-    let be32 = |o: usize| body.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let be32 = |off: usize| {
+        body.get(off..off + 4)
+            .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
     let (size, count) = (be32(4)?, u64::from(be32(8)?));
     if !stz2 && size != 0 {
         return Some(u64::from(size) * count);
@@ -2714,13 +2764,76 @@ fn sizes_total(body: &[u8], stz2: bool) -> Option<u64> {
     if !matches!(bits, 4 | 8 | 16 | 32) || (count * bits).div_ceil(8) > table.len() as u64 {
         return None;
     }
-    let n = count as usize;
-    Some(match bits {
-        32 => table.as_chunks::<4>().0[..n].iter().map(|b| u64::from(u32::from_be_bytes(*b))).sum(),
-        16 => table.as_chunks::<2>().0[..n].iter().map(|b| u64::from(u16::from_be_bytes(*b))).sum(),
-        8 => table[..n].iter().map(|&b| u64::from(b)).sum(),
-        _ => (0..n).map(|k| u64::from(table[k / 2] >> (4 * (1 - k % 2)) & 0x0F)).sum(),
-    })
+    let count_usize = count as usize;
+    let total = match bits {
+        32 => table.as_chunks::<4>().0[..count_usize]
+            .iter()
+            .map(|chunk| u64::from(u32::from_be_bytes(*chunk)))
+            .sum(),
+        16 => table.as_chunks::<2>().0[..count_usize]
+            .iter()
+            .map(|chunk| u64::from(u16::from_be_bytes(*chunk)))
+            .sum(),
+        8 => table[..count_usize].iter().map(|&byte| u64::from(byte)).sum(),
+        _ => (0..count_usize)
+            .map(|idx| u64::from((table[idx / 2] >> (4 * (1 - idx % 2))) & 0x0F))
+            .sum(),
+    };
+    Some(total)
+}
+
+/// Total bytes, maximum sample size, and zero-size presence in an `stsz` or `stz2` body.
+pub(crate) fn sizes_stats(body: &[u8], stz2: bool) -> Option<SizeStats> {
+    let be32 = |off: usize| {
+        body.get(off..off + 4)
+            .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let (size, count) = (be32(4)?, u64::from(be32(8)?));
+    if !stz2 && size != 0 {
+        return Some(SizeStats { total: u64::from(size) * count, max: size, has_zero: false });
+    }
+    let bits = if stz2 { u64::from(body[7]) } else { 32 };
+    let table = body.get(12..)?;
+    if !matches!(bits, 4 | 8 | 16 | 32) || (count * bits).div_ceil(8) > table.len() as u64 {
+        return None;
+    }
+    let count_usize = count as usize;
+    let (mut total, mut max_val, mut min_val) = (0u64, 0u32, u32::MAX);
+    match bits {
+        32 => {
+            for chunk in &table.as_chunks::<4>().0[..count_usize] {
+                let sample_size = u32::from_be_bytes(*chunk);
+                total += u64::from(sample_size);
+                max_val = max_val.max(sample_size);
+                min_val = min_val.min(sample_size);
+            }
+        }
+        16 => {
+            for chunk in &table.as_chunks::<2>().0[..count_usize] {
+                let sample_size = u32::from(u16::from_be_bytes(*chunk));
+                total += u64::from(sample_size);
+                max_val = max_val.max(sample_size);
+                min_val = min_val.min(sample_size);
+            }
+        }
+        8 => {
+            for &byte in &table[..count_usize] {
+                let sample_size = u32::from(byte);
+                total += u64::from(sample_size);
+                max_val = max_val.max(sample_size);
+                min_val = min_val.min(sample_size);
+            }
+        }
+        _ => {
+            for idx in 0..count_usize {
+                let sample_size = u32::from((table[idx / 2] >> (4 * (1 - idx % 2))) & 0x0F);
+                total += u64::from(sample_size);
+                max_val = max_val.max(sample_size);
+                min_val = min_val.min(sample_size);
+            }
+        }
+    }
+    Some(SizeStats { total, max: max_val, has_zero: count_usize > 0 && min_val == 0 })
 }
 
 /// Distinct deltas a [`Tally`] keeps, a table with more takes the mean.
@@ -2829,6 +2942,7 @@ pub(crate) struct Stbl<'a> {
     pub(crate) stts: &'a [u8],
     pub(crate) sizes: &'a [u8],
     pub(crate) stz2: bool,
+    pub(crate) size_stats: Option<SizeStats>,
     pub(crate) stsc: &'a [u8],
     pub(crate) offsets: &'a [u8],
     pub(crate) co64: bool,
@@ -3004,18 +3118,47 @@ mod tests {
     fn sample_sizes_are_summed_in_place() {
         let constant = [0, 0, 0, 0, 0, 0, 0, 5, 0, 0x0F, 0x42, 0x40];
         assert_eq!(sizes_total(&constant, false), Some(5_000_000));
+        assert_eq!(
+            sizes_stats(&constant, false),
+            Some(SizeStats { total: 5_000_000, max: 5, has_zero: false })
+        );
         let two = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 7, 0, 1, 0, 9];
         assert_eq!(sizes_total(&two, false), Some(7 + 65_545));
+        assert_eq!(
+            sizes_stats(&two, false),
+            Some(SizeStats { total: 7 + 65_545, max: 65_545, has_zero: false })
+        );
         assert_eq!(sizes_total(&two[..19], false), None, "a table cut short");
+        assert_eq!(sizes_stats(&two[..19], false), None, "a table cut short");
         let nibbles = [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3, 0x12, 0x30];
         assert_eq!(sizes_total(&nibbles, true), Some(1 + 2 + 3));
+        assert_eq!(
+            sizes_stats(&nibbles, true),
+            Some(SizeStats { total: 1 + 2 + 3, max: 3, has_zero: false })
+        );
         let bytes = [0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 2, 200, 100];
         assert_eq!(sizes_total(&bytes, true), Some(300));
+        assert_eq!(
+            sizes_stats(&bytes, true),
+            Some(SizeStats { total: 300, max: 200, has_zero: false })
+        );
         let wide = [0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 1, 1, 0];
         assert_eq!(sizes_total(&wide, true), Some(256));
+        assert_eq!(
+            sizes_stats(&wide, true),
+            Some(SizeStats { total: 256, max: 256, has_zero: false })
+        );
+        let with_zero = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9];
+        assert_eq!(sizes_total(&with_zero, false), Some(9));
+        assert_eq!(
+            sizes_stats(&with_zero, false),
+            Some(SizeStats { total: 9, max: 9, has_zero: true })
+        );
         let odd = [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 1, 0];
         assert_eq!(sizes_total(&odd, true), None);
+        assert_eq!(sizes_stats(&odd, true), None);
         assert_eq!(sizes_total(&[0; 8], false), None);
+        assert_eq!(sizes_stats(&[0; 8], false), None);
         assert_eq!(bits_per_second(1_000, 2, 1), 4_000);
         assert_eq!(bits_per_second(1_000, 0, 1), 0, "no duration, no rate");
         assert_eq!(bits_per_second(u64::MAX, 1, u32::MAX), u64::MAX, "saturates");
@@ -3194,7 +3337,7 @@ mod tests {
             let file = flooded_movie(FLOOD, good_first);
             let moov = find_moov(&file).unwrap().unwrap();
             TRAKS_SEEN.with(|count| count.set(0));
-            let traks = resolve_traks(moov.body(&file));
+            let traks = resolve_traks(moov.body(&file), false);
             let seen = TRAKS_SEEN.with(std::cell::Cell::get);
             assert!(seen <= MAX_TRAKS as u64, "{seen} traks looked at, good first {good_first}");
             if !good_first {

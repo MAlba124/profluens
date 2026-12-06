@@ -68,11 +68,12 @@ fn stated_defaults(tracks: &mut [TrackDesc]) {
     }
 }
 
-/// The first sync sample of each H.264, H.265 or AV1 track, the tracks described from `first` in
-/// the tables' order. A fragmented track's samples are not in the head and give none.
+/// The first sync sample of each H.264, H.265 or AV1 track that may carry HDR10+, the tracks
+/// described from `first` in the tables' order. A fragmented track's samples are not in the head
+/// and give none.
 fn first_keys(tables: &Tables, len: u64, first: usize, d: &Desc, keys: &mut Vec<Key>) {
     for (i, t) in d.tracks.iter().enumerate().skip(first) {
-        if t.kind != TrackKind::Video || !matches!(t.family, "h264/annexb" | "h265/annexb" | "av1")
+        if !crate::plus::may_carry(t) || !matches!(t.family, "h264/annexb" | "h265/annexb" | "av1")
         {
             continue;
         }

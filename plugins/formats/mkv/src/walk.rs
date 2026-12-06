@@ -318,6 +318,9 @@ impl MetaWalk {
 
     /// The Tags once the Chapters are done, else the Attachments.
     fn tags(&mut self) -> Option<Need> {
+        if self.max_tags == 0 {
+            return self.attachments();
+        }
         match self.index?.tags {
             Some(at) => self.small_at(MetaState::TagsHead { at }, at, ELEMENT_HEAD),
             None => self.attachments(),
@@ -326,6 +329,9 @@ impl MetaWalk {
 
     /// The Attachments once the Tags are done, None when the walk is.
     fn attachments(&mut self) -> Option<Need> {
+        if self.max_picture == 0 {
+            return None;
+        }
         let at = self.index?.attachments?;
         self.small_at(MetaState::AttHead { at }, at, ELEMENT_HEAD)
     }

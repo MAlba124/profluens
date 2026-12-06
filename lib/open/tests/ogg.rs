@@ -109,11 +109,28 @@ fn a_comment_past_the_window_grows_the_head() {
     assert_eq!(grown[..3], [(0, window), (w, window), (2 * w, 2 * window)], "{grown:?}");
     assert_eq!(o.head.len(), 4 * window);
     assert_eq!(o.duration_ns, 6_000 * 20 * MS);
-    let (o, log) =
-        open_with(&f, Want { index: true, meta: false, hdr10plus: false }, Caps::default());
+    let (o, log) = open_with(&f, Want { index: true, ..Want::TRACKS }, Caps::default());
     let o = o.unwrap();
     assert_eq!(log.len(), 2, "the window and the tail, {log:?}");
     assert_eq!((&o.meta, o.title(&o.tracks[0])), (&Meta::None, ""));
+
+    // Under Want::PLAYBACK, Ogg comment growth uses max_tags alone, not max_picture.
+    let playback_caps =
+        Caps { window: 4096, max_tags: 4096, max_picture: 2 << 20, ..Caps::default() };
+    let (opened_pb, _) = open_with(&f, Want::PLAYBACK, playback_caps);
+    let opened_pb = opened_pb.unwrap();
+    assert_eq!(opened_pb.meta, Meta::None);
+    assert!(
+        opened_pb.head.len() <= playback_caps.window + playback_caps.max_tags as usize,
+        "playback must not use max_picture budget, head len {}",
+        opened_pb.head.len()
+    );
+    let small_tags = opus_tags(&[b"CHAPTER001=00:00:00.000", b"CHAPTER001NAME=Start"]);
+    let small_ogg = opus_file_tagged(9, 100, 0, 0, &small_tags);
+    let (opened_small, _) = open_with(&small_ogg, Want::PLAYBACK, Caps::default());
+    let opened_small = opened_small.unwrap();
+    assert_eq!(opened_small.meta, Meta::None);
+    assert!(matches!(opened_small.chapters, pf_open::Chapters::Ogg(_)));
 }
 
 /// A Vorbis stream's head is its three header packets Xiph laced, the Matroska CodecPrivate.
@@ -187,6 +204,54 @@ fn a_theora_track_has_its_picture_size_and_frame_duration() {
     ident[26..30].fill(0);
     let (o, _) = open_with(&file(&ident), Want::ALL, Caps::default());
     assert!(o.is_err_and(|e| matches!(e, OpenError::NoStreams)), "a zero frame rate");
+}
+
+/// A Theora stream with a 5 MiB comment packet still reads all three mandatory headers under
+/// Want::TRACKS and Want::PLAYBACK using the full header budget.
+#[test]
+fn large_theora_comment_keeps_all_three_headers_under_tracks_and_playback() {
+    let mut ident = b"\x80theora\x03\x02\x01\0\x0a\0\x08\0\0\xa0\0\0\x78\0\0".to_vec();
+    ident.extend_from_slice(&30_000u32.to_be_bytes());
+    ident.extend_from_slice(&1_001u32.to_be_bytes());
+    ident.extend_from_slice(&[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 6 << 5]);
+
+    let mut big_comment = b"\x81theora".to_vec();
+    big_comment.extend_from_slice(&4u32.to_le_bytes());
+    big_comment.extend_from_slice(b"test");
+    big_comment.extend_from_slice(&1u32.to_le_bytes());
+    let mut field = b"METADATA_BLOCK_PICTURE=".to_vec();
+    field.resize(5 << 20, b'A');
+    big_comment.extend_from_slice(&(field.len() as u32).to_le_bytes());
+    big_comment.extend_from_slice(&field);
+
+    let mut writer = pf_ogg::OggWriter::new(3);
+    let mut file = Vec::new();
+    for (packet, granule) in [
+        (&ident[..], 0),
+        (&big_comment[..], 0),
+        (&b"\x82theora-setup"[..], 0),
+        (&b"\x30"[..], 1 << 6),
+    ] {
+        writer.write_packet(&mut file, packet, granule).unwrap();
+        writer.flush(&mut file);
+    }
+    writer.finish(&mut file);
+
+    let all_head = open_with(&file, Want::ALL, Caps::default()).0.unwrap();
+    let expected_head = all_head.codec_head(&all_head.tracks[0]).to_vec();
+    assert_eq!(expected_head[0], 2, "Xiph-laced three-packet header");
+    assert!(expected_head.len() > ident.len());
+
+    for want in [Want::TRACKS, Want::PLAYBACK] {
+        let (opened, _) = open_with(&file, want, Caps::default());
+        let opened = opened.unwrap();
+        assert_eq!(opened.meta, Meta::None, "{want:?}");
+        assert_eq!(
+            opened.codec_head(&opened.tracks[0]),
+            expected_head.as_slice(),
+            "{want:?} must keep all three Theora headers"
+        );
+    }
 }
 
 /// Speex and Theora are timed by their last granule, the longest stream the file's duration.

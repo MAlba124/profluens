@@ -17,8 +17,8 @@ use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::plus::{self, Key};
 use crate::{
-    Caps, Desc, Index, Meta, OpenError, Opened, Span, Want, avi, bare, flv, mkv, mp4, ogg, ps, ts,
-    wav,
+    Caps, Chapters, Desc, Index, Meta, OpenError, Opened, Span, Want, avi, bare, flv, mkv, mp4,
+    ogg, ps, ts, wav,
 };
 
 /// The read in flight, or the inner machine that asks the next one.
@@ -92,6 +92,7 @@ pub struct OpenAt {
     duration: u64,
     index: Index,
     meta: Meta,
+    chapters: Chapters,
     chapter_track: ChapterTrack,
     mkv: MkvPart,
     ogg: Option<ogg::Scan>,
@@ -129,6 +130,7 @@ impl OpenAt {
             duration: 0,
             index: Index::None,
             meta: Meta::None,
+            chapters: Chapters::None,
             chapter_track: ChapterTrack::default(),
             mkv: MkvPart::default(),
             ogg: None,
@@ -300,8 +302,10 @@ impl OpenAt {
             return Some((&front[at as usize..], whole));
         }
         let from = at.checked_sub(self.tail_at)?;
-        (!self.tail.is_empty() && from <= self.tail.len() as u64)
-            .then(|| (&self.tail[from as usize..], true))
+        let tail_eof = self.tail_at.saturating_add(self.tail.len() as u64) >= self.len;
+        let in_tail = !self.tail.is_empty()
+            && (from < self.tail.len() as u64 || (tail_eof && from == self.tail.len() as u64));
+        in_tail.then(|| (&self.tail[from as usize..], tail_eof))
     }
 
     fn sniff(&mut self) -> Result<Option<Need>, OpenError> {
@@ -343,7 +347,7 @@ impl OpenAt {
             },
             Kind::Ogg => {
                 let mut scan = ogg::Scan::new();
-                scan.push(&self.window, &mut self.desc, self.want.meta);
+                scan.push(&self.window, &mut self.desc, self.want.meta || self.want.chapters);
                 self.ogg = Some(scan);
                 self.ogg_more()
             }
@@ -371,7 +375,8 @@ impl OpenAt {
                     Kind::Dts => BareKind::Dts,
                     _ => BareKind::Adts,
                 };
-                let m = pf_bare::OpenAt::with_head(self.len, bk, take(&mut self.window));
+                let m = pf_bare::OpenAt::with_head(self.len, bk, take(&mut self.window))
+                    .with_pictures(self.want.meta);
                 self.stage = Stage::Bare(Box::new(m));
                 Ok(None)
             }
@@ -381,7 +386,11 @@ impl OpenAt {
     fn grown(&mut self, from: usize) -> Result<Option<Need>, OpenError> {
         match (self.kind, self.ogg.as_mut()) {
             (Kind::Ogg, Some(scan)) => {
-                scan.push(&self.window[from..], &mut self.desc, self.want.meta);
+                scan.push(
+                    &self.window[from..],
+                    &mut self.desc,
+                    self.want.meta || self.want.chapters,
+                );
                 self.ogg_more()
             }
             (Kind::Avi, _) => {
@@ -425,12 +434,30 @@ impl OpenAt {
         self.mkv = MkvPart { uids, cues_at, parsed, passed };
         (self.duration, self.head) = (duration, head);
         let held = (self.window.len() as u64).max(self.head.len() as u64);
-        let meta =
-            [passed.tags, passed.attachments, passed.chapters].map(|p| p.filter(|_| want.meta));
-        let far = [self.mkv.cues_at, meta[0], meta[1], meta[2]].into_iter().flatten();
-        let far = far.filter(|&p| p >= held && p < len && len - p <= self.caps.max_tail).min();
+        // When playback skips attachments and SeekHead omits them, avoid tail prefetch reads
+        // that could pull an unlisted Attachments element from a gap or before EOF.
+        if !want.meta && want.chapters && passed.attachments.is_none() {
+            return self.mkv_cues();
+        }
+        let tags_at =
+            passed.tags.filter(|_| want.meta || (want.chapters && passed.chapters.is_some()));
+        let att_at = passed.attachments.filter(|_| want.meta);
+        let chap_at = passed.chapters.filter(|_| want.meta || want.chapters);
+        let tail_end_for = |pos: u64| match passed.attachments {
+            Some(att) if !want.meta && att > pos => att.min(len),
+            _ => len,
+        };
+        let far = [self.mkv.cues_at, tags_at, att_at, chap_at].into_iter().flatten();
+        let far = far
+            .filter(|&pos| {
+                pos >= held && pos < len && tail_end_for(pos) - pos <= self.caps.max_tail
+            })
+            .min();
         match far {
-            Some(at) => Ok(self.read_tail(at)),
+            Some(at) => {
+                let tail_end = tail_end_for(at);
+                Ok(self.read_tail_n(at, (tail_end - at) as usize))
+            }
             None => self.mkv_cues(),
         }
     }
@@ -458,11 +485,18 @@ impl OpenAt {
     }
 
     fn mkv_meta(&mut self) -> Result<Option<Need>, OpenError> {
+        let passed = self.mkv.passed;
         if !self.want.meta {
-            return self.mkv_done();
+            if !self.want.chapters || passed.chapters.is_none() {
+                return self.mkv_done();
+            }
+            let walker = MetaOwned::new(Arc::clone(&self.head), self.caps.max_tags, 0)
+                .with_places(passed.tags, None)
+                .with_chapters(passed.chapters);
+            self.stage = Stage::Meta(Box::new(walker));
+            return Ok(None);
         }
         let (tags, pictures) = (self.caps.max_tags, self.caps.max_picture);
-        let passed = self.mkv.passed;
         let m = MetaOwned::new(Arc::clone(&self.head), tags, pictures)
             .with_places(passed.tags, passed.attachments)
             .with_chapters(passed.chapters);
@@ -472,17 +506,21 @@ impl OpenAt {
 
     /// The bitrates and durations the statistics tags state for tracks whose head states none.
     fn mkv_meta_done(&mut self, meta: walk::Meta) -> Result<Option<Need>, OpenError> {
-        if !meta.tags.is_empty() {
-            for (t, &uid) in self.desc.tracks.iter_mut().zip(&self.mkv.uids) {
-                if t.bitrate == 0 && uid != 0 {
-                    t.bitrate = pf_mkv::tags::bitrate_of(&meta.tags, uid).unwrap_or(0);
-                }
-                if t.duration_ns == 0 && uid != 0 {
-                    t.duration_ns = pf_mkv::tags::duration_of(&meta.tags, uid).unwrap_or(0);
+        if self.want.meta {
+            if !meta.tags.is_empty() {
+                for (track, &uid) in self.desc.tracks.iter_mut().zip(&self.mkv.uids) {
+                    if track.bitrate == 0 && uid != 0 {
+                        track.bitrate = pf_mkv::tags::bitrate_of(&meta.tags, uid).unwrap_or(0);
+                    }
+                    if track.duration_ns == 0 && uid != 0 {
+                        track.duration_ns = pf_mkv::tags::duration_of(&meta.tags, uid).unwrap_or(0);
+                    }
                 }
             }
+            self.meta = Meta::Mkv(meta);
+        } else {
+            self.chapters = Chapters::Mkv { chapters: meta.chapters, tags: meta.tags };
         }
-        self.meta = Meta::Mkv(meta);
         self.mkv_done()
     }
 
@@ -537,13 +575,18 @@ impl OpenAt {
             mp4::describe(&head, self.len, self.want, tail, &mut self.desc, &mut self.keys)?;
         // read in file order
         self.keys.sort_unstable_by_key(|k| std::cmp::Reverse(k.at));
-        if self.want.meta
+        if (self.want.meta || self.want.chapters)
             && let pf_mp4::MoovExtent::InPrefix { offset, len } =
                 pf_mp4::locate_moov(&head, head.len() as u64)
         {
-            self.meta = Meta::Moov(offset..offset + len);
-            let track = head.get(offset..offset + len).and_then(pf_mp4::chapters::chapter_track);
-            if let Some(track) = track.filter(|t| !t.samples.is_empty()) {
+            let moov_span = offset..offset + len;
+            if self.want.meta {
+                self.meta = Meta::Moov(moov_span.clone());
+            } else {
+                self.chapters = Chapters::Moov(moov_span.clone());
+            }
+            let track = head.get(moov_span).and_then(pf_mp4::chapters::chapter_track);
+            if let Some(track) = track.filter(|track| !track.samples.is_empty()) {
                 self.stage = Stage::Chapters(Box::new(TextAt::new(track)));
                 return Ok(None);
             }
@@ -602,12 +645,15 @@ impl OpenAt {
     /// last page's granule.
     fn ogg_more(&mut self) -> Result<Option<Need>, OpenError> {
         let have = self.window.len() as u64;
-        let cap =
-            (self.caps.window as u64).saturating_add(self.caps.max_tags.max(self.caps.max_picture));
-        let meta = self.want.meta;
-        let wants =
-            self.ogg.as_ref().is_some_and(|s| (meta && s.wants_comment()) || s.wants_heads());
-        if wants && have > 0 && have < self.len && have < cap {
+        let Some(scan) = self.ogg.as_ref() else { return self.ogg_done() };
+        let wants_heads = scan.wants_heads();
+        let wants_comment = (self.want.meta || self.want.chapters) && scan.wants_comment();
+        let extra = match wants_heads || self.want.meta {
+            true => self.caps.max_tags.max(self.caps.max_picture),
+            false => self.caps.max_tags,
+        };
+        let cap = (self.caps.window as u64).saturating_add(extra);
+        if (wants_heads || wants_comment) && have > 0 && have < self.len && have < cap {
             let to = have.saturating_mul(2).min(self.len).min(cap);
             return Ok(self.grow(to as usize));
         }
@@ -629,8 +675,12 @@ impl OpenAt {
         };
         let (duration, comment) = scan.finish(tail, self.len, &mut self.desc)?;
         self.duration = duration;
-        if let Some(c) = comment.filter(|_| self.want.meta) {
-            self.meta = Meta::Ogg(c);
+        if let Some(comment_span) = comment {
+            if self.want.meta {
+                self.meta = Meta::Ogg(comment_span);
+            } else if self.want.chapters {
+                self.chapters = Chapters::Ogg(comment_span);
+            }
         }
         self.head = Arc::from(take(&mut self.window));
         self.done()
@@ -710,6 +760,12 @@ impl OpenAt {
         self.duration = h.duration_ns.max(0) as u64;
         self.index = Index::Bare(Arc::new(h));
         if !self.want.meta {
+            if self.want.chapters && self.kind == Kind::Flac {
+                let blocks: Vec<Vec<u8>> = raw.comment_blocks().map(<[u8]>::to_vec).collect();
+                if !blocks.is_empty() {
+                    self.chapters = Chapters::Flac(blocks);
+                }
+            }
             return self.done();
         }
         let (mut info, mut past) = (Span::default(), None);
@@ -862,6 +918,7 @@ impl OpenAt {
             arena: d.arena,
             index: take(&mut self.index),
             meta: take(&mut self.meta),
+            chapters: take(&mut self.chapters),
             chapter_track: take(&mut self.chapter_track),
             skipped: d.skipped,
         }

@@ -4,7 +4,25 @@
 use pf_hdr::h26x::{Codec, Scan, annexb_nals, scan_nals};
 use pf_hdr::side::{FrameMeta, SIDE_CAP, Writer};
 use pf_hdr::t35::{T35Kind, classify};
+use profluens_video::color::{Primaries, TransferFn};
 use profluens_video::prefixed;
+
+use crate::{TrackDesc, TrackKind};
+
+/// Whether a video track could carry HDR10+ (SMPTE ST 2094-40).
+/// Skips tracks that explicitly declare non-PQ transfer or non-BT.2020 primaries.
+pub(crate) fn may_carry(track: &TrackDesc) -> bool {
+    if track.kind != TrackKind::Video {
+        return false;
+    }
+    if track.colour.transfer.is_some_and(|tf| tf != TransferFn::Pq) {
+        return false;
+    }
+    if track.colour.primaries.is_some_and(|prim| prim != Primaries::Bt2020) {
+        return false;
+    }
+    true
+}
 
 /// The most of a key unit read, a longer one is scanned on its lead. HDR10+ leads a unit, an SEI
 /// before its slices, a metadata OBU before its frame.

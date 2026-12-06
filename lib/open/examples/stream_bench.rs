@@ -577,9 +577,11 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
 
     let cold_all = run_open(path, Want::ALL, true)?;
     let warm_all = run_open(path, Want::ALL, false)?;
-    let want_no_hdr = Want { index: true, meta: true, hdr10plus: false };
+    let cold_playback = run_open(path, Want::PLAYBACK, true)?;
+    let warm_playback = run_open(path, Want::PLAYBACK, false)?;
+    let want_no_hdr = Want { hdr10plus: false, ..Want::ALL };
     let cold_no_hdr = run_open(path, want_no_hdr, true)?;
-    let want_index_only = Want { index: true, meta: false, hdr10plus: false };
+    let want_index_only = Want { index: true, ..Want::TRACKS };
     let cold_index_only = run_open(path, want_index_only, true)?;
     let warm_index_only = run_open(path, want_index_only, false)?;
 
@@ -608,6 +610,13 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
         warm_all.elapsed_ms,
         cold_all.reads,
         cold_all.bytes as f64 / 1024.0
+    );
+    println!(
+        "    single-pass PLAYBACK   (cold/w): {:>6.2} ms / {:>6.2} ms ({} reads, {:.0} KiB)",
+        cold_playback.elapsed_ms,
+        warm_playback.elapsed_ms,
+        cold_playback.reads,
+        cold_playback.bytes as f64 / 1024.0
     );
     println!(
         "    single-pass no-hdr10+  (cold)  : {:>6.2} ms ({} reads, {:.0} KiB)",

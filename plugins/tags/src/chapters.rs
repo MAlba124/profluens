@@ -458,21 +458,40 @@ pub fn vorbis_chapters<'b>(
     normalise(ChapterSource::VorbisComment, one_edition(), raw, known(duration_ns))
 }
 
-/// The chapters of a file as its open read them, none when its meta was not wanted. Call it
-/// before [`crate::item::taken`], which moves the meta out. ID3v2 `CHAP` frames are not read.
-pub fn chapters(o: &pf_open::Opened) -> ItemChapters {
-    use pf_open::Meta;
-    match &o.meta {
-        Meta::None => ItemChapters::default(),
-        Meta::Mkv(m) => mkv_chapters(&m.chapters, &m.tags, o.duration_ns),
-        Meta::Moov(r) => o.head.get(r.clone()).map_or_else(ItemChapters::default, |m| {
-            moov_chapters(m, &o.chapter_track, o.duration_ns)
-        }),
-        Meta::Ogg(s) => vorbis_chapters(Some(o.bytes(*s)), [], o.duration_ns),
-        Meta::Bare { raw, flac: true, .. } => {
-            vorbis_chapters(None, raw.comments.iter().map(|r| raw.span(r)), o.duration_ns)
+/// The chapters of a file as its open read them, none when neither meta nor chapters were
+/// wanted. Call it before [`crate::item::taken`], which moves the meta out. ID3v2 `CHAP`
+/// frames are not read.
+pub fn chapters(opened: &pf_open::Opened) -> ItemChapters {
+    use pf_open::{Chapters, Meta};
+    match &opened.meta {
+        Meta::Mkv(mkv_meta) => mkv_chapters(&mkv_meta.chapters, &mkv_meta.tags, opened.duration_ns),
+        Meta::Moov(range) => {
+            opened.head.get(range.clone()).map_or_else(ItemChapters::default, |moov| {
+                moov_chapters(moov, &opened.chapter_track, opened.duration_ns)
+            })
         }
+        Meta::Ogg(span) => vorbis_chapters(Some(opened.bytes(*span)), [], opened.duration_ns),
+        Meta::Bare { raw, flac: true, .. } => vorbis_chapters(
+            None,
+            raw.comments.iter().map(|range| raw.span(range)),
+            opened.duration_ns,
+        ),
         Meta::Bare { flac: false, .. } => ItemChapters::default(),
+        Meta::None => match &opened.chapters {
+            Chapters::None => ItemChapters::default(),
+            Chapters::Mkv { chapters, tags } => mkv_chapters(chapters, tags, opened.duration_ns),
+            Chapters::Moov(range) => {
+                opened.head.get(range.clone()).map_or_else(ItemChapters::default, |moov| {
+                    moov_chapters(moov, &opened.chapter_track, opened.duration_ns)
+                })
+            }
+            Chapters::Ogg(span) => {
+                vorbis_chapters(Some(opened.bytes(*span)), [], opened.duration_ns)
+            }
+            Chapters::Flac(blocks) => {
+                vorbis_chapters(None, blocks.iter().map(Vec::as_slice), opened.duration_ns)
+            }
+        },
     }
 }
 

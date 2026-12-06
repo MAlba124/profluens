@@ -120,6 +120,145 @@ fn broken_files_are_refused() {
     assert!(matches!(o, Err(OpenError::Bare(pf_bare::BareError::Malformed(_)))), "{o:?}");
 }
 
+fn flac_parts() -> (Vec<u8>, Vec<u8>) {
+    let src = bare("tone.flac");
+    let mut pos = 4usize;
+    let mut streaminfo = Vec::new();
+    loop {
+        let hdr = &src[pos..pos + 4];
+        let last = hdr[0] & 0x80 != 0;
+        let kind = hdr[0] & 0x7F;
+        let len = u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]) as usize;
+        if kind == 0 {
+            streaminfo = src[pos + 4..pos + 4 + len].to_vec();
+        }
+        pos += 4 + len;
+        if last {
+            break;
+        }
+    }
+    (streaminfo, src[pos..].to_vec())
+}
+
+fn push_flac_block(out: &mut Vec<u8>, last: bool, kind: u8, body: &[u8]) {
+    let len = body.len() as u32;
+    out.push(if last { 0x80 | kind } else { kind });
+    out.extend_from_slice(&len.to_be_bytes()[1..]);
+    out.extend_from_slice(body);
+}
+
+fn flac_chapter_comment() -> Vec<u8> {
+    let mut comment = 4u32.to_le_bytes().to_vec();
+    comment.extend_from_slice(b"test");
+    comment.extend_from_slice(&2u32.to_le_bytes());
+    for entry in [&b"CHAPTER001=00:00:00.000"[..], b"CHAPTER001NAME=Intro"] {
+        comment.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+        comment.extend_from_slice(entry);
+    }
+    comment
+}
+
+/// Playback open skips FLAC PICTURE blocks past the initial window without reading their bytes,
+/// while still reading a following VORBIS_COMMENT block for chapters.
+#[test]
+fn flac_playback_skips_picture_block_without_reading_it() {
+    use pf_open::Chapters;
+
+    let (streaminfo, audio_frames) = flac_parts();
+    let comment = flac_chapter_comment();
+    let picture = vec![0x5Au8; 1 << 20];
+
+    let mut flac = b"fLaC".to_vec();
+    push_flac_block(&mut flac, false, 0, &streaminfo);
+    let pic_start = flac.len() as u64;
+    push_flac_block(&mut flac, false, 6, &picture);
+    let pic_end = flac.len() as u64;
+    push_flac_block(&mut flac, true, 4, &comment);
+    flac.extend_from_slice(&audio_frames);
+
+    let caps = Caps::default();
+    let (opened_pb, log_pb) = open_with(&flac, Want::PLAYBACK, caps);
+    let opened_pb = opened_pb.unwrap();
+    assert_eq!(opened_pb.meta, Meta::None);
+    let Chapters::Flac(blocks) = &opened_pb.chapters else {
+        panic!("expected Chapters::Flac, got {:?}", opened_pb.chapters);
+    };
+    assert_eq!(blocks, std::slice::from_ref(&comment));
+    let unread_pic = (caps.window as u64).max(pic_start)..pic_end;
+    let touched_pic = log_pb
+        .iter()
+        .any(|need| need.at < unread_pic.end && need.at + need.len as u64 > unread_pic.start);
+    assert!(
+        !touched_pic,
+        "FLAC playback must not read picture bytes past window {unread_pic:?}: {log_pb:?}"
+    );
+    let total_read: usize = log_pb.iter().map(|need| need.len).sum();
+    assert!(
+        total_read <= caps.window + 4096,
+        "FLAC playback read {total_read} bytes, expected <= {}",
+        caps.window + 4096
+    );
+
+    let (opened_all, _) = open_with(&flac, Want::ALL, caps);
+    let opened_all = opened_all.unwrap();
+    let Meta::Bare { raw, flac: true, .. } = &opened_all.meta else {
+        panic!("expected Meta::Bare, got {:?}", opened_all.meta);
+    };
+    assert!(flac.starts_with(&raw.head), "RawTags.head must stay a file prefix");
+    assert_eq!((raw.comments.len(), raw.pictures.len()), (1, 1));
+    assert_eq!(raw.span(&raw.comments[0]), comment.as_slice());
+    assert_eq!(raw.span(&raw.pictures[0]).len(), picture.len());
+}
+
+/// Padding before comments preserves RawTags.head as a file prefix, and a first audio frame
+/// straddling the initial window boundary opens cleanly under every Want mode.
+#[test]
+fn flac_boundary_frame_and_prefix_contract() {
+    let (streaminfo, audio_frames) = flac_parts();
+    let comment = flac_chapter_comment();
+    let caps = Caps::default();
+
+    let mut padded = b"fLaC".to_vec();
+    push_flac_block(&mut padded, false, 0, &streaminfo);
+    push_flac_block(&mut padded, false, 1, &vec![0u8; 300 << 10]);
+    push_flac_block(&mut padded, true, 4, &comment);
+    padded.extend_from_slice(&audio_frames);
+    let (opened_pad_all, _) = open_with(&padded, Want::ALL, caps);
+    let opened_pad_all = opened_pad_all.unwrap();
+    let Meta::Bare { raw: pad_raw, flac: true, .. } = &opened_pad_all.meta else {
+        panic!("expected Meta::Bare, got {:?}", opened_pad_all.meta);
+    };
+    assert!(padded.starts_with(&pad_raw.head), "padded RawTags.head must be a file prefix");
+    assert_eq!(pad_raw.comments.len(), 1);
+    assert_eq!(pad_raw.span(&pad_raw.comments[0]), comment.as_slice());
+    let mut direct_log = Vec::new();
+    let (_, direct_raw) = reads(
+        &mut pf_bare::OpenAt::new(padded.len() as u64, BareKind::Flac).with_pictures(false),
+        &padded,
+        &mut direct_log,
+    )
+    .unwrap();
+    assert!(padded.starts_with(&direct_raw.head), "without_pictures RawTags.head must be prefix");
+    assert_eq!(direct_raw.comment_blocks().collect::<Vec<_>>(), vec![comment.as_slice()]);
+
+    let mut straddle = b"fLaC".to_vec();
+    push_flac_block(&mut straddle, false, 0, &streaminfo);
+    let pad_body_len = (caps.window - 1) - straddle.len() - 4;
+    push_flac_block(&mut straddle, true, 1, &vec![0u8; pad_body_len]);
+    assert_eq!(straddle.len(), caps.window - 1);
+    straddle.extend_from_slice(&audio_frames);
+    for want in [Want::TRACKS, Want::PLAYBACK, Want::ALL] {
+        let (opened_straddle, _) = open_with(&straddle, want, caps);
+        let opened_straddle = opened_straddle
+            .unwrap_or_else(|err| panic!("{want:?} failed on boundary frame: {err:?}"));
+        let Index::Bare(head) = &opened_straddle.index else {
+            panic!("expected Index::Bare");
+        };
+        assert_eq!(head.first, (caps.window - 1) as u64, "{want:?}");
+        assert_eq!(opened_straddle.duration_ns, 2_000 * MS, "{want:?}");
+    }
+}
+
 /// The tracks alone leave the tag bytes, the open reads the same.
 #[test]
 fn the_meta_unwanted_is_none() {

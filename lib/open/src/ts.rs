@@ -211,16 +211,21 @@ impl State {
                 }
                 t.head = d.put(&head);
             }
-            if let Some(codec) = sps::nal_codec(family) {
+            let nal = sps::nal_codec(family);
+            if let Some(codec) = nal {
                 t.colour.hdr = sps::sei_hdr(codec, sniff);
-                if hdr10plus {
-                    t.hdr10plus = plus::stream(family, 0, sniff);
-                }
             }
             if let Some((rate, channels)) = es::audio(family, sniff) {
                 (t.rate, t.channels) = (rate, channels);
             }
             d.push(t);
+            if hdr10plus
+                && nal.is_some()
+                && let Some(track) = d.tracks.last_mut()
+                && plus::may_carry(track)
+            {
+                track.hdr10plus = plus::stream(family, 0, sniff);
+            }
         }
         if d.tracks.is_empty() {
             return Err(OpenError::NoStreams);

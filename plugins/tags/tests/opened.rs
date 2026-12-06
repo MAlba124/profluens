@@ -309,3 +309,181 @@ fn chapters_of_every_container_are_one_form() {
         assert!(chapters(&opened(&rel, Want::TRACKS)).is_empty(), "{name} no meta wanted");
     }
 }
+
+/// Want::PLAYBACK exposes chapters without ordinary tags or cover art, including Matroska
+/// chapters whose titles live in chapter-targeted Tags.
+#[test]
+fn want_playback_exposes_chapters_without_tags_or_cover_art() {
+    use pf_mkv::ebml::{id, write_binary, write_string, write_uint};
+    use pf_tags::item::{chapters, taken_with_chapters};
+
+    for rel in [
+        "lib/open/tests/fixtures/tone.m4a",
+        "plugins/formats/bare/tests/fixtures/tone.flac",
+        "lib/open/tests/fixtures/tagged.mkv",
+        "fixtures/out/chapters.mkv",
+        "fixtures/out/chapters.mp4",
+        "fixtures/out/chapters.mov",
+        "fixtures/out/chapters.opus",
+        "fixtures/out/chapters.flac",
+    ] {
+        if !path(rel).exists() {
+            continue;
+        }
+        let all = opened(rel, Want::ALL);
+        let mut playback = opened(rel, Want::PLAYBACK);
+        assert_eq!(playback.meta, pf_open::Meta::None, "{rel}");
+        assert_eq!(pf_tags::of(&playback), ItemTags::default(), "{rel} of() must stay empty");
+        assert_eq!(chapters(&playback), chapters(&all), "{rel} chapters must match Want::ALL");
+        let (taken_tags, taken_chaps) = taken_with_chapters(&mut playback);
+        assert_eq!(taken_tags, ItemTags::default(), "{rel} taken() must stay empty");
+        assert_eq!(taken_chaps, chapters(&all), "{rel} taken_with_chapters must keep chapters");
+    }
+
+    // Synthetic Matroska whose second chapter gets its title exclusively from TagChapterUID.
+    let el = |elem: &[u8], body: &[u8]| {
+        let mut out = Vec::new();
+        write_binary(&mut out, elem, body);
+        out
+    };
+    let uel = |elem: &[u8], value: u64| {
+        let mut out = Vec::new();
+        write_uint(&mut out, elem, value);
+        out
+    };
+    let sel = |elem: &[u8], value: &str| {
+        let mut out = Vec::new();
+        write_string(&mut out, elem, value);
+        out
+    };
+    const INFO_TITLE: &[u8] = &[0x7B, 0xA9];
+    let ebml = el(id::EBML, &sel(id::DOC_TYPE, "matroska"));
+    let info = el(
+        id::INFO,
+        &[uel(id::TIMESTAMP_SCALE, 1_000_000), sel(INFO_TITLE, "Segment Fallback")].concat(),
+    );
+    let mut opus_head = b"OpusHead".to_vec();
+    opus_head.extend_from_slice(&[1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0]);
+    let tracks = el(
+        id::TRACKS,
+        &el(
+            id::TRACK_ENTRY,
+            &[
+                uel(id::TRACK_NUMBER, 1),
+                uel(id::TRACK_UID, 11),
+                uel(id::TRACK_TYPE, 2),
+                sel(id::CODEC_ID, "A_OPUS"),
+                el(id::CODEC_PRIVATE, &opus_head),
+                el(id::AUDIO, &el(id::SAMPLING_FREQUENCY, &48_000.0f64.to_be_bytes())),
+            ]
+            .concat(),
+        ),
+    );
+    let cluster = el(
+        id::CLUSTER,
+        &[uel(id::TIMESTAMP, 0), el(id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x08, 0x01, 0x02])]
+            .concat(),
+    );
+    let chapters_el = el(
+        id::CHAPTERS,
+        &el(
+            id::EDITION_ENTRY,
+            &[
+                el(
+                    id::CHAPTER_ATOM,
+                    &[
+                        uel(id::CHAPTER_UID, 501),
+                        uel(id::CHAPTER_TIME_START, 0),
+                        el(
+                            id::CHAPTER_DISPLAY,
+                            &[sel(id::CHAP_STRING, "Inline"), sel(id::CHAP_LANGUAGE, "eng")]
+                                .concat(),
+                        ),
+                    ]
+                    .concat(),
+                ),
+                el(
+                    id::CHAPTER_ATOM,
+                    &[uel(id::CHAPTER_UID, 502), uel(id::CHAPTER_TIME_START, 1_000_000_000)]
+                        .concat(),
+                ),
+            ]
+            .concat(),
+        ),
+    );
+    let tags_el = el(
+        id::TAGS,
+        &[
+            el(
+                id::TAG,
+                &[
+                    el(id::TARGETS, &[]),
+                    el(
+                        id::SIMPLE_TAG,
+                        &[sel(id::TAG_NAME, "TITLE"), sel(id::TAG_STRING, "Movie")].concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+            el(
+                id::TAG,
+                &[
+                    el(id::TARGETS, &uel(id::TAG_CHAPTER_UID, 502)),
+                    el(
+                        id::SIMPLE_TAG,
+                        &[sel(id::TAG_NAME, "TITLE"), sel(id::TAG_STRING, "Tagged Chapter")]
+                            .concat(),
+                    ),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let seek = |elem: &[u8], pos: u64| {
+        el(id::SEEK, &[el(id::SEEK_ID, elem), uel(id::SEEK_POSITION, pos)].concat())
+    };
+    let build_sh = |chap_pos: u64, tags_pos: u64| {
+        el(id::SEEK_HEAD, &[seek(id::CHAPTERS, chap_pos), seek(id::TAGS, tags_pos)].concat())
+    };
+    let sh_probe = build_sh(0x10_000, 0x10_000);
+    let chap_pos = (sh_probe.len() + info.len() + tracks.len() + cluster.len()) as u64;
+    let tags_pos = chap_pos + chapters_el.len() as u64;
+    let mut seekhead = build_sh(chap_pos, tags_pos);
+    let pad_needed = sh_probe.len().saturating_sub(seekhead.len());
+    if pad_needed > 0 {
+        // Keep exact SeekHead byte length using an 8-byte EBML Void if needed.
+        let void_pad = el(id::VOID, &vec![0u8; pad_needed.saturating_sub(2)]);
+        let chap_pos =
+            (seekhead.len() + void_pad.len() + info.len() + tracks.len() + cluster.len()) as u64;
+        let tags_pos = chap_pos + chapters_el.len() as u64;
+        seekhead = build_sh(chap_pos, tags_pos);
+        seekhead.extend(void_pad);
+    }
+    let mut mkv_bytes = ebml;
+    mkv_bytes.extend(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    mkv_bytes.extend(seekhead);
+    mkv_bytes.extend(info);
+    mkv_bytes.extend(tracks);
+    mkv_bytes.extend(cluster);
+    mkv_bytes.extend(chapters_el);
+    mkv_bytes.extend(tags_el);
+
+    let opened_all = drive_slice(
+        &mut OpenAt::new(mkv_bytes.len() as u64, Want::ALL, Caps::default()),
+        &mkv_bytes,
+    )
+    .unwrap();
+    let opened_pb = drive_slice(
+        &mut OpenAt::new(mkv_bytes.len() as u64, Want::PLAYBACK, Caps::default()),
+        &mkv_bytes,
+    )
+    .unwrap();
+    assert_eq!(pf_tags::of(&opened_all).get("TITLE"), Some("Movie"));
+    assert_eq!(pf_tags::of(&opened_pb), ItemTags::default());
+    let chap_pb = chapters(&opened_pb);
+    assert_eq!(chap_pb, chapters(&opened_all));
+    let titles: Vec<&str> =
+        chap_pb.default_chapters().iter().map(|chap| chap.titles[0].text.as_str()).collect();
+    assert_eq!(titles, ["Inline", "Tagged Chapter"]);
+}

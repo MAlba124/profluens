@@ -366,12 +366,21 @@ pub struct Mp4Demux {
     stale: bool,
     /// One video sync sample already emitted for the active `SeekMode::Key` seek.
     still_done: bool,
+    /// Initial-start hold state.
+    hold: Hold,
     /// Entries and captions copied to publish the false keys found, for a test to bound.
     #[cfg(test)]
     pub(crate) copied: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Times the false keys found were left out of the published index for now.
     #[cfg(test)]
     pub(crate) deferred: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Off,
+    Armed,
+    Holding,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -448,6 +457,7 @@ impl Mp4Demux {
             read_since: 0,
             stale: false,
             still_done: false,
+            hold: Hold::Off,
             #[cfg(test)]
             copied: std::sync::Arc::default(),
             #[cfg(test)]
@@ -482,6 +492,12 @@ impl Mp4Demux {
     /// discontinuity.
     pub fn exact_max(mut self, bytes: usize) -> Self {
         self.exact_max = bytes.min(EXACT_MAX);
+        self
+    }
+
+    /// Holds reads at start until a seek arrives, avoiding wasted I/O at byte 0 on resume.
+    pub fn with_held_start(mut self) -> Self {
+        self.hold = Hold::Armed;
         self
     }
 
@@ -1577,11 +1593,22 @@ impl Element for Mp4Demux {
     }
 
     fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        if ctx.pull_reset(Self::IN).is_some() {
+        if let Some(from) = ctx.pull_reset(Self::IN) {
+            let start = from.to_byte == 0 && from.at == Timestamp::ZERO;
+            self.hold = match self.hold {
+                Hold::Armed if start => Hold::Holding,
+                _ => Hold::Off,
+            };
             self.unplan_all();
             if !ctx.pulls(Self::IN) {
                 self.restart(ctx, ctx.seek_target())?;
             }
+        }
+        if !ctx.pulls(Self::IN) && self.hold == Hold::Armed {
+            self.hold = Hold::Holding;
+        }
+        if self.hold == Hold::Holding {
+            return Ok(Flow::Ok);
         }
         // ranges are read in any order, a pushed file in the order stored
         if let Some(reader) = self.reader.as_mut() {
@@ -1655,6 +1682,7 @@ impl Element for Mp4Demux {
             }
             Event::FlushStart => {
                 log!(&*ctx, Level::Debug, "flush", seek = ctx.seek_target().is_some());
+                self.hold = Hold::Off;
                 self.publish_stale(ctx, true);
                 self.teller.restart();
                 self.restart(ctx, ctx.seek_target())?;
@@ -1680,6 +1708,7 @@ impl Element for Mp4Demux {
         self.pending.clear();
         self.plan.reset().for_each(drop);
         self.still_done = false;
+        self.hold = Hold::Off;
     }
 }
 

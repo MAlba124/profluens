@@ -830,3 +830,92 @@ fn the_index_baresrc_publishes_is_final_and_ends_with_the_pcm() {
         }
     }
 }
+
+/// Fragmented MP4 runs FileSrc in push mode. A held start must not submit any reads from byte 0
+/// before the resume seek arrives.
+#[test]
+fn held_start_fragmented_mp4_reads_nothing_until_seek() {
+    use profluens_core::io::{Completion, Op, Reactor, Submission};
+
+    struct RecordingReactor {
+        inner: pf_reactor::OsReactor,
+        reads: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl Reactor for RecordingReactor {
+        fn submit(&mut self, subs: &mut Vec<Submission>, names: &[u8]) {
+            for sub in subs.iter() {
+                if let Op::Read { offset, .. } = sub.kind {
+                    self.reads.lock().unwrap().push(offset);
+                }
+            }
+            self.inner.submit(subs, names);
+        }
+        fn due_in(&self) -> Option<Duration> {
+            self.inner.due_in()
+        }
+        fn is_idle(&self) -> bool {
+            self.inner.is_idle()
+        }
+        fn park(&mut self, timeout: Duration) -> bool {
+            self.inner.park(timeout)
+        }
+        fn set_waker(&mut self, waker: profluens_core::io::Waker) {
+            self.inner.set_waker(waker);
+        }
+        fn run_once(&mut self, out: &mut Vec<(ElementId, Completion)>) {
+            self.inner.run_once(out);
+        }
+    }
+
+    let rel = "plugins/formats/mp4/tests/fixtures/frag/frag_sidx.mp4";
+    let path = path_of(rel);
+    let open = opened(rel);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let reads_clone = Arc::clone(&reads);
+
+    let mut pipeline = Pipeline::new();
+    pipeline.set_reactor_factory(Arc::new(move || {
+        Ok(Box::new(RecordingReactor {
+            inner: pf_reactor::OsReactor::new().expect("reactor"),
+            reads: Arc::clone(&reads_clone),
+        }) as Box<dyn Reactor>)
+    }));
+    pipeline.set_select_all(false);
+
+    let demux = demuxer(&mut pipeline, File::open(&path).unwrap(), &path, &open, true).unwrap();
+    pipeline.preroll().unwrap();
+    let index = pipeline.index(demux).expect("fragmented sidx index");
+    let target = Timestamp::from_secs(1);
+    let expected_byte = index.keyframe(target).expect("keyframe at 1s").restart;
+    assert!(expected_byte > 0, "1s fragment must lie past byte 0");
+
+    let video_track = open.tracks.iter().find(|track| track.kind == TrackKind::Video).unwrap();
+    let video_pad =
+        route(&pipeline, demux, &open, video_track).unwrap().pad(&mut pipeline, demux).unwrap();
+    let count = Arc::new(AtomicU64::new(0));
+    let sink = pipeline.add(Count(Arc::clone(&count)));
+    pipeline.link(demux.src(video_pad), sink.sink(SinkPad(0))).unwrap();
+
+    let control = pipeline.control();
+    let run = std::thread::spawn(move || pipeline.run());
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "held fragmented MP4 must not read before seek: {:?}",
+        reads.lock().unwrap()
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 0, "held start must emit zero buffers before seek");
+
+    let plan = control.seek(target, SeekMode::Accurate).unwrap();
+    assert!(matches!(plan, SeekPlan::Seek { .. }), "{plan:?}");
+    run.join().unwrap().unwrap();
+
+    let recorded = reads.lock().unwrap().clone();
+    assert!(!recorded.is_empty(), "seek must release FileSrc and read");
+    assert_eq!(
+        recorded[0], expected_byte,
+        "first read must start at seeked fragment offset {expected_byte}, not byte 0: {recorded:?}"
+    );
+    assert!(count.load(Ordering::Relaxed) > 0, "seeked fragmented MP4 must emit video frames");
+}

@@ -34,17 +34,22 @@ pub struct Want {
     pub index: bool,
     /// The tags, pictures and chapters, for `pf_tags::of` and `pf_tags::item::chapters`.
     pub meta: bool,
-    /// The first key unit of each video track, for [`TrackDesc::hdr10plus`]. Its lead, at most
-    /// 64 KiB of each MP4 track's first sync sample, the MP4 sample tables folded for it. The
-    /// first Matroska Cluster walked by element heads, a block's lead and its BlockAdditions
-    /// read, in reads of at most 64 KiB where what is held runs out. A transport stream's first
-    /// payloads suffice.
+    /// Chapters alone when [`Want::meta`] is false. Matroska reads Chapters (and Tags when
+    /// Chapters exist, for UID-targeted chapter titles) without Attachments, MP4 reads any
+    /// QuickTime chapter track and retains the `moov` span, and Ogg/FLAC keep Vorbis comments
+    /// for `pf_tags::chapters`. Ordinary tags and cover art stay out of [`Opened::meta`].
+    pub chapters: bool,
+    /// The first key unit of each video track, for [`TrackDesc::hdr10plus`]. Tracks that
+    /// explicitly declare non-PQ transfer or non-BT.2020 primaries are skipped without reading
+    /// media bytes.
     pub hdr10plus: bool,
 }
 
 impl Want {
-    pub const ALL: Want = Want { index: true, meta: true, hdr10plus: true };
-    pub const TRACKS: Want = Want { index: false, meta: false, hdr10plus: false };
+    pub const ALL: Want = Want { index: true, meta: true, chapters: true, hdr10plus: true };
+    pub const TRACKS: Want = Want { index: false, meta: false, chapters: false, hdr10plus: false };
+    /// Everything playback needs (index, chapters, HDR10+ on HDR tracks) without tags or cover art.
+    pub const PLAYBACK: Want = Want { index: true, meta: false, chapters: true, hdr10plus: true };
 }
 
 /// The most an open reads of each part.
@@ -322,6 +327,24 @@ pub enum Meta {
     Ogg(Span),
 }
 
+/// Chapter-only bytes read when [`Want::chapters`] is set without [`Want::meta`], for
+/// `pf_tags::chapters`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Chapters {
+    #[default]
+    None,
+    Mkv {
+        chapters: Vec<u8>,
+        tags: Vec<u8>,
+    },
+    /// The `moov` box in [`Opened::head`].
+    Moov(Range<usize>),
+    /// The Vorbis comment body of the first Ogg stream that has one, in [`Opened::arena`].
+    Ogg(Span),
+    /// Vorbis comment blocks of a FLAC file, picture blocks dropped.
+    Flac(Vec<Vec<u8>>),
+}
+
 /// A file opened, its tracks and what every run over it shares.
 #[derive(Clone, Debug)]
 pub struct Opened {
@@ -337,8 +360,10 @@ pub struct Opened {
     pub arena: Vec<u8>,
     pub index: Index,
     pub meta: Meta,
-    /// An MP4's QuickTime chapter track with its samples read, when [`Want::meta`] asks for it,
-    /// else empty.
+    /// Chapter-only bytes when [`Want::chapters`] was set without [`Want::meta`].
+    pub chapters: Chapters,
+    /// An MP4's QuickTime chapter track with its samples read, when [`Want::meta`] or
+    /// [`Want::chapters`] asks for it, else empty.
     pub chapter_track: pf_mp4::chapters::ChapterTrack,
     pub skipped: Vec<Skipped>,
 }
@@ -352,7 +377,7 @@ impl Opened {
     /// Lets go of the head bytes no run reads again and says how many. Those are an MP4's
     /// behind its `ftyp` once [`Index::Mp4`] holds its tables, every run starts from the
     /// tables. The tags and chapters are read from the `moov`, so call it after them. The
-    /// meta that names the `moov` goes with it.
+    /// meta and chapter spans that name the `moov` go with it.
     pub fn shed_head(&mut self) -> usize {
         if self.kind != Kind::Mp4 || !matches!(self.index, Index::Mp4(_)) {
             return 0;
@@ -364,6 +389,9 @@ impl Opened {
         }
         if matches!(self.meta, Meta::Moov(_)) {
             self.meta = Meta::None;
+        }
+        if matches!(self.chapters, Chapters::Moov(_)) {
+            self.chapters = Chapters::None;
         }
         shed
     }
@@ -895,6 +923,7 @@ mod tests {
             arena: d.arena,
             index: Index::None,
             meta: Meta::None,
+            chapters: Chapters::None,
             chapter_track: Default::default(),
             skipped: Vec::new(),
         };

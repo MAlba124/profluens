@@ -173,6 +173,8 @@ pub struct RawTags {
     pub ape: Vec<u8>,
     /// FLAC VORBIS_COMMENT block bodies.
     pub comments: Vec<Range<usize>>,
+    /// FLAC VORBIS_COMMENT block bodies fetched past `head` when skipping picture blocks.
+    pub detached_comments: Vec<Vec<u8>>,
     /// FLAC PICTURE block bodies, an oversized one left out.
     pub pictures: Vec<Range<usize>>,
 }
@@ -185,6 +187,14 @@ impl RawTags {
     /// The bytes of a span of `head`.
     pub fn span(&self, r: &Range<usize>) -> &[u8] {
         self.head.get(r.clone()).unwrap_or(&[])
+    }
+
+    /// Every FLAC VORBIS_COMMENT body in file order, whether inside `head` or fetched past it.
+    pub fn comment_blocks(&self) -> impl Iterator<Item = &[u8]> {
+        self.comments
+            .iter()
+            .map(|range| self.span(range))
+            .chain(self.detached_comments.iter().map(Vec::as_slice))
     }
 }
 
@@ -220,6 +230,9 @@ enum OpenState {
     Body {
         p: u64,
         n: usize,
+        last: bool,
+        kind: u8,
+        size: u64,
     },
     /// MPEG audio and ADTS, the ID3v2 tag and a window of audio behind it.
     Window,
@@ -261,6 +274,13 @@ pub struct OpenAt {
     first: u64,
     /// The file's first bytes read already, the head the first run starts from.
     seed: Vec<u8>,
+    /// Contiguous file prefix length from byte 0 held in `tags.head`.
+    head_len: u64,
+    /// Positioned read buffer for FLAC blocks and frame header past `head_len`.
+    scratch: Vec<u8>,
+    scratch_at: u64,
+    /// Whether FLAC PICTURE blocks are read.
+    pictures: bool,
 }
 
 impl OpenAt {
@@ -285,7 +305,17 @@ impl OpenAt {
             si_bytes: [0; STREAMINFO_LEN],
             seek: Vec::new(),
             first: 0,
+            head_len: 0,
+            scratch: Vec::new(),
+            scratch_at: 0,
+            pictures: true,
         }
+    }
+
+    /// Whether FLAC PICTURE blocks are read. When false, picture blocks are skipped without I/O.
+    pub fn with_pictures(mut self, pictures: bool) -> Self {
+        self.pictures = pictures;
+        self
     }
 
     /// Grows the head, the file from byte 0, to `to` bytes in one read, then runs `state`. The
@@ -304,31 +334,79 @@ impl OpenAt {
         Ok(Some(Need { at: have as u64, len: to as usize - have }))
     }
 
+    /// Bytes at `[at..at + len)` from the contiguous head prefix or the positioned scratch buffer.
+    fn slice(&self, at: u64, len: u64) -> Option<&[u8]> {
+        let end = at.checked_add(len)?;
+        if end <= self.head_len {
+            return self.tags.head.get(at as usize..end as usize);
+        }
+        let rel = at.checked_sub(self.scratch_at)?;
+        let rel_end = rel.checked_add(len)?;
+        self.scratch.get(rel as usize..rel_end as usize)
+    }
+
+    /// Ensures `[at..at + want)` is available in the head prefix or positioned scratch buffer,
+    /// fetching up to `fetch` bytes when a read is needed.
+    fn ensure_flac(
+        &mut self,
+        state: OpenState,
+        at: u64,
+        want: u64,
+        fetch: u64,
+    ) -> Result<Option<Need>, BareError> {
+        self.state = state;
+        if want == 0 || self.slice(at, want).is_some() {
+            return Ok(None);
+        }
+        let avail = self.len.saturating_sub(at);
+        let read_len = fetch.max(want).min(avail);
+        if read_len == 0 {
+            return Ok(None);
+        }
+        if read_len > MAX_META {
+            return Err(BareError::TooLarge);
+        }
+        self.scratch_at = at;
+        self.scratch.clear();
+        self.scratch.resize(read_len as usize, 0);
+        self.from = 0;
+        Ok(Some(Need { at, len: read_len as usize }))
+    }
+
     /// The metadata block at `p`, the `n`th.
     fn block(&mut self, p: u64, n: usize) -> Result<Option<Need>, BareError> {
         if n == MAX_BLOCKS {
             return Err(BareError::Malformed(p));
         }
-        self.extend(OpenState::Block { p, n }, p + 4)
+        if self.pictures {
+            self.extend(OpenState::Block { p, n }, p + 4)
+        } else {
+            self.ensure_flac(OpenState::Block { p, n }, p, 4, 4)
+        }
     }
 
-    /// The block at `p` read, the next one or the audio behind the last.
-    fn after_block(&mut self, p: u64, n: usize) -> Result<Option<Need>, BareError> {
-        let (last, _, size) = self.block_head(p)?;
-        let p = p + 4 + size;
-        if !(last || p >= self.len) {
-            return self.block(p, n + 1);
+    /// The block at `p` handled, the next one or the audio behind the last.
+    fn after_block(
+        &mut self,
+        p: u64,
+        n: usize,
+        last: bool,
+        size: u64,
+    ) -> Result<Option<Need>, BareError> {
+        let next = p.saturating_add(4).saturating_add(size);
+        if !(last || next >= self.len) {
+            return self.block(next, n + 1);
         }
         if self.si.is_none() {
             return Err(BareError::BadHead("flac"));
         }
-        self.first = p;
-        Ok(self.tail(p))
+        self.first = next;
+        Ok(self.tail(next))
     }
 
     /// Whether the block at `p` is the last, its type and its size.
     fn block_head(&self, p: u64) -> Result<(bool, u8, u64), BareError> {
-        let Some(b) = self.tags.head.get(p as usize..p as usize + 4) else {
+        let Some(b) = self.slice(p, 4) else {
             return Err(BareError::Malformed(p));
         };
         Ok((b[0] & 0x80 != 0, b[0] & 0x7F, u64::from(u32::from_be_bytes([0, b[1], b[2], b[3]]))))
@@ -343,7 +421,8 @@ impl OpenAt {
         self.tail.resize((self.len - at) as usize, 0);
         self.from = 0;
         // a head that holds the whole file holds the tail too
-        if let Some(b) = self.tags.head.get(at as usize..).filter(|b| b.len() == self.tail.len()) {
+        let prefix = &self.tags.head[..self.head_len.min(self.tags.head.len() as u64) as usize];
+        if let Some(b) = prefix.get(at as usize..).filter(|b| b.len() == self.tail.len()) {
             self.tail.copy_from_slice(b);
             return None;
         }
@@ -358,9 +437,13 @@ impl OpenAt {
         let end = len - cut;
         let h = match self.kind {
             BareKind::Flac => {
-                if let Some(need) =
+                let need = if self.pictures {
                     self.extend(OpenState::Frame { end }, self.first + MAX_HEADER as u64)?
-                {
+                } else {
+                    let avail = self.len.saturating_sub(self.first).min(MAX_HEADER as u64);
+                    self.ensure_flac(OpenState::Frame { end }, self.first, avail, avail)?
+                };
+                if let Some(need) = need {
                     return Ok(Step::Need(need));
                 }
                 return self.flac(end);
@@ -386,11 +469,18 @@ impl OpenAt {
     /// The FLAC head once the first frame's header is read.
     fn flac(&mut self, end: u64) -> Result<Step<(BareHead, RawTags)>, BareError> {
         let (first, si) = (self.first, self.si.unwrap_or_default());
-        let f = self
-            .tags
-            .head
-            .get(first as usize..)
-            .and_then(|b| flac::frame(b, &si))
+        let avail = self.len.saturating_sub(first).min(MAX_HEADER as u64);
+        let frame_bytes = if let Some(bytes) = self.slice(first, avail) {
+            Some(bytes)
+        } else if first >= self.scratch_at && !self.scratch.is_empty() {
+            self.scratch.get((first - self.scratch_at) as usize..)
+        } else if first < self.head_len {
+            self.tags.head.get(first as usize..self.head_len as usize)
+        } else {
+            None
+        };
+        let f = frame_bytes
+            .and_then(|bytes| flac::frame(bytes, &si))
             .ok_or(BareError::Malformed(first))?;
         let h = BareHead {
             codec: Codec::Flac { si, variable: f.variable },
@@ -470,12 +560,99 @@ impl OpenAt {
         Ok(Step::Done((BareHead { duration_ns, ..h }, std::mem::take(&mut self.tags))))
     }
 
+    /// Decides whether to fetch or skip a FLAC metadata block after reading its 4-byte header.
+    fn flac_block(&mut self, p: u64, n: usize) -> Result<Option<Need>, BareError> {
+        let (last, kind, size) = self.block_head(p)?;
+        let body = p + 4;
+        let want_body = match kind {
+            0 | 3 | 4 => true,
+            6 => self.pictures && size <= MAX_PICTURE_BLOCK,
+            _ => false,
+        };
+        if !want_body {
+            return self.after_block(p, n, last, size);
+        }
+        let next_state = OpenState::Body { p, n, last, kind, size };
+        if self.pictures {
+            return self.extend(next_state, body.saturating_add(size).saturating_add(4));
+        }
+        let detached_bytes: u64 =
+            self.tags.detached_comments.iter().map(|block| block.len() as u64).sum();
+        let in_head = body.checked_add(size).is_some_and(|end| end <= self.head_len);
+        if !in_head && self.head_len.saturating_add(detached_bytes).saturating_add(size) > MAX_META
+        {
+            return Err(BareError::TooLarge);
+        }
+        let fetch = if last { size } else { size.saturating_add(4) };
+        self.ensure_flac(next_state, body, size, fetch)
+    }
+
+    /// Parses a fetched FLAC metadata block body and advances to the next block.
+    fn flac_body(
+        &mut self,
+        p: u64,
+        n: usize,
+        last: bool,
+        kind: u8,
+        size: u64,
+    ) -> Result<Option<Need>, BareError> {
+        let body = p + 4;
+        let in_head = body.checked_add(size).is_some_and(|end| end <= self.head_len);
+        match kind {
+            0 => {
+                let Some(data) = self.slice(body, size) else {
+                    return Err(BareError::Malformed(body));
+                };
+                if let Some(si_slice) = data.get(..STREAMINFO_LEN) {
+                    let mut raw_si = [0u8; STREAMINFO_LEN];
+                    raw_si.copy_from_slice(si_slice);
+                    self.si_bytes = raw_si;
+                    self.si = flac::stream_info(&raw_si);
+                }
+            }
+            3 => {
+                let Some(data) = self.slice(body, size) else {
+                    return Err(BareError::Malformed(body));
+                };
+                self.seek = flac::seek_points(data);
+            }
+            4 | 6 => {
+                if in_head {
+                    let span = body as usize..(body + size) as usize;
+                    if kind == 4 {
+                        self.tags.comments.push(span);
+                    } else {
+                        self.tags.pictures.push(span);
+                    }
+                } else if kind == 4 {
+                    let Some(rel) = body.checked_sub(self.scratch_at) else {
+                        return Err(BareError::Malformed(body));
+                    };
+                    let Some(end) = rel.checked_add(size) else {
+                        return Err(BareError::Malformed(body));
+                    };
+                    let Some(data) = self.scratch.get(rel as usize..end as usize) else {
+                        return Err(BareError::Malformed(body));
+                    };
+                    self.tags.detached_comments.push(data.to_vec());
+                } else {
+                    return Err(BareError::Malformed(body));
+                }
+            }
+            _ => {}
+        }
+        self.after_block(p, n, last, size)
+    }
+
     fn step(&mut self) -> Result<Step<(BareHead, RawTags)>, BareError> {
         loop {
             let need = match self.state {
                 OpenState::Start => {
                     (self.tags, self.si, self.seek) = (RawTags::default(), None, Vec::new());
                     self.tags.head = std::mem::take(&mut self.seed);
+                    self.head_len = self.tags.head.len() as u64;
+                    self.scratch.clear();
+                    self.scratch_at = 0;
                     self.extend(OpenState::Head, HEAD)?
                 }
                 OpenState::Head | OpenState::Wav if self.kind == BareKind::Wav => {
@@ -501,34 +678,9 @@ impl OpenAt {
                     self.tags.id3v2 = tag;
                     self.block(self.tag + 4, 0)?
                 }
-                OpenState::Block { p, n } => {
-                    let (_, kind, size) = self.block_head(p)?;
-                    let body = p + 4;
-                    // padding, application blocks and an oversized picture are not read, the
-                    // rest are
-                    match matches!(kind, 0 | 3 | 4 | 6) && size <= MAX_PICTURE_BLOCK {
-                        true => self.extend(OpenState::Body { p, n }, body + size + 4)?,
-                        false => self.after_block(p, n)?,
-                    }
-                }
-                OpenState::Body { p, n } => {
-                    let (_, kind, size) = self.block_head(p)?;
-                    let body = p + 4;
-                    let span = body as usize..(body + size) as usize;
-                    let Some(d) = self.tags.head.get(span.clone()) else {
-                        return Err(BareError::Malformed(body));
-                    };
-                    match kind {
-                        0 if d.len() >= STREAMINFO_LEN => {
-                            self.si_bytes.copy_from_slice(&d[..STREAMINFO_LEN]);
-                            self.si = flac::stream_info(d);
-                        }
-                        3 => self.seek = flac::seek_points(d),
-                        4 => self.tags.comments.push(span),
-                        6 => self.tags.pictures.push(span),
-                        _ => {}
-                    }
-                    self.after_block(p, n)?
+                OpenState::Block { p, n } => self.flac_block(p, n)?,
+                OpenState::Body { p, n, last, kind, size } => {
+                    self.flac_body(p, n, last, kind, size)?
                 }
                 OpenState::Window => {
                     // a tag that claims more than the file holds ends with it
@@ -580,9 +732,15 @@ impl Fetch for OpenAt {
     }
 
     fn buf(&mut self) -> &mut [u8] {
+        let uses_scratch = !self.pictures
+            && matches!(
+                self.state,
+                OpenState::Block { .. } | OpenState::Body { .. } | OpenState::Frame { .. }
+            );
         let b = match self.state {
             OpenState::Tail { .. } => &mut self.tail,
             OpenState::Ape { .. } => &mut self.tags.ape,
+            _ if uses_scratch => &mut self.scratch,
             _ => &mut self.tags.head,
         };
         let from = self.from.min(b.len());
@@ -590,13 +748,24 @@ impl Fetch for OpenAt {
     }
 
     fn filled(&mut self, n: usize) {
+        let uses_scratch = !self.pictures
+            && matches!(
+                self.state,
+                OpenState::Block { .. } | OpenState::Body { .. } | OpenState::Frame { .. }
+            );
+        let is_head =
+            !uses_scratch && !matches!(self.state, OpenState::Tail { .. } | OpenState::Ape { .. });
         let b = match self.state {
             OpenState::Tail { .. } => &mut self.tail,
             OpenState::Ape { .. } => &mut self.tags.ape,
+            _ if uses_scratch => &mut self.scratch,
             _ => &mut self.tags.head,
         };
         let from = self.from.min(b.len());
         b.truncate(from + n.min(b.len() - from));
+        if is_head {
+            self.head_len = self.tags.head.len() as u64;
+        }
     }
 }
 

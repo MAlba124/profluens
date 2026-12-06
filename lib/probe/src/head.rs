@@ -687,21 +687,26 @@ impl Mp4Walk {
         // the tail and the prefix is never read twice or after a read behind it.
         let prefix = self.mdat.is_none() && end <= MAX_MOOV;
         let grows = !self.tail.is_empty() && self.tail_at <= p && (p <= tail_end || prefix);
-        let (from, fill) = match (grows, prefix) {
-            (true, true) => (tail_end, self.tail.len()),
+        let (from, fill, seed_window) = match (grows, prefix) {
+            (true, true) => (tail_end, self.tail.len(), false),
             (true, false) => {
                 // Behind the prefix only `p` on is asked again. Kept whole, box headers that
                 // each end past the last read would hold every box in the tail.
                 self.tail.drain(..(p - self.tail_at) as usize);
                 self.tail_at = p;
-                (tail_end, self.tail.len())
+                (tail_end, self.tail.len(), false)
             }
-            (false, true) => (wlen, 0),
-            (false, false) => (p, 0),
+            (false, true) => (wlen, window.len(), true),
+            (false, false) => (p, 0, false),
         };
         let to = end.saturating_add(PAST_END).max(from.saturating_add(TAIL_FIRST as u64));
         let len = (to.min(self.len) - from) as usize;
-        if fill == 0 {
+        if seed_window {
+            self.tail_at = 0;
+            self.tail.clear();
+            self.tail.reserve_exact(fill + len);
+            self.tail.extend_from_slice(window);
+        } else if fill == 0 {
             self.tail_at = from;
             self.tail.clear();
         }
@@ -823,6 +828,15 @@ impl Mp4Walk {
                         return Ok(Step::Need(need));
                     }
                     let behind = if moov_at >= prefix { moov_len } else { 0 };
+                    if behind == 0 && self.tail_at == 0 && (self.tail.len() as u64) >= prefix {
+                        self.tail.truncate(prefix as usize);
+                        if self.tail.capacity()
+                            > self.tail.len().saturating_add(self.tail.len() / 2)
+                        {
+                            self.tail.shrink_to_fit();
+                        }
+                        return Ok(Step::Done(std::mem::take(&mut self.tail)));
+                    }
                     self.head = Vec::with_capacity((prefix + behind) as usize);
                     self.take(window, 0, prefix);
                     if behind == 0 {
@@ -1448,6 +1462,65 @@ mod tests {
         let bad = [0, 0, 0, 4, b'f', b'r', b'e', b'e', 0, 0];
         let err = drive_slice(&mut Mp4HeadOwned::new(Vec::new(), 10), &bad);
         assert!(matches!(err, Err(Mp4HeadError::Malformed { at: 0 })), "{err:?}");
+    }
+
+    #[test]
+    fn faststart_mp4_larger_than_window_returns_exact_prefix_directly() {
+        let moov_body: Vec<u8> = (0..120_000).map(|idx| (idx % 251) as u8).collect();
+        let mdat_body = vec![0xAAu8; 4096];
+        let fast = boxes(&[(b"ftyp", b"isom"), (b"moov", &moov_body), (b"mdat", &mdat_body)]);
+        let expected_prefix = &fast[..fast.len() - (8 + mdat_body.len())];
+        for window_len in [24usize, 4096, 65_536] {
+            let total_len = fast.len() as u64;
+            let mut log_borrow = Vec::new();
+            let got_borrow = drive_slice_log(
+                &mut Mp4HeadAt::new(&fast[..window_len], total_len),
+                &fast,
+                &mut log_borrow,
+            )
+            .expect("borrowing faststart");
+            assert_eq!(got_borrow, expected_prefix);
+
+            let mut log_owned = Vec::new();
+            let mut owned = Mp4HeadOwned::new(fast[..window_len].to_vec(), total_len);
+            let got_owned = drive_slice_log(&mut owned, &fast, &mut log_owned).expect("owned");
+            assert_eq!(got_owned, expected_prefix);
+            assert_eq!(log_borrow, log_owned);
+            assert_eq!(owned.into_window(), &fast[..window_len]);
+        }
+
+        // Prefix read followed by mdat and trailing moov.
+        let pad_free = vec![0u8; 10_000];
+        let trailing = boxes(&[
+            (b"ftyp", b"isom"),
+            (b"free", &pad_free),
+            (b"mdat", &mdat_body),
+            (b"moov", b"TRAILING_MOOV"),
+        ]);
+        let mut owned = Mp4HeadOwned::new(trailing[..24].to_vec(), trailing.len() as u64);
+        let got_trailing = drive_slice(&mut owned, &trailing).expect("trailing moov");
+        assert!(got_trailing.ends_with(b"TRAILING_MOOV"));
+        assert_eq!(got_trailing.len(), 12 + 8 + pad_free.len() + 8 + b"TRAILING_MOOV".len());
+
+        // Small faststart prefix just past a 4 KiB window must not retain a 1 MiB read-ahead
+        // capacity.
+        let small_moov = vec![0x33u8; 4096 - 12 - 8 + 12];
+        let big_mdat = vec![0xBBu8; 2 << 20];
+        let small_fast = boxes(&[(b"ftyp", b"isom"), (b"moov", &small_moov), (b"mdat", &big_mdat)]);
+        let small_prefix = 12 + 8 + small_moov.len();
+        assert_eq!(small_prefix, 4108);
+        let got_small = drive_slice(
+            &mut Mp4HeadAt::new(&small_fast[..4096], small_fast.len() as u64),
+            &small_fast,
+        )
+        .expect("small faststart");
+        assert_eq!(got_small.len(), small_prefix);
+        assert!(
+            got_small.capacity() <= got_small.len() + got_small.len() / 2,
+            "excess capacity retained: len={} cap={}",
+            got_small.len(),
+            got_small.capacity()
+        );
     }
 
     #[test]

@@ -1276,3 +1276,160 @@ fn pulled_still_seek_on_avc_inspects_unflagged_idr_past_false_sync() {
     );
     let _ = run.finish();
 }
+
+#[test]
+fn held_start_reads_nothing_until_seek() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    let (file, head) = movie();
+    for seek_target in [Timestamp::from_secs(2), Timestamp::ZERO] {
+        let clock = MockClock::starting_at(Timestamp::from_secs(1));
+        let debug = profluens_core::log::DebugSpec::default();
+        let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+        pipeline.set_pool(64 << 10, 128);
+        let asks = Arc::new(Mutex::new(Vec::new()));
+        let src = pipeline.add(PullAskSrc { data: file.clone(), asks: Arc::clone(&asks) });
+        let demux = pipeline.add(Mp4Demux::new(head.clone()).with_held_start());
+        pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+        let pads = pipeline.preroll().expect("preroll").srcs;
+        let video = Arc::new(Mutex::new(Recorded::default()));
+        let sink = pipeline.add(RecSink { rec: Arc::clone(&video) });
+        pipeline.link(pads[0].element.src(pads[0].pad), sink.sink(RecSink::IN)).expect("video");
+
+        let control = pipeline.control();
+        let mut run = pipeline.step(Arc::new(clock)).expect("step");
+        assert!(!step_through(&mut run));
+        assert!(
+            asks.lock().unwrap().is_empty(),
+            "held start must issue zero pull reads before seek"
+        );
+        assert!(
+            video.lock().unwrap().bufs.is_empty(),
+            "held start must emit no samples before seek"
+        );
+
+        control.seek(seek_target, SeekMode::Accurate).expect("seek");
+        assert!(step_through(&mut run));
+        let recorded_asks = asks.lock().unwrap().clone();
+        assert!(!recorded_asks.is_empty(), "seek must release hold and read samples");
+        if seek_target > Timestamp::ZERO {
+            let first_offset = recorded_asks[0].0;
+            let expected_start = pipeline
+                .index(demux)
+                .expect("index")
+                .keyframe(seek_target)
+                .expect("keyframe")
+                .restart;
+            assert!(
+                first_offset >= expected_start,
+                "first read {first_offset} must start at seek target {expected_start}, not byte 0"
+            );
+        }
+        assert!(
+            video.lock().unwrap().bufs.iter().any(|buf| buf.pts.is_some()),
+            "seek must emit video frames"
+        );
+        let _ = run.finish();
+    }
+}
+
+#[test]
+fn held_start_push_mode_fragmented_mp4_holds_until_seek() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    struct PushSrc {
+        data: Vec<u8>,
+        pos: usize,
+        sought: bool,
+    }
+    impl Element for PushSrc {
+        fn desc(&self) -> &'static ElementDesc {
+            &SRC_DESC
+        }
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            if !self.sought && self.pos >= 4096 {
+                return Ok(Flow::Ok);
+            }
+            if self.pos >= self.data.len() {
+                return Ok(Flow::Eos);
+            }
+            let Some(mut buf) = ctx.try_alloc() else {
+                return Ok(Flow::Ok);
+            };
+            let take = 4096.min(buf.memory.capacity()).min(self.data.len() - self.pos);
+            buf.memory.as_mut_full()[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            buf.memory.set_len(take);
+            ctx.out(SeekSrc::OUT).push(buf);
+            self.pos += take;
+            Ok(Flow::Ok)
+        }
+        fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+            if matches!(event, Event::FlushStart) {
+                self.sought = true;
+                self.pos = ctx.seek_target().map_or(0, |target| target.to_byte as usize);
+            }
+            Ok(())
+        }
+    }
+
+    let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/fixtures/frag/frag_sidx.mp4");
+    let file = std::fs::read(&path).expect("frag_sidx.mp4");
+    let mut head_end = 0usize;
+    while &file[head_end + 4..head_end + 8] != b"mdat" {
+        head_end += u32::from_be_bytes(file[head_end..head_end + 4].try_into().unwrap()) as usize;
+    }
+    let head = file[..head_end].to_vec();
+
+    for source_only in [false, true] {
+        for seek_target in [Timestamp::from_secs(1), Timestamp::ZERO] {
+            if source_only && seek_target > Timestamp::ZERO {
+                continue;
+            }
+            let clock = MockClock::starting_at(Timestamp::from_secs(1));
+            let debug = profluens_core::log::DebugSpec::default();
+            let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+            pipeline.set_pool(64 << 10, 128);
+            let src = pipeline.add(PushSrc { data: file.clone(), pos: 0, sought: false });
+            let demux = pipeline.add(Mp4Demux::new(head.clone()).with_held_start());
+            pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+            let pads = pipeline.preroll().expect("preroll").srcs;
+            let video = Arc::new(Mutex::new(Recorded::default()));
+            let sink = pipeline.add(RecSink { rec: Arc::clone(&video) });
+            pipeline.link(pads[0].element.src(pads[0].pad), sink.sink(RecSink::IN)).expect("video");
+
+            let control = pipeline.control();
+            let mut run = pipeline.step(Arc::new(clock)).expect("step");
+            assert!(!step_through(&mut run));
+            assert!(
+                video.lock().unwrap().bufs.is_empty(),
+                "held push-mode fragmented demuxer must emit nothing before seek"
+            );
+
+            if source_only {
+                control
+                    .seek_bytes(Timestamp::ZERO, &[(src, 0, Timestamp::ZERO)])
+                    .expect("source-only seek_bytes");
+            } else {
+                control.seek(seek_target, SeekMode::Accurate).expect("seek");
+            }
+            assert!(step_through(&mut run));
+            let pts_list: Vec<u64> =
+                video.lock().unwrap().bufs.iter().filter_map(|buf| buf.pts).collect();
+            assert!(!pts_list.is_empty(), "seek must release hold and emit video frames");
+            if source_only {
+                assert_eq!(pts_list.len(), 46, "source-only seek to 0 must emit every video frame");
+            } else if seek_target > Timestamp::ZERO {
+                assert!(
+                    pts_list[0] >= seek_target.0.saturating_sub(200_000_000),
+                    "first pts {} must land near seek target {}",
+                    pts_list[0],
+                    seek_target.0
+                );
+            }
+            let _ = run.finish();
+        }
+    }
+}

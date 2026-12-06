@@ -101,8 +101,7 @@ fn the_cues_and_tags_at_the_end_are_one_read() {
     let Meta::Mkv(m) = &o.meta else { panic!() };
     assert!(!m.tags.is_empty());
     // without the meta the same, the Cues alone at the end
-    let (_, log) =
-        open_with(&f.bytes, Want { index: true, meta: false, hdr10plus: false }, Caps::default());
+    let (_, log) = open_with(&f.bytes, Want { index: true, ..Want::TRACKS }, Caps::default());
     assert_eq!(log, [Need { at: 0, len: Caps::default().window }, tail]);
     assert!(log.len() <= fhs_hls(&f.bytes).len());
     let (o, log) = open_with(&f.bytes, Want::TRACKS, Caps::default());
@@ -411,4 +410,365 @@ fn an_he_aac_track_is_described_at_its_output_rate() {
     let o = open(&file);
     let t = o.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap();
     assert_eq!((t.family, t.rate, t.channels), ("aac", 48_000, 2));
+}
+
+fn synth_mkv_extras_elements() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use pf_mkv::ebml::id;
+
+    let chap_display = el(
+        id::CHAPTER_DISPLAY,
+        &[el(id::CHAP_STRING, b"Inline"), el(id::CHAP_LANGUAGE, b"eng")].concat(),
+    );
+    let chapters_el = el(
+        id::CHAPTERS,
+        &el(
+            id::EDITION_ENTRY,
+            &[
+                el(
+                    id::CHAPTER_ATOM,
+                    &[uel(id::CHAPTER_UID, 1001), uel(id::CHAPTER_TIME_START, 0), chap_display]
+                        .concat(),
+                ),
+                el(
+                    id::CHAPTER_ATOM,
+                    &[uel(id::CHAPTER_UID, 2002), uel(id::CHAPTER_TIME_START, 1_000_000_000)]
+                        .concat(),
+                ),
+            ]
+            .concat(),
+        ),
+    );
+    let simple = |name: &[u8], val: &[u8]| {
+        el(id::SIMPLE_TAG, &[el(id::TAG_NAME, name), el(id::TAG_STRING, val)].concat())
+    };
+    let tags_block = el(
+        id::TAGS,
+        &[
+            el(id::TAG, &[el(id::TARGETS, &[]), simple(b"TITLE", b"Movie")].concat()),
+            el(
+                id::TAG,
+                &[el(id::TARGETS, &uel(id::TAG_CHAPTER_UID, 2002)), simple(b"TITLE", b"From Tags")]
+                    .concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let mut png_payload = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png_payload.resize(4104, 0x42);
+    let attachments_el = el(
+        id::ATTACHMENTS,
+        &el(
+            id::ATTACHED_FILE,
+            &[
+                el(id::FILE_NAME, b"cover.png"),
+                el(id::FILE_MEDIA_TYPE, b"image/png"),
+                uel(id::FILE_UID, 77),
+                el(id::FILE_DATA, &png_payload),
+            ]
+            .concat(),
+        ),
+    );
+    (chapters_el, tags_block, attachments_el)
+}
+
+fn synth_mkv_extras(
+    include_chapters: bool,
+    pad_len: usize,
+    seek_attachments: bool,
+    att_before_tags: bool,
+) -> (Vec<u8>, std::ops::Range<u64>, std::ops::Range<u64>) {
+    use pf_mkv::ebml::id;
+
+    let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();
+    let ebml = el(id::EBML, &el(id::DOC_TYPE, b"matroska"));
+    let info = el(
+        id::INFO,
+        &[uel(id::TIMESTAMP_SCALE, 1_000_000), el(&[0x7B, 0xA9], b"Segment Title")].concat(),
+    );
+    let tracks = el(
+        id::TRACKS,
+        &el(
+            id::TRACK_ENTRY,
+            &[
+                uel(id::TRACK_NUMBER, 1),
+                uel(id::TRACK_UID, 101),
+                uel(id::TRACK_TYPE, 2),
+                el(id::CODEC_ID, b"A_OPUS"),
+                el(id::CODEC_PRIVATE, &opus_head(2, 312)),
+                el(id::AUDIO, &el(id::SAMPLING_FREQUENCY, &48_000.0f64.to_be_bytes())),
+            ]
+            .concat(),
+        ),
+    );
+    let cluster = el(
+        id::CLUSTER,
+        &[uel(id::TIMESTAMP, 0), el(id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x08, 0x01, 0x02])]
+            .concat(),
+    );
+    let seek_entry = |elem_id: &[u8], pos: u64| {
+        el(id::SEEK, &[el(id::SEEK_ID, elem_id), uel(id::SEEK_POSITION, pos)].concat())
+    };
+    let build_sh = |chap_pos: Option<u64>, tags_pos: u64, att_pos: Option<u64>| {
+        let mut entries = chap_pos.map_or_else(Vec::new, |pos| seek_entry(id::CHAPTERS, pos));
+        entries.extend(seek_entry(id::TAGS, tags_pos));
+        if let Some(pos) = att_pos {
+            entries.extend(seek_entry(id::ATTACHMENTS, pos));
+        }
+        el(id::SEEK_HEAD, &entries)
+    };
+    let pad = el(id::VOID, &vec![0u8; pad_len]);
+    let seg_data = ebml.len() as u64 + 12;
+    let sh_len =
+        build_sh(include_chapters.then_some(0), 0, seek_attachments.then_some(0)).len() as u64;
+    let after_cluster = sh_len + (info.len() + tracks.len() + pad.len() + cluster.len()) as u64;
+    let chap_pos = include_chapters.then_some(after_cluster);
+    let after_chap = after_cluster + if include_chapters { chapters_el.len() as u64 } else { 0 };
+    let (tags_pos, att_pos) = if att_before_tags {
+        (after_chap + attachments_el.len() as u64, after_chap)
+    } else {
+        (after_chap, after_chap + tags_block.len() as u64)
+    };
+    let mut bytes = ebml;
+    bytes.extend(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    bytes.extend(build_sh(chap_pos, tags_pos, seek_attachments.then_some(att_pos)));
+    for part in [&info, &tracks, &pad, &cluster] {
+        bytes.extend(part);
+    }
+    if include_chapters {
+        bytes.extend(&chapters_el);
+    }
+    if att_before_tags {
+        bytes.extend(&attachments_el);
+        bytes.extend(&tags_block);
+    } else {
+        bytes.extend(&tags_block);
+        bytes.extend(&attachments_el);
+    }
+    (
+        bytes,
+        (seg_data + tags_pos)..(seg_data + tags_pos + tags_block.len() as u64),
+        (seg_data + att_pos)..(seg_data + att_pos + attachments_el.len() as u64),
+    )
+}
+
+#[test]
+fn want_chapters_reads_mkv_chapters_and_chapter_tags_without_attachments() {
+    use pf_open::Chapters;
+
+    let overlaps = |log: &[Need], range: &std::ops::Range<u64>| {
+        log.iter().any(|need| need.at < range.end && need.at + need.len as u64 > range.start)
+    };
+
+    // Exercise max_tail = 0 and default tail coalescing, with/without Attachments in SeekHead,
+    // and with Attachments either trailing Tags or placed between Chapters and Tags.
+    for (caps, pad_len, seek_att, att_before_tags) in [
+        (Caps { window: 512, max_tail: 0, ..Caps::default() }, 2048, true, false),
+        (Caps::default(), (256 << 10) + 4096, true, false),
+        (Caps::default(), (256 << 10) + 4096, false, false),
+        (Caps::default(), (256 << 10) + 4096, false, true),
+        (Caps::default(), (256 << 10) + 4096, true, true),
+    ] {
+        let (with_chap, _, att_range) = synth_mkv_extras(true, pad_len, seek_att, att_before_tags);
+        let (opened_pb, log_pb) = open_with(&with_chap, Want::PLAYBACK, caps);
+        let opened_pb = opened_pb.unwrap();
+        assert_eq!(opened_pb.meta, Meta::None, "playback must keep Meta::None");
+        let Chapters::Mkv { chapters, tags } = &opened_pb.chapters else {
+            panic!("expected Chapters::Mkv, got {:?}", opened_pb.chapters);
+        };
+        assert!(!chapters.is_empty(), "chapters must be populated");
+        assert!(!tags.is_empty(), "tags must be populated for UID-targeted chapter titles");
+        assert!(
+            !overlaps(&log_pb, &att_range),
+            "playback must not read Attachment bytes {att_range:?} (seek_att={seek_att}, before={att_before_tags}): {log_pb:?}"
+        );
+
+        let (without_chap, tags_range, att_range_no_chap) =
+            synth_mkv_extras(false, pad_len, seek_att, att_before_tags);
+        let (opened_no_chap, log_no_chap) = open_with(&without_chap, Want::PLAYBACK, caps);
+        let opened_no_chap = opened_no_chap.unwrap();
+        assert_eq!(opened_no_chap.meta, Meta::None);
+        assert_eq!(opened_no_chap.chapters, Chapters::None);
+        assert!(
+            !overlaps(&log_no_chap, &tags_range),
+            "no chapters => tags unread: {log_no_chap:?}"
+        );
+        assert!(
+            !overlaps(&log_no_chap, &att_range_no_chap),
+            "no chapters => attachments unread: {log_no_chap:?}"
+        );
+
+        if seek_att {
+            let (opened_all, log_all) = open_with(&with_chap, Want::ALL, caps);
+            let opened_all = opened_all.unwrap();
+            assert_eq!(opened_all.chapters, Chapters::None);
+            let Meta::Mkv(meta_all) = &opened_all.meta else {
+                panic!("expected Meta::Mkv under Want::ALL, got {:?}", opened_all.meta);
+            };
+            assert!(!meta_all.chapters.is_empty() && !meta_all.tags.is_empty());
+            assert_eq!(meta_all.pictures.len(), 1);
+            assert!(overlaps(&log_all, &att_range), "Want::ALL must read Attachments");
+        }
+    }
+}
+
+/// Earlier Chapters past max_tail must not prevent coalescing trailing Tags and Attachments near
+/// EOF.
+#[test]
+fn mkv_earlier_chapters_past_max_tail_still_coalesces_eof_attachments() {
+    use pf_mkv::ebml::id;
+
+    let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();
+    let ebml = el(id::EBML, &el(id::DOC_TYPE, b"matroska"));
+    let info = el(id::INFO, &uel(id::TIMESTAMP_SCALE, 1_000_000));
+    let tracks = el(
+        id::TRACKS,
+        &el(
+            id::TRACK_ENTRY,
+            &[
+                uel(id::TRACK_NUMBER, 1),
+                uel(id::TRACK_UID, 101),
+                uel(id::TRACK_TYPE, 2),
+                el(id::CODEC_ID, b"A_OPUS"),
+                el(id::CODEC_PRIVATE, &opus_head(2, 312)),
+                el(id::AUDIO, &el(id::SAMPLING_FREQUENCY, &48_000.0f64.to_be_bytes())),
+            ]
+            .concat(),
+        ),
+    );
+    let cluster = el(
+        id::CLUSTER,
+        &[uel(id::TIMESTAMP, 0), el(id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x08, 0x01, 0x02])]
+            .concat(),
+    );
+    let seek = |elem_id: &[u8], pos: u64| {
+        el(id::SEEK, &[el(id::SEEK_ID, elem_id), uel(id::SEEK_POSITION, pos)].concat())
+    };
+    let build_sh = |chap: u64, tags: u64, att: u64| {
+        el(
+            id::SEEK_HEAD,
+            &[seek(id::CHAPTERS, chap), seek(id::TAGS, tags), seek(id::ATTACHMENTS, att)].concat(),
+        )
+    };
+    let pad_before_chap = el(id::VOID, &vec![0u8; (256 << 10) + 1024]);
+    let pad_mid = el(id::VOID, &vec![0u8; 12 << 10]);
+    let seg_data = ebml.len() as u64 + 12;
+    let sh_len = build_sh(0, 0, 0).len() as u64;
+    let chap_pos =
+        sh_len + (info.len() + tracks.len() + pad_before_chap.len() + cluster.len()) as u64;
+    let tags_pos = chap_pos + (chapters_el.len() + pad_mid.len()) as u64;
+    let att_pos = tags_pos + tags_block.len() as u64;
+    let mut split_tail = ebml;
+    split_tail.extend(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    split_tail.extend(build_sh(chap_pos, tags_pos, att_pos));
+    for part in [
+        &info,
+        &tracks,
+        &pad_before_chap,
+        &cluster,
+        &chapters_el,
+        &pad_mid,
+        &tags_block,
+        &attachments_el,
+    ] {
+        split_tail.extend(part);
+    }
+    let tight_caps = Caps { max_tail: 8 << 10, ..Caps::default() };
+    let (opened_tight, log_tight) = open_with(&split_tail, Want::ALL, tight_caps);
+    let opened_tight = opened_tight.unwrap();
+    let Meta::Mkv(meta_tight) = &opened_tight.meta else { panic!() };
+    assert_eq!(meta_tight.pictures.len(), 1);
+    let expected_tail = Need {
+        at: seg_data + tags_pos,
+        len: (split_tail.len() as u64 - (seg_data + tags_pos)) as usize,
+    };
+    assert!(
+        log_tight.contains(&expected_tail),
+        "Tags + Attachments in final 8 KiB must coalesce into {expected_tail:?}: {log_tight:?}"
+    );
+    assert!(
+        log_tight.iter().all(|need| need.at < seg_data + att_pos),
+        "no separate Attachment reads expected: {log_tight:?}"
+    );
+}
+
+/// With Chapters -> Tags -> Cues -> unlisted Attachments, Want::PLAYBACK loads chapters and cues
+/// without reading the trailing attachment bytes.
+#[test]
+fn mkv_playback_cues_prefetch_skips_unlisted_trailing_attachments() {
+    use pf_mkv::ebml::id;
+    use pf_open::Chapters;
+
+    let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();
+    let ebml = el(id::EBML, &el(id::DOC_TYPE, b"matroska"));
+    let info = el(id::INFO, &uel(id::TIMESTAMP_SCALE, 1_000_000));
+    let tracks = el(
+        id::TRACKS,
+        &el(
+            id::TRACK_ENTRY,
+            &[
+                uel(id::TRACK_NUMBER, 1),
+                uel(id::TRACK_UID, 101),
+                uel(id::TRACK_TYPE, 2),
+                el(id::CODEC_ID, b"A_OPUS"),
+                el(id::CODEC_PRIVATE, &opus_head(2, 312)),
+                el(id::AUDIO, &el(id::SAMPLING_FREQUENCY, &48_000.0f64.to_be_bytes())),
+            ]
+            .concat(),
+        ),
+    );
+    let cluster = el(
+        id::CLUSTER,
+        &[uel(id::TIMESTAMP, 0), el(id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 0x08, 0x01, 0x02])]
+            .concat(),
+    );
+    let seek = |elem_id: &[u8], pos: u64| {
+        el(id::SEEK, &[el(id::SEEK_ID, elem_id), uel(id::SEEK_POSITION, pos)].concat())
+    };
+    let build_sh = |chap: u64, tags: u64, cues_pos: u64| {
+        el(
+            id::SEEK_HEAD,
+            &[seek(id::CHAPTERS, chap), seek(id::TAGS, tags), seek(id::CUES, cues_pos)].concat(),
+        )
+    };
+    let pad = el(id::VOID, &vec![0u8; (256 << 10) + 4096]);
+    let seg_data = ebml.len() as u64 + 12;
+    let sh_len = build_sh(0, 0, 0).len() as u64;
+    let cluster_pos = sh_len + (info.len() + tracks.len() + pad.len()) as u64;
+    let cue_point = el(
+        id::CUE_POINT,
+        &[
+            uel(id::CUE_TIME, 0),
+            el(
+                id::CUE_TRACK_POSITIONS,
+                &[uel(id::CUE_TRACK, 1), uel(id::CUE_CLUSTER_POSITION, cluster_pos)].concat(),
+            ),
+        ]
+        .concat(),
+    );
+    let cues_el = el(id::CUES, &cue_point);
+    let chap_pos = cluster_pos + cluster.len() as u64;
+    let tags_pos = chap_pos + chapters_el.len() as u64;
+    let cues_pos = tags_pos + tags_block.len() as u64;
+    let att_pos = cues_pos + cues_el.len() as u64;
+    let mut bytes = ebml;
+    bytes.extend(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    bytes.extend(build_sh(chap_pos, tags_pos, cues_pos));
+    for part in
+        [&info, &tracks, &pad, &cluster, &chapters_el, &tags_block, &cues_el, &attachments_el]
+    {
+        bytes.extend(part);
+    }
+    let att_range = (seg_data + att_pos)..(seg_data + att_pos + attachments_el.len() as u64);
+
+    let (opened_pb, log_pb) = open_with(&bytes, Want::PLAYBACK, Caps::default());
+    let opened_pb = opened_pb.unwrap();
+    assert_eq!(opened_pb.meta, Meta::None);
+    assert!(
+        matches!(opened_pb.chapters, Chapters::Mkv { ref chapters, ref tags } if !chapters.is_empty() && !tags.is_empty())
+    );
+    assert_eq!(cues(&opened_pb).1.len(), 1);
+    let touched = log_pb
+        .iter()
+        .any(|need| need.at < att_range.end && need.at + need.len as u64 > att_range.start);
+    assert!(!touched, "playback must not read unlisted attachment {att_range:?}: {log_pb:?}");
 }

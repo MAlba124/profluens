@@ -93,6 +93,8 @@ pub struct FileSrc {
     /// Drop read pages from the page cache behind the read position.
     once: bool,
     offer: bool,
+    hold_start: bool,
+    holding: bool,
     ranges: Vec<Option<Range>>,
     /// Reads on the reactor by `seq`, cancelled at a flush so a slow disk is free for the seek's.
     flying: Vec<(u64, OpId)>,
@@ -122,6 +124,8 @@ impl FileSrc {
             next_emit: 0,
             once: false,
             offer: true,
+            hold_start: false,
+            holding: false,
             ranges: Vec::new(),
             flying: Vec::new(),
         }
@@ -141,6 +145,12 @@ impl FileSrc {
     /// Drop read pages from the page cache, for stream-once workloads larger than memory.
     pub fn read_once(mut self) -> Self {
         self.once = true;
+        self
+    }
+
+    /// Holds push-mode reads at start until a seek arrives.
+    pub fn with_held_start(mut self) -> Self {
+        self.hold_start = true;
         self
     }
 
@@ -340,6 +350,7 @@ impl Element for FileSrc {
         if self.offer {
             ctx.offer_ranges(Self::OUT);
         }
+        self.holding = self.hold_start;
         self.started = true;
         Ok(())
     }
@@ -441,7 +452,12 @@ impl Element for FileSrc {
         // A read is submitted only while its window slot is free.
         let credits = if self.piped { 1 } else { ctx.io().credits() };
         let horizon = self.next_emit + self.window.len() as u64;
-        while !self.file.is_none() && !self.eof && self.in_flight < credits && self.seq < horizon {
+        while !self.holding
+            && !self.file.is_none()
+            && !self.eof
+            && self.in_flight < credits
+            && self.seq < horizon
+        {
             let buf = match ctx.try_alloc() {
                 Some(b) => b,
                 None => break, // pool full, backpressure
@@ -485,6 +501,7 @@ impl Element for FileSrc {
             let t = ctx.seek_target().unwrap_or(SeekTarget { to_byte: 0, at: Timestamp::ZERO });
             log!(&*ctx, Level::Debug, "seek", offset = t.to_byte, at = t.at);
             self.abandon_from(self.seq);
+            self.holding = false;
             (self.offset, self.eof, self.stamp) = (t.to_byte, false, t.at);
         }
         Ok(())

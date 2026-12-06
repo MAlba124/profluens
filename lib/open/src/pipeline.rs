@@ -77,8 +77,8 @@ impl Out {
 /// `filesrc ! demuxer` for `opened`, or the `baresrc` that reads a bare file itself for a decoder
 /// (see [`BareSrc::for_decoder`]), the element the tracks come out of. The demuxer starts from the
 /// head, the Cues, the idx1 index, the MP4 tables and the duration the open read, so it reads
-/// and folds none of them, a Matroska one parses no head. A `held` Matroska demuxer reads nothing
-/// until the seek that follows its start.
+/// and folds none of them, a Matroska one parses no head. A `held` Matroska or MP4 demuxer reads
+/// nothing until the seek that follows its start.
 pub fn demuxer(
     pipeline: &mut Pipeline,
     file: File,
@@ -117,13 +117,19 @@ pub fn demuxer_with(
             (pipeline.add(built), MkvDemux::IN)
         }
         (Kind::Mp4, Index::Mp4(tables)) => {
-            let built =
+            let mut built =
                 Mp4Demux::resolved(Mp4Reader::shared(Arc::clone(tables))).exact_max(exact_max);
+            if held {
+                built = built.with_held_start();
+            }
             (pipeline.add(built), Mp4Demux::IN)
         }
         (Kind::Mp4, _) => {
             let limits = Limits { file_len: Some(opened.len), ..Limits::default() };
-            let built = Mp4Demux::new(opened.head.to_vec()).limits(limits).exact_max(exact_max);
+            let mut built = Mp4Demux::new(opened.head.to_vec()).limits(limits).exact_max(exact_max);
+            if held {
+                built = built.with_held_start();
+            }
             (pipeline.add(built), Mp4Demux::IN)
         }
         (Kind::Avi, index) => {
@@ -167,7 +173,8 @@ pub fn demuxer_with(
         }
         (kind, _) => return Err(BuildError::Unsupported(kind)),
     };
-    link(pipeline, file, path, demux, input)?;
+    let hold_src = held && matches!(opened.kind, Kind::Mkv | Kind::Mp4);
+    link(pipeline, file, path, demux, input, hold_src)?;
     Ok(demux)
 }
 
@@ -177,8 +184,13 @@ fn link(
     path: &Path,
     demux: ElementId,
     input: SinkPad,
+    held: bool,
 ) -> Result<(), BuildError> {
-    let src = p.add(FileSrc::from_file(file, path));
+    let mut file_src = FileSrc::from_file(file, path);
+    if held {
+        file_src = file_src.with_held_start();
+    }
+    let src = p.add(file_src);
     p.link(src.src(FileSrc::OUT), demux.sink(input))?;
     p.set_element_pool_bytes(demux, POOL_SLOT, POOL_SLOTS, DEMUX_BYTES);
     Ok(())

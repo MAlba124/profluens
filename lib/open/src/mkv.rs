@@ -204,8 +204,8 @@ const WALK_READS: u8 = 8;
 
 impl Walk {
     pub(crate) fn new(first: u64, len: u64, tracks: &[TrackDesc]) -> Walk {
-        let video = tracks.iter().take(64).enumerate().filter(|(_, t)| t.kind == TrackKind::Video);
-        let left = video.fold(0u64, |m, (i, _)| m | 1 << i);
+        let video = tracks.iter().take(64).enumerate().filter(|(_, track)| plus::may_carry(track));
+        let left = video.fold(0u64, |mask, (idx, _)| mask | 1 << idx);
         Walk { at: first, end: len, inside: false, left, group: None, reads: 0 }
     }
 

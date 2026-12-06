@@ -326,3 +326,97 @@ fn a_transport_streams_first_payload_marks_the_track() {
     assert!(!video(&open(&ts(None))).hdr10plus.present());
     assert!(!video(&open(&ts(Some(&RPU)))).hdr10plus.present());
 }
+
+/// Build an MKV with explicit Video Colour transfer and primaries code points.
+fn mkv_with_colour(
+    track: &MkvTrack<'_>,
+    transfer: u64,
+    primaries: u64,
+    children: &[Vec<u8>],
+) -> (Vec<u8>, u64) {
+    let ebml = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska"));
+    let info = el(&[0x15, 0x49, 0xA9, 0x66], &uel(&[0x2A, 0xD7, 0xB1], 1_000_000));
+    let colour =
+        el(&[0x55, 0xB0], &[uel(&[0x55, 0xBA], transfer), uel(&[0x55, 0xBB], primaries)].concat());
+    let video_el = el(&[0xE0], &[uel(&[0xB0], 64), uel(&[0xBA], 64), colour].concat());
+    let mut entry = [
+        uel(&[0xD7], 1),
+        uel(&[0x73, 0xC5], 101),
+        uel(&[0x83], 1),
+        el(&[0x86], track.codec),
+        video_el,
+    ]
+    .concat();
+    if !track.private.is_empty() {
+        entry.extend(el(&[0x63, 0xA2], track.private));
+    }
+    let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &entry));
+    let cluster =
+        el(&[0x1F, 0x43, 0xB6, 0x75], &[&uel(&[0xE7], 0)[..], &children.concat()].concat());
+    let mut bytes = ebml;
+    bytes.extend(SEGMENT_UNKNOWN);
+    bytes.extend(info);
+    bytes.extend(tracks);
+    let first_cluster = bytes.len() as u64;
+    bytes.extend(cluster);
+    (bytes, first_cluster)
+}
+
+#[test]
+fn sdr_tracks_skip_hdr10plus_key_reads() {
+    let rec = avcc(&SPS, &PPS);
+    // BT.709 transfer (1) and BT.709 primaries (1) must skip the Cluster walk completely.
+    let (sdr_mkv, first_cluster) =
+        mkv_with_colour(&avc_track(&rec), 1, 1, &[simple_block(1, &key_unit(Some(&PLUS), 40))]);
+    let small_caps = Caps { window: 64, ..Caps::default() };
+    let (opened_sdr, log_sdr) = open_with(&sdr_mkv, Want::ALL, small_caps);
+    let opened_sdr = opened_sdr.unwrap();
+    assert_eq!(video(&opened_sdr).hdr10plus, Hdr10Plus::None);
+    assert!(
+        log_sdr.iter().all(|need| need.at + (need.len as u64) <= first_cluster + 12),
+        "SDR MKV must not read Cluster payload for HDR10+: {log_sdr:?}"
+    );
+
+    // PQ transfer (16) and BT.2020 primaries (9) must still read and detect HDR10+.
+    let (hdr_mkv, _) =
+        mkv_with_colour(&avc_track(&rec), 16, 9, &[simple_block(1, &key_unit(Some(&PLUS), 40))]);
+    let (opened_hdr, _) = open_with(&hdr_mkv, Want::ALL, small_caps);
+    assert_eq!(video(&opened_hdr.unwrap()).hdr10plus, Hdr10Plus::Stream);
+
+    // Explicitly BT.709 MP4 (via colr nclx) skips the out-of-window keyframe read.
+    let key = key_unit(Some(&PLUS), 40);
+    let (mut mp4_bytes, key_at) = mp4(&key, 300 << 10);
+    // Patch an nclx colr box (primaries=1, transfer=1, matrix=1) into avc1 inside moov.
+    let moov_pos = mp4_bytes.windows(4).position(|win| win == b"moov").unwrap() - 4;
+    let avc1_pos =
+        moov_pos + mp4_bytes[moov_pos..].windows(4).position(|win| win == b"avc1").unwrap() - 4;
+    let colr = {
+        let mut box_bytes = Vec::new();
+        box_bytes.extend_from_slice(&19u32.to_be_bytes());
+        box_bytes.extend_from_slice(b"colr");
+        box_bytes.extend_from_slice(b"nclx");
+        box_bytes.extend_from_slice(&1u16.to_be_bytes());
+        box_bytes.extend_from_slice(&1u16.to_be_bytes());
+        box_bytes.extend_from_slice(&1u16.to_be_bytes());
+        box_bytes.push(0);
+        box_bytes
+    };
+    let avc1_len = u32::from_be_bytes(mp4_bytes[avc1_pos..avc1_pos + 4].try_into().unwrap());
+    let insert_at = avc1_pos + avc1_len as usize;
+    mp4_bytes.splice(insert_at..insert_at, colr.iter().copied());
+    // Bump enclosing box sizes inside moov by colr.len().
+    let bump = colr.len() as u32;
+    for tag in [b"avc1", b"stsd", b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
+        let pos =
+            moov_pos + mp4_bytes[moov_pos..].windows(4).position(|win| win == tag).unwrap() - 4;
+        let old = u32::from_be_bytes(mp4_bytes[pos..pos + 4].try_into().unwrap());
+        mp4_bytes[pos..pos + 4].copy_from_slice(&(old + bump).to_be_bytes());
+    }
+    let (opened_mp4, log_mp4) = open_with(&mp4_bytes, Want::ALL, Caps::default());
+    let opened_mp4 = opened_mp4.unwrap();
+    assert_eq!(video(&opened_mp4).hdr10plus, Hdr10Plus::None);
+    assert!(
+        !log_mp4.contains(&Need { at: key_at, len: key.len() }),
+        "SDR MP4 must skip first-keyframe HDR10+ read: {log_mp4:?}"
+    );
+}

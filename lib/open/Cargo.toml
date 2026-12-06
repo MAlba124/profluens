@@ -8,6 +8,10 @@ repository.workspace = true
 [lib]
 name = "pf_open"
 
+[[example]]
+name = "stream_bench"
+required-features = ["pipeline"]
+
 [features]
 default = []
 # Builds the demuxer of an opened file and finds a track on it.

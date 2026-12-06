@@ -338,3 +338,95 @@ fn every_other_consumer_takes_annex_b_as_before() {
         assert!(!got.families.iter().any(|f| f == "h264/avcc"), "a consumer that {what}");
     }
 }
+
+#[test]
+fn replacement_init_with_empty_or_truncated_avcc_falls_back_to_annex_b() {
+    use pf_mp4::writer::{self as mp4w, Edit, Entry, TrackMoov};
+
+    fn boxed(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut full = Vec::with_capacity(4 + body.len());
+        full.extend_from_slice(&((u32::from(version) << 24) | (flags & 0x00ff_ffff)).to_be_bytes());
+        full.extend_from_slice(body);
+        boxed(fourcc, &full)
+    }
+
+    fn init_segment(record: Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        mp4w::ftyp(&mut out, true);
+        let head = mp4w::video_head(1, Entry::Avc(record), 640, 360);
+        let track = TrackMoov {
+            head: &head,
+            edit: Edit::default(),
+            table: None,
+            dts: &[],
+            media_duration: 0,
+        };
+        mp4w::moov(&mut out, &[track], true);
+        out
+    }
+
+    fn media_segment(seq: u32, decode_time: u32, sample: &[u8]) -> Vec<u8> {
+        let mfhd = full_box(b"mfhd", 0, 0, &seq.to_be_bytes());
+        let tfhd = full_box(b"tfhd", 0, 0x02_0000, &1u32.to_be_bytes());
+        let tfdt = full_box(b"tfdt", 0, 0, &decode_time.to_be_bytes());
+        let build_moof = |data_offset: i32| {
+            let mut trun_body = Vec::new();
+            trun_body.extend_from_slice(&1u32.to_be_bytes());
+            trun_body.extend_from_slice(&data_offset.to_be_bytes());
+            trun_body.extend_from_slice(&3000u32.to_be_bytes());
+            trun_body.extend_from_slice(&(sample.len() as u32).to_be_bytes());
+            trun_body.extend_from_slice(&0x0200_0000u32.to_be_bytes());
+            let trun = full_box(b"trun", 0, 0x0000_0701, &trun_body);
+            let traf =
+                boxed(b"traf", &[tfhd.as_slice(), tfdt.as_slice(), trun.as_slice()].concat());
+            boxed(b"moof", &[mfhd.as_slice(), traf.as_slice()].concat())
+        };
+        let draft = build_moof(0);
+        let moof = build_moof((draft.len() + 8) as i32);
+        let mdat = boxed(b"mdat", sample);
+        [moof, mdat].concat()
+    }
+
+    let sps: [u8; 9] = [0x67, 0x4d, 0x00, 0x28, 0xf4, 0x03, 0xc0, 0x11, 0x32];
+    let pps: [u8; 4] = [0x68, 0xce, 0x38, 0x80];
+    let idr: [u8; 5] = [0x65, 0x88, 0x84, 0x21, 0xa0];
+    let mut avcc_two = vec![1, 0x4d, 0x00, 0x28, 0xfd, 0xe1];
+    avcc_two.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc_two.extend_from_slice(&sps);
+    avcc_two.push(1);
+    avcc_two.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc_two.extend_from_slice(&pps);
+
+    let sample_two = [&(idr.len() as u16).to_be_bytes()[..], &idr[..]].concat();
+    let sample_four = [&(idr.len() as u32).to_be_bytes()[..], &idr[..]].concat();
+    let expected_annexb = [&START_CODE[..], &idr[..]].concat();
+
+    for (label, replacement_rec) in
+        [("empty avcC", Vec::new()), ("truncated avcC", vec![1, 0x4d, 0x00, 0x28, 0xfd])]
+    {
+        let init_one = init_segment(avcc_two.clone());
+        let stream = [
+            init_one.clone(),
+            media_segment(1, 0, &sample_two),
+            init_segment(replacement_rec),
+            media_segment(2, 3000, &sample_four),
+        ]
+        .concat();
+        let got = &run_into(stream, 4096, &STORED_DESC)[0];
+        let bufs = got.buffers();
+        assert_eq!(got.families, ["h264/avcc", "h264/annexb"], "{label}");
+        assert_eq!(bufs.len(), 3, "{label}");
+        assert_eq!(bufs[0], avcc_two, "{label} init1 record");
+        assert!(got.flags[0].contains(BufferFlags::HEADER), "{label} init1 header flag");
+        assert_eq!(bufs[1], sample_two, "{label} init1 stored 2-byte sample");
+        assert_eq!(bufs[2], expected_annexb, "{label} init2 reframed Annex B sample");
+    }
+}

@@ -697,6 +697,15 @@ impl Mp4Demux {
         }
     }
 
+    fn can_store_track(track: &crate::reader::Track, passthrough: bool) -> bool {
+        if passthrough || !is_nal_entry(&track.entry.kind) || track.entry.config_record.is_empty() {
+            return false;
+        }
+        let is_hevc = crate::codec::is_hevc_entry(&track.entry.kind);
+        matches!(track.reframer(), Reframer::Nal { .. })
+            && pf_mkv::nal_head_from_config(&track.entry.config_record, is_hevc).is_ok()
+    }
+
     fn rewire(
         ctx: &Ctx,
         pad_tracks: &mut [PadTrack],
@@ -704,7 +713,8 @@ impl Mp4Demux {
         passthrough: bool,
     ) {
         for (pt, track) in pad_tracks.iter_mut().zip(tracks) {
-            let stored = passthrough || pt.stored;
+            pt.can_store = Self::can_store_track(track, passthrough);
+            let stored = passthrough || (pt.stored && pt.can_store);
             let Ok((family, codec_head, reframer)) = Self::track_wiring(track, stored) else {
                 let (id, fourcc) = (track.track_id, track.entry.kind);
                 log!(ctx, Level::Warn, "rewire_failed", track = id, fourcc = fourcc);
@@ -1470,11 +1480,9 @@ impl Element for Mp4Demux {
                 .map_err(|e| Error::element_failed(ctx.element(), e))?;
             let announce = Self::announce_of(track, family, self.passthrough);
             log_track(ctx, track, family, announce);
-            // remux mode stores every NAL track already, a track without its record has no head
-            let can_store = !self.passthrough
-                && is_nal_entry(&track.entry.kind)
-                && !track.entry.config_record.is_empty()
-                && matches!(reframer, Reframer::Nal { .. });
+            // remux mode stores every NAL track already, a track without a valid record falls back
+            // to Annex B
+            let can_store = Self::can_store_track(track, self.passthrough);
             let name = format!("src_track{}", track.track_id);
             let stream = ctx.add_stream(Stream {
                 kind: match track.kind() {

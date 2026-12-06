@@ -228,7 +228,7 @@ impl OsReactor {
             read_try,
             ReadTry::RetryPunted | ReadTry::RetryUnsupported | ReadTry::PartialPunted
         );
-        let prefer_parallel = remaining > CONCURRENT_INLINE_MAX_BYTES && self.file_flying > 0;
+        let prefer_parallel = remaining > CONCURRENT_INLINE_MAX_BYTES && self.file_active_ops > 0;
         let dispatch = if is_retry || prefer_parallel {
             ReadDispatch::Punted
         } else {
@@ -340,6 +340,7 @@ impl OsReactor {
         pending.state = State::Flying;
         let (kind, on) = (pending.kind, pending.on);
         self.file_flying += 1;
+        self.file_active_ops += 1;
         if let Ok(slot) = self.slot_mut(on) {
             let (read, write) = side(&kind, slot.ordered);
             slot.busy_read |= read;
@@ -358,6 +359,7 @@ impl OsReactor {
         let (kind, on) = (p.kind, p.on);
         if is_file(&kind) {
             self.file_flying += 1;
+            self.file_active_ops += 1;
         }
         if let Ok(s) = self.slot_mut(on) {
             let (read, write) = side(&kind, s.ordered);
@@ -377,6 +379,9 @@ impl OsReactor {
         p.state = State::Waiting;
         if was_pool || is_file(&kind) {
             self.file_flying = self.file_flying.saturating_sub(1);
+            if !state.cancelled() {
+                self.file_active_ops = self.file_active_ops.saturating_sub(1);
+            }
         }
         if let Ok(s) = self.slot_mut(on) {
             let (read, write) = side(&kind, s.ordered);
@@ -413,9 +418,8 @@ impl OsReactor {
                 }
                 match (kind, bytes) {
                     (Op::Read { handle, offset, at, .. }, Ok(count)) => {
-                        let (progress, start_at) = self.ops[idx as usize]
-                            .as_ref()
-                            .map_or((0, 0), |pending| {
+                        let (progress, start_at) =
+                            self.ops[idx as usize].as_ref().map_or((0, 0), |pending| {
                                 let cap = pending.buf.as_ref().map_or(0, |b| b.memory.capacity());
                                 (pending.progress, (at as usize).min(cap))
                             });
@@ -549,15 +553,7 @@ impl OsReactor {
         self.closable(on);
     }
 
-    fn landed_read(
-        &mut self,
-        idx: u32,
-        cqe: &Cqe,
-        handle: Handle,
-        offset: u64,
-        at: u32,
-        len: u32,
-    ) {
+    fn landed_read(&mut self, idx: u32, cqe: &Cqe, handle: Handle, offset: u64, at: u32, len: u32) {
         let Some(pending) = self.ops[idx as usize].as_ref() else {
             return;
         };
@@ -976,14 +972,19 @@ impl OsReactor {
     /// Ask the queue to cancel the op at `idx`, flying or owed a cancel. A refusal (no ring
     /// room, or a completion the queue holds unreaped) leaves it owed, asked again by `pump`.
     pub(crate) fn ask_cancel(&mut self, idx: u32) {
-        let key = match self.ops[idx as usize].as_ref() {
-            Some(p) if matches!(p.state, State::Flying | State::CancelOwed) => p.key,
+        let (key, was_active_file) = match self.ops[idx as usize].as_ref() {
+            Some(pending) if matches!(pending.state, State::Flying | State::CancelOwed) => {
+                (pending.key, pending.state == State::Flying && is_file(&pending.kind))
+            }
             _ => return,
         };
         let Some(key) = key else { return };
         let asked = self.queue_cancel(key);
-        if let Some(p) = self.ops[idx as usize].as_mut() {
-            p.state = if asked { State::Cancelling } else { State::CancelOwed };
+        if let Some(pending) = self.ops[idx as usize].as_mut() {
+            pending.state = if asked { State::Cancelling } else { State::CancelOwed };
+        }
+        if was_active_file {
+            self.file_active_ops = self.file_active_ops.saturating_sub(1);
         }
         if asked {
             (self.queued, self.urgent) = (true, true);
@@ -1033,6 +1034,7 @@ impl OsReactor {
                 self.closable(on);
             } else if let Some(pending) = self.ops[idx as usize].as_mut() {
                 pending.state = State::Cancelling;
+                self.file_active_ops = self.file_active_ops.saturating_sub(1);
             }
             return;
         }

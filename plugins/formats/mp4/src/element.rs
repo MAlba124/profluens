@@ -152,6 +152,9 @@ struct PadTrack {
     stored: bool,
     /// A sample of the track was dropped, the next one out is marked a discontinuity.
     discont: bool,
+    video: bool,
+    nal_rap: bool,
+    linked: bool,
 }
 
 /// A sample entry of length prefixed NAL units led by an `avcC` or `hvcC` record.
@@ -361,6 +364,8 @@ pub struct Mp4Demux {
     read_since: u64,
     /// `rated` leaves out false keys the published index names.
     stale: bool,
+    /// One video sync sample already emitted for the active `SeekMode::Key` seek.
+    still_done: bool,
     /// Entries and captions copied to publish the false keys found, for a test to bound.
     #[cfg(test)]
     pub(crate) copied: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -442,6 +447,7 @@ impl Mp4Demux {
             exact_out: false,
             read_since: 0,
             stale: false,
+            still_done: false,
             #[cfg(test)]
             copied: std::sync::Arc::default(),
             #[cfg(test)]
@@ -779,15 +785,34 @@ impl Mp4Demux {
         Some((s, Own::Pushed, reader.last_index()))
     }
 
+    fn still_video(&self, ctx: &Ctx) -> bool {
+        ctx.still() && self.pad_tracks.iter().any(|pt| pt.linked && pt.video)
+    }
+
     /// False while something waits on the pool or once an exact buffer ended the pass.
     fn drain(&mut self, ctx: &mut Ctx) -> bool {
         self.exact_out = false;
         if !self.drain_pending(ctx) {
             return false;
         }
+        if self.still_done {
+            return true;
+        }
         let pulled = ctx.pulls(Self::IN);
+        let still_video = self.still_video(ctx);
         while let Some((s, own)) = self.next_sample(ctx, pulled, pulled) {
-            if !self.put_sample(ctx, s, own, Emit::Bounded) {
+            let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
+            if still_video && !(is_video && s.sync) {
+                continue;
+            }
+            let sync = s.sync;
+            let (free, emitted) = self.put_sample(ctx, s, own, Emit::Bounded);
+            if still_video && is_video && sync && emitted {
+                self.still_done = true;
+                self.plan.reset().for_each(drop);
+                return free;
+            }
+            if !free {
                 return false;
             }
         }
@@ -795,8 +820,16 @@ impl Mp4Demux {
     }
 
     /// While anything is parked a sample parks behind it, so a pad's bytes never leave out of
-    /// order. False while something waits or once an exact buffer ended the pass.
-    fn put_sample(&mut self, ctx: &mut Ctx, s: ResolvedSample, own: Own, how: Emit) -> bool {
+    /// order. Returns `(free, emitted)` where `free` is false while something waits or once an
+    /// exact buffer ended the pass, and `emitted` is true when a non-empty media buffer was
+    /// pushed or parked.
+    fn put_sample(
+        &mut self,
+        ctx: &mut Ctx,
+        s: ResolvedSample,
+        own: Own,
+        how: Emit,
+    ) -> (bool, bool) {
         let fmt = self.out_fmt;
         let turned = match self.pad_tracks.get(s.track_index) {
             // ahead of the sample the pad starts with, which the answer frames
@@ -818,7 +851,7 @@ impl Mp4Demux {
         let shift = reader.as_ref().map_or(0, |r| r.shift_ns());
         let (idx, sync) = (s.track_index, s.sync);
         let Some(pt) = pad_tracks.get_mut(idx) else {
-            return true;
+            return (true, false);
         };
         let mut out = Outbox { pending, ended, exact_max };
         let pts_ns = crate::reader::ticks_to_ns(s.pts.saturating_add(pt.delay_ticks), pt.timescale);
@@ -858,7 +891,7 @@ impl Mp4Demux {
                 data,
                 (how, reframe_buf),
             );
-            return out.free();
+            return (out.free(), false);
         }
         let mut payload = s.payload;
         let as_is = match (&payload, own) {
@@ -877,29 +910,39 @@ impl Mp4Demux {
         let stamp = (pad, (pts_ns, None), flags);
         if !as_is && (copy || !matches!(reframer, Reframer::Passthrough)) {
             return match reframer.reframe_into(payload.data(), reframe_buf) {
+                Ok([]) => (out.free(), false),
                 Ok(bytes) if how == Emit::Exact => {
-                    pt.discont |= !Self::emit_exact(ctx, pad, (pts_ns, None), flags, bytes, 0);
-                    true
+                    let ok = Self::emit_exact(ctx, pad, (pts_ns, None), flags, bytes, 0);
+                    pt.discont |= !ok;
+                    (true, ok)
                 }
                 Ok(bytes) => {
-                    pt.discont |= out.send(ctx, stamp, Bytes::Lent(bytes)) == Sent::Dropped;
-                    out.free()
+                    let sent = out.send(ctx, stamp, Bytes::Lent(bytes));
+                    pt.discont |= sent == Sent::Dropped;
+                    (out.free(), sent != Sent::Dropped)
                 }
-                Err(e) => Self::reframe_failed(ctx, dropped, idx, e, how),
+                Err(e) => (Self::reframe_failed(ctx, dropped, idx, e, how), false),
             };
         }
-        match payload {
+        let emitted = match payload {
+            SamplePayload::Slice(mem) if mem.is_empty() => false,
             SamplePayload::Slice(mem) => {
                 out.send_slice(ctx, (pad, pts_ns, flags), mem, (fmt, how));
+                true
             }
+            SamplePayload::Copied(owned) if owned.is_empty() => false,
             SamplePayload::Copied(owned) if how == Emit::Exact => {
-                pt.discont |= !Self::emit_exact(ctx, pad, (pts_ns, None), flags, &owned, 0);
+                let ok = Self::emit_exact(ctx, pad, (pts_ns, None), flags, &owned, 0);
+                pt.discont |= !ok;
+                ok
             }
             SamplePayload::Copied(owned) => {
-                pt.discont |= out.send(ctx, stamp, Bytes::Owned(owned)) == Sent::Dropped;
+                let sent = out.send(ctx, stamp, Bytes::Owned(owned));
+                pt.discont |= sent == Sent::Dropped;
+                sent != Sent::Dropped
             }
-        }
-        out.free()
+        };
+        (out.free(), emitted)
     }
 
     /// Whether a cue was dropped.
@@ -964,14 +1007,32 @@ impl Mp4Demux {
                 }
             }
         }
+        if self.still_done {
+            return;
+        }
         // nothing more is read at the end, a landing cannot go back
         let pulled = ctx.pulls(Self::IN);
+        let still_video = self.still_video(ctx);
         while let Some((s, own)) = self.next_sample(ctx, pulled, false) {
-            self.put_sample(ctx, s, own, Emit::Exact);
+            let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
+            if still_video && !(is_video && s.sync) {
+                continue;
+            }
+            let sync = s.sync;
+            let (_, emitted) = self.put_sample(ctx, s, own, Emit::Exact);
+            if still_video && is_video && sync && emitted {
+                self.still_done = true;
+                self.plan.reset().for_each(drop);
+                break;
+            }
         }
     }
 
     fn plan_ranges(&mut self, ctx: &mut Ctx) {
+        let still_video = self.still_video(ctx);
+        if self.still_done || (still_video && !self.plan.items.is_empty()) {
+            return;
+        }
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -993,7 +1054,7 @@ impl Mp4Demux {
             && self.plan.ranges < ranges
             && !self.plan.full()
         {
-            let Some(first) = reader.next_wanted() else {
+            let Some(first) = next_wanted_for(reader, pad_tracks, still_video) else {
                 // a landing may go back for an earlier sample while one is planned
                 let held = reader.is_landing() && !self.plan.items.is_empty();
                 if !self.plan.asked_all && !held {
@@ -1007,6 +1068,9 @@ impl Mp4Demux {
             let run = if in_order && !remux { self.plan.run() } else { RUN };
             let (offset, room) = (first.1.offset(), run.min(within(bytes - self.plan.held)));
             let next = |from: u64| {
+                if still_video {
+                    return None;
+                }
                 let next = reader.next_wanted()?;
                 Some((next, reader.clear(from, &next.1)))
             };
@@ -1014,6 +1078,9 @@ impl Mp4Demux {
             past.inspect(|at| reader.rewind_to(*at));
             if len == 0 {
                 self.plan.asked(0);
+                if still_video {
+                    return;
+                }
                 continue;
             }
             // A range past what the plan may hold waits for the plan to empty, so the rest of
@@ -1050,6 +1117,9 @@ impl Mp4Demux {
                 return;
             }
             self.plan.asked(charge);
+            if still_video {
+                return;
+            }
         }
     }
 
@@ -1091,6 +1161,9 @@ impl Mp4Demux {
                     continue;
                 }
                 ctx.hold_end();
+                return Ok(Flow::Ok);
+            }
+            if self.still_done {
                 return Ok(Flow::Ok);
             }
             self.plan_ranges(ctx);
@@ -1193,6 +1266,7 @@ impl Mp4Demux {
         }
         self.pending.clear();
         self.plan.reset().for_each(drop);
+        self.still_done = false;
         Ok(())
     }
 }
@@ -1298,8 +1372,12 @@ impl Mp4Demux {
             }
             None => reader.select(idx, on),
         }
+        let is_video = self.pad_tracks[idx].video;
+        if is_video {
+            self.still_done = false;
+        }
         let pt = &mut self.pad_tracks[idx];
-        (pt.pad, pt.started) = (pad, false);
+        (pt.pad, pt.linked, pt.started) = (pad, on, false);
     }
 
     /// Wires track `idx` for the consumers its pad has, at the pad's start. Its units leave as
@@ -1428,6 +1506,9 @@ impl Element for Mp4Demux {
                 can_store,
                 stored: false,
                 discont: false,
+                video: track.kind() == crate::reader::TrackKind::Video,
+                nal_rap: matches!(track.family(), "h264/annexb" | "h265/annexb"),
+                linked: false,
             });
             if let Some(refused) = track.edit_refused {
                 let element = ctx.element();
@@ -1485,10 +1566,12 @@ impl Element for Mp4Demux {
         for (i, pt) in self.pad_tracks.iter_mut().enumerate() {
             let pad = ctx.stream_pad(pt.stream);
             pt.pad = pad.unwrap_or(SrcPad(u32::MAX));
+            pt.linked = pad.is_some_and(|pad| ctx.pad_linked(pad));
             if let Some(reader) = self.reader.as_mut() {
-                reader.select(i, pad.is_some_and(|pad| ctx.pad_linked(pad)));
+                reader.select(i, pt.linked);
             }
         }
+        self.still_done = false;
         self.republish(ctx);
         self.restart(ctx, None)
     }
@@ -1508,6 +1591,9 @@ impl Element for Mp4Demux {
             let flow = self.pull(ctx, &mut inputs);
             self.check(ctx)?;
             self.keys_found(ctx);
+            if self.still_done {
+                self.publish_stale(ctx, true);
+            }
             self.tell_rate(ctx);
             return flow;
         }
@@ -1522,6 +1608,9 @@ impl Element for Mp4Demux {
         self.check(ctx)?;
         if !drained {
             ctx.hold_end();
+            return Ok(Flow::Ok);
+        }
+        if self.still_done {
             return Ok(Flow::Ok);
         }
         while let Some(buf) = inputs.pop() {
@@ -1540,8 +1629,14 @@ impl Element for Mp4Demux {
                 ctx.hold_end();
                 break;
             }
+            if self.still_done {
+                break;
+            }
         }
         self.keys_found(ctx);
+        if self.still_done {
+            self.publish_stale(ctx, true);
+        }
         self.tell_rate(ctx);
         Ok(Flow::Ok)
     }
@@ -1584,6 +1679,27 @@ impl Element for Mp4Demux {
         }
         self.pending.clear();
         self.plan.reset().for_each(drop);
+        self.still_done = false;
+    }
+}
+
+fn next_wanted_for(
+    reader: &mut Mp4Reader,
+    pad_tracks: &[PadTrack],
+    still_video: bool,
+) -> Option<(crate::reader::SampleId, crate::reader::Sample)> {
+    loop {
+        let candidate = reader.next_wanted()?;
+        if !still_video {
+            return Some(candidate);
+        }
+        let sample = &candidate.1;
+        let Some(pt) = pad_tracks.get(sample.track()) else {
+            continue;
+        };
+        if pt.video && sample.size() > 0 && (sample.sync() || pt.nal_rap) {
+            return Some(candidate);
+        }
     }
 }
 

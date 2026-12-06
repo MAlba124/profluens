@@ -101,6 +101,7 @@ fn a_bell_wait_owed_to_the_kernel_leaves_the_reactor_idle() {
         reactor.ensure_pool_bell();
         assert!(reactor.bell_flying && reactor.queued, "{want:?}: the bell's wait is owed");
         assert_eq!(reactor.file_flying, 0, "{want:?}");
+        assert_eq!(reactor.file_active_ops, 0, "{want:?}");
         assert!(reactor.is_idle(), "{want:?}: an owed bell wait completes only on a ring");
         let mut out = Vec::new();
         reactor.run_once(&mut out);
@@ -231,12 +232,7 @@ fn warm_cached_reads_complete_inline_with_nowait() {
     for round in 0..8u64 {
         let offset = (round % 4) * 4096;
         let op_id = 10 + round;
-        one(
-            &mut reactor,
-            op_id,
-            Op::Read { handle, offset, at: 0, len: 4096 },
-            Some(bare(&pool)),
-        );
+        one(&mut reactor, op_id, Op::Read { handle, offset, at: 0, len: 4096 }, Some(bare(&pool)));
         let comp = wait(&mut reactor, &mut seen, op_id);
         assert_eq!(comp.result, IoResult::Ok(4096));
         let buf = comp.buf.expect("read buffer");
@@ -369,7 +365,11 @@ fn empty_read_updates_buffer_len_to_at_offset() {
         one(&mut reactor, 2, Op::Read { handle, offset: 0, at: 8, len: 0 }, Some(buf));
         let comp = wait(&mut reactor, &mut seen, 2);
         assert_eq!(comp.result, IoResult::Ok(0), "{want:?}");
-        assert_eq!(comp.buf.expect("buf").memory.len(), 8, "{want:?}: stale length must be cleared");
+        assert_eq!(
+            comp.buf.expect("buf").memory.len(),
+            8,
+            "{want:?}: stale length must be cleared"
+        );
     }
     let _ = std::fs::remove_file(&fixture);
 }
@@ -411,7 +411,12 @@ fn simulated_nowait_eopnotsupp_latches_always_on_slot_and_device() {
         assert_eq!(comp.result, IoResult::Ok(4096));
         assert_eq!(comp.buf.expect("buf").memory.data(), &payload[..4096]);
     }
-    one(&mut reactor, 15, Op::Read { handle: sibling, offset: 0, at: 0, len: 4096 }, Some(bare(&pool)));
+    one(
+        &mut reactor,
+        15,
+        Op::Read { handle: sibling, offset: 0, at: 0, len: 4096 },
+        Some(bare(&pool)),
+    );
     let comp = wait(&mut reactor, &mut seen, 15);
     assert_eq!(comp.result, IoResult::Ok(4096));
 
@@ -430,7 +435,10 @@ fn simulated_nowait_eopnotsupp_latches_always_on_slot_and_device() {
     }
     let stats = reactor.punt_stats();
     assert_eq!(stats.nowait_unsupported, 1, "only first read probes nowait ({stats:?})");
-    assert_eq!(stats.punted_direct, 5, "later reads on all three handles punt directly ({stats:?})");
+    assert_eq!(
+        stats.punted_direct, 5,
+        "later reads on all three handles punt directly ({stats:?})"
+    );
     let _ = std::fs::remove_file(&fixture);
 }
 
@@ -458,7 +466,12 @@ fn invalid_read_einval_does_not_disable_nowait_on_device() {
     let first = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
     reactor.faults.refuse_nowait_errno = Some(rustix::io::Errno::INVAL);
     reactor.faults.refuse_retry_errno = Some(rustix::io::Errno::INVAL);
-    one(&mut reactor, 2, Op::Read { handle: first, offset: 0, at: 0, len: 4096 }, Some(bare(&pool)));
+    one(
+        &mut reactor,
+        2,
+        Op::Read { handle: first, offset: 0, at: 0, len: 4096 },
+        Some(bare(&pool)),
+    );
     let comp = wait(&mut reactor, &mut seen, 2);
     assert_eq!(comp.result, IoResult::Err(IoError::Os(libc::EINVAL)));
     assert_eq!(reactor.punt_stats().nowait_unsupported, 0);
@@ -467,7 +480,12 @@ fn invalid_read_einval_does_not_disable_nowait_on_device() {
     reactor.faults.refuse_nowait_errno = None;
     reactor.faults.refuse_retry_errno = None;
     let second = open_file(&mut reactor, &mut seen, 3, &fixture, OpenMode::Read);
-    one(&mut reactor, 4, Op::Read { handle: second, offset: 0, at: 0, len: 4096 }, Some(bare(&pool)));
+    one(
+        &mut reactor,
+        4,
+        Op::Read { handle: second, offset: 0, at: 0, len: 4096 },
+        Some(bare(&pool)),
+    );
     let comp = wait(&mut reactor, &mut seen, 4);
     assert_eq!(comp.result, IoResult::Ok(4096));
     assert!(reactor.punt_stats().nowait_hits >= 1);
@@ -524,6 +542,79 @@ fn punting_always_mode_bypasses_nowait() {
     assert_eq!(stats.nowait_hits, 0);
     assert_eq!(stats.nowait_misses, 0);
     assert_eq!(stats.punted_direct, 4);
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_file_read_does_not_force_parallel_punt_on_next_large_read() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    const LARGE_READ: usize = 32 * 1024;
+    let fixture = test_dir().join(format!("pf-reactor-cancel-punt-{}.bin", std::process::id()));
+    let payload: Vec<u8> = (0..64 * 1024u32).map(|index| (index % 251) as u8).collect();
+    std::fs::write(&fixture, &payload).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let storage =
+        crate::disk::probe_storage(probe_file.as_fd(), probe_file.metadata().expect("meta").dev());
+    drop(probe_file);
+    if !storage.nowait {
+        let _ = std::fs::remove_file(&fixture);
+        return;
+    }
+
+    let pool = Pool::new(LARGE_READ);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let handle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Read);
+
+    // Submit a large read, cancel it before completion (with cancel refused once to cover
+    // CancelOwed), then immediately submit a replacement large read while the cancelled op is
+    // still in flight.
+    one(
+        &mut reactor,
+        10,
+        Op::Read { handle, offset: 0, at: 0, len: LARGE_READ as u32 },
+        Some(bare(&pool)),
+    );
+    assert_eq!(reactor.file_flying, 1);
+    assert_eq!(reactor.file_active_ops, 1);
+
+    reactor.faults.refuse_cancels = 1;
+    let mut batch = vec![
+        Submission {
+            op: OpId(11),
+            element: ElementId(1),
+            kind: Op::Cancel { target: OpId(10) },
+            buf: None,
+            user: 11,
+        },
+        Submission {
+            op: OpId(12),
+            element: ElementId(1),
+            kind: Op::Read { handle, offset: LARGE_READ as u64, at: 0, len: LARGE_READ as u32 },
+            buf: Some(bare(&pool)),
+            user: 12,
+        },
+    ];
+    reactor.submit(&mut batch, &[]);
+    assert_eq!(reactor.file_active_ops, 1, "only the replacement read should count as active");
+
+    let cancelled = wait(&mut reactor, &mut seen, 10);
+    assert_eq!(cancelled.result, IoResult::Cancelled);
+    let replacement = wait(&mut reactor, &mut seen, 12);
+    assert_eq!(replacement.result, IoResult::Ok(LARGE_READ));
+    assert_eq!(
+        replacement.buf.expect("replacement buf").memory.data(),
+        &payload[LARGE_READ..LARGE_READ * 2]
+    );
+    assert_eq!(reactor.file_flying, 0);
+    assert_eq!(reactor.file_active_ops, 0);
+
+    let stats = reactor.punt_stats();
+    assert_eq!(stats.punted_direct, 0, "cancelling op must not force parallel punt: {stats:?}");
+    assert!(stats.nowait_hits >= 1, "replacement warm read should hit nowait: {stats:?}");
     let _ = std::fs::remove_file(&fixture);
 }
 
@@ -675,10 +766,7 @@ fn four_cancelled_blocked_opens_do_not_starve_readiness_stat() {
     reactor.submit(&mut stat_subs, other_bytes);
     let mut seen = Vec::new();
     let stat_comp = wait(&mut reactor, &mut seen, 200);
-    assert_eq!(
-        stat_comp.result,
-        IoResult::File { handle: Handle::NONE, len: 5, in_order: false }
-    );
+    assert_eq!(stat_comp.result, IoResult::File { handle: Handle::NONE, len: 5, in_order: false });
 
     gate.release();
     for idx in 1..=4u64 {
@@ -732,7 +820,11 @@ fn cancelled_running_create_still_orders_same_path_stat() {
     let mut out = Vec::new();
     std::thread::sleep(Duration::from_millis(20));
     reactor.run_once(&mut out);
-    assert!(out.is_empty(), "same-path stat overtook cancelled running create ({} done)", out.len());
+    assert!(
+        out.is_empty(),
+        "same-path stat overtook cancelled running create ({} done)",
+        out.len()
+    );
 
     gate.release();
     let mut seen = Vec::new();
@@ -1181,14 +1273,29 @@ fn android_dns_validator_rejects_nxdomain_and_nodata() {
     // Clamped to buffer length when wire response exceeded buffer.
     assert_eq!(crate::sys::validate_dns_answer(0, 64, &packet), Ok(32));
     // NXDOMAIN (rcode = 3) with a positive wire response must map to NoRecord.
-    assert_eq!(crate::sys::validate_dns_answer(3, 24, &packet), Err(crate::sys::QueryError::NoRecord));
+    assert_eq!(
+        crate::sys::validate_dns_answer(3, 24, &packet),
+        Err(crate::sys::QueryError::NoRecord)
+    );
     // SERVFAIL (rcode = 2) must map to NoRecord.
-    assert_eq!(crate::sys::validate_dns_answer(2, 24, &packet), Err(crate::sys::QueryError::NoRecord));
+    assert_eq!(
+        crate::sys::validate_dns_answer(2, 24, &packet),
+        Err(crate::sys::QueryError::NoRecord)
+    );
     // NOERROR with ANCOUNT = 0 (NODATA) must map to NoRecord.
     packet[6..8].copy_from_slice(&0u16.to_be_bytes());
-    assert_eq!(crate::sys::validate_dns_answer(0, 24, &packet), Err(crate::sys::QueryError::NoRecord));
+    assert_eq!(
+        crate::sys::validate_dns_answer(0, 24, &packet),
+        Err(crate::sys::QueryError::NoRecord)
+    );
     // Truncated header or negative return must map to NoRecord.
     packet[6..8].copy_from_slice(&1u16.to_be_bytes());
-    assert_eq!(crate::sys::validate_dns_answer(0, 8, &packet), Err(crate::sys::QueryError::NoRecord));
-    assert_eq!(crate::sys::validate_dns_answer(0, -1, &packet), Err(crate::sys::QueryError::NoRecord));
+    assert_eq!(
+        crate::sys::validate_dns_answer(0, 8, &packet),
+        Err(crate::sys::QueryError::NoRecord)
+    );
+    assert_eq!(
+        crate::sys::validate_dns_answer(0, -1, &packet),
+        Err(crate::sys::QueryError::NoRecord)
+    );
 }

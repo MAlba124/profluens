@@ -976,3 +976,621 @@ fn a_seek_into_a_stretch_of_a_cueless_file_not_read_lands_shortly_before_the_tar
         assert_eq!(got[5].0, 42 * S, "{mode:?}, a stretch read seeks to its keyframe");
     }
 }
+
+#[test]
+fn still_seek_emits_one_video_keyframe_and_stops_reading_ahead() {
+    let mut writer = MatroskaWriter::new(vec![
+        TrackConfig::video(1, "V_VP9", Vec::new(), 64, 48),
+        TrackConfig::audio(2, "A_OPUS", Vec::new(), 48_000.0, 2, 16),
+        TrackConfig::audio(3, "S_TEXT/UTF8", Vec::new(), 0.0, 0, 0),
+    ]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    let big_video = vec![0x11u8; 32 << 10];
+    let audio_pkt = vec![0x22u8; 4 << 10];
+    for sec in 0..20u64 {
+        let base = sec * S;
+        writer.write_frame(&mut file, 1, base, &big_video, true).expect("video key");
+        writer.write_frame(&mut file, 2, base, &audio_pkt, true).expect("audio");
+        if sec % 5 == 0 {
+            writer.write_frame(&mut file, 3, base, b"caption", true).expect("caption");
+        }
+        for step in 1..4u64 {
+            let pts = base + step * 250 * MS;
+            writer.write_frame(&mut file, 1, pts, &big_video, false).expect("video delta");
+            writer.write_frame(&mut file, 2, pts, &audio_pkt, true).expect("audio");
+        }
+    }
+    writer.finalize(&mut file);
+    let file = sized(file);
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(MemSrc {
+        file: Arc::from(file.as_slice()),
+        out: Arc::clone(&out),
+        delay: 0,
+        prng: Prng::new(0),
+        held: Vec::new(),
+    });
+    let demux = pipeline
+        .add(MkvDemux::with_parsed(Arc::new(parsed(&file))).without_extras().with_held_start());
+    pipeline.set_element_pool(src, 1 << 20, 8);
+    pipeline.set_element_pool_bytes(demux, 128 << 10, 256, 32 << 20);
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    assert_eq!(added.srcs.len(), 3);
+    for (pad_idx, src_added) in added.srcs.iter().enumerate() {
+        let sink = pipeline.add(RecSink { pad: pad_idx, out: Arc::clone(&out) });
+        pipeline.link(demux.src(src_added.pad), sink.sink(SinkPad(0))).expect("demux -> sink");
+    }
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let control = pipeline.control();
+
+    let drive = |run: &mut profluens_core::sched::Stepped| {
+        for pass_idx in 0u64..10_000 {
+            let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+            if ready.is_empty() {
+                return;
+            }
+            run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+        }
+        panic!("pipeline did not go idle");
+    };
+
+    drive(&mut run);
+    assert!(out.lock().unwrap().is_empty(), "held start reads nothing");
+
+    control.seek(Timestamp(10 * S), SeekMode::Key).expect("still seek");
+    drive(&mut run);
+    let after_still = out.lock().unwrap().clone();
+    let still_asks: Vec<(u64, u32)> = after_still
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (SOURCE, Seen::Ask { offset, len }) => Some((*offset, *len)),
+            _ => None,
+        })
+        .collect();
+    let video_frames: Vec<(Option<u64>, bool)> = after_still
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, .. }) => Some((*pts, *key)),
+            _ => None,
+        })
+        .collect();
+    let audio_frames = after_still
+        .iter()
+        .filter(|(pad, ev)| *pad == 1 && matches!(ev, Seen::Frame { .. }))
+        .count();
+    let text_frames = after_still
+        .iter()
+        .filter(|(pad, ev)| *pad == 2 && matches!(ev, Seen::Frame { .. }))
+        .count();
+    assert_eq!(
+        still_asks.len(),
+        1,
+        "expected single read without ahead windows, got {still_asks:?}"
+    );
+    assert_eq!(video_frames, vec![(Some(10 * S), true)], "expected single video keyframe");
+    assert_eq!(audio_frames, 0, "still seek must skip audio");
+    assert_eq!(text_frames, 0, "still seek must skip subtitles");
+
+    // Resume normal playback from 12s and verify all tracks flow to EOS.
+    let mark = after_still.len();
+    control.seek(Timestamp(12 * S), SeekMode::Keyframe).expect("normal seek");
+    drive(&mut run);
+    let resumed = &out.lock().unwrap()[mark..];
+    let resumed_video =
+        resumed.iter().filter(|(pad, ev)| *pad == 0 && matches!(ev, Seen::Frame { .. })).count();
+    let resumed_audio =
+        resumed.iter().filter(|(pad, ev)| *pad == 1 && matches!(ev, Seen::Frame { .. })).count();
+    let resumed_text =
+        resumed.iter().filter(|(pad, ev)| *pad == 2 && matches!(ev, Seen::Frame { .. })).count();
+    assert!(resumed_video > 10, "video must resume normally, got {resumed_video}");
+    assert!(resumed_audio > 10, "audio must resume normally, got {resumed_audio}");
+    assert!(resumed_text >= 1, "subtitles must resume normally, got {resumed_text}");
+    let _ = run.finish();
+}
+
+struct PushAllSrc {
+    file: Vec<u8>,
+    pos: usize,
+}
+
+impl Element for PushAllSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if self.pos >= self.file.len() {
+            return Ok(Flow::Eos);
+        }
+        let chunk = &self.file[self.pos..];
+        let Some(mut buf) = ctx.alloc_exact(chunk.len()) else {
+            return Ok(Flow::Ok);
+        };
+        buf.memory.as_mut_full()[..chunk.len()].copy_from_slice(chunk);
+        buf.memory.set_len(chunk.len());
+        self.pos = self.file.len();
+        ctx.out(OUT).push(buf);
+        Ok(Flow::Eos)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            self.pos = ctx.seek_target().map_or(0, |target| target.to_byte as usize);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn pushed_still_seek_with_immediate_eos_emits_only_one_video_keyframe() {
+    let mut writer = MatroskaWriter::new(vec![
+        TrackConfig::video(1, "V_VP9", Vec::new(), 64, 48),
+        TrackConfig::audio(2, "A_OPUS", Vec::new(), 48_000.0, 2, 16),
+    ]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    let frame = vec![0x33u8; 4096];
+    for sec in 0..20u64 {
+        let base = sec * S;
+        writer.write_frame(&mut file, 1, base, &frame, true).expect("video key");
+        writer.write_frame(&mut file, 2, base, &frame, true).expect("audio");
+        writer.write_frame(&mut file, 1, base + 500 * MS, &frame, false).expect("video delta");
+    }
+    writer.finalize(&mut file);
+    let file = sized(file);
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(PushAllSrc { file: file.clone(), pos: 0 });
+    let demux = pipeline.add(MkvDemux::with_parsed(Arc::new(parsed(&file))).without_extras());
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    for (pad_idx, src_added) in added.srcs.iter().enumerate() {
+        let sink = pipeline.add(RecSink { pad: pad_idx, out: Arc::clone(&out) });
+        pipeline.link(demux.src(src_added.pad), sink.sink(SinkPad(0))).expect("demux -> sink");
+    }
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let control = pipeline.control();
+    control.seek(Timestamp(10 * S), SeekMode::Key).expect("still seek");
+    for pass_idx in 0u64..10_000 {
+        let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+        if ready.is_empty() {
+            break;
+        }
+        run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+    }
+    let _ = run.finish();
+
+    let seen = out.lock().unwrap();
+    let video_frames: Vec<(Option<u64>, bool)> = seen
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, .. }) => Some((*pts, *key)),
+            _ => None,
+        })
+        .collect();
+    let audio_frames =
+        seen.iter().filter(|(pad, ev)| *pad == 1 && matches!(ev, Seen::Frame { .. })).count();
+    assert_eq!(video_frames, vec![(Some(10 * S), true)]);
+    assert_eq!(audio_frames, 0);
+}
+
+#[test]
+fn still_seek_handles_audio_unlink_empty_keyframe_and_large_attachments() {
+    use profluens_core::topology::Leave;
+
+    // Build an MKV with a 0-byte video keyframe at 10s, a non-empty keyframe at 11s,
+    // an audio track, and a 96 KiB Attachments element past the head (> SIDE_FIRST = 64 KiB).
+    let mut writer = MatroskaWriter::new(vec![
+        TrackConfig::video(1, "V_VP9", Vec::new(), 64, 48),
+        TrackConfig::audio(2, "A_OPUS", Vec::new(), 48_000.0, 2, 16),
+    ]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    let frame = vec![0x44u8; 4096];
+    for sec in 0..15u64 {
+        let base = sec * S;
+        let payload: &[u8] = if sec == 10 { &[] } else { &frame };
+        writer.write_frame(&mut file, 1, base, payload, true).expect("video key");
+        writer.write_frame(&mut file, 2, base, &frame, true).expect("audio");
+    }
+    writer.finalize(&mut file);
+
+    // Append a 96 KiB Attachments element and patch the parsed SeekHead index so MkvDemux
+    // fetches it in two reads (64 KiB initial + 96 KiB continuation) while parked on a still.
+    let mut attached_file = Vec::new();
+    ebml::write_string(&mut attached_file, id::FILE_NAME, "font.ttf");
+    ebml::write_string(&mut attached_file, id::FILE_MEDIA_TYPE, "application/octet-stream");
+    ebml::write_binary(&mut attached_file, id::FILE_DATA, &vec![0xABu8; 96 << 10]);
+    ebml::write_uint(&mut attached_file, id::FILE_UID, 42);
+    let mut attachments_body = Vec::new();
+    ebml::write_binary(&mut attachments_body, id::ATTACHED_FILE, &attached_file);
+    ebml::write_binary(&mut file, id::ATTACHMENTS, &attachments_body);
+    let file = sized(file);
+    let attachments_offset = file
+        .windows(id::ATTACHMENTS.len())
+        .rposition(|window| window == id::ATTACHMENTS)
+        .expect("attachments element") as u64;
+
+    let mut parsed_head = parsed(&file);
+    parsed_head.index.as_mut().expect("parsed seek index").attachments = Some(attachments_offset);
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(MemSrc {
+        file: Arc::from(file.as_slice()),
+        out: Arc::clone(&out),
+        delay: 0,
+        prng: Prng::new(0),
+        held: Vec::new(),
+    });
+    let demux_el = MkvDemux::with_parsed(Arc::new(parsed_head)).with_held_start();
+    let extras = demux_el.extras();
+    let demux = pipeline.add(demux_el);
+    pipeline.set_element_pool(src, 1 << 20, 8);
+    pipeline.set_element_pool_bytes(demux, 128 << 10, 256, 32 << 20);
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    let video_sink = pipeline.add(RecSink { pad: 0, out: Arc::clone(&out) });
+    let audio_sink = pipeline.add(RecSink { pad: 1, out: Arc::clone(&out) });
+    pipeline.link(demux.src(added.srcs[0].pad), video_sink.sink(SinkPad(0))).expect("v link");
+    pipeline.link(demux.src(added.srcs[1].pad), audio_sink.sink(SinkPad(0))).expect("a link");
+
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let control = pipeline.control();
+    let drive = |run: &mut profluens_core::sched::Stepped| {
+        for pass_idx in 0u64..10_000 {
+            let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+            if ready.is_empty() {
+                return;
+            }
+            run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+        }
+        panic!("pipeline did not go idle");
+    };
+
+    drive(&mut run);
+    control.seek(Timestamp(10 * S), SeekMode::Key).expect("still seek");
+    drive(&mut run);
+
+    let video_frames_first: Vec<(Option<u64>, bool, usize)> = out
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, len }) => Some((*pts, *key, *len)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        video_frames_first,
+        vec![(Some(11 * S), true, 4096)],
+        "empty keyframe at 10s must not finish still seek; must emit non-empty 11s keyframe"
+    );
+    assert!(extras.settled(), "attachments continuation must settle while parked on still");
+    let attachments = extras.attachments();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].name, "font.ttf");
+
+    // Unlink audio while parked on the still; displayed video frame must not advance.
+    pipeline.remove(audio_sink, Leave::Cut).expect("remove audio");
+    pipeline.commit().expect("commit");
+    drive(&mut run);
+    let video_frames_after_unlink: Vec<(Option<u64>, bool, usize)> = out
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, len }) => Some((*pts, *key, *len)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        video_frames_after_unlink, video_frames_first,
+        "unlinking audio must not emit a second still video frame"
+    );
+    let _ = run.finish();
+}
+
+#[test]
+fn still_seek_on_false_cue_emits_fallback_cra_and_unpublishes_false_cue() {
+    let Some((file, trail, cra)) = false_keyed(true) else { return };
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(MemSrc {
+        file: Arc::from(file.as_slice()),
+        out: Arc::clone(&out),
+        delay: 0,
+        prng: Prng::new(0),
+        held: Vec::new(),
+    });
+    let demux = pipeline
+        .add(MkvDemux::with_parsed(Arc::new(parsed(&file))).without_extras().with_held_start());
+    pipeline.set_element_pool(src, 1 << 20, 8);
+    pipeline.set_element_pool_bytes(demux, 128 << 10, 256, 32 << 20);
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    for (pad_idx, src_added) in added.srcs.iter().enumerate() {
+        let sink = pipeline.add(RecSink { pad: pad_idx, out: Arc::clone(&out) });
+        pipeline.link(demux.src(src_added.pad), sink.sink(SinkPad(0))).expect("demux -> sink");
+    }
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let control = pipeline.control();
+    let drive = |run: &mut profluens_core::sched::Stepped| {
+        for pass_idx in 0u64..10_000 {
+            let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+            if ready.is_empty() {
+                return;
+            }
+            run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+        }
+        panic!("pipeline did not go idle");
+    };
+
+    drive(&mut run);
+    control.seek(Timestamp(trail + 100 * MS), SeekMode::Key).expect("still seek on false cue");
+    drive(&mut run);
+    let video_frames: Vec<(Option<u64>, bool)> = out
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, .. }) => Some((*pts, *key)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(video_frames, vec![(Some(cra), true)], "fallback CRA emitted");
+    let index = pipeline.index(demux).expect("published index");
+    assert!(
+        index.entries.iter().all(|entry| entry.time_ns != trail),
+        "false cue {trail} must be removed from published index after still fallback"
+    );
+    let _ = run.finish();
+}
+
+#[test]
+fn pushed_still_seek_past_empty_keyframe_skips_intervening_deltas() {
+    let mut writer = MatroskaWriter::new(vec![TrackConfig::video(1, "V_VP9", Vec::new(), 64, 48)]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    let frame = vec![0x55u8; 4096];
+    for sec in 0..13u64 {
+        let base = sec * S;
+        let payload: &[u8] = if sec == 10 { &[] } else { &frame };
+        writer.write_frame(&mut file, 1, base, payload, true).expect("video key");
+        for step in 1..=3u64 {
+            writer
+                .write_frame(&mut file, 1, base + step * 250 * MS, &frame, false)
+                .expect("video delta");
+        }
+    }
+    writer.finalize(&mut file);
+    let file = sized(file);
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(PushAllSrc { file: file.clone(), pos: 0 });
+    let demux = pipeline.add(MkvDemux::with_parsed(Arc::new(parsed(&file))).without_extras());
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    let sink = pipeline.add(RecSink { pad: 0, out: Arc::clone(&out) });
+    pipeline.link(demux.src(added.srcs[0].pad), sink.sink(SinkPad(0))).expect("demux -> sink");
+
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let control = pipeline.control();
+    control.seek(Timestamp(10 * S), SeekMode::Key).expect("still seek");
+    for pass_idx in 0u64..10_000 {
+        let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+        if ready.is_empty() {
+            break;
+        }
+        run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+    }
+    let _ = run.finish();
+
+    let video_frames: Vec<(Option<u64>, bool)> = out
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, .. }) => Some((*pts, *key)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        video_frames,
+        vec![(Some(11 * S), true)],
+        "must skip delta frames after empty keyframe at 10s"
+    );
+}
+
+#[test]
+fn pulled_still_seek_on_false_first_cue_scans_forward_to_unflagged_avc_idr() {
+    let sps = [0x67u8, 0x42, 0x00, 0x1E, 0xAB, 0x40, 0x50, 0x1E, 0xD0, 0x80];
+    let pps = [0x68u8, 0xCE, 0x38, 0x80];
+    let mut avcc = vec![1, 0x42, 0x00, 0x1E, 0xFF, 0xE1];
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(1);
+    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&pps);
+
+    let non_idr = [0u8, 0, 0, 4, 0x41, 0x9A, 0x01, 0x02];
+    let idr = [0u8, 0, 0, 4, 0x65, 0x88, 0x84, 0x21];
+
+    let mut writer =
+        MatroskaWriter::new(vec![TrackConfig::video(1, "V_MPEG4/ISO/AVC", avcc, 64, 48)]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    // False first cue at 0 ms, unflagged AVC IDR at 40 ms, flagged IDR at 80 ms.
+    writer.write_frame(&mut file, 1, 0, &non_idr, true).expect("false first cue");
+    writer.write_frame(&mut file, 1, 40 * MS, &idr, false).expect("unflagged idr");
+    writer.write_frame(&mut file, 1, 80 * MS, &idr, true).expect("later idr");
+    writer.finalize(&mut file);
+    let file = sized(file);
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(MemSrc {
+        file: Arc::from(file.as_slice()),
+        out: Arc::clone(&out),
+        delay: 0,
+        prng: Prng::new(0),
+        held: Vec::new(),
+    });
+    let demux = pipeline
+        .add(MkvDemux::with_parsed(Arc::new(parsed(&file))).without_extras().with_held_start());
+    pipeline.set_element_pool(src, 1 << 20, 8);
+    pipeline.set_element_pool_bytes(demux, 128 << 10, 256, 32 << 20);
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    let sink = pipeline.add(RecSink { pad: 0, out: Arc::clone(&out) });
+    pipeline.link(demux.src(added.srcs[0].pad), sink.sink(SinkPad(0))).expect("demux -> sink");
+
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let control = pipeline.control();
+    let drive = |run: &mut profluens_core::sched::Stepped| {
+        for pass_idx in 0u64..10_000 {
+            let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+            if ready.is_empty() {
+                return;
+            }
+            run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+        }
+        panic!("pipeline did not go idle");
+    };
+
+    drive(&mut run);
+    control.seek(Timestamp::ZERO, SeekMode::Key).expect("still seek on false first cue");
+    drive(&mut run);
+
+    let video_frames: Vec<(Option<u64>, bool)> = out
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, .. }) => Some((*pts, *key)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        video_frames,
+        vec![(Some(40 * MS), true)],
+        "must skip known false first cue at 0ms and emit unflagged IDR at 40ms"
+    );
+    let index = pipeline.index(demux).expect("published index");
+    assert!(
+        index.entries.iter().all(|entry| entry.time_ns != 0),
+        "false first cue at 0ms must be removed from published index"
+    );
+    let _ = run.finish();
+}
+
+#[test]
+fn three_consecutive_false_cues_in_still_seek_scan_to_unflagged_idr() {
+    let sps = [0x67u8, 0x42, 0x00, 0x1E, 0xAB, 0x40, 0x50, 0x1E, 0xD0, 0x80];
+    let pps = [0x68u8, 0xCE, 0x38, 0x80];
+    let mut avcc = vec![1, 0x42, 0x00, 0x1E, 0xFF, 0xE1];
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(1);
+    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&pps);
+
+    let non_idr = [0u8, 0, 0, 4, 0x41, 0x9A, 0x01, 0x02];
+    let idr = [0u8, 0, 0, 4, 0x65, 0x88, 0x84, 0x21];
+
+    let mut writer =
+        MatroskaWriter::new(vec![TrackConfig::video(1, "V_MPEG4/ISO/AVC", avcc, 64, 48)]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    // Three consecutive false cues at 0, 40, 80 ms followed by a genuine unflagged IDR at 120 ms.
+    writer.write_frame(&mut file, 1, 0, &non_idr, true).expect("false cue 0");
+    writer.write_frame(&mut file, 1, 40 * MS, &non_idr, true).expect("false cue 40");
+    writer.write_frame(&mut file, 1, 80 * MS, &non_idr, true).expect("false cue 80");
+    writer.write_frame(&mut file, 1, 120 * MS, &idr, false).expect("unflagged idr 120");
+    writer.finalize(&mut file);
+    let file = sized(file);
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(MemSrc {
+        file: Arc::from(file.as_slice()),
+        out: Arc::clone(&out),
+        delay: 0,
+        prng: Prng::new(0),
+        held: Vec::new(),
+    });
+    let demux = pipeline
+        .add(MkvDemux::with_parsed(Arc::new(parsed(&file))).without_extras().with_held_start());
+    pipeline.set_element_pool(src, 1 << 20, 8);
+    pipeline.set_element_pool_bytes(demux, 128 << 10, 256, 32 << 20);
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    let sink = pipeline.add(RecSink { pad: 0, out: Arc::clone(&out) });
+    pipeline.link(demux.src(added.srcs[0].pad), sink.sink(SinkPad(0))).expect("demux -> sink");
+
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let control = pipeline.control();
+    let drive = |run: &mut profluens_core::sched::Stepped| {
+        for pass_idx in 0u64..10_000 {
+            let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+            if ready.is_empty() {
+                return;
+            }
+            run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+        }
+        panic!("pipeline did not go idle");
+    };
+
+    drive(&mut run);
+    control.seek(Timestamp(80 * MS), SeekMode::Key).expect("still seek onto third false cue");
+    drive(&mut run);
+
+    let video_frames: Vec<(Option<u64>, bool)> = out
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(pad, ev)| match (*pad, ev) {
+            (0, Seen::Frame { pts, key, .. }) => Some((*pts, *key)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        video_frames,
+        vec![(Some(120 * MS), true)],
+        "must not accept false 0ms delta when backtrack budget expires, must emit 120ms IDR"
+    );
+    let index = pipeline.index(demux).expect("published index");
+    for bad_pts in [0, 40 * MS, 80 * MS] {
+        assert!(
+            index.entries.iter().all(|entry| entry.time_ns != bad_pts),
+            "false cue {bad_pts} must be unpublished after still fallback"
+        );
+    }
+    let _ = run.finish();
+}

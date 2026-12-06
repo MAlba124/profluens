@@ -277,6 +277,8 @@ pub struct OsReactor {
     tells: bool,
     /// File ops on the queue or readiness file pool. Teardown waits for them.
     file_flying: u32,
+    /// Non-cancelling file ops on the queue or pool, excluding fadvise hints.
+    file_active_ops: u32,
     /// File ops in `waiting`, not yet out. Teardown waits for them too.
     file_waiting: u32,
     /// Whether the pump's pushes still reach the queue.
@@ -396,6 +398,7 @@ impl OsReactor {
             held: 0,
             urgent: false,
             file_flying: 0,
+            file_active_ops: 0,
             file_waiting: 0,
             gate: Gate::Off,
             cancels_owed: 0,

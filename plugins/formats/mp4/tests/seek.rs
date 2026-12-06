@@ -937,3 +937,342 @@ fn a_restart_drops_what_the_track_parked_and_the_other_track_keeps_its_own() {
         assert_eq!(moved, packets(first), "on from the restart, {slots} slots");
     }
 }
+
+struct PullAskSrc {
+    data: Vec<u8>,
+    asks: Arc<Mutex<Vec<(u64, u32)>>>,
+}
+
+impl Element for PullAskSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC_DESC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.offer_ranges(SeekSrc::OUT);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(ask) = ctx.next_ask(SeekSrc::OUT) {
+            self.asks.lock().unwrap().push((ask.offset, ask.len));
+            let from = ask.offset.min(self.data.len() as u64) as usize;
+            let mut buf = ask.buf;
+            let count = (ask.len as usize).min(self.data.len() - from).min(buf.memory.capacity());
+            buf.memory.as_mut_full()[..count].copy_from_slice(&self.data[from..from + count]);
+            buf.memory.set_len(count);
+            ctx.serve(SeekSrc::OUT, ask.tag, buf);
+        }
+        Ok(if ctx.asks_over(SeekSrc::OUT) { Flow::Eos } else { Flow::Ok })
+    }
+}
+
+#[test]
+fn still_seek_reads_and_emits_only_one_video_sync_sample() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    let (file, head) = movie();
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    pipeline.set_pool(64 << 10, 128);
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(PullAskSrc { data: file, asks: Arc::clone(&asks) });
+    let demux = pipeline.add(Mp4Demux::new(head.clone()));
+    pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+    let pads = pipeline.preroll().expect("preroll").srcs;
+    assert_eq!(pads.len(), 2);
+    let video = Arc::new(Mutex::new(Recorded::default()));
+    let audio = Arc::new(Mutex::new(Recorded::default()));
+    for (pad, rec) in pads.iter().zip([&video, &audio]) {
+        let sink = pipeline.add(RecSink { rec: Arc::clone(rec) });
+        pipeline.link(pad.element.src(pad.pad), sink.sink(RecSink::IN)).expect("pad -> sink");
+    }
+    let control = pipeline.control();
+    let mut run = pipeline.step(Arc::new(clock)).expect("step");
+
+    // Issue SeekMode::Key to picture 50 (a sync sample, GOP is 25) and drive until idle.
+    let target_ns = picture_ns(50);
+    control.seek(Timestamp(target_ns), SeekMode::Key).expect("still seek");
+    assert!(!step_through(&mut run), "still seek must keep pipeline alive");
+
+    let still_asks = asks.lock().unwrap().clone();
+    assert_eq!(still_asks.len(), 1, "expected one exact sample ask, got {still_asks:?}");
+    assert_eq!(still_asks[0], (picture_at(&head, 50), SAMPLE as u32));
+
+    let video_bufs = video.lock().unwrap().bufs.clone();
+    let audio_bufs = audio.lock().unwrap().bufs.clone();
+    assert_eq!(video_bufs.len(), 1, "expected only one video keyframe, got {}", video_bufs.len());
+    assert!(video_bufs[0].key);
+    assert_eq!(video_bufs[0].pts, Some(target_ns));
+    assert_eq!(video_bufs[0].bytes, sample(b'V', 50));
+    assert!(audio_bufs.is_empty(), "still seek must not emit audio");
+
+    // Resume normal playback with SeekMode::Keyframe and verify both tracks reach EOS.
+    video.lock().unwrap().bufs.clear();
+    audio.lock().unwrap().bufs.clear();
+    control.seek(Timestamp(picture_ns(75)), SeekMode::Keyframe).expect("normal seek");
+    assert!(step_through(&mut run), "resumed playback should reach EOS");
+    run.finish().expect("finish");
+
+    assert_eq!(video.lock().unwrap().bufs, pictures(75));
+    let audio_after = &audio.lock().unwrap().bufs;
+    assert!(!audio_after.is_empty(), "audio must resume after normal seek");
+}
+
+struct PushAllMp4Src {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl Element for PushAllMp4Src {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC_DESC
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if self.pos >= self.data.len() {
+            return Ok(Flow::Eos);
+        }
+        let chunk = &self.data[self.pos..];
+        let Some(mut buf) = ctx.alloc_exact(chunk.len()) else {
+            return Ok(Flow::Ok);
+        };
+        buf.memory.as_mut_full()[..chunk.len()].copy_from_slice(chunk);
+        buf.memory.set_len(chunk.len());
+        self.pos = self.data.len();
+        ctx.out(SeekSrc::OUT).push(buf);
+        Ok(Flow::Eos)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            self.pos = ctx.seek_target().map_or(0, |target| target.to_byte as usize);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn pushed_still_seek_with_immediate_eos_emits_only_one_video_sample() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    let (file, head) = movie();
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipeline.add(PushAllMp4Src { data: file, pos: 0 });
+    let demux = pipeline.add(Mp4Demux::new(head));
+    pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+    let pads = pipeline.preroll().expect("preroll").srcs;
+    let video = Arc::new(Mutex::new(Recorded::default()));
+    let audio = Arc::new(Mutex::new(Recorded::default()));
+    for (pad, rec) in pads.iter().zip([&video, &audio]) {
+        let sink = pipeline.add(RecSink { rec: Arc::clone(rec) });
+        pipeline.link(pad.element.src(pad.pad), sink.sink(RecSink::IN)).expect("pad -> sink");
+    }
+    let control = pipeline.control();
+    let mut run = pipeline.step(Arc::new(clock)).expect("step");
+    let target_ns = picture_ns(50);
+    control.seek(Timestamp(target_ns), SeekMode::Key).expect("still seek");
+    let _ = step_through(&mut run);
+    run.finish().expect("finish");
+
+    let video_bufs = video.lock().unwrap().bufs.clone();
+    assert_eq!(video_bufs.len(), 1, "EOS must not drain past the still picture");
+    assert_eq!(video_bufs[0].pts, Some(target_ns));
+    assert!(audio.lock().unwrap().bufs.is_empty());
+}
+
+#[test]
+fn unlinking_audio_while_parked_on_still_does_not_advance_mp4_picture() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+    use profluens_core::topology::Leave;
+
+    let (file, head) = movie();
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    pipeline.set_pool(64 << 10, 128);
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(PullAskSrc { data: file, asks: Arc::clone(&asks) });
+    let demux = pipeline.add(Mp4Demux::new(head));
+    pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+    let pads = pipeline.preroll().expect("preroll").srcs;
+    let video = Arc::new(Mutex::new(Recorded::default()));
+    let audio = Arc::new(Mutex::new(Recorded::default()));
+    let video_sink = pipeline.add(RecSink { rec: Arc::clone(&video) });
+    let audio_sink = pipeline.add(RecSink { rec: Arc::clone(&audio) });
+    pipeline.link(pads[0].element.src(pads[0].pad), video_sink.sink(RecSink::IN)).expect("v");
+    pipeline.link(pads[1].element.src(pads[1].pad), audio_sink.sink(RecSink::IN)).expect("a");
+
+    let control = pipeline.control();
+    let mut run = pipeline.step(Arc::new(clock)).expect("step");
+    control.seek(Timestamp(picture_ns(50)), SeekMode::Key).expect("still seek");
+    assert!(!step_through(&mut run));
+    assert_eq!(video.lock().unwrap().bufs.len(), 1);
+
+    pipeline.remove(audio_sink, Leave::Cut).expect("remove audio");
+    pipeline.commit().expect("commit");
+    assert!(!step_through(&mut run));
+    assert_eq!(
+        video.lock().unwrap().bufs.len(),
+        1,
+        "unlinking audio must not emit a second video keyframe"
+    );
+    let _ = run.finish();
+}
+
+#[test]
+fn empty_sync_sample_does_not_complete_mp4_still_seek_without_a_picture() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    let ftyp = boxed(b"ftyp", b"isom\0\0\0\0isom");
+    let mut tkhd_body = vec![0u8; 8];
+    tkhd_body.extend(be32(&[1, 0, 0]));
+    tkhd_body.extend([0u8; 52]);
+    tkhd_body.extend(be32(&[64 << 16, 48 << 16]));
+    let tkhd = full(b"tkhd", &tkhd_body);
+    let mut mdhd_body = vec![0u8; 8];
+    mdhd_body.extend(be32(&[1_000, 120, 0]));
+    let mdhd = full(b"mdhd", &mdhd_body);
+    let mut vp09 = vec![0u8; 78];
+    vp09[7] = 1;
+    vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
+    let make_head = |offset: u32| {
+        let mut stsd = be32(&[1]);
+        stsd.extend(boxed(b"vp09", &vp09));
+        let mut stbl = full(b"stsd", &stsd);
+        stbl.extend(full(b"stts", &be32(&[1, 3, 40])));
+        // Sample 1: empty sync, Sample 2: delta, Sample 3: non-empty sync.
+        stbl.extend(full(b"stsz", &be32(&[0, 3, 0, SAMPLE as u32, SAMPLE as u32])));
+        stbl.extend(full(b"stsc", &be32(&[1, 1, 3, 1])));
+        stbl.extend(full(b"stco", &be32(&[1, offset])));
+        stbl.extend(full(b"stss", &be32(&[2, 1, 3])));
+        let mdia = boxed(b"mdia", &[mdhd.clone(), boxed(b"minf", &boxed(b"stbl", &stbl))].concat());
+        let moov = boxed(b"moov", &boxed(b"trak", &[tkhd.clone(), mdia].concat()));
+        [ftyp.clone(), moov].concat()
+    };
+    let data_offset = make_head(0).len() as u32 + 8;
+    let head = make_head(data_offset);
+    let mut body = Vec::new();
+    body.extend(sample(b'V', 1));
+    body.extend(sample(b'V', 2));
+    let file = [head.clone(), boxed(b"mdat", &body)].concat();
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    pipeline.set_pool(64 << 10, 128);
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(PullAskSrc { data: file, asks: Arc::clone(&asks) });
+    let demux = pipeline.add(Mp4Demux::new(head));
+    pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+    let pads = pipeline.preroll().expect("preroll").srcs;
+    let video = Arc::new(Mutex::new(Recorded::default()));
+    let sink = pipeline.add(RecSink { rec: Arc::clone(&video) });
+    pipeline.link(pads[0].element.src(pads[0].pad), sink.sink(RecSink::IN)).expect("v");
+
+    let control = pipeline.control();
+    let mut run = pipeline.step(Arc::new(clock)).expect("step");
+    control.seek(Timestamp::ZERO, SeekMode::Key).expect("still seek");
+    assert!(!step_through(&mut run));
+    let bufs = video.lock().unwrap().bufs.clone();
+    assert_eq!(bufs.len(), 1, "must skip empty sync sample and emit sample 2");
+    assert_eq!(bufs[0].bytes, sample(b'V', 2));
+    let _ = run.finish();
+}
+
+#[test]
+fn pulled_still_seek_on_avc_inspects_unflagged_idr_past_false_sync() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    // Minimal avcC (length_size = 4, 1 SPS, 1 PPS).
+    let sps = [0x67u8, 0x42, 0x00, 0x1E, 0xAB, 0x40, 0x50, 0x1E, 0xD0, 0x80];
+    let pps = [0x68u8, 0xCE, 0x38, 0x80];
+    let mut avcc = vec![1, 0x42, 0x00, 0x1E, 0xFF, 0xE1];
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(1);
+    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&pps);
+
+    let non_idr = [0u8, 0, 0, 4, 0x41, 0x9A, 0x01, 0x02];
+    let idr = [0u8, 0, 0, 4, 0x65, 0x88, 0x84, 0x21];
+    assert_eq!(non_idr.len(), 8);
+    assert_eq!(idr.len(), 8);
+
+    let ftyp = boxed(b"ftyp", b"isom\0\0\0\0isom");
+    let mut tkhd_body = vec![0u8; 8];
+    tkhd_body.extend(be32(&[1, 0, 0]));
+    tkhd_body.extend([0u8; 52]);
+    tkhd_body.extend(be32(&[64 << 16, 48 << 16]));
+    let tkhd = full(b"tkhd", &tkhd_body);
+    let mut mdhd_body = vec![0u8; 8];
+    mdhd_body.extend(be32(&[1_000, 160, 0]));
+    let mdhd = full(b"mdhd", &mdhd_body);
+    let mut avc1 = vec![0u8; 78];
+    avc1[7] = 1;
+    avc1[24..28].copy_from_slice(&[0, 64, 0, 48]);
+    avc1.extend(boxed(b"avcC", &avcc));
+
+    // Sample 1: true IDR (stss). Sample 2: false sync (non-IDR, listed in stss).
+    // Sample 3: unflagged IDR (NOT in stss). Sample 4: non-IDR.
+    // Wait: test forward scan past false sync at sample 1 (no prior sync) -> sample 2 unflagged
+    // IDR!
+    let make_head = |offset: u32| {
+        let mut stsd = be32(&[1]);
+        stsd.extend(boxed(b"avc1", &avc1));
+        let mut stbl = full(b"stsd", &stsd);
+        stbl.extend(full(b"stts", &be32(&[1, 3, 40])));
+        stbl.extend(full(b"stsz", &be32(&[8, 3])));
+        stbl.extend(full(b"stsc", &be32(&[1, 1, 3, 1])));
+        stbl.extend(full(b"stco", &be32(&[1, offset])));
+        // Only sample 1 (false sync) and sample 3 (later IDR) are in stss; sample 2 is unflagged
+        // IDR!
+        stbl.extend(full(b"stss", &be32(&[2, 1, 3])));
+        let mdia = boxed(b"mdia", &[mdhd.clone(), boxed(b"minf", &boxed(b"stbl", &stbl))].concat());
+        let moov = boxed(b"moov", &boxed(b"trak", &[tkhd.clone(), mdia].concat()));
+        [ftyp.clone(), moov].concat()
+    };
+    let data_offset = make_head(0).len() as u32 + 8;
+    let head = make_head(data_offset);
+    let mut body = Vec::new();
+    body.extend_from_slice(&non_idr);
+    body.extend_from_slice(&idr);
+    body.extend_from_slice(&idr);
+    let file = [head.clone(), boxed(b"mdat", &body)].concat();
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    pipeline.set_pool(64 << 10, 128);
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(PullAskSrc { data: file, asks: Arc::clone(&asks) });
+    let demux = pipeline.add(Mp4Demux::new(head));
+    pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+    let pads = pipeline.preroll().expect("preroll").srcs;
+    let video = Arc::new(Mutex::new(Recorded::default()));
+    let sink = pipeline.add(RecSink { rec: Arc::clone(&video) });
+    pipeline.link(pads[0].element.src(pads[0].pad), sink.sink(RecSink::IN)).expect("v");
+
+    let control = pipeline.control();
+    let mut run = pipeline.step(Arc::new(clock)).expect("step");
+    control.seek(Timestamp::ZERO, SeekMode::Key).expect("still seek");
+    assert!(!step_through(&mut run));
+
+    // RecSink receives HEADER + sample 2 (unflagged IDR at 40 ms), not sample 3 (80 ms).
+    let bufs = video.lock().unwrap().bufs.clone();
+    let keyframes: Vec<Option<u64>> = bufs.iter().filter(|b| b.key).map(|b| b.pts).collect();
+    assert_eq!(
+        keyframes,
+        vec![Some(40_000_000)],
+        "must inspect unflagged IDR at 40ms instead of skipping to stss sample at 80ms"
+    );
+    let _ = run.finish();
+}

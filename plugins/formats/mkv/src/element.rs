@@ -1136,6 +1136,10 @@ pub struct MkvDemux {
     exact_max: usize,
     /// An exact buffer went out this pass, which then ends.
     exact_out: bool,
+    /// One video keyframe already emitted for the active `SeekMode::Key` seek.
+    still_done: bool,
+    /// False-key timestamps seen during a still seek, marked once a fallback RAP emits.
+    held_false_keys: [Option<u64>; 8],
 }
 
 /// A pulled start that a seek follows reads nothing until that seek, the bytes at the head of
@@ -1348,6 +1352,38 @@ impl MkvDemux {
             restart_ns: 0,
             exact_max: EXACT_MAX,
             exact_out: false,
+            still_done: false,
+            held_false_keys: [None; 8],
+        }
+    }
+
+    fn record_still_false_key(&mut self, pts: u64) {
+        if self.held_false_keys.contains(&Some(pts)) {
+            return;
+        }
+        if let Some(slot) = self.held_false_keys.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(pts);
+        }
+    }
+
+    fn still_video(&self, ctx: &Ctx) -> bool {
+        ctx.still() && self.pad_tracks.iter().any(|pt| pt.linked && pt.kind == Kind::Video)
+    }
+
+    fn finish_still(&mut self, ctx: &Ctx, pulled: bool) {
+        self.still_done = true;
+        self.pull.plan.reset();
+        (self.pull.win, self.pull.stash) = (None, None);
+        while let Some(frame) = self.front.pop_front() {
+            Self::recycle(&mut self.reader, frame);
+        }
+        let tick = self.tick(pulled);
+        let key_track = self.key_track;
+        for held_pts in std::mem::take(&mut self.held_false_keys).into_iter().flatten() {
+            let _ = self.false_cue(key_track, held_pts, tick, false);
+        }
+        if self.seek.false_cues.untold() {
+            self.publish(ctx);
         }
     }
 
@@ -1858,12 +1894,16 @@ impl MkvDemux {
         true
     }
 
-    fn send(&mut self, ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], how: Emit, side: &[u8]) {
+    fn send(&mut self, ctx: &mut Ctx, stamp: Stamp, bytes: &[u8], how: Emit, side: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
         if how == Emit::Exact {
             if !Self::emit_exact(ctx, stamp, bytes, side) {
                 self.mark_next(stamp.pad);
+                return false;
             }
-            return;
+            return true;
         }
         // Nothing overtakes a parked blob, or a pad's bytes would leave out of order.
         let sent = match self.free() {
@@ -1871,39 +1911,52 @@ impl MkvDemux {
             false => Sent::Wait,
         };
         match sent {
-            Sent::Out => {}
+            Sent::Out => true,
             Sent::Wait => {
                 let parked = own_remainder(&mut self.park_free, bytes);
                 self.park(stamp, parked, side);
+                true
             }
-            Sent::Exact => self.exact_out = true,
-            Sent::Dropped => self.mark_next(stamp.pad),
+            Sent::Exact => {
+                self.exact_out = true;
+                true
+            }
+            Sent::Dropped => {
+                self.mark_next(stamp.pad);
+                false
+            }
         }
     }
 
-    fn send_rewritten(&mut self, ctx: &mut Ctx, stamp: Stamp, block: &[u8], side: &[u8]) {
+    fn send_rewritten(&mut self, ctx: &mut Ctx, stamp: Stamp, block: &[u8], side: &[u8]) -> bool {
         if block.is_empty() {
-            return;
+            return false;
         }
         if self.free() {
             let (mut buf, exact) = match Self::pooled(ctx, block.len()) {
                 Pooled::Buffer(buf) => (buf, false),
                 Pooled::Starved => {
                     Self::starved(ctx, block.len(), 0);
-                    return self.park_rewritten(stamp, block, side);
+                    self.park_rewritten(stamp, block, side);
+                    return true;
                 }
                 Pooled::Over => match exact_for(ctx, block.len(), self.exact_max) {
                     Some(buf) => (buf, true),
-                    None => return self.mark_next(stamp.pad),
+                    None => {
+                        self.mark_next(stamp.pad);
+                        return false;
+                    }
                 },
             };
             let annex_b = &mut buf.memory.as_mut_full()[..block.len()];
             annex_b.copy_from_slice(block);
             codec::start_codes_in_place(annex_b);
             self.exact_out |= exact;
-            return Self::push_stamped(ctx, buf, stamp, block.len(), side);
+            Self::push_stamped(ctx, buf, stamp, block.len(), side);
+            return true;
         }
         self.park_rewritten(stamp, block, side);
+        true
     }
 
     fn park_rewritten(&mut self, stamp: Stamp, block: &[u8], side: &[u8]) {
@@ -1917,15 +1970,17 @@ impl MkvDemux {
         self.pending.push_back(Carry { stamp, bytes, off: 0, view: None, side: side.len() });
     }
 
-    fn send_view(&mut self, ctx: &mut Ctx, stamp: Stamp, view: Memory, how: Emit) {
+    fn send_view(&mut self, ctx: &mut Ctx, stamp: Stamp, view: Memory, how: Emit) -> bool {
         if view.is_empty() {
-            return;
+            return false;
         }
         if how == Emit::Exact || self.free() {
-            return Self::emit_view(ctx, stamp, view);
+            Self::emit_view(ctx, stamp, view);
+            return true;
         }
         let bytes = own_remainder(&mut self.park_free, &[]);
         self.pending.push_back(Carry { stamp, bytes, off: 0, view: Some(view), side: 0 });
+        true
     }
 
     fn emit_view(ctx: &mut Ctx, stamp: Stamp, memory: Memory) {
@@ -2145,13 +2200,15 @@ impl MkvDemux {
         if pulled { self.pull.walk.scale } else { self.reader.timestamp_scale() }
     }
 
-    fn next_frame(&mut self, pulled: bool, point: u64) -> Option<(usize, Out)> {
+    fn next_frame(&mut self, pulled: bool, point: u64, still_video: bool) -> Option<(usize, Out)> {
         let tick = self.tick(pulled);
         while self.false_key.is_none()
             && let Some(mut frame) = self.pop_frame(pulled)
         {
             let number = frame.track_number;
-            let of = |pt: &PadTrack| pt.linked && pt.track_number == number;
+            let of = |pt: &PadTrack| {
+                pt.linked && pt.track_number == number && (!still_video || pt.kind == Kind::Video)
+            };
             let Some(idx) = self.pad_tracks.iter().position(of) else {
                 Self::recycle(&mut self.reader, frame);
                 continue;
@@ -2182,10 +2239,11 @@ impl MkvDemux {
                 }
                 let mut taken = false;
                 if frame.keyframe && !rap && key {
-                    let verdict = match (opens, self.key_backs < MAX_KEY_BACKS) {
-                        (true, true) => FalseKey::Held,
-                        (true, false) => FalseKey::Taken,
-                        (false, _) => FalseKey::Delta,
+                    let verdict = match (opens, self.key_backs < MAX_KEY_BACKS, still_video) {
+                        (true, true, _) => FalseKey::Held,
+                        (true, false, true) => FalseKey::Delta,
+                        (true, false, false) => FalseKey::Taken,
+                        (false, _, _) => FalseKey::Delta,
                     };
                     self.false_key = Some((frame.pts_ns, verdict));
                     if verdict == FalseKey::Held {
@@ -2196,6 +2254,10 @@ impl MkvDemux {
                     taken = verdict == FalseKey::Taken;
                 }
                 frame.keyframe = rap || taken;
+            }
+            if still_video && (!frame.keyframe || frame.data().is_empty()) {
+                Self::recycle(&mut self.reader, frame);
+                continue;
             }
             let held = (pt.held.first().map(|h| h.pts_ns), pt.held.len());
             match pass(&mut pt.gate, pt.kind, (frame.pts_ns, frame.keyframe), held, tick) {
@@ -2306,15 +2368,17 @@ impl MkvDemux {
         }
     }
 
-    /// A Block that fails to reframe is dropped, since input is untrusted.
-    fn emit_frame(&mut self, ctx: &mut Ctx, idx: usize, frame: Out, how: Emit) {
+    /// A Block that fails to reframe is dropped, since input is untrusted. Returns true when
+    /// emitted.
+    fn emit_frame(&mut self, ctx: &mut Ctx, idx: usize, frame: Out, how: Emit) -> bool {
         let Out { track_number, pts_ns, duration_ns, keyframe, mut bytes, t35, discard_ns } = frame;
         if !self.pad_tracks[idx].started {
             // ahead of the frame the pad starts with, which the answer frames
             self.pad_tracks[idx].stored = self.pad_tracks[idx].takes_stored(ctx);
         }
         let Some(reframer) = self.reframer_for(ctx, idx, &bytes) else {
-            return self.drop_unframed(bytes, t35);
+            self.drop_unframed(bytes, t35);
+            return false;
         };
         let opus = self.pad_tracks[idx].opus;
         let webvtt = self.pad_tracks[idx].webvtt;
@@ -2356,7 +2420,7 @@ impl MkvDemux {
         } else {
             reframer.reframe_into(data, &mut reframe_buf)
         };
-        match reframed {
+        let emitted = match reframed {
             Ok(reframed) => {
                 self.start_pad(ctx, idx, pts_ns, how);
                 let pt = &mut self.pad_tracks[idx];
@@ -2375,24 +2439,33 @@ impl MkvDemux {
                 }
                 let pad = self.pad_tracks[idx].pad;
                 let stamp = Stamp { pad, pts_ns, duration_ns, flags };
-                if in_pool {
-                    self.send_rewritten(ctx, stamp, data, &side[..side_len]);
+                let sent = if in_pool {
+                    self.send_rewritten(ctx, stamp, data, &side[..side_len])
                 } else if !as_is {
-                    self.send(ctx, stamp, reframed, how, &side[..side_len]);
+                    self.send(ctx, stamp, reframed, how, &side[..side_len])
                 } else if let Bytes::View(view, _) =
                     std::mem::replace(&mut bytes, Bytes::Owned(empty()))
                 {
-                    self.send_view(ctx, stamp, view, how);
+                    self.send_view(ctx, stamp, view, how)
+                } else {
+                    false
+                };
+                if sent && !ctx.still() {
+                    self.say_gaps(ctx, idx, pts_ns);
                 }
-                self.say_gaps(ctx, idx, pts_ns);
+                sent
             }
             Err(cause) if how == Emit::Bounded => {
                 let element = ctx.element();
                 let error = DemuxError::FrameDropped { track: track_number, cause };
                 ctx.post(BusMessage::Warning { element, error: demux_failed(ctx, error) });
+                false
             }
-            Err(_) => self.lost += 1,
-        }
+            Err(_) => {
+                self.lost += 1;
+                false
+            }
+        };
         self.reframe_buf = reframe_buf;
         self.side_buf = side;
         if let Bytes::Owned(data) = bytes {
@@ -2401,6 +2474,7 @@ impl MkvDemux {
         if let Bytes::Owned(data) = t35 {
             self.reader.recycle(data);
         }
+        emitted
     }
 
     fn say_gaps(&mut self, ctx: &mut Ctx, idx: usize, pts_ns: u64) {
@@ -2468,12 +2542,21 @@ impl MkvDemux {
         if !self.drain_pending(ctx) {
             return false;
         }
+        if self.still_done {
+            return true;
+        }
         let pulled = ctx.pulls(Self::IN);
         let point = Self::point(ctx);
+        let still_video = self.still_video(ctx);
         loop {
-            while let Some((idx, frame)) = self.next_frame(pulled, point) {
-                let (track, pts) = (frame.track_number, frame.pts_ns);
-                self.emit_frame(ctx, idx, frame, Emit::Bounded);
+            while let Some((idx, frame)) = self.next_frame(pulled, point, still_video) {
+                let (track, pts, keyframe) = (frame.track_number, frame.pts_ns, frame.keyframe);
+                let emitted = self.emit_frame(ctx, idx, frame, Emit::Bounded);
+                if still_video && emitted && keyframe && self.pad_tracks[idx].kind == Kind::Video {
+                    self.finish_still(ctx, pulled);
+                    self.warn_undecoded(ctx);
+                    return self.pending.is_empty() && !self.exact_out;
+                }
                 if !self.pending.is_empty() {
                     self.warn_undecoded(ctx);
                     return false;
@@ -2541,9 +2624,16 @@ impl MkvDemux {
         if verdict == FalseKey::Held {
             self.key_backs = self.key_backs.saturating_add(1);
         }
+        if ctx.still() && before.is_some() {
+            self.record_still_false_key(pts);
+        }
         if let Some(prior) = before.filter(|_| held) {
+            if ctx.still() && prior.is_none() && self.walk_from <= self.seek.parsed.first_cluster {
+                // Already walking from the first cluster, keep scanning forward for a real RAP.
+                return true;
+            }
             // the file start read again takes the same keyframe, so it spends the steps
-            if prior.is_none() {
+            if !ctx.still() && prior.is_none() {
                 self.key_backs = MAX_KEY_BACKS;
             }
             let (byte, at) = prior.unwrap_or((self.seek.parsed.first_cluster, 0));
@@ -2641,20 +2731,29 @@ impl MkvDemux {
             }
             recycle_park(&mut self.park_free, c.bytes);
         }
+        if self.still_done {
+            if self.seek.false_cues.untold() {
+                self.publish(ctx);
+            }
+            return;
+        }
         let (pulled, point) = (ctx.pulls(Self::IN), Self::point(ctx));
+        let still_video = self.still_video(ctx);
         self.up = None;
         // nothing more is read to walk back to, a false key opens the gate
         self.key_backs = MAX_KEY_BACKS;
-        self.emit_all(ctx, pulled, point);
-        // A track that ended at or before its line ends with its last block held.
-        for pt in &mut self.pad_tracks {
-            Self::release(pt, &mut self.front);
-        }
-        self.emit_all(ctx, pulled, point);
-        // A track's last caption has no next block to end it.
-        for idx in 0..self.pad_tracks.len() {
-            if let Some(cue) = self.pad_tracks[idx].cue.take() {
-                self.emit_frame(ctx, idx, cue, Emit::Exact);
+        self.emit_all(ctx, pulled, point, still_video);
+        if !still_video {
+            // A track that ended at or before its line ends with its last block held.
+            for pt in &mut self.pad_tracks {
+                Self::release(pt, &mut self.front);
+            }
+            self.emit_all(ctx, pulled, point, false);
+            // A track's last caption has no next block to end it.
+            for idx in 0..self.pad_tracks.len() {
+                if let Some(cue) = self.pad_tracks[idx].cue.take() {
+                    self.emit_frame(ctx, idx, cue, Emit::Exact);
+                }
             }
         }
         // the false keys judged since the last publish
@@ -2663,10 +2762,15 @@ impl MkvDemux {
         }
     }
 
-    fn emit_all(&mut self, ctx: &mut Ctx, pulled: bool, point: u64) {
+    fn emit_all(&mut self, ctx: &mut Ctx, pulled: bool, point: u64, still_video: bool) {
         loop {
-            while let Some((idx, frame)) = self.next_frame(pulled, point) {
-                self.emit_frame(ctx, idx, frame, Emit::Exact);
+            while let Some((idx, frame)) = self.next_frame(pulled, point, still_video) {
+                let keyframe = frame.keyframe;
+                let emitted = self.emit_frame(ctx, idx, frame, Emit::Exact);
+                if still_video && emitted && keyframe && self.pad_tracks[idx].kind == Kind::Video {
+                    self.finish_still(ctx, pulled);
+                    return;
+                }
             }
             let judged = self.judged(ctx, false);
             if !self.end_over(ctx) && !judged {
@@ -2727,6 +2831,10 @@ impl MkvDemux {
         else {
             return;
         };
+        if self.pad_tracks[idx].kind == Kind::Video {
+            self.still_done = false;
+            self.held_false_keys = [None; 8];
+        }
         self.leave_cued();
         let tick = self.tick(ctx.pulls(Self::IN));
         if restart.is_some() && on {
@@ -2899,7 +3007,7 @@ impl MkvDemux {
         index.resolve(aim).map_or(byte, |(aimed, _)| aimed.min(byte))
     }
 
-    fn restart_pull(&mut self, from: SeekTarget) {
+    fn restart_pull(&mut self, ctx: &Ctx, from: SeekTarget) {
         if let CuesRead::Asked { at, len, .. } = self.seek.read {
             self.seek.read = CuesRead::Want { at, len };
         }
@@ -2909,7 +3017,9 @@ impl MkvDemux {
         }
         let byte = self.aimed(from);
         self.walk_from = byte;
-        self.up = self.up_from(from.to_byte);
+        self.still_done = false;
+        self.held_false_keys = [None; 8];
+        self.up = if self.still_video(ctx) { None } else { self.up_from(from.to_byte) };
         (self.read_to, self.restart_ns) = (0, from.at.nanos().unwrap_or(0));
         (self.rap_read, self.key_backs) = (None, 0);
         self.pad_tracks.iter_mut().for_each(|pt| pt.read_to = None);
@@ -3000,6 +3110,22 @@ impl MkvDemux {
                 });
             }
         }
+        if self.still_done {
+            self.ask_cues(ctx);
+            self.ask_side(ctx);
+            if self.seek.due {
+                self.publish(ctx);
+            }
+            if !self.drain(ctx) {
+                if !self.exact_out && (self.unpark(ctx) || self.make_room(ctx)) {
+                    let _ = self.drain(ctx);
+                }
+                if !self.pending.is_empty() || self.exact_out {
+                    ctx.hold_end();
+                }
+            }
+            return Ok(Flow::Ok);
+        }
         self.ask_cues(ctx);
         self.ask_side(ctx);
         self.ask_up(ctx);
@@ -3024,7 +3150,7 @@ impl MkvDemux {
                 ctx.hold_end();
                 return Ok(Flow::Ok);
             }
-            if self.pull.plan.items.len() >= left {
+            if self.still_done || self.pull.plan.items.len() >= left {
                 break;
             }
             self.settle_up(ctx);
@@ -3201,7 +3327,9 @@ impl MkvDemux {
     /// the walk waits on room under the caps, see [`crate::pull::Plan::room`].
     fn walk_on(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
         let walked = self.walk_steps(ctx);
-        Self::ask_ahead(&mut self.pull, ctx);
+        if !self.still_video(ctx) {
+            Self::ask_ahead(&mut self.pull, ctx);
+        }
         if let Some(cause) = self.pull.walk.damage.take() {
             damaged(ctx, self.pull.walk.damage_at, cause);
         }
@@ -3229,7 +3357,7 @@ impl MkvDemux {
     }
 
     fn walk_steps(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        let (caps, most) = (self.pull.caps, self.pull.most);
+        let (caps, most, still_video) = (self.pull.caps, self.pull.most, self.still_video(ctx));
         loop {
             let pull = &mut self.pull;
             let step = match pull.stash.take() {
@@ -3258,6 +3386,9 @@ impl MkvDemux {
                         let grows = grow && stamped && grown.key == Some(p.track);
                         *due |=
                             grows && grown.block(p.track, p.pts_ns, walked_key(pads, tracks, &p));
+                        if still_video && !want_frame(pads, p.track, p.keyframe, true) {
+                            return;
+                        }
                         p.tag = tag;
                         items.push_back(p);
                     };
@@ -3275,6 +3406,9 @@ impl MkvDemux {
                         (pull.walk.damage, pull.walk.damage_at) = (Some(cause), pull.walk.pos);
                     }
                     pull.walk.pos = next;
+                    if still_video && !pull.plan.items.is_empty() {
+                        return Ok(true);
+                    }
                 }
                 // the chain past the end holds nothing, a block of the captions up may still
                 // be to ask
@@ -3310,7 +3444,7 @@ impl MkvDemux {
                     return Ok(false);
                 }
                 Step::Frame { track, pts_ns, keyframe, to, .. }
-                    if !self.pad_tracks.iter().any(|pt| pt.linked && pt.track_number == track) =>
+                    if !want_frame(&self.pad_tracks, track, keyframe, still_video) =>
                 {
                     // a frame no pad takes is walked past unread, its stamp still grows the index
                     pull.win = None;
@@ -3438,6 +3572,9 @@ impl MkvDemux {
                         discard_ns: 0,
                     });
                     pull.walk.pos = to;
+                    if still_video {
+                        return Ok(pull.plan.ready());
+                    }
                 }
                 Step::Window { offset, len, whole } => {
                     let need = pull.plan.need(&pull.walk, offset, len, whole);
@@ -3445,7 +3582,9 @@ impl MkvDemux {
                         Need::Front => match pull.plan.enter_front() {
                             Some(win) => {
                                 pull.win = Some(win);
-                                Self::ask_ahead(pull, ctx);
+                                if !still_video {
+                                    Self::ask_ahead(pull, ctx);
+                                }
                                 continue;
                             }
                             None => return Ok(false),
@@ -3501,6 +3640,14 @@ impl MkvDemux {
             }
         }
     }
+}
+
+fn want_frame(pads: &[PadTrack], track: u64, keyframe: bool, still_video: bool) -> bool {
+    pads.iter().any(|pt| {
+        pt.linked
+            && pt.track_number == track
+            && (!still_video || (pt.kind == Kind::Video && (keyframe || pt.nal.is_some())))
+    })
 }
 
 /// A pool buffer of `len` for the walk when `want`, one past the pool's sized budget an exact
@@ -3790,6 +3937,8 @@ impl Element for MkvDemux {
         (self.read_to, self.restart_ns, self.false_key) = (0, 0, None);
         (self.rap_read, self.key_backs) = (None, 0);
         self.lost = 0;
+        self.still_done = false;
+        self.held_false_keys = [None; 8];
         if !self.seek.cues.is_empty() {
             self.publish(ctx);
         }
@@ -3829,7 +3978,7 @@ impl MkvDemux {
                 scan = scan,
                 held = self.hold == Hold::Holding
             );
-            self.restart_pull(from);
+            self.restart_pull(ctx, from);
         }
         if self.hold == Hold::Holding && ctx.pulls(Self::IN) {
             return Ok(Flow::Ok);
@@ -3853,6 +4002,9 @@ impl MkvDemux {
         // source.
         if !self.drain(ctx) {
             ctx.hold_end();
+            return Ok(Flow::Ok);
+        }
+        if self.still_done {
             return Ok(Flow::Ok);
         }
         while let Some(buf) = inputs.pop() {
@@ -3883,6 +4035,9 @@ impl MkvDemux {
                 ctx.hold_end();
                 return Ok(Flow::Ok);
             }
+            if self.still_done {
+                return Ok(Flow::Ok);
+            }
         }
         Ok(Flow::Ok)
     }
@@ -3906,6 +4061,8 @@ impl MkvDemux {
                 let target = ctx.seek_target();
                 let at = target.map_or(0, |t| t.to_byte);
                 log!(&*ctx, Level::Debug, "flush", seek = target.is_some(), at = at);
+                self.still_done = false;
+                self.held_false_keys = [None; 8];
                 self.teller.restart();
                 self.measured.clear();
                 self.drop_staged();
@@ -3940,6 +4097,8 @@ impl MkvDemux {
         self.reframe_buf.clear();
         self.pending.clear();
         self.posted_duration = false;
+        self.still_done = false;
+        self.held_false_keys = [None; 8];
     }
 }
 

@@ -884,12 +884,12 @@ enum Waits {
 /// `io_uring_enter`. Epoll and kqueue size a table up to [`MAX_FDS`]. Apple targets have no ring.
 fn queue(want: Want, ops: usize, waits: Waits) -> Result<Queue, IoError> {
     let ring = || {
-        let setup =
-            Setup { want: Want::Uring, single_issuer: true, fixed_buffers: 0, punt_reads: false };
+        let mut setup = Setup::new(Want::Uring);
+        setup.single_issuer = true;
         Queue::new(Owned::new(ops, 0), setup).map_err(|r| setup_error(&r.error))
     };
     let ready = |want: Want| {
-        let setup = Setup { want, single_issuer: false, fixed_buffers: 0, punt_reads: false };
+        let setup = Setup::new(want);
         let fds = if waits == Waits::Any { fd_room() } else { 0 };
         Queue::new(Owned::new(ops, fds), setup).map_err(|r| setup_error(&r.error))
     };

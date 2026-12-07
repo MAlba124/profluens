@@ -1,6 +1,5 @@
 //! POD audio formats, typed PCM views and the audio glue elements.
 
-#![feature(allocator_api)] // per-`process()` arena scratch
 #![allow(dead_code)]
 
 pub mod asc;

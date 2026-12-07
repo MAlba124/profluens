@@ -1,5 +1,3 @@
-// Nightly allocator_api lets the scratch Arena back a Vec<T, &Arena>.
-#![feature(allocator_api)]
 // unsafe only in audited modules (memory, ring, publish, scratch), which opt in locally.
 #![deny(unsafe_code)]
 

@@ -2,7 +2,6 @@
 //! Parsing is total. Malformed or hostile input yields fewer tags, never a panic.
 
 #![deny(unsafe_code)]
-#![feature(allocator_api)]
 
 mod aiff;
 mod ape;

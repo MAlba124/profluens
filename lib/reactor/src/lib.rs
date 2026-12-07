@@ -746,7 +746,7 @@ impl OsReactor {
     fn owed(&mut self) -> (bool, bool) {
         match self.q.backend() {
             Backend::Uring => (self.queued, self.queued),
-            Backend::Epoll | Backend::Kqueue => {
+            _ => {
                 let owed = self.q.in_flight() > self.bell_flying as usize;
                 self.queued &= owed;
                 (owed, self.queued)
@@ -900,6 +900,7 @@ fn queue(want: Want, ops: usize, waits: Waits) -> Result<Queue, IoError> {
         Want::Any => ring().or_else(|_| ready(Want::READINESS)),
         #[cfg(not(target_os = "linux"))]
         Want::Any => ready(Want::READINESS),
+        _ => ready(want),
     }
 }
 

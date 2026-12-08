@@ -3,6 +3,8 @@
 #![deny(unsafe_code)]
 
 pub mod av1;
+/// Outside semver, for the tests and the fuzz target.
+#[doc(hidden)]
 pub mod bits;
 pub mod carry;
 pub mod color;

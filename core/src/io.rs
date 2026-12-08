@@ -73,7 +73,7 @@ pub enum Op {
     /// A file the element already holds open, served without resolving any path. The reactor
     /// duplicates `fd` when the op is submitted. Completes as [`IoResult::File`].
     Adopt {
-        fd: RawFd,
+        fd: AdoptFd,
         mode: OpenMode,
     },
     /// Completes as [`IoResult::File`] with no handle.
@@ -176,6 +176,29 @@ pub enum Op {
     Cancel {
         target: OpId,
     },
+}
+
+/// The descriptor number of an [`Op::Adopt`]. Safe code cannot make one, so it cannot name a
+/// descriptor it does not hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AdoptFd(RawFd);
+
+impl AdoptFd {
+    /// `fd` as the descriptor of an adopt op.
+    ///
+    /// # Safety
+    ///
+    /// `fd` must name a descriptor the caller holds open, and keeps open, until the adopt op
+    /// carrying it completes.
+    #[allow(unsafe_code)]
+    pub const unsafe fn new(fd: RawFd) -> AdoptFd {
+        AdoptFd(fd)
+    }
+
+    /// The number, open while its op has not completed.
+    pub const fn raw(self) -> RawFd {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -352,7 +375,9 @@ impl<'c> Io<'c> {
     /// ```
     #[allow(unsafe_code)]
     pub unsafe fn adopt(&mut self, file: BorrowedFd<'_>, mode: OpenMode, user: u64) -> OpId {
-        self.push(Op::Adopt { fd: file.as_raw_fd(), mode }, None, user)
+        // SAFETY: the caller keeps `file` open until this op completes, as `AdoptFd::new` asks.
+        let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
+        self.push(Op::Adopt { fd, mode }, None, user)
     }
 
     pub fn stat(&mut self, path: &Path, user: u64) -> OpId {

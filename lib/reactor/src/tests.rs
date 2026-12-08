@@ -1159,7 +1159,9 @@ fn a_file_op_waiting_to_go_out_is_not_idle() {
 /// An adopt of a number that names no open descriptor fails as EBADF, and the group goes on.
 #[cfg(target_os = "linux")]
 #[test]
+#[allow(unsafe_code)]
 fn an_adopt_of_no_open_descriptor_fails_as_a_bad_fd() {
+    use profluens_core::io::AdoptFd;
     use std::os::fd::AsRawFd;
 
     let fixture = test_dir().join(format!("pf-reactor-adopt-bad-{}.bin", std::process::id()));
@@ -1170,17 +1172,205 @@ fn an_adopt_of_no_open_descriptor_fails_as_a_bad_fd() {
         let mut seen = Vec::new();
         // Past any descriptor limit, so never open whatever other tests do.
         for (op_id, number) in [(1, -1), (2, -7), (3, i32::MAX)] {
-            one(&mut reactor, op_id, Op::Adopt { fd: number, mode: OpenMode::Read }, None);
+            // SAFETY: breaks the contract on purpose with numbers no descriptor can have.
+            let fd = unsafe { AdoptFd::new(number) };
+            one(&mut reactor, op_id, Op::Adopt { fd, mode: OpenMode::Read }, None);
             let result = wait(&mut reactor, &mut seen, op_id).result;
             assert_eq!(result, bad_fd, "{want:?}: adopt of {number}");
         }
         let file = std::fs::File::open(&fixture).expect("open fixture");
-        let kept = Op::Adopt { fd: file.as_raw_fd(), mode: OpenMode::Read };
+        // SAFETY: `file` stays open until the wait below, which the op completes in.
+        let kept =
+            Op::Adopt { fd: unsafe { AdoptFd::new(file.as_raw_fd()) }, mode: OpenMode::Read };
         one(&mut reactor, 4, kept, None);
         let result = wait(&mut reactor, &mut seen, 4).result;
         assert!(matches!(result, IoResult::File { len: 7, .. }), "{want:?}: {result:?}");
     }
     let _ = std::fs::remove_file(&fixture);
+}
+
+/// Every writer of `reader`'s pipe is closed, the reactor's copy among them.
+#[cfg(target_os = "linux")]
+fn writers_gone(reader: &std::io::PipeReader) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(reader, PollFlags::IN)];
+    let polled = poll(&mut fds, Some(&Timespec { tv_sec: 0, tv_nsec: 0 }));
+    polled.is_ok_and(|_| fds[0].revents().contains(PollFlags::HUP))
+}
+
+#[cfg(target_os = "linux")]
+fn writers_go(reader: &std::io::PipeReader) -> bool {
+    let start = Instant::now();
+    while !writers_gone(reader) {
+        if start.elapsed() > PATIENCE {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn adopt_writer(r: &mut OsReactor, op: u64, writer: &std::io::PipeWriter, mode: OpenMode) {
+    use profluens_core::io::AdoptFd;
+    use std::os::fd::AsRawFd;
+    // SAFETY: every caller drops `writer` only once the op completed or the reactor is gone.
+    let fd = unsafe { AdoptFd::new(writer.as_raw_fd()) };
+    one(r, op, Op::Adopt { fd, mode }, None);
+}
+
+/// Blocks every base worker of the pool in an open, so a pool job submitted next stays queued.
+/// Path jobs run one at a time, so each open but the last is cancelled to let the next one in,
+/// and one stays uncancelled so no rescue worker is started. Opens 900 to 902 end cancelled.
+#[cfg(target_os = "linux")]
+fn stall_pool(
+    reactor: &mut OsReactor,
+    tag: &str,
+) -> (std::sync::Arc<crate::file_pool::TestGate>, Vec<std::path::PathBuf>) {
+    let gate = std::sync::Arc::new(crate::file_pool::TestGate::new());
+    reactor.file_pool.set_test_path_gate(Some(std::sync::Arc::clone(&gate)));
+    let paths: Vec<std::path::PathBuf> = (1..=4u64)
+        .map(|n| test_dir().join(format!("pf-reactor-{tag}-{n}-{}.bin", std::process::id())))
+        .collect();
+    for (index, path) in paths.iter().enumerate() {
+        std::fs::write(path, b"slow").expect("write fixture");
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let name = Name { off: 0, len: bytes.len() as u32 };
+        let op = 900 + index as u64;
+        let kind = Op::Open { path: name, mode: OpenMode::Read };
+        let mut subs =
+            vec![Submission { op: OpId(op), element: ElementId(1), kind, buf: None, user: op }];
+        reactor.submit(&mut subs, bytes);
+        assert!(gate.wait_until_blocked(index + 1, PATIENCE), "open {op} reached no worker");
+        if index < 3 {
+            one(reactor, op + 50, Op::Cancel { target: OpId(op) }, None);
+        }
+    }
+    (gate, paths)
+}
+
+/// The reactor's copy of an adopted descriptor lives until its handle is closed or the reactor
+/// is dropped, and the adopter's own descriptor stays its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_adopted_descriptor_closes_with_its_handle_or_its_reactor() {
+    for &want in BACKENDS {
+        let mut reactor = OsReactor::on(want).expect("the backend");
+        let mut seen = Vec::new();
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        adopt_writer(&mut reactor, 1, &writer, OpenMode::Read);
+        let IoResult::File { handle, .. } = wait(&mut reactor, &mut seen, 1).result else {
+            panic!("{want:?}: the adopt")
+        };
+        drop(writer);
+        assert!(!writers_gone(&reader), "{want:?}: the reactor holds a copy");
+        one(&mut reactor, 2, Op::Close { handle }, None);
+        assert_eq!(wait(&mut reactor, &mut seen, 2).result, IoResult::Ok(0), "{want:?}");
+        assert!(writers_go(&reader), "{want:?}: the close closed the copy");
+
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        adopt_writer(&mut reactor, 3, &writer, OpenMode::Read);
+        assert!(matches!(wait(&mut reactor, &mut seen, 3).result, IoResult::File { .. }));
+        drop(writer);
+        assert!(!writers_gone(&reader), "{want:?}: the reactor holds a copy");
+        drop(reactor);
+        assert!(writers_go(&reader), "{want:?}: the reactor's drop closed the copy");
+    }
+}
+
+/// An adopt refused before any copy is made leaves the adopter's descriptor as it was.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_adopt_keeps_no_copy() {
+    for &want in BACKENDS {
+        let mut reactor = OsReactor::on(want).expect("the backend");
+        let mut seen = Vec::new();
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        adopt_writer(&mut reactor, 1, &writer, OpenMode::Create);
+        let refused = wait(&mut reactor, &mut seen, 1).result;
+        assert_eq!(refused, IoResult::Err(IoError::Unsupported), "{want:?}");
+        assert!(!writers_gone(&reader), "{want:?}: the adopter's writer is left open");
+        drop(writer);
+        assert!(writers_gone(&reader), "{want:?}: and the reactor holds no copy");
+    }
+}
+
+/// An adopt that finds the op table full closes its copy as it fails. On the ring an adopt
+/// completes in its submit and takes no table entry.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_adopt_into_a_full_op_table_closes_its_copy() {
+    let mut reactor = OsReactor::on(Want::Epoll).expect("epoll");
+    let mut seen = Vec::new();
+    let filler = |op: u64| Submission {
+        op: OpId(op),
+        element: ElementId(1),
+        kind: Op::Timer { after: Duration::ZERO },
+        buf: None,
+        user: op,
+    };
+    let held: Vec<u32> = (1000..).map_while(|op| reactor.pend(filler(op), Handle::NONE)).collect();
+    assert_eq!(held.len(), crate::MAX_PENDING, "the table is full");
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    adopt_writer(&mut reactor, 1, &writer, OpenMode::Read);
+    assert_eq!(wait(&mut reactor, &mut seen, 1).result, IoResult::Err(IoError::Full));
+    drop(writer);
+    assert!(writers_gone(&reader), "the failed adopt closed its copy");
+    for idx in held {
+        reactor.finish(idx, IoResult::Cancelled);
+    }
+}
+
+/// An adopt cancelled while its pool job waits for a worker closes its copy with the job.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_adopt_cancelled_before_it_ran_closes_its_copy() {
+    let mut reactor = OsReactor::on(Want::Epoll).expect("epoll");
+    let mut seen = Vec::new();
+    let (gate, paths) = stall_pool(&mut reactor, "adopt-cancel");
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    adopt_writer(&mut reactor, 1, &writer, OpenMode::Read);
+    one(&mut reactor, 2, Op::Cancel { target: OpId(1) }, None);
+    assert_eq!(wait(&mut reactor, &mut seen, 1).result, IoResult::Cancelled);
+    drop(writer);
+    assert!(writers_gone(&reader), "the cancelled job closed its copy");
+    gate.release();
+    for op in 900..903 {
+        assert_eq!(wait(&mut reactor, &mut seen, op).result, IoResult::Cancelled);
+    }
+    assert!(matches!(wait(&mut reactor, &mut seen, 903).result, IoResult::File { .. }));
+    for path in &paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A reactor dropped with an adopt still queued for a worker closes its copy, whether its pool
+/// drains in time or gives up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reactor_dropped_with_an_adopt_queued_closes_its_copy() {
+    for drain_fails in [false, true] {
+        let mut reactor = OsReactor::on(Want::Epoll).expect("epoll");
+        let (gate, paths) = stall_pool(&mut reactor, "adopt-drop");
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        adopt_writer(&mut reactor, 1, &writer, OpenMode::Read);
+        reactor.faults.drain_fails = drain_fails;
+        let releaser = {
+            let gate = std::sync::Arc::clone(&gate);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                gate.release();
+            })
+        };
+        drop(reactor);
+        drop(writer);
+        releaser.join().expect("the releaser");
+        assert!(writers_go(&reader), "drain_fails {drain_fails}: the queued job closed its copy");
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

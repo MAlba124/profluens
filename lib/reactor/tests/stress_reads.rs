@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use pf_reactor::{OsReactor, Want};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
-use profluens_core::io::{Completion, Handle, IoResult, Op, OpId, OpenMode, Reactor, Submission};
+use profluens_core::io::{
+    AdoptFd, Completion, Handle, IoResult, Op, OpId, OpenMode, Reactor, Submission,
+};
 use profluens_core::memory::{Memory, Pool};
 use profluens_core::time::Timestamp;
 
@@ -104,7 +106,9 @@ impl Rig {
     }
 
     fn adopt(&mut self, file: &File) -> Handle {
-        let op = self.submit(Op::Adopt { fd: file.as_raw_fd(), mode: OpenMode::Read }, None);
+        // SAFETY: the caller's `file` outlives the wait below, which the op completes in.
+        let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
+        let op = self.submit(Op::Adopt { fd, mode: OpenMode::Read }, None);
         match self.wait(op).result {
             IoResult::File { handle, .. } => handle,
             other => panic!("adopt gave {other:?}"),

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{
-    Completion, Handle, IoError, IoResult, Name, Op, OpId, OpenMode, Reactor, Submission,
+    AdoptFd, Completion, Handle, IoError, IoResult, Name, Op, OpId, OpenMode, Reactor, Submission,
 };
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
@@ -612,7 +612,8 @@ fn an_adopted_file_reads_on_a_descriptor_of_its_own() {
     let a = tmp("adopted");
     std::fs::write(&a, b"held open").expect("write");
     let file = std::fs::File::open(&a).expect("open");
-    let fd = file.as_raw_fd();
+    // SAFETY: `file` stays open until the wait below, which the op completes in.
+    let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
     let op = r.submit(Op::Adopt { fd, mode: OpenMode::Read }, None);
     let IoResult::File { handle, len: 9, .. } = r.wait(op).result else { panic!("adopt") };
     drop(file);
@@ -622,8 +623,10 @@ fn an_adopted_file_reads_on_a_descriptor_of_its_own() {
     assert_eq!(c.result, IoResult::Ok(4));
     assert_eq!(c.buf.as_ref().map(|b| b.memory.data()), Some(&b"open"[..]));
     let file = std::fs::File::open(tmp("")).expect("the temp dir");
-    let op = r.submit(Op::Adopt { fd: file.as_raw_fd(), mode: OpenMode::Read }, None);
+    // SAFETY: `file` stays open past both adopts and their waits.
+    let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
+    let op = r.submit(Op::Adopt { fd, mode: OpenMode::Read }, None);
     assert_eq!(r.wait(op).result, IoResult::Err(IoError::NotAFile));
-    let op = r.submit(Op::Adopt { fd: file.as_raw_fd(), mode: OpenMode::Create }, None);
+    let op = r.submit(Op::Adopt { fd, mode: OpenMode::Create }, None);
     assert_eq!(r.wait(op).result, IoResult::Err(IoError::Unsupported));
 }

@@ -1,7 +1,7 @@
 use pf_hdr::color::{ContentLight, HdrStatic, Mastering};
 use pf_hdr::h26x::{SEI_CONTENT_LIGHT, SEI_MASTERING_DISPLAY, sei_messages};
 use pf_nal::bits::de_emulate;
-use pf_nal::config::{NalCodec, nals};
+use pf_nal::config::{NalCodec, nal_ranges};
 use pf_nal::{h264parse, h265parse};
 
 use crate::{Chroma, TrackDesc};
@@ -21,7 +21,7 @@ struct Stated {
 const SEI_READ: usize = 512;
 
 fn first_sps(codec: NalCodec, head: &[u8]) -> Option<Stated> {
-    for (from, to) in nals(head) {
+    for (from, to) in nal_ranges(head) {
         let nal = &head[from..to];
         match codec {
             NalCodec::H264 if nal[0] & 0x1F == 7 => {
@@ -49,7 +49,7 @@ fn first_sps(codec: NalCodec, head: &[u8]) -> Option<Stated> {
 pub(crate) fn sei_hdr(codec: NalCodec, head: &[u8]) -> HdrStatic {
     let mut h = HdrStatic::default();
     let mut rbsp = [0u8; SEI_READ];
-    for (from, to) in nals(head) {
+    for (from, to) in nal_ranges(head) {
         let nal = &head[from..to];
         let header = match codec {
             NalCodec::H264 if nal[0] & 0x1F == 6 => 1,

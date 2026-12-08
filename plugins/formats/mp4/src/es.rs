@@ -2,7 +2,7 @@
 //! entries want, and the RFC 6381 `codecs` names a playlist lists them by. H.264 and H.265 from
 //! Annex B, VP9 from a keyframe's uncompressed header, AV1 from an `av1C` or a sequence header.
 
-use pf_nal::config::{self, ConfigError, NalCodec, NalKind, ParamSets, nals};
+use pf_nal::config::{self, ConfigError, NalCodec, NalKind, ParamSets, nal_ranges};
 
 use crate::writer::Entry;
 
@@ -48,7 +48,7 @@ fn is_aud(codec: NalCodec, b0: u8) -> bool {
 /// An Annex B access unit length-prefixed onto `out`, the parameter sets and delimiters left out
 /// since the sample entry holds the sets.
 pub fn length_prefixed(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) {
-    for (a, b) in nals(au) {
+    for (a, b) in nal_ranges(au) {
         let nal = &au[a..b];
         if matches!(codec.kind(nal[0]), NalKind::Vps | NalKind::Sps | NalKind::Pps)
             || is_aud(codec, nal[0])
@@ -62,7 +62,7 @@ pub fn length_prefixed(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) {
 
 /// Whether an Annex B buffer holds a coded slice, a codec head holds only parameter sets.
 pub fn has_picture(codec: NalCodec, au: &[u8]) -> bool {
-    nals(au).any(|(a, _)| codec.kind(au[a]) == NalKind::Vcl)
+    nal_ranges(au).any(|(a, _)| codec.kind(au[a]) == NalKind::Vcl)
 }
 
 /// The sample entry of an H.264 or H.265 track from Annex B bytes that hold its sets.

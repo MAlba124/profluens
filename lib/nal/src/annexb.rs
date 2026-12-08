@@ -8,11 +8,20 @@ pub const H264_EOS: [u8; 5] = [0, 0, 0, 1, 0x0a];
 /// An HEVC end of sequence NAL behind a four byte start code (7.3.2.6), type 36.
 pub const HEVC_EOS: [u8; 6] = [0, 0, 0, 1, 0x48, 0x01];
 
+/// The units [`nals`] yields, in order.
 pub struct Nals<'a> {
     rest: &'a [u8],
 }
 
-/// Walk the NAL units of `unit`, skipping bytes ahead of the first start code.
+/// The NAL units of `unit` as slices of it, each from a `00 00 01` start code to the next one.
+/// Bytes ahead of the first start code are skipped. Every trailing zero byte stays on its unit,
+/// the first zero of a four byte start code included, as it may lead the next start code. Two
+/// start codes back to back yield an empty unit.
+///
+/// The other two splitters, on the same bytes
+/// - [`crate::config::nal_ranges`] gives offsets, strips every trailing zero, skips empty units.
+/// - [`crate::h264parse::for_each_nal`] drops the one zero ahead of a start code, skips empty
+///   units.
 pub fn nals(unit: &[u8]) -> Nals<'_> {
     let rest = start_code(unit, 0).map_or(&[][..], |at| &unit[at + 3..]);
     Nals { rest }
@@ -21,7 +30,6 @@ pub fn nals(unit: &[u8]) -> Nals<'_> {
 impl<'a> Iterator for Nals<'a> {
     type Item = &'a [u8];
 
-    // Trailing zero bytes stay on the unit, they may lead the next start code.
     fn next(&mut self) -> Option<&'a [u8]> {
         if self.rest.is_empty() {
             return None;

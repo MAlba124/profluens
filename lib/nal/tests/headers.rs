@@ -2,6 +2,7 @@
 
 use pf_nal::annexb;
 use pf_nal::config::{self, NalCodec, ParamSets};
+use pf_nal::h264parse;
 use pf_nal::prefixed;
 use pf_nal::rap::{self, NalSyntax};
 use pf_nal::record::nal_head_from_config;
@@ -31,7 +32,7 @@ fn a_record_split_by_each_walker_gives_the_same_sets_and_builds_back() {
         assert_eq!(stated.map(usize::from), Some(length_size));
         assert_eq!(rap::length_size(syntax, &record), stated.unwrap());
 
-        let ranged: Vec<_> = config::nals(&head).map(|(a, b)| head[a..b].to_vec()).collect();
+        let ranged: Vec<_> = config::nal_ranges(&head).map(|(a, b)| head[a..b].to_vec()).collect();
         let trimmed: Vec<_> = annexb::nals(&head)
             .map(|nal| nal[..nal.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1)].to_vec())
             .collect();
@@ -45,6 +46,33 @@ fn a_record_split_by_each_walker_gives_the_same_sets_and_builds_back() {
         sets.absorb(&head).unwrap();
         assert_eq!(sets.record().unwrap(), record, "{text}");
     }
+}
+
+#[test]
+fn the_three_annex_b_splitters_cut_padded_and_empty_units_each_by_its_own_rule() {
+    let unit = [0, 0, 1, 0x41, 0, 0, 0, 0, 1, 0, 0, 1, 0x65, 0x88, 0, 0];
+
+    let sliced: Vec<Vec<u8>> = annexb::nals(&unit).map(<[u8]>::to_vec).collect();
+    let ranged: Vec<Vec<u8>> =
+        config::nal_ranges(&unit).map(|(begin, end)| unit[begin..end].to_vec()).collect();
+    let mut parsed: Vec<Vec<u8>> = Vec::new();
+    h264parse::for_each_nal(&unit, |nal| parsed.push(nal.raw(&unit).to_vec()));
+
+    assert_eq!(
+        sliced,
+        [vec![0x41, 0, 0], vec![], vec![0x65, 0x88, 0, 0]],
+        "annexb::nals keeps every trailing zero and yields the empty unit"
+    );
+    assert_eq!(
+        ranged,
+        [vec![0x41], vec![0x65, 0x88]],
+        "config::nal_ranges strips every trailing zero and skips the empty unit"
+    );
+    assert_eq!(
+        parsed,
+        [vec![0x41, 0], vec![0x65, 0x88, 0, 0]],
+        "h264parse::for_each_nal drops the one zero ahead of a start code and skips the empty unit"
+    );
 }
 
 #[test]

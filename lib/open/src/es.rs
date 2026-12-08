@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use pf_bare::sync::{self, SyncKind};
-use pf_nal::config::{NalCodec, nals};
+use pf_nal::config::{NalCodec, nal_ranges};
 
 use crate::TrackDesc;
 
@@ -28,7 +28,7 @@ pub(crate) fn head(family: &str, payload: &[u8]) -> Option<Vec<u8>> {
 /// The VPS, SPS and PPS units of `payload` in Annex B, once an SPS and a PPS are among them.
 fn sets(codec: NalCodec, payload: &[u8]) -> Option<Vec<u8>> {
     let (mut out, mut sps, mut pps) = (Vec::new(), false, false);
-    for (from, to) in nals(payload) {
+    for (from, to) in nal_ranges(payload) {
         let nal = &payload[from..to];
         let kind = match codec {
             NalCodec::H264 => nal[0] & 0x1F,

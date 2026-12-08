@@ -550,7 +550,7 @@ impl Mp4Mux {
                     NalCodec::H264 => Entry::Avc(record),
                     NalCodec::H265 => {
                         if w == 0 || h == 0 {
-                            let sps = pf_nal::config::nals(data)
+                            let sps = pf_nal::config::nal_ranges(data)
                                 .map(|(a, b)| &data[a..b])
                                 .find(|n| codec.kind(n[0]) == pf_nal::config::NalKind::Sps);
                             if let Some(s) = sps.and_then(|s| pf_nal::config::hevc_sps(s).ok()) {

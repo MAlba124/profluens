@@ -606,7 +606,7 @@ fn annex_b_units(block: &[u8], hevc: bool) -> Option<bool> {
         return None;
     }
     let (mut any, mut sps) = (false, false);
-    for (begin, end) in pf_nal::config::nals(block) {
+    for (begin, end) in pf_nal::config::nal_ranges(block) {
         sps |= unit_header(&block[begin..end], hevc)?;
         any = true;
     }

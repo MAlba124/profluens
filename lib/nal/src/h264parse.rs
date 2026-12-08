@@ -64,7 +64,14 @@ pub fn split_nals_into(au: &[u8], out: &mut Vec<Nal>) {
     for_each_nal(au, |n| out.push(n));
 }
 
-/// Calls `f` on each NAL of an Annex-B access unit in order, as [`split_nals`] finds them.
+/// Calls `f` on each NAL of an Annex-B access unit in order, as [`split_nals`] finds them. A
+/// unit runs from a `00 00 01` start code to the next one, bytes ahead of the first are skipped.
+/// The one zero byte ahead of a start code is dropped, the first zero of a four byte start code,
+/// and any further trailing zeros stay. A unit left empty is skipped.
+///
+/// The other two splitters, on the same bytes
+/// - [`crate::annexb::nals`] keeps every trailing zero and yields empty units.
+/// - [`crate::config::nal_ranges`] strips every trailing zero and skips empty units.
 pub fn for_each_nal(au: &[u8], mut f: impl FnMut(Nal)) {
     let Some(first) = start_code(au, 0) else { return };
     let mut open = first + 3;
@@ -274,7 +281,11 @@ impl Sps {
     }
 }
 
-/// Parse an SPS (7.3.2.1) from the raw NAL.
+/// Parse an SPS (7.3.2.1) from the raw NAL, header byte included, for a decoder. None for a value
+/// out of range or a set that ends before its `vui_parameters_present_flag`. A VUI cut short
+/// leaves the aspect and colour it did not reach at their defaults and the reorder bounds None.
+/// [`crate::config::avc_sps`] reads only the fields an avcC record copies, clamps rather than
+/// refuses and takes a set cut after its bit depths, for a muxer.
 // Once per parameter set, not per frame.
 #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
 pub fn parse_sps(nal: &[u8]) -> Option<Sps> {

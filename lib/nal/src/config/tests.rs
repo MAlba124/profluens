@@ -39,7 +39,7 @@ fn hvcc_from_annex_b_matches_ffmpeg() {
     assert_eq!(ours, rec);
     let (again, _) = nal_head_from_config(&ours, true).unwrap();
     assert_eq!(again, head, "the record reads back to the same sets");
-    let sps = nals(&head)
+    let sps = nal_ranges(&head)
         .map(|(a, b)| &head[a..b])
         .find(|n| NalCodec::H265.kind(n[0]) == NalKind::Sps)
         .unwrap();
@@ -51,7 +51,7 @@ fn hvcc_from_annex_b_matches_ffmpeg() {
 fn missing_sets_are_named() {
     let rec = hex(AVCC_BASELINE);
     let (head, _) = nal_head_from_config(&rec, false).unwrap();
-    let pps_at = nals(&head).nth(1).unwrap().0 - 4;
+    let pps_at = nal_ranges(&head).nth(1).unwrap().0 - 4;
     let mut only_sps = ParamSets::new(NalCodec::H264);
     only_sps.absorb(&head[..pps_at]).unwrap();
     assert_eq!(only_sps.record(), Err(ConfigError::NoPps));

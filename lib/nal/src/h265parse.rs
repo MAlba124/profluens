@@ -86,7 +86,8 @@ impl Nal {
 const HEADER_PREFIX: usize = 2048;
 
 /// Split an Annex-B access unit into its base layer NALs (B.2.2). The trailing 0x00 of a 4-byte
-/// start code is trimmed.
+/// start code is trimmed. The cut is [`crate::h264parse::for_each_nal`]'s, and a unit shorter
+/// than its two byte header is skipped too.
 // Cold, tests and one-off callers.
 #[allow(clippy::disallowed_methods)]
 pub fn split_nals(au: &[u8]) -> Vec<Nal> {
@@ -1084,6 +1085,12 @@ fn parse_short_term_rps(
     }
 }
 
+/// Parse an SPS (7.3.2.2.1) from the raw NAL, two byte header included, for a decoder. None for a
+/// value out of range, a size of 0 or past 16384, or a set that ends before its
+/// `vui_parameters_present_flag`. A VUI cut short in its aspect or colour leaves both at their
+/// defaults. [`crate::config::hevc_sps`] reads only the fields an hvcC record copies, clamps
+/// rather than refuses, states the uncropped size and takes a set cut after its bit depths, for a
+/// muxer.
 // Once per parameter set, not per frame.
 #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
 pub fn parse_sps(nal: &[u8]) -> Option<Sps> {

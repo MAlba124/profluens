@@ -82,16 +82,26 @@ fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
     Some(if i > from && data[i - 1] == 0 { (i - 1, 4) } else { (i, 3) })
 }
 
-pub struct Nals<'a> {
+/// The ranges [`nal_ranges`] yields, in order.
+pub struct NalRanges<'a> {
     data: &'a [u8],
     next: Option<usize>,
 }
 
-pub fn nals(data: &[u8]) -> Nals<'_> {
-    Nals { data, next: start_code(data, 0).map(|(at, len)| at + len) }
+/// The NAL units of an Annex B `data` as `(begin, end)` byte offsets into it, each from a
+/// `00 00 01` start code to the next one. Bytes ahead of the first start code are skipped. Every
+/// trailing zero byte is stripped, the first zero of a four byte start code and any zero padding
+/// alike. A unit left empty is skipped, so each range holds at least its header byte.
+///
+/// The other two splitters, on the same bytes
+/// - [`crate::annexb::nals`] gives slices, keeps every trailing zero, yields empty units.
+/// - [`crate::h264parse::for_each_nal`] drops the one zero ahead of a start code and keeps the
+///   rest.
+pub fn nal_ranges(data: &[u8]) -> NalRanges<'_> {
+    NalRanges { data, next: start_code(data, 0).map(|(at, len)| at + len) }
 }
 
-impl Iterator for Nals<'_> {
+impl Iterator for NalRanges<'_> {
     type Item = (usize, usize);
 
     fn next(&mut self) -> Option<(usize, usize)> {
@@ -123,7 +133,7 @@ pub struct Scan {
 pub fn scan(codec: NalCodec, data: &[u8]) -> Scan {
     let mut s = Scan { vcl: false, out_len: 0, in_place: true };
     let mut prev_end = 0usize;
-    for (begin, end) in nals(data) {
+    for (begin, end) in nal_ranges(data) {
         s.vcl |= codec.kind(data[begin]) == NalKind::Vcl;
         s.out_len += 4 + (end - begin);
         s.in_place &= begin == prev_end + 4;
@@ -146,7 +156,7 @@ pub fn to_length_prefixed_in_place(data: &mut [u8]) {
 
 pub fn to_length_prefixed(data: &[u8], out: &mut [u8]) -> usize {
     let mut w = 0usize;
-    for (begin, end) in nals(data) {
+    for (begin, end) in nal_ranges(data) {
         let n = end - begin;
         if w + 4 + n > out.len() {
             break;
@@ -166,7 +176,7 @@ fn is_param_set(codec: NalCodec, b0: u8) -> bool {
 /// the head a decoder opens with. Trailing zero bytes are left off, so the same sets give the
 /// same head whatever start code followed them.
 pub fn annexb_param_sets(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) {
-    for (a, b) in nals(au) {
+    for (a, b) in nal_ranges(au) {
         if is_param_set(codec, au[a]) {
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(&au[a..b]);
@@ -177,11 +187,11 @@ pub fn annexb_param_sets(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) {
 /// An Annex B access unit onto `out` without its parameter sets, each unit behind a four byte
 /// start code. False with `out` untouched when it carries none.
 pub fn strip_param_sets(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) -> bool {
-    if !nals(au).any(|(a, _)| is_param_set(codec, au[a])) {
+    if !nal_ranges(au).any(|(a, _)| is_param_set(codec, au[a])) {
         return false;
     }
     out.reserve(au.len());
-    for (a, b) in nals(au) {
+    for (a, b) in nal_ranges(au) {
         if !is_param_set(codec, au[a]) {
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(&au[a..b]);
@@ -208,7 +218,7 @@ pub fn scan_unit(codec: NalCodec, au: &[u8], kept: &mut Vec<(usize, usize)>) -> 
     kept.clear();
     let mut s = UnitScan::default();
     let mut vcl = false;
-    for (a, b) in nals(au) {
+    for (a, b) in nal_ranges(au) {
         let h = au[a];
         match codec.kind(h) {
             NalKind::Vps | NalKind::Sps | NalKind::Pps => {
@@ -306,7 +316,7 @@ pub fn extend_kept(au: &[u8], kept: &[(usize, usize)], prefix: NalPrefix, out: &
 /// The highest TemporalId of an HEVC stream, sps_max_sub_layers_minus1 of the first SPS in the
 /// Annex B `head` (7.3.2.2.1). The field sits ahead of any emulation prevention byte.
 pub fn hevc_top_layer(head: &[u8]) -> Option<u8> {
-    let (a, b) = nals(head).find(|&(a, _)| NalCodec::H265.kind(head[a]) == NalKind::Sps)?;
+    let (a, b) = nal_ranges(head).find(|&(a, _)| NalCodec::H265.kind(head[a]) == NalKind::Sps)?;
     head[a..b].get(2).map(|v| (v >> 1) & 7)
 }
 
@@ -323,7 +333,7 @@ pub fn unreferenced(codec: NalCodec, head: &[u8], au: &[u8]) -> bool {
         },
     };
     let mut vcl = false;
-    for (a, b) in nals(au) {
+    for (a, b) in nal_ranges(au) {
         let n = &au[a..b];
         if codec.kind(n[0]) != NalKind::Vcl {
             continue;
@@ -369,7 +379,7 @@ impl ParamSets {
     }
 
     pub fn absorb(&mut self, data: &[u8]) -> Result<(), ConfigError> {
-        for (begin, end) in nals(data) {
+        for (begin, end) in nal_ranges(data) {
             let nal = &data[begin..end];
             let kind = self.codec.kind(nal[0]);
             if !matches!(kind, NalKind::Vps | NalKind::Sps | NalKind::Pps) {
@@ -545,6 +555,15 @@ pub struct AvcSps {
     pub chroma_bits: u8,
 }
 
+/// The fields an avcC record copies from an H.264 SPS NAL, header byte included. Profile,
+/// constraint flags and level, and for the high profiles the chroma format and the bit depths
+/// less 8, clamped to 3 and 7 rather than refused. Reads nothing past the bit depths, from the
+/// first 64 bytes with every `03` behind two zeros dropped. [`ConfigError::ShortSps`] when the
+/// set ends before those fields, a set cut after them is taken.
+///
+/// [`crate::h264parse::parse_sps`] reads the whole set for a decoder. It refuses a value out of
+/// range and a set that ends before its VUI flag. A muxer writing a record wants this one, a
+/// decoder or anything that needs the picture size wants the parser.
 pub fn avc_sps(nal: &[u8]) -> Result<AvcSps, ConfigError> {
     let mut raw = [0u8; 64];
     let n = unescape(nal, &mut raw);
@@ -584,6 +603,16 @@ pub struct HevcSps {
     pub height: u32,
 }
 
+/// The fields an hvcC record copies from an HEVC SPS NAL, two byte header included. The profile,
+/// tier and level bytes, the sub-layer count and nesting flag, the chroma format and the bit
+/// depths less 8, clamped to 3 and 7 rather than refused, and the coded size before the
+/// conformance window crops it, unbounded. Reads nothing past the bit depths, from the first 256
+/// bytes with every `03` behind two zeros dropped. [`ConfigError::ShortSps`] when the set ends
+/// before those fields, a set cut after them is taken.
+///
+/// [`crate::h265parse::parse_sps`] reads the whole set for a decoder. It refuses a value out of
+/// range, a size past 16384 and a set that ends before its VUI flag, and states the cropped size.
+/// A muxer writing a record wants this one, a decoder or a display size wants the parser.
 pub fn hevc_sps(nal: &[u8]) -> Result<HevcSps, ConfigError> {
     let mut raw = [0u8; 256];
     let n = unescape(nal, &mut raw);
@@ -874,7 +903,7 @@ pub fn config_depth(family: &str, codec_private: &[u8]) -> u8 {
 /// The luma depth the first SPS of an avcC or hvcC states.
 fn sps_depth(hevc: bool, record: &[u8]) -> Option<u8> {
     let (head, _) = crate::record::nal_head_from_config(record, hevc).ok()?;
-    for (from, to) in nals(&head) {
+    for (from, to) in nal_ranges(&head) {
         let nal = head.get(from..to)?;
         match (hevc, nal.first()?) {
             (true, h) if (h >> 1) & 0x3F == 33 => {

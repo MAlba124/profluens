@@ -84,7 +84,7 @@ pub fn cut(s: &str, max: usize) -> &str {
 /// repeats dropped, values cut, a tag the text budget has no room for left out.
 // Owned result, once per item.
 #[allow(clippy::disallowed_methods)]
-pub fn capped(mut text: Vec<(String, String)>, mut pictures: Vec<ItemPicture>) -> ItemTags {
+pub(crate) fn capped(mut text: Vec<(String, String)>, mut pictures: Vec<ItemPicture>) -> ItemTags {
     // a YEAR comment, as some taggers write it, is the DATE a tv looks for
     if !text.iter().any(|t| t.0 == "DATE")
         && let Some(t) = text.iter_mut().find(|t| t.0 == "YEAR")
@@ -184,7 +184,7 @@ fn webp_size(b: &[u8]) -> Option<(u32, u32)> {
 /// bytes, its type and size from them.
 // Owned result, once per picture.
 #[allow(clippy::disallowed_methods)]
-pub fn image(kind: u8, bytes: Vec<u8>) -> Option<ItemPicture> {
+pub(crate) fn image(kind: u8, bytes: Vec<u8>) -> Option<ItemPicture> {
     if bytes.len() > MAX_PICTURE {
         return None;
     }
@@ -196,7 +196,7 @@ pub fn image(kind: u8, bytes: Vec<u8>) -> Option<ItemPicture> {
 /// Unchecked, [`capped`] drops what [`image`] refuses.
 // Owned result, once per picture.
 #[allow(clippy::disallowed_methods)]
-pub fn picture(kind: u8, mime: &str, bytes: Vec<u8>) -> ItemPicture {
+pub(crate) fn picture(kind: u8, mime: &str, bytes: Vec<u8>) -> ItemPicture {
     let (mime, width, height) = match image_info(&bytes) {
         Some((m, w, h)) => (m.to_string(), w, h),
         None => (cut(mime, MAX_MIME).to_string(), 0, 0),
@@ -207,7 +207,7 @@ pub fn picture(kind: u8, mime: &str, bytes: Vec<u8>) -> ItemPicture {
 /// A TagSink collecting owned text, and pictures with the type their container states. At most
 /// [`MAX_PICTURES`] front covers and as many others are kept, all [`capped`] can choose from.
 #[derive(Debug, Default)]
-pub struct Collect {
+pub(crate) struct Collect {
     pub text: Vec<(String, String)>,
     pub pictures: Vec<ItemPicture>,
     /// Pictures come from elsewhere, the sink drops them.

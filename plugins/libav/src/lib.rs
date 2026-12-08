@@ -1,5 +1,6 @@
 //! FFmpeg's libavcodec decoders and AAC encoder as profluens elements, vendored via
-//! [`libav_sys`]. The FFI is confined to [`lav`]. Each runs on the element's thread alone.
+//! [`profluens_libav_sys`]. The FFI is confined to [`lav`]. Each runs on the element's thread
+//! alone.
 
 pub mod aacenc;
 pub mod audio;

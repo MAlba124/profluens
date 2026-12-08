@@ -1,4 +1,4 @@
-/* libflac-sys config.h. What FLAC 1.5.0's config.cmake.h.in becomes for a Linux build
+/* profluens-libflac-sys config.h. What FLAC 1.5.0's config.cmake.h.in becomes for a Linux build
  * with WITH_OGG=OFF, ENABLE_MULTITHREADING=OFF, ENABLE_64_BIT_WORDS=ON and WITH_AVX=ON,
  * written by hand so the build runs no CMake. The architecture rows follow the target
  * the way CMake's checks would (x86intrin.h exists on x86, arm_neon.h on aarch64). */

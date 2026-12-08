@@ -4,7 +4,7 @@
 use std::os::raw::c_void;
 use std::ptr::NonNull;
 
-use libflac_sys as sys;
+use profluens_libflac_sys as sys;
 
 use crate::decoder::StreamInfo;
 

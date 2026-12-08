@@ -9,7 +9,7 @@
   };
 
   outputs = { self, nixpkgs, flake-utils, rust-overlay }:
-    # x86_64 Linux only: intel-media-driver exists nowhere else, and libav-sys has
+    # x86_64 Linux only: intel-media-driver exists nowhere else, and profluens-libav-sys has
     # a committed FFmpeg config for that target alone.
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let

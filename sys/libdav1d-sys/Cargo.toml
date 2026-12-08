@@ -1,5 +1,5 @@
 [package]
-name = "libdav1d-sys"
+name = "profluens-libdav1d-sys"
 version.workspace = true
 edition.workspace = true
 license = "MIT AND BSD-2-Clause"
@@ -8,7 +8,7 @@ links = "dav1d"
 build = "build.rs"
 
 [lib]
-name = "libdav1d_sys"
+name = "profluens_libdav1d_sys"
 
 [build-dependencies]
 cc = "1"

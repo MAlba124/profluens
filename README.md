@@ -11,7 +11,7 @@ cargo check --workspace --all-targets
 cargo nextest run --cargo-profile fasttest
 ```
 
-`libdav1d-sys` (behind `pf-av1`) builds dav1d 1.5.4, `libav-sys` (behind `pf-libav`) the FFmpeg 9.0.2 decoders it uses, `libflac-sys` (behind `pf-libflac`) libFLAC and `libopus-sys` (behind `pf-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
+`profluens-libdav1d-sys` (behind `pf-av1`) builds dav1d 1.5.4, `profluens-libav-sys` (behind `pf-libav`) the FFmpeg 9.0.2 decoders it uses, `profluens-libflac-sys` (behind `pf-libflac`) libFLAC and `profluens-libopus-sys` (behind `pf-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
 
 ## Releases
 
@@ -23,10 +23,10 @@ The profluens code is MIT, see [LICENSE](LICENSE), apart from `pf-subparse`, whi
 
 | crate | third-party code | license | text |
 |---|---|---|---|
-| `libav-sys` | FFmpeg 9.0.2, `sys/libav-sys/ffmpeg` and the configure output in `sys/libav-sys/config` | LGPL-2.1-or-later | `ffmpeg/COPYING.LGPLv2.1` |
-| `libdav1d-sys` | dav1d 1.5.4, `sys/libdav1d-sys/dav1d` | BSD-2-Clause | `dav1d/COPYING` |
-| `libflac-sys` | libFLAC, `sys/libflac-sys/flac` (the library only, not the tools) | BSD-3-Clause | `flac/COPYING.Xiph` |
-| `libopus-sys` | libopus 1.6.1, `sys/libopus-sys/opus` | BSD-3-Clause | `opus/COPYING` |
+| `profluens-libav-sys` | FFmpeg 9.0.2, `sys/libav-sys/ffmpeg` and the configure output in `sys/libav-sys/config` | LGPL-2.1-or-later | `ffmpeg/COPYING.LGPLv2.1` |
+| `profluens-libdav1d-sys` | dav1d 1.5.4, `sys/libdav1d-sys/dav1d` | BSD-2-Clause | `dav1d/COPYING` |
+| `profluens-libflac-sys` | libFLAC, `sys/libflac-sys/flac` (the library only, not the tools) | BSD-3-Clause | `flac/COPYING.Xiph` |
+| `profluens-libopus-sys` | libopus 1.6.1, `sys/libopus-sys/opus` | BSD-3-Clause | `opus/COPYING` |
 | `pf-text` | glyph atlas made from JetBrains Mono | OFL-1.1 | `plugins/text/src/FONT_LICENSE.txt` |
 
 FFmpeg is configured LGPL only: no `--enable-gpl`, `--enable-version3` or `--enable-nonfree`, and every external library off. It is linked statically, so a program that ships `pf-libav` must let its users relink against a modified FFmpeg (LGPL 2.1 section 6). Programs that ship the BSD libraries must carry their copyright notices. `pf-vaapi` links libva (MIT) dynamically.

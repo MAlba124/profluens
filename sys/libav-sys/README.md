@@ -1,4 +1,4 @@
-# libav-sys
+# profluens-libav-sys
 
 Static FFI to a subset of FFmpeg's libavcodec and libavutil, twenty-two decoders and the
 native AAC encoder behind a flat C shim that pf owns. FFmpeg is the git submodule `ffmpeg/`, `build.rs` compiles the

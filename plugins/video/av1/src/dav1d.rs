@@ -6,11 +6,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use libdav1d_sys as ffi;
 use pf_hdr::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, TransferFn,
 };
 use profluens_core::memory::Memory;
+use profluens_libdav1d_sys as ffi;
 use profluens_video::decoder::{Color, HeldLayout, Planar, PlaneRef, place, place_gray};
 use profluens_video::{PixelFormat, PixelFormats};
 
@@ -640,7 +640,8 @@ impl Picture {
         if hdr.is_null() {
             return Color::default();
         }
-        // SAFETY: the picture holds its sequence header, whose prefix layout libdav1d-sys asserts.
+        // SAFETY: the picture holds its sequence header, whose prefix layout profluens-libdav1d-sys
+        // asserts.
         let head = unsafe { &*(hdr as *const ffi::Dav1dSequenceHeaderHead) };
         let cp = |v: u32| u8::try_from(v).ok();
         Color {

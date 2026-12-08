@@ -37,4 +37,4 @@ pf-libav = { path = "../../libav" }
 profluens-elements = { path = "../../../lib/elements" }
 # dav1d for tests/av1_chain.rs and tests/av1_headers.rs, needs the dav1d submodule.
 pf-av1 = { path = "../../video/av1" }
-libdav1d-sys = { path = "../../../sys/libdav1d-sys" }
+profluens-libdav1d-sys = { path = "../../../sys/libdav1d-sys" }

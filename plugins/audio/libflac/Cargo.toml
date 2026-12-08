@@ -11,13 +11,13 @@ name = "pf_libflac"
 [features]
 default = []
 # `flacenc` and `FlacEncoder`, used by tests, examples and the launch tool.
-encoder = ["libflac-sys/encoder"]
+encoder = ["profluens-libflac-sys/encoder"]
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-audio = { path = "../../../lib/audio" }
-libflac-sys = { path = "../../../sys/libflac-sys" }
+profluens-libflac-sys = { path = "../../../sys/libflac-sys" }
 # The RFC 9639 metadata-block reader (`flacmeta`).
 pf-tags = { path = "../../tags" }
 

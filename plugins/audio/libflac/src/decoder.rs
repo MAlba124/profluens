@@ -2,8 +2,8 @@
 //! section 9.1) and libFLAC decodes each frame alone, so the output does not depend on how
 //! the input was cut. Corrupt frames are dropped, never returned as errors.
 
-use libflac_sys as sys;
 use pf_tags::flacmeta::{self, FlacTags, SeekPoint};
+use profluens_libflac_sys as sys;
 
 use crate::libflac::{Decoder, Init};
 

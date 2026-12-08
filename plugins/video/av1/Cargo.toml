@@ -14,7 +14,7 @@ profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
 pf-hdr = { path = "../hdr" }
 # dav1d, built from a submodule and linked static.
-libdav1d-sys = { path = "../../../sys/libdav1d-sys" }
+profluens-libdav1d-sys = { path = "../../../sys/libdav1d-sys" }
 # Pictures that do not fit a fed slot live in libc memory.
 libc = "0.2"
 

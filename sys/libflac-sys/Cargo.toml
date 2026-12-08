@@ -1,5 +1,5 @@
 [package]
-name = "libflac-sys"
+name = "profluens-libflac-sys"
 version.workspace = true
 edition.workspace = true
 license = "MIT AND BSD-3-Clause"
@@ -8,7 +8,7 @@ links = "FLAC"
 build = "build.rs"
 
 [lib]
-name = "libflac_sys"
+name = "profluens_libflac_sys"
 
 [features]
 default = []

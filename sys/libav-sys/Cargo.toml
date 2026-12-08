@@ -1,5 +1,5 @@
 [package]
-name = "libav-sys"
+name = "profluens-libav-sys"
 version.workspace = true
 edition.workspace = true
 license = "MIT AND LGPL-2.1-or-later"
@@ -8,7 +8,7 @@ links = "avcodec"
 build = "build.rs"
 
 [lib]
-name = "libav_sys"
+name = "profluens_libav_sys"
 
 [build-dependencies]
 cc = "1"

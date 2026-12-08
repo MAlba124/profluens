@@ -12,7 +12,7 @@ name = "pf_opus"
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-audio = { path = "../../../lib/audio" }
-libopus-sys = { path = "../../../sys/libopus-sys" }
+profluens-libopus-sys = { path = "../../../sys/libopus-sys" }
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }

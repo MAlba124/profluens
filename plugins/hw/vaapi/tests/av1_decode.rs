@@ -197,7 +197,7 @@ fn ten_bit_decodes_to_p010_equal_to_dav1d() {
 }
 
 fn ungrained(units: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    use libdav1d_sys as sys;
+    use profluens_libdav1d_sys as sys;
     // SAFETY: zero is a valid settings struct for dav1d_default_settings to fill
     let mut s: sys::Dav1dSettings = unsafe { std::mem::zeroed() };
     // SAFETY: s is a valid out pointer

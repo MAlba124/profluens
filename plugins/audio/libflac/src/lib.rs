@@ -1,4 +1,4 @@
-//! pf-libflac, the FLAC plugin backed by libFLAC 1.5.0 from [`libflac_sys`].
+//! pf-libflac, the FLAC plugin backed by libFLAC 1.5.0 from [`profluens_libflac_sys`].
 
 #![deny(unsafe_code)]
 

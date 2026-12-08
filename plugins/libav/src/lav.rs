@@ -1,5 +1,6 @@
 //! The one unsafe module of pf-libav, a safe [`Decoder`], [`Frame`] and [`Encoder`] over
-//! the `libav-sys` shim. Video pictures decode into slots of the element's pool ([`Supply`]).
+//! the `profluens-libav-sys` shim. Video pictures decode into slots of the element's pool
+//! ([`Supply`]).
 
 use std::fmt;
 use std::os::raw::{c_char, c_int, c_void};
@@ -7,11 +8,11 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use libav_sys as ffi;
 use pf_hdr::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, TransferFn,
 };
 use profluens_core::memory::Memory;
+use profluens_libav_sys as ffi;
 use profluens_video::decoder::{self, Color, HeldLayout, Planar, PlaneRef};
 use profluens_video::{PixelFormat, PixelFormats};
 

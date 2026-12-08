@@ -316,31 +316,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830d08ce1d1d941e6b30645f1a0eb5643013d835ce3779a5fc208261dbe10f55"
 
 [[package]]
-name = "libav-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
-
-[[package]]
-name = "libdav1d-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "libflac-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
 
 [[package]]
 name = "libloading"
@@ -350,13 +329,6 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link",
-]
-
-[[package]]
-name = "libopus-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -480,12 +452,12 @@ name = "pf-av1"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libdav1d-sys",
  "pf-hdr",
  "pf-memory",
  "pf-sim",
  "profluens-core",
  "profluens-elements",
+ "profluens-libdav1d-sys",
  "profluens-registry",
  "profluens-video",
 ]
@@ -549,7 +521,6 @@ version = "0.1.0"
 name = "pf-libav"
 version = "0.1.0"
 dependencies = [
- "libav-sys",
  "libc",
  "pf-hdr",
  "pf-memory",
@@ -560,6 +531,7 @@ dependencies = [
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-libav-sys",
  "profluens-registry",
  "profluens-video",
 ]
@@ -568,7 +540,6 @@ dependencies = [
 name = "pf-libflac"
 version = "0.1.0"
 dependencies = [
- "libflac-sys",
  "pf-libflac",
  "pf-ogg",
  "pf-reactor",
@@ -577,6 +548,7 @@ dependencies = [
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-libflac-sys",
  "profluens-registry",
 ]
 
@@ -682,7 +654,6 @@ dependencies = [
 name = "pf-opus"
 version = "0.1.0"
 dependencies = [
- "libopus-sys",
  "pf-libflac",
  "pf-mkv",
  "pf-reactor",
@@ -690,6 +661,7 @@ dependencies = [
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-libopus-sys",
  "profluens-registry",
 ]
 
@@ -827,7 +799,6 @@ name = "pf-vaapi"
 version = "0.1.0"
 dependencies = [
  "libc",
- "libdav1d-sys",
  "pf-av1",
  "pf-bitstream",
  "pf-hdr",
@@ -839,6 +810,7 @@ dependencies = [
  "pf-reactor",
  "profluens-core",
  "profluens-elements",
+ "profluens-libdav1d-sys",
  "profluens-registry",
  "profluens-video",
 ]
@@ -921,6 +893,34 @@ dependencies = [
  "pf-reactor",
  "profluens-core",
  "profluens-registry",
+]
+
+[[package]]
+name = "profluens-libav-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "profluens-libdav1d-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "profluens-libflac-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "profluens-libopus-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

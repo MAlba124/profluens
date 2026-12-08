@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 use std::os::raw::c_int;
 
-use libopus_sys as sys;
+use profluens_libopus_sys as sys;
 
 use crate::config::{Application, EncoderConfig, OPUS_RATE, Signal};
 use crate::error::CodecError;

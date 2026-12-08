@@ -47,7 +47,7 @@ pub use imp::FlacEncoder;
 
 #[cfg(feature = "encoder")]
 mod imp {
-    use libflac_sys as sys;
+    use profluens_libflac_sys as sys;
 
     use super::{EncodeError, STREAMINFO_BODY_OFFSET, SampleFormat};
     use crate::decoder::StreamInfo;

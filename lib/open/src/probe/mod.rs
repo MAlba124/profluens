@@ -212,6 +212,8 @@ fn is_mpeg_audio(prefix: &[u8]) -> bool {
 }
 
 /// The length of an ID3v2 tag leading `prefix`, footer included, id3v2.4.0 section 3.1.
+/// Outside semver, for the fuzz target.
+#[doc(hidden)]
 pub fn id3v2_len(prefix: &[u8]) -> Option<usize> {
     let hdr = prefix.get(..10)?;
     if &hdr[..3] != b"ID3" || hdr[3] == 0xFF || hdr[4] == 0xFF {
@@ -226,6 +228,8 @@ pub fn id3v2_len(prefix: &[u8]) -> Option<usize> {
 }
 
 /// The stream behind an ID3v2 tag, MPEG audio unless another's magic or sync word starts it.
+/// Outside semver, for the fuzz target.
+#[doc(hidden)]
 pub fn behind_id3(after: &[u8]) -> Kind {
     match audio_magic(after) {
         Some(kind) => kind,

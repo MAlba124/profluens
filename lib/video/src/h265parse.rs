@@ -1422,6 +1422,9 @@ pub fn parse_pps(nal: &[u8]) -> Option<Pps> {
     }
     let slice_segment_header_extension_present_flag = r.flag();
     let (range, other_ext) = pps_extensions(&mut r, transform_skip_enabled_flag)?;
+    if r.overran() {
+        return None;
+    }
 
     Some(Pps {
         range,

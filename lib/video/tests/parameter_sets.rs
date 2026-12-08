@@ -234,6 +234,101 @@ fn a_hevc_sps_cut_in_its_vui_states_no_signal() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A PPS with tiles, deblocking and a range extension. Two wide columns put a run of zero bits in
+/// it, so its NAL carries an emulation byte.
+fn hevc_pps_fields(writer: &mut BitWriter) {
+    writer.ue(0);
+    writer.ue(0);
+    writer.flag(false);
+    writer.flag(false);
+    writer.u(0, 3);
+    writer.flag(true);
+    writer.flag(true);
+    writer.ue(2);
+    writer.ue(1);
+    writer.se(-4);
+    writer.flag(false);
+    writer.flag(true);
+    writer.flag(true);
+    writer.ue(1);
+    writer.se(2);
+    writer.se(-2);
+    writer.flag(true);
+    writer.flag(true);
+    writer.flag(false);
+    writer.flag(false);
+    writer.flag(true);
+    writer.flag(true);
+    writer.ue(2);
+    writer.ue(1);
+    writer.flag(false);
+    writer.ue(0xFFFF);
+    writer.ue(0xFFFF);
+    writer.ue(7);
+    writer.flag(false);
+    writer.flag(true);
+    writer.flag(true);
+    writer.flag(true);
+    writer.flag(false);
+    writer.se(3);
+    writer.se(-2);
+    writer.flag(false);
+    writer.flag(true);
+    writer.ue(2);
+    writer.flag(true);
+    writer.flag(true);
+    writer.flag(true);
+    writer.u(0, 3);
+    writer.u(0, 4);
+    writer.ue(1);
+    writer.flag(true);
+    writer.flag(true);
+    writer.ue(1);
+    writer.ue(1);
+    writer.se(3);
+    writer.se(-3);
+    writer.se(1);
+    writer.se(-1);
+    writer.ue(2);
+    writer.ue(1);
+}
+
+fn hevc_pps() -> Vec<u8> {
+    let mut writer = BitWriter::new();
+    hevc_pps_fields(&mut writer);
+    writer.rbsp_trailing_bits();
+    let nal = nal_of(&[0x44, 0x01], &writer);
+    assert!(nal.len() > 2 + writer.as_bytes().len(), "the fixture carries an emulation byte");
+    nal
+}
+
+#[test]
+fn a_hevc_pps_with_trailing_zero_bytes_and_emulation_bytes_parses_the_same() {
+    let nal = hevc_pps();
+    let whole = h265parse::parse_pps(&nal).expect("whole");
+    assert_eq!(whole.column_width_minus1, [0xFFFF, 0xFFFF]);
+    assert_eq!((whole.row_height_minus1.as_slice(), whole.pps_tc_offset_div2), (&[7][..], -2));
+    assert_eq!(
+        (whole.range.cr_qp_offset_list[1], whole.range.log2_sao_offset_scale_chroma),
+        (-1, 1)
+    );
+    let mut padded = nal.clone();
+    padded.extend_from_slice(&[0, 0, 0, 0]);
+    let more = h265parse::parse_pps(&padded).expect("padded");
+    assert_eq!(format!("{whole:?}"), format!("{more:?}"));
+}
+
+#[test]
+fn a_hevc_pps_cut_before_its_last_field_is_refused() {
+    let mut fields = BitWriter::new();
+    hevc_pps_fields(&mut fields);
+    assert_ne!(fields.bit_len() % 8, 0, "the last field reaches into the last byte");
+    let nal = hevc_pps();
+    let accepted: Vec<usize> =
+        (3..nal.len()).filter(|&cut| h265parse::parse_pps(&nal[..cut]).is_some()).collect();
+    assert!(accepted.is_empty(), "cuts of {} bytes read as a PPS {accepted:?}", nal.len());
+}
+
 #[test]
 fn the_hevc_range_flags_are_read_past_every_extension_flag() {
     const RANGE_EXTENSIONS: u32 = 4;

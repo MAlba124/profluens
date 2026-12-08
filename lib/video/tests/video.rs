@@ -68,17 +68,28 @@ fn videotestsrc_renders_on_fps_deadlines_and_pixels_round_trip() {
     let snk = p.add(sink);
     p.link(src.src(VideoTestSrc::OUT), snk.sink(VideoCkSink::IN)).expect("video/raw negotiates");
     p.set_clock(Arc::new(clock.clone()));
+    let taps = p.tap_handle();
 
     let start = StdInstant::now();
     let run = std::thread::spawn(move || p.run());
 
-    let step = Timestamp::from_secs(60); // one virtual minute per jump
-    while !run.is_finished() {
+    // Step the clock in fixed windows, waiting for all due frames to render and both groups to
+    // park before advancing so neither lost inter-group wakes nor lost clock wakes are masked.
+    let step_secs = 20u64;
+    let step = Timestamp::from_secs(step_secs);
+    let frames_per_step = step_secs * (fps.num as u64);
+    let mut rendered_target = 1u64;
+    while rendered_target < count && !run.is_finished() {
+        while stats.count() < rendered_target && !run.is_finished() {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(2));
         clock.advance(step);
-        std::thread::yield_now();
+        rendered_target = (rendered_target + frames_per_step).min(count);
     }
     run.join().expect("run joined").expect("run ok");
     let wall = start.elapsed();
+    let sched = taps.scheduler();
 
     assert!(stats.is_done(), "sink saw EOS");
     let renders = stats.renders();
@@ -93,9 +104,11 @@ fn videotestsrc_renders_on_fps_deadlines_and_pixels_round_trip() {
             (0..frame_bytes).map(|pos| frame_pattern_byte(seed, i, pos)).collect();
         assert_eq!(r.checksum, checksum(&expect), "frame {i} pixels round-trip");
     }
+    assert_eq!(sched.tick_expiries, 0, "video deadline run hit backstop tick expiries: {sched:?}");
+    assert_eq!(sched.late_wakes, 0, "video deadline run hit late wakes: {sched:?}");
     assert!(
-        wall < Duration::from_secs(20),
-        "one virtual hour took {wall:?} of wall time, should be well under a second"
+        wall < Duration::from_secs(180),
+        "one virtual hour took {wall:?} of wall time, expected under 180s without sleeping"
     );
 }
 

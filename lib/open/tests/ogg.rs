@@ -263,6 +263,10 @@ fn speex_and_theora_fixtures_are_timed() {
     let want = [("ogg_speex.spx", 1_991_062_500), ("ogg_theora_speex.ogv", 2_000_000_000)];
     for (name, ns) in want {
         let Ok(f) = std::fs::read(root.join(name)) else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI set but generated fixture {name} is missing, run cargo xtask fixtures"
+            );
             eprintln!("{name} not generated, skipped");
             continue;
         };

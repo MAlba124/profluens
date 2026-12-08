@@ -202,18 +202,34 @@ fn ffmpeg_args(name: &str, args: &[&str]) -> Option<PathBuf> {
         return Some(path);
     }
     let part = std::env::temp_dir().join(format!("pf_ogg_pull_{}_{name}", std::process::id()));
-    let ok = Command::new("ffmpeg")
+    let created = Command::new("ffmpeg")
         .env_remove("LD_LIBRARY_PATH")
         .args(["-v", "error", "-y"])
         .args(args)
         .args(["-f", "ogg"])
         .arg(&part)
         .status()
-        .is_ok_and(|s| s.success())
-        && std::fs::rename(&part, &path).is_ok();
+        .is_ok_and(|status| status.success());
+    // Hard-link so parallel processes never overwrite the winner inode with new Ogg serials.
+    let ok = if created {
+        match std::fs::hard_link(&part, &path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&part);
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&part);
+                true
+            }
+            Err(_) => std::fs::rename(&part, &path).is_ok(),
+        }
+    } else {
+        let _ = std::fs::remove_file(&part);
+        false
+    };
     if !ok {
         let _ = std::fs::remove_file(&part);
-        eprintln!("pull: ffmpeg could not make {name}, skipped");
+        eprintln!("pull ffmpeg could not make {name}, skipped");
     }
     ok.then_some(path)
 }
@@ -1026,6 +1042,10 @@ fn from_the_start_every_media_packet_is_stamped_from_the_granules() {
 fn corpus(name: &str) -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/out").join(name);
     if !path.exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI set but generated fixture {name} is missing, run cargo xtask fixtures"
+        );
         eprintln!("pull: {name} not generated, skipped");
     }
     path.exists().then_some(path)

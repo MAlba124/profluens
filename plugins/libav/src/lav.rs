@@ -502,6 +502,16 @@ impl Decoder {
         unsafe { ffi::pf_lav_skip_nonref(self.raw, on as c_int) }
     }
 
+    pub fn set_export_mvs(&mut self, enabled: bool) {
+        // SAFETY: the decoder is open.
+        unsafe { ffi::pf_lav_set_export_mvs(self.raw, c_int::from(enabled)) }
+    }
+
+    pub fn set_export_enc_params(&mut self, enabled: bool) {
+        // SAFETY: the decoder is open.
+        unsafe { ffi::pf_lav_set_export_enc_params(self.raw, c_int::from(enabled)) }
+    }
+
     /// Pictures held back for reordering and by frame threads, how many units in may wait for
     /// theirs.
     pub fn delay(&self) -> usize {
@@ -688,9 +698,70 @@ pub enum Shape {
     Other { bit_depth: u8, chroma_shift: (u8, u8) },
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MotionVector {
+    pub source: i32,
+    pub motion_x: i32,
+    pub motion_y: i32,
+    pub dst_x: i16,
+    pub dst_y: i16,
+    pub motion_scale: u16,
+    pub width: u8,
+    pub height: u8,
+}
+
+const _: () = assert!(
+    std::mem::size_of::<MotionVector>() == std::mem::size_of::<ffi::pf_lav_mv>()
+        && std::mem::align_of::<MotionVector>() == std::mem::align_of::<ffi::pf_lav_mv>()
+);
+
 impl Frame {
     pub fn pts(&self) -> i64 {
         self.raw.pts
+    }
+
+    pub fn is_intra(&self) -> bool {
+        self.raw.flags & ffi::PF_LAV_FRAME_INTRA != 0
+    }
+
+    pub fn is_key(&self) -> bool {
+        self.raw.flags & ffi::PF_LAV_FRAME_KEY != 0
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    pub fn motion_vectors_into(&self, out: &mut Vec<MotionVector>) {
+        out.clear();
+        // SAFETY: handle is a live AVFrame owned by self until Drop.
+        let count = unsafe { ffi::pf_lav_frame_mv_count(self.raw.handle) };
+        if count == 0 {
+            return;
+        }
+        out.resize(count, MotionVector::default());
+        // SAFETY: MotionVector is repr(C) with identical field layout to pf_lav_mv.
+        let written = unsafe {
+            ffi::pf_lav_frame_mvs(
+                self.raw.handle,
+                out.as_mut_ptr().cast::<ffi::pf_lav_mv>(),
+                out.len(),
+            )
+        };
+        out.truncate(written);
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    pub fn mb_qps_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        // SAFETY: handle is a live AVFrame owned by self until Drop.
+        let count = unsafe { ffi::pf_lav_frame_mb_qp_count(self.raw.handle) };
+        if count == 0 {
+            return;
+        }
+        out.resize(count, 0);
+        // SAFETY: out has room for count bytes and handle is live.
+        let written =
+            unsafe { ffi::pf_lav_frame_mb_qps(self.raw.handle, out.as_mut_ptr(), out.len()) };
+        out.truncate(written);
     }
 
     pub fn duration(&self) -> i64 {
@@ -1109,6 +1180,244 @@ mod tests {
         for (k, (a, b)) in one_after.iter().zip(&four_after).enumerate() {
             assert_eq!(a.0, b.0, "picture {k} stamp");
             assert!(a.1 == b.1, "picture {k} pixels");
+        }
+    }
+
+    #[test]
+    fn h264_exports_motion_vectors_and_qps() {
+        let mut decoder = Decoder::open(Codec::H264, &[], None, false, 1, None).expect("open");
+        decoder.set_export_mvs(true);
+        decoder.set_export_enc_params(true);
+        let mut none = |_: usize| None;
+        let mut mv_buf = Vec::new();
+        let mut qp_buf = Vec::new();
+        let mut total_frames = 0usize;
+        let mut frames_with_mvs = 0usize;
+        let mut frames_with_qps = 0usize;
+        let check_frame = |frame: &Frame,
+                           mv_buf: &mut Vec<MotionVector>,
+                           qp_buf: &mut Vec<u8>,
+                           frames_with_mvs: &mut usize,
+                           frames_with_qps: &mut usize| {
+            frame.motion_vectors_into(mv_buf);
+            frame.mb_qps_into(qp_buf);
+            if !mv_buf.is_empty() {
+                *frames_with_mvs += 1;
+                for mv in mv_buf.iter() {
+                    assert!(mv.width > 0 && mv.height > 0);
+                    assert!(mv.motion_scale > 0);
+                }
+            }
+            if !qp_buf.is_empty() {
+                *frames_with_qps += 1;
+                for &qp in qp_buf.iter() {
+                    assert!(qp <= 51, "h264 qp out of range: {qp}");
+                }
+            }
+        };
+        for unit in units() {
+            let _ = decoder.send(&unit, NONE, NONE, 0, &mut none);
+            while let Ok(Received::Frame(frame)) = decoder.receive(&mut none) {
+                total_frames += 1;
+                check_frame(
+                    &frame,
+                    &mut mv_buf,
+                    &mut qp_buf,
+                    &mut frames_with_mvs,
+                    &mut frames_with_qps,
+                );
+            }
+        }
+        decoder.drain().expect("drain");
+        while let Ok(Received::Frame(frame)) = decoder.receive(&mut none) {
+            total_frames += 1;
+            check_frame(
+                &frame,
+                &mut mv_buf,
+                &mut qp_buf,
+                &mut frames_with_mvs,
+                &mut frames_with_qps,
+            );
+        }
+        assert!(total_frames > 1);
+        assert!(frames_with_mvs > 0, "expected motion vectors on inter frames");
+        assert!(frames_with_qps > 0, "expected per-MB QPs");
+
+        // Enabling MVs without enc params must not export video_enc_params side data (PW-L7).
+        let mut mv_only = Decoder::open(Codec::H264, &[], None, false, 1, None).expect("open");
+        mv_only.set_export_mvs(true);
+        let mut mv_only_mvs = 0usize;
+        let mut mv_only_qps = 0usize;
+        for unit in units() {
+            let _ = mv_only.send(&unit, NONE, NONE, 0, &mut none);
+            while let Ok(Received::Frame(frame)) = mv_only.receive(&mut none) {
+                frame.motion_vectors_into(&mut mv_buf);
+                frame.mb_qps_into(&mut qp_buf);
+                mv_only_mvs += mv_buf.len();
+                mv_only_qps += qp_buf.len();
+            }
+        }
+        mv_only.drain().expect("drain");
+        while let Ok(Received::Frame(frame)) = mv_only.receive(&mut none) {
+            frame.motion_vectors_into(&mut mv_buf);
+            frame.mb_qps_into(&mut qp_buf);
+            mv_only_mvs += mv_buf.len();
+            mv_only_qps += qp_buf.len();
+        }
+        assert!(mv_only_mvs > 0);
+        assert_eq!(mv_only_qps, 0);
+    }
+
+    #[test]
+    fn enc_params_clamps_qp_per_codec_and_rejects_malformed_side_data() {
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn pf_lav_eval_enc_params_qps(
+                enc_type: std::ffi::c_int,
+                qp: i32,
+                delta_qp: i32,
+                nb_blocks: u32,
+                blocks_offset: usize,
+                block_size: usize,
+                side_size: usize,
+                out: *mut u8,
+                cap: usize,
+            ) -> usize;
+        }
+        let mut out = [0u8; 8];
+        // Codec-specific QP ceilings for H264 (51), MPEG2 (112), and VP9 (255) (PW-L7).
+        #[allow(unsafe_code)]
+        unsafe {
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(1, 200, 10, 2, 0, 0, 512, out.as_mut_ptr(), out.len()),
+                2
+            );
+            assert_eq!(&out[..2], &[51, 51]);
+
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(2, 200, 10, 2, 0, 0, 512, out.as_mut_ptr(), out.len()),
+                2
+            );
+            assert_eq!(&out[..2], &[112, 112]);
+
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(3, 200, 10, 2, 0, 0, 512, out.as_mut_ptr(), out.len()),
+                2
+            );
+            assert_eq!(&out[..2], &[210, 210]);
+
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(3, 300, 0, 1, 0, 0, 512, out.as_mut_ptr(), out.len()),
+                1
+            );
+            assert_eq!(out[0], 255);
+
+            // Negative QP clamps to 0.
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(1, 2, -10, 1, 0, 0, 512, out.as_mut_ptr(), out.len()),
+                1
+            );
+            assert_eq!(out[0], 0);
+
+            // Reject AV_VIDEO_ENC_PARAMS_NONE.
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(0, 20, 0, 2, 0, 0, 512, out.as_mut_ptr(), out.len()),
+                0
+            );
+            // Reject side data truncated smaller than AVVideoEncParams header even when
+            // blocks_offset <= side_size and block_size is valid so header-size check is not
+            // masked by offset or block_size checks (PW-L7).
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(1, 20, 0, 2, 32, 0, 60, out.as_mut_ptr(), out.len()),
+                0
+            );
+            // Reject blocks_offset past side_size.
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(1, 20, 0, 2, 600, 0, 512, out.as_mut_ptr(), out.len()),
+                0
+            );
+            // Reject block_size smaller than sizeof(AVVideoBlockParams).
+            assert_eq!(
+                pf_lav_eval_enc_params_qps(1, 20, 0, 2, 0, 4, 512, out.as_mut_ptr(), out.len()),
+                0
+            );
+            // Clamp huge nb_blocks to available blocks when cap > avail without OOB (PW-L7).
+            let mut large_out = [0u8; 32];
+            let clamped = pf_lav_eval_enc_params_qps(
+                2,
+                80,
+                0,
+                u32::MAX,
+                0,
+                0,
+                160,
+                large_out.as_mut_ptr(),
+                large_out.len(),
+            );
+            assert!(
+                clamped > 0 && clamped < large_out.len(),
+                "PW-L7 regression: nb_blocks clamp must bound to avail < cap ({clamped} vs {})",
+                large_out.len()
+            );
+            assert!(large_out[..clamped].iter().all(|&qp| qp == 80));
+        }
+
+        // Also decode a real high-QP MPEG-2 stream via ffmpeg and verify QPs exceed H264's 51 cap
+        // (PW-L7).
+        if let Ok(output) = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=25:duration=0.4",
+                "-c:v",
+                "mpeg2video",
+                "-q:v",
+                "31",
+                "-f",
+                "mpeg2video",
+                "pipe:1",
+            ])
+            .output()
+            && output.status.success()
+            && !output.stdout.is_empty()
+        {
+            let mut dec = Decoder::open(Codec::Mpeg2, &[], None, true, 1, None).expect("mpeg2");
+            dec.set_export_enc_params(true);
+            let mut none = |_: usize| None;
+            let mut qps = Vec::new();
+            let mut max_qp_seen = 0u8;
+            let mut offset = 0usize;
+            while offset < output.stdout.len() {
+                let parsed =
+                    dec.parse_send(&output.stdout[offset..], NONE, &mut none).expect("parse_send");
+                offset += parsed.used;
+                while let Ok(Received::Frame(frame)) = dec.receive(&mut none) {
+                    frame.mb_qps_into(&mut qps);
+                    for &qp in &qps {
+                        assert!(qp <= 112, "mpeg2 qp {qp} exceeded 112");
+                        max_qp_seen = max_qp_seen.max(qp);
+                    }
+                }
+                if parsed.used == 0 {
+                    break;
+                }
+            }
+            let _ = dec.parse_send(&[], NONE, &mut none);
+            let _ = dec.drain();
+            while let Ok(Received::Frame(frame)) = dec.receive(&mut none) {
+                frame.mb_qps_into(&mut qps);
+                for &qp in &qps {
+                    assert!(qp <= 112, "mpeg2 qp {qp} exceeded 112");
+                    max_qp_seen = max_qp_seen.max(qp);
+                }
+            }
+            assert!(
+                max_qp_seen > 51,
+                "PW-L7 regression: expected MPEG-2 QPs above H264 cap 51, max seen {max_qp_seen}"
+            );
         }
     }
 }

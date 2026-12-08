@@ -463,14 +463,22 @@ fn a_paced_receive_enters_the_kernel_once_a_datagram() {
 fn many_timers_fire_in_deadline_order_and_each_completes_once() {
     const N: u64 = 600;
     let mut r = rig(64);
-    let after = |i: u64| Duration::from_millis((i * 7919) % 41);
+    let after = |idx: u64| Duration::from_millis((idx * 7919) % 41);
     let start = Instant::now();
-    let ops: Vec<OpId> = (0..N).map(|i| r.submit(Op::Timer { after: after(i) }, None)).collect();
-    let cancelled = |i: u64| i % 3 == 1;
-    for i in (0..N).filter(|i| cancelled(*i)) {
-        r.submit(Op::Cancel { target: ops[i as usize] }, None);
-        if i % 2 == 0 {
-            r.submit(Op::Cancel { target: ops[i as usize] }, None);
+    let mut submitted = Vec::with_capacity(N as usize);
+    let mut ops = Vec::with_capacity(N as usize);
+    for idx in 0..N {
+        let before_submit = Instant::now();
+        let op_id = r.submit(Op::Timer { after: after(idx) }, None);
+        let after_submit = Instant::now();
+        submitted.push((before_submit, after_submit));
+        ops.push(op_id);
+    }
+    let cancelled = |idx: u64| idx % 3 == 1;
+    for idx in (0..N).filter(|idx| cancelled(*idx)) {
+        r.submit(Op::Cancel { target: ops[idx as usize] }, None);
+        if idx % 2 == 0 {
+            r.submit(Op::Cancel { target: ops[idx as usize] }, None);
         }
     }
     let mut fired = Vec::new();
@@ -478,18 +486,19 @@ fn many_timers_fire_in_deadline_order_and_each_completes_once() {
         assert!(start.elapsed() < PATIENCE, "{} of {N} timers", r.seen.len());
         let before = r.seen.len();
         r.turn();
-        for c in &r.seen[before..] {
-            let i = c.op.0;
-            if cancelled(i) {
-                assert_eq!(c.result, IoResult::Cancelled, "timer {i}");
+        for comp in &r.seen[before..] {
+            let idx = comp.op.0;
+            if cancelled(idx) {
+                assert_eq!(comp.result, IoResult::Cancelled, "timer {idx}");
             } else {
-                assert_eq!(c.result, IoResult::Ok(0), "timer {i}");
-                assert!(start.elapsed() >= after(i), "timer {i} fired early");
-                fired.push(i);
+                assert_eq!(comp.result, IoResult::Ok(0), "timer {idx}");
+                let (before_submit, _) = submitted[idx as usize];
+                assert!(before_submit.elapsed() >= after(idx), "timer {idx} fired early");
+                fired.push(idx);
             }
         }
-        for &i in fired.iter().rev().take(2) {
-            r.submit(Op::Cancel { target: ops[i as usize] }, None);
+        for &idx in fired.iter().rev().take(2) {
+            r.submit(Op::Cancel { target: ops[idx as usize] }, None);
         }
         std::thread::sleep(Duration::from_micros(500));
     }
@@ -497,8 +506,24 @@ fn many_timers_fire_in_deadline_order_and_each_completes_once() {
     for op in &ops {
         assert_eq!(r.count(*op), 1, "{op:?} completed {} times", r.count(*op));
     }
-    let key = |i: &u64| (after(*i), *i);
-    assert!(fired.windows(2).all(|w| key(&w[0]) <= key(&w[1])), "out of order: {fired:?}");
+    // Each timer is armed inside submit between before_submit and after_submit (C9-N5), so its
+    // true deadline lies in [before_submit + after, after_submit + after]. No later-firing timer
+    // may have its upper bound strictly earlier than any earlier-firing timer's lower bound.
+    let mut max_lower: Option<(Instant, u64)> = None;
+    for &idx in &fired {
+        let (before_submit, after_submit) = submitted[idx as usize];
+        let lower = before_submit + after(idx);
+        let upper = after_submit + after(idx);
+        if let Some((prev_lower, prev_idx)) = max_lower {
+            assert!(
+                prev_lower <= upper,
+                "out of order: timer {prev_idx} (lower {prev_lower:?}) fired before timer {idx} (upper {upper:?})"
+            );
+        }
+        if max_lower.is_none_or(|(prev_lower, _)| lower > prev_lower) {
+            max_lower = Some((lower, idx));
+        }
+    }
     assert!(r.r.due_in().is_none());
 }
 

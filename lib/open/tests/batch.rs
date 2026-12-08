@@ -35,11 +35,26 @@ fn inputs() -> Vec<PathBuf> {
     ];
     let mut paths = Vec::new();
     for dir in dirs {
-        let Ok(read_dir) = std::fs::read_dir(root().join(dir)) else { continue };
+        let dir_path = root().join(dir);
+        let read_dir = match std::fs::read_dir(&dir_path) {
+            Ok(entries) => entries,
+            Err(err) if std::env::var_os("CI").is_some() => {
+                panic!(
+                    "CI is set but fixture directory {} is missing ({err}); run cargo xtask fixtures",
+                    dir_path.display()
+                );
+            }
+            Err(_) => continue,
+        };
+        let mut added = 0usize;
         for entry in read_dir.flatten() {
             if entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 paths.push(entry.path());
+                added += 1;
             }
+        }
+        if dir == "fixtures/out" && std::env::var_os("CI").is_some() {
+            assert!(added > 0, "CI is set but fixtures/out has no generated fixtures");
         }
     }
     paths.sort();
@@ -594,7 +609,11 @@ fn periodic_park_wakes_do_not_extend_patience_indefinitely() {
         stalled += 1;
     });
     assert_eq!(stalled, 1);
-    assert!(started.elapsed() < Duration::from_secs(1), "patience dragged out: {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "patience dragged out: {:?}",
+        started.elapsed()
+    );
     assert!(reactor.turns < 500, "too many progress-free turns: {}", reactor.turns);
 }
 

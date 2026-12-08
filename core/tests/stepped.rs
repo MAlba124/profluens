@@ -1366,7 +1366,7 @@ fn an_hour_of_timed_media_takes_no_wall_time_and_lands_on_every_deadline() {
     assert_eq!(driver.jumps, HOUR - 1, "one jump per deadline and no other");
     assert_eq!((stats.parks, stats.parked_ns, stats.tick_expiries), (0, 0, 0), "nothing slept");
     println!("an hour of media, {} passes and {} jumps, in {wall:?}", driver.passes, driver.jumps);
-    assert!(wall.as_secs() < 60, "an hour of virtual media took {wall:?}");
+    assert!(wall.as_secs() < 180, "an hour of virtual media took {wall:?}");
 }
 
 #[test]

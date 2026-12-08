@@ -1,3 +1,5 @@
+# Note that clippy uses the nearest clippy.toml without merging.
+# Keep lib/play/clippy.toml a superset of this file (checked by scripts/ci.sh).
 disallowed-methods = [
     # IO
     { path = "std::io::Read::read", reason = "elements ride the reactor (ctx.io()); app/test setup may #[allow] with a justification" },

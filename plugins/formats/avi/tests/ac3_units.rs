@@ -54,6 +54,10 @@ impl Element for UnitSink {
 #[test]
 fn the_fixtures_ac3_units_are_whole_syncframes() {
     if !std::path::Path::new(FIXTURE).exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI set but generated fixture {FIXTURE} is missing, run cargo xtask fixtures"
+        );
         eprintln!("skipped, no {FIXTURE}, cargo xtask fixtures makes it");
         return;
     }

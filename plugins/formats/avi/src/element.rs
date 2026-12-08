@@ -180,7 +180,14 @@ impl Reorder {
 
     /// The stamped units out on `pad` in decode order, false when the pool ran dry first. An
     /// `exact` one takes buffers past the pool, at the end.
-    fn out(&mut self, ctx: &mut Ctx, pad: SrcPad, exact: bool) -> bool {
+    fn out(
+        &mut self,
+        ctx: &mut Ctx,
+        pad: SrcPad,
+        exact: bool,
+        head: &[u8],
+        greet: &mut bool,
+    ) -> bool {
         while let Some(pts) = self.rt.peek() {
             let Some(span) = self.held.front().copied() else { break };
             let bytes = self.arena.get(span.at..span.at + span.len).unwrap_or_default();
@@ -200,6 +207,9 @@ impl Reorder {
                 },
             };
             if let Some(mut buf) = buf {
+                if std::mem::take(greet) && !head.is_empty() {
+                    AviDemux::emit_exact(ctx, (pad, None), Some(pts), BufferFlags::HEADER, head, 0);
+                }
                 buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
                 buf.memory.set_len(bytes.len());
                 buf.pts = Timestamp::from_nanos(pts);
@@ -263,8 +273,8 @@ struct Carry {
     off: usize,
 }
 
-fn reorder_of(streams: &mut [PadStream], pad: SrcPad) -> Option<&mut Reorder> {
-    streams.iter_mut().find(|ps| ps.pad == pad)?.reorder.as_mut()
+fn pad_stream_of(streams: &mut [PadStream], pad: SrcPad) -> Option<&mut PadStream> {
+    streams.iter_mut().find(|ps| ps.pad == pad)
 }
 
 fn bytes_of<'a>(
@@ -400,7 +410,7 @@ impl AviDemux {
     /// reached, `off` when the pool is dry.
     fn emit_bounded(
         ctx: &mut Ctx,
-        (pad, reorder): (SrcPad, Option<&mut Reorder>),
+        (pad, pad_stream): (SrcPad, Option<&mut PadStream>),
         pts_ns: Option<u64>,
         flags: BufferFlags,
         bytes: &[u8],
@@ -410,9 +420,30 @@ impl AviDemux {
         if rest.is_empty() {
             return bytes.len();
         }
-        if let (Some(r), Some(slot)) = (reorder, pts_ns) {
-            r.push(rest, slot, flags);
-            r.out(ctx, pad, false);
+        if let Some(ps) = pad_stream {
+            if let (Some(reorder), Some(slot)) = (ps.reorder.as_mut(), pts_ns) {
+                reorder.push(rest, slot, flags);
+                reorder.out(ctx, pad, false, &ps.head, &mut ps.greet);
+                return bytes.len();
+            }
+            let mut buf = match ctx.try_alloc_sized(rest.len()) {
+                Ok(Some(buf)) => buf,
+                Ok(None) => return off,
+                Err(e) => {
+                    let element = ctx.element();
+                    ctx.post(BusMessage::Warning {
+                        element,
+                        error: Error::element_failed(element, e),
+                    });
+                    return bytes.len();
+                }
+            };
+            if std::mem::take(&mut ps.greet) && !ps.head.is_empty() {
+                Self::emit_exact(ctx, (pad, None), pts_ns, BufferFlags::HEADER, &ps.head, 0);
+            }
+            buf.memory.as_mut_full()[..rest.len()].copy_from_slice(rest);
+            buf.memory.set_len(rest.len());
+            Self::send(ctx, pad, buf, pts_ns, flags);
             return bytes.len();
         }
         let mut buf = match ctx.try_alloc_sized(rest.len()) {
@@ -440,7 +471,7 @@ impl AviDemux {
 
     fn emit_exact(
         ctx: &mut Ctx,
-        (pad, reorder): (SrcPad, Option<&mut Reorder>),
+        (pad, pad_stream): (SrcPad, Option<&mut PadStream>),
         pts_ns: Option<u64>,
         flags: BufferFlags,
         bytes: &[u8],
@@ -450,10 +481,15 @@ impl AviDemux {
         if rest.is_empty() {
             return;
         }
-        if let (Some(r), Some(slot)) = (reorder, pts_ns) {
-            r.push(rest, slot, flags);
-            r.out(ctx, pad, true);
-            return;
+        if let Some(ps) = pad_stream {
+            if let (Some(reorder), Some(slot)) = (ps.reorder.as_mut(), pts_ns) {
+                reorder.push(rest, slot, flags);
+                reorder.out(ctx, pad, true, &ps.head, &mut ps.greet);
+                return;
+            }
+            if std::mem::take(&mut ps.greet) && !ps.head.is_empty() {
+                Self::emit_exact(ctx, (pad, None), pts_ns, BufferFlags::HEADER, &ps.head, 0);
+            }
         }
         let Some(mut buf) = ctx.alloc_exact(rest.len()) else {
             let (element, error) = (ctx.element(), ctx.exact_refused(rest.len()));
@@ -467,8 +503,8 @@ impl AviDemux {
 
     fn drain_pending(&mut self, ctx: &mut Ctx) -> bool {
         for ps in &mut self.pad_streams {
-            if let Some(r) = &mut ps.reorder
-                && !r.out(ctx, ps.pad, false)
+            if let Some(reorder) = &mut ps.reorder
+                && !reorder.out(ctx, ps.pad, false, &ps.head, &mut ps.greet)
             {
                 return false;
             }
@@ -477,7 +513,7 @@ impl AviDemux {
             return true;
         };
         let bytes = bytes_of(&self.walker, &self.framers, c.spot);
-        let to = (c.pad, reorder_of(&mut self.pad_streams, c.pad));
+        let to = (c.pad, pad_stream_of(&mut self.pad_streams, c.pad));
         c.off = Self::emit_bounded(ctx, to, c.pts_ns, c.flags, bytes, c.off);
         if c.off < bytes.len() {
             self.carry = Some(c);
@@ -505,7 +541,7 @@ impl AviDemux {
         ctx: &mut Ctx,
         unit: &Unit,
         data: &[u8],
-    ) -> Option<(SrcPad, Option<u64>, BufferFlags, bool)> {
+    ) -> Option<(SrcPad, Option<u64>, BufferFlags)> {
         let Some(idx) = streams.iter().position(|ps| ps.stream_index == unit.stream_index) else {
             let level = if *strays == 0 { Level::Warn } else { Level::Trace };
             log!(&*ctx, level, "chunk_stray", id = unit.id, bytes = data.len());
@@ -546,16 +582,10 @@ impl AviDemux {
         } else {
             BufferFlags::empty()
         };
-        let greet = std::mem::take(&mut ps.greet) || fresh;
-        Some((ps.pad, pts, flags, greet))
-    }
-
-    /// The stream's head on `pad` ahead of its first chunk of the run, stamped with it.
-    fn greet(&self, ctx: &mut Ctx, pad: SrcPad, pts_ns: Option<u64>) {
-        let Some(ps) = self.pad_streams.iter().find(|ps| ps.pad == pad) else { return };
-        if !ps.head.is_empty() {
-            Self::emit_exact(ctx, (pad, None), pts_ns, BufferFlags::HEADER, &ps.head, 0);
+        if fresh {
+            ps.greet = true;
         }
+        Some((ps.pad, pts, flags))
     }
 
     /// The configuration of `stream` sent ahead of its chunks, the head given for it, else the
@@ -602,14 +632,11 @@ impl AviDemux {
         while let Some(unit) = self.next_unit() {
             let data = bytes_of(&self.walker, &self.framers, unit.spot);
             let routed = Self::route(&mut self.pad_streams, &mut self.strays, ctx, &unit, data);
-            let Some((pad, pts, flags, fresh)) = routed else {
+            let Some((pad, pts, flags)) = routed else {
                 self.pass(unit.spot);
                 continue;
             };
-            if fresh {
-                self.greet(ctx, pad, pts);
-            }
-            let to = (pad, reorder_of(&mut self.pad_streams, pad));
+            let to = (pad, pad_stream_of(&mut self.pad_streams, pad));
             let off = Self::emit_bounded(ctx, to, pts, flags, data, 0);
             if off < data.len() {
                 self.carry = Some(Carry { pad, pts_ns: pts, flags, spot: unit.spot, off });
@@ -620,7 +647,10 @@ impl AviDemux {
                 self.key_out(ctx, Timestamp::from_nanos(pts));
             }
             // stamped units wait for the pool, no more chunks are taken in meanwhile
-            if reorder_of(&mut self.pad_streams, pad).is_some_and(|r| r.backed_up()) {
+            if pad_stream_of(&mut self.pad_streams, pad)
+                .and_then(|ps| ps.reorder.as_ref())
+                .is_some_and(Reorder::backed_up)
+            {
                 return false;
             }
         }
@@ -630,27 +660,24 @@ impl AviDemux {
     fn flush_exact(&mut self, ctx: &mut Ctx) {
         if let Some(c) = self.carry.take() {
             let bytes = bytes_of(&self.walker, &self.framers, c.spot);
-            let to = (c.pad, reorder_of(&mut self.pad_streams, c.pad));
+            let to = (c.pad, pad_stream_of(&mut self.pad_streams, c.pad));
             Self::emit_exact(ctx, to, c.pts_ns, c.flags, bytes, c.off);
             self.pass(c.spot);
         }
         while let Some(unit) = self.next_unit() {
             let data = bytes_of(&self.walker, &self.framers, unit.spot);
             let routed = Self::route(&mut self.pad_streams, &mut self.strays, ctx, &unit, data);
-            if let Some((pad, pts, flags, fresh)) = routed {
-                if fresh {
-                    self.greet(ctx, pad, pts);
-                }
-                let to = (pad, reorder_of(&mut self.pad_streams, pad));
+            if let Some((pad, pts, flags)) = routed {
+                let to = (pad, pad_stream_of(&mut self.pad_streams, pad));
                 Self::emit_exact(ctx, to, pts, flags, data, 0);
             }
             self.pass(unit.spot);
         }
         for ps in &mut self.pad_streams {
-            if let Some(r) = &mut ps.reorder {
-                r.finish();
-                r.out(ctx, ps.pad, true);
-                r.reset();
+            if let Some(reorder) = &mut ps.reorder {
+                reorder.finish();
+                reorder.out(ctx, ps.pad, true, &ps.head, &mut ps.greet);
+                reorder.reset();
             }
         }
     }
@@ -1198,9 +1225,8 @@ impl AviDemux {
     /// out twice. The other streams drop what they read again up to where they had got.
     fn relink(&mut self, ctx: &mut Ctx, pad: SrcPad, restart: Option<SeekTarget>) {
         let Some(n) = self.pad_streams.iter().position(|ps| ps.pad == pad) else { return };
-        let carried = self.carry.as_ref().filter(|c| c.pad == pad).map(|c| (c.spot, c.pts_ns));
         if let Some(target) = restart {
-            if let Some((spot, _)) = carried {
+            if let Some(spot) = self.carry.as_ref().filter(|c| c.pad == pad).map(|c| c.spot) {
                 self.carry = None;
                 self.pass(spot);
             }
@@ -1227,17 +1253,10 @@ impl AviDemux {
             }
         }
         let ps = &mut self.pad_streams[n];
-        let held = ps.reorder.as_ref().filter(|r| !r.held.is_empty());
         let at = restart.map_or(u64::MAX, |t| t.to_byte);
         log!(&*ctx, Level::Debug, "relink", stream = ps.stream_index, restart = at);
-        if restart.is_some() || (carried.is_none() && held.is_none()) {
-            ps.greet = true;
-            return;
-        }
-        // units read before the link go out first, the head goes ahead of them now
-        let next = ps.clock.map(|c| c.ns(ps.ticks));
-        let pts = held.and_then(|r| r.rt.peek()).or(carried.and_then(|c| c.1)).or(next);
-        self.greet(ctx, pad, pts);
+        // Emit stream head right ahead of the next outgoing frame with that frame's exact PTS.
+        ps.greet = true;
     }
 
     fn on_stop(&mut self, ctx: &mut Ctx) {

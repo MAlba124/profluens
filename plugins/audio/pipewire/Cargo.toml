@@ -1,0 +1,38 @@
+[package]
+name = "pf-pipewire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PipeWire audio output sink and master audio clock for profluens."
+
+[lib]
+name = "pf_pipewire"
+
+[features]
+default = ["pipewire"]
+pipewire = ["dep:pipewire"]
+
+[dependencies]
+profluens-core = { path = "../../../core" }
+profluens-audio = { path = "../../../lib/audio" }
+profluens-registry = { path = "../../../lib/registry" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.8", optional = true, features = ["v0_3_49"] }
+
+[dev-dependencies]
+profluens-core = { path = "../../../core", features = ["harness"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+too_many_lines = "deny"
+excessive_nesting = "warn"

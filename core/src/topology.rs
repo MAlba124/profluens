@@ -125,6 +125,7 @@ struct Staging {
     next: u32,
     steps: Vec<(u32, Vec<Part>)>,
     outbox: VecDeque<u32>,
+    last_splice_seq: Option<u64>,
     setups: Vec<GroupSetup>,
     flight: Option<Flight>,
     ended: Option<(u32, Result<(), Error>)>,
@@ -276,6 +277,11 @@ impl Topology {
         relock(&self.inner).flight.is_some()
     }
 
+    pub(crate) fn splice_applied(&self, control: &Control) -> bool {
+        let st = relock(&self.inner);
+        st.outbox.is_empty() && st.last_splice_seq.is_none_or(|seq| control.applied_by_all(seq))
+    }
+
     pub(crate) fn take_ended(&self, change: u32) -> Option<Result<(), Error>> {
         relock(&self.inner).ended.take_if(|(ended, _)| *ended == change).map(|(_, how)| how)
     }
@@ -396,8 +402,14 @@ impl Topology {
         while let Some(step) = st.outbox.front().copied() {
             match control.append_with(Command::Splice { step }, &[]) {
                 Err(CommandError::Full) => return,
-                Ok(_) | Err(_) => st.outbox.pop_front(),
-            };
+                Ok(seq) => {
+                    st.last_splice_seq = Some(seq);
+                    st.outbox.pop_front();
+                }
+                Err(_) => {
+                    st.outbox.pop_front();
+                }
+            }
         }
     }
 

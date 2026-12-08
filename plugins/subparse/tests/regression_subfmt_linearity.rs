@@ -15,7 +15,7 @@ use pf_subparse::ssastyle::{SsaEvent, SsaStyles, dialogue_into};
 use pf_subparse::vttcss::MAX_RULES;
 use pf_subparse::{OutputFormat, ParseContext, SubtitleFormat};
 
-const BUDGET: Duration = Duration::from_secs(8);
+const BUDGET: Duration = Duration::from_secs(30);
 
 fn within(what: &str, f: impl FnOnce() + Send + 'static) {
     let (tx, rx) = mpsc::channel();

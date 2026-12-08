@@ -32,6 +32,8 @@ required-features = ["harness"]
 # workspace's own crates, outside semver, may change in any release. Unlike the scheduler it hands
 # events straight to the element, keeps its own BYTES format id, and eos() reports src pad 0 only.
 harness = []
+# `memory::with_heap_refused`, a heap out of memory for tests. Outside semver like `harness`.
+test-hooks = []
 
 [dependencies]
 stein-arena = { workspace = true }

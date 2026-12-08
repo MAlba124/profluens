@@ -18,10 +18,14 @@
 #include "libavutil/log.h"
 #include "libavutil/mastering_display_metadata.h"
 #include "libavutil/mem.h"
+#include "libavutil/motion_vector.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
+#include "libavutil/video_enc_params.h"
 
 #include "pf_libav.h"
+
+_Static_assert(sizeof(pf_lav_mv) == 20, "pf_lav_mv layout");
 
 _Static_assert(sizeof(pf_lav_frame) == 264, "pf_lav_frame layout");
 _Static_assert(offsetof(pf_lav_frame, in_slot) == 136, "pf_lav_frame.in_slot");
@@ -438,6 +442,8 @@ int pf_lav_receive(pf_lav_dec *d, pf_lav_frame *f)
         f->flags |= PF_LAV_FRAME_CORRUPT;
     if (src->flags & AV_FRAME_FLAG_KEY)
         f->flags |= PF_LAV_FRAME_KEY;
+    if (src->pict_type == AV_PICTURE_TYPE_I)
+        f->flags |= PF_LAV_FRAME_INTRA;
 
     if (d->ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
         f->in_slot = src->buf[0] && d->slots.acquire && av_buffer_get_opaque(src->buf[0]) == d->slots.opaque;
@@ -524,6 +530,182 @@ void pf_lav_skip_nonref(pf_lav_dec *d, int on)
 {
     d->ctx->skip_frame = on ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
 }
+
+void pf_lav_set_export_mvs(pf_lav_dec *dec, int enabled)
+{
+    if (!dec || !dec->ctx)
+        return;
+    if (enabled) {
+        dec->ctx->flags2 |= AV_CODEC_FLAG2_EXPORT_MVS;
+        dec->ctx->export_side_data |= AV_CODEC_EXPORT_DATA_MVS;
+    } else {
+        dec->ctx->flags2 &= ~AV_CODEC_FLAG2_EXPORT_MVS;
+        dec->ctx->export_side_data &= ~AV_CODEC_EXPORT_DATA_MVS;
+    }
+}
+
+void pf_lav_set_export_enc_params(pf_lav_dec *dec, int enabled)
+{
+    if (!dec || !dec->ctx)
+        return;
+    if (enabled) {
+        dec->ctx->export_side_data |= AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
+    } else {
+        dec->ctx->export_side_data &= ~AV_CODEC_EXPORT_DATA_VIDEO_ENC_PARAMS;
+    }
+}
+
+size_t pf_lav_frame_mv_count(const void *handle)
+{
+    if (!handle)
+        return 0;
+    const AVFrame *frame = handle;
+    const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_MOTION_VECTORS);
+    if (!side || side->size < sizeof(AVMotionVector))
+        return 0;
+    return side->size / sizeof(AVMotionVector);
+}
+
+size_t pf_lav_frame_mvs(const void *handle, pf_lav_mv *out, size_t cap)
+{
+    if (!handle || !out || cap == 0)
+        return 0;
+    const AVFrame *frame = handle;
+    const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_MOTION_VECTORS);
+    if (!side || side->size < sizeof(AVMotionVector))
+        return 0;
+    size_t count = side->size / sizeof(AVMotionVector);
+    if (count > cap)
+        count = cap;
+    const AVMotionVector *src = (const AVMotionVector *)side->data;
+    for (size_t idx = 0; idx < count; idx++) {
+        out[idx].source = src[idx].source;
+        out[idx].motion_x = src[idx].motion_x;
+        out[idx].motion_y = src[idx].motion_y;
+        out[idx].dst_x = src[idx].dst_x;
+        out[idx].dst_y = src[idx].dst_y;
+        out[idx].motion_scale = src[idx].motion_scale;
+        out[idx].width = src[idx].w;
+        out[idx].height = src[idx].h;
+    }
+    return count;
+}
+
+static size_t valid_enc_params_blocks(const AVFrameSideData *side, const AVVideoEncParams **out_params)
+{
+    if (!side || side->size < sizeof(AVVideoEncParams))
+        return 0;
+    const AVVideoEncParams *params = (const AVVideoEncParams *)side->data;
+    if (params->type == AV_VIDEO_ENC_PARAMS_NONE || params->nb_blocks == 0)
+        return 0;
+    if (params->block_size < sizeof(AVVideoBlockParams) || params->blocks_offset > side->size)
+        return 0;
+    size_t avail = (side->size - params->blocks_offset) / params->block_size;
+    size_t count = (size_t)params->nb_blocks;
+    if (count > avail)
+        count = avail;
+    *out_params = params;
+    return count;
+}
+
+static int32_t qp_max_for_type(enum AVVideoEncParamsType type)
+{
+    switch (type) {
+    case AV_VIDEO_ENC_PARAMS_H264:
+        return 51;
+    case AV_VIDEO_ENC_PARAMS_MPEG2:
+        return 112;
+    case AV_VIDEO_ENC_PARAMS_VP9:
+    default:
+        return 255;
+    }
+}
+
+size_t pf_lav_frame_mb_qp_count(const void *handle)
+{
+    if (!handle)
+        return 0;
+    const AVFrame *frame = handle;
+    const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_VIDEO_ENC_PARAMS);
+    const AVVideoEncParams *params = NULL;
+    return valid_enc_params_blocks(side, &params);
+}
+
+static size_t extract_enc_params_qps(const AVFrameSideData *side, uint8_t *out, size_t cap)
+{
+    const AVVideoEncParams *params = NULL;
+    size_t count = valid_enc_params_blocks(side, &params);
+    if (count == 0)
+        return 0;
+    if (count > cap)
+        count = cap;
+    int32_t max_qp = qp_max_for_type(params->type);
+    for (size_t idx = 0; idx < count; idx++) {
+        const AVVideoBlockParams *block = av_video_enc_params_block((AVVideoEncParams *)params, (unsigned int)idx);
+        int32_t qp = params->qp + block->delta_qp;
+        if (qp < 0)
+            qp = 0;
+        if (qp > max_qp)
+            qp = max_qp;
+        out[idx] = (uint8_t)qp;
+    }
+    return count;
+}
+
+size_t pf_lav_frame_mb_qps(const void *handle, uint8_t *out, size_t cap)
+{
+    if (!handle || !out || cap == 0)
+        return 0;
+    const AVFrame *frame = handle;
+    const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_VIDEO_ENC_PARAMS);
+    return extract_enc_params_qps(side, out, cap);
+}
+
+/* Test-only helper (declared only in cfg(test) Rust tests, stripped from production links). */
+size_t pf_lav_eval_enc_params_qps(int enc_type, int32_t qp, int32_t delta_qp, uint32_t nb_blocks,
+                                  size_t blocks_offset, size_t block_size, size_t side_size,
+                                  uint8_t *out, size_t cap)
+{
+    if (!out || cap == 0)
+        return 0;
+    union {
+        AVVideoEncParams header;
+        AVVideoBlockParams block;
+        uint8_t bytes[512];
+    } storage;
+    memset(&storage, 0, sizeof(storage));
+    if (side_size > sizeof(storage.bytes))
+        side_size = sizeof(storage.bytes);
+    AVVideoEncParams *params = &storage.header;
+    if (enc_type == 1)
+        params->type = AV_VIDEO_ENC_PARAMS_H264;
+    else if (enc_type == 2)
+        params->type = AV_VIDEO_ENC_PARAMS_MPEG2;
+    else if (enc_type == 3)
+        params->type = AV_VIDEO_ENC_PARAMS_VP9;
+    else
+        params->type = AV_VIDEO_ENC_PARAMS_NONE;
+    params->qp = qp;
+    params->nb_blocks = nb_blocks;
+    params->blocks_offset = blocks_offset == 0 ? sizeof(AVVideoEncParams) : blocks_offset;
+    params->block_size = block_size == 0 ? sizeof(AVVideoBlockParams) : block_size;
+    if (params->blocks_offset <= sizeof(storage.bytes) && params->block_size >= sizeof(AVVideoBlockParams)) {
+        size_t slots = (sizeof(storage.bytes) - params->blocks_offset) / params->block_size;
+        AVVideoBlockParams block;
+        memset(&block, 0, sizeof(block));
+        block.delta_qp = delta_qp;
+        for (size_t idx = 0; idx < slots; idx++) {
+            memcpy(storage.bytes + params->blocks_offset + idx * params->block_size, &block,
+                   sizeof(block));
+        }
+    }
+    AVFrameSideData side = { 0 };
+    side.data = storage.bytes;
+    side.size = side_size;
+    return extract_enc_params_qps(&side, out, cap);
+}
+
+size_t pf_lav_mv_size(void) { return sizeof(pf_lav_mv); }
 
 int pf_lav_delay(const pf_lav_dec *d)
 {

@@ -1,0 +1,47 @@
+[package]
+name = "pf-play"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "pf_play"
+
+[lints]
+workspace = true
+
+[features]
+default = ["video", "pipewire"]
+video = ["dep:pf-vaapi", "dep:pf-av1"]
+pipewire = ["dep:pf-pipewire"]
+
+[dependencies]
+profluens-core = { path = "../../core" }
+profluens-audio = { path = "../audio" }
+profluens-elements = { path = "../elements" }
+profluens-video = { path = "../video" }
+pf-open = { path = "../open", features = ["pipeline"] }
+pf-hdr = { path = "../../plugins/video/hdr" }
+pf-nal = { path = "../nal" }
+pf-reactor = { path = "../reactor" }
+pf-libav = { path = "../../plugins/libav" }
+pf-opus = { path = "../../plugins/audio/opus" }
+pf-libflac = { path = "../../plugins/audio/libflac" }
+pf-subparse = { path = "../../plugins/subparse" }
+pf-vaapi = { path = "../../plugins/hw/vaapi", optional = true }
+pf-av1 = { path = "../../plugins/video/av1", optional = true }
+pf-pipewire = { path = "../../plugins/audio/pipewire", optional = true }
+
+[dev-dependencies]
+profluens-core = { path = "../../core", features = ["harness"] }
+pf-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
+profluens-registry = { path = "../registry" }
+pf-avi = { path = "../../plugins/formats/avi" }
+pf-bare = { path = "../../plugins/formats/bare" }
+pf-flv = { path = "../../plugins/formats/flv" }
+pf-mkv = { path = "../../plugins/formats/mkv" }
+pf-mp4 = { path = "../../plugins/formats/mp4" }
+pf-ogg = { path = "../../plugins/formats/ogg" }
+pf-ps = { path = "../../plugins/formats/ps" }
+pf-tsdemux = { path = "../../plugins/formats/tsdemux" }

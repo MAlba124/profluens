@@ -76,6 +76,8 @@ fn run() -> Result<(), BuildError> {
     let target = env("TARGET")?;
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=shim");
+    println!("cargo:rerun-if-changed=shim/pf_libav.c");
+    println!("cargo:rerun-if-changed=shim/pf_libav.h");
     println!("cargo:rerun-if-changed=config/{target}");
     println!("cargo:rerun-if-changed=ffmpeg");
     println!("cargo:rerun-if-env-changed=NASM");
@@ -142,9 +144,17 @@ fn run() -> Result<(), BuildError> {
 
     let compiler = b.try_get_compiler().map_err(BuildError::Cc)?;
     let mut jobs: Vec<Job> = c.iter().map(|s| Job { src: ffmpeg.join(s), asm: false }).collect();
-    jobs.push(Job { src: root.join("shim/pf_libav.c"), asm: false });
     jobs.extend(asm.iter().map(|s| Job { src: ffmpeg.join(s), asm: true }));
     let objects = run_jobs(&jobs, &compiler, &config, &ffmpeg, &out, &field("x86asmflags"))?;
+
+    // Compile the C shim in its own cc::Build before avcodec so FFmpeg objects stay
+    // feature-independent and static link order resolves shim -> avcodec (D5-N3).
+    let mut shim = b;
+    shim.file(root.join("shim/pf_libav.c"))
+        .flag_if_supported("-ffunction-sections")
+        .try_compile("pf_libav_shim")
+        .map_err(BuildError::Cc)?;
+
     let mut archive = cc::Build::new();
     for o in &objects {
         archive.object(o);

@@ -141,6 +141,7 @@ enum Undo {
     Restore(LinkId, Edge),
     Forget(ElementId),
     Auto(ElementId, LinkId),
+    Relinked(ElementId),
 }
 
 struct Pending {
@@ -566,6 +567,8 @@ impl Serves {
     pub const FILE: Serves = Serves { by: Addressed::Byte, remote: false };
 }
 
+type DriverHook = Box<dyn FnMut(&mut Pipeline) + Send>;
+
 /// Owns the topology, the clock and the lifecycle of a run.
 pub struct Pipeline {
     slots: Slots,
@@ -621,6 +624,9 @@ pub struct Pipeline {
     live_run: Option<LiveRun>,
     solver: Option<Box<Solver>>,
     resolved: Vec<Resolved>,
+    change_hook: Option<Box<dyn FnMut(u32, bool) + Send>>,
+    pending_change_hooks: Vec<(u32, bool)>,
+    driver_hook: Option<DriverHook>,
 }
 
 impl Pipeline {
@@ -704,6 +710,9 @@ impl Pipeline {
             pool_cap: u64::MAX,
             backstop: GROUP_PARK_BACKSTOP,
             stall_look: None,
+            change_hook: None,
+            pending_change_hooks: Vec::new(),
+            driver_hook: None,
         };
         p.control.set_view(p.view.reader());
         p
@@ -722,6 +731,19 @@ impl Pipeline {
 
     pub fn set_reactor_factory(&mut self, factory: ReactorFactory) {
         self.reactor_factory = Some(factory);
+    }
+
+    /// Installs a hook called on the run thread whenever a committed topology change settles.
+    /// The boolean is true when the change succeeded and false when it was rolled back.
+    #[allow(clippy::disallowed_methods)]
+    pub fn set_change_hook(&mut self, hook: impl FnMut(u32, bool) + Send + 'static) {
+        self.change_hook = Some(Box::new(hook));
+    }
+
+    /// Installs a hook invoked on the run thread whenever the driver wakes.
+    #[allow(clippy::disallowed_methods)]
+    pub fn set_driver_hook(&mut self, hook: impl FnMut(&mut Pipeline) + Send + 'static) {
+        self.driver_hook = Some(Box::new(hook));
     }
 
     fn need_reactor(&self, ids: &[ElementId]) -> Result<(), Error> {
@@ -813,6 +835,11 @@ impl Pipeline {
     /// Start the next run paused, prerolled and holding until [`Control::resume`].
     pub fn start_paused(&mut self, on: bool) {
         self.initial_paused = on;
+    }
+
+    /// Whether the next run is configured to start paused.
+    pub fn is_initial_paused(&self) -> bool {
+        self.initial_paused
     }
 
     /// The control block that stops, pauses, seeks and changes the pipeline from any thread.
@@ -1762,10 +1789,13 @@ impl Pipeline {
 
     /// A link of `el` changed. The restarts of an index it published follow what is linked, so
     /// planning on it waits until the element saw the change, see [`Ctx::link_seen`].
-    fn relinked(&self, el: ElementId) {
+    fn relinked(&mut self, el: ElementId) {
         let counters = &self.rows[self.ix(el)].counters;
-        if counters.index.get().is_some() {
-            counters.set_relinked(true);
+        if counters.index.get().is_some()
+            && !counters.set_relinked(true)
+            && let Some(run) = &mut self.live_run
+        {
+            run.journal.push(Undo::Relinked(el));
         }
     }
 
@@ -2161,6 +2191,12 @@ impl Pipeline {
             while let Some(edit) = control.topology.take_edit() {
                 edit(Ok(self));
             }
+            if let Some(mut hook) = self.driver_hook.take() {
+                hook(self);
+                if self.driver_hook.is_none() {
+                    self.driver_hook = Some(hook);
+                }
+            }
             control.topology.advance(&control, &self.bus_sender);
             // Pools of elements a committed change removed go back as soon as their group is out.
             self.settle();
@@ -2170,7 +2206,8 @@ impl Pipeline {
                 control.abort();
             }
             // A backstop, the groups signal the steps a change waits on.
-            let flight = control.topology.in_flight().then_some(Duration::from_millis(20));
+            let flight = (control.topology.in_flight() || !self.pending_change_hooks.is_empty())
+                .then_some(Duration::from_millis(20));
             let within = flight.into_iter().chain(watch.every()).min();
             timed_out = control.topology.driver.park(seen, within, None) == Wake::Timeout;
         }
@@ -3113,7 +3150,23 @@ impl Pipeline {
     /// Bring the books up to date with how the last change ended and the groups that left.
     pub fn settle(&mut self) {
         self.settle_change();
+        self.flush_pending_hooks();
         self.reap(false);
+    }
+
+    fn flush_pending_hooks(&mut self) {
+        if self.pending_change_hooks.is_empty() {
+            return;
+        }
+        if !self.control.topology.splice_applied(&self.control) {
+            return;
+        }
+        let ready = std::mem::take(&mut self.pending_change_hooks);
+        if let Some(hook) = self.change_hook.as_mut() {
+            for (change, ok) in ready {
+                hook(change, ok);
+            }
+        }
     }
 
     fn settle_change(&mut self) {
@@ -3170,6 +3223,13 @@ impl Pipeline {
                 None => pool.retire(),
             }
         }
+        if how.is_ok() {
+            if self.change_hook.is_some() {
+                self.pending_change_hooks.push((change, true));
+            }
+        } else if let Some(hook) = self.change_hook.as_mut() {
+            hook(change, false);
+        }
     }
 
     fn reap(&mut self, all: bool) {
@@ -3201,9 +3261,15 @@ impl Pipeline {
                         t.auto = false;
                     }
                 }
+                Undo::Relinked(el) => {
+                    if let Some(row) = self.row_of(el) {
+                        row.counters.set_relinked(false);
+                    }
+                }
             }
         }
         self.publish();
+        self.control.retry_held();
     }
 
     // Once per change, off the media path.
@@ -3851,3 +3917,103 @@ struct LogGate {
 }
 
 const DRAINS_WAITING: usize = 64;
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::unwrap_used)]
+mod change_hook_tests {
+    use super::*;
+    use crate::clock::MockClock;
+    use crate::station::Station;
+    use crate::topology::{Flight, Joining, Part};
+    use std::sync::Mutex;
+
+    #[test]
+    fn change_hook_waits_for_applied_by_all_before_firing() {
+        let mut pipeline = Pipeline::new();
+        let clock: Arc<dyn Clock> = Arc::new(MockClock::new());
+        let stations = vec![Arc::new(Station::new()), Arc::new(Station::new())];
+        let (cursors, _) =
+            pipeline.control.begin_run(Arc::clone(&clock), stations, &[false, true], false);
+
+        let change_id = pipeline.control.topology.number();
+        let splice_id = pipeline.control.topology.number();
+        let flight = Flight {
+            change: change_id,
+            attach: None,
+            splice: splice_id,
+            groups: 0,
+            cursors: Vec::new(),
+            joining: Joining::new(),
+            wait: Vec::new(),
+            rollback: Vec::new(),
+        };
+        let steps = vec![(splice_id, vec![Part::new(ElementId(0), 0)])];
+        pipeline.control.topology.stage(flight, steps, Vec::new(), &[0]);
+        pipeline.control.topology.advance(&pipeline.control, &pipeline.bus_sender);
+
+        // Attach a real LiveRun + Pending flight so pipeline.settle() drives the actual
+        // settle_change() success path (queueing into pending_change_hooks instead of firing
+        // immediately) (PL-P6).
+        let (drains, _drain_rx) = spsc(DRAINS_WAITING);
+        let factory: ReactorFactory = Arc::new(|| Ok(Box::<NoBackend>::default() as _));
+        pipeline.live_run = Some(LiveRun {
+            clock,
+            wall: None,
+            groups: Vec::new(),
+            factory,
+            own: Vec::new(),
+            parting: Vec::new(),
+            latency: Vec::new(),
+            pads: Vec::new(),
+            journal: Vec::new(),
+            leaving: Vec::new(),
+            flight: Some(Pending {
+                change: change_id,
+                journal: Vec::new(),
+                groups: Vec::new(),
+                leaving: Vec::new(),
+                latency: Vec::new(),
+                pads: Vec::new(),
+                leaky: Vec::new(),
+                levels: Vec::new(),
+            }),
+            spawned: 0,
+            gate: None,
+            drains,
+        });
+
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let fired_clone = Arc::clone(&fired);
+        pipeline.set_change_hook(move |change, ok| {
+            fired_clone.lock().unwrap().push((change, ok));
+        });
+
+        // Neither group cursor has applied the splice command yet, so settle_change() must queue
+        // the success hook instead of firing it immediately.
+        pipeline.settle();
+        assert!(
+            fired.lock().unwrap().is_empty(),
+            "PL-P6 regression: change hook fired before any group applied the splice"
+        );
+        assert!(
+            pipeline.live_run.as_ref().unwrap().flight.is_none(),
+            "expected settle_change() to consume the ended flight"
+        );
+
+        let head = pipeline.control.log.head();
+        assert!(head > 0, "expected splice command posted to command log");
+
+        // Advancing only cursor 0 is not enough because cursor 1 still has not applied it.
+        pipeline.control.log.advance(&cursors[0], head);
+        pipeline.settle();
+        assert!(
+            fired.lock().unwrap().is_empty(),
+            "PL-P6 regression: change hook fired before all groups applied the splice"
+        );
+
+        // Once every group cursor has applied the splice seq, the hook fires cleanly.
+        pipeline.control.log.advance(&cursors[1], head);
+        pipeline.settle();
+        assert_eq!(*fired.lock().unwrap(), vec![(change_id, true)]);
+    }
+}

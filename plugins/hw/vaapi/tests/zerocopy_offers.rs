@@ -164,7 +164,15 @@ const FIXTURE: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/out/mkv_h264_aac.mkv");
 
 fn annexb_aus() -> Option<Vec<Vec<u8>>> {
-    let data = std::fs::read(Path::new(FIXTURE)).ok()?;
+    let data = match std::fs::read(Path::new(FIXTURE)) {
+        Ok(bytes) => bytes,
+        Err(err) if std::env::var_os("CI").is_some() => {
+            panic!(
+                "CI is set but generated fixture {FIXTURE} is missing ({err}); run cargo xtask fixtures"
+            );
+        }
+        Err(_) => return None,
+    };
     let mut reader = MatroskaReader::new();
     reader.push(&data).ok()?;
     let track = reader.tracks().iter().find(|t| t.codec_id == "V_MPEG4/ISO/AVC")?.clone();

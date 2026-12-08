@@ -1,0 +1,1035 @@
+//! Gapless playback primitives for timestamp rebasing (`BranchStamper`), EOS coordination
+//! (`GaplessAnchor`), and audible item timeline tracking (`GaplessTimeline`).
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use pf_open::TrackKind;
+use profluens_audio::format::{AudioFormat, negotiated_audio_format};
+use profluens_audio::trim::{position_at, time_at};
+use profluens_core::batch::Inputs;
+use profluens_core::command::Control;
+use profluens_core::ctx::Ctx;
+use profluens_core::element::{
+    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
+};
+use profluens_core::error::Error;
+use profluens_core::event::Event;
+use profluens_core::format::OfferDesc;
+use profluens_core::id::{ElementId, SinkPad, SrcPad};
+use profluens_core::time::Timestamp;
+
+use crate::tracks::TrackInfo;
+
+pub const BRANCH_AUDIO: u8 = 1 << 0;
+pub const BRANCH_VIDEO: u8 = 1 << 1;
+pub const BRANCH_TEXT: u8 = 1 << 2;
+
+const MAX_TIMELINE_SEGMENTS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ItemId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampKind {
+    Audio,
+    Video,
+    Text,
+}
+
+impl StampKind {
+    pub const fn mask(self) -> u8 {
+        match self {
+            StampKind::Audio => BRANCH_AUDIO,
+            StampKind::Video => BRANCH_VIDEO,
+            StampKind::Text => BRANCH_TEXT,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AnchorState {
+    Playing = 0,
+    Ended = 1,
+    Held = 2,
+    Released = 3,
+}
+
+impl AnchorState {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Ended,
+            2 => Self::Held,
+            3 => Self::Released,
+            _ => Self::Playing,
+        }
+    }
+}
+
+/// Lock-free atomic flag polled on the pipeline run thread when an active item's media
+/// branches reach EOS with a queued successor ready to splice.
+pub struct SpliceSignal {
+    requested: AtomicBool,
+    flush_gen: AtomicU64,
+    control: Option<Arc<Control>>,
+}
+
+impl SpliceSignal {
+    #[allow(clippy::disallowed_methods)]
+    pub fn new(control: Arc<Control>) -> Arc<Self> {
+        Arc::new(Self {
+            requested: AtomicBool::new(false),
+            flush_gen: AtomicU64::new(0),
+            control: Some(control),
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::disallowed_methods)]
+    pub fn headless() -> Arc<Self> {
+        Arc::new(Self {
+            requested: AtomicBool::new(false),
+            flush_gen: AtomicU64::new(0),
+            control: None,
+        })
+    }
+
+    pub fn request(&self, flush_gen: u64) {
+        self.flush_gen.store(flush_gen, Ordering::Release);
+        self.requested.store(true, Ordering::Release);
+        if let Some(ctrl) = &self.control {
+            ctrl.wake_driver();
+        }
+    }
+
+    pub fn take(&self) -> Option<u64> {
+        if self.requested.swap(false, Ordering::AcqRel) {
+            Some(self.flush_gen.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+}
+
+/// Coordinates EOS, shared item base latching, and exact end-PTS handoff across all active
+/// branches of a single playing item.
+pub struct GaplessAnchor {
+    active_mask: AtomicU8,
+    ended_mask: AtomicU8,
+    state: AtomicU8,
+    audio_end_ns: AtomicU64,
+    video_end_ns: AtomicU64,
+    latched_base_ns: AtomicU64,
+    rebase_on_next_flush: AtomicBool,
+    flush_gen: AtomicU64,
+    retired_flush_gen: AtomicU64,
+    has_next: AtomicBool,
+    retired: AtomicBool,
+    signal: OnceLock<Arc<SpliceSignal>>,
+}
+
+impl GaplessAnchor {
+    // Cold setup, once per media item.
+    #[allow(clippy::disallowed_methods)]
+    pub fn new(active_mask: u8, has_next: bool) -> Arc<Self> {
+        Self::with_initial_base(active_mask, has_next, Timestamp::NONE)
+    }
+
+    // Cold setup, once per media item.
+    #[allow(clippy::disallowed_methods)]
+    pub fn with_initial_base(
+        active_mask: u8,
+        has_next: bool,
+        initial_base: Timestamp,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            active_mask: AtomicU8::new(active_mask),
+            ended_mask: AtomicU8::new(0),
+            state: AtomicU8::new(AnchorState::Playing as u8),
+            audio_end_ns: AtomicU64::new(0),
+            video_end_ns: AtomicU64::new(0),
+            latched_base_ns: AtomicU64::new(initial_base.0),
+            rebase_on_next_flush: AtomicBool::new(false),
+            flush_gen: AtomicU64::new(0),
+            retired_flush_gen: AtomicU64::new(0),
+            has_next: AtomicBool::new(has_next),
+            retired: AtomicBool::new(false),
+            signal: OnceLock::new(),
+        })
+    }
+
+    pub fn set_active_mask(&self, mask: u8) {
+        self.active_mask.store(mask, Ordering::Release);
+    }
+
+    pub fn active_mask(&self) -> u8 {
+        self.active_mask.load(Ordering::Acquire)
+    }
+
+    pub fn state(&self) -> AnchorState {
+        AnchorState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    pub fn is_ended(&self) -> bool {
+        matches!(self.state(), AnchorState::Ended | AnchorState::Released)
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    pub fn flush_gen(&self) -> u64 {
+        self.flush_gen.load(Ordering::Acquire)
+    }
+
+    pub fn set_signal(&self, signal: Arc<SpliceSignal>) {
+        let _ = self.signal.set(signal);
+    }
+
+    /// Retires this anchor once a successor splice is committed or playback stops.
+    /// Retired anchors ignore subsequent flushes and never re-hold EOS.
+    pub fn retire(&self) {
+        let gen_at_retire = self.flush_gen.load(Ordering::SeqCst);
+        self.retired_flush_gen.store(gen_at_retire, Ordering::SeqCst);
+        self.retired.store(true, Ordering::SeqCst);
+        self.has_next.store(false, Ordering::SeqCst);
+    }
+
+    /// Reverses retirement when a committed splice fails at start and core rolls back (R3-3, R4-6,
+    /// A5-N5). If a flush happened while retired, restores `Playing` with cleared `ended_mask`;
+    /// otherwise keeps `ended_mask` and marks `Ended` so `queue_next_file` returns `TooLate`.
+    pub fn revive(&self) {
+        let retired_gen = self.retired_flush_gen.load(Ordering::SeqCst);
+        let flush_moved = self.flush_gen.load(Ordering::SeqCst) != retired_gen;
+        self.has_next.store(false, Ordering::SeqCst);
+        if flush_moved {
+            self.ended_mask.store(0, Ordering::SeqCst);
+            self.state.store(AnchorState::Playing as u8, Ordering::Release);
+        } else {
+            self.state.store(AnchorState::Ended as u8, Ordering::Release);
+        }
+        self.retired.store(false, Ordering::SeqCst);
+    }
+
+    /// Marks `has_next` unconditionally on a live anchor when restoring a cancelled splice (R3-6).
+    pub fn force_has_next(&self) -> bool {
+        if self.retired.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.has_next.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn clear_has_next(&self) {
+        self.has_next.store(false, Ordering::SeqCst);
+    }
+
+    /// Updates the per-kind end timestamp. Text cues are excluded from gapless media boundaries.
+    pub fn advance_end(&self, kind: StampKind, pts: Timestamp) {
+        let Some(nanos) = pts.nanos() else {
+            return;
+        };
+        match kind {
+            StampKind::Audio => {
+                self.audio_end_ns.fetch_max(nanos, Ordering::AcqRel);
+            }
+            StampKind::Video => {
+                self.video_end_ns.fetch_max(nanos, Ordering::AcqRel);
+            }
+            StampKind::Text => {}
+        }
+    }
+
+    /// Returns the gapless boundary end PTS. When audio is active, audio masters the boundary so
+    /// a slightly longer video or subtitle track never introduces an audible gap.
+    pub fn end_pts(&self) -> Timestamp {
+        let mask = self.active_mask();
+        if (mask & BRANCH_AUDIO) != 0 {
+            Timestamp::from_nanos(self.audio_end_ns.load(Ordering::Acquire))
+        } else {
+            Timestamp::from_nanos(self.video_end_ns.load(Ordering::Acquire))
+        }
+    }
+
+    /// Latches the shared item base once across all branches via compare-exchange so audio, video,
+    /// and text stampers for the same item always observe the exact same base.
+    pub fn latch_base(&self, prev: Option<&GaplessAnchor>) -> (Timestamp, bool) {
+        let existing = self.latched_base_ns.load(Ordering::Acquire);
+        if existing != Timestamp::NONE.0 {
+            return (Timestamp::from_nanos(existing), false);
+        }
+        let computed = prev.map_or(0, |anchor| anchor.end_pts().nanos().unwrap_or(0));
+        match self.latched_base_ns.compare_exchange(
+            Timestamp::NONE.0,
+            computed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => (Timestamp::from_nanos(computed), true),
+            Err(winner) => (Timestamp::from_nanos(winner), false),
+        }
+    }
+
+    /// Resets the shared item base and per-kind end trackers to zero when a seek rebases item N>1.
+    pub fn reset_base_to_zero(&self) {
+        self.latched_base_ns.store(0, Ordering::Release);
+        self.audio_end_ns.store(0, Ordering::Release);
+        self.video_end_ns.store(0, Ordering::Release);
+    }
+
+    /// Clears only the latched base to zero without wiping freshly stamped end trackers.
+    pub fn clear_latched_base(&self) {
+        self.latched_base_ns.store(0, Ordering::Release);
+    }
+
+    /// Arms or disarms an atomic rebase-to-zero on the next `FlushStart`.
+    pub fn arm_rebase_on_flush(&self, arm: bool) {
+        self.rebase_on_next_flush.store(arm, Ordering::Release);
+    }
+
+    pub fn is_rebase_armed(&self) -> bool {
+        self.rebase_on_next_flush.load(Ordering::Acquire)
+    }
+
+    /// Atomically marks `has_next` using SeqCst Dekker ordering with `mark_branch_eos`.
+    /// Rejects only when an active audio or video branch already saw EOS or the anchor ended.
+    pub fn try_mark_has_next(&self) -> bool {
+        if self.retired.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.has_next.store(true, Ordering::SeqCst);
+        let active = self.active_mask();
+        let media = active & (BRANCH_AUDIO | BRANCH_VIDEO);
+        let watch = if media != 0 { media } else { active };
+        if self.is_ended()
+            || self.retired.load(Ordering::SeqCst)
+            || (self.ended_mask.load(Ordering::SeqCst) & watch) != 0
+        {
+            self.has_next.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    pub fn mark_branch_eos(&self, kind: StampKind) {
+        if self.retired.load(Ordering::SeqCst) {
+            return;
+        }
+        let prev = self.ended_mask.fetch_or(kind.mask(), Ordering::SeqCst);
+        let now = prev | kind.mask();
+        let active = self.active_mask();
+        let required = active & (BRANCH_AUDIO | BRANCH_VIDEO);
+        let target = if required != 0 { required } else { active };
+        if target == 0 || (now & target) != target {
+            return;
+        }
+        if !self.retired.load(Ordering::SeqCst) && self.has_next.load(Ordering::SeqCst) {
+            if self
+                .state
+                .compare_exchange(
+                    AnchorState::Playing as u8,
+                    AnchorState::Held as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let flush_gen = self.flush_gen.load(Ordering::Acquire);
+                if let Some(signal) = self.signal.get() {
+                    signal.request(flush_gen);
+                }
+            }
+        } else {
+            let _ = self.state.compare_exchange(
+                AnchorState::Playing as u8,
+                AnchorState::Ended as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    pub fn should_hold_eos(&self) -> bool {
+        match self.state() {
+            AnchorState::Held => true,
+            AnchorState::Playing => {
+                !self.retired.load(Ordering::Acquire) && self.has_next.load(Ordering::Acquire)
+            }
+            AnchorState::Ended | AnchorState::Released => false,
+        }
+    }
+
+    pub fn release_hold(&self) {
+        self.state.store(AnchorState::Released as u8, Ordering::Release);
+    }
+
+    pub fn reset_for_flush(&self, kind: StampKind) {
+        if self.retired.load(Ordering::SeqCst) {
+            self.flush_gen.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        if self.rebase_on_next_flush.swap(false, Ordering::AcqRel) {
+            self.reset_base_to_zero();
+        } else {
+            match kind {
+                StampKind::Audio => self.audio_end_ns.store(0, Ordering::Release),
+                StampKind::Video => self.video_end_ns.store(0, Ordering::Release),
+                StampKind::Text => {}
+            }
+        }
+        self.flush_gen.fetch_add(1, Ordering::SeqCst);
+        self.ended_mask.store(0, Ordering::SeqCst);
+        self.state.store(AnchorState::Playing as u8, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TimelineSegment {
+    pub item_id: ItemId,
+    pub base_pts: Timestamp,
+    pub duration: Option<Timestamp>,
+    pub tracks: Vec<TrackInfo>,
+    pub elements: Vec<ElementId>,
+}
+
+/// Shared timeline mapping monotonic pipeline timestamps back to individual gapless items.
+pub struct GaplessTimeline {
+    segments: Mutex<Vec<TimelineSegment>>,
+}
+
+impl GaplessTimeline {
+    // Cold constructor, once per player.
+    #[allow(clippy::disallowed_methods)]
+    pub fn new(first: TimelineSegment) -> Arc<Self> {
+        let mut segments = Vec::with_capacity(4);
+        segments.push(first);
+        Arc::new(Self { segments: Mutex::new(segments) })
+    }
+
+    pub fn register_segment(&self, segment: TimelineSegment) {
+        let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(existing) = guard.iter_mut().find(|entry| entry.item_id == segment.item_id) {
+            existing.base_pts = segment.base_pts;
+            existing.duration = segment.duration;
+            existing.tracks = segment.tracks;
+            existing.elements = segment.elements;
+            return;
+        }
+        guard.push(segment);
+        if guard.len() > MAX_TIMELINE_SEGMENTS {
+            guard.remove(0);
+        }
+    }
+
+    pub fn remove(&self, item_id: ItemId) {
+        let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        guard.retain(|entry| entry.item_id != item_id);
+    }
+
+    pub fn update_base(&self, item_id: ItemId, base_pts: Timestamp) {
+        let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(existing) = guard.iter_mut().find(|entry| entry.item_id == item_id) {
+            existing.base_pts = base_pts;
+        }
+    }
+
+    pub fn update_duration(&self, item_id: ItemId, duration: Timestamp) {
+        let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(existing) = guard.iter_mut().find(|entry| entry.item_id == item_id) {
+            existing.duration = Some(duration);
+        }
+    }
+
+    pub fn item_for_element(&self, element: ElementId) -> Option<ItemId> {
+        let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        guard.iter().find(|entry| entry.elements.contains(&element)).map(|entry| entry.item_id)
+    }
+
+    pub fn register_elements(&self, item_id: ItemId, extra: &[ElementId]) {
+        let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(existing) = guard.iter_mut().find(|entry| entry.item_id == item_id) {
+            for &elem in extra {
+                if !existing.elements.contains(&elem) {
+                    existing.elements.push(elem);
+                }
+            }
+        }
+    }
+
+    pub fn reset_to(&self, segment: TimelineSegment) {
+        let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        guard.clear();
+        guard.push(segment);
+    }
+
+    /// Zero-allocation lookup of `(base_pts, video_frame_ns)` for hot scrub paths.
+    pub fn base_and_frame_ns(&self, item_id: ItemId) -> (Timestamp, u64) {
+        let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(seg) = guard.iter().find(|entry| entry.item_id == item_id) else {
+            return (Timestamp::ZERO, 0);
+        };
+        let base = if seg.base_pts.is_some() { seg.base_pts } else { Timestamp::ZERO };
+        let frame_ns = seg
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Video)
+            .map_or(0, |track| track.frame_ns);
+        (base, frame_ns)
+    }
+
+    /// Resolves a pipeline timestamp to `(item_id, item_position, item_duration)`.
+    /// When `pipeline_pos` is `NONE`, resolves to the earliest active segment rather than a
+    /// pre-spliced future item that has not started playing yet.
+    pub fn resolve(
+        &self,
+        pipeline_pos: Timestamp,
+    ) -> Option<(ItemId, Timestamp, Option<Timestamp>)> {
+        let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        let active = if pipeline_pos.is_none() {
+            guard.first()?
+        } else {
+            guard
+                .iter()
+                .rev()
+                .find(|seg| seg.base_pts.is_some() && pipeline_pos >= seg.base_pts)
+                .or_else(|| guard.first())?
+        };
+        let item_pos = if pipeline_pos.is_some() && active.base_pts.is_some() {
+            pipeline_pos.saturating_sub(active.base_pts)
+        } else {
+            Timestamp::ZERO
+        };
+        Some((active.item_id, item_pos, active.duration))
+    }
+
+    /// Resolves `(item_id, item_pos, base_pts, frame_ns)` in a single lock for hot scrub paths
+    /// (PL-P17).
+    pub fn resolve_with_base(
+        &self,
+        pipeline_pos: Timestamp,
+    ) -> Option<(ItemId, Timestamp, Timestamp, u64)> {
+        let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        let active = if pipeline_pos.is_none() {
+            guard.first()?
+        } else {
+            guard
+                .iter()
+                .rev()
+                .find(|seg| seg.base_pts.is_some() && pipeline_pos >= seg.base_pts)
+                .or_else(|| guard.first())?
+        };
+        let base_pts = if active.base_pts.is_some() { active.base_pts } else { Timestamp::ZERO };
+        let item_pos = if pipeline_pos.is_some() && active.base_pts.is_some() {
+            pipeline_pos.saturating_sub(active.base_pts)
+        } else {
+            Timestamp::ZERO
+        };
+        let frame_ns = active
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Video)
+            .map_or(0, |track| track.frame_ns);
+        Some((active.item_id, item_pos, base_pts, frame_ns))
+    }
+
+    pub fn segment_for(&self, item_id: ItemId) -> Option<TimelineSegment> {
+        let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        guard.iter().find(|seg| seg.item_id == item_id).cloned()
+    }
+
+    /// Returns the next segment strictly after `announced` up to `target` so back-to-back
+    /// gapless splices emit `TrackChanged` in exact order even if polled late.
+    pub fn next_segment_toward(
+        &self,
+        announced: ItemId,
+        target: ItemId,
+    ) -> Option<TimelineSegment> {
+        let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        let target_idx = guard.iter().position(|seg| seg.item_id == target)?;
+        if let Some(announced_idx) = guard.iter().position(|seg| seg.item_id == announced)
+            && announced_idx < target_idx
+        {
+            return Some(guard[announced_idx + 1].clone());
+        }
+        Some(guard[target_idx].clone())
+    }
+}
+
+static WILDCARD_OFFERS: [OfferDesc; 1] = [OfferDesc::wildcard()];
+static SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &WILDCARD_OFFERS }];
+static SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &WILDCARD_OFFERS }];
+
+pub static DESC: ElementDesc = ElementDesc {
+    name: "branchstamper",
+    sinks: &SINKS,
+    srcs: &SRCS,
+    props: &[],
+    sched: SchedHint::Active,
+    inputs: InputPolicy::Any,
+    latency: LatencyDesc::NONE,
+    make_default: None,
+    io: false,
+    couplings: &[],
+};
+
+/// Zero-copy pass-through element that offsets an item's timestamps onto the continuous
+/// gapless pipeline timeline and holds EOS while a queued next item is spliced in.
+pub struct BranchStamper {
+    item_id: ItemId,
+    kind: StampKind,
+    prev_anchor: Option<Arc<GaplessAnchor>>,
+    own_anchor: Arc<GaplessAnchor>,
+    timeline: Arc<GaplessTimeline>,
+    audio_fmt: Option<AudioFormat>,
+    eos_seen: bool,
+    discard_retired: bool,
+}
+
+impl BranchStamper {
+    pub const IN: SinkPad = SinkPad(0);
+    pub const OUT: SrcPad = SrcPad(0);
+
+    pub fn new(
+        item_id: ItemId,
+        kind: StampKind,
+        prev_anchor: Option<Arc<GaplessAnchor>>,
+        own_anchor: Arc<GaplessAnchor>,
+        timeline: Arc<GaplessTimeline>,
+    ) -> Self {
+        if prev_anchor.is_none() {
+            own_anchor.reset_base_to_zero();
+        }
+        Self {
+            item_id,
+            kind,
+            prev_anchor,
+            own_anchor,
+            timeline,
+            audio_fmt: None,
+            eos_seen: false,
+            discard_retired: false,
+        }
+    }
+
+    fn active_base(&self) -> Timestamp {
+        let (base, latched_now) = self.own_anchor.latch_base(self.prev_anchor.as_deref());
+        if latched_now {
+            self.timeline.update_base(self.item_id, base);
+        }
+        base
+    }
+
+    fn refresh_audio_format(&mut self, ctx: &Ctx) {
+        if self.kind == StampKind::Audio {
+            self.audio_fmt = negotiated_audio_format(ctx, Self::IN);
+        }
+    }
+}
+
+impl Element for BranchStamper {
+    fn desc(&self) -> &'static ElementDesc {
+        &DESC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        self.eos_seen = false;
+        self.discard_retired = false;
+        self.refresh_audio_format(ctx);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if self.kind == StampKind::Audio && self.audio_fmt.is_none() {
+            self.refresh_audio_format(ctx);
+        }
+        while let Some(mut buf) = inputs.pop() {
+            if self.discard_retired && self.own_anchor.is_retired() {
+                continue;
+            }
+            let base = self.active_base();
+            if buf.pts.is_some() {
+                buf.pts = base.saturating_add(buf.pts);
+            }
+            if buf.dts.is_some() {
+                buf.dts = base.saturating_add(buf.dts);
+            }
+            let end_pts = match (self.kind, self.audio_fmt, buf.pts.is_some()) {
+                (StampKind::Audio, Some(fmt), true) if fmt.frame_stride() > 0 => {
+                    let frames = (buf.memory.len() / fmt.frame_stride()) as u64;
+                    let start_samples = position_at(buf.pts, fmt.sample_rate);
+                    time_at(start_samples.saturating_add(frames), fmt.sample_rate)
+                }
+                (_, _, true) if buf.duration.is_some() => buf.pts.saturating_add(buf.duration),
+                (_, _, true) => buf.pts,
+                _ => Timestamp::NONE,
+            };
+            self.own_anchor.advance_end(self.kind, end_pts);
+            ctx.out(Self::OUT).push(buf);
+        }
+
+        if self.eos_seen && self.own_anchor.should_hold_eos() {
+            ctx.hold_end();
+            ctx.await_outside();
+        }
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        match event {
+            Event::FormatChange(fmt) => {
+                self.refresh_audio_format(ctx);
+                ctx.forward_format(Self::OUT, fmt.clone());
+            }
+            Event::Gap { until } => {
+                let base = self.active_base();
+                let shifted = if until.is_some() { base.saturating_add(*until) } else { *until };
+                ctx.push_event(Self::OUT, Event::Gap { until: shifted });
+            }
+            Event::Segment { base: seg_base, rate } => {
+                let base = self.active_base();
+                let shifted =
+                    if seg_base.is_some() { base.saturating_add(*seg_base) } else { *seg_base };
+                ctx.push_event(Self::OUT, Event::Segment { base: shifted, rate: *rate });
+            }
+            Event::Tags(_) | Event::Patch { .. } => {
+                ctx.push_event(Self::OUT, event.clone());
+            }
+            Event::FlushStart => {
+                self.eos_seen = false;
+                // Drop re-sought audio from a draining retired item, but clear if revived (R3-3).
+                self.discard_retired = self.own_anchor.is_retired();
+                self.own_anchor.reset_for_flush(self.kind);
+            }
+            Event::Eos => {
+                self.eos_seen = true;
+                self.own_anchor.mark_branch_eos(self.kind);
+                if self.own_anchor.should_hold_eos() {
+                    ctx.hold_end();
+                    ctx.await_outside();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use profluens_audio::format::{FAMILY, FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE};
+    use profluens_core::format::ValueDesc;
+    use profluens_core::harness::Harness;
+
+    fn sample_segment(id: u64, base_ms: u64) -> TimelineSegment {
+        TimelineSegment {
+            item_id: ItemId(id),
+            base_pts: Timestamp::from_millis(base_ms),
+            duration: Some(Timestamp::from_millis(10)),
+            tracks: Vec::new(),
+            elements: vec![ElementId(id as u32)],
+        }
+    }
+
+    #[test]
+    fn stamper_chains_sample_exact_timestamps_across_items_and_rebases_dts() {
+        let timeline = GaplessTimeline::new(sample_segment(1, 0));
+
+        let anchor_one = GaplessAnchor::new(BRANCH_AUDIO, true);
+        let stamper_one = BranchStamper::new(
+            ItemId(1),
+            StampKind::Audio,
+            None,
+            Arc::clone(&anchor_one),
+            Arc::clone(&timeline),
+        );
+
+        let mut harness_one = Harness::new(stamper_one);
+        let fields = [
+            (FIELD_RATE, ValueDesc::Int(48_000)),
+            (FIELD_CHANNELS, ValueDesc::Int(2)),
+            (FIELD_SAMPLE, ValueDesc::Id("f32")),
+        ];
+        harness_one.fix_sink_format(BranchStamper::IN, FAMILY, &fields);
+
+        let mut buf_one = harness_one.alloc(&vec![0u8; 480 * 8]);
+        buf_one.pts = Timestamp::ZERO;
+        buf_one.dts = Timestamp::ZERO;
+        harness_one.push(buf_one).unwrap();
+        let out_one = harness_one.pull(BranchStamper::OUT).unwrap();
+        assert_eq!(out_one.pts, Timestamp::ZERO);
+        assert_eq!(anchor_one.end_pts(), Timestamp::from_millis(10));
+
+        timeline.register_segment(TimelineSegment {
+            item_id: ItemId(2),
+            base_pts: Timestamp::NONE,
+            duration: Some(Timestamp::from_millis(10)),
+            tracks: Vec::new(),
+            elements: vec![ElementId(2)],
+        });
+        let anchor_two = GaplessAnchor::new(BRANCH_AUDIO, false);
+        let stamper_two = BranchStamper::new(
+            ItemId(2),
+            StampKind::Audio,
+            Some(Arc::clone(&anchor_one)),
+            Arc::clone(&anchor_two),
+            Arc::clone(&timeline),
+        );
+        let mut harness_two = Harness::new(stamper_two);
+        harness_two.fix_sink_format(BranchStamper::IN, FAMILY, &fields);
+
+        let mut buf_two = harness_two.alloc(&vec![0u8; 480 * 8]);
+        buf_two.pts = Timestamp::ZERO;
+        buf_two.dts = Timestamp::from_millis(2);
+        harness_two.push(buf_two).unwrap();
+        let out_two = harness_two.pull(BranchStamper::OUT).unwrap();
+        assert_eq!(out_two.pts, Timestamp::from_millis(10));
+        assert_eq!(out_two.dts, Timestamp::from_millis(12));
+        assert_eq!(anchor_two.end_pts(), Timestamp::from_millis(20));
+
+        // Resetting base to zero clears base and stale end trackers (NF2).
+        anchor_two.reset_base_to_zero();
+        assert_eq!(anchor_two.end_pts(), Timestamp::ZERO);
+        let mut buf_three = harness_two.alloc(&vec![0u8; 480 * 8]);
+        buf_three.pts = Timestamp::from_millis(5);
+        harness_two.push(buf_three).unwrap();
+        let out_three = harness_two.pull(BranchStamper::OUT).unwrap();
+        assert_eq!(out_three.pts, Timestamp::from_millis(5));
+        assert_eq!(anchor_two.end_pts(), Timestamp::from_millis(15));
+    }
+
+    #[test]
+    fn anchor_audio_masters_boundary_over_longer_video_and_text() {
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO | BRANCH_TEXT, false);
+        anchor.advance_end(StampKind::Audio, Timestamp::from_secs(10));
+        anchor.advance_end(StampKind::Video, Timestamp::from_millis(10_040));
+        anchor.advance_end(StampKind::Text, Timestamp::from_secs(15));
+        assert_eq!(anchor.end_pts(), Timestamp::from_secs(10));
+
+        // Video-only anchor uses video end and still ignores text.
+        let video_only = GaplessAnchor::new(BRANCH_VIDEO | BRANCH_TEXT, false);
+        video_only.advance_end(StampKind::Video, Timestamp::from_secs(8));
+        video_only.advance_end(StampKind::Text, Timestamp::from_secs(12));
+        assert_eq!(video_only.end_pts(), Timestamp::from_secs(8));
+    }
+
+    #[test]
+    fn anchor_state_machine_truth_table_and_fire_once() {
+        let signal = SpliceSignal::headless();
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO | BRANCH_TEXT, true);
+        anchor.set_signal(Arc::clone(&signal));
+
+        // Text alone does not trigger.
+        anchor.mark_branch_eos(StampKind::Text);
+        assert_eq!(anchor.state(), AnchorState::Playing);
+        assert!(signal.take().is_none());
+
+        // Audio alone does not trigger while video is active.
+        anchor.mark_branch_eos(StampKind::Audio);
+        assert_eq!(anchor.state(), AnchorState::Playing);
+        assert!(anchor.should_hold_eos());
+
+        // Video completes A|V -> transitions to Held and fires trigger once.
+        anchor.mark_branch_eos(StampKind::Video);
+        assert_eq!(anchor.state(), AnchorState::Held);
+        assert!(anchor.should_hold_eos());
+        assert_eq!(signal.take(), Some(0));
+
+        // Repeating mark_branch_eos does not double-fire.
+        anchor.mark_branch_eos(StampKind::Video);
+        assert!(signal.take().is_none());
+
+        // Release hold transitions to Released.
+        anchor.release_hold();
+        assert_eq!(anchor.state(), AnchorState::Released);
+        assert!(!anchor.should_hold_eos());
+
+        // Flush resets an unretired anchor to Playing, bumps flush_gen, and keeps signal armed
+        // (NF9).
+        let gen_before = anchor.flush_gen();
+        anchor.reset_for_flush(StampKind::Audio);
+        assert_eq!(anchor.state(), AnchorState::Playing);
+        assert_eq!(anchor.flush_gen(), gen_before + 1);
+
+        // Second EOS after a flush re-fires the armed signal cleanly.
+        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.mark_branch_eos(StampKind::Video);
+        assert_eq!(anchor.state(), AnchorState::Held);
+        assert_eq!(signal.take(), Some(gen_before + 1));
+        anchor.reset_for_flush(StampKind::Audio);
+
+        // Without has_next, partial audio EOS rejects try_mark_has_next (PL-P11 / PL-N6).
+        anchor.clear_has_next();
+        anchor.mark_branch_eos(StampKind::Audio);
+        assert!(!anchor.try_mark_has_next());
+        anchor.mark_branch_eos(StampKind::Video);
+        assert_eq!(anchor.state(), AnchorState::Ended);
+        assert!(anchor.is_ended());
+        assert!(!anchor.should_hold_eos());
+    }
+
+    #[test]
+    fn retired_anchor_flush_and_eos_never_rehold_eos() {
+        let signal = SpliceSignal::headless();
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO, true);
+        anchor.set_signal(Arc::clone(&signal));
+
+        anchor.mark_branch_eos(StampKind::Audio);
+        assert_eq!(anchor.state(), AnchorState::Held);
+        assert_eq!(signal.take(), Some(0));
+
+        // Commit retires anchor and hook settles to release the hold.
+        anchor.retire();
+        anchor.release_hold();
+        assert_eq!(anchor.state(), AnchorState::Released);
+        assert!(!anchor.should_hold_eos());
+        assert!(!anchor.try_mark_has_next());
+
+        // A post-splice source seek flushes the draining stamper and re-delivers EOS (R2-1).
+        anchor.reset_for_flush(StampKind::Audio);
+        assert_eq!(anchor.state(), AnchorState::Released);
+        assert!(!anchor.should_hold_eos());
+        anchor.mark_branch_eos(StampKind::Audio);
+        assert_eq!(anchor.state(), AnchorState::Released);
+        assert!(!anchor.should_hold_eos());
+        assert!(signal.take().is_none());
+    }
+
+    #[test]
+    fn subtitle_eos_does_not_reject_queue_next_before_media_ends() {
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO | BRANCH_TEXT, false);
+        // Text branch reaches EOS ~15s early because subtitles are not held in PlaybackBuffer.
+        anchor.mark_branch_eos(StampKind::Text);
+        assert_eq!(anchor.state(), AnchorState::Playing);
+        // Queuing the next item must still succeed until an active audio/video branch ends (R2-2).
+        assert!(anchor.try_mark_has_next());
+        assert!(anchor.should_hold_eos());
+    }
+
+    #[test]
+    fn shared_base_latches_identically_across_branches() {
+        let prev = GaplessAnchor::new(BRANCH_AUDIO, false);
+        prev.advance_end(StampKind::Audio, Timestamp::from_secs(12));
+
+        let next = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO, false);
+        let (base_a, won_a) = next.latch_base(Some(&prev));
+        assert_eq!(base_a, Timestamp::from_secs(12));
+        assert!(won_a);
+
+        // Even if prev changes later, second branch sees the exact same latched base.
+        prev.advance_end(StampKind::Audio, Timestamp::from_secs(99));
+        let (base_v, won_v) = next.latch_base(Some(&prev));
+        assert_eq!(base_v, Timestamp::from_secs(12));
+        assert!(!won_v);
+    }
+
+    #[test]
+    fn timeline_handles_none_remove_eviction_and_demux_lookup() {
+        let timeline = GaplessTimeline::new(sample_segment(1, 0));
+        timeline.register_segment(sample_segment(2, 10));
+        // NONE resolves to first segment, not pre-spliced future item.
+        assert_eq!(
+            timeline.resolve(Timestamp::NONE),
+            Some((ItemId(1), Timestamp::ZERO, Some(Timestamp::from_millis(10))))
+        );
+        assert_eq!(timeline.item_for_element(ElementId(2)), Some(ItemId(2)));
+
+        timeline.remove(ItemId(2));
+        assert!(timeline.segment_for(ItemId(2)).is_none());
+
+        for idx in 2..=10u64 {
+            timeline.register_segment(sample_segment(idx, idx * 10));
+        }
+        assert!(timeline.segment_for(ItemId(1)).is_none());
+        assert!(timeline.segment_for(ItemId(10)).is_some());
+    }
+
+    #[test]
+    fn revived_anchor_accepts_queue_next_and_stamper_flows_audio_after_flush() {
+        let timeline = GaplessTimeline::new(sample_segment(1, 0));
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO, true);
+        let stamper = BranchStamper::new(
+            ItemId(1),
+            StampKind::Audio,
+            None,
+            Arc::clone(&anchor),
+            Arc::clone(&timeline),
+        );
+        let mut harness = Harness::new(stamper);
+        let fields = [
+            (FIELD_RATE, ValueDesc::Int(48_000)),
+            (FIELD_CHANNELS, ValueDesc::Int(2)),
+            (FIELD_SAMPLE, ValueDesc::Id("f32")),
+        ];
+        harness.fix_sink_format(BranchStamper::IN, FAMILY, &fields);
+
+        // Simulate commit retiring the anchor, then ChangeFailed calling revive() (R3-3).
+        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.retire();
+        assert!(anchor.is_retired());
+        assert!(!anchor.try_mark_has_next());
+
+        anchor.revive();
+        assert!(!anchor.is_retired());
+        // R4-6: revive() keeps ended_mask and sets Ended so queue_next returns TooLate until a
+        // flush.
+        assert_eq!(anchor.state(), AnchorState::Ended);
+        assert!(!anchor.should_hold_eos());
+        assert!(
+            !anchor.try_mark_has_next(),
+            "R4-6 regression: revived ended anchor accepted queue_next before flush"
+        );
+
+        // Flush restores Playing so queue_next succeeds and stamper flows audio without
+        // discard_retired (R3-3, R4-6).
+        harness.push_event(Event::FlushStart).unwrap();
+        assert_eq!(anchor.state(), AnchorState::Playing);
+        assert!(
+            anchor.try_mark_has_next(),
+            "R3-3 regression: revived anchor rejected queue_next after flush"
+        );
+        let mut buf = harness.alloc(&vec![0u8; 480 * 8]);
+        buf.pts = Timestamp::from_millis(100);
+        harness.push(buf).unwrap();
+        let out = harness
+            .pull(BranchStamper::OUT)
+            .expect("R3-3 regression: revived stamper dropped buffer after flush");
+        assert_eq!(out.pts, Timestamp::from_millis(100));
+    }
+
+    #[test]
+    fn clear_latched_base_preserves_end_pts_while_zeroing_base() {
+        let anchor = GaplessAnchor::with_initial_base(BRANCH_AUDIO, false, Timestamp::from_secs(5));
+        anchor.advance_end(StampKind::Audio, Timestamp::from_secs(2));
+        // App-side seek rebase zeroes only latched_base_ns, preserving freshly stamped end_pts
+        // (A-N6).
+        anchor.clear_latched_base();
+        let (base, _) = anchor.latch_base(None);
+        assert_eq!(base, Timestamp::ZERO);
+        assert_eq!(anchor.end_pts(), Timestamp::from_secs(2));
+    }
+
+    #[test]
+    fn revive_restores_playing_when_flush_moved_since_retire() {
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO, true);
+        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.retire();
+        assert!(anchor.is_retired());
+
+        // A seek flush arrives between retire() (at commit) and revive() (at ChangeFailed).
+        anchor.reset_for_flush(StampKind::Audio);
+        anchor.revive();
+        assert!(!anchor.is_retired());
+        assert_eq!(
+            anchor.state(),
+            AnchorState::Playing,
+            "A5-N5 regression: revive() did not restore Playing after mid-retirement flush"
+        );
+        assert!(
+            anchor.try_mark_has_next(),
+            "A5-N5 regression: queue_next_file rejected after mid-retirement flush + revive"
+        );
+    }
+}

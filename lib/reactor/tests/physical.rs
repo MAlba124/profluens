@@ -33,9 +33,8 @@ fn bytes_of_one_extent_lie_as_far_apart_on_the_device() {
     }
     // Later blocks may live in separate extents, each linear within its own sector.
     for block_offset in [4096, 40_000, (64 << 10) - 512] {
-        let base = pf_reactor::physical(file.as_fd(), block_offset)
-            .unwrap()
-            .expect("mapped block offset");
+        let base =
+            pf_reactor::physical(file.as_fd(), block_offset).unwrap().expect("mapped block offset");
         assert_eq!(
             pf_reactor::physical(file.as_fd(), block_offset + 1).unwrap(),
             Some(base + 1),

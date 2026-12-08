@@ -539,6 +539,8 @@ fn the_buffers_put_out_are_unchanged() {
         let ac3 = digests(AC3, header, 32, Duration::ZERO);
         // its B-VOPs stamped in presentation order (`retime`)
         assert_eq!(ac3, [Digest(126, 0xc8c5_57fd_7b0c_2ce2), Digest(157, 0xe5af_5f69_17fb_71e6)]);
+    } else if std::env::var_os("CI").is_some() {
+        panic!("CI is set but generated fixture {AC3} is missing (run cargo xtask fixtures)");
     }
 }
 

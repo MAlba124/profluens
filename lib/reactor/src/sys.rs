@@ -62,8 +62,9 @@ pub fn sync_file_range(fd: RawFd, offset: u64, len: u64, flags: u32) -> io::Resu
     let (off_lo, off_hi) = (offset as u32, (offset >> 32) as u32);
     let (len_lo, len_hi) = (len as u32, (len >> 32) as u32);
     // SAFETY: integers only.
-    let ret =
-        unsafe { libc::syscall(libc::SYS_sync_file_range, fd, off_lo, off_hi, len_lo, len_hi, flags) };
+    let ret = unsafe {
+        libc::syscall(libc::SYS_sync_file_range, fd, off_lo, off_hi, len_lo, len_hi, flags)
+    };
     if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
@@ -155,7 +156,8 @@ pub fn physical(fd: BorrowedFd<'_>, at: u64) -> io::Result<Option<u64>> {
     if map.mapped == 0 {
         return Ok(None);
     }
-    let stat = rustix::fs::fstat(fd).map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
+    let stat =
+        rustix::fs::fstat(fd).map_err(|err| io::Error::from_raw_os_error(err.raw_os_error()))?;
     if at >= stat.st_size.max(0) as u64 {
         return Ok(None);
     }
@@ -339,11 +341,7 @@ unsafe extern "C" {
 
 /// One blocking query of `host` for `kind` records (RFC 1035 4.1.2).
 #[cfg(not(any(target_env = "musl", target_os = "android")))]
-pub(crate) fn query(
-    host: &std::ffi::CStr,
-    kind: u16,
-    out: &mut [u8],
-) -> Result<usize, QueryError> {
+pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Result<usize, QueryError> {
     let mut state = ResState([0; 4096]);
     let len = libc::c_int::try_from(out.len()).unwrap_or(libc::c_int::MAX);
     // SAFETY: zeroed state larger than the struct, a terminated name and `len` bytes of room.
@@ -391,16 +389,17 @@ pub(crate) fn validate_dns_answer(
 /// Android NDK multinetwork DNS lookup (API 29+), loaded dynamically from `libandroid.so`.
 /// Returns `QueryError::Unsupported` on older Android versions without `android_res_nquery`.
 #[cfg(target_os = "android")]
-pub(crate) fn query(
-    host: &std::ffi::CStr,
-    kind: u16,
-    out: &mut [u8],
-) -> Result<usize, QueryError> {
+pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Result<usize, QueryError> {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
-    type NQueryFn =
-        unsafe extern "C" fn(u64, *const libc::c_char, libc::c_int, libc::c_int, u32) -> libc::c_int;
+    type NQueryFn = unsafe extern "C" fn(
+        u64,
+        *const libc::c_char,
+        libc::c_int,
+        libc::c_int,
+        u32,
+    ) -> libc::c_int;
     type NResultFn =
         unsafe extern "C" fn(libc::c_int, *mut libc::c_int, *mut u8, libc::size_t) -> libc::c_int;
     type CancelFn = unsafe extern "C" fn(libc::c_int);
@@ -444,10 +443,9 @@ pub(crate) fn query(
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     loop {
-        let remaining_ms = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .min(i32::MAX as u128) as libc::c_int;
+        let remaining_ms =
+            deadline.saturating_duration_since(Instant::now()).as_millis().min(i32::MAX as u128)
+                as libc::c_int;
         if remaining_ms == 0 {
             // SAFETY: `fd` was returned by `android_res_nquery` and has not been closed.
             unsafe { (api.cancel)(fd) };
@@ -472,11 +470,7 @@ pub(crate) fn query(
 }
 
 #[cfg(target_env = "musl")]
-pub(crate) fn query(
-    host: &std::ffi::CStr,
-    kind: u16,
-    out: &mut [u8],
-) -> Result<usize, QueryError> {
+pub(crate) fn query(host: &std::ffi::CStr, kind: u16, out: &mut [u8]) -> Result<usize, QueryError> {
     unsafe extern "C" {
         fn res_query(
             dname: *const libc::c_char,

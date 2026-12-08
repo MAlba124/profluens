@@ -90,38 +90,15 @@ pub(crate) struct FileStat {
 }
 
 pub(crate) enum FileWork {
-    Open {
-        mode: OpenMode,
-    },
-    Adopt {
-        fd: OwnedFd,
-        mode: OpenMode,
-    },
-    Close {
-        fd: OwnedFd,
-    },
+    Open { mode: OpenMode },
+    Adopt { fd: OwnedFd, mode: OpenMode },
+    Close { fd: OwnedFd },
     Stat,
-    Rename {
-        half: usize,
-    },
+    Rename { half: usize },
     Unlink,
-    Read {
-        fd: RawFd,
-        offset: u64,
-        at: usize,
-        len: usize,
-        buf: Buffer,
-    },
-    Write {
-        fd: RawFd,
-        offset: u64,
-        skip: usize,
-        buf: Buffer,
-    },
-    Hint {
-        fd: RawFd,
-        hint: Hint,
-    },
+    Read { fd: RawFd, offset: u64, at: usize, len: usize, buf: Buffer },
+    Write { fd: RawFd, offset: u64, skip: usize, buf: Buffer },
+    Hint { fd: RawFd, hint: Hint },
 }
 
 pub(crate) type PathBlock = (u32, Box<[u8]>);
@@ -134,24 +111,12 @@ pub(crate) struct FileJob {
 }
 
 pub(crate) enum FileOutcome {
-    Opened {
-        fd: OwnedFd,
-        mode: OpenMode,
-        stat: Option<FileStat>,
-    },
+    Opened { fd: OwnedFd, mode: OpenMode, stat: Option<FileStat> },
     NotAFile,
-    Stat {
-        len: u64,
-    },
+    Stat { len: u64 },
     Unit,
-    Read {
-        buf: Buffer,
-        bytes: Result<usize, Errno>,
-    },
-    Write {
-        buf: Buffer,
-        bytes: Result<usize, Errno>,
-    },
+    Read { buf: Buffer, bytes: Result<usize, Errno> },
+    Write { buf: Buffer, bytes: Result<usize, Errno> },
     Err(Errno),
 }
 
@@ -299,7 +264,8 @@ impl TestGate {
 
 pub(crate) fn path_lane(room: &[u8], second_at: Option<usize>) -> Lane {
     let first = cstr_at(room, 0).map_or(0, |path| hash_path(path.to_bytes()));
-    let second = second_at.and_then(|at| cstr_at(room, at)).map_or(0, |path| hash_path(path.to_bytes()));
+    let second =
+        second_at.and_then(|at| cstr_at(room, at)).map_or(0, |path| hash_path(path.to_bytes()));
     Lane::Path([first, second])
 }
 
@@ -460,8 +426,11 @@ impl FilePool {
             if remaining.is_zero() {
                 return false;
             }
-            let (next, result) =
-                self.shared.done_cv.wait_timeout(state, remaining).unwrap_or_else(|err| err.into_inner());
+            let (next, result) = self
+                .shared
+                .done_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|err| err.into_inner());
             state = next;
             if result.timed_out() && state.completed.is_empty() {
                 return false;
@@ -491,8 +460,11 @@ impl FilePool {
                 drop(dropped_jobs);
                 return busy;
             }
-            let (next, result) =
-                self.shared.done_cv.wait_timeout(state, remaining).unwrap_or_else(|err| err.into_inner());
+            let (next, result) = self
+                .shared
+                .done_cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|err| err.into_inner());
             state = next;
             if result.timed_out() && state.in_flight > 0 {
                 defer_queued_fds(&mut dropped_jobs, &mut state.deferred_fds);
@@ -537,9 +509,7 @@ impl FilePool {
         for worker_index in 0..BASE_WORKERS {
             let shared = Arc::clone(&self.shared);
             let name = format!("pf-reactor-io-{worker_index}");
-            match std::thread::Builder::new()
-                .name(name)
-                .spawn(move || worker_loop(&shared, false))
+            match std::thread::Builder::new().name(name).spawn(move || worker_loop(&shared, false))
             {
                 Ok(handle) => {
                     self.workers.push(handle);
@@ -647,12 +617,10 @@ fn execute(
     max_write_chunk: Option<usize>,
 ) -> (Option<PathBlock>, FileOutcome) {
     let outcome = match work {
-        FileWork::Open { mode } => {
-            match block.as_ref().and_then(|(_, room)| cstr_at(room, 0)) {
-                Some(path) => open_file(path, mode),
-                None => FileOutcome::Err(Errno::INVAL),
-            }
-        }
+        FileWork::Open { mode } => match block.as_ref().and_then(|(_, room)| cstr_at(room, 0)) {
+            Some(path) => open_file(path, mode),
+            None => FileOutcome::Err(Errno::INVAL),
+        },
         FileWork::Adopt { fd, mode } => stat_and_hint(fd, mode),
         FileWork::Close { fd } => {
             drop(fd);
@@ -773,7 +741,8 @@ fn open_file(path: &CStr, mode: OpenMode) -> FileOutcome {
             let _ = rustix::fs::unlink(path);
         }
     }
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags =
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let create_mode = Mode::from_raw_mode(0o666);
     let opened = match retry_eintr(|| rustix::fs::open(path, flags, create_mode)) {
         Err(Errno::NOENT) => {

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64 as Plain};
@@ -32,6 +33,11 @@ pub type Target = (ElementId, u64, Timestamp);
 pub(crate) enum Command {
     /// Flush and present from `to_time`. The log assigns `seek_gen`.
     Seek {
+        seek_gen: u64,
+        to_time: Timestamp,
+    },
+    /// Flush downstream branches from pivot elements and present from `to_time`.
+    BranchFlush {
         seek_gen: u64,
         to_time: Timestamp,
     },
@@ -121,6 +127,7 @@ const SKIP: u64 = 4;
 const RATE: u64 = 5;
 const OFFSET: u64 = 6;
 const SPLICE: u64 = 7;
+const BRANCH_FLUSH: u64 = 8;
 
 const RETIRED: u64 = u64::MAX;
 
@@ -193,6 +200,7 @@ impl<const N: usize> CommandLog<N> {
             PAUSE => Command::Pause,
             RESUME => Command::Resume,
             SPLICE => Command::Splice { step: to_byte as u32 },
+            BRANCH_FLUSH => Command::BranchFlush { seek_gen, to_time: Timestamp(to_time) },
             _ => Command::Stop,
         }
     }
@@ -219,6 +227,7 @@ impl<const N: usize> CommandLog<N> {
             Command::Resume => [RESUME, 0, 0, 0],
             Command::Stop => [STOP, 0, 0, 0],
             Command::Splice { step } => [SPLICE, 0, step as u64, 0],
+            Command::BranchFlush { seek_gen, to_time } => [BRANCH_FLUSH, seek_gen, 0, to_time.0],
         };
         for (slot, word) in self.slots[seq as usize & (N - 1)].iter().zip(words) {
             slot.store(word, Ordering::Relaxed);
@@ -261,6 +270,34 @@ struct Held {
     mode: SeekMode,
 }
 
+/// Prebuilt branch scope for [`Control::branch_flush_scope`], avoiding per-seek allocations.
+#[derive(Clone, Debug)]
+pub struct BranchScope {
+    pub pivots: Arc<[ElementId]>,
+    pub flush: Arc<[ElementId]>,
+}
+
+impl BranchScope {
+    // Cold setup helper, once per item branch.
+    #[allow(clippy::disallowed_methods)]
+    pub fn new(
+        pivots: impl Into<Arc<[ElementId]>>,
+        flush: impl Into<Arc<[ElementId]>>,
+    ) -> Arc<Self> {
+        Arc::new(Self { pivots: pivots.into(), flush: flush.into() })
+    }
+
+    fn contains(&self, elem: ElementId) -> bool {
+        self.pivots.contains(&elem) || self.flush.contains(&elem)
+    }
+}
+
+impl Default for BranchScope {
+    fn default() -> Self {
+        Self { pivots: Arc::from([]), flush: Arc::from([]) }
+    }
+}
+
 struct Writer {
     clock: Option<Arc<dyn Clock>>,
     cursors: Vec<Arc<Cursor>>,
@@ -277,6 +314,7 @@ struct Writer {
     /// Each element's seek target and its generation by id, sorted.
     targets: Vec<(u32, (u64, SeekTarget))>,
     all: (u64, SeekTarget),
+    branch_flushes: VecDeque<(u64, Arc<BranchScope>)>,
 }
 
 const START: SeekTarget = SeekTarget { to_byte: 0, at: Timestamp::ZERO };
@@ -337,6 +375,7 @@ impl Control {
             known: 0,
             targets,
             all,
+            branch_flushes: VecDeque::new(),
         };
         Arc::new(Self {
             log: CommandLog::new(),
@@ -557,6 +596,125 @@ impl Control {
         self.send(Command::SkipTo { to_time });
     }
 
+    /// Flush only downstream branches starting after `pivots` (flushing groups containing `flush`
+    /// and any elements reachable downstream of them) and rebase presentation to `to_time`.
+    #[allow(clippy::disallowed_methods)]
+    pub fn branch_flush(
+        &self,
+        to_time: Timestamp,
+        pivots: &[ElementId],
+        flush: &[ElementId],
+    ) -> Result<u64, CommandError> {
+        let scope = BranchScope::new(pivots, flush);
+        self.branch_flush_scope(to_time, scope)
+    }
+
+    /// Zero-allocation variant of [`Self::branch_flush`] using a prebuilt [`BranchScope`].
+    /// Expands the flush set automatically if live topology edges reach elements outside `scope`.
+    #[allow(clippy::disallowed_methods)]
+    pub fn branch_flush_scope(
+        &self,
+        to_time: Timestamp,
+        scope: Arc<BranchScope>,
+    ) -> Result<u64, CommandError> {
+        let expanded = self.expand_branch_scope(scope);
+        let mut writer = relock(&self.writer);
+        if self.is_finished() {
+            return Err(CommandError::Finished);
+        }
+        if writer.clock.is_none() {
+            return Err(CommandError::NotRunning);
+        }
+        if !self.log.has_room(&writer.cursors) {
+            return Err(CommandError::Full);
+        }
+        let next_gen = self.seek_gen() + 1;
+        writer.branch_flushes.push_back((next_gen, expanded));
+        while writer.branch_flushes.len() > COMMAND_LOG_CAP {
+            writer.branch_flushes.pop_front();
+        }
+        Ok(self.commit(&mut writer, Command::BranchFlush { seek_gen: 0, to_time }))
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn expand_branch_scope(&self, scope: Arc<BranchScope>) -> Arc<BranchScope> {
+        let Some(view) = self.view.get() else {
+            return scope;
+        };
+        let extra = view.read(|snapshot| {
+            let needs_expand = snapshot
+                .edges
+                .iter()
+                .any(|&(src, _, dst, _)| scope.contains(src) && !scope.contains(dst));
+            if !needs_expand {
+                return None;
+            }
+            let mut flush_list: Vec<ElementId> = scope.flush.to_vec();
+            let mut frontier: Vec<ElementId> =
+                Vec::with_capacity(scope.pivots.len() + scope.flush.len() + 4);
+            frontier.extend_from_slice(&scope.pivots);
+            frontier.extend_from_slice(&scope.flush);
+            let mut cursor = 0usize;
+            while cursor < frontier.len() {
+                let current = frontier[cursor];
+                cursor += 1;
+                for &(src, _, dst, _) in &snapshot.edges {
+                    if src == current && !scope.pivots.contains(&dst) && !flush_list.contains(&dst)
+                    {
+                        flush_list.push(dst);
+                        frontier.push(dst);
+                    }
+                }
+            }
+            Some(flush_list)
+        });
+        match extra {
+            Some(flush_list) => Arc::new(BranchScope {
+                pivots: Arc::clone(&scope.pivots),
+                flush: Arc::from(flush_list),
+            }),
+            None => scope,
+        }
+    }
+
+    pub(crate) fn branch_scope_of(&self, seek_gen: u64) -> Option<Arc<BranchScope>> {
+        let writer = relock(&self.writer);
+        writer
+            .branch_flushes
+            .iter()
+            .rev()
+            .find(|(at, _)| *at == seek_gen)
+            .map(|(_, scope)| Arc::clone(scope))
+    }
+
+    pub(crate) fn upstream_in_scope(
+        &self,
+        head: ElementId,
+        pad: crate::id::SinkPad,
+        scope: &BranchScope,
+    ) -> bool {
+        let Some(view) = self.view.get() else {
+            return true;
+        };
+        view.read(|snapshot| {
+            let mut found = false;
+            for &(src, _, dst, dst_pad) in &snapshot.edges {
+                if dst == head && dst_pad == pad {
+                    found = true;
+                    if scope.contains(src) {
+                        return true;
+                    }
+                }
+            }
+            !found
+        })
+    }
+
+    /// Wakes the pipeline run thread without allocating.
+    pub fn wake_driver(&self) {
+        self.topology.driver.signal();
+    }
+
     /// Freeze running time.
     pub fn pause(&self) {
         self.send(Command::Pause);
@@ -660,7 +818,10 @@ impl Control {
             Command::SetOffset { element, .. } if w.sinks.binary_search(&element.0).is_err() => {
                 return Err(CommandError::NotASink);
             }
-            Command::Seek { .. } | Command::SkipTo { .. } | Command::SetOffset { .. } => false,
+            Command::Seek { .. }
+            | Command::BranchFlush { .. }
+            | Command::SkipTo { .. }
+            | Command::SetOffset { .. } => false,
             Command::Splice { .. } => false,
         };
         if redundant {
@@ -734,6 +895,13 @@ impl Control {
                 self.restart(w, *to_time);
                 w.seek_applied_at = self.log.head() + 1;
             }
+            Command::BranchFlush { seek_gen, to_time } => {
+                *seek_gen = self.seek_gen() + 1;
+                let running = self.timeline.running(*to_time);
+                self.rebase(now, clamp(running));
+                w.presentation_point = *to_time;
+                w.seek_applied_at = self.log.head() + 1;
+            }
             Command::SkipTo { to_time } => {
                 let running = self.timeline.running(*to_time);
                 self.rebase(now, clamp(running));
@@ -766,7 +934,7 @@ impl Control {
         }
         // Effects before the slot, so a group that reads the command reads the base it moved.
         let seq = self.log.publish(cmd);
-        if let Command::Seek { seek_gen, .. } = cmd {
+        if let Command::Seek { seek_gen, .. } | Command::BranchFlush { seek_gen, .. } = cmd {
             // After head, so a writer that sees it move returns to a pass that finds the command.
             self.seek_gen.store(seek_gen, Ordering::Release);
         }

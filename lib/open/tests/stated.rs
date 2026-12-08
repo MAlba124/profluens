@@ -116,8 +116,22 @@ fn every_container_shorter_than_stated_ends() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut paths = Vec::new();
     for dir in dirs {
-        let Ok(read_dir) = std::fs::read_dir(root.join(dir)) else { continue };
+        let dir_path = root.join(dir);
+        let read_dir = match std::fs::read_dir(&dir_path) {
+            Ok(entries) => entries,
+            Err(err) if std::env::var_os("CI").is_some() => {
+                panic!(
+                    "CI is set but fixture directory {} is missing ({err}); run cargo xtask fixtures",
+                    dir_path.display()
+                );
+            }
+            Err(_) => continue,
+        };
+        let before = paths.len();
         paths.extend(read_dir.flatten().map(|entry| entry.path()).filter(|path| path.is_file()));
+        if dir == "fixtures/out" && std::env::var_os("CI").is_some() {
+            assert!(paths.len() > before, "CI is set but fixtures/out has no generated fixtures");
+        }
     }
     paths.sort();
     assert!(paths.len() >= 20, "{} fixtures", paths.len());

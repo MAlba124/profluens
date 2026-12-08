@@ -429,6 +429,8 @@ pub(crate) struct Group {
     /// A member rests on the outside, see [`Ctx::await_outside`].
     outside: bool,
     seek_gen: u64,
+    /// Incoming seek generation when a local branch flush decouples downstream from upstream.
+    in_seek_gen: Option<u64>,
     /// Splices applied, so a feed loop sees its links change under a batch.
     splices: u32,
     /// Joined and yet to push, the driver waits on the first batch to splice.
@@ -706,6 +708,7 @@ impl Group {
             end_held: false,
             outside: false,
             seek_gen,
+            in_seek_gen: None,
             splices: 0,
             prerolling: false,
             applied: cursor.get(),
@@ -877,9 +880,11 @@ impl Group {
         }
         let log = &self.shared.control.log;
         let is_seek = |seq: &u64| matches!(log.read(*seq), Command::Seek { .. });
+        let is_branch = |seq: &u64| matches!(log.read(*seq), Command::BranchFlush { .. });
         let is_skip = |seq: &u64| matches!(log.read(*seq), Command::SkipTo { .. });
         let last_seek = (self.applied..head).rev().find(is_seek);
-        let last_jump = (self.applied..head).rev().find(|seq| is_seek(seq) || is_skip(seq));
+        let last_jump =
+            (self.applied..head).rev().find(|seq| is_seek(seq) || is_branch(seq) || is_skip(seq));
         while self.applied < head {
             let here = Some(self.applied);
             match self.shared.control.log.read(self.applied) {
@@ -889,11 +894,16 @@ impl Group {
                 Command::Seek { seek_gen, to_time } if last_seek == here => {
                     self.seek(seek_gen, to_time)?
                 }
+                Command::BranchFlush { seek_gen, to_time }
+                    if last_seek.is_none_or(|seq| seq < self.applied) =>
+                {
+                    self.branch_flush(seek_gen, to_time)?
+                }
                 Command::SkipTo { to_time } if last_jump == here => self.skip_to(to_time)?,
                 Command::SetRate { rate } => self.broadcast(&Event::RateAsked { rate })?,
                 Command::SetOffset { element, by } => self.set_offset(element, by)?,
                 Command::Splice { step } => self.splice(step)?,
-                Command::Seek { .. } | Command::SkipTo { .. } => {}
+                Command::Seek { .. } | Command::BranchFlush { .. } | Command::SkipTo { .. } => {}
             }
             self.applied += 1;
         }
@@ -921,6 +931,10 @@ impl Group {
         self.elements[i].event(&mut self.ctxs[i], &Event::Offset { by })
     }
 
+    fn min_in_seek_gen(&self) -> u64 {
+        self.in_seek_gen.unwrap_or(self.seek_gen)
+    }
+
     fn seek(&mut self, seek_gen: u64, to_time: Timestamp) -> Result<(), Error> {
         let mode = self.shared.control.mode_of(seek_gen);
         for (c, id) in self.ctxs.iter_mut().zip(&self.ids) {
@@ -930,8 +944,82 @@ impl Group {
             }
             c.set_still(mode == Some(SeekMode::Key));
         }
+        self.in_seek_gen = None;
         self.seek_gen = seek_gen;
         self.flush()
+    }
+
+    fn branch_flush(&mut self, seek_gen: u64, to_time: Timestamp) -> Result<(), Error> {
+        let prev_min = self.min_in_seek_gen();
+        let Some(scope) = self.shared.control.branch_scope_of(seek_gen) else {
+            self.in_seek_gen = Some(prev_min);
+            self.seek_gen = seek_gen;
+            if self.downstream.is_empty() && self.phase == Phase::Ended {
+                self.cursor.end(self.seek_gen);
+            }
+            return Ok(());
+        };
+        if let Some(pivot_idx) = self.ids.iter().position(|id| scope.pivots.contains(id)) {
+            self.in_seek_gen = Some(prev_min);
+            self.seek_gen = seek_gen;
+            for idx in 0..=pivot_idx {
+                self.ctxs[idx].set_presentation(to_time);
+                self.elements[idx].event(&mut self.ctxs[idx], &Event::SkippedTo { to_time })?;
+            }
+            for idx in (pivot_idx + 1)..self.elements.len() {
+                self.ctxs[idx].set_seek_target(seek_gen, to_time, None);
+                self.ctxs[idx].set_still(false);
+                self.ctxs[idx].discard_buffers();
+                self.elements[idx].event(&mut self.ctxs[idx], &Event::FlushStart)?;
+                self.counters[idx].forget_pts_out();
+                self.reset_pull(idx);
+            }
+            self.ctxs[pivot_idx].clear_outputs();
+            self.tail_counted = (0, 0);
+            self.weave.restart();
+            self.restart = Restart::Idle;
+            let tail = self.elements.len() - 1;
+            for down in self.downstream.iter_mut() {
+                down.level.restart(self.seek_gen);
+                down.seen = UNSEEN;
+                if let Some(mut stale) = down.staged.take() {
+                    stale.retain_state();
+                    let slot = self.ctxs[tail].output_on(down.pad);
+                    stale.append(slot);
+                    std::mem::swap(slot, &mut stale);
+                    self.ctxs[tail].recycle_shell(stale);
+                }
+            }
+            match self.phase {
+                Phase::Ended => {
+                    self.phase = Phase::Draining { next: pivot_idx + 1 };
+                    self.cursor.end(PLAYING);
+                }
+                Phase::Draining { next } if next > pivot_idx + 1 => {
+                    self.phase = Phase::Draining { next: pivot_idx + 1 };
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.ids.iter().any(|id| scope.flush.contains(id)) {
+            for ctx in self.ctxs.iter_mut() {
+                ctx.set_seek_target(seek_gen, to_time, None);
+                ctx.set_still(false);
+            }
+            self.in_seek_gen = None;
+            self.seek_gen = seek_gen;
+            return self.flush_scoped(true, Some(&scope));
+        }
+        self.in_seek_gen = Some(prev_min);
+        self.seek_gen = seek_gen;
+        if self.downstream.is_empty() {
+            self.skip_to(to_time)?;
+            if self.phase == Phase::Ended {
+                self.cursor.end(self.seek_gen);
+            }
+        }
+        Ok(())
     }
 
     fn splice(&mut self, step: u32) -> Result<(), Error> {
@@ -1261,10 +1349,18 @@ impl Group {
     }
 
     fn flush(&mut self) -> Result<(), Error> {
-        self.flush_as(true)
+        self.flush_scoped(true, None)
     }
 
     fn flush_as(&mut self, revive: bool) -> Result<(), Error> {
+        self.flush_scoped(revive, None)
+    }
+
+    fn flush_scoped(
+        &mut self,
+        revive: bool,
+        scope: Option<&crate::command::BranchScope>,
+    ) -> Result<(), Error> {
         self.broadcast(&Event::FlushStart)?;
         for (c, counters) in self.ctxs.iter_mut().zip(&self.counters) {
             c.discard_buffers();
@@ -1286,7 +1382,6 @@ impl Group {
                 self.ctxs[tail].recycle_shell(stale);
             }
         }
-        self.head_done = self.input_over();
         self.phase = Phase::Running;
         self.cursor.end(PLAYING);
         for c in self.ctxs.iter_mut() {
@@ -1295,8 +1390,13 @@ impl Group {
         for pad in &self.cut_pads {
             self.ctxs[0].set_pad_closed(*pad);
         }
+        let head_id = self.ids[0];
         for up in self.upstream.iter_mut() {
-            up.ended &= !revive;
+            let allow_revive = revive
+                && scope.is_none_or(|branch| {
+                    self.shared.control.upstream_in_scope(head_id, up.pad, branch)
+                });
+            up.ended &= !allow_revive;
             if up.ended {
                 self.ctxs[0].set_pad_closed(up.pad);
             }
@@ -1304,6 +1404,8 @@ impl Group {
                 up.end = Timestamp::NONE;
             }
         }
+        self.head_done =
+            self.input_over() || (!self.is_source && self.upstream.iter().all(|up| up.ended));
         self.tell_taken();
         Ok(())
     }
@@ -1505,7 +1607,7 @@ impl Group {
         }
         let (bytes, _, end) = batch.span();
         self.upstream[link].popped += bytes;
-        if batch.seek_gen < self.seek_gen {
+        if batch.seek_gen < self.min_in_seek_gen() {
             batch.retain_state();
             self.head_append(link, &mut batch);
             batch.clear();
@@ -6524,5 +6626,346 @@ mod tests {
             })
             .count();
         assert_eq!(warned, 1);
+    }
+
+    #[test]
+    fn branch_flush_splits_pivot_group_revives_ended_and_accepts_old_and_new_in_gen() {
+        let mut rig_inst = rig(vec![probe(&FILTER), probe(&FILTER)], &[0], &[0]);
+        let pivot_id = rig_inst.group.ids[0];
+        rig_inst.group.mark_ended();
+        assert_eq!(rig_inst.group.phase, Phase::Ended);
+
+        rig_inst.control.branch_flush(MS(50), &[pivot_id], &[]).unwrap();
+        rig_inst.group.apply_commands().unwrap();
+
+        assert_eq!(
+            rig_inst.group.phase,
+            Phase::Draining { next: 1 },
+            "ended pivot revives at pivot_idx + 1 so downstream member drains again (B-3)"
+        );
+        assert_eq!(rig_inst.group.seek_gen, 1);
+        assert_eq!(rig_inst.group.min_in_seek_gen(), 0);
+        assert_eq!(n(&rig_inst.seen[0].flushes), 0, "pivot is skipped, not flushed");
+        assert_eq!(n(&rig_inst.seen[1].flushes), 1, "member after pivot flushes");
+        assert_eq!(rig_inst.group.ctxs[1].applied_seek_gen(), 1);
+
+        let mut old_batch = batch(&rig_inst.pool, 1);
+        old_batch.seek_gen = 0;
+        assert!(rig_inst.group.ingest(0, old_batch).unwrap(), "pre-flush upstream batch kept");
+
+        let mut new_batch = batch(&rig_inst.pool, 1);
+        new_batch.seek_gen = 1;
+        assert!(rig_inst.group.ingest(0, new_batch).unwrap(), "post-flush upstream batch kept");
+    }
+
+    #[test]
+    fn branch_flush_flushes_scoped_group_and_drops_stale_batches() {
+        let mut rig_inst = rig(vec![probe(&SINK)], &[0], &[]);
+        let sink_id = rig_inst.group.ids[0];
+
+        rig_inst.control.branch_flush(MS(75), &[], &[sink_id]).unwrap();
+        rig_inst.group.apply_commands().unwrap();
+
+        assert_eq!(rig_inst.group.seek_gen, 1);
+        assert_eq!(rig_inst.group.min_in_seek_gen(), 1);
+        assert_eq!(n(&rig_inst.seen[0].flushes), 1);
+
+        let mut stale = batch(&rig_inst.pool, 1);
+        stale.seek_gen = 0;
+        assert!(!rig_inst.group.ingest(0, stale).unwrap(), "stale batch dropped");
+
+        let mut fresh = batch(&rig_inst.pool, 1);
+        fresh.seek_gen = 1;
+        assert!(rig_inst.group.ingest(0, fresh).unwrap(), "fresh batch accepted");
+    }
+
+    #[test]
+    fn branch_flush_advances_out_of_scope_terminal_group_so_eos_finishes() {
+        let mut rig_inst = rig(vec![probe(&SINK)], &[0], &[]);
+        rig_inst.group.mark_ended();
+        assert_eq!(rig_inst.group.phase, Phase::Ended);
+
+        let other = ElementId(99);
+        rig_inst.control.branch_flush(MS(30), &[other], &[]).unwrap();
+        rig_inst.group.apply_commands().unwrap();
+
+        assert_eq!(rig_inst.group.seek_gen, 1);
+        assert_eq!(rig_inst.group.min_in_seek_gen(), 0);
+        assert_eq!(
+            rig_inst.control.try_finish(),
+            Finish::Done,
+            "ended terminal group outside scope finishes at new seek_gen"
+        );
+    }
+
+    #[test]
+    fn branch_flush_retains_distinct_scopes_for_consecutive_flushes() {
+        let mut rig_inst = rig(vec![probe(&SINK)], &[0], &[]);
+        let sink_id = rig_inst.group.ids[0];
+        let other = ElementId(99);
+
+        rig_inst.control.branch_flush(MS(10), &[], &[sink_id]).unwrap();
+        rig_inst.control.branch_flush(MS(20), &[other], &[]).unwrap();
+        rig_inst.group.apply_commands().unwrap();
+
+        assert_eq!(rig_inst.group.seek_gen, 2);
+        assert_eq!(n(&rig_inst.seen[0].flushes), 1, "first flush scope not overwritten");
+        assert_eq!(rig_inst.group.min_in_seek_gen(), 1);
+    }
+
+    #[test]
+    fn branch_flush_resets_draining_pivot_to_re_deliver_downstream_eos() {
+        let mut rig_inst = rig(vec![probe(&FILTER), probe(&FILTER)], &[0], &[0]);
+        let pivot_id = rig_inst.group.ids[0];
+        rig_inst.group.head_done = true;
+        rig_inst.group.phase = Phase::Draining { next: 2 };
+
+        rig_inst.control.branch_flush(MS(40), &[pivot_id], &[]).unwrap();
+        rig_inst.group.apply_commands().unwrap();
+
+        // Must rewind draining index to pivot_idx + 1 so member 1 receives EOS again (B-3).
+        assert_eq!(rig_inst.group.phase, Phase::Draining { next: 1 });
+        assert!(rig_inst.group.terminate().unwrap());
+        assert_eq!(n(&rig_inst.seen[0].eos), 0);
+        assert_eq!(n(&rig_inst.seen[1].eos), 1);
+    }
+
+    #[test]
+    fn expand_branch_scope_flushes_downstream_elements_not_listed_by_caller() {
+        use crate::command::BranchScope;
+        use crate::pipeline::Pipeline;
+
+        let mut pipe = Pipeline::new();
+        let src_id = pipe.add(probe(&SRC));
+        let piv_elem = probe(&FILTER);
+        let piv_seen = Arc::clone(&piv_elem.seen);
+        let piv_id = pipe.add(piv_elem);
+        let mid_elem = probe(&FILTER);
+        let mid_seen = Arc::clone(&mid_elem.seen);
+        let mid_id = pipe.add(mid_elem);
+        let sink_elem = probe(&SINK);
+        let sink_seen = Arc::clone(&sink_elem.seen);
+        let sink_id = pipe.add(sink_elem);
+
+        pipe.link((src_id, SrcPad(0)), (piv_id, SinkPad(0))).unwrap();
+        pipe.link((piv_id, SrcPad(0)), (mid_id, SinkPad(0))).unwrap();
+        pipe.link((mid_id, SrcPad(0)), (sink_id, SinkPad(0))).unwrap();
+
+        let control = pipe.control();
+        let clock = Arc::new(MockClock::new());
+        let mut stepped = pipe.step(clock).unwrap();
+
+        // Caller lists only piv_id and mid_id (omitting sink_id) so expand_branch_scope adds
+        // sink_id (B-4).
+        let partial = BranchScope::new([piv_id], [mid_id]);
+        control.branch_flush_scope(MS(50), partial).unwrap();
+        for group_idx in stepped.running().to_vec() {
+            let _ = stepped.pass(group_idx);
+        }
+
+        let expanded = control.branch_scope_of(1).expect("stored branch scope");
+        assert!(
+            expanded.flush.contains(&sink_id),
+            "B-4 regression: expand_branch_scope omitted downstream element {sink_id:?}"
+        );
+        assert_eq!(n(&piv_seen.flushes), 0, "pivot itself receives SkippedTo, not FlushStart");
+        assert_eq!(n(&mid_seen.flushes), 1);
+        assert_eq!(n(&sink_seen.flushes), 1);
+        control.stop();
+        for group_idx in stepped.running().to_vec() {
+            let _ = stepped.pass(group_idx);
+        }
+    }
+
+    #[test]
+    fn branch_flush_does_not_revive_ended_upstream_outside_scope() {
+        use crate::command::BranchScope;
+        use crate::pipeline::Pipeline;
+
+        static JOIN_SINKS: [PadDesc; 2] =
+            [PadDesc { name: "in0", offers: &ANY }, PadDesc { name: "in1", offers: &ANY }];
+        static JOIN_DESC: ElementDesc = ElementDesc {
+            name: "join_sink",
+            sinks: &JOIN_SINKS,
+            srcs: &[],
+            props: &[],
+            sched: SchedHint::Active,
+            inputs: InputPolicy::Any,
+            latency: LatencyDesc::NONE,
+            make_default: None,
+            io: false,
+            couplings: &[],
+        };
+
+        let mut src_in_elem = probe(&SRC);
+        src_in_elem.emit = Some(1);
+        let gate_in = Arc::new(AtomicBool::new(false));
+        src_in_elem.gate = Some(Arc::clone(&gate_in));
+        let mut src_out_elem = probe(&SRC);
+        src_out_elem.emit = Some(1);
+        let mut join_elem = probe(&JOIN_DESC);
+        join_elem.reads = &[0, 1];
+        let join_seen = Arc::clone(&join_elem.seen);
+
+        let mut pipe = Pipeline::new();
+        let src_in = pipe.add(src_in_elem);
+        let src_out = pipe.add(src_out_elem);
+        let join_id = pipe.add(join_elem);
+
+        pipe.link((src_in, SrcPad(0)), (join_id, SinkPad(0))).unwrap();
+        pipe.link((src_out, SrcPad(0)), (join_id, SinkPad(1))).unwrap();
+
+        let control = pipe.control();
+        let clock = Arc::new(MockClock::new());
+        let mut stepped = pipe.step(clock).unwrap();
+
+        // Drive src_out to EOS while src_in is gated so join_id marks pad 1 ended.
+        for _ in 0..8 {
+            for group_idx in stepped.running().to_vec() {
+                let _ = stepped.pass(group_idx);
+            }
+        }
+        assert_eq!(n(&join_seen.buffers), 1);
+        assert_eq!(n(&join_seen.eos), 0);
+
+        // Scope flushes src_in + join_id, leaving ended src_out outside scope (R3-9).
+        let scope = BranchScope::new([src_in], [join_id]);
+        assert!(control.upstream_in_scope(join_id, SinkPad(0), &scope));
+        assert!(
+            !control.upstream_in_scope(join_id, SinkPad(1), &scope),
+            "out-of-scope producer was treated as in-scope"
+        );
+        control.branch_flush_scope(MS(50), scope).unwrap();
+        for _ in 0..4 {
+            for group_idx in stepped.running().to_vec() {
+                let _ = stepped.pass(group_idx);
+            }
+        }
+
+        // Let src_in finish so join_id reaches EOS without waiting on ended src_out (R3-9).
+        gate_in.store(true, Ordering::Release);
+        for _ in 0..24 {
+            let open = stepped.running().to_vec();
+            if open.is_empty() {
+                break;
+            }
+            for group_idx in open {
+                let _ = stepped.pass(group_idx);
+            }
+        }
+        assert_eq!(
+            n(&join_seen.eos),
+            1,
+            "BranchFlush revived ended out-of-scope upstream so join never reached EOS"
+        );
+        assert!(control.is_finished());
+    }
+
+    #[test]
+    fn branch_flush_recomputes_head_done_when_all_producers_are_out_of_scope_and_ended() {
+        use crate::command::BranchScope;
+        use crate::pipeline::Pipeline;
+
+        // 1-pad linear group (!fan_in) where feed_linear only sets head_done on a fresh Mark::Eos.
+        static HOLD_SINKS: [PadDesc; 1] = [PadDesc { name: "in0", offers: &ANY }];
+        static HOLD_DESC: ElementDesc = ElementDesc {
+            name: "hold_linear_sink",
+            sinks: &HOLD_SINKS,
+            srcs: &[],
+            props: &[],
+            sched: SchedHint::Active,
+            inputs: InputPolicy::Any,
+            latency: LatencyDesc::NONE,
+            make_default: None,
+            io: false,
+            couplings: &[],
+        };
+        struct HoldSink {
+            hold: Arc<AtomicBool>,
+            flushes: Arc<AtomicU32>,
+            eos: Arc<AtomicU32>,
+        }
+        impl Element for HoldSink {
+            fn desc(&self) -> &'static ElementDesc {
+                &HOLD_DESC
+            }
+            fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+                while inputs.pop().is_some() {}
+                if self.eos.load(Ordering::Acquire) > 0 && self.hold.load(Ordering::Acquire) {
+                    ctx.hold_end();
+                }
+                Ok(Flow::Ok)
+            }
+            fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+                match event {
+                    Event::FlushStart => {
+                        self.flushes.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Event::Eos => {
+                        self.eos.fetch_add(1, Ordering::AcqRel);
+                        if self.hold.load(Ordering::Acquire) {
+                            ctx.hold_end();
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut src_a_elem = probe(&SRC);
+        src_a_elem.emit = Some(1);
+        let hold = Arc::new(AtomicBool::new(true));
+        let flushes = Arc::new(AtomicU32::new(0));
+        let eos = Arc::new(AtomicU32::new(0));
+        let sink_elem = HoldSink {
+            hold: Arc::clone(&hold),
+            flushes: Arc::clone(&flushes),
+            eos: Arc::clone(&eos),
+        };
+
+        let mut pipe = Pipeline::new();
+        let src_a = pipe.add(src_a_elem);
+        let sink_id = pipe.add(sink_elem);
+        pipe.link((src_a, SrcPad(0)), (sink_id, SinkPad(0))).unwrap();
+
+        let control = pipe.control();
+        let clock = Arc::new(MockClock::new());
+        let mut stepped = pipe.step(clock).unwrap();
+
+        // Let both out-of-scope producers finish completely while sink holds EOS.
+        for _ in 0..12 {
+            for group_idx in stepped.running().to_vec() {
+                let _ = stepped.pass(group_idx);
+            }
+        }
+        assert_eq!(n(&eos), 1);
+        assert!(!control.is_finished());
+
+        // Flush sink_id alone while ALL its producers (src_a, src_b) are outside scope and Ended.
+        // flush_scoped must recompute head_done from upstream.all(|up| up.ended) (sched.rs:1404).
+        let scope = BranchScope::new([], [sink_id]);
+        control.branch_flush_scope(MS(50), scope).unwrap();
+        for _ in 0..4 {
+            for group_idx in stepped.running().to_vec() {
+                let _ = stepped.pass(group_idx);
+            }
+        }
+        assert_eq!(n(&flushes), 1);
+
+        hold.store(false, Ordering::Release);
+        for _ in 0..24 {
+            let open = stepped.running().to_vec();
+            if open.is_empty() {
+                break;
+            }
+            for group_idx in open {
+                let _ = stepped.pass(group_idx);
+            }
+        }
+        assert!(
+            control.is_finished(),
+            "flush_scoped failed to recompute head_done when all producers were out-of-scope and Ended"
+        );
     }
 }

@@ -2505,17 +2505,15 @@ impl MkvDemux {
         *self.pad_tracks[idx].head() = head;
     }
 
-    /// A pad that left as stored lost its link. What it told is taken back to the track's own
-    /// family, or the next consumer were first told the stored one, which it may not take.
+    /// A pad that left as stored lost its link. What it told is withdrawn, or the next consumer
+    /// were first told the stored one, which it may not take.
     fn untell(&mut self, ctx: &mut Ctx, pad: SrcPad) {
         let of = |pt: &&mut PadTrack| pt.stored && ctx.stream_pad(pt.stream) == Some(pad);
         let Some(pt) = self.pad_tracks.iter_mut().find(of) else {
             return;
         };
         pt.stored = false;
-        if let Some(family) = ctx.family_id(pt.family) {
-            ctx.set_negotiated_src(pad, FixedFormat::new(family));
-        }
+        ctx.withdraw_format(pad);
     }
 
     fn greet(&mut self, ctx: &mut Ctx, pad: SrcPad) {

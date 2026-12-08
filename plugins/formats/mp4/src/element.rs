@@ -1424,17 +1424,14 @@ impl Mp4Demux {
         was != pt.stored
     }
 
-    /// A pad that left as stored lost its link. What it told is taken back to the track's own
-    /// family, or the next consumer were first told the stored one, which it may not take.
+    /// A pad that left as stored lost its link. What it told is withdrawn, or the next consumer
+    /// were first told the stored one, which it may not take.
     fn untell(&mut self, ctx: &mut Ctx, pad: SrcPad) {
         let of = |pt: &PadTrack| pt.stored && ctx.stream_pad(pt.stream) == Some(pad);
         let Some(idx) = self.pad_tracks.iter().position(of) else {
             return;
         };
-        let track = self.reader.as_ref().and_then(|reader| reader.tracks().get(idx));
-        if let Some(family) = track.and_then(|t| ctx.family_id(t.family())) {
-            ctx.set_negotiated_src(pad, profluens_core::format::FixedFormat::new(family));
-        }
+        ctx.withdraw_format(pad);
         // told again at the pad's next start, whatever its consumer reads
         self.pad_tracks[idx].stored = false;
     }

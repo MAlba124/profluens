@@ -450,6 +450,17 @@ impl Ctx {
         set_slot(&mut self.negotiated.srcs, pad.0, format);
     }
 
+    /// Forgets the format this element last told on src pad `pad`, as if it never told one.
+    /// The pad's next link then takes the format the link solves to and is told nothing ahead of
+    /// it, and the next format announced on the pad goes out even where it equals the one
+    /// forgotten. Called from `event` on `Event::SrcLinked { on: false }` for `pad`, so a consumer
+    /// linked later is not first told a format meant for the one that left.
+    pub fn withdraw_format(&mut self, pad: SrcPad) {
+        if let Some(told) = self.negotiated.srcs.get_mut(pad.0 as usize) {
+            *told = None;
+        }
+    }
+
     pub fn set_vocabulary(&mut self, vocabulary: Arc<Vocabulary>) {
         self.vocabulary = Some(vocabulary);
     }
@@ -1736,6 +1747,38 @@ mod tests {
         assert_eq!(ctx.src_takes(SrcPad(0), pix), None, "a pad with no link of its own");
         ctx.set_src_takes(SrcPad(0), rate, &[Value::Int(44_100)]);
         assert_eq!(ctx.src_takes(SrcPad(0), rate), Some(&[Value::Int(44_100)][..]));
+    }
+
+    /// Announces `format` on `pad` and counts the formats that went out.
+    fn tell(ctx: &mut Ctx, names: &Vocabulary, pad: SrcPad, format: &FixedFormat) -> u32 {
+        ctx.forward_format(pad, format.clone());
+        let mut sent = 0;
+        crate::sched::resolve_announcements(ctx, names, |_, _, _, _| sent += 1);
+        sent
+    }
+
+    #[test]
+    fn a_withdrawn_format_is_forgotten_and_the_next_announcement_goes_out() {
+        use crate::id::Interner;
+        let names = Vocabulary {
+            formats: Interner::new(),
+            fields: Interner::new(),
+            values: Interner::new(),
+        };
+        let (out, aux) = (SrcPad(0), SrcPad(1));
+        let (told, kept) = (FixedFormat::new(FormatId(1)), FixedFormat::new(FormatId(2)));
+        let mut ctx = test_ctx(ElementId(0));
+        assert_eq!(tell(&mut ctx, &names, out, &told), 1);
+        assert_eq!(tell(&mut ctx, &names, aux, &kept), 1);
+        assert_eq!(tell(&mut ctx, &names, out, &told), 0, "the same format is told once");
+        ctx.withdraw_format(out);
+        assert!(ctx.negotiated_src(out).is_none(), "forgotten");
+        assert!(ctx.negotiated_src(aux) == Some(&kept), "another pad keeps its own");
+        assert_eq!(tell(&mut ctx, &names, out, &told), 1, "told again after the withdrawal");
+        assert!(ctx.negotiated_src(out) == Some(&told));
+        let pads = ctx.negotiated.srcs.len();
+        ctx.withdraw_format(SrcPad(7));
+        assert_eq!(ctx.negotiated.srcs.len(), pads, "a pad never told grows nothing");
     }
 
     #[test]

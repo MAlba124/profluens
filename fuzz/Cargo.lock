@@ -139,9 +139,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "pf-avi"
 version = "0.1.0"
 dependencies = [
- "pf-registry",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -150,9 +150,9 @@ name = "pf-bare"
 version = "0.1.0"
 dependencies = [
  "pf-mp3",
- "pf-registry",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -167,8 +167,8 @@ name = "pf-flv"
 version = "0.1.0"
 dependencies = [
  "pf-mkv",
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -224,9 +224,9 @@ dependencies = [
  "libav-sys",
  "pf-hdr",
  "pf-mp3",
- "pf-registry",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -235,10 +235,10 @@ name = "pf-libflac"
 version = "0.1.0"
 dependencies = [
  "libflac-sys",
- "pf-registry",
  "pf-tags",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -255,9 +255,9 @@ version = "0.1.0"
 dependencies = [
  "memchr",
  "pf-hdr",
- "pf-registry",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -274,9 +274,9 @@ version = "0.1.0"
 dependencies = [
  "pf-mkv",
  "pf-mp3",
- "pf-registry",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
  "profluens-video",
  "stein-arena",
 ]
@@ -289,8 +289,8 @@ version = "0.1.0"
 name = "pf-ogg"
 version = "0.1.0"
 dependencies = [
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -319,9 +319,9 @@ name = "pf-opus"
 version = "0.1.0"
 dependencies = [
  "libopus-sys",
- "pf-registry",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -337,10 +337,10 @@ name = "pf-ps"
 version = "0.1.0"
 dependencies = [
  "pf-mpegts",
- "pf-registry",
  "pf-tsdemux",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -355,13 +355,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pf-registry"
-version = "0.1.0"
-dependencies = [
- "profluens-core",
-]
-
-[[package]]
 name = "pf-sim"
 version = "0.1.0"
 
@@ -369,8 +362,8 @@ version = "0.1.0"
 name = "pf-subparse"
 version = "0.1.0"
 dependencies = [
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -390,9 +383,9 @@ dependencies = [
 name = "pf-text"
 version = "0.1.0"
 dependencies = [
- "pf-registry",
  "pf-subparse",
  "profluens-core",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -402,8 +395,8 @@ version = "0.1.0"
 dependencies = [
  "pf-hdr",
  "pf-mpegts",
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -414,8 +407,8 @@ dependencies = [
  "pf-bitstream",
  "pf-hdr",
  "pf-memory",
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -423,8 +416,8 @@ dependencies = [
 name = "profluens-audio"
 version = "0.1.0"
 dependencies = [
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -435,6 +428,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "profluens-registry"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+]
+
+[[package]]
 name = "profluens-video"
 version = "0.1.0"
 dependencies = [
@@ -442,8 +442,8 @@ dependencies = [
  "libc",
  "pf-hdr",
  "pf-memory",
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]

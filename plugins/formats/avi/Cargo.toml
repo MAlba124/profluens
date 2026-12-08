@@ -10,7 +10,7 @@ name = "pf_avi"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
-pf-registry = { path = "../../../lib/registry" }
+profluens-registry = { path = "../../../lib/registry" }
 # Codec pre-roll for index restarts.
 profluens-audio = { path = "../../../lib/audio" }
 # The H.264 slice headers and POC a video's presentation order is read from.

@@ -10,7 +10,7 @@ name = "pf_mp4"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
-pf-registry = { path = "../../../lib/registry" }
+profluens-registry = { path = "../../../lib/registry" }
 # Shared avcC/hvcC reframers.
 pf-mkv = { path = "../mkv" }
 # The ID3v1 genre table behind `gnre`.

@@ -10,7 +10,7 @@ name = "pf_flv"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
-pf-registry = { path = "../../../lib/registry" }
+profluens-registry = { path = "../../../lib/registry" }
 # Shared avcC/hvcC reframers and the per-codec offer menus.
 pf-mkv = { path = "../mkv" }
 

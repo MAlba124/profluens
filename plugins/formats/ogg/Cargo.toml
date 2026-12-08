@@ -11,7 +11,7 @@ name = "pf_ogg"
 [dependencies]
 # Core only for the elements, the reader/writer library is core-independent.
 profluens-core = { path = "../../../core" }
-pf-registry = { path = "../../../lib/registry" }
+profluens-registry = { path = "../../../lib/registry" }
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }

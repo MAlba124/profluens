@@ -11,7 +11,7 @@ name = "pf_subparse"
 [dependencies]
 # Only the element uses these, the parsers, IR and wire layout are std only.
 profluens-core = { path = "../../core" }
-pf-registry = { path = "../../lib/registry" }
+profluens-registry = { path = "../../lib/registry" }
 
 [dev-dependencies]
 pf-harness = { path = "../../lib/harness" }

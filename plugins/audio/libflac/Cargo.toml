@@ -15,7 +15,7 @@ encoder = ["libflac-sys/encoder"]
 
 [dependencies]
 profluens-core = { path = "../../../core" }
-pf-registry = { path = "../../../lib/registry" }
+profluens-registry = { path = "../../../lib/registry" }
 profluens-audio = { path = "../../../lib/audio" }
 libflac-sys = { path = "../../../sys/libflac-sys" }
 # The RFC 9639 metadata-block reader (`flacmeta`).

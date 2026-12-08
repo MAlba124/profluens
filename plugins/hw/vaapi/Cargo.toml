@@ -12,7 +12,7 @@ name = "pf_vaapi"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
-pf-registry = { path = "../../../lib/registry" }
+profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
 pf-bitstream = { path = "../../../lib/bitstream" }
 pf-hdr = { path = "../../video/hdr" }

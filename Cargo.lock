@@ -191,10 +191,10 @@ dependencies = [
  "pf-harness",
  "pf-hdr",
  "pf-memory",
- "pf-registry",
  "pf-sim",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -203,11 +203,11 @@ name = "pf-avi"
 version = "0.1.0"
 dependencies = [
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -217,9 +217,9 @@ version = "0.1.0"
 dependencies = [
  "pf-mkv",
  "pf-mp3",
- "pf-registry",
  "profluens-audio",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -236,9 +236,9 @@ dependencies = [
  "pf-harness",
  "pf-libav",
  "pf-mkv",
- "pf-registry",
  "pf-sim",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -272,10 +272,10 @@ dependencies = [
  "pf-mp3",
  "pf-mp4",
  "pf-ogg",
- "pf-registry",
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -288,12 +288,12 @@ dependencies = [
  "pf-libflac",
  "pf-ogg",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "pf-tags",
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -314,11 +314,11 @@ dependencies = [
  "pf-libav",
  "pf-libflac",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -338,11 +338,11 @@ dependencies = [
  "pf-mkv",
  "pf-mp3",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
  "profluens-video",
  "stein-arena",
 ]
@@ -357,10 +357,10 @@ version = "0.1.0"
 dependencies = [
  "pf-harness",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -397,11 +397,11 @@ dependencies = [
  "pf-libflac",
  "pf-mkv",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -420,13 +420,13 @@ dependencies = [
  "pf-libav",
  "pf-mpegts",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "pf-text",
  "pf-tsdemux",
  "profluens-audio",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -439,30 +439,6 @@ dependencies = [
  "profluens-elements",
  "rustix",
  "stein-io",
-]
-
-[[package]]
-name = "pf-registry"
-version = "0.1.0"
-dependencies = [
- "pf-av1",
- "pf-avi",
- "pf-bare",
- "pf-flv",
- "pf-libav",
- "pf-libflac",
- "pf-mkv",
- "pf-mp4",
- "pf-ogg",
- "pf-opus",
- "pf-ps",
- "pf-subparse",
- "pf-text",
- "pf-tsdemux",
- "pf-vaapi",
- "profluens-audio",
- "profluens-core",
- "profluens-video",
 ]
 
 [[package]]
@@ -479,9 +455,9 @@ name = "pf-subparse"
 version = "0.1.0"
 dependencies = [
  "pf-harness",
- "pf-registry",
  "pf-sim",
  "profluens-core",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -505,11 +481,11 @@ dependencies = [
  "pf-harness",
  "pf-libav",
  "pf-mkv",
- "pf-registry",
  "pf-sim",
  "pf-subparse",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -522,11 +498,11 @@ dependencies = [
  "pf-libav",
  "pf-mpegts",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "pf-text",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -544,9 +520,9 @@ dependencies = [
  "pf-mkv",
  "pf-open",
  "pf-reactor",
- "pf-registry",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -563,10 +539,10 @@ dependencies = [
  "pf-harness",
  "pf-libflac",
  "pf-reactor",
- "pf-registry",
  "pf-sim",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
 ]
 
 [[package]]
@@ -584,8 +560,32 @@ dependencies = [
  "libc",
  "pf-harness",
  "pf-reactor",
- "pf-registry",
  "profluens-core",
+ "profluens-registry",
+]
+
+[[package]]
+name = "profluens-registry"
+version = "0.1.0"
+dependencies = [
+ "pf-av1",
+ "pf-avi",
+ "pf-bare",
+ "pf-flv",
+ "pf-libav",
+ "pf-libflac",
+ "pf-mkv",
+ "pf-mp4",
+ "pf-ogg",
+ "pf-opus",
+ "pf-ps",
+ "pf-subparse",
+ "pf-text",
+ "pf-tsdemux",
+ "pf-vaapi",
+ "profluens-audio",
+ "profluens-core",
+ "profluens-video",
 ]
 
 [[package]]
@@ -598,9 +598,9 @@ dependencies = [
  "pf-hdr",
  "pf-memory",
  "pf-reactor",
- "pf-registry",
  "profluens-core",
  "profluens-elements",
+ "profluens-registry",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 profluens-core = { path = "../../core" }
-pf-registry = { path = "../registry" }
+profluens-registry = { path = "../registry" }
 
 [dev-dependencies]
 pf-reactor = { path = "../reactor" }

@@ -11,7 +11,7 @@ name = "pf_ps"
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-audio = { path = "../../../lib/audio" }
-pf-registry = { path = "../../../lib/registry" }
+profluens-registry = { path = "../../../lib/registry" }
 # PES headers, the 33-bit unwrapper, CRC-32 and the stream types.
 pf-mpegts = { path = "../ts" }
 # The grown seek index.

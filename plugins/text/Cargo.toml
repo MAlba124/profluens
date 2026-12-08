@@ -10,7 +10,7 @@ name = "pf_text"
 
 [dependencies]
 profluens-core = { path = "../../core" }
-pf-registry = { path = "../../lib/registry" }
+profluens-registry = { path = "../../lib/registry" }
 profluens-video = { path = "../../lib/video" }
 pf-subparse = { path = "../subparse" }
 

@@ -10,7 +10,7 @@ name = "pf_libav"
 
 [dependencies]
 profluens-core = { path = "../../core" }
-pf-registry = { path = "../../lib/registry" }
+profluens-registry = { path = "../../lib/registry" }
 profluens-video = { path = "../../lib/video" }
 pf-hdr = { path = "../video/hdr" }
 profluens-audio = { path = "../../lib/audio" }

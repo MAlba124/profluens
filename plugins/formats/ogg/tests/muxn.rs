@@ -372,7 +372,7 @@ fn a_stalled_stream_holds_the_other_back_by_a_bound() {
 
 #[test]
 fn oggmuxn_is_built_by_name() {
-    let mut r = pf_registry::Registry::new();
+    let mut r = profluens_registry::Registry::new();
     profluens_ogg::register(&mut r);
     let desc = r.get("oggmuxn").expect("registered");
     assert_eq!(desc.sinks.iter().map(|p| p.name).collect::<Vec<_>>()[..2], ["sink_0", "sink_1"]);

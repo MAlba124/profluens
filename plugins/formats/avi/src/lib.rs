@@ -18,8 +18,8 @@ pub use riff::{
     MoviWalker, Stream, StreamKind, first_chunk_of, parse_idx1, probe_header,
 };
 
-use pf_registry::{Elements, Registry};
 use profluens_core::pipeline::Index;
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::DEMUX_DESC];
 

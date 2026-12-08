@@ -58,13 +58,14 @@ pub use wav::{
     write_pcm_wav,
 };
 
-use pf_registry::Registry;
 use profluens_core::element::Element;
+use profluens_registry::Registry;
 
 /// The audio converters an inserter may chain, a format converter then a resampler.
-pub static CONVERT: pf_registry::convert::ConvertPolicy = pf_registry::convert::ConvertPolicy {
-    converters: &[(FAMILY, &[&convert_element::DESC, &resample_element::DESC])],
-};
+pub static CONVERT: profluens_registry::convert::ConvertPolicy =
+    profluens_registry::convert::ConvertPolicy {
+        converters: &[(FAMILY, &[&convert_element::DESC, &resample_element::DESC])],
+    };
 
 /// Register this crate's elements for name-based construction.
 pub fn register(registry: &mut Registry) {

@@ -1025,9 +1025,9 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn decoder_tables_match_element_sink_offers_and_ogg_flac_demuxer() {
-        use pf_registry::{Elements, Raw, decoder_for, raw_of};
         use profluens_core::fetch::drive_slice;
         use profluens_open::{Caps, OpenAt, Want};
+        use profluens_registry::{Elements, Raw, decoder_for, raw_of};
 
         // Derive every family from the demuxers' EMITS lists instead of hardcoding them (R3-7).
         let demuxer_emits: [&[&str]; 7] = [

@@ -1,9 +1,9 @@
 // Test tables collected once.
 #![allow(clippy::disallowed_methods)]
 
-use pf_registry::lookup::is_coded;
-use pf_registry::{Elements, Raw, decoder_for, decoders_for, encoder_for, raw_of};
 use profluens_core::element::ElementDesc;
+use profluens_registry::lookup::is_coded;
+use profluens_registry::{Elements, Raw, decoder_for, decoders_for, encoder_for, raw_of};
 
 /// Software first, so the answers do not hang on the machine's GPU.
 static SETS: [Elements; 15] = [
@@ -63,7 +63,7 @@ fn emitted() -> Vec<&'static str> {
 }
 
 fn takes_bytes(desc: &ElementDesc) -> bool {
-    desc.sinks.iter().any(|p| p.offers.iter().any(|o| o.family == pf_registry::BYTES))
+    desc.sinks.iter().any(|p| p.offers.iter().any(|o| o.family == profluens_registry::BYTES))
 }
 
 fn undecoded(family: &str) -> bool {

@@ -14,7 +14,7 @@ pub use video::{
     LibavTheoraDec, LibavVp6Dec, LibavVp6aDec, LibavVp6fDec, LibavVp7Dec, LibavVp8Dec, LibavVp9Dec,
 };
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[
     &video::H264_DESC,

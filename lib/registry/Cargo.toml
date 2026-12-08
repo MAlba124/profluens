@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_registry"
+name = "profluens_registry"
 
 [dependencies]
 profluens-core = { path = "../../core" }

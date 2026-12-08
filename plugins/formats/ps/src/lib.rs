@@ -17,7 +17,7 @@ pub use demux::{Anomaly, AnomalyKind, Demux, Event, Stats, Unit, key_of};
 pub use element::{EMITS, Head, PsDemux, PsError, Seen, TAIL_LEN, last_ticks, lasts, scan_head};
 pub use streams::Codec;
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::DESC];
 

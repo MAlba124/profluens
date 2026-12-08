@@ -1066,7 +1066,7 @@ fn a_refused_rate_is_on_the_bus_and_the_timeline_keeps_the_old_one() {
 
 #[test]
 fn registry_knows_audiostretch() {
-    let mut reg = pf_registry::Registry::new();
+    let mut reg = profluens_registry::Registry::new();
     profluens_audio::register(&mut reg);
     let desc = reg.get("audiostretch").expect("audiostretch is registered");
     assert_eq!(desc.name, "audiostretch");

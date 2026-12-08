@@ -33,7 +33,7 @@ pub use ident::{
 };
 pub use mux_multi::{MuxError, OggMuxN};
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::DEMUX_DESC, &element::MUX_DESC, &mux_multi::DESC];
 

@@ -6,7 +6,7 @@ pub mod tu;
 
 pub use av1dec::{Av1Dec, Av1DecError};
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&av1dec::DESC];
 

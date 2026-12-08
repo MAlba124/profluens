@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_registry::convert::{ConvertError, link_or_convert};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
@@ -21,6 +20,7 @@ use profluens_core::id::{ElementId, LinkId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
+use profluens_registry::convert::{ConvertError, link_or_convert};
 
 const IN: SinkPad = SinkPad(0);
 const OUT: SrcPad = SrcPad(0);
@@ -207,7 +207,7 @@ impl Rig {
     fn convert(
         &mut self,
         filter: &[FieldSpec<'_>],
-    ) -> Result<pf_registry::convert::Inserted, ConvertError> {
+    ) -> Result<profluens_registry::convert::Inserted, ConvertError> {
         link_or_convert(
             &mut self.p,
             self.src.src(OUT),
@@ -574,8 +574,8 @@ fn sink_of(r: &mut Rig, shape: &Shape) -> (ElementId, Arc<Mutex<Heard>>) {
 
 #[test]
 fn a_sink_replaced_while_playing_takes_the_converters_its_format_needs() {
-    use pf_registry::convert::{ReplaceError, replace_sink};
     use profluens_core::topology::Leave;
+    use profluens_registry::convert::{ReplaceError, replace_sink};
     let f32_48k = Shape { rates: &[48_000], channels: &[2], samples: &["f32"] };
     let mut r = rig(Shape { rates: &[48_000], channels: &[2], samples: &["f32"] }, f32_48k, 400);
     let first = Arc::clone(&r.heard);
@@ -662,9 +662,9 @@ impl Element for Hold {
 
 #[test]
 fn the_rings_into_a_replacing_sink_are_set_as_into_the_old() {
-    use pf_registry::convert::replace_sink;
     use profluens_core::level::Limit;
     use profluens_core::topology::Leave;
+    use profluens_registry::convert::replace_sink;
     let mut r = rig(Shape { rates: &[48_000], channels: &[2], samples: &["s16"] }, S16_48K, 10_000);
     r.p.link(r.src.src(OUT), r.sink.sink(IN)).unwrap();
     r.p.set_link_marks(r.sink, Limit::bytes(1920), Limit::bytes(4 * 1920));
@@ -683,8 +683,8 @@ fn the_rings_into_a_replacing_sink_are_set_as_into_the_old() {
 
 #[test]
 fn a_sink_replaced_after_the_source_read_its_whole_stream_takes_the_end() {
-    use pf_registry::convert::replace_sink;
     use profluens_core::topology::Leave;
+    use profluens_registry::convert::replace_sink;
     for leave in [Leave::Drain, Leave::Cut] {
         let mut r = rig(Shape { rates: &[48_000], channels: &[2], samples: &["s16"] }, S16_48K, 6);
         r.p.link(r.src.src(OUT), r.sink.sink(IN)).unwrap();
@@ -727,8 +727,8 @@ fn a_sink_replaced_after_the_source_read_its_whole_stream_takes_the_end() {
 
 #[test]
 fn a_sink_replaced_behind_a_source_of_two_rates_takes_the_rate_it_runs_at() {
-    use pf_registry::convert::replace_sink;
     use profluens_core::topology::Leave;
+    use profluens_registry::convert::replace_sink;
     let mut r =
         rig(Shape { rates: &[48_000, 44_100], channels: &[2], samples: &["s16"] }, S16_48K, 200);
     let running = r.p.link(r.src.src(OUT), r.sink.sink(IN)).unwrap();
@@ -798,8 +798,8 @@ static NARROW: ElementDesc = ElementDesc {
     io: false,
     couplings: &NARROW_RULES,
 };
-static NARROW_POLICY: pf_registry::convert::ConvertPolicy =
-    pf_registry::convert::ConvertPolicy { converters: &[("audio/raw", &[&NARROW])] };
+static NARROW_POLICY: profluens_registry::convert::ConvertPolicy =
+    profluens_registry::convert::ConvertPolicy { converters: &[("audio/raw", &[&NARROW])] };
 
 #[test]
 fn a_converter_that_refuses_its_solved_property_leaves_the_pipeline_as_it_was() {

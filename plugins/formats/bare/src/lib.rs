@@ -18,8 +18,8 @@ pub use head::{BareHead, BareKind, Codec, OpenAt, RawTags};
 pub use reader::{NextAt, Reader, SeekAt, Unit};
 pub use sync::SyncKind;
 
-use pf_registry::{Elements, Registry};
 use profluens_core::fetch::FileError;
+use profluens_registry::{Elements, Registry};
 use std::fmt;
 
 /// Everything an opener or a reader refuses.

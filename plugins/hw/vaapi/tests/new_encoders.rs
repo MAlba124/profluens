@@ -76,7 +76,7 @@ fn av1_encodes_where_the_driver_does_and_says_so_where_not() {
 
 #[test]
 fn the_registry_has_each_only_where_the_driver_lists_it() {
-    let mut r = pf_registry::Registry::new();
+    let mut r = profluens_registry::Registry::new();
     profluens_vaapi::register(&mut r);
     let caps = profluens_vaapi::probe();
     let has = |name: &str| r.get(name).is_some();

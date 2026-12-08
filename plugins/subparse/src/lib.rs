@@ -32,7 +32,7 @@ pub use encoding::{Charset, Decoder};
 pub use format::{Format, LineScanner, Parsed, SubtitleFormat, parse_with};
 pub use ir::{CUE_IR_FAMILY, CueBuilder, CueIr};
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::DESC];
 

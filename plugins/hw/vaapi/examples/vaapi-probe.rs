@@ -1,6 +1,6 @@
 //! Print the VA-API decode capability table. Exits 0 without a device.
 
-use pf_registry::Registry;
+use profluens_registry::Registry;
 
 fn main() {
     println!("== profluens-vaapi capability probe ==");

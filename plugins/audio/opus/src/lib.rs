@@ -16,7 +16,7 @@ pub use head::{OpusHead, OpusHeadError, apply_output_gain, apply_output_gain_f32
 pub use opusdec::OpusDec;
 pub use opusenc::OpusEnc;
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&opusdec::DESC, &opusenc::DESC];
 

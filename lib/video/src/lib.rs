@@ -30,8 +30,8 @@ pub use parse::RawVideoParse;
 pub use sink::{VideoCkSink, VideoCkSinkStats, VideoRender};
 pub use testsrc::{VideoTestSrc, frame_pattern_byte};
 
-use pf_registry::Registry;
 use profluens_core::element::Element;
+use profluens_registry::Registry;
 
 /// Register this crate's elements for name-based construction.
 pub fn register(registry: &mut Registry) {

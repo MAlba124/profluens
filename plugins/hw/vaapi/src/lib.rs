@@ -59,8 +59,8 @@ pub use vp9dec::VaapiVp9Dec;
 pub use vp9enc::VaapiVp9Enc;
 pub use vpp::{Target, VaapiPostProc};
 
-use pf_registry::{Elements, Raw, Registry};
 use profluens_core::element::{Element, ElementDesc, PadDesc};
+use profluens_registry::{Elements, Raw, Registry};
 
 /// Every element this crate builds by name, whether or not the device runs it, see [`usable`].
 pub static ELEMENTS: Elements = &[

@@ -13,7 +13,7 @@ pub use pw::{PwBackend, PwStage};
 pub use ring::{Consumer, Producer, Ring};
 pub use sink::{DESC, DESC_FIXED_RATE, PipeWireSink};
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&sink::DESC];
 

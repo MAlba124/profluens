@@ -12,7 +12,7 @@ pub mod tag;
 pub use codec::EMITS;
 pub use element::{FlvDemux, FlvError, HEAD};
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::DESC];
 

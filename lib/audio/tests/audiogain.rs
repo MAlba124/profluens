@@ -542,7 +542,7 @@ fn pipeline_applies_a_text_mute() {
 
 #[test]
 fn registry_knows_audiogain() {
-    let mut reg = pf_registry::Registry::new();
+    let mut reg = profluens_registry::Registry::new();
     profluens_audio::register(&mut reg);
     let desc = reg.get("audiogain").expect("audiogain is registered");
     assert_eq!(desc.name, "audiogain");

@@ -24,7 +24,7 @@ pub use vobsubdec::{VOBSUB_FAMILY, VobSubDec};
 /// The bitmap-subtitle family the PGS, DVB and VobSub decoders emit, see [`bitmap`].
 pub const BITMAP_FAMILY: &str = "subtitle/bitmap";
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements =
     &[&pgsdec::DESC, &dvbsubdec::DESC, &vobsubdec::DESC, &overlay::DESC];

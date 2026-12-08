@@ -34,7 +34,7 @@ pub use reader::{
     Tables, Track, TrackKind,
 };
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::DEMUX_DESC, &mux::DESC];
 

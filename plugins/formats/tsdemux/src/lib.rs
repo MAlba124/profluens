@@ -12,7 +12,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
-use pf_registry::{Elements, Registry};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -35,6 +34,7 @@ use profluens_mpegts::{
     Unwrapper, congruent,
 };
 use profluens_mpegts::{UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED};
+use profluens_registry::{Elements, Registry};
 
 use es::Adts;
 use index::{Grown, Key, Placed};

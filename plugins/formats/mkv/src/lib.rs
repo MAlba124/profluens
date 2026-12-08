@@ -60,7 +60,7 @@ pub use writer::{
     WriteError,
 };
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::MUX_DESC, &mux_multi::MUXN_DESC, &element::DEMUX_DESC];
 

@@ -4,8 +4,8 @@ pub mod flow;
 pub mod io;
 pub mod testing;
 
-use pf_registry::Registry;
 use profluens_core::element::Element;
+use profluens_registry::Registry;
 
 /// Register the built-in elements for name-based construction.
 pub fn register(registry: &mut Registry) {

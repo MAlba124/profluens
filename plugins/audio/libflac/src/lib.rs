@@ -24,7 +24,7 @@ pub use flacenc::FlacEnc;
 pub use oggflac::{OggFlacDec, OggFlacDeframe};
 pub use profluens_tags::flacmeta::FlacTags;
 
-use pf_registry::{Elements, Registry};
+use profluens_registry::{Elements, Registry};
 
 #[cfg(feature = "encoder")]
 pub static ELEMENTS: Elements =

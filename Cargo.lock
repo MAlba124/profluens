@@ -533,6 +533,7 @@ name = "profluens-core"
 version = "0.1.0"
 dependencies = [
  "loom",
+ "profluens-core",
  "stein-arena",
 ]
 

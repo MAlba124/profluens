@@ -34,6 +34,10 @@ harness = []
 [dependencies]
 stein-arena = { workspace = true }
 
+# Turns `harness` on for core's own tests, so `cargo test -p profluens-core` runs every suite.
+[dev-dependencies]
+profluens-core = { path = ".", features = ["harness"] }
+
 # Loom model tests, in their own build dirs so the RUSTFLAGS spare the normal build:
 # CARGO_BUILD_BUILD_DIR='{cargo-cache-home}/build/{workspace-path-hash}-loom' CARGO_TARGET_DIR=target/loom \
 #   nix develop -c env RUSTFLAGS="-C link-arg=-fuse-ld=mold --cfg loom" cargo test -p profluens-core --release --lib loom_

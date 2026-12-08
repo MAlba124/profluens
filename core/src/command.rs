@@ -957,7 +957,11 @@ impl Control {
 
     /// A run is built, stopped from the start when a stop was asked since the last one ended.
     pub(crate) fn enter_run(&self) {
+        // Under the lock a stop commits under, so one said meanwhile is read or lands after.
+        let _writer = relock(&self.writer);
         let asked = self.stop_asked.load(Ordering::Acquire);
+        #[cfg(all(test, not(loom)))]
+        tests::amid_enter_run();
         self.stopped.store(asked, Ordering::Release);
     }
 
@@ -1091,6 +1095,41 @@ mod tests {
         assert!(rx.try_recv().is_err(), "each answered once");
         // the blocking edit is the same path, refused as late once a run is over
         assert_eq!(control.edit(|_: &mut Pipeline| 4), Err(CommandError::Finished));
+    }
+
+    thread_local! {
+        static AMID_ENTER_RUN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn amid_enter_run() {
+        AMID_ENTER_RUN.with_borrow_mut(|hook| {
+            if let Some(run) = hook {
+                run();
+            }
+        });
+    }
+
+    fn within(limit: Duration, done: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !done() && started.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_stop_said_while_a_run_starts_stops_that_run() {
+        let control = Control::new(Arc::new(AtomicI64::new(0)));
+        let stopping = Arc::clone(&control);
+        AMID_ENTER_RUN.set(Some(Box::new(move || {
+            let stopping = Arc::clone(&stopping);
+            let stopper = std::thread::spawn(move || stopping.stop());
+            within(Duration::from_millis(100), || stopper.is_finished());
+        })));
+        control.enter_run();
+        AMID_ENTER_RUN.set(None);
+        within(Duration::from_secs(2), || control.is_stopped());
+        assert!(control.is_stopped(), "the stop said while the run started is lost");
     }
 
     /// A run's end answers its queued edits in queue order after the staging lock is released,

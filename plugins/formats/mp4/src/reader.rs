@@ -303,7 +303,10 @@ impl Track {
     /// stamped in media time with the priming declared as delay, like Matroska's `CodecDelay`
     /// (RFC 9559 5.1.4.1.25), and the decoder cuts what falls before zero. Audio of a family
     /// without priming keeps only the sample its first edit splits, none behind an empty edit,
-    /// and declares what the edit cuts of it, less than that sample.
+    /// and declares what the edit cuts of it, less than that sample. [`Tables::tracks_of`] finds
+    /// that sample by decode time among every sample the tables state, so it declares what the
+    /// folded tables do but for a track of a sample an entry whose `ctts` offsets are not all 0
+    /// and for a file whose end cuts samples the tables state.
     pub fn delay_ticks(&self) -> i64 {
         match self.kind() {
             TrackKind::Audio if primes(self.entry.family) => self.media_time.max(0),
@@ -2479,6 +2482,11 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
         for (track, table) in tracks.iter_mut().zip(&stbl) {
             track.cut_delay = table.cut_delay().unwrap_or(track.cut_delay);
         }
+    } else {
+        for (track, stbl) in tracks.iter_mut().zip(&stbls) {
+            let delay = stbl.as_ref().and_then(crate::stbl::cut_delay_of);
+            track.cut_delay = delay.unwrap_or(track.cut_delay);
+        }
     }
 
     let Some(mvex) = mvex else {
@@ -3117,7 +3125,7 @@ fn track_kind(family: &str) -> TrackKind {
 
 /// The frames one grouped PCM sample holds, 0 when the track folds one sample per entry. Only
 /// a constant size of 1 or of the frame groups, a per-sample table never does.
-fn pcm_group(sizes: &[u8], stz2: bool, pcm_frame: u32) -> u32 {
+pub(crate) fn pcm_group(sizes: &[u8], stz2: bool, pcm_frame: u32) -> u32 {
     if stz2 || pcm_frame == 0 {
         return 0;
     }

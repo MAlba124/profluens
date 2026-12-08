@@ -10,6 +10,7 @@ profluens-core = { path = "../../core" }
 pf-registry = { path = "../registry" }
 
 [dev-dependencies]
+profluens-core = { path = "../../core", features = ["test-hooks"] }
 pf-reactor = { path = "../reactor" }
 pf-harness = { path = "../harness" }
 # wavparse test and the wav to flac example.

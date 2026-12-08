@@ -400,6 +400,45 @@ impl FrameRx {
         }
     }
 
+    /// Drops stale frames from an earlier producer after token numbering restarts, then takes
+    /// `token`. `prev_last` is the highest token already consumed from the previous producer, so
+    /// any queued frame with `token > prev_last` is from the old producer while `token <=
+    /// prev_last` belongs to the restarted producer. Stops once the new producer passes `token`.
+    pub fn take_after_reset(
+        &mut self,
+        token: FrameToken,
+        prev_last: FrameToken,
+    ) -> Option<GpuFrame> {
+        let mut prev_token: Option<FrameToken> = None;
+        let mut crossed_reset = false;
+        while let Some(frame) = self.next() {
+            if frame.token == token {
+                return Some(frame);
+            }
+            if prev_last > 0 && frame.token <= prev_last {
+                crossed_reset = true;
+            }
+            if let Some(prev) = prev_token
+                && frame.token < prev
+            {
+                crossed_reset = true;
+            }
+            if frame.token < token {
+                crossed_reset = true;
+                prev_token = Some(frame.token);
+                drop(frame);
+                continue;
+            }
+            if crossed_reset && frame.token > token {
+                self.ahead = Some(frame);
+                return None;
+            }
+            prev_token = Some(frame.token);
+            drop(frame);
+        }
+        None
+    }
+
     pub fn clear(&mut self) {
         while self.next().is_some() {}
     }
@@ -806,9 +845,16 @@ mod tests {
         }
     }
 
+    // Serializes tests that inspect raw fd reuse when run in one process under `cargo test`.
+    static FD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_fd_tests() -> std::sync::MutexGuard<'static, ()> {
+        FD_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Put the write end of `park` on the number `freed` had. A stray second close of `freed`
-    /// then shows as EOF on `park`'s read end. nextest runs each test in its own process, so no
-    /// other thread takes the number in between.
+    /// then shows as EOF on `park`'s read end. Callers hold `FD_TEST_LOCK` so no parallel test
+    /// thread in the same process takes the freed number in between.
     fn park(freed: RawFd, (_, w): (RawFd, RawFd)) {
         // SAFETY: plain fd calls on numbers this test owns.
         unsafe {
@@ -835,6 +881,7 @@ mod tests {
 
     #[test]
     fn dmabuf_fds_close_each_once_on_close_and_not_again_on_drop() {
+        let _fd_guard = lock_fd_tests();
         let ((ra, wa), (rb, wb), (rc, wc)) = (pipe(), pipe(), pipe());
         let parking = pipe();
         let mut fds = owning(&[wa, wb, wc]);
@@ -853,6 +900,7 @@ mod tests {
 
     #[test]
     fn dmabuf_fds_close_on_drop() {
+        let _fd_guard = lock_fd_tests();
         let ((ra, wa), (rb, wb)) = (pipe(), pipe());
         let parking = pipe();
         let fds = owning(&[wa, wb]);
@@ -867,6 +915,7 @@ mod tests {
 
     #[test]
     fn a_full_list_refuses_and_closes_the_fd() {
+        let _fd_guard = lock_fd_tests();
         let pipes: [(RawFd, RawFd); MAX_PLANES + 1] = std::array::from_fn(|_| pipe());
         let mut fds = owning(&pipes[..MAX_PLANES].iter().map(|p| p.1).collect::<Vec<_>>());
         let (r, w) = pipes[MAX_PLANES];
@@ -882,6 +931,7 @@ mod tests {
 
     #[test]
     fn a_clone_dups_and_each_side_closes_only_its_own() {
+        let _fd_guard = lock_fd_tests();
         let ((ra, wa), (rb, wb)) = (pipe(), pipe());
         let fds = owning(&[wa, wb]);
         let copy = fds.try_clone().expect("a dup of each");
@@ -900,6 +950,7 @@ mod tests {
 
     #[test]
     fn a_failed_clone_closes_the_dups_it_made() {
+        let _fd_guard = lock_fd_tests();
         let (ra, wa) = pipe();
         let mut fds = owning(&[wa]);
         // SAFETY: -1 is no fd, the dup of it fails and close skips it.
@@ -912,6 +963,7 @@ mod tests {
 
     #[test]
     fn a_frame_closes_its_fds_once_whether_taken_refused_or_closed_early() {
+        let _fd_guard = lock_fd_tests();
         let pool = profluens_core::memory::Pool::bounded(64, FRAMES_OUT as u32 + 2);
         let ch = GpuFrameChannel::new();
         let (mut tx, mut rx) = (ch.take_tx().unwrap(), ch.take_rx().unwrap());

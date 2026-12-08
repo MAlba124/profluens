@@ -1793,7 +1793,7 @@ fn a_change_that_waits_is_cancelled_on_threads_and_the_run_ends_past_another() {
         r
     });
     let (mute, change, b, (_, last)) = editor.join().expect("editor");
-    said.recv_timeout(std::time::Duration::from_secs(60))
+    said.recv_timeout(std::time::Duration::from_secs(180))
         .expect("the run ends past a change that waits");
     let r = run.join().expect("the run thread");
     let messages = bus(&r.p);

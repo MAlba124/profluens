@@ -100,49 +100,62 @@ impl Element for IdleSrc {
 #[test]
 fn stop_wakes_idle_parked_groups_at_once() {
     let ran = Arc::new(AtomicBool::new(false));
-    let n = Arc::new(AtomicU64::new(0));
-    let mut p = Pipeline::new();
-    let src = p.add(IdleSrc(Arc::clone(&ran)));
-    let snk = p.add(SlowSink { passive: false, n });
-    p.link(src.src(IdleSrc::OUT), snk.sink(SlowSink::IN)).expect("link");
-    let stop = p.control();
-    let h = std::thread::spawn(move || p.run());
+    let count = Arc::new(AtomicU64::new(0));
+    let mut pipe = Pipeline::new();
+    pipe.set_park_backstop(Duration::from_secs(10));
+    let src = pipe.add(IdleSrc(Arc::clone(&ran)));
+    let snk = pipe.add(SlowSink { passive: false, n: count });
+    pipe.link(src.src(IdleSrc::OUT), snk.sink(SlowSink::IN)).expect("link");
+    let stop = pipe.control();
+    let taps = pipe.tap_handle();
+    let handle = std::thread::spawn(move || pipe.run());
     while !ran.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    std::thread::sleep(Duration::from_millis(30)); // let everyone settle into park_idle
-    let t0 = Instant::now();
+    // Give both idle groups a brief moment to enter their 10 s park before stop wakes them.
+    std::thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
     stop.stop();
-    let _ = h.join().expect("join");
-    let dt = t0.elapsed();
-    println!("scheduler: stop -> run() returned in {dt:?}");
-    // Under the 10 ms backstop tick proves the wake is event-driven.
-    assert!(dt < Duration::from_millis(8), "stop took {dt:?} (park-tick quantised?)");
+    let _ = handle.join().expect("join");
+    let elapsed = started.elapsed();
+    let stats = taps.scheduler();
+    assert!(stats.parks >= 2, "expected both idle groups to park before stop woke them, {stats:?}");
+    assert_eq!(stats.tick_expiries, 0, "stop waited for backstop tick, {stats:?} in {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "stop took {elapsed:?}");
 }
 
 #[test]
 fn stop_wakes_paused_groups_at_once() {
     let ran = Arc::new(AtomicBool::new(false));
-    let n = Arc::new(AtomicU64::new(0));
-    let mut p = Pipeline::new();
-    let src = p.add(IdleSrc(Arc::clone(&ran)));
-    let snk = p.add(SlowSink { passive: false, n });
-    p.link(src.src(IdleSrc::OUT), snk.sink(SlowSink::IN)).expect("link");
-    let stop = p.control();
-    let pause = p.control();
-    let h = std::thread::spawn(move || p.run());
+    let count = Arc::new(AtomicU64::new(0));
+    let mut pipe = Pipeline::new();
+    pipe.set_park_backstop(Duration::from_secs(10));
+    let src = pipe.add(IdleSrc(Arc::clone(&ran)));
+    let snk = pipe.add(SlowSink { passive: false, n: count });
+    pipe.link(src.src(IdleSrc::OUT), snk.sink(SlowSink::IN)).expect("link");
+    let stop = pipe.control();
+    let pause = pipe.control();
+    let taps = pipe.tap_handle();
+    let handle = std::thread::spawn(move || pipe.run());
     while !ran.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(1));
     }
     pause.pause();
-    std::thread::sleep(Duration::from_millis(150));
-    let t0 = Instant::now();
+    std::thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
     stop.stop();
-    let _ = h.join().expect("join");
-    let dt = t0.elapsed();
-    println!("scheduler: stop-while-paused -> run() returned in {dt:?}");
-    // The pause gate backstop is 100 ms.
-    assert!(dt < Duration::from_millis(50), "stop-while-paused took {dt:?}");
+    let _ = handle.join().expect("join");
+    let elapsed = started.elapsed();
+    let stats = taps.scheduler();
+    assert!(
+        stats.parks >= 2,
+        "expected both paused groups to park before stop woke them, {stats:?}"
+    );
+    assert_eq!(
+        stats.tick_expiries, 0,
+        "stop-while-paused waited for backstop tick, {stats:?} in {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(5), "stop-while-paused took {elapsed:?}");
 }
 
 static RESUME_SRC_DESC: ElementDesc = ElementDesc {
@@ -228,44 +241,46 @@ fn paused_and_resumed_deliveries_balance() {
 
 #[test]
 fn resume_is_delivered_promptly() {
-    let seen = Arc::new(AtomicU64::new(0));
+    let seen_resume = Arc::new(AtomicU64::new(0));
+    let seen_paused = Arc::new(AtomicU64::new(0));
     let ran = Arc::new(AtomicBool::new(false));
-    let n = Arc::new(AtomicU64::new(0));
-    let mut p = Pipeline::new();
-    let src = p.add(ResumeSrc {
-        seen_resume: Arc::clone(&seen),
-        seen_paused: Arc::new(AtomicU64::new(0)),
+    let count = Arc::new(AtomicU64::new(0));
+    let mut pipe = Pipeline::new();
+    pipe.set_park_backstop(Duration::from_secs(10));
+    let src = pipe.add(ResumeSrc {
+        seen_resume: Arc::clone(&seen_resume),
+        seen_paused: Arc::clone(&seen_paused),
         ran: Arc::clone(&ran),
     });
-    let snk = p.add(SlowSink { passive: false, n });
-    p.link(src.src(ResumeSrc::OUT), snk.sink(SlowSink::IN)).expect("link");
-    let stop = p.control();
-    let pause = p.control();
-    let h = std::thread::spawn(move || p.run());
+    let snk = pipe.add(SlowSink { passive: false, n: count });
+    pipe.link(src.src(ResumeSrc::OUT), snk.sink(SlowSink::IN)).expect("link");
+    let stop = pipe.control();
+    let pause = pipe.control();
+    let taps = pipe.tap_handle();
+    let handle = std::thread::spawn(move || pipe.run());
     while !ran.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let mut worst = Duration::ZERO;
-    let mut over_1ms = 0;
-    for i in 0..200u64 {
+    for iter in 0..100u64 {
         pause.pause();
-        std::thread::sleep(Duration::from_millis(3));
-        let t0 = Instant::now();
+        let pause_deadline = Instant::now() + Duration::from_secs(5);
+        while seen_paused.load(Ordering::Acquire) <= iter {
+            assert!(Instant::now() < pause_deadline, "pause {iter} was not delivered");
+            std::thread::yield_now();
+        }
         pause.resume();
-        while seen.load(Ordering::Acquire) <= i {
-            std::hint::spin_loop();
+        let resume_deadline = Instant::now() + Duration::from_secs(5);
+        while seen_resume.load(Ordering::Acquire) <= iter {
+            assert!(Instant::now() < resume_deadline, "resume {iter} was not delivered");
+            std::thread::yield_now();
         }
-        let dt = t0.elapsed();
-        if dt > Duration::from_millis(1) {
-            over_1ms += 1;
-        }
-        worst = worst.max(dt);
     }
-    println!("scheduler: {over_1ms}/200 resumes took > 1 ms");
     stop.stop();
-    let _ = h.join().expect("join");
-    println!("scheduler: worst resume -> Event::Resumed latency {worst:?}");
-    assert!(worst < Duration::from_millis(8), "resume latency {worst:?}");
+    let _ = handle.join().expect("join");
+    let stats = taps.scheduler();
+    assert_eq!(stats.tick_expiries, 0, "resume waited for backstop tick, {stats:?}");
+    assert_eq!(stats.late_wakes, 0, "resume woke late, {stats:?}");
+    assert_eq!(seen_resume.load(Ordering::Acquire), 100);
 }
 
 // A resume landing in park_idle after a progressing pass skips the pause gate.

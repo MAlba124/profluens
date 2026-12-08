@@ -69,6 +69,18 @@ enum {
 #define PF_LAV_FRAME_KEY 2
 #define PF_LAV_FRAME_MASTERING 4
 #define PF_LAV_FRAME_LIGHT 8
+#define PF_LAV_FRAME_INTRA 16
+
+typedef struct pf_lav_mv {
+    int32_t source;
+    int32_t motion_x;
+    int32_t motion_y;
+    int16_t dst_x;
+    int16_t dst_y;
+    uint16_t motion_scale;
+    uint8_t width;
+    uint8_t height;
+} pf_lav_mv;
 
 /* Where video pictures are decoded. acquire returns the base of a host slot of at
  * least `bytes`, or NULL to have libavcodec use its own memory. release gives back
@@ -175,6 +187,14 @@ int pf_lav_parse(pf_lav_dec *d, const uint8_t *in, size_t len, int64_t pts, cons
 
 /* Skip non-reference pictures from the next packet on, or decode all again. */
 void pf_lav_skip_nonref(pf_lav_dec *d, int on);
+
+void pf_lav_set_export_mvs(pf_lav_dec *dec, int enabled);
+void pf_lav_set_export_enc_params(pf_lav_dec *dec, int enabled);
+size_t pf_lav_frame_mv_count(const void *handle);
+size_t pf_lav_frame_mvs(const void *handle, pf_lav_mv *out, size_t cap);
+size_t pf_lav_frame_mb_qp_count(const void *handle);
+size_t pf_lav_frame_mb_qps(const void *handle, uint8_t *out, size_t cap);
+size_t pf_lav_mv_size(void);
 
 /* Pictures the decoder holds back, has_b_frames for reordering and threads - 1 for frame
  * threads. */

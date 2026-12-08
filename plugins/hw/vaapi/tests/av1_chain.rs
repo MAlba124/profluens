@@ -24,7 +24,15 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/ou
 const TARGET: Target = Target { max_width: 256, max_height: 144, depth: 8 };
 
 fn temporal_units() -> Option<Vec<Vec<u8>>> {
-    let data = std::fs::read(FIXTURE).ok()?;
+    let data = match std::fs::read(FIXTURE) {
+        Ok(bytes) => bytes,
+        Err(err) if std::env::var_os("CI").is_some() => {
+            panic!(
+                "CI is set but generated fixture {FIXTURE} is missing ({err}); run cargo xtask fixtures"
+            );
+        }
+        Err(_) => return None,
+    };
     let mut reader = MatroskaReader::new();
     reader.push(&data).ok()?;
     let track = reader.tracks().iter().find(|t| t.codec_id == "V_AV1")?.clone();

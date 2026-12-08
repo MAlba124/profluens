@@ -13,6 +13,7 @@ pub fn register(registry: &mut Registry) {
     registry.register(io::FileSink::new("").desc());
     registry.register(io::GrowingFileSrc::new("").0.desc());
     registry.register(flow::Queue::new().desc());
+    registry.register(&flow::PLAYBACK_BUFFER_DESC);
     registry.register(testing::TestSrc::new(0).desc());
     registry.register(testing::TestSink::new().0.desc());
 }

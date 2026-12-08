@@ -10,6 +10,7 @@ profluens-core = { path = "../../core" }
 pf-registry = { path = "../registry" }
 
 [dev-dependencies]
+profluens-core = { path = "../../core", features = ["test-hooks"] }
 # The OS reactor the tests and examples run the file elements on.
 pf-reactor = { path = "../reactor" }
 # The page residency check of the read hygiene test (`mincore(2)`).

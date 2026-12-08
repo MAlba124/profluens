@@ -189,6 +189,7 @@ struct Filler {
     sock: Handle,
     waiting: bool,
     said: Sender<SocketAddr>,
+    ring_filled: Arc<AtomicBool>,
 }
 
 impl Element for Filler {
@@ -215,21 +216,26 @@ impl Element for Filler {
                 other => panic!("the filler got {other:?}"),
             }
         }
-        if self.made < self.fill
+        if !self.sock.is_none()
+            && !self.waiting
+            && self.got < self.want
+            && let Some(buf) = ctx.try_alloc()
+        {
+            ctx.io().recv(self.sock, buf, 0);
+            self.waiting = true;
+        }
+        if (self.waiting || self.got == self.want)
+            && self.made < self.fill
             && let Some(buf) = ctx.try_alloc()
         {
             ctx.out(SrcPad(0)).push(buf);
             self.made += 1;
+            if self.made >= 3 {
+                self.ring_filled.store(true, Ordering::Release);
+            }
         }
         if self.got == self.want && self.made == self.fill {
             return Ok(Flow::Eos);
-        }
-        if self.sock.is_none() || self.waiting || self.got == self.want {
-            return Ok(Flow::Ok);
-        }
-        if let Some(buf) = ctx.try_alloc() {
-            ctx.io().recv(self.sock, buf, 0);
-            self.waiting = true;
         }
         Ok(Flow::Ok)
     }
@@ -244,7 +250,7 @@ impl Element for Gate {
 
     fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
         if !self.0.load(Ordering::Acquire) {
-            ctx.wake_within(Duration::from_millis(1));
+            ctx.await_outside();
             return Ok(Flow::Ok);
         }
         while inputs.pop().is_some() {}
@@ -257,6 +263,7 @@ fn a_group_resting_on_a_full_ring_sleeps_through_a_completion() {
     const WANT: usize = 3;
     let (said_tx, said) = channel();
     let open = Arc::new(AtomicBool::new(false));
+    let ring_filled = Arc::new(AtomicBool::new(false));
     let mut p = Pipeline::new();
     p.set_reactor_factory(super::factory());
     p.set_pool(64, 256);
@@ -268,24 +275,37 @@ fn a_group_resting_on_a_full_ring_sleeps_through_a_completion() {
         sock: Handle::NONE,
         waiting: false,
         said: said_tx,
+        ring_filled: Arc::clone(&ring_filled),
     };
     let src = p.add(filler);
     let sink = p.add(Gate(Arc::clone(&open)));
     p.link(src.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("link");
     p.set_queue_capacity(sink, 2);
+    let control = p.control();
     let taps = p.tap_handle();
     let run = std::thread::spawn(move || p.run());
 
     let addr = said.recv_timeout(Duration::from_secs(10)).expect("the bind completes");
+    let fill_deadline = Instant::now() + Duration::from_secs(10);
+    while !ring_filled.load(Ordering::Acquire) {
+        assert!(Instant::now() < fill_deadline, "filler did not fill ring");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(20));
+    let before_send = taps.scheduler();
     sender.send_to(&[1; 3], addr).expect("send");
     std::thread::sleep(Duration::from_millis(60));
+    let after_wait = taps.scheduler();
     open.store(true, Ordering::Release);
+    control.wake();
     for _ in 1..WANT {
         sender.send_to(&[2; 3], addr).expect("send");
     }
     run.join().expect("the run").expect("ends on its own");
-    let stats = taps.scheduler();
-    assert!(stats.empty_wakes <= 2, "the group spun on what it did not reap, {stats:?}");
+    let resting_empty_wakes = after_wait.empty_wakes.saturating_sub(before_send.empty_wakes);
+    assert!(
+        resting_empty_wakes <= 2,
+        "the group spun on what it did not reap, before={before_send:?} after={after_wait:?}"
+    );
 }

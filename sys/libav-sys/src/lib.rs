@@ -60,6 +60,22 @@ pub const PF_LAV_FRAME_CORRUPT: i32 = 1;
 pub const PF_LAV_FRAME_KEY: i32 = 2;
 pub const PF_LAV_FRAME_MASTERING: i32 = 4;
 pub const PF_LAV_FRAME_LIGHT: i32 = 8;
+pub const PF_LAV_FRAME_INTRA: i32 = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct pf_lav_mv {
+    pub source: i32,
+    pub motion_x: i32,
+    pub motion_y: i32,
+    pub dst_x: i16,
+    pub dst_y: i16,
+    pub motion_scale: u16,
+    pub width: u8,
+    pub height: u8,
+}
+
+const _: () = assert!(size_of::<pf_lav_mv>() == 20);
 
 #[repr(C)]
 pub struct pf_lav_slots {
@@ -167,6 +183,13 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn pf_lav_fallbacks(d: *const pf_lav_dec) -> u64;
     pub fn pf_lav_skip_nonref(d: *mut pf_lav_dec, on: c_int);
+    pub fn pf_lav_set_export_mvs(dec: *mut pf_lav_dec, enabled: c_int);
+    pub fn pf_lav_set_export_enc_params(dec: *mut pf_lav_dec, enabled: c_int);
+    pub fn pf_lav_frame_mv_count(handle: *const c_void) -> usize;
+    pub fn pf_lav_frame_mvs(handle: *const c_void, out: *mut pf_lav_mv, cap: usize) -> usize;
+    pub fn pf_lav_frame_mb_qp_count(handle: *const c_void) -> usize;
+    pub fn pf_lav_frame_mb_qps(handle: *const c_void, out: *mut u8, cap: usize) -> usize;
+    pub fn pf_lav_mv_size() -> usize;
     pub fn pf_lav_delay(d: *const pf_lav_dec) -> c_int;
     pub fn pf_lav_threads(d: *const pf_lav_dec) -> c_int;
     pub fn pf_lav_enc_open(
@@ -208,6 +231,8 @@ mod tests {
         assert_eq!(unsafe { pf_lav_frame_size() }, size_of::<pf_lav_frame>());
         // SAFETY: a pure function of the shim.
         assert_eq!(unsafe { pf_lav_audio_opts_size() }, size_of::<pf_lav_audio_opts>());
+        // SAFETY: a pure function of the shim.
+        assert_eq!(unsafe { pf_lav_mv_size() }, size_of::<pf_lav_mv>());
         // SAFETY: a static NUL-terminated string.
         let v = unsafe { std::ffi::CStr::from_ptr(pf_lav_version()) };
         assert_eq!(v.to_str().ok(), Some(FFMPEG_VERSION));

@@ -163,7 +163,13 @@ fn every_container_plays_its_tracks_through_the_routes() {
     ] {
         match corpus.join(name).exists() {
             true => plays_at(&corpus.join(name), kind),
-            false => eprintln!("{name} not generated, skipped"),
+            false => {
+                assert!(
+                    std::env::var_os("CI").is_none(),
+                    "CI set but generated fixture {name} is missing, run cargo xtask fixtures"
+                );
+                eprintln!("{name} not generated, skipped");
+            }
         }
     }
 }
@@ -724,9 +730,12 @@ fn bare_files() -> &'static [Bare] {
     static FILES: OnceLock<Vec<Bare>> = OnceLock::new();
     FILES.get_or_init(|| {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let pid = std::process::id();
         let made = |name: &str, bytes: Vec<u8>| {
             let path = dir.join(name);
-            std::fs::write(&path, bytes).unwrap();
+            let tmp = dir.join(format!(".{name}.{pid}.tmp"));
+            std::fs::write(&tmp, bytes).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
             path
         };
         let bare = |path, today_seeks, estimated| Bare { path, today_seeks, estimated };

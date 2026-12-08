@@ -287,6 +287,10 @@ fn generated_fixtures_open() {
     ];
     for (name, kind, families) in want {
         let Ok(b) = std::fs::read(root.join(name)) else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI set but generated fixture {name} is missing, run cargo xtask fixtures"
+            );
             eprintln!("{name} not generated, skipped");
             continue;
         };

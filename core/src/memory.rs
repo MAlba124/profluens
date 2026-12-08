@@ -314,10 +314,25 @@ fn region_name<'a>(buf: &'a mut [u8; NAME_MAX], owner: &Owner, class: usize) -> 
 /// The most alignment `calloc` serves, past it `alloc_zeroed` writes every byte.
 const CALLOC_ALIGN: usize = 16;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Refuses every heap map on this thread, a test's heap out of memory.
     pub(crate) static REFUSE_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `action` with every heap allocation on the current thread refused (test-only hook).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn with_heap_refused<R>(action: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REFUSE_HEAP.set(self.0);
+        }
+    }
+    let prev = REFUSE_HEAP.replace(true);
+    let _guard = Reset(prev);
+    action()
 }
 
 thread_local! {
@@ -340,7 +355,7 @@ pub(crate) fn take_heap_refused() -> Option<Refused> {
 
 // The word before the base keeps the start to free, its low bit set once named.
 unsafe fn heap_map(_: *mut (), len: usize, align: usize, name: &CStr) -> *mut u8 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     if REFUSE_HEAP.get() {
         return std::ptr::null_mut();
     }
@@ -1564,14 +1579,8 @@ impl Pool {
                 }
             }
         };
-        let memory = commit_class_take(
-            inner,
-            &mut regions,
-            class,
-            (region, slot),
-            size,
-            budget.is_some(),
-        );
+        let memory =
+            commit_class_take(inner, &mut regions, class, (region, slot), size, budget.is_some());
         drop(regions);
         unmap_unattached(redundant);
         Ok(Some(memory))

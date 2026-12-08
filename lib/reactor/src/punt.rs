@@ -9,7 +9,8 @@ use crate::disk::{self, Storage};
 pub(crate) const SEQUENTIAL_MISS_THRESHOLD: u8 = 3;
 /// Consecutive misses before flipping a random-access file or device from inline to punted.
 pub(crate) const RANDOM_MISS_THRESHOLD: u8 = 2;
-/// Initial probe cadence while a file is punted, doubling on failed probes up to `MAX_PROBE_INTERVAL`.
+/// Initial probe cadence while a file is punted, doubling on failed probes up to
+/// `MAX_PROBE_INTERVAL`.
 pub(crate) const INITIAL_PROBE_INTERVAL: u8 = 4;
 /// Maximum probe cadence while a file is punted.
 pub(crate) const MAX_PROBE_INTERVAL: u8 = 32;
@@ -560,11 +561,8 @@ mod tests {
         };
         seq.on_seek();
         assert_eq!(seq.decide(), ReadDispatch::Nowait);
-        let mut rand = ReadPunt::Punted {
-            until_probe: 20,
-            interval: 32,
-            miss_limit: RANDOM_MISS_THRESHOLD,
-        };
+        let mut rand =
+            ReadPunt::Punted { until_probe: 20, interval: 32, miss_limit: RANDOM_MISS_THRESHOLD };
         rand.on_seek();
         assert_eq!(rand.decide(), ReadDispatch::Punted);
     }

@@ -8,6 +8,7 @@ pub mod chop;
 pub mod convert;
 pub mod convert_element;
 pub mod downmix_element;
+pub mod eq;
 pub mod error;
 pub mod format;
 pub mod gain;
@@ -29,6 +30,10 @@ pub use convert::{
 };
 pub use convert_element::AudioConvert;
 pub use downmix_element::AudioDownmix;
+pub use eq::{
+    AudioEq, Band, BandKind, Coeffs, EqHandle, EqParams, MAX_BANDS as EQ_MAX_BANDS,
+    applied_preamp_db, db_to_gain, design_band, response_db,
+};
 pub use error::{AudioError, AudioErrorKind};
 pub use format::{
     AudioFormat, AudioFrameRef, DELAY_FIELDS, FAMILY, FIELD_CHANNELS, FIELD_DELAY, FIELD_RATE,
@@ -46,8 +51,8 @@ pub use restart::{Lead, RESTARTS, Restart, lead_of};
 pub use stamp::{push_pcm, take_pcm};
 pub use stretch::{AudioStretch, RATE_MAX, RATE_MIN, rate_supported};
 pub use trim::{
-    Place, Rebase, StampGrid, Trim, Trimmed, declared_delay, delay_frames, frames_before, place, position_at,
-    span_at, time_at, trim_frames, trim_pcm,
+    Place, Rebase, StampGrid, Trim, Trimmed, declared_delay, delay_frames, frames_before, place,
+    position_at, span_at, time_at, trim_frames, trim_pcm,
 };
 pub use wav::{
     WAV_GRID_NS, WAV_MAX_ENTRIES, WavError, WavHeader, WavParse, parse_wav_header, wav_index,
@@ -70,6 +75,7 @@ pub fn register(registry: &mut Registry) {
     registry.register(AudioDownmix::new().desc());
     registry.register(AudioStretch::new(profluens_core::time::Rate::ONE).desc());
     registry.register(AudioGain::new(1.0).desc());
+    registry.register(&eq::DESC);
     registry.register(AudioJoin::new().desc());
     registry.register(AudioChop::new().desc());
 }

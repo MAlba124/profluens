@@ -381,11 +381,12 @@ impl ElementCounters {
         self.serves.load(Ordering::Acquire) & (INDEXING | RELINKED) != 0
     }
 
-    pub(crate) fn set_relinked(&self, on: bool) {
-        match on {
+    pub(crate) fn set_relinked(&self, on: bool) -> bool {
+        let prev = match on {
             true => self.serves.fetch_or(RELINKED, Ordering::AcqRel),
             false => self.serves.fetch_and(!RELINKED, Ordering::AcqRel),
         };
+        prev & RELINKED != 0
     }
 
     pub(crate) fn set_duration(&self, ns: u64) {

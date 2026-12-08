@@ -7,6 +7,7 @@ mod error;
 mod fixtures;
 mod layout;
 mod libav;
+mod play_guards;
 mod ps;
 mod seeds;
 mod streams;
@@ -36,6 +37,7 @@ commands:
   layout <vaapi-av1|vaapi-dav1d>
                             regenerate a struct layout .rs file from its C generator
   libav-config <target>     sys/libav-sys/config/<target> from the FFmpeg submodule
+  play-guards               verify lib/play clippy.toml superset and Pipeline wrapper rules
   help                      this text
 ";
 
@@ -52,6 +54,7 @@ enum Cmd {
     Seeds(PathBuf),
     Layout(Layout),
     LibavConfig(String),
+    PlayGuards,
 }
 
 fn usage(msg: &str) -> Error {
@@ -98,6 +101,7 @@ fn parse(args: &[OsString]) -> Result<Cmd, Error> {
             let target = one(cmd, rest)?;
             target.into_string().map(Cmd::LibavConfig).map_err(|_| usage("the target is not UTF-8"))
         }
+        "play-guards" => none(cmd, rest, Cmd::PlayGuards),
         _ => Err(usage(&format!("unknown command {cmd}"))),
     }
 }
@@ -119,6 +123,7 @@ fn run(cmd: Cmd) -> Result<(), Error> {
         Cmd::Seeds(out) => seeds::seeds(&root, &out),
         Cmd::Layout(which) => layout::generate(&root, which),
         Cmd::LibavConfig(target) => libav::config(&root, &target),
+        Cmd::PlayGuards => play_guards::check(&root),
     }
 }
 

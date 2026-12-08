@@ -89,9 +89,11 @@ impl OsReactor {
     #[allow(clippy::disallowed_methods)]
     fn take_block(&mut self, large: bool) -> Option<u32> {
         let size = if large { LARGE } else { SMALL };
-        if let Some(at) = self.free_blocks.iter().rposition(|b| {
-            self.blocks[*b as usize].as_ref().is_some_and(|room| room.len() == size)
-        }) {
+        if let Some(at) = self
+            .free_blocks
+            .iter()
+            .rposition(|b| self.blocks[*b as usize].as_ref().is_some_and(|room| room.len() == size))
+        {
             return Some(self.free_blocks.swap_remove(at));
         }
         if self.blocks.len() < MAX_BLOCKS {

@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pf_mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
@@ -21,22 +21,28 @@ use profluens_core::pull::Ask;
 
 /// 30 s of H.264 beside AAC as ffmpeg writes it with the `moov` in front, None without ffmpeg.
 fn movie() -> Option<Arc<Vec<u8>>> {
-    let path = std::env::temp_dir().join(format!("pf_mp4_joined_{}.mp4", std::process::id()));
-    let ok = std::process::Command::new("ffmpeg")
-        .env_remove("LD_LIBRARY_PATH")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=d=30:s=320x240:r=24"])
-        .args(["-f", "lavfi", "-i", "sine=d=30:r=48000", "-map", "0:v", "-map", "1:a"])
-        .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"])
-        .args(["-movflags", "+faststart"])
-        .arg(&path)
-        .status()
-        .is_ok_and(|s| s.success());
-    let file = ok.then(|| std::fs::read(&path).ok()).flatten();
-    let _ = std::fs::remove_file(&path);
-    if file.is_none() {
-        eprintln!("ffmpeg could not make the movie, skipped");
-    }
-    file.map(Arc::new)
+    static CACHED: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let path =
+                std::env::temp_dir().join(format!("pf_mp4_joined_{}.mp4", std::process::id()));
+            let ok = std::process::Command::new("ffmpeg")
+                .env_remove("LD_LIBRARY_PATH")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=d=30:s=320x240:r=24"])
+                .args(["-f", "lavfi", "-i", "sine=d=30:r=48000", "-map", "0:v", "-map", "1:a"])
+                .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"])
+                .args(["-movflags", "+faststart"])
+                .arg(&path)
+                .status()
+                .is_ok_and(|s| s.success());
+            let file = ok.then(|| std::fs::read(&path).ok()).flatten();
+            let _ = std::fs::remove_file(&path);
+            if file.is_none() {
+                eprintln!("ffmpeg could not make the movie, skipped");
+            }
+            file.map(Arc::new)
+        })
+        .clone()
 }
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];

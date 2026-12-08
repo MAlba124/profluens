@@ -281,6 +281,10 @@ fn ogg_flac_deframe_roundtrip_is_bit_exact() {
 #[test]
 fn the_fixture_decodes_through_the_lookup_as_through_deframe_then_flacdec() {
     if !std::path::Path::new(FIXTURE).exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI set but generated fixture {FIXTURE} is missing, run cargo xtask fixtures"
+        );
         eprintln!("skipped, no {FIXTURE}, cargo xtask fixtures makes it");
         return;
     }

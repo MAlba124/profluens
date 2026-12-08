@@ -1072,7 +1072,8 @@ fn sidx_chain_in_win(
             }
             let Ok(sidx) = parse_sidx(&win[at + header as usize..end]) else { continue };
             let past = sidx_past(&sidx, scan_at + end as u64);
-            let Some(past_in_win) = past.checked_sub(scan_at).and_then(|off| usize::try_from(off).ok())
+            let Some(past_in_win) =
+                past.checked_sub(scan_at).and_then(|off| usize::try_from(off).ok())
             else {
                 continue;
             };
@@ -1533,9 +1534,8 @@ mod tests {
         ]
         .concat();
         let file = [atom(b"ftyp", b"iso5"), frag_one, frag_two].concat();
-        let mut at = TailAt::new(file.len() as u64, Some(12))
-            .with_sidx_tracks(vec![1, 2])
-            .length_only();
+        let mut at =
+            TailAt::new(file.len() as u64, Some(12)).with_sidx_tracks(vec![1, 2]).length_only();
         let mut log = Vec::new();
         let expanded = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
         assert_eq!(max_sidx_end(&expanded), 11_000);
@@ -1645,12 +1645,9 @@ mod tests {
             mdat.clone(),
         ]
         .concat();
-        let frag_two = [
-            sidx_for(2, 2_000, &[((moof_two.len() + mdat.len()) as u32, 1_000)]),
-            moof_two,
-            mdat,
-        ]
-        .concat();
+        let frag_two =
+            [sidx_for(2, 2_000, &[((moof_two.len() + mdat.len()) as u32, 1_000)]), moof_two, mdat]
+                .concat();
         let file = [atom(b"ftyp", b"iso5"), frag_one, frag_two].concat();
         let (walked, _) = walk(&file, 12);
         assert_eq!(max_sidx_end(&walked), 11_000);

@@ -3,9 +3,9 @@
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use pf_libflac::{FlacDecoder, FlacEnc, SampleFormat as FlacFmt};
 use profluens_audio::{AudioFormat, SampleFormat, WavParse, parse_wav_header, write_pcm_wav};
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_libflac::{FlacDecoder, FlacEnc, SampleFormat as FlacFmt};
 
 fn map_format(f: SampleFormat) -> Option<FlacFmt> {
     Some(match f {
@@ -64,7 +64,7 @@ fn main() {
         fmt.format
     );
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&inp));
     let wav = p.add(WavParse::new());
     let enc = p.add(FlacEnc::new(fmt.sample_rate, fmt.channels as u32, flac_fmt));

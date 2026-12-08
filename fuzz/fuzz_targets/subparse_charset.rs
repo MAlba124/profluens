@@ -9,8 +9,8 @@
 #![allow(clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_sim::prng::Prng;
-use pf_subparse::encoding::{Charset, Decoder, SNIFF_LIMIT, decode_all};
+use profluens_sim::prng::Prng;
+use profluens_subparse::encoding::{Charset, Decoder, SNIFF_LIMIT, decode_all};
 
 const CEILINGS: [u64; 4] = [3, 64, 4096, SNIFF_LIMIT as u64 + 7];
 

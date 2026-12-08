@@ -13,9 +13,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pf_nal::config::{self, NalCodec, NalPrefix};
-use pf_open::pipeline::{demuxer, route};
-use pf_open::{Caps, OpenAt, OpenError, Opened, TrackKind, Want};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::command::{CommandError, Control};
@@ -32,6 +29,9 @@ use profluens_core::id::{ElementId, SinkPad};
 use profluens_core::level::Limit;
 use profluens_core::pipeline::{SeekMode, SeekPlan};
 use profluens_core::time::Timestamp;
+use profluens_nal::config::{self, NalCodec, NalPrefix};
+use profluens_open::pipeline::{demuxer, route};
+use profluens_open::{Caps, OpenAt, OpenError, Opened, TrackKind, Want};
 
 const POOL_SLOT_BYTES: usize = 128 << 10;
 const POOL_SLOTS: u32 = 1024;
@@ -238,10 +238,10 @@ impl BenchSink {
         if buf.flags.contains(BufferFlags::HEADER) {
             if let SinkMode::ReframeStored(codec) = self.mode {
                 let syntax = match codec {
-                    NalCodec::H264 => pf_nal::rap::NalSyntax::Avc,
-                    NalCodec::H265 => pf_nal::rap::NalSyntax::Hevc,
+                    NalCodec::H264 => profluens_nal::rap::NalSyntax::Avc,
+                    NalCodec::H265 => profluens_nal::rap::NalSyntax::Hevc,
                 };
-                let parsed_len = pf_nal::rap::length_size(syntax, buf.memory.data());
+                let parsed_len = profluens_nal::rap::length_size(syntax, buf.memory.data());
                 if matches!(parsed_len, 1 | 2 | 4) {
                     self.nal_len_size = parsed_len;
                 }
@@ -269,7 +269,7 @@ impl BenchSink {
             SinkMode::ReframeStored(codec) => {
                 let data = buf.memory.data();
                 let mut kept_len = 0usize;
-                pf_nal::prefixed::for_each(data, self.nal_len_size, |from, to| {
+                profluens_nal::prefixed::for_each(data, self.nal_len_size, |from, to| {
                     let nal = &data[from..to];
                     if !nal.is_empty() && !is_param_set(codec, nal[0]) {
                         kept_len += 4 + nal.len();
@@ -407,7 +407,7 @@ impl Element for BenchSink {
 
 fn evict_file(path: &Path) -> Result<(), BenchError> {
     let file = File::open(path)?;
-    pf_reactor::fadvise(file.as_raw_fd(), 0, 0, pf_reactor::POSIX_FADV_DONTNEED)?;
+    profluens_reactor::fadvise(file.as_raw_fd(), 0, 0, profluens_reactor::POSIX_FADV_DONTNEED)?;
     Ok(())
 }
 
@@ -457,11 +457,11 @@ fn bench_nvme_floor(path: &Path) -> Result<(), BenchError> {
         let stride = (len - size as u64) / (samples as u64 + 1);
         for index in 0..samples {
             let offset = (stride * (index as u64 + 1)) & !4095u64;
-            pf_reactor::fadvise(
+            profluens_reactor::fadvise(
                 file.as_raw_fd(),
                 offset,
                 size as u64,
-                pf_reactor::POSIX_FADV_DONTNEED,
+                profluens_reactor::POSIX_FADV_DONTNEED,
             )?;
             let started = Instant::now();
             let got = read_exact_at(&file, offset, &mut buf[..size])?;
@@ -490,7 +490,12 @@ fn bench_nvme_floor(path: &Path) -> Result<(), BenchError> {
     }
     let seq_bytes = (64usize << 20).min(len as usize);
     let chunk = 1usize << 20;
-    pf_reactor::fadvise(file.as_raw_fd(), 0, seq_bytes as u64, pf_reactor::POSIX_FADV_DONTNEED)?;
+    profluens_reactor::fadvise(
+        file.as_raw_fd(),
+        0,
+        seq_bytes as u64,
+        profluens_reactor::POSIX_FADV_DONTNEED,
+    )?;
     let started = Instant::now();
     let mut at = 0u64;
     while (at as usize) < seq_bytes {
@@ -511,10 +516,10 @@ fn bench_nvme_floor(path: &Path) -> Result<(), BenchError> {
 }
 
 fn streamer_sniff(file: &File, len: u64) -> Result<bool, BenchError> {
-    let mut prefix = [0u8; pf_open::probe::PREFIX_LEN];
+    let mut prefix = [0u8; profluens_open::probe::PREFIX_LEN];
     let got = read_exact_at(file, 0, &mut prefix)?;
     let slice = &prefix[..got];
-    if pf_open::probe::probe(slice).is_err() {
+    if profluens_open::probe::probe(slice).is_err() {
         return Ok(false);
     }
     let mut machine =
@@ -600,8 +605,8 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
         probe_after_sniff_ms,
         cold_sniff_ms + probe_after_sniff_ms,
         after_needs.len() + 1,
-        (pf_open::probe::PREFIX_LEN as u64 + after_needs.iter().map(|n| n.len as u64).sum::<u64>())
-            as f64
+        (profluens_open::probe::PREFIX_LEN as u64
+            + after_needs.iter().map(|n| n.len as u64).sum::<u64>()) as f64
             / 1024.0
     );
     println!(
@@ -642,15 +647,15 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
     Ok(Arc::new(cold_all.opened))
 }
 
-fn meta_label(meta: &pf_open::parts::Meta) -> &'static str {
+fn meta_label(meta: &profluens_open::parts::Meta) -> &'static str {
     match meta {
-        pf_open::parts::Meta::None => "none",
-        pf_open::parts::Meta::Mkv(mkv) if !mkv.chapters.is_empty() => "mkv+chapters",
-        pf_open::parts::Meta::Mkv(mkv) if !mkv.pictures.is_empty() => "mkv+pics",
-        pf_open::parts::Meta::Mkv(_) => "mkv",
-        pf_open::parts::Meta::Moov(_) => "moov",
-        pf_open::parts::Meta::Ogg(_) => "ogg",
-        pf_open::parts::Meta::Bare { .. } => "bare",
+        profluens_open::parts::Meta::None => "none",
+        profluens_open::parts::Meta::Mkv(mkv) if !mkv.chapters.is_empty() => "mkv+chapters",
+        profluens_open::parts::Meta::Mkv(mkv) if !mkv.pictures.is_empty() => "mkv+pics",
+        profluens_open::parts::Meta::Mkv(_) => "mkv",
+        profluens_open::parts::Meta::Moov(_) => "moov",
+        profluens_open::parts::Meta::Ogg(_) => "ogg",
+        profluens_open::parts::Meta::Bare { .. } => "bare",
     }
 }
 
@@ -700,7 +705,7 @@ fn build_streamer_pipe(
 ) -> Result<BuiltPipe, BenchError> {
     let started = Instant::now();
     let file = File::open(path)?;
-    let mut pipeline = pf_reactor::pipeline();
+    let mut pipeline = profluens_reactor::pipeline();
     pipeline.set_select_all(false);
     pipeline.set_pool(POOL_SLOT_BYTES, POOL_SLOTS);
     let demux = demuxer(&mut pipeline, file, path, opened, held)

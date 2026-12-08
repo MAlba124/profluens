@@ -1,8 +1,8 @@
 // App-side setup before any pipeline, the buffers of one open.
 #![allow(clippy::disallowed_methods)]
 
-use pf_bare::sync::{self, SyncKind};
-use pf_nal::config::{NalCodec, nal_ranges};
+use profluens_bare::sync::{self, SyncKind};
+use profluens_nal::config::{NalCodec, nal_ranges};
 
 use crate::TrackDesc;
 
@@ -19,7 +19,7 @@ pub(crate) fn head(family: &str, payload: &[u8]) -> Option<Vec<u8>> {
         "h264/annexb" => sets(NalCodec::H264, payload),
         "h265/annexb" => sets(NalCodec::H265, payload),
         "mpeg1" | "mpeg2" => sequence(payload).map(<[u8]>::to_vec),
-        "mpeg4/asp" => pf_avi::vol_prefix(payload).map(<[u8]>::to_vec),
+        "mpeg4/asp" => profluens_avi::vol_prefix(payload).map(<[u8]>::to_vec),
         "aac" => adts_at(payload).map(|(_, a)| a.config().to_vec()),
         _ => audio(family, payload).map(|_| Vec::new()),
     }
@@ -183,9 +183,9 @@ pub(crate) fn describe_vol(head: &[u8], t: &mut TrackDesc) {
     }
 }
 
-fn adts_at(payload: &[u8]) -> Option<(usize, pf_tsdemux::es::Adts)> {
+fn adts_at(payload: &[u8]) -> Option<(usize, profluens_tsdemux::es::Adts)> {
     let at = payload.windows(2).position(|w| w[0] == 0xFF && w[1] & 0xF6 == 0xF0)?;
-    pf_tsdemux::es::Adts::parse(&payload[at..]).filter(|a| a.channels > 0).map(|a| (at, a))
+    profluens_tsdemux::es::Adts::parse(&payload[at..]).filter(|a| a.channels > 0).map(|a| (at, a))
 }
 
 /// The rate and channels the first frame of `family` audio in `payload` states.
@@ -194,7 +194,7 @@ pub(crate) fn audio(family: &str, payload: &[u8]) -> Option<(u32, u16)> {
         "aac" => return adts_at(payload).map(|(_, a)| (a.rate(), u16::from(a.channels))),
         "mp3" => {
             let h = (0..payload.len().saturating_sub(3)).find_map(|i| {
-                let h = pf_mp3::frame::Header::parse(&payload[i..])?;
+                let h = profluens_mp3::frame::Header::parse(&payload[i..])?;
                 h.frame_len().map(|_| h)
             })?;
             return Some((h.sample_rate_hz, u16::from(h.channel_count())));
@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn audio_frames_state_rate_and_channels_past_leading_bytes() {
         let mut p = vec![1, 2, 3];
-        p.extend_from_slice(&pf_bare::fixture::ac3_frame(0, 192, false, 7));
+        p.extend_from_slice(&profluens_bare::fixture::ac3_frame(0, 192, false, 7));
         assert_eq!(audio("ac3", &p), Some((48_000, 6)));
         assert_eq!(head("ac3", &p), Some(Vec::new()));
         let adts = [0xFF, 0xF1, 0x4C, 0x80, 0x2E, 0x7F, 0xFC];

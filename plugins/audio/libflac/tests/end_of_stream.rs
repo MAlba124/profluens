@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pf_libflac::{FlacDec, FlacEncoder, SampleFormat};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -17,6 +16,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
 
 const RATE: u32 = 48_000;
 const SECONDS: usize = 40;
@@ -35,7 +35,7 @@ fn stream() -> Vec<u8> {
     let mut frames = Vec::new();
     enc.encode_interleaved(&pcm, &mut frames).expect("encode");
     let body = enc.finish(&mut frames);
-    let at = pf_libflac::streaminfo_offset();
+    let at = profluens_libflac::streaminfo_offset();
     header[at..at + body.len()].copy_from_slice(&body);
     header.extend_from_slice(&frames);
     header
@@ -182,7 +182,7 @@ fn a_pool_of_a_slot_or_a_few_decodes_the_whole_file() {
     std::fs::write(&path, &file).expect("write the file");
     for slots in [1u32, 2, 3, 4] {
         let counted = Arc::new(Counted::default());
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, slots);
         let src = p.add(profluens_elements::io::FileSrc::new(path.to_str().expect("a utf-8 path")));
         let dec = p.add(FlacDec::new());

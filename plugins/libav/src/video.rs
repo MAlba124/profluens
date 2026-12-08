@@ -10,7 +10,6 @@ use std::collections::BinaryHeap;
 use std::fmt;
 use std::sync::Arc;
 
-use pf_nal::h264parse;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{Element, ElementDesc, PadDesc, PropDesc};
 use profluens_core::format::{Constraint, FieldDesc, OfferDesc, Value, ValueDesc};
@@ -18,6 +17,7 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::Memory;
 use profluens_core::time::Timestamp;
+use profluens_nal::h264parse;
 use profluens_video::FAMILY;
 use profluens_video::decoder::{self, Codec, Held, Out, PlaneRef, Scan, Sent, VideoDec};
 use profluens_video::gpuframe::{DmabufFormat, GpuFrameChannel};
@@ -875,11 +875,11 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
 
     fn scan(&mut self, unit: &[u8], scan: &mut Scan<'_>) {
         let codec = match KIND {
-            H264 => pf_hdr::h26x::Codec::H264,
-            H265 => pf_hdr::h26x::Codec::H265,
+            H264 => profluens_hdr::h26x::Codec::H264,
+            H265 => profluens_hdr::h26x::Codec::H265,
             _ => return,
         };
-        pf_hdr::h26x::scan_annexb(codec, unit, &mut self.sei_scratch, scan);
+        profluens_hdr::h26x::scan_annexb(codec, unit, &mut self.sei_scratch, scan);
     }
 
     fn late(&mut self, late: bool) {

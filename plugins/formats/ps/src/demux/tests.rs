@@ -199,7 +199,7 @@ fn a_program_stream_map_is_kept() {
     let mut psm = vec![0, 0, 1, PSM, 0, 0, 0x80, 0xFF, 0, 0, 0, 4, 0x1B, 0xE0, 0, 0];
     let len = (psm.len() - 6 + 4) as u16;
     psm[4..6].copy_from_slice(&len.to_be_bytes());
-    let crc = pf_mpegts::crc32(&psm);
+    let crc = profluens_mpegts::crc32(&psm);
     psm.extend_from_slice(&crc.to_be_bytes());
     let (evs, stats) = run(&[&psm]);
     assert_eq!((evs, stats.anomalies), (vec![Ev::Psm(0x1B)], 0));

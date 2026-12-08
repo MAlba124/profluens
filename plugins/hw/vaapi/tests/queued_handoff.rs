@@ -23,9 +23,9 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::{FrameRx, GpuFrameChannel, GpuFrameHeader, Handoff, wait_readable};
-use pf_vaapi::vpp::{Target, VaapiPostProc};
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc};
+use profluens_vaapi::gpuframe::{FrameRx, GpuFrameChannel, GpuFrameHeader, Handoff, wait_readable};
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -60,7 +60,7 @@ struct Out {
 
 fn encode(s: Shape) -> Out {
     let (tx, rx) = mpsc::channel();
-    let mut p = if s.reactor { pf_reactor::pipeline() } else { Pipeline::new() };
+    let mut p = if s.reactor { profluens_reactor::pipeline() } else { Pipeline::new() };
     p.set_pool(256 * 1024, 16);
     let (a, b) =
         (GpuFrameChannel::with_handoff(s.handoff), GpuFrameChannel::with_handoff(s.handoff));
@@ -125,7 +125,7 @@ fn encode(s: Shape) -> Out {
 }
 
 fn supported(test: &str) -> bool {
-    let ok = pf_vaapi::probe()
+    let ok = profluens_vaapi::probe()
         .is_some_and(|c| c.supports("h264/annexb") && c.supports_encode("h264/annexb"));
     if !ok {
         eprintln!("skip {test}: no VA-API H.264 decode and encode");
@@ -268,7 +268,7 @@ impl Element for GpuCollect {
 #[test]
 fn a_queued_frame_becomes_readable() {
     let test = "queued_readable";
-    if !pf_vaapi::probe().is_some_and(|c| c.supports("h264/annexb")) {
+    if !profluens_vaapi::probe().is_some_and(|c| c.supports("h264/annexb")) {
         eprintln!("skip {test}: no VA-API H.264 decode");
         return;
     }

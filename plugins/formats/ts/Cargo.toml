@@ -1,12 +1,12 @@
 [package]
-name = "pf-mpegts"
+name = "profluens-mpegts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_mpegts"
+name = "profluens_mpegts"
 
 [dependencies]
 

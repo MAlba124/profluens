@@ -5,9 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::ebml::{self, id};
-use pf_mkv::inflate::adler32;
-use pf_mkv::{MatroskaReader, MkvDemux, MkvExtras, Refusal};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
@@ -18,6 +15,9 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_elements::io::FileSrc;
+use profluens_mkv::ebml::{self, id};
+use profluens_mkv::inflate::adler32;
+use profluens_mkv::{MatroskaReader, MkvDemux, MkvExtras, Refusal};
 
 const MS: u64 = 1_000_000;
 
@@ -305,12 +305,13 @@ fn a_track_is_named_by_its_codec_and_what_its_encoding_allows() {
     let (file, _) = film();
     let mut r = MatroskaReader::new();
     r.push(&header(&file)).unwrap();
-    let families: Vec<&str> = r.tracks().iter().map(pf_mkv::track_family).collect();
+    let families: Vec<&str> = r.tracks().iter().map(profluens_mkv::track_family).collect();
     assert_eq!(
         families,
         ["mpeg4/asp", "ac3", "subtitle/ass", "audio/raw", "mpeg4/asp", "encrypted"]
     );
-    let firsts: Vec<&str> = r.tracks().iter().map(|t| pf_mkv::track_offers(t)[0].family).collect();
+    let firsts: Vec<&str> =
+        r.tracks().iter().map(|t| profluens_mkv::track_offers(t)[0].family).collect();
     assert_eq!(firsts, families, "a pad's first offer is its family");
 }
 
@@ -365,7 +366,7 @@ fn demux_by(
     std::fs::create_dir_all(&dir).expect("a tmp dir");
     let path = dir.join(name);
     std::fs::write(&path, &file).expect("write the fixture");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = FileSrc::new(path.to_str().expect("utf-8"));
     let src = p.add(if pull { src } else { src.push_only() });
     let demux = make(header(&file));
@@ -415,7 +416,7 @@ fn demux_without(name: &str, pull: bool, left: Option<u32>) -> (Vec<Vec<Buf>>, V
     std::fs::create_dir_all(&dir).expect("a tmp dir");
     let path = dir.join(name);
     std::fs::write(&path, &file).expect("write the fixture");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_select_all(false);
     let src = FileSrc::new(path.to_str().expect("utf-8"));
     let src = p.add(if pull { src } else { src.push_only() });
@@ -606,7 +607,7 @@ fn frames_out(file: &[u8]) -> (MatroskaReader, usize, usize) {
 
 #[test]
 fn a_strip_prefix_past_the_cap_refuses_the_track_and_lets_no_lace_multiply_it() {
-    let (cap, gain) = (pf_mkv::encoding::MAX_STRIP, pf_mkv::encoding::STRIP_GAIN);
+    let (cap, gain) = (profluens_mkv::encoding::MAX_STRIP, profluens_mkv::encoding::STRIP_GAIN);
     let (mut r, n, octets) = frames_out(&strip_laced(&vec![0x0B; cap]));
     assert!(r.tracks()[0].coding.transforms());
     assert_eq!((n, octets), (0, 0), "a prefix up to the cap goes before no empty frame");

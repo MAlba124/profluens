@@ -9,7 +9,7 @@ use common::{
     Digest, FIXTURES, Fill, Rng, SIZES, Ts, UnitMark, corrupt_framed, digest_with, pat_section,
     pes_bytes, piece, pmt_section, random_bytes, reframe,
 };
-use pf_mpegts::{Config, Demux, Limits, PacketSize, framed_len};
+use profluens_mpegts::{Config, Demux, Limits, PacketSize, framed_len};
 
 const RUNS: u64 = 2000;
 const RUNS_FRAMED: u64 = 700;
@@ -278,7 +278,7 @@ fn hostile_stream(rng: &mut Rng) -> Vec<u8> {
                 section[1] = 0xB0 | (length >> 8) as u8;
                 section[2] = length as u8;
                 section[5] |= 0x01;
-                let crc = pf_mpegts::crc32(&section);
+                let crc = profluens_mpegts::crc32(&section);
                 section.extend_from_slice(&crc.to_be_bytes());
                 ts.section(pick(rng, &PIDS), &section);
             }

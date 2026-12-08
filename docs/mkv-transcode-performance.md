@@ -4,7 +4,7 @@
 
 In a transcoding service delivering over a slow network, network RTT and bandwidth are fixed ceilings — every millisecond shaved from container startup, index building, seeking, and scrubbing directly reduces time-to-first-frame.
 
-`pf-mkv` is already fast (columnar SoA `Cues`, `MkvHeadAt` skipping `Attachments`, single-read tail `Cues` + `Tags`, adaptive `pull::Walk` windows, direct `CueRelativePosition` reads for sparse tracks). The notes below target the remaining CPU, memory-footprint, and I/O-round-trip costs that matter most when **many concurrent transcode workers** spin up pipelines per seek, scrub, or HLS/DASH segment.
+`profluens-mkv` is already fast (columnar SoA `Cues`, `MkvHeadAt` skipping `Attachments`, single-read tail `Cues` + `Tags`, adaptive `pull::Walk` windows, direct `CueRelativePosition` reads for sparse tracks). The notes below target the remaining CPU, memory-footprint, and I/O-round-trip costs that matter most when **many concurrent transcode workers** spin up pipelines per seek, scrub, or HLS/DASH segment.
 
 See also: [`adaptive-read-punting.md`](./adaptive-read-punting.md) for eliminating `io-wq` context-switch overhead on cached and caught-up readahead reads.
 
@@ -38,7 +38,7 @@ When a transcode worker only links video + 1 audio track, all subtitle cue work 
 
 ---
 
-## Priority 2: Shrink `pf_mkv::Cues` (~20–24 B/cue → ~8–12 B/cue)
+## Priority 2: Shrink `profluens_mkv::Cues` (~20–24 B/cue → ~8–12 B/cue)
 
 **Impact:** Cuts `Cues` RAM in half (allowing ~2× more movies' `Arc<Parsed>` to stay warm in memory), fits a typical 2-hour movie's video seek index (~3,000 cues → ~24–36 KiB) inside **L1d cache**, doubles timestamps per 64-byte cache line during `partition_point`, and speeds up cold `Cues::parse()`.
 
@@ -56,7 +56,7 @@ Per cue on a video track with `CueRelativePosition`:
    - `u32::MAX` at 1 ms ticks is **49.7 days**. Keep a `WIDE` (`u64`) fallback only when a track's max tick exceeds `u32::MAX` (same pattern as `duration_at`).
    - In `TrackView::floor(t_ns)`, divide once (`let target = t_ns / self.tick;`) and binary-search the `u32` slice — **16 entries per 64-byte cache line instead of 8**.
 2. **Store `clusters` as narrow `u32` or block-base + `u32` delta (8 B → ~4 B/cue):**
-   - For files ≤ 4 GiB: store `clusters` directly as `u32` (matching `pf_mp4::stbl::Offsets::Narrow`).
+   - For files ≤ 4 GiB: store `clusters` directly as `u32` (matching `profluens_mp4::stbl::Offsets::Narrow`).
    - For > 4 GiB 4K remuxes: store one `u64` base offset per 64 cues (`bases: Box<[u64]>`) and `u32` deltas `cluster[i] - bases[i >> 6]` (falling back to `u64` only if any 64-cue block spans ≥ 4 GiB). Lookup is `bases[i >> 6] + u64::from(deltas[i])` — branchless, ~4.125 B/cue even on 100 GB files.
 3. **Cut `Cues::parse()` from 4 passes to 2 (or 1) + support track filtering:**
    - Currently `build()` calls `each_point()` twice (count pass + fill pass), and `each_point()` calls `children()` twice per `CuePoint` (once for `CUE_TIME`, once for `CUE_TRACK_POSITIONS`) (`cues.rs:419-440`) = **4 walks over every `CuePoint`**.
@@ -74,7 +74,7 @@ Per cue on a video track with `CueRelativePosition`:
 - However, `key_bytes` starts at `0` on every new `MkvDemux` instance. On 4K high-bitrate streams where IDR keyframes are 300 to 800 KiB, a fresh worker reads 128 KiB (or `bitrate * 150 ms`) and must issue a **second serial read** for the remainder of the IDR frame.
 - **Fix:** Store an estimated/observed `key_bytes: u32` (e.g., seeded from `Cues` typical cluster size / video bitrate, or updated via an `AtomicU32` on `Parsed` after the first keyframe is observed) and initialize `MkvDemux.key_bytes` from it in `MkvDemux::with_parsed()`. Frames larger than `LEAD_MAX` will still fall back to the continuation read path.
 
-### 2. Service-level session patterns (already supported by `pf-mkv`)
+### 2. Service-level session patterns (already supported by `profluens-mkv`)
 - **Cache `Arc<Opened>` / `Arc<Parsed>`** in an LRU cache keyed by `(file_id / inode, mtime, len)` so every seek, scrub, and HLS/DASH segment starts with **0 header reads and 0 Cues reads**.
 - **Construct seek/segment workers with:**
   ```rust
@@ -94,7 +94,7 @@ Per cue on a video track with `CueRelativePosition`:
 
 In `plugins/formats/mkv/src/element.rs:1012-1230`:
 - **`reader: MatroskaReader`** is embedded directly in `MkvDemux` even though pulled range-mode (`FileSrc`) uses `pull: Pulled` instead. Put `MatroskaReader` behind `Option<Box<MatroskaReader>>`, allocated only if pushed input arrives.
-- **`side_buf: Box<[u8]>`** (`pf_hdr::side::SIDE_CAP`) is eagerly allocated on every `MkvDemux`, even for SDR or audio-only streams that never carry `BlockAdditions`. Allocate lazily on first `t35` / side-data hit.
+- **`side_buf: Box<[u8]>`** (`profluens_hdr::side::SIDE_CAP`) is eagerly allocated on every `MkvDemux`, even for SDR or audio-only streams that never carry `BlockAdditions`. Allocate lazily on first `t35` / side-data hit.
 - **`pad_tracks`** clones each `Track` (including `codec_id`, `codec_private`, `language`, `name`) out of `Arc<Parsed>`. Storing only a `track_idx: u16` into `seek.parsed.tracks` (plus per-pad runtime state) avoids duplicating track metadata and `CodecPrivate` per worker.
 
 ---

@@ -5,7 +5,7 @@
 mod common;
 
 use common::{fixture, key, packets, raw33, streams, units};
-use pf_ps::Codec;
+use profluens_ps::Codec;
 
 const FIXTURES: [&str; 8] = [
     "mpeg2_ac3.vob",
@@ -94,10 +94,10 @@ fn units_are_the_frames_ffprobe_lists() {
 fn every_byte_is_read_and_no_anomaly_is_reported() {
     for name in FIXTURES {
         let data = fixture(name);
-        let mut d = pf_ps::Demux::new();
+        let mut d = profluens_ps::Demux::new();
         let mut anomalies = Vec::new();
-        let mut sink = |e: pf_ps::Event<'_>| {
-            if let pf_ps::Event::Anomaly(a) = e {
+        let mut sink = |e: profluens_ps::Event<'_>| {
+            if let profluens_ps::Event::Anomaly(a) = e {
                 anomalies.push(a);
             }
         };

@@ -7,9 +7,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::MkvDemux;
-use pf_mkv::ebml::id;
-use pf_opus::OpusDec;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -20,6 +17,9 @@ use profluens_core::event::Event;
 use profluens_core::format::{OfferDesc, Value};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_mkv::MkvDemux;
+use profluens_mkv::ebml::id;
+use profluens_opus::OpusDec;
 
 const RATE: f64 = 48_000.0;
 const TONES: [f64; 6] = [440.0, 660.0, 880.0, 60.0, 1100.0, 1320.0];
@@ -224,7 +224,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static HEAP: Counting = Counting;
 
 fn track(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let mut reader = pf_mkv::MatroskaReader::new();
+    let mut reader = profluens_mkv::MatroskaReader::new();
     reader.push(file).expect("the fixture parses");
     let head = reader.tracks()[0].codec_private.clone();
     (head, std::iter::from_fn(|| reader.next_frame()).map(|f| f.data).collect())
@@ -250,8 +250,8 @@ fn steady_allocs(head: &[u8], packets: &[Vec<u8>]) -> Vec<usize> {
 fn stereo(n: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut head = b"OpusHead".to_vec();
     head.extend_from_slice(&[1, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0]);
-    let cfg = pf_opus::EncoderConfig::new(2);
-    let mut enc = pf_opus::libopus::LibopusEncoder::new(cfg).expect("encoder");
+    let cfg = profluens_opus::EncoderConfig::new(2);
+    let mut enc = profluens_opus::libopus::LibopusEncoder::new(cfg).expect("encoder");
     let frame_bytes = enc.frame_bytes();
     let pcm: Vec<u8> = (0..n * frame_bytes / 2)
         .flat_map(|i| (((i as f64 * 0.03).sin() * 8000.0) as i16).to_le_bytes())

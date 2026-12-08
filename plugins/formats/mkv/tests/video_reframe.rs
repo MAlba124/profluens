@@ -6,7 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};
@@ -23,6 +22,7 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
 use profluens_core::topology::Leave;
+use profluens_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
@@ -171,7 +171,7 @@ impl Element for RecSink {
 fn header_prefix(stream: &[u8]) -> Vec<u8> {
     let cluster = stream
         .windows(4)
-        .position(|w| w == pf_mkv::ebml::id::CLUSTER)
+        .position(|w| w == profluens_mkv::ebml::id::CLUSTER)
         .expect("stream has a Cluster");
     stream[..cluster].to_vec()
 }

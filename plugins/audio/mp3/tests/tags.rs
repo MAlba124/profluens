@@ -3,9 +3,9 @@
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mp3::id3::{ape_tail_len, parse_ape, parse_v1, parse_v2, v1_genre, v2_total_len};
 use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
+use profluens_mp3::id3::{ape_tail_len, parse_ape, parse_v1, parse_v2, v1_genre, v2_total_len};
 
 #[derive(Default)]
 struct Collect {

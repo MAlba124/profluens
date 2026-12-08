@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_ps::PsDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::{Ctx, StreamKind};
@@ -16,6 +15,7 @@ use profluens_core::event::Event;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_ps::PsDemux;
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];

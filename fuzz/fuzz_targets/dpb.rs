@@ -2,7 +2,7 @@
 // Fuzz target, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-// The event contract driver pf-bitstream's contract test runs on random streams.
+// The event contract driver profluens-bitstream's contract test runs on random streams.
 #[path = "../../lib/bitstream/tests/drive/mod.rs"]
 mod drive;
 

@@ -5,7 +5,7 @@
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::{FileSink, FileSrc};
 
-use pf_reactor::Want;
+use profluens_reactor::Want;
 
 fn temp_path(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("pf-reactor-pipe-{}-{tag}", std::process::id()))
@@ -29,7 +29,7 @@ fn copies_bytes_identically(want: Want, tag: &str) {
     std::fs::write(&inp, &data).expect("write input");
 
     let mut p = Pipeline::new();
-    p.set_reactor_factory(pf_reactor::factory_on(want));
+    p.set_reactor_factory(profluens_reactor::factory_on(want));
     let src = p.add(FileSrc::new(&inp));
     let sink = p.add(FileSink::new(&outp));
     p.link(src.src(FileSrc::OUT), sink.sink(FileSink::IN)).expect("link");
@@ -49,7 +49,7 @@ fn copies_an_empty_file_over_the_ring() {
     let outp = temp_path("empty_out");
     std::fs::write(&inp, b"").expect("write input");
     let mut p = Pipeline::new();
-    p.set_reactor_factory(pf_reactor::factory_on(Want::Uring));
+    p.set_reactor_factory(profluens_reactor::factory_on(Want::Uring));
     let src = p.add(FileSrc::new(&inp));
     let sink = p.add(FileSink::new(&outp));
     p.link(src.src(FileSrc::OUT), sink.sink(FileSink::IN)).expect("link");

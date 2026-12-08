@@ -5,8 +5,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_text::pgs;
-use pf_text::{PgsDec, SubtitleOverlay};
+use profluens_text::pgs;
+use profluens_text::{PgsDec, SubtitleOverlay};
 
 use profluens_elements::flow::Queue;
 

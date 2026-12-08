@@ -1,10 +1,10 @@
 #![allow(dead_code)]
 
-use pf_sim::corrupt::Chunking;
-use pf_sim::corrupt::harness::{Fed, collect, drive, drive_pieces, input_buffer};
 use profluens_core::buffer::Buffer;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_sim::corrupt::Chunking;
+use profluens_sim::corrupt::harness::{Fed, collect, drive, drive_pieces, input_buffer};
 
 /// What a case does with the presentation point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

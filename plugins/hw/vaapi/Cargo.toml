@@ -1,5 +1,5 @@
 [package]
-name = "pf-vaapi"
+name = "profluens-vaapi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,17 +8,17 @@ repository.workspace = true
 links = "va"
 
 [lib]
-name = "pf_vaapi"
+name = "profluens_vaapi"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
-pf-nal = { path = "../../../lib/nal" }
-pf-bitstream = { path = "../../../lib/bitstream" }
-pf-hdr = { path = "../../video/hdr" }
+profluens-nal = { path = "../../../lib/nal" }
+profluens-bitstream = { path = "../../../lib/bitstream" }
+profluens-hdr = { path = "../../video/hdr" }
 # udmabuf slots a software decoder hands over, imported as surfaces.
-pf-memory = { path = "../../../lib/memory" }
+profluens-memory = { path = "../../../lib/memory" }
 libc = "0.2"
 
 # Hand-rolled bench of the GPU chain on a real file, no criterion. `main` is the harness.
@@ -27,14 +27,14 @@ name = "chain"
 harness = false
 
 [dev-dependencies]
-pf-reactor = { path = "../../../lib/reactor" }
+profluens-reactor = { path = "../../../lib/reactor" }
 profluens-core = { path = "../../../core", features = ["harness"] }
-pf-mkv = { path = "../../formats/mkv" }
-# The bench opens Matroska and MP4 files through pf-open's demuxer builder.
-pf-open = { path = "../../../lib/open", features = ["pipeline"] }
+profluens-mkv = { path = "../../formats/mkv" }
+# The bench opens Matroska and MP4 files through profluens-open's demuxer builder.
+profluens-open = { path = "../../../lib/open", features = ["pipeline"] }
 # Software decoders for the encode round-trip and VP9 PSNR gates.
-pf-libav = { path = "../../libav" }
+profluens-libav = { path = "../../libav" }
 profluens-elements = { path = "../../../lib/elements" }
 # dav1d for tests/av1_chain.rs and tests/av1_headers.rs, needs the dav1d submodule.
-pf-av1 = { path = "../../video/av1" }
+profluens-av1 = { path = "../../video/av1" }
 profluens-libdav1d-sys = { path = "../../../sys/libdav1d-sys" }

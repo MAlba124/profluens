@@ -9,11 +9,11 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use pf_subparse::formats::{SubRip, WebVtt};
-use pf_subparse::ir::{CueBuilder, CueIr, Names};
-use pf_subparse::ssastyle::{SsaEvent, SsaStyles, dialogue_into};
-use pf_subparse::vttcss::MAX_RULES;
-use pf_subparse::{OutputFormat, ParseContext, SubtitleFormat};
+use profluens_subparse::formats::{SubRip, WebVtt};
+use profluens_subparse::ir::{CueBuilder, CueIr, Names};
+use profluens_subparse::ssastyle::{SsaEvent, SsaStyles, dialogue_into};
+use profluens_subparse::vttcss::MAX_RULES;
+use profluens_subparse::{OutputFormat, ParseContext, SubtitleFormat};
 
 const BUDGET: Duration = Duration::from_secs(30);
 
@@ -101,7 +101,7 @@ fn class_heavy(rules: usize, k: usize, m: usize, tags: usize) -> String {
 
 #[test]
 fn webvtt_class_matching_is_bounded_by_the_class_cap() {
-    use pf_subparse::ir::MAX_CLASSES;
+    use profluens_subparse::ir::MAX_CLASSES;
     within("WebVTT 512 rules x class heavy tags", move || {
         for (k, m, tags, styled) in [
             (1000, 1000, 2, false),
@@ -125,7 +125,7 @@ fn webvtt_class_matching_is_bounded_by_the_class_cap() {
 
 #[test]
 fn subrip_one_huge_cue_keeps_a_bounded_text() {
-    use pf_subparse::ir::CUE_LIMIT;
+    use profluens_subparse::ir::CUE_LIMIT;
     let body = format!("1\n00:00:01,000 --> 00:00:02,000\n{}", "\"".repeat(16 << 20));
     within("SubRip 16 MiB cue of '\"'", move || {
         let cues = SubRip::default().parse(&body, &ParseContext::default()).unwrap();
@@ -138,7 +138,7 @@ fn subrip_one_huge_cue_keeps_a_bounded_text() {
 
 #[test]
 fn webvtt_one_huge_cue_keeps_a_bounded_text() {
-    use pf_subparse::ir::CUE_LIMIT;
+    use profluens_subparse::ir::CUE_LIMIT;
     let body = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{}", "\"\n".repeat(8 << 20));
     within("WebVTT 16 MiB cue of '\"'", move || {
         let cues = WebVtt::default().parse(&body, &ParseContext::default()).unwrap();
@@ -161,7 +161,7 @@ fn ssa_unknown_tags_with_open_parens_are_linear() {
         let mut b = CueBuilder::new();
         dialogue_into(&d, &SsaStyles::default(), 0, &mut b);
         let bytes = b.to_vec();
-        assert_eq!(pf_subparse::CueIr::parse(&bytes).expect("valid").plain_text(), "x");
+        assert_eq!(profluens_subparse::CueIr::parse(&bytes).expect("valid").plain_text(), "x");
     });
 }
 

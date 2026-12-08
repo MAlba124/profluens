@@ -5,25 +5,25 @@
 
 use std::path::Path;
 
-use pf_mkv::{MatroskaReader, Reframer};
-use pf_nal::record::nal_head_from_config;
 use profluens_core::event::Event;
 use profluens_core::format::Value;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_mkv::{MatroskaReader, Reframer};
+use profluens_nal::record::nal_head_from_config;
 
-use pf_vaapi::VaapiH264Dec;
+use profluens_vaapi::VaapiH264Dec;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../output.mkv");
 const SLOT: usize = 8 * 1024 * 1024;
 
 fn hw_available() -> bool {
-    pf_vaapi::probe().is_some()
+    profluens_vaapi::probe().is_some()
 }
 
 #[test]
 fn probe_reports_h264() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip probe_reports_h264: no VA-API device");
         return;
     };

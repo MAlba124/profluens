@@ -1,23 +1,24 @@
-//! Seeded corruption gate for pf-libflac. Regression cases with exact bytes are at the bottom.
+//! Seeded corruption gate for profluens-libflac. Regression cases with exact bytes are at the
+//! bottom.
 
 // Test code, fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
 mod support;
 
-use pf_libflac::{DecodeError, FlacDec, FlacDecoder, FlacEnc, FlacEncoder};
-use pf_libflac::{OggFlacDec, OggFlacDeframe};
-use pf_libflac::{SampleFormat, StreamDecoder};
-use pf_sim::corrupt::harness::drive;
-use pf_sim::corrupt::{
-    Chunking, Corpus, Input, Op, Tracking, base_seed, corpus_gate, corpus_gate_quiet, corrupt,
-    heap_bounded, heap_during, iterations,
-};
-use pf_sim::prng::Prng;
-use pf_tags::flacmeta as tags;
 use profluens_core::event::TagSink;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_libflac::{DecodeError, FlacDec, FlacDecoder, FlacEnc, FlacEncoder};
+use profluens_libflac::{OggFlacDec, OggFlacDeframe};
+use profluens_libflac::{SampleFormat, StreamDecoder};
+use profluens_sim::corrupt::harness::drive;
+use profluens_sim::corrupt::{
+    Chunking, Corpus, Input, Op, Tracking, base_seed, corpus_gate, corpus_gate_quiet, corrupt,
+    heap_bounded, heap_during, iterations,
+};
+use profluens_sim::prng::Prng;
+use profluens_tags::flacmeta as tags;
 use support::{BitWriter, crc8, crc16};
 
 #[path = "../../../../lib/audio/tests/support/pointed.rs"]

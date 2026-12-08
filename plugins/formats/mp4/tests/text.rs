@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -14,6 +13,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::pull::Ask;
+use profluens_mp4::{Mp4Demux, Mp4Reader};
 
 fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();

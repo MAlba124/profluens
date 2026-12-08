@@ -1,12 +1,12 @@
 // Test code. The allocation ban is for element hot paths.
 #![allow(clippy::disallowed_methods)]
 
-use pf_av1::Av1Dec;
-use pf_hdr::bits::BitWriter;
-use pf_hdr::dovi::RpuForm;
-use pf_hdr::side::FrameMeta;
+use profluens_av1::Av1Dec;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_hdr::bits::BitWriter;
+use profluens_hdr::dovi::RpuForm;
+use profluens_hdr::side::FrameMeta;
 
 fn ivf_units(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -40,7 +40,7 @@ fn t35_obu(t35: &[u8]) -> Vec<u8> {
 
 fn hdr10plus(maxscl: u32) -> Vec<u8> {
     let mut m = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    m.extend(pf_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
+    m.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
     m
 }
 

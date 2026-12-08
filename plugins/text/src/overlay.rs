@@ -20,7 +20,7 @@ use profluens_video::frame::VideoFrameMut;
 use crate::bitmap::{BitmapRect, BitmapRef};
 use crate::font;
 use crate::font_data;
-use pf_subparse::CueIr;
+use profluens_subparse::CueIr;
 
 /// On-screen span for a cue whose container dropped its duration.
 pub const DEFAULT_CUE_NS: u64 = 3_000_000_000;
@@ -42,7 +42,7 @@ const TEXT_HEIGHT_FRAC: f32 = 1.0 / 12.0;
 
 static VIDEO_OFFERS: [OfferDesc; 1] = [OfferDesc::any("video/raw")];
 static TEXT_OFFERS: [OfferDesc; 2] =
-    [OfferDesc::any(pf_subparse::CUE_IR_FAMILY), OfferDesc::any("bytes")];
+    [OfferDesc::any(profluens_subparse::CUE_IR_FAMILY), OfferDesc::any("bytes")];
 static IMAGE_OFFERS: [OfferDesc; 2] =
     [OfferDesc::any(crate::BITMAP_FAMILY), OfferDesc::any("bytes")];
 

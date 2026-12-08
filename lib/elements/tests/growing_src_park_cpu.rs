@@ -80,7 +80,7 @@ fn waiting_at_the_frontier_costs_no_cpu() {
 
     let (src, frontier) = GrowingFileSrc::new(&path);
     let received = Arc::new(Mutex::new(0u64));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let s = p.add(src);
     let k = p.add(CountSink(Arc::clone(&received)));
     p.link(s.src(GrowingFileSrc::OUT), k.sink(CountSink::IN)).expect("link");

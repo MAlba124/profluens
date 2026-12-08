@@ -1,6 +1,6 @@
-use pf_flv::amf;
-use pf_flv::codec::{self, Audio, Packet, Video};
-use pf_flv::tag::{self, Reader, Tag};
+use profluens_flv::amf;
+use profluens_flv::codec::{self, Audio, Packet, Video};
+use profluens_flv::tag::{self, Reader, Tag};
 
 use crate::{Desc, OpenError, SkipWhy, TrackDesc, TrackKind};
 
@@ -103,7 +103,8 @@ pub(crate) fn describe(head: &[u8], d: &mut Desc) -> Result<u64, OpenError> {
                 if v.nal() {
                     // a broken record leaves the parameter sets in band, the units 4 octet long
                     t.nal_length = 4;
-                    if let Ok((h, n)) = pf_nal::record::nal_head_from_config(rec, v == Video::Hevc)
+                    if let Ok((h, n)) =
+                        profluens_nal::record::nal_head_from_config(rec, v == Video::Hevc)
                     {
                         (t.head, t.nal_length) = (d.put(&h), n as u8);
                     }

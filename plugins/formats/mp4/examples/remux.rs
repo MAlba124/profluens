@@ -1,15 +1,16 @@
 //! Remux between Matroska and MP4 with no decode.
-//! cargo run -p pf-mp4 --example remux -- [--fragmented] input.(mkv|webm|mp4) output.(mp4|mkv)
+//! cargo run -p profluens-mp4 --example remux -- [--fragmented] input.(mkv|webm|mp4)
+//! output.(mp4|mkv)
 
 // App main, files read before any pipeline exists.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::path::Path;
 
-use pf_mkv::{MatroskaReader, MkvDemux, MkvMux, MkvMuxN};
-use pf_mp4::{Mode, Mp4Demux, Mp4Mux, Mp4Reader};
 use profluens_core::id::SinkPad;
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_mkv::{MatroskaReader, MkvDemux, MkvMux, MkvMuxN};
+use profluens_mp4::{Mode, Mp4Demux, Mp4Mux, Mp4Reader};
 
 fn mkv_head(file: &[u8]) -> Vec<u8> {
     let at = file.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).unwrap_or(file.len());
@@ -56,7 +57,7 @@ fn main() {
     let to_mkv = Path::new(output).extension().is_some_and(|e| e == "mkv" || e == "webm");
     let mode = if fragmented { Mode::Fragmented } else { Mode::Progressive };
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(input));
     let (names, demux) = if file.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         let head = mkv_head(&file);

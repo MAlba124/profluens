@@ -19,7 +19,7 @@ fn passthrough_copy_is_byte_identical() {
     let data: Vec<u8> = (0..1_000_003u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&inp, &data).expect("write input");
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&inp));
     let mid = p.add(PassThrough::new());
     let sink = p.add(FileSink::new(&outp));

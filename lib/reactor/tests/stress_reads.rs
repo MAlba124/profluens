@@ -14,12 +14,12 @@ use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-use pf_reactor::{OsReactor, Want};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{Completion, Handle, IoResult, Op, OpId, OpenMode, Reactor, Submission};
 use profluens_core::memory::{Memory, Pool};
 use profluens_core::time::Timestamp;
+use profluens_reactor::{OsReactor, Want};
 
 const FILE_BYTES: usize = 8 << 20;
 const SLOT: usize = 64 << 10;

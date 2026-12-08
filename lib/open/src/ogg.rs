@@ -1,11 +1,11 @@
 use std::ops::Range;
 
-use pf_ogg::{
+use profluens_core::event::TagSink;
+use profluens_core::scratch::Arena;
+use profluens_ogg::{
     CAPTURE_PATTERN, GRANULE_NONE, Mapping, OggReader, PageError, PageHeader, parse_comment_body,
     parse_opus_head, parse_speex_head, parse_theora_ident, parse_vorbis_ident, stream_duration_ns,
 };
-use profluens_core::event::TagSink;
-use profluens_core::scratch::Arena;
 
 use crate::mp4::OPUS_PREROLL_NS;
 use crate::{Desc, OpenError, SkipWhy, Span, TrackDesc, TrackKind};
@@ -17,7 +17,7 @@ const OPUS_RATE: u32 = 48_000;
 const MAX_STREAMS: usize = 256;
 
 /// The bytes of tail pages failing their CRC the duration scan checks before it gives up, as
-/// `pf_ogg::last_granule` does.
+/// `profluens_ogg::last_granule` does.
 const TAIL_CRC_MAX: usize = 4 << 20;
 
 /// A logical stream of the first link as its header packets state it.

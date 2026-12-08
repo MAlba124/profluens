@@ -4,9 +4,9 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use pf_memory::MemoryError;
-use pf_memory::udmabuf::{self, Dmabuf, sync_write};
 use profluens_core::memory::{Allocator, Pool, PoolConfig};
+use profluens_memory::MemoryError;
+use profluens_memory::udmabuf::{self, Dmabuf, sync_write};
 
 use crate::error::VaapiErrorKind as K;
 use crate::gpuframe::{

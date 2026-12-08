@@ -10,7 +10,6 @@ use std::time::Duration;
 
 mod support;
 
-use pf_libflac::{FlacDec, FlacEncoder, SampleFormat};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -22,6 +21,7 @@ use profluens_core::id::SinkPad;
 use profluens_core::pipeline::Index;
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
+use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
 
 const RATE: u32 = 44_100;
 const BLOCK: usize = 4_608;
@@ -71,7 +71,7 @@ fn stream(frames: usize, every: usize) -> (Vec<u8>, Vec<(u64, u64)>) {
         enc.encode_interleaved(&pcm, &mut body).unwrap();
     }
     let info = enc.finish(&mut body);
-    let o = pf_libflac::streaminfo_offset();
+    let o = profluens_libflac::streaminfo_offset();
     head[o..o + info.len()].copy_from_slice(&info);
     let (_, cuts) = support::split_frames(&[head.as_slice(), body.as_slice()].concat());
     assert_eq!(cuts.len(), frames);
@@ -122,7 +122,7 @@ fn published(
 ) -> Option<Arc<Index>> {
     let path = write(name, bytes);
     let count = Arc::new(AtomicUsize::new(0));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(16 * 1024, 16);
     let src = p.add(FileSrc::new(path.to_str().unwrap()));
     let dec = p.add(dec);

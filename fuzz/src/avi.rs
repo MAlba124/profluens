@@ -3,8 +3,8 @@
 // Head copied once per input.
 #![allow(clippy::disallowed_methods)]
 
-use pf_avi::AviDemux;
-use pf_avi::riff::MAX_STREAMS;
+use profluens_avi::AviDemux;
+use profluens_avi::riff::MAX_STREAMS;
 
 use crate::rig::{Bounds, Made, Target};
 

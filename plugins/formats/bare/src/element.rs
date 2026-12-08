@@ -404,7 +404,7 @@ impl BareSrc {
     fn delay(&self) -> u64 {
         match self.head.codec {
             Codec::Mpa { .. } if self.decoder && self.head.gapless != (0, 0) => {
-                u64::from(self.head.gapless.0) + pf_mp3::index::DECODER_DELAY
+                u64::from(self.head.gapless.0) + profluens_mp3::index::DECODER_DELAY
             }
             _ => 0,
         }
@@ -414,7 +414,7 @@ impl BareSrc {
     fn lead_frames(&self) -> u64 {
         match self.head.codec {
             _ if !self.decoder => 0,
-            Codec::Mpa { stream } => pf_mp3::index::preroll_frames(&stream, self.head.cbr),
+            Codec::Mpa { stream } => profluens_mp3::index::preroll_frames(&stream, self.head.cbr),
             Codec::Adts { .. } => AAC_PREROLL,
             Codec::Sync { .. } => SYNC_PREROLL,
             Codec::Flac { .. } | Codec::Pcm { .. } => 0,

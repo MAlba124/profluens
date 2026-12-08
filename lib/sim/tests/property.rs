@@ -3,13 +3,13 @@
 // Corruptions share one signature for their table, though only some resize the log.
 #![allow(clippy::ptr_arg)]
 
-use pf_sim::action::{self, ActionList, GenParams};
-use pf_sim::ideal;
-use pf_sim::media::{Cue, Fault, MediaSpec, Pacing, Recovery, StreamKind, StreamSpec};
-use pf_sim::prng::Prng;
-use pf_sim::record::{NO_STREAM, Recording, Row, RowKind, checksum, class, flag};
-use pf_sim::sweep::{self, Expect, Rule};
-use pf_sim::time::{MS, NONE, Rational, SEC, US};
+use profluens_sim::action::{self, ActionList, GenParams};
+use profluens_sim::ideal;
+use profluens_sim::media::{Cue, Fault, MediaSpec, Pacing, Recovery, StreamKind, StreamSpec};
+use profluens_sim::prng::Prng;
+use profluens_sim::record::{NO_STREAM, Recording, Row, RowKind, checksum, class, flag};
+use profluens_sim::sweep::{self, Expect, Rule};
+use profluens_sim::time::{MS, NONE, Rational, SEC, US};
 
 const SEEDS: u64 = 2_000;
 

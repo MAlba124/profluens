@@ -3,12 +3,12 @@
 mod common;
 
 use common::*;
-use pf_mp4::writer::{
+use profluens_core::fetch::Need;
+use profluens_mp4::writer::{
     Edit, Entry, Handler, Sample, Table, TrackMoov, VIDEO_TIMESCALE, decode_times, ftyp, mdat_head,
     moov, video_head,
 };
-use pf_open::{Caps, Hdr10Plus, Kind, Opened, TrackKind, Want};
-use profluens_core::fetch::Need;
+use profluens_open::{Caps, Hdr10Plus, Kind, Opened, TrackKind, Want};
 
 /// A T.35 HDR10+ message, its payload's zeros escaped in an SEI.
 const PLUS: [u8; 12] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x40, 0x00, 0x00, 0x00, 0x01];
@@ -22,7 +22,7 @@ fn sei(msg: &[u8]) -> Vec<u8> {
     rbsp.extend_from_slice(msg);
     rbsp.push(0x80);
     let mut nal = vec![0x06];
-    pf_nal::bits::push_ebsp(&rbsp, &mut nal);
+    profluens_nal::bits::push_ebsp(&rbsp, &mut nal);
     nal
 }
 
@@ -42,7 +42,7 @@ fn key_unit(msg: Option<&[u8]>, slice: usize) -> Vec<u8> {
     out
 }
 
-fn video(o: &Opened) -> &pf_open::TrackDesc {
+fn video(o: &Opened) -> &profluens_open::TrackDesc {
     o.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap()
 }
 
@@ -207,7 +207,7 @@ fn the_first_cluster_is_walked_in_bounded_reads() {
     let (b, first) = mkv(&avc_track(&rec), &[simple_block(1, &key_unit(Some(&PLUS), 40))]);
     let cut = &b[..first as usize + 16];
     let caps = Caps { window: 64, ..Caps::default() };
-    let mut m = pf_open::OpenAt::new(b.len() as u64, Want::ALL, caps);
+    let mut m = profluens_open::OpenAt::new(b.len() as u64, Want::ALL, caps);
     let mut log = Vec::new();
     let o = profluens_core::fetch::drive_slice_log(&mut m, cut, &mut log).unwrap();
     assert_eq!((o.kind, video(&o).hdr10plus.present()), (Kind::Mkv, false));
@@ -227,7 +227,7 @@ fn the_first_cluster_is_walked_in_bounded_reads() {
     let (b, _) = mkv(&avc_track(&rec), &[group]);
     // inside the ReferenceBlock's head, an id and an 8 octet size
     let cut = &b[..b.len() - 12];
-    let mut m = pf_open::OpenAt::new(b.len() as u64, Want::ALL, Caps::default());
+    let mut m = profluens_open::OpenAt::new(b.len() as u64, Want::ALL, Caps::default());
     let o = profluens_core::fetch::drive_slice(&mut m, cut).unwrap();
     assert_eq!(video(&o).hdr10plus, Hdr10Plus::Stream);
 }
@@ -287,7 +287,8 @@ fn an_mp4_first_sync_sample_marks_the_track() {
     let (o, _) = open_with(&b, only, Caps::default());
     let o = o.unwrap();
     assert!(
-        video(&o).hdr10plus.present() && matches!(o.index().parts(), pf_open::parts::Index::None)
+        video(&o).hdr10plus.present()
+            && matches!(o.index().parts(), profluens_open::parts::Index::None)
     );
     for key in [key_unit(None, 40), key_unit(Some(&RPU), 40)] {
         assert!(!video(&open(&mp4(&key, 0).0)).hdr10plus.present());

@@ -7,7 +7,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pf_subparse::ir::{CUE_IR_FAMILY, CueIr};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -18,6 +17,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_core::time::Timestamp;
+use profluens_subparse::ir::{CUE_IR_FAMILY, CueIr};
 
 static OFFERS: [OfferDesc; 2] = [OfferDesc::any(CUE_IR_FAMILY), OfferDesc::any("bytes")];
 static SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &OFFERS }];
@@ -352,8 +352,8 @@ fn decode_cue_text(payload: &[u8]) -> Option<String> {
 #[allow(clippy::disallowed_methods, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use pf_subparse::ir::CueBuilder;
     use profluens_core::harness::Harness;
+    use profluens_subparse::ir::CueBuilder;
 
     fn wire_text(text: &str) -> Vec<u8> {
         let mut builder = CueBuilder::new();

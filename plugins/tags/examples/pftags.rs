@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use pf_tags::{ScanConfig, scan_parallel};
+use profluens_tags::{ScanConfig, scan_parallel};
 
 fn main() {
     let mut cfg = ScanConfig::default();

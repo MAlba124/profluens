@@ -1,4 +1,5 @@
-//! Format sniffing from the head of a file. Independent of `pf_play::probe` to keep deps small.
+//! Format sniffing from the head of a file. Independent of `profluens_play::probe` to keep deps
+//! small.
 
 /// A container/codec family, as far as the first bytes of a file can tell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -152,7 +153,7 @@ fn ogg_bos(page: &[u8]) -> Format {
     if id.starts_with(b"\x7fFLAC") {
         return Format::OggFlac;
     }
-    if id.starts_with(pf_ogg::ident::SPEEX_MAGIC) {
+    if id.starts_with(profluens_ogg::ident::SPEEX_MAGIC) {
         return Format::OggSpeex;
     }
     Format::Unknown

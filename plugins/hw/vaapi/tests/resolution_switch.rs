@@ -11,9 +11,9 @@ use profluens_core::bus::BusMessage;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::{FrameRx, GpuFrame, GpuFrameChannel, GpuFrameHeader};
-use pf_vaapi::va::{Display, ExportedSurface};
-use pf_vaapi::{VaapiH264Dec, VaapiH265Dec};
+use profluens_vaapi::gpuframe::{FrameRx, GpuFrame, GpuFrameChannel, GpuFrameHeader};
+use profluens_vaapi::va::{Display, ExportedSurface};
+use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec};
 
 const H264_IPB: &[u8] = include_bytes!("fixtures/ipb_320x240.h264");
 /// Fewer surfaces than the 320x240 session, so the driver reissues only some old ids.
@@ -89,7 +89,7 @@ impl Codec {
 
 fn device(codec: Codec, test: &str) -> bool {
     let found =
-        pf_vaapi::probe().filter(|caps| caps.supports(codec.family())).is_some_and(|caps| {
+        profluens_vaapi::probe().filter(|caps| caps.supports(codec.family())).is_some_and(|caps| {
             Display::open(&caps.device)
                 .ok()
                 .is_some_and(|display| ExportedSurface::probe(&display).is_ok())

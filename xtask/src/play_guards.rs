@@ -170,7 +170,7 @@ fn check_clippy_toml_subset(root_toml: &str, play_toml: &str) -> Result<(), Guar
     let play_methods = play_tables.get("disallowed-methods");
     for required in REQUIRED_PLAY_PATHS {
         if !play_methods.is_some_and(|set| set.contains(*required)) {
-            missing.push(format!("disallowed-methods|{required} (required pf-play guard)"));
+            missing.push(format!("disallowed-methods|{required} (required profluens-play guard)"));
         }
     }
     if !missing.is_empty() {

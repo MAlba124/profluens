@@ -4,8 +4,8 @@
 
 pub mod pipe;
 
-use pf_ps::es::{Au, Framer, Spu, Stamp};
-use pf_ps::{Codec, Demux, Event, scan_head, streams};
+use profluens_ps::es::{Au, Framer, Spu, Stamp};
+use profluens_ps::{Codec, Demux, Event, scan_head, streams};
 
 pub fn fixture(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));

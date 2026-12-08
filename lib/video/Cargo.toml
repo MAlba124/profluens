@@ -8,16 +8,16 @@ repository.workspace = true
 [dependencies]
 profluens-core = { path = "../../core" }
 # Re-exported as `color`.
-pf-hdr = { path = "../../plugins/video/hdr" }
-pf-nal = { path = "../nal" }
+profluens-hdr = { path = "../../plugins/video/hdr" }
+profluens-nal = { path = "../nal" }
 profluens-registry = { path = "../registry" }
 # The decoder shell's dmabuf mode.
-pf-memory = { path = "../memory" }
+profluens-memory = { path = "../memory" }
 libc = "0.2"
 # Runtime dispatched AVX2 for the pack loops.
 fearless_simd = "1.1"
 
 [dev-dependencies]
-pf-reactor = { path = "../reactor" }
+profluens-reactor = { path = "../reactor" }
 profluens-core = { path = "../../core", features = ["harness"] }
 profluens-elements = { path = "../elements" }

@@ -8,9 +8,6 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::{parse_simple_block, walk};
-use pf_libflac::{FlacEncoder, SampleFormat};
-use pf_mkv::MkvMux;
-use pf_mkv::ebml::id;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -20,6 +17,9 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_libflac::{FlacEncoder, SampleFormat};
+use profluens_mkv::MkvMux;
+use profluens_mkv::ebml::id;
 
 const MASTERS: &[&[u8]] =
     &[id::EBML, id::SEGMENT, id::INFO, id::TRACKS, id::TRACK_ENTRY, id::AUDIO, id::CLUSTER];
@@ -127,7 +127,7 @@ fn make_flac(sample_rate: u32, channels: u32, block: usize, n: usize) -> (Vec<u8
         enc.encode_frames(&pcm, &mut frames).unwrap();
     }
     let body = enc.finish_frames(&mut frames);
-    let off = pf_libflac::streaminfo_offset();
+    let off = profluens_libflac::streaminfo_offset();
     header[off..off + body.len()].copy_from_slice(&body);
     (header, frames)
 }

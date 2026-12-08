@@ -9,9 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pf_ogg::{
-    Mapping, OggMuxN, PageHeader, demux_all, flac_frame_samples, header_flags, opus_packet_samples,
-};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -21,6 +18,9 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_ogg::{
+    Mapping, OggMuxN, PageHeader, demux_all, flac_frame_samples, header_flags, opus_packet_samples,
+};
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];
@@ -373,10 +373,10 @@ fn a_stalled_stream_holds_the_other_back_by_a_bound() {
 #[test]
 fn oggmuxn_is_built_by_name() {
     let mut r = pf_registry::Registry::new();
-    pf_ogg::register(&mut r);
+    profluens_ogg::register(&mut r);
     let desc = r.get("oggmuxn").expect("registered");
     assert_eq!(desc.sinks.iter().map(|p| p.name).collect::<Vec<_>>()[..2], ["sink_0", "sink_1"]);
-    assert_eq!(desc.sinks.len(), pf_ogg::mux_multi::MAX_STREAMS);
+    assert_eq!(desc.sinks.len(), profluens_ogg::mux_multi::MAX_STREAMS);
     let made = (desc.make_default.expect("name-constructible"))();
     assert_eq!(made.desc().name, "oggmuxn");
 }

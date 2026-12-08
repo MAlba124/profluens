@@ -3,7 +3,7 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mp4::Mp4Reader;
+use profluens_mp4::Mp4Reader;
 
 fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
@@ -112,7 +112,7 @@ fn a_fragmented_movie_with_no_track_is_refused_for_that() {
     let moov = boxed(b"moov", &mvex);
     let mut head = ftyp();
     head.extend_from_slice(&moov);
-    assert!(matches!(Mp4Reader::new(&head), Err(pf_mp4::Mp4Error::Missing(_))));
+    assert!(matches!(Mp4Reader::new(&head), Err(profluens_mp4::Mp4Error::Missing(_))));
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn box_at(file: &[u8], kind: &[u8; 4], nth: usize) -> usize {
 
 #[test]
 fn a_negative_version_0_composition_offset_is_read_signed() {
-    use pf_mp4::reader::{Limits, Tables};
+    use profluens_mp4::reader::{Limits, Tables};
     let mut file = fixture_bytes("bframes_h264.mp4");
     let ctts = box_at(&file, b"ctts", 0);
     assert_eq!(file[ctts + 8], 0, "the fixture writes version 0");
@@ -194,7 +194,7 @@ fn a_negative_version_0_composition_offset_is_read_signed() {
 
 #[test]
 fn a_track_whose_sample_entries_do_not_resolve_is_skipped_and_the_rest_open() {
-    use pf_mp4::reader::{Limits, Tables};
+    use profluens_mp4::reader::{Limits, Tables};
     let file = fixture_bytes("tiny_av.mp4");
     let whole = Tables::resolve(&file, &[], Limits::default()).expect("the fixture resolves");
     assert_eq!((whole.tracks().len(), whole.skipped_tracks()), (2, 0));

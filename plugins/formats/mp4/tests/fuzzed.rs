@@ -10,7 +10,7 @@ mod mp4;
 mod rig;
 
 #[global_allocator]
-static HEAP: pf_sim::corrupt::Tracking = pf_sim::corrupt::Tracking;
+static HEAP: profluens_sim::corrupt::Tracking = profluens_sim::corrupt::Tracking;
 
 static TINY_H264: &[u8] = include_bytes!("fixtures/tiny_h264.mp4");
 static BFRAMES_H264: &[u8] = include_bytes!("fixtures/bframes_h264.mp4");
@@ -145,7 +145,7 @@ fn a_sample_larger_than_the_source_pool_lets_its_slots_go() {
     let sizes = [100_000, 10, 5_000];
     let samples: Vec<Vec<u8>> = sizes.iter().map(|n| ramp(*n)).collect();
     let (head, file) = one_chunk_movie(&boxed(b"raw ", &[0u8; 8]), &samples);
-    let mut reader = pf_mp4::Mp4Reader::new(&head).expect("the movie resolves");
+    let mut reader = profluens_mp4::Mp4Reader::new(&head).expect("the movie resolves");
     let pool = profluens_core::memory::Pool::bounded(4096, 6);
     let mut got = Vec::new();
     for at in (0..file.len()).step_by(4096) {

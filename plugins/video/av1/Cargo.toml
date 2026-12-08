@@ -1,18 +1,18 @@
 [package]
-name = "pf-av1"
+name = "profluens-av1"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_av1"
+name = "profluens_av1"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
-pf-hdr = { path = "../hdr" }
+profluens-hdr = { path = "../hdr" }
 # dav1d, built from a submodule and linked static.
 profluens-libdav1d-sys = { path = "../../../sys/libdav1d-sys" }
 # Pictures that do not fit a fed slot live in libc memory.
@@ -21,6 +21,6 @@ libc = "0.2"
 [dev-dependencies]
 profluens-core = { path = "../../../core", features = ["harness"] }
 # Dmabuf mode on udmabuf slots, tests/dmabuf.rs.
-pf-memory = { path = "../../../lib/memory" }
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-memory = { path = "../../../lib/memory" }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
 profluens-elements = { path = "../../../lib/elements" }

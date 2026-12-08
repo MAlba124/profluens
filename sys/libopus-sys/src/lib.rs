@@ -1,5 +1,5 @@
 //! Hand-written FFI to libopus 1.6.1 (RFC 6716), built static by `build.rs`, which asserts every
-//! constant against the headers. The safe wrappers live in `pf-opus`.
+//! constant against the headers. The safe wrappers live in `profluens-opus`.
 
 #![allow(non_camel_case_types)]
 

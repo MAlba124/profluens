@@ -6,8 +6,8 @@
 
 use std::time::Instant;
 
-use pf_subparse::formats::TmPlayer;
-use pf_subparse::{ParseContext, SubtitleFormat};
+use profluens_subparse::formats::TmPlayer;
+use profluens_subparse::{ParseContext, SubtitleFormat};
 
 fn make_corpus(n: usize) -> String {
     let mut s = String::with_capacity(n * 48);

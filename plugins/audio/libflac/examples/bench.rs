@@ -1,12 +1,12 @@
 //! Rough FLAC throughput benchmark.
-//! `cargo run --release --example bench -p pf-libflac --features encoder`
+//! `cargo run --release --example bench -p profluens-libflac --features encoder`
 
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods)]
 
 use std::time::Instant;
 
-use pf_libflac::{FlacDecoder, FlacEncoder, SampleFormat};
+use profluens_libflac::{FlacDecoder, FlacEncoder, SampleFormat};
 
 fn synth(kind: &str, n: usize, channels: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(n * channels as usize * 2);
@@ -54,7 +54,8 @@ fn bench(kind: &str, channels: u32, seconds: u32) {
         let mut frames = Vec::new();
         enc.encode_interleaved(&pcm, &mut frames).unwrap();
         let body = enc.finish(&mut frames);
-        encoded[pf_libflac::streaminfo_offset()..pf_libflac::streaminfo_offset() + body.len()]
+        encoded[profluens_libflac::streaminfo_offset()
+            ..profluens_libflac::streaminfo_offset() + body.len()]
             .copy_from_slice(&body);
         encoded.extend_from_slice(&frames);
     }

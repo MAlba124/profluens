@@ -6,15 +6,15 @@ mod chain;
 
 use std::sync::{Arc, mpsc};
 
-use pf_hdr::emit::{Body, Place, Unit, write_h265};
-use pf_hdr::h26x::{H265_PREFIX_SEI, SEI_T35, Scan, annexb_nals, scan_annexb};
-use pf_hdr::side::{FrameMeta, Writer};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_hdr::emit::{Body, Place, Unit, write_h265};
+use profluens_hdr::h26x::{H265_PREFIX_SEI, SEI_T35, Scan, annexb_nals, scan_annexb};
+use profluens_hdr::side::{FrameMeta, Writer};
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 use chain::{Codec, Collect, FRAME_NS, UnitSrc};
 
@@ -33,7 +33,7 @@ fn first_slice(au: &[u8]) -> usize {
 /// `unit` with an HDR10+ prefix SEI in front of its first slice.
 fn with_hdr10plus(unit: &[u8], maxscl: u32) -> Vec<u8> {
     let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    t35.extend(pf_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
+    t35.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
     let body = Body::Sei { payload_type: SEI_T35, payload: &t35 };
     let u = Unit { place: Place::BeforeSlices, nal_type: H265_PREFIX_SEI, body };
     let mut nal = [0u8; 1024];
@@ -45,7 +45,7 @@ fn with_hdr10plus(unit: &[u8], maxscl: u32) -> Vec<u8> {
 fn hdr10plus_of(au: &[u8]) -> Option<u32> {
     let (mut side, mut scratch) = ([0u8; 2048], [0u8; 4096]);
     let mut scan = Scan::new(Writer::new(&mut side));
-    scan_annexb(pf_hdr::h26x::Codec::H265, au, &mut scratch, &mut scan);
+    scan_annexb(profluens_hdr::h26x::Codec::H265, au, &mut scratch, &mut scan);
     let n = scan.side.len();
     let m = FrameMeta::read(&side[..n]).ok()?;
     Some(m.hdr10plus()?.ok()?.windows[0].maxscl[0])
@@ -85,7 +85,7 @@ fn run(units: &[Vec<u8>], target: Target) -> (Vec<(Timestamp, Vec<u8>)>, Vec<Str
 }
 
 fn device(test: &str) -> bool {
-    let ok = pf_vaapi::probe().is_some_and(|c| {
+    let ok = profluens_vaapi::probe().is_some_and(|c| {
         c.video_proc
             && c.decodes_profile("HEVCMain10")
             && c.profiles.iter().any(|p| p.name == "HEVCMain10" && (p.enc || p.enc_lp))

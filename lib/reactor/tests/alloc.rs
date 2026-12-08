@@ -8,7 +8,6 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pf_reactor::{OsReactor, Want};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{
@@ -16,6 +15,7 @@ use profluens_core::io::{
 };
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
+use profluens_reactor::{OsReactor, Want};
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 

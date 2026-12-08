@@ -16,7 +16,7 @@ use profluens_core::format::{
 use profluens_core::memory::Memory;
 use profluens_core::ring::{Consumer, Producer, spsc};
 
-use pf_nal::fixed::FixedList;
+use profluens_nal::fixed::FixedList;
 
 /// drm_fourcc.h `DRM_FORMAT_NV12`, Y then interleaved CbCr. Same as `VA_FOURCC_NV12`.
 pub const DRM_FORMAT_NV12: u32 = 0x3231_564E;
@@ -106,7 +106,7 @@ pub fn with_gpu_offers<R>(formats: &[DmabufFormat], f: impl FnOnce(&[OfferSpec<'
         .map(|(_, d)| d.modifiers.iter().map(|&m| ValueSpec::Int(m as i64)).collect())
         .collect();
     let any = |field| FieldSpec { field, allowed: ConstraintSpec::Any, preferred: None };
-    let c = pf_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
     let fields: Vec<[FieldSpec<'_>; 14]> = carried
         .iter()
         .zip(&sets)
@@ -810,7 +810,7 @@ mod tests {
             assert_eq!(names[..4], [F_WIDTH, F_HEIGHT, F_LAYOUT, F_MODIFIER]);
             assert_eq!(
                 names[4..],
-                pf_hdr::color::FIELDS,
+                profluens_hdr::color::FIELDS,
                 "the colour rides the zero-copy link too"
             );
             assert!(matches!(f[2].allowed, ConstraintSpec::Eq(ValueSpec::Id(LAYOUT_NV12_DMABUF))));

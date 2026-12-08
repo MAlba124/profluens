@@ -1,6 +1,7 @@
 //! The parts of [`crate::Index`], [`crate::Meta`] and [`crate::Chapters`]. Outside semver, for
-//! pf-tags and the tests, they change with the containers pf-open opens. pf-tags depends on one
-//! exact pf-open version, and every pf-open release is followed by a pf-tags release.
+//! profluens-tags and the tests, they change with the containers profluens-open opens.
+//! profluens-tags depends on one exact profluens-open version, and every profluens-open release is
+//! followed by a profluens-tags release.
 
 use std::fmt;
 use std::ops::Range;
@@ -15,11 +16,11 @@ pub enum Index {
     None,
     /// The head parsed, its tracks and where the rest lies, with every track's CuePoints, empty
     /// when not read or absent. The demuxer of each run parses none of it again.
-    Mkv(Arc<pf_mkv::Parsed>),
-    Avi(Arc<pf_avi::AviIndex>),
-    Bare(Arc<pf_bare::BareHead>),
+    Mkv(Arc<profluens_mkv::Parsed>),
+    Avi(Arc<profluens_avi::AviIndex>),
+    Bare(Arc<profluens_bare::BareHead>),
     /// The MP4 tracks and sample tables, the demuxer of each run reads these.
-    Mp4(Arc<pf_mp4::Tables>),
+    Mp4(Arc<profluens_mp4::Tables>),
 }
 
 impl fmt::Debug for Index {
@@ -39,15 +40,15 @@ impl fmt::Debug for Index {
     }
 }
 
-/// The tag bytes an open read, for `pf_tags::of`.
+/// The tag bytes an open read, for `profluens_tags::of`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Meta {
     #[default]
     None,
-    Mkv(pf_mkv::walk::Meta),
+    Mkv(profluens_mkv::walk::Meta),
     /// A FLAC file's blocks, an MPEG audio or ADTS file's ID3 and APE tags or a WAV file's INFO.
     Bare {
-        raw: pf_bare::RawTags,
+        raw: profluens_bare::RawTags,
         flac: bool,
         /// A WAV file's `LIST INFO` chunk behind its form, from before or behind the data, in
         /// [`crate::Opened::arena`].
@@ -60,7 +61,7 @@ pub enum Meta {
 }
 
 /// Chapter-only bytes read when [`crate::Want::chapters`] is set without [`crate::Want::meta`], for
-/// `pf_tags::chapters`.
+/// `profluens_tags::chapters`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Chapters {
     #[default]

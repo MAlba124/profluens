@@ -8,8 +8,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::MkvDemux;
-use pf_mkv::ebml::id;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -19,6 +17,8 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pull::Ask;
+use profluens_mkv::MkvDemux;
+use profluens_mkv::ebml::id;
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];
@@ -49,7 +49,7 @@ static DROP: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
-/// As `pf_open` sizes a demuxer's pool.
+/// As `profluens_open` sizes a demuxer's pool.
 const POOL_SLOT: usize = 128 << 10;
 const POOL_SLOTS: u32 = 1024;
 const DEMUX_BYTES: u64 = 64 << 20;
@@ -209,7 +209,7 @@ fn header(file: &[u8]) -> Vec<u8> {
 
 /// Plays `file` pulled with the tracks numbered in `tracks` linked.
 fn play(file: &Arc<Vec<u8>>, tracks: &[u64]) -> Reads {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let log = Arc::new(Mutex::new(Log::default()));
     let src = p.add(ReadSrc { data: Arc::clone(file), log: Arc::clone(&log) });
     let demux = p.add(MkvDemux::new(header(file)));
@@ -305,7 +305,7 @@ fn audio_alone_reads_the_video_between_through() {
 /// read of any rest. Each comes out as written, whichever of those held it.
 #[test]
 fn frames_past_a_window_come_out_byte_for_byte() {
-    use pf_mkv::{MatroskaWriter, TrackConfig};
+    use profluens_mkv::{MatroskaWriter, TrackConfig};
     // across the small first windows, held by the chain of 2 MiB ones, and past all of it
     let sizes = [100, 40_000, 300, 700_000, 5_000, 3 << 20, 200, 9 << 20, 1_000, 1_500_000, 50];
     let frames: Vec<Vec<u8>> = sizes
@@ -328,7 +328,7 @@ fn frames_past_a_window_come_out_byte_for_byte() {
     }
     w.finalize(&mut out);
     let file = Arc::new(out);
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let log = Arc::new(Mutex::new(Log::default()));
     let src = p.add(ReadSrc { data: Arc::clone(&file), log: Arc::clone(&log) });
     let demux = p.add(MkvDemux::new(header(&file)));

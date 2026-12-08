@@ -18,7 +18,9 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::{Settings, VaapiAv1Enc, VaapiH264Enc, VaapiH265Enc, VaapiVp8Enc, VaapiVp9Enc};
+use profluens_vaapi::{
+    Settings, VaapiAv1Enc, VaapiH264Enc, VaapiH265Enc, VaapiVp8Enc, VaapiVp9Enc,
+};
 
 const W: u32 = 128;
 const H: u32 = 64;
@@ -133,7 +135,7 @@ impl Element for CountSink {
 }
 
 fn check(test: &str, family: &str, make: fn() -> Box<dyn Element>) {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return;
     };

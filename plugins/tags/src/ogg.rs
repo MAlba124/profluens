@@ -1,9 +1,9 @@
 //! Ogg metadata for the Opus, Vorbis, FLAC and Speex mappings (RFC 3533).
 //! Ogg states no duration except the last page's granule position, so a scan reads head and tail.
 
-use pf_ogg::page::{CAPTURE_PATTERN, HEADER_FIXED_LEN, PageHeader};
 use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
+use profluens_ogg::page::{CAPTURE_PATTERN, HEADER_FIXED_LEN, PageHeader};
 
 use crate::{Format, Props};
 
@@ -85,9 +85,9 @@ pub(crate) fn scan(
             let mut ident = None;
             let serial = for_each_packet(window, body, arena, WANT_XIPH, |i, packet| {
                 if i == 0 {
-                    ident = pf_ogg::ident::parse_opus_head(packet);
+                    ident = profluens_ogg::ident::parse_opus_head(packet);
                 } else {
-                    pf_ogg::comment::parse_opus_tags(packet, arena, sink);
+                    profluens_ogg::comment::parse_opus_tags(packet, arena, sink);
                 }
                 true
             });
@@ -96,18 +96,18 @@ pub(crate) fn scan(
                 head.props.channels = Some(u32::from(id.channels));
                 // Opus always decodes at 48 kHz regardless of `input_sample_rate` (RFC 7845 section
                 // 5.1).
-                head.props.sample_rate = Some(pf_ogg::duration::OPUS_GRANULE_RATE);
+                head.props.sample_rate = Some(profluens_ogg::duration::OPUS_GRANULE_RATE);
                 head.pre_skip = id.pre_skip;
             }
-            head.granule_rate = pf_ogg::duration::OPUS_GRANULE_RATE;
+            head.granule_rate = profluens_ogg::duration::OPUS_GRANULE_RATE;
         }
         Format::OggVorbis => {
             let mut ident = None;
             let serial = for_each_packet(window, body, arena, WANT_XIPH, |i, packet| {
                 if i == 0 {
-                    ident = pf_ogg::ident::parse_vorbis_ident(packet);
+                    ident = profluens_ogg::ident::parse_vorbis_ident(packet);
                 } else {
-                    pf_ogg::comment::parse_vorbis_comments(packet, arena, sink);
+                    profluens_ogg::comment::parse_vorbis_comments(packet, arena, sink);
                 }
                 true
             });
@@ -122,11 +122,11 @@ pub(crate) fn scan(
             let mut ident = None;
             let serial = for_each_packet(window, body, arena, WANT_XIPH, |i, packet| {
                 if i == 0 {
-                    ident = pf_ogg::ident::parse_speex_head(packet);
+                    ident = profluens_ogg::ident::parse_speex_head(packet);
                 } else {
                     // Speex comment packet has no magic, type octet or framing bit (Speex manual
                     // section 7.3).
-                    pf_ogg::comment::parse_comment_body(packet, arena, sink);
+                    profluens_ogg::comment::parse_comment_body(packet, arena, sink);
                 }
                 true
             });
@@ -176,10 +176,10 @@ pub(crate) fn scan(
 /// Duration from the last page's granule. Speex reports a floor, its encoder lookahead is not in
 /// the file.
 pub(crate) fn duration(tail: &[u8], head: &Head, format: Format) -> Option<u64> {
-    let granule = pf_ogg::duration::last_granule(tail, head.serial)?;
+    let granule = profluens_ogg::duration::last_granule(tail, head.serial)?;
     match format {
-        Format::OggOpus => Some(pf_ogg::duration::opus_duration_ns(granule, head.pre_skip)),
-        _ => pf_ogg::duration::vorbis_duration_ns(granule, head.granule_rate),
+        Format::OggOpus => Some(profluens_ogg::duration::opus_duration_ns(granule, head.pre_skip)),
+        _ => profluens_ogg::duration::vorbis_duration_ns(granule, head.granule_rate),
     }
 }
 

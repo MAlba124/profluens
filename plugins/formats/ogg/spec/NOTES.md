@@ -1,4 +1,4 @@
-# pf-ogg spec notes
+# profluens-ogg spec notes
 
 Interpretation decisions and errata for the Ogg implementation, per the plugin
 conventions (spec: First-party codecs — "Spec errata and interpretation decisions get

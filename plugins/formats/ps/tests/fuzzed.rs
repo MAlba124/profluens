@@ -9,7 +9,7 @@ mod ps;
 mod rig;
 
 #[global_allocator]
-static HEAP: pf_sim::corrupt::Tracking = pf_sim::corrupt::Tracking;
+static HEAP: profluens_sim::corrupt::Tracking = profluens_sim::corrupt::Tracking;
 
 static FIXTURES: [(&str, &[u8]); 3] = [
     ("mpeg2_ac3.vob", include_bytes!("fixtures/mpeg2_ac3.vob")),

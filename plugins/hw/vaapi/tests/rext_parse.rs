@@ -4,7 +4,9 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
-use pf_vaapi::h265parse::{self, parse_pps, parse_slice_header_after, parse_sps, split_nals};
+use profluens_vaapi::h265parse::{
+    self, parse_pps, parse_slice_header_after, parse_sps, split_nals,
+};
 
 /// x265 Main 12 with mastering display SEI, no VUI timing, no extensions.
 const X265: &[u8] = include_bytes!("fixtures/main12_128x128.hevc");

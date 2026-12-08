@@ -3,7 +3,7 @@
 // Head and tail copied once per input.
 #![allow(clippy::disallowed_methods)]
 
-use pf_ps::{PsDemux, TAIL_LEN};
+use profluens_ps::{PsDemux, TAIL_LEN};
 
 use crate::rig::{Bounds, Made, Target};
 

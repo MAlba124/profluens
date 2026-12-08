@@ -6,7 +6,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use pf_reactor::OsReactor;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{
@@ -14,6 +13,7 @@ use profluens_core::io::{
 };
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
+use profluens_reactor::OsReactor;
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -468,7 +468,8 @@ fn resident(f: &std::fs::File, at: usize, len: usize) -> bool {
 
 fn drop_cached(f: &std::fs::File, at: u64, len: u64) {
     use std::os::fd::AsRawFd;
-    let advice = pf_reactor::fadvise(f.as_raw_fd(), at, len, pf_reactor::POSIX_FADV_DONTNEED);
+    let advice =
+        profluens_reactor::fadvise(f.as_raw_fd(), at, len, profluens_reactor::POSIX_FADV_DONTNEED);
     assert!(advice.is_ok(), "advice");
 }
 

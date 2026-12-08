@@ -3,7 +3,7 @@
 // Head copied once per input.
 #![allow(clippy::disallowed_methods)]
 
-use pf_flv::FlvDemux;
+use profluens_flv::FlvDemux;
 
 use crate::rig::{Bounds, Made, Target};
 
@@ -25,7 +25,7 @@ fn make(file: &[u8], variant: u8) -> Option<Made> {
         1 => file.len(),
         2 => file.len().min(4096),
         3 => first_tag_end(file),
-        _ => file.len().min(pf_flv::HEAD),
+        _ => file.len().min(profluens_flv::HEAD),
     };
     let demux = FlvDemux::new(file[..end].to_vec());
     let element = match variant {

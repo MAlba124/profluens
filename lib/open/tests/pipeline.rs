@@ -16,12 +16,6 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use pf_libav::LibavAudioDec;
-use pf_libflac::{FlacDec, FlacEncoder, SampleFormat};
-use pf_mkv::{MatroskaWriter, TrackConfig};
-use pf_mp4::writer::{self, Entry, Table, TrackMoov};
-use pf_open::pipeline::{BuildError, DEMUX_BYTES, Out, demuxer, demuxer_with, route};
-use pf_open::{Caps, Kind, OpenAt, Opened, TrackKind, Want};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -36,6 +30,12 @@ use profluens_core::memory::{EXACT_MAX, SIZED_TOP};
 use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan, Seekable};
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
+use profluens_libav::LibavAudioDec;
+use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
+use profluens_mkv::{MatroskaWriter, TrackConfig};
+use profluens_mp4::writer::{self, Entry, Table, TrackMoov};
+use profluens_open::pipeline::{BuildError, DEMUX_BYTES, Out, demuxer, demuxer_with, route};
+use profluens_open::{Caps, Kind, OpenAt, Opened, TrackKind, Want};
 
 static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];
 static PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &ANY }];
@@ -101,7 +101,7 @@ fn plays_at(path: &Path, kind: Kind) {
 /// The buffers each audio and video track of the open `o` of `path` sends, played to its end.
 fn counted(path: &Path, o: &Opened) -> Vec<(u32, u64)> {
     let rel = path.display();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_select_all(false);
     let demux = demuxer(&mut p, File::open(path).unwrap(), path, o, false).unwrap();
     p.preroll().unwrap();
@@ -143,7 +143,7 @@ fn every_container_plays_its_tracks_through_the_routes() {
         std::fs::write(&path, bytes).unwrap();
         path
     };
-    use pf_bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
+    use profluens_bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
     let ac3 = made("plays.ac3", (0..200).flat_map(|_| ac3_frame(0, 192, false, 2)).collect());
     plays_at(&ac3, Kind::Ac3);
     let eac3 = made("plays.eac3", (0..200).flat_map(|_| eac3_frame(512, 0, 0)).collect());
@@ -221,7 +221,7 @@ fn seek_unread(
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::write(&path, bytes).unwrap();
     let o = opened_at(&path);
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_select_all(false);
     let demux = demuxer(&mut p, File::open(&path).unwrap(), &path, &o, false).unwrap();
     p.preroll().unwrap();
@@ -267,7 +267,7 @@ fn the_index_read_at_open_is_published() {
         "plugins/formats/avi/tests/fixtures/tiny.avi",
     ] {
         let o = opened(rel);
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         let path = path_of(rel);
         let demux = demuxer(&mut p, File::open(&path).unwrap(), &path, &o, false).unwrap();
         p.preroll().unwrap();
@@ -285,14 +285,14 @@ fn an_mp4_run_takes_the_tables_of_the_open() {
         "plugins/formats/mp4/tests/fixtures/moov_last.mp4",
     ] {
         let o = opened(rel);
-        let pf_open::parts::Index::Mp4(tables) = o.index().parts() else {
+        let profluens_open::parts::Index::Mp4(tables) = o.index().parts() else {
             panic!("{rel} {:?}", o.index())
         };
         assert_eq!(Arc::strong_count(tables), 1);
         let path = path_of(rel);
         let mut runs = Vec::new();
         for n in 1..=2 {
-            let mut p = pf_reactor::pipeline();
+            let mut p = profluens_reactor::pipeline();
             let demux = demuxer(&mut p, File::open(&path).unwrap(), &path, &o, false).unwrap();
             p.preroll().unwrap();
             assert!(!p.streams(demux).is_empty(), "{rel}");
@@ -315,7 +315,7 @@ fn sheds(path: &Path) {
     let shed = o.shed_head();
     assert!(shed > 0 && o.head.len() == len - shed, "{rel} shed {shed} of {len}");
     assert!(o.head.len() <= 64, "{rel} keeps {}", o.head.len());
-    assert_eq!((o.brand(), o.meta().parts()), (brand, &pf_open::parts::Meta::None), "{rel}");
+    assert_eq!((o.brand(), o.meta().parts()), (brand, &profluens_open::parts::Meta::None), "{rel}");
     assert_eq!(o.shed_head(), 0, "{rel} once");
     for run in 1..=2 {
         assert_eq!(counted(path, &o), whole, "{rel} run {run}");
@@ -428,7 +428,7 @@ fn pictures_mkv() -> Vec<u8> {
 
 /// The buffers the one track of the open `opened` of `path` sends through [`demuxer_with`].
 fn counted_within(path: &Path, opened: &Opened, exact_max: usize) -> u64 {
-    let mut pipeline = pf_reactor::pipeline();
+    let mut pipeline = profluens_reactor::pipeline();
     let file = File::open(path).unwrap();
     let demux = demuxer_with(&mut pipeline, file, path, opened, false, exact_max).unwrap();
     pipeline.preroll().unwrap();
@@ -478,7 +478,7 @@ fn a_head_a_run_reads_is_not_shed() {
     let mut log = Vec::new();
     let mut o =
         drive_file_log(&mut OpenAt::new(len, Want::TRACKS, Caps::default()), &f, &mut log).unwrap();
-    assert!(matches!(o.index().parts(), pf_open::parts::Index::None), "{:?}", o.index());
+    assert!(matches!(o.index().parts(), profluens_open::parts::Index::None), "{:?}", o.index());
     let head = o.head.len();
     assert_eq!((o.shed_head(), o.head.len()), (0, head));
     assert!(counted(&path, &o).iter().all(|c| c.1 > 0), "the run folds from the head");
@@ -490,13 +490,15 @@ fn a_head_a_run_reads_is_not_shed() {
 fn a_matroska_run_takes_the_head_the_open_parsed() {
     let rel = "plugins/formats/mp4/tests/fixtures/cues_last.mkv";
     let o = opened(rel);
-    let pf_open::parts::Index::Mkv(parsed) = o.index().parts() else { panic!("{:?}", o.index()) };
+    let profluens_open::parts::Index::Mkv(parsed) = o.index().parts() else {
+        panic!("{:?}", o.index())
+    };
     assert!(!parsed.cues.is_empty() && !parsed.tracks.is_empty());
     assert_eq!((Arc::strong_count(parsed), Arc::strong_count(&o.head)), (1, 1));
     let path = path_of(rel);
     let mut runs = Vec::new();
     for n in 1..=2 {
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         let demux = demuxer(&mut p, File::open(&path).unwrap(), &path, &o, false).unwrap();
         p.preroll().unwrap();
         assert_eq!(p.streams(demux).len(), o.tracks.len());
@@ -513,7 +515,7 @@ fn a_matroska_run_takes_the_head_the_open_parsed() {
 fn a_track_of_another_kind_or_number_has_no_route() {
     let rel = "plugins/formats/mp4/tests/fixtures/tiny_av.mp4";
     let o = opened(rel);
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let path = path_of(rel);
     let demux = demuxer(&mut p, File::open(&path).unwrap(), &path, &o, true).unwrap();
     p.preroll().unwrap();
@@ -575,7 +577,7 @@ enum Way {
     /// `filesrc ! decoder`, the decoder framing the bytes and publishing the index, as fhs HLS
     /// reads a bare file today.
     Today,
-    /// pf-open's `baresrc ! decoder`.
+    /// profluens-open's `baresrc ! decoder`.
     Open,
 }
 
@@ -605,7 +607,7 @@ struct Played {
 fn play(path: &Path, way: Way, to: Option<Timestamp>) -> Played {
     let o = opened_at(path);
     let file = File::open(path).unwrap();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_select_all(false);
     let (dec, out, indexer) = match way {
         Way::Today => {
@@ -724,7 +726,9 @@ fn synth_flac(secs: u32, table: bool) -> Vec<u8> {
 /// The audio frames of `rel`, past its tags and Xing frame, `times` over.
 fn repeated(rel: &str, times: usize) -> Vec<u8> {
     let o = opened(rel);
-    let pf_open::parts::Index::Bare(h) = o.index().parts() else { panic!("{rel} is not bare") };
+    let profluens_open::parts::Index::Bare(h) = o.index().parts() else {
+        panic!("{rel} is not bare")
+    };
     std::fs::read(path_of(rel)).unwrap()[h.first as usize..h.end as usize].repeat(times)
 }
 
@@ -759,7 +763,7 @@ fn bare_files() -> &'static [Bare] {
 /// The rate, bytes a sample frame and samples a codec frame of `path`, the decoders put out s16.
 fn shape(path: &Path) -> (u32, usize, u32) {
     let o = opened_at(path);
-    let pf_open::parts::Index::Bare(h) = o.index().parts() else {
+    let profluens_open::parts::Index::Bare(h) = o.index().parts() else {
         panic!("{} is not bare", path.display())
     };
     (o.tracks[0].rate, usize::from(o.tracks[0].channels) * 2, h.spf)
@@ -852,7 +856,7 @@ fn held_start_fragmented_mp4_reads_nothing_until_seek() {
     use profluens_core::io::{Completion, Op, Reactor, Submission};
 
     struct RecordingReactor {
-        inner: pf_reactor::OsReactor,
+        inner: profluens_reactor::OsReactor,
         reads: Arc<Mutex<Vec<u64>>>,
     }
 
@@ -891,7 +895,7 @@ fn held_start_fragmented_mp4_reads_nothing_until_seek() {
     let mut pipeline = Pipeline::new();
     pipeline.set_reactor_factory(Arc::new(move || {
         Ok(Box::new(RecordingReactor {
-            inner: pf_reactor::OsReactor::new().expect("reactor"),
+            inner: profluens_reactor::OsReactor::new().expect("reactor"),
             reads: Arc::clone(&reads_clone),
         }) as Box<dyn Reactor>)
     }));

@@ -8,7 +8,6 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pf_libflac::{FlacEnc, SampleFormat as FlacFmt};
 use profluens_audio::{SampleFormat, WavParse, parse_wav_header};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
@@ -19,6 +18,7 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_elements::io::FileSrc;
+use profluens_libflac::{FlacEnc, SampleFormat as FlacFmt};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -218,7 +218,7 @@ fn main() {
     let fmt = parse_wav_header(&head).expect("parse WAV header").format;
     let flac_fmt = map_format(fmt.format).expect("integer-PCM sample format");
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&inp));
     let wav = p.add(WavParse::new());
     let enc = p.add(FlacEnc::new(fmt.sample_rate, fmt.channels as u32, flac_fmt));

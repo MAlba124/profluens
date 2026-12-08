@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::process::Command;
 
-use pf_ogg::{OggReader, PageHeader, page_crc};
+use profluens_ogg::{OggReader, PageHeader, page_crc};
 
 fn have_oggenc() -> bool {
     Command::new("oggenc").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)

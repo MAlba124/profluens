@@ -1,5 +1,5 @@
 //! Steady-state allocation audit of the Matroska read path in raw, recycle and pipeline modes.
-//!     cargo run --release -p pf-mkv --example mkv_read_alloc_check -- file.mkv [mode]
+//!     cargo run --release -p profluens-mkv --example mkv_read_alloc_check -- file.mkv [mode]
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // one-shot measurement harness
 
@@ -10,7 +10,6 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pf_mkv::{MatroskaReader, MkvDemux};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -20,6 +19,7 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_elements::io::FileSrc;
+use profluens_mkv::{MatroskaReader, MkvDemux};
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -229,7 +229,7 @@ fn run_pipeline(path: &str) -> (usize, usize, u64, u64) {
     let n = f.read(&mut header).expect("read head");
     header.truncate(n);
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(path));
     let demux = p.add(MkvDemux::new(header));
     p.link(src.src(FileSrc::OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");

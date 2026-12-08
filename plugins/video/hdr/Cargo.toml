@@ -1,12 +1,12 @@
 [package]
-name = "pf-hdr"
+name = "profluens-hdr"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_hdr"
+name = "profluens_hdr"
 
 [dependencies]
 profluens-core = { path = "../../../core" }

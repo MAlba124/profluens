@@ -2,11 +2,11 @@
 
 #![allow(clippy::disallowed_methods)] // test fixtures, not a hot path
 
-use pf_opus::OpusEnc;
 use profluens_core::event::Event;
 use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_opus::OpusEnc;
 
 const MS: u64 = 1_000_000;
 const FRAME: usize = 960 * 2;

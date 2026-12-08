@@ -1,11 +1,13 @@
 //! Sans-IO program stream demuxer. A state machine of two states, scanning for a start code and
 //! gathering an item cut by the input into `carry`. Whole items in the input are read in place,
 //! and so is what follows a carried item once the carry holds only bytes of the current input.
-//! PES headers go through pf-mpegts, MPEG-2 syntax or MPEG-1 by the bits past the length.
+//! PES headers go through profluens-mpegts, MPEG-2 syntax or MPEG-1 by the bits past the length.
 
 use std::fmt;
 
-use pf_mpegts::pes::{PH_BAD_TIMESTAMP, PesHeader, parse_mpeg1_pes_header, parse_pes_header};
+use profluens_mpegts::pes::{
+    PH_BAD_TIMESTAMP, PesHeader, parse_mpeg1_pes_header, parse_pes_header,
+};
 
 use crate::pack::{
     self, END, ITEM_MAX, Need, PACK, PADDING, PEEK, PRIVATE_1, PRIVATE_2, PSM, Pack, Psm,

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-//! profluens-subparse (`pf-subparse`), text subtitle parsers, the flat `subtitle/cue-ir` cue
+//! profluens-subparse (`profluens-subparse`), text subtitle parsers, the flat `subtitle/cue-ir` cue
 //! and the `subparse` element, plus `vttwrite`, cues to WebVTT segments.
 //!
 //! # License
@@ -19,7 +19,7 @@ pub mod encoding;
 pub mod format;
 pub mod formats;
 pub mod ir;
-/// Outside semver, for pf-text.
+/// Outside semver, for profluens-text.
 #[doc(hidden)]
 pub mod pod;
 pub mod ssastyle;

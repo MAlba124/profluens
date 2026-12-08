@@ -4,24 +4,24 @@
 // Software pictures into vaapipostproc two ways, udmabuf slots imported as surfaces against the
 // CPU upload of raw buffers. Checks the scaled pictures match and times both.
 //
-// cargo run --release -p pf-vaapi --example udmabuf_import -- [--frames N] [--slots S]
+// cargo run --release -p profluens-vaapi --example udmabuf_import -- [--frames N] [--slots S]
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use pf_memory::udmabuf::{self, Dmabuf, sync_write};
 use profluens_core::bus::BusMessage;
 use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
 use profluens_core::memory::{Pool, PoolConfig};
 use profluens_core::time::Timestamp;
+use profluens_memory::udmabuf::{self, Dmabuf, sync_write};
 
-use pf_vaapi::gpuframe::{
+use profluens_vaapi::gpuframe::{
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, DmabufFds, ExportedPlane, F_LAYOUT,
     F_MODIFIER, FAMILY_VIDEO_GPU, FrameRx, FrameTx, GpuFrame, GpuFrameChannel, GpuFrameHeader,
     LAYOUT_NV12_DMABUF, LAYOUT_P010_DMABUF, Planes,
 };
-use pf_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 const OUT: (u32, u32) = (1280, 720);
 const SMALL: (u32, u32) = (640, 360);
@@ -349,14 +349,15 @@ fn confined_check() {
         }
         libc::close(fd);
     }
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         println!("no VA-API device");
         return;
     };
-    let d = pf_vaapi::va::Display::open(&caps.device).expect("display");
-    let s = pf_vaapi::va::Surfaces::new(&d, pf_vaapi::va::SurfaceFormat::NV12, 64, 64, 1)
-        .expect("a surface");
-    match pf_vaapi::va::ExportedSurface::export(d.raw(), s.ids()[0]) {
+    let d = profluens_vaapi::va::Display::open(&caps.device).expect("display");
+    let s =
+        profluens_vaapi::va::Surfaces::new(&d, profluens_vaapi::va::SurfaceFormat::NV12, 64, 64, 1)
+            .expect("a surface");
+    match profluens_vaapi::va::ExportedSurface::export(d.raw(), s.ids()[0]) {
         Ok(e) => {
             let fd = e.fds[0];
             let sync = sync_write(fd, true).and_then(|()| sync_write(fd, false));
@@ -376,7 +377,7 @@ fn confined_check() {
         }
         Err(e) => println!("export: {e}"),
     }
-    match pf_vaapi::vpp::linear_imports() {
+    match profluens_vaapi::vpp::linear_imports() {
         Ok(f) => println!("linear imports: {} layouts", f.len()),
         Err(e) => println!("linear imports refused: {e}"),
     }
@@ -389,7 +390,7 @@ fn main() {
     }
     let frames = arg(&args, "--frames", 300);
     let slots = arg(&args, "--slots", 4) as u32;
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("no VA-API device");
         std::process::exit(2);
     };

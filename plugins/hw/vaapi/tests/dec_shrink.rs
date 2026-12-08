@@ -16,9 +16,9 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
-use pf_vaapi::{VaapiH264Dec, VaapiH265Dec, VaapiVp9Dec};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec, VaapiVp9Dec};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -118,7 +118,7 @@ fn psnr(a: &[u8], b: &[u8], n: usize, wide: bool) -> f64 {
 }
 
 fn shrinks(codec: Dec, profile: &str, test: &str) -> bool {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return false;
     };

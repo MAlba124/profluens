@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use pf_libflac::{FlacDec, FlacEnc, SampleFormat};
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_libflac::{FlacDec, FlacEnc, SampleFormat};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -26,7 +26,7 @@ fn main() {
     std::fs::create_dir_all(&out_dir).expect("create out dir");
 
     // flacenc parameters are placeholders, each encoder learns the format from its decoder.
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let n = inputs.len() as u32;
     p.set_pool(128 * 1024, n * 32 + 32);
 

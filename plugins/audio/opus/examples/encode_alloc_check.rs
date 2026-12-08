@@ -3,8 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pf_opus::libopus::LibopusEncoder;
-use pf_opus::{EncoderConfig, OPUS_RATE};
+use profluens_opus::libopus::LibopusEncoder;
+use profluens_opus::{EncoderConfig, OPUS_RATE};
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 

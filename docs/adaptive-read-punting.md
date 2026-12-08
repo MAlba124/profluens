@@ -1,4 +1,4 @@
-# Adaptive `io_uring` Read Punting in `pf-reactor`
+# Adaptive `io_uring` Read Punting in `profluens-reactor`
 
 ## Background & Problem
 
@@ -152,7 +152,7 @@ If you want to experiment before adding `RWF_NOWAIT` to `stein-io`, you can stil
 
 ## Implementation Notes & Optimizations
 
-Implemented across `stein-io` and `pf-reactor` using Approach 1 plus the following refinements:
+Implemented across `stein-io` and `profluens-reactor` using Approach 1 plus the following refinements:
 
 1. **`stein-io` `PushMode` + `Queue::push_nowait()`**: Replaced the per-slot `punt: bool` with a 1-byte `PushMode` (`Normal`, `Punted`, `Nowait`). `push_nowait()` sets `libc::RWF_NOWAIT` on `opcode::Read` and `opcode::ReadFixed` without `IOSQE_ASYNC`, and preserves the mode across `link()` chains.
 2. **Inline per-device cache (`DeviceCache`, 16 entries, zero heap allocation)**:

@@ -7,8 +7,6 @@
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use pf_libflac::OggFlacDec;
-use pf_ogg::OggDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::clock::MockClock;
 use profluens_core::ctx::Ctx;
@@ -24,6 +22,8 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
 use profluens_core::topology::Leave;
+use profluens_libflac::OggFlacDec;
+use profluens_ogg::OggDemux;
 
 const RATE: u64 = 16_000;
 /// Mono s16.

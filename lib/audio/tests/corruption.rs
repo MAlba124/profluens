@@ -1,10 +1,6 @@
 // Test code, so fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_sim::corrupt::harness::{Fed, drive};
-use pf_sim::corrupt::{
-    Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
-};
 use profluens_audio::time_at;
 use profluens_audio::{
     AudioConvert, AudioDownmix, AudioError, AudioErrorKind, AudioFormat, AudioFrameRef, AudioGain,
@@ -19,6 +15,10 @@ use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
 use profluens_core::id::SinkPad;
 use profluens_core::time::{Rate, Timestamp};
+use profluens_sim::corrupt::harness::{Fed, drive};
+use profluens_sim::corrupt::{
+    Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
+};
 
 #[path = "support/pointed.rs"]
 mod pointed;

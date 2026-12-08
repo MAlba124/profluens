@@ -1,5 +1,5 @@
 //! Remux an MP4 into Matroska with every passthrough-supported track, sample bytes untouched.
-//! cargo run -p pf-mp4 --example remux_to_mkv -- [--no-verify] input.mp4 [output.mkv]
+//! cargo run -p profluens-mp4 --example remux_to_mkv -- [--no-verify] input.mp4 [output.mkv]
 
 // App main, its own files.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -7,12 +7,12 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Instant;
 
-use pf_mkv::MatroskaReader;
-use pf_mp4::{Mp4Demux, Mp4Reader, Tables, Track};
 use profluens_core::id::ElementId;
 use profluens_core::memory::SIZED_TOP;
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_mkv::MatroskaReader;
+use profluens_mp4::{Mp4Demux, Mp4Reader, Tables, Track};
 
 /// Bytes before `mdat`, plus `moov` when it lies behind `mdat` (ISO/IEC 14496-12 8.2.1).
 fn read_head(path: &str) -> std::io::Result<Vec<u8>> {
@@ -173,19 +173,20 @@ fn main() {
     assert!(!picked.is_empty(), "no remuxable track");
     println!("{} of {} tracks remuxed", picked.len(), probe.tracks().len());
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&input));
     let demux = p.add(Mp4Demux::passthrough(head));
     p.link(src.src(FileSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let added = p.preroll().expect("preroll").srcs;
-    let mux = p.add(pf_mkv::MkvMux::multi(picked.len()));
+    let mux = p.add(profluens_mkv::MkvMux::multi(picked.len()));
     let sink = p.add(FileSink::new(&output));
     for (i, (pad_name, _)) in picked.iter().enumerate() {
         let ap =
             added.iter().find(|ap| &ap.name == pad_name).expect("picked pad discovered at preroll");
-        p.link(ap.element.src(ap.pad), mux.sink(pf_mkv::MkvMuxN::INS[i])).expect("demux -> mux");
+        p.link(ap.element.src(ap.pad), mux.sink(profluens_mkv::MkvMuxN::INS[i]))
+            .expect("demux -> mux");
     }
-    p.link(mux.src(pf_mkv::MkvMuxN::OUT), sink.sink(FileSink::IN)).expect("mux -> sink");
+    p.link(mux.src(profluens_mkv::MkvMuxN::OUT), sink.sink(FileSink::IN)).expect("mux -> sink");
     let tracks: Vec<usize> =
         (0..probe.tracks().len()).filter(|&i| remuxable(&probe.tracks()[i]).is_some()).collect();
     size_demux_pool(&mut p, demux, &probe.tables(), &tracks);

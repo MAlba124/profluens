@@ -443,7 +443,7 @@ fn a_file_on_the_os_reactor_serves_its_ranges() {
     let path = std::env::temp_dir().join(format!("pf_ranges_{}", std::process::id()));
     let data = ramp(PLAN.len);
     std::fs::write(&path, &data).expect("fixture");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&path));
     let got = Arc::new(Mutex::new(Vec::new()));
     let puller = p.add(Puller::new(PLAN.chunk, PLAN.end, usize::MAX, Arc::clone(&got)));
@@ -460,7 +460,7 @@ fn a_file_on_the_os_reactor_serves_its_ranges() {
 fn push_only_and_a_pipe_push_to_a_consumer_that_wants_ranges() {
     let path = std::env::temp_dir().join(format!("pf_ranges_push_{}", std::process::id()));
     std::fs::write(&path, ramp(PLAN.len)).expect("fixture");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&path).push_only());
     let got = Arc::new(Mutex::new(Vec::new()));
     let puller = p.add(Puller::new(PLAN.chunk, PLAN.end, usize::MAX, Arc::clone(&got)));
@@ -486,7 +486,7 @@ fn push_only_and_a_pipe_push_to_a_consumer_that_wants_ranges() {
             to.write_all(&ramp(PLAN.len)).expect("write");
         })
     };
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&pipe));
     let got = Arc::new(Mutex::new(Vec::new()));
     let puller = p.add(Puller::new(PLAN.chunk, PLAN.end, usize::MAX, Arc::clone(&got)));

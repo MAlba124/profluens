@@ -18,7 +18,7 @@ use profluens_core::bus::BusMessage;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::VaapiH264Dec;
+use profluens_vaapi::VaapiH264Dec;
 
 const STREAM: &[u8] = include_bytes!("fixtures/mmco_wrap_176x144.h264");
 const PICTURES: usize = 160;
@@ -68,7 +68,7 @@ fn sink(
 
 #[test]
 fn every_picture_comes_out_across_frame_num_wraps_with_downstream_holding() {
-    if !pf_vaapi::probe().is_some_and(|caps| caps.supports("h264/annexb")) {
+    if !profluens_vaapi::probe().is_some_and(|caps| caps.supports("h264/annexb")) {
         eprintln!("skip, no VA-API device decodes H.264");
         return;
     }

@@ -1,14 +1,14 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_hdr::color::{Matrix, Primaries, Range, TransferFn};
+use profluens_hdr::color::{Matrix, Primaries, Range, TransferFn};
 
 #[test]
 fn an_hvc1_entry_states_its_colr() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../video/hdr/tests/fixtures/hdr10_x265.mp4");
     let bytes = std::fs::read(path).expect("the fixture");
-    let reader = pf_mp4::Mp4Reader::new(&bytes).expect("the tables");
+    let reader = profluens_mp4::Mp4Reader::new(&bytes).expect("the tables");
     let e = &reader.tracks()[0].entry;
     assert_eq!(e.family, "h265/annexb");
     let c = e.colour;

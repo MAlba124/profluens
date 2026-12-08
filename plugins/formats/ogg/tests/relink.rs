@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use pf_ogg::{Mapping, OggDemux};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::MockClock;
@@ -23,6 +22,7 @@ use profluens_core::log::DebugSpec;
 use profluens_core::pipeline::Pipeline;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
+use profluens_ogg::{Mapping, OggDemux};
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &BYTES }];

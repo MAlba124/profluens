@@ -1,4 +1,4 @@
-//! pf-opus `OpusHead`, its family 1 layout and the `opusdec` element over libopus. Input is a
+//! profluens-opus `OpusHead`, its family 1 layout and the `opusdec` element over libopus. Input is a
 //! knob byte then records, each a `u16` LE length and that many bytes, a short last record
 //! taking the rest. A record is an `OpusHead`, an `OpusTags` or an Opus packet.
 //! Knob bit 0 picks `f32` over `s16`, bits 1-3 the rate (0-4 an entry of `DECODE_RATES`, else
@@ -15,12 +15,12 @@ use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use pf_opus::OpusDec;
-use pf_opus::head::{OPUS_HEAD_MAGIC, OPUS_HEAD_MIN_LEN, OpusHead, OpusHeadError};
-use pf_opus::libopus::{DECODE_RATES, LibopusMsDecoder};
-use pf_opus::multistream::{Layout, MAX_CHANNELS, canonical_order, reorder};
-use pf_opus::{apply_output_gain, apply_output_gain_f32};
-use pf_sim::prng::Prng;
+use profluens_opus::OpusDec;
+use profluens_opus::head::{OPUS_HEAD_MAGIC, OPUS_HEAD_MIN_LEN, OpusHead, OpusHeadError};
+use profluens_opus::libopus::{DECODE_RATES, LibopusMsDecoder};
+use profluens_opus::multistream::{Layout, MAX_CHANNELS, canonical_order, reorder};
+use profluens_opus::{apply_output_gain, apply_output_gain_f32};
+use profluens_sim::prng::Prng;
 use profluens_core::batch::Batch;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::Bus;

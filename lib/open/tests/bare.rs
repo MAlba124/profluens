@@ -3,11 +3,11 @@
 mod common;
 
 use common::*;
-use pf_bare::BareKind;
-use pf_open::parts::{Index, Meta};
-use pf_open::probe::head::Mp4HeadAt;
-use pf_open::{Caps, Kind, OpenError, Opened, TrackKind, Want};
+use profluens_bare::BareKind;
 use profluens_core::fetch::{Need, Window};
+use profluens_open::parts::{Index, Meta};
+use profluens_open::probe::head::Mp4HeadAt;
+use profluens_open::{Caps, Kind, OpenError, Opened, TrackKind, Want};
 
 fn bare(name: &str) -> Vec<u8> {
     fixture(&format!("plugins/formats/bare/tests/fixtures/{name}"))
@@ -22,7 +22,7 @@ fn mkv_head(bytes: &[u8]) -> Vec<u8> {
 /// What the tunnel opener reads of a bare file today.
 fn fhs_bare(bytes: &[u8], kind: BareKind) -> Vec<Need> {
     let mut log = Vec::new();
-    reads(&mut pf_bare::OpenAt::new(bytes.len() as u64, kind), bytes, &mut log).unwrap();
+    reads(&mut profluens_bare::OpenAt::new(bytes.len() as u64, kind), bytes, &mut log).unwrap();
     log
 }
 
@@ -119,8 +119,9 @@ fn broken_files_are_refused() {
     f.truncate(30);
     let (o, _) = open_with(&f, Want::ALL, Caps::default());
     let Err(e @ OpenError::Bare(_)) = &o else { panic!("{o:?}") };
-    let cause = std::error::Error::source(e).and_then(|c| c.downcast_ref::<pf_bare::BareError>());
-    assert!(matches!(cause, Some(pf_bare::BareError::Malformed(_))), "{o:?}");
+    let cause =
+        std::error::Error::source(e).and_then(|c| c.downcast_ref::<profluens_bare::BareError>());
+    assert!(matches!(cause, Some(profluens_bare::BareError::Malformed(_))), "{o:?}");
 }
 
 #[test]
@@ -148,7 +149,7 @@ fn a_batch_error_of_a_refused_head_leads_to_the_same_cause() {
     let (opened, _) = open_with(&cut, Want::ALL, Caps::default());
     let Err(refused @ OpenError::Bare(_)) = opened else { panic!("{opened:?}") };
     let cause = std::error::Error::source(&refused).unwrap().to_string();
-    let batched = pf_open::BatchError::Fetch(refused);
+    let batched = profluens_open::BatchError::Fetch(refused);
     let got = std::error::Error::source(&batched).map(ToString::to_string);
     assert_eq!(got, Some(cause));
 }
@@ -195,7 +196,7 @@ fn flac_chapter_comment() -> Vec<u8> {
 /// while still reading a following VORBIS_COMMENT block for chapters.
 #[test]
 fn flac_playback_skips_picture_block_without_reading_it() {
-    use pf_open::parts::Chapters;
+    use profluens_open::parts::Chapters;
 
     let (streaminfo, audio_frames) = flac_parts();
     let comment = flac_chapter_comment();
@@ -266,7 +267,7 @@ fn flac_boundary_frame_and_prefix_contract() {
     assert_eq!(pad_raw.span(&pad_raw.comments[0]), comment.as_slice());
     let mut direct_log = Vec::new();
     let (_, direct_raw) = reads(
-        &mut pf_bare::OpenAt::new(padded.len() as u64, BareKind::Flac).with_pictures(false),
+        &mut profluens_bare::OpenAt::new(padded.len() as u64, BareKind::Flac).with_pictures(false),
         &padded,
         &mut direct_log,
     )

@@ -5,9 +5,9 @@
 
 mod support;
 
-use pf_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat};
 use profluens_core::format::Value;
 use profluens_core::harness::Harness;
+use profluens_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat};
 
 const RATE: u32 = 22_050;
 const CHANNELS: u32 = 2;
@@ -86,13 +86,13 @@ fn flacdec_announces_format_and_decodes_pcm() {
     let (pcm, expected) = gen_s16(frames);
     let flac = encode_stream(&pcm);
 
-    let mut h = Harness::new(pf_libflac::FlacDec::new());
+    let mut h = Harness::new(profluens_libflac::FlacDec::new());
 
     let mut decoded_bytes: Vec<u8> = Vec::new();
     for chunk in flac.chunks(700) {
         let buf = h.alloc(chunk);
         h.push(buf).expect("flacdec process");
-        while let Some(out) = h.pull(pf_libflac::FlacDec::OUT) {
+        while let Some(out) = h.pull(profluens_libflac::FlacDec::OUT) {
             decoded_bytes.extend_from_slice(out.memory.data());
         }
     }
@@ -135,11 +135,11 @@ fn flacdec_posts_tags_to_the_bus() {
         Some(("image/jpeg", art)),
     );
 
-    let mut h = Harness::new(pf_libflac::FlacDec::new());
+    let mut h = Harness::new(profluens_libflac::FlacDec::new());
     for chunk in flac.chunks(700) {
         let buf = h.alloc(chunk);
         h.push(buf).expect("flacdec process");
-        while h.pull(pf_libflac::FlacDec::OUT).is_some() {} // drain decoded PCM
+        while h.pull(profluens_libflac::FlacDec::OUT).is_some() {} // drain decoded PCM
     }
     for _ in h.eos().expect("eos flush") {}
 
@@ -165,7 +165,7 @@ fn flacdec_posts_tags_to_the_bus() {
 // Test code, the output on the heap.
 #[allow(clippy::disallowed_methods)]
 fn run_flacdec(bytes: &[u8], chunks: &[usize]) -> (Vec<u8>, Option<String>) {
-    let mut h = Harness::new(pf_libflac::FlacDec::new());
+    let mut h = Harness::new(profluens_libflac::FlacDec::new());
     let mut out = Vec::new();
     let mut rest = bytes;
     for &n in chunks.iter().cycle() {
@@ -176,7 +176,7 @@ fn run_flacdec(bytes: &[u8], chunks: &[usize]) -> (Vec<u8>, Option<String>) {
         rest = tail;
         let buf = h.alloc(chunk);
         h.push(buf).expect("flacdec process");
-        while let Some(b) = h.pull(pf_libflac::FlacDec::OUT) {
+        while let Some(b) = h.pull(profluens_libflac::FlacDec::OUT) {
             out.extend_from_slice(b.memory.data());
         }
     }

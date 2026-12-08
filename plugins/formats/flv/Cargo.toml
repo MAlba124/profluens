@@ -1,21 +1,21 @@
 [package]
-name = "pf-flv"
+name = "profluens-flv"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_flv"
+name = "profluens_flv"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 # Shared avcC/hvcC reframers and the per-codec offer menus.
-pf-mkv = { path = "../mkv" }
-pf-nal = { path = "../../../lib/nal" }
+profluens-mkv = { path = "../mkv" }
+profluens-nal = { path = "../../../lib/nal" }
 
 [dev-dependencies]
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
 profluens-core = { path = "../../../core", features = ["harness"] }
-pf-libav = { path = "../../libav" }
+profluens-libav = { path = "../../libav" }

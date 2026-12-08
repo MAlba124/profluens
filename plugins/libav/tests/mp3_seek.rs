@@ -5,11 +5,11 @@
 
 mod support;
 
-use pf_libav::LibavAudioDec;
-use pf_mp3::index::{Clock, HeadScan, Resync};
 use profluens_core::harness::Harness;
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
+use profluens_libav::LibavAudioDec;
+use profluens_mp3::index::{Clock, HeadScan, Resync};
 
 const SLOT: usize = 64 * 1024;
 const RATE: u64 = 44_100;

@@ -1,4 +1,4 @@
-//! pf-libflac on untrusted bytes, and the encoder against the decoder.
+//! profluens-libflac on untrusted bytes, and the encoder against the decoder.
 //! Knob byte bit 0 clear decodes, bits 1-3 piece size, 4-7 resync frame. Bit 0 set encodes,
 //! bits 1-2 format, 3-5 channels, 6 streaming, 7 smooth, then rate, block, step bytes, then PCM.
 
@@ -7,12 +7,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_libflac::index::{GROWN_SPACING, Grown, MAX_GROWN, samples_ns, table_entries};
-use pf_libflac::{
+use profluens_libflac::index::{GROWN_SPACING, Grown, MAX_GROWN, samples_ns, table_entries};
+use profluens_libflac::{
     DecodeError, EncodeError, FlacDecoder, FlacEncoder, FlacTags, SampleFormat, StreamDecoder,
     streaminfo_offset,
 };
-use pf_tags::flacmeta::{self as tags, SeekPoint};
+use profluens_tags::flacmeta::{self as tags, SeekPoint};
 use profluens_core::event::TagSink;
 
 const PIECES: [usize; 8] = [1, 7, 64, 333, 4096, 1 << 16, 1 << 20, usize::MAX];
@@ -111,7 +111,7 @@ fn grown(b: &[u8]) {
         assert!(g.entries.len() - before <= 1);
         assert_eq!(
             full,
-            g.entries.len() >= g.published + pf_libflac::index::GROWN_EVERY
+            g.entries.len() >= g.published + profluens_libflac::index::GROWN_EVERY
                 && g.entries.len() > before
         );
         assert_eq!(g.unpublished(), g.entries.len() != g.published);
@@ -468,15 +468,15 @@ fn round_trip(knob: u8, shape: u8, raw: &[u8]) {
     let art = &raw[..raw.len().min(300)];
     let mut tagged = out[..STREAMINFO_END].to_vec();
     tagged[4] &= 0x7F;
-    tagged.extend_from_slice(&pf_tags::fixture::flac_block(
+    tagged.extend_from_slice(&profluens_tags::fixture::flac_block(
         false,
         4,
-        &pf_tags::fixture::vorbis_comment(&lines),
+        &profluens_tags::fixture::vorbis_comment(&lines),
     ));
-    tagged.extend_from_slice(&pf_tags::fixture::flac_block(
+    tagged.extend_from_slice(&profluens_tags::fixture::flac_block(
         true,
         6,
-        &pf_tags::fixture::picture_block("image/png", art),
+        &profluens_tags::fixture::picture_block("image/png", art),
     ));
     let head = tagged.len();
     tagged.extend_from_slice(&out[STREAMINFO_END..]);

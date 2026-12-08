@@ -16,7 +16,7 @@
 
 use std::path::PathBuf;
 
-use pf_mkv::MatroskaReader;
+use profluens_mkv::MatroskaReader;
 
 pub const TOOLS: &[u8] = include_bytes!("../fixtures/av1_tools_352x288.ivf");
 pub const P10: &[u8] = include_bytes!("../fixtures/av1_p10_160x96.ivf");

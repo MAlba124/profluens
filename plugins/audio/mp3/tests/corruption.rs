@@ -1,19 +1,19 @@
-//! Seeded corruption gate for pf-mp3. Tag parsers and the probe must not panic and must stay
+//! Seeded corruption gate for profluens-mp3. Tag parsers and the probe must not panic and must stay
 //! within their step budget and heap limit.
 
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mp3::frame::Header;
-use pf_mp3::id3::{ape_tail_len, parse_ape, parse_v1, parse_v2, v2_total_len};
-use pf_mp3::{XingToc, probe_props};
-use pf_sim::corrupt::{
+use profluens_core::event::TagSink;
+use profluens_core::scratch::Arena;
+use profluens_mp3::frame::Header;
+use profluens_mp3::id3::{ape_tail_len, parse_ape, parse_v1, parse_v2, v2_total_len};
+use profluens_mp3::{XingToc, probe_props};
+use profluens_sim::corrupt::{
     Chunking, Corpus, Input, Tracking, base_seed, corpus_gate, corpus_gate_quiet, heap_bounded,
     iterations,
 };
-use pf_sim::prng::Prng;
-use profluens_core::event::TagSink;
-use profluens_core::scratch::Arena;
+use profluens_sim::prng::Prng;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

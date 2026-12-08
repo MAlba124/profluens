@@ -7,8 +7,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mp4::Mp4Demux;
-use pf_mp4::writer::{self, Entry, Table, TrackMoov};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -25,6 +23,8 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::pull::Ask;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
+use profluens_mp4::Mp4Demux;
+use profluens_mp4::writer::{self, Entry, Table, TrackMoov};
 
 /// The demuxer's pool, 16 slots of 16 KiB in a sized budget of 256 KiB.
 const SMALL_POOL: (usize, u32, u64) = (16 << 10, 16, BUDGET);

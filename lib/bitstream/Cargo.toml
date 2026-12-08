@@ -1,12 +1,12 @@
 [package]
-name = "pf-bitstream"
+name = "profluens-bitstream"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_bitstream"
+name = "profluens_bitstream"
 
 [dependencies]
-pf-nal = { path = "../nal" }
+profluens-nal = { path = "../nal" }

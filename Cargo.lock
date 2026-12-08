@@ -448,374 +448,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "pf-av1"
-version = "0.1.0"
-dependencies = [
- "libc",
- "pf-hdr",
- "pf-memory",
- "pf-sim",
- "profluens-core",
- "profluens-elements",
- "profluens-libdav1d-sys",
- "profluens-registry",
- "profluens-video",
-]
-
-[[package]]
-name = "pf-avi"
-version = "0.1.0"
-dependencies = [
- "pf-nal",
- "pf-reactor",
- "pf-sim",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-bare"
-version = "0.1.0"
-dependencies = [
- "pf-mkv",
- "pf-mp3",
- "profluens-audio",
- "profluens-core",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-bitstream"
-version = "0.1.0"
-dependencies = [
- "pf-nal",
-]
-
-[[package]]
-name = "pf-flv"
-version = "0.1.0"
-dependencies = [
- "pf-libav",
- "pf-mkv",
- "pf-nal",
- "pf-sim",
- "profluens-core",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-hdr"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "profluens-core",
-]
-
-[[package]]
-name = "pf-hls"
-version = "0.1.0"
-
-[[package]]
-name = "pf-libav"
-version = "0.1.0"
-dependencies = [
- "libc",
- "pf-hdr",
- "pf-memory",
- "pf-mp3",
- "pf-mp4",
- "pf-nal",
- "pf-ogg",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-libav-sys",
- "profluens-registry",
- "profluens-video",
-]
-
-[[package]]
-name = "pf-libflac"
-version = "0.1.0"
-dependencies = [
- "pf-libflac",
- "pf-ogg",
- "pf-reactor",
- "pf-sim",
- "pf-tags",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-libflac-sys",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-memory"
-version = "0.1.0"
-dependencies = [
- "libc",
- "profluens-core",
-]
-
-[[package]]
-name = "pf-mkv"
-version = "0.1.0"
-dependencies = [
- "pf-hdr",
- "pf-libav",
- "pf-libflac",
- "pf-nal",
- "pf-reactor",
- "pf-sim",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-mp3"
-version = "0.1.0"
-dependencies = [
- "pf-sim",
- "profluens-core",
-]
-
-[[package]]
-name = "pf-mp4"
-version = "0.1.0"
-dependencies = [
- "pf-hdr",
- "pf-libav",
- "pf-mkv",
- "pf-mp3",
- "pf-nal",
- "pf-reactor",
- "pf-sim",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
- "stein-arena",
-]
-
-[[package]]
-name = "pf-mpegts"
-version = "0.1.0"
-
-[[package]]
-name = "pf-nal"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "pf-hdr",
-]
-
-[[package]]
-name = "pf-ogg"
-version = "0.1.0"
-dependencies = [
- "pf-reactor",
- "pf-sim",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-open"
-version = "0.1.0"
-dependencies = [
- "pf-avi",
- "pf-bare",
- "pf-flv",
- "pf-hdr",
- "pf-libav",
- "pf-libflac",
- "pf-mkv",
- "pf-mp3",
- "pf-mp4",
- "pf-mpegts",
- "pf-nal",
- "pf-ogg",
- "pf-ps",
- "pf-reactor",
- "pf-tsdemux",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-video",
-]
-
-[[package]]
-name = "pf-opus"
-version = "0.1.0"
-dependencies = [
- "pf-libflac",
- "pf-mkv",
- "pf-reactor",
- "pf-sim",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-libopus-sys",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-pipewire"
-version = "0.1.0"
-dependencies = [
- "pipewire",
- "profluens-audio",
- "profluens-core",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-play"
-version = "0.1.0"
-dependencies = [
- "pf-av1",
- "pf-avi",
- "pf-bare",
- "pf-flv",
- "pf-hdr",
- "pf-libav",
- "pf-libflac",
- "pf-mkv",
- "pf-mp4",
- "pf-nal",
- "pf-ogg",
- "pf-open",
- "pf-opus",
- "pf-pipewire",
- "pf-ps",
- "pf-reactor",
- "pf-subparse",
- "pf-tsdemux",
- "pf-vaapi",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
- "profluens-video",
-]
-
-[[package]]
-name = "pf-ps"
-version = "0.1.0"
-dependencies = [
- "pf-libav",
- "pf-mpegts",
- "pf-reactor",
- "pf-sim",
- "pf-text",
- "pf-tsdemux",
- "profluens-audio",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-reactor"
-version = "0.1.0"
-dependencies = [
- "libc",
- "pf-memory",
- "profluens-core",
- "profluens-elements",
- "rustix",
- "stein-io",
-]
-
-[[package]]
-name = "pf-sim"
-version = "0.1.0"
-dependencies = [
- "pf-sim",
- "profluens-core",
-]
-
-[[package]]
-name = "pf-subparse"
-version = "0.1.0"
-dependencies = [
- "pf-sim",
- "profluens-core",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-tags"
-version = "0.1.0"
-dependencies = [
- "pf-mkv",
- "pf-mp3",
- "pf-mp4",
- "pf-ogg",
- "pf-open",
- "pf-reactor",
- "pf-sim",
- "pf-tags",
- "profluens-core",
-]
-
-[[package]]
-name = "pf-text"
-version = "0.1.0"
-dependencies = [
- "pf-libav",
- "pf-mkv",
- "pf-sim",
- "pf-subparse",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
- "profluens-video",
-]
-
-[[package]]
-name = "pf-tsdemux"
-version = "0.1.0"
-dependencies = [
- "pf-hdr",
- "pf-libav",
- "pf-mpegts",
- "pf-reactor",
- "pf-sim",
- "pf-text",
- "profluens-core",
- "profluens-elements",
- "profluens-registry",
-]
-
-[[package]]
-name = "pf-vaapi"
-version = "0.1.0"
-dependencies = [
- "libc",
- "pf-av1",
- "pf-bitstream",
- "pf-hdr",
- "pf-libav",
- "pf-memory",
- "pf-mkv",
- "pf-nal",
- "pf-open",
- "pf-reactor",
- "profluens-core",
- "profluens-elements",
- "profluens-libdav1d-sys",
- "profluens-registry",
- "profluens-video",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -868,12 +500,58 @@ dependencies = [
 name = "profluens-audio"
 version = "0.1.0"
 dependencies = [
- "pf-libflac",
- "pf-reactor",
- "pf-sim",
  "profluens-core",
  "profluens-elements",
+ "profluens-libflac",
+ "profluens-reactor",
  "profluens-registry",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-av1"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-hdr",
+ "profluens-libdav1d-sys",
+ "profluens-memory",
+ "profluens-registry",
+ "profluens-sim",
+ "profluens-video",
+]
+
+[[package]]
+name = "profluens-avi"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-nal",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-bare"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-core",
+ "profluens-mkv",
+ "profluens-mp3",
+ "profluens-registry",
+]
+
+[[package]]
+name = "profluens-bitstream"
+version = "0.1.0"
+dependencies = [
+ "profluens-nal",
 ]
 
 [[package]]
@@ -890,9 +568,52 @@ name = "profluens-elements"
 version = "0.1.0"
 dependencies = [
  "libc",
- "pf-reactor",
  "profluens-core",
+ "profluens-reactor",
  "profluens-registry",
+]
+
+[[package]]
+name = "profluens-flv"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-libav",
+ "profluens-mkv",
+ "profluens-nal",
+ "profluens-registry",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-hdr"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "profluens-core",
+]
+
+[[package]]
+name = "profluens-hls"
+version = "0.1.0"
+
+[[package]]
+name = "profluens-libav"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "profluens-audio",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-hdr",
+ "profluens-libav-sys",
+ "profluens-memory",
+ "profluens-mp3",
+ "profluens-mp4",
+ "profluens-nal",
+ "profluens-ogg",
+ "profluens-registry",
+ "profluens-video",
 ]
 
 [[package]]
@@ -910,6 +631,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "profluens-libflac"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-libflac",
+ "profluens-libflac-sys",
+ "profluens-ogg",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+ "profluens-tags",
+]
+
+[[package]]
 name = "profluens-libflac-sys"
 version = "0.1.0"
 dependencies = [
@@ -924,26 +661,289 @@ dependencies = [
 ]
 
 [[package]]
+name = "profluens-memory"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "profluens-core",
+]
+
+[[package]]
+name = "profluens-mkv"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-hdr",
+ "profluens-libav",
+ "profluens-libflac",
+ "profluens-nal",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-mp3"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-mp4"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-hdr",
+ "profluens-libav",
+ "profluens-mkv",
+ "profluens-mp3",
+ "profluens-nal",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+ "stein-arena",
+]
+
+[[package]]
+name = "profluens-mpegts"
+version = "0.1.0"
+
+[[package]]
+name = "profluens-nal"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "profluens-hdr",
+]
+
+[[package]]
+name = "profluens-ogg"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-elements",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-open"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-avi",
+ "profluens-bare",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-flv",
+ "profluens-hdr",
+ "profluens-libav",
+ "profluens-libflac",
+ "profluens-mkv",
+ "profluens-mp3",
+ "profluens-mp4",
+ "profluens-mpegts",
+ "profluens-nal",
+ "profluens-ogg",
+ "profluens-ps",
+ "profluens-reactor",
+ "profluens-tsdemux",
+ "profluens-video",
+]
+
+[[package]]
+name = "profluens-opus"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-libflac",
+ "profluens-libopus-sys",
+ "profluens-mkv",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-pipewire"
+version = "0.1.0"
+dependencies = [
+ "pipewire",
+ "profluens-audio",
+ "profluens-core",
+ "profluens-registry",
+]
+
+[[package]]
+name = "profluens-play"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-av1",
+ "profluens-avi",
+ "profluens-bare",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-flv",
+ "profluens-hdr",
+ "profluens-libav",
+ "profluens-libflac",
+ "profluens-mkv",
+ "profluens-mp4",
+ "profluens-nal",
+ "profluens-ogg",
+ "profluens-open",
+ "profluens-opus",
+ "profluens-pipewire",
+ "profluens-ps",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-subparse",
+ "profluens-tsdemux",
+ "profluens-vaapi",
+ "profluens-video",
+]
+
+[[package]]
+name = "profluens-ps"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-libav",
+ "profluens-mpegts",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+ "profluens-text",
+ "profluens-tsdemux",
+]
+
+[[package]]
+name = "profluens-reactor"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-memory",
+ "rustix",
+ "stein-io",
+]
+
+[[package]]
 name = "profluens-registry"
 version = "0.1.0"
 dependencies = [
- "pf-av1",
- "pf-avi",
- "pf-bare",
- "pf-flv",
- "pf-libav",
- "pf-libflac",
- "pf-mkv",
- "pf-mp4",
- "pf-ogg",
- "pf-opus",
- "pf-ps",
- "pf-subparse",
- "pf-text",
- "pf-tsdemux",
- "pf-vaapi",
  "profluens-audio",
+ "profluens-av1",
+ "profluens-avi",
+ "profluens-bare",
  "profluens-core",
+ "profluens-flv",
+ "profluens-libav",
+ "profluens-libflac",
+ "profluens-mkv",
+ "profluens-mp4",
+ "profluens-ogg",
+ "profluens-opus",
+ "profluens-ps",
+ "profluens-subparse",
+ "profluens-text",
+ "profluens-tsdemux",
+ "profluens-vaapi",
+ "profluens-video",
+]
+
+[[package]]
+name = "profluens-sim"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-subparse"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-registry",
+ "profluens-sim",
+]
+
+[[package]]
+name = "profluens-tags"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-mkv",
+ "profluens-mp3",
+ "profluens-mp4",
+ "profluens-ogg",
+ "profluens-open",
+ "profluens-reactor",
+ "profluens-sim",
+ "profluens-tags",
+]
+
+[[package]]
+name = "profluens-text"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-elements",
+ "profluens-libav",
+ "profluens-mkv",
+ "profluens-registry",
+ "profluens-sim",
+ "profluens-subparse",
+ "profluens-video",
+]
+
+[[package]]
+name = "profluens-tsdemux"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-elements",
+ "profluens-hdr",
+ "profluens-libav",
+ "profluens-mpegts",
+ "profluens-reactor",
+ "profluens-registry",
+ "profluens-sim",
+ "profluens-text",
+]
+
+[[package]]
+name = "profluens-vaapi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "profluens-av1",
+ "profluens-bitstream",
+ "profluens-core",
+ "profluens-elements",
+ "profluens-hdr",
+ "profluens-libav",
+ "profluens-libdav1d-sys",
+ "profluens-memory",
+ "profluens-mkv",
+ "profluens-nal",
+ "profluens-open",
+ "profluens-reactor",
+ "profluens-registry",
  "profluens-video",
 ]
 
@@ -953,12 +953,12 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "libc",
- "pf-hdr",
- "pf-memory",
- "pf-nal",
- "pf-reactor",
  "profluens-core",
  "profluens-elements",
+ "profluens-hdr",
+ "profluens-memory",
+ "profluens-nal",
+ "profluens-reactor",
  "profluens-registry",
 ]
 

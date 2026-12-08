@@ -9,7 +9,7 @@ use std::time::Instant;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::VaapiH265Dec;
+use profluens_vaapi::VaapiH265Dec;
 
 const SLOT: usize = 8 * 1024 * 1024;
 
@@ -26,7 +26,7 @@ fn main() {
     let ref_path = args.next();
     let max_frames: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(60);
 
-    match pf_vaapi::probe() {
+    match profluens_vaapi::probe() {
         Some(caps) => {
             eprintln!(
                 "device={} va={}.{} vendor={:?}",

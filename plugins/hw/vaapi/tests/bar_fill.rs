@@ -13,15 +13,15 @@ use std::sync::{Arc, mpsc};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 
-use pf_vaapi::decproc;
-use pf_vaapi::ffi;
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::va::{Display, ReadbackImage, UploadImage};
-use pf_vaapi::vpp::format::{Kind, NV12, P010};
-use pf_vaapi::vpp::plan::Plan;
-use pf_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
-use pf_vaapi::vpp::{Rect, Target, VaapiPostProc};
-use pf_vaapi::{VaapiH265Dec, probe};
+use profluens_vaapi::decproc;
+use profluens_vaapi::ffi;
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::va::{Display, ReadbackImage, UploadImage};
+use profluens_vaapi::vpp::format::{Kind, NV12, P010};
+use profluens_vaapi::vpp::plan::Plan;
+use profluens_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
+use profluens_vaapi::vpp::{Rect, Target, VaapiPostProc};
+use profluens_vaapi::{VaapiH265Dec, probe};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -30,7 +30,7 @@ const PICTURE: [u8; 3] = [180, 100, 160];
 const BLACK: [u8; 3] = [16, 128, 128];
 
 fn display(test: &str) -> Option<Display> {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}, no VA-API device");
         return None;
     };
@@ -261,8 +261,8 @@ fn gpu_frames_in_a_taller_box_have_black_bars() {
 #[test]
 #[ignore = "timing, run alone with --nocapture"]
 fn a_barred_1080p_p010_decoder_session_starts() {
-    use pf_vaapi::decproc::Twins;
-    use pf_vaapi::va::{Config, Context, SurfaceFormat, Surfaces};
+    use profluens_vaapi::decproc::Twins;
+    use profluens_vaapi::va::{Config, Context, SurfaceFormat, Surfaces};
     use std::time::Instant;
     let Some(d) = display("a_barred_1080p_p010_decoder_session_starts") else {
         return;

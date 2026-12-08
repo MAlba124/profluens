@@ -6,8 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-use pf_mkv::ebml::{id, read_element_header};
-use pf_mkv::{Cue, Cues, MatroskaWriter, TrackConfig, parse_cue_tracks, parse_seek_head};
+use profluens_mkv::ebml::{id, read_element_header};
+use profluens_mkv::{Cue, Cues, MatroskaWriter, TrackConfig, parse_cue_tracks, parse_seek_head};
 
 /// The directories of the repository that hold Matroska fixtures, from this crate.
 const FIXTURES: [&str; 5] = [

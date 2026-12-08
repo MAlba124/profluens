@@ -4,13 +4,13 @@
 // test fixtures
 #![allow(clippy::disallowed_methods)]
 
-use pf_sim::corrupt::{
+use profluens_core::memory::Pool;
+use profluens_core::scratch::Arena;
+use profluens_sim::corrupt::{
     CLASS_REGION_COST, Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during,
     iterations,
 };
-use pf_sim::prng::Prng;
-use profluens_core::memory::Pool;
-use profluens_core::scratch::Arena;
+use profluens_sim::prng::Prng;
 
 use crate::inputs::{self, Fixture};
 use crate::scanner::{Held, Next};

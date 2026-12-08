@@ -11,15 +11,15 @@
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use pf_sim::prng::Prng;
-use pf_subparse::autodetect;
-use pf_subparse::encoding::{Decoder, decode_all};
-use pf_subparse::formats::ssa::framed_dialogue;
-use pf_subparse::formats::webvtt::{cue_text_to_pango_markup, vtt_block};
-use pf_subparse::ir::{CUE_IR_FAMILY, CueBuilder, CueIr, EncodeError};
-use pf_subparse::ssastyle::{SsaStyles, dialogue_into};
-use pf_subparse::{CUE_SLOT, SubParse, document_ir};
-use pf_subparse::{Cue, Format, ParseContext, ParseError, SubtitleFormat};
+use profluens_sim::prng::Prng;
+use profluens_subparse::autodetect;
+use profluens_subparse::encoding::{Decoder, decode_all};
+use profluens_subparse::formats::ssa::framed_dialogue;
+use profluens_subparse::formats::webvtt::{cue_text_to_pango_markup, vtt_block};
+use profluens_subparse::ir::{CUE_IR_FAMILY, CueBuilder, CueIr, EncodeError};
+use profluens_subparse::ssastyle::{SsaStyles, dialogue_into};
+use profluens_subparse::{CUE_SLOT, SubParse, document_ir};
+use profluens_subparse::{Cue, Format, ParseContext, ParseError, SubtitleFormat};
 use profluens_core::batch::Batch;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::Bus;

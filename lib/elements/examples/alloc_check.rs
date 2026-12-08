@@ -253,7 +253,7 @@ fn main() {
 
     measure("testsrc ! testsink (baseline)", want, || {
         let (sink, _stats) = TestSink::new();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(TestSrc::new(TOTAL));
         let snk = p.add(sink);
@@ -263,7 +263,7 @@ fn main() {
 
     measure("testsrc ! passthrough ! testsink", want, || {
         let (sink, _stats) = TestSink::new();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(TestSrc::new(TOTAL));
         let pt = p.add(PassThrough::new());
@@ -275,7 +275,7 @@ fn main() {
 
     measure("testsrc ! queue ! testsink", want, || {
         let (sink, _stats) = TestSink::new();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(TestSrc::new(TOTAL));
         let q = p.add(Queue::new());
@@ -286,7 +286,7 @@ fn main() {
     });
 
     measure("testsrc ! tee(4) ! 4x testsink", want, || {
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(TestSrc::new(TOTAL));
         let t = p.add(Tee::new(4));
@@ -300,7 +300,7 @@ fn main() {
     });
 
     measure("testsrc ! mutsink (unshared)", want, || {
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(TestSrc::new(TOTAL));
         let m = p.add(MutSink);
@@ -311,7 +311,7 @@ fn main() {
     // Behind a tee the same mutation copy-on-writes a whole slot per buffer.
     measure("testsrc ! tee(2) ! mutsink + testsink", want, || {
         let (sink, _stats) = TestSink::new();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(TestSrc::new(TOTAL));
         let t = p.add(Tee::new(2));
@@ -326,7 +326,7 @@ fn main() {
     // With a dry pool every copy-on-write becomes an unpooled heap box.
     measure("testsrc ! tee(2) ! mutsink + testsink [tiny pool]", want, || {
         let (sink, _stats) = TestSink::new();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, 2);
         let src = p.add(TestSrc::new(TOTAL));
         let t = p.add(Tee::new(2));
@@ -346,7 +346,7 @@ fn main() {
 
     measure("filesrc ! testsink", want, || {
         let (sink, _stats) = TestSink::new();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(FileSrc::new(&inp));
         let snk = p.add(sink);
@@ -355,7 +355,7 @@ fn main() {
     });
 
     measure("filesrc ! filesink", want, || {
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(FileSrc::new(&inp));
         let snk = p.add(FileSink::new(&outp));
@@ -364,7 +364,7 @@ fn main() {
     });
 
     measure("filesrc ! queue ! filesink", want, || {
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, SLOTS);
         let src = p.add(FileSrc::new(&inp));
         let q = p.add(Queue::new());

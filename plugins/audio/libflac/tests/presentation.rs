@@ -3,9 +3,9 @@
 // Test code. The allocation ban is for element hot paths.
 #![allow(clippy::disallowed_methods)]
 
-use pf_libflac::{FlacDec, FlacEncoder, SampleFormat};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
 
 #[path = "../../../../lib/audio/tests/support/exact.rs"]
 mod exact;

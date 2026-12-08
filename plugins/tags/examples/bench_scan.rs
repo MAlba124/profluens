@@ -1,5 +1,5 @@
-//! The pf-tags scanner's performance regression tool. `--cold` evicts the page cache before each
-//! timed pass, `--once` runs bare passes for profilers.
+//! The profluens-tags scanner's performance regression tool. `--cold` evicts the page cache before
+//! each timed pass, `--once` runs bare passes for profilers.
 
 // App-side harness setup.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use pf_tags::{Format, ScanConfig, Scanner, scan_parallel};
+use profluens_tags::{Format, ScanConfig, Scanner, scan_parallel};
 
 const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "spx", "m4a", "m4b", "mp4", "wav", "aif", "aiff", "aifc",
@@ -106,7 +106,7 @@ fn main() {
 
     let passes = passes.unwrap_or(PASSES).max(1);
     let total_bytes: u64 = paths.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum();
-    println!("pf-tags bench_scan");
+    println!("profluens-tags bench_scan");
     println!("root      : {}", root.display());
     println!("reactor   : {:?}", Scanner::new(cfg).reactor_kind());
     println!("mode      : {}   passes {passes}", if cold { "cold" } else { "warm" });
@@ -126,7 +126,7 @@ fn main() {
         prime.pics.load(Ordering::Relaxed),
         prime.pic_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0),
         prime.big_art.load(Ordering::Relaxed),
-        pf_tags::DEFAULT_PREFIX / 1024,
+        profluens_tags::DEFAULT_PREFIX / 1024,
     );
 
     let threads: &[usize] =
@@ -195,7 +195,8 @@ fn evict(paths: &[PathBuf]) {
         let Ok(f) = std::fs::File::open(p) else {
             continue;
         };
-        let _ = pf_reactor::fadvise(f.as_raw_fd(), 0, 0, pf_reactor::POSIX_FADV_DONTNEED);
+        let _ =
+            profluens_reactor::fadvise(f.as_raw_fd(), 0, 0, profluens_reactor::POSIX_FADV_DONTNEED);
     }
 }
 
@@ -234,7 +235,7 @@ struct Acc {
 }
 
 impl Acc {
-    fn take(&self, out: pf_tags::ScanOutcome<'_>) {
+    fn take(&self, out: profluens_tags::ScanOutcome<'_>) {
         match out.result {
             Err(_) => {
                 self.failed.fetch_add(1, Ordering::Relaxed);
@@ -247,7 +248,7 @@ impl Acc {
                 self.pics.fetch_add(pics.len() as u64, Ordering::Relaxed);
                 for p in pics {
                     self.pic_bytes.fetch_add(p.data.len() as u64, Ordering::Relaxed);
-                    if p.data.len() > pf_tags::DEFAULT_PREFIX {
+                    if p.data.len() > profluens_tags::DEFAULT_PREFIX {
                         self.big_art.fetch_add(1, Ordering::Relaxed);
                     }
                 }

@@ -11,16 +11,16 @@ mod chain;
 
 use std::sync::mpsc;
 
-use pf_hdr::color::{
-    ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
-};
 use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_hdr::color::{
+    ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
+};
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::{VaapiH265Dec, VaapiH265Enc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::{VaapiH265Dec, VaapiH265Enc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -75,7 +75,7 @@ fn transcode(units: &[Vec<u8>]) -> Vec<Vec<u8>> {
 #[test]
 fn hdr10_keeps_its_colour_and_metadata_through_the_encoder() {
     let test = "hdr10_keeps_its_colour";
-    let ok = pf_vaapi::probe().is_some_and(|c| {
+    let ok = profluens_vaapi::probe().is_some_and(|c| {
         c.decodes_profile("HEVCMain10")
             && c.profiles.iter().any(|p| p.name == "HEVCMain10" && (p.enc || p.enc_lp))
     });

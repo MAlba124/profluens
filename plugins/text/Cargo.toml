@@ -1,23 +1,23 @@
 [package]
-name = "pf-text"
+name = "profluens-text"
 version.workspace = true
 edition.workspace = true
 license = "MIT AND OFL-1.1"
 repository.workspace = true
 
 [lib]
-name = "pf_text"
+name = "profluens_text"
 
 [dependencies]
 profluens-core = { path = "../../core" }
 profluens-registry = { path = "../../lib/registry" }
 profluens-video = { path = "../../lib/video" }
-pf-subparse = { path = "../subparse", version = "=0.1.0" } # exact, the bitmaps use hidden pf_subparse::pod
+profluens-subparse = { path = "../subparse", version = "=0.1.0" } # exact, the bitmaps use hidden profluens_subparse::pod
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }
 profluens-elements = { path = "../../lib/elements" }
-# The end-to-end examples, neither depends on pf-text.
-pf-mkv = { path = "../formats/mkv" }
-pf-libav = { path = "../libav" }
-pf-sim = { path = "../../lib/sim", features = ["harness"] }
+# The end-to-end examples, neither depends on profluens-text.
+profluens-mkv = { path = "../formats/mkv" }
+profluens-libav = { path = "../libav" }
+profluens-sim = { path = "../../lib/sim", features = ["harness"] }

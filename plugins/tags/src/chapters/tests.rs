@@ -1,5 +1,5 @@
 use super::*;
-use pf_mkv::ebml::{id, write_binary, write_string, write_uint};
+use profluens_mkv::ebml::{id, write_binary, write_string, write_uint};
 
 fn titled(start_ns: u64, end_ns: Option<u64>, text: &str) -> ItemChapter {
     let titles = vec![ChapterTitle { language: String::new(), text: text.into() }];
@@ -302,7 +302,7 @@ fn sample(text: &[u8]) -> Vec<u8> {
 
 #[test]
 fn an_mp4_chapter_track_wins_over_its_chpl() {
-    use pf_mp4::chapters::{ChapterSample, ChapterTrack};
+    use profluens_mp4::chapters::{ChapterSample, ChapterTrack};
     let moov = chpl_moov(&[(0, "Nero one"), (2_000_000_000, "Nero two")]);
     let only_chpl = moov_chapters(&moov, &ChapterTrack::default(), 5_000_000_000);
     assert_eq!(only_chpl.source, ChapterSource::Chpl);

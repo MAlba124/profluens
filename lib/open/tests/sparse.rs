@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use pf_open::{Caps, Opened, TrackDesc, Want};
 use profluens_core::fetch::Need;
+use profluens_open::{Caps, Opened, TrackDesc, Want};
 
 fn sparse(window: usize) -> Caps {
     Caps { window, sparse_moov: true, ..Caps::default() }

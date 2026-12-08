@@ -18,8 +18,8 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::{DmabufFormat, GpuFrameChannel};
-use pf_vaapi::vpp::{Target, VaapiPostProc, linear_imports, udmabuf_allocator};
+use profluens_vaapi::gpuframe::{DmabufFormat, GpuFrameChannel};
+use profluens_vaapi::vpp::{Target, VaapiPostProc, linear_imports, udmabuf_allocator};
 
 use chain::{Collect, UnitSrc};
 
@@ -69,7 +69,7 @@ fn run(make: Make, units: &[Vec<u8>], target: Target, threads: i64, dmabuf: bool
 }
 
 fn device(test: &str) -> bool {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return false;
     };
@@ -125,22 +125,26 @@ fn check(test: &str, make: Make, units: &[Vec<u8>], target: Target) {
 
 fn libav_h264(d: Option<(&Arc<GpuFrameChannel>, &[DmabufFormat])>) -> Box<dyn Element> {
     match d {
-        Some((ch, f)) => Box::new(pf_libav::LibavH264Dec::new().with_dmabuf(Arc::clone(ch), f)),
-        None => Box::new(pf_libav::LibavH264Dec::new()),
+        Some((ch, f)) => {
+            Box::new(profluens_libav::LibavH264Dec::new().with_dmabuf(Arc::clone(ch), f))
+        }
+        None => Box::new(profluens_libav::LibavH264Dec::new()),
     }
 }
 
 fn libav_h265(d: Option<(&Arc<GpuFrameChannel>, &[DmabufFormat])>) -> Box<dyn Element> {
     match d {
-        Some((ch, f)) => Box::new(pf_libav::LibavH265Dec::new().with_dmabuf(Arc::clone(ch), f)),
-        None => Box::new(pf_libav::LibavH265Dec::new()),
+        Some((ch, f)) => {
+            Box::new(profluens_libav::LibavH265Dec::new().with_dmabuf(Arc::clone(ch), f))
+        }
+        None => Box::new(profluens_libav::LibavH265Dec::new()),
     }
 }
 
 fn dav1d(d: Option<(&Arc<GpuFrameChannel>, &[DmabufFormat])>) -> Box<dyn Element> {
     match d {
-        Some((ch, f)) => Box::new(pf_av1::Av1Dec::new().with_dmabuf(Arc::clone(ch), f)),
-        None => Box::new(pf_av1::Av1Dec::new()),
+        Some((ch, f)) => Box::new(profluens_av1::Av1Dec::new().with_dmabuf(Arc::clone(ch), f)),
+        None => Box::new(profluens_av1::Av1Dec::new()),
     }
 }
 
@@ -185,8 +189,12 @@ fn dav1d_ten_bit_into_vaapipostproc_is_the_same_imported_as_uploaded() {
 }
 
 /// A frame on a linear link whose fd is no dmabuf, a memfd, so the driver refuses the import.
-fn memfd_frame(token: u64, bytes: &[u8], (w, h): (u32, u32)) -> pf_vaapi::gpuframe::GpuFrame {
-    use pf_vaapi::gpuframe::{DRM_FORMAT_NV12, DmabufFds, ExportedPlane, GpuFrame, Planes};
+fn memfd_frame(
+    token: u64,
+    bytes: &[u8],
+    (w, h): (u32, u32),
+) -> profluens_vaapi::gpuframe::GpuFrame {
+    use profluens_vaapi::gpuframe::{DRM_FORMAT_NV12, DmabufFds, ExportedPlane, GpuFrame, Planes};
     // SAFETY: a NUL-terminated name, the fd is the frame's below.
     let fd = unsafe { libc::memfd_create(c"not-a-dmabuf".as_ptr(), libc::MFD_CLOEXEC) };
     assert!(fd >= 0, "{}", std::io::Error::last_os_error());
@@ -217,11 +225,11 @@ fn memfd_frame(token: u64, bytes: &[u8], (w, h): (u32, u32)) -> pf_vaapi::gpufra
 
 #[test]
 fn a_frame_the_driver_will_not_import_is_copied_in_by_the_cpu() {
-    use pf_vaapi::gpuframe::{
-        F_LAYOUT, F_MODIFIER, FAMILY_VIDEO_GPU, GpuFrameHeader, LAYOUT_NV12_DMABUF,
-    };
     use profluens_core::format::ValueDesc;
     use profluens_core::harness::Harness;
+    use profluens_vaapi::gpuframe::{
+        F_LAYOUT, F_MODIFIER, FAMILY_VIDEO_GPU, GpuFrameHeader, LAYOUT_NV12_DMABUF,
+    };
     let test = "a_frame_the_driver_will_not_import_is_copied_in_by_the_cpu";
     if !device(test) {
         return;

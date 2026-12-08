@@ -1,17 +1,17 @@
-//! Seeded corruption gate for pf-opus, the elements and wrappers must survive corrupt input within
-//! their step and heap budgets. A fault inside libopus aborts the binary, not a case.
+//! Seeded corruption gate for profluens-opus, the elements and wrappers must survive corrupt input
+//! within their step and heap budgets. A fault inside libopus aborts the binary, not a case.
 
 #![allow(clippy::disallowed_methods)] // test fixtures and case buffers
 
-use pf_opus::libopus::{LibopusDecoder, LibopusEncoder};
-use pf_opus::{Application, EncoderConfig, OpusDec, OpusEnc, Signal};
-use pf_sim::corrupt::harness::{Fed, drive};
-use pf_sim::corrupt::{
-    Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
-};
 use profluens_core::format::{Value, ValueDesc};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_opus::libopus::{LibopusDecoder, LibopusEncoder};
+use profluens_opus::{Application, EncoderConfig, OpusDec, OpusEnc, Signal};
+use profluens_sim::corrupt::harness::{Fed, drive};
+use profluens_sim::corrupt::{
+    Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
+};
 
 #[path = "../../../../lib/audio/tests/support/pointed.rs"]
 mod pointed;
@@ -149,7 +149,7 @@ fn packet_fixtures() -> Vec<Fixture> {
 fn surround_5_1() -> Fixture {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sines_5_1.mka");
     let file = std::fs::read(path).expect("the 5.1 fixture");
-    let mut reader = pf_mkv::MatroskaReader::new();
+    let mut reader = profluens_mkv::MatroskaReader::new();
     reader.push(&file).expect("the fixture parses");
     let head = reader.tracks()[0].codec_private.clone();
     let packets: Vec<Vec<u8>> =
@@ -393,11 +393,11 @@ fn an_empty_packet_is_refused_not_concealed() {
     let mut dec = LibopusDecoder::new();
     dec.set_channels(2);
     let mut pcm = Vec::new();
-    assert_eq!(dec.decode_packet_into(&[], &mut pcm), Err(pf_opus::CodecError::EmptyPacket));
+    assert_eq!(dec.decode_packet_into(&[], &mut pcm), Err(profluens_opus::CodecError::EmptyPacket));
     let packet = &libopus_packets(EncoderConfig::new(2), 1)[0];
     assert_eq!(dec.decode_packet_into(packet, &mut pcm), Ok(2));
     assert_eq!(pcm.len(), 960 * 2);
-    assert_eq!(dec.decode_packet_into(&[], &mut pcm), Err(pf_opus::CodecError::EmptyPacket));
+    assert_eq!(dec.decode_packet_into(&[], &mut pcm), Err(profluens_opus::CodecError::EmptyPacket));
 
     let mut h = running_decoder();
     let buf = h.alloc(&[]);
@@ -409,7 +409,7 @@ fn an_empty_packet_is_refused_not_concealed() {
 fn an_encoder_setting_libopus_refuses_is_an_error() {
     // The refused ctl status was dropped, so the config was silently not applied.
     let refused = LibopusEncoder::new(EncoderConfig { bitrate_bps: 0, ..EncoderConfig::new(2) });
-    let expected = pf_opus::CodecError::Libopus { call: "opus_encoder_ctl", code: -1 };
+    let expected = profluens_opus::CodecError::Libopus { call: "opus_encoder_ctl", code: -1 };
     assert_eq!(refused.err(), Some(expected));
     // `u32::MAX` used to wrap to -1, `OPUS_BITRATE_MAX`.
     let cfg = EncoderConfig { bitrate_bps: u32::MAX, ..EncoderConfig::new(2) };

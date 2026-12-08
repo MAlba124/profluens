@@ -8,9 +8,6 @@ use std::sync::{Arc, Mutex};
 
 mod support;
 
-use pf_libflac::SampleFormat;
-use pf_libflac::{FlacDec, FlacDecoder, FlacEncoder, FlacError, OggFlacDec, OggFlacDeframe};
-use pf_ogg::{OggDemux, OggMux};
 use pf_registry::decoder_for;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
@@ -23,6 +20,9 @@ use profluens_core::harness::Harness;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::FileSrc;
+use profluens_libflac::SampleFormat;
+use profluens_libflac::{FlacDec, FlacDecoder, FlacEncoder, FlacError, OggFlacDec, OggFlacDeframe};
+use profluens_ogg::{OggDemux, OggMux};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/out/ogg_flac.oga");
 
@@ -43,7 +43,8 @@ fn add_chain(p: &mut Pipeline, chain: Chain, from: (ElementId, SrcPad)) -> Eleme
             (deframe, dec)
         }
         Chain::Lookup => {
-            let desc = decoder_for(&[pf_libflac::ELEMENTS], "flac/ogg").expect("flac/ogg decoder");
+            let desc =
+                decoder_for(&[profluens_libflac::ELEMENTS], "flac/ogg").expect("flac/ogg decoder");
             assert_eq!(desc.name, "oggflacdec");
             let dec = p.add_boxed((desc.make_default.expect("constructible"))());
             (dec, dec)
@@ -78,7 +79,8 @@ fn encode_ogg_flac_packets(samples: &[i16], channels: u32, rate: u32) -> Vec<Vec
     let mut frames = Vec::new();
     enc.encode_interleaved(&pcm, &mut frames).expect("encode");
     let body = enc.finish(&mut frames);
-    header[pf_libflac::streaminfo_offset()..pf_libflac::streaminfo_offset() + body.len()]
+    header[profluens_libflac::streaminfo_offset()
+        ..profluens_libflac::streaminfo_offset() + body.len()]
         .copy_from_slice(&body);
     let whole = [header.as_slice(), frames.as_slice()].concat();
     let (head, cuts) = support::split_frames(&whole);
@@ -232,7 +234,7 @@ fn run_pipeline(packets: Vec<Vec<u8>>, chain: Chain) -> Vec<u8> {
 fn decode_file(path: &str, chain: Chain) -> Vec<u8> {
     let got = Arc::new(Mutex::new(Vec::new()));
     let len = std::fs::metadata(path).expect("fixture").len();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(path));
     let demux = p.add(OggDemux::with_len(Some(len)));
     let sink = p.add(PcmSink { got: Arc::clone(&got) });

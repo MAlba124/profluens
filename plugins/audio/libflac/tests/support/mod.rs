@@ -3,7 +3,7 @@
 
 /// Header and frame byte ranges, found by CRC-16 apart from the decoder (RFC 9639 section 9.3).
 pub fn split_frames(stream: &[u8]) -> (std::ops::Range<usize>, Vec<std::ops::Range<usize>>) {
-    let head = pf_tags::flacmeta::audio_start(stream).expect("a whole header");
+    let head = profluens_tags::flacmeta::audio_start(stream).expect("a whole header");
     let sync = |at: usize| {
         stream.len() == at
             || (stream.len() > at + 1 && stream[at] == 0xFF && stream[at + 1] & 0xFE == 0xF8)

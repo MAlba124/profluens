@@ -12,18 +12,18 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use pf_reactor::OsReactor;
-use pf_sim::corrupt::{
-    CLASS_REGION_COST, Corpus, Input, Tracking, corpus_gate, corpus_gate_quiet, heap_bounded,
-    heap_during, iterations,
-};
-use pf_tags::{
-    DEFAULT_PREFIX, Format, Props, ScanConfig, ScanOutcome, Scanner, fixture, scan_parallel,
-    scan_parallel_with,
-};
 use profluens_core::id::ElementId;
 use profluens_core::io::{Completion, IoError, IoResult, Reactor, ReactorFactory, Submission};
 use profluens_core::memory::{Pool, REGION_SLOTS};
+use profluens_reactor::OsReactor;
+use profluens_sim::corrupt::{
+    CLASS_REGION_COST, Corpus, Input, Tracking, corpus_gate, corpus_gate_quiet, heap_bounded,
+    heap_during, iterations,
+};
+use profluens_tags::{
+    DEFAULT_PREFIX, Format, Props, ScanConfig, ScanOutcome, Scanner, fixture, scan_parallel,
+    scan_parallel_with,
+};
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;
@@ -405,8 +405,8 @@ fn a_superseded_extent_is_released_before_the_next_is_read() {
 fn a_scanner_on_epoll_costs_one_files_heap() {
     let dir = Dir::new("epoll");
     let factory: ReactorFactory = Arc::new(|| {
-        let reactor = OsReactor::files(pf_reactor::Want::READINESS, 32)?;
-        assert_eq!(reactor.backend(), pf_reactor::Backend::READINESS);
+        let reactor = OsReactor::files(profluens_reactor::Want::READINESS, 32)?;
+        assert_eq!(reactor.backend(), profluens_reactor::Backend::READINESS);
         Ok(Box::new(reactor) as Box<dyn Reactor>)
     });
     let cfg = ScanConfig { in_flight: 16, tail_len: 64 * 1024 };

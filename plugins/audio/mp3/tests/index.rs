@@ -5,9 +5,9 @@
 
 use std::path::PathBuf;
 
-use pf_mp3::index::HeadScan;
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
+use profluens_mp3::index::HeadScan;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name))

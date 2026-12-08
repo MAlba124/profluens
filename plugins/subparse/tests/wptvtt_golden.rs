@@ -4,8 +4,8 @@
 //! one document and its `subtitle/cue-ir` output read back as a `CueIr` view. The goldens come from
 //! gst-subparse-rs with its pango lines removed.
 //!
-//! Regenerate with `UPDATE_GOLDEN=1 cargo nextest run -p pf-subparse --test wptvtt_golden`, then
-//! review the diff.
+//! Regenerate with `UPDATE_GOLDEN=1 cargo nextest run -p profluens-subparse --test wptvtt_golden`,
+//! then review the diff.
 
 // Test code, fixtures are read from disk and snapshots live on the heap.
 #![allow(clippy::disallowed_methods)]
@@ -13,13 +13,13 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use pf_subparse::SubParse;
-use pf_subparse::ir::{
+use profluens_core::harness::Harness;
+use profluens_core::time::Timestamp;
+use profluens_subparse::SubParse;
+use profluens_subparse::ir::{
     Color, CueIr, FontSize, FontStyle, LayoutRec, LineAlign, LinePosition, PositionAlign,
     RubyPosition, SpanRec, StyleRec, TextAlign, WritingMode,
 };
-use profluens_core::harness::Harness;
-use profluens_core::time::Timestamp;
 
 const WPTVTT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/wptvtt");
 const GOLDEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/wptvtt");

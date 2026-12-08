@@ -24,7 +24,7 @@ use crate::element::{BuiltVideo, Framing, MkvMux};
 use crate::error::{HeaderChange, MkvError, MuxError, SinkPads};
 use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
-use pf_nal::config::ParamSets;
+use profluens_nal::config::ParamSets;
 
 /// The sink pad menu size, the most input tracks one `MkvMuxN` muxes.
 pub const MAX_TRACKS: usize = 8;
@@ -112,7 +112,7 @@ static MUXN_AAC_FIELDS: [FieldDesc; 4] = [
     FieldDesc { field: crate::codec::FIELD_DELAY, allowed: ConstraintDesc::Any, preferred: None },
 ];
 static MUXN_VIDEO_FIELDS: [FieldDesc; 13] = {
-    let c = pf_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
     [
         FieldDesc { field: "width", allowed: ConstraintDesc::Any, preferred: None },
         FieldDesc { field: "height", allowed: ConstraintDesc::Any, preferred: None },

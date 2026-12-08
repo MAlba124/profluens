@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use pf_mp4::Mp4Reader;
+use profluens_mp4::Mp4Reader;
 
 fn which(tool: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?

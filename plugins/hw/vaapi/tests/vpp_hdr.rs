@@ -4,20 +4,20 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
-use pf_hdr::color::{Primaries, StreamColor, TransferFn};
-use pf_vaapi::ffi;
-use pf_vaapi::va::{Display, ReadbackImage, UploadImage};
-use pf_vaapi::vpp::format::{self, Kind, P010};
-use pf_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
-use pf_vaapi::vpp::{Target, VaapiPostProc};
 use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
+use profluens_hdr::color::{Primaries, StreamColor, TransferFn};
+use profluens_vaapi::ffi;
+use profluens_vaapi::va::{Display, ReadbackImage, UploadImage};
+use profluens_vaapi::vpp::format::{self, Kind, P010};
+use profluens_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 /// 10 bit limited range PQ codes of 1, 100 and 10000 cd/m2.
 const BANDS: [u16; 3] = [195, 509, 940];
 
 fn display(test: &str) -> Option<Display> {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return None;
     };
@@ -102,7 +102,7 @@ fn pq_bands_tone_map_into_sdr_range() {
             );
             eprintln!("{} {ow}x{oh}: {r:?}", out.name);
             r.unwrap_or_else(|e| panic!("tone map to {} {ow}x{oh}: {e}", out.name));
-            pf_vaapi::va::sync_surface(&d, dst.ids()[0]).expect("synced");
+            profluens_vaapi::va::sync_surface(&d, dst.ids()[0]).expect("synced");
             let y = band_luma(&d, dst.ids()[0], out, ow, oh);
             eprintln!("{} {ow}x{oh}: bands 1, 100, 10000 cd/m2 came out as Y {y:?}", out.name);
             assert!(

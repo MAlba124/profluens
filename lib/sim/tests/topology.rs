@@ -1,4 +1,4 @@
-//! Topology family tests, see `pf_sim::driver::topo`. `PF_SIM_SEEDS`, `PF_SIM_SEED`,
+//! Topology family tests, see `profluens_sim::driver::topo`. `PF_SIM_SEEDS`, `PF_SIM_SEED`,
 //! `PF_SIM_WORKERS`, `PF_SIM_VERSION` and `PF_SIM_FROM` steer the sweep.
 
 // Tests own their staging `Vec`s and `format!` in assertions.
@@ -8,7 +8,6 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pf_sim::driver::topo::{self, Act, Oracle, Scenario, Summary, Verdict};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -19,6 +18,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::topology::Leave;
+use profluens_sim::driver::topo::{self, Act, Oracle, Scenario, Summary, Verdict};
 
 const DEFAULT_SEEDS: u64 = 4_000;
 
@@ -543,7 +543,7 @@ fn a_seed_replays() {
     }
 }
 
-/// `PF_SIM_SEEDS=100000 cargo test --release -p pf-sim --test topology -- --ignored tallied
+/// `PF_SIM_SEEDS=100000 cargo test --release -p profluens-sim --test topology -- --ignored tallied
 /// --nocapture`
 #[test]
 #[ignore = "prints a tally of verdicts, run it with --ignored"]

@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mp4::Mp4Demux;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
@@ -15,6 +14,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_mp4::Mp4Demux;
 
 static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
@@ -341,7 +341,7 @@ fn every_other_consumer_takes_annex_b_as_before() {
 
 #[test]
 fn replacement_init_with_empty_or_truncated_avcc_falls_back_to_annex_b() {
-    use pf_mp4::writer::{self as mp4w, Edit, Entry, TrackMoov};
+    use profluens_mp4::writer::{self as mp4w, Edit, Entry, TrackMoov};
 
     fn boxed(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + body.len());

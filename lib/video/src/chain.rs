@@ -2,10 +2,10 @@
 //! encodes, and the pools and scheduling its elements get. A backend builds the elements from it.
 
 use crate::gpuframe::{DmabufFormat, GpuFrameChannel};
-use pf_hdr::color::StreamColor;
 use profluens_core::element::Element;
 use profluens_core::id::ElementId;
 use profluens_core::memory::Allocator;
+use profluens_hdr::color::StreamColor;
 use std::sync::Arc;
 
 /// A picture box, the largest a picture is fitted into, and its bits a sample.
@@ -118,8 +118,9 @@ pub type SoftDecoder<'a> = &'a dyn Fn(&Arc<GpuFrameChannel>, Dmabufs) -> Option<
 // Cold, once a chain.
 #[allow(clippy::disallowed_methods)]
 pub fn udmabuf_allocator() -> Result<(usize, Allocator), ChainError> {
-    let device = pf_memory::udmabuf::device().map_err(|e| ChainError::Udmabuf(Box::new(e)))?;
-    Ok((pf_memory::udmabuf::align(), device.allocator()))
+    let device =
+        profluens_memory::udmabuf::device().map_err(|e| ChainError::Udmabuf(Box::new(e)))?;
+    Ok((profluens_memory::udmabuf::align(), device.allocator()))
 }
 
 /// Why a backend built no chain.

@@ -15,8 +15,8 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -68,7 +68,7 @@ fn run(
 }
 
 fn device(codec: Codec, profile: Option<&str>, test: &str) -> bool {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return false;
     };

@@ -9,15 +9,15 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use pf_subparse::formats::WebVtt;
-use pf_subparse::formats::ssa::framed_dialogue;
-use pf_subparse::formats::webvtt::{
+use profluens_subparse::formats::WebVtt;
+use profluens_subparse::formats::ssa::framed_dialogue;
+use profluens_subparse::formats::webvtt::{
     MarkupScratch, cue_text_to_pango_markup, cue_text_to_pango_markup_into,
 };
-use pf_subparse::ir::{CueBuilder, CueIr, MAX_MARKUP_DEPTH};
-use pf_subparse::ssastyle::{SsaStyles, dialogue_into};
-use pf_subparse::vttcss::Stylesheet;
-use pf_subparse::{CUE_SLOT, OutputFormat, ParseContext, SubtitleFormat};
+use profluens_subparse::ir::{CueBuilder, CueIr, MAX_MARKUP_DEPTH};
+use profluens_subparse::ssastyle::{SsaStyles, dialogue_into};
+use profluens_subparse::vttcss::Stylesheet;
+use profluens_subparse::{CUE_SLOT, OutputFormat, ParseContext, SubtitleFormat};
 
 struct Counting;
 

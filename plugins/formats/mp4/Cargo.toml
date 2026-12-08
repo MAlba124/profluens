@@ -1,28 +1,28 @@
 [package]
-name = "pf-mp4"
+name = "profluens-mp4"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_mp4"
+name = "profluens_mp4"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 # Shared avcC/hvcC reframers.
-pf-mkv = { path = "../mkv", version = "=0.1.0" } # exact, the muxer uses hidden pf_mkv::config items
+profluens-mkv = { path = "../mkv", version = "=0.1.0" } # exact, the muxer uses hidden profluens_mkv::config items
 # The ID3v1 genre table behind `gnre`.
-pf-mp3 = { path = "../../audio/mp3" }
+profluens-mp3 = { path = "../../audio/mp3" }
 stein-arena = { workspace = true }
 profluens-audio = { path = "../../../lib/audio" }
-pf-hdr = { path = "../../video/hdr" }
-pf-nal = { path = "../../../lib/nal" }
+profluens-hdr = { path = "../../video/hdr" }
+profluens-nal = { path = "../../../lib/nal" }
 
 [dev-dependencies]
 profluens-core = { path = "../../../core", features = ["harness"] }
-pf-reactor = { path = "../../../lib/reactor" }
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
-pf-libav = { path = "../../libav" }
+profluens-reactor = { path = "../../../lib/reactor" }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-libav = { path = "../../libav" }
 profluens-elements = { path = "../../../lib/elements" }

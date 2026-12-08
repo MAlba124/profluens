@@ -1,14 +1,11 @@
 //! `mp4v` sample entries promoted by the esds objectTypeIndication (ISO/IEC 14496-1 7.2.6.6)
-//! to `mpeg4/asp`, `mpeg2` and `mpeg1`, through `Mp4Reader`, `Mp4Demux` and pf-libav.
+//! to `mpeg4/asp`, `mpeg2` and `mpeg1`, through `Mp4Reader`, `Mp4Demux` and profluens-libav.
 
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::{Arc, Mutex};
 
-use pf_libav::{LibavMpeg2Dec, LibavMpeg4Dec};
-use pf_mkv::Reframer;
-use pf_mp4::{Mp4Demux, Mp4Reader, TrackKind};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
@@ -19,6 +16,9 @@ use profluens_core::error::Error;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_libav::{LibavMpeg2Dec, LibavMpeg4Dec};
+use profluens_mkv::Reframer;
+use profluens_mp4::{Mp4Demux, Mp4Reader, TrackKind};
 
 const W: i64 = 128;
 const H: i64 = 96;
@@ -275,7 +275,8 @@ fn mpeg1_and_mpeg2_in_mp4_decode_through_libav() {
 }
 
 /// FFmpeg's mpeg4 decoder reverts the size a VOL states when its packet holds no VOP
-/// (`libavcodec/h263dec.c` `ff_h263_decode_frame`), so pf-libav opens with the DSI as extradata.
+/// (`libavcodec/h263dec.c` `ff_h263_decode_frame`), so profluens-libav opens with the DSI as
+/// extradata.
 #[test]
 fn mpeg4_in_mp4_decodes_through_libav() {
     decodes("mp4v_mpeg4.mp4", LibavMpeg4Dec::new());

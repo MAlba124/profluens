@@ -1,14 +1,14 @@
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_avi::riff::MAX_STREAMS;
-use pf_avi::{AviDemux, MoviWalker, build_seek_index, codec, parse_idx1, probe_header};
-use pf_sim::corrupt::harness::{feed_bytes, pool_allowance};
-use pf_sim::corrupt::{
+use profluens_avi::riff::MAX_STREAMS;
+use profluens_avi::{AviDemux, MoviWalker, build_seek_index, codec, parse_idx1, probe_header};
+use profluens_sim::corrupt::harness::{feed_bytes, pool_allowance};
+use profluens_sim::corrupt::{
     Case, Chunking, Site, Tracking, Violation, check_heap, check_output, check_steps, gate,
     heap_growth, heap_mark, mutate, noise, prefix_then_garbage, sweep_gate,
 };
-use pf_sim::prng::Prng;
+use profluens_sim::prng::Prng;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

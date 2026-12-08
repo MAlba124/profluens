@@ -7,7 +7,6 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pf_ogg::OggDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::command::ALL;
 use profluens_core::ctx::Ctx;
@@ -20,6 +19,7 @@ use profluens_core::feedback::{Bitrate, Feedback, RateKind};
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
+use profluens_ogg::OggDemux;
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static PADS: [PadDesc; 1] = [PadDesc { name: "pad", offers: &BYTES }];
@@ -166,7 +166,7 @@ fn told(
 ) -> Vec<Option<Bitrate>> {
     let rates = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::new(Mutex::new(0usize));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(Told { data: Arc::clone(data), pos: 0, ranges, rates: Arc::clone(&rates) });
     let demux = p.add(OggDemux::with_len(len.then_some(data.len() as u64)));
     let sink = p.add(Rec { pace, seen: Arc::clone(&seen) });
@@ -188,7 +188,7 @@ fn told(
 }
 
 fn near(data: &[u8], b: &Bitrate) -> bool {
-    let secs_ms = pf_ogg::stream_duration_ns(&first_packet(data), data, serial(data))
+    let secs_ms = profluens_ogg::stream_duration_ns(&first_packet(data), data, serial(data))
         .expect("a duration")
         / 1_000_000;
     let want = data.len() as u64 * 8 * 1_000 / secs_ms;
@@ -196,11 +196,11 @@ fn near(data: &[u8], b: &Bitrate) -> bool {
 }
 
 fn first_packet(data: &[u8]) -> Vec<u8> {
-    pf_ogg::demux_all(data).into_iter().next().expect("a packet").data
+    profluens_ogg::demux_all(data).into_iter().next().expect("a packet").data
 }
 
 fn serial(data: &[u8]) -> u32 {
-    pf_ogg::demux_all(data)[0].serial
+    profluens_ogg::demux_all(data)[0].serial
 }
 
 #[test]

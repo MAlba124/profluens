@@ -3,7 +3,7 @@
 // The head is copied out of the file, once per input.
 #![allow(clippy::disallowed_methods)]
 
-use pf_tsdemux::{AacHeads, TsDemux};
+use profluens_tsdemux::{AacHeads, TsDemux};
 
 use crate::rig::{Bounds, Made, Target};
 

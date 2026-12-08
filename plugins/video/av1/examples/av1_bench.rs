@@ -3,8 +3,8 @@
 
 use std::time::Instant;
 
-use pf_av1::av1dec::FRAME_SIZE_LIMIT;
-use pf_av1::dav1d::{Decoder, PictureSupply, Settings, Stamps};
+use profluens_av1::av1dec::FRAME_SIZE_LIMIT;
+use profluens_av1::dav1d::{Decoder, PictureSupply, Settings, Stamps};
 use profluens_video::PixelFormats;
 use profluens_video::decoder::{
     HeldLayout, pack_gray, pack_gray_wide, pack_p010, pack_planes, pack_reduced,
@@ -43,7 +43,7 @@ fn main() {
     let mut copy_ms = Vec::with_capacity(units.len());
     let mut frames = 0usize;
     let mut failed = 0usize;
-    let mut pack = |pic: pf_av1::dav1d::Picture, copy_ms: &mut Vec<f64>| {
+    let mut pack = |pic: profluens_av1::dav1d::Picture, copy_ms: &mut Vec<f64>| {
         let Some((pixfmt, layout)) = pic.pixfmt(PixelFormats::NONE) else {
             return;
         };

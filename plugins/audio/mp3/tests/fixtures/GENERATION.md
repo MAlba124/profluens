@@ -1,9 +1,9 @@
-# pf-mp3 test fixtures — how they were generated
+# profluens-mp3 test fixtures — how they were generated
 
 These are TINY real MPEG-1 Audio Layer III streams, produced once with system
 **libmp3lame** (via ffmpeg 8.1) during development and committed as goldens. Each
 `.mp3` is ~6.7 KB (0.35 s of a two-tone sine). The tests read their headers, tags, Info
-frames and seek tables, and decode none of them. pf-libav's and pf-play's tests read
+frames and seek tables, and decode none of them. profluens-libav's and profluens-play's tests read
 `mono_128_id3.mp3` and `js_128.mp3` too.
 
 The source signal is a fixed two-tone sine (440 Hz + 660 Hz on the left / mono channel,

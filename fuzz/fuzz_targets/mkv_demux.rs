@@ -6,6 +6,6 @@
 use libfuzzer_sys::fuzz_target;
 
 #[global_allocator]
-static HEAP: pf_sim::corrupt::Tracking = pf_sim::corrupt::Tracking;
+static HEAP: profluens_sim::corrupt::Tracking = profluens_sim::corrupt::Tracking;
 
 fuzz_target!(|input: &[u8]| pf_fuzz::fuzz(input, &pf_fuzz::mkv::TARGET));

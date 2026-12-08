@@ -5,8 +5,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pf_hdr::color::StreamColor;
-use pf_nal::level;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -22,6 +20,8 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
+use profluens_hdr::color::StreamColor;
+use profluens_nal::level;
 use profluens_video::keys::keyed;
 
 use crate::bitwriter::{BitWriter, annexb_nal};
@@ -1569,7 +1569,7 @@ mod tests {
     /// an input that states none writes none.
     #[test]
     fn the_sps_states_the_colour_it_was_given() {
-        use pf_hdr::color::{Matrix, Primaries, Range, TransferFn};
+        use profluens_hdr::color::{Matrix, Primaries, Range, TransferFn};
         let sd = StreamColor {
             matrix: Matrix::from_h273(6),
             primaries: Primaries::from_h273(6),
@@ -1923,7 +1923,7 @@ mod tests {
     /// Per picture CPU and wall time of the encoder at 1080p, every picture coded from the
     /// engine's input surface uploaded once, so the time is the encoder's own and no upload's.
     /// All intra (`gop` 1) and a 60 picture GOP, best of five runs of 300.
-    /// `cargo test -p pf-vaapi --lib --release -- --ignored --nocapture --test-threads=1
+    /// `cargo test -p profluens-vaapi --lib --release -- --ignored --nocapture --test-threads=1
     /// time_1080p_encode`
     #[test]
     #[ignore]

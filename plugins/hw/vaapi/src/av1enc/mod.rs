@@ -6,7 +6,7 @@
 
 pub mod layout;
 
-pub use pf_bitstream::av1::write as obu;
+pub use profluens_bitstream::av1::write as obu;
 
 use std::sync::Arc;
 

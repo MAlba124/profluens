@@ -188,7 +188,7 @@ const STREAMS: &[Es] = &[
     a("opus51.opus", &["-ac", "6", "-c:a", "libopus", "-b:a", "96k", "-f", "ogg"]),
 ];
 
-/// The knob byte of each pf-libav decoder, `KINDS` of fuzz/fuzz_targets/libav_dec.rs.
+/// The knob byte of each profluens-libav decoder, `KINDS` of fuzz/fuzz_targets/libav_dec.rs.
 mod lav {
     pub const H264: u8 = 0;
     pub const H265: u8 = 1;
@@ -298,7 +298,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// pf-libav units behind `u16` LE lengths, once plain and once run twice.
+    /// profluens-libav units behind `u16` LE lengths, once plain and once run twice.
     fn lav(&mut self, name: &str, kind: u8, units: &[Vec<u8>]) -> Result<(), Error> {
         let body = records(units);
         if body.is_empty() {

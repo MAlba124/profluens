@@ -1,4 +1,4 @@
-//! The pf-tags scanner over an in-memory reactor, on raw bytes or on corrupted built files.
+//! The profluens-tags scanner over an in-memory reactor, on raw bytes or on corrupted built files.
 //! Input is a knob byte (prefix, tail, stat length, faults), a build byte (below 0x80 the rest
 //! is the file, else a format), then for a built file a title, a picture length and XOR triples.
 
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use pf_tags::{Format, Props, ScanConfig, ScanError, ScanOutcome, Scanner, fixture as fx};
+use profluens_tags::{Format, Props, ScanConfig, ScanError, ScanOutcome, Scanner, fixture as fx};
 use profluens_core::id::ElementId;
 use profluens_core::io::{
     Completion, Handle, IoError, IoResult, Op, Reactor, ReactorFactory, Submission,

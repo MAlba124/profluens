@@ -1,4 +1,4 @@
-//! pf-mp4, a hand-written ISO-BMFF (ISO/IEC 14496-12) MP4 demuxer and muxer.
+//! profluens-mp4, a hand-written ISO-BMFF (ISO/IEC 14496-12) MP4 demuxer and muxer.
 //! Spec editions behind the section citations are recorded in `spec/NOTES.md`.
 
 #![deny(unsafe_code)]
@@ -61,7 +61,7 @@ mod tests {
 
     #[test]
     fn sample_entries_agree_with_the_fourcc_table() {
-        // mp4a and mp4v wait on the esds, the rest pf-mp4 does not read yet.
+        // mp4a and mp4v wait on the esds, the rest profluens-mp4 does not read yet.
         for &(family, cc) in &profluens_core::codec::FOURCCS {
             let read = family_for(cc);
             assert!(read == family || read == "bytes", "{family}: {read}");

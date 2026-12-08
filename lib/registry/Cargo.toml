@@ -17,18 +17,18 @@ profluens-core = { path = "../../core", features = ["harness"] }
 profluens-audio = { path = "../audio" }
 # The catalog test, every plugin set a player links.
 profluens-video = { path = "../video" }
-pf-opus = { path = "../../plugins/audio/opus" }
-pf-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
-pf-libav = { path = "../../plugins/libav" }
-pf-vaapi = { path = "../../plugins/hw/vaapi" }
-pf-av1 = { path = "../../plugins/video/av1" }
-pf-text = { path = "../../plugins/text" }
-pf-subparse = { path = "../../plugins/subparse" }
-pf-mkv = { path = "../../plugins/formats/mkv" }
-pf-mp4 = { path = "../../plugins/formats/mp4" }
-pf-avi = { path = "../../plugins/formats/avi" }
-pf-flv = { path = "../../plugins/formats/flv" }
-pf-ogg = { path = "../../plugins/formats/ogg" }
-pf-ps = { path = "../../plugins/formats/ps" }
-pf-tsdemux = { path = "../../plugins/formats/tsdemux" }
-pf-bare = { path = "../../plugins/formats/bare" }
+profluens-opus = { path = "../../plugins/audio/opus" }
+profluens-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
+profluens-libav = { path = "../../plugins/libav" }
+profluens-vaapi = { path = "../../plugins/hw/vaapi" }
+profluens-av1 = { path = "../../plugins/video/av1" }
+profluens-text = { path = "../../plugins/text" }
+profluens-subparse = { path = "../../plugins/subparse" }
+profluens-mkv = { path = "../../plugins/formats/mkv" }
+profluens-mp4 = { path = "../../plugins/formats/mp4" }
+profluens-avi = { path = "../../plugins/formats/avi" }
+profluens-flv = { path = "../../plugins/formats/flv" }
+profluens-ogg = { path = "../../plugins/formats/ogg" }
+profluens-ps = { path = "../../plugins/formats/ps" }
+profluens-tsdemux = { path = "../../plugins/formats/tsdemux" }
+profluens-bare = { path = "../../plugins/formats/bare" }

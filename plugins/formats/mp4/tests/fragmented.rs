@@ -5,9 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_libav::LibavH264Dec as H264Dec;
-use pf_mp4::frag::{self, FragmentRef};
-use pf_mp4::{Mp4Demux, Mp4Error, Mp4Reader, TrackKind};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -21,6 +18,9 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueD
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::{IndexEntry, Pipeline};
 use profluens_core::time::Timestamp;
+use profluens_libav::LibavH264Dec as H264Dec;
+use profluens_mp4::frag::{self, FragmentRef};
+use profluens_mp4::{Mp4Demux, Mp4Error, Mp4Reader, TrackKind};
 
 const SECOND: u64 = 1_000_000_000;
 const FRAME: u64 = SECOND / 15;
@@ -856,7 +856,8 @@ fn an_empty_edit_is_no_length_and_the_last_fragment_ends_the_movie() {
     assert_eq!(first_edit(&file), (80, u32::MAX), "80 ms empty");
     let head = head_of(&file);
     assert_eq!(frag::length_stated(head), Some(false), "no mehd");
-    let first = pf_mp4::Tables::resolve(head, &[], pf_mp4::Limits::default()).unwrap();
+    let first =
+        profluens_mp4::Tables::resolve(head, &[], profluens_mp4::Limits::default()).unwrap();
     assert!(first.tracks().iter().all(|t| t.duration_ns == 0), "{:?}", first.tracks());
     let video = &first.tracks()[0];
     assert_eq!((video.frame_ticks, video.timescale), (512, 12_800), "25 fps from the trun rows");
@@ -868,7 +869,8 @@ fn an_empty_edit_is_no_length_and_the_last_fragment_ends_the_movie() {
     let tail = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
     assert_eq!(log.len(), 3, "the mfro, the mfra and the last moof, {log:?}");
     assert_eq!(&tail.moof[4..8], b"moof");
-    let mut tables = pf_mp4::Tables::resolve(head, &tail.mfra, pf_mp4::Limits::default()).unwrap();
+    let mut tables =
+        profluens_mp4::Tables::resolve(head, &tail.mfra, profluens_mp4::Limits::default()).unwrap();
     tables.last_fragment(&tail.moof);
     for t in tables.tracks() {
         assert!(t.duration_ns.abs_diff(6 * SECOND) < SECOND / 10, "{}", t.duration_ns);
@@ -900,7 +902,8 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
     assert_eq!(file.windows(4).filter(|w| w == b"sidx").count(), 12, "a sidx a track a fragment");
     assert_eq!(first_edit(&file), (80, u32::MAX), "80 ms empty");
     let head = head_of(&file);
-    let first = pf_mp4::Tables::resolve(head, &[], pf_mp4::Limits::default()).unwrap();
+    let first =
+        profluens_mp4::Tables::resolve(head, &[], profluens_mp4::Limits::default()).unwrap();
     assert!(first.tracks().iter().all(|t| t.duration_ns == 0), "{:?}", first.tracks());
     assert_eq!(first.fragments().len(), 1);
 
@@ -909,7 +912,8 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
     let tail = profluens_core::fetch::drive_slice_log(&mut at, &file, &mut log).unwrap();
     assert_eq!(log.len(), 6, "the mfro, then each fragment past the head's, {log:?}");
     assert_eq!((tail.sidx_ends.len(), tail.capped_at), (10, None));
-    let mut tables = pf_mp4::Tables::resolve(head, &tail.mfra, pf_mp4::Limits::default()).unwrap();
+    let mut tables =
+        profluens_mp4::Tables::resolve(head, &tail.mfra, profluens_mp4::Limits::default()).unwrap();
     tables.last_fragment(&tail.moof);
     tables.sidx_chain(&tail, len);
     let video = &tables.tracks()[0];
@@ -930,7 +934,8 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
         capped_at: Some(cut as u64),
         ..frag::Tail::default()
     };
-    let mut tables = pf_mp4::Tables::resolve(head, &[], pf_mp4::Limits::default()).unwrap();
+    let mut tables =
+        profluens_mp4::Tables::resolve(head, &[], profluens_mp4::Limits::default()).unwrap();
     tables.sidx_chain(&capped, len);
     assert!(tables.tracks().iter().all(|t| t.duration_ns == 0), "the tracks' are left");
     let three = 3 * SECOND as u128;
@@ -942,7 +947,7 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
 /// a progressive movie's index holds entries, every few kept from the first.
 #[test]
 fn a_fragment_index_is_thinned_like_a_sample_index() {
-    use pf_mp4::reader::MAX_INDEX_ENTRIES;
+    use profluens_mp4::reader::MAX_INDEX_ENTRIES;
     const ROWS: u32 = 1 << 16;
     let file = fixture("frag_av.mp4");
     let tracks = Mp4Reader::new(&file).expect("resolves").tracks().to_vec();
@@ -970,8 +975,8 @@ fn a_fragment_index_is_thinned_like_a_sample_index() {
         sidx_ends: vec![1 << 20, 16 << 20],
         ..frag::Tail::default()
     };
-    let mut tables =
-        pf_mp4::Tables::resolve(&file, &[], pf_mp4::Limits::default()).expect("resolves");
+    let mut tables = profluens_mp4::Tables::resolve(&file, &[], profluens_mp4::Limits::default())
+        .expect("resolves");
     tables.sidx_chain(&tail, 32 << 20);
     assert!(tables.fragments().len() <= MAX_INDEX_ENTRIES, "{}", tables.fragments().len());
     assert!(tables.fragments().len() > MAX_INDEX_ENTRIES / 2, "{}", tables.fragments().len());

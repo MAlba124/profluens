@@ -2,8 +2,8 @@
 //! per decode profile. `cargo run --example dec_processing -- [/dev/dri/renderD128]`
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use pf_vaapi::ffi;
-use pf_vaapi::va::{Display, config_attribute};
+use profluens_vaapi::ffi;
+use profluens_vaapi::va::{Display, config_attribute};
 use std::path::PathBuf;
 
 /// VAConfigAttribDecProcessing, va.h.

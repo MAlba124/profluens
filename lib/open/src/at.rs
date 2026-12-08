@@ -4,13 +4,13 @@
 use std::mem::take;
 use std::sync::Arc;
 
-use pf_avi::{AviIndex, Idx1At, Idx1Body};
-use pf_bare::{BareHead, BareKind, RawTags};
-use pf_mkv::CuesAt;
-use pf_mkv::walk::{self, MetaOwned};
-use pf_mp4::chapters::{ChapterTrack, TextAt};
-use pf_mp4::frag::{Tail, TailAt};
+use profluens_avi::{AviIndex, Idx1At, Idx1Body};
+use profluens_bare::{BareHead, BareKind, RawTags};
 use profluens_core::fetch::{Fetch, Need, Step};
+use profluens_mkv::CuesAt;
+use profluens_mkv::walk::{self, MetaOwned};
+use profluens_mp4::chapters::{ChapterTrack, TextAt};
+use profluens_mp4::frag::{Tail, TailAt};
 
 use crate::parts::{Chapters, Index, Meta};
 use crate::plus::{self, Key};
@@ -44,7 +44,7 @@ enum Stage {
     Chapters(Box<TextAt>),
     AviHead(AviHeadAt),
     Idx1(Idx1At),
-    Bare(Box<pf_bare::OpenAt>),
+    Bare(Box<profluens_bare::OpenAt>),
     /// A first key unit past the `pre` bytes of it held, or the bytes a Matroska walk wants, for
     /// [`crate::TrackDesc::hdr10plus`].
     Key {
@@ -61,7 +61,7 @@ struct MkvPart {
     /// Where the SeekHead puts the Cues, when they are wanted.
     cues_at: Option<u64>,
     /// The head parsed, the Cues joining it once read.
-    parsed: pf_mkv::Parsed,
+    parsed: profluens_mkv::Parsed,
     /// The Tags, the Attachments and the Chapters by the head, its SeekHead or the head walk
     /// past a cut.
     passed: mkv::Passed,
@@ -97,7 +97,7 @@ pub struct OpenAt {
     mkv: MkvPart,
     ogg: Option<ogg::Scan>,
     /// Where an AVI's `movi` lies, for the reads behind its head.
-    movi: Option<pf_avi::MoviLocation>,
+    movi: Option<profluens_avi::MoviLocation>,
     /// A transport stream's packets as the window and the tail are read.
     ts: Option<Box<ts::Scan>>,
     /// The first key units still to read, the last first.
@@ -375,7 +375,7 @@ impl OpenAt {
                     Kind::Dts => BareKind::Dts,
                     _ => BareKind::Adts,
                 };
-                let m = pf_bare::OpenAt::with_head(self.len, bk, take(&mut self.window))
+                let m = profluens_bare::OpenAt::with_head(self.len, bk, take(&mut self.window))
                     .with_pictures(self.want.meta);
                 self.stage = Stage::Bare(Box::new(m));
                 Ok(None)
@@ -421,7 +421,7 @@ impl OpenAt {
         first_cluster: u64,
         walked: mkv::Passed,
     ) -> Result<Option<Need>, OpenError> {
-        let mut parsed = pf_mkv::Parsed { first_cluster, ..mkv::parse(&head)? };
+        let mut parsed = profluens_mkv::Parsed { first_cluster, ..mkv::parse(&head)? };
         if let Some(ix) = parsed.index.as_mut() {
             ix.tags = ix.tags.or(walked.tags);
             ix.attachments = ix.attachments.or(walked.attachments);
@@ -479,7 +479,11 @@ impl OpenAt {
         }
     }
 
-    fn mkv_cued(&mut self, cues: pf_mkv::Cues, at: Option<u64>) -> Result<Option<Need>, OpenError> {
+    fn mkv_cued(
+        &mut self,
+        cues: profluens_mkv::Cues,
+        at: Option<u64>,
+    ) -> Result<Option<Need>, OpenError> {
         (self.mkv.parsed.cues, self.mkv.parsed.cued_at) = (Arc::new(cues), at);
         self.mkv_meta()
     }
@@ -510,10 +514,12 @@ impl OpenAt {
             if !meta.tags.is_empty() {
                 for (track, &uid) in self.desc.tracks.iter_mut().zip(&self.mkv.uids) {
                     if track.bitrate == 0 && uid != 0 {
-                        track.bitrate = pf_mkv::tags::bitrate_of(&meta.tags, uid).unwrap_or(0);
+                        track.bitrate =
+                            profluens_mkv::tags::bitrate_of(&meta.tags, uid).unwrap_or(0);
                     }
                     if track.duration_ns == 0 && uid != 0 {
-                        track.duration_ns = pf_mkv::tags::duration_of(&meta.tags, uid).unwrap_or(0);
+                        track.duration_ns =
+                            profluens_mkv::tags::duration_of(&meta.tags, uid).unwrap_or(0);
                     }
                 }
             }
@@ -538,15 +544,15 @@ impl OpenAt {
             return Err(OpenError::TooLarge);
         }
         self.head = head;
-        if pf_mp4::frag::length_stated(&self.head) == Some(false) {
-            let sidx_at = pf_mp4::frag::sidx_chain(&self.head);
+        if profluens_mp4::frag::length_stated(&self.head) == Some(false) {
+            let sidx_at = profluens_mp4::frag::sidx_chain(&self.head);
             // the fragments are the index's, the length alone needs the last one
             let tail = TailAt::new(self.len, sidx_at);
             let tail = if self.want.index {
                 tail
             } else {
-                tail.with_sidx_tracks(pf_mp4::frag::sidx_tracks(&self.head))
-                    .with_movie_tracks(pf_mp4::frag::movie_tracks(&self.head))
+                tail.with_sidx_tracks(profluens_mp4::frag::sidx_tracks(&self.head))
+                    .with_movie_tracks(profluens_mp4::frag::movie_tracks(&self.head))
                     .length_only()
             };
             self.stage = Stage::Mp4Tail(Box::new(tail));
@@ -576,8 +582,8 @@ impl OpenAt {
         // read in file order
         self.keys.sort_unstable_by_key(|k| std::cmp::Reverse(k.at));
         if (self.want.meta || self.want.chapters)
-            && let pf_mp4::MoovExtent::InPrefix { offset, len } =
-                pf_mp4::locate_moov(&head, head.len() as u64)
+            && let profluens_mp4::MoovExtent::InPrefix { offset, len } =
+                profluens_mp4::locate_moov(&head, head.len() as u64)
         {
             let moov_span = offset..offset + len;
             if self.want.meta {
@@ -585,7 +591,7 @@ impl OpenAt {
             } else {
                 self.chapters = Chapters::Moov(moov_span.clone());
             }
-            let track = head.get(moov_span).and_then(pf_mp4::chapters::chapter_track);
+            let track = head.get(moov_span).and_then(profluens_mp4::chapters::chapter_track);
             if let Some(track) = track.filter(|track| !track.samples.is_empty()) {
                 self.stage = Stage::Chapters(Box::new(TextAt::new(track)));
                 return Ok(None);
@@ -658,7 +664,7 @@ impl OpenAt {
             return Ok(self.grow(to as usize));
         }
         if self.len > have {
-            let at = self.len.saturating_sub(pf_ogg::OGG_TAIL_LEN as u64).max(have);
+            let at = self.len.saturating_sub(profluens_ogg::OGG_TAIL_LEN as u64).max(have);
             return Ok(self.read_tail(at));
         }
         self.ogg_done()
@@ -668,7 +674,7 @@ impl OpenAt {
         let scan = self.ogg.take().ok_or(OpenError::NoStreams)?;
         let tail = match self.tail.is_empty() {
             true => {
-                let n = self.window.len().min(pf_ogg::OGG_TAIL_LEN);
+                let n = self.window.len().min(profluens_ogg::OGG_TAIL_LEN);
                 &self.window[self.window.len() - n..]
             }
             false => &self.tail[..],
@@ -688,7 +694,7 @@ impl OpenAt {
 
     /// The window grown to the head the FLV demuxer starts from.
     fn flv_more(&mut self) -> Result<Option<Need>, OpenError> {
-        let to = self.len.min(pf_flv::HEAD as u64) as usize;
+        let to = self.len.min(profluens_flv::HEAD as u64) as usize;
         match self.window.len() < to {
             true => Ok(self.grow(to)),
             false => self.flv_done(),
@@ -696,7 +702,7 @@ impl OpenAt {
     }
 
     fn flv_done(&mut self) -> Result<Option<Need>, OpenError> {
-        self.window.truncate(pf_flv::HEAD);
+        self.window.truncate(profluens_flv::HEAD);
         self.duration = flv::describe(&self.window, &mut self.desc)?;
         self.head = Arc::from(take(&mut self.window));
         self.done()
@@ -739,14 +745,16 @@ impl OpenAt {
     fn ps_tail(&mut self) -> Result<Option<Need>, OpenError> {
         let have = self.window.len() as u64;
         match self.len > have {
-            true => Ok(self.read_tail(self.len.saturating_sub(pf_ps::TAIL_LEN as u64).max(have))),
+            true => {
+                Ok(self.read_tail(self.len.saturating_sub(profluens_ps::TAIL_LEN as u64).max(have)))
+            }
             false => self.ps_done(),
         }
     }
 
     fn ps_done(&mut self) -> Result<Option<Need>, OpenError> {
         let tail = match self.tail.is_empty() {
-            true => &self.window[self.window.len().saturating_sub(pf_ps::TAIL_LEN)..],
+            true => &self.window[self.window.len().saturating_sub(profluens_ps::TAIL_LEN)..],
             false => &self.tail[..],
         };
         self.duration = ps::describe(&self.window, tail, &mut self.desc)?;

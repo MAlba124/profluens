@@ -88,7 +88,7 @@ pub fn factory() -> ReactorFactory {
 }
 
 pub fn pipeline() -> Pipeline {
-    pf_memory::name::install();
+    profluens_memory::name::install();
     let mut p = Pipeline::new();
     p.set_reactor_factory(factory());
     p

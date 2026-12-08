@@ -3,8 +3,8 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mkv::MatroskaReader;
-use pf_mkv::ebml::{self, id};
+use profluens_mkv::MatroskaReader;
+use profluens_mkv::ebml::{self, id};
 
 fn valid_head() -> Vec<u8> {
     let mut out = Vec::new();

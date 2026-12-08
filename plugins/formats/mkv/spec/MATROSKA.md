@@ -1,4 +1,4 @@
-# EBML + Matroska (MKV) — spec summary for `pf-mkv`
+# EBML + Matroska (MKV) — spec summary for `profluens-mkv`
 
 Interpretation notes and the normative element layout for the hand-written Matroska
 **muxer**, per the plugin conventions (spec: First-party codecs — "the RFC/spec gets
@@ -136,7 +136,7 @@ would overflow (and, for a track-0 keyframe, opportunistically). With the defaul
 
 ## Tags and Attachments — the read-only metadata trees  {#tags}
 
-Parsed by `tags.rs` for the scanner (`pf-tags`); the muxer emits neither. Sources: RFC 9559
+Parsed by `tags.rs` for the scanner (`profluens-tags`); the muxer emits neither. Sources: RFC 9559
 §5.1.7 (Attachments) and §5.1.8 (Tags), plus the [MatroskaTags] name registry the RFC defers to
 for what the names *mean*.
 

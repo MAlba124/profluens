@@ -6,10 +6,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pf_avi::AviDemux;
-use pf_avi::riff::{self, MoviWalker, Stream, StreamKind};
 use profluens_audio::layout::negotiated_layout;
 use profluens_audio::{AudioFormat, SampleFormat, negotiated_audio_format};
+use profluens_avi::AviDemux;
+use profluens_avi::riff::{self, MoviWalker, Stream, StreamKind};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -129,7 +129,7 @@ fn demux(path: &PathBuf) -> (Stream, Got) {
     let file = std::fs::read(path).expect("the fixture");
     let (header, _) = riff::probe_header(&file).expect("probe");
     let audio = header.streams.iter().find(|s| s.kind == StreamKind::Audio).expect("audio");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1 << 20, 32);
     let src = p.add(FileSrc::new(path));
     let demux = p.add(AviDemux::new(file.clone()));
@@ -190,7 +190,7 @@ fn an_extensible_s24_five_one_stream_is_raw_s24_with_its_speakers() {
     let ext = a.extensible().expect("ffmpeg writes WAVE_FORMAT_EXTENSIBLE past 16 bits");
     assert_eq!((ext.tag, ext.valid_bits, ext.channel_mask), (Some(1), 24, 0x3F));
     assert_eq!((a.format_tag, a.bits_per_sample, a.valid_bits()), (1, 24, 24));
-    assert_eq!(pf_avi::family_for(&a), "audio/raw");
+    assert_eq!(profluens_avi::family_for(&a), "audio/raw");
     assert_pcm(&path, &a, &got, AudioFormat::new(48_000, 6, SampleFormat::S24));
     assert_eq!(got.layout, Some(0x3F), "FL FR FC LFE BL BR");
 }

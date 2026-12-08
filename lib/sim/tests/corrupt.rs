@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::process::Command;
 
-use pf_sim::corrupt::{
+use profluens_sim::corrupt::{
     Case, Chunking, Corpus, Input, Site, Tracking, Violation, check_heap, corpus_gate_quiet, gate,
     heap_bounded, heap_during, heap_growth, heap_mark, iterations, mutate, sweep_gate,
 };
@@ -82,7 +82,7 @@ fn fed_by_all_gates() -> Vec<Vec<u8>> {
         Ok(())
     };
     let base = base();
-    let make = |prng: &mut pf_sim::prng::Prng| {
+    let make = |prng: &mut profluens_sim::prng::Prng| {
         let (data, ops) = mutate(prng, &base, &SITES);
         Case { base: "ramp", ops, data, chunking: Chunking::pick(prng, 64), knob: prng.next_u64() }
     };

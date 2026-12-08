@@ -6,11 +6,11 @@
 
 use std::time::Instant;
 
-use pf_libav::LibavH264Dec as H264Dec;
-use pf_libav::LibavH265Dec as H265Dec;
-use pf_vaapi::{VaapiH264Dec, VaapiH265Dec};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_libav::LibavH264Dec as H264Dec;
+use profluens_libav::LibavH265Dec as H265Dec;
+use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec};
 
 const SLOT: usize = 4 * 1024 * 1024;
 const PLAY: Timestamp = Timestamp::from_secs(4);

@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pf_avi::AviDemux;
-use pf_avi::riff::{self, MoviWalker, StreamKind};
+use profluens_avi::AviDemux;
+use profluens_avi::riff::{self, MoviWalker, StreamKind};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -94,7 +94,7 @@ impl Element for CaptureSink {
 }
 
 fn run_demux() -> Vec<Arc<Mutex<Capture>>> {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1024 * 1024, 32);
     let header = header_prefix(TINY);
     let src = p.add(FileSrc::new(TINY));
@@ -118,7 +118,7 @@ fn after_a_seek_the_chunks_are_stamped_on_from_the_seeks_time() {
     use profluens_core::time::Timestamp;
     use std::time::{Duration, Instant};
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1024 * 1024, 32);
     let src = p.add(FileSrc::new(TINY));
     let demux = p.add(AviDemux::new(header_prefix(TINY)));
@@ -167,7 +167,7 @@ fn the_vol_goes_ahead_of_the_video_at_each_start() {
     let header = header_prefix(TINY);
     let movi = riff::probe_header(&header).unwrap().1.unwrap();
     let first = riff::first_chunk_of(&header[movi.movi_data_start as usize..], 0).unwrap();
-    let vol = pf_avi::vol_prefix(first).unwrap();
+    let vol = profluens_avi::vol_prefix(first).unwrap();
     assert!(vol.starts_with(&[0, 0, 1, 0xB0]) && vol.len() < first.len(), "{vol:x?}");
     let caps = run_demux();
     let v = caps[0].lock().unwrap();
@@ -184,7 +184,7 @@ fn the_vol_goes_ahead_of_the_video_at_each_start() {
 
 #[test]
 fn preroll_discovers_video_and_audio_pads() {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let header = header_prefix(TINY);
     let src = p.add(FileSrc::new(TINY));
     let demux = p.add(AviDemux::new(header));
@@ -244,7 +244,8 @@ fn seek_index_from_idx1_has_video_keyframes() {
     let file_len = std::fs::metadata(TINY).unwrap().len();
     let (idx1_off, idx1_size) = find_idx1(TINY, file_len).expect("tiny.avi has an idx1");
     let payload = read_at(TINY, idx1_off + 8, idx1_size as usize);
-    let si = pf_avi::build_seek_index(&header, &payload, file_len).expect("build seek index");
+    let si =
+        profluens_avi::build_seek_index(&header, &payload, file_len).expect("build seek index");
     assert!(!si.entries.is_empty(), "at least one video keyframe indexed");
     assert_eq!(si.entries[0].time_ns, 0, "first keyframe at time 0");
     assert_eq!(si.file_len, Some(file_len));
@@ -419,7 +420,7 @@ fn byte_sliced_ac3_chunks_come_out_as_frames_stamped_by_their_bytes() {
     std::fs::write(&path, &file).expect("write");
     let path = path.to_string_lossy().into_owned();
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1024 * 1024, 32);
     let src = p.add(FileSrc::new(&path));
     let demux = p.add(AviDemux::new(file.clone()));
@@ -498,7 +499,7 @@ impl Element for DigestSink {
 }
 
 fn digests(path: &str, header: Vec<u8>, slots: u32, pace: Duration) -> Vec<Digest> {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(256 << 10, slots);
     let src = p.add(FileSrc::new(path));
     let demux = p.add(AviDemux::new(header));
@@ -596,7 +597,7 @@ fn stamps(name: &str, data: &[u8]) -> Vec<Vec<i64>> {
     let path = std::env::temp_dir().join(format!("pf-avi-{name}-{}.avi", std::process::id()));
     std::fs::write(&path, data).expect("write");
     let path = path.to_string_lossy().into_owned();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1 << 20, 16);
     let src = p.add(FileSrc::new(&path));
     let demux = p.add(AviDemux::new(data[..data.len().min(4096)].to_vec()));

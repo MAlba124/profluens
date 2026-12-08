@@ -11,13 +11,13 @@ mod chain;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use pf_hdr::color::{Matrix, Primaries, Range, StreamColor, TransferFn};
 use profluens_core::element::Element;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_hdr::color::{Matrix, Primaries, Range, StreamColor, TransferFn};
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc, h264enc, h265enc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc, h264enc, h265enc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -100,8 +100,8 @@ fn first_unit(
 }
 
 fn device(test: &str, decode: &str, encode: &str) -> bool {
-    let ok =
-        pf_vaapi::probe().is_some_and(|c| c.decodes_profile(decode) && c.supports_encode(encode));
+    let ok = profluens_vaapi::probe()
+        .is_some_and(|c| c.decodes_profile(decode) && c.supports_encode(encode));
     if !ok {
         eprintln!("skip {test}: no VA-API {decode} decode and {encode} encode");
     }

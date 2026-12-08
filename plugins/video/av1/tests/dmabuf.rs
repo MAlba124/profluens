@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use pf_av1::Av1Dec;
+use profluens_av1::Av1Dec;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::format::{Value, ValueDesc};
@@ -83,7 +83,7 @@ struct Frame {
 }
 
 fn read(fd: i32, len: usize) -> Vec<u8> {
-    let size = len.next_multiple_of(pf_memory::udmabuf::align());
+    let size = len.next_multiple_of(profluens_memory::udmabuf::align());
     // SAFETY: the frame's dup of its slot, mapped read-only and unmapped before returning.
     let view =
         unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
@@ -111,7 +111,7 @@ fn drain(rx: &mut FrameRx, outs: Vec<Buffer>, frames: &mut Vec<Frame>) {
 }
 
 fn dmabuf(threads: i64, units: &[Vec<u8>]) -> Option<Vec<Frame>> {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => {
             eprintln!("skip: {e}");
@@ -122,7 +122,7 @@ fn dmabuf(threads: i64, units: &[Vec<u8>]) -> Option<Vec<Frame>> {
     let ch = GpuFrameChannel::new();
     let formats = [linear(DRM_FORMAT_NV12), linear(DRM_FORMAT_P010)];
     let dec = Av1Dec::new().with_dmabuf(Arc::clone(&ch), &formats);
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let config =
         PoolConfig { align: page, allocator: dev.allocator(), ..PoolConfig::heap(page, 8) };
     let mut h = Harness::with_pool_config(dec, config);

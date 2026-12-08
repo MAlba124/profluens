@@ -3,7 +3,7 @@
 use crate::bits::BitReader;
 use crate::fixed::FixedList;
 use crate::prefixed::{self, Framing};
-use pf_hdr::h26x::start_code;
+use profluens_hdr::h26x::start_code;
 
 // NAL unit types (Table 7-1). The header is 2 bytes.
 pub const NAL_TRAIL_N: u8 = 0;
@@ -288,7 +288,7 @@ pub struct Sps {
     pub range_ext: u32,
     /// A format range extensions profile (A.3.5), decoded as VA's Main 12.
     pub rext: bool,
-    pub colour: pf_hdr::color::StreamColor,
+    pub colour: profluens_hdr::color::StreamColor,
     /// The VUI's sample aspect ratio, 0 to 0 where it states none.
     pub sar: (u16, u16),
 }

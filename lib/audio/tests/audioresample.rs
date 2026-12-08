@@ -139,7 +139,7 @@ fn new_infers_input_and_resamples_sine_44100_to_48000() {
     }
 
     let outp = temp_path("sine_out");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(raw_src::RawAudioSrc::new(pcm));
     let res = p.add(AudioResample::new(target)); // input inferred from caps
     let sink = p.add(FileSink::new(&outp));

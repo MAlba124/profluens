@@ -345,7 +345,7 @@ fn a_group_on_a_reactor_of_files_sleeps_through_a_timer() {
     let (data_tx, _data) = channel();
     let mut p = Pipeline::new();
     p.set_reactor_factory(Arc::new(|| {
-        Ok(Box::new(pf_reactor::OsReactor::files(super::WANT, 32)?) as Box<dyn Reactor>)
+        Ok(Box::new(profluens_reactor::OsReactor::files(super::WANT, 32)?) as Box<dyn Reactor>)
     }));
     let src = p.add(Napper { said: said_tx, armed: Instant::now() });
     let sink = p.add(Drain(data_tx));

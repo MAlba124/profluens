@@ -3,10 +3,10 @@
 mod common;
 
 use common::*;
-use pf_bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
+use profluens_bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
 
-use pf_open::parts::{Index, Meta};
-use pf_open::{Caps, Kind, OpenError, TrackKind, Want};
+use profluens_open::parts::{Index, Meta};
+use profluens_open::{Caps, Kind, OpenError, TrackKind, Want};
 
 /// A fixture, the family, width and rate of each track, and the milliseconds it lasts.
 type Expect = (&'static str, &'static [(&'static str, u32, u32)], u64);
@@ -158,7 +158,10 @@ fn program_stream_fixtures_open() {
 fn a_program_stream_of_subpictures_alone_is_no_media() {
     let sub = vobsub_file(600);
     assert!(sub.len() > 1 << 20, "past the head");
-    assert_eq!(pf_open::probe::probe(&sub[..pf_open::probe::PREFIX_LEN]), Ok(Kind::Ps));
+    assert_eq!(
+        profluens_open::probe::probe(&sub[..profluens_open::probe::PREFIX_LEN]),
+        Ok(Kind::Ps)
+    );
     for b in [&sub[..], &sub[..20 * 2048]] {
         let (o, _) = open_with(b, Want::ALL, Caps::default());
         assert_eq!(o.err(), Some(OpenError::NoStreams), "{}", b.len());

@@ -1,5 +1,5 @@
 //! Microbench of the per-row paths and a whole ideal run, plain `Instant` timing.
-//! `cargo bench -p pf-sim --bench sweep`
+//! `cargo bench -p profluens-sim --bench sweep`
 
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods)]
@@ -7,12 +7,12 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pf_sim::action::{self, ActionList, GenParams};
-use pf_sim::ideal;
-use pf_sim::media::{MediaSpec, Pacing, StreamKind, StreamSpec};
-use pf_sim::record::{Recording, Row, RowKind};
-use pf_sim::sweep::{self, Expect};
-use pf_sim::time::{MS, Rational, SEC};
+use profluens_sim::action::{self, ActionList, GenParams};
+use profluens_sim::ideal;
+use profluens_sim::media::{MediaSpec, Pacing, StreamKind, StreamSpec};
+use profluens_sim::record::{Recording, Row, RowKind};
+use profluens_sim::sweep::{self, Expect};
+use profluens_sim::time::{MS, Rational, SEC};
 
 #[path = "../tests/alloc_count.rs"]
 mod alloc_count;
@@ -22,9 +22,9 @@ static GLOBAL: alloc_count::Counting = alloc_count::Counting;
 
 const TRIALS: usize = 15;
 
-const SEEKS: [u32; pf_sim::action::ActionKind::KINDS] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const SEEKS: [u32; profluens_sim::action::ActionKind::KINDS] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-fn params(duration: u64, weights: [u32; pf_sim::action::ActionKind::KINDS]) -> GenParams {
+fn params(duration: u64, weights: [u32; profluens_sim::action::ActionKind::KINDS]) -> GenParams {
     GenParams {
         count: 10,
         duration,
@@ -158,7 +158,7 @@ fn bench_runs() {
 
 fn main() {
     println!(
-        "pf-sim core, median of {TRIALS} trials, zero allocations asserted in every measured loop"
+        "profluens-sim core, median of {TRIALS} trials, zero allocations asserted in every measured loop"
     );
     println!("row size {} bytes", std::mem::size_of::<Row>());
     bench_rows(1_000);

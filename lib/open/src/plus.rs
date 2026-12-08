@@ -1,11 +1,11 @@
 //! Whether a video track's first key unit carries an HDR10+ (ST 2094-40) T.35 message, in an
 //! H.264 or H.265 SEI, an AV1 metadata OBU or a Matroska BlockAdditional.
 
-use pf_hdr::color::{Primaries, TransferFn};
-use pf_hdr::h26x::{Codec, Scan, scan_annexb, scan_nals};
-use pf_hdr::side::{FrameMeta, SIDE_CAP, Writer};
-use pf_hdr::t35::{T35Kind, classify};
-use pf_nal::prefixed;
+use profluens_hdr::color::{Primaries, TransferFn};
+use profluens_hdr::h26x::{Codec, Scan, scan_annexb, scan_nals};
+use profluens_hdr::side::{FrameMeta, SIDE_CAP, Writer};
+use profluens_hdr::t35::{T35Kind, classify};
+use profluens_nal::prefixed;
 
 use crate::{TrackDesc, TrackKind};
 
@@ -51,7 +51,7 @@ pub(crate) fn in_unit(family: &str, nal_length: u8, unit: &[u8]) -> bool {
         "av1" => {
             let mut side = [0u8; SIDE_CAP];
             let mut scan = Scan::new(Writer::new(&mut side));
-            pf_hdr::av1::scan(unit, &mut scan);
+            profluens_hdr::av1::scan(unit, &mut scan);
             return has_plus(scan.side.bytes());
         }
         _ => return false,
@@ -106,7 +106,7 @@ pub(crate) mod tests {
             true => vec![39 << 1, 0x01],
             false => vec![0x06],
         };
-        pf_nal::bits::push_ebsp(&rbsp, &mut nal);
+        profluens_nal::bits::push_ebsp(&rbsp, &mut nal);
         nal
     }
 

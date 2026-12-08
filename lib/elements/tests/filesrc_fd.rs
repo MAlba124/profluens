@@ -21,7 +21,7 @@ fn pattern(len: u32, salt: u32) -> Vec<u8> {
 }
 
 fn copy_through(src: FileSrc, out: &Path) -> Vec<u8> {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(src);
     let sink = p.add(FileSink::new(out));
     p.link(src.src(FileSrc::OUT), sink.sink(FileSink::IN)).expect("link");
@@ -78,7 +78,7 @@ fn a_path_replaced_by_a_symlink_still_reads_what_was_opened() {
 fn an_open_directory_fails_the_run() {
     let dir = temp_dir("dir");
     let file = File::open(&dir).expect("open the directory");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::from_file(file, &dir));
     let sink = p.add(FileSink::new(dir.join("out.bin")));
     p.link(src.src(FileSrc::OUT), sink.sink(FileSink::IN)).expect("link");

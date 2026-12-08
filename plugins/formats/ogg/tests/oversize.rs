@@ -5,7 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_ogg::{OggDemux, OggWriter, parse_opus_tags};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::clock::{Clock, MockClock};
@@ -24,6 +23,7 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::sched::Outcome;
 use profluens_core::scratch::Arena;
 use profluens_core::time::Timestamp;
+use profluens_ogg::{OggDemux, OggWriter, parse_opus_tags};
 
 /// 16 slots of 4 KiB, a sized budget of 64 KiB.
 const SLOT: usize = 4096;

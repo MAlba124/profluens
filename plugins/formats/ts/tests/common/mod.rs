@@ -2,7 +2,7 @@
 
 #![allow(dead_code, clippy::disallowed_methods)] // test support, each binary uses part of it
 
-use pf_mpegts::{
+use profluens_mpegts::{
     Anomaly, AnomalyKind, Config, Demux, Event, PacketSize, Program, Stats, StreamInfo, crc32,
     framed_len,
 };

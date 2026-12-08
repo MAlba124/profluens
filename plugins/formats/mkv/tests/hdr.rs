@@ -6,11 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_hdr::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
-use pf_hdr::dovi::DoviConfig;
-use pf_hdr::side::FrameMeta;
-use pf_mkv::ebml::{self, id};
-use pf_mkv::{MatroskaReader, MatroskaWriter, MkvDemux, TrackConfig};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -21,6 +16,11 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_elements::io::FileSrc;
+use profluens_hdr::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
+use profluens_hdr::dovi::DoviConfig;
+use profluens_hdr::side::FrameMeta;
+use profluens_mkv::ebml::{self, id};
+use profluens_mkv::{MatroskaReader, MatroskaWriter, MkvDemux, TrackConfig};
 
 fn element(out: &mut Vec<u8>, element_id: &[u8], body: &[u8]) {
     ebml::write_binary(out, element_id, body);
@@ -42,7 +42,7 @@ fn block(track: u8, rel: i16, flags: u8, frame: &[u8]) -> Vec<u8> {
 
 fn hdr10plus(maxscl: u32) -> Vec<u8> {
     let mut m = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    m.extend(pf_hdr::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
+    m.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
     m
 }
 
@@ -201,7 +201,7 @@ fn demux(name: &str, bytes: &[u8], pull: bool) -> Got {
     std::fs::create_dir_all(&dir).expect("a tmp dir");
     let path = dir.join(name);
     std::fs::write(&path, bytes).expect("write the fixture");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = FileSrc::new(path.to_str().expect("utf-8"));
     let src = p.add(if pull { src } else { src.push_only() });
     let demux = p.add(MkvDemux::new(header(bytes)));
@@ -264,7 +264,7 @@ fn an_ffmpeg_hdr10_file_states_what_its_colour_element_holds() {
 #[test]
 fn the_writer_writes_the_siting_and_the_mapping_back() {
     let mut tc = TrackConfig::vp8(1, 64, 64);
-    let colour = pf_mkv::ColourConfig {
+    let colour = profluens_mkv::ColourConfig {
         matrix: 9,
         range: 1,
         chroma_siting: (1, 2),
@@ -285,7 +285,7 @@ fn the_writer_writes_the_siting_and_the_mapping_back() {
     assert_eq!(&out[at + 3..at + 7], b"dvvC");
     let mut tc = TrackConfig::vp8(1, 64, 64);
     tc.video.as_mut().unwrap().colour =
-        Some(pf_mkv::ColourConfig { dovi: Some(dovi()), ..Default::default() });
+        Some(profluens_mkv::ColourConfig { dovi: Some(dovi()), ..Default::default() });
     let mut w = MatroskaWriter::new(vec![tc]);
     let mut out = Vec::new();
     w.write_header(&mut out).unwrap();

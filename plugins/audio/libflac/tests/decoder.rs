@@ -3,7 +3,7 @@
 
 mod support;
 
-use pf_libflac::{DecodeError, FlacDecoder, FlacEncoder, SampleFormat, StreamDecoder};
+use profluens_libflac::{DecodeError, FlacDecoder, FlacEncoder, SampleFormat, StreamDecoder};
 
 const BLOCK: usize = 512;
 
@@ -179,11 +179,11 @@ fn stream_info_agrees_with_the_decoder() {
     let mut frames = Vec::new();
     enc.encode_interleaved(&pcm, &mut frames).unwrap();
     let body = enc.finish(&mut frames);
-    let at = pf_libflac::streaminfo_offset();
+    let at = profluens_libflac::streaminfo_offset();
     flac[at..at + body.len()].copy_from_slice(&body);
     flac.extend_from_slice(&frames);
 
-    let info = pf_tags::flacmeta::stream_info(&flac).expect("STREAMINFO");
+    let info = profluens_tags::flacmeta::stream_info(&flac).expect("STREAMINFO");
     let decoded = FlacDecoder::decode(&flac).expect("decodes");
     assert_eq!(info.sample_rate, decoded.info.sample_rate);
     assert_eq!(u32::from(info.channels), decoded.info.channels);
@@ -285,9 +285,9 @@ fn an_id3v2_tag_ahead_of_the_marker_moves_the_frames_by_its_length() {
         let mut d = StreamDecoder::new();
         d.push(&tagged);
         let _ = d.pull_into(&mut Vec::new());
-        let start = pf_tags::flacmeta::audio_start(&bytes).expect("a header") + tag.len();
+        let start = profluens_tags::flacmeta::audio_start(&bytes).expect("a header") + tag.len();
         assert_eq!(d.audio_start(), Some(start as u64));
-        assert_eq!(pf_tags::flacmeta::audio_start(&tagged), Some(start));
+        assert_eq!(profluens_tags::flacmeta::audio_start(&tagged), Some(start));
         assert_eq!(
             FlacDecoder::decode(&tagged).expect("decodes").samples,
             FlacDecoder::decode(&bytes).unwrap().samples

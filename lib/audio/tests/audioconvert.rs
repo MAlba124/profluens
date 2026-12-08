@@ -15,7 +15,7 @@ fn run_convert(input_pcm: &[u8], in_fmt: AudioFormat, target: SampleFormat, tag:
     let outp = temp_path(&format!("{tag}_out"));
     std::fs::write(&inp, input_pcm).unwrap();
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&inp));
     let conv = p.add(AudioConvert::with_input(in_fmt, target));
     let sink = p.add(FileSink::new(&outp));
@@ -229,7 +229,7 @@ fn new_infers_input_format_from_negotiated_caps() {
 
     let outp = temp_path("infer_out");
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(raw_src::RawAudioSrc::new(pcm.clone()));
     let conv = p.add(AudioConvert::new(SampleFormat::S32));
     let sink = p.add(FileSink::new(&outp));

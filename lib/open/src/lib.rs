@@ -25,9 +25,9 @@ use std::sync::Arc;
 
 pub use at::OpenAt;
 pub use batch::{BatchError, OpenBatch, Reads};
-use pf_hdr::color::{HdrStatic, StreamColor};
 pub use probe::Kind;
 use probe::{AviHeadError, MkvHeadError, Mp4HeadError};
+use profluens_hdr::color::{HdrStatic, StreamColor};
 
 /// What an open reads past the tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +35,14 @@ pub struct Want {
     /// The Matroska Cues, the AVI idx1 and the MP4 sample tables, for demuxers that then read
     /// or fold none.
     pub index: bool,
-    /// The tags, pictures and chapters, for `pf_tags::of` and `pf_tags::item::chapters`.
+    /// The tags, pictures and chapters, for `profluens_tags::of` and
+    /// `profluens_tags::item::chapters`.
     pub meta: bool,
     /// Chapters alone when [`Want::meta`] is false. Matroska reads Chapters (and Tags when
     /// Chapters exist, for UID-targeted chapter titles) without Attachments, MP4 reads any
     /// QuickTime chapter track and retains the `moov` span, and Ogg/FLAC keep Vorbis comments
-    /// for `pf_tags::chapters`. Ordinary tags and cover art stay out of the open's [`Meta`].
+    /// for `profluens_tags::chapters`. Ordinary tags and cover art stay out of the open's
+    /// [`Meta`].
     pub chapters: bool,
     /// The first key unit of each video track, for [`TrackDesc::hdr10plus`]. Tracks that
     /// explicitly declare non-PQ transfer or non-BT.2020 primaries are skipped without reading
@@ -291,25 +293,27 @@ pub struct Skipped {
 pub struct Index(pub(crate) parts::Index);
 
 impl Index {
-    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Index {
         &self.0
     }
 }
 
-/// The tag bytes an open read, for `pf_tags::item`.
+/// The tag bytes an open read, for `profluens_tags::item`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Meta(pub(crate) parts::Meta);
 
 impl Meta {
-    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Meta {
         &self.0
     }
 
-    /// Outside semver, for pf-tags, which pins pf-open exactly.
+    /// Outside semver, for profluens-tags, which pins profluens-open exactly.
     #[doc(hidden)]
     pub fn into_parts(self) -> parts::Meta {
         self.0
@@ -317,12 +321,13 @@ impl Meta {
 }
 
 /// Chapter-only bytes read when [`Want::chapters`] is set without [`Want::meta`], for
-/// `pf_tags::item::chapters`.
+/// `profluens_tags::item::chapters`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chapters(pub(crate) parts::Chapters);
 
 impl Chapters {
-    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Chapters {
         &self.0
@@ -348,7 +353,7 @@ pub struct Opened {
     pub(crate) chapters: Chapters,
     /// An MP4's QuickTime chapter track with its samples read, when [`Want::meta`] or
     /// [`Want::chapters`] asks for it, else empty.
-    pub(crate) chapter_track: pf_mp4::chapters::ChapterTrack,
+    pub(crate) chapter_track: profluens_mp4::chapters::ChapterTrack,
     pub skipped: Vec<Skipped>,
 }
 
@@ -380,43 +385,46 @@ impl Opened {
         shed
     }
 
-    /// Whether the open read the region tags would be in, for `pf_tags::item` to read. The region
-    /// may hold no tag. True under [`Want::meta`] for every Matroska and bare file, an MP4 whose
-    /// `moov` is in the head and an Ogg file with a Vorbis comment. False when [`Want::meta`] was
-    /// not asked, for AVI, FLV, TS and PS files, once the meta was taken and once
+    /// Whether the open read the region tags would be in, for `profluens_tags::item` to read. The
+    /// region may hold no tag. True under [`Want::meta`] for every Matroska and bare file, an MP4
+    /// whose `moov` is in the head and an Ogg file with a Vorbis comment. False when [`Want::meta`]
+    /// was not asked, for AVI, FLV, TS and PS files, once the meta was taken and once
     /// [`Opened::shed_head`] let go of the `moov`.
     pub fn has_meta(&self) -> bool {
         !matches!(self.meta.0, parts::Meta::None)
     }
 
-    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// exactly.
     #[doc(hidden)]
     pub fn index(&self) -> &Index {
         &self.index
     }
 
-    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// exactly.
     #[doc(hidden)]
     pub fn meta(&self) -> &Meta {
         &self.meta
     }
 
-    /// The meta moved out, none left behind. Outside semver, for pf-tags, which pins pf-open
-    /// exactly.
+    /// The meta moved out, none left behind. Outside semver, for profluens-tags, which pins
+    /// profluens-open exactly.
     #[doc(hidden)]
     pub fn take_meta(&mut self) -> Meta {
         std::mem::take(&mut self.meta)
     }
 
-    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// exactly.
     #[doc(hidden)]
     pub fn chapters(&self) -> &Chapters {
         &self.chapters
     }
 
-    /// Outside semver, for pf-tags, which pins pf-open exactly.
+    /// Outside semver, for profluens-tags, which pins profluens-open exactly.
     #[doc(hidden)]
-    pub fn chapter_track(&self) -> &pf_mp4::chapters::ChapterTrack {
+    pub fn chapter_track(&self) -> &profluens_mp4::chapters::ChapterTrack {
         &self.chapter_track
     }
 
@@ -451,7 +459,7 @@ impl Opened {
     pub fn cue_before(&self, track: u64, t_ns: u64) -> Option<u64> {
         let parts::Index::Mkv(p) = &self.index.0 else { return None };
         // a track's latest cue at or before the time, the lowest Cluster of those at one time
-        let last = |v: pf_mkv::TrackView<'_>| {
+        let last = |v: profluens_mkv::TrackView<'_>| {
             let time = v.times()[v.floor(t_ns)?];
             let from = v.times().partition_point(|&t| t < time);
             let same = v.times()[from..].iter().take_while(|&&t| t == time).count();
@@ -502,7 +510,7 @@ impl Brand {
 pub enum OpenError {
     /// No supported container or codec leads the file.
     Unknown(probe::ProbeError),
-    /// A container pf-open does not open.
+    /// A container profluens-open does not open.
     Unsupported(Kind),
     /// No track in the head, or a program stream with neither audio nor video.
     NoStreams,
@@ -520,11 +528,11 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    pub(crate) fn mp4(cause: pf_mp4::Mp4Error) -> OpenError {
+    pub(crate) fn mp4(cause: profluens_mp4::Mp4Error) -> OpenError {
         OpenError::Mp4(ContainerError(Container::Mp4(cause)))
     }
 
-    pub(crate) fn bare(cause: pf_bare::BareError) -> OpenError {
+    pub(crate) fn bare(cause: profluens_bare::BareError) -> OpenError {
         OpenError::Bare(ContainerError(Container::Bare(cause)))
     }
 }
@@ -562,8 +570,8 @@ pub struct ContainerError(Container);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Container {
-    Mp4(pf_mp4::Mp4Error),
-    Bare(pf_bare::BareError),
+    Mp4(profluens_mp4::Mp4Error),
+    Bare(profluens_bare::BareError),
 }
 
 impl ContainerError {
@@ -680,8 +688,8 @@ pub(crate) fn ratio(a: u64, b: u64) -> (u32, u32) {
 #[allow(clippy::disallowed_methods, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use pf_hdr::color::{ContentLight, Mastering};
     use profluens_core::fetch::drive_slice;
+    use profluens_hdr::color::{ContentLight, Mastering};
 
     /// The VPS, SPS and PPS of a 10 bit PQ BT.2020 HEVC stream whose VUI states its colour.
     const PQ_SETS: [u8; 86] = [
@@ -751,7 +759,7 @@ mod tests {
         assert_eq!((t.width, t.height, t.depth), (128, 128, 10));
         let mut vp9 = TrackDesc::new(2, TrackKind::Video, "vp9");
         vp9.head = d.put(&PQ_SETS);
-        vp9.colour.matrix = pf_hdr::color::Matrix::from_h273(1);
+        vp9.colour.matrix = profluens_hdr::color::Matrix::from_h273(1);
         d.push(vp9);
         assert_eq!(codes(&d.tracks[1].colour), [1, 2, 2, 0]);
         assert_eq!(d.tracks[1].depth, 0);
@@ -777,7 +785,7 @@ mod tests {
         rbsp.push(0x80);
         let mut head = PQ_SETS.to_vec();
         head.extend_from_slice(&[0, 0, 0, 1, 0x4E, 0x01]);
-        pf_nal::bits::push_ebsp(&rbsp, &mut head);
+        profluens_nal::bits::push_ebsp(&rbsp, &mut head);
         // the luminance's zeros take emulation prevention bytes
         assert!(head.len() > PQ_SETS.len() + 6 + rbsp.len());
         let mut d = Desc::default();
@@ -800,7 +808,7 @@ mod tests {
     /// An H.264 High 4:2:2 SPS states its chroma, an AV1 config record its subsampling.
     #[test]
     fn the_chroma_is_what_the_sps_or_the_av1_record_states() {
-        let mut w = pf_nal::bits::BitWriter::new();
+        let mut w = profluens_nal::bits::BitWriter::new();
         w.u(122, 8);
         w.u(0, 8);
         w.u(40, 8);
@@ -822,7 +830,7 @@ mod tests {
         }
         w.rbsp_trailing_bits();
         let mut head = vec![0, 0, 0, 1, 0x67];
-        pf_nal::bits::push_ebsp(w.as_bytes(), &mut head);
+        profluens_nal::bits::push_ebsp(w.as_bytes(), &mut head);
         let mut d = Desc::default();
         let mut t = TrackDesc::new(1, TrackKind::Video, "h264/annexb");
         t.head = d.put(&head);
@@ -853,7 +861,7 @@ mod tests {
     /// An H.264 High 10 SPS states 10 bits over the 8 a Matroska avcC is read as.
     #[test]
     fn the_depth_is_what_the_sps_states_over_the_containers() {
-        let mut w = pf_nal::bits::BitWriter::new();
+        let mut w = profluens_nal::bits::BitWriter::new();
         w.u(110, 8);
         w.u(0, 8);
         w.u(30, 8);
@@ -875,7 +883,7 @@ mod tests {
         }
         w.rbsp_trailing_bits();
         let mut head = vec![0, 0, 0, 1, 0x67];
-        pf_nal::bits::push_ebsp(w.as_bytes(), &mut head);
+        profluens_nal::bits::push_ebsp(w.as_bytes(), &mut head);
         let mut d = Desc::default();
         let mut t = TrackDesc::new(1, TrackKind::Video, "h264/annexb");
         t.head = d.put(&head);
@@ -1003,10 +1011,10 @@ mod tests {
 
     #[test]
     fn an_mp4_error_states_its_own_text_and_the_cause_as_source() {
-        let e = OpenError::mp4(pf_mp4::Mp4Error::Missing("stsz"));
+        let e = OpenError::mp4(profluens_mp4::Mp4Error::Missing("stsz"));
         let cause = std::error::Error::source(&e).unwrap();
         assert_eq!(e.to_string(), "the MP4 boxes or sample tables are refused");
         assert_eq!(cause.to_string(), "mp4demux: required box/table missing, stsz");
-        assert!(cause.downcast_ref::<pf_mp4::Mp4Error>().is_some());
+        assert!(cause.downcast_ref::<profluens_mp4::Mp4Error>().is_some());
     }
 }

@@ -10,14 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use pf_ogg::seek::{Bisect, Landing, Step};
-use pf_ogg::{
-    GRANULE_NONE, GranuleClock, Mapping, OGG_TAIL_FIRST, OGG_TAIL_LEN, OggDemux, Packet,
-    PageHeader, demux_all, flac_frame_samples, granule_clock, opus_packet_samples,
-    speex_packet_samples,
-};
-use pf_sim::driver::reactor::{Faults, World};
-use pf_sim::time::MS;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};
@@ -36,6 +28,14 @@ use profluens_core::pull::Ask;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
+use profluens_ogg::seek::{Bisect, Landing, Step};
+use profluens_ogg::{
+    GRANULE_NONE, GranuleClock, Mapping, OGG_TAIL_FIRST, OGG_TAIL_LEN, OggDemux, Packet,
+    PageHeader, demux_all, flac_frame_samples, granule_clock, opus_packet_samples,
+    speex_packet_samples,
+};
+use profluens_sim::driver::reactor::{Faults, World};
+use profluens_sim::time::MS;
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &BYTES }];
@@ -397,7 +397,7 @@ fn demux(path: &Path, opts: Opts) -> Out {
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut p = match opts.stepped {
         Some(_) => Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared)),
-        None => pf_reactor::pipeline(),
+        None => profluens_reactor::pipeline(),
     };
     if let Some(seed) = opts.stepped {
         let mut world = World::new(Faults { latency: (0, 3 * MS), split: true, ..Faults::NONE });
@@ -1062,7 +1062,8 @@ fn speex_and_theora_files_are_timed_from_their_last_granule() {
         let Some(path) = corpus(name) else { continue };
         let data = std::fs::read(&path).unwrap();
         let first = demux_all(&data).swap_remove(0);
-        let duration = pf_ogg::stream_duration_ns(&first.data, &tail_of(&data), first.serial);
+        let duration =
+            profluens_ogg::stream_duration_ns(&first.data, &tail_of(&data), first.serial);
         assert_eq!(duration, Some(ns), "{name}");
         let pulled = demux(&path, PULL).index.and_then(|i| i.duration.nanos());
         assert_eq!(pulled, Some(ns), "{name}: published");

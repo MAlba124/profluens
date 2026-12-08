@@ -22,7 +22,7 @@ fn fifo(tag: &str) -> std::path::PathBuf {
 #[test]
 fn a_pipe_with_no_writer_is_stopped_and_does_not_hang() {
     let (pipe, out) = (fifo("idle"), temp("idle_out"));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&pipe));
     let sink = p.add(FileSink::new(&out));
     p.link(src.src(FileSrc::OUT), sink.sink(FileSink::IN)).expect("link");
@@ -60,7 +60,7 @@ fn a_writer_that_comes_late_is_read_whole_and_its_leaving_ends_the_run() {
             }
         })
     };
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&pipe));
     let sink = p.add(FileSink::new(&out));
     p.link(src.src(FileSrc::OUT), sink.sink(FileSink::IN)).expect("link");

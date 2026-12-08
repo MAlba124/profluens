@@ -1,4 +1,4 @@
-//! Draining a muxer's scatter output downstream, shared with `pf-mp4`'s `mp4mux`.
+//! Draining a muxer's scatter output downstream, shared with `profluens-mp4`'s `mp4mux`.
 
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::ctx::Ctx;

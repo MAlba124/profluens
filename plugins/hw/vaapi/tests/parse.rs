@@ -3,7 +3,9 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_vaapi::h264parse::{self, BitReader, PocState, SliceType, parse_pps, parse_sps, split_nals};
+use profluens_vaapi::h264parse::{
+    self, BitReader, PocState, SliceType, parse_pps, parse_sps, split_nals,
+};
 
 struct BitWriter {
     bytes: Vec<u8>,
@@ -300,7 +302,7 @@ fn h264_unit_of_nal_ref_idc_zero_slices_is_non_reference() {
 
 #[test]
 fn h265_unit_of_n_types_is_non_reference_only_in_the_top_sub_layer() {
-    use pf_vaapi::h265parse;
+    use profluens_vaapi::h265parse;
     let nal = |kind: u8, tid: u8| vec![kind << 1, tid + 1, 0x80];
     let non_reference = |nals: &[Vec<u8>], top: u8| {
         let borrowed: Vec<&[u8]> = nals.iter().map(Vec::as_slice).collect();

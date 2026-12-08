@@ -174,7 +174,7 @@ pub fn parse_psm(b: &[u8], psm: &mut Psm) -> Result<(), PsmError> {
         let skip = usize::from(u16::from_be_bytes([*l0, *l1])).min(rest.len());
         rows = &rest[skip..];
     }
-    match pf_mpegts::crc32(b) {
+    match profluens_mpegts::crc32(b) {
         0 => Ok(()),
         _ => Err(PsmError::Crc),
     }
@@ -312,7 +312,7 @@ mod tests {
         b.extend_from_slice(&map);
         let len = (b.len() - 6 + 4) as u16;
         b[4..6].copy_from_slice(&len.to_be_bytes());
-        let crc = pf_mpegts::crc32(&b) ^ u32::from(!crc_ok);
+        let crc = profluens_mpegts::crc32(&b) ^ u32::from(!crc_ok);
         b.extend_from_slice(&crc.to_be_bytes());
         b
     }

@@ -7,9 +7,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use pf_mp4::Mp4Demux;
-use pf_mp4::reader::PACE_BOUND_NS;
-use pf_mp4::writer::{self, Entry, Table, TrackMoov};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::clock::{Clock, MockClock};
@@ -26,6 +23,9 @@ use profluens_core::pipeline::{Pipeline, SeekMode};
 use profluens_core::pull::Ask;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
+use profluens_mp4::Mp4Demux;
+use profluens_mp4::reader::PACE_BOUND_NS;
+use profluens_mp4::writer::{self, Entry, Table, TrackMoov};
 
 const FPS: i64 = 25;
 const FRAME_TICKS: i64 = 90_000 / FPS;
@@ -153,9 +153,9 @@ const MKV_CLUSTER: [u8; 4] = [0x1F, 0x43, 0xB6, 0x75];
 
 /// [`movie`] interleaved as Matroska, a second of pictures then a second of audio frames.
 fn mkv_movie(seconds: i64) -> Vec<u8> {
-    let video = pf_mkv::TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 128, 96);
-    let audio = pf_mkv::TrackConfig::audio(2, "A_AAC", vec![0x11, 0x90], RATE as f64, 2, 0);
-    let mut writer = pf_mkv::MatroskaWriter::new(vec![video, audio]);
+    let video = profluens_mkv::TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 128, 96);
+    let audio = profluens_mkv::TrackConfig::audio(2, "A_AAC", vec![0x11, 0x90], RATE as f64, 2, 0);
+    let mut writer = profluens_mkv::MatroskaWriter::new(vec![video, audio]);
     writer.enable_cues();
     let mut file = Vec::new();
     writer.write_header(&mut file).unwrap();
@@ -455,7 +455,7 @@ fn play_on(
     let src = pipeline.add(Src { data: Arc::clone(file), asks: pulls, at: 0 });
     let demux = match file.windows(4).position(|word| word == MKV_CLUSTER) {
         Some(cluster) if file.starts_with(&MKV_MAGIC) => {
-            pipeline.add(pf_mkv::MkvDemux::new(file[..cluster].to_vec()))
+            pipeline.add(profluens_mkv::MkvDemux::new(file[..cluster].to_vec()))
         }
         _ => pipeline.add(Mp4Demux::new(file.to_vec())),
     };
@@ -487,14 +487,15 @@ fn play_on(
             }
         }
         Shape::Remux => {
-            let mux = pipeline.add(pf_mp4::Mp4Mux::tracks(pf_mp4::Mode::Progressive, added.len()));
+            let mux = pipeline
+                .add(profluens_mp4::Mp4Mux::tracks(profluens_mp4::Mode::Progressive, added.len()));
             for (index, pad) in added.iter().enumerate() {
-                let to = mux.sink(pf_mp4::Mp4Mux::INS[index]);
+                let to = mux.sink(profluens_mp4::Mp4Mux::INS[index]);
                 pipeline.link(pad.element.src(pad.pad), to).expect("pad -> mux");
             }
             let sink = pipeline.add(Collect(Arc::clone(&written)));
             pipeline
-                .link(mux.src(pf_mp4::Mp4Mux::OUT), sink.sink(SinkPad(0)))
+                .link(mux.src(profluens_mp4::Mp4Mux::OUT), sink.sink(SinkPad(0)))
                 .expect("mux -> sink");
         }
     }
@@ -557,7 +558,7 @@ fn jumps(asks: &[(u64, u32)]) -> usize {
 /// The most a reader of `file` in its order holds of one track before the other catches up,
 /// in ms.
 fn spread_ms(file: &[u8]) -> u64 {
-    let reader = pf_mp4::Mp4Reader::new(file).expect("the remux resolves");
+    let reader = profluens_mp4::Mp4Reader::new(file).expect("the remux resolves");
     let scales: Vec<u64> = reader.tracks().iter().map(|track| u64::from(track.timescale)).collect();
     let mut last = vec![0u64; scales.len()];
     let mut most = 0;
@@ -633,7 +634,7 @@ fn an_interleaved_file_is_asked_as_before() {
 
 /// The bytes of every sample of `file`.
 fn sample_bytes(file: &[u8]) -> u64 {
-    let reader = pf_mp4::Mp4Reader::new(file).expect("resolves");
+    let reader = profluens_mp4::Mp4Reader::new(file).expect("resolves");
     reader.samples().map(|sample| u64::from(sample.size())).sum()
 }
 
@@ -705,7 +706,7 @@ fn a_far_apart_file_remuxes_interleaved() {
 
 /// Each track of what a muxer wrote, its samples' stamps and bytes.
 fn remuxed(written: &[u8]) -> Vec<Vec<(i64, Vec<u8>)>> {
-    let reader = pf_mp4::Mp4Reader::new(written).expect("the remux resolves");
+    let reader = profluens_mp4::Mp4Reader::new(written).expect("the remux resolves");
     let mut tracks = vec![Vec::new(); reader.tracks().len()];
     for sample in reader.samples() {
         let from = sample.offset() as usize;
@@ -773,7 +774,7 @@ fn a_paced_walk_keeps_the_tracks_within_its_bound() {
     const SECONDS: i64 = 120;
     let file = movie_with(SECONDS, Layout::Apart, true, (1, 0));
     for paced in [true, false] {
-        let mut reader = pf_mp4::Mp4Reader::new(&file).expect("resolves");
+        let mut reader = profluens_mp4::Mp4Reader::new(&file).expect("resolves");
         reader.pace(paced);
         let scales: Vec<u64> =
             reader.tracks().iter().map(|track| u64::from(track.timescale)).collect();

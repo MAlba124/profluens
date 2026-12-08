@@ -20,9 +20,9 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Enc, ffi, h264parse, h265parse, va};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Enc, ffi, h264parse, h265parse, va};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -85,7 +85,7 @@ fn encode<E: Element + 'static>(enc: E, frames: &[Vec<u8>]) -> Vec<(Timestamp, V
 
 /// References a P picture takes on the entrypoint the encoder opens, as it picks them.
 fn driver_refs(profile: ffi::VAProfile, lp: bool, gpb_capable: bool) -> u32 {
-    let caps = pf_vaapi::probe().expect("a device");
+    let caps = profluens_vaapi::probe().expect("a device");
     let d = va::Display::open(&caps.device).expect("display");
     let ep = if lp { ffi::VAEntrypointEncSliceLP } else { ffi::VAEntrypointEncSlice };
     let attr = |a| va::config_attribute(&d, profile, ep, a).ok().flatten();
@@ -226,7 +226,7 @@ fn check(codec: Codec, name: &str, refs: u32, input: &[Vec<u8>], stream: &[(Time
 
 #[test]
 fn several_references_decode_alike_in_software_and_hardware() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         return eprintln!("skip: no VA-API device");
     };
     if !caps.supports("h264/annexb") {

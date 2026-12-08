@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use pf_ogg::{OggReader, demux_all, mux_packets};
+use profluens_ogg::{OggReader, demux_all, mux_packets};
 
 struct Rng(u64);
 impl Rng {

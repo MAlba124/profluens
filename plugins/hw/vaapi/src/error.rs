@@ -48,7 +48,7 @@ pub enum VaapiErrorKind {
     Interlaced,
     NoFreeSurface,
     /// the decode process refused the picture, a reference missing most often
-    Dpb(pf_bitstream::DpbError),
+    Dpb(profluens_bitstream::DpbError),
     Submit(VaError),
     Readback(VaError),
     NotNv12 {

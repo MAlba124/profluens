@@ -1,6 +1,6 @@
 //! Steady-state allocation audit of an MP4 to MKV passthrough remux, split into construct,
 //! preroll and stream phases. `PF_ALLOC_PROFILE=1` samples a backtrace per allocation.
-//! cargo run --release -p pf-mp4 --example remux_alloc_check -- input.mp4
+//! cargo run --release -p profluens-mp4 --example remux_alloc_check -- input.mp4
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // one-shot measurement harness
 
@@ -11,8 +11,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pf_mp4::{Mp4Demux, Mp4Reader, Track};
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_mp4::{Mp4Demux, Mp4Reader, Track};
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -224,20 +224,21 @@ fn main() {
     let pool = probe.tables().remux_pool(&tracks);
     drop(probe);
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&input));
     let demux = p.add(Mp4Demux::passthrough(head));
     p.link(src.src(FileSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let t1 = ALLOCS.load(Ordering::Relaxed);
 
     let added = p.preroll().expect("preroll");
-    let mux = p.add(pf_mkv::MkvMux::multi(npicked));
+    let mux = p.add(profluens_mkv::MkvMux::multi(npicked));
     let sink = p.add(FileSink::new(&output));
     for (i, (pad_name, _)) in picked.iter().enumerate() {
         let ap = added.srcs.iter().find(|ap| &ap.name == pad_name).expect("picked pad at preroll");
-        p.link(ap.element.src(ap.pad), mux.sink(pf_mkv::MkvMuxN::INS[i])).expect("demux -> mux");
+        p.link(ap.element.src(ap.pad), mux.sink(profluens_mkv::MkvMuxN::INS[i]))
+            .expect("demux -> mux");
     }
-    p.link(mux.src(pf_mkv::MkvMuxN::OUT), sink.sink(FileSink::IN)).expect("mux -> sink");
+    p.link(mux.src(profluens_mkv::MkvMuxN::OUT), sink.sink(FileSink::IN)).expect("mux -> sink");
     p.set_element_pool_bytes(demux, 64 << 10, 512, pool.bytes);
     p.set_element_reserve(demux, pool.largest as usize, pool.held);
     let tap = p.tap_handle();

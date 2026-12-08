@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use crate::vp9::{ColorConfig, ColorSpace, FrameType, MAX_SEGMENTS, Vp9FrameHeader};
 
-use pf_hdr::color::{self as colour, COLOR_OFFER_FIELDS, Matrix, Range};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -22,6 +21,7 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
+use profluens_hdr::color::{self as colour, COLOR_OFFER_FIELDS, Matrix, Range};
 use profluens_video::decoder::{COLOR_FIELDS, Color, color_fields};
 
 use crate::decproc::{self, Twins};
@@ -39,9 +39,9 @@ use crate::va::{
     Surfaces, VaError,
 };
 use crate::vpp::Target;
-pub use pf_bitstream::vp9::StreamState;
-use pf_bitstream::vp9::{self as bs, NUM_SLOTS};
-use pf_bitstream::{DpbError, Event as DpbEvent, Events, Slot};
+pub use profluens_bitstream::vp9::StreamState;
+use profluens_bitstream::vp9::{self as bs, NUM_SLOTS};
+use profluens_bitstream::{DpbError, Event as DpbEvent, Events, Slot};
 
 const FAMILY: &str = "video/raw";
 const F_WIDTH: &str = "width";
@@ -1391,7 +1391,7 @@ impl Element for VaapiVp9Dec {
 mod tests {
     use super::*;
     use crate::bitwriter::BitWriter;
-    use pf_bitstream::vp9::{SEG_LVL_ALT_Q, ac_q, dc_q};
+    use profluens_bitstream::vp9::{SEG_LVL_ALT_Q, ac_q, dc_q};
 
     fn signed(w: &mut BitWriter, v: i32, n: u32) {
         w.u(v.unsigned_abs(), n);

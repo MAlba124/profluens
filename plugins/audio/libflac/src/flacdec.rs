@@ -18,7 +18,7 @@ use profluens_core::log::Level;
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
 
-use pf_tags::flacmeta;
+use profluens_tags::flacmeta;
 
 use crate::decoder::StreamDecoder;
 use crate::error::FlacError;

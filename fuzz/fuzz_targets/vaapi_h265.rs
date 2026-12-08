@@ -1,4 +1,4 @@
-//! The pf-vaapi H.265 parser, no display. Input is a knob byte then the bytes. `knob & 3` picks
+//! The profluens-vaapi H.265 parser, no display. Input is a knob byte then the bytes. `knob & 3` picks
 //! the mode, 0 and 1 an Annex B stream, 2 the tile, scan and log helpers, 3 an SPS, a PPS and a
 //! slice NAL each behind a `u16` LE length. Parsed values must stay in the spec's ranges, and a
 //! slice header must not depend on the bytes past it.
@@ -8,10 +8,10 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_hdr::color::HdrStatic;
-use pf_vaapi::colour;
-use pf_vaapi::h264parse::BitReader;
-use pf_vaapi::h265parse::{
+use profluens_hdr::color::HdrStatic;
+use profluens_vaapi::colour;
+use profluens_vaapi::h264parse::BitReader;
+use profluens_vaapi::h265parse::{
     self as p, Nal, PocState, Pps, ScalingLists, ShortTermRps, SliceHeader, Sps, ceil_log2,
     diag_scan, is_idr, is_irap, non_reference, parse_pps, parse_slice_header, parse_sps,
     split_nals, split_nals_into, tile_sizes_minus1, to_raster,

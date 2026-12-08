@@ -20,7 +20,7 @@ use profluens_elements::flow::{Queue, Tee};
 use profluens_video::format::PixelFormat;
 use profluens_video::geometry::frame_size;
 
-use pf_text::SubtitleOverlay;
+use profluens_text::SubtitleOverlay;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -314,7 +314,7 @@ impl Element for NullSink {
     }
 }
 
-static TEXT_OFFERS: [OfferDesc; 1] = [OfferDesc::any(pf_text::CUE_IR_FAMILY)];
+static TEXT_OFFERS: [OfferDesc; 1] = [OfferDesc::any(profluens_text::CUE_IR_FAMILY)];
 static TEXT_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &TEXT_OFFERS }];
 static TEXT_DESC: ElementDesc = ElementDesc {
     name: "textsrc",
@@ -345,14 +345,14 @@ impl Element for TextSrc {
     }
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         self.sent = false;
-        ctx.announce_format(Self::OUT, pf_text::CUE_IR_FAMILY, &[]);
+        ctx.announce_format(Self::OUT, profluens_text::CUE_IR_FAMILY, &[]);
         Ok(())
     }
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
         if self.sent || !self.emit {
             return Ok(Flow::Eos);
         }
-        let mut b = pf_subparse::ir::CueBuilder::new();
+        let mut b = profluens_subparse::ir::CueBuilder::new();
         b.plain_text("A caption that stays on screen");
         let Some(mut buf) = ctx.try_alloc() else {
             return Ok(Flow::Ok);

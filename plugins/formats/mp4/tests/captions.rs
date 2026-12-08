@@ -3,8 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mp4::reader::MAX_CAPTIONS;
-use pf_mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -22,6 +20,8 @@ use profluens_core::pipeline::{Pipeline, SeekMode};
 use profluens_core::pull::Ask;
 use profluens_core::sched::Stepped;
 use profluens_core::time::Timestamp;
+use profluens_mp4::reader::MAX_CAPTIONS;
+use profluens_mp4::{Mp4Demux, Mp4Reader};
 
 const MS: u64 = 1_000_000;
 

@@ -3,7 +3,7 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_libflac::{FlacDecoder, FlacEncoder, SampleFormat};
+use profluens_libflac::{FlacDecoder, FlacEncoder, SampleFormat};
 
 struct Rng(u64);
 impl Rng {
@@ -115,7 +115,8 @@ fn round_trip(planar: &[Vec<i64>], fmt: SampleFormat, rate: u32) -> (Vec<i64>, u
     let mut frames = Vec::new();
     enc.encode_interleaved(&interleaved, &mut frames).expect("encode");
     let body = enc.finish(&mut frames);
-    header[pf_libflac::streaminfo_offset()..pf_libflac::streaminfo_offset() + body.len()]
+    header[profluens_libflac::streaminfo_offset()
+        ..profluens_libflac::streaminfo_offset() + body.len()]
         .copy_from_slice(&body);
 
     let mut stream = header;
@@ -194,7 +195,8 @@ fn empty_stream_is_valid() {
     let mut frames = Vec::new();
     enc.encode_interleaved(&[], &mut frames).unwrap();
     let body = enc.finish(&mut frames);
-    header[pf_libflac::streaminfo_offset()..pf_libflac::streaminfo_offset() + body.len()]
+    header[profluens_libflac::streaminfo_offset()
+        ..profluens_libflac::streaminfo_offset() + body.len()]
         .copy_from_slice(&body);
     assert!(frames.is_empty());
     let dec = FlacDecoder::decode(&header).unwrap();

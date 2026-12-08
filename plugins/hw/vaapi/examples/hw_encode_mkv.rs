@@ -6,9 +6,9 @@
 
 use std::path::PathBuf;
 
-use pf_mkv::MkvMuxN;
 use profluens_core::time::Rational;
 use profluens_elements::io::FileSink;
+use profluens_mkv::MkvMuxN;
 use profluens_video::{PixelFormat, VideoFormat, VideoTestSrc};
 
 fn main() {
@@ -27,7 +27,7 @@ fn main() {
     let width: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(640);
     let height: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(360);
 
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("no VA-API device available");
         std::process::exit(1);
     };
@@ -47,12 +47,12 @@ fn main() {
 
     let fmt = VideoFormat::new(width, height, pixfmt, Rational { num: 30, den: 1 });
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let frame = profluens_video::geometry::frame_size(pixfmt, width, height);
     p.set_pool(frame.max(1024 * 1024), 16);
     let src = p.add(VideoTestSrc::new(fmt, 7, frames));
     // The mkv writer holds a whole GOP until the next keyframe, so the encoder pool must be deeper.
-    use pf_vaapi::{VaapiH264Enc, VaapiH265Enc, VaapiVp8Enc};
+    use profluens_vaapi::{VaapiH264Enc, VaapiH265Enc, VaapiVp8Enc};
     let (enc, enc_in, enc_out) = match codec.as_str() {
         "h264" => (p.add(VaapiH264Enc::new().with_gop(30)), VaapiH264Enc::IN, VaapiH264Enc::OUT),
         "h265" => (p.add(VaapiH265Enc::new().with_gop(30)), VaapiH265Enc::IN, VaapiH265Enc::OUT),

@@ -5,9 +5,9 @@
 
 use std::process::Command;
 
-use pf_opus::EncoderConfig;
-use pf_opus::libopus::{LibopusDecoder, LibopusEncoder};
 use profluens_audio::quality::{PerceptualAnalyzer, best_offset, rms_normalize};
+use profluens_opus::EncoderConfig;
+use profluens_opus::libopus::{LibopusDecoder, LibopusEncoder};
 
 const RATE: usize = 48_000;
 

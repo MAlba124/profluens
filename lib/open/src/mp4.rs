@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use pf_mkv::Reframer;
-use pf_mp4::frag::{self, Tail};
-use pf_mp4::{Limits, Tables, Track, TrackKind as Mp4Kind};
+use profluens_mkv::Reframer;
+use profluens_mp4::frag::{self, Tail};
+use profluens_mp4::{Limits, Tables, Track, TrackKind as Mp4Kind};
 
 use crate::parts::Index;
 use crate::plus::{KEY_READ, Key};
@@ -117,7 +117,9 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
         out.rate = e.sample_rate;
         out.depth = match kind {
             TrackKind::Video => match family {
-                "h265/annexb" | "av1" => pf_nal::config::config_depth(family, &e.config_record),
+                "h265/annexb" | "av1" => {
+                    profluens_nal::config::config_depth(family, &e.config_record)
+                }
                 _ => 0,
             },
             _ => e.bit_depth.min(255) as u8,

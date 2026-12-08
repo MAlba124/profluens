@@ -16,8 +16,8 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Enc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Enc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -61,7 +61,9 @@ fn encode(hevc: bool, ahead: Option<(u32, u32)>) -> Vec<(Timestamp, Vec<u8>)> {
 
 fn check(test: &str, hevc: bool) {
     let family = if hevc { "h265/annexb" } else { "h264/annexb" };
-    if !pf_vaapi::probe().is_some_and(|c| c.supports("h264/annexb") && c.supports_encode(family)) {
+    if !profluens_vaapi::probe()
+        .is_some_and(|c| c.supports("h264/annexb") && c.supports_encode(family))
+    {
         eprintln!("skip {test}: no VA-API H.264 decode and the encoder");
         return;
     }

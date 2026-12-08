@@ -428,7 +428,7 @@ fn avi_head(path: &str) -> Result<Vec<u8>, HeadError> {
     avi_head_from(&read_prefix(path, AVI_HEAD_MAX)?)
 }
 
-/// `window` through its `movi` four-CC, so `pf-avi` finds where the chunks start.
+/// `window` through its `movi` four-CC, so `profluens-avi` finds where the chunks start.
 pub fn avi_head_from(window: &[u8]) -> Result<Vec<u8>, HeadError> {
     let at = window.windows(4).position(|w| w == b"movi").ok_or(HeadError::NoMovi)?;
     Ok(window[..at + 4].to_vec())

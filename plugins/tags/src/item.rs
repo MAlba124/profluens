@@ -23,7 +23,8 @@ pub const MAX_PICTURES: usize = 8;
 pub const MAX_PICTURE: usize = 16 << 20;
 /// A stated MIME type is cut to this.
 pub const MAX_MIME: usize = 64;
-/// A Matroska Tags element past this is left out, the cap to read [`pf_mkv::walk::Meta`] with.
+/// A Matroska Tags element past this is left out, the cap to read [`profluens_mkv::walk::Meta`]
+/// with.
 pub const MAX_MKV_TAGS: u64 = 4 << 20;
 /// ID3v2 APIC picture type of the front cover, what a folder image is taken as.
 pub const FRONT_COVER: u8 = 3;
@@ -35,7 +36,7 @@ const FIRST: [&str; 8] =
     ["TITLE", "ARTIST", "ALBUM", "ALBUMARTIST", "TRACKNUMBER", "DISCNUMBER", "DATE", "GENRE"];
 
 /// The track statistics mkvmerge writes per track (its `_STATISTICS_TAGS` list), numbers no tv
-/// shows, pf-mkv passes a track's tags on as the file's.
+/// shows, profluens-mkv passes a track's tags on as the file's.
 const STATISTICS: [&str; 4] = ["BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -289,8 +290,8 @@ fn picture_block_into(c: &mut Collect, block: &[u8]) {
     }
 }
 
-/// The tags of FLAC VORBIS_COMMENT and PICTURE block bodies, as pf-bare's RawTags spans them.
-/// A comment that is no UTF-8 is kept, each invalid run as U+FFFD.
+/// The tags of FLAC VORBIS_COMMENT and PICTURE block bodies, as profluens-bare's RawTags spans
+/// them. A comment that is no UTF-8 is kept, each invalid run as U+FFFD.
 pub fn flac<'b>(
     comments: impl IntoIterator<Item = &'b [u8]>,
     pictures: impl IntoIterator<Item = &'b [u8]>,
@@ -305,11 +306,11 @@ pub fn flac<'b>(
 /// the ID3v2 tag holds no text, their pictures dropped.
 pub fn id3(id3v2: &[u8], ape: &[u8], v1: &[u8], scratch: &Arena) -> ItemTags {
     let mut c = Collect::default();
-    pf_mp3::id3::parse_v2(id3v2, scratch, &mut c);
+    profluens_mp3::id3::parse_v2(id3v2, scratch, &mut c);
     if c.text.is_empty() {
         c.no_pictures = true;
-        pf_mp3::id3::parse_ape(ape, &mut c);
-        pf_mp3::id3::parse_v1(v1, scratch, &mut c);
+        profluens_mp3::id3::parse_ape(ape, &mut c);
+        profluens_mp3::id3::parse_v1(v1, scratch, &mut c);
     }
     c.finish()
 }
@@ -317,7 +318,7 @@ pub fn id3(id3v2: &[u8], ape: &[u8], v1: &[u8], scratch: &Arena) -> ItemTags {
 /// The `ilst` tags of a whole `moov` box, header included.
 pub fn moov(moov: &[u8], scratch: &Arena) -> ItemTags {
     let mut c = Collect::default();
-    pf_mp4::parse_moov_tags(moov, scratch, &mut c);
+    profluens_mp4::parse_moov_tags(moov, scratch, &mut c);
     c.finish()
 }
 
@@ -325,23 +326,23 @@ pub fn moov(moov: &[u8], scratch: &Arena) -> ItemTags {
 /// comment that is no UTF-8 is kept as [`flac`] keeps it, pictures read as its blocks are.
 pub fn ogg(comment: &[u8], scratch: &Arena) -> ItemTags {
     let mut c = Collect { no_pictures: true, ..Collect::default() };
-    pf_ogg::parse_comment_body_lossy(comment, scratch, &mut c);
+    profluens_ogg::parse_comment_body_lossy(comment, scratch, &mut c);
     c.no_pictures = false;
-    pf_ogg::picture_blocks(comment, scratch).for_each(|b| picture_block_into(&mut c, b));
+    profluens_ogg::picture_blocks(comment, scratch).for_each(|b| picture_block_into(&mut c, b));
     c.finish()
 }
 
-/// The tags and image attachments of a Matroska file as its [`pf_mkv::walk::MetaAt`] read them.
-/// All or nothing, a walk that stopped on an error gives none.
-pub fn mkv(meta: pf_mkv::walk::Meta) -> ItemTags {
+/// The tags and image attachments of a Matroska file as its [`profluens_mkv::walk::MetaAt`] read
+/// them. All or nothing, a walk that stopped on an error gives none.
+pub fn mkv(meta: profluens_mkv::walk::Meta) -> ItemTags {
     mkv_titled(meta, None)
 }
 
 /// [`mkv`] with the Segment's `title` as the TITLE no tag states, whether the walk failed or not.
-fn mkv_titled(meta: pf_mkv::walk::Meta, title: Option<&str>) -> ItemTags {
+fn mkv_titled(meta: profluens_mkv::walk::Meta, title: Option<&str>) -> ItemTags {
     let mut c = Collect::default();
     if meta.error.is_none() {
-        pf_mkv::tags::parse_tags(&meta.tags, &mut MkvText(&mut c));
+        profluens_mkv::tags::parse_tags(&meta.tags, &mut MkvText(&mut c));
         c.pictures = meta
             .pictures
             .into_iter()
@@ -355,8 +356,8 @@ fn mkv_titled(meta: pf_mkv::walk::Meta, title: Option<&str>) -> ItemTags {
 }
 
 /// The Info Title of a Matroska file's head.
-fn segment_title(o: &pf_open::Opened) -> Option<&str> {
-    let pf_open::parts::Index::Mkv(p) = o.index().parts() else { return None };
+fn segment_title(o: &profluens_open::Opened) -> Option<&str> {
+    let profluens_open::parts::Index::Mkv(p) = o.index().parts() else { return None };
     let at = usize::try_from(p.index?.info?).ok()?;
     crate::mkv::info_title(o.head.get(at..)?)
 }
@@ -371,29 +372,29 @@ pub fn riff_info(body: &[u8]) -> ItemTags {
 /// The tags and pictures of a file as its open read them, none when they were not wanted. A
 /// Matroska file's pictures are copied, [`taken`] moves them, its Info Title is the TITLE no tag
 /// states.
-pub fn of(o: &pf_open::Opened) -> ItemTags {
+pub fn of(o: &profluens_open::Opened) -> ItemTags {
     match o.meta().parts() {
-        pf_open::parts::Meta::Mkv(m) => mkv_titled(m.clone(), segment_title(o)),
+        profluens_open::parts::Meta::Mkv(m) => mkv_titled(m.clone(), segment_title(o)),
         meta => read(o, meta),
     }
 }
 
 /// [`of`] with the tag bytes moved out of the open.
-pub fn taken(o: &mut pf_open::Opened) -> ItemTags {
+pub fn taken(o: &mut profluens_open::Opened) -> ItemTags {
     match o.take_meta().into_parts() {
-        pf_open::parts::Meta::Mkv(m) => mkv_titled(m, segment_title(o)),
+        profluens_open::parts::Meta::Mkv(m) => mkv_titled(m, segment_title(o)),
         meta => read(o, &meta),
     }
 }
 
 /// [`taken`] with the [`chapters`] read before the meta moves.
-pub fn taken_with_chapters(o: &mut pf_open::Opened) -> (ItemTags, ItemChapters) {
+pub fn taken_with_chapters(o: &mut profluens_open::Opened) -> (ItemTags, ItemChapters) {
     let c = chapters(o);
     (taken(o), c)
 }
 
-fn read(o: &pf_open::Opened, meta: &pf_open::parts::Meta) -> ItemTags {
-    use pf_open::parts::Meta;
+fn read(o: &profluens_open::Opened, meta: &profluens_open::parts::Meta) -> ItemTags {
+    use profluens_open::parts::Meta;
     let scratch = Arena::default();
     match meta {
         Meta::None | Meta::Mkv(_) => ItemTags::default(),

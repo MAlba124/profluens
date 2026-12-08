@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use pf_memory::smaps;
+use profluens_memory::smaps;
 
 // An app's main reading a proc file once.
 #[allow(clippy::disallowed_methods)]

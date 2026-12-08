@@ -8,7 +8,7 @@ use common::{
     AF_DISCONTINUITY, AF_RANDOM_ACCESS, Fill, Owned, Ts, anomalies, anomaly_kinds, own,
     pat_section, pattern, pes_bytes, pmt_section, pmts, run, start, units, units_of,
 };
-use pf_mpegts::{
+use profluens_mpegts::{
     AnomalyKind as K, Codec, Config, ConfigError, Demux, Encryption, Limits, TABLE_WORK_ALLOWANCE,
     TABLE_WORK_BASE, TABLE_WORK_PER_PACKET, UF_CORRUPT, UF_DISCONTINUITY, UF_ENCRYPTED,
     UF_RANDOM_ACCESS, UF_SCRAMBLED, UF_TRUNCATED, anomaly_count, anomaly_total, crc32,
@@ -1179,8 +1179,8 @@ fn identification_through_the_demultiplexer() {
             Codec::Unknown,
         ]
     );
-    assert_eq!(pf_mpegts::language_str(&streams[1]), Some("eng"));
-    assert_eq!(pf_mpegts::language_str(&streams[3]), Some("swe"));
+    assert_eq!(profluens_mpegts::language_str(&streams[1]), Some("eng"));
+    assert_eq!(profluens_mpegts::language_str(&streams[3]), Some("swe"));
     assert_eq!((streams[3].composition_page, streams[3].ancillary_page), (1, 2));
     assert_eq!(
         (streams[7].stream_type, streams[7].registration),

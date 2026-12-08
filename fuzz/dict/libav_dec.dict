@@ -1,4 +1,4 @@
-# Sync words and headers the pf-libav decoders and their framing in plugins/libav/src look for.
+# Sync words and headers the profluens-libav decoders and their framing in plugins/libav/src look for.
 start="\x00\x00\x01"
 start4="\x00\x00\x00\x01"
 h264_sps="\x67\x64\x00\x1e"

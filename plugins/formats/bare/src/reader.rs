@@ -9,8 +9,8 @@ use crate::BareError;
 use crate::flac::{self, MAX_HEADER};
 use crate::head::{BareHead, Codec, adts};
 use crate::sync;
-use pf_mp3::frame::Header as MpaHeader;
 use profluens_core::fetch::{Fetch, Need, Step};
+use profluens_mp3::frame::Header as MpaHeader;
 
 /// Read ahead at a time.
 pub(crate) const CHUNK: u64 = 128 << 10;

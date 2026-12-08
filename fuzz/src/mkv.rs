@@ -3,9 +3,9 @@
 // Head copied once per input.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mkv::MkvDemux;
-use pf_mkv::encoding::Step;
-use pf_mkv::reader::MatroskaReader;
+use profluens_mkv::MkvDemux;
+use profluens_mkv::encoding::Step;
+use profluens_mkv::reader::MatroskaReader;
 
 use crate::rig::{Bounds, Made, Target};
 
@@ -22,7 +22,7 @@ pub const TARGET: Target = Target {
 
 /// The head is everything before the first Cluster, at most 8 MiB (lib/play/src/head.rs).
 fn make(file: &[u8], _variant: u8) -> Option<Made> {
-    let cluster = file.windows(4).position(|w| w == pf_mkv::ebml::id::CLUSTER);
+    let cluster = file.windows(4).position(|w| w == profluens_mkv::ebml::id::CLUSTER);
     let end = cluster.unwrap_or(file.len()).min(8 << 20);
     let element = Box::new(MkvDemux::new(file[..end].to_vec()));
     let out_scale = expansion(&file[..end]);
@@ -50,7 +50,7 @@ fn expansion(head: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pf_mkv::ebml::{self, id};
+    use profluens_mkv::ebml::{self, id};
 
     fn el(out: &mut Vec<u8>, i: &[u8], body: &[u8]) {
         ebml::write_id(out, i);
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn strip_counts_as_expanding_and_a_capped_prefix_stays_in_bound() {
-        let cap = pf_mkv::encoding::MAX_STRIP;
+        let cap = profluens_mkv::encoding::MAX_STRIP;
         assert_eq!(expansion(&strip_laced(cap)), cap + 1);
         assert_eq!(expansion(&strip_laced(1 << 20)), 1, "a refused track passes as stored");
         // sb_18 and sb_19, pushed and pulled, and the same at the cap

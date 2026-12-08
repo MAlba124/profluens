@@ -3,8 +3,8 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_open::parts::{Chapters, Meta};
-use pf_open::{Caps, Kind, OpenAt, Opened, Want};
+use profluens_open::parts::{Chapters, Meta};
+use profluens_open::{Caps, Kind, OpenAt, Opened, Want};
 use profluens_core::fetch::{Need, drive_slice_log};
 
 /// The first read, picked by the knob's low bits.

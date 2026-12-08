@@ -2,16 +2,6 @@
 
 use std::sync::Arc;
 
-use pf_libav::{
-    LibavAudioDec, LibavFlv1Dec, LibavH264Dec, LibavH265Dec, LibavMpeg2Dec, LibavMpeg4Dec,
-    LibavTheoraDec, LibavVp6Dec, LibavVp6aDec, LibavVp6fDec, LibavVp7Dec, LibavVp8Dec, LibavVp9Dec,
-};
-use pf_libflac::{FlacDec, OggFlacDec};
-use pf_open::{Chroma, TrackKind};
-use pf_opus::OpusDec;
-#[cfg(feature = "pipewire")]
-use pf_pipewire::{OutConfig, OutShared, PipeWireSink, Renderer};
-use pf_subparse::SubParse;
 use profluens_audio::{
     AudioConvert, AudioDownmix, AudioJoin, AudioResample, EqHandle, EqParams,
     FAMILY as AUDIO_RAW_FAMILY, SampleFormat, layout::STEREO,
@@ -25,6 +15,16 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Rate;
 use profluens_core::topology::Leave;
 use profluens_elements::flow::{PlaybackBuffer, PlaybackBufferConfig, PlaybackBufferHandle};
+use profluens_libav::{
+    LibavAudioDec, LibavFlv1Dec, LibavH264Dec, LibavH265Dec, LibavMpeg2Dec, LibavMpeg4Dec,
+    LibavTheoraDec, LibavVp6Dec, LibavVp6aDec, LibavVp6fDec, LibavVp7Dec, LibavVp8Dec, LibavVp9Dec,
+};
+use profluens_libflac::{FlacDec, OggFlacDec};
+use profluens_open::{Chroma, TrackKind};
+use profluens_opus::OpusDec;
+#[cfg(feature = "pipewire")]
+use profluens_pipewire::{OutConfig, OutShared, PipeWireSink, Renderer};
+use profluens_subparse::SubParse;
 use profluens_video::FAMILY as VIDEO_RAW_FAMILY;
 use profluens_video::gpuframe::{DmabufFormat, GpuFrameChannel};
 
@@ -169,7 +169,7 @@ pub fn can_decode_video(
             return true;
         }
         #[cfg(feature = "video")]
-        if let Some(caps) = pf_vaapi::probe()
+        if let Some(caps) = profluens_vaapi::probe()
             && caps.supports(family)
         {
             return true;
@@ -272,7 +272,7 @@ fn find_annexb_nal(head: &[u8], predicate: impl Fn(&[u8]) -> bool) -> Option<&[u
 
 #[cfg(feature = "video")]
 fn vaapi_supports_profile(
-    caps: &pf_vaapi::VaCaps,
+    caps: &profluens_vaapi::VaCaps,
     family: &str,
     profile: VideoProfileHint<'_>,
 ) -> bool {
@@ -285,7 +285,7 @@ fn vaapi_supports_profile(
                 return false;
             }
             if let Some(sps_nal) = find_annexb_nal(profile.codec_head, |nal| (nal[0] & 0x1f) == 7)
-                && let Some(sps) = pf_nal::h264parse::parse_sps(sps_nal)
+                && let Some(sps) = profluens_nal::h264parse::parse_sps(sps_nal)
             {
                 if sps.chroma_format_idc != 1
                     || sps.bit_depth_luma_minus8 > 0
@@ -310,7 +310,7 @@ fn vaapi_supports_profile(
             let mut bit_depth = if profile.depth == 0 { 8 } else { profile.depth };
             if let Some(sps_nal) =
                 find_annexb_nal(profile.codec_head, |nal| ((nal[0] >> 1) & 0x3f) == 33)
-                && let Some(sps) = pf_nal::h265parse::parse_sps(sps_nal)
+                && let Some(sps) = profluens_nal::h265parse::parse_sps(sps_nal)
             {
                 if sps.chroma_format_idc != 1 {
                     return false;
@@ -372,15 +372,16 @@ pub fn build_video_decoder_with_profile(
 
     #[cfg(feature = "video")]
     if use_hardware
-        && let Some(caps) = pf_vaapi::probe()
+        && let Some(caps) = profluens_vaapi::probe()
         && vaapi_supports_profile(caps, family, profile)
     {
         if let Some(channel) = gpu_channel {
-            if let Some(decoder) = pf_vaapi::video_decoder_zerocopy_for(family, Arc::clone(channel))
+            if let Some(decoder) =
+                profluens_vaapi::video_decoder_zerocopy_for(family, Arc::clone(channel))
             {
                 return Some(decoder);
             }
-        } else if let Some(decoder) = pf_vaapi::video_decoder_for(family) {
+        } else if let Some(decoder) = profluens_vaapi::video_decoder_for(family) {
             return Some(decoder);
         }
     }
@@ -396,7 +397,7 @@ pub fn build_video_decoder_with_profile(
 fn build_software_video_decoder(family: &str) -> Option<Box<dyn Element>> {
     match family {
         #[cfg(feature = "video")]
-        "av1" => Some(Box::new(pf_av1::Av1Dec::new())),
+        "av1" => Some(Box::new(profluens_av1::Av1Dec::new())),
         "h264/annexb" => Some(Box::new(LibavH264Dec::new())),
         "h265/annexb" => Some(Box::new(LibavH265Dec::new())),
         "vp8" => Some(Box::new(LibavVp8Dec::new())),
@@ -679,7 +680,7 @@ pub fn attach_subtitle_branch(
     let mut created = Vec::with_capacity(2);
     let stamper_id = pipeline.add(stamper);
     created.push(stamper_id);
-    let parse_id = if spec.family == pf_subparse::CUE_IR_FAMILY {
+    let parse_id = if spec.family == profluens_subparse::CUE_IR_FAMILY {
         None
     } else {
         let id = pipeline.add(SubParse::new());
@@ -951,10 +952,10 @@ mod tests {
     #[cfg(feature = "video")]
     #[test]
     fn vaapi_profile_check_rejects_high10_and_422() {
-        use pf_vaapi::probe::ProfileCaps;
+        use profluens_vaapi::probe::ProfileCaps;
         use std::path::PathBuf;
 
-        let caps = pf_vaapi::VaCaps {
+        let caps = profluens_vaapi::VaCaps {
             device: PathBuf::from("/dev/dri/renderD128"),
             vendor: String::from("test"),
             version: (1, 0),
@@ -1024,36 +1025,36 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn decoder_tables_match_element_sink_offers_and_ogg_flac_demuxer() {
-        use pf_open::{Caps, OpenAt, Want};
         use pf_registry::{Elements, Raw, decoder_for, raw_of};
         use profluens_core::fetch::drive_slice;
+        use profluens_open::{Caps, OpenAt, Want};
 
         // Derive every family from the demuxers' EMITS lists instead of hardcoding them (R3-7).
         let demuxer_emits: [&[&str]; 7] = [
-            pf_avi::EMITS,
-            pf_flv::EMITS,
-            pf_mkv::EMITS,
-            pf_mp4::EMITS,
-            pf_ogg::EMITS,
-            pf_ps::EMITS,
-            pf_tsdemux::EMITS,
+            profluens_avi::EMITS,
+            profluens_flv::EMITS,
+            profluens_mkv::EMITS,
+            profluens_mp4::EMITS,
+            profluens_ogg::EMITS,
+            profluens_ps::EMITS,
+            profluens_tsdemux::EMITS,
         ];
         let decoder_sets: &[Elements] = &[
-            pf_opus::ELEMENTS,
-            pf_libflac::ELEMENTS,
+            profluens_opus::ELEMENTS,
+            profluens_libflac::ELEMENTS,
             #[cfg(feature = "video")]
-            pf_av1::ELEMENTS,
-            pf_libav::ELEMENTS,
+            profluens_av1::ELEMENTS,
+            profluens_libav::ELEMENTS,
         ];
 
         let mut emitted: Vec<&'static str> =
             demuxer_emits.into_iter().flat_map(|list| list.iter().copied()).collect();
-        // Include bare-stream audio families from pf-bare as well (R3-7).
-        emitted.extend(pf_bare::ELEMENTS[0].srcs[0].offers.iter().map(|offer| offer.family));
+        // Include bare-stream audio families from profluens-bare as well (R3-7).
+        emitted.extend(profluens_bare::ELEMENTS[0].srcs[0].offers.iter().map(|offer| offer.family));
         emitted.sort_unstable();
         emitted.dedup();
 
-        let subparse_sinks = pf_subparse::ELEMENTS[0].sinks[0].offers;
+        let subparse_sinks = profluens_subparse::ELEMENTS[0].sinks[0].offers;
         let mut checked_audio = 0usize;
         let mut checked_video = 0usize;
         let mut checked_text = 0usize;
@@ -1063,7 +1064,7 @@ mod tests {
                 assert!(can_decode_audio(family), "R3-7 regression: {family} not decodable");
                 continue;
             }
-            if family == pf_subparse::CUE_IR_FAMILY
+            if family == profluens_subparse::CUE_IR_FAMILY
                 || subparse_sinks.iter().any(|offer| offer.family == family)
             {
                 checked_text += 1;
@@ -1115,12 +1116,12 @@ mod tests {
         assert!(checked_text >= 3, "expected >=3 text families, checked {checked_text}");
 
         // Reverse direction (R3-7, C6-N7): every family claimed by can_decode_* must actually be
-        // backed by a real decoder element or pf_subparse sink offer.
+        // backed by a real decoder element or profluens_subparse sink offer.
         for &family in SUBTITLE_FAMILIES {
             assert!(
-                family == pf_subparse::CUE_IR_FAMILY
+                family == profluens_subparse::CUE_IR_FAMILY
                     || subparse_sinks.iter().any(|offer| offer.family == family),
-                "R3-7/C6-N7 regression: can_decode_subtitle claims {family}, but pf_subparse does not accept it"
+                "R3-7/C6-N7 regression: can_decode_subtitle claims {family}, but profluens_subparse does not accept it"
             );
         }
         for &family in AUDIO_CODED_FAMILIES {
@@ -1152,8 +1153,8 @@ mod tests {
             );
         }
 
-        // Synthesize a minimal Ogg FLAC BOS page and verify pf_open's emitted family is playable
-        // (R3-7).
+        // Synthesize a minimal Ogg FLAC BOS page and verify profluens_open's emitted family is
+        // playable (R3-7).
         let mut flac_bos = Vec::with_capacity(51);
         flac_bos.extend_from_slice(&[0x7F, b'F', b'L', b'A', b'C', 1, 0, 0, 0]);
         flac_bos.extend_from_slice(b"fLaC");

@@ -7,21 +7,23 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use pf_sim::action::{Action, ActionKind, Anchor};
-use pf_sim::driver::farm::{self, Failure, Report};
-use pf_sim::driver::gop::{GopDecl, How, Mapped};
-use pf_sim::driver::net::{Break, NetDecl, Slip};
-use pf_sim::driver::offers::{Fixed, MAX_IDS, MAX_OFFERS, Offer, PadOffers};
-use pf_sim::driver::oracle::{self, End};
-use pf_sim::driver::rig::{self, BuildError};
-use pf_sim::driver::run::Worker;
-use pf_sim::driver::scenario::{self, MAX_CUES, MAX_FAULTS, Scenario, Topology, TransformDecl};
-use pf_sim::driver::verdict::Kind;
-use pf_sim::media::{Fault, MediaSpec};
-use pf_sim::profile::SinkProfile;
-use pf_sim::record::{Row, RowKind, flag};
-use pf_sim::sweep::Rule;
-use pf_sim::time::{MS, NONE, SEC};
+use profluens_sim::action::{Action, ActionKind, Anchor};
+use profluens_sim::driver::farm::{self, Failure, Report};
+use profluens_sim::driver::gop::{GopDecl, How, Mapped};
+use profluens_sim::driver::net::{Break, NetDecl, Slip};
+use profluens_sim::driver::offers::{Fixed, MAX_IDS, MAX_OFFERS, Offer, PadOffers};
+use profluens_sim::driver::oracle::{self, End};
+use profluens_sim::driver::rig::{self, BuildError};
+use profluens_sim::driver::run::Worker;
+use profluens_sim::driver::scenario::{
+    self, MAX_CUES, MAX_FAULTS, Scenario, Topology, TransformDecl,
+};
+use profluens_sim::driver::verdict::Kind;
+use profluens_sim::media::{Fault, MediaSpec};
+use profluens_sim::profile::SinkProfile;
+use profluens_sim::record::{Row, RowKind, flag};
+use profluens_sim::sweep::Rule;
+use profluens_sim::time::{MS, NONE, SEC};
 
 const DEFAULT_SEEDS: u64 = 3_000;
 /// Runs per second per core in release.
@@ -531,7 +533,7 @@ fn a_paced_sink_takes_on_the_deadline_and_drops_past_its_bound() {
     assert_eq!(end, End::Finished);
     let kind_of = |seq: u64| {
         rows.iter()
-            .find(|r| r.kind.is(pf_sim::record::class::ARRIVAL) && r.seq == seq)
+            .find(|r| r.kind.is(profluens_sim::record::class::ARRIVAL) && r.seq == seq)
             .map(|r| r.kind)
     };
     assert_eq!(
@@ -561,7 +563,7 @@ fn an_action_inside_a_flush_is_applied_by_the_next_pass() {
 
 #[test]
 fn a_cut_pass_lets_the_rest_of_the_run_into_its_middle() {
-    use pf_sim::driver::trace::Did;
+    use profluens_sim::driver::trace::Did;
     let script = [seek(Anchor::AfterBuffers { sink: 0, count: 3 }, 200 * MS)];
     let whole = plain(Topology::TwoStreamsTransform).with_script(&script);
     let (worker, rows, end) = played(&whole);
@@ -831,7 +833,7 @@ fn a_forward_seek_inside_the_gop_is_a_skip_that_decodes_no_picture_twice() {
             (16..50).collect::<Vec<u64>>()
         );
         assert!(rows.iter().all(|r| r.kind != RowKind::Before || r.pts < 620 * MS));
-        let done = |r: &&Row| r.kind.is(pf_sim::record::class::PICTURE);
+        let done = |r: &&Row| r.kind.is(profluens_sim::record::class::PICTURE);
         let seqs: Vec<u64> = pictures.iter().filter(done).map(|r| r.seq).collect();
         assert_eq!(seqs, (0..50).collect::<Vec<u64>>(), "nonref {nonref} reorder {reorder}");
         let kept: Vec<&Row> = pictures.iter().filter(|r| r.kind != RowKind::Decoded).collect();
@@ -897,7 +899,7 @@ fn a_target_whose_keyframe_has_not_left_the_source_is_a_seek() {
 
 #[test]
 fn the_sweep_catches_a_skip_that_decodes_the_rest_of_the_group_being_presented() {
-    use pf_sim::driver::model::App;
+    use profluens_sim::driver::model::App;
     // Sixteen pictures in, to 1100 ms. A pool of eight holds the decoder short of keyframe 25.
     let mut sc = decoded(How::RawSkip);
     sc.pool_slots = 8;
@@ -1106,9 +1108,9 @@ fn the_sweep_catches_each_way_a_seek_to_a_time_can_go_wrong() {
 
 #[test]
 fn the_sweep_catches_a_skip_that_decodes_groups_a_seek_would_jump_over() {
-    use pf_sim::driver::model::App;
-    use pf_sim::media::StreamKind;
-    use pf_sim::time::Rational;
+    use profluens_sim::driver::model::App;
+    use profluens_sim::media::StreamKind;
+    use profluens_sim::time::Rational;
     let short = |how| {
         let mut sc = decoded(how);
         let kind = StreamKind::Video { fps: Rational::new(25, 1), keyframe_interval: 5 };
@@ -1158,11 +1160,11 @@ fn the_family_plays_through_a_decoder_and_seeks_by_the_rule() {
     assert!(audio > 50 && held > 100 && raw > 20, "{audio} audio, {held} hold back, {raw} raw");
 }
 
-use pf_sim::driver::map::{Map, Piece, Rate};
-use pf_sim::driver::model::Answer;
-use pf_sim::driver::oracle::Pacing;
-use pf_sim::driver::retime::RetimeDecl;
-use pf_sim::driver::scenario::{TimeDecl, Told};
+use profluens_sim::driver::map::{Map, Piece, Rate};
+use profluens_sim::driver::model::Answer;
+use profluens_sim::driver::oracle::Pacing;
+use profluens_sim::driver::retime::RetimeDecl;
+use profluens_sim::driver::scenario::{TimeDecl, Told};
 
 fn paced(topology: Topology, duration: u64) -> Scenario {
     let mut sc = scenario::plain(5, topology, duration);
@@ -1211,7 +1213,8 @@ fn retimed(lag: u8, latency: u64) -> Scenario {
     let mut sc = paced(Topology::Transform, 2 * SEC);
     let decl = RetimeDecl { on: true, lag, latency, seed: 0 };
     let waits = |seed: &u64| {
-        let mut r = pf_sim::driver::retime::Retiming::new(RetimeDecl { seed: *seed, ..decl });
+        let mut r =
+            profluens_sim::driver::retime::Retiming::new(RetimeDecl { seed: *seed, ..decl });
         r.take();
         r.ask(Rate { num: 2, den: 1 });
         (0..lag).all(|_| r.take().rate == Rate::ONE)
@@ -1478,7 +1481,7 @@ fn the_family_changes_rates_shifts_sinks_and_retimes() {
         pieces += (worker.app().map.pieces().len() > 1) as u64;
         let unplayed = |r: &&Row| {
             r.kind == RowKind::RateAsked
-                && !Rate::unpack(r.aux).is_some_and(pf_sim::driver::retime::plays)
+                && !Rate::unpack(r.aux).is_some_and(profluens_sim::driver::retime::plays)
         };
         refused += worker.decoded().iter().filter(unplayed).count() as u64;
         told += (sc.time.two_sources && summary.seeks > 0) as u64;
@@ -1494,7 +1497,7 @@ fn the_family_changes_rates_shifts_sinks_and_retimes() {
     assert!(told > 40, "{told} runs sought with two sources");
 }
 
-/// `PF_SIM_SEEDS=100000 cargo test --release -p pf-sim --test driver -- --ignored tallied
+/// `PF_SIM_SEEDS=100000 cargo test --release -p profluens-sim --test driver -- --ignored tallied
 /// --nocapture`
 #[test]
 #[ignore = "prints a tally of verdicts, run it with --ignored"]
@@ -1547,7 +1550,7 @@ fn the_family_serves_over_a_network_in_one_seed_in_eight() {
             && some(|n| n.faults.latency.1 > 0)
     );
     assert!(
-        some(|n| n.faults == pf_sim::driver::net::Faults { ..n.faults })
+        some(|n| n.faults == profluens_sim::driver::net::Faults { ..n.faults })
             && nets.iter().all(|n| n.breakage == Break::None && n.slip == Slip::None)
     );
     fn only_net(seed: u64) -> Scenario {
@@ -1605,7 +1608,7 @@ fn the_network_oracles_have_teeth() {
 const PINNED: [u64; 17] =
     [1297, 3, 21, 36, 8741, 46, 9, 51, 278, 50, 0, 14, 495, 1903, 450162, 565101, 784341];
 
-/// `cargo test --release -p pf-sim --test driver -- --ignored digests --nocapture`
+/// `cargo test --release -p profluens-sim --test driver -- --ignored digests --nocapture`
 #[test]
 #[ignore = "prints digests to compare across a change, run it with --ignored"]
 fn the_digests_of_the_families() {
@@ -1654,7 +1657,7 @@ fn the_digests_of_the_families() {
     }
 }
 
-/// `cargo test --release -p pf-sim --test driver -- --ignored speeds --nocapture`
+/// `cargo test --release -p profluens-sim --test driver -- --ignored speeds --nocapture`
 #[test]
 #[ignore = "a release-build measurement, run it with --ignored"]
 fn the_speeds_of_the_family_with_and_without_a_network() {
@@ -1671,7 +1674,7 @@ fn the_speeds_of_the_family_with_and_without_a_network() {
     }
 }
 
-/// `cargo test --release -p pf-sim --test driver -- --ignored budget --nocapture`
+/// `cargo test --release -p profluens-sim --test driver -- --ignored budget --nocapture`
 #[test]
 #[ignore = "a release-build benchmark, run it with --ignored"]
 fn the_reference_scenario_meets_the_speed_budget() {
@@ -1748,11 +1751,11 @@ fn a_far_apart_file_over_a_network_that_stalls_past_what_is_held_plays_to_its_en
     let mut sc = far_apart(0, 3 * SEC);
     sc.net = NetDecl {
         on: true,
-        faults: pf_sim::driver::net::Faults {
+        faults: profluens_sim::driver::net::Faults {
             stalls: 1,
             stall_within: 2_000,
             stall_for: 2 * SEC,
-            ..pf_sim::driver::net::Faults::NONE
+            ..profluens_sim::driver::net::Faults::NONE
         },
         key: 11,
         patience: 10 * SEC,
@@ -1768,20 +1771,21 @@ fn a_far_apart_file_over_a_network_that_stalls_past_what_is_held_plays_to_its_en
 /// A minute of video and three sparse cues, muxed in place or all `first` as in an mp4.
 fn subtitled(first: bool) -> Scenario {
     let mut sc = scenario::plain(9, Topology::TwoStreams, 60 * SEC);
-    let cues = [0, 20, 40].map(|s| pf_sim::media::Cue {
+    let cues = [0, 20, 40].map(|s| profluens_sim::media::Cue {
         start: s * SEC + SEC,
         end: s * SEC + 3 * SEC,
         size: 32,
     });
     sc.source.cues[..3].copy_from_slice(&cues);
     sc.source.cue_count = 3;
-    sc.source.streams[1].kind =
-        pf_sim::media::StreamKind::Text { cues: pf_sim::media::CueRange { first: 0, len: 3 } };
+    sc.source.streams[1].kind = profluens_sim::media::StreamKind::Text {
+        cues: profluens_sim::media::CueRange { first: 0, len: 3 },
+    };
     sc.source.described = true;
     sc.source.skew[1] = if first { 60 * SEC } else { 0 };
     sc.pool_slots = 64;
     for (n, sink) in sc.sinks.iter_mut().enumerate() {
-        sink.profile = pf_sim::profile::device(9 ^ n as u64);
+        sink.profile = profluens_sim::profile::device(9 ^ n as u64);
         sink.limit = 200 * MS;
     }
     sc

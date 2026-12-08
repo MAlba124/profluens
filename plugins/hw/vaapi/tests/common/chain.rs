@@ -16,8 +16,8 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc};
 
 pub const FRAME_NS: u64 = 40_000_000;
 

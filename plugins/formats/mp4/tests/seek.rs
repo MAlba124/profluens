@@ -7,7 +7,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mp4::{Mp4Demux, Mp4Reader, Restart};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::command::{Control, Target};
@@ -21,6 +20,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::{IndexEntry, Pipeline};
 use profluens_core::time::Timestamp;
+use profluens_mp4::{Mp4Demux, Mp4Reader, Restart};
 
 static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
@@ -544,8 +544,8 @@ fn the_demuxer_publishes_its_sync_samples_and_where_each_restarts() {
     }
 }
 
-fn drain(reader: &mut pf_mp4::Mp4Reader) -> Vec<(usize, u32)> {
-    let number = |s: pf_mp4::ResolvedSample| {
+fn drain(reader: &mut profluens_mp4::Mp4Reader) -> Vec<(usize, u32)> {
+    let number = |s: profluens_mp4::ResolvedSample| {
         let bytes = s.payload.data();
         (s.track_index, u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]))
     };
@@ -555,7 +555,7 @@ fn drain(reader: &mut pf_mp4::Mp4Reader) -> Vec<(usize, u32)> {
 #[test]
 fn a_track_that_is_off_is_read_past_and_its_bytes_are_not_waited_for() {
     let (file, head) = movie();
-    let mut reader = pf_mp4::Mp4Reader::new(&head).expect("tables");
+    let mut reader = profluens_mp4::Mp4Reader::new(&head).expect("tables");
     reader.select(1, false);
     reader.reset_stream();
     reader.push_bytes(&file);
@@ -571,7 +571,7 @@ fn a_track_that_is_off_is_read_past_and_its_bytes_are_not_waited_for() {
 #[test]
 fn a_source_that_goes_back_for_one_track_puts_nothing_out_twice() {
     let (file, head) = movie();
-    let mut reader = pf_mp4::Mp4Reader::new(&head).expect("tables");
+    let mut reader = profluens_mp4::Mp4Reader::new(&head).expect("tables");
     reader.select(1, false);
     reader.reset_stream();
     let half = picture_at(&head, 50) as usize;
@@ -602,7 +602,7 @@ fn a_source_that_goes_back_for_one_track_puts_nothing_out_twice() {
 #[test]
 fn a_track_turned_on_starts_at_its_next_sample_and_video_at_its_next_sync_sample() {
     let (file, head) = movie();
-    let mut reader = pf_mp4::Mp4Reader::new(&head).expect("tables");
+    let mut reader = profluens_mp4::Mp4Reader::new(&head).expect("tables");
     reader.select(0, false);
     reader.reset_stream();
     let some = packet_at(&head, 60) as usize;

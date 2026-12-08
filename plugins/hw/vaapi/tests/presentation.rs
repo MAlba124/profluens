@@ -21,7 +21,7 @@ use profluens_core::bus::BusMessage;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::{VaapiH264Dec, VaapiH265Dec};
+use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec};
 
 const H264: &[u8] = include_bytes!("fixtures/ipb_320x240.h264");
 const H265: &[u8] = include_bytes!("fixtures/ipb_320x240.hevc");
@@ -125,7 +125,7 @@ struct Run {
 
 impl Run {
     fn new(codec: Codec, test: &str) -> Option<Run> {
-        let supported = pf_vaapi::probe().is_some_and(|caps| caps.supports(codec.family()));
+        let supported = profluens_vaapi::probe().is_some_and(|caps| caps.supports(codec.family()));
         if !supported {
             eprintln!("skip {test} for {codec:?}, no VA-API device decodes it");
             return None;

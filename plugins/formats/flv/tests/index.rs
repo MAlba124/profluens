@@ -6,11 +6,11 @@
 mod common;
 
 use common::{MS, Packet, fixture, of, packets, run};
-use pf_flv::FlvDemux;
-use pf_sim::corrupt::harness::Shim;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_flv::FlvDemux;
+use profluens_sim::corrupt::harness::Shim;
 
 #[test]
 fn keyframes_metadata_is_the_index() {

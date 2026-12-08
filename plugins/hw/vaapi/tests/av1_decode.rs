@@ -16,21 +16,21 @@ use profluens_core::format::Value;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_av1::Av1Dec;
-use pf_vaapi::VaapiAv1Dec;
+use profluens_av1::Av1Dec;
+use profluens_vaapi::VaapiAv1Dec;
 
 const GRAIN_MIN_PSNR_DB: f64 = 30.0;
 const GRAIN_STRENGTH_DB: f64 = 1.0;
 const FRAME_NS: u64 = 33_333_333;
 
 fn hw_turn() -> Option<File> {
-    let node = File::open(&pf_vaapi::probe()?.device).ok()?;
+    let node = File::open(&profluens_vaapi::probe()?.device).ok()?;
     node.lock().ok()?;
     Some(node)
 }
 
 fn av1_device() -> bool {
-    match pf_vaapi::probe() {
+    match profluens_vaapi::probe() {
         Some(caps) if caps.supports("av1") => true,
         Some(caps) => {
             eprintln!("skip: no AV1 decode on {}", caps.vendor);
@@ -391,24 +391,25 @@ fn zero_copy_with_every_surface_out_waits_and_drops_nothing() {
     let Some(units) = av1::mkv_units() else {
         return;
     };
-    let channel = pf_vaapi::GpuFrameChannel::new();
+    let channel = profluens_vaapi::GpuFrameChannel::new();
     let mut h =
         Harness::with_pool(VaapiAv1Dec::new_zerocopy(std::sync::Arc::clone(&channel)), 4096, 64);
     let mut frames = channel.take_rx().expect("the sink's end");
     let mut held = VecDeque::new();
     let mut shown = Vec::new();
-    let mut importer =
-        |h: &mut Harness, held: &mut VecDeque<pf_vaapi::GpuFrame>, shown: &mut Vec<Timestamp>| {
-            for buf in h.drain_outputs() {
-                let token = pf_vaapi::GpuFrameHeader::from_bytes(buf.memory.data())
-                    .expect("a video/gpu header")
-                    .token;
-                let mut frame = frames.take(token).expect("the frame of a token put out");
-                frame.close_fds();
-                shown.push(buf.pts);
-                held.push_back(frame);
-            }
-        };
+    let mut importer = |h: &mut Harness,
+                        held: &mut VecDeque<profluens_vaapi::GpuFrame>,
+                        shown: &mut Vec<Timestamp>| {
+        for buf in h.drain_outputs() {
+            let token = profluens_vaapi::GpuFrameHeader::from_bytes(buf.memory.data())
+                .expect("a video/gpu header")
+                .token;
+            let mut frame = frames.take(token).expect("the frame of a token put out");
+            frame.close_fds();
+            shown.push(buf.pts);
+            held.push_back(frame);
+        }
+    };
     h.start().expect("start");
     let mut waited = 0;
     for (i, u) in units.iter().enumerate() {

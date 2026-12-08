@@ -1,8 +1,8 @@
 // A test's own fixtures, not an element.
 #![allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::panic)]
 
-use pf_bare::fixture::{ac3_frame, dts_frame, eac3_frame, to_14, wav_file};
-use pf_bare::{BareError, BareHead, BareKind, Codec, OpenAt, Reader, Unit};
+use profluens_bare::fixture::{ac3_frame, dts_frame, eac3_frame, to_14, wav_file};
+use profluens_bare::{BareError, BareHead, BareKind, Codec, OpenAt, Reader, Unit};
 use profluens_core::fetch::{drive_slice, drive_slice_log};
 
 fn open(bytes: &[u8], kind: BareKind) -> Result<BareHead, BareError> {

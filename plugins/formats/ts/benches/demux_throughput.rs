@@ -1,5 +1,5 @@
 //! Demux throughput and steady state allocations over fixtures in memory, `main` is the harness.
-//! Run with `cargo bench -p pf-mpegts --bench demux_throughput`.
+//! Run with `cargo bench -p profluens-mpegts --bench demux_throughput`.
 
 #![allow(clippy::disallowed_methods)] // bench fixtures
 
@@ -8,7 +8,7 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use pf_mpegts::{Config, Demux, Event};
+use profluens_mpegts::{Config, Demux, Event};
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -132,7 +132,7 @@ fn main() {
     let broadcast = broadcast_like();
     bench("broadcast like", &broadcast);
     for size in common::SIZES.into_iter().skip(1) {
-        let packet = pf_mpegts::framed_len(size);
+        let packet = profluens_mpegts::framed_len(size);
         bench_framed(&format!("same in {packet}"), &common::reframe(&broadcast, size), packet);
     }
     bench("h264_aac.ts", include_bytes!("../tests/fixtures/h264_aac.ts"));

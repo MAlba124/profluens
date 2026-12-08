@@ -8,8 +8,8 @@ mod d;
 
 use std::ffi::c_int;
 
-use pf_vaapi::av1enc::obu::{self, Frame, Sequence, Tiles};
 use profluens_libdav1d_sys as sys;
+use profluens_vaapi::av1enc::obu::{self, Frame, Sequence, Tiles};
 
 unsafe extern "C" {
     // in dav1d.h, not bound by profluens-libdav1d-sys

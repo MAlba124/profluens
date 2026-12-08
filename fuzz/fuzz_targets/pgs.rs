@@ -13,13 +13,13 @@ use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use pf_sim::prng::Prng;
-use pf_text::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapRef};
-use pf_text::pgs::{
+use profluens_sim::prng::Prng;
+use profluens_text::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapRef};
+use profluens_text::pgs::{
     PgsState, decode_bitmap, decode_rects, encode_bitmap, parse_display_set, parse_display_set_in,
     split_sup, strip_sup_header,
 };
-use pf_text::{BITMAP_FAMILY, PGS_FAMILY, PgsDec};
+use profluens_text::{BITMAP_FAMILY, PGS_FAMILY, PgsDec};
 use profluens_core::batch::Batch;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::Bus;

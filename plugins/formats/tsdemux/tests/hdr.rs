@@ -4,8 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_hdr::dovi::DoviConfig;
-use pf_tsdemux::TsDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -16,6 +14,8 @@ use profluens_core::event::Event;
 use profluens_core::format::{OfferDesc, Value};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_hdr::dovi::DoviConfig;
+use profluens_tsdemux::TsDemux;
 
 fn fixture() -> Vec<u8> {
     let path = format!("{}/../ts/tests/fixtures/hevc_ac3.ts", env!("CARGO_MANIFEST_DIR"));
@@ -61,7 +61,7 @@ fn with_descriptor(ts: &[u8], descriptor: &[u8]) -> Vec<u8> {
         let new_section_len = section.len() + 4 - 3;
         section[1] = section[1] & 0xF0 | (new_section_len >> 8) as u8;
         section[2] = new_section_len as u8;
-        let crc = pf_mpegts::crc32(&section);
+        let crc = profluens_mpegts::crc32(&section);
         section.extend_from_slice(&crc.to_be_bytes());
         assert!(start + section.len() <= 188, "the section still fits its packet");
         p[start..start + section.len()].copy_from_slice(&section);
@@ -139,7 +139,8 @@ impl Element for Rec {
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         if let Event::FormatChange(f) = event {
-            let dovi = match ctx.field_id(pf_hdr::color::FIELD_DOVI).and_then(|id| f.get(id)) {
+            let dovi = match ctx.field_id(profluens_hdr::color::FIELD_DOVI).and_then(|id| f.get(id))
+            {
                 Some(Value::Int(v)) => Some(v),
                 _ => None,
             };

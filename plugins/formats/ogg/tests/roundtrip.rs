@@ -3,7 +3,7 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_ogg::{OggReader, OggWriter, Packet, demux_all, mux_packets};
+use profluens_ogg::{OggReader, OggWriter, Packet, demux_all, mux_packets};
 
 struct Rng(u64);
 impl Rng {

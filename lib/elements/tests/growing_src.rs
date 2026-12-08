@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pf_reactor::OsReactor;
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
@@ -23,6 +22,7 @@ use profluens_core::io::{Completion, IoError, IoResult, Reactor, Submission};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 use profluens_elements::io::{FileError, FrontierHandle, GrowingFileSrc};
+use profluens_reactor::OsReactor;
 
 fn tmp(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("pf_growing_{tag}_{}.bin", std::process::id()))
@@ -110,7 +110,7 @@ struct Rig {
 fn rig(path: &Path) -> Rig {
     let (src, frontier) = GrowingFileSrc::new(path);
     let (sink, recorded) = RecordSink::new();
-    let mut pipeline = pf_reactor::pipeline();
+    let mut pipeline = profluens_reactor::pipeline();
     let s = pipeline.add(src);
     let k = pipeline.add(sink);
     pipeline.link(s.src(GrowingFileSrc::OUT), k.sink(RecordSink::IN)).expect("link");

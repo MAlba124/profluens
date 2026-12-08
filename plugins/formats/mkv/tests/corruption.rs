@@ -4,28 +4,28 @@
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mkv::ebml::{self, id};
-use pf_mkv::tags::{
-    audio_format, element_extent, index_segment, info_duration_ns, parse_attachments, parse_tags,
-};
-use pf_mkv::{
-    MatroskaReader, MatroskaWriter, MkvDemux, MkvMux, MkvMuxN, Reframer, TrackConfig, parse_cues,
-    parse_seek_head,
-};
-use pf_nal::record::nal_head_from_config;
-use pf_sim::corrupt::harness::{
-    Fed, collect, feed_bytes, input_buffer, pool_allowance, pool_config, settle,
-};
-use pf_sim::corrupt::{
-    Case, Chunking, EXTREMES, Op, Site, Tracking, Violation, check_heap, check_output, check_steps,
-    corrupt, gate, heap_growth, heap_mark, mutate, noise, prefix_then_garbage, sweep_gate,
-};
-use pf_sim::prng::Prng;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::event::{Event, TagSink};
 use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_mkv::ebml::{self, id};
+use profluens_mkv::tags::{
+    audio_format, element_extent, index_segment, info_duration_ns, parse_attachments, parse_tags,
+};
+use profluens_mkv::{
+    MatroskaReader, MatroskaWriter, MkvDemux, MkvMux, MkvMuxN, Reframer, TrackConfig, parse_cues,
+    parse_seek_head,
+};
+use profluens_nal::record::nal_head_from_config;
+use profluens_sim::corrupt::harness::{
+    Fed, collect, feed_bytes, input_buffer, pool_allowance, pool_config, settle,
+};
+use profluens_sim::corrupt::{
+    Case, Chunking, EXTREMES, Op, Site, Tracking, Violation, check_heap, check_output, check_steps,
+    corrupt, gate, heap_growth, heap_mark, mutate, noise, prefix_then_garbage, sweep_gate,
+};
+use profluens_sim::prng::Prng;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;
@@ -562,9 +562,9 @@ fn drive_slices(case: &Case) -> Result<(), Violation> {
         parse_attachments(window, &mut sink);
         check_output(sink.bytes, window.len())?;
 
-        let files = pf_mkv::parse_attachments(window);
+        let files = profluens_mkv::parse_attachments(window);
         check_output(files.iter().map(|a| a.data.len() + a.name.len()).sum(), window.len())?;
-        let chapters = pf_mkv::parse_chapters(window);
+        let chapters = profluens_mkv::parse_chapters(window);
         check_output(chapters.chapters.len(), window.len() / 4 + 1)?;
     }
     check_heap(mark, 8 * case.data.len() + (64 << 10))
@@ -1016,7 +1016,7 @@ fn a_cluster_timestamp_past_the_signed_range_clamps_as_cluster_timestamp_does() 
     let at = stream.len();
     stream.extend(uint(id::TIMESTAMP, 1 << 63));
     stream.extend([0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 0x42]);
-    assert_eq!(pf_mkv::reader::cluster_timestamp(&stream[at..]), Some(i64::MAX));
+    assert_eq!(profluens_mkv::reader::cluster_timestamp(&stream[at..]), Some(i64::MAX));
     let mut reader = MatroskaReader::new();
     reader.push(&stream).expect("the stream reads");
     let pts = reader.next_frame().map(|f| f.pts_ns);

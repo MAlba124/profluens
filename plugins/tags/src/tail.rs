@@ -40,7 +40,9 @@ pub(crate) fn measure(tail: &[u8], base: u64, file_len: u64) -> Trailers {
     if let Some(at) = rel(ape_end).filter(|&at| at as u64 >= APE_FOOTER) {
         // `ape_tail_len` reads the last 32 bytes of its slice, so the slice ends where the tag
         // would.
-        if let Some(len) = pf_mp3::id3::ape_tail_len(&tail[..at]).filter(|&n| n as u64 <= ape_end) {
+        if let Some(len) =
+            profluens_mp3::id3::ape_tail_len(&tail[..at]).filter(|&n| n as u64 <= ape_end)
+        {
             t.ape = len as u64;
         }
     }
@@ -60,13 +62,13 @@ pub(crate) fn emit(
     if t.ape > 0 {
         let end = file_len - t.v1;
         if let Some(block) = rel(end - t.ape).zip(rel(end)).and_then(|(s, e)| tail.get(s..e)) {
-            pf_mp3::id3::parse_ape(block, sink);
+            profluens_mp3::id3::parse_ape(block, sink);
         }
     }
     if t.v1 > 0
         && let Some(block) = rel(file_len - V1_LEN).and_then(|s| tail.get(s..))
     {
-        pf_mp3::id3::parse_v1(block, arena, sink);
+        profluens_mp3::id3::parse_v1(block, arena, sink);
     }
 }
 

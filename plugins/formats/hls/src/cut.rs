@@ -13,7 +13,7 @@ use crate::timeline::Timeline;
 pub enum Kind {
     Video,
     Audio,
-    /// Cut by pf-subparse's `vttwrite`, never by a cutter.
+    /// Cut by profluens-subparse's `vttwrite`, never by a cutter.
     Text,
 }
 

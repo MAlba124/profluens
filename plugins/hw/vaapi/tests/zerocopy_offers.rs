@@ -6,8 +6,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use pf_mkv::{MatroskaReader, Reframer};
-use pf_nal::record::nal_head_from_config;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -18,11 +16,15 @@ use profluens_core::format::{OfferDesc, Value, ValueDesc};
 use profluens_core::harness::Harness;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_mkv::{MatroskaReader, Reframer};
+use profluens_nal::record::nal_head_from_config;
 
-use pf_vaapi::ffi::DRM_FORMAT_NV12;
-use pf_vaapi::gpuframe::{self, DmabufFormat, F_MODIFIER, FAMILY_VIDEO_GPU, GpuFrameChannel};
-use pf_vaapi::va::{Display, ExportedSurface};
-use pf_vaapi::{VaapiError, VaapiErrorKind};
+use profluens_vaapi::ffi::DRM_FORMAT_NV12;
+use profluens_vaapi::gpuframe::{
+    self, DmabufFormat, F_MODIFIER, FAMILY_VIDEO_GPU, GpuFrameChannel,
+};
+use profluens_vaapi::va::{Display, ExportedSurface};
+use profluens_vaapi::{VaapiError, VaapiErrorKind};
 
 const DEC_OUT: SrcPad = SrcPad(0);
 const MADE_UP: u64 = 0x7700_0000_0000_0042;
@@ -58,7 +60,7 @@ impl Element for Importer {
 }
 
 fn device() -> Option<(u64, Vec<&'static str>)> {
-    let caps = pf_vaapi::probe()?;
+    let caps = profluens_vaapi::probe()?;
     let display = Display::open(&caps.device).ok()?;
     let (fourcc, modifier) = ExportedSurface::probe(&display).ok()?;
     assert_eq!(fourcc, DRM_FORMAT_NV12, "a decode surface exports as NV12");
@@ -67,7 +69,7 @@ fn device() -> Option<(u64, Vec<&'static str>)> {
 }
 
 fn add_decoder(p: &mut Pipeline, family: &str) -> ElementId {
-    let decoder = pf_vaapi::video_decoder_zerocopy_for(family, GpuFrameChannel::new());
+    let decoder = profluens_vaapi::video_decoder_zerocopy_for(family, GpuFrameChannel::new());
     p.add_boxed(decoder.expect("the probe says the family decodes"))
 }
 
@@ -127,7 +129,7 @@ fn an_importer_without_the_exported_modifier_is_refused_at_link() {
 
 #[test]
 fn a_readback_decoder_still_links_without_preroll() {
-    if pf_vaapi::probe().is_none_or(|caps| !caps.supports("h264/annexb")) {
+    if profluens_vaapi::probe().is_none_or(|caps| !caps.supports("h264/annexb")) {
         eprintln!("skip: no VA-API H.264 decode");
         return;
     }
@@ -155,7 +157,7 @@ fn a_readback_decoder_still_links_without_preroll() {
         }
     }
     let mut p = Pipeline::new();
-    let dec = p.add(pf_vaapi::VaapiH264Dec::new());
+    let dec = p.add(profluens_vaapi::VaapiH264Dec::new());
     let sink = p.add(RawSink);
     p.link(dec.src(DEC_OUT), sink.sink(SinkPad(0))).expect("a static menu needs no preroll");
 }
@@ -201,7 +203,7 @@ fn a_surface_exported_with_another_modifier_than_the_link_fixed_fails_the_decode
         return;
     };
     let run = |negotiated: u64| -> Result<usize, Error> {
-        let dec = pf_vaapi::VaapiH264Dec::new_zerocopy(Arc::clone(&GpuFrameChannel::new()));
+        let dec = profluens_vaapi::VaapiH264Dec::new_zerocopy(Arc::clone(&GpuFrameChannel::new()));
         let mut h = Harness::new(dec);
         let fixed = [(F_MODIFIER, ValueDesc::Int(negotiated as i64))];
         h.fix_src_format(DEC_OUT, FAMILY_VIDEO_GPU, &fixed);

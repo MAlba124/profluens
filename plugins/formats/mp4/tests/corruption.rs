@@ -1,25 +1,25 @@
 //! Untrusted-input gate. Seeded corruptions of well-formed MP4 must not panic, hang or grow heap
-//! or output past a bound. `pf_sim::corrupt` documents the seed and replay variables.
+//! or output past a bound. `profluens_sim::corrupt` documents the seed and replay variables.
 
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mp4::boxes::{self, boxtype};
-use pf_mp4::codec::parse_stsd;
-use pf_mp4::frag;
-use pf_mp4::reader::{MAX_SAMPLES, MAX_TRACKS};
-use pf_mp4::{
+use profluens_core::event::TagSink;
+use profluens_core::scratch::Arena;
+use profluens_mp4::boxes::{self, boxtype};
+use profluens_mp4::codec::parse_stsd;
+use profluens_mp4::frag;
+use profluens_mp4::reader::{MAX_SAMPLES, MAX_TRACKS};
+use profluens_mp4::{
     Limits, MoovExtent, Mp4Demux, Mp4Error, Mp4Reader, locate_moov, parse_moov_tags,
     props_from_moov,
 };
-use pf_sim::corrupt::harness::{feed_bytes, input_buffer, pool_allowance};
-use pf_sim::corrupt::{
+use profluens_sim::corrupt::harness::{feed_bytes, input_buffer, pool_allowance};
+use profluens_sim::corrupt::{
     Case, Chunking, EXTREMES, Site, Tracking, Violation, check_heap, check_output, check_steps,
     gate, heap_growth, heap_mark, mutate, noise, prefix_then_garbage, sweep_gate,
 };
-use pf_sim::prng::Prng;
-use profluens_core::event::TagSink;
-use profluens_core::scratch::Arena;
+use profluens_sim::prng::Prng;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;
@@ -714,7 +714,7 @@ fn the_driver_collects_what_the_element_puts_out() {
     }
 }
 
-fn drive_expand(case: &Case, tracks: &[pf_mp4::Track]) -> Result<(), Violation> {
+fn drive_expand(case: &Case, tracks: &[profluens_mp4::Track]) -> Result<(), Violation> {
     let mark = heap_mark();
     let trex = vec![
         frag::Trex { track_id: 1, duration: 1, size: (case.knob & 3) as u32, flags: 0 };

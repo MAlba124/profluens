@@ -2,10 +2,6 @@
 
 use std::cell::Cell;
 
-use pf_sim::corrupt::harness::{
-    Fed, drive, drive_pieces, feed_bytes, input_buffer, pool_allowance, pool_shape,
-};
-use pf_sim::corrupt::{Case, Chunking, Violation};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -16,6 +12,10 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::harness::Harness;
 use profluens_core::id::SrcPad;
+use profluens_sim::corrupt::harness::{
+    Fed, drive, drive_pieces, feed_bytes, input_buffer, pool_allowance, pool_shape,
+};
+use profluens_sim::corrupt::{Case, Chunking, Violation};
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &OFFERS }];

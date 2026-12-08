@@ -1,7 +1,7 @@
 //! How long a VA display takes to open (the DRM node, vaGetDisplayDRM, vaInitialize), the first
 //! in the process and after. `cargo run --example display_open -- [/dev/dri/renderD128] [n]`
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
-use pf_vaapi::va::Display;
+use profluens_vaapi::va::Display;
 use std::path::Path;
 use std::time::Instant;
 

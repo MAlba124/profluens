@@ -42,7 +42,7 @@ fn main() {
         if packets.len() < 20 {
             continue;
         }
-        let mut dec = pf_opus::libopus::LibopusDecoder::new();
+        let mut dec = profluens_opus::libopus::LibopusDecoder::new();
         let mut pcm: Vec<i16> = Vec::new();
         let warmup = (packets.len() / 4).min(400);
         for p in &packets[..warmup] {

@@ -6,8 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::MkvDemux;
-use pf_mkv::ebml::{self, id};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -24,6 +22,8 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
 use profluens_core::pipeline::{Pipeline, SeekMode, Serves};
 use profluens_core::time::Timestamp;
+use profluens_mkv::MkvDemux;
+use profluens_mkv::ebml::{self, id};
 
 const MS: u64 = 1_000_000;
 const S: u64 = 1_000_000_000;
@@ -500,11 +500,11 @@ fn a_lace_without_default_duration_stamps_its_first_frame_and_splits_the_block_d
     block.extend(uint(id::BLOCK_DURATION, 60));
     let after = simple_block(1, 100, 0x80, &[4; 3]);
     let f = file(MS, None, &[track], &[cluster(0, &[master(id::BLOCK_GROUP, &[block]), after])]);
-    let mut r = pf_mkv::MatroskaReader::new();
+    let mut r = profluens_mkv::MatroskaReader::new();
     r.push(&f).expect("the file reads");
     let frames: Vec<_> =
         std::iter::from_fn(|| r.next_frame()).map(|f| (f.pts_ns, f.duration_ns)).collect();
-    let none = pf_mkv::PTS_NONE;
+    let none = profluens_mkv::PTS_NONE;
     let twenty = Some(20 * MS);
     assert_eq!(frames, [(0, twenty), (none, twenty), (none, twenty), (100 * MS, None)]);
     for (pull, chunk) in MODES {
@@ -520,8 +520,8 @@ fn a_lace_without_default_duration_stamps_its_first_frame_and_splits_the_block_d
 fn cued_opus() -> Vec<u8> {
     let mut head = b"OpusHead".to_vec();
     head.extend_from_slice(&[1, 2, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 0]);
-    let track = pf_mkv::TrackConfig::audio(1, "A_OPUS", head, 48_000.0, 2, 0);
-    let mut w = pf_mkv::MatroskaWriter::new(vec![track]);
+    let track = profluens_mkv::TrackConfig::audio(1, "A_OPUS", head, 48_000.0, 2, 0);
+    let mut w = profluens_mkv::MatroskaWriter::new(vec![track]);
     w.enable_cues();
     w.set_duration_ns(3 * S);
     let mut out = Vec::new();
@@ -601,7 +601,7 @@ fn hopped_file() -> Vec<u8> {
 #[test]
 fn a_pulled_seek_finds_the_cues_through_a_second_seek_head() {
     let f = hopped_file();
-    let info = pf_mkv::parse_seek_head(&f[..cluster_offsets(&f)[0]]).expect("a Segment");
+    let info = profluens_mkv::parse_seek_head(&f[..cluster_offsets(&f)[0]]).expect("a Segment");
     assert_eq!((info.cues_pos, info.next_head.is_some()), (None, true));
     let ran = play(&f, true, 0, Seek::Time { to: Timestamp(9 * S), mode: SeekMode::Keyframe });
     assert!(!ran.failed);

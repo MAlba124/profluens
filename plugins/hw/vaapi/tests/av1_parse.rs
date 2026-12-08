@@ -8,12 +8,12 @@ mod av1;
 #[path = "common/dav1d_layout.rs"]
 mod d;
 
-use pf_vaapi::av1dec::header::{
+use profluens_libdav1d_sys as sys;
+use profluens_vaapi::av1dec::header::{
     FrameHeader, FrameType, NUM_REF_FRAMES, RESTORE_NONE, RESTORE_SGRPROJ, RESTORE_SWITCHABLE,
     RESTORE_WIENER, qindex,
 };
-use pf_vaapi::av1dec::{SequenceHeader, Stream};
-use profluens_libdav1d_sys as sys;
+use profluens_vaapi::av1dec::{SequenceHeader, Stream};
 
 fn at<T: Copy>(base: &[u8], off: usize) -> T {
     assert!(off + std::mem::size_of::<T>() <= base.len());

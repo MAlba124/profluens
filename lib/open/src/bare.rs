@@ -1,4 +1,4 @@
-use pf_bare::BareHead;
+use profluens_bare::BareHead;
 
 use crate::{Desc, TrackDesc, TrackKind};
 

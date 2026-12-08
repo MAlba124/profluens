@@ -179,7 +179,7 @@ const VORBIS_COMMENT: [u8; 16] = *b"\x03vorbis\0\0\0\0\0\0\0\0\x01";
 const SPEEX_HEAD: usize = 80;
 const SPEEX_MAGIC: &[u8; 8] = b"Speex   ";
 const SPEEX_EXTRA_AT: usize = 68;
-/// Extra headers past the comment a Speex stream may claim, as pf-ogg caps them.
+/// Extra headers past the comment a Speex stream may claim, as profluens-ogg caps them.
 const SPEEX_EXTRA_MAX: u32 = 16;
 
 /// Why a libav audio decoder dropped something.
@@ -297,8 +297,8 @@ pub struct LibavAudioDec {
     open_failed: bool,
     /// MP3 read from byte 0 with the source length. The decoder then publishes the seek index.
     indexing: Option<Option<u64>>,
-    scan: Option<pf_mp3::index::HeadScan>,
-    clock: Option<pf_mp3::index::Clock>,
+    scan: Option<profluens_mp3::index::HeadScan>,
+    clock: Option<profluens_mp3::index::Clock>,
     base: u64,
     coded: Option<u64>,
     input: ByteIn,
@@ -378,14 +378,14 @@ impl LibavAudioDec {
     }
 
     fn end_scan(&mut self, ctx: &mut Ctx) {
-        if let Some(index) = self.scan.as_mut().and_then(pf_mp3::index::HeadScan::end) {
+        if let Some(index) = self.scan.as_mut().and_then(profluens_mp3::index::HeadScan::end) {
             self.clocked(ctx, index);
         }
     }
 
     fn clocked(&mut self, ctx: &mut Ctx, index: profluens_core::pipeline::Index) {
-        let layout = self.scan.as_ref().and_then(pf_mp3::index::HeadScan::layout);
-        self.clock = layout.map(|layout| pf_mp3::index::Clock::new(layout, &index));
+        let layout = self.scan.as_ref().and_then(profluens_mp3::index::HeadScan::layout);
+        self.clock = layout.map(|layout| profluens_mp3::index::Clock::new(layout, &index));
         log!(
             &*ctx,
             Level::Debug,
@@ -394,12 +394,12 @@ impl LibavAudioDec {
             duration = index.duration,
             clocked = self.clock.is_some(),
         );
-        pf_mp3::index::publish(ctx, index);
+        profluens_mp3::index::publish(ctx, index);
     }
 
     fn publish_grown(&mut self, ctx: &mut Ctx) {
-        if let Some(index) = self.clock.as_mut().and_then(pf_mp3::index::Clock::index) {
-            pf_mp3::index::publish(ctx, index);
+        if let Some(index) = self.clock.as_mut().and_then(profluens_mp3::index::Clock::index) {
+            profluens_mp3::index::publish(ctx, index);
         }
     }
 
@@ -470,7 +470,7 @@ impl LibavAudioDec {
         self.held = None;
         self.primed = false;
         self.open_failed = false;
-        self.scan = self.indexing.map(pf_mp3::index::HeadScan::new);
+        self.scan = self.indexing.map(profluens_mp3::index::HeadScan::new);
         self.clock = None;
         self.base = 0;
         self.coded = None;
@@ -698,7 +698,7 @@ impl LibavAudioDec {
     }
 
     fn resync(&mut self, ctx: &Ctx) -> bool {
-        use pf_mp3::index::Resync;
+        use profluens_mp3::index::Resync;
         let Some(clock) = self.clock.as_mut().filter(|c| c.seeking()) else {
             return true;
         };

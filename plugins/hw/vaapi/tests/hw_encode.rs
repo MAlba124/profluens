@@ -1,14 +1,14 @@
 //! VA-API encode capability tests. Skip without a device.
 
-use pf_vaapi::ffi;
-use pf_vaapi::va::{Config, Context, Display, Surfaces};
+use profluens_vaapi::ffi;
+use profluens_vaapi::va::{Config, Context, Display, Surfaces};
 
 const H264_PROFILES: [ffi::VAProfile; 3] =
     [ffi::VAProfileH264High, ffi::VAProfileH264Main, ffi::VAProfileH264ConstrainedBaseline];
 
 #[test]
 fn probe_reports_encode_entrypoints() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip probe_reports_encode_entrypoints: no VA-API device");
         return;
     };
@@ -27,7 +27,7 @@ fn probe_reports_encode_entrypoints() {
 /// Allocation is the step queries cannot vouch for, a read-only DRM fd fails only here.
 #[test]
 fn h264_encode_context_allocates() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip h264_encode_context_allocates: no VA-API device");
         return;
     };

@@ -1,26 +1,26 @@
 [package]
-name = "pf-ps"
+name = "profluens-ps"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_ps"
+name = "profluens_ps"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-audio = { path = "../../../lib/audio" }
 profluens-registry = { path = "../../../lib/registry" }
 # PES headers, the 33-bit unwrapper, CRC-32 and the stream types.
-pf-mpegts = { path = "../ts" }
+profluens-mpegts = { path = "../ts" }
 # The grown seek index.
-pf-tsdemux = { path = "../tsdemux" }
+profluens-tsdemux = { path = "../tsdemux" }
 
 [dev-dependencies]
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
 profluens-core = { path = "../../../core", features = ["harness"] }
-pf-libav = { path = "../../libav" }
-pf-text = { path = "../../text" }
-pf-reactor = { path = "../../../lib/reactor" }
+profluens-libav = { path = "../../libav" }
+profluens-text = { path = "../../text" }
+profluens-reactor = { path = "../../../lib/reactor" }
 profluens-elements = { path = "../../../lib/elements" }

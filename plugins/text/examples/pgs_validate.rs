@@ -1,6 +1,7 @@
-//! Offline validation, decodes the real Coneheads PGS stream `/tmp/con.sup` with `pf_text::pgs`.
+//! Offline validation, decodes the real Coneheads PGS stream `/tmp/con.sup` with
+//! `profluens_text::pgs`.
 
-use pf_text::pgs;
+use profluens_text::pgs;
 
 const SUP: &str = "/tmp/con.sup";
 

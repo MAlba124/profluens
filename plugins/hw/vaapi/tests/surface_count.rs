@@ -22,10 +22,10 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::stats::Snapshot;
-use pf_vaapi::vpp::Target;
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::stats::Snapshot;
+use profluens_vaapi::vpp::Target;
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc};
 
 use chain::{Codec, UnitSrc};
 
@@ -154,7 +154,7 @@ fn transcode(units: Vec<Vec<u8>>, target: Target) -> Run {
 }
 
 fn hardware(test: &str) -> bool {
-    let ok = pf_vaapi::probe().is_some_and(|c| {
+    let ok = profluens_vaapi::probe().is_some_and(|c| {
         c.shrinks("h264/annexb") && c.supports_encode("h264/annexb") && c.video_proc
     });
     if !ok {
@@ -225,7 +225,7 @@ fn a_same_size_transcode_makes_no_twins_and_no_encoder_input() {
     if !hardware("same_size_surfaces") {
         return;
     }
-    let decoded = pf_vaapi::va::decode_surface_count(IPB_REFS, IPB_REORDER, true);
+    let decoded = profluens_vaapi::va::decode_surface_count(IPB_REFS, IPB_REORDER, true);
     let same = transcode(Codec::H264.units(IPB), t(320, 240));
     assert_eq!((same.dec.surfaces, same.dec.twins), (u64::from(decoded), 0), "same size");
     for (box_, what) in [(t(160, 120), "smaller"), (t(320, 320), "barred")] {

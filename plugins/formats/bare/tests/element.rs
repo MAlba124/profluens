@@ -11,8 +11,8 @@ use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pf_bare::fixture::flac_file;
-use pf_bare::{BareHead, BareKind, BareSrc, OpenAt, Reader};
+use profluens_bare::fixture::flac_file;
+use profluens_bare::{BareHead, BareKind, BareSrc, OpenAt, Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};

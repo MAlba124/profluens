@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_avi::AviDemux;
+use profluens_avi::AviDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -61,7 +61,7 @@ fn the_fixtures_ac3_units_are_whole_syncframes() {
         eprintln!("skipped, no {FIXTURE}, cargo xtask fixtures makes it");
         return;
     }
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1024 * 1024, 32);
     let header = std::fs::read(FIXTURE).unwrap()[..64 * 1024].to_vec();
     let src = p.add(FileSrc::new(FIXTURE));

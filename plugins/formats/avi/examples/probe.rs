@@ -1,7 +1,7 @@
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use pf_avi::riff::{self, MoviWalker, StreamKind};
+use profluens_avi::riff::{self, MoviWalker, StreamKind};
 use std::io::Read;
 
 const HEADER_PREFIX: usize = 1024 * 1024;
@@ -81,7 +81,7 @@ fn main() {
     );
     println!("{} stream(s):", avi.streams.len());
     for s in &avi.streams {
-        let family = pf_avi::codec::family_for(s);
+        let family = profluens_avi::codec::family_for(s);
         match s.kind {
             StreamKind::Video => {
                 let fps = if s.scale != 0 { s.rate as f64 / s.scale as f64 } else { 0.0 };
@@ -133,7 +133,7 @@ fn main() {
 
     if let Some((idx1_off, idx1_size)) = find_idx1(&path, file_len) {
         let payload = read_at(&path, idx1_off + 8, idx1_size as usize).expect("read idx1");
-        if let Some(si) = pf_avi::build_seek_index(&header, &payload, file_len) {
+        if let Some(si) = profluens_avi::build_seek_index(&header, &payload, file_len) {
             println!(
                 "\nidx1 at byte {idx1_off} ({idx1_size} bytes) → Index with {} video keyframe entries",
                 si.entries.len()

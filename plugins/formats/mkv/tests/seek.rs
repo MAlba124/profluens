@@ -7,8 +7,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::ebml::{self, id};
-use pf_mkv::{MatroskaWriter, MkvDemux, TrackConfig, parse_cues, parse_seek_head};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::command::Control;
@@ -22,6 +20,8 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_mkv::ebml::{self, id};
+use profluens_mkv::{MatroskaWriter, MkvDemux, TrackConfig, parse_cues, parse_seek_head};
 
 static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
@@ -399,7 +399,7 @@ fn seek_reemits_codec_head() {
     w.write_header(&mut stream).unwrap();
     w.write_frame(&mut stream, 1, 0, &[0x11, 0x22], true).unwrap();
     // An audio anchor splits its Clusters on time, so the second frame sits a span on.
-    let second = pf_mkv::writer::AUDIO_CLUSTER_NS;
+    let second = profluens_mkv::writer::AUDIO_CLUSTER_NS;
     w.write_frame(&mut stream, 1, second, &[0x33, 0x44, 0x55], true).unwrap();
     w.finalize(&mut stream);
 

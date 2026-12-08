@@ -7,11 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pf_mkv::{MatroskaReader, MkvDemux, MkvMux, MkvMuxN};
-use pf_mp4::mux::{Mode, Mp4Mux};
-use pf_mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::id::SinkPad;
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_mkv::{MatroskaReader, MkvDemux, MkvMux, MkvMuxN};
+use profluens_mp4::mux::{Mode, Mp4Mux};
+use profluens_mp4::{Mp4Demux, Mp4Reader};
 
 fn dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mp4mux");
@@ -155,7 +155,7 @@ fn mkv_to_mp4(input: &Path, output: &Path, mode: Mode) {
         })
         .map(|t| format!("src_track{}", t.track_number))
         .collect();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(input));
     let demux = p.add(MkvDemux::new(head));
     p.link(src.src(FileSrc::OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
@@ -188,7 +188,7 @@ fn mkv_to_mkv(input: &Path, output: &Path) {
     r.push(&head).expect("header parses");
     let names: Vec<String> =
         r.tracks().iter().map(|t| format!("src_track{}", t.track_number)).collect();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(input));
     let demux = p.add(MkvDemux::new(head));
     p.link(src.src(FileSrc::OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
@@ -208,7 +208,7 @@ fn mp4_to(input: &Path, output: &Path, mkv: bool, mode: Mode) {
     let head = mp4_head(&file);
     let tables = Mp4Reader::new(&head).expect("tables").tables();
     let n = tables.tracks().len();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(input));
     let demux = p.add(Mp4Demux::new(head));
     let pool = tables.remux_pool(&(0..n).collect::<Vec<_>>());

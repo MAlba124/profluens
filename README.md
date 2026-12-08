@@ -11,15 +11,15 @@ cargo check --workspace --all-targets
 cargo nextest run --cargo-profile fasttest
 ```
 
-`profluens-libdav1d-sys` (behind `pf-av1`) builds dav1d 1.5.4, `profluens-libav-sys` (behind `pf-libav`) the FFmpeg 9.0.2 decoders it uses, `profluens-libflac-sys` (behind `pf-libflac`) libFLAC and `profluens-libopus-sys` (behind `pf-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
+`profluens-libdav1d-sys` (behind `profluens-av1`) builds dav1d 1.5.4, `profluens-libav-sys` (behind `profluens-libav`) the FFmpeg 9.0.2 decoders it uses, `profluens-libflac-sys` (behind `profluens-libflac`) libFLAC and `profluens-libopus-sys` (behind `profluens-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
 
 ## Releases
 
-The profluens crates are released together, all at one version. A few crates use `#[doc(hidden)]` items of a sibling in a normal build, such as `pf-mp4` with `pf_mkv::config` and `pf-text` with `pf_subparse::pod`. Hidden items are outside semver, so these edges name the exact version (`version = "=0.1.0"` beside the `path`) and a release bumps them together.
+The profluens crates are released together, all at one version. A few crates use `#[doc(hidden)]` items of a sibling in a normal build, such as `profluens-mp4` with `profluens_mkv::config` and `profluens-text` with `profluens_subparse::pod`. Hidden items are outside semver, so these edges name the exact version (`version = "=0.1.0"` beside the `path`) and a release bumps them together.
 
 ## License
 
-The profluens code is MIT, see [LICENSE](LICENSE), apart from `pf-subparse`, which is LGPL-2.1-or-later because its parsers are ports of the GStreamer subparse elements, see [plugins/subparse/LICENSE](plugins/subparse/LICENSE). Some crates build or carry third-party code under its own license:
+The profluens code is MIT, see [LICENSE](LICENSE), apart from `profluens-subparse`, which is LGPL-2.1-or-later because its parsers are ports of the GStreamer subparse elements, see [plugins/subparse/LICENSE](plugins/subparse/LICENSE). Some crates build or carry third-party code under its own license:
 
 | crate | third-party code | license | text |
 |---|---|---|---|
@@ -27,8 +27,8 @@ The profluens code is MIT, see [LICENSE](LICENSE), apart from `pf-subparse`, whi
 | `profluens-libdav1d-sys` | dav1d 1.5.4, `sys/libdav1d-sys/dav1d` | BSD-2-Clause | `dav1d/COPYING` |
 | `profluens-libflac-sys` | libFLAC, `sys/libflac-sys/flac` (the library only, not the tools) | BSD-3-Clause | `flac/COPYING.Xiph` |
 | `profluens-libopus-sys` | libopus 1.6.1, `sys/libopus-sys/opus` | BSD-3-Clause | `opus/COPYING` |
-| `pf-text` | glyph atlas made from JetBrains Mono | OFL-1.1 | `plugins/text/src/FONT_LICENSE.txt` |
+| `profluens-text` | glyph atlas made from JetBrains Mono | OFL-1.1 | `plugins/text/src/FONT_LICENSE.txt` |
 
-FFmpeg is configured LGPL only: no `--enable-gpl`, `--enable-version3` or `--enable-nonfree`, and every external library off. It is linked statically, so a program that ships `pf-libav` must let its users relink against a modified FFmpeg (LGPL 2.1 section 6). Programs that ship the BSD libraries must carry their copyright notices. `pf-vaapi` links libva (MIT) dynamically.
+FFmpeg is configured LGPL only: no `--enable-gpl`, `--enable-version3` or `--enable-nonfree`, and every external library off. It is linked statically, so a program that ships `profluens-libav` must let its users relink against a modified FFmpeg (LGPL 2.1 section 6). Programs that ship the BSD libraries must carry their copyright notices. `profluens-vaapi` links libva (MIT) dynamically.
 
 Reference material under `spec/` and `specs/` directories, and the WebVTT corpus in `plugins/subparse/tests/corpus`, keep their own licenses next to the files: BSD-3-Clause for the Monkey's Audio, WavPack, libmpc, Speex and web-platform-tests files, and the IETF Trust terms for the RFC texts.

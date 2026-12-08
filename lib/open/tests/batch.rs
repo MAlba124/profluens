@@ -10,10 +10,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pf_open::{BatchError, Caps, OpenAt, OpenBatch, Opened, Want};
 use profluens_core::fetch::{FileError, drive_file, drive_slice};
 use profluens_core::id::ElementId;
 use profluens_core::io::{Completion, Handle, IoError, IoResult, Op, Reactor, Submission};
+use profluens_open::{BatchError, Caps, OpenAt, OpenBatch, Opened, Want};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -144,8 +144,8 @@ fn a_batch_opens_each_file_as_a_lone_open_does() {
     {
         let expect = sequential(&paths, want, caps);
         assert!(expect.iter().filter(|seen| matches!(seen, Seen::Opened(_))).count() >= 20);
-        for backend in [pf_reactor::Want::Uring, pf_reactor::Want::READINESS] {
-            let Ok(mut reactor) = pf_reactor::OsReactor::files(backend, 256) else {
+        for backend in [profluens_reactor::Want::Uring, profluens_reactor::Want::READINESS] {
+            let Ok(mut reactor) = profluens_reactor::OsReactor::files(backend, 256) else {
                 eprintln!("no {backend:?} reactor, skipped");
                 continue;
             };

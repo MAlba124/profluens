@@ -1,8 +1,8 @@
 //! What each stream of a program stream carries, from its id, the program stream map and, for
 //! video without a map, its first bytes. And the format family it leaves under.
 
-use pf_mpegts::psi::codec_of_stream_type;
 use profluens_core::ctx::StreamKind;
+use profluens_mpegts::psi::codec_of_stream_type;
 
 use crate::demux::key_of;
 use crate::es::Video;
@@ -65,13 +65,13 @@ pub fn codec_of(key: u16, psm_type: u8, first: &[u8], mpeg2: bool) -> Option<Cod
     }
     if psm_type != 0 {
         return match codec_of_stream_type(psm_type) {
-            pf_mpegts::Codec::Mpeg1Video => Some(Codec::Mpeg1Video),
-            pf_mpegts::Codec::Mpeg2Video => Some(Codec::Mpeg2Video),
-            pf_mpegts::Codec::Mpeg4Visual => Some(Codec::Mpeg4Visual),
-            pf_mpegts::Codec::H264 => Some(Codec::H264),
-            pf_mpegts::Codec::Hevc => Some(Codec::Hevc),
-            pf_mpegts::Codec::MpegAudio => Some(Codec::MpegAudio),
-            pf_mpegts::Codec::Ac3 => Some(Codec::Ac3),
+            profluens_mpegts::Codec::Mpeg1Video => Some(Codec::Mpeg1Video),
+            profluens_mpegts::Codec::Mpeg2Video => Some(Codec::Mpeg2Video),
+            profluens_mpegts::Codec::Mpeg4Visual => Some(Codec::Mpeg4Visual),
+            profluens_mpegts::Codec::H264 => Some(Codec::H264),
+            profluens_mpegts::Codec::Hevc => Some(Codec::Hevc),
+            profluens_mpegts::Codec::MpegAudio => Some(Codec::MpegAudio),
+            profluens_mpegts::Codec::Ac3 => Some(Codec::Ac3),
             _ => None,
         };
     }

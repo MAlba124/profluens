@@ -1,12 +1,12 @@
 [package]
-name = "pf-subparse"
+name = "profluens-subparse"
 version.workspace = true
 license = "LGPL-2.1-or-later"
 repository.workspace = true
 edition.workspace = true
 
 [lib]
-name = "pf_subparse"
+name = "profluens_subparse"
 
 [dependencies]
 # Only the element uses these, the parsers, IR and wire layout are std only.
@@ -15,7 +15,7 @@ profluens-registry = { path = "../../lib/registry" }
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }
-pf-sim = { path = "../../lib/sim", features = ["harness"] }
+profluens-sim = { path = "../../lib/sim", features = ["harness"] }
 
 [[bench]]
 name = "subrip"

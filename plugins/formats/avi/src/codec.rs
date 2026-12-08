@@ -19,7 +19,7 @@ pub const FAMILY_MP3: &str = "mp3";
 /// The `audio/raw` family, `wFormatTag` 0x0001 and 0x0003.
 pub const FAMILY_AUDIO_RAW: &str = "audio/raw";
 pub const FAMILY_BYTES: &str = "bytes";
-/// On2 VP6 and VP7 and Sorenson Spark, decoded by pf-libav.
+/// On2 VP6 and VP7 and Sorenson Spark, decoded by profluens-libav.
 pub const FAMILY_VP6: &str = "vp6";
 pub const FAMILY_VP7: &str = "vp7";
 pub const FAMILY_FLV1: &str = "flv1";

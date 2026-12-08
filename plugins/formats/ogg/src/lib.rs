@@ -1,4 +1,4 @@
-//! pf-ogg, a hand-written Ogg container (RFC 3533) reader, writer, tag scanner and elements.
+//! profluens-ogg, a hand-written Ogg container (RFC 3533) reader, writer, tag scanner and elements.
 
 #![deny(unsafe_code)]
 

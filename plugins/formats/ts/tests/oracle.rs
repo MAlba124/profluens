@@ -6,8 +6,8 @@
 mod common;
 
 use common::{FIXTURES, Fixture, Owned, anomalies, fixture, pmts, run, units_of};
-use pf_mpegts::time::{Step, TS_MODULUS, Unwrapper};
-use pf_mpegts::{Codec, Config, UF_RANDOM_ACCESS, language_str};
+use profluens_mpegts::time::{Step, TS_MODULUS, Unwrapper};
+use profluens_mpegts::{Codec, Config, UF_RANDOM_ACCESS, language_str};
 
 struct OracleStream {
     index: usize,
@@ -135,7 +135,7 @@ fn check(f: &Fixture) -> (usize, usize) {
                 assert_eq!(unit.flags & UF_RANDOM_ACCESS != 0, first.key, "{ctx} key flag");
             }
             assert_eq!(
-                unit.flags & !UF_RANDOM_ACCESS & !pf_mpegts::UF_DATA_ALIGNED,
+                unit.flags & !UF_RANDOM_ACCESS & !profluens_mpegts::UF_DATA_ALIGNED,
                 0,
                 "{ctx} flags"
             );

@@ -1,4 +1,4 @@
-# Magics and ids of the pf-tags readers, plugins/tags/tests/inputs/mod.rs, MAGICS.
+# Magics and ids of the profluens-tags readers, plugins/tags/tests/inputs/mod.rs, MAGICS.
 riff="RIFF"
 wave="WAVE"
 fmt="fmt "

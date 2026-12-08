@@ -10,7 +10,7 @@ use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::h264parse;
+use profluens_vaapi::h264parse;
 
 const IN: SinkPad = SinkPad(0);
 const OUT: SrcPad = SrcPad(0);
@@ -138,7 +138,7 @@ fn keyframe_flags_sane(encoded: &[Buffer], tag: &str) {
 
 #[test]
 fn h264_hw_encode_sw_decode_round_trip() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip h264 round trip: no VA-API device");
         return;
     };
@@ -147,7 +147,7 @@ fn h264_hw_encode_sw_decode_round_trip() {
         return;
     }
 
-    let mut enc = Harness::with_slot_size(pf_vaapi::VaapiH264Enc::new(), 512 * 1024);
+    let mut enc = Harness::with_slot_size(profluens_vaapi::VaapiH264Enc::new(), 512 * 1024);
     let encoded = encode_all(&mut enc);
     keyframe_flags_sane(&encoded, "h264");
 
@@ -161,14 +161,14 @@ fn h264_hw_encode_sw_decode_round_trip() {
         "h264: first AU has an IDR slice, got {types:?}"
     );
 
-    let mut dec = Harness::with_slot_size(pf_libav::LibavH264Dec::new(), 512 * 1024);
+    let mut dec = Harness::with_slot_size(profluens_libav::LibavH264Dec::new(), 512 * 1024);
     let decoded = decode_all(&mut dec, &encoded);
     assert_round_trip_quality(&decoded, "h264");
 }
 
 #[test]
 fn h265_hw_encode_sw_decode_round_trip() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip h265 round trip: no VA-API device");
         return;
     };
@@ -178,7 +178,8 @@ fn h265_hw_encode_sw_decode_round_trip() {
     }
 
     // All-intra because the reference decoder rejects real-world HEVC inter tooling.
-    let mut enc = Harness::with_slot_size(pf_vaapi::VaapiH265Enc::new().with_gop(1), 512 * 1024);
+    let mut enc =
+        Harness::with_slot_size(profluens_vaapi::VaapiH265Enc::new().with_gop(1), 512 * 1024);
     let encoded = encode_all(&mut enc);
     assert_eq!(encoded.len(), FRAMES, "h265: one AU per frame");
     for (i, b) in encoded.iter().enumerate() {
@@ -197,11 +198,11 @@ fn h265_hw_encode_sw_decode_round_trip() {
         assert!(types.contains(&want), "h265: first AU has {name}, got {types:?}");
     }
 
-    let mut dec = Harness::with_slot_size(pf_libav::LibavH265Dec::new(), 512 * 1024);
+    let mut dec = Harness::with_slot_size(profluens_libav::LibavH265Dec::new(), 512 * 1024);
     let decoded = decode_all(&mut dec, &encoded);
     assert_round_trip_quality(&decoded, "h265");
 
-    let mut enc = Harness::with_slot_size(pf_vaapi::VaapiH265Enc::new(), 512 * 1024);
+    let mut enc = Harness::with_slot_size(profluens_vaapi::VaapiH265Enc::new(), 512 * 1024);
     let encoded = encode_all(&mut enc);
     keyframe_flags_sane(&encoded, "h265 (default gop)");
     let p_types: Vec<u8> = h264parse::split_nals(encoded[1].memory.data())
@@ -213,7 +214,7 @@ fn h265_hw_encode_sw_decode_round_trip() {
 
 #[test]
 fn h264_live_knobs_retarget_and_force_keyframe() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip live knobs: no VA-API device");
         return;
     };
@@ -239,11 +240,11 @@ fn h264_live_knobs_retarget_and_force_keyframe() {
     };
 
     let mut enc = Harness::with_slot_size(
-        pf_vaapi::VaapiH264Enc::new().with_bitrate(4000).with_gop(200).with_hrd_ms(500),
+        profluens_vaapi::VaapiH264Enc::new().with_bitrate(4000).with_gop(200).with_hrd_ms(500),
         512 * 1024,
     );
     enc.fix_sink_format(
-        pf_vaapi::VaapiH264Enc::IN,
+        profluens_vaapi::VaapiH264Enc::IN,
         "video/raw",
         &[
             ("width", ValueDesc::Int(W as i64)),
@@ -257,7 +258,7 @@ fn h264_live_knobs_retarget_and_force_keyframe() {
         let mut buf = enc.alloc(&noise_frame(t));
         buf.pts = Timestamp::from_millis((t as u64) * 33);
         enc.push(buf).expect("encode push");
-        while let Some(b) = enc.pull(pf_vaapi::VaapiH264Enc::OUT) {
+        while let Some(b) = enc.pull(profluens_vaapi::VaapiH264Enc::OUT) {
             out.push(b);
         }
     };
@@ -302,14 +303,14 @@ fn h264_live_knobs_retarget_and_force_keyframe() {
     );
 
     // pf-h264 drops frames on GOPs longer than its DPB window, so decode starts at the IDR.
-    let mut dec = Harness::with_slot_size(pf_libav::LibavH264Dec::new(), 512 * 1024);
+    let mut dec = Harness::with_slot_size(profluens_libav::LibavH264Dec::new(), 512 * 1024);
     let decoded = decode_all(&mut dec, &out[60..]);
     assert_eq!(decoded.len(), 4, "the forced IDR opens a decodable stream from frame 60");
 }
 
 #[test]
 fn vp8_hw_encode_sw_decode_round_trip() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip vp8 round trip: no VA-API device");
         return;
     };
@@ -318,7 +319,7 @@ fn vp8_hw_encode_sw_decode_round_trip() {
         return;
     }
 
-    let mut enc = Harness::with_slot_size(pf_vaapi::VaapiVp8Enc::new(), 512 * 1024);
+    let mut enc = Harness::with_slot_size(profluens_vaapi::VaapiVp8Enc::new(), 512 * 1024);
     let encoded = encode_all(&mut enc);
     keyframe_flags_sane(&encoded, "vp8");
 
@@ -326,7 +327,7 @@ fn vp8_hw_encode_sw_decode_round_trip() {
     assert_eq!(encoded[0].memory.data()[0] & 1, 0, "vp8: first frame tagged key");
     assert_eq!(encoded[1].memory.data()[0] & 1, 1, "vp8: second frame tagged inter");
 
-    let mut dec = Harness::with_slot_size(pf_libav::LibavVp8Dec::new(), 512 * 1024);
+    let mut dec = Harness::with_slot_size(profluens_libav::LibavVp8Dec::new(), 512 * 1024);
     let decoded = decode_all(&mut dec, &encoded);
     assert_round_trip_quality(&decoded, "vp8");
 }

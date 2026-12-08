@@ -1,23 +1,23 @@
 [package]
-name = "pf-tsdemux"
+name = "profluens-tsdemux"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_tsdemux"
+name = "profluens_tsdemux"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
-pf-mpegts = { path = "../ts" }
-pf-hdr = { path = "../../video/hdr" }
+profluens-mpegts = { path = "../ts" }
+profluens-hdr = { path = "../../video/hdr" }
 
 [dev-dependencies]
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
 profluens-core = { path = "../../../core", features = ["harness"] }
-pf-libav = { path = "../../libav" }
-pf-text = { path = "../../text" }
-pf-reactor = { path = "../../../lib/reactor" }
+profluens-libav = { path = "../../libav" }
+profluens-text = { path = "../../text" }
+profluens-reactor = { path = "../../../lib/reactor" }
 profluens-elements = { path = "../../../lib/elements" }

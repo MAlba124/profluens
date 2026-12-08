@@ -1,12 +1,12 @@
 [package]
-name = "pf-avi"
+name = "profluens-avi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_avi"
+name = "profluens_avi"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
@@ -14,11 +14,11 @@ profluens-registry = { path = "../../../lib/registry" }
 # Codec pre-roll for index restarts.
 profluens-audio = { path = "../../../lib/audio" }
 # The H.264 slice headers and POC a video's presentation order is read from.
-pf-nal = { path = "../../../lib/nal" }
+profluens-nal = { path = "../../../lib/nal" }
 
 [dev-dependencies]
-pf-reactor = { path = "../../../lib/reactor" }
+profluens-reactor = { path = "../../../lib/reactor" }
 # Corruption rig for tests/corruption.rs.
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
 # End-to-end pipeline test.
 profluens-elements = { path = "../../../lib/elements" }

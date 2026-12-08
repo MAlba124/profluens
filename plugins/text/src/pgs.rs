@@ -1067,7 +1067,7 @@ mod tests {
         };
         let ds = decode_bitmap(&slot[..n]).expect("a bitmap payload");
         assert_eq!(ds, parse_display_set(&set).expect("decodes"));
-        let (ok, grew) = pf_sim::corrupt::heap_during(|| {
+        let (ok, grew) = profluens_sim::corrupt::heap_during(|| {
             let pic = parse_display_set_in(&set, &mut scratch).expect("parses");
             pic.write_bitmap(&mut slot).is_ok()
         });

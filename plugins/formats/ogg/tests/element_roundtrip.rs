@@ -5,8 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_ogg::header_flags;
-use pf_ogg::{OggDemux, OggMux, OggWriter, PageHeader, demux_all};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -16,6 +14,8 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_ogg::header_flags;
+use profluens_ogg::{OggDemux, OggMux, OggWriter, PageHeader, demux_all};
 
 static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
@@ -276,12 +276,28 @@ fn the_demuxer_publishes_the_duration_from_the_last_page() {
     head.extend_from_slice(&0i16.to_le_bytes());
     head.push(0);
     let mut file = Vec::new();
-    pf_ogg::write_page(&mut file, header_flags::BOS, 0, SERIAL, 0, &[head.len() as u8], &head);
-    pf_ogg::write_page(&mut file, 0, 0, SERIAL, 1, &[4], b"tags");
+    profluens_ogg::write_page(
+        &mut file,
+        header_flags::BOS,
+        0,
+        SERIAL,
+        0,
+        &[head.len() as u8],
+        &head,
+    );
+    profluens_ogg::write_page(&mut file, 0, 0, SERIAL, 1, &[4], b"tags");
     for seq in 2..10u32 {
         let granule = 48_000 * u64::from(seq - 1) + 312;
         let flags = if seq == 9 { header_flags::EOS } else { 0 };
-        pf_ogg::write_page(&mut file, flags, granule, SERIAL, seq, &[200], &[seq as u8; 200]);
+        profluens_ogg::write_page(
+            &mut file,
+            flags,
+            granule,
+            SERIAL,
+            seq,
+            &[200],
+            &[seq as u8; 200],
+        );
     }
     let len = file.len() as u64;
     for (tail, want) in [(file.clone(), Some(8_000_000_000u64)), (Vec::new(), None)] {

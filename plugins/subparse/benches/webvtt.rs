@@ -7,7 +7,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pf_subparse::{Format, ParseContext};
+use profluens_subparse::{Format, ParseContext};
 
 fn corpus() -> String {
     let mut s = String::from("WEBVTT FILE\n\n");

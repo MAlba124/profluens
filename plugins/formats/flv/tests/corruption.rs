@@ -6,14 +6,14 @@
 mod common;
 
 use common::{MS, fixture, of, packets, run, tags};
-use pf_flv::FlvDemux;
-use pf_sim::corrupt::harness::{feed_bytes, pool_allowance};
-use pf_sim::corrupt::{
+use profluens_core::buffer::BufferFlags;
+use profluens_flv::FlvDemux;
+use profluens_sim::corrupt::harness::{feed_bytes, pool_allowance};
+use profluens_sim::corrupt::{
     Case, Chunking, Site, Tracking, Violation, check_heap, check_output, gate, heap_mark, mutate,
     noise, prefix_then_garbage, sweep_gate,
 };
-use pf_sim::prng::Prng;
-use profluens_core::buffer::BufferFlags;
+use profluens_sim::prng::Prng;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

@@ -1,4 +1,4 @@
-//! pf-hdr parsers round trip and stay in range. Input is a knob byte, its low nibble the
+//! profluens-hdr parsers round trip and stay in range. Input is a knob byte, its low nibble the
 //! parser and its high nibble that parser's mode, then the bytes.
 
 #![no_main]
@@ -6,19 +6,19 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_hdr::bits::{BitWriter, Bits};
-use pf_hdr::carry::{Carry, ENTRIES};
-use pf_hdr::color::{
+use profluens_hdr::bits::{BitWriter, Bits};
+use profluens_hdr::carry::{Carry, ENTRIES};
+use profluens_hdr::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor,
     TransferFn,
 };
-use pf_hdr::dovi::{DoviConfig, DoviError, RpuForm, RpuHeader};
-use pf_hdr::h26x::{self, Codec, Scan};
-use pf_hdr::hdr10plus::{Hdr10Plus, Hdr10PlusError, MAX_PAYLOAD, PeakGrid};
-use pf_hdr::rpu::{Fit, crc32, single_layer};
-use pf_hdr::side::{self, FrameMeta, Kind, SIDE_CAP, SideError, Writer};
-use pf_hdr::t35::{self, T35, T35Kind};
-use pf_hdr::{av1, vp9};
+use profluens_hdr::dovi::{DoviConfig, DoviError, RpuForm, RpuHeader};
+use profluens_hdr::h26x::{self, Codec, Scan};
+use profluens_hdr::hdr10plus::{Hdr10Plus, Hdr10PlusError, MAX_PAYLOAD, PeakGrid};
+use profluens_hdr::rpu::{Fit, crc32, single_layer};
+use profluens_hdr::side::{self, FrameMeta, Kind, SIDE_CAP, SideError, Writer};
+use profluens_hdr::t35::{self, T35, T35Kind};
+use profluens_hdr::{av1, vp9};
 use profluens_core::format::ValueDesc;
 
 const HDR10PLUS_CODES: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];

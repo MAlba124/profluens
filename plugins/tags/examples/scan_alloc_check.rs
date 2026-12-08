@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use pf_tags::{ScanConfig, Scanner, fixture};
+use profluens_tags::{ScanConfig, Scanner, fixture};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 

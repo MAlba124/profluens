@@ -8,10 +8,6 @@ use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 
-use pf_reactor::{
-    Hint, OsReactor, POSIX_FADV_DONTNEED, POSIX_FADV_SEQUENTIAL, SYNC_FILE_RANGE_WRITE,
-    StreamHygiene, fadvise, sync_file_range,
-};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{
@@ -19,6 +15,10 @@ use profluens_core::io::{
 };
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
+use profluens_reactor::{
+    Hint, OsReactor, POSIX_FADV_DONTNEED, POSIX_FADV_SEQUENTIAL, SYNC_FILE_RANGE_WRITE,
+    StreamHygiene, fadvise, sync_file_range,
+};
 
 fn tmp_path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!("pf_io_hygiene_{tag}_{}", std::process::id()))
@@ -123,7 +123,7 @@ fn sync_reactor_hygiene_preserves_data() {
 
     let path = tmp_path("reactor");
     let pool = Pool::new(SLOT);
-    let mut r = OsReactor::on(pf_reactor::Want::READINESS).expect("a reactor");
+    let mut r = OsReactor::on(profluens_reactor::Want::READINESS).expect("a reactor");
     r.set_hygiene_window(32 * 1024); // trip the windows every other op
 
     let writer = ElementId(1);
@@ -273,7 +273,7 @@ fn only_a_file_read_once_is_dropped_from_the_page_cache() {
     f.sync_all().expect("sync");
     drop(f);
     let pool = Pool::new(SLOT);
-    let mut r = OsReactor::on(pf_reactor::Want::READINESS).expect("a reactor");
+    let mut r = OsReactor::on(profluens_reactor::Want::READINESS).expect("a reactor");
     r.set_hygiene_window(4 << 20);
 
     read_through(&mut r, &pool, &path, OpenMode::Read, SLOT, SLOTS);

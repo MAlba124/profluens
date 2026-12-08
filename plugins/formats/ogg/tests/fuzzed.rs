@@ -10,7 +10,7 @@ mod ogg;
 mod rig;
 
 #[global_allocator]
-static HEAP: pf_sim::corrupt::Tracking = pf_sim::corrupt::Tracking;
+static HEAP: profluens_sim::corrupt::Tracking = profluens_sim::corrupt::Tracking;
 
 static FIXTURE: &[u8] = include_bytes!("fixtures/celt-fb-stereo-128kbps.opus");
 

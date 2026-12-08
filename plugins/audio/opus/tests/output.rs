@@ -2,10 +2,10 @@
 
 #![allow(clippy::disallowed_methods)] // test fixtures, not a hot path
 
-use pf_opus::OpusDec;
 use profluens_core::format::{Value, ValueDesc};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_opus::OpusDec;
 
 const CHANNELS: usize = 6;
 
@@ -13,7 +13,7 @@ fn track() -> (Vec<u8>, Vec<Vec<u8>>) {
     let path =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sines_5_1.mka");
     let file = std::fs::read(path).expect("the fixture");
-    let mut reader = pf_mkv::MatroskaReader::new();
+    let mut reader = profluens_mkv::MatroskaReader::new();
     reader.push(&file).expect("the fixture parses");
     let head = reader.tracks()[0].codec_private.clone();
     (head, std::iter::from_fn(|| reader.next_frame()).map(|f| f.data).collect())

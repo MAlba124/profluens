@@ -1,8 +1,8 @@
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods)]
 
-use pf_libflac::{FlacDecoder, FlacEnc, SampleFormat};
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_libflac::{FlacDecoder, FlacEnc, SampleFormat};
 
 fn temp_path(tag: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();
@@ -31,7 +31,7 @@ fn run_case(n: usize, channels: u32, rate: u32) {
     let (pcm, expected) = gen_s16(n, channels);
     std::fs::write(&inp, &pcm).expect("write pcm");
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&inp));
     let enc = p.add(FlacEnc::new(rate, channels, SampleFormat::S16));
     let sink = p.add(FileSink::new(&outp));

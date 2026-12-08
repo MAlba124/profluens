@@ -1,8 +1,8 @@
 // App-side setup before any pipeline, the buffers of one open.
 #![allow(clippy::disallowed_methods)]
 
-use pf_ps::streams::{self, Codec};
 use profluens_core::ctx::StreamKind;
+use profluens_ps::streams::{self, Codec};
 
 use crate::{Desc, OpenError, SkipWhy, TrackDesc, TrackKind, es};
 
@@ -12,8 +12,8 @@ pub(crate) const HEAD: usize = 1 << 20;
 /// The streams `head` holds as `psdemux` finds them at preroll, by its order, and how long the
 /// file lasts by the last stamp in `tail`, 0 when the stamps do not tell.
 pub(crate) fn describe(head: &[u8], tail: &[u8], d: &mut Desc) -> Result<u64, OpenError> {
-    let h = pf_ps::scan_head(head);
-    let mut seen: Vec<&pf_ps::Seen> = h.seen.iter().collect();
+    let h = profluens_ps::scan_head(head);
+    let mut seen: Vec<&profluens_ps::Seen> = h.seen.iter().collect();
     seen.sort_by_key(|s| streams::rank(s.key));
     let mut first = [false; 4];
     for s in seen {
@@ -57,6 +57,6 @@ pub(crate) fn describe(head: &[u8], tail: &[u8], d: &mut Desc) -> Result<u64, Op
     }
     let Some((_, least)) = h.opening else { return Ok(0) };
     // summed across the clock breaks head and tail show, unknown when the tail reads as set back
-    let last = pf_ps::lasts((h.key, &h.line, h.rate), least, tail, None);
+    let last = profluens_ps::lasts((h.key, &h.line, h.rate), least, tail, None);
     Ok(last.map_or(0, |t| (i128::from(t.max(0)) * 100_000 / 9) as u64))
 }

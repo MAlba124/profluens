@@ -124,7 +124,7 @@ pub const RUNS_MAX: usize = 64;
 /// new one.
 #[derive(Clone, Debug)]
 pub struct Line {
-    unwrap: pf_mpegts::Unwrapper,
+    unwrap: profluens_mpegts::Unwrapper,
     runs: Vec<Run>,
     /// More runs than [`RUNS_MAX`] were read.
     lost: bool,
@@ -133,7 +133,11 @@ pub struct Line {
 impl Default for Line {
     #[allow(clippy::disallowed_methods)] // once per scanned window
     fn default() -> Self {
-        Line { unwrap: pf_mpegts::Unwrapper::for_timestamps(), runs: Vec::new(), lost: false }
+        Line {
+            unwrap: profluens_mpegts::Unwrapper::for_timestamps(),
+            runs: Vec::new(),
+            lost: false,
+        }
     }
 }
 
@@ -144,7 +148,7 @@ impl Line {
         self.unwrap.prime(d.ticks);
         let full = self.runs.len() >= RUNS_MAX;
         match self.runs.last_mut() {
-            Some(r) if d.step != pf_mpegts::Step::Discontinuity => r.last = r.last.max(p),
+            Some(r) if d.step != profluens_mpegts::Step::Discontinuity => r.last = r.last.max(p),
             _ if full => self.lost = true,
             _ => self.runs.push(Run { first: d.ticks, last: p }),
         }
@@ -218,7 +222,7 @@ pub fn extent(
         return Some((ticks + end.last - open).max(0));
     };
     let floor = end.first - ORIGIN_SLACK;
-    let on = pf_mpegts::congruent(floor, t1.first.rem_euclid(MODULUS) as u64) - t1.first;
+    let on = profluens_mpegts::congruent(floor, t1.first.rem_euclid(MODULUS) as u64) - t1.first;
     let wrapped = end.first.rem_euclid(MODULUS) + (t1.first + on - end.first) >= MODULUS;
     ticks += (t1.last + on).max(end.last) - open;
     ticks += rest.iter().map(|r| r.last - r.first).sum::<i64>();

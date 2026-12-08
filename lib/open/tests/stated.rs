@@ -4,8 +4,8 @@
 mod common;
 
 use common::*;
-use pf_open::{Caps, Kind, OpenAt, OpenError, Opened, Want};
 use profluens_core::fetch::{Fetch, Need, Step};
+use profluens_open::{Caps, Kind, OpenAt, OpenError, Opened, Want};
 
 /// More reads than any open of these files makes, an open past it never ends.
 const MAX_READS: usize = 4096;

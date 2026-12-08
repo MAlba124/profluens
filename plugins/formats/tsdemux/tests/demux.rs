@@ -4,9 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_libav::LibavAudioDec;
-use pf_libav::LibavH264Dec as H264Dec;
-use pf_tsdemux::TsDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::{Ctx, StreamKind};
@@ -20,6 +17,9 @@ use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 use profluens_elements::flow::Queue;
+use profluens_libav::LibavAudioDec;
+use profluens_libav::LibavH264Dec as H264Dec;
+use profluens_tsdemux::TsDemux;
 
 const SECOND: u64 = 1_000_000_000;
 
@@ -585,7 +585,7 @@ fn decode(
 
 #[test]
 fn mpeg_video_decodes() {
-    use pf_libav::{LibavMpeg2Dec, LibavMpeg4Dec};
+    use profluens_libav::{LibavMpeg2Dec, LibavMpeg4Dec};
     for name in ["mpeg1", "mpeg2_bframes", "mpeg4"] {
         let out = decode(name, 777, |p, kind| {
             (kind == StreamKind::Video).then(|| match name {
@@ -604,8 +604,8 @@ fn mpeg_video_decodes() {
 
 #[test]
 fn dvb_subtitles_decode_to_bitmaps_over_mpeg2() {
-    use pf_libav::LibavMpeg2Dec;
-    use pf_text::DvbSubDec;
+    use profluens_libav::LibavMpeg2Dec;
+    use profluens_text::DvbSubDec;
     let theirs = packets("dvbsub");
     let base = origin(&theirs);
     let first_cue = theirs.iter().find(|p| p.stream == 1).expect("a cue").pts;
@@ -623,7 +623,8 @@ fn dvb_subtitles_decode_to_bitmaps_over_mpeg2() {
     let mut at = 0;
     let mut shown = Vec::new();
     for unit in &subs.units {
-        let ds = pf_text::pgs::decode_bitmap(&subs.bytes[at..at + unit.1]).expect("a bitmap");
+        let ds =
+            profluens_text::pgs::decode_bitmap(&subs.bytes[at..at + unit.1]).expect("a bitmap");
         at += unit.1;
         shown.push((unit.0.expect("timed"), ds));
     }
@@ -1053,7 +1054,7 @@ fn moved(ts: &[u8], from: u16, to: u16) -> Vec<u8> {
             swap(&mut hi[0], &mut rest[0]);
             es += 5 + (usize::from(sec[es + 3] & 0x0F) << 8 | usize::from(sec[es + 4]));
         }
-        let crc = pf_mpegts::crc32(&sec[..total - 4]);
+        let crc = profluens_mpegts::crc32(&sec[..total - 4]);
         sec[total - 4..total].copy_from_slice(&crc.to_be_bytes());
     }
     out
@@ -1123,7 +1124,7 @@ fn ts_section(pid: u16, body: &[u8]) -> Vec<u8> {
     let length = section.len() - 3 + 4;
     section[1] = 0xB0 | (length >> 8) as u8;
     section[2] = length as u8;
-    let crc = pf_mpegts::crc32(&section);
+    let crc = profluens_mpegts::crc32(&section);
     section.extend_from_slice(&crc.to_be_bytes());
     ts_packet(pid, true, 0, 0, None, &[[0].as_slice(), &section].concat())
 }

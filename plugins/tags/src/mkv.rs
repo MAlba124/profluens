@@ -1,9 +1,9 @@
-//! Matroska / WebM metadata, located through the SeekHead and parsed by [`pf_mkv::tags`].
+//! Matroska / WebM metadata, located through the SeekHead and parsed by [`profluens_mkv::tags`].
 
 use profluens_core::event::TagSink;
 
-use pf_mkv::ebml::{self, id};
-use pf_mkv::tags::{self, Extent, SegmentIndex};
+use profluens_mkv::ebml::{self, id};
+use profluens_mkv::tags::{self, Extent, SegmentIndex};
 
 use crate::Props;
 

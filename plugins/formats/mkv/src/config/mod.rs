@@ -1,12 +1,12 @@
 //! Annex B access units and AV1 temporal units as the samples a muxer stores. The parameter
-//! set and NAL code is `pf_nal::config`.
+//! set and NAL code is `profluens_nal::config`.
 
 use std::fmt;
 
-use pf_nal::config as nal;
 use profluens_core::memory::Memory;
+use profluens_nal::config as nal;
 
-/// Why an Annex B access unit gave no sample. Outside semver, for pf-mp4.
+/// Why an Annex B access unit gave no sample. Outside semver, for profluens-mp4.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleError {
@@ -32,7 +32,7 @@ impl std::error::Error for SampleError {}
 
 /// An Annex B access unit as a length-prefixed sample, rewritten in place when every unit sits
 /// behind a four byte start code, else copied into what `alloc` gives for the length. Outside
-/// semver, for pf-mp4.
+/// semver, for profluens-mp4.
 #[doc(hidden)]
 pub fn annexb_sample(
     codec: nal::NalCodec,
@@ -54,7 +54,7 @@ pub fn annexb_sample(
     Ok(out)
 }
 
-/// Outside semver, for pf-mp4.
+/// Outside semver, for profluens-mp4.
 #[doc(hidden)]
 pub fn av1_sample(mem: Memory) -> Option<Memory> {
     let td = nal::leading_temporal_delimiter(mem.data());
@@ -88,7 +88,8 @@ mod tests {
             mem.set_len(bytes.len());
             mem
         };
-        let (head, _) = pf_nal::record::nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
+        let (head, _) =
+            profluens_nal::record::nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
         let refuse = |_: usize| None;
         let lone_sets = annexb_sample(nal::NalCodec::H264, memory_of(&head), refuse);
         assert_eq!(lone_sets.err(), Some(SampleError::NoPicture));
@@ -106,7 +107,8 @@ mod tests {
 
     #[test]
     fn a_sample_rewritten_in_place_reframes_to_its_unit() {
-        let (head, _) = pf_nal::record::nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
+        let (head, _) =
+            profluens_nal::record::nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
         let mut tight = head.clone();
         tight.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x21]);
         let mut in_place = tight.clone();

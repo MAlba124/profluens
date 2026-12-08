@@ -3,8 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use pf_avi::codec::Framer;
-use pf_avi::{MoviWalker, probe_header};
+use profluens_avi::codec::Framer;
+use profluens_avi::{MoviWalker, probe_header};
 
 // Per thread so parallel tests don't interfere, const init so reading it never allocates.
 thread_local! {

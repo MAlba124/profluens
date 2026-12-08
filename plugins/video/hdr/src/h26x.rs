@@ -96,7 +96,7 @@ pub fn start_code(data: &[u8], from: usize) -> Option<usize> {
 }
 
 /// The NAL units of an Annex B access unit (Annex B.2), trailing zero bytes off each. Outside
-/// semver, for pf-open and the pf-vaapi tests.
+/// semver, for profluens-open and the profluens-vaapi tests.
 #[doc(hidden)]
 pub fn annexb_nals(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = start_code(unit, 0).map_or(&[][..], |at| &unit[at + 3..]);

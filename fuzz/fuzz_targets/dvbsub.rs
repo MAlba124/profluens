@@ -16,11 +16,11 @@ use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use pf_sim::prng::Prng;
-use pf_text::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapRef};
-use pf_text::dvbsubdec::{PIXEL_BUDGET, WORK_BUDGET};
-use pf_text::pgs::decode_rects;
-use pf_text::{BITMAP_FAMILY, DVB_FAMILY, DvbSubDec};
+use profluens_sim::prng::Prng;
+use profluens_text::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapRef};
+use profluens_text::dvbsubdec::{PIXEL_BUDGET, WORK_BUDGET};
+use profluens_text::pgs::decode_rects;
+use profluens_text::{BITMAP_FAMILY, DVB_FAMILY, DvbSubDec};
 use profluens_core::batch::Batch;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::Bus;

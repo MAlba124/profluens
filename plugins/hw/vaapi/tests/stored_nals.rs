@@ -12,7 +12,7 @@ use profluens_core::harness::Harness;
 use profluens_core::id::SinkPad;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::{VaapiH264Dec, VaapiH265Dec, h264parse, h265parse};
+use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec, h264parse, h265parse};
 
 const IPB_H264: &[u8] = include_bytes!("fixtures/ipb_320x240.h264");
 const OPEN_GOP_HEVC: &[u8] = include_bytes!("fixtures/opengop_320x240.hevc");
@@ -204,7 +204,7 @@ fn check<D: Element + 'static>(make: fn() -> D, stored: &str, s: &Both, pictures
 
 #[test]
 fn h264_as_stored_decodes_to_the_pictures_of_its_annex_b_form() {
-    if !pf_vaapi::probe().is_some_and(|caps| caps.supports("h264/annexb")) {
+    if !profluens_vaapi::probe().is_some_and(|caps| caps.supports("h264/annexb")) {
         return eprintln!("skip, no VA-API device decodes H.264");
     }
     let nals = h264parse::split_nals(IPB_H264);
@@ -219,7 +219,7 @@ fn h264_as_stored_decodes_to_the_pictures_of_its_annex_b_form() {
 
 #[test]
 fn hevc_as_stored_decodes_to_the_pictures_of_its_annex_b_form() {
-    if !pf_vaapi::probe().is_some_and(|caps| caps.supports("h265/annexb")) {
+    if !profluens_vaapi::probe().is_some_and(|caps| caps.supports("h265/annexb")) {
         return eprintln!("skip, no VA-API device decodes HEVC");
     }
     let nals = h265parse::split_nals(OPEN_GOP_HEVC);

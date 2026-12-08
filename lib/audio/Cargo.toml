@@ -10,10 +10,10 @@ profluens-core = { path = "../../core" }
 profluens-registry = { path = "../registry" }
 
 [dev-dependencies]
-pf-reactor = { path = "../reactor" }
+profluens-reactor = { path = "../reactor" }
 profluens-core = { path = "../../core", features = ["harness", "test-hooks"] }
 # wavparse test and the wav to flac example.
 profluens-elements = { path = "../elements" }
-pf-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
+profluens-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
 # Corruption rig for tests/corruption.rs.
-pf-sim = { path = "../sim", features = ["harness"] }
+profluens-sim = { path = "../sim", features = ["harness"] }

@@ -1,4 +1,4 @@
-//! profluens-text (`pf-text`), subtitle rendering. The bitmap subtitle decoders (PGS, DVB,
+//! profluens-text (`profluens-text`), subtitle rendering. The bitmap subtitle decoders (PGS, DVB,
 //! VobSub), the flat `subtitle/bitmap` payload they write, and `suboverlay`, a latest-wins
 //! compositor that never blocks the video.
 
@@ -17,8 +17,8 @@ pub mod vobsubdec;
 pub use bitmap::{BitmapBuilder, BitmapHeader, BitmapRect, BitmapRef};
 pub use dvbsubdec::{DVB_FAMILY, DvbSubDec};
 pub use overlay::SubtitleOverlay;
-pub use pf_subparse::CUE_IR_FAMILY;
 pub use pgsdec::{PGS_FAMILY, PgsDec};
+pub use profluens_subparse::CUE_IR_FAMILY;
 pub use vobsubdec::{VOBSUB_FAMILY, VobSubDec};
 
 /// The bitmap-subtitle family the PGS, DVB and VobSub decoders emit, see [`bitmap`].

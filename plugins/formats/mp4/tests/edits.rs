@@ -5,8 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_libav::LibavH264Dec as H264Dec;
-use pf_mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -16,6 +14,8 @@ use profluens_core::error::Error;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_libav::LibavH264Dec as H264Dec;
+use profluens_mp4::{Mp4Demux, Mp4Reader};
 
 const SCALE: i64 = 15_360;
 const PICTURE: i64 = 1024;
@@ -272,9 +272,12 @@ fn the_edits_set_the_duration_and_what_is_not_followed_is_said() {
     assert_eq!(reader.tracks()[0].duration_ns, 600_000_000);
     assert_eq!(reader.tracks()[0].edit_refused, None);
     let back = Mp4Reader::new(&with_edits(&[(200, 9 * PICTURE as i32), (200, 0)])).unwrap();
-    assert_eq!(back.tracks()[0].edit_refused, Some(pf_mp4::edit::EditRefusal::Backwards));
+    assert_eq!(back.tracks()[0].edit_refused, Some(profluens_mp4::edit::EditRefusal::Backwards));
     assert_eq!(back.samples().filter(|s| !s.hidden()).count(), 3, "the first edit plays");
     let past = Mp4Reader::new(&with_edits(&[(200, 100 * PICTURE as i32)])).unwrap();
-    assert_eq!(past.tracks()[0].edit_refused, Some(pf_mp4::edit::EditRefusal::NothingPresented));
+    assert_eq!(
+        past.tracks()[0].edit_refused,
+        Some(profluens_mp4::edit::EditRefusal::NothingPresented)
+    );
     assert_eq!(past.samples().len(), 15, "nothing is dropped");
 }

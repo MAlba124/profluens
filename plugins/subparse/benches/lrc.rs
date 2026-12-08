@@ -4,7 +4,7 @@
 // A std-only bench, its corpus lives on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_subparse::{Format, ParseContext, parse_with};
+use profluens_subparse::{Format, ParseContext, parse_with};
 use std::time::Instant;
 
 fn corpus() -> String {

@@ -30,7 +30,7 @@ fn wavparse_strips_header_and_streams_pcm() {
     let outp = temp_path("out");
     std::fs::write(&inp, &wav).unwrap();
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&inp));
     let wavp = p.add(WavParse::new());
     let sink = p.add(FileSink::new(&outp));
@@ -94,7 +94,7 @@ fn a_pool_of_a_few_slots_holds_the_parser_back_and_loses_nothing() {
         let inp = temp_path(&format!("small_in_{slots}"));
         let outp = temp_path(&format!("small_out_{slots}"));
         std::fs::write(&inp, &wav).unwrap();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(4096, slots);
         let src = p.add(FileSrc::new(&inp));
         let wavp = p.add(WavParse::new());
@@ -119,7 +119,7 @@ fn three_elements_that_wait_for_a_slot_run_through_pools_of_one() {
         let inp = temp_path(&format!("waiters_in_{slots}"));
         let outp = temp_path(&format!("waiters_out_{slots}"));
         std::fs::write(&inp, &wav).unwrap();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         p.set_pool(4096, slots);
         let src = p.add(FileSrc::new(&inp));
         let wavp = p.add(WavParse::new());
@@ -265,7 +265,7 @@ fn wavparse_publishes_the_line_of_its_header() {
     std::fs::write(&inp, &wav).unwrap();
     let len = wav.len() as u64;
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&inp));
     let wavp = p.add(WavParse::with_len(Some(len)));
     let sink = p.add(FileSink::new(temp_path("index_out")));

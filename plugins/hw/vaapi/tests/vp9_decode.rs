@@ -19,8 +19,8 @@ use profluens_core::format::Value;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_libav::LibavVp9Dec as Vp9Dec;
-use pf_vaapi::VaapiVp9Dec;
+use profluens_libav::LibavVp9Dec as Vp9Dec;
+use profluens_vaapi::VaapiVp9Dec;
 
 const FEATURES: &[u8] = include_bytes!("fixtures/features_512x288.ivf");
 const RESILIENT: &[u8] = include_bytes!("fixtures/resilient_176x144.ivf");
@@ -34,13 +34,13 @@ const FRAME_NS: u64 = 16_666_667;
 
 /// One VP9 session at a time. Profile 2 beside Profile 0 hangs the iHD CometLake video engine.
 fn hw_turn() -> Option<File> {
-    let node = File::open(&pf_vaapi::probe()?.device).ok()?;
+    let node = File::open(&profluens_vaapi::probe()?.device).ok()?;
     node.lock().expect("flock the render node");
     Some(node)
 }
 
 fn vp9_device() -> bool {
-    match pf_vaapi::probe() {
+    match profluens_vaapi::probe() {
         Some(caps) if caps.supports("vp9") => true,
         Some(caps) => {
             eprintln!("skip: no VP9 decode on {}", caps.vendor);
@@ -54,7 +54,7 @@ fn vp9_device() -> bool {
 }
 
 fn profile2_device() -> bool {
-    pf_vaapi::probe().is_some_and(|caps| caps.decodes_profile("VP9Profile2"))
+    profluens_vaapi::probe().is_some_and(|caps| caps.decodes_profile("VP9Profile2"))
 }
 
 fn demux_ivf(data: &[u8]) -> Vec<Vec<u8>> {
@@ -339,15 +339,15 @@ fn inter_frames_outgrowing_the_key_frame_decode_and_a_superframe_shows_its_top_l
 }
 
 struct Importer {
-    frames: pf_vaapi::gpuframe::FrameRx,
-    held: VecDeque<pf_vaapi::GpuFrame>,
+    frames: profluens_vaapi::gpuframe::FrameRx,
+    held: VecDeque<profluens_vaapi::GpuFrame>,
     shown: Vec<Timestamp>,
 }
 
 impl Importer {
     fn take(&mut self, h: &mut Harness) {
         for buf in h.drain_outputs() {
-            let token = pf_vaapi::GpuFrameHeader::from_bytes(buf.memory.data())
+            let token = profluens_vaapi::GpuFrameHeader::from_bytes(buf.memory.data())
                 .expect("a video/gpu header")
                 .token;
             let mut frame = self.frames.take(token).expect("the frame of a token put out");
@@ -375,7 +375,7 @@ fn zero_copy_with_every_surface_out_waits_and_drops_nothing() {
     if !vp9_device() {
         return;
     }
-    let channel = pf_vaapi::GpuFrameChannel::new();
+    let channel = profluens_vaapi::GpuFrameChannel::new();
     let mut h =
         Harness::with_pool(VaapiVp9Dec::new_zerocopy(std::sync::Arc::clone(&channel)), 4096, 64);
     let mut imp = Importer {

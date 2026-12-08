@@ -11,10 +11,10 @@ use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::{Settings, VaapiAv1Enc, VaapiVp9Enc};
+use profluens_vaapi::{Settings, VaapiAv1Enc, VaapiVp9Enc};
 
 fn check(test: &str, el: impl Element + 'static, family: &str, profile: &str) {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return;
     };
@@ -77,8 +77,8 @@ fn av1_encodes_where_the_driver_does_and_says_so_where_not() {
 #[test]
 fn the_registry_has_each_only_where_the_driver_lists_it() {
     let mut r = pf_registry::Registry::new();
-    pf_vaapi::register(&mut r);
-    let caps = pf_vaapi::probe();
+    profluens_vaapi::register(&mut r);
+    let caps = profluens_vaapi::probe();
     let has = |name: &str| r.get(name).is_some();
     assert_eq!(has("vaapivp9enc"), caps.is_some_and(|c| c.supports_encode("vp9")));
     assert_eq!(has("vaapiav1enc"), caps.is_some_and(|c| c.supports_encode("av1")));

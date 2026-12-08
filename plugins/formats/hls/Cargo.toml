@@ -1,12 +1,12 @@
 [package]
-name = "pf-hls"
+name = "profluens-hls"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_hls"
+name = "profluens_hls"
 
 [lints]
 workspace = true

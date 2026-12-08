@@ -1,4 +1,4 @@
-# pf-libflac notes
+# profluens-libflac notes
 
 The codec is libFLAC 1.5.0 (`sys/libflac-sys`). What this crate decides around it is here.
 `rfc9639.txt` is the format (RFC 9639, December 2024), `ogg-flac-mapping.md` the Ogg
@@ -15,13 +15,13 @@ count) is the same however the input was cut, damaged or not. The fuzz target ho
 pieces, the whole and a resync equal on any input.
 
 - An ID3v2 tag ahead of `fLaC` is skipped by its synchsafe size (10-byte header, 10 more
-  with the footer flag), never parsed, `pf_tags::flacmeta::id3v2_len`. Its bytes are
+  with the footer flag), never parsed, `profluens_tags::flacmeta::id3v2_len`. Its bytes are
   dropped as they come, whether pushed or pulled by window, so a large tag is not
   buffered. One tag only: what follows it must be `fLaC`. A size byte with its high bit
   set is no tag, so `BadMagic`. `audio_start` and frame bytes count the tag, they are file
   offsets. `flacmeta` skips the same tag, and the player's probe looks behind a tag for
   `fLaC` before calling the file MP3.
-- The metadata chain is waited for whole (`pf_tags::flacmeta::audio_start`) before libFLAC
+- The metadata chain is waited for whole (`profluens_tags::flacmeta::audio_start`) before libFLAC
   sees a byte. The marker and the first block are checked first, as pf-flac did: no
   `fLaC` is `BadMagic`, a first block that is not a 34-byte STREAMINFO is `BadStreamInfo`.
   A chain past 64 MiB is `TooLarge`, whole or not. libFLAC is then given the chain and no
@@ -74,7 +74,7 @@ pieces, the whole and a resync equal on any input.
   encoder). pf-flac's own two-pass encoder wrote such streams, its short last block in the
   minimum.
 - STREAMINFO comes from libFLAC's metadata callback. The tags, the SEEKTABLE and the end of
-  the header come from `pf_tags::flacmeta`, the reader the tag scanner uses, so the two can
+  the header come from `profluens_tags::flacmeta`, the reader the tag scanner uses, so the two can
   not disagree.
 - The decoder writes interleaved `i32` into a buffer that trades places with the caller's,
   so a steady decode allocates nothing.

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pf_avi::AviDemux;
+use profluens_avi::AviDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
@@ -81,7 +81,7 @@ fn heads(rows: &[Row]) -> Vec<usize> {
 /// Each pad's buffers of the fixture played through, pulled.
 fn whole() -> Vec<Vec<Row>> {
     let data = std::fs::read(TINY).expect("the fixture");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1 << 20, 32);
     let src = p.add(FileSrc::new(TINY));
     let demux = AviDemux::new(data[..64 << 10].to_vec()).with_len(Some(data.len() as u64));
@@ -100,7 +100,7 @@ fn whole() -> Vec<Vec<Row>> {
 
 /// The video keyframes of `data` by its idx1, their time and chunk byte.
 fn keyframes(data: &[u8]) -> Vec<(u64, u64)> {
-    let (header, movi) = pf_avi::probe_header(data).expect("probe");
+    let (header, movi) = profluens_avi::probe_header(data).expect("probe");
     let movi = movi.expect("movi");
     let at = movi.movi_end as usize;
     let size = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
@@ -125,13 +125,13 @@ type Moved = (Vec<Row>, Vec<Row>, Vec<u8>, Option<(u64, Timestamp)>);
 fn moved(push: bool, restart: bool) -> Moved {
     let data = std::fs::read(TINY).expect("the fixture");
     let vol = {
-        let (_, movi) = pf_avi::probe_header(&data).expect("probe");
+        let (_, movi) = profluens_avi::probe_header(&data).expect("probe");
         let movi = movi.expect("movi").movi_data_start as usize;
-        let first = pf_avi::riff::first_chunk_of(&data[movi..], 0).expect("a video chunk");
-        pf_avi::vol_prefix(first).expect("a VOL").to_vec()
+        let first = profluens_avi::riff::first_chunk_of(&data[movi..], 0).expect("a video chunk");
+        profluens_avi::vol_prefix(first).expect("a VOL").to_vec()
     };
     let keys = keyframes(&data);
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(1 << 20, 32);
     let src = match push {
         true => p.add(FileSrc::new(TINY).push_only()),

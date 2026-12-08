@@ -7,12 +7,6 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pf_sim::driver::reactor::{
-    After, Break, Datagrams, Exchange, Faults, Lookup, SILENT_LOOKUP, Serve, SimReactor, Udp,
-    World, pattern,
-};
-use pf_sim::prng::Prng;
-use pf_sim::time::{MS, NONE, SEC};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::clock::{Clock, MockClock};
 use profluens_core::id::{ElementId, FormatId};
@@ -21,6 +15,12 @@ use profluens_core::io::{
 };
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
+use profluens_sim::driver::reactor::{
+    After, Break, Datagrams, Exchange, Faults, Lookup, SILENT_LOOKUP, Serve, SimReactor, Udp,
+    World, pattern,
+};
+use profluens_sim::prng::Prng;
+use profluens_sim::time::{MS, NONE, SEC};
 
 const KEY: u64 = 0xFEED;
 const PEER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 80);

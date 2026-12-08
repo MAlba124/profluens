@@ -4,11 +4,11 @@
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods)]
 
-use pf_reactor::OsReactor;
 use profluens_core::id::ElementId;
 use profluens_core::io::{Completion, Reactor, Submission};
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::{FileSink, FileSrc};
+use profluens_reactor::OsReactor;
 
 fn temp_path(tag: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();

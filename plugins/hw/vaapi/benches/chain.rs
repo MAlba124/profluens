@@ -2,8 +2,8 @@
 //! each variant of handoff, in-flight depth and scheduling in turn. Hand-rolled, `main` is the
 //! harness. Skips without a VA device.
 //!
-//! `cargo bench -p pf-vaapi --bench chain -- FILE [--frames N] [--codec h264|h265] [--vpp WxH]
-//! [--kbps K] [--qp Q] [--variants done1t,queued2i,...] [--repeat R] [--no-warm]`
+//! `cargo bench -p profluens-vaapi --bench chain -- FILE [--frames N] [--codec h264|h265] [--vpp
+//! WxH] [--kbps K] [--qp Q] [--variants done1t,queued2i,...] [--repeat R] [--no-warm]`
 //!
 //! A variant is the handoff (`done`, the producer waits for each picture, or `queued`, the
 //! dma-buf's fence orders the consumer), the encoder's in-flight depth (1 to 4) and the
@@ -23,12 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pf_open::pipeline::{demuxer, route};
-use pf_open::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
-use pf_vaapi::gpuframe::{GpuFrameChannel, Handoff};
-use pf_vaapi::stats::{Snapshot, Stats};
-use pf_vaapi::vpp::{Target, VaapiPostProc};
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::command::Control;
@@ -40,6 +34,12 @@ use profluens_core::error::Error;
 use profluens_core::fetch::drive_file;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
+use profluens_open::pipeline::{demuxer, route};
+use profluens_open::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
+use profluens_vaapi::gpuframe::{GpuFrameChannel, Handoff};
+use profluens_vaapi::stats::{Snapshot, Stats};
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sched {
@@ -426,7 +426,7 @@ struct Run {
 
 fn run(a: &Args, o: &Opened2, v: Variant, frames: u64, clock: Option<&Clock>) -> Run {
     let file = File::open(&a.file).expect("the file opens");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(256 * 1024, 16);
     let demux = demuxer(&mut p, file, &a.file, &o.opened, false).expect("a demuxer");
     let (ca, cb) =
@@ -564,7 +564,7 @@ fn ms(d: u64) -> f64 {
 
 fn main() {
     let a = args();
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip: no VA-API device");
         return;
     };

@@ -3,9 +3,9 @@
 use pf_registry::Registry;
 
 fn main() {
-    println!("== pf-vaapi capability probe ==");
+    println!("== profluens-vaapi capability probe ==");
 
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         println!("no VA-API device (probe returned None)");
         if std::env::var("PF_NO_VAAPI").as_deref() == Ok("1") {
             println!("  (PF_NO_VAAPI=1 is set, probing is disabled)");
@@ -43,8 +43,8 @@ fn main() {
     }
 
     println!("\nencode references (VAConfigAttribEncMaxRefFrames, L0/L1):");
-    if let Ok(d) = pf_vaapi::va::Display::open(&caps.device) {
-        use pf_vaapi::ffi;
+    if let Ok(d) = profluens_vaapi::va::Display::open(&caps.device) {
+        use profluens_vaapi::ffi;
         let profiles = [
             ("H264High", ffi::VAProfileH264High),
             ("HEVCMain", ffi::VAProfileHEVCMain),
@@ -55,7 +55,7 @@ fn main() {
         for (name, profile) in profiles {
             for (ep_name, ep) in eps {
                 let attr = ffi::VAConfigAttribEncMaxRefFrames;
-                if let Ok(Some(v)) = pf_vaapi::va::config_attribute(&d, profile, ep, attr) {
+                if let Ok(Some(v)) = profluens_vaapi::va::config_attribute(&d, profile, ep, attr) {
                     println!("  {name:<12} {ep_name:<11} {}/{}", v & 0xFFFF, v >> 16);
                 }
             }
@@ -63,7 +63,7 @@ fn main() {
     }
 
     let mut registry = Registry::new();
-    pf_vaapi::register(&mut registry);
+    profluens_vaapi::register(&mut registry);
     println!("\nregistered elements:");
     let names = registry.names();
     if names.is_empty() {

@@ -8,7 +8,6 @@ mod support;
 
 use std::sync::Arc;
 
-use pf_libav::{LibavH264Dec, LibavH265Dec};
 use profluens_core::bus::BusMessage;
 use profluens_core::element::Element;
 use profluens_core::format::{Value, ValueDesc};
@@ -16,6 +15,7 @@ use profluens_core::harness::Harness;
 use profluens_core::id::SrcPad;
 use profluens_core::memory::PoolConfig;
 use profluens_core::time::Timestamp;
+use profluens_libav::{LibavH264Dec, LibavH265Dec};
 use profluens_video::gpuframe::{
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, DmabufFormat, F_HEIGHT, F_LAYOUT,
     F_MODIFIER, F_WIDTH, FAMILY_VIDEO_GPU, GpuFrameChannel, GpuFrameHeader, LAYOUT_NV12_DMABUF,
@@ -79,7 +79,7 @@ struct Frame {
 }
 
 fn read(fd: i32, len: usize) -> Vec<u8> {
-    let size = len.next_multiple_of(pf_memory::udmabuf::align());
+    let size = len.next_multiple_of(profluens_memory::udmabuf::align());
     // SAFETY: the frame's dup of its slot, mapped read-only and unmapped before returning.
     let view =
         unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
@@ -121,7 +121,7 @@ fn dmabuf<E: Element + 'static>(
     threads: i64,
     units: &[Vec<u8>],
 ) -> Option<Vec<Frame>> {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => {
             eprintln!("skip: {e}");
@@ -130,7 +130,7 @@ fn dmabuf<E: Element + 'static>(
     };
     let ch = GpuFrameChannel::new();
     let dec = make(Arc::clone(&ch), &formats());
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let config =
         PoolConfig { align: page, allocator: dev.allocator(), ..PoolConfig::heap(page, 8) };
     let mut h = Harness::with_pool_config(dec, config);

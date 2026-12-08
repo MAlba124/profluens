@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pf_mkv::ebml::{self, id};
-use pf_mkv::{Cues, MatroskaWriter, MkvDemux, TrackConfig, parse_seek_head};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -22,6 +20,8 @@ use profluens_core::pipeline::{Index, IndexEntry, Pipeline, Reach, SeekMode, See
 use profluens_core::pull::Ask;
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
+use profluens_mkv::ebml::{self, id};
+use profluens_mkv::{Cues, MatroskaWriter, MkvDemux, TrackConfig, parse_seek_head};
 
 const MS: u64 = 1_000_000;
 
@@ -289,7 +289,7 @@ fn pulled(name: &str, file: &[u8], link: &dyn Fn(usize) -> bool) -> Arc<Index> {
     std::fs::create_dir_all(&dir).expect("a tmp dir");
     let path = dir.join(name);
     std::fs::write(&path, file).expect("write the fixture");
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(path.to_str().expect("utf-8")));
     let (demux, _) = build(&mut p, src, MkvDemux::new(header(file)), link);
     p.run().expect("run");
@@ -437,7 +437,7 @@ fn a_seek_before_the_cues_are_in_lands_on_the_estimate_and_the_next_exactly() {
         served: None,
         asks: None,
     };
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(MemSrc { data: file.clone(), chunk: 0, pos: 0, pull: Some(held) });
     let (demux, seen) = build(&mut p, src, MkvDemux::new(header(&file)), &|_| true);
     let (control, tap) = (p.control(), p.tap_handle());
@@ -521,7 +521,7 @@ fn served_and_pictures(file: &[u8], link: &dyn Fn(usize) -> bool) -> (u64, usize
         served: Some(Arc::clone(&served)),
         asks: None,
     };
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(MemSrc { data: file.to_vec(), chunk: 0, pos: 0, pull: Some(pulled) });
     let (_, seen) = build(&mut p, src, MkvDemux::new(header(file)), link);
     p.run().expect("run");
@@ -582,7 +582,7 @@ fn a_seeks_first_read_holds_the_keyframe_of_its_cluster() {
         served: None,
         asks: Some(Arc::clone(&asks)),
     };
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(MemSrc { data: file.clone(), chunk: 0, pos: 0, pull: Some(pulled) });
     let (demux, seen) = build(&mut p, src, MkvDemux::new(header(&file)), &|_| true);
     let (control, tap) = (p.control(), p.tap_handle());
@@ -628,7 +628,7 @@ fn a_held_start_reads_nothing_until_its_seek() {
             served: None,
             asks: Some(Arc::clone(&asks)),
         };
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         let src = p.add(MemSrc { data: file.clone(), chunk: 0, pos: 0, pull: Some(pulled) });
         let demux = MkvDemux::new(header(&file)).with_cues(cues_of(&file), Some(cues_at(&file)));
         let (demux, seen) = build(&mut p, src, demux.with_held_start(), &|_| true);

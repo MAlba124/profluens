@@ -147,7 +147,7 @@ fn loopback() -> SocketAddr {
 fn the_factory_is_a_typed_result() {
     let made = (super::factory())();
     assert!(made.is_ok(), "this kernel has the backend, got {:?}", made.err());
-    let either = (pf_reactor::factory())();
+    let either = (profluens_reactor::factory())();
     assert!(either.is_ok());
 }
 
@@ -294,9 +294,9 @@ fn timers_fire_in_order_and_cancelled_ones_leave_no_deadline() {
 #[test]
 fn reads_past_the_queue_room_wait_and_complete() {
     const LEN: usize = 4096;
-    let made = pf_reactor::OsReactor::sized(super::WANT, 1).expect("the backend");
+    let made = profluens_reactor::OsReactor::sized(super::WANT, 1).expect("the backend");
     let mut r = Rig { r: Box::new(made), pool: Pool::new(LEN), next: 0, seen: Vec::new() };
-    let n = 4 * pf_reactor::MIN_OPS;
+    let n = 4 * profluens_reactor::MIN_OPS;
     let path = tmp("room");
     let payload: Vec<u8> = (0..n * LEN).map(|i| (i % 251) as u8).collect();
     std::fs::write(&path, &payload).expect("fixture");
@@ -316,8 +316,8 @@ fn reads_past_the_queue_room_wait_and_complete() {
     }
 }
 
-fn os_rig(slot: usize) -> (pf_reactor::OsReactor, Pool) {
-    (pf_reactor::OsReactor::on(super::WANT).expect("the backend"), Pool::new(slot))
+fn os_rig(slot: usize) -> (profluens_reactor::OsReactor, Pool) {
+    (profluens_reactor::OsReactor::on(super::WANT).expect("the backend"), Pool::new(slot))
 }
 
 fn bare(pool: &Pool) -> Buffer {
@@ -334,13 +334,13 @@ fn bare(pool: &Pool) -> Buffer {
     }
 }
 
-fn one(r: &mut pf_reactor::OsReactor, op: u64, kind: Op, buf: Option<Buffer>) {
+fn one(r: &mut profluens_reactor::OsReactor, op: u64, kind: Op, buf: Option<Buffer>) {
     let mut subs =
         vec![Submission { op: OpId(op), element: ElementId(1), kind, buf, user: op, fd: None }];
     r.submit(&mut subs, &[]);
 }
 
-fn bound(r: &mut pf_reactor::OsReactor, op: u64) -> (Handle, SocketAddr) {
+fn bound(r: &mut profluens_reactor::OsReactor, op: u64) -> (Handle, SocketAddr) {
     one(r, op, Op::Bind { addr: loopback() }, None);
     let mut out = Vec::new();
     r.run_once(&mut out);
@@ -409,7 +409,7 @@ fn a_group_that_never_parks_has_its_pushes_entered_within_hold_passes() {
         let mut passes = 0;
         while r.enters().submits == before && out.is_empty() {
             passes += 1;
-            assert!(passes <= pf_reactor::HOLD as usize + 1, "a read waited past the hold");
+            assert!(passes <= profluens_reactor::HOLD as usize + 1, "a read waited past the hold");
             r.run_once(&mut out);
         }
         assert!(r.enters().submits - before <= 1, "one enter for the pass that handed it over");
@@ -528,16 +528,17 @@ fn many_timers_fire_in_deadline_order_and_each_completes_once() {
 }
 
 /// A reactor whose queue room is taken by receives that never land, so the next push waits.
-fn crowded(pool: &Pool) -> pf_reactor::OsReactor {
-    let mut r = pf_reactor::OsReactor::sized(super::WANT, pf_reactor::MIN_OPS).expect("backend");
-    for i in 0..pf_reactor::MIN_OPS as u64 + 2 {
+fn crowded(pool: &Pool) -> profluens_reactor::OsReactor {
+    let mut r = profluens_reactor::OsReactor::sized(super::WANT, profluens_reactor::MIN_OPS)
+        .expect("backend");
+    for i in 0..profluens_reactor::MIN_OPS as u64 + 2 {
         let (h, _) = bound(&mut r, 1000 + 2 * i);
         one(&mut r, 1001 + 2 * i, Op::Recv { handle: h }, Some(bare(pool)));
     }
     r
 }
 
-fn settled(r: &mut pf_reactor::OsReactor, for_how_long: Duration) -> Vec<Completion> {
+fn settled(r: &mut profluens_reactor::OsReactor, for_how_long: Duration) -> Vec<Completion> {
     let (mut seen, mut out, start) = (Vec::new(), Vec::new(), Instant::now());
     while start.elapsed() < for_how_long {
         r.run_once(&mut out);

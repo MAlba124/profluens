@@ -3,11 +3,11 @@
 
 #![allow(clippy::disallowed_methods)] // test fixtures, not a hot path
 
-use pf_opus::OpusEnc;
 use profluens_core::buffer::Buffer;
 use profluens_core::format::{Value, ValueDesc};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_opus::OpusEnc;
 
 const MS: u64 = 1_000_000;
 /// libopus's lookahead, the last packet ends this far past the input.

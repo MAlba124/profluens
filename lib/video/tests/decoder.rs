@@ -8,8 +8,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
-use pf_hdr::color::{Matrix, Range};
-use pf_hdr::side::{FrameMeta, Kind, Writer};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::element::{Element, ElementDesc, PadDesc};
@@ -19,6 +17,8 @@ use profluens_core::format::{FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::harness::Harness;
 use profluens_core::memory::{Memory, Pool, PoolConfig};
 use profluens_core::time::Timestamp;
+use profluens_hdr::color::{Matrix, Range};
+use profluens_hdr::side::{FrameMeta, Kind, Writer};
 use profluens_video::decoder::{
     self, Codec, Color, Held, HeldLayout, MAX_SLOTS, Out, Picture, Planar, PlaneRef, SILENT_UNITS,
     SLOT_SLACK, Sent, VideoDec, VideoDecError, pack_gray, pack_p010, pack_planes, pack_reduced,
@@ -1078,7 +1078,7 @@ fn with_no_point_a_disposable_unit_is_decoded_like_any_other() {
 
 #[test]
 fn dmabuf_mode_hands_the_sink_the_slot_as_a_dmabuf() {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => return eprintln!("skip: {e}"),
     };
@@ -1090,7 +1090,7 @@ fn dmabuf_mode_hands_the_sink_the_slot_as_a_dmabuf() {
     let dec = FakeDec::new().with_dmabuf(Arc::clone(&ch), &formats);
     assert!(OfferDesc::is_probed(dec.desc().srcs[0].offers), "the src pad is probed");
     assert_eq!(dec.desc().name, "fakedec");
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let config =
         PoolConfig { align: page, allocator: dev.allocator(), ..PoolConfig::heap(page, 4) };
     let mut h = Harness::with_pool_config(dec, config);
@@ -1135,7 +1135,7 @@ fn dmabuf_mode_hands_the_sink_the_slot_as_a_dmabuf() {
 
 #[test]
 fn dmabuf_mode_exports_a_picture_decoded_into_the_pool_as_it_lies() {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => return eprintln!("skip: {e}"),
     };
@@ -1143,7 +1143,7 @@ fn dmabuf_mode_exports_a_picture_decoded_into_the_pool_as_it_lies() {
         [DmabufFormat { fourcc: DRM_FORMAT_YUV420, modifiers: vec![DRM_FORMAT_MOD_LINEAR] }];
     let ch = GpuFrameChannel::new();
     let dec = FakeDec::new().with_dmabuf(Arc::clone(&ch), &formats);
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let config =
         PoolConfig { align: page, allocator: dev.allocator(), ..PoolConfig::heap(page, 4) };
     let mut h = Harness::with_pool_config(dec, config);
@@ -1180,7 +1180,7 @@ fn dmabuf_mode_exports_a_picture_decoded_into_the_pool_as_it_lies() {
 
 #[test]
 fn dmabuf_mode_packs_a_picture_in_memory_of_the_codecs_own() {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => return eprintln!("skip: {e}"),
     };
@@ -1188,7 +1188,7 @@ fn dmabuf_mode_packs_a_picture_in_memory_of_the_codecs_own() {
         [DmabufFormat { fourcc: DRM_FORMAT_YUV420, modifiers: vec![DRM_FORMAT_MOD_LINEAR] }];
     let ch = GpuFrameChannel::new();
     let dec = FakeDec::new().with_dmabuf(Arc::clone(&ch), &formats);
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let config =
         PoolConfig { align: page, allocator: dev.allocator(), ..PoolConfig::heap(page, 4) };
     let mut h = Harness::with_pool_config(dec, config);
@@ -1718,11 +1718,11 @@ fn a_failure_the_codec_raises_ends_the_run_by_name() {
 
 #[test]
 fn a_ten_bit_picture_moves_a_gpu_link_to_p010_or_fails_by_name() {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => return eprintln!("skip: {e}"),
     };
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let fixed = [
         (F_WIDTH, ValueDesc::Int(8)),
         (F_HEIGHT, ValueDesc::Int(8)),
@@ -1780,7 +1780,7 @@ fn a_ten_bit_picture_moves_a_gpu_link_to_p010_or_fails_by_name() {
 fn unit_with_hdr10plus(h: &mut Harness, op: u8, pts_ns: u64, maxscl: u32) -> Buffer {
     let mut b = unit(h, op, 2, pts_ns);
     let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    t35.extend(pf_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
+    t35.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
     let mut side = [0u8; 256];
     let mut w = Writer::new(&mut side);
     w.push(Kind::T35, &t35);
@@ -1842,7 +1842,7 @@ fn a_picture_with_no_side_data_has_none() {
 
 #[test]
 fn dmabuf_mode_puts_side_data_on_the_descriptor() {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => return eprintln!("skip: {e}"),
     };
@@ -1850,7 +1850,7 @@ fn dmabuf_mode_puts_side_data_on_the_descriptor() {
         [DmabufFormat { fourcc: DRM_FORMAT_YUV420, modifiers: vec![DRM_FORMAT_MOD_LINEAR] }];
     let ch = GpuFrameChannel::new();
     let dec = FakeDec::new().with_dmabuf(Arc::clone(&ch), &formats);
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let config =
         PoolConfig { align: page, allocator: dev.allocator(), ..PoolConfig::heap(page, 4) };
     let mut h = Harness::with_pool_config(dec, config);
@@ -1880,7 +1880,7 @@ fn nv12_link_rows(
     formats: &[DmabufFormat],
     row_align: usize,
 ) -> Option<(Harness, Arc<GpuFrameChannel>)> {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => {
             eprintln!("skip: {e}");
@@ -1889,7 +1889,7 @@ fn nv12_link_rows(
     };
     let ch = GpuFrameChannel::new();
     let dec = FakeDec::new().with_dmabuf(Arc::clone(&ch), formats).with_row_align(row_align);
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let config =
         PoolConfig { align: page, allocator: dev.allocator(), ..PoolConfig::heap(slot, 4) };
     let mut h = Harness::with_pool_config(dec, config);
@@ -1910,7 +1910,7 @@ fn nv12_only() -> [DmabufFormat; 1] {
 
 /// The bytes of a frame's dmabuf, `len` from its start.
 fn frame_bytes(fd: i32, len: usize) -> Vec<u8> {
-    let size = len.next_multiple_of(pf_memory::udmabuf::align());
+    let size = len.next_multiple_of(profluens_memory::udmabuf::align());
     // SAFETY: the frame's dup of its slot, mapped read-only and unmapped before returning.
     let view =
         unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
@@ -1954,7 +1954,7 @@ fn take_frame(h: &mut Harness, rx: &mut profluens_video::gpuframe::FrameRx, len:
 
 #[test]
 fn dmabuf_mode_interleaves_an_i420_picture_into_an_nv12_slot() {
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let Some((mut h, ch)) = nv12_link(page, &nv12_only()) else { return };
     let mut rx = ch.take_rx().expect("the sink's end");
     let want = nv12_of(&lent_packed(16, 0), 16, 16);
@@ -2001,7 +2001,7 @@ fn rows_only(got: &[u8], row: usize, pitch: usize) -> Vec<u8> {
 
 #[test]
 fn a_row_alignment_lays_the_rows_of_an_nv12_slot_that_many_bytes_apart() {
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let Some((mut h, ch)) = nv12_link_rows(page, &nv12_only(), 64) else { return };
     let mut rx = ch.take_rx().expect("the sink's end");
     // 16 bytes a row, 24 rows of luma and interleaved chroma, 64 bytes apart
@@ -2025,7 +2025,7 @@ fn a_row_alignment_lays_the_rows_of_an_nv12_slot_that_many_bytes_apart() {
 
 #[test]
 fn a_row_alignment_a_picture_already_fills_changes_nothing() {
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let Some((mut h, ch)) = nv12_link_rows(page, &nv12_only(), 16) else { return };
     let mut rx = ch.take_rx().expect("the sink's end");
     let want = nv12_of(&lent_packed(16, 0), 16, 16);
@@ -2037,11 +2037,11 @@ fn a_row_alignment_a_picture_already_fills_changes_nothing() {
 
 #[test]
 fn a_row_alignment_lays_the_rows_of_a_p010_slot_that_many_bytes_apart() {
-    let dev = match pf_memory::udmabuf::device() {
+    let dev = match profluens_memory::udmabuf::device() {
         Ok(dev) => dev,
         Err(e) => return eprintln!("skip: {e}"),
     };
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let p010 = [DmabufFormat { fourcc: DRM_FORMAT_P010, modifiers: vec![DRM_FORMAT_MOD_LINEAR] }];
     let ch = GpuFrameChannel::new();
     let dec = FakeDec::new().with_dmabuf(Arc::clone(&ch), &p010).with_row_align(64);
@@ -2068,7 +2068,7 @@ fn a_row_alignment_lays_the_rows_of_a_p010_slot_that_many_bytes_apart() {
 
 #[test]
 fn an_odd_picture_goes_into_an_even_nv12_slot_its_edges_repeated() {
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let Some((mut h, ch)) = nv12_link(page, &nv12_only()) else { return };
     let mut rx = ch.take_rx().expect("the sink's end");
     let want = nv12_of(&lent_packed(15, 0), 15, 15);
@@ -2082,7 +2082,7 @@ fn an_odd_picture_goes_into_an_even_nv12_slot_its_edges_repeated() {
 
 #[test]
 fn a_ten_bit_picture_without_p010_from_the_importer_is_narrowed_into_nv12() {
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let Some((mut h, ch)) = nv12_link(page, &nv12_only()) else { return };
     let mut rx = ch.take_rx().expect("the sink's end");
     let lent = lend10(16, 0, 3);
@@ -2098,7 +2098,7 @@ fn a_ten_bit_picture_without_p010_from_the_importer_is_narrowed_into_nv12() {
 
 #[test]
 fn a_dmabuf_slot_smaller_than_the_picture_grows_instead_of_failing() {
-    let page = pf_memory::udmabuf::align();
+    let page = profluens_memory::udmabuf::align();
     let Some((mut h, ch)) = nv12_link(page, &nv12_only()) else { return };
     let mut rx = ch.take_rx().expect("the sink's end");
     // 80x80 NV12 is 9600 bytes, past a 4 KiB slot

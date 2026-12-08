@@ -7,8 +7,6 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use pf_tsdemux::TsDemux;
-use pf_tsdemux::index::GROWN_EVERY;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::MockClock;
@@ -25,6 +23,8 @@ use profluens_core::pipeline::{Index, Pipeline, Reach, SeekMode, SeekPlan};
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
+use profluens_tsdemux::TsDemux;
+use profluens_tsdemux::index::GROWN_EVERY;
 
 const VIDEO_PID: u16 = 0x100;
 
@@ -157,7 +157,7 @@ impl Element for Rec {
 }
 
 fn run(s: &Stream, pace: Duration, seeks: &[(u64, Timestamp)]) -> (Seen, Option<Arc<Index>>) {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(32 * 1024, 32);
     let src = p.add(FileSrc::new(&s.path));
     let head = s.bytes[..s.bytes.len().min(64 * 1024)].to_vec();
@@ -397,7 +397,7 @@ impl Element for Told {
 fn the_rate_is_measured_off_the_key_streams_units() {
     let Some(s) = stream() else { return };
     let rates = Arc::new(Mutex::new(Vec::new()));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(32 * 1024, 32);
     let src = p.add(Told { data: s.bytes.clone(), pos: 0, rates: Arc::clone(&rates) });
     let demux = p.add(TsDemux::new(s.bytes[..s.bytes.len().min(64 * 1024)].to_vec()));

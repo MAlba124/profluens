@@ -1,14 +1,14 @@
 //! Every illegal log must be rejected by exactly the rule it names, every legal one by none.
 
-use pf_sim::record::{NO_STREAM, Row, RowKind, flag};
-use pf_sim::sweep::{self, Cause, Expect, GapWindow, NO_ROW, Rule, SinkExpect, Violation};
-use pf_sim::time::{MS, NONE};
+use profluens_sim::record::{NO_STREAM, Row, RowKind, flag};
+use profluens_sim::sweep::{self, Cause, Expect, GapWindow, NO_ROW, Rule, SinkExpect, Violation};
+use profluens_sim::time::{MS, NONE};
 
 const SINKS: [SinkExpect; 2] = [SinkExpect { streams: 0b001 }, SinkExpect { streams: 0b110 }];
 const EXPECT: Expect = Expect { sinks: &SINKS, gaps: &[] };
 
 fn ev(kind: RowKind) -> Row {
-    let stream = if kind.is(pf_sim::record::class::OUT_OF_BAND) { NO_STREAM } else { 0 };
+    let stream = if kind.is(profluens_sim::record::class::OUT_OF_BAND) { NO_STREAM } else { 0 };
     Row::new(kind, 0, stream)
 }
 

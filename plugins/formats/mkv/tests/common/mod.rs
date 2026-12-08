@@ -90,7 +90,7 @@ fn next_streamed_master(
     open_id: &[u8],
     masters: &[&[u8]],
 ) -> usize {
-    use pf_mkv::ebml::id;
+    use profluens_mkv::ebml::id;
     if open_id == id::CLUSTER {
         let mut off = start;
         while off < end {
@@ -131,7 +131,7 @@ pub fn parse_simple_block(data: &[u8]) -> SimpleBlock {
 
 #[test]
 fn vint_reader_matches_writer() {
-    use pf_mkv::ebml;
+    use profluens_mkv::ebml;
     for &v in &[0u64, 1, 126, 127, 128, 16_000, 1_000_000] {
         let mut buf = Vec::new();
         ebml::write_size(&mut buf, v);

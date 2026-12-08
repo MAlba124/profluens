@@ -10,7 +10,6 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use pf_ps::{PsDemux, TAIL_LEN};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};
@@ -26,6 +25,7 @@ use profluens_core::log::DebugSpec;
 use profluens_core::pipeline::{Index, Pipeline, SeekMode, Serves};
 use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
+use profluens_ps::{PsDemux, TAIL_LEN};
 
 struct Film {
     bytes: Arc<[u8]>,

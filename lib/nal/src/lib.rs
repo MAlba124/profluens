@@ -4,9 +4,9 @@
 //! levels an encoder states, the bounded list the slice header parsers fill, and the AAC
 //! AudioSpecificConfig.
 //!
-//! Depends on pf-hdr, and through it on profluens-core, for two things. The SPS parsers state
-//! their colour as a [`pf_hdr::color::StreamColor`], and [`annexb::start_code`] is pf-hdr's
-//! start code search re-exported. Nothing here takes part in a pipeline.
+//! Depends on profluens-hdr, and through it on profluens-core, for two things. The SPS parsers
+//! state their colour as a [`profluens_hdr::color::StreamColor`], and [`annexb::start_code`] is
+//! profluens-hdr's start code search re-exported. Nothing here takes part in a pipeline.
 
 pub mod annexb;
 pub mod asc;

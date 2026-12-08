@@ -1,12 +1,12 @@
 [package]
-name = "pf-libflac"
+name = "profluens-libflac"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_libflac"
+name = "profluens_libflac"
 
 [features]
 default = []
@@ -19,15 +19,15 @@ profluens-registry = { path = "../../../lib/registry" }
 profluens-audio = { path = "../../../lib/audio" }
 profluens-libflac-sys = { path = "../../../sys/libflac-sys" }
 # The RFC 9639 metadata-block reader (`flacmeta`).
-pf-tags = { path = "../../tags" }
+profluens-tags = { path = "../../tags" }
 
 [dev-dependencies]
-pf-libflac = { path = ".", features = ["encoder"] }
-pf-reactor = { path = "../../../lib/reactor" }
+profluens-libflac = { path = ".", features = ["encoder"] }
+profluens-reactor = { path = "../../../lib/reactor" }
 profluens-core = { path = "../../../core", features = ["harness"] }
 profluens-elements = { path = "../../../lib/elements" }
-pf-ogg = { path = "../../formats/ogg" }
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-ogg = { path = "../../formats/ogg" }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
 
 [[example]]
 name = "bench"

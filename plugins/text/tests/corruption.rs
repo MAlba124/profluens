@@ -1,19 +1,9 @@
-//! The seeded corruption gate for pf-text, over every decoder and element that reads untrusted
-//! input.
+//! The seeded corruption gate for profluens-text, over every decoder and element that reads
+//! untrusted input.
 
 // Test code, so fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_sim::corrupt::harness::{drive, drive_pieces};
-use pf_sim::corrupt::{
-    Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
-};
-use pf_subparse::ir::CueBuilder;
-use pf_text::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapBuilder, BitmapRef, payload_len};
-use pf_text::dvbsubdec::PIXEL_BUDGET;
-use pf_text::pgs::{self, DisplaySet, PgsError};
-use pf_text::vobsubdec::MAX_BITMAP_BYTES as VOBSUB_MAX_BITMAP;
-use pf_text::{DvbSubDec, PgsDec, SubtitleOverlay, VobSubDec};
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::Bus;
 use profluens_core::element::Element;
@@ -21,6 +11,18 @@ use profluens_core::event::Event;
 use profluens_core::harness::{Harness, bare_ctx};
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
+use profluens_sim::corrupt::harness::{drive, drive_pieces};
+use profluens_sim::corrupt::{
+    Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
+};
+use profluens_subparse::ir::CueBuilder;
+use profluens_text::bitmap::{
+    BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapBuilder, BitmapRef, payload_len,
+};
+use profluens_text::dvbsubdec::PIXEL_BUDGET;
+use profluens_text::pgs::{self, DisplaySet, PgsError};
+use profluens_text::vobsubdec::MAX_BITMAP_BYTES as VOBSUB_MAX_BITMAP;
+use profluens_text::{DvbSubDec, PgsDec, SubtitleOverlay, VobSubDec};
 use profluens_video::format::PixelFormat;
 use profluens_video::geometry::frame_size;
 
@@ -412,7 +414,7 @@ fn dvb_fields(bytes: &[u8]) -> Vec<usize> {
 }
 
 fn dvb_fixtures() -> Vec<Fixture> {
-    use pf_text::dvbsubdec::fixtures::*;
+    use profluens_text::dvbsubdec::fixtures::*;
     let two = block(&[
         display(1920, 1080, Some((16, 1903, 8, 1071))),
         page(5, 2, &[(1, 10, 20), (2, 300, 400)]),
@@ -499,7 +501,7 @@ fn vobsub_fields(bytes: &[u8]) -> Vec<usize> {
 }
 
 fn vobsub_fixtures() -> Vec<Fixture> {
-    use pf_text::vobsubdec::fixtures::*;
+    use profluens_text::vobsubdec::fixtures::*;
     let (top, bottom) = (field(&[&[(1, 3), (2, 0)], &[(3, 10)]]), field(&[&[(2, 0)], &[(1, 0)]]));
     let chain = [
         Dcsq {

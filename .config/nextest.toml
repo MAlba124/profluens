@@ -2,5 +2,5 @@
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.default.overrides]]
-filter = "package(pf-pipewire) & (test(b7_n1_silent_decay_recheck_stress_leaves_zero_stale_ticks) | test(b8_n1_audio_path_recheck_stress_leaves_zero_stale_ticks))"
+filter = "package(profluens-pipewire) & (test(b7_n1_silent_decay_recheck_stress_leaves_zero_stale_ticks) | test(b8_n1_audio_path_recheck_stress_leaves_zero_stale_ticks))"
 slow-timeout = { period = "60s", terminate-after = 12 }

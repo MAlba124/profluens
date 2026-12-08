@@ -9,9 +9,9 @@ use crate::BareError;
 use crate::flac::{self, MAX_HEADER, STREAMINFO_LEN, StreamInfo};
 use crate::reader::header;
 use crate::sync::{self, SyncKind};
-use pf_mp3::frame::Header as MpaHeader;
 use profluens_audio::{SampleFormat, WavError};
 use profluens_core::fetch::{Fetch, Need, Step};
+use profluens_mp3::frame::Header as MpaHeader;
 use std::ops::Range;
 
 /// The head read at open, the metadata or the ID3v2 tag and the first frames.
@@ -660,14 +660,16 @@ impl OpenAt {
                 }
                 OpenState::Wav => return Err(BareError::NoStreams),
                 OpenState::Head => {
-                    self.tag = pf_mp3::id3::v2_total_len(&self.tags.head).map_or(0, |n| n as u64);
+                    self.tag =
+                        profluens_mp3::id3::v2_total_len(&self.tags.head).map_or(0, |n| n as u64);
                     match self.kind {
                         BareKind::Flac => self.extend(OpenState::Magic, self.tag + 8)?,
                         // the whole ID3v2 tag for its text and pictures, and 8 KiB of audio
                         // behind it
-                        _ => {
-                            self.extend(OpenState::Window, self.tag + pf_mp3::index::WINDOW as u64)?
-                        }
+                        _ => self.extend(
+                            OpenState::Window,
+                            self.tag + profluens_mp3::index::WINDOW as u64,
+                        )?,
                     }
                 }
                 OpenState::Magic => {
@@ -696,7 +698,7 @@ impl OpenAt {
                         0
                     };
                     let before = &tail[..tail.len() - v1];
-                    let ape = pf_mp3::id3::ape_tail_len(before)
+                    let ape = profluens_mp3::id3::ape_tail_len(before)
                         .map_or(0, |n| n as u64)
                         .min(len - from - (v1 as u64).min(len - from));
                     let cut = v1 as u64 + ape;
@@ -770,14 +772,14 @@ impl Fetch for OpenAt {
 }
 
 fn open_mp3(audio: &[u8], tag: u64, end: u64) -> Result<BareHead, BareError> {
-    let (_, layout) = pf_mp3::index::head_of(audio, tag, Some(end));
+    let (_, layout) = profluens_mp3::index::head_of(audio, tag, Some(end));
     let mut l = layout.ok_or(BareError::NoStreams)?;
     l.cbr = l.cbr.filter(|&(num, den)| num > 0 && den > 0);
     // a Xing frame that runs past the audio leaves none
     if l.audio > end {
         return Err(BareError::Malformed(l.first));
     }
-    let props = pf_mp3::probe_props(audio, end - tag).ok_or(BareError::NoStreams)?;
+    let props = profluens_mp3::probe_props(audio, end - tag).ok_or(BareError::NoStreams)?;
     if l.stream.frame_len().is_none() {
         return Err(BareError::Unsupported("mp3 free format"));
     }
@@ -801,7 +803,7 @@ fn open_mp3(audio: &[u8], tag: u64, end: u64) -> Result<BareHead, BareError> {
         .min(end.saturating_sub(l.first));
     let mut points = Vec::new();
     if let (Some(toc), true) = (props.toc, frames > 0 && l.cbr.is_none()) {
-        for i in 0..pf_mp3::XingToc::LEN {
+        for i in 0..profluens_mp3::XingToc::LEN {
             let s = (i as u64 * frames / 100) * spf;
             let b = l.first.saturating_add(toc.byte_at(i, bytes).unwrap_or(0));
             if points.last().is_none_or(|p: &(u64, u64)| s > p.0 && b > p.1) && b < end {

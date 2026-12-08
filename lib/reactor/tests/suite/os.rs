@@ -512,7 +512,7 @@ fn udp_binds_sends_and_receives_whole_datagrams() {
 #[test]
 fn a_parked_socket_is_adopted_by_the_bind_of_its_address() {
     let sock = UdpSocket::bind(loopback()).expect("bind");
-    let addr = pf_reactor::park_udp(sock).expect("park");
+    let addr = profluens_reactor::park_udp(sock).expect("park");
     let mut r = rig(64);
     let (handle, local) = r.socket(Op::Bind { addr });
     assert_eq!(local, addr);

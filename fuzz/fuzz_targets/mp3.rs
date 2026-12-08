@@ -1,4 +1,4 @@
-//! pf-mp3 readers on untrusted bytes, and the tag readers against tags written here.
+//! profluens-mp3 readers on untrusted bytes, and the tag readers against tags written here.
 //! Knob bits 0-2 head scan piece size, 3 known length, 4-5 probe audio length, 6-7 ID3v2 mode.
 
 #![no_main]
@@ -8,10 +8,10 @@
 use std::cell::RefCell;
 
 use libfuzzer_sys::fuzz_target;
-use pf_mp3::frame::Header;
-use pf_mp3::id3;
-use pf_mp3::index::{HeadScan, WINDOW, index_of};
-use pf_mp3::{TAG_FRAME_PROBE, TagFrame, XingToc, probe_props, tag_frame};
+use profluens_mp3::frame::Header;
+use profluens_mp3::id3;
+use profluens_mp3::index::{HeadScan, WINDOW, index_of};
+use profluens_mp3::{TAG_FRAME_PROBE, TagFrame, XingToc, probe_props, tag_frame};
 use profluens_core::event::TagSink;
 use profluens_core::pipeline::Index;
 use profluens_core::scratch::Arena;
@@ -400,7 +400,7 @@ fn ape_round_trip(b: &[u8]) {
         })
         .collect();
     let refs: Vec<(&str, &str)> = items.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let tag = pf_tags::fixture::ape_tag(&refs);
+    let tag = profluens_tags::fixture::ape_tag(&refs);
     assert_eq!(id3::ape_tail_len(&tag), Some(tag.len()));
     let mut want = Got::default();
     for (k, v) in &items {
@@ -435,7 +435,7 @@ fn id3v1_round_trip(b: &[u8]) {
     };
     let (title, artist, album, year) = (field(0, 30), field(8, 30), field(16, 30), field(24, 4));
     let track = b.get(3).copied().unwrap_or(0);
-    let tag = pf_tags::fixture::id3v1(&title, &artist, &album, &year, track);
+    let tag = profluens_tags::fixture::id3v1(&title, &artist, &album, &year, track);
     let mut want = Got::default();
     for (k, v) in [("TITLE", &title), ("ARTIST", &artist), ("ALBUM", &album), ("DATE", &year)] {
         if !v.is_empty() {

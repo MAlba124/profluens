@@ -3,23 +3,23 @@
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_ogg::page::{HEADER_FIXED_LEN, PageHeader, page_crc};
-use pf_ogg::{
+use profluens_core::event::TagSink;
+use profluens_core::harness::Harness;
+use profluens_core::scratch::Arena;
+use profluens_ogg::page::{HEADER_FIXED_LEN, PageHeader, page_crc};
+use profluens_ogg::{
     OggDemux, OggMux, OggReader, OggWriter, demux_all, last_granule, mux_packets, opus_duration_ns,
     parse_comment_body, parse_opus_head, parse_opus_tags, parse_speex_head, parse_vorbis_comments,
     parse_vorbis_ident, vorbis_duration_ns,
 };
-use pf_sim::corrupt::harness::{
+use profluens_sim::corrupt::harness::{
     Fed, collect, feed_bytes, input_buffer, pool_allowance, pool_config, settle,
 };
-use pf_sim::corrupt::{
+use profluens_sim::corrupt::{
     Case, Chunking, EXTREMES, Op, Site, Tracking, Violation, apply, check_heap, check_output,
     check_steps, gate, heap_mark, mutate, noise, prefix_then_garbage, sweep_gate,
 };
-use pf_sim::prng::Prng;
-use profluens_core::event::TagSink;
-use profluens_core::harness::Harness;
-use profluens_core::scratch::Arena;
+use profluens_sim::prng::Prng;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

@@ -49,7 +49,7 @@ fn split_bit(data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 fn decode_all(packets: &[Vec<u8>]) -> Vec<i16> {
-    let mut dec = pf_opus::libopus::LibopusDecoder::new();
+    let mut dec = profluens_opus::libopus::LibopusDecoder::new();
     dec.set_channels(2);
     let mut out = Vec::new();
     let mut pcm = Vec::new(); // reused across packets

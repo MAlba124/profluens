@@ -2,9 +2,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_hdr::side::FrameMeta;
-use pf_mkv::ebml::{self, id};
-use pf_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
@@ -15,6 +12,9 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pull::Ask;
+use profluens_hdr::side::FrameMeta;
+use profluens_mkv::ebml::{self, id};
+use profluens_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];
@@ -110,7 +110,7 @@ fn header(file: &[u8]) -> Vec<u8> {
 
 fn demux_pulled(file: Vec<u8>, slots: u32, budget: u64) -> Kept {
     let head = header(&file);
-    let mut pipeline = pf_reactor::pipeline();
+    let mut pipeline = profluens_reactor::pipeline();
     let src = pipeline.add(ReadSrc { data: Arc::new(file) });
     let demux = pipeline.add(MkvDemux::new(head));
     pipeline.link(src.src(SrcPad(0)), demux.sink(MkvDemux::IN)).expect("src ! demux");
@@ -260,7 +260,7 @@ fn master(out: &mut Vec<u8>, element_id: &[u8], fill: impl FnOnce(&mut Vec<u8>))
 
 fn hdr10plus(maxscl: u32) -> Vec<u8> {
     let mut message = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    message.extend(pf_hdr::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
+    message.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
     message
 }
 

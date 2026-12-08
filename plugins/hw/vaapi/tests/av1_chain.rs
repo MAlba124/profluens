@@ -9,14 +9,14 @@ mod chain;
 use std::sync::Arc;
 use std::sync::mpsc;
 
-use pf_mkv::MatroskaReader;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_mkv::MatroskaReader;
 
-use pf_vaapi::VaapiH264Enc;
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::VaapiH264Enc;
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 use chain::{Collect, UnitSrc};
 
@@ -63,7 +63,7 @@ fn run(units: &[Vec<u8>], gpu: bool) -> (Vec<(Timestamp, Vec<u8>)>, Vec<String>)
     let mut p = Pipeline::new();
     p.set_pool(256 * 1024, 16);
     let src = p.add(UnitSrc::new(units.to_vec()));
-    let dec = p.add(pf_av1::Av1Dec::new());
+    let dec = p.add(profluens_av1::Av1Dec::new());
     let vpp = p.add(vpp);
     let enc = p.add(enc.with_qp(26).with_gop(30));
     let sink = p.add(Collect(tx));
@@ -87,7 +87,7 @@ fn run(units: &[Vec<u8>], gpu: bool) -> (Vec<(Timestamp, Vec<u8>)>, Vec<String>)
 #[test]
 fn av1_through_dav1d_encodes_the_same_on_dmabufs_as_through_the_cpu() {
     let test = "av1_through_dav1d_encodes_the_same_on_dmabufs_as_through_the_cpu";
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return;
     };

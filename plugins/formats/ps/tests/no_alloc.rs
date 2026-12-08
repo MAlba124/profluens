@@ -3,8 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use pf_ps::es::{Au, Framer, Stamp, Video};
-use pf_ps::{Demux, Event};
+use profluens_ps::es::{Au, Framer, Stamp, Video};
+use profluens_ps::{Demux, Event};
 
 // Per thread so parallel tests don't interfere, const init so reading it never allocates.
 thread_local! {

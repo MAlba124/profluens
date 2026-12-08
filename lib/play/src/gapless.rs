@@ -4,7 +4,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pf_open::TrackKind;
 use profluens_audio::format::{AudioFormat, negotiated_audio_format};
 use profluens_audio::trim::{position_at, time_at};
 use profluens_core::batch::Inputs;
@@ -18,6 +17,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
+use profluens_open::TrackKind;
 
 use crate::tracks::TrackInfo;
 

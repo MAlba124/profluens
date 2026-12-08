@@ -2,14 +2,14 @@
 
 use std::hint::black_box;
 
-use pf_sim::action::{self, ActionKind, ActionList, GenParams};
-use pf_sim::ideal;
-use pf_sim::media::{self, Cue, Fault, MediaSpec, Pacing, Schedule, StreamKind, StreamSpec};
-use pf_sim::profile;
-use pf_sim::record::{Recording, Row, RowKind, checksum};
-use pf_sim::shrink;
-use pf_sim::sweep::{self, Expect, SweepError};
-use pf_sim::time::{MS, Rational, SEC};
+use profluens_sim::action::{self, ActionKind, ActionList, GenParams};
+use profluens_sim::ideal;
+use profluens_sim::media::{self, Cue, Fault, MediaSpec, Pacing, Schedule, StreamKind, StreamSpec};
+use profluens_sim::profile;
+use profluens_sim::record::{Recording, Row, RowKind, checksum};
+use profluens_sim::shrink;
+use profluens_sim::sweep::{self, Expect, SweepError};
+use profluens_sim::time::{MS, Rational, SEC};
 
 use crate::alloc_count::allocations;
 

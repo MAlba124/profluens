@@ -9,11 +9,11 @@ use std::process::Command;
 
 use common::pipe::{self, Link, Out, run, run_with};
 use common::{fixture, packets, streams};
-use pf_libav::{LibavAudioDec, LibavMpeg2Dec};
-use pf_ps::PsDemux;
-use pf_ps::pack::{PACK, PRIVATE_1, PSM};
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::StreamKind;
+use profluens_libav::{LibavAudioDec, LibavMpeg2Dec};
+use profluens_ps::PsDemux;
+use profluens_ps::pack::{PACK, PRIVATE_1, PSM};
 
 fn families(out: &Out) -> Vec<(StreamKind, &str)> {
     out.iter().map(|(k, f, _)| (*k, *f)).collect()
@@ -212,15 +212,15 @@ fn psm(rows: &[(u8, u8)]) -> Vec<u8> {
     }
     let len = (b.len() - 6 + 4) as u16;
     b[4..6].copy_from_slice(&len.to_be_bytes());
-    let crc = pf_mpegts::crc32(&b);
+    let crc = profluens_mpegts::crc32(&b);
     b.extend_from_slice(&crc.to_be_bytes());
     b
 }
 
 /// `map` right behind the first pack header.
 fn with_map(data: &[u8], map: &[u8]) -> Vec<u8> {
-    let at = match pf_ps::pack::item_len(data) {
-        pf_ps::pack::Need::Len(n) => n,
+    let at = match profluens_ps::pack::item_len(data) {
+        profluens_ps::pack::Need::Len(n) => n,
         _ => panic!("a pack first"),
     };
     assert_eq!(data[3], PACK);
@@ -298,7 +298,7 @@ fn pack(scr: u64) -> Vec<u8> {
 
 #[test]
 fn a_subpicture_unit_leaves_whole_and_decodes() {
-    let spu = pf_text::vobsubdec::fixtures::minimal();
+    let spu = profluens_text::vobsubdec::fixtures::minimal();
     let mut data = Vec::new();
     for at in [90_000u64, 180_000] {
         let (a, b) = spu.split_at(spu.len() / 2);
@@ -316,7 +316,7 @@ fn a_subpicture_unit_leaves_whole_and_decodes() {
     );
     assert_eq!(rec.bytes, [spu.clone(), spu].concat());
     let out = run_with(&data, PsDemux::new(data.clone()), 100, &mut |_, p| {
-        let dec = p.add(pf_text::VobSubDec::new());
+        let dec = p.add(profluens_text::VobSubDec::new());
         Link::Through(dec, profluens_core::id::SinkPad(0), profluens_core::id::SrcPad(0))
     });
     let pictures = &out[0].2;

@@ -3,7 +3,7 @@
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mp3::probe_props;
+use profluens_mp3::probe_props;
 
 const MPEG1: u8 = 0xFB;
 const MPEG1_CRC: u8 = 0xFA;
@@ -326,7 +326,7 @@ fn the_toc_walk_follows_the_flags_not_a_fixed_offset() {
 
 #[test]
 fn toc_entries_map_time_hundredths_to_byte_two_hundred_fifty_sixths() {
-    let toc = pf_mp3::XingToc { points: linear_toc() };
+    let toc = profluens_mp3::XingToc { points: linear_toc() };
     const STREAM: u64 = 4_000_000;
     const DURATION: u64 = 200_000_000_000; // 200 s
 
@@ -343,7 +343,7 @@ fn toc_entries_map_time_hundredths_to_byte_two_hundred_fifty_sixths() {
     assert_eq!(toc.byte_at(99, 0), Some(0));
     assert_eq!(toc.time_at(99, 0), Some(0));
     assert_eq!(
-        pf_mp3::XingToc { points: [255; 100] }.byte_at(0, u64::MAX),
+        profluens_mp3::XingToc { points: [255; 100] }.byte_at(0, u64::MAX),
         Some(u64::MAX / 256 * 255 + 255 * 255 / 256)
     );
     assert!(toc.time_at(99, u64::MAX).is_some());
@@ -426,7 +426,7 @@ fn toc_reading_never_panics_on_a_corrupt_block() {
 
 #[test]
 fn a_vbr_tag_frame_is_found_as_ffmpeg_skips_it() {
-    use pf_mp3::{TAG_FRAME_PROBE, TagFrame, tag_frame};
+    use profluens_mp3::{TAG_FRAME_PROBE, TagFrame, tag_frame};
     let stereo = header(MPEG1, 9, 0, STEREO);
     assert_eq!(tag_frame(&frame(stereo, 417, 36, &xing(100)), false), TagFrame::Frame(417));
     let mut info = xing(0);

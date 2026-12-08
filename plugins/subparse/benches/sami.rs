@@ -7,9 +7,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pf_subparse::cue::ParseContext;
-use pf_subparse::format::SubtitleFormat;
-use pf_subparse::formats::Sami;
+use profluens_subparse::cue::ParseContext;
+use profluens_subparse::format::SubtitleFormat;
+use profluens_subparse::formats::Sami;
 
 const BLOCKS: &[&str] = &[
     "    <SYNC Start={t}>\n        <P Class=CC>\n            Plain single line of dialogue.<br>\n",

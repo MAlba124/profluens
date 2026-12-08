@@ -1,12 +1,12 @@
 [package]
-name = "pf-opus"
+name = "profluens-opus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_opus"
+name = "profluens_opus"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
@@ -15,9 +15,9 @@ profluens-audio = { path = "../../../lib/audio" }
 profluens-libopus-sys = { path = "../../../sys/libopus-sys" }
 
 [dev-dependencies]
-pf-reactor = { path = "../../../lib/reactor" }
+profluens-reactor = { path = "../../../lib/reactor" }
 profluens-core = { path = "../../../core", features = ["harness"] }
 profluens-elements = { path = "../../../lib/elements" }
-pf-libflac = { path = "../libflac" }
-pf-mkv = { path = "../../formats/mkv" }
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
+profluens-libflac = { path = "../libflac" }
+profluens-mkv = { path = "../../formats/mkv" }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }

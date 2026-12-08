@@ -6,16 +6,16 @@ mod chain;
 
 use std::sync::{Arc, mpsc};
 
-use pf_hdr::h26x::{H265_DOVI_EL, H265_DOVI_RPU, Scan, annexb_nals, scan_annexb};
-use pf_hdr::rpu::{Sample, nal_form, sample};
-use pf_hdr::side::{FrameMeta, Writer};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_hdr::h26x::{H265_DOVI_EL, H265_DOVI_RPU, Scan, annexb_nals, scan_annexb};
+use profluens_hdr::rpu::{Sample, nal_form, sample};
+use profluens_hdr::side::{FrameMeta, Writer};
 
-use pf_vaapi::VaapiH265Enc;
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::VaapiH265Enc;
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 use chain::{Codec, Collect, FRAME_NS, UnitSrc};
 
@@ -41,7 +41,7 @@ fn kinds(au: &[u8]) -> Vec<u8> {
 fn rpu_of(au: &[u8]) -> Option<Vec<u8>> {
     let (mut side, mut scratch) = ([0u8; 2048], [0u8; 4096]);
     let mut scan = Scan::new(Writer::new(&mut side));
-    scan_annexb(pf_hdr::h26x::Codec::H265, au, &mut scratch, &mut scan);
+    scan_annexb(profluens_hdr::h26x::Codec::H265, au, &mut scratch, &mut scan);
     let n = scan.side.len();
     let m = FrameMeta::read(&side[..n]).ok()?;
     assert!(!m.dovi_el(), "no enhancement layer comes out");
@@ -84,7 +84,7 @@ fn run(units: &[Vec<u8>], target: Target) -> (Vec<(Timestamp, Vec<u8>)>, Vec<Str
 }
 
 fn device(test: &str) -> bool {
-    let ok = pf_vaapi::probe().is_some_and(|c| {
+    let ok = profluens_vaapi::probe().is_some_and(|c| {
         c.video_proc
             && c.decodes_profile("HEVCMain10")
             && c.profiles.iter().any(|p| p.name == "HEVCMain10" && (p.enc || p.enc_lp))

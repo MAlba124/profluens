@@ -1,4 +1,4 @@
-//! Reusable profluens player library (`pf-play`).
+//! Reusable profluens player library (`profluens-play`).
 //! Provides codec autoplugging, zero-copy DMA-BUF video handoff, PipeWire audio integration,
 //! sample-exact gapless playback, bidirectional packet buffering, parametric EQ, fine seeking,
 //! subtitle cues, stream-mode rebuffering, and A/V sync offsets.

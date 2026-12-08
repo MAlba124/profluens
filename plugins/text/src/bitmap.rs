@@ -10,7 +10,7 @@
 //!
 //! A payload with no rect clears the caption.
 
-use pf_subparse::pod::{self, Pod};
+use profluens_subparse::pod::{self, Pod};
 
 /// The 4-byte magic prefixing a payload.
 pub const BITMAP_MAGIC: [u8; 4] = *b"BSUB";

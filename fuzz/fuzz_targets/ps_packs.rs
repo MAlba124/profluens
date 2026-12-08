@@ -1,4 +1,4 @@
-//! The pf-ps parsers on raw bytes, without the element. Pack, system header and map parsing, the
+//! The profluens-ps parsers on raw bytes, without the element. Pack, system header and map parsing, the
 //! private stream 1 split, DVD LPCM conversion, the demuxer under any cut of its input, the video
 //! and subpicture framers, the head scan and the SCR bisection.
 //! Knob bits 0-2 pick the piece size, 3-4 the video framing, 5-7 the bisection target.
@@ -8,11 +8,11 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_ps::es::{Au, Framer, Spu, Stamp, Video};
-use pf_ps::lpcm::{self, Lpcm};
-use pf_ps::pack::{self, Need, Psm};
-use pf_ps::seek::{Base, Bisect, PROBES_MAX, Step};
-use pf_ps::{Demux, Event, last_ticks, scan_head, streams};
+use profluens_ps::es::{Au, Framer, Spu, Stamp, Video};
+use profluens_ps::lpcm::{self, Lpcm};
+use profluens_ps::pack::{self, Need, Psm};
+use profluens_ps::seek::{Base, Bisect, PROBES_MAX, Step};
+use profluens_ps::{Demux, Event, last_ticks, scan_head, streams};
 
 const PIECES: [usize; 8] = [1, 3, 7, 64, 188, 2048, 4096, usize::MAX];
 const VIDEO: [Video; 4] = [Video::Mpeg12, Video::Mpeg4, Video::H264, Video::Hevc];
@@ -21,7 +21,7 @@ const VIDEO: [Video; 4] = [Video::Mpeg12, Video::Mpeg4, Video::H264, Video::Hevc
 type Row = (u8, u16, u64, usize, Option<u64>);
 
 /// What the demuxer said, in order, one row per event.
-fn events(data: &[u8], piece: usize) -> (Vec<Row>, pf_ps::Stats) {
+fn events(data: &[u8], piece: usize) -> (Vec<Row>, profluens_ps::Stats) {
     let mut d = Demux::new();
     let mut out = Vec::new();
     let mut sink = |e: Event<'_>| {

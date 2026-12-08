@@ -10,9 +10,9 @@ PLAY_SUITE_CRATES=(
   -p profluens-audio
   -p profluens-video
   -p profluens-elements
-  -p pf-pipewire
-  -p pf-play
-  -p pf-libav
+  -p profluens-pipewire
+  -p profluens-play
+  -p profluens-libav
 )
 
 ALL_CI_CRATES=()
@@ -49,8 +49,8 @@ run_step "nextest-all" cargo nextest run --hide-progress-bar --no-fail-fast "${A
 run_step "doctest-all" cargo test --no-fail-fast --doc "${ALL_CI_CRATES[@]}"
 
 # Feature-gated builds and tests.
-run_step "nextest-pipewire-no-default" cargo nextest run --hide-progress-bar --no-fail-fast -p pf-pipewire --no-default-features
-run_step "doctest-pipewire-no-default" cargo test --no-fail-fast --doc -p pf-pipewire --no-default-features
+run_step "nextest-pipewire-no-default" cargo nextest run --hide-progress-bar --no-fail-fast -p profluens-pipewire --no-default-features
+run_step "doctest-pipewire-no-default" cargo test --no-fail-fast --doc -p profluens-pipewire --no-default-features
 
 # Run live PipeWire tests (including the live RT guard and D4-N3 reconnect recovery) against an
 # isolated headless PipeWire daemon with a null sink so CI covers live RT callbacks too (R2-6).
@@ -160,7 +160,7 @@ EOF
     local nextest_rc=0
     XDG_RUNTIME_DIR="$rt_dir" PIPEWIRE_RUNTIME_DIR="$rt_dir" PIPEWIRE_REMOTE=pipewire-0 \
       XDG_CONFIG_HOME="$rt_dir/cfg" DBUS_SESSION_BUS_ADDRESS="" PF_REQUIRE_PIPEWIRE=1 \
-      cargo nextest run --hide-progress-bar --no-fail-fast -p pf-pipewire --run-ignored ignored-only || nextest_rc=$?
+      cargo nextest run --hide-progress-bar --no-fail-fast -p profluens-pipewire --run-ignored ignored-only || nextest_rc=$?
     if [ "$nextest_rc" -ne 0 ]; then
       echo "PipeWire live tests failed (exit $nextest_rc), dumping daemon log and pw-link snapshot" >&2
       cat "$rt_dir/pw.log" >&2 || true
@@ -172,18 +172,18 @@ EOF
   )
 }
 run_step "nextest-pipewire-live" run_pipewire_live_tests
-run_step "nextest-play-video-only" cargo nextest run --hide-progress-bar --no-fail-fast -p pf-play --no-default-features --features video
-run_step "doctest-play-video-only" cargo test --no-fail-fast --doc -p pf-play --no-default-features --features video
-run_step "check-play-no-default" cargo check -p pf-play --no-default-features
-run_step "check-play-pipewire-only" cargo check -p pf-play --no-default-features --features pipewire
+run_step "nextest-play-video-only" cargo nextest run --hide-progress-bar --no-fail-fast -p profluens-play --no-default-features --features video
+run_step "doctest-play-video-only" cargo test --no-fail-fast --doc -p profluens-play --no-default-features --features video
+run_step "check-play-no-default" cargo check -p profluens-play --no-default-features
+run_step "check-play-pipewire-only" cargo check -p profluens-play --no-default-features --features pipewire
 
 run_step "play-clippy-guards" cargo xtask play-guards
 run_step "nextest-xtask" cargo nextest run --hide-progress-bar --no-fail-fast -p xtask
 
 # Strict clippy with warnings denied.
 run_step "clippy-play-suite" cargo clippy --no-deps "${PLAY_SUITE_CRATES[@]}" --lib --tests -- -D warnings
-run_step "clippy-pipewire-no-default" cargo clippy --no-deps -p pf-pipewire --no-default-features --lib --tests -- -D warnings
-run_step "clippy-play-video-only" cargo clippy --no-deps -p pf-play --no-default-features --features video --lib --tests -- -D warnings
+run_step "clippy-pipewire-no-default" cargo clippy --no-deps -p profluens-pipewire --no-default-features --lib --tests -- -D warnings
+run_step "clippy-play-video-only" cargo clippy --no-deps -p profluens-play --no-default-features --features video --lib --tests -- -D warnings
 run_step "clippy-xtask" cargo clippy --no-deps -p xtask --tests -- -D warnings
 
 if [ "${#FAILED_STEPS[@]}" -ne 0 ]; then

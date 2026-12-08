@@ -7,9 +7,9 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pf_subparse::cue::ParseContext;
-use pf_subparse::format::SubtitleFormat;
-use pf_subparse::formats::SubRip;
+use profluens_subparse::cue::ParseContext;
+use profluens_subparse::format::SubtitleFormat;
+use profluens_subparse::formats::SubRip;
 
 const SAMPLES: &[&str] = &[
     "{n}\n{a} --> {b}\nPlain single line of dialogue.\n\n",

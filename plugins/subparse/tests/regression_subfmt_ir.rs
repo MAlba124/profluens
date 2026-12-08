@@ -6,10 +6,10 @@
 // Test code, so fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_subparse::formats::{Ssa, SubRip, WebVtt};
-use pf_subparse::ir::{Color, CueBuilder, CueIr, SpanRec};
-use pf_subparse::ssastyle::dialogue_into;
-use pf_subparse::{OutputFormat, ParseContext, SubtitleFormat};
+use profluens_subparse::formats::{Ssa, SubRip, WebVtt};
+use profluens_subparse::ir::{Color, CueBuilder, CueIr, SpanRec};
+use profluens_subparse::ssastyle::dialogue_into;
+use profluens_subparse::{OutputFormat, ParseContext, SubtitleFormat};
 
 fn srt_ir(text: &str) -> Vec<u8> {
     let body = format!("1\n00:00:01,000 --> 00:00:02,000\n{text}\n\n");

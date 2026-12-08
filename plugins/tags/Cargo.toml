@@ -1,12 +1,12 @@
 [package]
-name = "pf-tags"
+name = "profluens-tags"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_tags"
+name = "profluens_tags"
 
 [[example]]
 name = "pftags"
@@ -21,7 +21,7 @@ required-features = ["fixture"]
 name = "bench_scan"
 path = "examples/bench_scan.rs"
 
-# Built from `pf_tags::fixture`, the self dev-dependency turns it on in the workspace.
+# Built from `profluens_tags::fixture`, the self dev-dependency turns it on in the workspace.
 [[test]]
 name = "scan"
 required-features = ["fixture"]
@@ -36,21 +36,21 @@ required-features = ["fixture"]
 
 [dependencies]
 profluens-core = { path = "../../core" }
-pf-reactor = { path = "../../lib/reactor" }
+profluens-reactor = { path = "../../lib/reactor" }
 # Metadata-only entry points, no decoders.
-pf-mkv = { path = "../formats/mkv" }
-pf-mp3 = { path = "../audio/mp3" }
-pf-mp4 = { path = "../formats/mp4" }
-pf-ogg = { path = "../formats/ogg" }
-# The tag bytes an open read, pf-open depends on no tags crate.
-# Exact, pf-tags matches the hidden pf_open::parts, which may change in any pf-open release.
-pf-open = { path = "../../lib/open", version = "=0.1.0" }
+profluens-mkv = { path = "../formats/mkv" }
+profluens-mp3 = { path = "../audio/mp3" }
+profluens-mp4 = { path = "../formats/mp4" }
+profluens-ogg = { path = "../formats/ogg" }
+# The tag bytes an open read, profluens-open depends on no tags crate.
+# Exact, profluens-tags matches the hidden profluens_open::parts, which may change in any profluens-open release.
+profluens-open = { path = "../../lib/open", version = "=0.1.0" }
 
 [features]
 default = []
-# The test file builders in `pf_tags::fixture`, for tests and fuzz targets. Outside semver.
+# The test file builders in `profluens_tags::fixture`, for tests and fuzz targets. Outside semver.
 fixture = []
 
 [dev-dependencies]
-pf-sim = { path = "../../lib/sim" }
-pf-tags = { path = ".", features = ["fixture"] }
+profluens-sim = { path = "../../lib/sim" }
+profluens-tags = { path = ".", features = ["fixture"] }

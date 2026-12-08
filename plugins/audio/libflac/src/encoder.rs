@@ -321,7 +321,7 @@ mod imp {
             let mut out = Vec::new();
             enc.encode_interleaved(&pcm, &mut out).expect("encode");
             let body = enc.finish(&mut out);
-            let si = pf_tags::flacmeta::stream_info(&[&header[..8], &body[..]].concat())
+            let si = profluens_tags::flacmeta::stream_info(&[&header[..8], &body[..]].concat())
                 .expect("STREAMINFO");
             assert_eq!(
                 (si.sample_rate, si.channels, si.bits_per_sample, si.total_samples),

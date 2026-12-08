@@ -1,10 +1,10 @@
 //! Mapping names are read back from procfs, Linux only.
 #![cfg(target_os = "linux")]
 
-use pf_memory::mmap::{self, page_size};
-use pf_memory::smaps::{self, Kind};
-use pf_memory::{MemoryError, name, udmabuf};
 use profluens_core::memory::{Pool, PoolConfig};
+use profluens_memory::mmap::{self, page_size};
+use profluens_memory::smaps::{self, Kind};
+use profluens_memory::{MemoryError, name, udmabuf};
 
 // A test reading its own proc file.
 #[allow(clippy::disallowed_methods)]

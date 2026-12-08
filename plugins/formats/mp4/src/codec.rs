@@ -5,13 +5,13 @@
 #![allow(clippy::disallowed_methods)]
 
 use crate::boxes::{self, BoxError, BoxHeader};
-use pf_hdr::color::{
+use profluens_hdr::color::{
     ChromaSite, ContentLight, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
 };
-use pf_hdr::dovi::DoviConfig;
+use profluens_hdr::dovi::DoviConfig;
 
-pub(crate) use pf_mkv::Reframer;
-use pf_nal::record::nal_head_from_config;
+pub(crate) use profluens_mkv::Reframer;
+use profluens_nal::record::nal_head_from_config;
 
 /// Uncompressed audio, `sample` as `audio/raw` names it and `frame` the bytes of one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -495,7 +495,7 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
     // muxers may state two channels for any layout, the codec's own record states it
     match entry.family {
         "aac" => {
-            if let Some(asc) = pf_nal::asc::parse(&entry.config_record) {
+            if let Some(asc) = profluens_nal::asc::parse(&entry.config_record) {
                 entry.channels = asc.channels().unwrap_or(entry.channels);
                 if asc.sbr || entry.sample_rate == 0 {
                     entry.sample_rate = asc.out_rate;

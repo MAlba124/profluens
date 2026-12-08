@@ -5,9 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_libflac::{FlacEncoder, SampleFormat};
-use pf_mkv::ebml::id;
-use pf_mkv::{MatroskaReader, MatroskaWriter, MkvDemux, MkvError, MkvMux, MuxError, TrackConfig};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -17,6 +14,11 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_libflac::{FlacEncoder, SampleFormat};
+use profluens_mkv::ebml::id;
+use profluens_mkv::{
+    MatroskaReader, MatroskaWriter, MkvDemux, MkvError, MkvMux, MuxError, TrackConfig,
+};
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &OFFERS }];
@@ -119,7 +121,7 @@ fn make_flac(sample_rate: u32, channels: u32, n: usize) -> (Vec<u8>, Vec<Vec<u8>
         enc.encode_frames(&pcm, &mut frames).unwrap();
     }
     let body = enc.finish_frames(&mut frames);
-    let off = pf_libflac::streaminfo_offset();
+    let off = profluens_libflac::streaminfo_offset();
     header[off..off + body.len()].copy_from_slice(&body);
     (header, frames)
 }
@@ -152,7 +154,7 @@ fn remux(stream: Vec<u8>, chunk: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-fn read_all(stream: &[u8]) -> (Vec<pf_mkv::Track>, Vec<pf_mkv::Frame>) {
+fn read_all(stream: &[u8]) -> (Vec<profluens_mkv::Track>, Vec<profluens_mkv::Frame>) {
     let mut r = MatroskaReader::new();
     r.push(stream).expect("remuxed stream parses");
     let mut frames = Vec::new();
@@ -230,7 +232,7 @@ fn vp8_remux_preserves_dims_and_keyframes() {
 #[test]
 fn vp8_remux_preserves_colour() {
     let mut tc = TrackConfig::vp8(1, 1920, 1080);
-    tc.video.as_mut().unwrap().colour = Some(pf_mkv::ColourConfig {
+    tc.video.as_mut().unwrap().colour = Some(profluens_mkv::ColourConfig {
         matrix: 9,
         range: 1,
         transfer: 16,
@@ -261,7 +263,7 @@ fn vp8_remux_preserves_colour() {
 
 #[test]
 fn vp8_remux_preserves_hdr_static_metadata() {
-    use pf_hdr::color::{ContentLight, HdrStatic, Mastering};
+    use profluens_hdr::color::{ContentLight, HdrStatic, Mastering};
     let hdr = HdrStatic {
         mastering: Mastering {
             primaries: [[35400, 14600], [8500, 39850], [6550, 2300]],
@@ -272,7 +274,7 @@ fn vp8_remux_preserves_hdr_static_metadata() {
         light: ContentLight { max_cll: 1000, max_fall: 400 },
     };
     let mut tc = TrackConfig::vp8(1, 3840, 2160);
-    tc.video.as_mut().unwrap().colour = Some(pf_mkv::ColourConfig {
+    tc.video.as_mut().unwrap().colour = Some(profluens_mkv::ColourConfig {
         matrix: 9,
         range: 1,
         transfer: 16,
@@ -389,6 +391,8 @@ fn av1_without_a_sequence_header_fails_loudly() {
     let typed = std::error::Error::source(&err).and_then(|s| s.downcast_ref::<MkvError>());
     assert_eq!(
         typed,
-        Some(&MkvError::Mux(MuxError::Config(pf_nal::config::ConfigError::NoSequenceHeader)))
+        Some(&MkvError::Mux(MuxError::Config(
+            profluens_nal::config::ConfigError::NoSequenceHeader
+        )))
     );
 }

@@ -1,11 +1,13 @@
 // Test code, where fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_av1::Av1Dec;
-use pf_sim::corrupt::harness::{Fed, drive_pieces};
-use pf_sim::corrupt::{Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, iterations};
+use profluens_av1::Av1Dec;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_sim::corrupt::harness::{Fed, drive_pieces};
+use profluens_sim::corrupt::{
+    Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, iterations,
+};
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

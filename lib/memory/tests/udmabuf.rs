@@ -1,9 +1,9 @@
 //! udmabuf is Linux only.
 #![cfg(target_os = "linux")]
 
-use pf_memory::MemoryError;
-use pf_memory::udmabuf::{self, Dmabuf, sync_write};
 use profluens_core::memory::{Pool, PoolConfig};
+use profluens_memory::MemoryError;
+use profluens_memory::udmabuf::{self, Dmabuf, sync_write};
 
 fn device() -> Option<&'static udmabuf::Udmabuf> {
     match udmabuf::device() {

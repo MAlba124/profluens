@@ -1,8 +1,8 @@
 // Test fixtures allocate and read the disk freely, each test file uses part of the kit.
 #![allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::too_many_lines, dead_code)]
 
-use pf_open::{Caps, OpenAt, OpenError, Opened, Want};
 use profluens_core::fetch::{Fetch, Need, drive_slice_log};
+use profluens_open::{Caps, OpenAt, OpenError, Opened, Want};
 
 pub const MS: u64 = 1_000_000;
 
@@ -113,7 +113,7 @@ pub fn opus_file_tagged(
     start: u64,
     tags: &[u8],
 ) -> Vec<u8> {
-    let mut w = pf_ogg::OggWriter::new(serial);
+    let mut w = profluens_ogg::OggWriter::new(serial);
     let mut out = Vec::new();
     for h in [&opus_head(2, pre_skip)[..], tags] {
         w.write_packet(&mut out, h, 0).unwrap();
@@ -424,7 +424,7 @@ pub fn section(table: u8, id: u16, body: &[u8]) -> Vec<u8> {
     let mut s =
         vec![table, 0xB0 | (len >> 8) as u8, len as u8, (id >> 8) as u8, id as u8, 0xC1, 0, 0];
     s.extend_from_slice(body);
-    let crc = pf_mpegts::crc32(&s);
+    let crc = profluens_mpegts::crc32(&s);
     s.extend_from_slice(&crc.to_be_bytes());
     [&[0u8][..], &s].concat()
 }
@@ -448,7 +448,7 @@ pub fn ts_file(secs: u64, start: u64) -> Vec<u8> {
 /// [`ts_file`] with picture `f` of `pic(f)` bytes, a rate that varies.
 pub fn ts_file_sized(secs: u64, start: u64, pic_len: impl Fn(u64) -> usize) -> Vec<u8> {
     let (mut out, mut cc, mut vcc, mut acc) = (Vec::new(), [0u8; 2], 0u8, 0u8);
-    let ac3 = pf_bare::fixture::ac3_frame(0, 192, false, 2);
+    let ac3 = profluens_bare::fixture::ac3_frame(0, 192, false, 2);
     let mut audio = 0u64;
     for f in 0..secs * 25 {
         if f % 10 == 0 {
@@ -501,7 +501,7 @@ pub fn vobsub_file(n: u64) -> Vec<u8> {
 /// A program stream of MPEG-2 video and AC-3 in private stream 1, packs of 2048 bytes.
 pub fn ps_file(secs: u64, scr: bool, pts: bool) -> Vec<u8> {
     let mut out = Vec::new();
-    let ac3 = pf_bare::fixture::ac3_frame(0, 192, false, 7);
+    let ac3 = profluens_bare::fixture::ac3_frame(0, 192, false, 7);
     let pack = |out: &mut Vec<u8>, t: u64| pack(out, if scr { t } else { 0 });
     let mut audio = 0u64;
     for f in 0..secs * 25 {

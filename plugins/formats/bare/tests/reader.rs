@@ -11,8 +11,8 @@
     clippy::panic
 )]
 
-use pf_bare::fixture::{flac_file, flac_frame_header};
-use pf_bare::{BareError, BareHead, BareKind, Codec, OpenAt, RawTags, Reader, Unit};
+use profluens_bare::fixture::{flac_file, flac_frame_header};
+use profluens_bare::{BareError, BareHead, BareKind, Codec, OpenAt, RawTags, Reader, Unit};
 use profluens_core::fetch::{Fetch, Step, drive_file, drive_slice, drive_slice_log};
 
 const MS: i64 = 1_000_000;
@@ -53,7 +53,7 @@ fn seek(h: &BareHead, bytes: &[u8], rd: &mut Reader, ns: i64) -> Result<(), Bare
 
 /// The CodecPrivate and the frames of the one track of a Matroska file.
 fn mkv(bytes: &[u8]) -> (Vec<u8>, Vec<(i64, Vec<u8>)>) {
-    let mut r = pf_mkv::reader::MatroskaReader::new();
+    let mut r = profluens_mkv::reader::MatroskaReader::new();
     r.push(bytes).unwrap();
     let mut frames = Vec::new();
     while let Some(f) = r.next_frame() {
@@ -467,7 +467,7 @@ fn a_long_frame_at_a_low_rate_saturates_its_duration() {
     let packed = u64::from_be_bytes(f.streaminfo[10..18].try_into().unwrap());
     let packed = (packed & ((1 << 44) - 1)) | (1 << 44);
     f.bytes[8 + 10..8 + 18].copy_from_slice(&packed.to_be_bytes());
-    let si = pf_bare::flac::stream_info(&f.bytes[8..42]).unwrap();
+    let si = profluens_bare::flac::stream_info(&f.bytes[8..42]).unwrap();
     let mut b = f.bytes[..f.frames[0].0 as usize].to_vec();
     for (i, x) in f.frames.iter().enumerate() {
         let hd = flac_frame_header(&si, i as u64, 4096);

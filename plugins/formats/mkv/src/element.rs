@@ -19,7 +19,7 @@ use profluens_core::pull::Ask;
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
 
-use pf_nal::rap::{NalSyntax, length_size, random_access};
+use profluens_nal::rap::{NalSyntax, length_size, random_access};
 
 use crate::codec::{self, NalFraming, Reframer, Unstated};
 use crate::config::{self, SampleError};
@@ -35,7 +35,7 @@ use crate::pull::{Need, PROBE, Plan, Planned, Room, Span, State, Step, Walk, Win
 use crate::reader::{Frame, MatroskaReader, PTS_NONE, Track, cues_typical, seek_head_pos};
 use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
-use pf_nal::config::{ConfigError, NalCodec, ParamSets};
+use profluens_nal::config::{ConfigError, NalCodec, ParamSets};
 
 const TRACK: u64 = 1;
 
@@ -63,7 +63,7 @@ static MUX_AUDIO_FIELDS: [FieldDesc; 3] = [
     },
 ];
 static MUX_VIDEO_FIELDS: [FieldDesc; 13] = {
-    let c = pf_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
     [
         FieldDesc { field: "width", allowed: ConstraintDesc::Any, preferred: None },
         FieldDesc { field: "height", allowed: ConstraintDesc::Any, preferred: None },
@@ -198,7 +198,7 @@ impl BuiltVideo {
             Framing::AnnexB(codec) => {
                 let sets = sets.get_or_insert_with(|| ParamSets::new(codec));
                 sets.absorb(data).map_err(MuxError::Config)?;
-                if !pf_nal::config::scan(codec, data).vcl {
+                if !profluens_nal::config::scan(codec, data).vcl {
                     return Ok(None);
                 }
                 let id =
@@ -211,7 +211,7 @@ impl BuiltVideo {
                 (id, record, sets.size())
             }
             Framing::Av1 => {
-                let (record, seq) = pf_nal::config::av1c(data).map_err(MuxError::Config)?;
+                let (record, seq) = profluens_nal::config::av1c(data).map_err(MuxError::Config)?;
                 ("V_AV1", record, Some((seq.width, seq.height)))
             }
             Framing::Verbatim => return Ok(None),
@@ -1294,7 +1294,7 @@ impl MkvDemux {
             reader: MatroskaReader::new(),
             scratch: Vec::new(),
             reframe_buf: Vec::new(),
-            side_buf: vec![0u8; pf_hdr::side::SIDE_CAP].into_boxed_slice(),
+            side_buf: vec![0u8; profluens_hdr::side::SIDE_CAP].into_boxed_slice(),
             pending: std::collections::VecDeque::new(),
             park_free: Vec::new(),
             posted_duration: false,
@@ -1794,7 +1794,7 @@ impl MkvDemux {
             }
             "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" => {
                 let is_hevc = track.codec_id == "V_MPEGH/ISO/HEVC";
-                match pf_nal::record::nal_head_from_config(&track.codec_private, is_hevc) {
+                match profluens_nal::record::nal_head_from_config(&track.codec_private, is_hevc) {
                     Ok((head, length_size)) => (head, Reframer::Nal { length_size }),
                     // Annex B sets as the record, the muxer took the whole track in Annex B
                     Err(_) if codec::opens_annex_b(&track.codec_private) => {
@@ -2948,7 +2948,7 @@ impl MkvDemux {
                 ("height", ValueDesc::Int(track.pixel_height as i64)),
             ];
             let colour = crate::color_map::colour_of(track);
-            let mut stated = [("", ValueDesc::Int(0)); pf_hdr::color::FIELDS.len()];
+            let mut stated = [("", ValueDesc::Int(0)); profluens_hdr::color::FIELDS.len()];
             let n = colour.write_fields(&mut stated);
             fields.extend_from_slice(&stated[..n]);
             ctx.announce_format(pad, family, &fields);
@@ -4106,11 +4106,11 @@ fn side_records(t35: &Bytes, out: &mut [u8]) -> usize {
         Bytes::Owned(v) => &v[..],
         Bytes::View(m, _) => m.data(),
     };
-    if matches!(pf_hdr::t35::classify(msg), pf_hdr::t35::T35Kind::Other) {
+    if matches!(profluens_hdr::t35::classify(msg), profluens_hdr::t35::T35Kind::Other) {
         return 0;
     }
-    let mut w = pf_hdr::side::Writer::new(out);
-    w.push(pf_hdr::side::Kind::T35, msg);
+    let mut w = profluens_hdr::side::Writer::new(out);
+    w.push(profluens_hdr::side::Kind::T35, msg);
     w.len()
 }
 

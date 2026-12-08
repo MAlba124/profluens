@@ -163,7 +163,7 @@ fn filesrc_rawvideoparse_chunks_a_raw_file_into_frames() {
 
     let clock = MockClock::new();
     let (sink, stats) = VideoCkSink::new();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&path));
     let parse = p.add(RawVideoParse::new(format));
     let snk = p.add(sink);

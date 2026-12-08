@@ -174,7 +174,7 @@ impl<S: TagSink> TagSink for GenreSeen<'_, S> {
 fn legacy_genre(item: &[u8]) -> Option<&'static str> {
     let data = boxes::find_child(item, DATA).ok().flatten()?.body(item);
     let n = u16::from_be_bytes([*data.get(8)?, *data.get(9)?]);
-    pf_mp3::id3::v1_genre(u8::try_from(n.checked_sub(1)?).ok()?)
+    profluens_mp3::id3::v1_genre(u8::try_from(n.checked_sub(1)?).ok()?)
 }
 
 fn moov_body(moov: &[u8]) -> Option<&[u8]> {

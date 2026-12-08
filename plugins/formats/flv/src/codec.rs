@@ -204,7 +204,7 @@ pub fn offers(family: &str) -> &'static [OfferDesc] {
         "vp6a" => return &VP6A,
         _ => {}
     }
-    pf_mkv::codec::offers_for(match family {
+    profluens_mkv::codec::offers_for(match family {
         "h264/annexb" => "V_MPEG4/ISO/AVC",
         "h265/annexb" => "V_MPEGH/ISO/HEVC",
         "av1" => "V_AV1",

@@ -8,7 +8,7 @@ use common::{
     FIXTURES, Fill, Owned, Rng, SIZES, Ts, anomalies, anomaly_kinds, arrival_of_packet, own,
     pattern, pes_bytes, piece, reframe, run, run_with, start, units, units_of,
 };
-use pf_mpegts::{
+use profluens_mpegts::{
     AnomalyKind as K, Config, Demux, Limits, PacketSize, RESYNC_BUDGET, Stats, anomaly_count,
     anomaly_total, framed_len,
 };

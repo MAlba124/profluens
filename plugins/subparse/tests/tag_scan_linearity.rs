@@ -9,9 +9,9 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use pf_subparse::cue::CUE_TEXT_MAX;
-use pf_subparse::formats::{SubRip, WebVtt};
-use pf_subparse::{ParseContext, SubtitleFormat};
+use profluens_subparse::cue::CUE_TEXT_MAX;
+use profluens_subparse::formats::{SubRip, WebVtt};
+use profluens_subparse::{ParseContext, SubtitleFormat};
 
 fn one_huge_cue(timing: &str, unit: &str, tail: &str) -> String {
     const TARGET: usize = 1024 * 1024;

@@ -1,7 +1,6 @@
 //! `Mp4Demux`, the ISO-BMFF demuxer element. Tracks resolve from a head given at
 //! construction, since a mid-pipeline element gets no input during preroll.
 
-use pf_hdr::color::{COLOR_OFFER_FIELDS, StreamColor};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -19,6 +18,7 @@ use profluens_core::memory::{EXACT_MAX, Memory};
 use profluens_core::pull::Ask;
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
+use profluens_hdr::color::{COLOR_OFFER_FIELDS, StreamColor};
 
 use crate::boxes::FourCc;
 use crate::codec::{self, Reframer};
@@ -29,9 +29,9 @@ static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 
 const FAMILY_BYTES: &str = "bytes";
 
-/// What an audio pad names to declare a track's delay, `pf_mkv::codec::FIELD_DELAY` in ns.
+/// What an audio pad names to declare a track's delay, `profluens_mkv::codec::FIELD_DELAY` in ns.
 static DELAY_FIELDS: [FieldDesc; 1] = [FieldDesc {
-    field: pf_mkv::codec::FIELD_DELAY,
+    field: profluens_mkv::codec::FIELD_DELAY,
     allowed: ConstraintDesc::Any,
     preferred: None,
 }];
@@ -165,7 +165,7 @@ fn is_nal_entry(kind: &FourCc) -> bool {
 /// Annex B one. Then the samples go out untouched, neither rewritten here nor scanned for start
 /// codes there. A consumer that takes any family is one of Annex B, as it always was.
 fn takes_stored(ctx: &Ctx, pad: SrcPad, track: &crate::reader::Track) -> bool {
-    let Some(stored) = pf_mkv::stored_family(track.family()) else {
+    let Some(stored) = profluens_mkv::stored_family(track.family()) else {
         return false;
     };
     ctx.src_peers_prefer(pad, &[track.family(), stored]) == Some(stored)
@@ -702,7 +702,8 @@ impl Mp4Demux {
         }
         let is_hevc = crate::codec::is_hevc_entry(&track.entry.kind);
         matches!(track.reframer(), Reframer::Nal { .. })
-            && pf_nal::record::nal_head_from_config(&track.entry.config_record, is_hevc).is_ok()
+            && profluens_nal::record::nal_head_from_config(&track.entry.config_record, is_hevc)
+                .is_ok()
     }
 
     fn rewire(
@@ -1005,7 +1006,7 @@ impl Mp4Demux {
         ctx: &mut Ctx,
         dropped: &mut u64,
         track: usize,
-        cause: pf_mkv::ReframeError,
+        cause: profluens_mkv::ReframeError,
         how: Emit,
     ) -> bool {
         *dropped += 1;
@@ -1223,12 +1224,13 @@ impl Mp4Demux {
                     // Passthrough only, the muxer writes `Info\Duration` from it.
                     fields.push(("duration", ValueDesc::Int(duration_ns as i64)));
                 }
-                let mut colour_fields = [("", ValueDesc::Int(0)); pf_hdr::color::FIELDS.len()];
+                let mut colour_fields =
+                    [("", ValueDesc::Int(0)); profluens_hdr::color::FIELDS.len()];
                 let n = colour.write_fields(&mut colour_fields);
                 fields.extend_from_slice(&colour_fields[..n]);
                 // only where an element declares it, an un-interned name drops the whole
                 // announcement
-                let turn = pf_hdr::color::FIELD_ROTATION;
+                let turn = profluens_hdr::color::FIELD_ROTATION;
                 if rotation != 0 && ctx.field_id(turn).is_some() {
                     fields.push((turn, ValueDesc::Int(i64::from(rotation))));
                 }
@@ -1250,7 +1252,7 @@ impl Mp4Demux {
                 }
                 if delay_ns != 0 {
                     let delay = delay_ns.min(i64::MAX as u64) as i64;
-                    fields.push((pf_mkv::codec::FIELD_DELAY, ValueDesc::Int(delay)));
+                    fields.push((profluens_mkv::codec::FIELD_DELAY, ValueDesc::Int(delay)));
                 }
                 ctx.announce_format(pad, family, &fields);
             }

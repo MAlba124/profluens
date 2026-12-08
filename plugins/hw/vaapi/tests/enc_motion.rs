@@ -16,9 +16,9 @@ use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
-use pf_vaapi::{VaapiH264Dec, VaapiH265Dec, VaapiH265Enc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec, VaapiH265Enc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -59,7 +59,7 @@ fn run(encode: bool) -> Vec<Vec<u8>> {
 
 #[test]
 fn moving_pictures_decode_back_to_what_the_encoder_took() {
-    let ok = pf_vaapi::probe().is_some_and(|c| {
+    let ok = profluens_vaapi::probe().is_some_and(|c| {
         c.supports("h264/annexb") && c.supports("h265/annexb") && c.supports_encode("h265/annexb")
     });
     if !ok {

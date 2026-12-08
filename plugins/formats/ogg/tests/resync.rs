@@ -3,7 +3,7 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_ogg::{OggReader, demux_all, mux_packets};
+use profluens_ogg::{OggReader, demux_all, mux_packets};
 
 struct Rng(u64);
 impl Rng {
@@ -57,7 +57,7 @@ fn garbage_containing_fake_oggs_still_recovers() {
 #[test]
 fn corruption_in_the_middle_drops_one_page_recovers_after() {
     let pkts: Vec<Vec<u8>> = (0..6u32).map(|i| payload(100 + i as u64, 60)).collect();
-    let mut w = pf_ogg::OggWriter::new(1);
+    let mut w = profluens_ogg::OggWriter::new(1);
     let mut stream = Vec::new();
     for (i, p) in pkts.iter().enumerate() {
         if i > 0 {
@@ -67,7 +67,7 @@ fn corruption_in_the_middle_drops_one_page_recovers_after() {
     }
     w.finish(&mut stream);
 
-    use pf_ogg::PageHeader;
+    use profluens_ogg::PageHeader;
     let first = PageHeader::parse(&stream).unwrap();
     let second_off = first.len();
     let second = PageHeader::parse(&stream[second_off..]).unwrap();
@@ -95,7 +95,7 @@ fn corruption_in_the_middle_drops_one_page_recovers_after() {
 fn every_good_page_after_a_long_corrupt_stretch_is_read() {
     let pkts: Vec<Vec<u8>> =
         (0..700u32).map(|i| payload(300 + u64::from(i), 3000 + (i as usize * 7) % 900)).collect();
-    let mut w = pf_ogg::OggWriter::new(4);
+    let mut w = profluens_ogg::OggWriter::new(4);
     let mut good = Vec::new();
     for (i, p) in pkts.iter().enumerate() {
         if i > 0 {
@@ -111,7 +111,7 @@ fn every_good_page_after_a_long_corrupt_stretch_is_read() {
     assert_eq!(std::iter::from_fn(|| clean.next_packet()).count(), pkts.len());
     assert_eq!((clean.crc_wasted(), clean.resync_count()), (0, 0), "a clean stream");
 
-    use pf_ogg::PageHeader;
+    use profluens_ogg::PageHeader;
     let mut input = Vec::new();
     let (mut off, mut page) = (0, 0usize);
     while off < good.len() {
@@ -165,7 +165,7 @@ fn truncated_final_page_is_dropped_not_fatal() {
 #[test]
 fn interior_garbage_between_pages() {
     let pkts: Vec<Vec<u8>> = (0..5u32).map(|i| payload(200 + i as u64, 80)).collect();
-    let mut w = pf_ogg::OggWriter::new(3);
+    let mut w = profluens_ogg::OggWriter::new(3);
     let mut good = Vec::new();
     for (i, p) in pkts.iter().enumerate() {
         if i > 0 {
@@ -175,7 +175,7 @@ fn interior_garbage_between_pages() {
     }
     w.finish(&mut good);
 
-    use pf_ogg::PageHeader;
+    use profluens_ogg::PageHeader;
     let mut pages = Vec::new();
     let mut off = 0;
     while off < good.len() {

@@ -5,9 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat};
-use pf_mkv::ebml::id;
-use pf_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -17,6 +14,9 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat};
+use profluens_mkv::ebml::id;
+use profluens_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 
 static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
@@ -133,7 +133,7 @@ fn encode(samples: &[i16], channels: u32, rate: u32) -> (Vec<u8>, Vec<u8>, Vec<V
         i = end;
     }
     let body = enc.finish_frames(&mut frames);
-    let off = pf_libflac::streaminfo_offset();
+    let off = profluens_libflac::streaminfo_offset();
     header[off..off + body.len()].copy_from_slice(&body);
     let codec_private = header.clone();
     let mut native = header;
@@ -239,7 +239,7 @@ fn a_declared_codec_delay_reaches_the_decoder_and_is_cut_from_the_start() {
     ];
     for (delay_ns, cut) in cases {
         let stream = mux_delayed(&codec_private, &packets, rate, channels, delay_ns);
-        let mut reader = pf_mkv::MatroskaReader::new();
+        let mut reader = profluens_mkv::MatroskaReader::new();
         reader.push(&header_prefix(&stream)).expect("the head parses");
         assert_eq!(reader.tracks()[0].codec_delay_ns, delay_ns, "read as written");
         let out = run(stream);

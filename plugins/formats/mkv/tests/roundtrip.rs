@@ -7,9 +7,9 @@
 mod common;
 
 use common::{SimpleBlock, parse_simple_block, walk};
-use pf_libflac::{FlacEncoder, SampleFormat};
-use pf_mkv::ebml::id;
-use pf_mkv::{MatroskaWriter, TrackConfig};
+use profluens_libflac::{FlacEncoder, SampleFormat};
+use profluens_mkv::ebml::id;
+use profluens_mkv::{MatroskaWriter, TrackConfig};
 
 const MASTERS: &[&[u8]] =
     &[id::EBML, id::SEGMENT, id::INFO, id::TRACKS, id::TRACK_ENTRY, id::AUDIO, id::CLUSTER];
@@ -37,7 +37,7 @@ fn make_flac(
         enc.encode_frames(&pcm, &mut frames).expect("encode");
     }
     let body = enc.finish_frames(&mut frames);
-    let off = pf_libflac::streaminfo_offset();
+    let off = profluens_libflac::streaminfo_offset();
     header[off..off + body.len()].copy_from_slice(&body);
     (header, frames)
 }

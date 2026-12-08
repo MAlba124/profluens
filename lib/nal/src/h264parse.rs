@@ -3,7 +3,7 @@
 pub use crate::bits::{BitReader, de_emulate};
 use crate::fixed::FixedList;
 use crate::prefixed::{self, Framing};
-use pf_hdr::h26x::start_code;
+use profluens_hdr::h26x::start_code;
 
 /// A parsed NAL (7.4.1) as offsets into the access unit, header and emulation bytes included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,7 +177,7 @@ pub struct Sps {
     /// VUI `bitstream_restriction` (E.2.1), in frames.
     pub max_num_reorder_frames: Option<u32>,
     pub max_dec_frame_buffering: Option<u32>,
-    pub colour: pf_hdr::color::StreamColor,
+    pub colour: profluens_hdr::color::StreamColor,
     /// The VUI's sample aspect ratio, 0 to 0 where it states none.
     pub sar: (u16, u16),
     /// `seq_scaling_matrix_present_flag` lists, fall-back rule A applied. None is Flat_16.
@@ -449,7 +449,7 @@ pub fn parse_sps(nal: &[u8]) -> Option<Sps> {
 fn parse_vui_restriction(
     r: &mut BitReader,
     sar: &mut (u16, u16),
-    colour: &mut pf_hdr::color::StreamColor,
+    colour: &mut profluens_hdr::color::StreamColor,
 ) -> Option<(u32, u32)> {
     let (aspect, signal) = crate::color::vui_head(r);
     if !r.overran() {

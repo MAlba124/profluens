@@ -3,7 +3,7 @@
 
 use profluens_core::pipeline::IndexEntry;
 
-use pf_tags::flacmeta::SeekPoint;
+use profluens_tags::flacmeta::SeekPoint;
 
 /// A second. A seek floors to the entry before its target and the decoder cuts the rest.
 pub const GROWN_SPACING: u64 = 1_000_000_000;

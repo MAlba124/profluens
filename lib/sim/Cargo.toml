@@ -1,5 +1,5 @@
 [package]
-name = "pf-sim"
+name = "profluens-sim"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 autotests = false
 
 [lib]
-name = "pf_sim"
+name = "profluens_sim"
 
 [[test]]
 name = "all"
@@ -48,7 +48,7 @@ driver = ["dep:profluens-core", "profluens-core/harness"]
 [dependencies]
 profluens-core = { path = "../../core", optional = true }
 
-# Tests turn `driver` and `harness` on, so `cargo test -p pf-sim` runs tests/harness.rs too. The
+# Tests turn `driver` and `harness` on, so `cargo test -p profluens-sim` runs tests/harness.rs too. The
 # library alone builds without core.
 [dev-dependencies]
-pf-sim = { path = ".", features = ["driver", "harness"] }
+profluens-sim = { path = ".", features = ["driver", "harness"] }

@@ -1,6 +1,6 @@
-//! `tsdemux`, the MPEG-TS demuxer element over the sans-IO [`pf_mpegts`]. A video PES packet is
-//! one access unit (RFC 8216 3.2), AAC in ADTS leaves as raw access units behind its config. A DVB
-//! subtitle PES packet leaves whole, behind the page ids its decoder filters by.
+//! `tsdemux`, the MPEG-TS demuxer element over the sans-IO [`profluens_mpegts`]. A video PES packet
+//! is one access unit (RFC 8216 3.2), AAC in ADTS leaves as raw access units behind its config. A
+//! DVB subtitle PES packet leaves whole, behind the page ids its decoder filters by.
 
 #![deny(unsafe_code)]
 
@@ -12,11 +12,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
-use pf_mpegts::{
-    Codec, Config, ConfigError, Demux, Encryption, Limits, PesUnit, Span, Spans, Step, StreamInfo,
-    Unwrapper, congruent,
-};
-use pf_mpegts::{UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED};
 use pf_registry::{Elements, Registry};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
@@ -35,6 +30,11 @@ use profluens_core::memory::Memory;
 use profluens_core::pull::{Fed, Feed};
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
+use profluens_mpegts::{
+    Codec, Config, ConfigError, Demux, Encryption, Limits, PesUnit, Span, Spans, Step, StreamInfo,
+    Unwrapper, congruent,
+};
+use profluens_mpegts::{UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED};
 
 use es::Adts;
 use index::{Grown, Key, Placed};
@@ -74,8 +74,11 @@ impl std::error::Error for TsError {}
 
 static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 
-static VIDEO_FIELDS: [FieldDesc; 1] =
-    [FieldDesc { field: pf_hdr::color::FIELD_DOVI, allowed: ConstraintDesc::Any, preferred: None }];
+static VIDEO_FIELDS: [FieldDesc; 1] = [FieldDesc {
+    field: profluens_hdr::color::FIELD_DOVI,
+    allowed: ConstraintDesc::Any,
+    preferred: None,
+}];
 
 /// Video families again with the record's field, after the bare ones so a link fixes none.
 static SRC_OFFERS: [OfferDesc; 13] = [
@@ -153,8 +156,8 @@ fn ns_ticks(ns: u64) -> i64 {
     (u128::from(ns) * 9 / 100_000).min(i64::MAX as u128) as i64
 }
 
-/// The families pf-ps and pf-mkv emit for the same codecs. MPEG-1 video is `mpeg1`, which
-/// libavmpeg2dec takes beside `mpeg2`.
+/// The families profluens-ps and profluens-mkv emit for the same codecs. MPEG-1 video is `mpeg1`,
+/// which libavmpeg2dec takes beside `mpeg2`.
 fn family_of(codec: Codec) -> (&'static str, StreamKind) {
     match codec {
         Codec::Mpeg1Video => ("mpeg1", StreamKind::Video),
@@ -495,7 +498,7 @@ impl TsDemux {
                 Some(d) => ctx.announce_format(
                     pad,
                     family,
-                    &[(pf_hdr::color::FIELD_DOVI, ValueDesc::Int(d))],
+                    &[(profluens_hdr::color::FIELD_DOVI, ValueDesc::Int(d))],
                 ),
                 None => ctx.announce_format(pad, family, &[]),
             },
@@ -785,8 +788,8 @@ impl TsDemux {
         let heads = heads.as_deref();
         let Some(demux) = demux.as_mut() else { return };
         let exact = *ending;
-        let mut sink = |event: pf_mpegts::Event<'_>| match event {
-            pf_mpegts::Event::Pes(unit) => Self::on_unit(
+        let mut sink = |event: profluens_mpegts::Event<'_>| match event {
+            profluens_mpegts::Event::Pes(unit) => Self::on_unit(
                 ctx,
                 tracks,
                 clock,
@@ -798,14 +801,16 @@ impl TsDemux {
                 &unit,
             ),
             // Another program's PCR is another time base (2.4.4.9), it moves nothing played.
-            pf_mpegts::Event::Pcr { discontinuity: true, pid, offset, .. } if pid == *pcr_pid => {
+            profluens_mpegts::Event::Pcr { discontinuity: true, pid, offset, .. }
+                if pid == *pcr_pid =>
+            {
                 log!(&*ctx, Level::Debug, "pcr_break", pid = pid, at = offset);
                 clock.broke = true
             }
-            pf_mpegts::Event::Pat { version, programs, .. } => {
+            profluens_mpegts::Event::Pat { version, programs, .. } => {
                 log!(&*ctx, Level::Debug, "pat", version = version, programs = programs.len());
             }
-            pf_mpegts::Event::Pmt { program, streams } => {
+            profluens_mpegts::Event::Pmt { program, streams } => {
                 let (of, version) = (program.number, program.version);
                 let n = streams.len();
                 log!(&*ctx, Level::Debug, "pmt", program = of, version = version, streams = n);
@@ -818,9 +823,9 @@ impl TsDemux {
                     }
                 }
             }
-            pf_mpegts::Event::Anomaly(a) => {
+            profluens_mpegts::Event::Anomaly(a) => {
                 // A unit without a stamp is legal and common, so neither warns nor counts.
-                let legal = a.kind == pf_mpegts::AnomalyKind::PesTimestamp;
+                let legal = a.kind == profluens_mpegts::AnomalyKind::PesTimestamp;
                 let level = if legal || *anomalies > 0 { Level::Trace } else { Level::Warn };
                 let (kind, pid, at, detail) = (a.kind.name(), a.pid, a.offset, a.detail);
                 log!(&*ctx, level, "anomaly", kind = kind, pid = pid, at = at, detail = detail);
@@ -926,7 +931,7 @@ fn key_of(tracks: &[Track]) -> Option<Key> {
     Some(Key { pid: track.pid, stream: track.stream, video: track.kind == StreamKind::Video })
 }
 
-/// From the subtitling_descriptor pf-mpegts read, `None` without one, so every page decodes.
+/// From the subtitling_descriptor profluens-mpegts read, `None` without one, so every page decodes.
 fn pages_of(info: &StreamInfo) -> Option<Pages> {
     let (c, a) = (info.composition_page.to_be_bytes(), info.ancillary_page.to_be_bytes());
     let pages = [c[0], c[1], a[0], a[1], info.subtitling_type];
@@ -957,15 +962,15 @@ impl Element for TsDemux {
         let mut probe = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
         let mut found = Found::default();
         let want = self.program;
-        let mut sink = |event: pf_mpegts::Event<'_>| match event {
-            pf_mpegts::Event::Pmt { program, streams } if !found.mapped => {
+        let mut sink = |event: profluens_mpegts::Event<'_>| match event {
+            profluens_mpegts::Event::Pmt { program, streams } if !found.mapped => {
                 if want.is_none_or(|number| number == program.number) {
                     (found.mapped, found.program) = (true, program.number);
                     found.pcr_pid = program.pcr_pid;
                     found.streams = streams.to_vec();
                 }
             }
-            pf_mpegts::Event::Pes(unit) => {
+            profluens_mpegts::Event::Pes(unit) => {
                 let at = found.streams.iter().position(|s| s.pid == unit.pid);
                 let mpeg12 = at
                     .map(|at| found.streams[at].codec)
@@ -1030,7 +1035,7 @@ impl Element for TsDemux {
                     stream_type = stream_type
                 );
             }
-            let language = pf_mpegts::language_str(info).unwrap_or("");
+            let language = profluens_mpegts::language_str(info).unwrap_or("");
             // H.222.0 Table 2-61 audio_type, EN 300 468 Table 26 hard of hearing subtitling_type.
             let role = Disposition {
                 hearing_impaired: info.audio_type == 2
@@ -1081,13 +1086,13 @@ impl Element for TsDemux {
                 },
                 dovi: (kind == StreamKind::Video)
                     .then(|| {
-                        pf_hdr::dovi::DoviConfig::from_ts_descriptor(
+                        profluens_hdr::dovi::DoviConfig::from_ts_descriptor(
                             &info.dovi[..usize::from(info.dovi_len)],
                         )
                         .ok()
                     })
                     .flatten()
-                    .map(pf_hdr::dovi::DoviConfig::pack),
+                    .map(profluens_hdr::dovi::DoviConfig::pack),
                 pages: pages_of(info),
                 pages_due: true,
                 scrambled: 0,
@@ -1180,7 +1185,7 @@ impl TsDemux {
     fn log_end(&self, ctx: &Ctx) {
         if let Some(st) = self.demux.as_ref().map(Demux::stats) {
             let (packets, units) = (st.packets, st.pes_units);
-            let anomalies = pf_mpegts::anomaly_total(st);
+            let anomalies = profluens_mpegts::anomaly_total(st);
             let scrambled = st.scrambled_packets;
             log!(
                 ctx,
@@ -1411,11 +1416,11 @@ pub fn aac_configs(head: &[u8]) -> Vec<(Box<str>, [u8; 2])> {
         return Vec::new();
     };
     let (mut aac, mut found): (Vec<u16>, Vec<(u16, [u8; 2])>) = (Vec::new(), Vec::new());
-    let mut sink = |event: pf_mpegts::Event<'_>| match event {
-        pf_mpegts::Event::Pmt { streams, .. } if aac.is_empty() => {
+    let mut sink = |event: profluens_mpegts::Event<'_>| match event {
+        profluens_mpegts::Event::Pmt { streams, .. } if aac.is_empty() => {
             aac = streams.iter().filter(|s| s.codec == Codec::AacAdts).map(|s| s.pid).collect();
         }
-        pf_mpegts::Event::Pes(unit)
+        profluens_mpegts::Event::Pes(unit)
             if aac.contains(&unit.pid) && !found.iter().any(|(pid, _)| *pid == unit.pid) =>
         {
             if let Some(h) = Adts::parse(unit.payload) {

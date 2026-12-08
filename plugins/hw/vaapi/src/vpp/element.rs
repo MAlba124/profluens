@@ -6,10 +6,6 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use pf_hdr::color::{
-    COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor,
-    TransferFn,
-};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -26,6 +22,10 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::{Memory, SideError};
+use profluens_hdr::color::{
+    COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor,
+    TransferFn,
+};
 use profluens_video::format::{
     FAMILY, FIELD_FPS, FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat,
 };

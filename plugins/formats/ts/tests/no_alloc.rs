@@ -6,7 +6,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use common::{FIXTURES, Rng, SIZES, reframe};
-use pf_mpegts::{Config, Demux, Event, Limits};
+use profluens_mpegts::{Config, Demux, Event, Limits};
 
 // Per thread so parallel tests don't interfere, const init so reading it never allocates.
 thread_local! {

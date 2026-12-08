@@ -1,26 +1,26 @@
 [package]
-name = "pf-mkv"
+name = "profluens-mkv"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_mkv"
+name = "profluens_mkv"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-audio = { path = "../../../lib/audio" }
-pf-nal = { path = "../../../lib/nal" }
-pf-hdr = { path = "../../video/hdr" }
+profluens-nal = { path = "../../../lib/nal" }
+profluens-hdr = { path = "../../video/hdr" }
 
 [dev-dependencies]
-pf-reactor = { path = "../../../lib/reactor" }
+profluens-reactor = { path = "../../../lib/reactor" }
 profluens-core = { path = "../../../core", features = ["harness"] }
-pf-sim = { path = "../../../lib/sim", features = ["harness"] }
-# Dev-only. pf-libflac reaches pf-mkv only through pf-tags, so no cycle.
-pf-libflac = { path = "../../audio/libflac", features = ["encoder"] }
-# Dev-only, VP8 playback test. pf-libav does not depend on pf-mkv.
-pf-libav = { path = "../../libav" }
+profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
+# Dev-only. profluens-libflac reaches profluens-mkv only through profluens-tags, so no cycle.
+profluens-libflac = { path = "../../audio/libflac", features = ["encoder"] }
+# Dev-only, VP8 playback test. profluens-libav does not depend on profluens-mkv.
+profluens-libav = { path = "../../libav" }
 profluens-elements = { path = "../../../lib/elements" }

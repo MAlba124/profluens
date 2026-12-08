@@ -3,7 +3,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat, StreamDecoder};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -14,6 +13,7 @@ use profluens_core::event::Event;
 use profluens_core::format::{FixedFormat, OfferDesc, Value};
 use profluens_core::id::SinkPad;
 use profluens_elements::io::FileSrc;
+use profluens_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat, StreamDecoder};
 
 fn encode_s16(samples: &[i16], channels: u32, rate: u32) -> Vec<u8> {
     let mut pcm = Vec::with_capacity(samples.len() * 2);
@@ -24,7 +24,8 @@ fn encode_s16(samples: &[i16], channels: u32, rate: u32) -> Vec<u8> {
     let mut frames = Vec::new();
     enc.encode_interleaved(&pcm, &mut frames).expect("encode");
     let body = enc.finish(&mut frames);
-    header[pf_libflac::streaminfo_offset()..pf_libflac::streaminfo_offset() + body.len()]
+    header[profluens_libflac::streaminfo_offset()
+        ..profluens_libflac::streaminfo_offset() + body.len()]
         .copy_from_slice(&body);
     let mut stream = header;
     stream.extend_from_slice(&frames);
@@ -134,7 +135,7 @@ fn flacdec_announces_runtime_audio_format() {
     std::fs::write(&path, &stream).unwrap();
 
     let seen = Arc::new(Mutex::new(None));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&path));
     let dec = p.add(FlacDec::new());
     let probe = p.add(FormatProbe { seen: Arc::clone(&seen) });

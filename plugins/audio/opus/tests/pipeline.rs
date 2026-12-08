@@ -13,7 +13,7 @@ use profluens_core::id::SrcPad;
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::testing::TestSink;
 
-use pf_opus::{OpusDec, OpusEnc};
+use profluens_opus::{OpusDec, OpusEnc};
 
 const RATE: i64 = 48_000;
 const CHANNELS: usize = 2;

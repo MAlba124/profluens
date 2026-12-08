@@ -6,7 +6,7 @@
 // Test code, so fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_subparse::{Cue, Format, ParseContext};
+use profluens_subparse::{Cue, Format, ParseContext};
 
 fn ctx() -> ParseContext {
     ParseContext::default()

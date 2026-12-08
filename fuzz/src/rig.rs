@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use pf_sim::corrupt::{CLASS_REGION_COST, heap_growth, heap_mark};
-use pf_sim::prng::Prng;
 use profluens_core::batch::Inputs;
 use profluens_core::clock::{Clock, MockClock};
 use profluens_core::command::ALL;
@@ -28,6 +26,8 @@ use profluens_core::pipeline::{Pipeline, SeekMode, Serves};
 use profluens_core::pull::Ask;
 use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
+use profluens_sim::corrupt::{CLASS_REGION_COST, heap_growth, heap_mark};
+use profluens_sim::prng::Prng;
 
 pub const CONTROL: usize = 16;
 

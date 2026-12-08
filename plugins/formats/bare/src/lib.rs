@@ -1,4 +1,4 @@
-//! pf-bare, audio files with no container, native FLAC, MPEG audio, ADTS AAC, AC-3, E-AC-3,
+//! profluens-bare, audio files with no container, native FLAC, MPEG audio, ADTS AAC, AC-3, E-AC-3,
 //! DTS and the PCM of a WAV file. Opening reads the head and the tail, a [`Reader`] finds the
 //! frames as a session reads forward and seeks on them, `baresrc` puts them out a frame per
 //! buffer. Tags are left to the caller, the opener hands back the tag bytes it read on the way.

@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use pf_subparse::{
+use profluens_subparse::{
     ir::CueBuilder,
     ssastyle::{SsaDialogue, SsaStyles, dialogue_into},
 };

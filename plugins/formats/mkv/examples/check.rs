@@ -1,12 +1,12 @@
 //! Full-file MKV structural check, timestamps, keyframes and NAL anomalies in bounded memory.
-//!     cargo run -p pf-mkv --example check -- file.mkv
+//!     cargo run -p profluens-mkv --example check -- file.mkv
 
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::io::Read;
 
-use pf_mkv::MatroskaReader;
+use profluens_mkv::MatroskaReader;
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: check <file.mkv>");

@@ -7,15 +7,15 @@ use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::ffi;
-use pf_vaapi::va::{Display, ImageView, ReadbackImage, UploadImage};
-use pf_vaapi::vpp::format::{self, Kind, NV12, P010, P012, P444};
-use pf_vaapi::vpp::plan::plan_fixed;
-use pf_vaapi::vpp::proc::{Color, Out, Proc, Src, surfaces};
-use pf_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::ffi;
+use profluens_vaapi::va::{Display, ImageView, ReadbackImage, UploadImage};
+use profluens_vaapi::vpp::format::{self, Kind, NV12, P010, P012, P444};
+use profluens_vaapi::vpp::plan::plan_fixed;
+use profluens_vaapi::vpp::proc::{Color, Out, Proc, Src, surfaces};
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 fn display(test: &str) -> Option<Display> {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         eprintln!("skip {test}: no VA-API device");
         return None;
     };
@@ -71,7 +71,7 @@ fn every_layout_converts_while_scaling() {
                 None,
             )
             .unwrap_or_else(|e| panic!("{} to {}: {e}", k.name, out.name));
-            pf_vaapi::va::sync_surface(&d, dst.ids()[0])
+            profluens_vaapi::va::sync_surface(&d, dst.ids()[0])
                 .unwrap_or_else(|e| panic!("{} to {}: {e}", k.name, out.name));
         }
     }

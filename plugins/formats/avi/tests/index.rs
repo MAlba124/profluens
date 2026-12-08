@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use pf_avi::{AviDemux, AviIndex, Idx1At};
+use profluens_avi::{AviDemux, AviIndex, Idx1At};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -254,7 +254,7 @@ fn play_by(
     push: bool,
     make: impl FnOnce(AviDemux) -> AviDemux,
 ) -> (Vec<Vec<Row>>, Arc<Index>) {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = match push {
         true => p.add(FileSrc::new(path).push_only()),
         false => p.add(FileSrc::new(path)),
@@ -296,7 +296,10 @@ fn a_long_idx1_is_read_in_pieces() {
     let film = film(150, 300, Tail::Idx1);
     let path = write("long.avi", &film.data);
     let (_, index) = play(&path, &film.data[..4096], film.len, false);
-    assert!(film.chunks.len() * 16 > 2 * pf_avi::element::IDX1_PIECE as usize, "three pieces");
+    assert!(
+        film.chunks.len() * 16 > 2 * profluens_avi::element::IDX1_PIECE as usize,
+        "three pieces"
+    );
     assert_eq!(index.entries.len(), 150);
     assert_eq!(index.entries, keyframes(&film));
     assert!(index.complete);
@@ -317,11 +320,11 @@ fn an_index_read_once_is_published_by_each_run_handed_it() {
     let path = write("shared.avi", &film.data);
     let head = &film.data[..4096];
     let (want_rows, want) = play(&path, head, film.len, false);
-    let movi = pf_avi::probe_header(head).unwrap().1.unwrap();
+    let movi = profluens_avi::probe_header(head).unwrap().1.unwrap();
     let mut log = Vec::new();
     let mut m = Idx1At::new(movi.movi_end, film.len);
     let idx1 = drive_slice_log(&mut m, &film.data, &mut log).unwrap();
-    let piece = pf_avi::element::IDX1_PIECE as usize;
+    let piece = profluens_avi::element::IDX1_PIECE as usize;
     assert_eq!(
         log.len(),
         2,
@@ -362,7 +365,7 @@ fn a_file_without_idx1_publishes_the_estimate() {
 fn a_pushed_stream_publishes_the_estimate() {
     let film = film(2, 0, Tail::Idx1);
     let path = write("pushed.avi", &film.data);
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&path).push_only());
     let (demux, _) = build(
         &mut p,
@@ -397,7 +400,7 @@ fn the_fixture_pulled_puts_out_what_it_puts_out_pushed() {
     assert_eq!(pulled[1].len(), 87, "every audio frame");
     assert_eq!(pulled, pushed);
     assert!(estimate.entries.is_empty() && !estimate.complete);
-    let (header, movi) = pf_avi::probe_header(&data).expect("probe");
+    let (header, movi) = profluens_avi::probe_header(&data).expect("probe");
     let movi = movi.expect("movi");
     let at = movi.movi_end as usize;
     assert_eq!(&data[at..at + 4], b"idx1", "idx1 follows movi");
@@ -428,7 +431,7 @@ fn the_fixture_pulled_puts_out_what_it_puts_out_pushed() {
 fn a_seek_restarts_at_the_audio_ahead_of_the_keyframe_with_exact_stamps() {
     let film = film(8, 300, Tail::Idx1);
     let path = write("seek.avi", &film.data);
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&path));
     let demux = AviDemux::new(film.data[..4096].to_vec()).with_len(Some(film.len));
     let (demux, rows) = build(&mut p, src, demux, Duration::from_millis(4));
@@ -461,13 +464,13 @@ fn a_seek_restarts_at_the_audio_ahead_of_the_keyframe_with_exact_stamps() {
 
 /// The head an opener hands on, through the `movi` four-CC and no further.
 fn head_to_movi(data: &[u8]) -> &[u8] {
-    let movi = pf_avi::probe_header(data).unwrap().1.unwrap();
+    let movi = profluens_avi::probe_header(data).unwrap().1.unwrap();
     &data[..movi.movi_data_start as usize]
 }
 
 /// The film with its `idx1` offsets from the file's start, as some muxers write them.
 fn absolute(mut film: Film) -> Film {
-    let movi = pf_avi::probe_header(&film.data).unwrap().1.unwrap();
+    let movi = profluens_avi::probe_header(&film.data).unwrap().1.unwrap();
     let at = movi.movi_end as usize;
     assert_eq!(&film.data[at..at + 4], b"idx1");
     let size = u32::from_le_bytes(film.data[at + 4..at + 8].try_into().unwrap()) as usize;
@@ -482,7 +485,7 @@ fn absolute(mut film: Film) -> Film {
 /// The index the opener builds, `idx1` read through [`Idx1At`] behind a head ending at `movi`.
 fn opened(data: &[u8]) -> AviIndex {
     let head = head_to_movi(data);
-    let movi = pf_avi::probe_header(head).unwrap().1.unwrap();
+    let movi = profluens_avi::probe_header(head).unwrap().1.unwrap();
     let len = data.len() as u64;
     let mut read = Idx1At::new(movi.movi_end, len).with_odml(head);
     let body = drive_slice_log(&mut read, data, &mut Vec::new()).unwrap();
@@ -491,7 +494,7 @@ fn opened(data: &[u8]) -> AviIndex {
 
 /// The first video and audio rows behind a keyframe seek to 3.5 s.
 fn seek_behind(path: &str, head: &[u8], len: u64, shared: Option<Arc<AviIndex>>) -> (Row, Row) {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(path));
     let mut demux = AviDemux::new(head.to_vec()).with_len(Some(len));
     if let Some(index) = shared {
@@ -530,7 +533,7 @@ fn absolute_and_relative_idx1_seek_alike_behind_a_head_ending_at_movi() {
     let absolute = absolute(film(8, 300, Tail::Idx1));
     // relative, its first chunk further into movi than the header is long
     let deep = film_led(8, 300, Tail::Idx1, 1024);
-    let movi_data = pf_avi::probe_header(&deep.data).unwrap().1.unwrap().movi_data_start;
+    let movi_data = profluens_avi::probe_header(&deep.data).unwrap().1.unwrap().movi_data_start;
     assert!(deep.chunks[0].at - (movi_data - 4) >= movi_data, "an absolute offset too");
     let want_deep = keyframes(&deep);
     assert_eq!(want_deep[3].byte, want[3].byte + 1024);
@@ -556,7 +559,7 @@ fn absolute_and_relative_idx1_seek_alike_behind_a_head_ending_at_movi() {
 #[test]
 fn a_lying_idx1_indexes_no_byte_outside_movi() {
     let mut f = absolute(film(8, 300, Tail::Idx1));
-    let movi = pf_avi::probe_header(&f.data).unwrap().1.unwrap();
+    let movi = profluens_avi::probe_header(&f.data).unwrap().1.unwrap();
     let first = f.chunks[0].at as usize;
     f.data[first..first + 4].copy_from_slice(b"XXXX");
     let as_relative = (movi.movi_data_start - 4) as usize + first;
@@ -582,7 +585,7 @@ fn a_lying_idx1_indexes_no_byte_outside_movi() {
 fn a_seek_to_the_start_reads_from_the_first_chunk() {
     let film = film(8, 0, Tail::Idx1);
     let path = write("restart.avi", &film.data);
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&path).push_only());
     let demux = AviDemux::new(film.data[..4096].to_vec()).with_len(Some(film.len));
     let (_, rows) = build(&mut p, src, demux, Duration::from_millis(4));
@@ -679,7 +682,7 @@ impl Element for Told {
 
 fn told(film: &Film, ranges: bool, len: Option<u64>) -> Vec<Bitrate> {
     let rates = Arc::new(Mutex::new(Vec::new()));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(Told { data: film.data.clone(), pos: 0, ranges, rates: Arc::clone(&rates) });
     let _ =
         build(&mut p, src, AviDemux::new(film.data[..4096].to_vec()).with_len(len), Duration::ZERO);
@@ -725,7 +728,7 @@ fn the_rate_is_told_from_idx1_from_the_length_and_as_measured() {
 fn behind_a_seek_back_the_rate_is_told_again() {
     let film = film(8, 300, Tail::Idx1);
     let rates = Arc::new(Mutex::new(Vec::new()));
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src =
         p.add(Told { data: film.data.clone(), pos: 0, ranges: true, rates: Arc::clone(&rates) });
     let demux = AviDemux::new(film.data[..4096].to_vec()).with_len(Some(film.len));
@@ -838,9 +841,9 @@ fn opendml(first: usize, second: usize, odml: bool) -> Vec<u8> {
     file
 }
 
-fn index_of(file: &[u8], odml: bool) -> (AviIndex, Vec<pf_avi::Idx1Body>, usize) {
+fn index_of(file: &[u8], odml: bool) -> (AviIndex, Vec<profluens_avi::Idx1Body>, usize) {
     let head = &file[..4096];
-    let movi = pf_avi::probe_header(head).unwrap().1.unwrap();
+    let movi = profluens_avi::probe_header(head).unwrap().1.unwrap();
     let mut read = Idx1At::new(movi.movi_end, file.len() as u64);
     if odml {
         read = read.with_odml(head);
@@ -868,8 +871,8 @@ fn an_idx1_with_riff_segments_behind_it_is_partial() {
     assert_eq!(rows[0].len(), 500, "every frame read");
     // one RIFF, the same idx1 is whole
     let one = film(2, 0, Tail::Idx1);
-    let movi = pf_avi::probe_header(&one.data).unwrap().1.unwrap();
-    assert!(!pf_avi::riff::segmented(&one.data, &movi, Some(one.len)));
+    let movi = profluens_avi::probe_header(&one.data).unwrap().1.unwrap();
+    assert!(!profluens_avi::riff::segmented(&one.data, &movi, Some(one.len)));
 }
 
 /// The OpenDML standard indexes cover every RIFF, read in place of `idx1`.
@@ -905,7 +908,7 @@ fn the_opendml_standard_indexes_index_every_riff() {
 #[test]
 fn a_broken_standard_index_falls_back_to_idx1() {
     let mut file = opendml(100, 400, true);
-    let ix = pf_avi::probe_header(&file[..4096]).unwrap().0.streams[0].super_index[1];
+    let ix = profluens_avi::probe_header(&file[..4096]).unwrap().0.streams[0].super_index[1];
     file[ix.offset as usize + 8 + 3] = 7;
     let (index, body, _) = index_of(&file, true);
     assert!(body[0].ix.is_empty() && !body[0].body.is_empty());

@@ -1,4 +1,4 @@
-//! pf-tags, a parallel zero-copy tag and metadata scanner.
+//! profluens-tags, a parallel zero-copy tag and metadata scanner.
 //! Parsing is total. Malformed or hostile input yields fewer tags, never a panic.
 
 #![deny(unsafe_code)]
@@ -41,7 +41,7 @@ pub use store::{PictureRef, Tags};
 /// Default prefix-read size and default pool slot size. Covers most headers in one read.
 pub const DEFAULT_PREFIX: usize = 128 * 1024;
 
-/// Ceiling on concurrent in-flight files. Stays well inside pf-reactor's 256-op queue.
+/// Ceiling on concurrent in-flight files. Stays well inside profluens-reactor's 256-op queue.
 pub const MAX_IN_FLIGHT: usize = 32;
 
 /// Scan tuning.

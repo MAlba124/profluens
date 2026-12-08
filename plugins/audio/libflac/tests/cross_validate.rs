@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::process::Command;
 
-use pf_libflac::{FlacEncoder, SampleFormat};
+use profluens_libflac::{FlacEncoder, SampleFormat};
 
 fn have_flac() -> bool {
     Command::new("flac").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
@@ -34,7 +34,8 @@ fn write_flac(tag: &str, n: usize, channels: u32, rate: u32) -> (std::path::Path
     let mut frames = Vec::new();
     enc.encode_interleaved(&interleaved, &mut frames).unwrap();
     let body = enc.finish(&mut frames);
-    header[pf_libflac::streaminfo_offset()..pf_libflac::streaminfo_offset() + body.len()]
+    header[profluens_libflac::streaminfo_offset()
+        ..profluens_libflac::streaminfo_offset() + body.len()]
         .copy_from_slice(&body);
 
     let path = temp_path(tag, "flac");

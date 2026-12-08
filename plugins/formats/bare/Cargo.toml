@@ -1,25 +1,25 @@
 [package]
-name = "pf-bare"
+name = "profluens-bare"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_bare"
+name = "profluens_bare"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 # The MPEG audio frame header, the Xing layout and the ID3 and APE lengths.
-pf-mp3 = { path = "../../audio/mp3" }
+profluens-mp3 = { path = "../../audio/mp3" }
 # The delay field a decoder takes off the stamps.
 profluens-audio = { path = "../../../lib/audio" }
 
 [dev-dependencies]
 profluens-core = { path = "../../../core", features = ["harness"] }
 # The Matroska remux of each fixture the bare units are checked against.
-pf-mkv = { path = "../mkv" }
+profluens-mkv = { path = "../mkv" }
 
 [lints.rust]
 unsafe_code = "deny"

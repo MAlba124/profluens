@@ -2,16 +2,16 @@
 //! key stream's PES packets. The landing is the last packet of the key stream starting a PES
 //! packet at or before the target, between the index entries around it.
 
-use pf_mpegts::packet::{PACKET_LEN, PF_PAYLOAD, PF_UNIT_START, parse_packet, payload};
-use pf_mpegts::pes::parse_pes_header;
-use pf_mpegts::sync::{self, PacketSize, framed_len, only, sync_offset};
+use profluens_mpegts::packet::{PACKET_LEN, PF_PAYLOAD, PF_UNIT_START, parse_packet, payload};
+use profluens_mpegts::pes::parse_pes_header;
+use profluens_mpegts::sync::{self, PacketSize, framed_len, only, sync_offset};
 
 /// The bytes of a probe, a few hundred packets.
 pub const PROBE_LEN: u32 = 64 << 10;
 /// Probes a seek takes at most before landing on the best packet found.
 pub const PROBES_MAX: u32 = 48;
 /// Sync bytes in a row that frame a probe, the demuxer's default.
-const CONFIRM: usize = pf_mpegts::SYNC_CONFIRM_DEFAULT as usize;
+const CONFIRM: usize = profluens_mpegts::SYNC_CONFIRM_DEFAULT as usize;
 
 const MODULUS: i64 = 1 << 33;
 

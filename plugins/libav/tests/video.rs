@@ -5,15 +5,15 @@
 
 mod support;
 
-use pf_libav::{
-    LibavH264Dec, LibavH265Dec, LibavMpeg2Dec, LibavMpeg4Dec, LibavVp8Dec, LibavVp9Dec,
-};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::element::Element;
 use profluens_core::format::{Value, ValueDesc};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_libav::{
+    LibavH264Dec, LibavH265Dec, LibavMpeg2Dec, LibavMpeg4Dec, LibavVp8Dec, LibavVp9Dec,
+};
 
 const FRAME_NS: u64 = 40_000_000;
 const SLOT: usize = 4 * 1024 * 1024;
@@ -711,7 +711,7 @@ fn h264_mastering_luminance_with_a_zero_minimum_survives() {
     sei.extend_from_slice(&[0, 0, 0, 1]);
     // Every picture states it, one without would announce again without it.
     for unit in &mut units {
-        let nals = pf_nal::h264parse::split_nals(unit);
+        let nals = profluens_nal::h264parse::split_nals(unit);
         let slice = nals.iter().find(|n| matches!(n.unit_type, 1 | 5)).expect("a slice");
         let at = slice.start as usize;
         unit.splice(at..at, sei.iter().copied());

@@ -11,7 +11,7 @@ use crate::Props;
 const PROBE_BYTES: u64 = 8 * 1024;
 
 pub(crate) fn v2_len(window: &[u8]) -> u64 {
-    pf_mp3::id3::v2_total_len(window).map_or(0, |n| n as u64)
+    profluens_mp3::id3::v2_total_len(window).map_or(0, |n| n as u64)
 }
 
 /// One max-size MPEG-1 Layer III frame plus room to resync.
@@ -32,7 +32,7 @@ pub(crate) fn emit_v2(head: &[u8], v2: u64, arena: &Arena, sink: &mut impl TagSi
         return;
     }
     let end = usize::try_from(v2).unwrap_or(usize::MAX).min(head.len());
-    pf_mp3::id3::parse_v2(&head[..end], arena, sink);
+    profluens_mp3::id3::parse_v2(&head[..end], arena, sink);
 }
 
 pub(crate) fn props(head: &[u8], v2: u64, audio_len: u64) -> Props {
@@ -40,7 +40,7 @@ pub(crate) fn props(head: &[u8], v2: u64, audio_len: u64) -> Props {
     let Some(audio) = usize::try_from(v2).ok().and_then(|at| head.get(at..)) else {
         return props;
     };
-    let Some(a) = pf_mp3::props::probe_props(audio, audio_len) else {
+    let Some(a) = profluens_mp3::props::probe_props(audio, audio_len) else {
         return props;
     };
     props.duration_ns = a.duration_ns;

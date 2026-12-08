@@ -88,7 +88,7 @@ Two consequences, both different from the sibling mappings:
 - **No magic and no packet-type prefix.** Vorbis prefixes `0x03 "vorbis"`, Opus prefixes
   `"OpusTags"`; Speex prefixes *nothing*. The packet begins directly with the
   vendor-string length. So the raw comment body is handed to
-  `pf_ogg::comment::parse_comment_body` rather than to one of the wrappers.
+  `profluens_ogg::comment::parse_comment_body` rather than to one of the wrappers.
 - **No framing bit.** Vorbis I §5.2.2.1 requires a trailing framing bit on its comment
   header because Vorbis headers are bit-packed; the Speex mapping inherits only the
   *comment format*, not that Vorbis-specific terminator. `parse_comment_body` does not
@@ -111,7 +111,7 @@ in header) Speex frames. These are identified with packetno starting from 2 and 
 **granulepos is the number of the last sample encoded in that packet**."
 
 So the plain reading is `duration = last_granule / rate`, which is the same arithmetic the
-Vorbis and FLAC mappings use — `pf_ogg::duration::vorbis_duration_ns` is reused unchanged.
+Vorbis and FLAC mappings use — `profluens_ogg::duration::vorbis_duration_ns` is reused unchanged.
 
 **What real files do.** Encoding exact-length sine sources with ffmpeg's `libspeex` encoder
 and the `spx` (Ogg Speex) muxer, then reading the last page's granule directly

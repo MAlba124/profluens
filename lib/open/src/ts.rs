@@ -1,8 +1,10 @@
 // App-side setup before any pipeline, the buffers of one open.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mpegts::{Codec, Config, Demux, Encryption, Event, StreamInfo, UF_SCRAMBLED, Unwrapper};
-use pf_ps::seek::{Line, Rate};
+use profluens_mpegts::{
+    Codec, Config, Demux, Encryption, Event, StreamInfo, UF_SCRAMBLED, Unwrapper,
+};
+use profluens_ps::seek::{Line, Rate};
 
 use crate::{Desc, OpenError, SkipWhy, TrackDesc, TrackKind, es, plus, sps};
 
@@ -72,7 +74,7 @@ struct State {
 
 impl Scan {
     pub(crate) fn new() -> Result<Scan, OpenError> {
-        let config = Config { limits: pf_tsdemux::limits(), select_all: true };
+        let config = Config { limits: profluens_tsdemux::limits(), select_all: true };
         let demux = Demux::new(config).map_err(|_| OpenError::Malformed { at: 0 })?;
         let st = State {
             mapped: false,
@@ -157,7 +159,7 @@ impl State {
                 }
                 if matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video)
                     && !self.mpeg12.iter().any(|(pid, _)| *pid == u.pid)
-                    && let Some(mpeg1) = pf_tsdemux::es::sequence_is_mpeg1(u.payload)
+                    && let Some(mpeg1) = profluens_tsdemux::es::sequence_is_mpeg1(u.payload)
                 {
                     let c = if mpeg1 { Codec::Mpeg1Video } else { Codec::Mpeg2Video };
                     self.mpeg12.push((u.pid, c));
@@ -200,7 +202,7 @@ impl State {
                 continue;
             }
             let mut t = TrackDesc::of_pes(u32::from(info.pid), kind, family);
-            t.language = d.put(pf_mpegts::language_str(info).unwrap_or("").as_bytes());
+            t.language = d.put(profluens_mpegts::language_str(info).unwrap_or("").as_bytes());
             t.default = !std::mem::replace(&mut first[kind as usize], true);
             let sniff = self.seen.iter().find(|s| s.pid == info.pid).map_or(&[][..], |s| &s.sniff);
             if let Some(head) = es::head(family, sniff) {
@@ -241,14 +243,14 @@ impl State {
             (self.lasts - n..self.lasts)
                 .for_each(|i| end.note(self.last[i % LAST], self.last[i % LAST]));
         }
-        let Some(ticks) = pf_ps::seek::extent(&self.line, &end, least, lasts, true) else {
+        let Some(ticks) = profluens_ps::seek::extent(&self.line, &end, least, lasts, true) else {
             return Ok(0);
         };
         // the other streams' last stamps, a little past the key stream's
         let key_last = end.runs().last().or(self.line.runs().last()).map_or(0, |r| r.last);
         let floor = key_last - ORIGIN_SLACK;
         let ahead = |p: u64| {
-            let d = pf_mpegts::congruent(floor, p) - key_last;
+            let d = profluens_mpegts::congruent(floor, p) - key_last;
             if (0..=ORIGIN_SLACK).contains(&d) { d } else { 0 }
         };
         let over = self.last[..self.lasts.min(LAST)].iter().map(|&p| ahead(p)).max().unwrap_or(0);

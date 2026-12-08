@@ -44,7 +44,7 @@ fn main() {
     {
         let n = 2u64 << 30; // 2 GiB
         let (sink, stats) = TestSink::new();
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         let src = p.add(TestSrc::new(n));
         let snk = p.add(sink);
         p.link(src.src(TestSrc::OUT), snk.sink(TestSink::IN)).unwrap();
@@ -78,7 +78,7 @@ fn main() {
     }
 
     {
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         let s = p.add(FileSrc::new(&inp));
         let k = p.add(FileSink::new(&outp));
         p.link(s.src(FileSrc::OUT), k.sink(FileSink::IN)).unwrap();

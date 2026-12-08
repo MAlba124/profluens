@@ -1,5 +1,5 @@
-use pf_memory::mmap::{self, HUGE_PAGE, page_size};
 use profluens_core::memory::{Memory, Pool, PoolConfig};
+use profluens_memory::mmap::{self, HUGE_PAGE, page_size};
 
 #[test]
 fn anonymous_regions_serve_slots_page_aligned() {

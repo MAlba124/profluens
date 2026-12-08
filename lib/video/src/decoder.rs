@@ -6,8 +6,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
-use pf_memory::MemoryError;
-use pf_memory::udmabuf::{Dmabuf, sync_write};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -25,6 +23,8 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::{Memory, PoolStats, SlotId};
 use profluens_core::time::Timestamp;
+use profluens_memory::MemoryError;
+use profluens_memory::udmabuf::{Dmabuf, sync_write};
 
 use crate::format::{FAMILY, FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat, PixelFormats};
 use crate::geometry::plane_geometry;
@@ -34,10 +34,10 @@ use crate::gpuframe::{
     FrameToken, FrameTx, GPU_FRAME_HEADER_LEN, GpuFrame, GpuFrameChannel, GpuFrameHeader, Planes,
 };
 use crate::simd::{self, Lanes};
-use pf_hdr::carry::Carry;
-use pf_hdr::color;
-pub use pf_hdr::h26x::Scan;
-use pf_hdr::side::Writer;
+use profluens_hdr::carry::Carry;
+use profluens_hdr::color;
+pub use profluens_hdr::h26x::Scan;
+use profluens_hdr::side::Writer;
 
 const SINK_PAD: SinkPad = SinkPad(0);
 const SRC_PAD: SrcPad = SrcPad(0);
@@ -104,7 +104,7 @@ pub const fn src_fields(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 7] {
 /// Every colour name is listed, since an announced value survives interning only if some offer
 /// names it.
 pub const fn src_fields_stating_color(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 13] {
-    let c = pf_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
     [
         any(FIELD_WIDTH),
         any(FIELD_HEIGHT),
@@ -2103,7 +2103,7 @@ fn attach_side(ctx: &Ctx, memory: &mut Memory, side: &[u8]) {
 // At construction, never per unit.
 #[allow(clippy::disallowed_methods)]
 fn side_buffer() -> Box<[u8]> {
-    vec![0u8; pf_hdr::side::SIDE_CAP].into_boxed_slice()
+    vec![0u8; profluens_hdr::side::SIDE_CAP].into_boxed_slice()
 }
 
 fn announce_gpu(

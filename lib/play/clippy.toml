@@ -46,7 +46,7 @@ disallowed-methods = [
     # Run-thread hook-invoking Pipeline methods (R4-1, R5-4, R6-3)
     { path = "profluens_core::pipeline::Pipeline::commit_at", reason = "use commit_at_from_run_thread so the splice-lock guard catches locks held across inline settle" },
     { path = "profluens_core::pipeline::Pipeline::changing", reason = "use changing_from_run_thread so the splice-lock guard catches locks held across inline settle" },
-    { path = "profluens_core::pipeline::Pipeline::settle", reason = "never call Pipeline::settle directly in pf-play while a splice lock may be held" },
+    { path = "profluens_core::pipeline::Pipeline::settle", reason = "never call Pipeline::settle directly in profluens-play while a splice lock may be held" },
 ]
 
 disallowed-types = [

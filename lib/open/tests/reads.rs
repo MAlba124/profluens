@@ -3,12 +3,12 @@
 mod common;
 
 use common::*;
-use pf_bare::BareKind;
-use pf_mkv::CuesAt;
-use pf_mkv::walk::MetaAt;
-use pf_open::probe::head::{AviHeadAt, MkvHeadAt, Mp4HeadAt};
-use pf_open::{Caps, Want};
+use profluens_bare::BareKind;
 use profluens_core::fetch::{Need, Window};
+use profluens_mkv::CuesAt;
+use profluens_mkv::walk::MetaAt;
+use profluens_open::probe::head::{AviHeadAt, MkvHeadAt, Mp4HeadAt};
+use profluens_open::{Caps, Want};
 
 /// The reads fhs makes today to open `b` for the tunnel, by the machines its openers run.
 fn today(b: &[u8], kind: &str) -> Vec<Need> {
@@ -29,7 +29,7 @@ fn today(b: &[u8], kind: &str) -> Vec<Need> {
         }
         "ogg" => {
             reads(&mut Window::new(0, (64 << 10).min(b.len())), b, &mut log);
-            let at = len.saturating_sub(pf_ogg::OGG_TAIL_LEN as u64);
+            let at = len.saturating_sub(profluens_ogg::OGG_TAIL_LEN as u64);
             reads(&mut Window::new(at, (len - at) as usize), b, &mut log);
         }
         "flac" | "mp3" | "aac" => {
@@ -38,12 +38,12 @@ fn today(b: &[u8], kind: &str) -> Vec<Need> {
                 "mp3" => BareKind::Mp3,
                 _ => BareKind::Adts,
             };
-            reads(&mut pf_bare::OpenAt::new(len, k), b, &mut log).unwrap();
+            reads(&mut profluens_bare::OpenAt::new(len, k), b, &mut log).unwrap();
         }
         _ => {
             // the HLS source, the sniff prefix then the demuxer's head
-            log.push(Need { at: 0, len: pf_open::probe::PREFIX_LEN });
-            log.push(Need { at: 0, len: b.len().min(pf_flv::HEAD) });
+            log.push(Need { at: 0, len: profluens_open::probe::PREFIX_LEN });
+            log.push(Need { at: 0, len: b.len().min(profluens_flv::HEAD) });
         }
     }
     log

@@ -9,11 +9,11 @@
 
 use std::path::PathBuf;
 
-use pf_subparse::encoding::{CP1252_HIGH, SNIFF_LIMIT};
-use pf_subparse::ir::CueIr;
-use pf_subparse::{Charset, SubParse};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_subparse::encoding::{CP1252_HIGH, SNIFF_LIMIT};
+use profluens_subparse::ir::CueIr;
+use profluens_subparse::{Charset, SubParse};
 
 const WPTVTT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/wptvtt");
 

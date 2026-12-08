@@ -7,32 +7,32 @@ use profluens_core::element::ElementDesc;
 
 /// Software first, so the answers do not hang on the machine's GPU.
 static SETS: [Elements; 15] = [
-    pf_opus::ELEMENTS,
-    pf_libflac::ELEMENTS,
-    pf_av1::ELEMENTS,
-    pf_libav::ELEMENTS,
-    pf_vaapi::ELEMENTS,
-    pf_text::ELEMENTS,
-    pf_subparse::ELEMENTS,
-    pf_mkv::ELEMENTS,
-    pf_mp4::ELEMENTS,
-    pf_avi::ELEMENTS,
-    pf_flv::ELEMENTS,
-    pf_ogg::ELEMENTS,
-    pf_ps::ELEMENTS,
-    pf_tsdemux::ELEMENTS,
-    pf_bare::ELEMENTS,
+    profluens_opus::ELEMENTS,
+    profluens_libflac::ELEMENTS,
+    profluens_av1::ELEMENTS,
+    profluens_libav::ELEMENTS,
+    profluens_vaapi::ELEMENTS,
+    profluens_text::ELEMENTS,
+    profluens_subparse::ELEMENTS,
+    profluens_mkv::ELEMENTS,
+    profluens_mp4::ELEMENTS,
+    profluens_avi::ELEMENTS,
+    profluens_flv::ELEMENTS,
+    profluens_ogg::ELEMENTS,
+    profluens_ps::ELEMENTS,
+    profluens_tsdemux::ELEMENTS,
+    profluens_bare::ELEMENTS,
 ];
 
 static DEMUXERS: [(Elements, &[&str]); 8] = [
-    (pf_mkv::ELEMENTS, pf_mkv::EMITS),
-    (pf_mp4::ELEMENTS, pf_mp4::EMITS),
-    (pf_avi::ELEMENTS, pf_avi::EMITS),
-    (pf_flv::ELEMENTS, pf_flv::EMITS),
-    (pf_ogg::ELEMENTS, pf_ogg::EMITS),
-    (pf_ps::ELEMENTS, pf_ps::EMITS),
-    (pf_tsdemux::ELEMENTS, pf_tsdemux::EMITS),
-    (pf_bare::ELEMENTS, &[]),
+    (profluens_mkv::ELEMENTS, profluens_mkv::EMITS),
+    (profluens_mp4::ELEMENTS, profluens_mp4::EMITS),
+    (profluens_avi::ELEMENTS, profluens_avi::EMITS),
+    (profluens_flv::ELEMENTS, profluens_flv::EMITS),
+    (profluens_ogg::ELEMENTS, profluens_ogg::EMITS),
+    (profluens_ps::ELEMENTS, profluens_ps::EMITS),
+    (profluens_tsdemux::ELEMENTS, profluens_tsdemux::EMITS),
+    (profluens_bare::ELEMENTS, &[]),
 ];
 
 /// What a demuxer emits that pf does not decode to raw media, and why.
@@ -124,7 +124,7 @@ fn decoders_by_family() {
 
 #[test]
 fn a_set_put_first_is_preferred() {
-    let hw_first = [pf_vaapi::ELEMENTS, pf_libav::ELEMENTS, pf_av1::ELEMENTS];
+    let hw_first = [profluens_vaapi::ELEMENTS, profluens_libav::ELEMENTS, profluens_av1::ELEMENTS];
     assert_eq!(decoder_for(&hw_first, "h264/annexb").map(|d| d.name), Some("vaapih264dec"));
     assert_eq!(decoder_for(&hw_first, "av1").map(|d| d.name), Some("vaapiav1dec"));
     let all: Vec<&str> = decoders_for(&hw_first, "av1").map(|d| d.name).collect();

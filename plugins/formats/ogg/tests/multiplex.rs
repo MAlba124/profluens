@@ -3,7 +3,7 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_ogg::{OggWriter, Packet, demux_all};
+use profluens_ogg::{OggWriter, Packet, demux_all};
 
 struct Rng(u64);
 impl Rng {
@@ -23,7 +23,7 @@ fn payload(seed: u64, n: usize) -> Vec<u8> {
 type PacketSet = Vec<(Vec<u8>, u64)>;
 
 fn split_pages(stream: &[u8]) -> Vec<Vec<u8>> {
-    use pf_ogg::PageHeader;
+    use profluens_ogg::PageHeader;
     let mut pages = Vec::new();
     let mut off = 0;
     while off < stream.len() {

@@ -8,13 +8,13 @@
 
 use std::collections::VecDeque;
 
-use pf_libav::LibavH264Dec;
-use pf_vaapi::VaapiH264Dec;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::format::Value;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_libav::LibavH264Dec;
+use profluens_vaapi::VaapiH264Dec;
 
 const CQM: &[u8] = include_bytes!("fixtures/cqm_320x240.h264");
 const SLOT: usize = 1 << 20;
@@ -120,7 +120,7 @@ fn finish(h: &mut Harness, into: &mut Decoded) {
 
 #[test]
 fn custom_scaling_lists_match_the_software_decoder() {
-    let Some(caps) = pf_vaapi::probe() else {
+    let Some(caps) = profluens_vaapi::probe() else {
         return eprintln!("skip: no VA-API device");
     };
     if !caps.supports("h264/annexb") {
@@ -139,10 +139,10 @@ fn custom_scaling_lists_match_the_software_decoder() {
             })
             .expect("in the first access unit")
     };
-    let sps = pf_vaapi::h264parse::parse_sps(&nal_of(7)).expect("sps parses");
-    let pps = pf_vaapi::h264parse::parse_pps(&nal_of(8)).expect("pps parses");
+    let sps = profluens_vaapi::h264parse::parse_sps(&nal_of(7)).expect("sps parses");
+    let pps = profluens_vaapi::h264parse::parse_pps(&nal_of(8)).expect("pps parses");
     assert!(pps.scaling.is_some(), "x264 codes its lists in the PPS");
-    let lists = pf_vaapi::h264parse::resolve_scaling(&sps, &pps);
+    let lists = profluens_vaapi::h264parse::resolve_scaling(&sps, &pps);
     assert_ne!(lists.list4x4[0], [16; 16], "a custom 4x4 intra luma list");
     assert_ne!(lists.list8x8[0], [16; 64], "a custom 8x8 intra luma list");
     assert_ne!(lists.list4x4[3], [16; 16], "the JVT 4x4 inter list");

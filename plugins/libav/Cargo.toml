@@ -1,32 +1,32 @@
 [package]
-name = "pf-libav"
+name = "profluens-libav"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [lib]
-name = "pf_libav"
+name = "profluens_libav"
 
 [dependencies]
 profluens-core = { path = "../../core" }
 profluens-registry = { path = "../../lib/registry" }
 profluens-video = { path = "../../lib/video" }
-pf-hdr = { path = "../video/hdr" }
-pf-nal = { path = "../../lib/nal" }
+profluens-hdr = { path = "../video/hdr" }
+profluens-nal = { path = "../../lib/nal" }
 profluens-audio = { path = "../../lib/audio" }
 # FFmpeg as one static archive and a flat shim. FFI confined to src/lav.rs.
 profluens-libav-sys = { path = "../../sys/libav-sys" }
-pf-mp3 = { path = "../audio/mp3" }
+profluens-mp3 = { path = "../audio/mp3" }
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }
 # Dmabuf mode on udmabuf slots, tests/dmabuf.rs.
-pf-memory = { path = "../../lib/memory" }
+profluens-memory = { path = "../../lib/memory" }
 libc = "0.2"
 profluens-elements = { path = "../../lib/elements" }
-pf-ogg = { path = "../formats/ogg" }
-pf-mp4 = { path = "../formats/mp4" }
+profluens-ogg = { path = "../formats/ogg" }
+profluens-mp4 = { path = "../formats/mp4" }
 
 # TODO: add each codec as a feature to enable/disable them at build time to not bloat the compile times and binary size
 # [features]

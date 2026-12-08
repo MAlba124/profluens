@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use pf_mp4::Mp4Reader;
+use profluens_mp4::Mp4Reader;
 
 fn fixture(name: &str) -> PathBuf {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

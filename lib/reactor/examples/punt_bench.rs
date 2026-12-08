@@ -1,7 +1,7 @@
 //! Benchmark adaptive `RWF_NOWAIT` read punting against unconditional `IOSQE_ASYNC`.
 //!
 //! Run on NVMe or a mounted HDD partition, for example
-//! `cargo run --release -p pf-reactor --example punt_bench -- --dir
+//! `cargo run --release -p profluens-reactor --example punt_bench -- --dir
 //! /run/media/merb/vol2/pf-punt-bench`
 
 // Benchmark harness creates fixture files and times runs directly.
@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pf_reactor::{OsReactor, POSIX_FADV_DONTNEED, PuntStats, ReadPunting, Want, fadvise};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{
@@ -23,6 +22,7 @@ use profluens_core::io::{
 };
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
+use profluens_reactor::{OsReactor, POSIX_FADV_DONTNEED, PuntStats, ReadPunting, Want, fadvise};
 
 const BATCH_FILE_BYTES: usize = 128 * 1024;
 const BATCH_HEAD_BYTES: u32 = 64 * 1024;

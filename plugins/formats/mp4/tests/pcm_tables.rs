@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use pf_mp4::Mp4Reader;
-use pf_mp4::reader::Tables;
+use profluens_mp4::Mp4Reader;
+use profluens_mp4::reader::Tables;
 
 fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();

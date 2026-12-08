@@ -18,9 +18,9 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 
-use pf_libflac::FlacDec;
-use pf_opus::OpusEnc;
 use profluens_elements::io::FileSrc;
+use profluens_libflac::FlacDec;
+use profluens_opus::OpusEnc;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -204,7 +204,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&flac));
     let dec = p.add(FlacDec::new());
     let enc = p.add(OpusEnc::new());

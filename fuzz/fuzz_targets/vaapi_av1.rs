@@ -1,4 +1,4 @@
-//! The pf-vaapi AV1 header side, no display. Input is a knob byte then the bytes. `knob & 3`
+//! The profluens-vaapi AV1 header side, no display. Input is a knob byte then the bytes. `knob & 3`
 //! picks the mode, 0 and 1 a low overhead OBU stream through `av1dec::Stream`, 2 the OBU framing
 //! and bit reader against a reference writer, 3 a sequence header payload behind a `u16` LE
 //! length then a frame header payload. Frames must stay in their ranges, their tiles inside the
@@ -9,14 +9,14 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_bitstream::av1::parse::header::{
+use profluens_bitstream::av1::parse::header::{
     self, FrameHeader, FrameType, NUM_REF_FRAMES, SEGMENTATION_FEATURE_MAX, parse_frame_header,
     qindex, relative_dist, shear_valid,
 };
-use pf_bitstream::av1::parse::obu::{self, Bits, leb128, next_obu, obus};
-use pf_bitstream::av1::parse::refs::RefFrame;
-use pf_bitstream::av1::parse::seq::{SequenceHeader, parse_sequence_header};
-use pf_bitstream::av1::parse::stream::{Frame, Stream, decoded_frames};
+use profluens_bitstream::av1::parse::obu::{self, Bits, leb128, next_obu, obus};
+use profluens_bitstream::av1::parse::refs::RefFrame;
+use profluens_bitstream::av1::parse::seq::{SequenceHeader, parse_sequence_header};
+use profluens_bitstream::av1::parse::stream::{Frame, Stream, decoded_frames};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&knob, rest)) = data.split_first() else {

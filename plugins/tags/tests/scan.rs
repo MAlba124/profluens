@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pf_reactor::OsReactor;
-use pf_tags::{Format, ScanConfig, ScanError, Scanner, fixture};
 use profluens_core::id::ElementId;
 use profluens_core::io::{Completion, IoResult, Reactor, ReactorFactory, Submission};
 use profluens_core::memory::Pool;
+use profluens_reactor::OsReactor;
+use profluens_tags::{Format, ScanConfig, ScanError, Scanner, fixture};
 
 struct Dir(PathBuf);
 
@@ -877,7 +877,7 @@ fn parallel_matches_single_threaded() {
 
     let seen = Mutex::new(Vec::new());
     let calls = AtomicUsize::new(0);
-    pf_tags::scan_parallel(paths.clone(), 4, cfg, |out| {
+    profluens_tags::scan_parallel(paths.clone(), 4, cfg, |out| {
         calls.fetch_add(1, Ordering::Relaxed);
         let name = out.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let entry = match out.result {
@@ -1061,7 +1061,7 @@ fn a_zero_length_tail_still_completes_every_file() {
 #[test]
 fn in_flight_is_clamped_to_the_ring_bound() {
     let cfg = ScanConfig { in_flight: 4096, ..Default::default() };
-    assert_eq!(cfg.slots(), pf_tags::MAX_IN_FLIGHT);
+    assert_eq!(cfg.slots(), profluens_tags::MAX_IN_FLIGHT);
     let cfg = ScanConfig { in_flight: 0, ..Default::default() };
     assert_eq!(cfg.slots(), 1);
 

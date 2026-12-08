@@ -1,4 +1,4 @@
-//! The one unsafe module of pf-av1, safe wrappers over dav1d's context and pictures.
+//! The one unsafe module of profluens-av1, safe wrappers over dav1d's context and pictures.
 
 use std::fmt;
 use std::os::raw::{c_int, c_uint, c_void};
@@ -6,10 +6,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use pf_hdr::color::{
+use profluens_core::memory::Memory;
+use profluens_hdr::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, TransferFn,
 };
-use profluens_core::memory::Memory;
 use profluens_libdav1d_sys as ffi;
 use profluens_video::decoder::{Color, HeldLayout, Planar, PlaneRef, place, place_gray};
 use profluens_video::{PixelFormat, PixelFormats};

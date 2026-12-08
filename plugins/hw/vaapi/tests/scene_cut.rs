@@ -15,8 +15,8 @@ use profluens_core::element::Element;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Enc};
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Enc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -65,7 +65,7 @@ fn idrs(hevc: bool) -> Vec<usize> {
 }
 
 fn device(test: &str, hevc: bool) -> bool {
-    let ok = pf_vaapi::probe().is_some_and(|c| {
+    let ok = profluens_vaapi::probe().is_some_and(|c| {
         c.supports("h264/annexb")
             && c.supports_encode(if hevc { "h265/annexb" } else { "h264/annexb" })
     });

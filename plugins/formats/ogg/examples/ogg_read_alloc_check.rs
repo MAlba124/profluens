@@ -8,7 +8,6 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pf_ogg::{OggDemux, OggReader};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -20,6 +19,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
+use profluens_ogg::{OggDemux, OggReader};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -229,7 +229,7 @@ fn run_raw(path: &str, chunk: usize) -> (usize, u64, u64) {
 }
 
 fn run_pipeline(path: &str) -> (usize, u64, u64) {
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(path));
     let demux = p.add(OggDemux::new());
     let snk = p.add(CountSink);

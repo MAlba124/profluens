@@ -1,9 +1,9 @@
 // App-side setup, the Cues and the track list once per open.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mkv::ebml::{id, read_element_header, read_vint};
-use pf_mkv::reader::block_addition;
-use pf_mkv::{DemuxError, Parsed, Track, is_audio_family, is_video_family, track_family};
+use profluens_mkv::ebml::{id, read_element_header, read_vint};
+use profluens_mkv::reader::block_addition;
+use profluens_mkv::{DemuxError, Parsed, Track, is_audio_family, is_video_family, track_family};
 
 use crate::{Desc, Hdr10Plus, OpenError, SkipWhy, TrackDesc, TrackKind, id_of, plus, ratio};
 
@@ -74,7 +74,7 @@ pub(crate) fn doc_type(head: &[u8]) -> Option<&[u8]> {
         let h = read_element_header(head, at).ok()?;
         let next = h.data_end().ok()??;
         if h.id == id::DOC_TYPE {
-            return head.get(h.data_start..next).map(pf_mkv::ebml::read_string);
+            return head.get(h.data_start..next).map(profluens_mkv::ebml::read_string);
         }
         at = next;
     }
@@ -94,17 +94,17 @@ pub(crate) fn places(p: &Parsed) -> (Option<u64>, Passed) {
 }
 
 /// The Cues at the start of `b`, the held bytes from where the SeekHead puts them, as
-/// `pf_mkv::CuesAt` reads them. None when `b` holds less than that read and is not the end of the
-/// file.
-pub(crate) fn cues_in(b: &[u8], eof: bool, max: u64, p: &Parsed) -> Option<pf_mkv::Cues> {
+/// `profluens_mkv::CuesAt` reads them. None when `b` holds less than that read and is not the end
+/// of the file.
+pub(crate) fn cues_in(b: &[u8], eof: bool, max: u64, p: &Parsed) -> Option<profluens_mkv::Cues> {
     let hd = &b[..b.len().min(EL_HEAD)];
     if hd.len() < EL_HEAD && !eof {
         return None;
     }
-    let Ok(h) = read_element_header(hd, 0) else { return Some(pf_mkv::Cues::default()) };
+    let Ok(h) = read_element_header(hd, 0) else { return Some(profluens_mkv::Cues::default()) };
     let len = h.size.and_then(|s| (h.data_start as u64).checked_add(s));
     let Some(len) = len.filter(|&len| h.id == id::CUES && len <= max) else {
-        return Some(pf_mkv::Cues::default());
+        return Some(profluens_mkv::Cues::default());
     };
     let len = usize::try_from(len).ok()?;
     if b.len() < len && !eof {
@@ -112,7 +112,7 @@ pub(crate) fn cues_in(b: &[u8], eof: bool, max: u64, p: &Parsed) -> Option<pf_mk
     }
     let sh = p.seek_head?;
     let body = &b[..len.min(b.len())];
-    Some(pf_mkv::Cues::parse(body, sh.segment_data_start, sh.timestamp_scale))
+    Some(profluens_mkv::Cues::parse(body, sh.segment_data_start, sh.timestamp_scale))
 }
 
 fn kind_of(family: &str) -> TrackKind {
@@ -133,7 +133,10 @@ fn track(t: &Track, d: &mut Desc) {
     let mut out = TrackDesc::new(id, kind, family);
     match family {
         "h264/annexb" | "h265/annexb" => {
-            match pf_nal::record::nal_head_from_config(&t.codec_private, family == "h265/annexb") {
+            match profluens_nal::record::nal_head_from_config(
+                &t.codec_private,
+                family == "h265/annexb",
+            ) {
                 Ok((head, n)) => (out.head, out.nal_length) = (d.put(&head), n as u8),
                 Err(_) => return d.skip(t.track_number, family, SkipWhy::BadHead),
             }
@@ -150,12 +153,12 @@ fn track(t: &Track, d: &mut Desc) {
     out.rate = if output > 0.0 { output } else { t.sampling_frequency } as u32;
     if family == "aac"
         && output <= 0.0
-        && let Some(asc) = pf_nal::asc::parse(&t.codec_private).filter(|a| a.sbr)
+        && let Some(asc) = profluens_nal::asc::parse(&t.codec_private).filter(|a| a.sbr)
     {
         out.rate = asc.out_rate;
     }
     out.depth = match kind {
-        TrackKind::Video => pf_nal::config::config_depth(family, &t.codec_private),
+        TrackKind::Video => profluens_nal::config::config_depth(family, &t.codec_private),
         _ => t.bit_depth.min(255) as u8,
     };
     (out.width, out.height) = (t.pixel_width, t.pixel_height);
@@ -169,7 +172,7 @@ fn track(t: &Track, d: &mut Desc) {
     out.bitrate = t.bitrate;
     out.delay_ns = t.codec_delay_ns;
     out.seek_preroll_ns = t.seek_pre_roll_ns;
-    out.colour = pf_mkv::track_colour(t);
+    out.colour = profluens_mkv::track_colour(t);
     d.push(out);
 }
 

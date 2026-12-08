@@ -15,9 +15,9 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::VaapiH265Dec;
-use pf_vaapi::gpuframe::GpuFrameChannel;
-use pf_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_vaapi::VaapiH265Dec;
+use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::vpp::{Target, VaapiPostProc};
 
 use chain::{Codec, Collect, UnitSrc};
 
@@ -59,7 +59,7 @@ fn psnr10(a: &[u8], b: &[u8], n: usize) -> f64 {
 }
 
 fn main12(test: &str) -> bool {
-    let ok = pf_vaapi::probe()
+    let ok = profluens_vaapi::probe()
         .is_some_and(|c| c.decodes_profile("HEVCMain12") && c.shrinks("h265/annexb"));
     if !ok {
         eprintln!("skip {test}: no HEVC Main 12 decode processing");

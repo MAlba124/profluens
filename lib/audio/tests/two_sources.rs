@@ -157,7 +157,7 @@ fn wait_for(what: &str, cond: impl Fn() -> bool) {
 #[test]
 fn two_sources_seek_to_their_own_bytes_and_present_the_same_stream_time_together() {
     let clock = MockClock::new();
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_clock(Arc::new(clock.clone()));
     let wide = Branch::add(&mut p, "wide.wav", WIDE);
     let narrow = Branch::add(&mut p, "narrow.wav", NARROW);

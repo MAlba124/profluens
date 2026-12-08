@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use pf_open::{Caps, OpenAt, Opened, Want};
-use pf_tags::item::{FRONT_COVER, ItemTags, KIND_UNKNOWN, taken};
-use pf_tags::{ScanConfig, Scanner};
 use profluens_core::fetch::{Need, drive_slice, drive_slice_log};
+use profluens_open::{Caps, OpenAt, Opened, Want};
+use profluens_tags::item::{FRONT_COVER, ItemTags, KIND_UNKNOWN, taken};
+use profluens_tags::{ScanConfig, Scanner};
 
 fn path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
@@ -19,10 +19,10 @@ fn opened(rel: &str, want: Want) -> Opened {
 
 fn tags(rel: &str) -> ItemTags {
     let o = opened(rel, Want::ALL);
-    let got = pf_tags::of(&o);
+    let got = profluens_tags::of(&o);
     let mut o = o;
     assert_eq!(taken(&mut o), got, "{rel} moved or copied the same");
-    assert_eq!(pf_tags::of(&o), ItemTags::default(), "nothing left once taken");
+    assert_eq!(profluens_tags::of(&o), ItemTags::default(), "nothing left once taken");
     got
 }
 
@@ -78,7 +78,7 @@ fn a_matroskas_tags_are_the_scanners() {
     let mut sc = Scanner::new(ScanConfig { in_flight: 1, ..ScanConfig::default() });
     sc.scan([path(rel)], |out| {
         if let Ok(r) = out.result {
-            scanned = pf_tags::item::scanned(&r.tags);
+            scanned = profluens_tags::item::scanned(&r.tags);
         }
     });
     let mut want = scanned.tags.clone();
@@ -116,18 +116,18 @@ fn ffmpeg(name: &str, args: &[&str]) -> Option<Vec<u8>> {
 fn of_bytes(b: &[u8], caps: Caps) -> (ItemTags, Vec<Need>) {
     let mut log = Vec::new();
     let o = drive_slice_log(&mut OpenAt::new(b.len() as u64, Want::ALL, caps), b, &mut log);
-    (pf_tags::of(&o.unwrap()), log)
+    (profluens_tags::of(&o.unwrap()), log)
 }
 
 /// What the scanner finds in `b` written as `name`.
 fn scanned_bytes(name: &str, b: &[u8]) -> ItemTags {
-    let p = pf_tags::fixture::scratch_dir("opened").join(name);
+    let p = profluens_tags::fixture::scratch_dir("opened").join(name);
     std::fs::write(&p, b).unwrap();
     let mut out = ItemTags::default();
     let mut sc = Scanner::new(ScanConfig { in_flight: 1, ..ScanConfig::default() });
     sc.scan([p.clone()], |r| {
         if let Ok(r) = r.result {
-            out = pf_tags::item::scanned(&r.tags);
+            out = profluens_tags::item::scanned(&r.tags);
         }
     });
     let _ = std::fs::remove_file(&p);
@@ -192,7 +192,7 @@ fn wav_info_before_or_behind_the_data() {
 /// the window.
 #[test]
 fn wav_info_behind_an_odd_data_chunk() {
-    use pf_tags::fixture::{fmt_chunk, info_chunk, riff, riff_chunk};
+    use profluens_tags::fixture::{fmt_chunk, info_chunk, riff, riff_chunk};
     let info = info_chunk(&[("INAM", "ab"), ("IART", "Art")]);
     for frames in [7, 300_001] {
         let f =
@@ -244,7 +244,7 @@ fn a_matroska_segment_title_is_the_title_no_tag_states() {
 fn ogg_comments() {
     let t = tags("lib/open/tests/fixtures/tone.opus");
     let o = opened("lib/open/tests/fixtures/tone.opus", Want::ALL);
-    assert!(matches!(o.meta().parts(), pf_open::parts::Meta::Ogg(_)), "{:?}", o.meta());
+    assert!(matches!(o.meta().parts(), profluens_open::parts::Meta::Ogg(_)), "{:?}", o.meta());
     assert_eq!(t.get("ENCODER"), Some("Lavc62.28.102 libopus"));
 }
 
@@ -256,12 +256,12 @@ fn no_meta_wanted_is_no_tags() {
         "lib/open/tests/fixtures/tone.m4a",
     ] {
         let o = opened(rel, Want::TRACKS);
-        assert_eq!(pf_tags::of(&o), ItemTags::default(), "{rel}");
+        assert_eq!(profluens_tags::of(&o), ItemTags::default(), "{rel}");
     }
 }
 
 /// Each chapter's start and end in ms and its first title with its language.
-fn chapter_rows(c: &pf_tags::item::ItemChapters) -> Vec<(u64, Option<u64>, String, String)> {
+fn chapter_rows(c: &profluens_tags::item::ItemChapters) -> Vec<(u64, Option<u64>, String, String)> {
     c.default_chapters()
         .iter()
         .map(|c| {
@@ -274,7 +274,7 @@ fn chapter_rows(c: &pf_tags::item::ItemChapters) -> Vec<(u64, Option<u64>, Strin
 /// The chapter fixtures `cargo xtask fixtures` writes, skipped when not generated.
 #[test]
 fn chapters_of_every_container_are_one_form() {
-    use pf_tags::item::{ChapterSource, chapters, taken_with_chapters};
+    use profluens_tags::item::{ChapterSource, chapters, taken_with_chapters};
     let row = |s: u64, e: u64, t: &str, l: &str| (s, Some(e), t.to_string(), l.to_string());
     let want = |de: &str| {
         [row(0, 1250, "Intro", ""), row(1250, 3250, "Mittelstück", ""), row(3250, 5000, "Ende", de)]
@@ -303,7 +303,7 @@ fn chapters_of_every_container_are_one_form() {
             r.1 = Some(5000);
         }
         assert_eq!(rows, want(de), "{name}");
-        let tags = pf_tags::of(&o);
+        let tags = profluens_tags::of(&o);
         assert!(tags.tags.iter().all(|t| !t.0.starts_with("CHAPTER")), "{name} {:?}", tags.tags);
         assert_eq!(taken_with_chapters(&mut o), (tags, c), "{name}");
         assert!(chapters(&opened(&rel, Want::TRACKS)).is_empty(), "{name} no meta wanted");
@@ -314,8 +314,8 @@ fn chapters_of_every_container_are_one_form() {
 /// chapters whose titles live in chapter-targeted Tags.
 #[test]
 fn want_playback_exposes_chapters_without_tags_or_cover_art() {
-    use pf_mkv::ebml::{id, write_binary, write_string, write_uint};
-    use pf_tags::item::{chapters, taken_with_chapters};
+    use profluens_mkv::ebml::{id, write_binary, write_string, write_uint};
+    use profluens_tags::item::{chapters, taken_with_chapters};
 
     for rel in [
         "lib/open/tests/fixtures/tone.m4a",
@@ -333,7 +333,11 @@ fn want_playback_exposes_chapters_without_tags_or_cover_art() {
         let all = opened(rel, Want::ALL);
         let mut playback = opened(rel, Want::PLAYBACK);
         assert!(!playback.has_meta(), "{rel}");
-        assert_eq!(pf_tags::of(&playback), ItemTags::default(), "{rel} of() must stay empty");
+        assert_eq!(
+            profluens_tags::of(&playback),
+            ItemTags::default(),
+            "{rel} of() must stay empty"
+        );
         assert_eq!(chapters(&playback), chapters(&all), "{rel} chapters must match Want::ALL");
         let (taken_tags, taken_chaps) = taken_with_chapters(&mut playback);
         assert_eq!(taken_tags, ItemTags::default(), "{rel} taken() must stay empty");
@@ -479,8 +483,8 @@ fn want_playback_exposes_chapters_without_tags_or_cover_art() {
         &mkv_bytes,
     )
     .unwrap();
-    assert_eq!(pf_tags::of(&opened_all).get("TITLE"), Some("Movie"));
-    assert_eq!(pf_tags::of(&opened_pb), ItemTags::default());
+    assert_eq!(profluens_tags::of(&opened_all).get("TITLE"), Some("Movie"));
+    assert_eq!(profluens_tags::of(&opened_pb), ItemTags::default());
     let chap_pb = chapters(&opened_pb);
     assert_eq!(chap_pb, chapters(&opened_all));
     let titles: Vec<&str> =

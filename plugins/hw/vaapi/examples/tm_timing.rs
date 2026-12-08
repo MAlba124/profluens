@@ -4,10 +4,10 @@
 //! `cargo run --release --example tm_timing`
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use pf_vaapi::ffi;
-use pf_vaapi::va::{Display, sync_surface};
-use pf_vaapi::vpp::format::{NV12, P010};
-use pf_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
+use profluens_vaapi::ffi;
+use profluens_vaapi::va::{Display, sync_surface};
+use profluens_vaapi::vpp::format::{NV12, P010};
+use profluens_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
 use std::time::Instant;
 
 fn hdr10(max_nits: u32, cll: u16) -> Hdr10 {
@@ -22,14 +22,14 @@ fn hdr10(max_nits: u32, cll: u16) -> Hdr10 {
 }
 
 fn main() {
-    let caps = pf_vaapi::probe().expect("a VA device");
+    let caps = profluens_vaapi::probe().expect("a VA device");
     let d = Display::open(&caps.device).expect("open");
     let (w, h) = (1920, 1080);
     let src = surfaces(&d, P010, w, h, 1).expect("src");
     let dst = surfaces(&d, NV12, w, h, 1).expect("dst");
     let pq = Color::explicit(9, 16, 9, ffi::VA_SOURCE_RANGE_REDUCED);
     let bt2020 = Color { standard: ffi::VAProcColorStandardBT2020, ..Color::default() };
-    let run = |p: &Proc, tm: Option<&pf_vaapi::vpp::proc::ToneMap>, label: &str| {
+    let run = |p: &Proc, tm: Option<&profluens_vaapi::vpp::proc::ToneMap>, label: &str| {
         let t = Instant::now();
         let (sc, oc) = if tm.is_some() { (pq, Color::SDR) } else { (bt2020, bt2020) };
         p.run(

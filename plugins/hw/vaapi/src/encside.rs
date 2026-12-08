@@ -1,7 +1,7 @@
-use pf_hdr::color::{StreamColor, TransferFn};
-use pf_hdr::emit::{self, Dropped, Keep};
-use pf_hdr::rpu::Fit;
-use pf_hdr::side::SIDE_CAP;
+use profluens_hdr::color::{StreamColor, TransferFn};
+use profluens_hdr::emit::{self, Dropped, Keep};
+use profluens_hdr::rpu::Fit;
+use profluens_hdr::side::SIDE_CAP;
 
 use crate::enc::DEPTH_MAX;
 
@@ -123,9 +123,9 @@ pub(crate) fn insert_before_slices(au: &mut Vec<u8>, nal: &[u8]) {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use pf_hdr::h26x::{Codec, Scan, annexb_nals, scan_annexb};
-    use pf_hdr::rpu::{Sample, nal_form, sample};
-    use pf_hdr::side::{FrameMeta, Kind, Writer};
+    use profluens_hdr::h26x::{Codec, Scan, annexb_nals, scan_annexb};
+    use profluens_hdr::rpu::{Sample, nal_form, sample};
+    use profluens_hdr::side::{FrameMeta, Kind, Writer};
 
     const PLUS: Keep = Keep { hdr10plus: true, dovi: None };
     const HALF: Fit = Fit { from: (3840, 2160), turns: 0, to: (1920, 1080) };
@@ -153,7 +153,7 @@ mod tests {
 
     fn hdr10plus_side(maxscl: u32) -> Vec<u8> {
         let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-        t35.extend(pf_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
+        t35.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
         let mut buf = [0u8; 1024];
         let mut w = Writer::new(&mut buf);
         assert!(w.push(Kind::T35, &t35));
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn a_multi_window_record_leaves_the_static_sei_and_is_counted() {
-        let mut w = pf_hdr::bits::BitWriter::default();
+        let mut w = profluens_hdr::bits::BitWriter::default();
         w.put(1, 8).put(3, 2);
         for _ in 0..2 {
             for v in [0u32, 0, 100, 100, 50, 50] {
@@ -274,7 +274,7 @@ mod tests {
         let mut buf = [0u8; 2048];
         let mut w = Writer::new(&mut buf);
         let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-        t35.extend(pf_hdr::hdr10plus::sample_payload([9000, 1, 1], 1000));
+        t35.extend(profluens_hdr::hdr10plus::sample_payload([9000, 1, 1], 1000));
         assert!(
             w.push(Kind::DoviRpu, &nal_form(&sample(Sample { nlq: Some(false), ..Sample::P8 })))
         );

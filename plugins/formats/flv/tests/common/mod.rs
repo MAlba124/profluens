@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_flv::FlvDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -17,6 +16,7 @@ use profluens_core::event::Event;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value};
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::{Index, Pipeline};
+use profluens_flv::FlvDemux;
 
 pub const MS: u64 = 1_000_000;
 

@@ -243,10 +243,10 @@ pub fn mkv_chapters(chapters: &[u8], tags: &[u8], duration_ns: u64) -> ItemChapt
     if chapters.is_empty() {
         return ItemChapters::default();
     }
-    let parsed = pf_mkv::parse_chapters(chapters);
+    let parsed = profluens_mkv::parse_chapters(chapters);
     let tagged = match tags.is_empty() {
         true => Vec::new(),
-        false => pf_mkv::chapter_tag_titles(tags),
+        false => profluens_mkv::chapter_tag_titles(tags),
     };
     let editions = parsed
         .editions
@@ -259,7 +259,7 @@ pub fn mkv_chapters(chapters: &[u8], tags: &[u8], duration_ns: u64) -> ItemChapt
             chapters: Vec::new(),
         })
         .collect();
-    let title = |t: &pf_mkv::ChapterTitle| ChapterTitle {
+    let title = |t: &profluens_mkv::ChapterTitle| ChapterTitle {
         language: t.language.clone(),
         text: t.text.clone(),
     };
@@ -316,7 +316,7 @@ fn sample_title(b: &[u8]) -> String {
 #[allow(clippy::disallowed_methods)]
 pub fn moov_chapters(
     moov: &[u8],
-    track: &pf_mp4::chapters::ChapterTrack,
+    track: &profluens_mp4::chapters::ChapterTrack,
     duration_ns: u64,
 ) -> ItemChapters {
     let duration = known(duration_ns);
@@ -338,7 +338,7 @@ pub fn moov_chapters(
             .collect();
         return normalise(ChapterSource::ChapterTrack, one_edition(), raw, duration);
     }
-    let raw = pf_mp4::chapters::chpl(moov)
+    let raw = profluens_mp4::chapters::chpl(moov)
         .into_iter()
         .map(|e| {
             let text = String::from_utf8_lossy(e.title).into_owned();
@@ -442,7 +442,7 @@ pub fn vorbis_chapters<'b>(
     let slot = vec![u16::MAX; 10usize.pow(CHAPTER_DIGITS as u32)];
     let mut sink = VorbisChapters { found: Vec::new(), slot };
     if let Some(body) = ogg {
-        pf_ogg::comment::parse_comment_body_lossy(body, &Arena::default(), &mut sink);
+        profluens_ogg::comment::parse_comment_body_lossy(body, &Arena::default(), &mut sink);
     }
     flac.into_iter().for_each(|b| flacmeta::vorbis_comment_lossy_into(b, &mut sink));
     sink.found.sort_by_key(|f| f.0);
@@ -461,8 +461,8 @@ pub fn vorbis_chapters<'b>(
 /// The chapters of a file as its open read them, none when neither meta nor chapters were
 /// wanted. Call it before [`crate::item::taken`], which moves the meta out. ID3v2 `CHAP`
 /// frames are not read.
-pub fn chapters(opened: &pf_open::Opened) -> ItemChapters {
-    use pf_open::parts::{Chapters, Meta};
+pub fn chapters(opened: &profluens_open::Opened) -> ItemChapters {
+    use profluens_open::parts::{Chapters, Meta};
     match opened.meta().parts() {
         Meta::Mkv(mkv_meta) => mkv_chapters(&mkv_meta.chapters, &mkv_meta.tags, opened.duration_ns),
         Meta::Moov(range) => {

@@ -3,8 +3,8 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_mkv::MatroskaReader;
-use pf_mkv::ebml::{self, id};
+use profluens_mkv::MatroskaReader;
+use profluens_mkv::ebml::{self, id};
 
 fn build_stream(block_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -154,6 +154,6 @@ fn laced_frames_past_the_first_are_unstamped() {
         ptss.push(f.pts_ns);
     }
     // Undetermined past the first with no DefaultDuration (RFC 9559 section 10.3.5).
-    let none = pf_mkv::PTS_NONE;
+    let none = profluens_mkv::PTS_NONE;
     assert_eq!(ptss, vec![0, none, none], "the block pts on the first laced frame alone");
 }

@@ -2,7 +2,7 @@
 
 Static FFI to a subset of FFmpeg's libavcodec and libavutil, twenty-two decoders and the
 native AAC encoder behind a flat C shim that pf owns. FFmpeg is the git submodule `ffmpeg/`, `build.rs` compiles the
-files of those decoders out of it. `pf-libav` is the only user.
+files of those decoders out of it. `profluens-libav` is the only user.
 
 ## FFmpeg
 
@@ -43,7 +43,7 @@ every external library off (`config.h` states
 `FFMPEG_LICENSE "LGPL version 2.1 or later"`, `CONFIG_GPL 0`, `CONFIG_NONFREE 0`). The
 crate's own Rust, `build.rs`, `tools/` and `shim/` are MIT like the rest of the workspace.
 
-The library is linked statically into the program that uses `pf-libav`. The LGPL then
+The library is linked statically into the program that uses `profluens-libav`. The LGPL then
 asks that the program be distributable with what a user needs to relink it against a
 modified FFmpeg (LGPL 2.1 section 6), which for this workspace is its source: rebuild
 with a changed `ffmpeg/` submodule.

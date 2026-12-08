@@ -5,8 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_mkv::MatroskaReader;
-use pf_mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -16,6 +14,8 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_mkv::MatroskaReader;
+use profluens_mp4::{Mp4Demux, Mp4Reader};
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &OFFERS }];
@@ -132,7 +132,7 @@ fn head_through_moov(file: &[u8]) -> Vec<u8> {
 }
 
 fn quantize_ms(ns: u64) -> u64 {
-    let scale = pf_mkv::DEFAULT_TIMESTAMP_SCALE;
+    let scale = profluens_mkv::DEFAULT_TIMESTAMP_SCALE;
     ((ns + scale / 2) / scale) * scale
 }
 
@@ -161,10 +161,11 @@ fn h264_mp4_remuxes_to_conformant_mkv() {
     p.link(src.src(ByteSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let added = p.preroll().expect("preroll").srcs;
     assert_eq!(added.len(), 1, "fixture is single-track");
-    let mux = p.add(pf_mkv::MkvMux::from_caps());
+    let mux = p.add(profluens_mkv::MkvMux::from_caps());
     let sink = p.add(ByteCollect { got: Arc::clone(&got) });
-    p.link(added[0].element.src(added[0].pad), mux.sink(pf_mkv::MkvMux::IN)).expect("demux -> mux");
-    p.link(mux.src(pf_mkv::MkvMux::OUT), sink.sink(ByteCollect::IN)).expect("mux -> sink");
+    p.link(added[0].element.src(added[0].pad), mux.sink(profluens_mkv::MkvMux::IN))
+        .expect("demux -> mux");
+    p.link(mux.src(profluens_mkv::MkvMux::OUT), sink.sink(ByteCollect::IN)).expect("mux -> sink");
     p.run().expect("remux runs");
     let out = got.lock().unwrap().clone();
 
@@ -178,7 +179,7 @@ fn h264_mp4_remuxes_to_conformant_mkv() {
     let want_dur = duration;
     let got_dur = r.duration_ns().expect("remux declares Info\\Duration, not a live stream");
     assert!(
-        got_dur.abs_diff(want_dur) <= pf_mkv::DEFAULT_TIMESTAMP_SCALE,
+        got_dur.abs_diff(want_dur) <= profluens_mkv::DEFAULT_TIMESTAMP_SCALE,
         "duration {got_dur} ns ≈ mdhd duration {want_dur} ns (within one ms tick)"
     );
 
@@ -236,16 +237,17 @@ fn av_mp4_remuxes_to_two_track_mkv() {
     p.link(src.src(ByteSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let added = p.preroll().expect("preroll").srcs;
     assert_eq!(added.len(), 2, "one dynamic pad per track");
-    let mux = p.add(pf_mkv::MkvMux::multi(2));
+    let mux = p.add(profluens_mkv::MkvMux::multi(2));
     let sink = p.add(ByteCollect { got: Arc::clone(&got) });
     for (i, &tidx) in [vidx, aidx].iter().enumerate() {
         let ap = added
             .iter()
             .find(|ap| ap.name == pad_names[tidx])
             .unwrap_or_else(|| panic!("pad {} discovered", pad_names[tidx]));
-        p.link(ap.element.src(ap.pad), mux.sink(pf_mkv::MkvMuxN::INS[i])).expect("demux -> mux");
+        p.link(ap.element.src(ap.pad), mux.sink(profluens_mkv::MkvMuxN::INS[i]))
+            .expect("demux -> mux");
     }
-    p.link(mux.src(pf_mkv::MkvMuxN::OUT), sink.sink(ByteCollect::IN)).expect("mux -> sink");
+    p.link(mux.src(profluens_mkv::MkvMuxN::OUT), sink.sink(ByteCollect::IN)).expect("mux -> sink");
     p.run().expect("remux runs");
     let out = got.lock().unwrap().clone();
 
@@ -266,7 +268,7 @@ fn av_mp4_remuxes_to_two_track_mkv() {
 
     let got_dur = r.duration_ns().expect("Info\\Duration declared");
     assert!(
-        got_dur.abs_diff(want_dur) <= pf_mkv::DEFAULT_TIMESTAMP_SCALE,
+        got_dur.abs_diff(want_dur) <= profluens_mkv::DEFAULT_TIMESTAMP_SCALE,
         "duration {got_dur} ns ≈ max mdhd duration {want_dur} ns (within one ms tick)"
     );
 
@@ -318,19 +320,20 @@ fn pulled_single_gop_remux_fits_a_small_pool() {
     let (tx, rx) = std::sync::mpsc::channel();
     let sink_got = Arc::clone(&got);
     std::thread::spawn(move || {
-        let mut p = pf_reactor::pipeline();
+        let mut p = profluens_reactor::pipeline();
         let src = p.add(FileSrc::new(&path));
         let demux = p.add(Mp4Demux::passthrough(head));
         p.link(src.src(FileSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
         let added = p.preroll().expect("preroll").srcs;
-        let mux = p.add(pf_mkv::MkvMux::multi(2));
+        let mux = p.add(profluens_mkv::MkvMux::multi(2));
         let sink = p.add(ByteCollect { got: sink_got });
         for (i, name) in names.iter().enumerate() {
             let ap = added.iter().find(|ap| &ap.name == name).expect("pad discovered");
-            p.link(ap.element.src(ap.pad), mux.sink(pf_mkv::MkvMuxN::INS[i]))
+            p.link(ap.element.src(ap.pad), mux.sink(profluens_mkv::MkvMuxN::INS[i]))
                 .expect("demux -> mux");
         }
-        p.link(mux.src(pf_mkv::MkvMuxN::OUT), sink.sink(ByteCollect::IN)).expect("mux -> sink");
+        p.link(mux.src(profluens_mkv::MkvMuxN::OUT), sink.sink(ByteCollect::IN))
+            .expect("mux -> sink");
         p.set_element_pool(demux, 64 << 10, 8);
         let _ = tx.send(p.run());
     });

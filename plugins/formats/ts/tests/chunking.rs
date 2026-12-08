@@ -5,7 +5,7 @@
 mod common;
 
 use common::{FIXTURES, Owned, Rng, SIZES, corrupt_framed, piece, reframe, run_with};
-use pf_mpegts::{Config, Demux, Stats, framed_len};
+use profluens_mpegts::{Config, Demux, Stats, framed_len};
 
 fn events_with(data: &[u8], next_size: impl FnMut() -> usize) -> (Vec<Owned>, Stats) {
     let mut demux = Demux::new(Config::default()).unwrap();

@@ -1,4 +1,4 @@
-//! The pf-vaapi VP9 header side, no display. Input is a knob byte then chunks, each behind a
+//! The profluens-vaapi VP9 header side, no display. Input is a knob byte then chunks, each behind a
 //! `u16` LE length as the demuxer hands them over. A chunk is split as a superframe, each frame's
 //! uncompressed header parsed against the slots before it and folded into the stream state, as
 //! `vaapivp9dec` does. Headers must stay in their ranges and not depend on the bytes past them,
@@ -9,12 +9,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_bitstream::vp9::parse::superframe::{split_superframe, split_superframe_into};
-use pf_bitstream::vp9::parse::{
+use profluens_bitstream::vp9::parse::superframe::{split_superframe, split_superframe_into};
+use profluens_bitstream::vp9::parse::{
     ColorSpace, FrameType, MAX_SEGMENTS, RefFrameState, SEGMENTATION_FEATURE_BITS, Vp9FrameHeader,
     parse_uncompressed_header, parse_uncompressed_header_with_refs,
 };
-use pf_bitstream::vp9::StreamState;
+use profluens_bitstream::vp9::StreamState;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&knob, rest)) = data.split_first() else {

@@ -1,4 +1,4 @@
-//! pf-libflac, the FLAC plugin backed by libFLAC 1.5.0 from [`profluens_libflac_sys`].
+//! profluens-libflac, the FLAC plugin backed by libFLAC 1.5.0 from [`profluens_libflac_sys`].
 
 #![deny(unsafe_code)]
 
@@ -22,7 +22,7 @@ pub use flacdec::FlacDec;
 #[cfg(feature = "encoder")]
 pub use flacenc::FlacEnc;
 pub use oggflac::{OggFlacDec, OggFlacDeframe};
-pub use pf_tags::flacmeta::FlacTags;
+pub use profluens_tags::flacmeta::FlacTags;
 
 use pf_registry::{Elements, Registry};
 

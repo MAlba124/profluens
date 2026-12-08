@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
-//! The seeded corruption gate for pf-subparse, over the parsers, the cue IR wire and the element.
+//! The seeded corruption gate for profluens-subparse, over the parsers, the cue IR wire and the
+//! element.
 
 // Test code, so fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_sim::corrupt::harness::drive;
-use pf_sim::corrupt::{
+use profluens_core::harness::Harness;
+use profluens_sim::corrupt::harness::drive;
+use profluens_sim::corrupt::{
     Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
 };
-use pf_subparse::autodetect;
-use pf_subparse::formats::ssa::framed_dialogue;
-use pf_subparse::formats::webvtt::cue_text_to_pango_markup;
-use pf_subparse::ir::{CueBuilder, CueIr, EncodeError, HEADER_LEN};
-use pf_subparse::ssastyle::{SsaStyles, dialogue_into};
-use pf_subparse::{CUE_SLOT, Format, OutputFormat, ParseContext, SubParse, document_ir};
-use profluens_core::harness::Harness;
+use profluens_subparse::autodetect;
+use profluens_subparse::formats::ssa::framed_dialogue;
+use profluens_subparse::formats::webvtt::cue_text_to_pango_markup;
+use profluens_subparse::ir::{CueBuilder, CueIr, EncodeError, HEADER_LEN};
+use profluens_subparse::ssastyle::{SsaStyles, dialogue_into};
+use profluens_subparse::{CUE_SLOT, Format, OutputFormat, ParseContext, SubParse, document_ir};
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

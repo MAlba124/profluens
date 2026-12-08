@@ -1,4 +1,4 @@
-//! pf-opus, the Opus (RFC 6716, RFC 7845) decoder and encoder elements over
+//! profluens-opus, the Opus (RFC 6716, RFC 7845) decoder and encoder elements over
 //! `profluens-libopus-sys`.
 
 mod config;

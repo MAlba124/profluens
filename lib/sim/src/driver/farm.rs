@@ -2,7 +2,7 @@
 //! seed and verdict and replays alone, and [`shrink()`] cuts its script down.
 //!
 //! ```
-//! use pf_sim::driver::{farm, run::Worker, scenario};
+//! use profluens_sim::driver::{farm, run::Worker, scenario};
 //!
 //! assert!(Worker::new().run(&scenario::draw(42)).is_ok());
 //! let report = farm::sweep(0..50, 2, scenario::draw);

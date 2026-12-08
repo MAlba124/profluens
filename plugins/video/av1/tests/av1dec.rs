@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 #[path = "support/md5.rs"]
 mod md5;
 
-use pf_av1::dav1d;
-use pf_av1::{Av1Dec, Av1DecError};
+use profluens_av1::dav1d;
+use profluens_av1::{Av1Dec, Av1DecError};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;

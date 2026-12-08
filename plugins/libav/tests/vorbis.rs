@@ -5,11 +5,11 @@
 
 mod support;
 
-use pf_libav::LibavAudioDec;
 use profluens_audio::{position_at, time_at};
 use profluens_core::bus::BusMessage;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_libav::LibavAudioDec;
 
 const SLOT: usize = 64 * 1024;
 const RATE: u32 = 44_100;
@@ -42,7 +42,7 @@ fn fixture() -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 fn packets(ogg: &[u8]) -> Vec<(Vec<u8>, u64)> {
-    pf_ogg::demux_all(ogg).into_iter().map(|p| (p.data, p.granule)).collect()
+    profluens_ogg::demux_all(ogg).into_iter().map(|p| (p.data, p.granule)).collect()
 }
 
 fn laced(heads: &[(Vec<u8>, u64)]) -> Vec<u8> {

@@ -5,7 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_libflac::{FlacDec, FlacDecoder, FlacEnc, FlacEncoder, SampleFormat};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -15,6 +14,7 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_libflac::{FlacDec, FlacDecoder, FlacEnc, FlacEncoder, SampleFormat};
 
 const RATE: u32 = 22_050;
 const CHANNELS: u32 = 2;
@@ -218,7 +218,7 @@ fn bursty_source_with_starved_pool_does_not_deadlock() {
     let packets: Vec<Vec<u8>> = stream.chunks(512).map(<[u8]>::to_vec).collect();
     assert!(packets.len() > 64, "enough packets to overwhelm a 16-slot pool");
 
-    let mut p = pf_reactor::pipeline();
+    let mut p = profluens_reactor::pipeline();
     p.set_pool(4096, 16);
     let src = p.add(PacketSrc { packets, next: 0, burst: 4 });
     let dec = p.add(FlacDec::new());

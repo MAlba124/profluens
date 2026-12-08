@@ -16,7 +16,7 @@ use profluens_core::bus::BusMessage;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::VaapiH265Dec;
+use profluens_vaapi::VaapiH265Dec;
 
 const OPEN_GOP: &[u8] = include_bytes!("fixtures/opengop_320x240.hevc");
 const ORDER: [u64; 50] = [
@@ -89,7 +89,7 @@ fn decode(mut h: Harness, from: usize, point: Option<Timestamp>) -> Vec<(Timesta
 
 #[test]
 fn rasl_pictures_show_played_through_and_not_after_a_seek_to_their_cra() {
-    if !pf_vaapi::probe().is_some_and(|caps| caps.supports("h265/annexb")) {
+    if !profluens_vaapi::probe().is_some_and(|caps| caps.supports("h265/annexb")) {
         eprintln!("skip, no VA-API device decodes HEVC");
         return;
     }

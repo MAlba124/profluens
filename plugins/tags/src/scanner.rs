@@ -39,7 +39,7 @@ const SPARE_SLACK_SHIFT: u32 = 0;
 /// Which reactor backend a [`Scanner`] ended up with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ReactorKind {
-    /// `pf-reactor` on epoll, when no ring could be had.
+    /// `profluens-reactor` on epoll, when no ring could be had.
     Sync,
     IoUring,
     Custom,
@@ -896,8 +896,10 @@ pub(crate) fn default_pool(cfg: ScanConfig, scanners: usize) -> Pool {
 fn default_reactor(cfg: ScanConfig) -> (Box<dyn Reactor>, ReactorKind) {
     // The ring may fail to set up (old kernel, seccomp, RLIMIT_MEMLOCK), then epoll.
     // With neither, every file fails with the reason.
-    match pf_reactor::OsReactor::files(pf_reactor::Want::Any, 2 * cfg.slots()) {
-        Ok(r) if r.backend() == pf_reactor::Backend::Uring => (Box::new(r), ReactorKind::IoUring),
+    match profluens_reactor::OsReactor::files(profluens_reactor::Want::Any, 2 * cfg.slots()) {
+        Ok(r) if r.backend() == profluens_reactor::Backend::Uring => {
+            (Box::new(r), ReactorKind::IoUring)
+        }
         Ok(r) => (Box::new(r), ReactorKind::Sync),
         Err(e) => (Box::new(Refusing(e, Vec::new())), ReactorKind::Sync),
     }

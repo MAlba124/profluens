@@ -11,9 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use pf_open::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
-#[cfg(feature = "pipewire")]
-use pf_pipewire::{DEFAULT_RATE, OutShared, Renderer};
 use profluens_audio::{EqHandle, EqParams, GAIN_MAX, GAIN_MIN};
 use profluens_core::bus::{Bus, BusMessage, State as PipelineState};
 use profluens_core::command::{BranchScope, CommandError, Control, Request};
@@ -28,6 +25,9 @@ use profluens_core::topology::Leave;
 use profluens_elements::flow::{
     BufferKeys, BufferSnapshot, PlaybackBufferConfig, PlaybackBufferHandle,
 };
+use profluens_open::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
+#[cfg(feature = "pipewire")]
+use profluens_pipewire::{DEFAULT_RATE, OutShared, Renderer};
 use profluens_video::gpuframe::GpuFrameChannel;
 
 use crate::autoplug::{
@@ -557,7 +557,7 @@ impl Player {
         let duration = (prepared.opened.duration_ns > 0)
             .then(|| Timestamp::from_nanos(prepared.opened.duration_ns));
 
-        let mut pipeline = pf_reactor::pipeline();
+        let mut pipeline = profluens_reactor::pipeline();
         if config.start_paused {
             pipeline.start_paused(true);
         }
@@ -2730,7 +2730,7 @@ fn build_item_branches(
     expected_base: Timestamp,
     created_out: &mut Vec<ElementId>,
 ) -> Result<BuiltItem, PlayError> {
-    let demux_id = pf_open::pipeline::demuxer(
+    let demux_id = profluens_open::pipeline::demuxer(
         pipeline,
         prepared.file,
         &prepared.path,
@@ -2787,7 +2787,8 @@ fn build_item_branches(
     let mut downstream_flush = tails.media_tail_elements();
 
     if let (Some(track), Some(video_sink_id)) = (video_track, tails.video_sink)
-        && let Some(route) = pf_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
+        && let Some(route) =
+            profluens_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
     {
         let pad = route.pad(pipeline, demux_id)?;
         let stamper = BranchStamper::new(
@@ -2830,7 +2831,8 @@ fn build_item_branches(
     }
 
     if let (Some(track), Some(audio_join_id)) = (audio_track, tails.audio_join)
-        && let Some(route) = pf_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
+        && let Some(route) =
+            profluens_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
     {
         let pad = route.pad(pipeline, demux_id)?;
         let stamper = BranchStamper::new(
@@ -2870,7 +2872,8 @@ fn build_item_branches(
     }
 
     if let (Some(track), Some(subtitle_sink_id)) = (text_track, tails.subtitle_sink)
-        && let Some(route) = pf_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
+        && let Some(route) =
+            profluens_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
     {
         let pad = route.pad(pipeline, demux_id)?;
         let stamper = BranchStamper::new(
@@ -3133,11 +3136,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[cfg(feature = "pipewire")]
-    use pf_libflac::{FlacEncoder, SampleFormat as FlacSampleFormat};
-    #[cfg(feature = "pipewire")]
-    use pf_pipewire::OutConfig;
-    #[cfg(feature = "pipewire")]
     use profluens_audio::{AudioFormat, Band, BandKind, SampleFormat, write_pcm_wav};
+    #[cfg(feature = "pipewire")]
+    use profluens_libflac::{FlacEncoder, SampleFormat as FlacSampleFormat};
+    #[cfg(feature = "pipewire")]
+    use profluens_pipewire::OutConfig;
 
     #[cfg(feature = "pipewire")]
     fn write_test_wav(path: &Path, frames: usize, value: i16) {
@@ -3179,7 +3182,8 @@ mod tests {
         let mut encoded = Vec::new();
         enc.encode_interleaved(&interleaved, &mut encoded).unwrap();
         let body = enc.finish(&mut encoded);
-        header[pf_libflac::streaminfo_offset()..pf_libflac::streaminfo_offset() + body.len()]
+        header[profluens_libflac::streaminfo_offset()
+            ..profluens_libflac::streaminfo_offset() + body.len()]
             .copy_from_slice(&body);
         let mut file = File::create(path).unwrap();
         file.write_all(&header).unwrap();
@@ -3204,7 +3208,7 @@ mod tests {
 
     #[test]
     fn custom_pipeline_rejects_gapless_and_validates_gain_and_speed() {
-        let pipeline = pf_reactor::pipeline();
+        let pipeline = profluens_reactor::pipeline();
         let handles = CustomHandles {
             tracks: Vec::new(),
             duration: Some(Timestamp::from_secs(10)),
@@ -4552,7 +4556,7 @@ mod tests {
         // (NF8).
         {
             let started = Arc::new(AtomicBool::new(false));
-            let mut pipeline = pf_reactor::pipeline();
+            let mut pipeline = profluens_reactor::pipeline();
             let src = pipeline.add(DeferredIndexSrc {
                 started: Arc::clone(&started),
                 release_index: Arc::new(AtomicBool::new(false)),
@@ -4661,7 +4665,7 @@ mod tests {
             let started = Arc::new(AtomicBool::new(false));
             let release_index = Arc::new(AtomicBool::new(false));
             let block_sink = Arc::new(AtomicBool::new(false));
-            let mut pipeline = pf_reactor::pipeline();
+            let mut pipeline = profluens_reactor::pipeline();
             let src = pipeline.add(DeferredIndexSrc {
                 started: Arc::clone(&started),
                 release_index: Arc::clone(&release_index),
@@ -5000,7 +5004,7 @@ mod tests {
         // 1. Real element panic in process() surfaces CoreError::GroupPanicked via
         //    PlayerEvent::Error (C-N6).
         {
-            let mut pipe = pf_reactor::pipeline();
+            let mut pipe = profluens_reactor::pipeline();
             let src = pipe
                 .add(PanicSrc { should_panic: true, started: Arc::new(AtomicBool::new(false)) });
             let sink = pipe.add(QuietSink);
@@ -5027,7 +5031,7 @@ mod tests {
         // 2. Real panic on the run thread itself surfaces PlayError::RunPanicked (C-N6).
         {
             let started = Arc::new(AtomicBool::new(false));
-            let mut pipe = pf_reactor::pipeline();
+            let mut pipe = profluens_reactor::pipeline();
             let src = pipe.add(PanicSrc { should_panic: false, started: Arc::clone(&started) });
             let sink = pipe.add(QuietSink);
             pipe.link(src.src(profluens_core::id::SrcPad(0)), sink.sink(SinkPad(0))).unwrap();
@@ -5248,7 +5252,7 @@ mod tests {
 
         let started = Arc::new(AtomicBool::new(false));
         let release_index = Arc::new(AtomicBool::new(false));
-        let mut pipe = pf_reactor::pipeline();
+        let mut pipe = profluens_reactor::pipeline();
         let src = pipe.add(DeferredSrc {
             started: Arc::clone(&started),
             release_index: Arc::clone(&release_index),
@@ -5721,7 +5725,7 @@ mod tests {
         let mut vid_harness = Harness::new(vid_elem);
         let mut aud_harness = Harness::new(aud_elem);
 
-        let mut pipe = pf_reactor::pipeline();
+        let mut pipe = profluens_reactor::pipeline();
         let src = pipe.add(IdleSrc);
         let sink = pipe.add(IdleSink);
         pipe.link(src.src(profluens_core::id::SrcPad(0)), sink.sink(SinkPad(0))).unwrap();
@@ -6066,7 +6070,7 @@ mod tests {
         }
 
         let emit_ns = Arc::new(AtomicU64::new(0));
-        let mut pipe = pf_reactor::pipeline();
+        let mut pipe = profluens_reactor::pipeline();
         let src_id = pipe.add(DurSrc(Arc::clone(&emit_ns)));
         let sink_id = pipe.add(QuietSink);
         pipe.link(src_id.src(profluens_core::id::SrcPad(0)), sink_id.sink(SinkPad(0))).unwrap();
@@ -6329,7 +6333,7 @@ mod tests {
             }
         }
         let stall = Arc::new(AtomicBool::new(false));
-        let mut pipe = pf_reactor::pipeline();
+        let mut pipe = profluens_reactor::pipeline();
         let src = pipe.add(QuietSrc);
         let sink = pipe.add(StallSink(Arc::clone(&stall)));
         pipe.link(src.src(profluens_core::id::SrcPad(0)), sink.sink(SinkPad(0))).unwrap();
@@ -6491,7 +6495,7 @@ mod tests {
 
         // 5. Custom pipeline started paused via start_pipeline stays paused across poll_event
         //    (C4-N4).
-        let mut paused_pipe = pf_reactor::pipeline();
+        let mut paused_pipe = profluens_reactor::pipeline();
         paused_pipe.start_paused(true);
         let paused_src = paused_pipe.add(QuietSrc);
         let paused_sink = paused_pipe.add(StallSink(Arc::new(AtomicBool::new(false))));
@@ -6533,7 +6537,7 @@ mod tests {
 
         // 6. C4-N4 residual: an app pausing directly via its own retained Control after
         //    start_pipeline must NOT be resumed by poll_event().
-        let mut live_pipe = pf_reactor::pipeline();
+        let mut live_pipe = profluens_reactor::pipeline();
         let app_control = live_pipe.control();
         let live_src = live_pipe.add(QuietSrc);
         let live_sink = live_pipe.add(StallSink(Arc::new(AtomicBool::new(false))));
@@ -6949,7 +6953,7 @@ mod tests {
             }
         }
 
-        let mut pipe = pf_reactor::pipeline();
+        let mut pipe = profluens_reactor::pipeline();
         let sub_src = pipe.add(OneShotSubSrc { done: false });
         let (cue_sink, cue_board) = CueSink::new();
         let sub_sink = pipe.add(cue_sink);
@@ -6964,12 +6968,16 @@ mod tests {
             ..PlaybackBufferConfig::default()
         });
         let buf_id = pipe.add(buf_elem);
-        let (pw_sink, mut renderer) = pf_pipewire::PipeWireSink::capture(OutConfig::default());
+        let (pw_sink, mut renderer) =
+            profluens_pipewire::PipeWireSink::capture(OutConfig::default());
         let aud_sink = pipe.add(pw_sink);
         pipe.link(aud_src.src(profluens_core::id::SrcPad(0)), buf_id.sink(PlaybackBuffer::IN))
             .unwrap();
-        pipe.link(buf_id.src(PlaybackBuffer::OUT), aud_sink.sink(pf_pipewire::PipeWireSink::IN))
-            .unwrap();
+        pipe.link(
+            buf_id.src(PlaybackBuffer::OUT),
+            aud_sink.sink(profluens_pipewire::PipeWireSink::IN),
+        )
+        .unwrap();
 
         let handles = CustomHandles {
             tracks: Vec::new(),
@@ -8213,7 +8221,7 @@ mod tests {
             duration: Some(Timestamp::from_secs(2)),
             tracks: vec![TrackInfo {
                 id: 0,
-                kind: pf_open::TrackKind::Video,
+                kind: profluens_open::TrackKind::Video,
                 family: "h264/annexb",
                 language: String::new(),
                 title: String::new(),
@@ -8680,7 +8688,7 @@ mod tests {
             let started = Arc::new(AtomicBool::new(false));
             let publish_index = Arc::new(AtomicBool::new(false));
             let landed_seek_ns = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
-            let mut pipe = pf_reactor::pipeline();
+            let mut pipe = profluens_reactor::pipeline();
             let src = pipe.add(DelayedSrc {
                 started: Arc::clone(&started),
                 publish_index: Arc::clone(&publish_index),
@@ -8897,7 +8905,7 @@ mod tests {
                 }
             }
 
-            let mut pipe = pf_reactor::pipeline();
+            let mut pipe = profluens_reactor::pipeline();
             let src = pipe.add(UnseekableSrc);
             let sink = pipe.add(DrainSink);
             pipe.link(src.src(profluens_core::id::SrcPad(0)), sink.sink(SinkPad(0))).unwrap();

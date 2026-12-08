@@ -7,9 +7,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pf_ogg::{OggDemux, OggWriter};
-use pf_sim::driver::reactor::{Faults, World};
-use pf_sim::time::MS;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};
@@ -27,6 +24,9 @@ use profluens_core::pipeline::{Index, Pipeline};
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
+use profluens_ogg::{OggDemux, OggWriter};
+use profluens_sim::driver::reactor::{Faults, World};
+use profluens_sim::time::MS;
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &BYTES }];

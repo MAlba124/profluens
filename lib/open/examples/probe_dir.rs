@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pf_open::{BatchError, Caps, Kind, OpenAt, OpenBatch, OpenError, Want};
 use profluens_core::fetch::{Fetch, FileError, Need, Step, drive_file_log};
+use profluens_open::{BatchError, Caps, Kind, OpenAt, OpenBatch, OpenError, Want};
 
 const VIDEO_EXT: &[&str] = &[
     "mkv", "mka", "webm", "mp4", "m4v", "m4a", "mov", "avi", "ts", "m2ts", "mts", "mpg", "mpeg",
@@ -150,13 +150,13 @@ fn main() {
 /// A track as both opens must agree on it, the fields a sparse head leaves unknown apart.
 #[derive(PartialEq, Debug)]
 struct Agreed {
-    track: pf_open::TrackDesc,
+    track: profluens_open::TrackDesc,
     head: Vec<u8>,
     language: String,
     title: String,
 }
 
-fn agreed(opened: &pf_open::Opened) -> Vec<Agreed> {
+fn agreed(opened: &profluens_open::Opened) -> Vec<Agreed> {
     opened
         .tracks
         .iter()
@@ -267,7 +267,12 @@ fn wave_pass(entries: &[Entry], batch: usize, want: Want, caps: Caps, sort: bool
         slots.clear();
         for (offset, entry) in chunk.iter().enumerate() {
             let Ok(file) = File::open(&entry.path) else { continue };
-            let _ = pf_reactor::fadvise(file.as_raw_fd(), 0, 0, pf_reactor::POSIX_FADV_RANDOM);
+            let _ = profluens_reactor::fadvise(
+                file.as_raw_fd(),
+                0,
+                0,
+                profluens_reactor::POSIX_FADV_RANDOM,
+            );
             let machine = OpenAt::new(entry.len, want, caps);
             let input = chunk_index * batch + offset;
             slots.push(WaveSlot { input, file, machine, reads: 0, bytes: 0 });
@@ -284,7 +289,7 @@ fn wave_pass(entries: &[Entry], batch: usize, want: Want, caps: Caps, sort: bool
                         Ok(Step::Need(need)) if need.len == 0 => slot.machine.filled(0),
                         Ok(Step::Need(need)) => {
                             let key = if sort {
-                                match pf_reactor::physical(slot.file.as_fd(), need.at) {
+                                match profluens_reactor::physical(slot.file.as_fd(), need.at) {
                                     Ok(Some(at)) => at,
                                     _ => u64::MAX - batch as u64 + slot_index as u64,
                                 }
@@ -359,13 +364,14 @@ fn ring_pass(entries: &[Entry], depth: usize, want: Want, caps: Caps) -> Vec<Pro
             Probed { outcome: Outcome::NoOpen, reads: 0, bytes: 0, elapsed: Duration::ZERO };
             entries.len()
         ];
-    let mut reactor = match pf_reactor::OsReactor::files(pf_reactor::Want::Uring, 2 * depth) {
-        Ok(reactor) => reactor,
-        Err(error) => {
-            eprintln!("no io_uring: {error}");
-            return probed;
-        }
-    };
+    let mut reactor =
+        match profluens_reactor::OsReactor::files(profluens_reactor::Want::Uring, 2 * depth) {
+            Ok(reactor) => reactor,
+            Err(error) => {
+                eprintln!("no io_uring: {error}");
+                return probed;
+            }
+        };
     let paths: Vec<&Path> = entries.iter().map(|entry| entry.path.as_path()).collect();
     let mut batch = OpenBatch::new(depth, want, caps);
     let start = Instant::now();
@@ -503,7 +509,12 @@ fn probe_one(
         return Probed { outcome: Outcome::NoOpen, reads: 0, bytes: 0, elapsed: start.elapsed() };
     };
     if !readahead {
-        let _ = pf_reactor::fadvise(file.as_raw_fd(), 0, 0, pf_reactor::POSIX_FADV_RANDOM);
+        let _ = profluens_reactor::fadvise(
+            file.as_raw_fd(),
+            0,
+            0,
+            profluens_reactor::POSIX_FADV_RANDOM,
+        );
     }
     let mut machine = OpenAt::new(entry.len, want, caps);
     let outcome = match drive_file_log(&mut machine, &file, log) {
@@ -621,7 +632,12 @@ fn describe(error: &OpenError) -> String {
 fn evict(entries: &[Entry]) {
     for entry in entries {
         if let Ok(file) = File::open(&entry.path) {
-            let _ = pf_reactor::fadvise(file.as_raw_fd(), 0, 0, pf_reactor::POSIX_FADV_DONTNEED);
+            let _ = profluens_reactor::fadvise(
+                file.as_raw_fd(),
+                0,
+                0,
+                profluens_reactor::POSIX_FADV_DONTNEED,
+            );
         }
     }
 }

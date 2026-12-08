@@ -1,12 +1,12 @@
 //! Writes track 1 reframed as `MkvDemux` would, for external inspection.
-//!     cargo run --release -p pf-mkv --example dump_track -- IN.mkv OUT.bin [max_frames]
+//!     cargo run --release -p profluens-mkv --example dump_track -- IN.mkv OUT.bin [max_frames]
 
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use pf_mkv::MatroskaReader;
-use pf_mkv::codec::{Reframer, family_for};
-use pf_nal::record::nal_head_from_config;
+use profluens_mkv::MatroskaReader;
+use profluens_mkv::codec::{Reframer, family_for};
+use profluens_nal::record::nal_head_from_config;
 use std::io::{Read, Write};
 
 fn main() {

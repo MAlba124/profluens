@@ -13,10 +13,10 @@ use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
-use pf_text::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapRef};
-use pf_text::pgs::decode_bitmap;
-use pf_text::vobsubdec::MAX_BITMAP_BYTES;
-use pf_text::{BITMAP_FAMILY, VOBSUB_FAMILY, VobSubDec};
+use profluens_text::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapRef};
+use profluens_text::pgs::decode_bitmap;
+use profluens_text::vobsubdec::MAX_BITMAP_BYTES;
+use profluens_text::{BITMAP_FAMILY, VOBSUB_FAMILY, VobSubDec};
 use profluens_core::batch::Batch;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::Bus;

@@ -21,10 +21,12 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
-use pf_vaapi::ffi::DRM_FORMAT_NV12;
-use pf_vaapi::gpuframe::{self, DmabufFormat, FrameRx, GpuFrame, GpuFrameChannel, GpuFrameHeader};
-use pf_vaapi::va::{Display, ExportedSurface};
-use pf_vaapi::{VaapiH264Dec, VaapiH265Dec};
+use profluens_vaapi::ffi::DRM_FORMAT_NV12;
+use profluens_vaapi::gpuframe::{
+    self, DmabufFormat, FrameRx, GpuFrame, GpuFrameChannel, GpuFrameHeader,
+};
+use profluens_vaapi::va::{Display, ExportedSurface};
+use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec};
 
 const H264: &[u8] = include_bytes!("fixtures/ipb_320x240.h264");
 const H265: &[u8] = include_bytes!("fixtures/ipb_320x240.hevc");
@@ -105,10 +107,11 @@ impl Codec {
 }
 
 fn device(codec: Codec, test: &str) -> Option<u64> {
-    let found = pf_vaapi::probe().filter(|caps| caps.supports(codec.family())).and_then(|caps| {
-        let display = Display::open(&caps.device).ok()?;
-        ExportedSurface::probe(&display).ok()
-    });
+    let found =
+        profluens_vaapi::probe().filter(|caps| caps.supports(codec.family())).and_then(|caps| {
+            let display = Display::open(&caps.device).ok()?;
+            ExportedSurface::probe(&display).ok()
+        });
     if found.is_none() {
         eprintln!("skip {test} for {codec:?}, no VA-API device decodes and exports it");
     }

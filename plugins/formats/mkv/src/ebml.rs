@@ -317,16 +317,16 @@ pub struct ElementHeader<'a> {
 
 impl ElementHeader<'_> {
     pub fn data_end(&self) -> Result<Option<usize>, ReadError> {
-        match self.size {
-            None => Ok(None),
-            Some(sz) => {
-                let end = (self.data_start as u64)
-                    .checked_add(sz)
-                    .ok_or(ReadError::Malformed("element size overflows the address space"))?;
-                Ok(Some(end as usize))
-            }
-        }
+        let space = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+        self.size.map(|size| end_within(self.data_start, size, space)).transpose()
     }
+}
+
+/// `start + size` as an offset, an error past `space`, the last offset of the address space.
+fn end_within(start: usize, size: u64, space: u64) -> Result<usize, ReadError> {
+    let end = (start as u64).checked_add(size).filter(|&end| end <= space);
+    end.and_then(|end| usize::try_from(end).ok())
+        .ok_or(ReadError::Malformed("element size overflows the address space"))
 }
 
 pub fn read_element_header(data: &[u8], at: usize) -> Result<ElementHeader<'_>, ReadError> {
@@ -354,6 +354,17 @@ pub fn read_string(data: &[u8]) -> &[u8] {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// A size that ends past a 32-bit address space is refused there, not wrapped below its start.
+    #[test]
+    fn an_element_end_past_the_address_space_is_refused() {
+        let space32 = u64::from(u32::MAX);
+        let size = (1u64 << 32) - 9;
+        assert!(matches!(end_within(16, size, space32), Err(ReadError::Malformed(_))));
+        assert_eq!(end_within(16, size - 16, space32).ok(), Some(size as usize));
+        assert_eq!(end_within(16, size, u64::MAX).ok(), Some((size + 16) as usize));
+        assert!(end_within(16, u64::MAX, u64::MAX).is_err());
+    }
 
     #[test]
     fn vint_size_len_boundaries() {

@@ -1428,7 +1428,11 @@ fn ebml_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, Read
         if prev < 0 {
             return Err(ReadError::Malformed("EBML lace: negative frame size"));
         }
-        sizes.push(prev as usize);
+        sizes.push(
+            usize::try_from(prev).map_err(|_| {
+                ReadError::Malformed("EBML lace: frame size past the address space")
+            })?,
+        );
         at += len;
     }
     Ok(at)

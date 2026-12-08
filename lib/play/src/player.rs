@@ -4187,6 +4187,7 @@ mod tests {
         );
 
         // Drain until any deferred core seek settles, then verify landing near 100ms (not 800ms).
+        // Core answers a target already demuxed with SkipTo, which leaves seek_gen unchanged.
         let settle_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < settle_deadline {
             let _ = renderer.render(&mut scratch);
@@ -4194,7 +4195,7 @@ mod tests {
             if player.pending_initial_seek.is_none()
                 && player.control().pending().is_none()
                 && player.control().settled()
-                && player.control().seek_gen() > 0
+                && !player.scrub.is_busy()
             {
                 break;
             }
@@ -4202,6 +4203,7 @@ mod tests {
         }
         assert!(player.pending_initial_seek.is_none());
         assert!(player.control().pending().is_none());
+        assert!(!player.scrub.is_busy());
 
         let mut samples = Vec::new();
         let sample_deadline = Instant::now() + Duration::from_secs(5);
@@ -4354,6 +4356,7 @@ mod tests {
         assert_eq!(player.pending_initial_seek.map(|item| item.target), Some(target_500ms));
 
         // Once the splice edit finishes, poll_event replays the newer target (500ms).
+        // Core answers a target already demuxed with SkipTo, which leaves seek_gen unchanged.
         {
             let mut guard = player.splice.as_ref().unwrap().lock().unwrap();
             guard.splice_in_edit = false;
@@ -4365,7 +4368,7 @@ mod tests {
             if player.pending_initial_seek.is_none()
                 && player.control().pending().is_none()
                 && player.control().settled()
-                && player.control().seek_gen() > gen_before
+                && !player.scrub.is_busy()
             {
                 break;
             }
@@ -4373,7 +4376,7 @@ mod tests {
         }
         assert!(player.pending_initial_seek.is_none());
         assert!(player.control().pending().is_none());
-        assert!(player.control().seek_gen() > gen_before);
+        assert!(!player.scrub.is_busy());
 
         // Verify playback actually landed on the newer 500ms plateau (~0.51), not 100ms (~0.14).
         let mut samples = Vec::new();
@@ -6600,7 +6603,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("scrub.wav");
         // 10.0s stepped WAV: each second s (0..9) has amplitude ~0.10 + s * 0.08
-        // (0s ~0.10, 4s ~0.42, 6s ~0.58) so coarse >2s scrub jumps are KeyPreview and verifiable.
+        // (0s ~0.10, 3s ~0.34, 6s ~0.58) so coarse >2s scrub jumps are KeyPreview and verifiable.
         {
             let total_frames = 480_000usize;
             let mut pcm = Vec::with_capacity(total_frames * 4);
@@ -6664,9 +6667,9 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
 
-        // Exercise scrub_to (coarse >2s jump to 4s -> KeyPreview) + coalesced drag to 6s +
-        // scrub_end.
-        let first_drag = player.scrub_to(Timestamp::from_secs(4)).unwrap();
+        // Exercise scrub_to (coarse >2s jump to 3s -> KeyPreview) + coalesced drag to 6s +
+        // scrub_end. The 3s step stays KeyPreview once the clock runs past the first target.
+        let first_drag = player.scrub_to(Timestamp::from_secs(3)).unwrap();
         assert!(
             matches!(first_drag, SmartSeekOutcome::Planned(_)),
             "expected first scrub_to to plan immediately, got {first_drag:?}"
@@ -6709,7 +6712,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(2));
         }
-        // Verify rendered audio landed at the 6s plateau (~0.58), NOT 0s (~0.10) or 4s (~0.42).
+        // Verify rendered audio landed at the 6s plateau (~0.58), NOT 0s (~0.10) or 3s (~0.34).
         let mut landed = Vec::new();
         let sample_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < sample_deadline && landed.len() < 4800 {

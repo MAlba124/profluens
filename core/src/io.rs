@@ -284,6 +284,8 @@ pub struct Submission {
     pub buf: Option<Buffer>,
     pub user: u64,
     /// The descriptor an [`Op::Adopt`] serves, which the reactor takes. `None` for other ops.
+    // A descriptor on its way to the reactor, which an element never keeps.
+    #[allow(clippy::disallowed_types)]
     pub fd: Option<OwnedFd>,
 }
 
@@ -317,6 +319,8 @@ impl<'c> Io<'c> {
         self.push_owning(kind, buf, None, user)
     }
 
+    // A descriptor on its way to the reactor, which an element never keeps.
+    #[allow(clippy::disallowed_types)]
     fn push_owning(
         &mut self,
         kind: Op,

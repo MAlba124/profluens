@@ -510,8 +510,20 @@ pub enum OpenError {
     MkvHead(MkvHeadError),
     Mp4Head(Mp4HeadError),
     AviHead(AviHeadError),
-    Mp4(pf_mp4::Mp4Error),
-    Bare(pf_bare::BareError),
+    /// The MP4 boxes or sample tables are refused, the cause is the `source()`.
+    Mp4(ContainerError),
+    /// The head of a bare audio file is refused, the cause is the `source()`.
+    Bare(ContainerError),
+}
+
+impl OpenError {
+    pub(crate) fn mp4(cause: pf_mp4::Mp4Error) -> OpenError {
+        OpenError::Mp4(ContainerError(Container::Mp4(cause)))
+    }
+
+    pub(crate) fn bare(cause: pf_bare::BareError) -> OpenError {
+        OpenError::Bare(ContainerError(Container::Bare(cause)))
+    }
 }
 
 impl fmt::Display for OpenError {
@@ -525,13 +537,45 @@ impl fmt::Display for OpenError {
             OpenError::MkvHead(e) => e.fmt(f),
             OpenError::Mp4Head(e) => e.fmt(f),
             OpenError::AviHead(e) => e.fmt(f),
-            OpenError::Mp4(e) => e.fmt(f),
-            OpenError::Bare(e) => e.fmt(f),
+            OpenError::Mp4(e) | OpenError::Bare(e) => e.fmt(f),
         }
     }
 }
 
-impl std::error::Error for OpenError {}
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OpenError::Mp4(e) | OpenError::Bare(e) => Some(e.cause()),
+            _ => None,
+        }
+    }
+}
+
+/// A container crate's error behind an [`OpenError`], its message the cause's. The cause itself
+/// is reached as the `source()` of the [`OpenError`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerError(Container);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Container {
+    Mp4(pf_mp4::Mp4Error),
+    Bare(pf_bare::BareError),
+}
+
+impl ContainerError {
+    fn cause(&self) -> &(dyn std::error::Error + 'static) {
+        match &self.0 {
+            Container::Mp4(cause) => cause,
+            Container::Bare(cause) => cause,
+        }
+    }
+}
+
+impl fmt::Display for ContainerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.cause(), f)
+    }
+}
 
 /// `c` as H.273 code points, matrix, primaries and transfer, and the Matroska range, 2 and 0
 /// where it states none.

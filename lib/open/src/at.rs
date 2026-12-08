@@ -230,7 +230,7 @@ impl OpenAt {
                     Ok(Step::Done(idx1)) => self.avi_index(idx1),
                     Err(e) => match e {},
                 },
-                Stage::Bare(m) => match m.poll().map_err(OpenError::Bare)? {
+                Stage::Bare(m) => match m.poll().map_err(OpenError::bare)? {
                     Step::Need(n) => return Ok(Some(n)),
                     Step::Done((h, raw)) => self.bare(h, raw),
                 },

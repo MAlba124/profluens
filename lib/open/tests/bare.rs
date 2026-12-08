@@ -118,7 +118,9 @@ fn broken_files_are_refused() {
     let mut f = bare("tone.flac");
     f.truncate(30);
     let (o, _) = open_with(&f, Want::ALL, Caps::default());
-    assert!(matches!(o, Err(OpenError::Bare(pf_bare::BareError::Malformed(_)))), "{o:?}");
+    let Err(e @ OpenError::Bare(_)) = &o else { panic!("{o:?}") };
+    let cause = std::error::Error::source(e).and_then(|c| c.downcast_ref::<pf_bare::BareError>());
+    assert!(matches!(cause, Some(pf_bare::BareError::Malformed(_))), "{o:?}");
 }
 
 fn flac_parts() -> (Vec<u8>, Vec<u8>) {

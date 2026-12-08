@@ -38,7 +38,7 @@ pub(crate) fn describe(
         // folded for the key samples alone, a table the fold refuses leaves them unread
         let tables = want.hdr10plus.then(|| Tables::resolve(head, &tail.mfra, limits).ok());
         let Some(tables) = tables.flatten() else {
-            let tracks = Tables::tracks_of(head).map_err(OpenError::Mp4)?;
+            let tracks = Tables::tracks_of(head).map_err(OpenError::mp4)?;
             return Ok((tracks_into(&tracks, d)?, Index::None));
         };
         let first = d.tracks.len();
@@ -46,7 +46,7 @@ pub(crate) fn describe(
         first_keys(&tables, len, first, d, keys);
         return Ok((duration, Index::None));
     }
-    let mut tables = Tables::resolve(head, &tail.mfra, limits).map_err(OpenError::Mp4)?;
+    let mut tables = Tables::resolve(head, &tail.mfra, limits).map_err(OpenError::mp4)?;
     tables.last_fragment(&tail.moof);
     tables.sidx_chain(tail, len);
     let first = d.tracks.len();

@@ -11,10 +11,10 @@ mod chain;
 use std::sync::Arc;
 use std::sync::mpsc;
 
+use pf_hdr::color::{Matrix, Primaries, Range, StreamColor, TransferFn};
 use profluens_core::element::Element;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
-use pf_hdr::color::{Matrix, Primaries, Range, StreamColor, TransferFn};
 
 use pf_vaapi::gpuframe::GpuFrameChannel;
 use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc, h264enc, h265enc};

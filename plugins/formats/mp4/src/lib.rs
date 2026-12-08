@@ -27,12 +27,12 @@ pub use codec::{SampleEntry, family_for};
 pub use element::{EMITS, Mp4Demux};
 pub use ilst::{MoovExtent, Mp4Props, locate_moov, parse_moov_tags, props_from_moov};
 pub use mux::{Mode, Mp4Mux};
-pub use reader::{
-    Limits, Mp4Error, Mp4Reader, ResolvedSample, Restart, Sample, SampleId, SamplePayload,
-    Samples, Tables, Track, TrackKind,
-};
 #[doc(hidden)]
 pub use reader::Keyed;
+pub use reader::{
+    Limits, Mp4Error, Mp4Reader, ResolvedSample, Restart, Sample, SampleId, SamplePayload, Samples,
+    Tables, Track, TrackKind,
+};
 
 use pf_registry::{Elements, Registry};
 

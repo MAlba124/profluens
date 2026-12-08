@@ -440,6 +440,14 @@ struct Rule {
     rap: Option<(NalSyntax, u8)>,
 }
 
+impl Rule {
+    /// The stream time of a sample presented at `pts`, `shift` nanoseconds taken off.
+    fn stamp(&self, pts: i64, shift: i128) -> u64 {
+        let ns = ticks_to_ns(pts.saturating_add(self.delay_ticks), self.timescale);
+        (i128::from(ns) - shift).clamp(0, i128::from(u64::MAX)) as u64
+    }
+}
+
 /// Whether sample `id` is a sync sample its NAL types said is no random access point.
 fn false_key(false_keys: &[SampleId], id: SampleId) -> bool {
     false_keys.binary_search(&id).is_ok()
@@ -575,7 +583,12 @@ impl Tables {
             fragments.sort_unstable();
             fragments.dedup_by_key(|f| f.offset);
             let duration_ns = if movie.duration_ns != 0 { movie.duration_ns } else { indexed_to };
-            FragTables { trex, fragments, start: moov.end as u64, duration_ns }
+            let first = Cursor::new(&movie.stbl).peek().map(|(_, s)| s.offset());
+            let start = match first {
+                Some(offset) if offset < moov.body_start as u64 => 0,
+                _ => moov.end as u64,
+            };
+            FragTables { trex, fragments, start, duration_ns }
         });
         let (skipped, unread) = (movie.skipped, movie.unread);
         let (stbl, count) = (movie.stbl, movie.count);
@@ -943,9 +956,9 @@ impl Tables {
             entries.last().is_none_or(|last| time_ns > last.time_ns && byte >= last.byte)
         };
         if let Some(frag) = &self.frag {
-            let first =
-                frag.fragments.is_empty().then_some(FragmentRef { time_ns: 0, offset: frag.start });
-            for f in frag.fragments.iter().copied().chain(first) {
+            let first = (frag.fragments.is_empty() || self.count > 0)
+                .then_some(FragmentRef { time_ns: 0, offset: frag.start });
+            for f in first.into_iter().chain(frag.fragments.iter().copied()) {
                 if ascends(&entries, f.time_ns, f.offset) {
                     let r = frag.restart(f.time_ns, f.time_ns, &self.rules);
                     entries.push(IndexEntry {
@@ -1204,6 +1217,7 @@ enum Step {
     Box,
     Gather { moov: bool, start: u64, end: u64 },
     Mdat { end: u64 },
+    Tables { end: u64 },
     Lost,
 }
 
@@ -1367,15 +1381,13 @@ impl Mp4Reader {
         self.buffered = 0;
         self.gates = self.off.map(|off| if off { SHUT } else { 0 });
         self.landing = [Land::Off; MAX_TRACKS];
-        let Self { walk, tables, off, .. } = self;
+        let Self { walk, off, .. } = self;
         if let Some(walk) = walk {
             walk.restart(0);
             (walk.shift, walk.anchor) = (0, None);
             for (gate, off) in walk.gates.iter_mut().zip(off.iter()) {
                 *gate = if *off { Gate::Shut } else { Gate::Open };
             }
-            // A movie may keep its first samples in its `moov` and the rest in fragments.
-            walk.run.extend(tables.samples().filter(|s| !off[s.track()]));
         }
     }
 
@@ -1450,7 +1462,7 @@ impl Mp4Reader {
             return;
         }
         if let Some(walk) = self.walk.as_mut() {
-            let resume = walk.resume();
+            let resume = walk.resume(&self.cursor);
             walk.restart(to_byte);
             for gate in walk.gates.iter_mut().filter(|gate| **gate == Gate::Open) {
                 *gate = Gate::Past { byte: resume };
@@ -1963,6 +1975,20 @@ impl Mp4Reader {
                         }
                     }
                 }
+                Step::Tables { end } => {
+                    let Some(s) = self.wanted_within(end) else {
+                        let walk = self.walk.as_mut()?;
+                        (walk.at, walk.step) = (end, Step::Box);
+                        continue;
+                    };
+                    let mut sample = self.slice(s)?;
+                    self.cursor.advance(&self.tables.stbl);
+                    if self.tables.tracks.get(s.track()).is_some_and(Track::is_text) {
+                        let next = self.cursor.front(s.track());
+                        sample.span = next.map(|(_, next)| next.pts().saturating_sub(s.pts()));
+                    }
+                    return Some(sample);
+                }
                 Step::Box => {
                     self.drop_before(at);
                     let mut head = [0u8; 16];
@@ -2068,9 +2094,7 @@ impl Mp4Reader {
             }
             walk.gate(&tables.rules);
         } else {
-            walk.run.retain(|s| {
-                s.offset() >= body && s.offset().saturating_add(u64::from(s.size())) <= end
-            });
+            return self.enter_tables(body, end);
         }
         // Disjoint offsets, so an unstable sort loses nothing and allocates nothing.
         walk.run.sort_unstable_by_key(|s| s.offset());
@@ -2083,6 +2107,75 @@ impl Mp4Reader {
             }
             covered = s.offset() + u64::from(s.size());
         }
+    }
+
+    /// Enters an `mdat` no `moof` names, the samples the tables hold in it out next. Each
+    /// track's gate lets them through as [`Walk::gate`] lets a run through. A walk of them
+    /// finds where each gate opens.
+    fn enter_tables(&mut self, body: u64, end: u64) {
+        let Self { walk, tables, cursor, gates, .. } = self;
+        let Some(walk) = walk.as_mut() else { return };
+        walk.step = Step::Tables { end };
+        cursor.seek_byte(&tables.stbl, body);
+        if walk.gates.iter().all(|gate| *gate == Gate::Open) {
+            gates.fill(0);
+            return;
+        }
+        let (mut first, mut best, mut past) =
+            ([SHUT; MAX_TRACKS], [SHUT; MAX_TRACKS], [false; MAX_TRACKS]);
+        let shift = i128::from(walk.shift);
+        while let Some((_, s)) = cursor.peek().filter(|(_, s)| s.offset() < end) {
+            cursor.advance(&tables.stbl);
+            let (track, offset) = (s.track(), s.offset());
+            let (Some(gate), Some(rule)) = (walk.gates.get(track), tables.rules.get(track)) else {
+                continue;
+            };
+            if offset.saturating_add(u64::from(s.size())) > end {
+                continue;
+            }
+            let lands = s.sync() || rule.kind != TrackKind::Video;
+            match *gate {
+                Gate::NextSync if lands => first[track] = first[track].min(offset),
+                Gate::Past { byte } if offset >= byte => first[track] = first[track].min(offset),
+                Gate::From { bound_ns } => {
+                    let early = rule.stamp(s.pts(), shift) <= bound_ns;
+                    past[track] |= !early;
+                    if lands {
+                        first[track] = first[track].min(offset);
+                        best[track] = if early { offset } else { best[track] };
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (track, (gate, byte)) in walk.gates.iter_mut().zip(gates.iter_mut()).enumerate() {
+            *byte = match *gate {
+                Gate::Open => 0,
+                Gate::Shut => SHUT,
+                Gate::From { .. } if best[track] == SHUT => first[track],
+                Gate::From { .. } if !past[track] => SHUT,
+                Gate::From { .. } => best[track],
+                Gate::NextSync | Gate::Past { .. } => first[track],
+            };
+            if *byte != SHUT {
+                *gate = Gate::Open;
+            }
+        }
+        cursor.seek_byte(&tables.stbl, body);
+    }
+
+    /// The next sample of the tables a gate lets out of an `mdat` ending at `end`, the walk
+    /// left at it.
+    fn wanted_within(&mut self, end: u64) -> Option<Sample> {
+        let Self { tables, cursor, gates, .. } = self;
+        while let Some((_, s)) = cursor.peek().filter(|(_, s)| s.offset() < end) {
+            let inside = s.offset().saturating_add(u64::from(s.size())) <= end;
+            if inside && s.offset() >= gates[s.track()] {
+                return Some(s);
+            }
+            cursor.advance(&tables.stbl);
+        }
+        None
     }
 
     // Cold path, once per init segment.
@@ -2508,9 +2601,10 @@ impl Walk {
     }
 
     /// The first byte of what the walk has not let out, the run is in file order.
-    fn resume(&self) -> u64 {
+    fn resume(&self, cursor: &Cursor) -> u64 {
         match self.step {
             Step::Mdat { end } => self.run.get(self.next).map_or(end, |s| s.offset()),
+            Step::Tables { end } => cursor.peek().map_or(end, |(_, s)| s.offset().min(end)),
             Step::Gather { start, .. } => start,
             Step::Box | Step::Lost => self.at,
         }
@@ -2527,10 +2621,7 @@ impl Walk {
         let shift = i128::from(self.shift);
         for (track, (gate, rule)) in self.gates.iter_mut().zip(rules).enumerate() {
             let video = rule.kind == TrackKind::Video;
-            let stamp = |pts: i64| {
-                let ns = ticks_to_ns(pts.saturating_add(rule.delay_ticks), rule.timescale);
-                (i128::from(ns) - shift).clamp(0, i128::from(u64::MAX)) as u64
-            };
+            let stamp = |pts: i64| rule.stamp(pts, shift);
             let of = self.run.iter().filter(|s| s.track() == track);
             cut[track] = match *gate {
                 Gate::Open => 0,

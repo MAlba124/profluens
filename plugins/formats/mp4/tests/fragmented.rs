@@ -373,6 +373,33 @@ fn a_seek_with_no_index_reads_from_the_first_fragment_to_the_same_samples() {
     }
 }
 
+#[test]
+fn a_seek_into_the_samples_a_fragmented_moov_holds_gives_them() {
+    let file = fixture("frag_hybrid.mp4");
+    let size = frag::mfra_size(&file).expect("an mfra") as usize;
+    let mut indexed = Mp4Reader::indexed(&file, &file[file.len() - size..]).expect("resolves");
+    let tables = indexed.tables();
+    let start = tables.restart(0, 0, &|_| true).to_byte;
+    let first = tables.seek_index(&|_| true).entries[0];
+    assert_eq!((first.time_ns, first.byte), (0, start), "the index names the moov's samples");
+    for point in [0, SECOND / 2] {
+        let to_byte = tables.restart(point, point, &|_| true).to_byte;
+        let out = seek_and_read(&file, &mut indexed, to_byte, point);
+        assert_eq!((out.len(), out[0].pts_ns, out[0].sync), (45, 0, true), "a seek to {point}");
+    }
+    let point = SECOND + SECOND / 2;
+    let to_byte = tables.restart(point, point, &|_| true).to_byte;
+    let out = seek_and_read(&file, &mut indexed, to_byte, point);
+    assert_eq!(out.len(), 30);
+    assert!(out[0].pts_ns.abs_diff(SECOND) <= 1, "{:?}", out[0]);
+
+    let mut bare = Mp4Reader::new(&file).expect("resolves");
+    assert_eq!(seek_and_read(&file, &mut bare, 0, 0).len(), 45);
+    let by_scan = bare.tables().restart(point, point, &|_| true).to_byte;
+    assert!(by_scan < to_byte, "with no index the walk passes the moov's samples");
+    assert_eq!(seek_and_read(&file, &mut bare, by_scan, point), out);
+}
+
 fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
     out.extend_from_slice(kind);

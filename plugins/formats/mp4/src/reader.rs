@@ -377,7 +377,7 @@ pub struct Tables {
     count: usize,
     rules: Vec<Rule>,
     frag: Option<FragTables>,
-    /// Tracks left out for a missing sample table.
+    /// Tracks left out for a missing sample table or a `track_ID` an earlier track took.
     skipped: u32,
     /// `trak` boxes past [`MAX_TRAKS`] were not looked at.
     unread: bool,
@@ -596,7 +596,7 @@ impl Tables {
             fragments.dedup_by_key(|f| f.offset);
             thin(&mut fragments);
             let duration_ns = if movie.duration_ns != 0 { movie.duration_ns } else { indexed_to };
-            let first = Cursor::new(&movie.stbl).peek().map(|(_, s)| s.offset());
+            let first = Cursor::new(&movie.stbl).peek().map(|(_, sample)| sample.offset());
             let start = match first {
                 Some(offset) if offset < moov.body_start as u64 => 0,
                 _ => moov.end as u64,
@@ -623,7 +623,8 @@ impl Tables {
         &self.tracks
     }
 
-    /// Tracks of the movie left out for a missing sample table, chapter and metadata ones often.
+    /// Tracks of the movie left out for a missing sample table, chapter and metadata ones often,
+    /// or for a `track_ID` an earlier track took.
     pub fn skipped_tracks(&self) -> u32 {
         self.skipped
     }
@@ -857,10 +858,10 @@ impl Tables {
         let Tables { tracks, frag: Some(frag), .. } = self else { return };
         let mut at = 0usize;
         let mut refs = 0usize;
-        while let Ok(h) = boxes::read_box_header(&tail.sidx, at) {
-            at = h.end;
-            let sidx = frag::parse_sidx(h.body(&tail.sidx));
-            refs += sidx.map_or(0, |sidx| sidx.refs.iter().filter(|r| !r.index).count());
+        while let Ok(header) = boxes::read_box_header(&tail.sidx, at) {
+            at = header.end;
+            let sidx = frag::parse_sidx(header.body(&tail.sidx));
+            refs += sidx.map_or(0, |sidx| sidx.refs.iter().filter(|entry| !entry.index).count());
         }
         let stride = refs.div_ceil(MAX_INDEX_ENTRIES).max(1);
         let (mut at, mut walked, mut taken) = (0usize, 0u64, 0usize);
@@ -2008,16 +2009,16 @@ impl Mp4Reader {
                     }
                 }
                 Step::Tables { end } => {
-                    let Some(s) = self.wanted_within(end) else {
+                    let Some(wanted) = self.wanted_within(end) else {
                         let walk = self.walk.as_mut()?;
                         (walk.at, walk.step) = (end, Step::Box);
                         continue;
                     };
-                    let mut sample = self.slice(s)?;
+                    let mut sample = self.slice(wanted)?;
                     self.cursor.advance(&self.tables.stbl);
-                    if self.tables.tracks.get(s.track()).is_some_and(Track::is_text) {
-                        let next = self.cursor.front(s.track());
-                        sample.span = next.map(|(_, next)| next.pts().saturating_sub(s.pts()));
+                    if self.tables.tracks.get(wanted.track()).is_some_and(Track::is_text) {
+                        let next = self.cursor.front(wanted.track());
+                        sample.span = next.map(|(_, next)| next.pts().saturating_sub(wanted.pts()));
                     }
                     return Some(sample);
                 }
@@ -2156,21 +2157,21 @@ impl Mp4Reader {
         let (mut first, mut best, mut past) =
             ([SHUT; MAX_TRACKS], [SHUT; MAX_TRACKS], [false; MAX_TRACKS]);
         let shift = i128::from(walk.shift);
-        while let Some((_, s)) = cursor.peek().filter(|(_, s)| s.offset() < end) {
+        while let Some((_, sample)) = cursor.peek().filter(|(_, sample)| sample.offset() < end) {
             cursor.advance(&tables.stbl);
-            let (track, offset) = (s.track(), s.offset());
+            let (track, offset) = (sample.track(), sample.offset());
             let (Some(gate), Some(rule)) = (walk.gates.get(track), tables.rules.get(track)) else {
                 continue;
             };
-            if offset.saturating_add(u64::from(s.size())) > end {
+            if offset.saturating_add(u64::from(sample.size())) > end {
                 continue;
             }
-            let lands = s.sync() || rule.kind != TrackKind::Video;
+            let lands = sample.sync() || rule.kind != TrackKind::Video;
             match *gate {
                 Gate::NextSync if lands => first[track] = first[track].min(offset),
                 Gate::Past { byte } if offset >= byte => first[track] = first[track].min(offset),
                 Gate::From { bound_ns } => {
-                    let early = rule.stamp(s.pts(), shift) <= bound_ns;
+                    let early = rule.stamp(sample.pts(), shift) <= bound_ns;
                     past[track] |= !early;
                     if lands {
                         first[track] = first[track].min(offset);
@@ -2200,10 +2201,10 @@ impl Mp4Reader {
     /// left at it.
     fn wanted_within(&mut self, end: u64) -> Option<Sample> {
         let Self { tables, cursor, gates, .. } = self;
-        while let Some((_, s)) = cursor.peek().filter(|(_, s)| s.offset() < end) {
-            let inside = s.offset().saturating_add(u64::from(s.size())) <= end;
-            if inside && s.offset() >= gates[s.track()] {
-                return Some(s);
+        while let Some((_, sample)) = cursor.peek().filter(|(_, sample)| sample.offset() < end) {
+            let inside = sample.offset().saturating_add(u64::from(sample.size())) <= end;
+            if inside && sample.offset() >= gates[sample.track()] {
+                return Some(sample);
             }
             cursor.advance(&tables.stbl);
         }
@@ -2660,7 +2661,9 @@ impl Walk {
     fn resume(&self, cursor: &Cursor) -> u64 {
         match self.step {
             Step::Mdat { end } => self.run.get(self.next).map_or(end, |s| s.offset()),
-            Step::Tables { end } => cursor.peek().map_or(end, |(_, s)| s.offset().min(end)),
+            Step::Tables { end } => {
+                cursor.peek().map_or(end, |(_, sample)| sample.offset().min(end))
+            }
             Step::Gather { start, .. } => start,
             Step::Box | Step::Lost => self.at,
         }

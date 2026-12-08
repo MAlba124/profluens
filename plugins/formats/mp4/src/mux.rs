@@ -35,13 +35,18 @@ pub const MAX_TRACKS: usize = 8;
 pub const CHUNK_NS: u64 = 500_000_000;
 pub const CHUNK_BYTES: usize = 1 << 20;
 /// Bounds of the wait on an empty pad, shared with `mkvmuxn`.
-pub use pf_mkv::mux_multi::{HELD_BUFS, HELD_BYTES, LEAD_NS};
+pub use pf_mkv::mux_multi::{HELD_BYTES, LEAD_NS};
+/// Bounds of the wait on an empty pad, shared with `mkvmuxn`. Outside semver, for the tests.
+#[doc(hidden)]
+pub use pf_mkv::mux_multi::HELD_BUFS;
 use pf_mkv::mux_multi::{PRECONFIG_MAX_BUFS, PRECONFIG_MAX_BYTES};
 pub const FRAG_NS: u64 = 2_000_000_000;
 pub const FRAG_AUDIO_NS: u64 = 1_000_000_000;
 
 /// Free slots of a pool of `cap` at or below which the mux writes what it holds, a quarter and
 /// at least one. What it holds keeps its slots, so a pool smaller than a chunk would send no more.
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub const fn short_free(cap: u64) -> u64 {
     if cap / 4 > 1 { cap / 4 } else { 1 }
 }

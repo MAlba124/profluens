@@ -9,15 +9,17 @@ use profluens_core::fetch::{Fetch, Need, Step};
 use crate::boxes::{self, BoxError, Cursor, boxtype, read_full_box_head};
 use crate::reader::{MAX_TRACKS, Mp4Error, Sample, Tally, Track, ticks_to_ns};
 
-pub const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
+pub(crate) const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
 
-pub const MAX_FRAGMENT_HEAD: u64 = 16 << 20;
+pub(crate) const MAX_FRAGMENT_HEAD: u64 = 16 << 20;
 
 const EMPTY_ROWS: u32 = 4096;
 
 /// `sample_is_non_sync_sample` (8.8.3.1).
 const NON_SYNC: u32 = 0x0001_0000;
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trex {
     pub track_id: u32,
@@ -26,6 +28,8 @@ pub struct Trex {
     pub flags: u32,
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn parse_trex(body: &[u8]) -> Result<Trex, BoxError> {
     let mut r = Cursor::new(body);
     read_full_box_head(&mut r)?;
@@ -37,6 +41,8 @@ pub fn parse_trex(body: &[u8]) -> Result<Trex, BoxError> {
     Ok(Trex { track_id, duration, size, flags })
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn parse_mehd(body: &[u8]) -> Result<u64, BoxError> {
     let mut r = Cursor::new(body);
     match read_full_box_head(&mut r)?.version {
@@ -46,6 +52,8 @@ pub fn parse_mehd(body: &[u8]) -> Result<u64, BoxError> {
     }
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tfhd {
     pub track_id: u32,
@@ -57,6 +65,8 @@ pub struct Tfhd {
     pub base_is_moof: bool,
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn parse_tfhd(body: &[u8]) -> Result<Tfhd, BoxError> {
     let mut r = Cursor::new(body);
     let flags = read_full_box_head(&mut r)?.flags;
@@ -85,6 +95,8 @@ pub fn parse_tfhd(body: &[u8]) -> Result<Tfhd, BoxError> {
     Ok(out)
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn parse_tfdt(body: &[u8]) -> Result<u64, BoxError> {
     let mut r = Cursor::new(body);
     match read_full_box_head(&mut r)?.version {
@@ -94,6 +106,8 @@ pub fn parse_tfdt(body: &[u8]) -> Result<u64, BoxError> {
     }
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub struct Trun<'a> {
     rows: Cursor<'a>,
     flags: u32,
@@ -102,6 +116,8 @@ pub struct Trun<'a> {
     pub first_flags: Option<u32>,
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrunRow {
     pub duration: Option<u32>,
@@ -110,6 +126,8 @@ pub struct TrunRow {
     pub offset: i64,
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn parse_trun(body: &[u8]) -> Result<Trun<'_>, BoxError> {
     let mut r = Cursor::new(body);
     let head = read_full_box_head(&mut r)?;
@@ -146,6 +164,8 @@ impl Trun<'_> {
     }
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sidx {
     /// The track_ID of the stream the index times.
@@ -156,6 +176,8 @@ pub struct Sidx {
     pub refs: Vec<SidxRef>,
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SidxRef {
     pub index: bool,
@@ -164,6 +186,8 @@ pub struct SidxRef {
     pub starts_with_sap: bool,
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 // Cold path, once per index.
 #[allow(clippy::disallowed_methods)]
 pub fn parse_sidx(body: &[u8]) -> Result<Sidx, BoxError> {
@@ -203,6 +227,8 @@ pub struct FragmentRef {
 }
 
 /// The fragments a `sidx` anchored at `anchor` indexes, stamped as `track`'s samples are.
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn sidx_fragments(sidx: &Sidx, anchor: u64, track: Option<&Track>, out: &mut Vec<FragmentRef>) {
     let (mut time, mut offset) = (sidx.earliest, anchor.saturating_add(sidx.first_offset));
     for r in &sidx.refs {
@@ -216,7 +242,7 @@ pub fn sidx_fragments(sidx: &Sidx, anchor: u64, track: Option<&Track>, out: &mut
 
 /// `ticks` of a `sidx` in ns, on the timeline of `track` where it is the stream the index times
 /// in its own timescale, its edit's media time taken off as a fragment's samples have it.
-pub fn sidx_ns(sidx: &Sidx, track: Option<&Track>, ticks: u64) -> u64 {
+pub(crate) fn sidx_ns(sidx: &Sidx, track: Option<&Track>, ticks: u64) -> u64 {
     let t = ticks.min(i64::MAX as u64) as i64;
     let named = |tr: &&Track| tr.track_id == sidx.reference_id && tr.timescale == sidx.timescale;
     match track.filter(named) {
@@ -226,16 +252,18 @@ pub fn sidx_ns(sidx: &Sidx, track: Option<&Track>, ticks: u64) -> u64 {
 }
 
 /// The byte past what a `sidx` anchored at `anchor` indexes.
-pub fn sidx_past(sidx: &Sidx, anchor: u64) -> u64 {
+pub(crate) fn sidx_past(sidx: &Sidx, anchor: u64) -> u64 {
     let span = sidx.refs.iter().fold(0u64, |n, r| n.saturating_add(u64::from(r.size)));
     anchor.saturating_add(sidx.first_offset).saturating_add(span)
 }
 
 /// The end of a `sidx`'s last reference in its ticks.
-pub fn sidx_end(sidx: &Sidx) -> u64 {
+pub(crate) fn sidx_end(sidx: &Sidx) -> u64 {
     sidx.refs.iter().fold(sidx.earliest, |t, r| t.saturating_add(u64::from(r.duration)))
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 // Cold path, once per index.
 #[allow(clippy::disallowed_methods)]
 pub fn parse_tfra(body: &[u8]) -> Result<(u32, Vec<(u64, u64)>), BoxError> {
@@ -269,17 +297,23 @@ pub fn mfra_size(tail: &[u8]) -> Option<u64> {
     Some(u64::from(u32::from_be_bytes([mfro[12], mfro[13], mfro[14], mfro[15]])))
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub struct Movie<'a> {
     pub tracks: &'a [Track],
     pub trex: &'a [Trex],
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct Place {
     pub moof: u64,
     pub mdat: (u64, u64),
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn expand(
     moof: &[u8],
     movie: &Movie<'_>,
@@ -604,7 +638,7 @@ const MAX_MFRA: u64 = 16 << 20;
 const MOOF_FIRST: u64 = 64 << 10;
 /// The most reads the `sidx` chain is followed for, one a fragment, about an hour of 4 s
 /// fragments. A walk stopped there scales the length it reached by bytes.
-pub const MAX_SIDX_READS: u32 = 1024;
+pub(crate) const MAX_SIDX_READS: u32 = 1024;
 /// A read at a fragment, its `sidx` atoms and the head of its `moof`.
 const SIDX_READ: u64 = 4 << 10;
 /// The largest `sidx` read whole.

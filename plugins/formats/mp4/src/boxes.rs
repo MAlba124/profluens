@@ -6,7 +6,7 @@
 
 pub type FourCc = [u8; 4];
 
-pub const fn fourcc(s: &[u8; 4]) -> FourCc {
+pub(crate) const fn fourcc(s: &[u8; 4]) -> FourCc {
     [s[0], s[1], s[2], s[3]]
 }
 
@@ -198,7 +198,7 @@ pub struct Tkhd {
 
 /// The quarter turn clockwise of a matrix's `a b c d`, 16.16 (8.3.2), a point (p, q) shown
 /// at (a p + c q, b p + d q). 0 for the identity and for any matrix that is no pure turn.
-pub fn rotation_of(a: i32, b: i32, c: i32, d: i32) -> u16 {
+pub(crate) fn rotation_of(a: i32, b: i32, c: i32, d: i32) -> u16 {
     match (a.signum(), b.signum(), c.signum(), d.signum()) {
         (0, 1, -1, 0) => 90,
         (-1, 0, 0, -1) => 180,
@@ -241,7 +241,7 @@ pub fn parse_tkhd(body: &[u8]) -> Result<Tkhd, BoxError> {
     Ok(Tkhd { track_id, width, height, enabled: head.flags & 1 != 0, alternate_group, rotation })
 }
 
-pub fn parse_kind(body: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn parse_kind(body: &[u8]) -> Option<(&[u8], &[u8])> {
     let rest = body.get(4..)?;
     let end = rest.iter().position(|b| *b == 0)?;
     let (scheme, rest) = (&rest[..end], &rest[end + 1..]);
@@ -249,7 +249,7 @@ pub fn parse_kind(body: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((scheme, value))
 }
 
-pub fn parse_elng(body: &[u8]) -> Option<&str> {
+pub(crate) fn parse_elng(body: &[u8]) -> Option<&str> {
     let tag = body.get(4..)?.split(|b| *b == 0).next()?;
     std::str::from_utf8(tag).ok().filter(|t| !t.is_empty())
 }
@@ -268,7 +268,7 @@ fn mdhd_language(packed: u16) -> [u8; 3] {
     if code.iter().all(u8::is_ascii_lowercase) { code } else { *b"und" }
 }
 
-pub fn parse_hdlr_name(body: &[u8]) -> &str {
+pub(crate) fn parse_hdlr_name(body: &[u8]) -> &str {
     let name = body.get(24..).unwrap_or(&[]);
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
     std::str::from_utf8(&name[..end]).unwrap_or("")

@@ -353,6 +353,8 @@ fn pre_roll_ns(family: &str, sample_rate: u32, timescale: u32) -> u64 {
     profluens_audio::lead_of(family, u64::from(rate), 0, None).pre_roll
 }
 
+/// Outside semver, for the examples and tests.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemuxPool {
     pub bytes: u64,
@@ -473,7 +475,7 @@ fn false_key(false_keys: &[SampleId], id: SampleId) -> bool {
 
 /// What [`Mp4Reader::drop_false_keys`] did to the index it was given.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IndexDrop {
+pub(crate) enum IndexDrop {
     /// Nothing it holds changed.
     Same,
     /// Its entries changed in place.
@@ -695,6 +697,8 @@ impl Tables {
             + frag
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     // Cold path, once per open.
     #[allow(clippy::disallowed_methods)]
     pub fn demand(&self, track: usize, window: u32) -> Demand {
@@ -714,7 +718,9 @@ impl Tables {
     }
 
     /// A passthrough remuxer's demuxer pool for `tracks`, sized for the muxer's open Cluster
-    /// and the range reads in flight, with a quarter extra for class rounding.
+    /// and the range reads in flight, with a quarter extra for class rounding. Outside semver,
+    /// for the examples and tests.
+    #[doc(hidden)]
     pub fn remux_pool(&self, tracks: &[usize]) -> RemuxPool {
         let demand = tracks.iter().fold(Demand::unknown(), |d, &i| d.and(self.demand(i, 1)));
         let largest = demand.largest.max(1);
@@ -723,6 +729,8 @@ impl Tables {
         RemuxPool { bytes, largest, held }
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn most_within(&self, track: usize, bytes: u64) -> u32 {
         let mut of = self.sizes_of(track);
         let mut behind = self.sizes_of(track);
@@ -1318,6 +1326,8 @@ enum Land {
 }
 
 /// What the demuxer does with a sample whose NAL types were read, see [`Mp4Reader::keyed`].
+/// Outside semver, for the tests.
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Keyed {
     /// Put out, a random access point or not.
@@ -1431,8 +1441,9 @@ impl Mp4Reader {
     }
 
     /// Paces the walk of the tables by [`PACE_NS`], for a source that reads ranges in any
-    /// order. A pushed file comes in the order it is stored and is walked so. Public for the
-    /// tests, the demuxer paces its own reader.
+    /// order. A pushed file comes in the order it is stored and is walked so. Outside
+    /// semver, for the tests, the demuxer paces its own reader.
+    #[doc(hidden)]
     pub fn pace(&mut self, on: bool) {
         if self.paced != on && self.walk.is_none() {
             self.paced = on;
@@ -1454,10 +1465,12 @@ impl Mp4Reader {
     }
 
     /// Whether `track` is selected, every track is until deselected.
-    pub fn is_on(&self, track: usize) -> bool {
+    pub(crate) fn is_on(&self, track: usize) -> bool {
         self.off.get(track).is_some_and(|off| !off)
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn select(&mut self, track: usize, on: bool) {
         let Some(off) = self.off.get_mut(track) else {
             return;
@@ -1487,15 +1500,17 @@ impl Mp4Reader {
     }
 
     /// Whether a track waits to read its first sample out for a random access point.
-    pub fn is_landing(&self) -> bool {
+    pub(crate) fn is_landing(&self) -> bool {
         self.landing.iter().any(|land| *land != Land::Off)
     }
 
     /// No track waits for a random access point, nothing is left to read for one.
-    pub fn landed(&mut self) {
+    pub(crate) fn landed(&mut self) {
         self.landing = [Land::Off; MAX_TRACKS];
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn rejoin(&mut self, track: usize, to_byte: u64, point: u64) {
         if track >= MAX_TRACKS {
             return;
@@ -1548,7 +1563,7 @@ impl Mp4Reader {
     /// Caption track `track`, rejoined, reads from its sample up at `point` where that lies
     /// before its gate. Each sample is asked alone, so only a pulled source may go back for it.
     /// The other tracks keep their gates and put nothing out twice.
-    pub fn rejoin_up(&mut self, track: usize, point: u64) {
+    pub(crate) fn rejoin_up(&mut self, track: usize, point: u64) {
         if self.walk.is_some() || track >= MAX_TRACKS || self.off[track] {
             return;
         }
@@ -1608,6 +1623,8 @@ impl Mp4Reader {
 
     /// The next buffer starts a media segment. A walk not at a box boundary, or told to
     /// `reset`, drops what it holds. `media_ns` is the media time that lands on `stream_ns`.
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn mark(&mut self, reset: bool, stream_ns: Option<u64>, media_ns: Option<u64>) {
         let end = self.stream_base + self.buffered;
         let Some(walk) = self.walk.as_mut() else {
@@ -1637,18 +1654,26 @@ impl Mp4Reader {
         }
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn shift_ns(&self) -> i64 {
         self.walk.as_ref().map_or(0, |walk| walk.shift)
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn init_epoch(&self) -> u32 {
         self.walk.as_ref().map_or(0, |walk| walk.epoch)
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn take_error(&mut self) -> Option<Mp4Error> {
         self.walk.as_mut().and_then(|walk| walk.error.take())
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn is_lost(&self) -> bool {
         self.walk.as_ref().is_some_and(|walk| walk.step == Step::Lost && !walk.marked)
     }
@@ -1710,7 +1735,7 @@ impl Mp4Reader {
         cursor.peek()
     }
 
-    pub fn span_at(&self, id: SampleId) -> Option<i64> {
+    pub(crate) fn span_at(&self, id: SampleId) -> Option<i64> {
         self.tables.span(id)
     }
 
@@ -1723,7 +1748,8 @@ impl Mp4Reader {
     /// NAL types of its `data` for H.264 and H.265. A sync sample that is no random access point
     /// leaves the index [`Self::seek_index`] gives. The first a restart lands on steps its
     /// track back to the sync sample before it where the bytes before can be read again,
-    /// `back`, else the track waits for the next sync sample.
+    /// `back`, else the track waits for the next sync sample. Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn keyed(
         &mut self,
         track: usize,
@@ -1789,7 +1815,7 @@ impl Mp4Reader {
 
     /// Takes the false keys found since last asked out of `index`, the [`Self::seek_index`]
     /// built last, each at the cost of the entries it changes.
-    pub fn drop_false_keys(&mut self, index: &mut Index) -> IndexDrop {
+    pub(crate) fn drop_false_keys(&mut self, index: &mut Index) -> IndexDrop {
         let Self { tables, false_keys, found, priors, built, .. } = self;
         let lead = tables.lead();
         let mut changed = false;
@@ -1811,7 +1837,7 @@ impl Mp4Reader {
 
     /// The seek index of the tables without the false keys found so far, naming the captions
     /// of the text tracks where `captions`. The false keys found are in it.
-    pub fn seek_index(&mut self, on: &dyn Fn(usize) -> bool, captions: bool) -> Index {
+    pub(crate) fn seek_index(&mut self, on: &dyn Fn(usize) -> bool, captions: bool) -> Index {
         let (index, keys) = self.tables.index_without(on, &self.false_keys, captions);
         self.found.clear();
         let entries = index.entries.len() as u64;
@@ -1819,6 +1845,8 @@ impl Mp4Reader {
         index
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn next_wanted(&mut self) -> Option<(SampleId, Sample)> {
         if self.walk.is_some() {
             return None;
@@ -1837,7 +1865,7 @@ impl Mp4Reader {
     }
 
     /// The walk back at sample `id`, when it is past it.
-    pub fn rewind_to(&mut self, id: SampleId) {
+    pub(crate) fn rewind_to(&mut self, id: SampleId) {
         self.rewind(std::iter::once(id));
     }
 

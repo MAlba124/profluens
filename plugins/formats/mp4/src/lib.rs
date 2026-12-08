@@ -3,6 +3,8 @@
 
 #![deny(unsafe_code)]
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub mod boxes;
 pub mod chapters;
 pub mod cmaf;
@@ -20,14 +22,17 @@ pub mod reader;
 mod stbl;
 pub mod writer;
 
+pub use boxes::{BoxError, FourCc};
 pub use codec::{SampleEntry, family_for};
 pub use element::{EMITS, Mp4Demux};
 pub use ilst::{MoovExtent, Mp4Props, locate_moov, parse_moov_tags, props_from_moov};
 pub use mux::{Mode, Mp4Mux};
 pub use reader::{
-    Keyed, Limits, Mp4Error, Mp4Reader, RemuxPool, ResolvedSample, Restart, Sample, SampleId,
-    SamplePayload, Samples, Tables, Track, TrackKind,
+    Limits, Mp4Error, Mp4Reader, ResolvedSample, Restart, Sample, SampleId, SamplePayload,
+    Samples, Tables, Track, TrackKind,
 };
+#[doc(hidden)]
+pub use reader::Keyed;
 
 pub use pf_mkv::Reframer;
 pub use pf_nal::record::{ReframeError, nal_head_from_config};

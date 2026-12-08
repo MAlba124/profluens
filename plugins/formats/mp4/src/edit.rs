@@ -7,7 +7,7 @@ use crate::boxes::ElstEntry;
 use crate::reader::{Sample, TrackKind};
 
 /// The most edits of one track the reader follows. A real list has a handful.
-pub const MAX_EDITS: usize = 1024;
+pub(crate) const MAX_EDITS: usize = 1024;
 
 /// The 16.16 `media_rate` of an edit at the normal rate.
 const RATE_ONE: i32 = 0x1_0000;
@@ -38,7 +38,7 @@ impl std::fmt::Display for EditRefusal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Edit {
+pub(crate) struct Edit {
     pub start: i64,
     pub media: i64,
     pub len: i64,
@@ -55,7 +55,7 @@ impl Edit {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EditList {
+pub(crate) struct EditList {
     pub edits: Vec<Edit>,
     pub refused: Option<EditRefusal>,
     /// The movie ticks the list spans, 0 where it states no length, as empty edits alone or an
@@ -81,7 +81,7 @@ fn to_media(ticks: u64, media: u32, movie: u32) -> i64 {
 
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
-pub fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<EditList> {
+pub(crate) fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<EditList> {
     if entries.is_empty() {
         return None;
     }
@@ -158,7 +158,8 @@ pub(crate) fn hidden_stamp(edits: &[Edit], m: i64) -> i64 {
 
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
-pub fn apply(samples: &mut [Sample], kind: TrackKind, list: &EditList) -> Option<usize> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply(samples: &mut [Sample], kind: TrackKind, list: &EditList) -> Option<usize> {
     apply_lead(samples, kind, true, list)
 }
 

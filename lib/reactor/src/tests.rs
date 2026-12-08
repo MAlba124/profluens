@@ -1264,6 +1264,42 @@ fn timed_out_path_worker_still_closes_unrelated_handles() {
     let _ = std::fs::remove_file(&fixture);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reactor_of_files_on_epoll_parks_for_duration_max_until_its_pool_op_lands() {
+    use std::sync::Arc;
+
+    let fixture = test_dir().join(format!("pf-reactor-park-max-{}.bin", std::process::id()));
+    std::fs::write(&fixture, b"max").expect("write fixture");
+    let bytes = fixture.as_os_str().as_encoded_bytes();
+    let name = Name { off: 0, len: bytes.len() as u32 };
+
+    let mut reactor = OsReactor::files(Want::Epoll, 32).expect("epoll");
+    let gate = Arc::new(crate::file_pool::TestGate::new());
+    reactor.file_pool.set_test_path_gate(Some(Arc::clone(&gate)));
+    let mut subs = vec![Submission {
+        op: OpId(1),
+        element: ElementId(1),
+        kind: Op::Open { path: name, mode: OpenMode::Read },
+        buf: None,
+        user: 1,
+    }];
+    reactor.submit(&mut subs, bytes);
+    assert!(gate.wait_until_blocked(1, Duration::from_secs(2)));
+    let opener = {
+        let gate = Arc::clone(&gate);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            gate.release();
+        })
+    };
+    assert!(reactor.park(Duration::MAX), "the landed open ends the park");
+    opener.join().expect("the opener");
+    let mut seen = Vec::new();
+    assert!(matches!(wait(&mut reactor, &mut seen, 1).result, IoResult::File { len: 3, .. }));
+    let _ = std::fs::remove_file(&fixture);
+}
+
 #[test]
 fn android_dns_validator_rejects_nxdomain_and_nodata() {
     let mut packet = [0u8; 32];

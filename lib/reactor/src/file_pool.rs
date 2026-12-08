@@ -260,7 +260,12 @@ impl TestGate {
 
     pub(crate) fn wait_until_blocked(&self, want: usize, limit: Duration) -> bool {
         let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        let deadline = Instant::now() + limit;
+        let Some(deadline) = Instant::now().checked_add(limit) else {
+            while guard.0 < want {
+                guard = self.cv.wait(guard).unwrap_or_else(|err| err.into_inner());
+            }
+            return true;
+        };
         while guard.0 < want {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -444,7 +449,12 @@ impl FilePool {
         if timeout.is_zero() {
             return false;
         }
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            while state.completed.is_empty() {
+                state = self.shared.done_cv.wait(state).unwrap_or_else(|err| err.into_inner());
+            }
+            return true;
+        };
         while state.completed.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

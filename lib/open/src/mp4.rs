@@ -116,7 +116,7 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
         out.rate = e.sample_rate;
         out.depth = match kind {
             TrackKind::Video => match family {
-                "h265/annexb" | "av1" => pf_mkv::config_depth(family, &e.config_record),
+                "h265/annexb" | "av1" => pf_nal::config::config_depth(family, &e.config_record),
                 _ => 0,
             },
             _ => e.bit_depth.min(255) as u8,

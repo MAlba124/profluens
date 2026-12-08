@@ -1,5 +1,5 @@
 use pf_nal::bits::{BitReader, de_emulate};
-use profluens_video::h264parse::{
+use pf_nal::h264parse::{
     self as hp, MmcoOp, Nal, PocState, RefListMod, SliceHeader, SliceType, Sps,
 };
 

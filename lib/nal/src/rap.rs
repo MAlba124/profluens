@@ -1,4 +1,5 @@
 use crate::annexb;
+use crate::h265parse::is_irap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NalSyntax {
@@ -83,11 +84,6 @@ fn classify<'a>(syntax: NalSyntax, nals: impl Iterator<Item = &'a [u8]>) -> Opti
         }
     }
     None
-}
-
-/// BLA, IDR and CRA pictures and the reserved IRAP types 22 and 23 (H.265 Table 7-1).
-fn is_irap(nal_type: u8) -> bool {
-    (16..=23).contains(&nal_type)
 }
 
 /// Whether an H.264 SEI holds a recovery point message (D.1.8), as ffmpeg keys on one.

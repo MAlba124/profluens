@@ -1,5 +1,5 @@
 use pf_nal::bits::{BitReader, de_emulate};
-use profluens_video::h265parse::{self as hp, Nal, SliceHeader, Sps};
+use pf_nal::h265parse::{self as hp, Nal, SliceHeader, Sps};
 
 use crate::{DpbError, Event, Events, Fate, Slot};
 

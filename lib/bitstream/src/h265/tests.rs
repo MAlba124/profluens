@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use pf_nal::fixed::FixedList;
-use profluens_video::h265parse::{self as hp, Nal, SliceHeader, SliceType};
+use pf_nal::h265parse::{self as hp, Nal, SliceHeader, SliceType};
 
 use super::*;
 use crate::Event::{Output, Release};

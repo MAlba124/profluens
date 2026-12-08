@@ -155,7 +155,7 @@ fn track(t: &Track, d: &mut Desc) {
         out.rate = asc.out_rate;
     }
     out.depth = match kind {
-        TrackKind::Video => pf_mkv::config_depth(family, &t.codec_private),
+        TrackKind::Video => pf_nal::config::config_depth(family, &t.codec_private),
         _ => t.bit_depth.min(255) as u8,
     };
     (out.width, out.height) = (t.pixel_width, t.pixel_height);

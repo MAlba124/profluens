@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 
 use pf_nal::bits::{BitReader, de_emulate};
-use profluens_video::h264parse::{self, Nal, PocState, Pps, Sps};
+use pf_nal::h264parse::{self, Nal, PocState, Pps, Sps};
 
 /// How a stream's presentation order follows from its units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

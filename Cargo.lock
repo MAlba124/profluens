@@ -208,7 +208,6 @@ dependencies = [
  "profluens-core",
  "profluens-elements",
  "profluens-registry",
- "profluens-video",
 ]
 
 [[package]]
@@ -227,7 +226,6 @@ name = "pf-bitstream"
 version = "0.1.0"
 dependencies = [
  "pf-nal",
- "profluens-video",
 ]
 
 [[package]]
@@ -264,6 +262,7 @@ dependencies = [
  "pf-memory",
  "pf-mp3",
  "pf-mp4",
+ "pf-nal",
  "pf-ogg",
  "profluens-audio",
  "profluens-core",

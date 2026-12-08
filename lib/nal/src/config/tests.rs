@@ -536,3 +536,21 @@ fn walk_throughput() {
         );
     }
 }
+
+#[test]
+fn depth_from_the_codec_configs() {
+    let mut hvcc =
+        vec![1u8, 2, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0x99, 0xf0, 0, 0xfc, 0xfd, 0xfa, 0xfa, 0];
+    assert_eq!(config_depth("h265/annexb", &hvcc), 10);
+    hvcc[17] = 0xf8;
+    assert_eq!(config_depth("h265/annexb", &hvcc), 8);
+    assert_eq!(config_depth("h265/annexb", &[1, 2]), 8, "a short config is 8 bit");
+    assert_eq!(config_depth("av1", &[0x81, 0x00, 0x4c, 0x00]), 10);
+    assert_eq!(config_depth("av1", &[0x81, 0x00, 0x6c, 0x00]), 12);
+    assert_eq!(config_depth("av1", &[0x81, 0x00, 0x0c, 0x00]), 8);
+    assert_eq!(config_depth("vp9", &[1, 1, 2, 2, 1, 31, 3, 1, 10, 4, 1, 1]), 10);
+    assert_eq!(config_depth("vp9", &[1, 1, 0]), 8);
+    assert_eq!(config_depth("vp9", &[3, 0]), 8, "an empty value");
+    assert_eq!(config_depth("h264/annexb", &[1, 100, 0, 31]), 8);
+    assert_eq!(config_depth("vp8", &[]), 8);
+}

@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use pf_nal::bits::{BitWriter, push_ebsp};
-use profluens_video::{h264parse, h265parse};
+use pf_nal::{h264parse, h265parse};
 
 fn nal_of(header: &[u8], w: &BitWriter) -> Vec<u8> {
     let mut nal = header.to_vec();
@@ -150,7 +150,7 @@ fn whole_sets_read_as_written() {
     let hevc = h265parse::parse_sps(&hevc_main_1080p()).expect("hevc");
     assert_eq!((hevc.width(), hevc.height(), hevc.chroma_format_idc), (1920, 1080, 1));
     assert_eq!(hevc.sar, (1, 1));
-    assert_eq!(hevc.colour.matrix, Some(profluens_video::color::Matrix::Bt709));
+    assert_eq!(hevc.colour.matrix, Some(pf_hdr::color::Matrix::Bt709));
 }
 
 #[test]

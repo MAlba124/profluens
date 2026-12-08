@@ -11,8 +11,6 @@ pub mod format;
 pub mod frame;
 pub mod geometry;
 pub mod gpuframe;
-pub mod h264parse;
-pub mod h265parse;
 pub mod keys;
 mod moved;
 pub mod parse;

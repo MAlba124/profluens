@@ -4,9 +4,10 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use pf_mkv::codec::{config_depth, pcm_sample, track_family};
+use pf_mkv::codec::{pcm_sample, track_family};
 use pf_mkv::ebml::id;
 use pf_mkv::{MatroskaReader, Parsed};
+use pf_nal::config::config_depth;
 
 fn ffmpeg(name: &str, args: &[&str]) -> Option<Vec<u8>> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mkv_describe");

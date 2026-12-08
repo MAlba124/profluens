@@ -888,6 +888,32 @@ fn a_tiny_table_declaring_max_samples_commits_only_what_the_file_holds() {
     ));
 }
 
+/// A fragmented movie's `moov` of 2^18 one octet samples in 76 octets of tables. A reader over
+/// its shared tables costs what its tracks do, it holds none of the samples.
+#[test]
+fn a_reader_over_a_fragmented_moov_holds_none_of_its_samples() {
+    let n = 1u32 << 18;
+    let tables = [
+        full(b"stts", 0, &be32(&[1, n, 1])),
+        full(b"stsz", 0, &be32(&[1, n])),
+        full(b"stsc", 0, &be32(&[1, 1, n, 1])),
+        full(b"stco", 0, &be32(&[1, 0])),
+    ]
+    .concat();
+    let moov = one_track_movie(&tables);
+    let mvex = boxed(b"mvex", &full(b"trex", 0, &be32(&[1, 1, 0, 0, 0])));
+    let head = boxed(b"moov", &[&moov[8..], &mvex[..]].concat());
+    let reader = Mp4Reader::new(&head).expect("resolves");
+    assert!(reader.is_fragmented());
+    assert_eq!(reader.samples().len(), n as usize);
+    let tables = reader.tables();
+    let mark = heap_mark();
+    let again = Mp4Reader::shared(tables);
+    let grew = heap_growth(mark);
+    assert!(grew < 4096, "{grew} heap octets for a reader over shared tables");
+    drop((reader, again));
+}
+
 /// Several samples naming the same bytes made output unbounded in the input.
 #[test]
 fn samples_pointing_at_the_same_bytes_are_refused() {

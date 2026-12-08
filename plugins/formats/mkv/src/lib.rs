@@ -44,7 +44,6 @@ pub use extras::{
     Attachment, Chapter, ChapterTagTitle, ChapterTitle, Chapters, Edition, Extras, MkvExtras,
     chapter_tag_titles, parse_attachments, parse_chapters,
 };
-pub use index::CAPTION_REACH;
 pub use inflate::InflateError;
 pub use mux_multi::MkvMuxN;
 pub use parsed::Parsed;

@@ -11,7 +11,7 @@ use crate::reader::Track;
 use crate::restate::Head;
 
 /// The announce family of each CodecID (RFC 9559 section 12), matching the decoders' sink offers.
-pub static CODEC_IDS: [(&str, &str); 35] = [
+pub(crate) static CODEC_IDS: [(&str, &str); 35] = [
     ("A_FLAC", "flac"),
     ("A_AAC", "aac"),
     ("A_AC3", "ac3"),
@@ -50,12 +50,12 @@ pub static CODEC_IDS: [(&str, &str); 35] = [
     ("S_DVBSUB", "subtitle/dvb"),
 ];
 
-/// The announce family for a track's CodecID, `bytes` for anything [`CODEC_IDS`] leaves out.
+/// The announce family for a track's CodecID, `bytes` for one the CodecID table leaves out.
 pub fn family_for(codec_id: &str) -> &'static str {
     CODEC_IDS.iter().find(|e| e.0 == codec_id).map_or("bytes", |e| e.1)
 }
 
-/// Every family a track can be announced as, from [`CODEC_IDS`], the VFW fourccs and the refusals.
+/// Every family a track can be announced as, from the CodecIDs, the VFW fourccs and the refusals.
 pub static EMITS: &[&str] = &[
     "flac",
     "aac",
@@ -183,7 +183,7 @@ pub fn stored_family(family: &str) -> Option<&'static str> {
 }
 
 /// The family of a VFW track from the BITMAPINFOHEADER `biCompression` fourcc at offset 16.
-pub fn vfw_family(bitmapinfoheader: &[u8]) -> &'static str {
+pub(crate) fn vfw_family(bitmapinfoheader: &[u8]) -> &'static str {
     let Some(cc) = bitmapinfoheader.get(16..20) else {
         return "vfw";
     };
@@ -204,7 +204,7 @@ pub fn vfw_family(bitmapinfoheader: &[u8]) -> &'static str {
     }
 }
 
-pub fn vfw_extradata(bitmapinfoheader: &[u8]) -> &[u8] {
+pub(crate) fn vfw_extradata(bitmapinfoheader: &[u8]) -> &[u8] {
     let Some(size) = bitmapinfoheader.get(..4) else {
         return &[];
     };
@@ -228,7 +228,7 @@ pub fn pcm_sample(track: &Track) -> Option<&'static str> {
     }
 }
 
-pub fn pcm_reframer(track: &Track) -> Reframer {
+pub(crate) fn pcm_reframer(track: &Track) -> Reframer {
     match (track.codec_id.as_str(), track.bit_depth) {
         ("A_PCM/INT/BIG", 9..=32) => Reframer::Swap { width: track.bit_depth.div_ceil(8) as u8 },
         ("A_PCM/FLOAT/IEEE", 64) => Reframer::Narrow { big: false },
@@ -384,7 +384,7 @@ pub fn is_video_family(family: &str) -> bool {
 pub use profluens_audio::Lead;
 
 /// The length of an Opus packet in ns, from its TOC byte and frame count (RFC 6716 section 3.1).
-pub fn opus_ns(packet: &[u8]) -> Option<u64> {
+pub(crate) fn opus_ns(packet: &[u8]) -> Option<u64> {
     let toc = *packet.first()?;
     let config = toc >> 3;
     // Table 2 of RFC 6716, frame sizes in 48 kHz samples.
@@ -778,13 +778,13 @@ fn append_nal(out: &mut Vec<u8>, nal: &[u8]) {
 
 /// The BlockAddID of an `S_TEXT/WEBVTT` block's cue settings and identifier, the default one
 /// mkvmerge leaves unwritten.
-pub const WEBVTT_ADD_ID: u64 = 1;
+pub(crate) const WEBVTT_ADD_ID: u64 = 1;
 
 /// A WebVTT cue in WebM's `D_WEBVTT` block form, its identifier, a line feed, its settings, a
 /// line feed, its text, which every `subtitle/vtt` buffer holds. From an `S_TEXT/WEBVTT`
 /// block's text and its BlockAdditional, which holds the settings line then the identifier
 /// line, comments after them left off.
-pub fn webm_vtt(text: &[u8], addition: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn webm_vtt(text: &[u8], addition: &[u8], out: &mut Vec<u8>) {
     let mut lines = addition.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let settings = lines.next().unwrap_or_default();
     let id = lines.next().unwrap_or_default();

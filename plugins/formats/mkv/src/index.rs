@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-pub use profluens_core::pipeline::CAPTION_REACH;
+pub(crate) use profluens_core::pipeline::CAPTION_REACH;
 use profluens_core::pipeline::IndexEntry;
 
 use crate::codec::{family_for, is_audio_family, is_video_family, lead_of};
@@ -20,7 +20,7 @@ pub(crate) type CaptionSpan = (u64, u64, u64, u64);
 /// are over and go back only within `PRE_ROLL_BYTES`. Audio may then start up to a packet after
 /// the picture, the read saved is the whole group before (megabytes, a cold disk seek). An audio
 /// only run keeps every lead.
-pub const SHORT_PRE_ROLL: u64 = 25_000_000;
+pub(crate) const SHORT_PRE_ROLL: u64 = 25_000_000;
 
 /// The most a long pre-roll steps back of the keyframe's Cluster beside linked video, read in
 /// order ahead of the keyframe, 17 ms of a 30 MB/s disk. The step back over it was a whole group
@@ -31,7 +31,7 @@ pub const PRE_ROLL_BYTES: u64 = 512 << 10;
 /// A caption up at a key was read from its block, up to [`CAPTION_REACH`] of the stream before
 /// the picture, 160 MB of a 64 Mbit/s film. Within this the step is a few reads, 8 s of an
 /// 8 Mbit/s film. A caption stored further back shows from its track's next one.
-pub const CAPTION_BYTES: u64 = 8 << 20;
+pub(crate) const CAPTION_BYTES: u64 = 8 << 20;
 
 /// The first video track the Cues name (RFC 9559 section 22.1), else the first audio track.
 pub(crate) fn key_track(cues: &Cues, tracks: &[Track]) -> Option<u64> {

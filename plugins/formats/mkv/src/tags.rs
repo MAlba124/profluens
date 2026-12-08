@@ -212,7 +212,8 @@ pub fn audio_format(tracks: &[u8]) -> Option<(u32, u32)> {
     found
 }
 
-/// Parse a `Tags` element (RFC 9559 section 5.1.8) into `sink`, see [`emits_for_file`].
+/// Parse a `Tags` element (RFC 9559 section 5.1.8) into `sink`. A `Tag` aimed below track level
+/// or at a chapter, edition or attachment is left out.
 /// At album level `TITLE` and `ARTIST` become `ALBUM` and `ALBUMARTIST`, only when some `Tag`
 /// declares a level below 50, since a lone untargeted block defaults to 50 but means the recording.
 /// Nested `SimpleTag`s are flattened, parent first.
@@ -360,7 +361,7 @@ impl Default for Target {
 
 /// A level below [`TARGET_TRACK`] or a chapter, edition or attachment UID fails it.
 /// `TagTrackUID` does not, a scanner wants a track's tags.
-pub fn emits_for_file(level: u64, pinned: bool) -> bool {
+pub(crate) fn emits_for_file(level: u64, pinned: bool) -> bool {
     level >= TARGET_TRACK && !pinned
 }
 
@@ -496,7 +497,7 @@ fn emit_attachment(file: &[u8], cover_pass: bool, sink: &mut impl TagSink) {
 
 /// A cover's file name by the Matroska attachment convention, `cover`, `small_cover`,
 /// `cover_land` and `cover_port`, any extension and case.
-pub fn is_cover_name(name: &str) -> bool {
+pub(crate) fn is_cover_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("");
     let stem = strip_suffix_ascii_ci(stem, "_land")
         .or_else(|| strip_suffix_ascii_ci(stem, "_port"))

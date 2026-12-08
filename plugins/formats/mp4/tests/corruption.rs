@@ -932,6 +932,33 @@ fn samples_pointing_at_the_same_bytes_are_refused() {
     assert!(matches!(overlapping, Err(Mp4Error::Inconsistent(_))));
 }
 
+/// A `trak` whose `track_ID` another took, stated or the index a `trak` without `tkhd` takes,
+/// is left out, so each stream name names one track.
+#[test]
+fn a_track_whose_id_is_taken_is_left_out() {
+    let tables = |at: u32| {
+        [
+            full(b"stts", 0, &be32(&[1, 1, 1])),
+            full(b"stsz", 0, &be32(&[1, 1])),
+            full(b"stsc", 0, &be32(&[1, 1, 1, 1])),
+            full(b"stco", 0, &be32(&[1, at])),
+        ]
+        .concat()
+    };
+    let trak = |id: Option<u32>, at: u32| {
+        let mut tkhd = vec![0u8; 8];
+        tkhd.extend(be32(&[id.unwrap_or(0), 0, 0]));
+        tkhd.extend([0u8; 60]);
+        let mdia = &one_track_movie(&tables(at))[16..];
+        let tkhd = id.map(|_| full(b"tkhd", 0, &tkhd)).unwrap_or_default();
+        boxed(b"trak", &[&tkhd[..], mdia].concat())
+    };
+    let moov = boxed(b"moov", &[trak(Some(2), 0), trak(None, 1), trak(Some(3), 2)].concat());
+    let reader = Mp4Reader::new(&moov).expect("resolves");
+    let ids: Vec<u32> = reader.tracks().iter().map(|t| t.track_id).collect();
+    assert_eq!((ids, reader.tables().skipped_tracks()), (vec![2, 3], 1));
+}
+
 #[test]
 fn more_tracks_than_the_reader_resolves_is_refused() {
     let movie = |tracks: u32| {

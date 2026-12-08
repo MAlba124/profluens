@@ -2365,6 +2365,11 @@ fn resolve_traks(moov_body: &[u8], collect_stats: bool) -> Result<Traks<'_>, Mp4
         let resolved =
             resolve_track(trak_body, tracks.len(), mvex.is_some(), movie_scale, collect_stats);
         let (track, stbl) = match resolved {
+            // the stream name and every lookup by id take the first track of an id
+            Ok(Some((track, _))) if tracks.iter().any(|t: &Track| t.track_id == track.track_id) => {
+                skipped += 1;
+                continue;
+            }
             Ok(Some(resolved)) => resolved,
             Ok(None) => {
                 skipped += 1;

@@ -1,0 +1,218 @@
+#![allow(clippy::disallowed_methods)]
+
+use profluens_video::bits::{BitWriter, push_ebsp};
+use profluens_video::{h264parse, h265parse};
+
+fn nal_of(header: &[u8], w: &BitWriter) -> Vec<u8> {
+    let mut nal = header.to_vec();
+    push_ebsp(w.as_bytes(), &mut nal);
+    nal
+}
+
+/// Main profile 1280x720, frames only, no crop, no VUI.
+fn avc_main_720p() -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.u(77, 8);
+    w.u(0x40, 8);
+    w.u(31, 8);
+    w.ue(0);
+    w.ue(0);
+    w.ue(0);
+    w.ue(2);
+    w.ue(3);
+    w.flag(false);
+    w.ue(79);
+    w.ue(44);
+    w.flag(true);
+    w.flag(true);
+    w.flag(false);
+    w.flag(false);
+    w.rbsp_trailing_bits();
+    nal_of(&[0x67], &w)
+}
+
+/// High profile 1920x1080 4:2:0 8 bit, cropped to 1080.
+fn avc_high_1080p() -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.u(100, 8);
+    w.u(0, 8);
+    w.u(40, 8);
+    w.ue(0);
+    w.ue(1);
+    w.ue(0);
+    w.ue(0);
+    w.flag(false);
+    w.flag(false);
+    w.ue(0);
+    w.ue(0);
+    w.ue(2);
+    w.ue(4);
+    w.flag(false);
+    w.ue(119);
+    w.ue(67);
+    w.flag(true);
+    w.flag(true);
+    w.flag(true);
+    w.ue(0);
+    w.ue(0);
+    w.ue(0);
+    w.ue(4);
+    w.flag(false);
+    w.rbsp_trailing_bits();
+    nal_of(&[0x67], &w)
+}
+
+/// Main profile 1920x1080 with a VUI stating 1:1 and BT.709.
+fn hevc_main_1080p() -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.u(0, 4);
+    w.u(0, 3);
+    w.flag(true);
+    w.u(0, 2);
+    w.flag(false);
+    w.u(1, 5);
+    w.u(0x6000_0000, 32);
+    w.u(0b1001, 4);
+    w.u(0, 32);
+    w.u(0, 12);
+    w.u(93, 8);
+    w.ue(0);
+    w.ue(1);
+    w.ue(1920);
+    w.ue(1080);
+    w.flag(false);
+    w.ue(0);
+    w.ue(0);
+    w.ue(4);
+    w.flag(true);
+    w.ue(4);
+    w.ue(2);
+    w.ue(0);
+    w.ue(0);
+    w.ue(3);
+    w.ue(0);
+    w.ue(3);
+    w.ue(0);
+    w.ue(0);
+    w.flag(false);
+    w.flag(true);
+    w.flag(true);
+    w.flag(false);
+    w.ue(0);
+    w.flag(false);
+    w.flag(true);
+    w.flag(true);
+    w.flag(true);
+    w.flag(true);
+    w.u(1, 8);
+    w.flag(false);
+    w.flag(true);
+    w.u(5, 3);
+    w.flag(false);
+    w.flag(true);
+    w.u(1, 8);
+    w.u(1, 8);
+    w.u(1, 8);
+    w.flag(false);
+    w.u(0, 6);
+    w.flag(false);
+    w.rbsp_trailing_bits();
+    nal_of(&[0x42, 0x01], &w)
+}
+
+fn avc_picture(s: &h264parse::Sps) -> (u32, u32, u32, u32, bool) {
+    (s.width(), s.height(), s.chroma_format_idc, s.bit_depth_luma_minus8, s.frame_mbs_only_flag)
+}
+
+#[test]
+fn whole_sets_read_as_written() {
+    let main = h264parse::parse_sps(&avc_main_720p()).expect("main");
+    assert_eq!((main.width(), main.height(), main.chroma_format_idc), (1280, 720, 1));
+    let high = h264parse::parse_sps(&avc_high_1080p()).expect("high");
+    assert_eq!((high.width(), high.height(), high.chroma_format_idc), (1920, 1080, 1));
+    let hevc = h265parse::parse_sps(&hevc_main_1080p()).expect("hevc");
+    assert_eq!((hevc.width(), hevc.height(), hevc.chroma_format_idc), (1920, 1080, 1));
+    assert_eq!(hevc.sar, (1, 1));
+    assert_eq!(hevc.colour.matrix, Some(profluens_video::color::Matrix::Bt709));
+}
+
+#[test]
+fn an_avc_sps_cut_before_its_last_field_is_refused() {
+    let mut accepted = Vec::new();
+    for (name, nal) in [("main 720p", avc_main_720p()), ("high 1080p", avc_high_1080p())] {
+        for cut in 1..nal.len() - 1 {
+            if let Some(sps) = h264parse::parse_sps(&nal[..cut]) {
+                accepted.push(format!("{name} cut to {cut} reads {:?}", avc_picture(&sps)));
+            }
+        }
+    }
+    assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+}
+
+#[test]
+fn an_avc_exp_golomb_code_past_u32_is_refused() {
+    let mut w = BitWriter::new();
+    w.u(77, 8);
+    w.u(0x40, 8);
+    w.u(31, 8);
+    w.ue(0);
+    w.ue(0);
+    w.ue(0);
+    w.ue(2);
+    w.ue(3);
+    w.flag(false);
+    w.u(0, 32);
+    w.u(0xFFFF_FFFF, 32);
+    w.ue(44);
+    w.flag(true);
+    w.flag(true);
+    w.flag(false);
+    w.flag(false);
+    w.rbsp_trailing_bits();
+    let got = h264parse::parse_sps(&nal_of(&[0x67], &w)).map(|sps| avc_picture(&sps));
+    assert_eq!(got, None, "pic_width_in_mbs_minus1 past u32 read as {got:?}");
+}
+
+#[test]
+fn an_avc_pps_cut_before_its_last_field_is_refused() {
+    let mut w = BitWriter::new();
+    w.ue(0);
+    w.ue(0);
+    w.flag(true);
+    w.flag(false);
+    w.ue(0);
+    w.ue(2);
+    w.ue(0);
+    w.flag(false);
+    w.u(0, 2);
+    w.se(-4);
+    w.se(0);
+    w.se(2);
+    w.flag(true);
+    w.flag(false);
+    w.flag(false);
+    w.rbsp_trailing_bits();
+    let nal = nal_of(&[0x68], &w);
+    assert!(h264parse::parse_pps(&nal).is_some());
+    let accepted: Vec<usize> =
+        (1..nal.len() - 1).filter(|&cut| h264parse::parse_pps(&nal[..cut]).is_some()).collect();
+    assert!(accepted.is_empty(), "cuts read as a PPS {accepted:?}");
+}
+
+#[test]
+fn a_hevc_sps_cut_in_its_vui_states_no_signal() {
+    let nal = hevc_main_1080p();
+    let whole = h265parse::parse_sps(&nal).expect("whole");
+    let stated = (whole.sar, whole.colour);
+    let none = ((0, 0), Default::default());
+    let mut wrong = Vec::new();
+    for cut in 3..nal.len() {
+        let Some(sps) = h265parse::parse_sps(&nal[..cut]) else { continue };
+        let picture = (sps.width(), sps.height(), sps.chroma_format_idc, sps.bit_depth_luma_minus8);
+        let signal = (sps.sar, sps.colour);
+        if picture != (1920, 1080, 1, 0) || (signal != stated && signal != none) {
+            wrong.push(format!("cut to {cut} reads {picture:?} {signal:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

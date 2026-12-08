@@ -387,11 +387,14 @@ pub fn parse_sps(nal: &[u8]) -> Option<Sps> {
     {
         return None;
     }
+    let vui_parameters_present_flag = r.flag();
+    if r.overran() {
+        return None;
+    }
     let (mut max_num_reorder_frames, mut max_dec_frame_buffering) = (None, None);
     let (mut sar, mut colour) = ((0, 0), Default::default());
-    if r.flag()
-        && let Some((reorder, dpb)) =
-            parse_vui_restriction(&mut r, rbsp.len() * 8, &mut sar, &mut colour)
+    if vui_parameters_present_flag
+        && let Some((reorder, dpb)) = parse_vui_restriction(&mut r, &mut sar, &mut colour)
     {
         max_num_reorder_frames = Some(reorder);
         max_dec_frame_buffering = Some(dpb);
@@ -434,12 +437,11 @@ pub fn parse_sps(nal: &[u8]) -> Option<Sps> {
 
 fn parse_vui_restriction(
     r: &mut BitReader,
-    bits: usize,
     sar: &mut (u16, u16),
     colour: &mut crate::decoder::Color,
 ) -> Option<(u32, u32)> {
     let (aspect, signal) = crate::color::vui_head(r);
-    if r.bit_pos() <= bits {
+    if !r.overran() {
         (*sar, *colour) = (aspect, signal);
     }
     if r.flag() {
@@ -469,7 +471,7 @@ fn parse_vui_restriction(
     r.ue(); // log2_max_mv_length_vertical
     let reorder = r.ue();
     let dpb = r.ue();
-    (r.bit_pos() <= bits && reorder <= 16 && dpb <= 16).then_some((reorder, dpb))
+    (!r.overran() && reorder <= 16 && dpb <= 16).then_some((reorder, dpb))
 }
 
 fn skip_hrd_parameters(r: &mut BitReader) {
@@ -680,7 +682,8 @@ pub fn parse_pps_for(nal: &[u8], chroma_format_idc: u32) -> Option<Pps> {
     let constrained_intra_pred_flag = r.flag();
     let redundant_pic_cnt_present_flag = r.flag();
     // 7.4.2.2, QpBdOffsetY at most 36.
-    let in_range = num_ref_idx_l0_default_active_minus1 <= 31
+    let in_range = !r.overran()
+        && num_ref_idx_l0_default_active_minus1 <= 31
         && num_ref_idx_l1_default_active_minus1 <= 31
         && weighted_bipred_idc <= 2
         && (-62..=25).contains(&pic_init_qp_minus26)
@@ -704,7 +707,7 @@ pub fn parse_pps_for(nal: &[u8], chroma_format_idc: u32) -> Option<Pps> {
             scaling = Some(PpsScaling { lists, present });
         }
         second_chroma_qp_index_offset = r.se();
-        if !(-12..=12).contains(&second_chroma_qp_index_offset) {
+        if r.overran() || !(-12..=12).contains(&second_chroma_qp_index_offset) {
             return None;
         }
     }

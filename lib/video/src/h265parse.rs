@@ -1247,8 +1247,14 @@ pub fn parse_sps(nal: &[u8]) -> Option<Sps> {
     let sps_temporal_mvp_enabled_flag = r.flag();
     let strong_intra_smoothing_enabled_flag = r.flag();
     let vui_parameters_present_flag = r.flag();
+    if r.overran() {
+        return None;
+    }
     let (sar, colour) = match vui_parameters_present_flag {
-        true => crate::color::vui_head(&mut r),
+        true => {
+            let head = crate::color::vui_head(&mut r);
+            if r.overran() { Default::default() } else { head }
+        }
         false => Default::default(),
     };
     // Main and Main 10 refuse no extension as before. A range extensions profile is taken only

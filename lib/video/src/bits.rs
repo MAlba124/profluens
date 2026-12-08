@@ -23,15 +23,21 @@ pub fn de_emulate(body: &[u8], out: &mut [u8]) -> usize {
 pub struct BitReader<'a> {
     data: &'a [u8],
     pos: usize,
+    overlong: bool,
 }
 
 impl<'a> BitReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        BitReader { data, pos: 0 }
+        BitReader { data, pos: 0, overlong: false }
     }
 
     pub fn bit_pos(&self) -> usize {
         self.pos
+    }
+
+    /// Whether a read went past the data or met an Exp-Golomb code too long for a u32.
+    pub(crate) fn overran(&self) -> bool {
+        self.overlong || self.pos.div_ceil(8) > self.data.len()
     }
 
     fn bit(&mut self) -> u32 {
@@ -63,7 +69,8 @@ impl<'a> BitReader<'a> {
         while self.bit() == 0 {
             zeros += 1;
             if zeros > 31 {
-                return 0; // malformed guard
+                self.overlong = true;
+                return 0;
             }
         }
         if zeros == 0 {

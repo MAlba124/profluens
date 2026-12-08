@@ -7,7 +7,7 @@ use pf_bitstream::h264::{self, MAX_LIST as LIST4, NO_REF as NO_REF4};
 use pf_bitstream::h265::{self, MAX_LIST as LIST5, NO_REF as NO_REF5, Seq};
 use pf_bitstream::vp9::{self, parse::FrameType as Vp9Type};
 use pf_bitstream::{DpbError, Event, Events, Fate, Slot};
-use profluens_video::fixed::FixedList;
+use pf_nal::fixed::FixedList;
 use profluens_video::h264parse::{self as hp4, MmcoOp, RefListMod, Sps};
 use profluens_video::h265parse::{self as hp5, LongTermRef};
 

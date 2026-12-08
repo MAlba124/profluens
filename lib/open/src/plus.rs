@@ -4,8 +4,8 @@
 use pf_hdr::h26x::{Codec, Scan, annexb_nals, scan_nals};
 use pf_hdr::side::{FrameMeta, SIDE_CAP, Writer};
 use pf_hdr::t35::{T35Kind, classify};
+use pf_nal::prefixed;
 use profluens_video::color::{Primaries, TransferFn};
-use profluens_video::prefixed;
 
 use crate::{TrackDesc, TrackKind};
 
@@ -106,7 +106,7 @@ pub(crate) mod tests {
             true => vec![39 << 1, 0x01],
             false => vec![0x06],
         };
-        profluens_video::bits::push_ebsp(&rbsp, &mut nal);
+        pf_nal::bits::push_ebsp(&rbsp, &mut nal);
         nal
     }
 

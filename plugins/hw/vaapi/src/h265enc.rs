@@ -35,8 +35,8 @@ use crate::probe;
 use crate::stats::Stats;
 use crate::va::{self, Buffer as VaBuffer, Display, SurfaceFormat};
 use pf_hdr::rpu::Fit;
+use pf_nal::level;
 use profluens_video::color::StreamColor;
-use profluens_video::level;
 
 const FAM_ANNEXB: &str = "h265/annexb";
 const FAM_HVCC: &str = "h265/hvcc";

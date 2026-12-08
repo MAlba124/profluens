@@ -201,6 +201,7 @@ dependencies = [
 name = "pf-avi"
 version = "0.1.0"
 dependencies = [
+ "pf-nal",
  "pf-reactor",
  "pf-sim",
  "profluens-audio",
@@ -225,6 +226,7 @@ dependencies = [
 name = "pf-bitstream"
 version = "0.1.0"
 dependencies = [
+ "pf-nal",
  "profluens-video",
 ]
 
@@ -243,7 +245,7 @@ dependencies = [
 name = "pf-hdr"
 version = "0.1.0"
 dependencies = [
- "memchr",
+ "pf-nal",
  "profluens-core",
 ]
 
@@ -301,6 +303,7 @@ dependencies = [
  "pf-hdr",
  "pf-libav",
  "pf-libflac",
+ "pf-nal",
  "pf-reactor",
  "pf-sim",
  "profluens-audio",
@@ -325,6 +328,7 @@ dependencies = [
  "pf-libav",
  "pf-mkv",
  "pf-mp3",
+ "pf-nal",
  "pf-reactor",
  "pf-sim",
  "profluens-audio",
@@ -338,6 +342,13 @@ dependencies = [
 [[package]]
 name = "pf-mpegts"
 version = "0.1.0"
+
+[[package]]
+name = "pf-nal"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "pf-ogg"
@@ -364,6 +375,7 @@ dependencies = [
  "pf-mp3",
  "pf-mp4",
  "pf-mpegts",
+ "pf-nal",
  "pf-ogg",
  "pf-ps",
  "pf-reactor",
@@ -490,6 +502,7 @@ dependencies = [
  "pf-libav",
  "pf-memory",
  "pf-mkv",
+ "pf-nal",
  "pf-open",
  "pf-reactor",
  "profluens-core",
@@ -566,6 +579,7 @@ dependencies = [
  "libc",
  "pf-hdr",
  "pf-memory",
+ "pf-nal",
  "pf-reactor",
  "profluens-core",
  "profluens-elements",

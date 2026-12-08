@@ -238,10 +238,10 @@ impl BenchSink {
         if buf.flags.contains(BufferFlags::HEADER) {
             if let SinkMode::ReframeStored(codec) = self.mode {
                 let syntax = match codec {
-                    NalCodec::H264 => profluens_video::rap::NalSyntax::Avc,
-                    NalCodec::H265 => profluens_video::rap::NalSyntax::Hevc,
+                    NalCodec::H264 => pf_nal::rap::NalSyntax::Avc,
+                    NalCodec::H265 => pf_nal::rap::NalSyntax::Hevc,
                 };
-                let parsed_len = profluens_video::rap::length_size(syntax, buf.memory.data());
+                let parsed_len = pf_nal::rap::length_size(syntax, buf.memory.data());
                 if matches!(parsed_len, 1 | 2 | 4) {
                     self.nal_len_size = parsed_len;
                 }
@@ -269,7 +269,7 @@ impl BenchSink {
             SinkMode::ReframeStored(codec) => {
                 let data = buf.memory.data();
                 let mut kept_len = 0usize;
-                profluens_video::prefixed::for_each(data, self.nal_len_size, |from, to| {
+                pf_nal::prefixed::for_each(data, self.nal_len_size, |from, to| {
                     let nal = &data[from..to];
                     if !nal.is_empty() && !is_param_set(codec, nal[0]) {
                         kept_len += 4 + nal.len();

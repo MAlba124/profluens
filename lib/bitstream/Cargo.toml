@@ -10,3 +10,4 @@ name = "pf_bitstream"
 
 [dependencies]
 profluens-video = { path = "../video" }
+pf-nal = { path = "../nal" }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pf_mp4::{Keyed, Limits, Mp4Demux, Mp4Reader, Sample, Tables, TrackKind};
+use pf_nal::rap::{NalSyntax, random_access};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
@@ -19,7 +20,6 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::{Index, Reach, SeekMode, SeekPlan};
 use profluens_core::pull::Ask;
 use profluens_core::time::Timestamp;
-use profluens_video::rap::{NalSyntax, random_access};
 
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];

@@ -1,7 +1,7 @@
 // Test fixtures.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_video::fixed::FixedList;
+use pf_nal::fixed::FixedList;
 use profluens_video::h265parse::{self as hp, Nal, SliceHeader, SliceType};
 
 use super::*;

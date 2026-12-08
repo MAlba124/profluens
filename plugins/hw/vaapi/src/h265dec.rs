@@ -39,10 +39,10 @@ use crate::va::{
 use crate::vpp::Target;
 use pf_bitstream::h265::{self as bs, RpsSet, Seq};
 use pf_bitstream::{Event as DpbEvent, Events, Fate, Slot};
+use pf_nal::prefixed::Framing;
 use profluens_video::color::{self as colour, HdrStatic};
 use profluens_video::decoder::{Color, color_fields};
 use profluens_video::format::COLOR_OFFER_FIELDS;
-use profluens_video::prefixed::Framing;
 
 const FAMILY: &str = "video/raw";
 /// MaxSliceSegmentsPerPicture of level 6.2 (A.4.1 Table A.8).

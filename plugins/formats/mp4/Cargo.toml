@@ -18,6 +18,7 @@ pf-mp3 = { path = "../../audio/mp3" }
 stein-arena = { workspace = true }
 profluens-audio = { path = "../../../lib/audio" }
 profluens-video = { path = "../../../lib/video" }
+pf-nal = { path = "../../../lib/nal" }
 
 [dev-dependencies]
 profluens-core = { path = "../../../core", features = ["harness"] }

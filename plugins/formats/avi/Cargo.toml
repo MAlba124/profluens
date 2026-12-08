@@ -15,6 +15,7 @@ profluens-registry = { path = "../../../lib/registry" }
 profluens-audio = { path = "../../../lib/audio" }
 # The H.264 slice headers and POC a video's presentation order is read from.
 profluens-video = { path = "../../../lib/video" }
+pf-nal = { path = "../../../lib/nal" }
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }

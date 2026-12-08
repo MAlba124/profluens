@@ -1,9 +1,9 @@
 #![allow(clippy::needless_range_loop)]
 
-use crate::bits::BitReader;
-use crate::fixed::FixedList;
-use crate::prefixed::{self, Framing};
-use pf_hdr::h26x::start_code;
+use pf_nal::annexb::start_code;
+use pf_nal::bits::BitReader;
+use pf_nal::fixed::FixedList;
+use pf_nal::prefixed::{self, Framing};
 
 // NAL unit types (Table 7-1). The header is 2 bytes.
 pub const NAL_TRAIL_N: u8 = 0;
@@ -166,7 +166,7 @@ fn push_nal(au: &[u8], start: usize, end: usize, out: &mut Vec<Nal>) {
 fn rbsp_of(nal: &[u8]) -> (Vec<u8>, u16) {
     let body = &nal[2.min(nal.len())..];
     let mut out = vec![0; body.len()];
-    let n = crate::bits::de_emulate(body, &mut out);
+    let n = pf_nal::bits::de_emulate(body, &mut out);
     out.truncate(n);
     (out, emulation_bytes(body))
 }
@@ -1565,7 +1565,7 @@ pub fn parse_slice_header_after(
         return None;
     }
     let mut prefix = [0u8; HEADER_PREFIX];
-    let n = crate::bits::de_emulate(&nal[2..], &mut prefix);
+    let n = pf_nal::bits::de_emulate(&nal[2..], &mut prefix);
     let mut sh = parse_slice_header_rbsp(&prefix[..n], nal_type, sps, pps, prev);
     if n == HEADER_PREFIX && sh.as_ref().is_none_or(|sh| sh.slice_data_byte_offset as usize > n + 2)
     {
@@ -2150,7 +2150,7 @@ mod tests {
         let prev = parse_slice_header(&first, NAL_IDR_W_RADL, &sps, &pps).expect("parses");
         let pic_size = sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs();
         let address = pic_size / 2;
-        let mut w = crate::bits::BitWriter::new();
+        let mut w = pf_nal::bits::BitWriter::new();
         w.flag(false); // first_slice_segment_in_pic_flag
         w.ue(pps.pps_id);
         w.flag(true); // dependent_slice_segment_flag
@@ -2461,7 +2461,7 @@ mod tests {
         }
     }
 
-    use crate::bits::BitWriter;
+    use pf_nal::bits::BitWriter;
 
     fn pred(w: &mut BitWriter, delta: u32) {
         w.flag(false);
@@ -2667,7 +2667,7 @@ mod tests {
         w.flag(false); // pps_extension_present_flag
         w.rbsp_trailing_bits();
         let mut nal = vec![NAL_PPS << 1, 1];
-        crate::bits::push_ebsp(w.as_bytes(), &mut nal);
+        pf_nal::bits::push_ebsp(w.as_bytes(), &mut nal);
         nal
     }
 

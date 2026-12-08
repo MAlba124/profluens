@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use pf_nal::level;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -22,7 +23,6 @@ use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
 use profluens_video::color::StreamColor;
 use profluens_video::keys::keyed;
-use profluens_video::level;
 
 use crate::bitwriter::{BitWriter, annexb_nal};
 use crate::colour;

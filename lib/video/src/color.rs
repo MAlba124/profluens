@@ -3,7 +3,7 @@
 pub use pf_hdr::color::*;
 pub use pf_hdr::dovi::DoviConfig;
 
-use crate::bits::BitReader;
+use pf_nal::bits::BitReader;
 
 /// Table E-1's sample aspect ratios, `aspect_ratio_idc` 1 to 16.
 const SAR: [(u16, u16); 16] = [

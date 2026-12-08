@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)]
 
-use profluens_video::bits::{BitWriter, push_ebsp};
+use pf_nal::bits::{BitWriter, push_ebsp};
 use profluens_video::{h264parse, h265parse};
 
 fn nal_of(header: &[u8], w: &BitWriter) -> Vec<u8> {

@@ -6,6 +6,7 @@ members = [
     "lib/bitstream",
     "lib/elements",
     "lib/memory",
+    "lib/nal",
     "lib/open",
     "lib/reactor",
     "lib/registry",

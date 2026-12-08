@@ -16,7 +16,7 @@ use profluens_core::format::{
 use profluens_core::memory::Memory;
 use profluens_core::ring::{Consumer, Producer, spsc};
 
-use crate::fixed::FixedList;
+use pf_nal::fixed::FixedList;
 
 /// drm_fourcc.h `DRM_FORMAT_NV12`, Y then interleaved CbCr. Same as `VA_FOURCC_NV12`.
 pub const DRM_FORMAT_NV12: u32 = 0x3231_564E;

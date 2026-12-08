@@ -6,12 +6,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use pf_nal::rap::{self, NalSyntax};
 use profluens_core::ctx::Disposition;
 use profluens_core::memory::{Demand, IO_DEPTH_BYTES, Known, Memory};
 pub use profluens_core::pipeline::CAPTION_REACH as CAPTION_REACH_NS;
 use profluens_core::pipeline::{Caption, Index, IndexEntry};
 use profluens_core::time::Timestamp;
-use profluens_video::rap::{self, NalSyntax};
 
 use crate::boxes::{self, BoxError, BoxHeader};
 use crate::codec::{self, Reframer, SampleEntry};

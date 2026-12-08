@@ -1,6 +1,6 @@
 use pf_hdr::h26x::{SEI_CONTENT_LIGHT, SEI_MASTERING_DISPLAY, sei_messages};
 use pf_mkv::config::{NalCodec, nals};
-use profluens_video::bits::de_emulate;
+use pf_nal::bits::de_emulate;
 use profluens_video::color::{ContentLight, HdrStatic, Mastering};
 use profluens_video::{h264parse, h265parse};
 

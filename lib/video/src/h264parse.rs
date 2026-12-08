@@ -1,9 +1,9 @@
 #![allow(clippy::needless_range_loop)]
 
-pub use crate::bits::{BitReader, de_emulate};
-use crate::fixed::FixedList;
-use crate::prefixed::{self, Framing};
-use pf_hdr::h26x::start_code;
+use pf_nal::annexb::start_code;
+pub use pf_nal::bits::{BitReader, de_emulate};
+use pf_nal::fixed::FixedList;
+use pf_nal::prefixed::{self, Framing};
 
 /// A parsed NAL (7.4.1) as offsets into the access unit, header and emulation bytes included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1422,7 +1422,7 @@ mod tests {
         mmcos: usize,
         mmco_arg: u32,
     ) -> Vec<u8> {
-        let mut w = crate::bits::BitWriter::new();
+        let mut w = pf_nal::bits::BitWriter::new();
         w.ue(0); // first_mb_in_slice
         w.ue(5); // slice_type P
         w.ue(pps.pic_parameter_set_id);
@@ -1660,7 +1660,7 @@ mod tests {
         assert_eq!(read_scaling_list(&mut BitReader::new(&bits), &mut list), None);
     }
 
-    fn write_list(w: &mut crate::bits::BitWriter, values: &[u8]) {
+    fn write_list(w: &mut pf_nal::bits::BitWriter, values: &[u8]) {
         let mut last = 8i32;
         for &v in values {
             let delta = (i32::from(v) - last + 128).rem_euclid(256) - 128;
@@ -1670,8 +1670,8 @@ mod tests {
     }
 
     /// A High profile SPS of 320x240, scaling lists written by `lists` when given.
-    fn high_sps(lists: Option<&dyn Fn(&mut crate::bits::BitWriter)>) -> Vec<u8> {
-        let mut w = crate::bits::BitWriter::new();
+    fn high_sps(lists: Option<&dyn Fn(&mut pf_nal::bits::BitWriter)>) -> Vec<u8> {
+        let mut w = pf_nal::bits::BitWriter::new();
         w.u(100, 8); // profile_idc
         w.u(0, 8); // constraint flags
         w.u(40, 8); // level_idc
@@ -1701,8 +1701,8 @@ mod tests {
     }
 
     /// A CABAC PPS with the 8x8 transform, scaling lists written by `lists` when given.
-    fn pps_8x8(lists: Option<&dyn Fn(&mut crate::bits::BitWriter)>) -> Vec<u8> {
-        let mut w = crate::bits::BitWriter::new();
+    fn pps_8x8(lists: Option<&dyn Fn(&mut pf_nal::bits::BitWriter)>) -> Vec<u8> {
+        let mut w = pf_nal::bits::BitWriter::new();
         w.ue(0); // pic_parameter_set_id
         w.ue(0); // seq_parameter_set_id
         w.flag(true); // entropy_coding_mode_flag
@@ -1795,7 +1795,7 @@ mod tests {
 
     /// A 176x144 SPS, profile 88 or 4:4:4 Predictive with separate colour planes.
     fn sps_of(profile: u32) -> Sps {
-        let mut w = crate::bits::BitWriter::new();
+        let mut w = pf_nal::bits::BitWriter::new();
         w.u(profile, 8);
         w.u(0, 8); // constraint flags
         w.u(30, 8); // level_idc
@@ -1826,7 +1826,7 @@ mod tests {
 
     /// A CAVLC PPS with deblocking control, weighted P prediction when asked.
     fn cavlc_pps(weighted: bool) -> Pps {
-        let mut w = crate::bits::BitWriter::new();
+        let mut w = pf_nal::bits::BitWriter::new();
         w.ue(0); // pic_parameter_set_id
         w.ue(0); // seq_parameter_set_id
         w.flag(false); // entropy_coding_mode_flag
@@ -1852,7 +1852,7 @@ mod tests {
     fn sp_and_si_slices_read_their_switching_fields() {
         let (sps, pps) = (sps_of(88), cavlc_pps(false));
         for (raw, kind) in [(3, SliceType::Sp), (4, SliceType::Si), (0, SliceType::P)] {
-            let mut w = crate::bits::BitWriter::new();
+            let mut w = pf_nal::bits::BitWriter::new();
             w.ue(0); // first_mb_in_slice
             w.ue(raw); // slice_type
             w.ue(0); // pic_parameter_set_id
@@ -1886,7 +1886,7 @@ mod tests {
     fn separate_colour_planes_weigh_no_chroma() {
         let (sps, pps) = (sps_of(244), cavlc_pps(true));
         assert_eq!((sps.chroma_format_idc, sps.chroma_array_type()), (3, 0));
-        let mut w = crate::bits::BitWriter::new();
+        let mut w = pf_nal::bits::BitWriter::new();
         w.ue(0); // first_mb_in_slice
         w.ue(5); // slice_type P
         w.ue(0); // pic_parameter_set_id

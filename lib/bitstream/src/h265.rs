@@ -1,4 +1,4 @@
-use profluens_video::bits::{BitReader, de_emulate};
+use pf_nal::bits::{BitReader, de_emulate};
 use profluens_video::h265parse::{self as hp, Nal, SliceHeader, Sps};
 
 use crate::{DpbError, Event, Events, Fate, Slot};

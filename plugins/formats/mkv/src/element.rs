@@ -19,7 +19,7 @@ use profluens_core::pull::Ask;
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
 
-use profluens_video::rap::{NalSyntax, length_size, random_access};
+use pf_nal::rap::{NalSyntax, length_size, random_access};
 
 use crate::codec::{self, NalFraming, Reframer, Unstated};
 use crate::config::{self, ConfigError, NalCodec, ParamSets, SampleError};

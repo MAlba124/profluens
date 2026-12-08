@@ -10,6 +10,7 @@ use pf_mkv::index::PRE_ROLL_BYTES;
 use pf_mkv::{
     Cues, MatroskaReader, MatroskaWriter, MkvDemux, Parsed, TrackConfig, parse_seek_head,
 };
+use pf_nal::rap::{NalSyntax, length_size, random_access};
 use pf_sim::prng::Prng;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
@@ -28,7 +29,6 @@ use profluens_core::pipeline::Index;
 use profluens_core::pipeline::{Pipeline, SeekMode};
 use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
-use profluens_video::rap::{NalSyntax, length_size, random_access};
 
 const S: u64 = 1_000_000_000;
 const MS: u64 = 1_000_000;

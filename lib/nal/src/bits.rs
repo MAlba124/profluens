@@ -36,7 +36,7 @@ impl<'a> BitReader<'a> {
     }
 
     /// Whether a read went past the data or met an Exp-Golomb code too long for a u32.
-    pub(crate) fn overran(&self) -> bool {
+    pub fn overran(&self) -> bool {
         self.overlong || self.pos.div_ceil(8) > self.data.len()
     }
 

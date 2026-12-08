@@ -9,6 +9,7 @@ repository.workspace = true
 profluens-core = { path = "../../core" }
 # Re-exported as `color`.
 pf-hdr = { path = "../../plugins/video/hdr" }
+pf-nal = { path = "../nal" }
 profluens-registry = { path = "../registry" }
 # The decoder shell's dmabuf mode.
 pf-memory = { path = "../memory" }

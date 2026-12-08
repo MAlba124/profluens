@@ -34,12 +34,7 @@ use crate::writer::{
 pub const MAX_TRACKS: usize = 8;
 pub const CHUNK_NS: u64 = 500_000_000;
 pub const CHUNK_BYTES: usize = 1 << 20;
-/// Bounds of the wait on an empty pad, shared with `mkvmuxn`.
-pub use pf_mkv::mux_multi::{HELD_BYTES, LEAD_NS};
-/// Bounds of the wait on an empty pad, shared with `mkvmuxn`. Outside semver, for the tests.
-#[doc(hidden)]
-pub use pf_mkv::mux_multi::HELD_BUFS;
-use pf_mkv::mux_multi::{PRECONFIG_MAX_BUFS, PRECONFIG_MAX_BYTES};
+use pf_mkv::mux_multi::{HELD_BUFS, HELD_BYTES, LEAD_NS, PRECONFIG_MAX_BUFS, PRECONFIG_MAX_BYTES};
 pub const FRAG_NS: u64 = 2_000_000_000;
 pub const FRAG_AUDIO_NS: u64 = 1_000_000_000;
 

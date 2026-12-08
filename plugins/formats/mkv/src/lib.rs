@@ -5,6 +5,8 @@
 
 pub mod codec;
 mod color_map;
+/// Outside semver, for pf-mp4.
+#[doc(hidden)]
 pub mod config;
 pub(crate) mod cued;
 pub mod cues;

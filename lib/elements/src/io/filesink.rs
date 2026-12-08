@@ -34,7 +34,7 @@ static DESC: ElementDesc = ElementDesc {
     srcs: &[],
     props: &PROPS,
     sched: SchedHint::Active,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(FileSink::new(""))),
     io: true,

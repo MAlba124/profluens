@@ -212,9 +212,9 @@ const fn desc(
 
 static SRC: ElementDesc = desc("src", &[], &SRC_PADS, InputPolicy::None);
 static ORDERED: ElementDesc = desc("ordered", &TWO_SINKS, &[], InputPolicy::Any);
-static PACED: ElementDesc = desc("paced", &ONE_SINK, &[], InputPolicy::Single);
-static COLLECT: ElementDesc = desc("collect", &ONE_SINK, &[], InputPolicy::Single);
-static REC: ElementDesc = desc("rec", &ONE_SINK, &[], InputPolicy::Single);
+static PACED: ElementDesc = desc("paced", &ONE_SINK, &[], InputPolicy::Any);
+static COLLECT: ElementDesc = desc("collect", &ONE_SINK, &[], InputPolicy::Any);
+static REC: ElementDesc = desc("rec", &ONE_SINK, &[], InputPolicy::Any);
 
 /// The ranges asked, offset and length, in the order asked.
 type Asks = Arc<Mutex<Vec<(u64, u32)>>>;

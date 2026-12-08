@@ -120,7 +120,7 @@ static TAKEN: [OfferDesc; 3] =
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &STREAMS }];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &TAKEN }];
 static SRC_DESC: ElementDesc = desc("unitsrc", &[], &SRC_PADS, InputPolicy::None);
-static SINK_DESC: ElementDesc = desc("collect", &SINK_PADS, &[], InputPolicy::Single);
+static SINK_DESC: ElementDesc = desc("collect", &SINK_PADS, &[], InputPolicy::Any);
 
 pub struct UnitSrc {
     pub units: Vec<Vec<u8>>,

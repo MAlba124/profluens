@@ -2538,7 +2538,7 @@ mod tests {
             srcs,
             props: &[],
             sched,
-            inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Single },
+            inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any },
             latency: LatencyDesc {
                 min: Timestamp::ZERO,
                 max: Timestamp::ZERO,

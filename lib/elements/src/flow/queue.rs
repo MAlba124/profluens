@@ -27,7 +27,7 @@ static DESC: ElementDesc = ElementDesc {
     props: &[],
     // Active so the scheduler gives it its own group and a ring on each side.
     sched: SchedHint::Active,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     // Ring residency latency is computed by the pipeline, not declared here.
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(Queue::new())),

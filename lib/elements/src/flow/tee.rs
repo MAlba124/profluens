@@ -41,7 +41,7 @@ static DESC: ElementDesc = ElementDesc {
     props: &[],
     // Active, as a branch point feeds one downstream group per src pad.
     sched: SchedHint::Active,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: None,
     io: false,

@@ -73,7 +73,7 @@ static CODED: [OfferDesc; 5] = [
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &RAW }];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &CODED }];
 static SRC_DESC: ElementDesc = desc("rawsrc", &[], &SRC_PADS, InputPolicy::None);
-static SINK_DESC: ElementDesc = desc("countsink", &SINK_PADS, &[], InputPolicy::Single);
+static SINK_DESC: ElementDesc = desc("countsink", &SINK_PADS, &[], InputPolicy::Any);
 
 /// Every frame in one pass, so the encoder stages most of them behind its own small pool.
 struct RawSrc(bool);

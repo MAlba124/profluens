@@ -52,7 +52,7 @@ pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
     srcs: &DEMUX_SRCS,
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     // Cold, the make_default closure boxes one element at plugin/pipeline construction.
     #[allow(clippy::disallowed_methods)]
@@ -67,7 +67,7 @@ pub(crate) static STREAMS_DESC: ElementDesc = ElementDesc {
     srcs: &[],
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: None,
     io: false,
@@ -1629,7 +1629,7 @@ pub(crate) static MUX_DESC: ElementDesc = ElementDesc {
     srcs: &MUX_SRCS,
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     // Cold, the make_default closure boxes one element at plugin/pipeline construction.
     #[allow(clippy::disallowed_methods)]

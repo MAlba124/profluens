@@ -416,7 +416,7 @@ mod tests {
         srcs: &[],
         props: &[],
         sched: SchedHint::Active,
-        inputs: InputPolicy::Single,
+        inputs: InputPolicy::Any,
         latency: LatencyDesc::NONE,
         make_default: Some(|| Box::new(TSink)),
         io: false,
@@ -629,7 +629,7 @@ mod tests {
         srcs: &RICH_PADS,
         props: &RICH_PROPS,
         sched: SchedHint::Passive,
-        inputs: InputPolicy::Single,
+        inputs: InputPolicy::Any,
         latency: LatencyDesc {
             min: profluens_core::time::Timestamp::ZERO,
             max: profluens_core::time::Timestamp::from_millis(5),
@@ -649,7 +649,7 @@ mod tests {
         for needle in [
             "rich",
             "scheduling: Passive",
-            "inputs: Single",
+            "inputs: Any",
             "typed only (no make_default)",
             "max 5ms",
             "live: yes",

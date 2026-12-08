@@ -442,7 +442,7 @@ static DROPS: profluens_core::element::ElementDesc = profluens_core::element::El
     srcs: &[],
     props: &[],
     sched: profluens_core::element::SchedHint::Active,
-    inputs: profluens_core::element::InputPolicy::Single,
+    inputs: profluens_core::element::InputPolicy::Any,
     latency: profluens_core::element::LatencyDesc::NONE,
     make_default: None,
     io: false,

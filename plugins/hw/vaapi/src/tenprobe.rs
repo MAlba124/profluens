@@ -45,7 +45,7 @@ const fn desc(
 }
 
 static SRC: ElementDesc = desc("tenprobesrc", &[], &SRC_PADS, InputPolicy::None);
-static SINK: ElementDesc = desc("tenprobesink", &SINK_PADS, &[], InputPolicy::Single);
+static SINK: ElementDesc = desc("tenprobesink", &SINK_PADS, &[], InputPolicy::Any);
 
 /// The keyframe once, then the end.
 struct Keyframe {

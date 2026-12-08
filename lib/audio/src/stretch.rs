@@ -70,7 +70,7 @@ static DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &PROPS,
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc {
         min: Timestamp::ZERO,
         max: Timestamp::from_nanos(WINDOW_LATENCY_NS),

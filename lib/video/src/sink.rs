@@ -32,7 +32,7 @@ static DESC: ElementDesc = ElementDesc {
     srcs: &[],
     props: &[],
     sched: SchedHint::Active,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(VideoCkSink::new_element())),
     io: false,

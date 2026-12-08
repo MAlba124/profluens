@@ -37,7 +37,7 @@ pub(crate) static DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     // Cold, registry make_default, boxes one element instance at plugin-registration time.
     #[allow(clippy::disallowed_methods)]

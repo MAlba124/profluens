@@ -55,7 +55,7 @@ pub(crate) static DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &PROPS,
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(FlacEnc::new(44_100, 2, SampleFormat::S16))),
     io: false,

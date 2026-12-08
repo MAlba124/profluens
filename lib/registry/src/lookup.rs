@@ -125,7 +125,7 @@ mod tests {
             srcs,
             props: &[],
             sched: SchedHint::Passive,
-            inputs: InputPolicy::Single,
+            inputs: InputPolicy::Any,
             latency: LatencyDesc::NONE,
             #[allow(clippy::disallowed_methods)]
             make_default: if make { Some(|| Box::new(Nop)) } else { None },

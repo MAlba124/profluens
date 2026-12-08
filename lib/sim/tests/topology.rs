@@ -576,7 +576,7 @@ const fn desc(
     sinks: &'static [PadDesc],
     srcs: &'static [PadDesc],
 ) -> ElementDesc {
-    let inputs = if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Single };
+    let inputs = if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any };
     let (sched, latency) = (SchedHint::Active, LatencyDesc::NONE);
     ElementDesc {
         name,

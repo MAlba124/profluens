@@ -124,7 +124,7 @@ pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
     srcs: &[],
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     // Not name-constructible: needs the file head at construction (see `register`).
     make_default: None,

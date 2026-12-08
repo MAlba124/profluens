@@ -132,7 +132,7 @@ const fn hop_desc(name: &'static str, sinks: Pads, srcs: Pads) -> ElementDesc {
         srcs,
         props: &[],
         sched: SchedHint::Active,
-        inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Single },
+        inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any },
         latency: LatencyDesc::NONE,
         make_default: None,
         io: false,

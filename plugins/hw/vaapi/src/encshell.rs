@@ -67,7 +67,7 @@ pub(crate) const fn desc(
         srcs,
         props: &[],
         sched: SchedHint::Active,
-        inputs: InputPolicy::Single,
+        inputs: InputPolicy::Any,
         latency: LatencyDesc::NONE,
         make_default,
         io: false,

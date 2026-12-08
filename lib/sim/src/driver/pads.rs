@@ -84,7 +84,7 @@ const fn slow(
         srcs,
         props: &[],
         sched,
-        inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Single },
+        inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any },
         latency: LatencyDesc { min: held, max: held, is_live: false, jitter: none },
         make_default: None,
         io: false,

@@ -172,7 +172,7 @@ static SINK_DESC: ElementDesc = ElementDesc {
     srcs: &[],
     props: &[],
     sched: SchedHint::Active,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc {
         min: Timestamp::ZERO,
         max: Timestamp::ZERO,

@@ -110,7 +110,7 @@ const fn desc(
         srcs: &SRCS,
         props,
         sched,
-        inputs: InputPolicy::Single,
+        inputs: InputPolicy::Any,
         latency: LatencyDesc::NONE,
         make_default: Some(make),
         io: false,

@@ -3665,7 +3665,7 @@ mod tests {
     static PUSH_DESC: profluens_core::element::ElementDesc =
         test_desc("pushsrc", &[], &SRC_PADS, profluens_core::element::InputPolicy::None);
     static DRAIN_DESC: profluens_core::element::ElementDesc =
-        test_desc("drain", &SINK_PADS, &[], profluens_core::element::InputPolicy::Single);
+        test_desc("drain", &SINK_PADS, &[], profluens_core::element::InputPolicy::Any);
 
     impl profluens_core::element::Element for PushSrc {
         fn desc(&self) -> &'static profluens_core::element::ElementDesc {

@@ -235,7 +235,7 @@ const fn desc(
     srcs: &'static [PadDesc],
     sched: SchedHint,
 ) -> ElementDesc {
-    let inputs = if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Single };
+    let inputs = if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any };
     ElementDesc {
         name,
         sinks,

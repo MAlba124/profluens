@@ -32,7 +32,7 @@ static DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(AudioChop::new())),
     io: false,

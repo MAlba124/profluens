@@ -8,7 +8,7 @@ use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
-    AlignBy, Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
+    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
 use profluens_core::error::Error;
 use profluens_core::event::Event;
@@ -165,7 +165,7 @@ pub(crate) static MUXN_DESC: ElementDesc = ElementDesc {
     srcs: &MUXN_SRCS,
     props: &[],
     sched: SchedHint::Active,
-    inputs: InputPolicy::All { by: AlignBy::RunningTime },
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(MkvMuxN::new())),
     io: false,

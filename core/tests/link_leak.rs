@@ -146,9 +146,9 @@ static PIPE_SINKS: [PadDesc; 1] = [pad("sink", &WILDCARD_OFFERS)];
 static PIPE_SRCS: [PadDesc; 1] = [pad("src", &WILDCARD_OFFERS)];
 
 static SRC_DESC: ElementDesc = desc("leaksrc", &[], &SRC_PADS, InputPolicy::None);
-static SINK_DESC: ElementDesc = desc("leaksink", &SINK_PADS, &[], InputPolicy::Single);
-static PICKY_DESC: ElementDesc = desc("leakpicky", &PICKY_PADS, &[], InputPolicy::Single);
-static PIPE_DESC: ElementDesc = desc("leakpipe", &PIPE_SINKS, &PIPE_SRCS, InputPolicy::Single);
+static SINK_DESC: ElementDesc = desc("leaksink", &SINK_PADS, &[], InputPolicy::Any);
+static PICKY_DESC: ElementDesc = desc("leakpicky", &PICKY_PADS, &[], InputPolicy::Any);
+static PIPE_DESC: ElementDesc = desc("leakpipe", &PIPE_SINKS, &PIPE_SRCS, InputPolicy::Any);
 
 const IN: SinkPad = SinkPad(0);
 const OUT: SrcPad = SrcPad(0);
@@ -186,8 +186,7 @@ fn build_link_drop() {
 static PROBED_SRCS: [PadDesc; 1] = [pad("src", OfferDesc::PROBED)];
 static PROBED_SINKS: [PadDesc; 1] = [pad("sink", OfferDesc::PROBED)];
 static PROBED_SRC_DESC: ElementDesc = desc("leakprobesrc", &[], &PROBED_SRCS, InputPolicy::None);
-static PROBED_SINK_DESC: ElementDesc =
-    desc("leakprobesink", &PROBED_SINKS, &[], InputPolicy::Single);
+static PROBED_SINK_DESC: ElementDesc = desc("leakprobesink", &PROBED_SINKS, &[], InputPolicy::Any);
 
 struct ProbedNode(&'static ElementDesc);
 

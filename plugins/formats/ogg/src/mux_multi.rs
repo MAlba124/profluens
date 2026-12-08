@@ -7,7 +7,7 @@ use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
-    AlignBy, Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
+    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
 use profluens_core::error::Error;
 use profluens_core::event::Event;
@@ -58,7 +58,7 @@ pub(crate) static DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &[],
     sched: SchedHint::Active,
-    inputs: InputPolicy::All { by: AlignBy::RunningTime },
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     // Cold, the make_default closure boxes one element at construction.
     #[allow(clippy::disallowed_methods)]

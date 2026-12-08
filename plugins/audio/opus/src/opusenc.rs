@@ -117,7 +117,7 @@ pub(crate) static DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &PROPS,
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     // Up to one frame plus lookahead, left zero until the clock gives a figure.
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(OpusEnc::new())),

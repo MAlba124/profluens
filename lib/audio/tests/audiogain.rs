@@ -471,7 +471,7 @@ mod record_sink {
         srcs: &[],
         props: &[],
         sched: SchedHint::Passive,
-        inputs: InputPolicy::Single,
+        inputs: InputPolicy::Any,
         latency: LatencyDesc::NONE,
         make_default: None,
         io: false,

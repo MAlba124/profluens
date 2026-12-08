@@ -59,7 +59,7 @@ pub(crate) static DESC: ElementDesc = ElementDesc {
     srcs: &[],
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     // Made from the first bytes of its file, so not by name.
     make_default: None,

@@ -32,7 +32,7 @@ static DELAY_DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &[],
     sched: SchedHint::Passive,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc { min: DELAY, max: DELAY, is_live: false, jitter: Timestamp::ZERO },
     make_default: None,
     io: false,

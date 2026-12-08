@@ -132,7 +132,7 @@ mod tests {
             srcs: &PADS,
             props: &PROPS,
             sched: SchedHint::Passive,
-            inputs: InputPolicy::Single,
+            inputs: InputPolicy::Any,
             latency: LatencyDesc::NONE,
             io: false,
             make_default: None,

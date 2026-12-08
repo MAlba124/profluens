@@ -13,7 +13,7 @@ use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
-    AlignBy, Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, PropDesc, SchedHint,
+    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, PropDesc, SchedHint,
 };
 use profluens_core::error::{Error, Scope};
 use profluens_core::event::Event;
@@ -218,7 +218,7 @@ pub(crate) static DESC: ElementDesc = ElementDesc {
     srcs: &SRCS,
     props: &PROPS,
     sched: SchedHint::Active,
-    inputs: InputPolicy::All { by: AlignBy::RunningTime },
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: Some(|| Box::new(Mp4Mux::new(Mode::Progressive))),
     io: false,

@@ -211,7 +211,7 @@ const fn desc(
         srcs,
         props: &[],
         sched,
-        inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Single },
+        inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any },
         latency: LatencyDesc::NONE,
         make_default: None,
         io: false,

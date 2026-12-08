@@ -42,7 +42,7 @@ static DROP: ElementDesc = ElementDesc {
     srcs: &[],
     props: &[],
     sched: SchedHint::Active,
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: None,
     io: false,

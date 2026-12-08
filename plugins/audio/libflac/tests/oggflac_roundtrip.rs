@@ -181,7 +181,7 @@ static SINK_DESC: ElementDesc = ElementDesc {
     srcs: &[],
     props: &[],
     sched: SchedHint::Active, // its own group, so buffers cross a real ring
-    inputs: InputPolicy::Single,
+    inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     make_default: None,
     io: false,

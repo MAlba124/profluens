@@ -49,20 +49,15 @@ pub enum SchedHint {
     Active,
 }
 
-/// How the scheduler waits on an element's inputs.
+/// Whether an element takes input. Fan-in follows from the linked upstreams, not from the policy.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum InputPolicy {
+    /// Makes its own data and runs without input.
     None,
-    Single,
+    /// Takes buffers from every linked upstream as they arrive, with no alignment across sink
+    /// pads. A change that adds such an element must link an upstream to it.
     Any,
-    All { by: AlignBy },
-    AllDeadline { by: AlignBy, timeout: Timestamp },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum AlignBy {
-    Dts,
-    RunningTime,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

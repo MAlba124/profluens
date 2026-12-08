@@ -25,14 +25,14 @@ fn first_sps(codec: NalCodec, head: &[u8]) -> Option<Stated> {
         let nal = &head[from..to];
         match codec {
             NalCodec::H264 if nal[0] & 0x1F == 7 => {
-                let p = h264parse::parse_sps(nal)?;
+                let Some(p) = h264parse::parse_sps(nal) else { continue };
                 let depth = (p.bit_depth_luma_minus8 + 8).min(16) as u8;
                 let (width, height, colour, sar) = (p.width(), p.height(), p.colour, p.sar);
                 let chroma = Chroma::from_idc(p.chroma_format_idc);
                 return Some(Stated { width, height, depth, colour, sar, chroma });
             }
             NalCodec::H265 if (nal[0] >> 1) & 0x3F == 33 => {
-                let p = h265parse::parse_sps(nal)?;
+                let Some(p) = h265parse::parse_sps(nal) else { continue };
                 let (width, height) = (p.display_width(), p.display_height());
                 let (depth, colour, sar) = (p.depth(), p.colour, p.sar);
                 let chroma = Chroma::from_idc(p.chroma_format_idc);

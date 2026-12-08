@@ -146,9 +146,10 @@ enum MetaState {
 /// [`MAX_CHAPTERS_LEN`]. The Attachments are walked by their elements' heads, an attachment's
 /// media type is read first and an image's other fields and data of `max_picture` bytes or less
 /// after it, fonts stay unread. Images past `max_pictures` bytes in all are left out, a cover
-/// taking the room of those that are none, and the walk ends past [`MAX_ATTACHMENTS`] attached
-/// files. Whatever the head holds is taken from it unread. An error in the Tags still walks the
-/// Attachments, one in the Attachments keeps the images before it.
+/// taking the room of those that are none, and the image data read, the dropped too, stays
+/// within twice `max_pictures`. The walk ends past [`MAX_ATTACHMENTS`] attached files. Whatever the
+/// head holds is taken from it unread. An error in the Tags still walks the Attachments, one in the
+/// Attachments keeps the images before it.
 #[derive(Debug)]
 pub struct MetaAt<'h> {
     head: &'h [u8],
@@ -249,6 +250,8 @@ struct MetaWalk {
     max_pictures: u64,
     /// Bytes of the images kept.
     held: u64,
+    /// Bytes of the images read, the dropped ones too.
+    read: u64,
     /// Heads of the Attachments' children read.
     files: usize,
     state: MetaState,
@@ -291,6 +294,7 @@ impl MetaWalk {
             max_picture,
             max_pictures,
             held: 0,
+            read: 0,
             files: 0,
             state: MetaState::Start,
             hd: [0; ELEMENT_HEAD],
@@ -407,8 +411,13 @@ impl MetaWalk {
     }
 
     /// An image of `len` bytes fits in `max_pictures` with those kept. A cover that fits with the
-    /// covers kept drops the last images that are none until it does.
+    /// covers kept drops the last images that are none until it does. No image is read once the
+    /// images read, the dropped ones too, would pass twice `max_pictures`.
     fn room_for(&mut self, len: u64) -> bool {
+        let read = self.read.saturating_add(len);
+        if read > self.max_pictures.saturating_mul(2) {
+            return false;
+        }
         let fits = |held: u64| held.saturating_add(len) <= self.max_pictures;
         if !fits(self.held) && is_cover_name(&self.pic.name) {
             let covers = &self.meta.pictures[..self.covers];
@@ -420,7 +429,11 @@ impl MetaWalk {
                 }
             }
         }
-        fits(self.held)
+        let room = fits(self.held);
+        if room {
+            self.read = read;
+        }
+        room
     }
 
     /// What the read in flight gives, and the next read. None when the walk is done.
@@ -430,6 +443,7 @@ impl MetaWalk {
         match self.state {
             MetaState::Start => {
                 (self.meta, self.covers, self.held, self.files) = (Meta::default(), 0, 0, 0);
+                self.read = 0;
                 match self.index.and_then(|p| p.chapters) {
                     Some(at) => Ok(self.small_at(MetaState::ChapHead { at }, at, ELEMENT_HEAD)),
                     None => Ok(self.tags()),
@@ -1476,5 +1490,26 @@ mod tests {
         let kept: Vec<_> = meta.pictures.iter().map(|pic| pic.name.as_str()).collect();
         assert_eq!(kept, ["cover.jpg", "a.png"]);
         assert_eq!(log.iter().filter(|need| need.len == 40).count(), 3, "{log:?}");
+    }
+
+    /// Tiny covers that each drop an image read before them read no more than twice the budget.
+    #[test]
+    fn the_image_bytes_read_stay_within_twice_the_byte_budget() {
+        let (one, budget) = (4_096usize, 8_192u64);
+        let mut files = vec![attached("a.png", "image/png", &vec![3; one]); 2];
+        for n in 0..200 {
+            files.push(attached("cover.png", "image/png", &[9]));
+            files.push(attached("art.png", "image/png", &vec![5; one - 1 - n]));
+        }
+        let (file, head, _, _) = meta_file(&master(id::ATTACHMENTS, &files));
+        let mut log = Vec::new();
+        let walk = &mut MetaAt::new(&file[..head], 1 << 20, one as u64, budget);
+        let meta = drive_slice_log(walk, &file, &mut log).unwrap();
+        let held: u64 = meta.pictures.iter().map(|pic| pic.data.len() as u64).sum();
+        assert!(held <= budget, "{held}");
+        assert_eq!(meta.pictures[0].name, "cover.png");
+        let read: u64 =
+            log.iter().filter(|need| need.len >= 1_000).map(|need| need.len as u64).sum();
+        assert!(read <= 2 * budget, "image bytes read {read}, budget {budget}");
     }
 }

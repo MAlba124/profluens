@@ -67,8 +67,10 @@ pub struct Caps {
     pub max_tags: u64,
     /// A larger attached picture is left out.
     pub max_picture: u64,
-    /// Attached pictures past this many bytes in all are left out, covers first.
-    pub max_pictures: u64,
+    /// The bytes of all Matroska attached pictures together, the covers kept first and the
+    /// others past it left out. The image data read stays within twice it. Only the Matroska
+    /// Attachments walk reads it, MP4, FLAC and ID3 pictures are not counted against it.
+    pub max_picture_total: u64,
     /// Matroska Cues and Tags in the last this many bytes of the file come in one read.
     pub max_tail: u64,
     /// An MP4 opened for its tracks alone ([`Want::TRACKS`]) is read without its sample tables,
@@ -86,7 +88,7 @@ impl Default for Caps {
             max_cues: 32 << 20,
             max_tags: 4 << 20,
             max_picture: 16 << 20,
-            max_pictures: 32 << 20,
+            max_picture_total: 32 << 20,
             max_tail: 4 << 20,
             sparse_moov: false,
         }

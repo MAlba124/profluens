@@ -773,9 +773,9 @@ fn mkv_playback_cues_prefetch_skips_unlisted_trailing_attachments() {
     assert!(!touched, "playback must not read unlisted attachment {att_range:?}: {log_pb:?}");
 }
 
-/// Attached images past `max_pictures` bytes in all are left out of the open's meta.
+/// Attached images past `max_picture_total` bytes in all are left out of the open's meta.
 #[test]
-fn an_mkv_open_keeps_attached_pictures_within_max_pictures() {
+fn an_mkv_open_keeps_attached_pictures_within_max_picture_total() {
     let (count, size) = (8, 64 << 10);
     let mut body = Vec::new();
     for i in 0..count {
@@ -788,7 +788,8 @@ fn an_mkv_open_keeps_attached_pictures_within_max_pictures() {
     let cut = synth.clusters[0] as usize;
     let attachments = el(&[0x19, 0x41, 0xA4, 0x69], &body);
     let file = [&synth.bytes[..cut], &attachments, &synth.bytes[cut..]].concat();
-    let caps = Caps { max_picture: size as u64, max_pictures: 4 * size as u64, ..Caps::default() };
+    let caps =
+        Caps { max_picture: size as u64, max_picture_total: 4 * size as u64, ..Caps::default() };
     let opened = open_with(&file, Want::ALL, caps).0.unwrap();
     let Meta::Mkv(meta) = &opened.meta else { panic!("{:?}", opened.meta) };
     assert_eq!(meta.pictures.len(), 4);

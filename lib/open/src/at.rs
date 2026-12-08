@@ -496,8 +496,8 @@ impl OpenAt {
             self.stage = Stage::Meta(Box::new(walker));
             return Ok(None);
         }
-        let Caps { max_tags, max_picture, max_pictures, .. } = self.caps;
-        let m = MetaOwned::new(Arc::clone(&self.head), max_tags, max_picture, max_pictures)
+        let Caps { max_tags, max_picture, max_picture_total, .. } = self.caps;
+        let m = MetaOwned::new(Arc::clone(&self.head), max_tags, max_picture, max_picture_total)
             .with_places(passed.tags, passed.attachments)
             .with_chapters(passed.chapters);
         self.stage = Stage::Meta(Box::new(m));

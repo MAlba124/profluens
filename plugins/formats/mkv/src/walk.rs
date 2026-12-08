@@ -145,11 +145,11 @@ enum MetaState {
 /// no read, past it one, and Tags past `max_tags` bytes are left out, Chapters likewise past
 /// [`MAX_CHAPTERS_LEN`]. The Attachments are walked by their elements' heads, an attachment's
 /// media type is read first and an image's other fields and data of `max_picture` bytes or less
-/// after it, fonts stay unread. Images past `max_pictures` bytes in all are left out, a cover
+/// after it, fonts stay unread. Images past `max_picture_total` bytes in all are left out, a cover
 /// taking the room of those that are none, and the image data read, the dropped too, stays
-/// within twice `max_pictures`. The walk ends past [`MAX_ATTACHMENTS`] attached files. Whatever the
-/// head holds is taken from it unread. An error in the Tags still walks the Attachments, one in the
-/// Attachments keeps the images before it.
+/// within twice `max_picture_total`. The walk ends past [`MAX_ATTACHMENTS`] attached files.
+/// Whatever the head holds is taken from it unread. An error in the Tags still walks the
+/// Attachments, one in the Attachments keeps the images before it.
 #[derive(Debug)]
 pub struct MetaAt<'h> {
     head: &'h [u8],
@@ -157,8 +157,8 @@ pub struct MetaAt<'h> {
 }
 
 impl<'h> MetaAt<'h> {
-    pub fn new(head: &'h [u8], max_tags: u64, max_picture: u64, max_pictures: u64) -> Self {
-        MetaAt { head, walk: MetaWalk::new(head, max_tags, max_picture, max_pictures) }
+    pub fn new(head: &'h [u8], max_tags: u64, max_picture: u64, max_picture_total: u64) -> Self {
+        MetaAt { head, walk: MetaWalk::new(head, max_tags, max_picture, max_picture_total) }
     }
 }
 
@@ -188,8 +188,8 @@ pub struct MetaOwned<H> {
 }
 
 impl<H: AsRef<[u8]>> MetaOwned<H> {
-    pub fn new(head: H, max_tags: u64, max_picture: u64, max_pictures: u64) -> Self {
-        let walk = MetaWalk::new(head.as_ref(), max_tags, max_picture, max_pictures);
+    pub fn new(head: H, max_tags: u64, max_picture: u64, max_picture_total: u64) -> Self {
+        let walk = MetaWalk::new(head.as_ref(), max_tags, max_picture, max_picture_total);
         MetaOwned { head, walk }
     }
 
@@ -247,7 +247,7 @@ struct MetaWalk {
     index: Option<Places>,
     max_tags: u64,
     max_picture: u64,
-    max_pictures: u64,
+    max_picture_total: u64,
     /// Bytes of the images kept.
     held: u64,
     /// Bytes of the images read, the dropped ones too.
@@ -283,7 +283,7 @@ fn keep(pic: &mut Attachment, field: usize, b: &[u8]) {
 impl MetaWalk {
     // Empty until the Tags or a field is read whole, cold, once per item.
     #[allow(clippy::disallowed_methods)]
-    fn new(head: &[u8], max_tags: u64, max_picture: u64, max_pictures: u64) -> Self {
+    fn new(head: &[u8], max_tags: u64, max_picture: u64, max_picture_total: u64) -> Self {
         MetaWalk {
             index: index_segment(head).map(|ix| Places {
                 tags: ix.tags,
@@ -292,7 +292,7 @@ impl MetaWalk {
             }),
             max_tags,
             max_picture,
-            max_pictures,
+            max_picture_total,
             held: 0,
             read: 0,
             files: 0,
@@ -410,15 +410,15 @@ impl MetaWalk {
         Ok(self.file(self.file_end))
     }
 
-    /// An image of `len` bytes fits in `max_pictures` with those kept. A cover that fits with the
-    /// covers kept drops the last images that are none until it does. No image is read once the
-    /// images read, the dropped ones too, would pass twice `max_pictures`.
+    /// An image of `len` bytes fits in `max_picture_total` with those kept. A cover that fits with
+    /// the covers kept drops the last images that are none until it does. No image is read once the
+    /// images read, the dropped ones too, would pass twice `max_picture_total`.
     fn room_for(&mut self, len: u64) -> bool {
         let read = self.read.saturating_add(len);
-        if read > self.max_pictures.saturating_mul(2) {
+        if read > self.max_picture_total.saturating_mul(2) {
             return false;
         }
-        let fits = |held: u64| held.saturating_add(len) <= self.max_pictures;
+        let fits = |held: u64| held.saturating_add(len) <= self.max_picture_total;
         if !fits(self.held) && is_cover_name(&self.pic.name) {
             let covers = &self.meta.pictures[..self.covers];
             if fits(covers.iter().map(|cover| cover.data.len() as u64).sum()) {

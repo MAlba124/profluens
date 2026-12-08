@@ -389,6 +389,6 @@ fn av1_without_a_sequence_header_fails_loudly() {
     let typed = std::error::Error::source(&err).and_then(|s| s.downcast_ref::<MkvError>());
     assert_eq!(
         typed,
-        Some(&MkvError::Mux(MuxError::Config(pf_mkv::config::ConfigError::NoSequenceHeader)))
+        Some(&MkvError::Mux(MuxError::Config(pf_nal::config::ConfigError::NoSequenceHeader)))
     );
 }

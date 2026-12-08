@@ -2,12 +2,12 @@
 
 use std::fmt;
 
-use crate::codec::ReframeError;
-use crate::config::ConfigError;
 use crate::ebml::ReadError;
 use crate::encoding::Refusal;
 use crate::inflate::InflateError;
 use crate::writer::WriteError;
+use pf_nal::config::ConfigError;
+use pf_nal::record::ReframeError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MkvError {
@@ -332,15 +332,6 @@ impl fmt::Display for ReadError {
     }
 }
 
-impl fmt::Display for ReframeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ReframeError::Truncated(what) => write!(f, "truncated, {what}"),
-            ReframeError::Malformed(what) => write!(f, "malformed, {what}"),
-        }
-    }
-}
-
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -356,7 +347,6 @@ impl std::error::Error for DemuxError {}
 impl std::error::Error for MuxError {}
 impl std::error::Error for HeaderChange {}
 impl std::error::Error for ReadError {}
-impl std::error::Error for ReframeError {}
 impl std::error::Error for WriteError {}
 
 #[cfg(test)]

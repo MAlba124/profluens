@@ -19,11 +19,12 @@ use profluens_core::log::Level;
 use profluens_core::memory::{Memory, PoolId};
 use profluens_core::time::Timestamp;
 
-use crate::config::{ParamSets, SampleError};
+use crate::config::SampleError;
 use crate::element::{BuiltVideo, Framing, MkvMux};
 use crate::error::{HeaderChange, MkvError, MuxError, SinkPads};
 use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
+use pf_nal::config::ParamSets;
 
 /// The sink pad menu size, the most input tracks one `MkvMuxN` muxes.
 pub const MAX_TRACKS: usize = 8;

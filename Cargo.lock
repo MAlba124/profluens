@@ -236,6 +236,7 @@ version = "0.1.0"
 dependencies = [
  "pf-libav",
  "pf-mkv",
+ "pf-nal",
  "pf-sim",
  "profluens-core",
  "profluens-registry",
@@ -299,7 +300,6 @@ dependencies = [
 name = "pf-mkv"
 version = "0.1.0"
 dependencies = [
- "memchr",
  "pf-hdr",
  "pf-libav",
  "pf-libflac",

@@ -5,7 +5,8 @@
 
 use std::path::Path;
 
-use pf_mkv::{MatroskaReader, Reframer, nal_head_from_config};
+use pf_mkv::{MatroskaReader, Reframer};
+use pf_nal::record::nal_head_from_config;
 use profluens_core::event::Event;
 use profluens_core::format::Value;
 use profluens_core::harness::Harness;

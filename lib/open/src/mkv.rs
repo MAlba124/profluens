@@ -133,7 +133,7 @@ fn track(t: &Track, d: &mut Desc) {
     let mut out = TrackDesc::new(id, kind, family);
     match family {
         "h264/annexb" | "h265/annexb" => {
-            match pf_mkv::nal_head_from_config(&t.codec_private, family == "h265/annexb") {
+            match pf_nal::record::nal_head_from_config(&t.codec_private, family == "h265/annexb") {
                 Ok((head, n)) => (out.head, out.nal_length) = (d.put(&head), n as u8),
                 Err(_) => return d.skip(t.track_number, family, SkipWhy::BadHead),
             }

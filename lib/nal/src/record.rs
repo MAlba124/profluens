@@ -1,0 +1,202 @@
+//! The Annex B parameter sets of an avcC or hvcC record (ISO/IEC 14496-15). Record bytes are
+//! untrusted, errors never panic.
+
+use std::fmt;
+
+const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ReframeError {
+    Truncated(&'static str),
+    Malformed(&'static str),
+}
+
+impl fmt::Display for ReframeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReframeError::Truncated(what) => write!(f, "truncated, {what}"),
+            ReframeError::Malformed(what) => write!(f, "malformed, {what}"),
+        }
+    }
+}
+
+impl std::error::Error for ReframeError {}
+
+/// The Annex B parameter-set head of an avcC or hvcC record and the NAL length size.
+pub fn nal_head_from_config(
+    codec_private: &[u8],
+    is_hevc: bool,
+) -> Result<(Vec<u8>, usize), ReframeError> {
+    if is_hevc { parse_hvcc(codec_private) } else { parse_avcc(codec_private) }
+}
+
+/// `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 section 5.3.3.1).
+// Cold path, once per stream.
+#[allow(clippy::disallowed_methods)]
+fn parse_avcc(data: &[u8]) -> Result<(Vec<u8>, usize), ReframeError> {
+    let mut r = Cursor::new(data);
+    let version = r.u8("avcC configurationVersion")?;
+    if version != 1 {
+        return Err(ReframeError::Malformed("avcC configurationVersion != 1"));
+    }
+    r.skip(3, "avcC profile/compat/level")?; // profile, compatibility, level
+    let length_size = (r.u8("avcC lengthSizeMinusOne")? & 0x03) as usize + 1;
+    let num_sps = r.u8("avcC numOfSequenceParameterSets")? & 0x1F;
+    let mut head = Vec::new();
+    for _ in 0..num_sps {
+        append_nal(&mut head, r.length_prefixed_u16("avcC SPS")?);
+    }
+    let num_pps = r.u8("avcC numOfPictureParameterSets")?;
+    for _ in 0..num_pps {
+        append_nal(&mut head, r.length_prefixed_u16("avcC PPS")?);
+    }
+    Ok((head, length_size))
+}
+
+/// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15 section 8.3.3.1).
+// Cold path, once per stream.
+#[allow(clippy::disallowed_methods)]
+fn parse_hvcc(data: &[u8]) -> Result<(Vec<u8>, usize), ReframeError> {
+    let mut r = Cursor::new(data);
+    let version = r.u8("hvcC configurationVersion")?;
+    if version != 1 {
+        return Err(ReframeError::Malformed("hvcC configurationVersion != 1"));
+    }
+    // Octet 21's low 2 bits are lengthSizeMinusOne.
+    let fixed = r.take(21, "hvcC fixed prefix")?;
+    let length_size = (fixed[20] & 0x03) as usize + 1;
+    let num_arrays = r.u8("hvcC numOfArrays")?;
+    let mut head = Vec::new();
+    for _ in 0..num_arrays {
+        let _type_byte = r.u8("hvcC array type")?; // array_completeness | reserved | NAL type
+        let num_nalus = r.u16("hvcC numNalus")?;
+        for _ in 0..num_nalus {
+            append_nal(&mut head, r.length_prefixed_u16("hvcC NAL")?);
+        }
+    }
+    Ok((head, length_size))
+}
+
+fn append_nal(out: &mut Vec<u8>, nal: &[u8]) {
+    out.extend_from_slice(&START_CODE);
+    out.extend_from_slice(nal);
+}
+
+struct Cursor<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, at: 0 }
+    }
+
+    fn u8(&mut self, what: &'static str) -> Result<u8, ReframeError> {
+        let b = *self.data.get(self.at).ok_or(ReframeError::Truncated(what))?;
+        self.at += 1;
+        Ok(b)
+    }
+
+    fn u16(&mut self, what: &'static str) -> Result<u16, ReframeError> {
+        let hi = self.u8(what)? as u16;
+        let lo = self.u8(what)? as u16;
+        Ok((hi << 8) | lo)
+    }
+
+    fn skip(&mut self, n: usize, what: &'static str) -> Result<(), ReframeError> {
+        let _ = self.take(n, what)?;
+        Ok(())
+    }
+
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], ReframeError> {
+        let end = self.at.checked_add(n).ok_or(ReframeError::Malformed(what))?;
+        let s = self.data.get(self.at..end).ok_or(ReframeError::Truncated(what))?;
+        self.at = end;
+        Ok(s)
+    }
+
+    fn length_prefixed_u16(&mut self, what: &'static str) -> Result<&'a [u8], ReframeError> {
+        let len = self.u16(what)? as usize;
+        self.take(len, what)
+    }
+}
+
+#[cfg(test)]
+// Test vectors, not an element hot path.
+#[allow(clippy::disallowed_methods, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avcc_parses_to_annex_b_head() {
+        let sps = [0x67, 0x42, 0x00, 0x0A];
+        let pps = [0x68, 0xCE, 0x3C, 0x80];
+        let mut cfg = vec![
+            1, // configurationVersion
+            0x42, 0x00, 0x0A, // profile, compat, level
+            0xFF, // 111111 | lengthSizeMinusOne=3, lengthSize 4
+            0xE1, // 111 | numOfSPS=1
+        ];
+        cfg.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        cfg.extend_from_slice(&sps);
+        cfg.push(1); // numOfPPS
+        cfg.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        cfg.extend_from_slice(&pps);
+
+        let (head, length_size) = parse_avcc(&cfg).expect("avcC parses");
+        assert_eq!(length_size, 4);
+        let mut want = Vec::new();
+        want.extend_from_slice(&START_CODE);
+        want.extend_from_slice(&sps);
+        want.extend_from_slice(&START_CODE);
+        want.extend_from_slice(&pps);
+        assert_eq!(head, want, "SPS then PPS as 4-byte start-code NALs");
+    }
+
+    #[test]
+    fn hvcc_parses_to_annex_b_head() {
+        let vps = [0x40, 0x01, 0x0C];
+        let sps = [0x42, 0x01, 0x01];
+        let pps = [0x44, 0x01, 0xC0];
+        let mut cfg = vec![1u8]; // configurationVersion
+        cfg.extend_from_slice(&[0u8; 20]); // 20 octets of profile/tier/level/format info
+        cfg.push(0xFC | 0x03); // octet 21: lengthSizeMinusOne=3 in the low 2 bits
+        cfg.push(3); // numOfArrays
+        for (nal_type, nal) in [(32u8, &vps[..]), (33, &sps[..]), (34, &pps[..])] {
+            cfg.push(nal_type); // array_completeness|reserved|NAL_unit_type
+            cfg.extend_from_slice(&1u16.to_be_bytes()); // numNalus = 1
+            cfg.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            cfg.extend_from_slice(nal);
+        }
+        let (head, length_size) = parse_hvcc(&cfg).expect("hvcC parses");
+        assert_eq!(length_size, 4);
+        let mut want = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..]] {
+            want.extend_from_slice(&START_CODE);
+            want.extend_from_slice(nal);
+        }
+        assert_eq!(head, want, "VPS, SPS, PPS as 4-byte start-code NALs");
+    }
+
+    #[test]
+    fn malformed_records_error_not_panic() {
+        let cases: &[(&str, Vec<u8>, bool)] = &[
+            ("empty avcC", vec![], false),
+            ("avcC wrong version", vec![2, 0, 0, 0, 0xFF, 0xE0], false),
+            ("avcC truncated before SPS count", vec![1, 0x42, 0x00, 0x0A, 0xFF], false),
+            (
+                "avcC SPS length runs past end",
+                vec![1, 0x42, 0x00, 0x0A, 0xFF, 0xE1, 0xFF, 0xFF, 0x00],
+                false,
+            ),
+            ("empty hvcC", vec![], true),
+            ("hvcC wrong version", vec![9], true),
+            ("hvcC truncated prefix", vec![1, 0, 0, 0], true),
+        ];
+        for (name, bytes, is_hevc) in cases {
+            let r = nal_head_from_config(bytes, *is_hevc);
+            assert!(r.is_err(), "{name} must error, not parse");
+        }
+    }
+}

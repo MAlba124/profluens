@@ -5,7 +5,8 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use pf_mkv::MatroskaReader;
-use pf_mkv::codec::{Reframer, family_for, nal_head_from_config};
+use pf_mkv::codec::{Reframer, family_for};
+use pf_nal::record::nal_head_from_config;
 use std::io::{Read, Write};
 
 fn main() {

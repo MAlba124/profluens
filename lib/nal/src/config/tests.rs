@@ -1,8 +1,8 @@
 // Tests own their vectors and staging Vecs.
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
 use super::*;
-use crate::codec::nal_head_from_config;
+use crate::record::nal_head_from_config;
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
@@ -92,9 +92,6 @@ fn annex_b_scans_and_converts() {
     let mut in_place = tight.clone();
     to_length_prefixed_in_place(&mut in_place);
     assert_eq!(in_place, copied);
-    let mut annexb = Vec::new();
-    crate::Reframer::Nal { length_size: 4 }.reframe_into(&in_place, &mut annexb).unwrap();
-    assert_eq!(annexb, tight);
 
     let mut loose = vec![0xAB, 0, 0, 1];
     loose.extend_from_slice(&slice);
@@ -442,7 +439,7 @@ fn random_units_walk_as_the_old_functions_did() {
 
 /// Throughput of the per unit walk over 10 s of a synthetic 80 Mbit H.264 stream, the old
 /// scalar `strip_param_sets` path against `scan_unit`. Run with
-/// `cargo test --release -p pf-mkv --lib walk_throughput -- --ignored --nocapture`.
+/// `cargo test --release -p pf-nal --lib walk_throughput -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn walk_throughput() {
@@ -538,28 +535,4 @@ fn walk_throughput() {
             1000.0 / new
         );
     }
-}
-
-#[test]
-fn a_unit_with_no_picture_and_a_refused_copy_are_told_apart() {
-    let pool = profluens_core::memory::Pool::new(4096);
-    let memory_of = |bytes: &[u8]| {
-        let mut mem = pool.acquire_exact(bytes.len()).unwrap();
-        mem.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
-        mem.set_len(bytes.len());
-        mem
-    };
-    let (head, _) = nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
-    let refuse = |_: usize| None;
-    let lone_sets = annexb_sample(NalCodec::H264, memory_of(&head), refuse);
-    assert_eq!(lone_sets.err(), Some(SampleError::NoPicture));
-    let short_code = [0u8, 0, 1, 0x41, 0x9A, 0x02];
-    let refused = annexb_sample(NalCodec::H264, memory_of(&short_code), refuse);
-    assert_eq!(refused.err(), Some(SampleError::CopyRefused { len: 7 }));
-    let copied =
-        annexb_sample(NalCodec::H264, memory_of(&short_code), |len| pool.acquire_exact(len));
-    assert_eq!(copied.unwrap().data(), [0, 0, 0, 3, 0x41, 0x9A, 0x02]);
-    let four_byte_code = [0u8, 0, 0, 1, 0x41, 0x9A, 0x02];
-    let in_place = annexb_sample(NalCodec::H264, memory_of(&four_byte_code), refuse);
-    assert_eq!(in_place.unwrap().data(), [0, 0, 0, 3, 0x41, 0x9A, 0x02], "no copy needed");
 }

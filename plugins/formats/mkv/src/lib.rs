@@ -27,8 +27,8 @@ pub mod walk;
 pub mod writer;
 
 pub use codec::{
-    EMITS, Lead, ReframeError, Reframer, config_depth, family_for, is_audio_family,
-    is_video_family, lead_of, nal_head_from_config, stored_family, track_family, track_offers,
+    EMITS, Lead, Reframer, config_depth, family_for, is_audio_family, is_video_family, lead_of,
+    stored_family, track_family, track_offers,
 };
 pub use cues::{Cues, TrackView};
 pub use element::{MkvDemux, MkvMux};

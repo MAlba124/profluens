@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use pf_mkv::config::{self, NalCodec, NalPrefix};
+use pf_nal::config::{self, NalCodec, NalPrefix};
 use pf_open::pipeline::{demuxer, route};
 use pf_open::{Caps, OpenAt, OpenError, Opened, TrackKind, Want};
 use profluens_core::batch::Inputs;

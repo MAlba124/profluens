@@ -5,9 +5,10 @@
 use std::collections::VecDeque;
 
 use pf_mkv::MkvMux;
-use pf_mkv::config::{self, ConfigError, NalCodec, ParamSets, SampleError};
+use pf_mkv::config::{self, SampleError};
 use pf_mkv::drain;
 use pf_mkv::writer::MuxOut;
+use pf_nal::config::{ConfigError, NalCodec, ParamSets};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -535,7 +536,7 @@ impl Mp4Mux {
             Setup::AnnexB(sets) => {
                 sets.absorb(data).map_err(|cause| MuxError::Config { pad, cause })?;
                 let codec = sets.codec();
-                if !config::scan(codec, data).vcl {
+                if !pf_nal::config::scan(codec, data).vcl {
                     return Ok(());
                 }
                 let record = sets.record().map_err(|cause| MuxError::Config { pad, cause })?;
@@ -544,10 +545,10 @@ impl Mp4Mux {
                     NalCodec::H264 => Entry::Avc(record),
                     NalCodec::H265 => {
                         if w == 0 || h == 0 {
-                            let sps = config::nals(data)
+                            let sps = pf_nal::config::nals(data)
                                 .map(|(a, b)| &data[a..b])
-                                .find(|n| codec.kind(n[0]) == config::NalKind::Sps);
-                            if let Some(s) = sps.and_then(|s| config::hevc_sps(s).ok()) {
+                                .find(|n| codec.kind(n[0]) == pf_nal::config::NalKind::Sps);
+                            if let Some(s) = sps.and_then(|s| pf_nal::config::hevc_sps(s).ok()) {
                                 (w, h) = (s.width, s.height);
                             }
                         }
@@ -570,7 +571,7 @@ impl Mp4Mux {
             }
             Setup::Av1 => {
                 let (record, seq) =
-                    config::av1c(data).map_err(|cause| MuxError::Config { pad, cause })?;
+                    pf_nal::config::av1c(data).map_err(|cause| MuxError::Config { pad, cause })?;
                 let (w, h) = match (lane.width, lane.height) {
                     (0, _) | (_, 0) => (seq.width, seq.height),
                     wh => wh,

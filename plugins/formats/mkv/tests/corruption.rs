@@ -9,9 +9,10 @@ use pf_mkv::tags::{
     audio_format, element_extent, index_segment, info_duration_ns, parse_attachments, parse_tags,
 };
 use pf_mkv::{
-    MatroskaReader, MatroskaWriter, MkvDemux, MkvMux, MkvMuxN, Reframer, TrackConfig,
-    nal_head_from_config, parse_cues, parse_seek_head,
+    MatroskaReader, MatroskaWriter, MkvDemux, MkvMux, MkvMuxN, Reframer, TrackConfig, parse_cues,
+    parse_seek_head,
 };
+use pf_nal::record::nal_head_from_config;
 use pf_sim::corrupt::harness::{
     Fed, collect, feed_bytes, input_buffer, pool_allowance, pool_config, settle,
 };

@@ -10,7 +10,8 @@ use profluens_video::color::{
     TransferFn,
 };
 
-pub use pf_mkv::{Reframer, nal_head_from_config};
+pub use pf_mkv::Reframer;
+pub use pf_nal::record::nal_head_from_config;
 
 /// Uncompressed audio, `sample` as `audio/raw` names it and `frame` the bytes of one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

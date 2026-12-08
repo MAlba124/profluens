@@ -5,7 +5,6 @@ use std::fmt;
 use std::sync::LazyLock;
 
 use memchr::memmem::Finder;
-use profluens_core::memory::Memory;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -157,51 +156,6 @@ pub fn to_length_prefixed(data: &[u8], out: &mut [u8]) -> usize {
         w += 4 + n;
     }
     w
-}
-
-/// Why an Annex B access unit gave no sample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SampleError {
-    /// No picture in it, parameter sets or other units alone. Nothing to store.
-    NoPicture,
-    /// A picture whose start codes cannot be rewritten in place, and the copy of `len` bytes was
-    /// refused.
-    CopyRefused { len: usize },
-}
-
-impl fmt::Display for SampleError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoPicture => f.write_str("an access unit with no picture"),
-            Self::CopyRefused { len } => {
-                write!(f, "the {len} byte length-prefixed copy of a picture was refused")
-            }
-        }
-    }
-}
-
-impl std::error::Error for SampleError {}
-
-/// An Annex B access unit as a length-prefixed sample, rewritten in place when every unit sits
-/// behind a four byte start code, else copied into what `alloc` gives for the length.
-pub fn annexb_sample(
-    codec: NalCodec,
-    mut mem: Memory,
-    alloc: impl FnOnce(usize) -> Option<Memory>,
-) -> Result<Memory, SampleError> {
-    let s = scan(codec, mem.data());
-    if !s.vcl {
-        return Err(SampleError::NoPicture);
-    }
-    if s.in_place {
-        let n = mem.len();
-        to_length_prefixed_in_place(&mut mem.as_mut_full()[..n]);
-        return Ok(mem);
-    }
-    let mut out = alloc(s.out_len).ok_or(SampleError::CopyRefused { len: s.out_len })?;
-    let n = to_length_prefixed(mem.data(), out.as_mut_full());
-    out.set_len(n);
-    Ok(out)
 }
 
 fn is_param_set(codec: NalCodec, b0: u8) -> bool {
@@ -388,15 +342,6 @@ pub fn unreferenced(codec: NalCodec, head: &[u8], au: &[u8]) -> bool {
         vcl = true;
     }
     vcl
-}
-
-pub fn av1_sample(mem: Memory) -> Option<Memory> {
-    let td = leading_temporal_delimiter(mem.data());
-    match td {
-        0 => Some(mem),
-        n if n < mem.len() => mem.slice(n, mem.len() - n),
-        _ => None,
-    }
 }
 
 pub const MAX_SETS: usize = 16;
@@ -744,6 +689,7 @@ pub struct Av1Seq {
     pub height: u32,
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn av1_sequence_header(p: &[u8]) -> Result<Av1Seq, ConfigError> {
     let f = || -> Option<Av1Seq> {
         let mut r = Bits::new(p);

@@ -29,7 +29,8 @@ pub use reader::{
     SamplePayload, Samples, Tables, Track, TrackKind,
 };
 
-pub use pf_mkv::{ReframeError, Reframer, nal_head_from_config};
+pub use pf_mkv::Reframer;
+pub use pf_nal::record::{ReframeError, nal_head_from_config};
 
 use pf_registry::{Elements, Registry};
 

@@ -6,7 +6,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use pf_mkv::{MatroskaReader, Reframer, nal_head_from_config};
+use pf_mkv::{MatroskaReader, Reframer};
+use pf_nal::record::nal_head_from_config;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{

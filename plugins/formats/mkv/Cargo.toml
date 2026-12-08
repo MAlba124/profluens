@@ -15,7 +15,6 @@ profluens-audio = { path = "../../../lib/audio" }
 profluens-video = { path = "../../../lib/video" }
 pf-nal = { path = "../../../lib/nal" }
 pf-hdr = { path = "../../video/hdr" }
-memchr = "2.8"
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }

@@ -3,6 +3,8 @@
 
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
+use pf_nal::record::ReframeError;
+
 use crate::reader::Track;
 use crate::restate::Head;
 
@@ -150,7 +152,8 @@ pub fn track_offers(track: &Track) -> &'static [OfferDesc] {
     static H265: [OfferDesc; 5] = nal("h265/annexb", "h265/hvcc");
     // A record of no parameter sets leaves no head to lead stored units, as the element finds.
     let stores = |hevc| {
-        nal_head_from_config(&track.codec_private, hevc).is_ok_and(|(head, _)| !head.is_empty())
+        pf_nal::record::nal_head_from_config(&track.codec_private, hevc)
+            .is_ok_and(|(head, _)| !head.is_empty())
     };
     match track_family(track) {
         "encrypted" => &ENCRYPTED,
@@ -421,12 +424,6 @@ fn flac_block(head: &[u8]) -> Option<u32> {
 
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ReframeError {
-    Truncated(&'static str),
-    Malformed(&'static str),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reframer {
     Passthrough,
@@ -609,7 +606,7 @@ fn annex_b_units(block: &[u8], hevc: bool) -> Option<bool> {
         return None;
     }
     let (mut any, mut sps) = (false, false);
-    for (begin, end) in crate::config::nals(block) {
+    for (begin, end) in pf_nal::config::nals(block) {
         sps |= unit_header(&block[begin..end], hevc)?;
         any = true;
     }
@@ -703,12 +700,13 @@ impl Unstated {
     }
 }
 
-/// The Annex B parameter-set head of an avcC or hvcC record and the NAL length size.
+#[deprecated(note = "moved to pf_nal::record::nal_head_from_config")]
+#[inline]
 pub fn nal_head_from_config(
     codec_private: &[u8],
     is_hevc: bool,
 ) -> Result<(Vec<u8>, usize), ReframeError> {
-    if is_hevc { parse_hvcc(codec_private) } else { parse_avcc(codec_private) }
+    pf_nal::record::nal_head_from_config(codec_private, is_hevc)
 }
 
 /// The bits of a luma sample a codec configuration states, 8 where it states none. An avcC or
@@ -745,8 +743,8 @@ pub fn config_depth(family: &str, codec_private: &[u8]) -> u8 {
 
 /// The luma depth the first SPS of an avcC or hvcC states.
 fn sps_depth(hevc: bool, record: &[u8]) -> Option<u8> {
-    let (head, _) = nal_head_from_config(record, hevc).ok()?;
-    for (from, to) in crate::config::nals(&head) {
+    let (head, _) = pf_nal::record::nal_head_from_config(record, hevc).ok()?;
+    for (from, to) in pf_nal::config::nals(&head) {
         let nal = head.get(from..to)?;
         match (hevc, nal.first()?) {
             (true, h) if (h >> 1) & 0x3F == 33 => {
@@ -760,53 +758,6 @@ fn sps_depth(hevc: bool, record: &[u8]) -> Option<u8> {
         }
     }
     None
-}
-
-/// `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 section 5.3.3.1).
-// Cold path, once per stream.
-#[allow(clippy::disallowed_methods)]
-fn parse_avcc(data: &[u8]) -> Result<(Vec<u8>, usize), ReframeError> {
-    let mut r = Cursor::new(data);
-    let version = r.u8("avcC configurationVersion")?;
-    if version != 1 {
-        return Err(ReframeError::Malformed("avcC configurationVersion != 1"));
-    }
-    r.skip(3, "avcC profile/compat/level")?; // profile, compatibility, level
-    let length_size = (r.u8("avcC lengthSizeMinusOne")? & 0x03) as usize + 1;
-    let num_sps = r.u8("avcC numOfSequenceParameterSets")? & 0x1F;
-    let mut head = Vec::new();
-    for _ in 0..num_sps {
-        append_nal(&mut head, r.length_prefixed_u16("avcC SPS")?);
-    }
-    let num_pps = r.u8("avcC numOfPictureParameterSets")?;
-    for _ in 0..num_pps {
-        append_nal(&mut head, r.length_prefixed_u16("avcC PPS")?);
-    }
-    Ok((head, length_size))
-}
-
-/// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15 section 8.3.3.1).
-// Cold path, once per stream.
-#[allow(clippy::disallowed_methods)]
-fn parse_hvcc(data: &[u8]) -> Result<(Vec<u8>, usize), ReframeError> {
-    let mut r = Cursor::new(data);
-    let version = r.u8("hvcC configurationVersion")?;
-    if version != 1 {
-        return Err(ReframeError::Malformed("hvcC configurationVersion != 1"));
-    }
-    // Octet 21's low 2 bits are lengthSizeMinusOne.
-    let fixed = r.take(21, "hvcC fixed prefix")?;
-    let length_size = (fixed[20] & 0x03) as usize + 1;
-    let num_arrays = r.u8("hvcC numOfArrays")?;
-    let mut head = Vec::new();
-    for _ in 0..num_arrays {
-        let _type_byte = r.u8("hvcC array type")?; // array_completeness | reserved | NAL type
-        let num_nalus = r.u16("hvcC numNalus")?;
-        for _ in 0..num_nalus {
-            append_nal(&mut head, r.length_prefixed_u16("hvcC NAL")?);
-        }
-    }
-    Ok((head, length_size))
 }
 
 fn length_prefixed_to_annex_b_into(
@@ -853,46 +804,6 @@ fn length_prefixed_to_annex_b(block: &[u8], length_size: usize) -> Result<Vec<u8
 fn append_nal(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(&START_CODE);
     out.extend_from_slice(nal);
-}
-
-struct Cursor<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, at: 0 }
-    }
-
-    fn u8(&mut self, what: &'static str) -> Result<u8, ReframeError> {
-        let b = *self.data.get(self.at).ok_or(ReframeError::Truncated(what))?;
-        self.at += 1;
-        Ok(b)
-    }
-
-    fn u16(&mut self, what: &'static str) -> Result<u16, ReframeError> {
-        let hi = self.u8(what)? as u16;
-        let lo = self.u8(what)? as u16;
-        Ok((hi << 8) | lo)
-    }
-
-    fn skip(&mut self, n: usize, what: &'static str) -> Result<(), ReframeError> {
-        let _ = self.take(n, what)?;
-        Ok(())
-    }
-
-    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], ReframeError> {
-        let end = self.at.checked_add(n).ok_or(ReframeError::Malformed(what))?;
-        let s = self.data.get(self.at..end).ok_or(ReframeError::Truncated(what))?;
-        self.at = end;
-        Ok(s)
-    }
-
-    fn length_prefixed_u16(&mut self, what: &'static str) -> Result<&'a [u8], ReframeError> {
-        let len = self.u16(what)? as usize;
-        self.take(len, what)
-    }
 }
 
 /// The BlockAddID of an `S_TEXT/WEBVTT` block's cue settings and identifier, the default one
@@ -1233,57 +1144,6 @@ mod tests {
     }
 
     #[test]
-    fn avcc_parses_to_annex_b_head() {
-        let sps = [0x67, 0x42, 0x00, 0x0A];
-        let pps = [0x68, 0xCE, 0x3C, 0x80];
-        let mut cfg = vec![
-            1, // configurationVersion
-            0x42, 0x00, 0x0A, // profile, compat, level
-            0xFF, // 111111 | lengthSizeMinusOne=3, lengthSize 4
-            0xE1, // 111 | numOfSPS=1
-        ];
-        cfg.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-        cfg.extend_from_slice(&sps);
-        cfg.push(1); // numOfPPS
-        cfg.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-        cfg.extend_from_slice(&pps);
-
-        let (head, length_size) = parse_avcc(&cfg).expect("avcC parses");
-        assert_eq!(length_size, 4);
-        let mut want = Vec::new();
-        want.extend_from_slice(&START_CODE);
-        want.extend_from_slice(&sps);
-        want.extend_from_slice(&START_CODE);
-        want.extend_from_slice(&pps);
-        assert_eq!(head, want, "SPS then PPS as 4-byte start-code NALs");
-    }
-
-    #[test]
-    fn hvcc_parses_to_annex_b_head() {
-        let vps = [0x40, 0x01, 0x0C];
-        let sps = [0x42, 0x01, 0x01];
-        let pps = [0x44, 0x01, 0xC0];
-        let mut cfg = vec![1u8]; // configurationVersion
-        cfg.extend_from_slice(&[0u8; 20]); // 20 octets of profile/tier/level/format info
-        cfg.push(0xFC | 0x03); // octet 21: lengthSizeMinusOne=3 in the low 2 bits
-        cfg.push(3); // numOfArrays
-        for (nal_type, nal) in [(32u8, &vps[..]), (33, &sps[..]), (34, &pps[..])] {
-            cfg.push(nal_type); // array_completeness|reserved|NAL_unit_type
-            cfg.extend_from_slice(&1u16.to_be_bytes()); // numNalus = 1
-            cfg.extend_from_slice(&(nal.len() as u16).to_be_bytes());
-            cfg.extend_from_slice(nal);
-        }
-        let (head, length_size) = parse_hvcc(&cfg).expect("hvcC parses");
-        assert_eq!(length_size, 4);
-        let mut want = Vec::new();
-        for nal in [&vps[..], &sps[..], &pps[..]] {
-            want.extend_from_slice(&START_CODE);
-            want.extend_from_slice(nal);
-        }
-        assert_eq!(head, want, "VPS, SPS, PPS as 4-byte start-code NALs");
-    }
-
-    #[test]
     fn length_prefixed_block_reframes() {
         let n1 = [0x65, 0x11, 0x22];
         let n2 = [0x41, 0x33];
@@ -1412,27 +1272,6 @@ mod tests {
         assert_eq!(stated_length_size(&hevc, true), 2, "the low bits of octet 21");
         hevc[15] = 0;
         assert_eq!(stated_length_size(&hevc, true), 4, "reserved bits clear");
-    }
-
-    #[test]
-    fn malformed_records_error_not_panic() {
-        let cases: &[(&str, Vec<u8>, bool)] = &[
-            ("empty avcC", vec![], false),
-            ("avcC wrong version", vec![2, 0, 0, 0, 0xFF, 0xE0], false),
-            ("avcC truncated before SPS count", vec![1, 0x42, 0x00, 0x0A, 0xFF], false),
-            (
-                "avcC SPS length runs past end",
-                vec![1, 0x42, 0x00, 0x0A, 0xFF, 0xE1, 0xFF, 0xFF, 0x00],
-                false,
-            ),
-            ("empty hvcC", vec![], true),
-            ("hvcC wrong version", vec![9], true),
-            ("hvcC truncated prefix", vec![1, 0, 0, 0], true),
-        ];
-        for (name, bytes, is_hevc) in cases {
-            let r = nal_head_from_config(bytes, *is_hevc);
-            assert!(r.is_err(), "{name} must error, not parse");
-        }
     }
 
     #[test]

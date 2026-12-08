@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use pf_bare::sync::{self, SyncKind};
-use pf_mkv::config::{NalCodec, nals};
+use pf_nal::config::{NalCodec, nals};
 
 use crate::TrackDesc;
 

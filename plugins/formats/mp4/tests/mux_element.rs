@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pf_mkv::config::{NalCodec, ParamSets};
 use pf_mkv::{MatroskaReader, MkvMux, MkvMuxN};
 use pf_mp4::Mp4Reader;
 use pf_mp4::mux::{HELD_BUFS, Mode, Mp4Mux, short_free};
+use pf_nal::config::{NalCodec, ParamSets};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::clock::{Clock, MockClock};
@@ -265,7 +265,7 @@ fn hex(s: &str) -> Vec<u8> {
 
 fn sets() -> Vec<u8> {
     let rec = hex("0142c00affe100176742c00ad9020db0110000030001000003001e0f12264801000568cb83cb20");
-    pf_mkv::nal_head_from_config(&rec, false).unwrap().0
+    pf_nal::record::nal_head_from_config(&rec, false).unwrap().0
 }
 
 fn picture(k: usize, key: bool) -> Vec<u8> {

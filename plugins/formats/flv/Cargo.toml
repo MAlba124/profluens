@@ -13,6 +13,7 @@ profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 # Shared avcC/hvcC reframers and the per-codec offer menus.
 pf-mkv = { path = "../mkv" }
+pf-nal = { path = "../../../lib/nal" }
 
 [dev-dependencies]
 pf-sim = { path = "../../../lib/sim", features = ["harness"] }

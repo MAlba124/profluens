@@ -107,8 +107,3 @@ pub struct ElementDesc {
     /// a rule.
     pub couplings: &'static [Coupling],
 }
-
-/// A construction-time subgraph expander, not built yet.
-pub struct Template {
-    _priv: (),
-}

@@ -1699,7 +1699,7 @@ impl TrackTable {
     pub(crate) fn keys_before(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
         let listed = self.sync.as_ref().map(|sync| {
             let below = sync.partition_point(|&s| s <= n);
-            sync[..below].iter().rev().map(|&s| s - 1)
+            sync[..below].iter().rev().filter_map(|&s| s.checked_sub(1))
         });
         let all = self.sync.is_none().then(|| (0..n).rev());
         listed.into_iter().flatten().chain(all.into_iter().flatten())
@@ -2966,6 +2966,26 @@ mod tests {
         assert_eq!(turns[0], (0, PACE_SLACK + 1), "the first runs the slack");
         let middle = &turns[1..turns.len() - 2];
         assert!(middle.iter().all(|turn| turn.1 == each), "{turns:?}");
+    }
+
+    /// Sync samples are numbered from 1, a 0 in `stss` names no sample.
+    #[test]
+    fn the_keys_before_a_sample_leave_out_a_sync_entry_of_0() {
+        let video = Boxes {
+            count: 8,
+            stts: be32(&[1, 8, 1]),
+            sizes: be32(&[10, 8]),
+            stsc: be32(&[1, 1, 8, 1]),
+            offsets: be32(&[1, 100]),
+            co64: false,
+            pcm_frame: 0,
+            ctts: None,
+            stss: Some(be32(&[3, 0, 1, 5])),
+            edits: None,
+            kind: TrackKind::Video,
+        };
+        let (stbl, ..) = fold_tables(&[Some(video.stbl())], Limits::default()).expect("a track");
+        assert_eq!(stbl[0].keys_before(5).collect::<Vec<_>>(), [4, 0]);
     }
 
     /// The bytes before each picture of a file of all its audio in one chunk ahead of pictures

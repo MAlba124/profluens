@@ -35,10 +35,13 @@ pub trait Element: Send {
     fn stop(&mut self, _ctx: &mut Ctx) {}
 }
 
+/// What a `process` call tells the scheduler.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Flow {
     Ok,
-    NeedMore,
+    /// From the head of a source group it ends that source. From any other element it has no
+    /// effect.
     Eos,
 }
 

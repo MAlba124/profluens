@@ -145,7 +145,6 @@ pub fn cue_entries_of(
         .zip(text)
         .map(|(&(time, byte), text)| {
             let mut earliest = (time, byte);
-            // A cue past the key's byte, Cues out of byte order, adds nothing to read.
             let near = |at: &(u64, u64)| !video || byte.saturating_sub(at.1) <= PRE_ROLL_BYTES;
             for (own, lead) in &audio {
                 let list = if own.is_empty() { &keys[..] } else { &own[..] };
@@ -156,10 +155,17 @@ pub fn cue_entries_of(
             if let Some(at) = text {
                 earliest = earliest.min(at);
             }
-            let (restart_ns, restart) = if earliest.0 < time { earliest } else { (time, byte) };
+            let (restart_ns, restart) = restart_of(earliest, time, byte);
             IndexEntry { time_ns: time, byte, restart, restart_ns }
         })
         .collect()
+}
+
+/// The stamp and byte a key at `time` and `byte` restarts at for the `earliest` its tracks ask.
+/// Cues out of byte order may put that byte past the key's, which is then read from the key's
+/// Cluster on.
+fn restart_of(earliest: (u64, u64), time: u64, byte: u64) -> (u64, u64) {
+    if earliest.0 < time { (earliest.0, earliest.1.min(byte)) } else { (time, byte) }
 }
 
 /// Takes into `text` what a linked caption track the Cues leave out asks of each of `keys`,
@@ -657,6 +663,17 @@ mod tests {
         }
     }
 
+    /// An audio cue before the key in time but past it in the file, Cues out of byte order,
+    /// keeps its stamp and restarts at the key's Cluster, never past it.
+    #[test]
+    fn a_restart_stays_at_or_before_its_keyframe_when_the_cues_are_out_of_byte_order() {
+        let cues = [cue(1, 10 * S, 1_000_000, None), cue(2, 9 * S, 2_000_000, None)];
+        let tracks = [track(1, "V_VP9"), track(2, "A_OPUS")];
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        let key = entries.iter().find(|e| e.time_ns == 10 * S).unwrap();
+        assert_eq!((key.restart, key.restart_ns), (1_000_000, 9 * S));
+    }
+
     /// An audio cue in the cap is gone back to, one past it is not.
     #[test]
     fn an_audio_cue_of_its_own_beside_video_is_taken_within_the_cap() {
@@ -1033,7 +1050,7 @@ mod tests {
                         earliest = earliest.min(*at);
                     }
                 }
-                let (restart_ns, restart) = if earliest.0 < time { earliest } else { (time, byte) };
+                let (restart_ns, restart) = restart_of(earliest, time, byte);
                 IndexEntry { time_ns: time, byte, restart, restart_ns }
             })
             .collect()

@@ -726,13 +726,18 @@ impl Mp4Walk {
     /// `[at, end)` as the window and the tail hold it, in two pieces.
     fn held<'a>(&'a self, window: &'a [u8], at: u64, end: u64) -> (&'a [u8], &'a [u8]) {
         let wlen = window.len() as u64;
-        let w = window.get(at as usize..end.min(wlen) as usize).unwrap_or(&[]);
+        let w = match at < wlen {
+            true => window.get(at as usize..end.min(wlen) as usize).unwrap_or(&[]),
+            false => &[],
+        };
         let p = at.max(wlen);
         if p >= end {
             return (w, &[]);
         }
-        let from = (p - self.tail_at) as usize;
-        (w, self.tail.get(from..from + (end - p) as usize).unwrap_or(&[]))
+        let from = p.checked_sub(self.tail_at).and_then(|from| usize::try_from(from).ok());
+        let len = usize::try_from(end - p).ok();
+        let to = from.zip(len).and_then(|(from, len)| from.checked_add(len));
+        (w, from.zip(to).and_then(|(from, to)| self.tail.get(from..to)).unwrap_or(&[]))
     }
 
     /// Appends `[at, end)` to the head.

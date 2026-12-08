@@ -831,7 +831,8 @@ impl OpenAt {
                 break;
             };
             let held = self.held_from(at).unwrap_or((&[], false));
-            let read = at.checked_sub(self.key_at).and_then(|o| self.key.get(o as usize..));
+            let read = at.checked_sub(self.key_at).and_then(|off| usize::try_from(off).ok());
+            let read = read.and_then(|off| self.key.get(off..));
             let end = self.key_short || self.key_at + self.key.len() as u64 >= self.len;
             let read = read.map(|b| (b, end));
             let (b, eof) = read.filter(|r| r.0.len() > held.0.len()).unwrap_or(held);

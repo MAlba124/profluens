@@ -242,7 +242,10 @@ impl Walk {
         let stop = self.end;
         let Ok(h) = read_element_header(b, 0) else { return self.at = stop };
         let size = h.size.map(|s| (h.data_start as u64).saturating_add(s));
-        let body = |n: u64| &b[h.data_start.min(b.len())..(n as usize).min(b.len())];
+        let body = |n: u64| {
+            let end = usize::try_from(n).map_or(b.len(), |end| end.min(b.len()));
+            &b[h.data_start.min(b.len())..end]
+        };
         if !self.inside {
             if h.id != id::CLUSTER {
                 return self.at = stop;
@@ -276,7 +279,7 @@ impl Walk {
                     return self.group = None;
                 }
             },
-            (i, Some(g)) if i == id::BLOCK_ADDITIONS && n as usize <= b.len() => {
+            (i, Some(g)) if i == id::BLOCK_ADDITIONS && n <= b.len() as u64 => {
                 g.added |= added(body(n), p, tracks, self.left);
             }
             _ => {}

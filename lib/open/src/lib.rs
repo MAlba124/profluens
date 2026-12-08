@@ -291,7 +291,7 @@ pub struct Skipped {
 pub struct Index(pub(crate) parts::Index);
 
 impl Index {
-    /// Outside semver, for pf-tags and the tests.
+    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Index {
         &self.0
@@ -303,13 +303,13 @@ impl Index {
 pub struct Meta(pub(crate) parts::Meta);
 
 impl Meta {
-    /// Outside semver, for pf-tags and the tests.
+    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Meta {
         &self.0
     }
 
-    /// Outside semver, for pf-tags.
+    /// Outside semver, for pf-tags, which pins pf-open exactly.
     #[doc(hidden)]
     pub fn into_parts(self) -> parts::Meta {
         self.0
@@ -322,7 +322,7 @@ impl Meta {
 pub struct Chapters(pub(crate) parts::Chapters);
 
 impl Chapters {
-    /// Outside semver, for pf-tags and the tests.
+    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Chapters {
         &self.0
@@ -387,31 +387,32 @@ impl Opened {
         !matches!(self.meta.0, parts::Meta::None)
     }
 
-    /// Outside semver, for pf-tags and the tests.
+    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
     #[doc(hidden)]
     pub fn index(&self) -> &Index {
         &self.index
     }
 
-    /// Outside semver, for pf-tags and the tests.
+    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
     #[doc(hidden)]
     pub fn meta(&self) -> &Meta {
         &self.meta
     }
 
-    /// The meta moved out, none left behind. Outside semver, for pf-tags.
+    /// The meta moved out, none left behind. Outside semver, for pf-tags, which pins pf-open
+    /// exactly.
     #[doc(hidden)]
     pub fn take_meta(&mut self) -> Meta {
         std::mem::take(&mut self.meta)
     }
 
-    /// Outside semver, for pf-tags and the tests.
+    /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
     #[doc(hidden)]
     pub fn chapters(&self) -> &Chapters {
         &self.chapters
     }
 
-    /// Outside semver, for pf-tags.
+    /// Outside semver, for pf-tags, which pins pf-open exactly.
     #[doc(hidden)]
     pub fn chapter_track(&self) -> &pf_mp4::chapters::ChapterTrack {
         &self.chapter_track

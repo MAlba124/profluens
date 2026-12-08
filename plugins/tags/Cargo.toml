@@ -30,7 +30,8 @@ pf-mp3 = { path = "../audio/mp3" }
 pf-mp4 = { path = "../formats/mp4" }
 pf-ogg = { path = "../formats/ogg" }
 # The tag bytes an open read, pf-open depends on no tags crate.
-pf-open = { path = "../../lib/open" }
+# Exact, pf-tags matches the hidden pf_open::parts, which may change in any pf-open release.
+pf-open = { path = "../../lib/open", version = "=0.1.0" }
 
 [features]
 default = []

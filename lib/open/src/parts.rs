@@ -1,5 +1,6 @@
 //! The parts of [`crate::Index`], [`crate::Meta`] and [`crate::Chapters`]. Outside semver, for
-//! pf-tags and the tests, they change with the containers pf-open opens.
+//! pf-tags and the tests, they change with the containers pf-open opens. pf-tags depends on one
+//! exact pf-open version, and every pf-open release is followed by a pf-tags release.
 
 use std::fmt;
 use std::ops::Range;

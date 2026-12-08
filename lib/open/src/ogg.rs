@@ -1,6 +1,8 @@
+use std::ops::Range;
+
 use pf_ogg::{
-    Mapping, OggReader, parse_comment_body, parse_opus_head, parse_speex_head, parse_theora_ident,
-    parse_vorbis_ident, stream_duration_ns,
+    CAPTURE_PATTERN, GRANULE_NONE, Mapping, OggReader, PageError, PageHeader, parse_comment_body,
+    parse_opus_head, parse_speex_head, parse_theora_ident, parse_vorbis_ident, stream_duration_ns,
 };
 use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
@@ -10,6 +12,13 @@ use crate::{Desc, OpenError, SkipWhy, Span, TrackDesc, TrackKind};
 
 /// Opus decodes at 48 kHz whatever the input was (RFC 7845 section 5.1).
 const OPUS_RATE: u32 = 48_000;
+
+/// Logical streams of the first link taken as tracks, a later bos page is left out.
+const MAX_STREAMS: usize = 256;
+
+/// The bytes of tail pages failing their CRC the duration scan checks before it gives up, as
+/// `pf_ogg::last_granule` does.
+const TAIL_CRC_MAX: usize = 4 << 20;
 
 /// A logical stream of the first link as its header packets state it.
 #[derive(Debug)]
@@ -27,6 +36,8 @@ struct Stream {
     title: Span,
     /// The Vorbis comment body, kept for the tags.
     comment: Option<Span>,
+    /// Its last page in the tail that ends a packet, empty when none.
+    last: Range<usize>,
 }
 
 /// The LANGUAGE and TITLE comments into the arena.
@@ -146,6 +157,11 @@ impl Scan {
                     self.reader.recycle(p.data);
                     return;
                 }
+                let held = self.streams.iter().any(|s| s.serial == p.serial);
+                if held || self.streams.len() == MAX_STREAMS {
+                    self.reader.recycle(p.data);
+                    continue;
+                }
                 let empty = Span::default();
                 let mapping = Mapping::identify(&p.data);
                 self.streams.push(Stream {
@@ -158,6 +174,7 @@ impl Scan {
                     language: empty,
                     title: empty,
                     comment: None,
+                    last: 0..0,
                 });
                 self.reader.recycle(p.data);
                 continue;
@@ -205,16 +222,18 @@ impl Scan {
     /// The tracks, the longest stream's duration by the last granule in `tail`, the file's last
     /// bytes, and the comment of the first stream that has one.
     pub fn finish(
-        self,
+        mut self,
         tail: &[u8],
         len: u64,
         d: &mut Desc,
     ) -> Result<(u64, Option<Span>), OpenError> {
+        last_pages(&mut self.streams, tail);
         let mut duration = 0;
         for (i, s) in self.streams.iter().enumerate() {
             let id = i as u32 + 1;
             let ident = d.arena.get(s.ident.range()).unwrap_or_default();
-            let ns = stream_duration_ns(ident, tail, s.serial).unwrap_or(0);
+            let last = tail.get(s.last.clone()).unwrap_or_default();
+            let ns = stream_duration_ns(ident, last, s.serial).unwrap_or(0);
             let mut t = TrackDesc::new(id, TrackKind::Audio, s.mapping.family());
             if !form(s.mapping, ident, &mut t) {
                 d.skip(u64::from(id), s.mapping.family(), SkipWhy::BadHead);
@@ -240,5 +259,38 @@ impl Scan {
         }
         let comment = self.streams.iter().find_map(|s| s.comment);
         Ok((duration, comment))
+    }
+}
+
+/// Each stream's last page in `tail` that ends a packet, in one pass from the end.
+fn last_pages(streams: &mut [Stream], tail: &[u8]) {
+    let Some(end) = tail.len().checked_sub(CAPTURE_PATTERN.len()) else { return };
+    let (mut left, mut spent) = (streams.len(), 0usize);
+    for start in (0..=end).rev() {
+        if left == 0 {
+            return;
+        }
+        if tail.get(start..start + CAPTURE_PATTERN.len()) != Some(&CAPTURE_PATTERN[..]) {
+            continue;
+        }
+        let page = match PageHeader::parse(&tail[start..]) {
+            Ok(page) => page,
+            Err(PageError::BadCrc { len, .. }) => {
+                spent += len;
+                if spent > TAIL_CRC_MAX {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if page.n_segments() == 0 || page.granule_position() == GRANULE_NONE {
+            continue;
+        }
+        let serial = page.serial();
+        if let Some(s) = streams.iter_mut().find(|s| s.serial == serial && s.last.is_empty()) {
+            s.last = start..start + page.len();
+            left -= 1;
+        }
     }
 }

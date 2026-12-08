@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "PipeWire audio output sink and master audio clock for profluens."
+publish = false
 
 [lib]
 name = "profluens_pipewire"

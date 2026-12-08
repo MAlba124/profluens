@@ -10,12 +10,12 @@ use pf_mkv::CuesAt;
 use pf_mkv::walk::{self, MetaOwned};
 use pf_mp4::chapters::{ChapterTrack, TextAt};
 use pf_mp4::frag::{Tail, TailAt};
-use pf_probe::head::{AviHeadAt, MkvHead, MkvHeadAt, Mp4HeadOwned};
-use pf_probe::sparse::{Mp4SparseAt, Sparse};
-use pf_probe::{Kind, PREFIX_LEN, probe};
 use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::plus::{self, Key};
+use crate::probe::head::{AviHeadAt, MkvHead, MkvHeadAt, Mp4HeadOwned};
+use crate::probe::sparse::{Mp4SparseAt, Sparse};
+use crate::probe::{Kind, PREFIX_LEN, probe};
 use crate::{
     Caps, Chapters, Desc, Index, Meta, OpenError, Opened, Span, Want, avi, bare, flv, mkv, mp4,
     ogg, ps, ts, wav,

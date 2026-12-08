@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use pf_bare::BareKind;
+use pf_open::probe::head::Mp4HeadAt;
 use pf_open::{Caps, Index, Kind, Meta, OpenError, Opened, TrackKind, Want};
-use pf_probe::head::Mp4HeadAt;
 use profluens_core::fetch::{Need, Window};
 
 fn bare(name: &str) -> Vec<u8> {

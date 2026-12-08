@@ -1,4 +1,4 @@
-//! pf-probe typefind and the head readers over a file held in memory. Input is a knob byte then
+//! pf-open typefind and the head readers over a file held in memory. Input is a knob byte then
 //! the file. Knob bits 0-2 pick the window `Mp4HeadAt` is handed (0, 8, 16, 100, 1024, 4096,
 //! 65536 bytes or all of it), bits 3-4 how its reads are answered (0 exact, 1 with nothing, 2
 //! half of what is asked, 3 refused), bits 5-7 where the file is cut for the prefix checks, at
@@ -10,11 +10,11 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_probe::head::{
+use pf_open::probe::head::{
     AviHeadAt, AviHeadError, HeadError, MAX_MOOV, MkvHeadAt, Mp4HeadAt, Mp4HeadError, Mp4MfraAt,
     avi_head_from, mfra_size, mkv_header_from,
 };
-use pf_probe::{Kind, PREFIX_LEN, behind_id3, id3v2_len, probe};
+use pf_open::probe::{Kind, PREFIX_LEN, behind_id3, id3v2_len, probe};
 use profluens_core::fetch::{Fetch, Need, Step};
 
 const WINDOWS: [usize; 8] = [0, 8, 16, 100, 1024, 4096, 65536, usize::MAX];

@@ -2,12 +2,15 @@
 //! App-side setup before any pipeline exists, the heads read through `profluens-core` fetch
 //! machines.
 
+#[doc(hidden)]
 pub mod head;
-pub mod sparse;
+pub(crate) mod sparse;
 
 use std::fmt;
 
 use pf_mp3::frame::Header as MpaHeader;
+
+pub use head::{AviHeadError, MkvHeadError, Mp4HeadError};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {

@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use pf_avi::Idx1At;
+use pf_open::probe::head::{AviHeadAt, Mp4HeadAt};
 use pf_open::{Brand, Caps, Index, Kind, Meta, TrackKind, Want};
-use pf_probe::head::{AviHeadAt, Mp4HeadAt};
 use profluens_core::fetch::{Need, Window};
 
 /// The MP4 opener today, 256 KiB then the head machine over it.

@@ -365,7 +365,6 @@ dependencies = [
  "pf-mp4",
  "pf-mpegts",
  "pf-ogg",
- "pf-probe",
  "pf-ps",
  "pf-reactor",
  "pf-tsdemux",
@@ -388,14 +387,6 @@ dependencies = [
  "profluens-core",
  "profluens-elements",
  "profluens-registry",
-]
-
-[[package]]
-name = "pf-probe"
-version = "0.1.0"
-dependencies = [
- "pf-mp3",
- "profluens-core",
 ]
 
 [[package]]

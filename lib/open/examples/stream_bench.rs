@@ -511,10 +511,10 @@ fn bench_nvme_floor(path: &Path) -> Result<(), BenchError> {
 }
 
 fn streamer_sniff(file: &File, len: u64) -> Result<bool, BenchError> {
-    let mut prefix = [0u8; pf_probe::PREFIX_LEN];
+    let mut prefix = [0u8; pf_open::probe::PREFIX_LEN];
     let got = read_exact_at(file, 0, &mut prefix)?;
     let slice = &prefix[..got];
-    if pf_probe::probe(slice).is_err() {
+    if pf_open::probe::probe(slice).is_err() {
         return Ok(false);
     }
     let mut machine =
@@ -600,7 +600,7 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
         probe_after_sniff_ms,
         cold_sniff_ms + probe_after_sniff_ms,
         after_needs.len() + 1,
-        (pf_probe::PREFIX_LEN as u64 + after_needs.iter().map(|n| n.len as u64).sum::<u64>())
+        (pf_open::probe::PREFIX_LEN as u64 + after_needs.iter().map(|n| n.len as u64).sum::<u64>())
             as f64
             / 1024.0
     );

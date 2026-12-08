@@ -211,7 +211,7 @@ pub(crate) fn head_in(window: &[u8], len: u64) -> Option<usize> {
         }
         match &hdr[4..8] {
             b"mdat" => return moov.then_some(at),
-            b"moov" if size > pf_probe::head::MAX_MOOV => return None,
+            b"moov" if size > crate::probe::head::MAX_MOOV => return None,
             b"moov" => moov = true,
             _ => {}
         }

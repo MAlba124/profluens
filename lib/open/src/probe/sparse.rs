@@ -9,7 +9,7 @@ use std::convert::Infallible;
 
 use profluens_core::fetch::{Fetch, Need, Step};
 
-use crate::head::MAX_MOOV;
+use super::head::MAX_MOOV;
 
 /// Each read past what is held, enough for a track's boxes up to its `stsd` and first `stts` runs.
 pub const CHUNK: usize = 16 << 10;

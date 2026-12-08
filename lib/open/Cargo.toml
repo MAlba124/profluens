@@ -25,7 +25,6 @@ profluens-video = { path = "../video" }
 pf-hdr = { path = "../../plugins/video/hdr" }
 # The speaker bits of an audio head's layout.
 profluens-audio = { path = "../audio" }
-pf-probe = { path = "../probe" }
 pf-mkv = { path = "../../plugins/formats/mkv" }
 pf-mp4 = { path = "../../plugins/formats/mp4" }
 pf-avi = { path = "../../plugins/formats/avi" }

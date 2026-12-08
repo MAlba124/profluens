@@ -33,7 +33,6 @@ pf-sim = { path = "../lib/sim" }
 pf-vaapi = { path = "../plugins/hw/vaapi" }
 pf-bitstream = { path = "../lib/bitstream" }
 pf-opus = { path = "../plugins/audio/opus" }
-pf-probe = { path = "../lib/probe" }
 pf-open = { path = "../lib/open" }
 pf-libav = { path = "../plugins/libav" }
 

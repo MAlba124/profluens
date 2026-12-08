@@ -11,6 +11,7 @@ mod ogg;
 #[cfg(feature = "pipeline")]
 pub mod pipeline;
 mod plus;
+pub mod probe;
 mod ps;
 mod sps;
 mod ts;
@@ -22,8 +23,8 @@ use std::sync::Arc;
 
 pub use at::OpenAt;
 pub use batch::{BatchError, OpenBatch, Reads};
-pub use pf_probe::Kind;
-use pf_probe::head::{AviHeadError, MkvHeadError, Mp4HeadError};
+pub use probe::Kind;
+use probe::{AviHeadError, MkvHeadError, Mp4HeadError};
 use profluens_video::color::{HdrStatic, StreamColor};
 
 /// What an open reads past the tracks.
@@ -73,11 +74,11 @@ pub struct Caps {
     pub max_picture_total: u64,
     /// Matroska Cues and Tags in the last this many bytes of the file come in one read.
     pub max_tail: u64,
-    /// An MP4 opened for its tracks alone ([`Want::TRACKS`]) is read without its sample tables,
-    /// see `pf_probe::sparse`. [`Opened::head`] is then a `moov` rebuilt for describing, not
-    /// one a demuxer starts from, a track's bitrate is known only where its entry or a constant
-    /// sample size states it, and its frame duration is that of the first `stts` runs. The delay
-    /// of audio without priming behind an edit is 0, unknown, where its tables were not held.
+    /// An MP4 opened for its tracks alone ([`Want::TRACKS`]) is read without its sample tables.
+    /// [`Opened::head`] is then a `moov` rebuilt for describing, not one a demuxer starts from, a
+    /// track's bitrate is known only where its entry or a constant sample size states it, and its
+    /// frame duration is that of the first `stts` runs. The delay of audio without priming behind
+    /// an edit is 0, unknown, where its tables were not held.
     pub sparse_moov: bool,
 }
 
@@ -483,7 +484,7 @@ impl Brand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenError {
     /// No supported container or codec leads the file.
-    Unknown(pf_probe::ProbeError),
+    Unknown(probe::ProbeError),
     /// A container pf-open does not open.
     Unsupported(Kind),
     /// No track in the head, or a program stream with neither audio nor video.
@@ -888,7 +889,7 @@ mod tests {
             "lib/open/tests/fixtures/tagged.mkv",
         ] {
             let b = fixture(rel);
-            let want = drive_slice(&mut pf_probe::head::MkvHeadAt::new(64 << 20), &b).unwrap();
+            let want = drive_slice(&mut probe::head::MkvHeadAt::new(64 << 20), &b).unwrap();
             let passed = mkv::Passed {
                 tags: want.tags,
                 attachments: want.attachments,
@@ -904,14 +905,13 @@ mod tests {
             assert_eq!(mkv::head_in(&b[..want.head.len()], 64 << 20), None, "the Cluster unseen");
         }
         let b = fixture("plugins/formats/mp4/tests/fixtures/tiny_av.mp4");
-        let want =
-            drive_slice(&mut pf_probe::head::Mp4HeadAt::new(&b, b.len() as u64), &b).unwrap();
+        let want = drive_slice(&mut probe::head::Mp4HeadAt::new(&b, b.len() as u64), &b).unwrap();
         assert_eq!(mp4::head_in(&b, b.len() as u64), Some(want.len()));
         let last = fixture("plugins/formats/mp4/tests/fixtures/moov_last.mp4");
         assert_eq!(mp4::head_in(&last, last.len() as u64), None, "the moov behind the mdat");
         assert_eq!(mp4::head_in(&b[..100], b.len() as u64), None, "the moov cut");
         let avi = fixture("plugins/formats/avi/tests/fixtures/tiny.avi");
-        let want = drive_slice(&mut pf_probe::head::AviHeadAt::new(16 << 20), &avi).unwrap();
+        let want = drive_slice(&mut probe::head::AviHeadAt::new(16 << 20), &avi).unwrap();
         assert_eq!(avi::movi_in(&avi, 16 << 20), Some(want.len()));
         assert_eq!(avi::movi_in(&avi, 100), None);
     }

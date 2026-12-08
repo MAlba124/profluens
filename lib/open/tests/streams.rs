@@ -157,7 +157,7 @@ fn program_stream_fixtures_open() {
 fn a_program_stream_of_subpictures_alone_is_no_media() {
     let sub = vobsub_file(600);
     assert!(sub.len() > 1 << 20, "past the head");
-    assert_eq!(pf_probe::probe(&sub[..pf_probe::PREFIX_LEN]), Ok(Kind::Ps));
+    assert_eq!(pf_open::probe::probe(&sub[..pf_open::probe::PREFIX_LEN]), Ok(Kind::Ps));
     for b in [&sub[..], &sub[..20 * 2048]] {
         let (o, _) = open_with(b, Want::ALL, Caps::default());
         assert_eq!(o.err(), Some(OpenError::NoStreams), "{}", b.len());

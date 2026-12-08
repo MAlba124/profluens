@@ -5,8 +5,8 @@ mod common;
 use std::process::Command;
 
 use common::*;
+use pf_open::probe::{PREFIX_LEN, probe};
 use pf_open::{Kind, OpenError, TrackKind};
-use pf_probe::{PREFIX_LEN, probe};
 
 /// What ffmpeg writes from `args` as `name`, None when it cannot, the test then skips.
 fn ffmpeg(name: &str, args: &[&str]) -> Option<Vec<u8>> {

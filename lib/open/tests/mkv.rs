@@ -5,8 +5,8 @@ mod common;
 use common::*;
 use pf_mkv::CuesAt;
 use pf_mkv::walk::MetaAt;
+use pf_open::probe::head::{MkvHeadAt, MkvHeadError};
 use pf_open::{Caps, Index, Kind, Meta, OpenError, Opened, TrackKind, Want};
-use pf_probe::head::{MkvHeadAt, MkvHeadError};
 use profluens_core::fetch::Need;
 
 /// What the tunnel opener reads today, the head a top level element head at a time, the Cues and
@@ -21,7 +21,7 @@ fn fhs_tunnel(bytes: &[u8]) -> Vec<Need> {
 
 /// The HLS source, the sniff prefix, the head under 8 MB and the Cues.
 fn fhs_hls(bytes: &[u8]) -> Vec<Need> {
-    let mut log = vec![Need { at: 0, len: pf_probe::PREFIX_LEN }];
+    let mut log = vec![Need { at: 0, len: pf_open::probe::PREFIX_LEN }];
     let h = reads(&mut MkvHeadAt::new(8 << 20), bytes, &mut log).unwrap();
     reads(&mut CuesAt::new(&h.head, 32 << 20), bytes, &mut log);
     log

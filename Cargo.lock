@@ -188,7 +188,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libdav1d-sys",
- "pf-harness",
  "pf-hdr",
  "pf-memory",
  "pf-sim",
@@ -233,19 +232,11 @@ dependencies = [
 name = "pf-flv"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-libav",
  "pf-mkv",
  "pf-sim",
  "profluens-core",
  "profluens-registry",
-]
-
-[[package]]
-name = "pf-harness"
-version = "0.1.0"
-dependencies = [
- "profluens-core",
 ]
 
 [[package]]
@@ -266,7 +257,6 @@ version = "0.1.0"
 dependencies = [
  "libav-sys",
  "libc",
- "pf-harness",
  "pf-hdr",
  "pf-memory",
  "pf-mp3",
@@ -284,7 +274,6 @@ name = "pf-libflac"
 version = "0.1.0"
 dependencies = [
  "libflac-sys",
- "pf-harness",
  "pf-libflac",
  "pf-ogg",
  "pf-reactor",
@@ -309,7 +298,6 @@ name = "pf-mkv"
 version = "0.1.0"
 dependencies = [
  "memchr",
- "pf-harness",
  "pf-hdr",
  "pf-libav",
  "pf-libflac",
@@ -355,7 +343,6 @@ version = "0.1.0"
 name = "pf-ogg"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-reactor",
  "pf-sim",
  "profluens-core",
@@ -393,7 +380,6 @@ name = "pf-opus"
 version = "0.1.0"
 dependencies = [
  "libopus-sys",
- "pf-harness",
  "pf-libflac",
  "pf-mkv",
  "pf-reactor",
@@ -416,7 +402,6 @@ dependencies = [
 name = "pf-ps"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-libav",
  "pf-mpegts",
  "pf-reactor",
@@ -445,7 +430,6 @@ dependencies = [
 name = "pf-sim"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-sim",
  "profluens-core",
 ]
@@ -454,7 +438,6 @@ dependencies = [
 name = "pf-subparse"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-sim",
  "profluens-core",
  "profluens-registry",
@@ -479,7 +462,6 @@ dependencies = [
 name = "pf-text"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-libav",
  "pf-mkv",
  "pf-sim",
@@ -494,7 +476,6 @@ dependencies = [
 name = "pf-tsdemux"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-hdr",
  "pf-libav",
  "pf-mpegts",
@@ -514,7 +495,6 @@ dependencies = [
  "libdav1d-sys",
  "pf-av1",
  "pf-bitstream",
- "pf-harness",
  "pf-hdr",
  "pf-libav",
  "pf-memory",
@@ -537,7 +517,6 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 name = "profluens-audio"
 version = "0.1.0"
 dependencies = [
- "pf-harness",
  "pf-libflac",
  "pf-reactor",
  "pf-sim",
@@ -559,7 +538,6 @@ name = "profluens-elements"
 version = "0.1.0"
 dependencies = [
  "libc",
- "pf-harness",
  "pf-reactor",
  "profluens-core",
  "profluens-registry",
@@ -595,7 +573,6 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "libc",
- "pf-harness",
  "pf-hdr",
  "pf-memory",
  "pf-reactor",

@@ -307,8 +307,8 @@ fn videotestsrc_props_override_constructor_defaults() {
 
 #[test]
 fn the_source_and_the_parser_say_their_format_once_from_the_start() {
-    use pf_harness::Harness;
     use profluens_core::format::Value;
+    use profluens_core::harness::Harness;
     let fmt = VideoFormat::new(16, 8, PixelFormat::I420, Rational { num: 25, den: 1 });
     let size = frame_size(fmt.pixfmt, fmt.width, fmt.height);
     let width_of = |h: &Harness| {

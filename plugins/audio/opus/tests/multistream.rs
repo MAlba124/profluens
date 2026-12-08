@@ -231,7 +231,7 @@ fn track(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
 }
 
 fn steady_allocs(head: &[u8], packets: &[Vec<u8>]) -> Vec<usize> {
-    let mut h = pf_harness::Harness::new(OpusDec::new());
+    let mut h = profluens_core::harness::Harness::new(OpusDec::new());
     let mut feed = |bytes: &[u8]| {
         let buf = h.alloc(bytes);
         let before = ALLOCS.with(std::cell::Cell::get);

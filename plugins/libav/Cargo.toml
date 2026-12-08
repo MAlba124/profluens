@@ -19,7 +19,7 @@ libav-sys = { path = "../../sys/libav-sys" }
 pf-mp3 = { path = "../audio/mp3" }
 
 [dev-dependencies]
-pf-harness = { path = "../../lib/harness" }
+profluens-core = { path = "../../core", features = ["harness"] }
 # Dmabuf mode on udmabuf slots, tests/dmabuf.rs.
 pf-memory = { path = "../../lib/memory" }
 libc = "0.2"

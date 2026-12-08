@@ -4,9 +4,9 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::format::ValueDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 

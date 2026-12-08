@@ -1942,7 +1942,8 @@ mod tests {
             writer.flush(&mut file);
         }
         let demux = OggDemux { exact_max: 80 << 10, ..OggDemux::new() };
-        let mut harness = pf_harness::Harness::with_pool_config(demux, PoolConfig::heap(4096, 16));
+        let mut harness =
+            profluens_core::harness::Harness::with_pool_config(demux, PoolConfig::heap(4096, 16));
         let mut got = Vec::new();
         for chunk in file.chunks(8192) {
             let input = harness.alloc(chunk);

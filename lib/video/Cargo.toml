@@ -18,5 +18,5 @@ fearless_simd = "1.1"
 
 [dev-dependencies]
 pf-reactor = { path = "../reactor" }
-pf-harness = { path = "../harness" }
+profluens-core = { path = "../../core", features = ["harness"] }
 profluens-elements = { path = "../elements" }

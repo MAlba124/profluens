@@ -6,10 +6,10 @@
 use std::sync::Arc;
 
 use pf_av1::Av1Dec;
-use pf_harness::Harness;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::id::SrcPad;
 use profluens_core::memory::PoolConfig;
 use profluens_core::time::Timestamp;

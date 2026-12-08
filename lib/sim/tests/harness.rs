@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 
-use pf_harness::Harness;
 use pf_sim::corrupt::harness::{
     Fed, drive, drive_pieces, feed_bytes, input_buffer, pool_allowance, pool_shape,
 };
@@ -15,6 +14,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::SrcPad;
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];

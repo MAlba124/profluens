@@ -3,7 +3,6 @@
 
 #![allow(clippy::disallowed_methods)] // test fixtures and case buffers
 
-use pf_harness::Harness;
 use pf_opus::libopus::{LibopusDecoder, LibopusEncoder};
 use pf_opus::{Application, EncoderConfig, OpusDec, OpusEnc, Signal};
 use pf_sim::corrupt::harness::{Fed, drive};
@@ -11,6 +10,7 @@ use pf_sim::corrupt::{
     Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
 };
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 #[path = "../../../../lib/audio/tests/support/pointed.rs"]

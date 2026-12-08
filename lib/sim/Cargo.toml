@@ -41,13 +41,12 @@ required-features = ["driver"]
 
 [features]
 # `corrupt::harness` drivers that feed a case to a core element.
-harness = ["dep:profluens-core", "dep:pf-harness"]
+harness = ["dep:profluens-core", "profluens-core/harness"]
 # Fake elements, run loop and seed farm over core's stepped driver.
 driver = ["dep:profluens-core"]
 
 [dependencies]
 profluens-core = { path = "../../core", optional = true }
-pf-harness = { path = "../harness", optional = true }
 
 # Tests turn `driver` and `harness` on, so `cargo test -p pf-sim` runs tests/harness.rs too. The
 # library alone builds without core.

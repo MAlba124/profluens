@@ -8,11 +8,11 @@ mod support;
 
 use std::sync::Arc;
 
-use pf_harness::Harness;
 use pf_libav::{LibavH264Dec, LibavH265Dec};
 use profluens_core::bus::BusMessage;
 use profluens_core::element::Element;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::id::SrcPad;
 use profluens_core::memory::PoolConfig;
 use profluens_core::time::Timestamp;

@@ -22,7 +22,7 @@ fn run(el: impl Element + 'static, pixfmt: &'static str) -> (usize, (u32, u32)) 
     WATCHED.set((0, 0));
     let (w, h) = SIZE;
     let bytes = (w * h * 3 / 2) as usize * if pixfmt == "p010" { 2 } else { 1 };
-    let mut hx = pf_harness::Harness::with_pool(el, 512 * 1024, 32);
+    let mut hx = profluens_core::harness::Harness::with_pool(el, 512 * 1024, 32);
     hx.fix_sink_format(
         SinkPad(0),
         "video/raw",

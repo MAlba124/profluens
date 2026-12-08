@@ -5,10 +5,10 @@
 
 use std::path::Path;
 
-use pf_harness::Harness;
 use pf_mkv::{MatroskaReader, Reframer, nal_head_from_config};
 use profluens_core::event::Event;
 use profluens_core::format::Value;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 use pf_vaapi::VaapiH264Dec;

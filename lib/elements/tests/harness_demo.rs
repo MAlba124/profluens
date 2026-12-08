@@ -1,7 +1,7 @@
 //! The element [`Harness`] driving `passthrough` and `testsrc` inline, no `Pipeline`.
 
-use pf_harness::Harness;
 use profluens_core::element::Flow;
+use profluens_core::harness::Harness;
 use profluens_elements::flow::PassThrough;
 use profluens_elements::testing::{FNV_OFFSET, TestSrc, fold, pattern_byte};
 

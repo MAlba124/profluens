@@ -1,5 +1,5 @@
-//! pf-libav's decoder elements through pf-harness, the threadless element rig, over the C shim
-//! and libavcodec. Input is a knob byte then units, each behind a `u16` LE length. `knob & 15`
+//! pf-libav's decoder elements through the core harness, the threadless element rig, over the C
+//! shim and libavcodec. Input is a knob byte then units, each behind a `u16` LE length. `knob & 15`
 //! picks the decoder (see `KINDS`), bits 4 and 5 the sample formats the audio output takes, bit 6
 //! a second run that must put out the same, the stream whole for the parsed audio codecs and the
 //! same units again for the rest. A picture must be the size its announced format says, audio
@@ -12,7 +12,6 @@
 use std::hash::{DefaultHasher, Hasher};
 
 use libfuzzer_sys::fuzz_target;
-use pf_harness::Harness;
 use pf_libav::{
     LibavAudioDec, LibavH264Dec, LibavH265Dec, LibavMpeg2Dec, LibavMpeg4Dec, LibavVp8Dec,
     LibavVp9Dec,
@@ -21,6 +20,7 @@ use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::element::Element;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

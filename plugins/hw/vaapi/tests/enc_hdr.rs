@@ -11,7 +11,7 @@ mod chain;
 
 use std::sync::mpsc;
 
-use pf_harness::Harness;
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;

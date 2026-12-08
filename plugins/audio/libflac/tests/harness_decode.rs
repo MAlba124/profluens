@@ -5,9 +5,9 @@
 
 mod support;
 
-use pf_harness::Harness;
 use pf_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat};
 use profluens_core::format::Value;
+use profluens_core::harness::Harness;
 
 const RATE: u32 = 22_050;
 const CHANNELS: u32 = 2;

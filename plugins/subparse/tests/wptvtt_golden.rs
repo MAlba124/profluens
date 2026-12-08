@@ -11,12 +11,12 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use pf_harness::Harness;
 use pf_subparse::SubParse;
 use pf_subparse::ir::{
     Color, CueIr, FontSize, FontStyle, LayoutRec, LineAlign, LinePosition, PositionAlign,
     RubyPosition, SpanRec, StyleRec, TextAlign, WritingMode,
 };
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 const WPTVTT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/wptvtt");

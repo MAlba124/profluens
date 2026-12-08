@@ -2,10 +2,10 @@
 
 #![allow(clippy::disallowed_methods)] // test code, the ban is for element hot paths
 
-use pf_harness::Harness;
 use pf_opus::libopus::LibopusEncoder;
 use pf_opus::{EncoderConfig, OpusDec};
 use profluens_core::buffer::Buffer;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 #[path = "../../../../lib/audio/tests/support/exact.rs"]

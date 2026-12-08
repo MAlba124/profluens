@@ -16,6 +16,8 @@ pub mod event;
 pub mod feedback;
 pub mod fetch;
 pub mod format;
+#[cfg(feature = "harness")]
+pub mod harness;
 pub mod id;
 pub mod io;
 pub mod language;

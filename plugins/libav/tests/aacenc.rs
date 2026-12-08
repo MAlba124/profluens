@@ -3,11 +3,11 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use pf_libav::{LibavAacEnc, LibavAudioDec};
 use profluens_core::buffer::Buffer;
 use profluens_core::event::Event;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 const SLOT: usize = 64 * 1024;

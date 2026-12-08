@@ -7,9 +7,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use pf_harness::Harness;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 use crate::ffi;

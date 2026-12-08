@@ -9,10 +9,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use pf_harness::Harness;
 use pf_memory::udmabuf::{self, Dmabuf, sync_write};
 use profluens_core::bus::BusMessage;
 use profluens_core::format::ValueDesc;
+use profluens_core::harness::Harness;
 use profluens_core::memory::{Pool, PoolConfig};
 use profluens_core::time::Timestamp;
 

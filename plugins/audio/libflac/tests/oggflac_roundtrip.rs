@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 
 mod support;
 
-use pf_harness::Harness;
 use pf_libflac::SampleFormat;
 use pf_libflac::{FlacDec, FlacDecoder, FlacEncoder, FlacError, OggFlacDec, OggFlacDeframe};
 use pf_ogg::{OggDemux, OggMux};
@@ -20,6 +19,7 @@ use profluens_core::element::{
 };
 use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::FileSrc;

@@ -1966,7 +1966,8 @@ mod tests {
                 .copied()
                 .chain([&last[..], &key])
                 .chain(first[1..].iter().copied());
-            let mut h = pf_harness::Harness::with_pool(VaapiH265Dec::new(), 1 << 17, 64);
+            let mut h =
+                profluens_core::harness::Harness::with_pool(VaapiH265Dec::new(), 1 << 17, 64);
             for (at, unit) in stream.enumerate() {
                 let mut buf = h.alloc(unit);
                 buf.pts = Timestamp::from_nanos(at as u64);

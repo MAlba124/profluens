@@ -4,13 +4,13 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use pf_vaapi::ffi;
 use pf_vaapi::va::{Display, ReadbackImage, UploadImage};
 use pf_vaapi::vpp::format::{self, Kind, P010};
 use pf_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
 use pf_vaapi::vpp::{Target, VaapiPostProc};
 use profluens_core::format::ValueDesc;
+use profluens_core::harness::Harness;
 use profluens_video::color::{Primaries, StreamColor, TransferFn};
 
 /// 10 bit limited range PQ codes of 1, 100 and 10000 cd/m2.

@@ -203,8 +203,8 @@ impl Element for TimedTestSink {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use pf_harness::Harness;
     use profluens_core::buffer::Buffer;
+    use profluens_core::harness::Harness;
 
     const MS: fn(u64) -> Timestamp = Timestamp::from_millis;
 

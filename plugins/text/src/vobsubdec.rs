@@ -708,8 +708,8 @@ mod tests {
     use super::fixtures::*;
     use super::*;
     use crate::pgs::{DisplaySet, decode_bitmap};
-    use pf_harness::Harness;
     use profluens_core::bus::Bus;
+    use profluens_core::harness::Harness;
     use profluens_core::id::{ElementId, FormatId};
     use profluens_core::memory::Pool;
 

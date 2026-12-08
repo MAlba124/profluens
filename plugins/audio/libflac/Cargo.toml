@@ -24,7 +24,7 @@ pf-tags = { path = "../../tags" }
 [dev-dependencies]
 pf-libflac = { path = ".", features = ["encoder"] }
 pf-reactor = { path = "../../../lib/reactor" }
-pf-harness = { path = "../../../lib/harness" }
+profluens-core = { path = "../../../core", features = ["harness"] }
 profluens-elements = { path = "../../../lib/elements" }
 pf-ogg = { path = "../../formats/ogg" }
 pf-sim = { path = "../../../lib/sim", features = ["harness"] }

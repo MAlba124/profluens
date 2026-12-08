@@ -5,7 +5,6 @@ members = [
     "lib/audio",
     "lib/bitstream",
     "lib/elements",
-    "lib/harness",
     "lib/memory",
     "lib/open",
     "lib/probe",

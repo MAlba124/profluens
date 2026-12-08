@@ -194,7 +194,7 @@ fn raw_encode(w: u32, h: u32, n: u64) -> Snapshot {
     use profluens_core::format::ValueDesc;
     let enc = VaapiH264Enc::new().with_qp(30).with_gop(30).with_low_power(true).with_depth(2);
     let stats = enc.stats();
-    let mut hx = pf_harness::Harness::with_pool(enc, 256 * 1024, 16);
+    let mut hx = profluens_core::harness::Harness::with_pool(enc, 256 * 1024, 16);
     let raw = [
         ("width", ValueDesc::Int(w.into())),
         ("height", ValueDesc::Int(h.into())),

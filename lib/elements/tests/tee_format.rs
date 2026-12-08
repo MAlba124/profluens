@@ -1,6 +1,6 @@
 //! `tee` re-announces a format change on every branch it feeds, and no other pad.
 
-use pf_harness::Harness;
+use profluens_core::harness::Harness;
 use profluens_elements::flow::Tee;
 
 fn changes_after_one_format_change(n: usize) -> u32 {

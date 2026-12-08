@@ -8,7 +8,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
-use pf_harness::Harness;
 use pf_hdr::side::{FrameMeta, Kind, Writer};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -16,6 +15,7 @@ use profluens_core::element::{Element, ElementDesc, PadDesc};
 use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::{FieldDesc, OfferDesc, Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::memory::{Memory, Pool, PoolConfig};
 use profluens_core::time::Timestamp;
 use profluens_video::color::{Matrix, Range};

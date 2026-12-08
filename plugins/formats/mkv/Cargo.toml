@@ -18,7 +18,7 @@ memchr = "2.8"
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }
-pf-harness = { path = "../../../lib/harness" }
+profluens-core = { path = "../../../core", features = ["harness"] }
 pf-sim = { path = "../../../lib/sim", features = ["harness"] }
 # Dev-only. pf-libflac reaches pf-mkv only through pf-tags, so no cycle.
 pf-libflac = { path = "../../audio/libflac", features = ["encoder"] }

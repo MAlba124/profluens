@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use pf_harness::Harness;
 use profluens_core::buffer::Buffer;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::id::SinkPad;
 use profluens_core::time::Timestamp;
 

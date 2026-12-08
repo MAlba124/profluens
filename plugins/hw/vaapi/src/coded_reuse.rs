@@ -61,7 +61,7 @@ fn picture(w: u32, h: u32, i: u64) -> Vec<u8> {
 fn run(el: impl Element + 'static, stats: Arc<Stats>, fresh: bool, pool: Pool) -> Run {
     FRESH_CODED.set(fresh);
     let slots = if pool == Pool::Dry { DRY_SLOTS } else { 16 };
-    let mut hx = pf_harness::Harness::with_pool(el, 256 * 1024, slots);
+    let mut hx = profluens_core::harness::Harness::with_pool(el, 256 * 1024, slots);
     let (w, h) = SIZES[0];
     hx.fix_sink_format(SinkPad(0), "video/raw", &raw(w, h));
     let mut out = Vec::new();

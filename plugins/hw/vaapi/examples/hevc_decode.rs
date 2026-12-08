@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use pf_harness::Harness;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 use pf_vaapi::VaapiH265Dec;

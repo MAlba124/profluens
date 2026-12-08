@@ -27,7 +27,7 @@ harness = false
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }
-pf-harness = { path = "../../../lib/harness" }
+profluens-core = { path = "../../../core", features = ["harness"] }
 pf-mkv = { path = "../../formats/mkv" }
 # The bench opens Matroska and MP4 files through pf-open's demuxer builder.
 pf-open = { path = "../../../lib/open", features = ["pipeline"] }

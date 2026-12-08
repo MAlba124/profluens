@@ -238,7 +238,7 @@ impl Element for RawVideoParse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pf_harness::Harness;
+    use profluens_core::harness::Harness;
 
     #[test]
     fn frame_bytes_matches_geometry() {

@@ -1801,7 +1801,8 @@ mod tests {
             return eprintln!("skip {test}: no HEVC encode entrypoint");
         }
         let (w, h) = (128u32, 64u32);
-        let mut hx = pf_harness::Harness::with_pool(VaapiH265Enc::new(), 256 * 1024, 16);
+        let mut hx =
+            profluens_core::harness::Harness::with_pool(VaapiH265Enc::new(), 256 * 1024, 16);
         hx.fix_sink_format(
             VaapiH265Enc::IN,
             "video/raw",
@@ -1850,8 +1851,11 @@ mod tests {
             return eprintln!("skip {test}: no encode entrypoint");
         }
         let (w, h) = (128u32, 64u32);
-        let mut hx =
-            pf_harness::Harness::with_pool(VaapiH265Enc::new().with_bitrate(500), 256 * 1024, 16);
+        let mut hx = profluens_core::harness::Harness::with_pool(
+            VaapiH265Enc::new().with_bitrate(500),
+            256 * 1024,
+            16,
+        );
         hx.fix_sink_format(
             VaapiH265Enc::IN,
             "video/raw",
@@ -1920,7 +1924,7 @@ mod tests {
         let (w, h) = (128u32, 64u32);
         let enc = VaapiH265Enc::new().with_gop(2).with_colour(vui);
         let enc = if dovi { enc.with_dovi((2 * w, 2 * h), 0) } else { enc };
-        let mut hx = pf_harness::Harness::with_pool(enc, 256 * 1024, 16);
+        let mut hx = profluens_core::harness::Harness::with_pool(enc, 256 * 1024, 16);
         let mut fields = [("width", ValueDesc::Int(w.into())); 16];
         fields[1] = ("height", ValueDesc::Int(h.into()));
         fields[2] = ("pixfmt", ValueDesc::Id("nv12"));

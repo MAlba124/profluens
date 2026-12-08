@@ -1,8 +1,8 @@
 // Tests own their fixtures and staging `Vec`s.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use profluens_audio::{AudioFormat, SampleFormat, WavParse, parse_wav_header, write_pcm_wav};
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 use profluens_elements::io::{FileSink, FileSrc};
 

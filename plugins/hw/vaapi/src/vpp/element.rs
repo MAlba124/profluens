@@ -1490,7 +1490,7 @@ impl Element for VaapiPostProc {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use pf_harness::Harness;
+    use profluens_core::harness::Harness;
     use profluens_core::memory::Pool;
 
     /// Whether the device has the processor, and the HDR10 to SDR filter.

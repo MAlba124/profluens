@@ -2,9 +2,9 @@
 #![allow(clippy::disallowed_methods)]
 
 use pf_av1::Av1Dec;
-use pf_harness::Harness;
 use pf_sim::corrupt::harness::{Fed, drive_pieces};
 use pf_sim::corrupt::{Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, iterations};
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 #[global_allocator]

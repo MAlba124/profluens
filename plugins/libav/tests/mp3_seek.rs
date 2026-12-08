@@ -5,9 +5,9 @@
 
 mod support;
 
-use pf_harness::Harness;
 use pf_libav::LibavAudioDec;
 use pf_mp3::index::{Clock, HeadScan, Resync};
+use profluens_core::harness::Harness;
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
 

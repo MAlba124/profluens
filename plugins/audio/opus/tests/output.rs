@@ -2,9 +2,9 @@
 
 #![allow(clippy::disallowed_methods)] // test fixtures, not a hot path
 
-use pf_harness::Harness;
 use pf_opus::OpusDec;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 const CHANNELS: usize = 6;

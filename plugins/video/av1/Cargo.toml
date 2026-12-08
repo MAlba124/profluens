@@ -19,7 +19,7 @@ libdav1d-sys = { path = "../../../sys/libdav1d-sys" }
 libc = "0.2"
 
 [dev-dependencies]
-pf-harness = { path = "../../../lib/harness" }
+profluens-core = { path = "../../../core", features = ["harness"] }
 # Dmabuf mode on udmabuf slots, tests/dmabuf.rs.
 pf-memory = { path = "../../../lib/memory" }
 pf-sim = { path = "../../../lib/sim", features = ["harness"] }

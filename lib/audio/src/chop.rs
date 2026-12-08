@@ -144,8 +144,8 @@ mod tests {
     use super::*;
     use crate::format::{FAMILY, FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE};
     use crate::trim::{position_at, time_at};
-    use pf_harness::Harness;
     use profluens_core::format::ValueDesc;
+    use profluens_core::harness::Harness;
 
     fn rig(rate: i64) -> Harness {
         let mut h = Harness::new(AudioChop::new());

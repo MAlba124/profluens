@@ -547,8 +547,8 @@ impl Element for SubParse {
 mod tests {
     use super::*;
     use crate::ir::{CueIr, FontStyle};
-    use pf_harness::Harness;
     use profluens_core::buffer::Buffer;
+    use profluens_core::harness::Harness;
 
     const SRT: &str = "1\n00:00:01,000 --> 00:00:02,500\nfirst\n\n2\n00:00:04,000 --> 00:00:05,000\n<i>second</i>\n";
 

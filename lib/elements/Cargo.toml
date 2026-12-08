@@ -14,4 +14,4 @@ profluens-registry = { path = "../registry" }
 pf-reactor = { path = "../reactor" }
 # The page residency check of the read hygiene test (`mincore(2)`).
 libc = "0.2"
-pf-harness = { path = "../harness" }
+profluens-core = { path = "../../core", features = ["harness"] }

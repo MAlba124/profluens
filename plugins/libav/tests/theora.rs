@@ -14,10 +14,10 @@
 
 mod support;
 
-use pf_harness::Harness;
 use pf_libav::LibavTheoraDec;
 use profluens_core::bus::BusMessage;
 use profluens_core::format::Value;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 const SLOT: usize = 1024 * 1024;

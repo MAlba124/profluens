@@ -26,6 +26,10 @@ harness = false
 name = "solve"
 harness = false
 
+[features]
+# `profluens_core::harness`, the threadless element rig for tests.
+harness = []
+
 [dependencies]
 stein-arena = { workspace = true }
 

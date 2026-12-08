@@ -16,7 +16,7 @@ libopus-sys = { path = "../../../sys/libopus-sys" }
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }
-pf-harness = { path = "../../../lib/harness" }
+profluens-core = { path = "../../../core", features = ["harness"] }
 profluens-elements = { path = "../../../lib/elements" }
 pf-libflac = { path = "../libflac" }
 pf-mkv = { path = "../../formats/mkv" }

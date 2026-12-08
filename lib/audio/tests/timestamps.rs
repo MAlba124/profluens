@@ -1,7 +1,6 @@
 // Tests own their signals, staging `Vec`s and `format!` in assertions.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use profluens_audio::{
     AudioConvert, AudioDownmix, AudioFormat, AudioGain, AudioResample, SampleFormat, WavParse,
     convert_interleaved_vec, downmix_to_stereo, position_at, time_at, write_pcm_wav,
@@ -9,6 +8,7 @@ use profluens_audio::{
 use profluens_core::buffer::Buffer;
 use profluens_core::element::Element;
 use profluens_core::format::ValueDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 

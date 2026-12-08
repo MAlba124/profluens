@@ -8,7 +8,6 @@ mod md5;
 
 use pf_av1::dav1d;
 use pf_av1::{Av1Dec, Av1DecError};
-use pf_harness::Harness;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
@@ -19,6 +18,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;

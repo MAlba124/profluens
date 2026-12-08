@@ -217,11 +217,11 @@ fn memfd_frame(token: u64, bytes: &[u8], (w, h): (u32, u32)) -> pf_vaapi::gpufra
 
 #[test]
 fn a_frame_the_driver_will_not_import_is_copied_in_by_the_cpu() {
-    use pf_harness::Harness;
     use pf_vaapi::gpuframe::{
         F_LAYOUT, F_MODIFIER, FAMILY_VIDEO_GPU, GpuFrameHeader, LAYOUT_NV12_DMABUF,
     };
     use profluens_core::format::ValueDesc;
+    use profluens_core::harness::Harness;
     let test = "a_frame_the_driver_will_not_import_is_copied_in_by_the_cpu";
     if !device(test) {
         return;

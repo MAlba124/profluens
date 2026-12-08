@@ -179,7 +179,6 @@ dependencies = [
  "pf-avi",
  "pf-bitstream",
  "pf-flv",
- "pf-harness",
  "pf-hdr",
  "pf-libav",
  "pf-libflac",
@@ -200,13 +199,6 @@ dependencies = [
  "profluens-audio",
  "profluens-core",
  "profluens-video",
-]
-
-[[package]]
-name = "pf-harness"
-version = "0.1.0"
-dependencies = [
- "profluens-core",
 ]
 
 [[package]]

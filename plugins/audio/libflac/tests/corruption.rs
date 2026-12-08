@@ -5,7 +5,6 @@
 
 mod support;
 
-use pf_harness::Harness;
 use pf_libflac::{DecodeError, FlacDec, FlacDecoder, FlacEnc, FlacEncoder};
 use pf_libflac::{OggFlacDec, OggFlacDeframe};
 use pf_libflac::{SampleFormat, StreamDecoder};
@@ -17,6 +16,7 @@ use pf_sim::corrupt::{
 use pf_sim::prng::Prng;
 use pf_tags::flacmeta as tags;
 use profluens_core::event::TagSink;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 use support::{BitWriter, crc8, crc16};
 

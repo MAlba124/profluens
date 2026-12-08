@@ -15,7 +15,7 @@ profluens-registry = { path = "../../../lib/registry" }
 
 [dev-dependencies]
 pf-reactor = { path = "../../../lib/reactor" }
-pf-harness = { path = "../../../lib/harness" }
+profluens-core = { path = "../../../core", features = ["harness"] }
 # Corruption rig and simulated reactor.
 pf-sim = { path = "../../../lib/sim", features = ["harness", "driver"] }
 # filesrc for the pipeline tests and the allocation audit.

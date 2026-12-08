@@ -6,7 +6,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use pf_harness::Harness;
 use pf_mkv::{MatroskaReader, Reframer, nal_head_from_config};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
@@ -15,6 +14,7 @@ use profluens_core::element::{
 };
 use profluens_core::error::{Error, LinkError};
 use profluens_core::format::{OfferDesc, Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 

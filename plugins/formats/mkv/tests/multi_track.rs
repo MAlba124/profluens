@@ -14,6 +14,7 @@ use profluens_core::element::{
 };
 use profluens_core::error::Error;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
@@ -902,15 +903,15 @@ fn harness_run(multi: bool, repeat: bool) -> Result<Vec<u8>, Error> {
     use profluens_core::event::Event;
     let fields = dims(320, 240);
     let mut harness = match multi {
-        true => pf_harness::Harness::new(MkvMuxN::new()),
-        false => pf_harness::Harness::new(MkvMux::from_caps()),
+        true => Harness::new(MkvMuxN::new()),
+        false => Harness::new(MkvMux::from_caps()),
     };
     if multi {
         harness.fix_sink_format(MkvMuxN::INS[0], "h264/avcc", &fields);
     }
     let format = harness.vocabulary().build_fixed("h264/avcc", &fields).expect("avcc caps");
     let mut bytes = Vec::new();
-    let mut feed = |harness: &mut pf_harness::Harness, data: &[u8], pts: Option<u64>| {
+    let mut feed = |harness: &mut Harness, data: &[u8], pts: Option<u64>| {
         let mut buf = harness.alloc(data);
         if let Some(t) = pts {
             buf.pts = Timestamp::from_nanos(t);

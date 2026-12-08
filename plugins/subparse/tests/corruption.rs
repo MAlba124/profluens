@@ -3,7 +3,6 @@
 // Test code, so fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use pf_sim::corrupt::harness::drive;
 use pf_sim::corrupt::{
     Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
@@ -14,6 +13,7 @@ use pf_subparse::formats::webvtt::cue_text_to_pango_markup;
 use pf_subparse::ir::{CueBuilder, CueIr, EncodeError, HEADER_LEN};
 use pf_subparse::ssastyle::{SsaStyles, dialogue_into};
 use pf_subparse::{CUE_SLOT, Format, OutputFormat, ParseContext, SubParse, document_ir};
+use profluens_core::harness::Harness;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

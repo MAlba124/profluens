@@ -4,7 +4,6 @@
 // Test code, so fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use pf_sim::corrupt::harness::{drive, drive_pieces};
 use pf_sim::corrupt::{
     Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, heap_during, iterations,
@@ -20,6 +19,7 @@ use profluens_core::bus::Bus;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::Element;
 use profluens_core::event::Event;
+use profluens_core::harness::Harness;
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;

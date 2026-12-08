@@ -5,7 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_harness::Harness;
 use pf_ogg::{OggDemux, OggWriter, parse_opus_tags};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
@@ -17,6 +16,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::event::TagSink;
 use profluens_core::format::OfferDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
 use profluens_core::memory::PoolConfig;

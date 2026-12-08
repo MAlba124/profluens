@@ -6,7 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use pf_harness::Harness;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -15,6 +14,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::event::{Event, TagList};
 use profluens_core::format::OfferDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;

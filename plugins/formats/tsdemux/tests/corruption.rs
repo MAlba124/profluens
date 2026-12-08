@@ -2,7 +2,6 @@
 
 #![allow(clippy::disallowed_methods)] // test fixtures
 
-use pf_harness::Harness;
 use pf_sim::corrupt::harness::{Shim, feed_bytes, pool_allowance};
 use pf_sim::corrupt::{
     Case, Chunking, Site, Tracking, Violation, check_heap, check_output, gate, heap_mark, mutate,
@@ -10,6 +9,7 @@ use pf_sim::corrupt::{
 };
 use pf_sim::prng::Prng;
 use pf_tsdemux::TsDemux;
+use profluens_core::harness::Harness;
 
 #[global_allocator]
 static HEAP: Tracking = Tracking;

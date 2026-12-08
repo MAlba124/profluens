@@ -16,5 +16,5 @@ pf-mkv = { path = "../mkv" }
 
 [dev-dependencies]
 pf-sim = { path = "../../../lib/sim", features = ["harness"] }
-pf-harness = { path = "../../../lib/harness" }
+profluens-core = { path = "../../../core", features = ["harness"] }
 pf-libav = { path = "../../libav" }

@@ -15,7 +15,7 @@ profluens-video = { path = "../../lib/video" }
 pf-subparse = { path = "../subparse" }
 
 [dev-dependencies]
-pf-harness = { path = "../../lib/harness" }
+profluens-core = { path = "../../core", features = ["harness"] }
 profluens-elements = { path = "../../lib/elements" }
 # The end-to-end examples, neither depends on pf-text.
 pf-mkv = { path = "../formats/mkv" }

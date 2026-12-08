@@ -1,7 +1,6 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use profluens_audio::format::{AudioFormat, FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE};
 use profluens_audio::{
     AudioChop, AudioConvert, AudioDownmix, AudioGain, AudioJoin, AudioResample, AudioStretch,
@@ -10,6 +9,7 @@ use profluens_audio::{
 use profluens_core::element::Element;
 use profluens_core::event::Event;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::time::Rate;
 

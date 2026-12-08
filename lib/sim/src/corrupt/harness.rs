@@ -1,6 +1,5 @@
 //! Drivers feeding a case to one core element through its `Harness`. Needs the `harness` feature.
 
-use pf_harness::Harness;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::ctx::Ctx;
@@ -10,6 +9,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::{FormatId, SrcPad};
 use profluens_core::memory::{Pool, PoolConfig};
 use profluens_core::time::Timestamp;

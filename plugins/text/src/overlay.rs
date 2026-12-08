@@ -1572,7 +1572,7 @@ mod tests {
 
     #[test]
     fn a_picture_waits_for_a_subtitle_stream_that_says_where_it_is() {
-        use pf_harness::Harness;
+        use profluens_core::harness::Harness;
         let ms = Timestamp::from_millis;
         let mut h = Harness::new(SubtitleOverlay::new());
         let frame = |h: &mut Harness, at: u64| {

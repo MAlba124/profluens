@@ -4,7 +4,6 @@
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use pf_mkv::ebml::{self, id};
 use pf_mkv::tags::{
     audio_format, element_extent, index_segment, info_duration_ns, parse_attachments, parse_tags,
@@ -24,6 +23,7 @@ use pf_sim::prng::Prng;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::event::{Event, TagSink};
 use profluens_core::format::ValueDesc;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 #[global_allocator]

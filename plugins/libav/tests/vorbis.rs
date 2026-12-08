@@ -5,10 +5,10 @@
 
 mod support;
 
-use pf_harness::Harness;
 use pf_libav::LibavAudioDec;
 use profluens_audio::{position_at, time_at};
 use profluens_core::bus::BusMessage;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 const SLOT: usize = 64 * 1024;

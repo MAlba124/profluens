@@ -3,11 +3,11 @@
 // Test code.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use pf_harness::Harness;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
 use profluens_core::element::Element;
 use profluens_core::format::ValueDesc;
+use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 

@@ -1684,7 +1684,8 @@ mod tests {
             return eprintln!("skip {test}: no H.264 encode entrypoint");
         }
         let (w, h) = (128u32, 64u32);
-        let mut hx = pf_harness::Harness::with_pool(VaapiH264Enc::new(), 256 * 1024, 16);
+        let mut hx =
+            profluens_core::harness::Harness::with_pool(VaapiH264Enc::new(), 256 * 1024, 16);
         hx.fix_sink_format(
             VaapiH264Enc::IN,
             "video/raw",
@@ -1733,8 +1734,11 @@ mod tests {
             return eprintln!("skip {test}: no encode entrypoint");
         }
         let (w, h) = (128u32, 64u32);
-        let mut hx =
-            pf_harness::Harness::with_pool(VaapiH264Enc::new().with_bitrate(500), 256 * 1024, 16);
+        let mut hx = profluens_core::harness::Harness::with_pool(
+            VaapiH264Enc::new().with_bitrate(500),
+            256 * 1024,
+            16,
+        );
         hx.fix_sink_format(
             VaapiH264Enc::IN,
             "video/raw",

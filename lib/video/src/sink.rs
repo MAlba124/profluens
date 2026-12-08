@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn the_sink_drops_what_is_stamped_before_the_presentation_point() {
-        use pf_harness::Harness;
+        use profluens_core::harness::Harness;
         let ms = Timestamp::from_millis;
         let (sink, stats) = VideoCkSink::new();
         let mut h = Harness::new(sink);

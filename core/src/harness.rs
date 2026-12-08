@@ -3,23 +3,23 @@
 
 use std::sync::Arc;
 
-use profluens_core::batch::Batch;
-use profluens_core::buffer::{Buffer, BufferFlags};
-use profluens_core::bus::{Bus, BusMessage, BusSender};
-use profluens_core::clock::MockClock;
-use profluens_core::ctx::{Ctx, SeekTarget};
-use profluens_core::element::{Element, Flow};
-use profluens_core::error::Error;
-use profluens_core::event::Event;
-use profluens_core::format::{FixedFormat, Value, Vocabulary};
-use profluens_core::id::{Interner, SinkPad, SrcPad};
-use profluens_core::memory::{Pool, PoolConfig};
-use profluens_core::props::PropTable;
-use profluens_core::sched::{after_process, process_once, resolve_announcements};
-use profluens_core::time::Timestamp;
+use crate::batch::Batch;
+use crate::buffer::{Buffer, BufferFlags};
+use crate::bus::{Bus, BusMessage, BusSender};
+use crate::clock::MockClock;
+use crate::ctx::{Ctx, SeekTarget};
+use crate::element::{Element, Flow};
+use crate::error::Error;
+use crate::event::Event;
+use crate::format::{FixedFormat, Value, Vocabulary};
+use crate::id::{Interner, SinkPad, SrcPad};
+use crate::memory::{Pool, PoolConfig};
+use crate::props::PropTable;
+use crate::sched::{after_process, process_once, resolve_announcements};
+use crate::time::Timestamp;
 
 /// Format id of an un-negotiated pad, the pipeline's `BYTES` sentinel.
-const BYTES: profluens_core::id::FormatId = profluens_core::id::FormatId(0);
+const BYTES: crate::id::FormatId = crate::id::FormatId(0);
 
 const DEFAULT_SLOT: usize = 64 * 1024;
 
@@ -139,7 +139,7 @@ impl Harness {
         &mut self,
         pad: SinkPad,
         family: &str,
-        fields: &[(&'static str, profluens_core::format::ValueDesc)],
+        fields: &[(&'static str, crate::format::ValueDesc)],
     ) {
         let fixed = self.intern_fixed(family, fields);
         self.ctx.set_negotiated_sink(pad, fixed);
@@ -150,7 +150,7 @@ impl Harness {
         &mut self,
         pad: SinkPad,
         family: &str,
-        fields: &[(&'static str, profluens_core::format::ValueDesc)],
+        fields: &[(&'static str, crate::format::ValueDesc)],
     ) -> Result<(), Error> {
         let fixed = self.intern_fixed(family, fields);
         self.ctx.set_negotiated_sink(pad, fixed.clone());
@@ -162,7 +162,7 @@ impl Harness {
         &mut self,
         pad: SrcPad,
         family: &str,
-        fields: &[(&'static str, profluens_core::format::ValueDesc)],
+        fields: &[(&'static str, crate::format::ValueDesc)],
     ) {
         let fixed = self.intern_fixed(family, fields);
         self.ctx.set_negotiated_src(pad, fixed);
@@ -172,9 +172,9 @@ impl Harness {
         &mut self,
         pad: SrcPad,
         field: &'static str,
-        values: &[profluens_core::format::ValueDesc],
+        values: &[crate::format::ValueDesc],
     ) {
-        use profluens_core::format::{Value, ValueDesc};
+        use crate::format::{Value, ValueDesc};
         let vocab = make_mut_vocabulary(&mut self.vocabulary);
         vocab.fields.intern(field);
         for vd in values {
@@ -197,7 +197,7 @@ impl Harness {
     fn intern_fixed(
         &mut self,
         family: &str,
-        fields: &[(&'static str, profluens_core::format::ValueDesc)],
+        fields: &[(&'static str, crate::format::ValueDesc)],
     ) -> FixedFormat {
         let vocab = make_mut_vocabulary(&mut self.vocabulary);
         vocab.formats.intern(family);
@@ -320,7 +320,7 @@ impl Harness {
         &self.vocabulary
     }
 
-    pub fn pool_stats(&self) -> profluens_core::memory::PoolStats {
+    pub fn pool_stats(&self) -> crate::memory::PoolStats {
         self.pool.stats()
     }
 
@@ -416,7 +416,7 @@ impl Harness {
         out
     }
 
-    pub fn prop(&self, name: &str) -> Option<profluens_core::format::Value> {
+    pub fn prop(&self, name: &str) -> Option<crate::format::Value> {
         self.ctx.prop(name)
     }
 
@@ -463,11 +463,11 @@ fn next_buffer(batch: &mut Batch) -> Option<Buffer> {
 }
 
 fn new_ctx(pool: &Pool, bus: &BusSender) -> Ctx {
-    Ctx::new(pool.clone(), bus.clone(), profluens_core::id::ElementId(0), BYTES, 1)
+    Ctx::new(pool.clone(), bus.clone(), crate::id::ElementId(0), BYTES, 1)
 }
 
-fn intern_constraint_values(c: &profluens_core::format::ConstraintDesc, values: &mut Interner) {
-    use profluens_core::format::ConstraintDesc;
+fn intern_constraint_values(c: &crate::format::ConstraintDesc, values: &mut Interner) {
+    use crate::format::ConstraintDesc;
     match c {
         ConstraintDesc::Any => {}
         ConstraintDesc::Eq(v) => intern_value_desc(v, values),
@@ -484,8 +484,8 @@ fn intern_constraint_values(c: &profluens_core::format::ConstraintDesc, values: 
     }
 }
 
-fn intern_value_desc(v: &profluens_core::format::ValueDesc, values: &mut Interner) {
-    if let profluens_core::format::ValueDesc::Id(s) = v {
+fn intern_value_desc(v: &crate::format::ValueDesc, values: &mut Interner) {
+    if let crate::format::ValueDesc::Id(s) = v {
         values.intern(s);
     }
 }
@@ -504,9 +504,9 @@ fn make_mut_vocabulary(this: &mut Arc<Vocabulary>) -> &mut Vocabulary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use profluens_core::batch::Inputs;
-    use profluens_core::element::{ElementDesc, InputPolicy, LatencyDesc, PadDesc, SchedHint};
-    use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
+    use crate::batch::Inputs;
+    use crate::element::{ElementDesc, InputPolicy, LatencyDesc, PadDesc, SchedHint};
+    use crate::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
 
     static SAMPLE_VALUES: [ValueDesc; 2] = [ValueDesc::Id("s16"), ValueDesc::Id("s24")];
     static SRC_FIELDS: [FieldDesc; 3] = [
@@ -581,7 +581,7 @@ mod tests {
                 out.pts = ctx.now();
                 ctx.out(Self::OUT).push(out);
                 if self.tags {
-                    ctx.push_event(Self::OUT, Event::Tags(profluens_core::event::TagList::new()));
+                    ctx.push_event(Self::OUT, Event::Tags(crate::event::TagList::new()));
                 }
             }
             Ok(Flow::Ok)

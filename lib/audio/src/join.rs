@@ -168,8 +168,8 @@ impl Element for AudioJoin {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use pf_harness::Harness;
     use profluens_core::buffer::Buffer;
+    use profluens_core::harness::Harness;
 
     fn rig() -> Harness {
         let mut h = Harness::new(AudioJoin::new());

@@ -14,7 +14,7 @@ profluens-core = { path = "../../core" }
 profluens-registry = { path = "../../lib/registry" }
 
 [dev-dependencies]
-pf-harness = { path = "../../lib/harness" }
+profluens-core = { path = "../../core", features = ["harness"] }
 pf-sim = { path = "../../lib/sim", features = ["harness"] }
 
 [[bench]]

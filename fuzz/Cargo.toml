@@ -13,7 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 libfuzzer-sys = "0.4"
-profluens-core = { path = "../core" }
+profluens-core = { path = "../core", features = ["harness"] }
 pf-mkv = { path = "../plugins/formats/mkv" }
 pf-mp4 = { path = "../plugins/formats/mp4" }
 pf-tsdemux = { path = "../plugins/formats/tsdemux" }
@@ -36,7 +36,6 @@ pf-opus = { path = "../plugins/audio/opus" }
 pf-probe = { path = "../lib/probe" }
 pf-open = { path = "../lib/open" }
 pf-libav = { path = "../plugins/libav" }
-pf-harness = { path = "../lib/harness" }
 
 # Own workspace, so the root one neither builds nor excludes it.
 [workspace]

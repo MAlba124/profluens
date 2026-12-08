@@ -10,10 +10,10 @@ mod av1;
 use std::collections::VecDeque;
 use std::fs::File;
 
-use pf_harness::Harness;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::format::Value;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 use pf_av1::Av1Dec;

@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn the_output_family_is_said_once_from_the_start() {
-        let mut h = pf_harness::Harness::new(PgsDec::new());
+        let mut h = profluens_core::harness::Harness::new(PgsDec::new());
         h.crank().expect("a pass with no input");
         let said = h.announced().expect("the family");
         assert_eq!(h.vocabulary().family_name(said.family), Some(BITMAP_FAMILY));
@@ -247,8 +247,8 @@ mod tests {
 
     use crate::pgs::fixtures::*;
     use crate::pgs::{DisplaySet, decode_rects};
-    use pf_harness::Harness;
     use profluens_core::bus::Bus;
+    use profluens_core::harness::Harness;
     use profluens_core::id::{ElementId, FormatId};
     use profluens_core::memory::Pool;
 

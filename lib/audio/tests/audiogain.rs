@@ -1,11 +1,11 @@
 // Test setup, signals, staging and the recording sink allocate freely.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use profluens_audio::format::{FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE};
 use profluens_audio::{AudioGain, GAIN_MAX, GAIN_MIN, RAMP_MS, SampleFormat};
 use profluens_core::event::Event;
 use profluens_core::format::{Value, ValueDesc};
+use profluens_core::harness::Harness;
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 

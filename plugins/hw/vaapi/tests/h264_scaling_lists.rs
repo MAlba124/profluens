@@ -8,12 +8,12 @@
 
 use std::collections::VecDeque;
 
-use pf_harness::Harness;
 use pf_libav::LibavH264Dec;
 use pf_vaapi::VaapiH264Dec;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::format::Value;
+use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
 const CQM: &[u8] = include_bytes!("fixtures/cqm_320x240.h264");

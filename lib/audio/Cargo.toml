@@ -11,7 +11,7 @@ profluens-registry = { path = "../registry" }
 
 [dev-dependencies]
 pf-reactor = { path = "../reactor" }
-pf-harness = { path = "../harness" }
+profluens-core = { path = "../../core", features = ["harness"] }
 # wavparse test and the wav to flac example.
 profluens-elements = { path = "../elements" }
 pf-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }

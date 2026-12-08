@@ -215,7 +215,7 @@ impl Element for VideoTestSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pf_harness::Harness;
+    use profluens_core::harness::Harness;
 
     #[test]
     fn a_frame_larger_than_a_pool_slot_is_a_typed_failure() {

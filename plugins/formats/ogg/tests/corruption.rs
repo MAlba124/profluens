@@ -3,7 +3,6 @@
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use pf_harness::Harness;
 use pf_ogg::page::{HEADER_FIXED_LEN, PageHeader, page_crc};
 use pf_ogg::{
     OggDemux, OggMux, OggReader, OggWriter, demux_all, last_granule, mux_packets, opus_duration_ns,
@@ -19,6 +18,7 @@ use pf_sim::corrupt::{
 };
 use pf_sim::prng::Prng;
 use profluens_core::event::TagSink;
+use profluens_core::harness::Harness;
 use profluens_core::scratch::Arena;
 
 #[global_allocator]

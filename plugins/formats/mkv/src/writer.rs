@@ -12,7 +12,7 @@ use crate::ebml::{self, id};
 
 pub const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
-pub const APP_NAME: &str = "pf-mkv";
+pub const APP_NAME: &str = "profluens-mkv";
 
 const TRACK_TYPE_VIDEO: u64 = 1;
 const TRACK_TYPE_AUDIO: u64 = 2;

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::vp9::{ColorConfig, ColorSpace, FrameType, MAX_SEGMENTS, Vp9FrameHeader};
 
+use pf_hdr::color::{self as colour, COLOR_OFFER_FIELDS, Matrix, Range};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -21,7 +22,6 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
-use profluens_video::color::{self as colour, COLOR_OFFER_FIELDS, Matrix, Range};
 use profluens_video::decoder::{COLOR_FIELDS, Color, color_fields};
 
 use crate::decproc::{self, Twins};

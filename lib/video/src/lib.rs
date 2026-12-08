@@ -5,7 +5,6 @@
 #![allow(dead_code)]
 
 pub mod chain;
-pub mod color;
 pub mod decoder;
 pub mod format;
 pub mod frame;

@@ -27,7 +27,7 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
-use profluens_video::color::{
+use pf_hdr::color::{
     self as colour, COLOR_OFFER_FIELDS, ChromaSite, HdrStatic, Matrix, Primaries, Range, TransferFn,
 };
 use profluens_video::decoder::{COLOR_FIELDS, Color, color_fields};

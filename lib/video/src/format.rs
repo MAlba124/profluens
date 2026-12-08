@@ -168,35 +168,35 @@ static RAW_ANY_FIELDS: [FieldDesc; 14] = {
         any(FIELD_FPS),
         // Absent colour fields stay unspecified and the consumer defaults by resolution.
         FieldDesc {
-            field: crate::color::FIELD_MATRIX,
-            allowed: ConstraintDesc::Set(&crate::color::MATRIX_VALUES),
+            field: pf_hdr::color::FIELD_MATRIX,
+            allowed: ConstraintDesc::Set(&pf_hdr::color::MATRIX_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: crate::color::FIELD_RANGE,
-            allowed: ConstraintDesc::Set(&crate::color::RANGE_VALUES),
+            field: pf_hdr::color::FIELD_RANGE,
+            allowed: ConstraintDesc::Set(&pf_hdr::color::RANGE_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: crate::color::FIELD_TRANSFER,
-            allowed: ConstraintDesc::Set(&crate::color::TRANSFER_VALUES),
+            field: pf_hdr::color::FIELD_TRANSFER,
+            allowed: ConstraintDesc::Set(&pf_hdr::color::TRANSFER_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: crate::color::FIELD_PRIMARIES,
-            allowed: ConstraintDesc::Set(&crate::color::PRIMARIES_VALUES),
+            field: pf_hdr::color::FIELD_PRIMARIES,
+            allowed: ConstraintDesc::Set(&pf_hdr::color::PRIMARIES_VALUES),
             preferred: None,
         },
-        any(crate::color::FIELD_MASTERING_RG),
-        any(crate::color::FIELD_MASTERING_BW),
-        any(crate::color::FIELD_MASTERING_LUMINANCE),
-        any(crate::color::FIELD_CONTENT_LIGHT),
+        any(pf_hdr::color::FIELD_MASTERING_RG),
+        any(pf_hdr::color::FIELD_MASTERING_BW),
+        any(pf_hdr::color::FIELD_MASTERING_LUMINANCE),
+        any(pf_hdr::color::FIELD_CONTENT_LIGHT),
         FieldDesc {
-            field: crate::color::FIELD_CHROMA_SITE,
-            allowed: ConstraintDesc::Set(&crate::color::CHROMA_SITE_VALUES),
+            field: pf_hdr::color::FIELD_CHROMA_SITE,
+            allowed: ConstraintDesc::Set(&pf_hdr::color::CHROMA_SITE_VALUES),
             preferred: None,
         },
-        any(crate::color::FIELD_DOVI),
+        any(pf_hdr::color::FIELD_DOVI),
     ]
 };
 

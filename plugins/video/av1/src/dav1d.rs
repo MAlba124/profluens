@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use libdav1d_sys as ffi;
-use profluens_core::memory::Memory;
-use profluens_video::color::{
+use pf_hdr::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, TransferFn,
 };
+use profluens_core::memory::Memory;
 use profluens_video::decoder::{Color, HeldLayout, Planar, PlaneRef, place, place_gray};
 use profluens_video::{PixelFormat, PixelFormats};
 

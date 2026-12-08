@@ -180,8 +180,8 @@ pub fn build(p: &mut Pipeline, s: &ChainSpec, soft: SoftDecoder) -> Result<Chain
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pf_hdr::color::StreamColor;
     use profluens_video::chain::{Dmabufs, Scale};
-    use profluens_video::color::StreamColor;
 
     fn spec(shrink: Option<Shrink>, scale: Option<Scale>) -> ChainSpec {
         let to = Picture { width: 1280, height: 720, depth: 8 };

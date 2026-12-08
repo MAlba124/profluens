@@ -34,9 +34,9 @@ use crate::h264parse;
 use crate::probe;
 use crate::stats::Stats;
 use crate::va::{self, Buffer as VaBuffer, Display, SurfaceFormat};
+use pf_hdr::color::StreamColor;
 use pf_hdr::rpu::Fit;
 use pf_nal::level;
-use profluens_video::color::StreamColor;
 
 const FAM_ANNEXB: &str = "h265/annexb";
 const FAM_HVCC: &str = "h265/hvcc";
@@ -1679,7 +1679,7 @@ mod tests {
     /// out, and a described one writes all three code points.
     #[test]
     fn the_sps_states_full_range_alone_and_the_described_colour() {
-        use profluens_video::color::{Primaries, Range, TransferFn};
+        use pf_hdr::color::{Primaries, Range, TransferFn};
         let fmt = InFormat { width: 1920, height: 1080, pixfmt: RawPixFmt::Nv12, fps: (25, 1) };
         let parse = |c: &StreamColor| {
             let sps = write_sps((1920, 1088), fmt, 120, 6, 2, colour::vui_colour(c));
@@ -1973,8 +1973,8 @@ mod tests {
 
     fn pq() -> StreamColor {
         StreamColor {
-            transfer: Some(profluens_video::color::TransferFn::Pq),
-            primaries: Some(profluens_video::color::Primaries::Bt2020),
+            transfer: Some(pf_hdr::color::TransferFn::Pq),
+            primaries: Some(pf_hdr::color::Primaries::Bt2020),
             ..StreamColor::default()
         }
     }
@@ -2015,7 +2015,7 @@ mod tests {
     fn an_sdr_session_writes_no_side_records() {
         let test = "an_sdr_session_writes_no_side_records";
         let sdr = StreamColor {
-            transfer: Some(profluens_video::color::TransferFn::Bt709),
+            transfer: Some(pf_hdr::color::TransferFn::Bt709),
             ..StreamColor::default()
         };
         let Some(out) = coded_with_side(test, sdr, StreamColor::default(), true) else { return };
@@ -2030,7 +2030,7 @@ mod tests {
     /// to BT.709 writes none of it, one pinned to PQ writes the static SEI on its IDRs.
     #[test]
     fn a_session_pinned_to_sdr_drops_the_sources_static_sei() {
-        use profluens_video::color::{ContentLight, HdrStatic, TransferFn};
+        use pf_hdr::color::{ContentLight, HdrStatic, TransferFn};
         let test = "a_session_pinned_to_sdr_drops_the_sources_static_sei";
         let hdr = HdrStatic {
             light: ContentLight { max_cll: 1000, max_fall: 400 },

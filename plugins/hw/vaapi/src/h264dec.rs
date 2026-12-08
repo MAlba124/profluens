@@ -39,8 +39,8 @@ use crate::va::{
 use crate::vpp::Target;
 use pf_bitstream::h264 as bs;
 use pf_bitstream::{Event as DpbEvent, Events, Fate, Slot};
+use pf_hdr::color::{self as colour, COLOR_OFFER_FIELDS, HdrStatic};
 use pf_nal::prefixed::Framing;
-use profluens_video::color::{self as colour, COLOR_OFFER_FIELDS, HdrStatic};
 use profluens_video::decoder::{Color, color_fields};
 
 const FAMILY: &str = "video/raw";

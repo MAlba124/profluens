@@ -1,8 +1,8 @@
 //! A transcode chain as data, backend neutral: what decodes, what scales and tone maps, what
 //! encodes, and the pools and scheduling its elements get. A backend builds the elements from it.
 
-use crate::color::StreamColor;
 use crate::gpuframe::{DmabufFormat, GpuFrameChannel};
+use pf_hdr::color::StreamColor;
 use profluens_core::element::Element;
 use profluens_core::id::ElementId;
 use profluens_core::memory::Allocator;

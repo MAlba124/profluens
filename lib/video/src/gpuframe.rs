@@ -106,7 +106,7 @@ pub fn with_gpu_offers<R>(formats: &[DmabufFormat], f: impl FnOnce(&[OfferSpec<'
         .map(|(_, d)| d.modifiers.iter().map(|&m| ValueSpec::Int(m as i64)).collect())
         .collect();
     let any = |field| FieldSpec { field, allowed: ConstraintSpec::Any, preferred: None };
-    let c = crate::color::COLOR_OFFER_FIELDS;
+    let c = pf_hdr::color::COLOR_OFFER_FIELDS;
     let fields: Vec<[FieldSpec<'_>; 14]> = carried
         .iter()
         .zip(&sets)
@@ -769,7 +769,11 @@ mod tests {
             assert_eq!(o.family, FAMILY_VIDEO_GPU);
             let names: Vec<&str> = f.iter().map(|f| f.field).collect();
             assert_eq!(names[..4], [F_WIDTH, F_HEIGHT, F_LAYOUT, F_MODIFIER]);
-            assert_eq!(names[4..], crate::color::FIELDS, "the colour rides the zero-copy link too");
+            assert_eq!(
+                names[4..],
+                pf_hdr::color::FIELDS,
+                "the colour rides the zero-copy link too"
+            );
             assert!(matches!(f[2].allowed, ConstraintSpec::Eq(ValueSpec::Id(LAYOUT_NV12_DMABUF))));
             let ConstraintSpec::Set(mods) = f[3].allowed else { panic!("a set") };
             let bits: Vec<u64> = mods

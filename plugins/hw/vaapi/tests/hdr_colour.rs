@@ -6,6 +6,10 @@
 
 use std::sync::{Arc, Mutex};
 
+use pf_hdr::color::{
+    self, COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range,
+    StreamColor, TransferFn,
+};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -18,10 +22,6 @@ use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
-use profluens_video::color::{
-    self, COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range,
-    StreamColor, TransferFn,
-};
 
 use pf_vaapi::VaapiH265Dec;
 use pf_vaapi::gpuframe::{self, DmabufFormat, FrameRx, GpuFrameChannel, GpuFrameHeader};

@@ -26,7 +26,6 @@ use profluens_core::log::Level;
 use profluens_core::memory::{Memory, PoolStats, SlotId};
 use profluens_core::time::Timestamp;
 
-use crate::color;
 use crate::format::{FAMILY, FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat, PixelFormats};
 use crate::geometry::plane_geometry;
 use crate::gpuframe::{
@@ -36,6 +35,7 @@ use crate::gpuframe::{
 };
 use crate::simd::{self, Lanes};
 use pf_hdr::carry::Carry;
+use pf_hdr::color;
 pub use pf_hdr::h26x::Scan;
 use pf_hdr::side::Writer;
 
@@ -104,7 +104,7 @@ pub const fn src_fields(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 7] {
 /// Every colour name is listed, since an announced value survives interning only if some offer
 /// names it.
 pub const fn src_fields_stating_color(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 13] {
-    let c = crate::color::COLOR_OFFER_FIELDS;
+    let c = pf_hdr::color::COLOR_OFFER_FIELDS;
     [
         any(FIELD_WIDTH),
         any(FIELD_HEIGHT),

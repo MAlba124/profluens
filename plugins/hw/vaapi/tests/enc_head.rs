@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use profluens_core::element::Element;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
-use profluens_video::color::{Matrix, Primaries, Range, StreamColor, TransferFn};
+use pf_hdr::color::{Matrix, Primaries, Range, StreamColor, TransferFn};
 
 use pf_vaapi::gpuframe::GpuFrameChannel;
 use pf_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc, h264enc, h265enc};

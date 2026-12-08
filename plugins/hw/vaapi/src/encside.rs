@@ -1,7 +1,7 @@
+use pf_hdr::color::{StreamColor, TransferFn};
 use pf_hdr::emit::{self, Dropped, Keep};
 use pf_hdr::rpu::Fit;
 use pf_hdr::side::SIDE_CAP;
-use profluens_video::color::{StreamColor, TransferFn};
 
 use crate::enc::DEPTH_MAX;
 

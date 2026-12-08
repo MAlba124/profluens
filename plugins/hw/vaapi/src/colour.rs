@@ -1,10 +1,10 @@
 //! The colour an H.264 or H.265 bitstream states: the VUI signal type (H.264 E.1.1, H.265 E.2.1)
 //! and the HDR SEI, mastering display (137) and content light level (144), H.265 D.2.28 and D.2.35.
 
-pub use pf_nal::color::vui_signal;
-use profluens_video::color::{
+use pf_hdr::color::{
     ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
 };
+pub use pf_nal::color::vui_signal;
 
 const SEI_MASTERING_DISPLAY: u32 = 137;
 const SEI_CONTENT_LIGHT: u32 = 144;
@@ -99,7 +99,7 @@ pub struct HdrCarry {
     carry: pf_hdr::carry::Carry,
     side: Box<[u8]>,
     scratch: Box<[u8]>,
-    pub dovi: Option<profluens_video::color::DoviConfig>,
+    pub dovi: Option<pf_hdr::dovi::DoviConfig>,
 }
 
 impl HdrCarry {
@@ -163,7 +163,7 @@ impl Default for HdrCarry {
 
 fn settle(
     carry: &mut pf_hdr::carry::Carry,
-    dovi: &mut Option<profluens_video::color::DoviConfig>,
+    dovi: &mut Option<pf_hdr::dovi::DoviConfig>,
     mut scan: pf_hdr::h26x::Scan<'_>,
     unit: &profluens_core::memory::Memory,
     pts: u64,
@@ -177,7 +177,7 @@ fn settle(
     if dovi.is_none() {
         let meta = pf_hdr::side::FrameMeta::read(scan.side.bytes()).ok();
         let rpu = meta.and_then(|m| Some((m.dovi_rpu_header()?.ok()?, m.dovi_el())));
-        *dovi = rpu.and_then(|(h, el)| profluens_video::color::DoviConfig::derived(&h, el));
+        *dovi = rpu.and_then(|(h, el)| pf_hdr::dovi::DoviConfig::derived(&h, el));
     }
     scan.side.merge_under(unit.side());
     carry.put(pts, scan.side.bytes());

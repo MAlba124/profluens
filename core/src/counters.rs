@@ -340,10 +340,6 @@ impl ElementCounters {
         slot.store(slot.load(Ordering::Relaxed).max(pts.0.wrapping_add(1)), Ordering::Relaxed);
     }
 
-    pub(crate) fn set_in_rate(&self, bytes_per_second: u64) {
-        self.in_rate.store(bytes_per_second.saturating_add(1), Ordering::Relaxed);
-    }
-
     pub fn in_rate(&self) -> Option<u64> {
         self.in_rate.load(Ordering::Relaxed).checked_sub(1)
     }

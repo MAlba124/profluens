@@ -835,21 +835,6 @@ impl Ctx {
         self.trace.as_ref().map(|(counters, _)| (&counters.store, &counters.ranges))
     }
 
-    /// Says the octets a second this source's input comes in at, for a tap.
-    pub fn publish_in_rate(&self, bytes_per_second: u64) {
-        if let Some((counters, _)) = &self.trace {
-            counters.set_in_rate(bytes_per_second);
-        }
-    }
-
-    /// Posts a buffering message if the store crossed a mark since last asked.
-    pub fn post_fill(&mut self) {
-        let crossed = self.store().and_then(|(store, _)| Some((store.crossed()?, store.held())));
-        if let Some((fill, held)) = crossed {
-            self.post(BusMessage::Buffering { element: self.element, pad: None, fill, held });
-        }
-    }
-
     /// Wakes the group when a pool slot returns, the caller looks once more after this.
     pub fn await_recycle(&mut self) {
         if let Some(station) = &self.station {

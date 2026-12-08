@@ -9,7 +9,7 @@ use profluens_core::fetch::{Fetch, Need, Step};
 use crate::boxes::{self, BoxError, Cursor, boxtype, read_full_box_head};
 use crate::reader::{MAX_TRACKS, Mp4Error, Sample, Tally, Track, ticks_to_ns};
 
-pub(crate) const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
+pub const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
 
 pub(crate) const MAX_FRAGMENT_HEAD: u64 = 16 << 20;
 
@@ -638,7 +638,7 @@ const MAX_MFRA: u64 = 16 << 20;
 const MOOF_FIRST: u64 = 64 << 10;
 /// The most reads the `sidx` chain is followed for, one a fragment, about an hour of 4 s
 /// fragments. A walk stopped there scales the length it reached by bytes.
-pub(crate) const MAX_SIDX_READS: u32 = 1024;
+pub const MAX_SIDX_READS: u32 = 1024;
 /// A read at a fragment, its `sidx` atoms and the head of its `moof`.
 const SIDX_READ: u64 = 4 << 10;
 /// The largest `sidx` read whole.

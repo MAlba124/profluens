@@ -26,7 +26,7 @@ pub enum WalkError {
     Malformed { at: u64 },
     /// The demuxer refused the Cluster bytes read from `at`.
     Damaged { at: u64, cause: ReadError },
-    /// More than [`MAX_HEADS`] element heads read, the last at `at`.
+    /// More element heads read than a walk takes, the last at `at`.
     TooMany { at: u64 },
 }
 

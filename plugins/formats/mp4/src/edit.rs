@@ -1,6 +1,7 @@
 //! Edit lists (`elst`, ISO/IEC 14496-12 8.6.6) folded onto each sample's times at resolution.
 //! Samples outside every edit that a video edit needs are kept hidden, audio priming is kept as
-//! delay. Audio without priming keeps only the sample its first edit splits.
+//! delay. Audio without priming keeps only the sample its first edit splits, none behind an
+//! empty edit.
 
 use crate::boxes::ElstEntry;
 use crate::reader::{Sample, TrackKind};
@@ -130,12 +131,12 @@ pub(crate) enum Lead {
 }
 
 impl Lead {
-    /// Whether a sample at media time `m` before the first edit is kept.
-    pub(crate) fn keeps(self, m: i64) -> bool {
+    /// Whether a sample at media time `media` before the first edit is kept.
+    pub(crate) fn keeps(self, media: i64) -> bool {
         match self {
             Lead::Nothing => false,
             Lead::Priming => true,
-            Lead::Split(from) => m >= from,
+            Lead::Split(from) => media >= from,
         }
     }
 }
@@ -162,7 +163,7 @@ pub fn apply(samples: &mut [Sample], kind: TrackKind, list: &EditList) -> Option
 }
 
 /// [`apply`], audio keeping what lies before its first edit as priming when `primed`, else only
-/// the sample the edit splits.
+/// the sample the edit splits, none behind an empty edit.
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn apply_lead(
@@ -215,8 +216,8 @@ pub(crate) fn apply_lead(
     let lead = match kind {
         TrackKind::Audio if primed => Lead::Priming,
         TrackKind::Audio if first.start == 0 => {
-            let before = samples.iter().map(Sample::pts).filter(|&m| m < first.media).max();
-            let at_edit = samples.iter().any(|s| s.pts() == first.media);
+            let before = samples.iter().map(Sample::pts).filter(|&pts| pts < first.media).max();
+            let at_edit = samples.iter().any(|sample| sample.pts() == first.media);
             before.filter(|_| !at_edit).map_or(Lead::Nothing, Lead::Split)
         }
         _ => Lead::Nothing,

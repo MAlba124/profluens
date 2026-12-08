@@ -258,8 +258,9 @@ pub struct Track {
     pub track_id: u32,
     pub timescale: u32,
     pub duration_ns: u64,
-    /// The first presented edit's `media_time` in media ticks (8.6.6). For audio this is the
-    /// encoder's priming. A fragment's samples have it taken off.
+    /// The first presented edit's `media_time` in media ticks (8.6.6). For audio of a family
+    /// with priming this is the encoder's priming, for one without it is media the edit cuts. A
+    /// fragment's samples have it taken off.
     pub media_time: i64,
     pub edit_refused: Option<EditRefusal>,
     pub entry: SampleEntry,

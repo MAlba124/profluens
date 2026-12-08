@@ -183,8 +183,8 @@ fn late(seek_gen: u64, seq: u64) -> i64 {
     ((seek_gen << 32) | (seq + 1)) as i64
 }
 
-fn seek_to(start: u64) -> Command {
-    Command::Seek { seek_gen: 0, to_time: Timestamp(start * STEP.0) }
+fn seek_to(control: &Control, start: u64) -> Result<u64, CommandError> {
+    control.seek_bytes(Timestamp(start * STEP.0), &[])
 }
 
 impl Node {
@@ -515,15 +515,20 @@ struct App {
 
 impl App {
     fn send(&mut self, run: &Stepped, act: Act) -> Result<bool, String> {
-        let cmd = match act {
-            Act::Pause => Command::Pause,
-            Act::Resume => Command::Resume,
-            Act::Seek(start) => seek_to(start),
-            Act::Skip(to_time) => Command::SkipTo { to_time },
-            Act::Stop => Command::Stop,
-        };
         let finished = run.control().is_finished();
-        let seq = match run.control().append(cmd) {
+        let sent = match act {
+            Act::Pause => run.control().append(Command::Pause),
+            Act::Resume => run.control().append(Command::Resume),
+            Act::Seek(start) => seek_to(run.control(), start),
+            Act::Skip(to_time) => run.control().append(Command::SkipTo { to_time }),
+            Act::Stop => {
+                let over = run.control().is_stopped();
+                run.control().stop();
+                self.stopped |= !over;
+                return Ok(!over);
+            }
+        };
+        let seq = match sent {
             Ok(_) if finished => return Err(format!("a finished run took {act:?}")),
             Ok(seq) => seq,
             Err(CommandError::Finished) if finished => return Ok(false),
@@ -1201,7 +1206,7 @@ fn a_revived_source_with_one_consumer_gone_does_not_starve_the_other() {
     assert!(matches!(run.outcome(1), Some(Outcome::Idle { .. })), "{}", stall_report(&run));
     assert_eq!((rig.count(run.elements(1)[0], What::Eos), rig.rows(left).len()), (1, 8));
     assert!(matches!(run.outcome(0), Some(Outcome::Idle { .. })), "resting past its end");
-    run.control().append(seek_to(0)).expect("room in the log");
+    seek_to(run.control(), 0).expect("room in the log");
     for _ in 0..200 {
         for g in 0..3 {
             if run.ready(g) {
@@ -1415,7 +1420,7 @@ fn an_exhausted_pool_is_a_stall_that_names_the_starved_element() {
     assert_eq!(run.outcome(0), Some(pool), "{}", stall_report(&run));
     assert!(matches!(run.outcome(1), Some(Outcome::Idle { .. })));
     assert_eq!(rig.p.tap_handle().pool().outstanding, 4);
-    run.control().append(Command::Stop).expect("room in the log");
+    run.control().stop();
     assert!(run.ready(0) && run.ready(1));
     driver.run(&mut run, &rig.clock, &mut app, no_check).expect("stops");
     assert!(all_gone(&run));
@@ -1711,7 +1716,7 @@ fn two_sinks_that_end_at_different_times_both_rest_and_the_second_ends_the_run()
 #[test]
 fn a_seek_between_two_endings_revives_both_sinks_and_both_end_again() {
     let (Uneven { rig, short, long, sources }, mut run) = uneven();
-    run.control().append(seek_to(0)).expect("the run is not over");
+    seek_to(run.control(), 0).expect("the run is not over");
     play_out(&mut run, &rig.clock);
     assert!(all_gone(&run) && run.control().is_finished(), "{}", stall_report(&run));
     run.finish().expect("finish");
@@ -1728,7 +1733,7 @@ fn a_seek_between_two_endings_revives_both_sinks_and_both_end_again() {
 #[test]
 fn a_sink_that_slept_through_the_seek_holds_the_finish_until_it_has_played_it() {
     let (Uneven { rig, short, long, .. }, mut run) = uneven();
-    run.control().append(seek_to(0)).expect("the run is not over");
+    seek_to(run.control(), 0).expect("the run is not over");
     let asleep = group_of(&run, short);
     for _ in 0..10_000 {
         if let Some(g) = (0..run.groups()).find(|g| *g != asleep && run.ready(*g)) {
@@ -1770,7 +1775,7 @@ fn at_the_last_ask(count: u64) -> (Rig, ElementId, Stepped, usize) {
 #[test]
 fn a_seek_appended_before_the_last_sink_asks_wins_and_the_run_goes_on() {
     let (rig, sink, mut run, g) = at_the_last_ask(4);
-    run.control().append(seek_to(1)).expect("the seek is first");
+    seek_to(run.control(), 1).expect("the seek is first");
     assert!(matches!(run.pass(g).expect("pass"), Outcome::Idle { .. }));
     assert!(!run.control().is_finished(), "the sink flushed for the seek and did not ask");
     assert_eq!(rig.marks(sink), [What::Start, What::Eos, What::Flush]);
@@ -1787,8 +1792,8 @@ fn an_append_after_the_finish_is_refused_as_finished() {
     assert!(matches!(run.pass(g).expect("pass"), Outcome::Idle { .. }));
     assert!(run.control().is_finished(), "the last sink asked first");
     assert!((0..run.groups()).all(|g| run.ready(g)), "the finish woke every group");
-    let head = [seek_to(0), Command::Pause, Command::Resume, Command::Stop];
-    for cmd in head {
+    assert_eq!(seek_to(run.control(), 0), Err(CommandError::Finished));
+    for cmd in [Command::Pause, Command::Resume] {
         assert_eq!(run.control().append(cmd), Err(CommandError::Finished), "{cmd:?}");
     }
     rig.p.control().pause();
@@ -1956,8 +1961,7 @@ fn a_skip_at_any_step_loses_nothing_at_or_after_the_point() {
 
 #[test]
 fn a_skip_while_paused_presents_exactly_the_frame_at_the_point() {
-    let skip = Command::SkipTo { to_time: Timestamp(20 * STEP.0) };
-    for (jump, flushes) in [(skip, 0), (seek_to(20), 1)] {
+    for (jump, flushes) in [("skip", 0), ("seek", 1)] {
         let (mut rig, [_, _, sink]) = skip_rig(Role::Screen);
         let mut run = rig.step();
         play_until(&mut run, &rig, sink, 3);
@@ -1965,7 +1969,11 @@ fn a_skip_while_paused_presents_exactly_the_frame_at_the_point() {
         play_out(&mut run, &rig.clock);
         assert_eq!(seqs(&rig.rows(sink)), [0, 1, 2], "paused, and nothing more is due");
         rig.clock.advance(Timestamp::from_secs(7));
-        run.control().append(jump).expect("room in the log");
+        let sent = match jump {
+            "seek" => seek_to(run.control(), 20),
+            _ => run.control().append(Command::SkipTo { to_time: Timestamp(20 * STEP.0) }),
+        };
+        sent.expect("room in the log");
         play_out(&mut run, &rig.clock);
         rig.clock.advance(Timestamp::from_secs(60));
         play_out(&mut run, &rig.clock);
@@ -2041,7 +2049,7 @@ fn a_skip_back_behind_a_seek_plays_on_from_the_seek() {
     let (mut rig, [_, _, sink]) = skip_rig(Role::Sink { timed: false });
     let mut run = rig.step();
     play_until(&mut run, &rig, sink, 3);
-    run.control().append(seek_to(30)).expect("room in the log");
+    seek_to(run.control(), 30).expect("room in the log");
     run.control()
         .append(Command::SkipTo { to_time: Timestamp(10 * STEP.0) })
         .expect("room in the log");
@@ -2175,7 +2183,7 @@ fn io_in_flight_is_ready_at_once_and_settled_at_teardown() {
     };
     let stopped = driver.run(&mut run, &rig.clock, &mut app, until_eos).expect_err("eos");
     assert!(stopped.ends_with("at its end"), "{stopped}");
-    run.control().append(Command::Stop).expect("room in the log");
+    run.control().stop();
     assert_eq!(run.pass(g).expect("pass"), Outcome::Exit);
     let marks = rig.marks(scribe);
     let (asked, answered) = (rig.count(scribe, What::Asked), rig.count(scribe, What::Tick));
@@ -2213,7 +2221,7 @@ fn a_batch_of_a_seek_appended_past_the_drain_is_taken_after_the_flush() {
     run.pass(down).expect("pass");
     assert_eq!(rig.rows(sink).len(), 1);
     assert_eq!(run.pass_to(down, Cut::Drained).expect("the top"), None);
-    run.control().append(seek_to(5)).expect("room in the log");
+    seek_to(run.control(), 5).expect("room in the log");
     assert_eq!(run.pass(up).expect("pass"), Outcome::Progressed);
     run.pass(down).expect("the rest");
     let rows = rig.rows(sink);
@@ -2252,7 +2260,7 @@ fn a_group_at_a_cut_is_ready_and_a_signal_in_the_gap_brings_it_back() {
 fn a_stop_ends_a_pass_at_its_top_and_a_pass_already_past_it_runs_out() {
     let (rig, src, sink, mut run, [up, down]) = chain(8);
     assert_eq!(run.pass_to(up, Cut::Drained).expect("the top"), None);
-    run.control().append(Command::Stop).expect("room in the log");
+    run.control().stop();
     assert_eq!(run.pass_to(down, Cut::Drained).expect("the top"), Some(Outcome::Exit));
     assert_eq!(run.outcome(down), Some(Outcome::Exit));
     assert_eq!(rig.marks(sink), [What::Start, What::Stop], "torn down before any cut");
@@ -2269,7 +2277,7 @@ fn a_stop_ends_a_pass_at_its_top_and_a_pass_already_past_it_runs_out() {
 fn a_seek_appended_past_the_drain_of_the_last_sink_wins_over_its_ask() {
     let (rig, sink, mut run, g) = at_the_last_ask(4);
     assert_eq!(run.pass_to(g, Cut::Drained).expect("the top"), None);
-    run.control().append(seek_to(1)).expect("the seek is first");
+    seek_to(run.control(), 1).expect("the seek is first");
     assert!(matches!(run.pass(g).expect("the rest"), Outcome::Idle { .. }));
     assert!(!run.control().is_finished(), "the sink asked and was behind the newest seek");
     assert_eq!(rig.marks(sink), [What::Start, What::Eos], "and it has not flushed yet");
@@ -2386,7 +2394,7 @@ fn a_seek_says_no_crossing_between_its_flushes_and_the_new_stretch_is_judged() {
         let (rig, sink, mut run, [up, down]) = marked(40, false);
         passes(&mut run, up, 6);
         assert_eq!(crossings(&rig, sink), [(Fill::High, ms(100))]);
-        run.control().append(seek_to(20)).expect("room in the log");
+        seek_to(run.control(), 20).expect("room in the log");
         if consumer_first {
             run.pass(down).expect("pass");
             assert_eq!(rig.count(sink, What::Flush), 1);
@@ -2415,7 +2423,7 @@ fn a_low_link_is_said_high_once_the_new_stretch_fills_before_its_consumer_flushe
     passes(&mut run, up, 6);
     run.pass(down).expect("pass");
     assert_eq!(crossings(&rig, sink), [(Fill::High, ms(100)), (Fill::Low, ms(0))]);
-    run.control().append(seek_to(20)).expect("room in the log");
+    seek_to(run.control(), 20).expect("room in the log");
     passes(&mut run, up, 6);
     assert_eq!(rig.count(sink, What::Flush), 0, "the consumer is behind the seek");
     assert_eq!(

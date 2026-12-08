@@ -10,7 +10,7 @@ use profluens_core::batch::Inputs;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
-use profluens_core::command::{Command, Control};
+use profluens_core::command::Control;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -832,8 +832,7 @@ fn a_seek_pending_on_a_stalled_shape_is_no_stall() {
     let mut run = rig.step();
     quiesce(&mut run);
     assert!(run.next_deadline().is_none());
-    let seek = Command::Seek { seek_gen: 0, to_time: Timestamp::ZERO };
-    run.control().append(seek).expect("room in the log");
+    run.control().seek_bytes(Timestamp::ZERO, &[]).expect("room in the log");
     run.check_stall().expect("a seek on its way is no stall");
     to_the_end(&mut run, &rig.clock);
     run.finish().expect("the seek let the hoard go");
@@ -858,7 +857,7 @@ fn a_change_in_flight_is_no_stall() {
         assert!(rig.p.changing(), "the change waits for a batch that does not come");
         run.check_stall().expect("a change in flight is no stall");
     }
-    run.control().append(Command::Stop).expect("room in the log");
+    run.control().stop();
     quiesce(&mut run);
     run.finish().expect("a stop is no failure");
 }

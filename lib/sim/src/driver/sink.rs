@@ -91,6 +91,17 @@ pub fn answer(result: Result<u64, CommandError>) -> Answer {
     }
 }
 
+/// A stop always ends the run, so its answer is what the log would have said of it.
+fn stop(control: &Control) -> Answer {
+    let answer = match (control.is_finished(), control.is_stopped()) {
+        (true, _) => Answer::Finished,
+        (false, true) => Answer::Redundant,
+        (false, false) => Answer::Taken,
+    };
+    control.stop();
+    answer
+}
+
 /// An offset names an element, which only the driver knows, so it is not sent here.
 pub fn send(control: &Control, kind: ActionKind) -> Answer {
     let command = match kind {
@@ -99,7 +110,7 @@ pub fn send(control: &Control, kind: ActionKind) -> Answer {
         }
         ActionKind::Pause => Command::Pause,
         ActionKind::Resume => Command::Resume,
-        ActionKind::Stop => Command::Stop,
+        ActionKind::Stop => return stop(control),
         ActionKind::SkipTo { to } => Command::SkipTo { to_time: Timestamp(to) },
         ActionKind::SetRate { num, den } => match Rate::new(num as i64, den as i64) {
             Ok(rate) => Command::SetRate { rate },

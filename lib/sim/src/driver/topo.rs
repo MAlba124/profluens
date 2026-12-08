@@ -1203,7 +1203,10 @@ impl App {
                     let _ = run.control().append(Command::SetRate { rate });
                 }
             }
-            Act::Stop => self.stopped |= run.control().append(Command::Stop).is_ok(),
+            Act::Stop => {
+                self.stopped |= !run.control().is_stopped();
+                run.control().stop();
+            }
             _ => {}
         }
         Ok(())

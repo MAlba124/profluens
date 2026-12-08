@@ -948,6 +948,8 @@ fn an_io_element_joining_a_run_with_no_reactor_factory_is_refused() {
 enum Act {
     Join,
     Leave,
+    Seek(Timestamp),
+    Stop,
     Command(Command),
 }
 
@@ -957,19 +959,21 @@ fn every_command_meets_a_join_and_a_leave_in_flight_in_either_order() {
         let (mut r, src, a) = fan_out();
         let (mut run, mut rng) = (r.step(), Rng(seed ^ 0x51ed));
         let commands = [
-            Command::Seek { seek_gen: 0, to_time: Timestamp(100 * STEP.0) },
-            Command::SkipTo { to_time: Timestamp(300 * STEP.0) },
-            Command::Pause,
-            Command::Resume,
-            Command::SetRate { rate: profluens_core::time::Rate::new(2, 1).expect("rate") },
-            Command::Stop,
+            Act::Seek(Timestamp(100 * STEP.0)),
+            Act::Command(Command::SkipTo { to_time: Timestamp(300 * STEP.0) }),
+            Act::Command(Command::Pause),
+            Act::Command(Command::Resume),
+            Act::Command(Command::SetRate {
+                rate: profluens_core::time::Rate::new(2, 1).expect("rate"),
+            }),
+            Act::Stop,
         ];
         let mut script: Vec<(u64, Act)> = Vec::new();
         script.push((20 + rng.below(40), Act::Join));
         script.push((70 + rng.below(40), Act::Leave));
         for (k, c) in commands.iter().enumerate() {
             if k < 5 || seed % 2 == 0 {
-                script.push((10 + rng.below(110), Act::Command(*c)));
+                script.push((10 + rng.below(110), *c));
             }
         }
         script.sort_by_key(|(at, _)| *at);
@@ -993,13 +997,16 @@ fn every_command_meets_a_join_and_a_leave_in_flight_in_either_order() {
                         }
                     }
                 }
-                Act::Command(Command::Seek { to_time, .. }) => {
+                Act::Seek(to_time) => {
                     let _ =
                         run.control().seek_bytes(to_time, &[(src, to_time.0 / STEP.0, to_time)]);
                 }
+                Act::Stop => {
+                    run.control().stop();
+                    stopped = true;
+                }
                 Act::Command(c) => {
                     let taken = run.control().append(c).is_ok();
-                    stopped |= taken && c == Command::Stop;
                     paused = match c {
                         Command::Pause if taken => true,
                         Command::Resume if taken => false,
@@ -1410,7 +1417,7 @@ fn a_shared_pad_is_told_it_lost_its_link_only_with_the_last_one() {
         r.p.unlink(second).expect("unlink");
         r.p.commit().expect("commit");
         assert!(!r.run(&mut run, &mut rng, Some(60)));
-        run.control().append(Command::Stop).expect("stop");
+        run.control().stop();
         assert!(r.run(&mut run, &mut rng, None), "seed {seed}: the run ends");
         run.finish().expect("finish");
         assert_eq!(r.count(src, What::SrcLinked(0, false, None)), 1, "seed {seed}");
@@ -1728,7 +1735,7 @@ fn the_end_of_the_run_takes_back_a_change_that_still_waits() {
 fn a_stop_takes_back_a_change_that_still_waits() {
     for seed in scaled(20) {
         let (mut r, mut run, mut rng, [.., mute], change) = waiting(seed);
-        run.control().append(Command::Stop).expect("stop");
+        run.control().stop();
         assert!(r.run(&mut run, &mut rng, None), "seed {seed}: the run ends");
         run.finish().expect("finish");
         assert_eq!(cancelled(&bus(&r.p), change), 1, "seed {seed}");

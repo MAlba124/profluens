@@ -362,7 +362,8 @@ mod tests {
         let size = (1u64 << 32) - 9;
         assert!(matches!(end_within(16, size, space32), Err(ReadError::Malformed(_))));
         assert_eq!(end_within(16, size - 16, space32).ok(), Some(size as usize));
-        assert_eq!(end_within(16, size, u64::MAX).ok(), Some((size + 16) as usize));
+        let wide = usize::try_from(size + 16).ok();
+        assert_eq!(end_within(16, size, u64::MAX).ok(), wide, "taken where usize holds it");
         assert!(end_within(16, u64::MAX, u64::MAX).is_err());
     }
 

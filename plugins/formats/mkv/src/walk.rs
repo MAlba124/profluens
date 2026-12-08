@@ -4,7 +4,7 @@ use std::fmt;
 use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::ebml::{self, ReadError, id};
-use crate::extras::Attachment;
+use crate::extras::{Attachment, MAX_ATTACHMENTS};
 use crate::reader::{ELEMENT_HEAD, Frame, MatroskaReader, read_uint};
 use crate::tags::{index_segment, is_cover_name};
 
@@ -145,9 +145,10 @@ enum MetaState {
 /// no read, past it one, and Tags past `max_tags` bytes are left out, Chapters likewise past
 /// [`MAX_CHAPTERS_LEN`]. The Attachments are walked by their elements' heads, an attachment's
 /// media type is read first and an image's other fields and data of `max_picture` bytes or less
-/// after it, fonts stay unread. Whatever the head holds is
-/// taken from it unread. An error in the Tags still walks the Attachments, one in the
-/// Attachments keeps the images before it.
+/// after it, fonts stay unread. Images past `max_pictures` bytes in all are left out, a cover
+/// taking the room of those that are none, and the walk ends past [`MAX_ATTACHMENTS`] attached
+/// files. Whatever the head holds is taken from it unread. An error in the Tags still walks the
+/// Attachments, one in the Attachments keeps the images before it.
 #[derive(Debug)]
 pub struct MetaAt<'h> {
     head: &'h [u8],
@@ -155,8 +156,8 @@ pub struct MetaAt<'h> {
 }
 
 impl<'h> MetaAt<'h> {
-    pub fn new(head: &'h [u8], max_tags: u64, max_picture: u64) -> Self {
-        MetaAt { head, walk: MetaWalk::new(head, max_tags, max_picture) }
+    pub fn new(head: &'h [u8], max_tags: u64, max_picture: u64, max_pictures: u64) -> Self {
+        MetaAt { head, walk: MetaWalk::new(head, max_tags, max_picture, max_pictures) }
     }
 }
 
@@ -186,8 +187,8 @@ pub struct MetaOwned<H> {
 }
 
 impl<H: AsRef<[u8]>> MetaOwned<H> {
-    pub fn new(head: H, max_tags: u64, max_picture: u64) -> Self {
-        let walk = MetaWalk::new(head.as_ref(), max_tags, max_picture);
+    pub fn new(head: H, max_tags: u64, max_picture: u64, max_pictures: u64) -> Self {
+        let walk = MetaWalk::new(head.as_ref(), max_tags, max_picture, max_pictures);
         MetaOwned { head, walk }
     }
 
@@ -245,6 +246,11 @@ struct MetaWalk {
     index: Option<Places>,
     max_tags: u64,
     max_picture: u64,
+    max_pictures: u64,
+    /// Bytes of the images kept.
+    held: u64,
+    /// Heads of the Attachments' children read.
+    files: usize,
     state: MetaState,
     hd: [u8; ELEMENT_HEAD],
     /// The Chapters, the Tags, a label or an image's data, read whole.
@@ -274,7 +280,7 @@ fn keep(pic: &mut Attachment, field: usize, b: &[u8]) {
 impl MetaWalk {
     // Empty until the Tags or a field is read whole, cold, once per item.
     #[allow(clippy::disallowed_methods)]
-    fn new(head: &[u8], max_tags: u64, max_picture: u64) -> Self {
+    fn new(head: &[u8], max_tags: u64, max_picture: u64, max_pictures: u64) -> Self {
         MetaWalk {
             index: index_segment(head).map(|ix| Places {
                 tags: ix.tags,
@@ -283,6 +289,9 @@ impl MetaWalk {
             }),
             max_tags,
             max_picture,
+            max_pictures,
+            held: 0,
+            files: 0,
             state: MetaState::Start,
             hd: [0; ELEMENT_HEAD],
             whole: Vec::new(),
@@ -338,9 +347,10 @@ impl MetaWalk {
 
     /// The AttachedFile at `at`, None past the Attachments.
     fn file(&mut self, at: u64) -> Option<Need> {
-        if at >= self.att_end {
+        if at >= self.att_end || self.files == MAX_ATTACHMENTS {
             return None;
         }
+        self.files += 1;
         self.small_at(MetaState::File { at }, at, ELEMENT_HEAD)
     }
 
@@ -353,7 +363,8 @@ impl MetaWalk {
     }
 
     /// The image's fields from `field` on. Once the media type is read, an AttachedFile that is
-    /// no image of `max_picture` bytes or less is left for the next.
+    /// no image of `max_picture` bytes or less is left for the next, and once its name is read
+    /// one that has no room.
     fn pic_from(&mut self, field: usize) -> Result<Option<Need>, WalkError> {
         for f in field..=DATA {
             if f == UID {
@@ -365,6 +376,9 @@ impl MetaWalk {
                     return Ok(self.file(self.file_end));
                 };
                 usize::try_from(to - from).map_err(|_| WalkError::Malformed { at: from })?;
+            }
+            if f == DATA && !self.room_for(self.spans[DATA].map_or(0, |(from, to)| to - from)) {
+                return Ok(self.file(self.file_end));
             }
             let span = match f {
                 UID => self.spans[UID].filter(|&(u, e)| e - u <= 8),
@@ -382,6 +396,7 @@ impl MetaWalk {
             });
         }
         let a = std::mem::take(&mut self.pic);
+        self.held += a.data.len() as u64;
         if is_cover_name(&a.name) {
             self.meta.pictures.insert(self.covers, a);
             self.covers += 1;
@@ -391,13 +406,30 @@ impl MetaWalk {
         Ok(self.file(self.file_end))
     }
 
+    /// An image of `len` bytes fits in `max_pictures` with those kept. A cover that fits with the
+    /// covers kept drops the last images that are none until it does.
+    fn room_for(&mut self, len: u64) -> bool {
+        let fits = |held: u64| held.saturating_add(len) <= self.max_pictures;
+        if !fits(self.held) && is_cover_name(&self.pic.name) {
+            let covers = &self.meta.pictures[..self.covers];
+            if fits(covers.iter().map(|a| a.data.len() as u64).sum()) {
+                while !fits(self.held)
+                    && let Some(dropped) = self.meta.pictures.pop()
+                {
+                    self.held -= dropped.data.len() as u64;
+                }
+            }
+        }
+        fits(self.held)
+    }
+
     /// What the read in flight gives, and the next read. None when the walk is done.
     // Cold path, once per item.
     #[allow(clippy::disallowed_methods)]
     fn step(&mut self, head: &[u8]) -> Result<Option<Need>, WalkError> {
         match self.state {
             MetaState::Start => {
-                (self.meta, self.covers) = (Meta::default(), 0);
+                (self.meta, self.covers, self.held, self.files) = (Meta::default(), 0, 0, 0);
                 match self.index.and_then(|p| p.chapters) {
                     Some(at) => Ok(self.small_at(MetaState::ChapHead { at }, at, ELEMENT_HEAD)),
                     None => Ok(self.tags()),
@@ -1248,7 +1280,7 @@ mod tests {
         );
         let (file, head, tags_at, _) = meta_file(&att);
         let mut log = Vec::new();
-        let mut meta = MetaAt::new(&file[..head], 1 << 20, 100);
+        let mut meta = MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20);
         let m = drive_slice_log(&mut meta, &file, &mut log).unwrap();
         assert!(m.error.is_none(), "{:?}", m.error);
         let tags_end = tags_at as usize + m.tags.len();
@@ -1262,16 +1294,19 @@ mod tests {
         );
         assert!(log.iter().all(|n| n.len < 300), "no font or oversized data read");
         assert_eq!(drive_slice(&mut meta, &file).unwrap(), m, "a walk that is done starts over");
-        let none = drive_slice(&mut MetaAt::new(&file[..head], 4, 100), &file).unwrap();
+        let none = drive_slice(&mut MetaAt::new(&file[..head], 4, 100, 1 << 20), &file).unwrap();
         assert!(none.tags.is_empty() && none.error.is_none(), "Tags past the cap left out");
         log.clear();
-        let plain =
-            drive_slice_log(&mut MetaAt::new(b"not matroska", 1 << 20, 100), &file, &mut log);
+        let plain = drive_slice_log(
+            &mut MetaAt::new(b"not matroska", 1 << 20, 100, 1 << 20),
+            &file,
+            &mut log,
+        );
         let plain = plain.unwrap();
         assert!(plain.tags.is_empty() && plain.pictures.is_empty() && plain.error.is_none());
         assert!(log.is_empty());
         // Tags the head holds need no read
-        let held = drive_slice_log(&mut MetaAt::new(&file, 1 << 20, 100), &file, &mut log);
+        let held = drive_slice_log(&mut MetaAt::new(&file, 1 << 20, 100, 1 << 20), &file, &mut log);
         assert_eq!(held.unwrap().tags, m.tags);
         assert!(log.iter().all(|n| n.len <= ELEMENT_HEAD || n.at > tags_end as u64), "{log:?}");
     }
@@ -1288,7 +1323,11 @@ mod tests {
         );
         let (file, head, _, att_at) = meta_file(&att);
         let mut log = Vec::new();
-        let want = drive_slice_log(&mut MetaAt::new(&file[..head], 1 << 20, 100), &file, &mut log);
+        let want = drive_slice_log(
+            &mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20),
+            &file,
+            &mut log,
+        );
         let want = want.unwrap();
         assert_eq!(want.pictures.len(), 2);
         // Tags 2, Attachments 1, a file's head 1 and its 5 fields' 5, its media type 1, an
@@ -1296,20 +1335,23 @@ mod tests {
         assert_eq!(log.len(), 32, "{log:?}");
         for cut in [file.len(), att_at as usize + 40, att_at as usize + 3, att_at as usize] {
             log.clear();
-            let got =
-                drive_slice_log(&mut MetaAt::new(&file[..cut], 1 << 20, 100), &file, &mut log);
+            let got = drive_slice_log(
+                &mut MetaAt::new(&file[..cut], 1 << 20, 100, 1 << 20),
+                &file,
+                &mut log,
+            );
             assert_eq!(got.unwrap(), want, "a head of {cut}");
             let behind = |n: &Need| n.at + n.len as u64 > cut as u64;
             assert!(log.iter().all(behind), "{cut}, {log:?}");
         }
         assert!(log.len() < 32, "{log:?}");
         log.clear();
-        let mut m = MetaOwned::new(file.clone(), 1 << 20, 100);
+        let mut m = MetaOwned::new(file.clone(), 1 << 20, 100, 1 << 20);
         assert_eq!(drive_slice_log(&mut m, &file, &mut log).unwrap(), want);
         assert!(log.is_empty(), "a whole file as the head reads nothing, {log:?}");
         assert_eq!(m.into_head(), file);
         let shared: std::sync::Arc<[u8]> = file[..head].into();
-        let mut m = MetaOwned::new(std::sync::Arc::clone(&shared), 1 << 20, 100);
+        let mut m = MetaOwned::new(std::sync::Arc::clone(&shared), 1 << 20, 100, 1 << 20);
         assert_eq!(drive_slice(&mut m, &file).unwrap(), want);
         assert_eq!(drive_slice(&mut m, &file).unwrap(), want, "a walk that is done starts over");
     }
@@ -1320,12 +1362,12 @@ mod tests {
         body.extend_from_slice(&[0x00; 16]);
         body.extend(attached("later.png", "image/png", &[2]));
         let (file, head, tags_at, att_at) = meta_file(&leaf(id::ATTACHMENTS, &body));
-        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100), &file).unwrap();
+        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20), &file).unwrap();
         let bad = att_at + 5 + attached("cover.png", "image/png", &[1]).len() as u64;
         assert!(matches!(m.error, Some(WalkError::Malformed { at }) if at == bad), "{:?}", m.error);
         assert!(!m.tags.is_empty(), "the Tags read before it");
         assert_eq!(m.pictures.len(), 1, "the image before it");
-        let need = first_need(&mut MetaAt::new(&file[..head], 1 << 20, 100));
+        let need = first_need(&mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20));
         assert_eq!(need, Need { at: tags_at, len: ELEMENT_HEAD }, "the read is the caller's");
     }
 
@@ -1359,32 +1401,38 @@ mod tests {
         let chapters = master(id::CHAPTERS, &[master(id::EDITION_ENTRY, &[atom])]);
         let (file, head, at) = chapters_file(&chapters);
         let mut log = Vec::new();
-        let m = drive_slice_log(&mut MetaAt::new(&file[..head], 1 << 20, 100), &file, &mut log);
+        let m = drive_slice_log(
+            &mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20),
+            &file,
+            &mut log,
+        );
         let m = m.unwrap();
         assert_eq!((m.chapters.as_slice(), m.error), (&chapters[..], None));
         assert!(!m.tags.is_empty(), "the Tags behind them");
         assert_eq!(log[0], Need { at, len: ELEMENT_HEAD }, "{log:?}");
         log.clear();
-        let held = drive_slice_log(&mut MetaAt::new(&file, 1 << 20, 100), &file, &mut log);
+        let held = drive_slice_log(&mut MetaAt::new(&file, 1 << 20, 100, 1 << 20), &file, &mut log);
         assert_eq!(held.unwrap().chapters, chapters, "held in the head, read from it");
         assert!(log.is_empty(), "{log:?}");
         // past the cap, a wrong element and a broken head leave them out, never an error
         let big = master(id::CHAPTERS, &[leaf(id::VOID, &vec![0; MAX_CHAPTERS_LEN as usize])]);
         let (file, head, _) = chapters_file(&big);
-        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100), &file).unwrap();
+        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20), &file).unwrap();
         assert!(m.chapters.is_empty() && m.error.is_none() && !m.tags.is_empty());
         for bad in [master(id::TAGS, &[]), vec![0x00; 16]] {
             let (file, head, _) = chapters_file(&bad);
-            let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100), &file).unwrap();
+            let m =
+                drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20), &file).unwrap();
             assert!(m.chapters.is_empty() && m.error.is_none(), "{:?}", m.error);
         }
         // a head cut before Chapters its SeekHead leaves out is told where they lie
         let (mut file, head, at) = chapters_file(&chapters);
         let seek_id = file.windows(4).position(|w| w == id::CHAPTERS).unwrap();
         file[seek_id..seek_id + 4].copy_from_slice(id::CLUSTER);
-        let blind = MetaOwned::new(file[..head].to_vec(), 1 << 20, 100);
+        let blind = MetaOwned::new(file[..head].to_vec(), 1 << 20, 100, 1 << 20);
         assert!(drive_slice(&mut { blind }, &file).unwrap().chapters.is_empty());
-        let told = MetaOwned::new(file[..head].to_vec(), 1 << 20, 100).with_chapters(Some(at));
+        let told =
+            MetaOwned::new(file[..head].to_vec(), 1 << 20, 100, 1 << 20).with_chapters(Some(at));
         assert_eq!(drive_slice(&mut { told }, &file).unwrap().chapters, chapters);
     }
 
@@ -1394,12 +1442,37 @@ mod tests {
         let (mut file, head, tags_at, _) = meta_file(&att);
         // a Tags head that holds no element
         file[tags_at as usize] = 0x00;
-        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100), &file).unwrap();
+        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20), &file).unwrap();
         assert!(
             matches!(m.error, Some(WalkError::Malformed { at }) if at == tags_at),
             "{:?}",
             m.error
         );
         assert_eq!(m.pictures.len(), 1, "the image behind them");
+    }
+
+    /// Past [`MAX_ATTACHMENTS`] attached files the walk ends, the images before them kept.
+    #[test]
+    fn the_attachments_walked_stop_at_the_attachment_cap() {
+        let one = attached("art.png", "image/png", &[7; 16]);
+        let att = master(id::ATTACHMENTS, &vec![one; MAX_ATTACHMENTS + 8]);
+        let (file, head, _, _) = meta_file(&att);
+        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20), &file).unwrap();
+        assert!(m.error.is_none(), "{:?}", m.error);
+        assert_eq!(m.pictures.len(), MAX_ATTACHMENTS);
+    }
+
+    /// Images past the budget are left out unread, a cover drops those that are none to fit.
+    #[test]
+    fn the_images_kept_stay_within_the_byte_budget_covers_first() {
+        let names = ["a.png", "b.png", "cover.jpg", "d.png", "big.png"];
+        let files: Vec<_> = names.iter().map(|n| attached(n, "image/png", &[7; 40])).collect();
+        let (file, head, _, _) = meta_file(&master(id::ATTACHMENTS, &files));
+        let mut log = Vec::new();
+        let walk = &mut MetaAt::new(&file[..head], 1 << 20, 100, 100);
+        let m = drive_slice_log(walk, &file, &mut log).unwrap();
+        let kept: Vec<_> = m.pictures.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(kept, ["cover.jpg", "a.png"]);
+        assert_eq!(log.iter().filter(|n| n.len == 40).count(), 3, "{log:?}");
     }
 }

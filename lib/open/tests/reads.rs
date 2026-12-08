@@ -18,7 +18,7 @@ fn today(b: &[u8], kind: &str) -> Vec<Need> {
         "mkv" => {
             let h = reads(&mut MkvHeadAt::new(64 << 20), b, &mut log).unwrap();
             reads(&mut CuesAt::new(&h.head, 32 << 20), b, &mut log);
-            reads(&mut MetaAt::new(&h.head, 4 << 20, 16 << 20), b, &mut log);
+            reads(&mut MetaAt::new(&h.head, 4 << 20, 16 << 20, 32 << 20), b, &mut log);
         }
         "mp4" => {
             let w = reads(&mut Window::new(0, (256 << 10).min(b.len())), b, &mut log).unwrap();

@@ -15,7 +15,7 @@ fn fhs_tunnel(bytes: &[u8]) -> Vec<Need> {
     let mut log = Vec::new();
     let h = reads(&mut MkvHeadAt::new(64 << 20), bytes, &mut log).unwrap();
     reads(&mut CuesAt::new(&h.head, 32 << 20), bytes, &mut log);
-    reads(&mut MetaAt::new(&h.head, 4 << 20, 16 << 20), bytes, &mut log);
+    reads(&mut MetaAt::new(&h.head, 4 << 20, 16 << 20, 32 << 20), bytes, &mut log);
     log
 }
 
@@ -771,4 +771,26 @@ fn mkv_playback_cues_prefetch_skips_unlisted_trailing_attachments() {
         .iter()
         .any(|need| need.at < att_range.end && need.at + need.len as u64 > att_range.start);
     assert!(!touched, "playback must not read unlisted attachment {att_range:?}: {log_pb:?}");
+}
+
+/// Attached images past `max_pictures` bytes in all are left out of the open's meta.
+#[test]
+fn an_mkv_open_keeps_attached_pictures_within_max_pictures() {
+    let (count, size) = (8, 64 << 10);
+    let mut body = Vec::new();
+    for i in 0..count {
+        let mut b = el(&[0x46, 0x6E], format!("art{i}.jpg").as_bytes());
+        b.extend(el(&[0x46, 0x60], b"image/jpeg"));
+        b.extend(el(&[0x46, 0x5C], &vec![0x11; size]));
+        body.extend(el(&[0x61, 0xA7], &b));
+    }
+    let f = mkv_file(2);
+    let cut = f.clusters[0] as usize;
+    let file = [&f.bytes[..cut], &el(&[0x19, 0x41, 0xA4, 0x69], &body), &f.bytes[cut..]].concat();
+    let caps = Caps { max_picture: size as u64, max_pictures: 4 * size as u64, ..Caps::default() };
+    let (o, _) = open_with(&file, Want::ALL, caps);
+    let o = o.unwrap();
+    let Meta::Mkv(m) = &o.meta else { panic!("{:?}", o.meta) };
+    assert_eq!(m.pictures.len(), 4);
+    assert!(m.pictures.iter().all(|p| p.data.len() == size));
 }

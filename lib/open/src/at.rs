@@ -490,14 +490,14 @@ impl OpenAt {
             if !self.want.chapters || passed.chapters.is_none() {
                 return self.mkv_done();
             }
-            let walker = MetaOwned::new(Arc::clone(&self.head), self.caps.max_tags, 0)
+            let walker = MetaOwned::new(Arc::clone(&self.head), self.caps.max_tags, 0, 0)
                 .with_places(passed.tags, None)
                 .with_chapters(passed.chapters);
             self.stage = Stage::Meta(Box::new(walker));
             return Ok(None);
         }
-        let (tags, pictures) = (self.caps.max_tags, self.caps.max_picture);
-        let m = MetaOwned::new(Arc::clone(&self.head), tags, pictures)
+        let Caps { max_tags, max_picture, max_pictures, .. } = self.caps;
+        let m = MetaOwned::new(Arc::clone(&self.head), max_tags, max_picture, max_pictures)
             .with_places(passed.tags, passed.attachments)
             .with_chapters(passed.chapters);
         self.stage = Stage::Meta(Box::new(m));

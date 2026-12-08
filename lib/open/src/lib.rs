@@ -67,6 +67,8 @@ pub struct Caps {
     pub max_tags: u64,
     /// A larger attached picture is left out.
     pub max_picture: u64,
+    /// Attached pictures past this many bytes in all are left out, covers first.
+    pub max_pictures: u64,
     /// Matroska Cues and Tags in the last this many bytes of the file come in one read.
     pub max_tail: u64,
     /// An MP4 opened for its tracks alone ([`Want::TRACKS`]) is read without its sample tables,
@@ -84,6 +86,7 @@ impl Default for Caps {
             max_cues: 32 << 20,
             max_tags: 4 << 20,
             max_picture: 16 << 20,
+            max_pictures: 32 << 20,
             max_tail: 4 << 20,
             sparse_moov: false,
         }

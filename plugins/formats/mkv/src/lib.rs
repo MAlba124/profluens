@@ -16,6 +16,8 @@ pub mod error;
 pub mod extras;
 mod false_keys;
 pub mod index;
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub mod inflate;
 pub mod mux_multi;
 pub mod parsed;
@@ -42,15 +44,15 @@ pub use extras::{
     Attachment, Chapter, ChapterTagTitle, ChapterTitle, Chapters, Edition, Extras, MkvExtras,
     chapter_tag_titles, parse_attachments, parse_chapters,
 };
-pub use index::{CAPTION_REACH, audio_lead, cue_entries, key_track};
+pub use index::CAPTION_REACH;
 pub use inflate::InflateError;
 pub use mux_multi::MkvMuxN;
 pub use parsed::Parsed;
 pub use reader::{
-    Cue, CueIndex, CuedBlock, CuesAt, Frame, MatroskaReader, PTS_NONE, SeekHeadInfo, Track,
-    cluster_timestamp, cued_block, cues_demand, cues_typical, parse_cue_tracks, parse_cues,
-    parse_seek_head,
+    Cue, CueIndex, CuesAt, Frame, MatroskaReader, PTS_NONE, SeekHeadInfo, Track, parse_seek_head,
 };
+#[doc(hidden)]
+pub use reader::{cluster_timestamp, parse_cue_tracks, parse_cues};
 pub use writer::{
     APP_NAME, AudioConfig, CLUSTER_BLOCKS_MAX, CLUSTER_BYTES_MAX, ColourConfig,
     DEFAULT_TIMESTAMP_SCALE, MatroskaWriter, MuxOut, MuxPiece, TrackConfig, VideoConfig,

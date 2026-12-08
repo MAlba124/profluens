@@ -13,7 +13,7 @@ use crate::cues::{Cues, TrackView};
 use crate::reader::Track;
 
 /// A caption track's cue as `(track, start, end, byte)`.
-pub type CaptionSpan = (u64, u64, u64, u64);
+pub(crate) type CaptionSpan = (u64, u64, u64, u64);
 
 /// The longest pre-roll an audio track may go without beside linked video, its restart then the
 /// video keyframe's own Cluster. AC3, E-AC3, AAC, DTS and FLAC are under it. MP3, Vorbis and Opus
@@ -34,14 +34,14 @@ pub const PRE_ROLL_BYTES: u64 = 512 << 10;
 pub const CAPTION_BYTES: u64 = 8 << 20;
 
 /// The first video track the Cues name (RFC 9559 section 22.1), else the first audio track.
-pub fn key_track(cues: &Cues, tracks: &[Track]) -> Option<u64> {
+pub(crate) fn key_track(cues: &Cues, tracks: &[Track]) -> Option<u64> {
     let cued = |t: &&Track| cues.track(t.track_number).is_some();
     let of =
         |is: fn(&str) -> bool| tracks.iter().filter(|t| is(family_for(&t.codec_id))).find(cued);
     of(is_video_family).or_else(|| of(is_audio_family)).map(|t| t.track_number)
 }
 
-pub fn audio_lead(track: &Track, tick: u64) -> u64 {
+pub(crate) fn audio_lead(track: &Track, tick: u64) -> u64 {
     let lead = lead_of(track);
     lead.pre_roll.saturating_add(lead.packet).saturating_add(tick)
 }
@@ -51,7 +51,8 @@ fn points<'a>(v: TrackView<'a>) -> impl Iterator<Item = (u64, u64)> + 'a {
     v.times().iter().copied().zip(v.clusters().iter().copied())
 }
 
-pub fn cue_entries(
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cue_entries(
     cues: &Cues,
     tracks: &[Track],
     linked: &dyn Fn(u64) -> bool,
@@ -66,7 +67,7 @@ pub fn cue_entries(
 /// tracks leave as they are.
 // Cold path, once per linked set.
 #[allow(clippy::disallowed_methods)]
-pub fn cue_entries_of(
+pub(crate) fn cue_entries_of(
     cues: &Cues,
     tracks: &[Track],
     (spans, left_out): (&[CaptionSpan], &[u64]),
@@ -227,7 +228,7 @@ fn is_caption(t: &Track) -> bool {
 /// until its track's next cue.
 // Cold path, once per stream and link change.
 #[allow(clippy::disallowed_methods)]
-pub fn captions(cues: &Cues, tracks: &[Track]) -> (Vec<CaptionSpan>, Vec<u64>) {
+pub(crate) fn captions(cues: &Cues, tracks: &[Track]) -> (Vec<CaptionSpan>, Vec<u64>) {
     let (mut spans, mut left_out) = (Vec::new(), Vec::new());
     for t in tracks.iter().filter(|t| is_caption(t)) {
         let Some(own) = cues.track(t.track_number) else {

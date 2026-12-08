@@ -135,7 +135,11 @@ impl<const N: usize> Huffman<N> {
     }
 }
 
-pub fn zlib_inflate(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), InflateError> {
+pub(crate) fn zlib_inflate(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), InflateError> {
     let (cmf, flg) = match src {
         [cmf, flg, ..] => (*cmf, *flg),
         _ => return Err(InflateError::Truncated),

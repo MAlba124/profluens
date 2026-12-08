@@ -9,12 +9,13 @@ use crate::reader::{ELEMENT_HEAD, Frame, MatroskaReader, read_uint};
 use crate::tags::{index_segment, is_cover_name};
 
 /// Element heads a [`TrackEnd`] reads at most, a few seconds of a busy file take thousands.
-pub const MAX_HEADS: usize = 1 << 18;
+pub(crate) const MAX_HEADS: usize = 1 << 18;
 /// A Chapters element past this is left out, room for [`crate::extras::MAX_CHAPTERS`] atoms.
 pub const MAX_CHAPTERS_LEN: u64 = 1 << 20;
 /// An attachment's name, media type or description past this is read as empty.
 const MAX_LABEL: u64 = 1 << 10;
 /// Bytes of a Cluster read at a time while looking for its keyframe.
+#[cfg_attr(not(test), allow(dead_code))]
 const KEY_CHUNK: usize = 256 << 10;
 /// A Block's track number and stamp fit in this.
 const BLOCK_HEAD: usize = 10;
@@ -603,7 +604,8 @@ impl MetaWalk {
 
 /// The first keyframe of a track in a cued Cluster, through a reader past the head. A lookup
 /// starts with [`KeyframeAt::find`], the reader and the chunk buffer are kept for the next.
-pub struct KeyframeAt {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct KeyframeAt {
     r: MatroskaReader,
     /// Cluster bytes read at a time, reused across lookups.
     chunk: Vec<u8>,
@@ -616,6 +618,7 @@ pub struct KeyframeAt {
     got: usize,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl KeyframeAt {
     /// Looks up keyframes through `r`, a reader the head was pushed into.
     // Empty until the first lookup, then one chunk for all of them.
@@ -729,7 +732,8 @@ enum EndState {
 /// one small buffer. None for no block of the track or a Cluster of unknown size. A head cut
 /// short ends the walk with the end so far.
 #[derive(Debug)]
-pub struct TrackEnd {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct TrackEnd {
     number: u64,
     cluster: u64,
     to: u64,
@@ -761,6 +765,7 @@ fn signed(v: u64) -> i64 {
     v.min(i64::MAX as u64) as i64
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl TrackEnd {
     pub fn new(number: u64, cluster: u64, to: u64, scale: u64, frame_ns: u64) -> Self {
         TrackEnd {
@@ -969,7 +974,8 @@ impl Fetch for TrackEnd {
 /// end of the file, walked from the end back. The first span with a frame of the track holds its
 /// last, the spans before it stay unread.
 #[derive(Debug)]
-pub struct LastEnd<'s> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct LastEnd<'s> {
     starts: &'s [u64],
     number: u64,
     scale: u64,
@@ -979,6 +985,7 @@ pub struct LastEnd<'s> {
     walk: Option<TrackEnd>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl<'s> LastEnd<'s> {
     pub fn new(number: u64, starts: &'s [u64], scale: u64, frame_ns: u64) -> Self {
         LastEnd { starts, number, scale, frame_ns, left: starts.len(), walk: None }

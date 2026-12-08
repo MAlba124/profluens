@@ -7,7 +7,8 @@ use std::fmt;
 use pf_nal::config as nal;
 use profluens_core::memory::Memory;
 
-/// Why an Annex B access unit gave no sample.
+/// Why an Annex B access unit gave no sample. Outside semver, for pf-mp4.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleError {
     /// No picture in it, parameter sets or other units alone. Nothing to store.
@@ -31,7 +32,9 @@ impl fmt::Display for SampleError {
 impl std::error::Error for SampleError {}
 
 /// An Annex B access unit as a length-prefixed sample, rewritten in place when every unit sits
-/// behind a four byte start code, else copied into what `alloc` gives for the length.
+/// behind a four byte start code, else copied into what `alloc` gives for the length. Outside
+/// semver, for pf-mp4.
+#[doc(hidden)]
 pub fn annexb_sample(
     codec: nal::NalCodec,
     mut mem: Memory,
@@ -52,6 +55,8 @@ pub fn annexb_sample(
     Ok(out)
 }
 
+/// Outside semver, for pf-mp4.
+#[doc(hidden)]
 pub fn av1_sample(mem: Memory) -> Option<Memory> {
     let td = nal::leading_temporal_delimiter(mem.data());
     match td {

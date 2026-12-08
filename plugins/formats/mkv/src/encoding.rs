@@ -182,7 +182,7 @@ fn for_each<'a>(
 }
 
 /// Undo `steps` on `src` into `out`, no step producing more than `limit` octets.
-pub fn decode(
+pub(crate) fn decode(
     steps: &[Step],
     src: &[u8],
     out: &mut Vec<u8>,
@@ -206,7 +206,7 @@ pub fn decode(
     Ok(())
 }
 
-pub fn decoded_hint(steps: &[Step], len: usize) -> usize {
+pub(crate) fn decoded_hint(steps: &[Step], len: usize) -> usize {
     steps.iter().fold(len, |n, step| match step {
         Step::Zlib => n.saturating_mul(3).min(MAX_INFLATED),
         Step::Strip(prefix) => n.saturating_add(prefix.len()),

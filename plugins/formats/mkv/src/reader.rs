@@ -1291,7 +1291,7 @@ pub(crate) fn block_pts_ns(cluster_base_tick: i64, rel_ts: i16, scale: u64) -> u
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CuedBlock {
+pub(crate) struct CuedBlock {
     pub track: u64,
     pub pts_ns: u64,
     pub duration_ns: Option<u64>,
@@ -1299,6 +1299,8 @@ pub struct CuedBlock {
     pub payload: std::ops::Range<usize>,
 }
 
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn cluster_timestamp(data: &[u8]) -> Option<i64> {
     let mut at = 0;
     while at < data.len() {
@@ -1315,7 +1317,7 @@ pub fn cluster_timestamp(data: &[u8]) -> Option<i64> {
     None
 }
 
-pub fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<CuedBlock, ReadError> {
+pub(crate) fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<CuedBlock, ReadError> {
     let h = ebml::read_element_header(el, 0)?;
     let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size block"))?;
     if end > el.len() {
@@ -1554,7 +1556,7 @@ pub fn parse_seek_head(header: &[u8]) -> Option<SeekHeadInfo> {
 }
 
 /// The Segment Position a SeekHead body gives the element `target`.
-pub fn seek_head_pos(data: &[u8], target: &[u8]) -> Option<u64> {
+pub(crate) fn seek_head_pos(data: &[u8], target: &[u8]) -> Option<u64> {
     let mut at = 0usize;
     while at < data.len() {
         let h = ebml::read_element_header(data, at).ok()?;
@@ -1594,9 +1596,10 @@ fn seek_entry_pos(data: &[u8], target: &[u8]) -> Option<u64> {
 }
 
 /// Parse a `Cues` element (with its header) into sorted `(time_ns, absolute_byte)` (RFC 9559
-/// section 5.1.5).
+/// section 5.1.5). Outside semver, for the tests.
 // Cold path, once per stream.
 #[allow(clippy::disallowed_methods)]
+#[doc(hidden)]
 pub fn parse_cues(
     cues_bytes: &[u8],
     segment_data_start: u64,
@@ -1651,9 +1654,10 @@ pub struct Cue {
 }
 
 /// Every position of every CuePoint with its track, ascending by time, a struct per cue.
-/// [`Cues::parse`] reads the same into the tables a demuxer holds.
+/// [`Cues::parse`] reads the same into the tables a demuxer holds. Outside semver, for the tests.
 // Cold path, once per stream.
 #[allow(clippy::disallowed_methods)]
+#[doc(hidden)]
 pub fn parse_cue_tracks(
     cues_bytes: &[u8],
     segment_data_start: u64,
@@ -1808,7 +1812,8 @@ fn cue_spans(cues: &Cues, cues_at: u64, file_len: u64) -> Vec<u64> {
 }
 
 /// The largest span between cued Clusters bounds a block, `None` with fewer than two.
-pub fn cues_demand(cues: &Cues, cues_at: u64, file_len: u64) -> Demand {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cues_demand(cues: &Cues, cues_at: u64, file_len: u64) -> Demand {
     match cue_spans(cues, cues_at, file_len).into_iter().max() {
         Some(largest) => Demand { known: Known::Clusters, largest, peak: 0, window: 0 },
         None => Demand::unknown(),
@@ -1817,7 +1822,7 @@ pub fn cues_demand(cues: &Cues, cues_at: u64, file_len: u64) -> Demand {
 
 /// The span nine in ten cued Clusters fit in, what the demuxer's blocks are sized for, 0 with
 /// fewer than two.
-pub fn cues_typical(cues: &Cues, cues_at: u64, file_len: u64) -> u64 {
+pub(crate) fn cues_typical(cues: &Cues, cues_at: u64, file_len: u64) -> u64 {
     let mut spans = cue_spans(cues, cues_at, file_len);
     if spans.is_empty() {
         return 0;

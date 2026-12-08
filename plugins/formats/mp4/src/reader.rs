@@ -583,6 +583,7 @@ impl Tables {
             index_mfra(mfra, &movie.tracks, &mut fragments);
             fragments.sort_unstable();
             fragments.dedup_by_key(|f| f.offset);
+            thin(&mut fragments);
             let duration_ns = if movie.duration_ns != 0 { movie.duration_ns } else { indexed_to };
             let first = Cursor::new(&movie.stbl).peek().map(|(_, s)| s.offset());
             let start = match first {
@@ -843,13 +844,31 @@ impl Tables {
     #[allow(clippy::disallowed_methods)]
     pub fn sidx_chain(&mut self, tail: &frag::Tail, len: u64) {
         let Tables { tracks, frag: Some(frag), .. } = self else { return };
-        let (mut at, mut walked) = (0usize, 0u64);
+        let mut at = 0usize;
+        let mut refs = 0usize;
+        while let Ok(h) = boxes::read_box_header(&tail.sidx, at) {
+            at = h.end;
+            let sidx = frag::parse_sidx(h.body(&tail.sidx));
+            refs += sidx.map_or(0, |sidx| sidx.refs.iter().filter(|r| !r.index).count());
+        }
+        let stride = refs.div_ceil(MAX_INDEX_ENTRIES).max(1);
+        let (mut at, mut walked, mut taken) = (0usize, 0u64, 0usize);
         for &end in &tail.sidx_ends {
             let Ok(h) = boxes::read_box_header(&tail.sidx, at) else { break };
             at = h.end;
             let Ok(sidx) = frag::parse_sidx(h.body(&tail.sidx)) else { continue };
             let index = tracks.iter().position(|t| t.track_id == sidx.reference_id);
+            let from = frag.fragments.len();
             frag::sidx_fragments(&sidx, end, index.map(|i| &tracks[i]), &mut frag.fragments);
+            let mut kept = from;
+            for pushed in from..frag.fragments.len() {
+                if taken.is_multiple_of(stride) {
+                    frag.fragments[kept] = frag.fragments[pushed];
+                    kept += 1;
+                }
+                taken += 1;
+            }
+            frag.fragments.truncate(kept);
             let ns = frag::sidx_ns(&sidx, index.map(|i| &tracks[i]), frag::sidx_end(&sidx));
             walked = walked.max(ns);
             if let (None, Some(i)) = (tail.capped_at, index) {
@@ -858,6 +877,7 @@ impl Tables {
         }
         frag.fragments.sort_unstable();
         frag.fragments.dedup_by_key(|f| f.offset);
+        thin(&mut frag.fragments);
         let ns = match tail.capped_at {
             Some(at) if at > 0 => (u128::from(walked) * u128::from(len) / u128::from(at))
                 .min(u128::from(u64::MAX)) as u64,
@@ -2539,6 +2559,22 @@ fn fragment_rates(head: &[u8], mut at: usize, tracks: &mut [Track], trex: &[Trex
                 most => most,
             };
         }
+    }
+}
+
+/// Every few of `fragments` from the first, at most [`MAX_INDEX_ENTRIES`] left, as the index
+/// of a progressive movie strides its keys.
+// Cold path, once per open.
+#[allow(clippy::disallowed_methods)]
+fn thin(fragments: &mut Vec<FragmentRef>) {
+    let stride = fragments.len().div_ceil(MAX_INDEX_ENTRIES);
+    if stride > 1 {
+        let mut seen = 0usize;
+        fragments.retain(|_| {
+            seen += 1;
+            (seen - 1).is_multiple_of(stride)
+        });
+        fragments.shrink_to_fit();
     }
 }
 

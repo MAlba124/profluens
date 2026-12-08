@@ -76,8 +76,14 @@ fn movie(
 #[test]
 fn a_billion_pcm_frames_resolve_as_their_groups_in_bounded_time() {
     const FRAMES: u32 = 1 << 30;
-    let head =
-        movie(&be32(&[1, FRAMES]), &be32(&[1, FRAMES, 1]), &be32(&[1, 1, FRAMES, 1]), FRAMES, 4096, None);
+    let head = movie(
+        &be32(&[1, FRAMES]),
+        &be32(&[1, FRAMES, 1]),
+        &be32(&[1, 1, FRAMES, 1]),
+        FRAMES,
+        4096,
+        None,
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let reader = Mp4Reader::new(&head).expect("resolves");

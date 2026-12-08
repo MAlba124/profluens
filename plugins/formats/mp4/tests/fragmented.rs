@@ -937,3 +937,42 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
     let scaled = (three * u128::from(len) / cut as u128) as u64;
     assert!(tables.fragmented_duration_ns().abs_diff(scaled) < SECOND / 25);
 }
+
+/// An `mfra` of 2^16 rows and a `sidx` chain of 2^17 references index no more fragments than
+/// a progressive movie's index holds entries, every few kept from the first.
+#[test]
+fn a_fragment_index_is_thinned_like_a_sample_index() {
+    use pf_mp4::reader::MAX_INDEX_ENTRIES;
+    const ROWS: u32 = 1 << 16;
+    let file = fixture("frag_av.mp4");
+    let tracks = Mp4Reader::new(&file).expect("resolves").tracks().to_vec();
+    let video = tracks.iter().find(|t| t.kind() == TrackKind::Video).expect("a video track");
+    let mut tfra = be32(&[0, video.track_id, 0, ROWS]);
+    for row in 0..ROWS {
+        tfra.extend(be32(&[row * 1024, 4096 + row * 64]));
+        tfra.extend([1u8, 1, 1]);
+    }
+    let mfra = boxed(b"mfra", &boxed(b"tfra", &tfra));
+    let tables = Mp4Reader::indexed(&file, &mfra).expect("resolves").tables();
+    let held: Vec<u64> = tables.fragments().iter().map(|f| f.offset).collect();
+    let stride = u64::from(ROWS) / MAX_INDEX_ENTRIES as u64;
+    assert_eq!((held.len(), held[0], held[1]), (MAX_INDEX_ENTRIES, 4096, 4096 + stride * 64));
+    assert_eq!(tables.seek_index(&|_| true).entries.len(), MAX_INDEX_ENTRIES);
+
+    let refs = 0xFFFF;
+    let mut sidx = be32(&[0, video.track_id, video.timescale, 0, 0, refs]);
+    for _ in 0..refs {
+        sidx.extend(be32(&[64, 1024, 1 << 31]));
+    }
+    let sidx = boxed(b"sidx", &sidx);
+    let tail = frag::Tail {
+        sidx: [sidx.clone(), sidx.clone()].concat(),
+        sidx_ends: vec![1 << 20, 16 << 20],
+        ..frag::Tail::default()
+    };
+    let mut tables =
+        pf_mp4::Tables::resolve(&file, &[], pf_mp4::Limits::default()).expect("resolves");
+    tables.sidx_chain(&tail, 32 << 20);
+    assert!(tables.fragments().len() <= MAX_INDEX_ENTRIES, "{}", tables.fragments().len());
+    assert!(tables.fragments().len() > MAX_INDEX_ENTRIES / 2, "{}", tables.fragments().len());
+}

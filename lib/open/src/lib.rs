@@ -567,7 +567,8 @@ impl fmt::Display for OpenError {
             OpenError::MkvHead(e) => e.fmt(f),
             OpenError::Mp4Head(e) => e.fmt(f),
             OpenError::AviHead(e) => e.fmt(f),
-            OpenError::Mp4(e) | OpenError::Bare(e) => e.fmt(f),
+            OpenError::Mp4(_) => f.write_str("the MP4 boxes or sample tables are refused"),
+            OpenError::Bare(_) => f.write_str("the bare audio head is refused"),
         }
     }
 }
@@ -1025,5 +1026,14 @@ mod tests {
         assert_eq!(o.text(Span { at: 2, len: 9 }), "");
         assert_eq!(o.cue_before(1, 0), None, "no Cues outside Matroska");
         assert!(Span::default().is_empty());
+    }
+
+    #[test]
+    fn an_mp4_error_states_its_own_text_and_the_cause_as_source() {
+        let e = OpenError::mp4(pf_mp4::Mp4Error::Missing("stsz"));
+        let cause = std::error::Error::source(&e).unwrap();
+        assert_eq!(e.to_string(), "the MP4 boxes or sample tables are refused");
+        assert_eq!(cause.to_string(), "mp4demux: required box/table missing, stsz");
+        assert!(cause.downcast_ref::<pf_mp4::Mp4Error>().is_some());
     }
 }

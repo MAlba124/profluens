@@ -123,6 +123,24 @@ fn broken_files_are_refused() {
     assert!(matches!(cause, Some(pf_bare::BareError::Malformed(_))), "{o:?}");
 }
 
+#[test]
+fn a_refused_bare_head_states_its_cause_once_in_an_error_chain() {
+    let mut f = bare("tone.flac");
+    f.truncate(30);
+    let (o, _) = open_with(&f, Want::ALL, Caps::default());
+    let Err(e @ OpenError::Bare(_)) = &o else { panic!("{o:?}") };
+    let cause = std::error::Error::source(e).unwrap().to_string();
+    let mut chain = e.to_string();
+    let mut next = std::error::Error::source(e);
+    while let Some(link) = next {
+        chain.push_str(": ");
+        chain.push_str(&link.to_string());
+        next = link.source();
+    }
+    assert_eq!(chain, format!("the bare audio head is refused: {cause}"));
+    assert_eq!(chain.matches(cause.as_str()).count(), 1, "{chain}");
+}
+
 fn flac_parts() -> (Vec<u8>, Vec<u8>) {
     let src = bare("tone.flac");
     let mut pos = 4usize;

@@ -2229,6 +2229,15 @@ mod tests {
         const CHILD: &str = "PF_VIEW_COUNT_CHILD";
         const NAME: &str = "memory::tests::clones_abort_before_the_view_count_wraps";
         if std::env::var_os(CHILD).is_some() {
+            #[cfg(target_os = "linux")]
+            {
+                unsafe extern "C" {
+                    fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+                }
+                const PR_SET_DUMPABLE: std::ffi::c_int = 4;
+                // SAFETY: clears a flag of this process, so the abort below leaves no core dump.
+                unsafe { prctl(PR_SET_DUMPABLE, 0 as std::ffi::c_ulong) };
+            }
             let pool = Pool::bounded(64, 1);
             let held = pool.try_acquire().unwrap();
             let count = &held.region().unwrap().counts[held.slot as usize];

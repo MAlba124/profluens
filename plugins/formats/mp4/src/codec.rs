@@ -10,8 +10,8 @@ use pf_hdr::color::{
 };
 use pf_hdr::dovi::DoviConfig;
 
-pub use pf_mkv::Reframer;
-pub use pf_nal::record::nal_head_from_config;
+pub(crate) use pf_mkv::Reframer;
+use pf_nal::record::nal_head_from_config;
 
 /// Uncompressed audio, `sample` as `audio/raw` names it and `frame` the bytes of one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

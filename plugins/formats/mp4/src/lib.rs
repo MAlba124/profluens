@@ -34,9 +34,6 @@ pub use reader::{
 #[doc(hidden)]
 pub use reader::Keyed;
 
-pub use pf_mkv::Reframer;
-pub use pf_nal::record::{ReframeError, nal_head_from_config};
-
 use pf_registry::{Elements, Registry};
 
 pub static ELEMENTS: Elements = &[&element::DEMUX_DESC, &mux::DESC];

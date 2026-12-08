@@ -2,7 +2,7 @@
 //! H.264 or H.265 SEI, an AV1 metadata OBU or a Matroska BlockAdditional.
 
 use pf_hdr::color::{Primaries, TransferFn};
-use pf_hdr::h26x::{Codec, Scan, annexb_nals, scan_nals};
+use pf_hdr::h26x::{Codec, Scan, scan_annexb, scan_nals};
 use pf_hdr::side::{FrameMeta, SIDE_CAP, Writer};
 use pf_hdr::t35::{T35Kind, classify};
 use pf_nal::prefixed;
@@ -59,7 +59,7 @@ pub(crate) fn in_unit(family: &str, nal_length: u8, unit: &[u8]) -> bool {
     let (mut side, mut scratch) = ([0u8; SIDE_CAP], [0u8; SEI_READ]);
     let mut scan = Scan::new(Writer::new(&mut side));
     match nal_length {
-        0 => scan_nals(codec, annexb_nals(unit), &mut scratch, &mut scan),
+        0 => scan_annexb(codec, unit, &mut scratch, &mut scan),
         n => prefixed::for_each(unit, n, |from, to| {
             scan_nals(codec, std::iter::once(&unit[from..to]), &mut scratch, &mut scan);
         }),

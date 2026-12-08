@@ -14,7 +14,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
-use profluens_core::io::{Handle, IoResult};
+use profluens_core::io::{Handle, IoResult, Reactor};
 use profluens_core::pipeline::Pipeline;
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
@@ -288,4 +288,52 @@ fn a_group_resting_on_a_full_ring_sleeps_through_a_completion() {
     run.join().expect("the run").expect("ends on its own");
     let stats = taps.scheduler();
     assert!(stats.empty_wakes <= 2, "the group spun on what it did not reap, {stats:?}");
+}
+
+const NAP: Duration = Duration::from_millis(100);
+
+struct Napper {
+    said: Sender<Duration>,
+    armed: Instant,
+}
+
+impl Element for Napper {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.io().timer(NAP, TIMER);
+        self.armed = Instant::now();
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(c) = ctx.io().next_completion() {
+            if c.user == TIMER {
+                let _ = self.said.send(self.armed.elapsed());
+                return Ok(Flow::Eos);
+            }
+        }
+        Ok(Flow::Ok)
+    }
+}
+
+#[test]
+fn a_group_on_a_reactor_of_files_sleeps_through_a_timer() {
+    let (said_tx, said) = channel();
+    let (data_tx, _data) = channel();
+    let mut p = Pipeline::new();
+    p.set_reactor_factory(Arc::new(|| {
+        Ok(Box::new(pf_reactor::OsReactor::files(super::WANT, 32)?) as Box<dyn Reactor>)
+    }));
+    let src = p.add(Napper { said: said_tx, armed: Instant::now() });
+    let sink = p.add(Drain(data_tx));
+    p.link(src.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("link");
+    let taps = p.tap_handle();
+    p.run().expect("the run");
+    let after = said.recv_timeout(Duration::from_secs(10)).expect("the timer fires");
+    assert!(after >= NAP, "the timer fired early, after {after:?}");
+    let stats = taps.scheduler();
+    assert!(stats.parks <= 20, "the group spun through a {NAP:?} timer, {stats:?}");
 }

@@ -373,12 +373,13 @@ impl OsReactor {
         let q = queue(want, ops.clamp(MIN_OPS, MAX_OPS), waits)?;
         let tells =
             matches!(q.ring_flags(), stein_io::RingFlags::Deferred | stein_io::RingFlags::Coop);
+        let can_arm_bell = waits == Waits::Any || q.backend() == Backend::Uring;
         Ok(Self {
             q: ManuallyDrop::new(q),
             word: Box::new([0; 8]),
             bell: None,
             bell_flying: false,
-            can_arm_bell: waits == Waits::Any,
+            can_arm_bell,
             ops: Vec::with_capacity(TABLE),
             free_ops: Vec::with_capacity(TABLE),
             waiting: VecDeque::with_capacity(TABLE),
@@ -985,7 +986,9 @@ impl Reactor for OsReactor {
         if let Some(bell) = self.bell.as_ref() {
             let bell = Arc::clone(bell);
             waker.set_bell(Arc::new(move || bell.ring()));
-        } else if let Ok(bell) = EventBell::new() {
+        } else if self.can_arm_bell
+            && let Ok(bell) = EventBell::new()
+        {
             let bell = Arc::new(bell);
             self.bell = Some(Arc::clone(&bell));
             self.arm_bell();

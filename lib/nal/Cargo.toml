@@ -9,6 +9,7 @@ repository.workspace = true
 name = "pf_nal"
 
 [dependencies]
+pf-hdr = { path = "../../plugins/video/hdr" }
 memchr = "2.8"
 
 [lints]

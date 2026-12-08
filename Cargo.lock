@@ -246,7 +246,7 @@ dependencies = [
 name = "pf-hdr"
 version = "0.1.0"
 dependencies = [
- "pf-nal",
+ "memchr",
  "profluens-core",
 ]
 
@@ -348,6 +348,7 @@ name = "pf-nal"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "pf-hdr",
 ]
 
 [[package]]

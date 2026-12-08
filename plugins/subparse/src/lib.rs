@@ -19,6 +19,8 @@ pub mod encoding;
 pub mod format;
 pub mod formats;
 pub mod ir;
+/// Outside semver, for pf-text.
+#[doc(hidden)]
 pub mod pod;
 pub mod ssastyle;
 pub mod vttcss;

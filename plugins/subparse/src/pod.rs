@@ -60,7 +60,7 @@ pub fn as_bytes<T: Pod>(v: &T) -> &[u8] {
 
 /// The bytes of a run of records, in memory order.
 #[inline]
-pub fn slice_as_bytes<T: Pod>(v: &[T]) -> &[u8] {
+pub(crate) fn slice_as_bytes<T: Pod>(v: &[T]) -> &[u8] {
     // SAFETY: as `as_bytes`, over `v.len()` consecutive records.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
 }

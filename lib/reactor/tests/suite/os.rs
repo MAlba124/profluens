@@ -153,6 +153,37 @@ fn a_file_is_created_written_read_stat_renamed_and_unlinked() {
 }
 
 #[test]
+fn nothing_is_read_or_written_past_the_last_offset_a_file_has() {
+    const HEAD: &[u8] = b"HEADER-BYTES-AT-ZERO";
+    let mut r = rig(4096);
+    let path = tmp("last-offset");
+    let last = i64::MAX as u64;
+    let IoResult::File { handle: w, .. } = r.open(&path, OpenMode::Create) else {
+        panic!("create")
+    };
+    let head = r.submit(Op::Write { handle: w, offset: 0 }, Some(r.buf(HEAD)));
+    assert_eq!(r.wait(head).result, IoResult::Ok(HEAD.len()));
+    for offset in [u64::MAX, last + 1] {
+        let write = r.submit(Op::Write { handle: w, offset }, Some(r.buf(b"tail")));
+        let result = r.wait(write).result;
+        assert_eq!(result, IoResult::Err(IoError::Os(libc::EINVAL)), "a write at {offset}");
+    }
+    let close = r.submit(Op::Close { handle: w }, None);
+    assert_eq!(r.wait(close).result, IoResult::Ok(0));
+    assert_eq!(std::fs::read(&path).expect("read back"), HEAD);
+
+    let IoResult::File { handle, .. } = r.open(&path, OpenMode::Read) else { panic!("open") };
+    for offset in [u64::MAX, u64::MAX - 7, last + 1, last, last - 4] {
+        let read = Op::Read { handle, offset, at: 0, len: 64 };
+        let got = r.submit(read, Some(r.buf(b"")));
+        let got = r.wait(got);
+        let data = got.buf.map(|buf| buf.memory.data().to_vec()).unwrap_or_default();
+        assert_eq!((got.result, data), (IoResult::Ok(0), Vec::new()), "a read at {offset}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn a_directory_is_not_a_file_and_a_closed_handle_names_nothing() {
     let mut r = rig(64);
     assert_eq!(r.open(&std::env::temp_dir(), OpenMode::Read), IoResult::Err(IoError::NotAFile));

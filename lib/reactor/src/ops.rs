@@ -27,6 +27,21 @@ fn side(kind: &Op, ordered: bool) -> (bool, bool) {
     }
 }
 
+/// The last offset a file can have. A read past it ends and a write fails.
+const LAST_OFFSET: u64 = i64::MAX as u64;
+
+/// The file position `progress` bytes past `offset`, None past [`LAST_OFFSET`].
+fn file_at(offset: u64, progress: usize) -> Option<u64> {
+    offset.checked_add(progress as u64).filter(|&at| at <= LAST_OFFSET)
+}
+
+/// Where a read goes on and how many of its `want` bytes a file can hold there, None for none.
+fn file_span(offset: u64, progress: usize, want: usize) -> Option<(u64, usize)> {
+    let at = file_at(offset, progress)?;
+    let len = want.min(usize::try_from(LAST_OFFSET - at).unwrap_or(usize::MAX));
+    (len > 0).then_some((at, len))
+}
+
 pub(crate) fn is_file(kind: &Op) -> bool {
     matches!(kind, Op::Read { .. } | Op::Write { .. }) || is_path(kind)
 }
@@ -97,7 +112,10 @@ impl OsReactor {
         let fd = Fd::Raw(fd);
         let op = match (kind, tag) {
             (Op::Write { offset, .. }, Tag::File) => {
-                queue::Op::Write { fd, mem: sys::from(buf, progress), at: offset + progress as u64 }
+                let Some(at) = file_at(offset, progress) else {
+                    return Started::Done(IoResult::Err(errno(Errno::INVAL)));
+                };
+                queue::Op::Write { fd, mem: sys::from(buf, progress), at }
             }
             (Op::Recv { .. }, Tag::Stream | Tag::Udp) => {
                 queue::Op::Recv { fd, mem: sys::into(buf) }
@@ -196,11 +214,12 @@ impl OsReactor {
         let buf_cap = buf.memory.capacity();
         let start_at = (at as usize).min(buf_cap);
         let total_want = (len as usize).min(buf_cap - start_at);
-        let remaining = total_want.saturating_sub(progress);
-        if remaining == 0 {
+        let Some((file_at, remaining)) =
+            file_span(offset, progress, total_want.saturating_sub(progress))
+        else {
             buf.memory.set_len(start_at + progress);
             return Started::Done(IoResult::Ok(progress));
-        }
+        };
         if self.q.backend() != Backend::Uring {
             if raw_fd < 0 {
                 return Started::Done(IoResult::Err(IoError::BadHandle));
@@ -215,7 +234,7 @@ impl OsReactor {
                 None,
                 FileWork::Read {
                     fd: raw_fd,
-                    offset: offset + progress as u64,
+                    offset: file_at,
                     at: start_at + progress,
                     len: remaining,
                     buf,
@@ -223,7 +242,7 @@ impl OsReactor {
             );
         }
         let mem = sys::into_range(buf, (start_at + progress) as u32, remaining as u32);
-        let op = queue::Op::Read { fd: Fd::Raw(raw_fd), mem, at: offset + progress as u64 };
+        let op = queue::Op::Read { fd: Fd::Raw(raw_fd), mem, at: file_at };
         let is_retry = matches!(
             read_try,
             ReadTry::RetryPunted | ReadTry::RetryUnsupported | ReadTry::PartialPunted
@@ -288,6 +307,9 @@ impl OsReactor {
             return Started::Wait;
         };
         let progress = pending.progress;
+        let Some(file_at) = file_at(offset, progress) else {
+            return Started::Done(IoResult::Err(errno(Errno::INVAL)));
+        };
         let Some(buf) = pending.buf.take() else {
             return Started::Done(IoResult::Err(IoError::Unsupported));
         };
@@ -295,7 +317,7 @@ impl OsReactor {
             idx,
             Lane::Slot(on.slot()),
             None,
-            FileWork::Write { fd: raw_fd, offset: offset + progress as u64, skip: progress, buf },
+            FileWork::Write { fd: raw_fd, offset: file_at, skip: progress, buf },
         )
     }
 

@@ -574,7 +574,7 @@ impl Vocabulary {
     }
 }
 
-// Rendering for a failed link, the graph dump and `pf-registry`'s descriptions.
+// Rendering for a failed link, the graph dump and `profluens-registry`'s descriptions.
 #[allow(clippy::disallowed_methods)]
 pub fn value_line(v: &ValueSpec<'_>) -> String {
     match v {

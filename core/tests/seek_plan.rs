@@ -673,6 +673,23 @@ fn a_link_of_an_uncued_stream_goes_back_the_reach() {
     assert_eq!(index.restart_for(8, MS(35_000)), Some((30_000, MS(30_000))), "a cued stream");
 }
 
+#[test]
+fn a_link_restarts_in_one_pass_over_captions_and_entries() {
+    const SECOND: u64 = 1_000_000_000;
+    const TARGET: u64 = 100 * SECOND;
+    const COUNT: u64 = 60_000;
+    let mut entries = vec![IndexEntry::key(0, 0)];
+    entries.extend((1..=COUNT).map(|n| IndexEntry::key(TARGET + n * SECOND, n * 4096)));
+    let captions = (0..COUNT)
+        .map(|n| Caption { stream: 1, time_ns: TARGET - n, end_ns: u64::MAX, byte: n })
+        .collect();
+    let index = Index { entries, captions, complete: true, ..Index::default() };
+    let started = std::time::Instant::now();
+    assert_eq!(index.restart_for(1, Timestamp(TARGET)), Some((0, Timestamp(0))));
+    let spent = started.elapsed();
+    assert!(spent.as_millis() < 500, "{COUNT} captions up over {COUNT} entries took {spent:?}");
+}
+
 mod warm {
     use profluens_core::batch::Inputs;
     use profluens_core::ctx::Ctx;

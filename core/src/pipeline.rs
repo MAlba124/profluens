@@ -423,8 +423,8 @@ impl Index {
         let up = |c: &&Caption| {
             c.stream == stream && c.time_ns >= reach && c.time_ns < until && c.end_ns > ns
         };
-        for c in self.captions.iter().filter(up) {
-            let below = self.entries.iter().filter(|e| e.byte <= c.byte).max_by_key(|e| e.byte);
+        if let Some(lowest) = self.captions.iter().filter(up).map(|c| c.byte).min() {
+            let below = self.entries.iter().filter(|e| e.byte <= lowest).max_by_key(|e| e.byte);
             if let Some(e) = below.or(self.entries.first()) {
                 earliest = earliest.min((e.time_ns, e.byte));
             }

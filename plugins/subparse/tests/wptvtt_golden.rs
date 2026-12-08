@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 //! Golden snapshots of the WPT WebVTT corpus, each file pushed through the `subparse` element as
 //! one document and its `subtitle/cue-ir` output read back as a `CueIr` view. The goldens come from
 //! gst-subparse-rs with its pango lines removed.

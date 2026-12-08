@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 //! `subparse`, text subtitles in any form to one `subtitle/cue-ir` stream for the overlay.
 
 use crate::autodetect;

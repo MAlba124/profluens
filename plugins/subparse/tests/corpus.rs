@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 //! Documents pushed through the `subparse` element as raw bytes, so each crosses the charset
 //! decoder and the format parser. The charset fixtures stand in for pysrt's (GPL-3.0, not copied),
 //! built here from our own reference text in the same encodings.

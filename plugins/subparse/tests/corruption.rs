@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 //! The seeded corruption gate for pf-subparse, over the parsers, the cue IR wire and the element.
 
 // Test code, so fixtures and case buffers live on the heap.

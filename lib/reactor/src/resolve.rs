@@ -203,6 +203,7 @@ pub(crate) mod tests {
             kind: Op::Resolve { host, port: 80, skip: 0 },
             buf: None,
             user: op,
+            fd: None,
         }
     }
 

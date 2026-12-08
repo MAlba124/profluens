@@ -2,13 +2,14 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
 use profluens_core::io::{
-    AdoptFd, Completion, Handle, IoError, IoResult, Name, Op, OpId, OpenMode, Reactor, Submission,
+    Completion, Handle, IoError, IoResult, Name, Op, OpId, OpenMode, Reactor, Submission,
 };
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
@@ -47,9 +48,20 @@ impl Rig {
     }
 
     fn submit_named(&mut self, kind: Op, buf: Option<Buffer>, names: &[u8]) -> OpId {
+        self.submit_owning(kind, buf, names, None)
+    }
+
+    fn submit_owning(
+        &mut self,
+        kind: Op,
+        buf: Option<Buffer>,
+        names: &[u8],
+        fd: Option<OwnedFd>,
+    ) -> OpId {
         let op = OpId(self.next);
         self.next += 1;
-        let mut subs = vec![Submission { op, element: ElementId(1), kind, buf, user: op.0 + 100 }];
+        let mut subs =
+            vec![Submission { op, element: ElementId(1), kind, buf, user: op.0 + 100, fd }];
         self.r.submit(&mut subs, names);
         assert!(subs.is_empty(), "submit drains");
         op
@@ -57,6 +69,12 @@ impl Rig {
 
     fn submit(&mut self, kind: Op, buf: Option<Buffer>) -> OpId {
         self.submit_named(kind, buf, &[])
+    }
+
+    /// Adopts a copy of `file`, as `Io::adopt` submits one.
+    fn adopt(&mut self, file: &std::fs::File, mode: OpenMode) -> OpId {
+        let copy = file.as_fd().try_clone_to_owned().expect("a copy of the file");
+        self.submit_owning(Op::Adopt { mode }, None, &[], Some(copy))
     }
 
     fn turn(&mut self) {
@@ -607,14 +625,11 @@ fn a_pipe_opens_with_no_writer_and_its_read_waits_is_cancelled_and_ends() {
 
 #[test]
 fn an_adopted_file_reads_on_a_descriptor_of_its_own() {
-    use std::os::fd::AsRawFd;
     let mut r = rig(4096);
     let a = tmp("adopted");
     std::fs::write(&a, b"held open").expect("write");
     let file = std::fs::File::open(&a).expect("open");
-    // SAFETY: `file` stays open until the wait below, which the op completes in.
-    let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
-    let op = r.submit(Op::Adopt { fd, mode: OpenMode::Read }, None);
+    let op = r.adopt(&file, OpenMode::Read);
     let IoResult::File { handle, len: 9, .. } = r.wait(op).result else { panic!("adopt") };
     drop(file);
     std::fs::remove_file(&a).expect("unlink");
@@ -623,10 +638,31 @@ fn an_adopted_file_reads_on_a_descriptor_of_its_own() {
     assert_eq!(c.result, IoResult::Ok(4));
     assert_eq!(c.buf.as_ref().map(|b| b.memory.data()), Some(&b"open"[..]));
     let file = std::fs::File::open(tmp("")).expect("the temp dir");
-    // SAFETY: `file` stays open past both adopts and their waits.
-    let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
-    let op = r.submit(Op::Adopt { fd, mode: OpenMode::Read }, None);
+    let op = r.adopt(&file, OpenMode::Read);
     assert_eq!(r.wait(op).result, IoResult::Err(IoError::NotAFile));
-    let op = r.submit(Op::Adopt { fd, mode: OpenMode::Create }, None);
+    let op = r.adopt(&file, OpenMode::Create);
     assert_eq!(r.wait(op).result, IoResult::Err(IoError::Unsupported));
+}
+
+/// A copy of an adopt op submitted again, once the file it served is closed and its number names
+/// another, adopts nothing.
+#[test]
+fn a_replayed_adopt_op_adopts_nothing_once_its_descriptor_closed() {
+    let mut r = rig(4096);
+    let (first, second) = (tmp("adopt-first"), tmp("adopt-second"));
+    std::fs::write(&first, b"first").expect("write first");
+    std::fs::write(&second, b"second file").expect("write second");
+    let held = std::fs::File::open(&first).expect("open first");
+    let kind = Op::Adopt { mode: OpenMode::Read };
+    let op = r.submit_owning(kind, None, &[], Some(held.into()));
+    let IoResult::File { handle, len: 5, .. } = r.wait(op).result else { panic!("the adopt") };
+    let close = r.submit(Op::Close { handle }, None);
+    assert_eq!(r.wait(close).result, IoResult::Ok(0));
+    let other = std::fs::File::open(&second).expect("open second");
+    let replay = r.submit(kind, None);
+    let bad_fd = IoResult::Err(IoError::Os(rustix::io::Errno::BADF.raw_os_error()));
+    assert_eq!(r.wait(replay).result, bad_fd, "the copy names no descriptor");
+    drop(other);
+    let _ = std::fs::remove_file(&first);
+    let _ = std::fs::remove_file(&second);
 }

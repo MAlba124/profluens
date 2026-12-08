@@ -86,6 +86,7 @@ fn open(r: &mut OsReactor, path: &std::path::Path, mode: OpenMode) -> Handle {
             kind,
             buf: None,
             user: 0,
+            fd: None,
         }],
         names,
     );
@@ -137,6 +138,7 @@ fn sync_reactor_hygiene_preserves_data() {
                 kind: Op::Write { handle: file, offset: (i * SLOT) as u64 },
                 buf: Some(buf_from(&pool, chunk)),
                 user: i as u64,
+                fd: None,
             }],
             &[],
         );
@@ -168,6 +170,7 @@ fn sync_reactor_hygiene_preserves_data() {
                 kind: Op::Read { handle: file, offset: (i * SLOT) as u64, at: 0, len: u32::MAX },
                 buf: Some(buf_from(&pool, &[])),
                 user: i as u64,
+                fd: None,
             }],
             &[],
         );
@@ -239,6 +242,7 @@ fn read_through(
                 kind: Op::Read { handle: file, offset: (i * slot) as u64, at: 0, len: u32::MAX },
                 buf: Some(buf_from(pool, &[])),
                 user: i as u64,
+                fd: None,
             }],
             &[],
         );

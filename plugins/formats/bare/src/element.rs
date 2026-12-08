@@ -602,11 +602,9 @@ impl Element for BareSrc {
         let r = &mut self.reads;
         r.drop_from(self.head.first);
         (r.file, r.in_flight, r.frontier) = (Handle::NONE, 0, self.head.first);
-        // SAFETY: `file` stays open for the element's life, past this op.
-        #[allow(unsafe_code)]
-        unsafe {
-            ctx.io().adopt(self.file.as_fd(), OpenMode::Read, OPEN)
-        };
+        if let Err(e) = ctx.io().adopt(self.file.as_fd(), OpenMode::Read, OPEN) {
+            return Err(Self::fail(ctx, BareSrcError::Open(e)));
+        }
         // Cold, sized once per run to the in-flight read budget.
         #[allow(clippy::disallowed_methods)]
         {

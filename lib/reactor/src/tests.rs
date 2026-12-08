@@ -41,7 +41,18 @@ fn bare(pool: &Pool) -> Buffer {
 }
 
 fn one(r: &mut OsReactor, op: u64, kind: Op, buf: Option<Buffer>) {
-    let mut subs = vec![Submission { op: OpId(op), element: ElementId(1), kind, buf, user: op }];
+    one_owning(r, op, kind, buf, None);
+}
+
+fn one_owning(
+    r: &mut OsReactor,
+    op: u64,
+    kind: Op,
+    buf: Option<Buffer>,
+    fd: Option<std::os::fd::OwnedFd>,
+) {
+    let mut subs =
+        vec![Submission { op: OpId(op), element: ElementId(1), kind, buf, user: op, fd }];
     r.submit(&mut subs, &[]);
 }
 
@@ -144,6 +155,7 @@ fn a_second_cancel_after_a_refused_one_is_asked() {
                 kind: Op::Cancel { target: OpId(2) },
                 buf: None,
                 user: 3,
+                fd: None,
             },
             Submission {
                 op: OpId(4),
@@ -151,6 +163,7 @@ fn a_second_cancel_after_a_refused_one_is_asked() {
                 kind: Op::Cancel { target: OpId(2) },
                 buf: None,
                 user: 4,
+                fd: None,
             },
         ];
         let mut subs = twice;
@@ -195,6 +208,7 @@ fn open_file(
         kind: Op::Open { path: name, mode },
         buf: None,
         user: op_id,
+        fd: None,
     }];
     reactor.submit(&mut subs, bytes);
     match wait(reactor, seen, op_id).result {
@@ -589,6 +603,7 @@ fn cancelled_file_read_does_not_force_parallel_punt_on_next_large_read() {
             kind: Op::Cancel { target: OpId(10) },
             buf: None,
             user: 11,
+            fd: None,
         },
         Submission {
             op: OpId(12),
@@ -596,6 +611,7 @@ fn cancelled_file_read_does_not_force_parallel_punt_on_next_large_read() {
             kind: Op::Read { handle, offset: LARGE_READ as u64, at: 0, len: LARGE_READ as u32 },
             buf: Some(bare(&pool)),
             user: 12,
+            fd: None,
         },
     ];
     reactor.submit(&mut batch, &[]);
@@ -650,6 +666,7 @@ fn readiness_path_ops_preserve_submission_order() {
                 kind: Op::Rename { from: from_name, to: to_name },
                 buf: None,
                 user: rename_op,
+                fd: None,
             },
             Submission {
                 op: OpId(stat_op),
@@ -657,6 +674,7 @@ fn readiness_path_ops_preserve_submission_order() {
                 kind: Op::Stat { path: to_name },
                 buf: None,
                 user: stat_op,
+                fd: None,
             },
         ];
         reactor.submit(&mut subs, &names);
@@ -691,6 +709,7 @@ fn readiness_file_reads_preserve_submission_order() {
                 kind: Op::Read { handle, offset: chunk * 4096, at: 0, len: 4096 },
                 buf: Some(bare(&pool)),
                 user: chunk,
+                fd: None,
             });
         }
         reactor.submit(&mut subs, &[]);
@@ -744,6 +763,7 @@ fn four_cancelled_blocked_opens_do_not_starve_readiness_stat() {
             kind: Op::Open { path: name, mode: OpenMode::Read },
             buf: None,
             user: op_num,
+            fd: None,
         }];
         reactor.submit(&mut subs, bytes);
         assert!(
@@ -762,6 +782,7 @@ fn four_cancelled_blocked_opens_do_not_starve_readiness_stat() {
         kind: Op::Stat { path: other_name },
         buf: None,
         user: 200,
+        fd: None,
     }];
     reactor.submit(&mut stat_subs, other_bytes);
     let mut seen = Vec::new();
@@ -803,6 +824,7 @@ fn cancelled_running_create_still_orders_same_path_stat() {
         kind: Op::Open { path: name, mode: OpenMode::Create },
         buf: None,
         user: 1,
+        fd: None,
     }];
     reactor.submit(&mut open_subs, bytes);
     assert!(gate.wait_until_blocked(1, Duration::from_secs(2)));
@@ -815,6 +837,7 @@ fn cancelled_running_create_still_orders_same_path_stat() {
         kind: Op::Stat { path: name },
         buf: None,
         user: 3,
+        fd: None,
     }];
     reactor.submit(&mut stat_subs, bytes);
     let mut out = Vec::new();
@@ -861,6 +884,7 @@ fn short_readiness_write_keeps_slot_lane_against_overlapping_write() {
             kind: Op::Write { handle, offset: 0 },
             buf: Some(first),
             user: 2,
+            fd: None,
         },
         Submission {
             op: OpId(3),
@@ -868,6 +892,7 @@ fn short_readiness_write_keeps_slot_lane_against_overlapping_write() {
             kind: Op::Write { handle, offset: 0 },
             buf: Some(second),
             user: 3,
+            fd: None,
         },
     ];
     reactor.submit(&mut subs, &[]);
@@ -981,6 +1006,7 @@ fn batch(reactor: &mut OsReactor, ops: Vec<(u64, Op, Buffer)>) {
             kind,
             buf: Some(buf),
             user: op_id,
+            fd: None,
         })
         .collect();
     reactor.submit(&mut subs, &[]);
@@ -1053,6 +1079,7 @@ fn a_refused_in_order_read_keeps_its_place_ahead_of_the_next() {
         kind: Op::Open { path: opened, mode: OpenMode::Read },
         buf: None,
         user: 1,
+        fd: None,
     }];
     reactor.submit(&mut subs, fixture.as_os_str().as_encoded_bytes());
     let IoResult::File { handle, in_order: true, .. } = wait(&mut reactor, &mut seen, 1).result
@@ -1145,6 +1172,7 @@ fn a_file_op_waiting_to_go_out_is_not_idle() {
             kind: Op::Write { handle, offset: 0 },
             buf: Some(filled(&pool, b"kept")),
             user: 2,
+            fd: None,
         };
         let idx = reactor.pend(write, handle).expect("a table entry");
         reactor.wait_at(idx, false);
@@ -1156,33 +1184,24 @@ fn a_file_op_waiting_to_go_out_is_not_idle() {
     }
 }
 
-/// An adopt of a number that names no open descriptor fails as EBADF, and the group goes on.
+/// An adopt whose submission carries no descriptor fails as EBADF, and the group goes on.
 #[cfg(target_os = "linux")]
 #[test]
-#[allow(unsafe_code)]
-fn an_adopt_of_no_open_descriptor_fails_as_a_bad_fd() {
-    use profluens_core::io::AdoptFd;
-    use std::os::fd::AsRawFd;
-
+fn an_adopt_carrying_no_descriptor_fails_as_a_bad_fd() {
     let fixture = test_dir().join(format!("pf-reactor-adopt-bad-{}.bin", std::process::id()));
     std::fs::write(&fixture, b"adopted").expect("write fixture");
     let bad_fd = IoResult::Err(crate::errno(rustix::io::Errno::BADF));
+    let adopt = Op::Adopt { mode: OpenMode::Read };
     for &want in BACKENDS {
         let mut reactor = OsReactor::on(want).expect("the backend");
         let mut seen = Vec::new();
-        // Past any descriptor limit, so never open whatever other tests do.
-        for (op_id, number) in [(1, -1), (2, -7), (3, i32::MAX)] {
-            // SAFETY: breaks the contract on purpose with numbers no descriptor can have.
-            let fd = unsafe { AdoptFd::new(number) };
-            one(&mut reactor, op_id, Op::Adopt { fd, mode: OpenMode::Read }, None);
+        for op_id in 1..=3 {
+            one(&mut reactor, op_id, adopt, None);
             let result = wait(&mut reactor, &mut seen, op_id).result;
-            assert_eq!(result, bad_fd, "{want:?}: adopt of {number}");
+            assert_eq!(result, bad_fd, "{want:?}: adopt {op_id}");
         }
         let file = std::fs::File::open(&fixture).expect("open fixture");
-        // SAFETY: `file` stays open until the wait below, which the op completes in.
-        let kept =
-            Op::Adopt { fd: unsafe { AdoptFd::new(file.as_raw_fd()) }, mode: OpenMode::Read };
-        one(&mut reactor, 4, kept, None);
+        one_owning(&mut reactor, 4, adopt, None, Some(file.into()));
         let result = wait(&mut reactor, &mut seen, 4).result;
         assert!(matches!(result, IoResult::File { len: 7, .. }), "{want:?}: {result:?}");
     }
@@ -1210,14 +1229,12 @@ fn writers_go(reader: &std::io::PipeReader) -> bool {
     true
 }
 
+/// Adopts a copy of `writer`, as `Io::adopt` submits one.
 #[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
 fn adopt_writer(r: &mut OsReactor, op: u64, writer: &std::io::PipeWriter, mode: OpenMode) {
-    use profluens_core::io::AdoptFd;
-    use std::os::fd::AsRawFd;
-    // SAFETY: every caller drops `writer` only once the op completed or the reactor is gone.
-    let fd = unsafe { AdoptFd::new(writer.as_raw_fd()) };
-    one(r, op, Op::Adopt { fd, mode }, None);
+    use std::os::fd::AsFd;
+    let copy = writer.as_fd().try_clone_to_owned().expect("a copy of the writer");
+    one_owning(r, op, Op::Adopt { mode }, None, Some(copy));
 }
 
 /// Blocks every base worker of the pool in an open, so a pool job submitted next stays queued.
@@ -1239,8 +1256,14 @@ fn stall_pool(
         let name = Name { off: 0, len: bytes.len() as u32 };
         let op = 900 + index as u64;
         let kind = Op::Open { path: name, mode: OpenMode::Read };
-        let mut subs =
-            vec![Submission { op: OpId(op), element: ElementId(1), kind, buf: None, user: op }];
+        let mut subs = vec![Submission {
+            op: OpId(op),
+            element: ElementId(1),
+            kind,
+            buf: None,
+            user: op,
+            fd: None,
+        }];
         reactor.submit(&mut subs, bytes);
         assert!(gate.wait_until_blocked(index + 1, PATIENCE), "open {op} reached no worker");
         if index < 3 {
@@ -1279,7 +1302,7 @@ fn an_adopted_descriptor_closes_with_its_handle_or_its_reactor() {
     }
 }
 
-/// An adopt refused before any copy is made leaves the adopter's descriptor as it was.
+/// A refused adopt closes its copy and leaves the adopter's descriptor as it was.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_refused_adopt_keeps_no_copy() {
@@ -1309,6 +1332,7 @@ fn an_adopt_into_a_full_op_table_closes_its_copy() {
         kind: Op::Timer { after: Duration::ZERO },
         buf: None,
         user: op,
+        fd: None,
     };
     let held: Vec<u32> = (1000..).map_while(|op| reactor.pend(filler(op), Handle::NONE)).collect();
     assert_eq!(held.len(), crate::MAX_PENDING, "the table is full");
@@ -1441,6 +1465,7 @@ fn timed_out_path_worker_still_closes_unrelated_handles() {
         kind: Op::Open { path: name, mode: OpenMode::Read },
         buf: None,
         user: 2,
+        fd: None,
     }];
     reactor.submit(&mut subs, bytes);
     assert!(gate.wait_until_blocked(1, Duration::from_secs(2)));
@@ -1473,6 +1498,7 @@ fn a_reactor_of_files_on_epoll_parks_for_duration_max_until_its_pool_op_lands() 
         kind: Op::Open { path: name, mode: OpenMode::Read },
         buf: None,
         user: 1,
+        fd: None,
     }];
     reactor.submit(&mut subs, bytes);
     assert!(gate.wait_until_blocked(1, Duration::from_secs(2)));

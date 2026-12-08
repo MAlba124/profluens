@@ -49,7 +49,8 @@ impl Rig {
     fn submit_named(&mut self, kind: Op, buf: Option<Buffer>, names: &[u8]) -> OpId {
         let op = OpId(self.next);
         self.next += 1;
-        let mut subs = vec![Submission { op, element: ElementId(1), kind, buf, user: op.0 }];
+        let mut subs =
+            vec![Submission { op, element: ElementId(1), kind, buf, user: op.0, fd: None }];
         self.r.submit(&mut subs, names);
         op
     }
@@ -334,7 +335,8 @@ fn bare(pool: &Pool) -> Buffer {
 }
 
 fn one(r: &mut pf_reactor::OsReactor, op: u64, kind: Op, buf: Option<Buffer>) {
-    let mut subs = vec![Submission { op: OpId(op), element: ElementId(1), kind, buf, user: op }];
+    let mut subs =
+        vec![Submission { op: OpId(op), element: ElementId(1), kind, buf, user: op, fd: None }];
     r.submit(&mut subs, &[]);
 }
 
@@ -388,6 +390,7 @@ fn a_group_that_never_parks_has_its_pushes_entered_within_hold_passes() {
         kind: Op::Open { path: Name { off: 0, len: bytes.len() as u32 }, mode: OpenMode::Read },
         buf: None,
         user: 1,
+        fd: None,
     }];
     r.submit(&mut subs, bytes);
     let mut out = Vec::new();

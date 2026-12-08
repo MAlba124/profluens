@@ -7,7 +7,6 @@ use std::os::fd::AsRawFd;
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use profluens_core::buffer::Buffer;
-use profluens_core::io::AdoptFd;
 use stein_io::queue::{Group, Mem, Queue, RingPage};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -221,19 +220,6 @@ pub(crate) fn btrfs_dev_path<'a>(
     // SAFETY: the words are plain bytes, the slice stays inside `room`.
     let bytes = unsafe { std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), path.len() * 8) };
     std::ffi::CStr::from_bytes_until_nul(bytes).ok()
-}
-
-/// A descriptor of its own on the open file description `fd` names, no path resolved. A negative
-/// number fails as EBADF.
-pub(crate) fn dup(fd: AdoptFd) -> rustix::io::Result<OwnedFd> {
-    if fd.raw() < 0 {
-        return Err(rustix::io::Errno::BADF);
-    }
-    // SAFETY: the number is not -1, checked above, and the borrow lives for this one fcntl, which
-    // runs before the adopt op completes. Only the unsafe `AdoptFd::new` makes an `AdoptFd`, and
-    // its caller keeps the descriptor open until then.
-    let fd = unsafe { BorrowedFd::borrow_raw(fd.raw()) };
-    rustix::io::fcntl_dupfd_cloexec(fd, 0)
 }
 
 pub(crate) fn adopt(fd: RawFd) -> OwnedFd {

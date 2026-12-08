@@ -11,15 +11,13 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use pf_reactor::{OsReactor, Want};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::id::{ElementId, FormatId};
-use profluens_core::io::{
-    AdoptFd, Completion, Handle, IoResult, Op, OpId, OpenMode, Reactor, Submission,
-};
+use profluens_core::io::{Completion, Handle, IoResult, Op, OpId, OpenMode, Reactor, Submission};
 use profluens_core::memory::{Memory, Pool};
 use profluens_core::time::Timestamp;
 
@@ -78,9 +76,13 @@ struct Rig {
 
 impl Rig {
     fn submit(&mut self, kind: Op, buf: Option<Buffer>) -> OpId {
+        self.submit_owning(kind, buf, None)
+    }
+
+    fn submit_owning(&mut self, kind: Op, buf: Option<Buffer>, fd: Option<OwnedFd>) -> OpId {
         let op = OpId(self.next);
         self.next += 1;
-        let mut subs = vec![Submission { op, element: ElementId(1), kind, buf, user: op.0 }];
+        let mut subs = vec![Submission { op, element: ElementId(1), kind, buf, user: op.0, fd }];
         self.reactor.submit(&mut subs, &[]);
         op
     }
@@ -106,9 +108,8 @@ impl Rig {
     }
 
     fn adopt(&mut self, file: &File) -> Handle {
-        // SAFETY: the caller's `file` outlives the wait below, which the op completes in.
-        let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
-        let op = self.submit(Op::Adopt { fd, mode: OpenMode::Read }, None);
+        let copy = file.as_fd().try_clone_to_owned().expect("a copy of the file");
+        let op = self.submit_owning(Op::Adopt { mode: OpenMode::Read }, None, Some(copy));
         match self.wait(op).result {
             IoResult::File { handle, .. } => handle,
             other => panic!("adopt gave {other:?}"),

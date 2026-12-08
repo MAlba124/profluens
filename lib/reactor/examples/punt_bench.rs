@@ -280,6 +280,7 @@ impl BatchState<'_> {
                     kind: Op::Read { handle, offset: 0, at: 0, len: BATCH_HEAD_BYTES },
                     buf: Some(bare_buffer(self.pool)),
                     user: 2,
+                    fd: None,
                 });
                 self.next_op += 1;
                 Ok(())
@@ -299,6 +300,7 @@ impl BatchState<'_> {
                     },
                     buf: comp.buf.or_else(|| Some(bare_buffer(self.pool))),
                     user: 3,
+                    fd: None,
                 });
                 self.next_op += 1;
                 Ok(())
@@ -314,6 +316,7 @@ impl BatchState<'_> {
                     kind: Op::Close { handle: closing },
                     buf: None,
                     user: 4,
+                    fd: None,
                 });
                 self.next_op += 1;
                 self.free_slots.push(slot_idx);
@@ -367,6 +370,7 @@ fn run_batch_bench(
                 kind: Op::Open { path: name, mode: OpenMode::Random },
                 buf: None,
                 user: 1,
+                fd: None,
             });
             state.next_op += 1;
             next_path += 1;
@@ -418,6 +422,7 @@ fn open_on_reactor(
         kind: Op::Open { path: name, mode },
         buf: None,
         user: 1,
+        fd: None,
     }];
     let mut comps = Vec::new();
     reactor.submit(&mut subs, raw_bytes);
@@ -464,6 +469,7 @@ fn run_stream_bench(
                 kind: Op::Read { handle, offset: next_offset, at: 0, len: want },
                 buf: Some(bare_buffer(&pool)),
                 user: next_op,
+                fd: None,
             });
             next_op += 1;
             next_offset += u64::from(want);
@@ -526,6 +532,7 @@ fn run_timer_jitter_bench(path: &Path, punting: ReadPunting) -> Result<(), Bench
         kind: Op::Timer { after: interval },
         buf: None,
         user: 0,
+        fd: None,
     });
     next_op += 1;
 
@@ -539,6 +546,7 @@ fn run_timer_jitter_bench(path: &Path, punting: ReadPunting) -> Result<(), Bench
                 kind: Op::Read { handle, offset: next_offset, at: 0, len: want },
                 buf: Some(bare_buffer(&pool)),
                 user: 1,
+                fd: None,
             });
             next_op += 1;
             next_offset += u64::from(want);
@@ -570,6 +578,7 @@ fn run_timer_jitter_bench(path: &Path, punting: ReadPunting) -> Result<(), Bench
                         kind: Op::Timer { after: interval },
                         buf: None,
                         user: 0,
+                        fd: None,
                     });
                     next_op += 1;
                 }
@@ -622,6 +631,7 @@ fn run_serial_small_bench(path: &Path, punting: ReadPunting) -> Result<RunSummar
             kind: Op::Read { handle, offset, at: 0, len: read_len },
             buf: Some(bare_buffer(&pool)),
             user: step,
+            fd: None,
         }];
         reactor.submit(&mut subs, &[]);
         loop {
@@ -679,6 +689,7 @@ fn run_partial_boundary_check(run_dir: &mut RunDir) -> Result<(), BenchError> {
         kind: Op::Read { handle, offset: start_offset, at: 0, len: u32::MAX },
         buf: Some(bare_buffer(&pool)),
         user: 0,
+        fd: None,
     }];
     reactor.submit(&mut subs, &[]);
     loop {

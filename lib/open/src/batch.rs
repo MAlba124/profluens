@@ -362,6 +362,7 @@ impl OpenBatch {
             kind: Op::Open { path: name, mode: OpenMode::Random },
             buf: None,
             user: self.user_tag(OPEN),
+            fd: None,
         });
     }
 
@@ -515,6 +516,7 @@ impl OpenBatch {
                 sync: None,
             }),
             user,
+            fd: None,
         });
     }
 
@@ -529,6 +531,7 @@ impl OpenBatch {
             kind: Op::Cancel { target },
             buf: None,
             user: 0,
+            fd: None,
         });
     }
 
@@ -550,6 +553,7 @@ impl OpenBatch {
             kind: Op::Close { handle },
             buf: None,
             user,
+            fd: None,
         });
     }
 

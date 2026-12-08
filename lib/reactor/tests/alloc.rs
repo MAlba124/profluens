@@ -66,7 +66,7 @@ impl Rig {
     fn submit(&mut self, kind: Op, buf: Option<Buffer>, names: &[u8]) -> OpId {
         let op = OpId(self.next);
         self.next += 1;
-        self.subs.push(Submission { op, element: ElementId(1), kind, buf, user: 0 });
+        self.subs.push(Submission { op, element: ElementId(1), kind, buf, user: 0, fd: None });
         self.r.submit(&mut self.subs, names);
         op
     }

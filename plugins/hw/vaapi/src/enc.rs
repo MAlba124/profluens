@@ -655,16 +655,15 @@ impl Fences {
         let fds = ExportedSurface::export_queued(dpy, surface)
             .map(|mut e| std::mem::take(&mut e.fds))
             .unwrap_or_default();
-        match fds.fd(0) {
-            Some(fd) => {
-                // SAFETY: `fds` moves into `self.fds[slot]` below and stays open while the slot
-                // is adopted.
-                unsafe { ctx.io().adopt(fd, OpenMode::Read, adopt_tag(self.epoch, slot)) };
+        let adopted =
+            fds.fd(0).map(|fd| ctx.io().adopt(fd, OpenMode::Read, adopt_tag(self.epoch, slot)));
+        match adopted {
+            Some(Ok(_)) => {
                 self.exports += 1;
                 self.fds[slot] = fds;
                 self.watch[slot] = Watch::Adopting;
             }
-            None => self.off = true,
+            Some(Err(_)) | None => self.off = true,
         }
     }
 }

@@ -59,7 +59,8 @@ impl Rig {
     fn submit_named(&mut self, kind: Op, buf: Option<Buffer>, names: &[u8]) -> OpId {
         let op = OpId(self.next);
         self.next += 1;
-        let mut subs = vec![Submission { op, element: ElementId(1), kind, buf, user: op.0 + 100 }];
+        let mut subs =
+            vec![Submission { op, element: ElementId(1), kind, buf, user: op.0 + 100, fd: None }];
         self.r.submit(&mut subs, names);
         op
     }

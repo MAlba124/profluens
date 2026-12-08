@@ -332,11 +332,14 @@ impl Element for FileSrc {
             (Handle::NONE, 0, false, Timestamp::NONE, 0);
         self.ranges.iter_mut().for_each(|r| *r = None);
         let mode = if self.once { OpenMode::ReadOnce } else { OpenMode::Read };
-        match &self.held {
-            // SAFETY: `held` keeps the file open for the element's life, past this op.
-            Some(file) => unsafe { ctx.io().adopt(file.as_fd(), mode, OPEN) },
-            None => ctx.io().open(&self.path, mode, OPEN),
-        };
+        if let Some(file) = &self.held {
+            if let Err(kind) = ctx.io().adopt(file.as_fd(), mode, OPEN) {
+                let path = self.path.as_path().into();
+                return Err(Error::element_failed(ctx.element(), FileError::Open { path, kind }));
+            }
+        } else {
+            ctx.io().open(&self.path, mode, OPEN);
+        }
         // Cold, sized once per run to the in-flight read budget.
         #[allow(clippy::disallowed_methods)]
         {

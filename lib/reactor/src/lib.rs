@@ -947,7 +947,7 @@ impl Reactor for OsReactor {
                 Op::Open { .. } | Op::Stat { .. } | Op::Rename { .. } | Op::Unlink { .. } => {
                     self.path_submit(s, names)
                 }
-                Op::Adopt { fd, mode } => self.adopt(s, fd, mode),
+                Op::Adopt { mode } => self.adopt(s, mode),
                 Op::Lend { .. } => self.lend(s),
                 Op::Close { handle } => self.close(s, handle),
                 Op::Resolve { .. } | Op::Lookup { .. } => {

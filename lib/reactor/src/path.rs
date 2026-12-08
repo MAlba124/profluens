@@ -6,7 +6,7 @@ use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use profluens_core::io::{AdoptFd, Handle, IoError, IoResult, NO_LEN, Op, OpenMode, Submission};
+use profluens_core::io::{Handle, IoError, IoResult, NO_LEN, Op, OpenMode, Submission};
 use rustix::io::Errno;
 use stein_io::queue::{self, Cqe, Mem, STATX_LEN};
 use stein_io::{Backend, CWD, Mode, OFlags};
@@ -197,14 +197,13 @@ impl OsReactor {
         }
     }
 
-    /// A file the element holds open, served on a duplicate so the reactor owns what it closes.
-    pub(crate) fn adopt(&mut self, s: Submission, fd: AdoptFd, mode: OpenMode) {
+    /// A file served on the descriptor the submission owns, which the reactor closes.
+    pub(crate) fn adopt(&mut self, mut s: Submission, mode: OpenMode) {
         if mode == OpenMode::Create {
             return self.complete(s, IoResult::Err(IoError::Unsupported));
         }
-        let dup_fd = match sys::dup(fd) {
-            Ok(fd) => fd,
-            Err(e) => return self.complete(s, IoResult::Err(errno(e))),
+        let Some(dup_fd) = s.fd.take() else {
+            return self.complete(s, IoResult::Err(errno(Errno::BADF)));
         };
         if self.q.backend() != Backend::Uring {
             let Some(idx) = self.pend(s, Handle::NONE) else {

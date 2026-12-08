@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,10 +70,10 @@ pub enum Op {
         path: Name,
         mode: OpenMode,
     },
-    /// A file the element already holds open, served without resolving any path. The reactor
-    /// duplicates `fd` when the op is submitted. Completes as [`IoResult::File`].
+    /// A file served on the descriptor in [`Submission::fd`], without resolving any path. The
+    /// reactor takes that descriptor and closes it. Completes as [`IoResult::File`], or fails as
+    /// EBADF when the submission carries none.
     Adopt {
-        fd: AdoptFd,
         mode: OpenMode,
     },
     /// Completes as [`IoResult::File`] with no handle.
@@ -176,29 +176,6 @@ pub enum Op {
     Cancel {
         target: OpId,
     },
-}
-
-/// The descriptor number of an [`Op::Adopt`]. Safe code cannot make one, so it cannot name a
-/// descriptor it does not hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct AdoptFd(RawFd);
-
-impl AdoptFd {
-    /// `fd` as the descriptor of an adopt op.
-    ///
-    /// # Safety
-    ///
-    /// `fd` must name a descriptor the caller holds open, and keeps open, until the adopt op
-    /// carrying it completes.
-    #[allow(unsafe_code)]
-    pub const unsafe fn new(fd: RawFd) -> AdoptFd {
-        AdoptFd(fd)
-    }
-
-    /// The number, open while its op has not completed.
-    pub const fn raw(self) -> RawFd {
-        self.0
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -306,6 +283,8 @@ pub struct Submission {
     pub kind: Op,
     pub buf: Option<Buffer>,
     pub user: u64,
+    /// The descriptor an [`Op::Adopt`] serves, which the reactor takes. `None` for other ops.
+    pub fd: Option<OwnedFd>,
 }
 
 #[derive(Default)]
@@ -335,13 +314,23 @@ impl<'c> Io<'c> {
     }
 
     fn push(&mut self, kind: Op, buf: Option<Buffer>, user: u64) -> OpId {
+        self.push_owning(kind, buf, None, user)
+    }
+
+    fn push_owning(
+        &mut self,
+        kind: Op,
+        buf: Option<Buffer>,
+        fd: Option<OwnedFd>,
+        user: u64,
+    ) -> OpId {
         let op = OpId(((self.element.0 as u64) << 32) | self.mail.next_op);
         self.mail.next_op = (self.mail.next_op + 1) & u32::MAX as u64;
         if self.mail.outbox.capacity() == 0 {
             self.mail.outbox.reserve((self.credits as usize).clamp(4, 64));
         }
         self.mail.flying += !matches!(kind, Op::Cancel { .. }) as u32;
-        self.mail.outbox.push(Submission { op, element: self.element, kind, buf, user });
+        self.mail.outbox.push(Submission { op, element: self.element, kind, buf, user, fd });
         op
     }
 
@@ -360,24 +349,18 @@ impl<'c> Io<'c> {
         self.push(Op::Open { path, mode }, None, user)
     }
 
-    /// Serve `file` as if opened with `mode`.
-    ///
-    /// # Safety
-    ///
-    /// `file` must stay open, and its number must name it, until this op completes: the reactor
-    /// dups the number when it submits the op, not here.
-    ///
-    /// ```compile_fail,E0133
-    /// fn serve(io: &mut profluens_core::io::Io<'_>, file: &std::fs::File) {
-    ///     use std::os::fd::AsFd;
-    ///     io.adopt(file.as_fd(), profluens_core::io::OpenMode::Read, 0);
-    /// }
-    /// ```
-    #[allow(unsafe_code)]
-    pub unsafe fn adopt(&mut self, file: BorrowedFd<'_>, mode: OpenMode, user: u64) -> OpId {
-        // SAFETY: the caller keeps `file` open until this op completes, as `AdoptFd::new` asks.
-        let fd = unsafe { AdoptFd::new(file.as_raw_fd()) };
-        self.push(Op::Adopt { fd, mode }, None, user)
+    /// Serve `file` as if opened with `mode`, on a duplicate made here that the reactor owns
+    /// and closes. `file` stays the caller's. When the duplicate fails, for a process out of
+    /// descriptors, nothing is submitted and the OS error is returned.
+    pub fn adopt(
+        &mut self,
+        file: BorrowedFd<'_>,
+        mode: OpenMode,
+        user: u64,
+    ) -> Result<OpId, IoError> {
+        let fd =
+            file.try_clone_to_owned().map_err(|e| IoError::Os(e.raw_os_error().unwrap_or(0)))?;
+        Ok(self.push_owning(Op::Adopt { mode }, None, Some(fd), user))
     }
 
     pub fn stat(&mut self, path: &Path, user: u64) -> OpId {
@@ -624,6 +607,7 @@ mod tests {
                 kind: Op::Timer { after: Duration::ZERO },
                 buf: None,
                 user: 3,
+                fd: None,
             },
             Submission {
                 op: OpId(2),
@@ -631,6 +615,7 @@ mod tests {
                 kind: Op::Cancel { target: OpId(1) },
                 buf: None,
                 user: 0,
+                fd: None,
             },
         ];
         r.submit(&mut subs, &[]);

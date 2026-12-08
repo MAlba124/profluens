@@ -387,6 +387,7 @@ impl Scanner {
             kind: Op::Open { path: name, mode: OpenMode::Read },
             buf: None,
             user: OPEN,
+            fd: None,
         });
 
         let want = mem.capacity().min(usize::try_from(meta.len).unwrap_or(usize::MAX));
@@ -412,6 +413,7 @@ impl Scanner {
                 kind: Op::Close { handle },
                 buf: None,
                 user: CLOSE,
+                fd: None,
             });
         }
     }
@@ -452,6 +454,7 @@ impl Scanner {
             kind: Op::Read { handle: self.slots[idx].handle, offset, at: 0, len: u32::MAX },
             buf: Some(wrap(mem)),
             user: u64::from(bounce),
+            fd: None,
         });
     }
 

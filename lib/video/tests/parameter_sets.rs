@@ -64,14 +64,20 @@ fn avc_high_1080p() -> Vec<u8> {
 
 /// Main profile 1920x1080 with a VUI stating 1:1 and BT.709.
 fn hevc_main_1080p() -> Vec<u8> {
+    hevc_1080p(1, 0x6000_0000, None)
+}
+
+/// A 1920x1080 SPS of `profile_idc` and `compatible` flags. With `extensions` it carries the
+/// seven flags after the range one and the nine range flags, and no VUI.
+fn hevc_1080p(profile_idc: u32, compatible: u32, extensions: Option<(u32, u32)>) -> Vec<u8> {
     let mut w = BitWriter::new();
     w.u(0, 4);
     w.u(0, 3);
     w.flag(true);
     w.u(0, 2);
     w.flag(false);
-    w.u(1, 5);
-    w.u(0x6000_0000, 32);
+    w.u(profile_idc, 5);
+    w.u(compatible, 32);
     w.u(0b1001, 4);
     w.u(0, 32);
     w.u(0, 12);
@@ -102,20 +108,31 @@ fn hevc_main_1080p() -> Vec<u8> {
     w.flag(false);
     w.flag(true);
     w.flag(true);
-    w.flag(true);
-    w.flag(true);
-    w.u(1, 8);
-    w.flag(false);
-    w.flag(true);
-    w.u(5, 3);
-    w.flag(false);
-    w.flag(true);
-    w.u(1, 8);
-    w.u(1, 8);
-    w.u(1, 8);
-    w.flag(false);
-    w.u(0, 6);
-    w.flag(false);
+    match extensions {
+        None => {
+            w.flag(true);
+            w.flag(true);
+            w.u(1, 8);
+            w.flag(false);
+            w.flag(true);
+            w.u(5, 3);
+            w.flag(false);
+            w.flag(true);
+            w.u(1, 8);
+            w.u(1, 8);
+            w.u(1, 8);
+            w.flag(false);
+            w.u(0, 6);
+            w.flag(false);
+        }
+        Some((others, range_flags)) => {
+            w.flag(false);
+            w.flag(true);
+            w.flag(true);
+            w.u(others, 7);
+            w.u(range_flags, 9);
+        }
+    }
     w.rbsp_trailing_bits();
     nal_of(&[0x42, 0x01], &w)
 }
@@ -215,4 +232,21 @@ fn a_hevc_sps_cut_in_its_vui_states_no_signal() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_hevc_range_flags_are_read_past_every_extension_flag() {
+    const RANGE_EXTENSIONS: u32 = 4;
+    let rext_only = 1 << (31 - RANGE_EXTENSIONS);
+    let range_flags = 0b1_0000_0001;
+    let expected = 1 | 1 << 8;
+    for (others, has_extension) in [(0, false), (0b100_0000, true), (0b001_0000, true)] {
+        let nal = hevc_1080p(RANGE_EXTENSIONS, rext_only, Some((others, range_flags)));
+        let sps = h265parse::parse_sps(&nal).expect("parses");
+        assert_eq!(
+            (sps.range_ext, sps.has_extension),
+            (expected, has_extension),
+            "other extension flags {others:07b}"
+        );
+    }
 }

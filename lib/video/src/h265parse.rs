@@ -749,7 +749,8 @@ fn sps_extensions(r: &mut BitReader) -> (u32, bool) {
     }
     let range = r.flag();
     // multilayer, 3d, scc, then sps_extension_4bits whose data ends the RBSP
-    let others = r.u(3) != 0 || r.u(4) != 0;
+    let (layers_3d_scc, extension_4bits) = (r.u(3), r.u(4));
+    let others = layers_3d_scc != 0 || extension_4bits != 0;
     let mut flags = 0;
     if range {
         for i in 0..9 {

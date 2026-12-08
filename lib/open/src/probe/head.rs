@@ -6,10 +6,15 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::fmt;
+#[cfg(test)]
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
+#[cfg(test)]
+use std::io::{Read, Seek, SeekFrom};
 
-use profluens_core::fetch::{Fetch, FileError, Need, Step, drive_file};
+use profluens_core::fetch::{Fetch, Need, Step};
+#[cfg(test)]
+use profluens_core::fetch::{FileError, drive_file};
 
 /// Matroska ids, RFC 9559 section 5.1, as the 32 bit values of their octets.
 const EBML: u32 = 0x1A45_DFA3;
@@ -21,8 +26,11 @@ const TAGS: u32 = 0x1254_C367;
 const CHAPTERS: u32 = 0x1043_A770;
 /// Top level elements walked for the first Cluster.
 const MKV_MAX_TOP: usize = 4096;
+#[cfg(test)]
 const MKV_HEAD_MAX: usize = 8 << 20;
+#[cfg(test)]
 const AVI_HEAD_MAX: usize = 16 << 20;
+#[cfg(test)]
 const MP4_WINDOW: usize = 64 << 10;
 
 #[derive(Debug)]
@@ -64,6 +72,7 @@ impl From<io::Error> for HeadError {
     }
 }
 
+#[cfg(test)]
 fn read_file_at(file: &mut File, off: u64, want: usize) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(off))?;
     let mut buf = Vec::with_capacity(want);
@@ -71,11 +80,13 @@ fn read_file_at(file: &mut File, off: u64, want: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub fn read_prefix(path: &str, want: usize) -> io::Result<Vec<u8>> {
+#[cfg(test)]
+fn read_prefix(path: &str, want: usize) -> io::Result<Vec<u8>> {
     read_file_at(&mut File::open(path)?, 0, want)
 }
 
-pub fn mkv_header_prefix(path: &str) -> Result<Vec<u8>, HeadError> {
+#[cfg(test)]
+fn mkv_header_prefix(path: &str) -> Result<Vec<u8>, HeadError> {
     mkv_header_from(&read_prefix(path, MKV_HEAD_MAX)?)
 }
 
@@ -412,7 +423,8 @@ impl Fetch for MkvHeadAt {
     }
 }
 
-pub fn avi_head(path: &str) -> Result<Vec<u8>, HeadError> {
+#[cfg(test)]
+fn avi_head(path: &str) -> Result<Vec<u8>, HeadError> {
     avi_head_from(&read_prefix(path, AVI_HEAD_MAX)?)
 }
 
@@ -942,7 +954,8 @@ impl Fetch for Mp4MfraAt {
     }
 }
 
-pub fn mp4_head(path: &str) -> Result<Vec<u8>, HeadError> {
+#[cfg(test)]
+fn mp4_head(path: &str) -> Result<Vec<u8>, HeadError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     let window = read_file_at(&mut file, 0, MP4_WINDOW)?;

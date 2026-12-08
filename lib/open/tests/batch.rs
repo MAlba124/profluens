@@ -66,9 +66,9 @@ fn seen(opened: &Opened) -> Seen {
         &opened.head[..],
         opened.tracks,
         opened.arena,
-        opened.meta,
+        opened.meta().parts(),
         opened.skipped,
-        opened.index
+        opened.index().parts()
     ))
 }
 

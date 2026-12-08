@@ -12,13 +12,13 @@ use pf_mp4::chapters::{ChapterTrack, TextAt};
 use pf_mp4::frag::{Tail, TailAt};
 use profluens_core::fetch::{Fetch, Need, Step};
 
+use crate::parts::{Chapters, Index, Meta};
 use crate::plus::{self, Key};
 use crate::probe::head::{AviHeadAt, MkvHead, MkvHeadAt, Mp4HeadOwned};
 use crate::probe::sparse::{Mp4SparseAt, Sparse};
 use crate::probe::{Kind, PREFIX_LEN, probe};
 use crate::{
-    Caps, Chapters, Desc, Index, Meta, OpenError, Opened, Span, Want, avi, bare, flv, mkv, mp4,
-    ogg, ps, ts, wav,
+    Caps, Desc, OpenError, Opened, Span, Want, avi, bare, flv, mkv, mp4, ogg, ps, ts, wav,
 };
 
 /// The read in flight, or the inner machine that asks the next one.
@@ -917,9 +917,9 @@ impl OpenAt {
             head: std::mem::replace(&mut self.head, Arc::from(&[][..])),
             tracks: d.tracks,
             arena: d.arena,
-            index: take(&mut self.index),
-            meta: take(&mut self.meta),
-            chapters: take(&mut self.chapters),
+            index: crate::Index(take(&mut self.index)),
+            meta: crate::Meta(take(&mut self.meta)),
+            chapters: crate::Chapters(take(&mut self.chapters)),
             chapter_track: take(&mut self.chapter_track),
             skipped: d.skipped,
         }

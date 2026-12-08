@@ -591,8 +591,8 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
         opened.kind.label(),
         opened.tracks.len(),
         opened.duration_ns as f64 / 1e9,
-        opened.chapter_track.samples.len(),
-        meta_label(&opened.meta)
+        opened.chapter_track().samples.len(),
+        meta_label(opened.meta().parts())
     );
     println!(
         "    current sniff + probe (cold)   : sniff {:>6.2} ms + probe {:>6.2} ms = {:>6.2} ms ({} reads, {:.0} KiB)",
@@ -642,15 +642,15 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
     Ok(Arc::new(cold_all.opened))
 }
 
-fn meta_label(meta: &pf_open::Meta) -> &'static str {
+fn meta_label(meta: &pf_open::parts::Meta) -> &'static str {
     match meta {
-        pf_open::Meta::None => "none",
-        pf_open::Meta::Mkv(mkv) if !mkv.chapters.is_empty() => "mkv+chapters",
-        pf_open::Meta::Mkv(mkv) if !mkv.pictures.is_empty() => "mkv+pics",
-        pf_open::Meta::Mkv(_) => "mkv",
-        pf_open::Meta::Moov(_) => "moov",
-        pf_open::Meta::Ogg(_) => "ogg",
-        pf_open::Meta::Bare { .. } => "bare",
+        pf_open::parts::Meta::None => "none",
+        pf_open::parts::Meta::Mkv(mkv) if !mkv.chapters.is_empty() => "mkv+chapters",
+        pf_open::parts::Meta::Mkv(mkv) if !mkv.pictures.is_empty() => "mkv+pics",
+        pf_open::parts::Meta::Mkv(_) => "mkv",
+        pf_open::parts::Meta::Moov(_) => "moov",
+        pf_open::parts::Meta::Ogg(_) => "ogg",
+        pf_open::parts::Meta::Bare { .. } => "bare",
     }
 }
 

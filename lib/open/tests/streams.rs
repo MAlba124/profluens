@@ -5,7 +5,8 @@ mod common;
 use common::*;
 use pf_bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
 
-use pf_open::{Caps, Index, Kind, Meta, OpenError, TrackKind, Want};
+use pf_open::parts::{Index, Meta};
+use pf_open::{Caps, Kind, OpenError, TrackKind, Want};
 
 /// A fixture, the family, width and rate of each track, and the milliseconds it lasts.
 type Expect = (&'static str, &'static [(&'static str, u32, u32)], u64);
@@ -34,7 +35,7 @@ fn a_hand_built_transport_stream_opens_its_program() {
     assert_eq!(log.len(), 2, "the window and the tail, {log:?}");
     assert_eq!(log[1].at + log[1].len as u64, b.len() as u64, "the tail to the end");
     assert_eq!(log[1].at, (b.len() as u64 - (256 << 10)).max(256 << 10));
-    assert!(matches!(o.index, Index::None) && o.meta == Meta::None);
+    assert!(matches!(o.index().parts(), Index::None) && !o.has_meta());
     assert_eq!(o.head.len(), 256 << 10);
     // a window short of the map grows to it, never past what it needs
     let (small, log) = open_with(&b, Want::ALL, Caps { window: 1000, ..Caps::default() });
@@ -185,7 +186,7 @@ fn elementary_audio_opens_through_baresrcs_head() {
     let t = &o.tracks[0];
     assert_eq!((t.id, t.family, t.rate, t.channels, t.bitrate), (1, "ac3", 48_000, 6, 448_000));
     assert_eq!(o.duration_ns, 9_600 * MS);
-    assert!(matches!(o.index, Index::Bare(_)));
+    assert!(matches!(o.index().parts(), Index::Bare(_)));
     let eac3: Vec<u8> = (0..100).flat_map(|_| eac3_frame(768, 0, 0)).collect();
     let o = open(&eac3);
     assert_eq!((o.kind, o.tracks[0].family, o.duration_ns), (Kind::Eac3, "eac3", 3_200 * MS));
@@ -204,7 +205,7 @@ fn wav_opens_as_one_pcm_track() {
     // the LIST INFO behind the data past the window in one more read
     let at = b.len() as u64 - 16;
     assert_eq!(log[1..], [profluens_core::fetch::Need { at, len: 16 }], "{log:?}");
-    let Meta::Bare { info, .. } = &o.meta else { panic!("{:?}", o.meta) };
+    let Meta::Bare { info, .. } = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert_eq!(o.bytes(*info), b"tail");
     let (_, log) = open_with(&b, Want::TRACKS, Caps::default());
     assert_eq!(log.len(), 1, "no meta wanted");
@@ -213,7 +214,7 @@ fn wav_opens_as_one_pcm_track() {
     assert_eq!((t.family, t.rate, t.channels, t.depth), ("audio/raw", 44_100, 6, 24));
     assert_eq!((t.layout, t.bitrate, o.duration_ns), (0x60F, 44_100 * 6 * 24, 2_000 * MS));
     assert!(o.codec_head(t).is_empty() && o.head.is_empty());
-    let Index::Bare(h) = &o.index else { panic!("{:?}", o.index) };
+    let Index::Bare(h) = o.index().parts() else { panic!("{:?}", o.index()) };
     assert_eq!(h.end - h.first, 44_100 * 2 * 18);
     let f = wav_file(48_000, 2, 32, true, 4800, None, 0);
     let o = open(&f);

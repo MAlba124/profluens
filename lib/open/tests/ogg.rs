@@ -3,7 +3,8 @@
 mod common;
 
 use common::*;
-use pf_open::{Caps, Kind, Meta, OpenError, SkipWhy, Skipped, TrackKind, Want};
+use pf_open::parts::Meta;
+use pf_open::{Caps, Kind, OpenError, SkipWhy, Skipped, TrackKind, Want};
 use profluens_core::fetch::Need;
 
 /// What the tunnel opener reads today, 64 KiB of head and the last 64 KiB.
@@ -42,7 +43,8 @@ fn opens_the_tracks_from_the_head_and_the_duration_from_the_tail() {
     assert_eq!(t.duration_ns, o.duration_ns);
     assert!(t.bitrate > 0);
     assert!(f.starts_with(&o.head));
-    let Meta::Ogg(c) = o.meta else { panic!("{:?}", o.meta) };
+    assert!(o.has_meta(), "the comment is held");
+    let &Meta::Ogg(c) = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert!(o.bytes(c).ends_with(b"LANGUAGE=nor"));
 }
 
@@ -101,7 +103,7 @@ fn a_comment_past_the_window_grows_the_head() {
     let window = Caps::default().window;
     let (o, log) = open_with(&f, Want::ALL, Caps::default());
     let o = o.unwrap();
-    let Meta::Ogg(c) = o.meta else { panic!("{:?}", o.meta) };
+    let &Meta::Ogg(c) = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert_eq!(o.bytes(c).len(), tags.len() - 8, "the body behind OpusTags");
     assert_eq!(o.title(&o.tracks[0]), "Big");
     let grown: Vec<_> = log.iter().map(|n| (n.at, n.len)).collect();
@@ -112,14 +114,14 @@ fn a_comment_past_the_window_grows_the_head() {
     let (o, log) = open_with(&f, Want { index: true, ..Want::TRACKS }, Caps::default());
     let o = o.unwrap();
     assert_eq!(log.len(), 2, "the window and the tail, {log:?}");
-    assert_eq!((&o.meta, o.title(&o.tracks[0])), (&Meta::None, ""));
+    assert_eq!((o.meta().parts(), o.title(&o.tracks[0])), (&Meta::None, ""));
 
     // Under Want::PLAYBACK, Ogg comment growth uses max_tags alone, not max_picture.
     let playback_caps =
         Caps { window: 4096, max_tags: 4096, max_picture: 2 << 20, ..Caps::default() };
     let (opened_pb, _) = open_with(&f, Want::PLAYBACK, playback_caps);
     let opened_pb = opened_pb.unwrap();
-    assert_eq!(opened_pb.meta, Meta::None);
+    assert!(!opened_pb.has_meta());
     assert!(
         opened_pb.head.len() <= playback_caps.window + playback_caps.max_tags as usize,
         "playback must not use max_picture budget, head len {}",
@@ -129,8 +131,8 @@ fn a_comment_past_the_window_grows_the_head() {
     let small_ogg = opus_file_tagged(9, 100, 0, 0, &small_tags);
     let (opened_small, _) = open_with(&small_ogg, Want::PLAYBACK, Caps::default());
     let opened_small = opened_small.unwrap();
-    assert_eq!(opened_small.meta, Meta::None);
-    assert!(matches!(opened_small.chapters, pf_open::Chapters::Ogg(_)));
+    assert!(!opened_small.has_meta());
+    assert!(matches!(opened_small.chapters().parts(), pf_open::parts::Chapters::Ogg(_)));
 }
 
 /// A Vorbis stream's head is its three header packets Xiph laced, the Matroska CodecPrivate.
@@ -245,7 +247,7 @@ fn large_theora_comment_keeps_all_three_headers_under_tracks_and_playback() {
     for want in [Want::TRACKS, Want::PLAYBACK] {
         let (opened, _) = open_with(&file, want, Caps::default());
         let opened = opened.unwrap();
-        assert_eq!(opened.meta, Meta::None, "{want:?}");
+        assert!(!opened.has_meta(), "{want:?}");
         assert_eq!(
             opened.codec_head(&opened.tracks[0]),
             expected_head.as_slice(),

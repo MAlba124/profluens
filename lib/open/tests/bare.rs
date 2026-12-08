@@ -4,8 +4,9 @@ mod common;
 
 use common::*;
 use pf_bare::BareKind;
+use pf_open::parts::{Index, Meta};
 use pf_open::probe::head::Mp4HeadAt;
-use pf_open::{Caps, Index, Kind, Meta, OpenError, Opened, TrackKind, Want};
+use pf_open::{Caps, Kind, OpenError, Opened, TrackKind, Want};
 use profluens_core::fetch::{Need, Window};
 
 fn bare(name: &str) -> Vec<u8> {
@@ -52,14 +53,14 @@ fn flac_is_one_track_with_its_blocks() {
     );
     assert!(t.bitrate > 50_000 && t.bitrate < 400_000, "{}", t.bitrate);
     assert_eq!(o.duration_ns, 2_000 * MS);
-    let Index::Bare(h) = &o.index else { panic!("{:?}", o.index) };
+    let Index::Bare(h) = o.index().parts() else { panic!("{:?}", o.index()) };
     assert_eq!(o.codec_head(t), h.head);
     assert_eq!(
         o.codec_head(t),
         mkv_head(&bare("flac.mka")),
         "fLaC and STREAMINFO as Matroska holds them"
     );
-    let Meta::Bare { raw, flac: true, .. } = &o.meta else { panic!("{:?}", o.meta) };
+    let Meta::Bare { raw, flac: true, .. } = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert_eq!((raw.comments.len(), raw.pictures.len()), (1, 1));
     assert!(o.head.is_empty(), "baresrc reads from the BareHead");
 }
@@ -72,7 +73,7 @@ fn mp3_is_one_track_with_its_id3_tag() {
     assert_eq!((t.family, t.channels, t.rate, t.bitrate, t.depth), ("mp3", 2, 44_100, 128_000, 16));
     assert!(o.codec_head(t).is_empty(), "no head for MPEG audio");
     assert!((o.duration_ns as i64 - 78 * 26_122_448).abs() < MS as i64, "{}", o.duration_ns);
-    let Meta::Bare { raw, flac: false, .. } = &o.meta else { panic!("{:?}", o.meta) };
+    let Meta::Bare { raw, flac: false, .. } = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert!(!raw.id3v2().is_empty());
 }
 
@@ -101,7 +102,7 @@ fn m4a_opens_its_audio_track_and_moov() {
     assert!(t.bitrate > 50_000, "{}", t.bitrate);
     assert!((o.duration_ns as i64 - 2_005 * MS as i64).abs() < 2 * MS as i64, "{}", o.duration_ns);
     assert!(o.head.starts_with(&b[..8]));
-    let Meta::Moov(r) = &o.meta else { panic!("{:?}", o.meta) };
+    let Meta::Moov(r) = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert_eq!(&o.head[r.start + 4..r.start + 8], b"moov");
     // the tunnel read a window then the head machine over it
     let mut today = Vec::new();
@@ -162,7 +163,7 @@ fn flac_chapter_comment() -> Vec<u8> {
 /// while still reading a following VORBIS_COMMENT block for chapters.
 #[test]
 fn flac_playback_skips_picture_block_without_reading_it() {
-    use pf_open::Chapters;
+    use pf_open::parts::Chapters;
 
     let (streaminfo, audio_frames) = flac_parts();
     let comment = flac_chapter_comment();
@@ -179,9 +180,9 @@ fn flac_playback_skips_picture_block_without_reading_it() {
     let caps = Caps::default();
     let (opened_pb, log_pb) = open_with(&flac, Want::PLAYBACK, caps);
     let opened_pb = opened_pb.unwrap();
-    assert_eq!(opened_pb.meta, Meta::None);
-    let Chapters::Flac(blocks) = &opened_pb.chapters else {
-        panic!("expected Chapters::Flac, got {:?}", opened_pb.chapters);
+    assert!(!opened_pb.has_meta());
+    let Chapters::Flac(blocks) = opened_pb.chapters().parts() else {
+        panic!("expected Chapters::Flac, got {:?}", opened_pb.chapters());
     };
     assert_eq!(blocks, std::slice::from_ref(&comment));
     let unread_pic = (caps.window as u64).max(pic_start)..pic_end;
@@ -201,8 +202,8 @@ fn flac_playback_skips_picture_block_without_reading_it() {
 
     let (opened_all, _) = open_with(&flac, Want::ALL, caps);
     let opened_all = opened_all.unwrap();
-    let Meta::Bare { raw, flac: true, .. } = &opened_all.meta else {
-        panic!("expected Meta::Bare, got {:?}", opened_all.meta);
+    let Meta::Bare { raw, flac: true, .. } = opened_all.meta().parts() else {
+        panic!("expected Meta::Bare, got {:?}", opened_all.meta());
     };
     assert!(flac.starts_with(&raw.head), "RawTags.head must stay a file prefix");
     assert_eq!((raw.comments.len(), raw.pictures.len()), (1, 1));
@@ -225,8 +226,8 @@ fn flac_boundary_frame_and_prefix_contract() {
     padded.extend_from_slice(&audio_frames);
     let (opened_pad_all, _) = open_with(&padded, Want::ALL, caps);
     let opened_pad_all = opened_pad_all.unwrap();
-    let Meta::Bare { raw: pad_raw, flac: true, .. } = &opened_pad_all.meta else {
-        panic!("expected Meta::Bare, got {:?}", opened_pad_all.meta);
+    let Meta::Bare { raw: pad_raw, flac: true, .. } = opened_pad_all.meta().parts() else {
+        panic!("expected Meta::Bare, got {:?}", opened_pad_all.meta());
     };
     assert!(padded.starts_with(&pad_raw.head), "padded RawTags.head must be a file prefix");
     assert_eq!(pad_raw.comments.len(), 1);
@@ -251,7 +252,7 @@ fn flac_boundary_frame_and_prefix_contract() {
         let (opened_straddle, _) = open_with(&straddle, want, caps);
         let opened_straddle = opened_straddle
             .unwrap_or_else(|err| panic!("{want:?} failed on boundary frame: {err:?}"));
-        let Index::Bare(head) = &opened_straddle.index else {
+        let Index::Bare(head) = opened_straddle.index().parts() else {
             panic!("expected Index::Bare");
         };
         assert_eq!(head.first, (caps.window - 1) as u64, "{want:?}");
@@ -264,6 +265,6 @@ fn flac_boundary_frame_and_prefix_contract() {
 fn the_meta_unwanted_is_none() {
     let (o, _) = open_with(&bare("tone.flac"), Want::TRACKS, Caps::default());
     let o = o.unwrap();
-    assert_eq!(o.meta, Meta::None);
-    assert!(matches!(o.index, Index::Bare(_)), "baresrc needs the head");
+    assert!(!o.has_meta());
+    assert!(matches!(o.index().parts(), Index::Bare(_)), "baresrc needs the head");
 }

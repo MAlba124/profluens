@@ -100,7 +100,9 @@ fn a_fragmented_movie_without_mehd_lasts_its_fragments() {
         let video = o.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
         assert_eq!(video.frame_ns, 40 * MS, "{name}");
         assert!(o.tracks.iter().all(|t| t.duration_ns.abs_diff(6 * SECOND) < 40 * MS), "{name}");
-        let pf_open::Index::Mp4(tables) = &o.index else { panic!("{name} {:?}", o.index) };
+        let pf_open::parts::Index::Mp4(tables) = o.index().parts() else {
+            panic!("{name} {:?}", o.index())
+        };
         let index = tables.seek_index(&|_| false);
         let last = index.entries.last().map(|e| e.time_ns);
         assert_eq!((index.entries.len(), last), (6, Some(5 * SECOND)), "{name}");

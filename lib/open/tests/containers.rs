@@ -4,8 +4,9 @@ mod common;
 
 use common::*;
 use pf_avi::Idx1At;
+use pf_open::parts::{Index, Meta};
 use pf_open::probe::head::{AviHeadAt, Mp4HeadAt};
-use pf_open::{Brand, Caps, Index, Kind, Meta, TrackKind, Want};
+use pf_open::{Brand, Caps, Kind, TrackKind, Want};
 use profluens_core::fetch::{Need, Window};
 
 /// The MP4 opener today, 256 KiB then the head machine over it.
@@ -39,14 +40,14 @@ fn a_faststart_mp4_head_is_the_window_cut_at_the_mdat() {
     assert!(a.bitrate > 0 && v.bitrate > 0);
     assert!(a.delay_ns > 0, "the edit's priming");
     assert_eq!((o.language(a), o.duration_ns), ("und", 1_000 * MS));
-    assert!(matches!(o.meta, Meta::Moov(_)));
-    let Index::Mp4(tables) = &o.index else { panic!("{:?}", o.index) };
+    assert!(matches!(o.meta().parts(), Meta::Moov(_)));
+    let Index::Mp4(tables) = o.index().parts() else { panic!("{:?}", o.index()) };
     assert_eq!(tables.tracks().len(), 2);
     assert!(tables.sample_count() > 0 && tables.bytes() > tables.index_bytes());
     // tracks only, no sample folded
     let (tracks, _) = open_with(&b, Want::TRACKS, Caps::default());
     let tracks = tracks.unwrap();
-    assert!(matches!(tracks.index, Index::None), "{:?}", tracks.index);
+    assert!(matches!(tracks.index().parts(), Index::None), "{:?}", tracks.index());
     assert_eq!((tracks.tracks, tracks.arena), (o.tracks.clone(), o.arena.clone()));
     // a window short of the moov reads the rest past it
     let (small, log) = open_with(&b, Want::ALL, Caps { window: 100, ..Caps::default() });
@@ -105,7 +106,7 @@ fn an_avi_reads_its_idx1_once() {
     assert_eq!((a.id, a.stream, a.family, a.channels, a.rate), (2, 1, "ac3", 1, 44_100));
     assert_eq!(a.bitrate, 96_000);
     assert!((o.duration_ns as i64 - 3_030 * MS as i64).abs() < 50 * MS as i64, "{}", o.duration_ns);
-    let Index::Avi(ix) = &o.index else { panic!("{:?}", o.index) };
+    let Index::Avi(ix) = o.index().parts() else { panic!("{:?}", o.index()) };
     assert!(ix.whole);
     // the idx1 as the demuxer's machine reads it
     let movi = pf_avi::probe_header(&o.head).unwrap().1.unwrap();

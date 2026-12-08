@@ -3,7 +3,8 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use pf_open::{Caps, Chapters, Kind, Meta, OpenAt, Opened, Want};
+use pf_open::parts::{Chapters, Meta};
+use pf_open::{Caps, Kind, OpenAt, Opened, Want};
 use profluens_core::fetch::{Need, drive_slice_log};
 
 /// The first read, picked by the knob's low bits.
@@ -48,7 +49,7 @@ fn check(o: &Opened, file: &[u8], want: Want) {
         assert!(t.par.0 > 0 && t.par.1 > 0, "{t:?}");
         let _ = (o.language(t), o.title(t), o.codec_head(t));
     }
-    match &o.meta {
+    match o.meta().parts() {
         Meta::None => {}
         Meta::Moov(r) => assert!(r.end <= o.head.len() && o.kind == Kind::Mp4),
         Meta::Ogg(s) => assert!(s.range().end <= o.arena.len() && o.kind == Kind::Ogg),
@@ -57,13 +58,16 @@ fn check(o: &Opened, file: &[u8], want: Want) {
             assert!(raw.comments.iter().chain(&raw.pictures).all(|r| r.end <= raw.head.len()));
         }
     }
-    match &o.chapters {
+    match o.chapters().parts() {
         Chapters::None => {}
         Chapters::Moov(range) => assert!(range.end <= o.head.len() && o.kind == Kind::Mp4),
         Chapters::Ogg(span) => assert!(span.range().end <= o.arena.len() && o.kind == Kind::Ogg),
         Chapters::Mkv { .. } => assert_eq!(o.kind, Kind::Mkv),
         Chapters::Flac(_) => assert_eq!(o.kind, Kind::Flac),
     }
-    assert!(want.meta || o.meta == Meta::None, "meta read unwanted");
-    assert!((want.chapters && !want.meta) || o.chapters == Chapters::None, "chapters unwanted");
+    assert!(want.meta || !o.has_meta(), "meta read unwanted");
+    assert!(
+        (want.chapters && !want.meta) || *o.chapters().parts() == Chapters::None,
+        "chapters unwanted"
+    );
 }

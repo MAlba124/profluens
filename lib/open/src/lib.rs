@@ -8,6 +8,8 @@ mod layout;
 mod mkv;
 mod mp4;
 mod ogg;
+#[doc(hidden)]
+pub mod parts;
 #[cfg(feature = "pipeline")]
 pub mod pipeline;
 mod plus;
@@ -38,7 +40,7 @@ pub struct Want {
     /// Chapters alone when [`Want::meta`] is false. Matroska reads Chapters (and Tags when
     /// Chapters exist, for UID-targeted chapter titles) without Attachments, MP4 reads any
     /// QuickTime chapter track and retains the `moov` span, and Ogg/FLAC keep Vorbis comments
-    /// for `pf_tags::chapters`. Ordinary tags and cover art stay out of [`Opened::meta`].
+    /// for `pf_tags::chapters`. Ordinary tags and cover art stay out of the open's [`Meta`].
     pub chapters: bool,
     /// The first key unit of each video track, for [`TrackDesc::hdr10plus`]. Tracks that
     /// explicitly declare non-PQ transfer or non-BT.2020 primaries are skipped without reading
@@ -283,73 +285,48 @@ pub struct Skipped {
     pub why: SkipWhy,
 }
 
-/// What each run's demuxer takes instead of reading it again.
-#[derive(Clone, Default)]
-pub enum Index {
-    #[default]
-    None,
-    /// The head parsed, its tracks and where the rest lies, with every track's CuePoints, empty
-    /// when not read or absent. The demuxer of each run parses none of it again.
-    Mkv(Arc<pf_mkv::Parsed>),
-    Avi(Arc<pf_avi::AviIndex>),
-    Bare(Arc<pf_bare::BareHead>),
-    /// The MP4 tracks and sample tables, the demuxer of each run reads these.
-    Mp4(Arc<pf_mp4::Tables>),
-}
+/// What each run's demuxer takes instead of reading it again, the parsed Matroska head with its
+/// Cues, the AVI index, a bare file's head or the MP4 sample tables. `pipeline::demuxer` reads it.
+#[derive(Clone, Debug, Default)]
+pub struct Index(pub(crate) parts::Index);
 
-impl fmt::Debug for Index {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Index::None => f.write_str("None"),
-            Index::Mkv(p) => f
-                .debug_struct("Mkv")
-                .field("first_cluster", &p.first_cluster)
-                .field("cues", &p.cues.len())
-                .field("at", &p.cued_at)
-                .finish(),
-            Index::Avi(i) => f.debug_struct("Avi").field("whole", &i.whole).finish(),
-            Index::Bare(h) => f.debug_tuple("Bare").field(h).finish(),
-            Index::Mp4(t) => f.debug_tuple("Mp4").field(t).finish(),
-        }
+impl Index {
+    /// Outside semver, for pf-tags and the tests.
+    #[doc(hidden)]
+    pub fn parts(&self) -> &parts::Index {
+        &self.0
     }
 }
 
-/// The tag bytes an open read, for `pf_tags::of`.
+/// The tag bytes an open read, for `pf_tags::item`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Meta {
-    #[default]
-    None,
-    Mkv(pf_mkv::walk::Meta),
-    /// A FLAC file's blocks, an MPEG audio or ADTS file's ID3 and APE tags or a WAV file's INFO.
-    Bare {
-        raw: pf_bare::RawTags,
-        flac: bool,
-        /// A WAV file's `LIST INFO` chunk behind its form, from before or behind the data, in
-        /// [`Opened::arena`].
-        info: Span,
-    },
-    /// The `moov` box in [`Opened::head`].
-    Moov(Range<usize>),
-    /// The Vorbis comment body of the first stream that has one, in [`Opened::arena`].
-    Ogg(Span),
+pub struct Meta(pub(crate) parts::Meta);
+
+impl Meta {
+    /// Outside semver, for pf-tags and the tests.
+    #[doc(hidden)]
+    pub fn parts(&self) -> &parts::Meta {
+        &self.0
+    }
+
+    /// Outside semver, for pf-tags.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> parts::Meta {
+        self.0
+    }
 }
 
 /// Chapter-only bytes read when [`Want::chapters`] is set without [`Want::meta`], for
-/// `pf_tags::chapters`.
+/// `pf_tags::item::chapters`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Chapters {
-    #[default]
-    None,
-    Mkv {
-        chapters: Vec<u8>,
-        tags: Vec<u8>,
-    },
-    /// The `moov` box in [`Opened::head`].
-    Moov(Range<usize>),
-    /// The Vorbis comment body of the first Ogg stream that has one, in [`Opened::arena`].
-    Ogg(Span),
-    /// Vorbis comment blocks of a FLAC file, picture blocks dropped.
-    Flac(Vec<Vec<u8>>),
+pub struct Chapters(pub(crate) parts::Chapters);
+
+impl Chapters {
+    /// Outside semver, for pf-tags and the tests.
+    #[doc(hidden)]
+    pub fn parts(&self) -> &parts::Chapters {
+        &self.0
+    }
 }
 
 /// A file opened, its tracks and what every run over it shares.
@@ -359,19 +336,19 @@ pub struct Opened {
     pub len: u64,
     pub duration_ns: u64,
     /// The bytes the demuxer starts from, empty for a bare file. A Matroska demuxer starts from
-    /// the head parsed in [`Index::Mkv`], the head ending before any Attachments behind Tracks.
-    /// An MP4 demuxer starts from the tables in [`Index::Mp4`], see [`Opened::shed_head`].
+    /// the head parsed in the [`Index`], the head ending before any Attachments behind Tracks.
+    /// An MP4 demuxer starts from the tables in the [`Index`], see [`Opened::shed_head`].
     pub head: Arc<[u8]>,
     pub tracks: Vec<TrackDesc>,
     /// The codec heads, languages and titles the spans of the tracks name.
     pub arena: Vec<u8>,
-    pub index: Index,
-    pub meta: Meta,
+    pub(crate) index: Index,
+    pub(crate) meta: Meta,
     /// Chapter-only bytes when [`Want::chapters`] was set without [`Want::meta`].
-    pub chapters: Chapters,
+    pub(crate) chapters: Chapters,
     /// An MP4's QuickTime chapter track with its samples read, when [`Want::meta`] or
     /// [`Want::chapters`] asks for it, else empty.
-    pub chapter_track: pf_mp4::chapters::ChapterTrack,
+    pub(crate) chapter_track: pf_mp4::chapters::ChapterTrack,
     pub skipped: Vec<Skipped>,
 }
 
@@ -382,11 +359,11 @@ impl Opened {
     }
 
     /// Lets go of the head bytes no run reads again and says how many. Those are an MP4's
-    /// behind its `ftyp` once [`Index::Mp4`] holds its tables, every run starts from the
+    /// behind its `ftyp` once the [`Index`] holds its tables, every run starts from the
     /// tables. The tags and chapters are read from the `moov`, so call it after them. The
     /// meta and chapter spans that name the `moov` go with it.
     pub fn shed_head(&mut self) -> usize {
-        if self.kind != Kind::Mp4 || !matches!(self.index, Index::Mp4(_)) {
+        if self.kind != Kind::Mp4 || !matches!(self.index.0, parts::Index::Mp4(_)) {
             return 0;
         }
         let keep = mp4::ftyp_len(&self.head);
@@ -394,13 +371,50 @@ impl Opened {
         if shed > 0 {
             self.head = Arc::from(&self.head[..keep]);
         }
-        if matches!(self.meta, Meta::Moov(_)) {
-            self.meta = Meta::None;
+        if matches!(self.meta.0, parts::Meta::Moov(_)) {
+            self.meta = Meta::default();
         }
-        if matches!(self.chapters, Chapters::Moov(_)) {
-            self.chapters = Chapters::None;
+        if matches!(self.chapters.0, parts::Chapters::Moov(_)) {
+            self.chapters = Chapters::default();
         }
         shed
+    }
+
+    /// Whether the open holds tag bytes for `pf_tags::item` to read. False when [`Want::meta`]
+    /// was not asked, for AVI, FLV, TS and PS files, whose tags the open does not read, and where
+    /// it found none to hold.
+    pub fn has_meta(&self) -> bool {
+        !matches!(self.meta.0, parts::Meta::None)
+    }
+
+    /// Outside semver, for pf-tags and the tests.
+    #[doc(hidden)]
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// Outside semver, for pf-tags and the tests.
+    #[doc(hidden)]
+    pub fn meta(&self) -> &Meta {
+        &self.meta
+    }
+
+    /// The meta moved out, none left behind. Outside semver, for pf-tags.
+    #[doc(hidden)]
+    pub fn take_meta(&mut self) -> Meta {
+        std::mem::take(&mut self.meta)
+    }
+
+    /// Outside semver, for pf-tags and the tests.
+    #[doc(hidden)]
+    pub fn chapters(&self) -> &Chapters {
+        &self.chapters
+    }
+
+    /// Outside semver, for pf-tags.
+    #[doc(hidden)]
+    pub fn chapter_track(&self) -> &pf_mp4::chapters::ChapterTrack {
+        &self.chapter_track
     }
 
     pub fn bytes(&self, s: Span) -> &[u8] {
@@ -432,7 +446,7 @@ impl Opened {
     /// before it, the first Cluster before any. Cues of every track when `track` has none. None
     /// for other containers.
     pub fn cue_before(&self, track: u64, t_ns: u64) -> Option<u64> {
-        let Index::Mkv(p) = &self.index else { return None };
+        let parts::Index::Mkv(p) = &self.index.0 else { return None };
         // a track's latest cue at or before the time, the lowest Cluster of those at one time
         let last = |v: pf_mkv::TrackView<'_>| {
             let time = v.times()[v.floor(t_ns)?];
@@ -927,9 +941,9 @@ mod tests {
             head: Arc::from(&[][..]),
             tracks: Vec::new(),
             arena: d.arena,
-            index: Index::None,
-            meta: Meta::None,
-            chapters: Chapters::None,
+            index: Index::default(),
+            meta: Meta::default(),
+            chapters: Chapters::default(),
             chapter_track: Default::default(),
             skipped: Vec::new(),
         };

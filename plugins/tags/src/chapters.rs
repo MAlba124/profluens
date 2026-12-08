@@ -462,12 +462,12 @@ pub fn vorbis_chapters<'b>(
 /// wanted. Call it before [`crate::item::taken`], which moves the meta out. ID3v2 `CHAP`
 /// frames are not read.
 pub fn chapters(opened: &pf_open::Opened) -> ItemChapters {
-    use pf_open::{Chapters, Meta};
-    match &opened.meta {
+    use pf_open::parts::{Chapters, Meta};
+    match opened.meta().parts() {
         Meta::Mkv(mkv_meta) => mkv_chapters(&mkv_meta.chapters, &mkv_meta.tags, opened.duration_ns),
         Meta::Moov(range) => {
             opened.head.get(range.clone()).map_or_else(ItemChapters::default, |moov| {
-                moov_chapters(moov, &opened.chapter_track, opened.duration_ns)
+                moov_chapters(moov, opened.chapter_track(), opened.duration_ns)
             })
         }
         Meta::Ogg(span) => vorbis_chapters(Some(opened.bytes(*span)), [], opened.duration_ns),
@@ -477,12 +477,12 @@ pub fn chapters(opened: &pf_open::Opened) -> ItemChapters {
             opened.duration_ns,
         ),
         Meta::Bare { flac: false, .. } => ItemChapters::default(),
-        Meta::None => match &opened.chapters {
+        Meta::None => match opened.chapters().parts() {
             Chapters::None => ItemChapters::default(),
             Chapters::Mkv { chapters, tags } => mkv_chapters(chapters, tags, opened.duration_ns),
             Chapters::Moov(range) => {
                 opened.head.get(range.clone()).map_or_else(ItemChapters::default, |moov| {
-                    moov_chapters(moov, &opened.chapter_track, opened.duration_ns)
+                    moov_chapters(moov, opened.chapter_track(), opened.duration_ns)
                 })
             }
             Chapters::Ogg(span) => {

@@ -244,7 +244,7 @@ fn a_matroska_segment_title_is_the_title_no_tag_states() {
 fn ogg_comments() {
     let t = tags("lib/open/tests/fixtures/tone.opus");
     let o = opened("lib/open/tests/fixtures/tone.opus", Want::ALL);
-    assert!(matches!(o.meta, pf_open::Meta::Ogg(_)), "{:?}", o.meta);
+    assert!(matches!(o.meta().parts(), pf_open::parts::Meta::Ogg(_)), "{:?}", o.meta());
     assert_eq!(t.get("ENCODER"), Some("Lavc62.28.102 libopus"));
 }
 
@@ -332,7 +332,7 @@ fn want_playback_exposes_chapters_without_tags_or_cover_art() {
         }
         let all = opened(rel, Want::ALL);
         let mut playback = opened(rel, Want::PLAYBACK);
-        assert_eq!(playback.meta, pf_open::Meta::None, "{rel}");
+        assert!(!playback.has_meta(), "{rel}");
         assert_eq!(pf_tags::of(&playback), ItemTags::default(), "{rel} of() must stay empty");
         assert_eq!(chapters(&playback), chapters(&all), "{rel} chapters must match Want::ALL");
         let (taken_tags, taken_chaps) = taken_with_chapters(&mut playback);

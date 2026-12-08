@@ -20,7 +20,8 @@ use profluens_core::memory::EXACT_MAX;
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::FileSrc;
 
-use crate::{Index, Kind, Opened, TrackDesc, TrackKind};
+use crate::parts::Index;
+use crate::{Kind, Opened, TrackDesc, TrackKind};
 
 /// The bytes a demuxer's buffers may hold at once. An intra coded 4K frame of 10 MB stalls the
 /// default 8 MB. A Matroska or MP4 sample past the pool's sized budget goes out in a buffer of
@@ -100,7 +101,7 @@ pub fn demuxer_with(
     held: bool,
     exact_max: usize,
 ) -> Result<ElementId, BuildError> {
-    let (demux, input) = match (opened.kind, &opened.index) {
+    let (demux, input) = match (opened.kind, &opened.index.0) {
         (kind, Index::Bare(head)) if kind.is_elementary() => {
             return Ok(pipeline.add(BareSrc::new(file, (**head).clone(), opened.len).for_decoder()));
         }

@@ -356,7 +356,7 @@ fn mkv_titled(meta: pf_mkv::walk::Meta, title: Option<&str>) -> ItemTags {
 
 /// The Info Title of a Matroska file's head.
 fn segment_title(o: &pf_open::Opened) -> Option<&str> {
-    let pf_open::Index::Mkv(p) = &o.index else { return None };
+    let pf_open::parts::Index::Mkv(p) = o.index().parts() else { return None };
     let at = usize::try_from(p.index?.info?).ok()?;
     crate::mkv::info_title(o.head.get(at..)?)
 }
@@ -372,16 +372,16 @@ pub fn riff_info(body: &[u8]) -> ItemTags {
 /// Matroska file's pictures are copied, [`taken`] moves them, its Info Title is the TITLE no tag
 /// states.
 pub fn of(o: &pf_open::Opened) -> ItemTags {
-    match &o.meta {
-        pf_open::Meta::Mkv(m) => mkv_titled(m.clone(), segment_title(o)),
+    match o.meta().parts() {
+        pf_open::parts::Meta::Mkv(m) => mkv_titled(m.clone(), segment_title(o)),
         meta => read(o, meta),
     }
 }
 
 /// [`of`] with the tag bytes moved out of the open.
 pub fn taken(o: &mut pf_open::Opened) -> ItemTags {
-    match std::mem::take(&mut o.meta) {
-        pf_open::Meta::Mkv(m) => mkv_titled(m, segment_title(o)),
+    match o.take_meta().into_parts() {
+        pf_open::parts::Meta::Mkv(m) => mkv_titled(m, segment_title(o)),
         meta => read(o, &meta),
     }
 }
@@ -392,8 +392,8 @@ pub fn taken_with_chapters(o: &mut pf_open::Opened) -> (ItemTags, ItemChapters) 
     (taken(o), c)
 }
 
-fn read(o: &pf_open::Opened, meta: &pf_open::Meta) -> ItemTags {
-    use pf_open::Meta;
+fn read(o: &pf_open::Opened, meta: &pf_open::parts::Meta) -> ItemTags {
+    use pf_open::parts::Meta;
     let scratch = Arena::default();
     match meta {
         Meta::None | Meta::Mkv(_) => ItemTags::default(),

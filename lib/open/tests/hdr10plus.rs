@@ -286,7 +286,9 @@ fn an_mp4_first_sync_sample_marks_the_track() {
     let only = Want { hdr10plus: true, ..Want::TRACKS };
     let (o, _) = open_with(&b, only, Caps::default());
     let o = o.unwrap();
-    assert!(video(&o).hdr10plus.present() && matches!(o.index, pf_open::Index::None));
+    assert!(
+        video(&o).hdr10plus.present() && matches!(o.index().parts(), pf_open::parts::Index::None)
+    );
     for key in [key_unit(None, 40), key_unit(Some(&RPU), 40)] {
         assert!(!video(&open(&mp4(&key, 0).0)).hdr10plus.present());
     }

@@ -3,8 +3,9 @@ use std::sync::Arc;
 use pf_mp4::frag::{self, Tail};
 use pf_mp4::{Limits, Reframer, Tables, Track, TrackKind as Mp4Kind};
 
+use crate::parts::Index;
 use crate::plus::{KEY_READ, Key};
-use crate::{Brand, Desc, Index, OpenError, TrackDesc, TrackKind, Want};
+use crate::{Brand, Desc, OpenError, TrackDesc, TrackKind, Want};
 
 /// RFC 7845 section 4.6 asks Opus for 80 ms of decoding ahead of a seek target, the Opus in
 /// ISOBMFF mapping states the same roll.

@@ -5,8 +5,9 @@ mod common;
 use common::*;
 use pf_mkv::CuesAt;
 use pf_mkv::walk::MetaAt;
+use pf_open::parts::{Index, Meta};
 use pf_open::probe::head::{MkvHeadAt, MkvHeadError};
-use pf_open::{Caps, Index, Kind, Meta, OpenError, Opened, TrackKind, Want};
+use pf_open::{Caps, Kind, OpenError, Opened, TrackKind, Want};
 use profluens_core::fetch::Need;
 
 /// What the tunnel opener reads today, the head a top level element head at a time, the Cues and
@@ -28,7 +29,7 @@ fn fhs_hls(bytes: &[u8]) -> Vec<Need> {
 }
 
 fn cues(o: &Opened) -> (u64, Vec<(u64, u64)>, Option<u64>) {
-    let Index::Mkv(p) = &o.index else { panic!("{:?}", o.index) };
+    let Index::Mkv(p) = o.index().parts() else { panic!("{:?}", o.index()) };
     let video = p.cues.iter().filter(|c| c.track == 1).map(|c| (c.time_ns, c.byte)).collect();
     (p.first_cluster, video, p.cued_at)
 }
@@ -71,7 +72,7 @@ fn a_file_the_window_holds_is_one_read() {
     assert_eq!((o.language(a), o.language(&o.tracks[2])), ("eng", "nor"));
     // the statistics tags behind the Cues name tracks 1 and 2 by their uids
     assert_eq!((v.bitrate, a.bitrate, o.tracks[2].bitrate), (2_500_000, 96_000, 0));
-    let Meta::Mkv(m) = &o.meta else { panic!("{:?}", o.meta) };
+    let Meta::Mkv(m) = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert!(m.error.is_none() && m.pictures.is_empty());
     assert_eq!(m.tags.len() as u64, f.bytes.len() as u64 - f.tags_at.unwrap());
     assert!(o.skipped.is_empty());
@@ -98,7 +99,7 @@ fn the_cues_and_tags_at_the_end_are_one_read() {
     assert_eq!(cues(&o).1.len(), 40);
     assert_eq!(cues(&o).2, Some(f.cues_at));
     assert_eq!(o.tracks[0].bitrate, 2_500_000);
-    let Meta::Mkv(m) = &o.meta else { panic!() };
+    let Meta::Mkv(m) = o.meta().parts() else { panic!() };
     assert!(!m.tags.is_empty());
     // without the meta the same, the Cues alone at the end
     let (_, log) = open_with(&f.bytes, Want { index: true, ..Want::TRACKS }, Caps::default());
@@ -106,7 +107,7 @@ fn the_cues_and_tags_at_the_end_are_one_read() {
     assert!(log.len() <= fhs_hls(&f.bytes).len());
     let (o, log) = open_with(&f.bytes, Want::TRACKS, Caps::default());
     assert_eq!(log.len(), 1, "the tracks alone are the window");
-    assert!(matches!(o.unwrap().index, Index::Mkv(p) if p.cued_at.is_none()));
+    assert!(matches!(o.unwrap().index().parts(), Index::Mkv(p) if p.cued_at.is_none()));
 }
 
 /// Cues past the tail cap are read by their own machine, its head then its body.
@@ -248,7 +249,7 @@ fn attachments_in_front_are_read_past_the_head() {
         let o = o.unwrap();
         assert_eq!(o.head.len(), cut, "the head ends at the Attachments, {cover}");
         assert_eq!(cues(&o).0, (cut + att.len()) as u64, "the Cluster behind them");
-        let Meta::Mkv(m) = &o.meta else { panic!("{:?}", o.meta) };
+        let Meta::Mkv(m) = o.meta().parts() else { panic!("{:?}", o.meta()) };
         assert!(m.error.is_none(), "{:?}", m.error);
         assert_eq!(m.pictures.len(), 1, "the cover, not the font");
         assert_eq!(m.pictures[0].data.len(), cover);
@@ -274,7 +275,7 @@ fn tags_behind_attachments_the_seek_head_leaves_out_are_read() {
     // the window holding the head walk, then the element heads read past a small one
     for caps in [Caps::default(), Caps { window: 4096, ..Caps::default() }] {
         let o = open_with(&file, Want::ALL, caps).0.unwrap();
-        let Meta::Mkv(m) = &o.meta else { panic!("{:?}", o.meta) };
+        let Meta::Mkv(m) = o.meta().parts() else { panic!("{:?}", o.meta()) };
         assert_eq!(m.pictures.len(), 1, "the cover, {caps:?}");
         assert!(!m.tags.is_empty(), "the Tags behind the Attachments, {caps:?}");
         assert_eq!(o.tracks[1].bitrate, 96_000, "{caps:?}");
@@ -316,7 +317,7 @@ fn a_tagged_release_reads_its_meta_with_its_head() {
     let b = own("tagged.mkv");
     let (o, log) = open_with(&b, Want::ALL, Caps::default());
     let o = o.unwrap();
-    let Meta::Mkv(m) = &o.meta else { panic!("{:?}", o.meta) };
+    let Meta::Mkv(m) = o.meta().parts() else { panic!("{:?}", o.meta()) };
     assert!(m.error.is_none());
     assert!(!m.tags.is_empty());
     assert_eq!(m.pictures.len(), 1, "the cover, not the font");
@@ -325,7 +326,7 @@ fn a_tagged_release_reads_its_meta_with_its_head() {
     let caps = Caps { window: 4096, ..Caps::default() };
     let (small, log) = open_with(&b, Want::ALL, caps);
     let small = small.unwrap();
-    assert_eq!(small.meta, o.meta);
+    assert_eq!(small.meta().parts(), o.meta().parts());
     assert_eq!(small.tracks, o.tracks);
     assert!(log.len() <= fhs_tunnel(&b).len(), "{log:?} against {:?}", fhs_tunnel(&b));
     let a = &o.tracks[0];
@@ -553,7 +554,7 @@ fn synth_mkv_extras(
 
 #[test]
 fn want_chapters_reads_mkv_chapters_and_chapter_tags_without_attachments() {
-    use pf_open::Chapters;
+    use pf_open::parts::Chapters;
 
     let overlaps = |log: &[Need], range: &std::ops::Range<u64>| {
         log.iter().any(|need| need.at < range.end && need.at + need.len as u64 > range.start)
@@ -571,9 +572,9 @@ fn want_chapters_reads_mkv_chapters_and_chapter_tags_without_attachments() {
         let (with_chap, _, att_range) = synth_mkv_extras(true, pad_len, seek_att, att_before_tags);
         let (opened_pb, log_pb) = open_with(&with_chap, Want::PLAYBACK, caps);
         let opened_pb = opened_pb.unwrap();
-        assert_eq!(opened_pb.meta, Meta::None, "playback must keep Meta::None");
-        let Chapters::Mkv { chapters, tags } = &opened_pb.chapters else {
-            panic!("expected Chapters::Mkv, got {:?}", opened_pb.chapters);
+        assert!(!opened_pb.has_meta(), "playback must keep Meta::None");
+        let Chapters::Mkv { chapters, tags } = opened_pb.chapters().parts() else {
+            panic!("expected Chapters::Mkv, got {:?}", opened_pb.chapters());
         };
         assert!(!chapters.is_empty(), "chapters must be populated");
         assert!(!tags.is_empty(), "tags must be populated for UID-targeted chapter titles");
@@ -586,8 +587,8 @@ fn want_chapters_reads_mkv_chapters_and_chapter_tags_without_attachments() {
             synth_mkv_extras(false, pad_len, seek_att, att_before_tags);
         let (opened_no_chap, log_no_chap) = open_with(&without_chap, Want::PLAYBACK, caps);
         let opened_no_chap = opened_no_chap.unwrap();
-        assert_eq!(opened_no_chap.meta, Meta::None);
-        assert_eq!(opened_no_chap.chapters, Chapters::None);
+        assert!(!opened_no_chap.has_meta());
+        assert_eq!(opened_no_chap.chapters().parts(), &Chapters::None);
         assert!(
             !overlaps(&log_no_chap, &tags_range),
             "no chapters => tags unread: {log_no_chap:?}"
@@ -600,9 +601,9 @@ fn want_chapters_reads_mkv_chapters_and_chapter_tags_without_attachments() {
         if seek_att {
             let (opened_all, log_all) = open_with(&with_chap, Want::ALL, caps);
             let opened_all = opened_all.unwrap();
-            assert_eq!(opened_all.chapters, Chapters::None);
-            let Meta::Mkv(meta_all) = &opened_all.meta else {
-                panic!("expected Meta::Mkv under Want::ALL, got {:?}", opened_all.meta);
+            assert_eq!(opened_all.chapters().parts(), &Chapters::None);
+            let Meta::Mkv(meta_all) = opened_all.meta().parts() else {
+                panic!("expected Meta::Mkv under Want::ALL, got {:?}", opened_all.meta());
             };
             assert!(!meta_all.chapters.is_empty() && !meta_all.tags.is_empty());
             assert_eq!(meta_all.pictures.len(), 1);
@@ -675,7 +676,7 @@ fn mkv_earlier_chapters_past_max_tail_still_coalesces_eof_attachments() {
     let tight_caps = Caps { max_tail: 8 << 10, ..Caps::default() };
     let (opened_tight, log_tight) = open_with(&split_tail, Want::ALL, tight_caps);
     let opened_tight = opened_tight.unwrap();
-    let Meta::Mkv(meta_tight) = &opened_tight.meta else { panic!() };
+    let Meta::Mkv(meta_tight) = opened_tight.meta().parts() else { panic!() };
     assert_eq!(meta_tight.pictures.len(), 1);
     let expected_tail = Need {
         at: seg_data + tags_pos,
@@ -696,7 +697,7 @@ fn mkv_earlier_chapters_past_max_tail_still_coalesces_eof_attachments() {
 #[test]
 fn mkv_playback_cues_prefetch_skips_unlisted_trailing_attachments() {
     use pf_mkv::ebml::id;
-    use pf_open::Chapters;
+    use pf_open::parts::Chapters;
 
     let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();
     let ebml = el(id::EBML, &el(id::DOC_TYPE, b"matroska"));
@@ -762,9 +763,9 @@ fn mkv_playback_cues_prefetch_skips_unlisted_trailing_attachments() {
 
     let (opened_pb, log_pb) = open_with(&bytes, Want::PLAYBACK, Caps::default());
     let opened_pb = opened_pb.unwrap();
-    assert_eq!(opened_pb.meta, Meta::None);
+    assert!(!opened_pb.has_meta());
     assert!(
-        matches!(opened_pb.chapters, Chapters::Mkv { ref chapters, ref tags } if !chapters.is_empty() && !tags.is_empty())
+        matches!(opened_pb.chapters().parts(), Chapters::Mkv { chapters, tags } if !chapters.is_empty() && !tags.is_empty())
     );
     assert_eq!(cues(&opened_pb).1.len(), 1);
     let touched = log_pb
@@ -791,7 +792,7 @@ fn an_mkv_open_keeps_attached_pictures_within_max_picture_total() {
     let caps =
         Caps { max_picture: size as u64, max_picture_total: 4 * size as u64, ..Caps::default() };
     let opened = open_with(&file, Want::ALL, caps).0.unwrap();
-    let Meta::Mkv(meta) = &opened.meta else { panic!("{:?}", opened.meta) };
+    let Meta::Mkv(meta) = opened.meta().parts() else { panic!("{:?}", opened.meta()) };
     assert_eq!(meta.pictures.len(), 4);
     assert!(meta.pictures.iter().all(|picture| picture.data.len() == size));
 }

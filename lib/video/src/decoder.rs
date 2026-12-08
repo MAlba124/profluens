@@ -104,7 +104,7 @@ pub const fn src_fields(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 7] {
 /// Every colour name is listed, since an announced value survives interning only if some offer
 /// names it.
 pub const fn src_fields_stating_color(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 13] {
-    let c = crate::format::COLOR_OFFER_FIELDS;
+    let c = crate::color::COLOR_OFFER_FIELDS;
     [
         any(FIELD_WIDTH),
         any(FIELD_HEIGHT),

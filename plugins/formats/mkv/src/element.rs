@@ -63,7 +63,7 @@ static MUX_AUDIO_FIELDS: [FieldDesc; 3] = [
     },
 ];
 static MUX_VIDEO_FIELDS: [FieldDesc; 13] = {
-    let c = profluens_video::format::COLOR_OFFER_FIELDS;
+    let c = pf_hdr::color::COLOR_OFFER_FIELDS;
     [
         FieldDesc { field: "width", allowed: ConstraintDesc::Any, preferred: None },
         FieldDesc { field: "height", allowed: ConstraintDesc::Any, preferred: None },
@@ -2948,7 +2948,7 @@ impl MkvDemux {
                 ("height", ValueDesc::Int(track.pixel_height as i64)),
             ];
             let colour = crate::color_map::colour_of(track);
-            let mut stated = [("", ValueDesc::Int(0)); profluens_video::color::FIELDS.len()];
+            let mut stated = [("", ValueDesc::Int(0)); pf_hdr::color::FIELDS.len()];
             let n = colour.write_fields(&mut stated);
             fields.extend_from_slice(&stated[..n]);
             ctx.announce_format(pad, family, &fields);

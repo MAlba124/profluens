@@ -23,10 +23,11 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::{Memory, SideError};
 use profluens_video::color::{
-    ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
+    COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor,
+    TransferFn,
 };
 use profluens_video::format::{
-    COLOR_OFFER_FIELDS, FAMILY, FIELD_FPS, FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat,
+    FAMILY, FIELD_FPS, FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat,
 };
 use profluens_video::geometry::{frame_size, plane_geometry, plane_offset};
 

@@ -21,9 +21,8 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
-use profluens_video::color::{self as colour, Matrix, Range};
+use profluens_video::color::{self as colour, COLOR_OFFER_FIELDS, Matrix, Range};
 use profluens_video::decoder::{COLOR_FIELDS, Color, color_fields};
-use profluens_video::format::COLOR_OFFER_FIELDS;
 
 use crate::decproc::{self, Twins};
 use crate::error::{Transient, VaapiErrorKind as K, Verdict, Warned, failed, log_fatal};

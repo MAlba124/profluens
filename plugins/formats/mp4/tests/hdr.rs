@@ -1,7 +1,7 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_video::color::{Matrix, Primaries, Range, TransferFn};
+use pf_hdr::color::{Matrix, Primaries, Range, TransferFn};
 
 #[test]
 fn an_hvc1_entry_states_its_colr() {

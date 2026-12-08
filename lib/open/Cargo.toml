@@ -20,7 +20,6 @@ pipeline = ["dep:profluens-elements"]
 [dependencies]
 profluens-core = { path = "../../core" }
 # The SPS colour, size and depth a container leaves out.
-profluens-video = { path = "../video" }
 pf-nal = { path = "../nal" }
 # The HDR SEI a codec head carries.
 pf-hdr = { path = "../../plugins/video/hdr" }
@@ -47,6 +46,8 @@ pf-reactor = { path = "../reactor" }
 # The decoders a bare file plays through, today's FileSrc path against baresrc.
 pf-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
 pf-libav = { path = "../../plugins/libav" }
+# The video field names of the stream bench example.
+profluens-video = { path = "../video" }
 
 [lints]
 workspace = true

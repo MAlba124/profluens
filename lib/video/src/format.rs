@@ -10,8 +10,6 @@ pub const FIELD_HEIGHT: &str = "height";
 pub const FIELD_PIXFMT: &str = "pixfmt";
 /// Frame rate as an exact rational, e.g. `30000/1001`.
 pub const FIELD_FPS: &str = "fps";
-/// Degrees clockwise the coded picture turns to stand upright, 90, 180 or 270, absent for none.
-pub const FIELD_ROTATION: &str = "rotation";
 
 /// A raster pixel format. See [`crate::geometry`] for plane layouts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -155,38 +153,6 @@ static PIXFMT_VALUES: [ValueDesc; 8] = [
     ValueDesc::Id("gray10"),
 ];
 
-pub static MATRIX_VALUES: [ValueDesc; crate::color::Matrix::ALL.len()] =
-    crate::color::Matrix::VALUES;
-pub static RANGE_VALUES: [ValueDesc; 2] = crate::color::Range::VALUES;
-pub static TRANSFER_VALUES: [ValueDesc; crate::color::TransferFn::ALL.len()] =
-    crate::color::TransferFn::VALUES;
-pub static PRIMARIES_VALUES: [ValueDesc; crate::color::Primaries::ALL.len()] =
-    crate::color::Primaries::VALUES;
-pub static CHROMA_SITE_VALUES: [ValueDesc; 6] = crate::color::ChromaSite::VALUES;
-
-/// The colour fields of a pad that states colour. Every name is listed since an announced name
-/// resolves only if some offer interned it.
-pub const COLOR_OFFER_FIELDS: [FieldDesc; 10] = {
-    const fn set(field: &'static str, values: &'static [ValueDesc]) -> FieldDesc {
-        FieldDesc { field, allowed: ConstraintDesc::Set(values), preferred: None }
-    }
-    const fn any(field: &'static str) -> FieldDesc {
-        FieldDesc { field, allowed: ConstraintDesc::Any, preferred: None }
-    }
-    [
-        set(crate::color::FIELD_MATRIX, &MATRIX_VALUES),
-        set(crate::color::FIELD_RANGE, &RANGE_VALUES),
-        set(crate::color::FIELD_TRANSFER, &TRANSFER_VALUES),
-        set(crate::color::FIELD_PRIMARIES, &PRIMARIES_VALUES),
-        any(crate::color::FIELD_MASTERING_RG),
-        any(crate::color::FIELD_MASTERING_BW),
-        any(crate::color::FIELD_MASTERING_LUMINANCE),
-        any(crate::color::FIELD_CONTENT_LIGHT),
-        set(crate::color::FIELD_CHROMA_SITE, &CHROMA_SITE_VALUES),
-        any(crate::color::FIELD_DOVI),
-    ]
-};
-
 static RAW_ANY_FIELDS: [FieldDesc; 14] = {
     const fn any(field: &'static str) -> FieldDesc {
         FieldDesc { field, allowed: ConstraintDesc::Any, preferred: None }
@@ -203,22 +169,22 @@ static RAW_ANY_FIELDS: [FieldDesc; 14] = {
         // Absent colour fields stay unspecified and the consumer defaults by resolution.
         FieldDesc {
             field: crate::color::FIELD_MATRIX,
-            allowed: ConstraintDesc::Set(&MATRIX_VALUES),
+            allowed: ConstraintDesc::Set(&crate::color::MATRIX_VALUES),
             preferred: None,
         },
         FieldDesc {
             field: crate::color::FIELD_RANGE,
-            allowed: ConstraintDesc::Set(&RANGE_VALUES),
+            allowed: ConstraintDesc::Set(&crate::color::RANGE_VALUES),
             preferred: None,
         },
         FieldDesc {
             field: crate::color::FIELD_TRANSFER,
-            allowed: ConstraintDesc::Set(&TRANSFER_VALUES),
+            allowed: ConstraintDesc::Set(&crate::color::TRANSFER_VALUES),
             preferred: None,
         },
         FieldDesc {
             field: crate::color::FIELD_PRIMARIES,
-            allowed: ConstraintDesc::Set(&PRIMARIES_VALUES),
+            allowed: ConstraintDesc::Set(&crate::color::PRIMARIES_VALUES),
             preferred: None,
         },
         any(crate::color::FIELD_MASTERING_RG),
@@ -227,7 +193,7 @@ static RAW_ANY_FIELDS: [FieldDesc; 14] = {
         any(crate::color::FIELD_CONTENT_LIGHT),
         FieldDesc {
             field: crate::color::FIELD_CHROMA_SITE,
-            allowed: ConstraintDesc::Set(&CHROMA_SITE_VALUES),
+            allowed: ConstraintDesc::Set(&crate::color::CHROMA_SITE_VALUES),
             preferred: None,
         },
         any(crate::color::FIELD_DOVI),

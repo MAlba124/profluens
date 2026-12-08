@@ -1,7 +1,9 @@
 //! Colorimetry vocabulary and its ITU-T H.273 code points.
 
 use profluens_core::ctx::Ctx;
-use profluens_core::format::{FixedFormat, Value, ValueDesc, Vocabulary};
+use profluens_core::format::{
+    ConstraintDesc, FieldDesc, FixedFormat, Value, ValueDesc, Vocabulary,
+};
 use profluens_core::id::{FieldId, ValueId};
 
 use crate::dovi::DoviConfig;
@@ -342,6 +344,38 @@ pub const FIELDS: [&str; 10] = [
     FIELD_CHROMA_SITE,
     FIELD_DOVI,
 ];
+
+/// Degrees clockwise the coded picture turns to stand upright, 90, 180 or 270, absent for none.
+pub const FIELD_ROTATION: &str = "rotation";
+
+pub static MATRIX_VALUES: [ValueDesc; Matrix::ALL.len()] = Matrix::VALUES;
+pub static RANGE_VALUES: [ValueDesc; 2] = Range::VALUES;
+pub static TRANSFER_VALUES: [ValueDesc; TransferFn::ALL.len()] = TransferFn::VALUES;
+pub static PRIMARIES_VALUES: [ValueDesc; Primaries::ALL.len()] = Primaries::VALUES;
+pub static CHROMA_SITE_VALUES: [ValueDesc; 6] = ChromaSite::VALUES;
+
+/// The colour fields of a pad that states colour. Every name is listed since an announced name
+/// resolves only if some offer interned it.
+pub const COLOR_OFFER_FIELDS: [FieldDesc; 10] = {
+    const fn set(field: &'static str, values: &'static [ValueDesc]) -> FieldDesc {
+        FieldDesc { field, allowed: ConstraintDesc::Set(values), preferred: None }
+    }
+    const fn any(field: &'static str) -> FieldDesc {
+        FieldDesc { field, allowed: ConstraintDesc::Any, preferred: None }
+    }
+    [
+        set(FIELD_MATRIX, &MATRIX_VALUES),
+        set(FIELD_RANGE, &RANGE_VALUES),
+        set(FIELD_TRANSFER, &TRANSFER_VALUES),
+        set(FIELD_PRIMARIES, &PRIMARIES_VALUES),
+        any(FIELD_MASTERING_RG),
+        any(FIELD_MASTERING_BW),
+        any(FIELD_MASTERING_LUMINANCE),
+        any(FIELD_CONTENT_LIGHT),
+        set(FIELD_CHROMA_SITE, &CHROMA_SITE_VALUES),
+        any(FIELD_DOVI),
+    ]
+};
 
 /// Mastering display colour volume, SMPTE ST 2086, in H.265 D.3.28 units.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]

@@ -19,9 +19,9 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 use profluens_video::color::{
-    self, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
+    self, COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range,
+    StreamColor, TransferFn,
 };
-use profluens_video::format::COLOR_OFFER_FIELDS;
 
 use pf_vaapi::VaapiH265Dec;
 use pf_vaapi::gpuframe::{self, DmabufFormat, FrameRx, GpuFrameChannel, GpuFrameHeader};

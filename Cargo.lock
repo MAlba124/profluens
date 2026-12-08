@@ -309,7 +309,6 @@ dependencies = [
  "profluens-core",
  "profluens-elements",
  "profluens-registry",
- "profluens-video",
 ]
 
 [[package]]
@@ -324,6 +323,7 @@ dependencies = [
 name = "pf-mp4"
 version = "0.1.0"
 dependencies = [
+ "pf-hdr",
  "pf-libav",
  "pf-mkv",
  "pf-mp3",
@@ -334,7 +334,6 @@ dependencies = [
  "profluens-core",
  "profluens-elements",
  "profluens-registry",
- "profluens-video",
  "stein-arena",
 ]
 

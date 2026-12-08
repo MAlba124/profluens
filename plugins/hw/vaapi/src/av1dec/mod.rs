@@ -28,10 +28,9 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
 use profluens_video::color::{
-    self as colour, ChromaSite, HdrStatic, Matrix, Primaries, Range, TransferFn,
+    self as colour, COLOR_OFFER_FIELDS, ChromaSite, HdrStatic, Matrix, Primaries, Range, TransferFn,
 };
 use profluens_video::decoder::{COLOR_FIELDS, Color, color_fields};
-use profluens_video::format::COLOR_OFFER_FIELDS;
 
 use crate::error::{Transient, VaapiErrorKind as K, Verdict, Warned, failed, log_fatal};
 use crate::ffi;

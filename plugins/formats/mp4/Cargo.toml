@@ -17,7 +17,7 @@ pf-mkv = { path = "../mkv" }
 pf-mp3 = { path = "../../audio/mp3" }
 stein-arena = { workspace = true }
 profluens-audio = { path = "../../../lib/audio" }
-profluens-video = { path = "../../../lib/video" }
+pf-hdr = { path = "../../video/hdr" }
 pf-nal = { path = "../../../lib/nal" }
 
 [dev-dependencies]

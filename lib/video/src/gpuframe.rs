@@ -106,7 +106,7 @@ pub fn with_gpu_offers<R>(formats: &[DmabufFormat], f: impl FnOnce(&[OfferSpec<'
         .map(|(_, d)| d.modifiers.iter().map(|&m| ValueSpec::Int(m as i64)).collect())
         .collect();
     let any = |field| FieldSpec { field, allowed: ConstraintSpec::Any, preferred: None };
-    let c = crate::format::COLOR_OFFER_FIELDS;
+    let c = crate::color::COLOR_OFFER_FIELDS;
     let fields: Vec<[FieldSpec<'_>; 14]> = carried
         .iter()
         .zip(&sets)

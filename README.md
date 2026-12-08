@@ -13,6 +13,10 @@ cargo nextest run --cargo-profile fasttest
 
 `libdav1d-sys` (behind `pf-av1`) builds dav1d 1.5.4, `libav-sys` (behind `pf-libav`) the FFmpeg 9.0.2 decoders it uses, `libflac-sys` (behind `pf-libflac`) libFLAC and `libopus-sys` (behind `pf-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
 
+## Releases
+
+The profluens crates are released together, all at one version. A few crates use `#[doc(hidden)]` items of a sibling in a normal build, such as `pf-mp4` with `pf_mkv::config` and `pf-text` with `pf_subparse::pod`. Hidden items are outside semver, so these edges name the exact version (`version = "=0.1.0"` beside the `path`) and a release bumps them together.
+
 ## License
 
 The profluens code is MIT, see [LICENSE](LICENSE), apart from `pf-subparse`, which is LGPL-2.1-or-later because its parsers are ports of the GStreamer subparse elements, see [plugins/subparse/LICENSE](plugins/subparse/LICENSE). Some crates build or carry third-party code under its own license:

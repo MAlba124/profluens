@@ -12,7 +12,7 @@ name = "pf_text"
 profluens-core = { path = "../../core" }
 profluens-registry = { path = "../../lib/registry" }
 profluens-video = { path = "../../lib/video" }
-pf-subparse = { path = "../subparse" }
+pf-subparse = { path = "../subparse", version = "=0.1.0" } # exact, the bitmaps use hidden pf_subparse::pod
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }

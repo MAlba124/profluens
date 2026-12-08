@@ -13,7 +13,7 @@ pub(crate) fn of(family: &str, head: &[u8], channels: u32) -> u64 {
     let said = match family {
         "vorbis" | "flac" | "flac/ogg" => default_layout(channels),
         "opus" => opus(head),
-        "aac" => profluens_audio::asc::parse(head).map_or(0, |a| match a.ps && a.config == 1 {
+        "aac" => pf_nal::asc::parse(head).map_or(0, |a| match a.ps && a.config == 1 {
             true => STEREO,
             false => aac(a.config),
         }),

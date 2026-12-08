@@ -139,6 +139,7 @@ fn ga_config(r: &mut Bits<'_>, object: u8, a: &mut Asc) -> Option<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 

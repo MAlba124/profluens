@@ -150,7 +150,7 @@ fn track(t: &Track, d: &mut Desc) {
     out.rate = if output > 0.0 { output } else { t.sampling_frequency } as u32;
     if family == "aac"
         && output <= 0.0
-        && let Some(asc) = profluens_audio::asc::parse(&t.codec_private).filter(|a| a.sbr)
+        && let Some(asc) = pf_nal::asc::parse(&t.codec_private).filter(|a| a.sbr)
     {
         out.rate = asc.out_rate;
     }

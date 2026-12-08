@@ -398,7 +398,7 @@ fn cues_in_the_head_are_not_read_again() {
 fn an_he_aac_track_is_described_at_its_output_rate() {
     // object type 5, core at index 6, stereo, SBR at index 3, then AAC LC
     let asc = vec![0x2B, 0x11, 0x88, 0x00];
-    let parsed = profluens_audio::asc::parse(&asc).unwrap();
+    let parsed = pf_nal::asc::parse(&asc).unwrap();
     assert_eq!((parsed.rate, parsed.out_rate, parsed.sbr), (24_000, 48_000, true));
     let track = pf_mkv::TrackConfig::audio(1, "A_AAC", asc, 24_000.0, 2, 0);
     let mut w = pf_mkv::MatroskaWriter::new(vec![track]);

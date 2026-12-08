@@ -1457,19 +1457,19 @@ fn adts_config(d: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let aot = (d[2] >> 6) + 1;
     let sfi = (d[2] >> 2) & 0x0F;
     let ch = ((d[2] & 1) << 2) | (d[3] >> 6);
-    let rate = *profluens_audio::asc::AAC_RATES.get(usize::from(sfi))?;
+    let rate = *pf_nal::asc::AAC_RATES.get(usize::from(sfi))?;
     let asc = vec![(aot << 3) | (sfi >> 1), ((sfi & 1) << 7) | (ch << 3)];
     Some((asc, rate, u32::from(ch)))
 }
 
 /// The core rate and the channels, 0 for what the ASC does not state.
 fn asc_rate_channels(asc: &[u8]) -> (u32, u32) {
-    profluens_audio::asc::parse(asc).map_or((0, 0), |a| (a.rate, a.channels().unwrap_or(0)))
+    pf_nal::asc::parse(asc).map_or((0, 0), |a| (a.rate, a.channels().unwrap_or(0)))
 }
 
 /// 1024 samples, or 960 where the GASpecificConfig says so.
 fn aac_hint(asc: &[u8], timescale: u32) -> Hint {
-    let Some(a) = profluens_audio::asc::parse(asc).filter(|a| a.rate != 0) else {
+    let Some(a) = pf_nal::asc::parse(asc).filter(|a| a.rate != 0) else {
         return Hint::None;
     };
     let (core, frame) = (a.rate, if a.short_frame { 960u32 } else { 1024 });

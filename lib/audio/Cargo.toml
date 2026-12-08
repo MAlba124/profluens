@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 profluens-core = { path = "../../core" }
 profluens-registry = { path = "../registry" }
+pf-nal = { path = "../nal" }
 
 [dev-dependencies]
 pf-reactor = { path = "../reactor" }

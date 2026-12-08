@@ -2,7 +2,20 @@
 
 #![allow(dead_code)]
 
-pub mod asc;
+/// The AudioSpecificConfig parser, moved to `pf_nal::asc`, at its old path for one release.
+pub mod asc {
+    #[deprecated(note = "moved to pf_nal::asc::AAC_RATES")]
+    pub const AAC_RATES: [u32; 13] = pf_nal::asc::AAC_RATES;
+
+    #[deprecated(note = "moved to pf_nal::asc::Asc")]
+    pub type Asc = pf_nal::asc::Asc;
+
+    #[deprecated(note = "moved to pf_nal::asc::parse")]
+    #[inline]
+    pub fn parse(asc: &[u8]) -> Option<pf_nal::asc::Asc> {
+        pf_nal::asc::parse(asc)
+    }
+}
 pub mod bytes_in;
 pub mod chop;
 pub mod convert;
@@ -46,8 +59,8 @@ pub use restart::{Lead, RESTARTS, Restart, lead_of};
 pub use stamp::{push_pcm, take_pcm};
 pub use stretch::{AudioStretch, RATE_MAX, RATE_MIN, rate_supported};
 pub use trim::{
-    Place, Rebase, StampGrid, Trim, Trimmed, declared_delay, delay_frames, frames_before, place, position_at,
-    span_at, time_at, trim_frames, trim_pcm,
+    Place, Rebase, StampGrid, Trim, Trimmed, declared_delay, delay_frames, frames_before, place,
+    position_at, span_at, time_at, trim_frames, trim_pcm,
 };
 pub use wav::{
     WAV_GRID_NS, WAV_MAX_ENTRIES, WavError, WavHeader, WavParse, parse_wav_header, wav_index,

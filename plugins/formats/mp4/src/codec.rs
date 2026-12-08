@@ -494,7 +494,7 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
     // muxers may state two channels for any layout, the codec's own record states it
     match entry.family {
         "aac" => {
-            if let Some(asc) = profluens_audio::asc::parse(&entry.config_record) {
+            if let Some(asc) = pf_nal::asc::parse(&entry.config_record) {
                 entry.channels = asc.channels().unwrap_or(entry.channels);
                 if asc.sbr || entry.sample_rate == 0 {
                     entry.sample_rate = asc.out_rate;

@@ -380,9 +380,11 @@ impl Opened {
         shed
     }
 
-    /// Whether the open holds tag bytes for `pf_tags::item` to read. False when [`Want::meta`]
-    /// was not asked, for AVI, FLV, TS and PS files, whose tags the open does not read, and where
-    /// it found none to hold.
+    /// Whether the open read the region tags would be in, for `pf_tags::item` to read. The region
+    /// may hold no tag. True under [`Want::meta`] for every Matroska and bare file, an MP4 whose
+    /// `moov` is in the head and an Ogg file with a Vorbis comment. False when [`Want::meta`] was
+    /// not asked, for AVI, FLV, TS and PS files, once the meta was taken and once
+    /// [`Opened::shed_head`] let go of the `moov`.
     pub fn has_meta(&self) -> bool {
         !matches!(self.meta.0, parts::Meta::None)
     }

@@ -323,7 +323,7 @@ pub fn fuzz(input: &[u8], target: &Target) {
     let (control, file) = input.split_at(input.len().min(CONTROL));
     let plan = Plan::decode(control);
     match run(&plan, file, target) {
-        Ok(ran) if say() => eprintln!("pf-fuzz {plan:?} len {} {ran:?}", file.len()),
+        Ok(ran) if say() => eprintln!("profluens-fuzz {plan:?} len {} {ran:?}", file.len()),
         Ok(_) => {}
         Err(broke) => panic!("{broke}, {plan:?}, {} file bytes", file.len()),
     }

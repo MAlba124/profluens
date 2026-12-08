@@ -1,5 +1,5 @@
 [package]
-name = "pf-fuzz"
+name = "profluens-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -8,7 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [lib]
-name = "pf_fuzz"
+name = "profluens_fuzz"
 path = "src/lib.rs"
 
 [dependencies]

@@ -351,7 +351,9 @@ impl<T> Consumer<T> {
     // A blocking pop for app threads and tests. No pass calls it.
     #[allow(clippy::disallowed_methods)]
     pub fn pop_timeout(&self, timeout: std::time::Duration) -> Option<T> {
-        let deadline = std::time::Instant::now() + timeout;
+        let Some(deadline) = std::time::Instant::now().checked_add(timeout) else {
+            return self.pop();
+        };
         loop {
             if let Some(v) = self.try_pop() {
                 return Some(v);
@@ -402,6 +404,15 @@ mod tests {
             assert_eq!(c.try_pop(), Some(i), "FIFO");
         }
         assert!(c.try_pop().is_none());
+    }
+
+    #[test]
+    fn a_pop_with_no_deadline_in_reach_blocks_as_pop_does() {
+        let (p, c) = spsc::<u32>(2);
+        assert!(p.try_push(7).is_ok());
+        assert_eq!(c.pop_timeout(std::time::Duration::MAX), Some(7));
+        drop(p);
+        assert_eq!(c.pop_timeout(std::time::Duration::MAX), None, "closed and drained");
     }
 
     #[test]

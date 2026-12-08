@@ -521,7 +521,6 @@ name = "profluens-audio"
 version = "0.1.0"
 dependencies = [
  "pf-libflac",
- "pf-nal",
  "pf-reactor",
  "pf-sim",
  "profluens-core",

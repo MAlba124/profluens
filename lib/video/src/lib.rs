@@ -12,15 +12,12 @@ pub mod frame;
 pub mod geometry;
 pub mod gpuframe;
 pub mod keys;
-mod moved;
 pub mod parse;
 pub mod props;
 pub mod qos;
 mod simd;
 pub mod sink;
 pub mod testsrc;
-
-pub use moved::{annexb, bits, fixed, level, prefixed, rap};
 
 pub use format::{
     FAMILY, FIELD_FPS, FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat, PixelFormats,

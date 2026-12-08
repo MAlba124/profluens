@@ -2,20 +2,6 @@
 
 #![allow(dead_code)]
 
-/// The AudioSpecificConfig parser, moved to `pf_nal::asc`, at its old path for one release.
-pub mod asc {
-    #[deprecated(note = "moved to pf_nal::asc::AAC_RATES")]
-    pub const AAC_RATES: [u32; 13] = pf_nal::asc::AAC_RATES;
-
-    #[deprecated(note = "moved to pf_nal::asc::Asc")]
-    pub type Asc = pf_nal::asc::Asc;
-
-    #[deprecated(note = "moved to pf_nal::asc::parse")]
-    #[inline]
-    pub fn parse(asc: &[u8]) -> Option<pf_nal::asc::Asc> {
-        pf_nal::asc::parse(asc)
-    }
-}
 pub mod bytes_in;
 pub mod chop;
 pub mod convert;

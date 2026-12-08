@@ -700,15 +700,6 @@ impl Unstated {
     }
 }
 
-#[deprecated(note = "moved to pf_nal::record::nal_head_from_config")]
-#[inline]
-pub fn nal_head_from_config(
-    codec_private: &[u8],
-    is_hevc: bool,
-) -> Result<(Vec<u8>, usize), ReframeError> {
-    pf_nal::record::nal_head_from_config(codec_private, is_hevc)
-}
-
 fn length_prefixed_to_annex_b_into(
     block: &[u8],
     length_size: usize,

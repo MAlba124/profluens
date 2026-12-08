@@ -1,6 +1,5 @@
 //! Annex B access units and AV1 temporal units as the samples a muxer stores. The parameter
-//! set and NAL code moved to `pf_nal::config`, the items the daemon reads stay here as
-//! deprecated aliases for one release.
+//! set and NAL code is `pf_nal::config`.
 
 use std::fmt;
 
@@ -64,61 +63,6 @@ pub fn av1_sample(mem: Memory) -> Option<Memory> {
         n if n < mem.len() => mem.slice(n, mem.len() - n),
         _ => None,
     }
-}
-
-#[deprecated(note = "moved to pf_nal::config::ConfigError")]
-pub type ConfigError = nal::ConfigError;
-#[deprecated(note = "moved to pf_nal::config::NalCodec")]
-pub type NalCodec = nal::NalCodec;
-#[deprecated(note = "moved to pf_nal::config::NalKind")]
-pub type NalKind = nal::NalKind;
-#[deprecated(note = "moved to pf_nal::config::NalPrefix")]
-pub type NalPrefix = nal::NalPrefix;
-#[deprecated(note = "moved to pf_nal::config::ParamSets")]
-pub type ParamSets = nal::ParamSets;
-#[deprecated(note = "moved to pf_nal::config::UnitScan")]
-pub type UnitScan = nal::UnitScan;
-
-#[deprecated(note = "moved to pf_nal::config::nals")]
-#[inline]
-pub fn nals(data: &[u8]) -> nal::Nals<'_> {
-    nal::nals(data)
-}
-
-#[deprecated(note = "moved to pf_nal::config::scan_unit")]
-#[inline]
-pub fn scan_unit(codec: nal::NalCodec, au: &[u8], kept: &mut Vec<(usize, usize)>) -> nal::UnitScan {
-    nal::scan_unit(codec, au, kept)
-}
-
-#[deprecated(note = "moved to pf_nal::config::kept_bytes")]
-#[inline]
-pub fn kept_bytes(
-    au: &[u8],
-    kept: &[(usize, usize)],
-    prefix: nal::NalPrefix,
-    at: usize,
-    out: &mut [u8],
-) -> usize {
-    nal::kept_bytes(au, kept, prefix, at, out)
-}
-
-#[deprecated(note = "moved to pf_nal::config::extend_kept")]
-#[inline]
-pub fn extend_kept(au: &[u8], kept: &[(usize, usize)], prefix: nal::NalPrefix, out: &mut Vec<u8>) {
-    nal::extend_kept(au, kept, prefix, out)
-}
-
-#[deprecated(note = "moved to pf_nal::config::av1c")]
-#[inline]
-pub fn av1c(tu: &[u8]) -> Result<(Vec<u8>, nal::Av1Seq), nal::ConfigError> {
-    nal::av1c(tu)
-}
-
-#[deprecated(note = "moved to pf_nal::config::leading_temporal_delimiter")]
-#[inline]
-pub fn leading_temporal_delimiter(data: &[u8]) -> usize {
-    nal::leading_temporal_delimiter(data)
 }
 
 #[cfg(test)]

@@ -298,10 +298,11 @@ impl Track {
 
     /// The delay an audio track declares, in media ticks, and zero for any other. Audio is
     /// stamped in media time with the priming declared as delay, like Matroska's `CodecDelay`
-    /// (RFC 9559 5.1.4.1.25), and the decoder cuts what falls before zero.
+    /// (RFC 9559 5.1.4.1.25), and the decoder cuts what falls before zero. Every audio track
+    /// keeps what lies before its first edit, so every one declares it.
     pub fn delay_ticks(&self) -> i64 {
-        match self.entry.family {
-            "aac" | "opus" | "ac3" | "eac3" | "mp3" | "flac" => self.media_time.max(0),
+        match self.kind() {
+            TrackKind::Audio => self.media_time.max(0),
             _ => 0,
         }
     }

@@ -33,8 +33,16 @@ fn twos() -> Vec<u8> {
     boxed(b"twos", &body)
 }
 
-/// A sound track whose tables are given raw, over one chunk at `offset`.
-fn movie(stsz: &[u8], stts: &[u8], stsc: &[u8], frames: u32, offset: u32) -> Vec<u8> {
+/// A sound track whose tables are given raw, over one chunk at `offset`, with one edit of
+/// `(segment, media_time)` when given.
+fn movie(
+    stsz: &[u8],
+    stts: &[u8],
+    stsc: &[u8],
+    frames: u32,
+    offset: u32,
+    edit: Option<(u32, u32)>,
+) -> Vec<u8> {
     let stbl = [
         full(b"stsd", &[&be32(&[1])[..], &twos()].concat()),
         full(b"stts", stts),
@@ -53,7 +61,11 @@ fn movie(stsz: &[u8], stts: &[u8], stsc: &[u8], frames: u32, offset: u32) -> Vec
     tkhd.extend([0u8; 60]);
     let mdia = [full(b"mdhd", &mdhd), full(b"hdlr", &hdlr), boxed(b"minf", &boxed(b"stbl", &stbl))]
         .concat();
-    let trak = boxed(b"trak", &[full(b"tkhd", &tkhd), boxed(b"mdia", &mdia)].concat());
+    let edts = edit.map(|(segment, media)| {
+        boxed(b"edts", &full(b"elst", &be32(&[1, segment, media, 0x0001_0000])))
+    });
+    let trak = [full(b"tkhd", &tkhd), edts.unwrap_or_default(), boxed(b"mdia", &mdia)].concat();
+    let trak = boxed(b"trak", &trak);
     let mut mvhd = vec![0u8; 8];
     mvhd.extend(be32(&[1000, 0]));
     mvhd.extend([0u8; 80]);
@@ -65,7 +77,7 @@ fn movie(stsz: &[u8], stts: &[u8], stsc: &[u8], frames: u32, offset: u32) -> Vec
 fn a_billion_pcm_frames_resolve_as_their_groups_in_bounded_time() {
     const FRAMES: u32 = 1 << 30;
     let head =
-        movie(&be32(&[1, FRAMES]), &be32(&[1, FRAMES, 1]), &be32(&[1, 1, FRAMES, 1]), FRAMES, 4096);
+        movie(&be32(&[1, FRAMES]), &be32(&[1, FRAMES, 1]), &be32(&[1, 1, FRAMES, 1]), FRAMES, 4096, None);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let reader = Mp4Reader::new(&head).expect("resolves");
@@ -86,7 +98,8 @@ fn a_billion_pcm_frames_resolve_as_their_groups_in_bounded_time() {
 
 #[test]
 fn a_pcm_track_with_a_per_sample_size_table_resolves() {
-    let head = movie(&be32(&[0, 4, 2, 2, 2, 2]), &be32(&[1, 4, 2]), &be32(&[1, 1, 4, 1]), 4, 4096);
+    let head =
+        movie(&be32(&[0, 4, 2, 2, 2, 2]), &be32(&[1, 4, 2]), &be32(&[1, 1, 4, 1]), 4, 4096, None);
     let reader = Mp4Reader::new(&head).expect("a per-sample table folds one sample an entry");
     let tables = reader.tables();
     let sizes: Vec<_> = tables.samples().map(|s| (s.offset(), s.size())).collect();
@@ -94,4 +107,20 @@ fn a_pcm_track_with_a_per_sample_size_table_resolves() {
     assert_eq!(tables.tracks()[0].entry.pcm.map(|p| p.frame), Some(1));
     let t = &tables.tracks()[0];
     assert_eq!((t.bitrate, t.entry.bit_depth), (128_000, 8), "8 octets over half a millisecond");
+}
+
+/// 4096 frames in groups of 1024, the edit starting at frame 2048. The frames before it are
+/// kept as priming, so the track declares them as its delay and no two groups share a stamp.
+#[test]
+fn pcm_before_its_first_edit_is_declared_as_delay() {
+    let edit = Some((256, 2048));
+    let head =
+        movie(&be32(&[1, 4096]), &be32(&[1, 4096, 1]), &be32(&[1, 1, 4096, 1]), 4096, 4096, edit);
+    let reader = Mp4Reader::new(&head).expect("resolves");
+    let tables = reader.tables();
+    let track = &tables.tracks()[0];
+    assert_eq!((track.family(), track.media_time), ("audio/raw", 2048));
+    let stamps: Vec<u64> = tables.samples().map(|s| track.stamp_ns(s.pts())).collect();
+    assert_eq!(track.delay_ticks(), 2048, "stamps {stamps:?}");
+    assert_eq!(stamps, [0, 128_000_000, 256_000_000, 384_000_000]);
 }

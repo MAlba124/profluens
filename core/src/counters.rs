@@ -268,8 +268,6 @@ pub struct ElementCounters {
     pub wait_lateness_ns: LatencyHistogram,
     pub store: Gauge,
     pub ranges: Ranges,
-    /// Octets a second its input comes in at, plus one, zero while unknown.
-    in_rate: AtomicU64,
     pub(crate) index: IndexSlot,
     /// How it is addressed and whether an index is coming, packed by [`SERVED`] and the rest.
     serves: AtomicU8,
@@ -338,10 +336,6 @@ impl ElementCounters {
     pub fn record_pts_out(&self, pad: usize, pts: Timestamp) {
         let slot = &self.pad_pts_plus_one[pad.min(POSITION_PADS - 1)];
         slot.store(slot.load(Ordering::Relaxed).max(pts.0.wrapping_add(1)), Ordering::Relaxed);
-    }
-
-    pub fn in_rate(&self) -> Option<u64> {
-        self.in_rate.load(Ordering::Relaxed).checked_sub(1)
     }
 
     pub(crate) fn set_serves(&self, serves: Serves) {
@@ -510,10 +504,6 @@ impl TapHandle {
 
     pub fn serves(&self, el: ElementId) -> Option<Serves> {
         row(&self.entries, el, |row| row.counters.serves()).flatten()
-    }
-
-    pub fn in_rate(&self, el: ElementId) -> Option<u64> {
-        row(&self.entries, el, |row| row.counters.in_rate()).flatten()
     }
 
     /// What `el` holds in its own store and the ranges of its input that is.

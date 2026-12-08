@@ -68,7 +68,7 @@ pub fn vui_head(r: &mut BitReader) -> ((u16, u16), StreamColor) {
 
 #[cfg(test)]
 // Test fixtures.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::unwrap_used)]
 mod tests {
     use super::*;
 

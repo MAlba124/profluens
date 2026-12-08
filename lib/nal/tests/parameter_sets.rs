@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::expect_used)]
 
 use pf_nal::bits::{BitWriter, push_ebsp};
 use pf_nal::{h264parse, h265parse};

@@ -933,6 +933,7 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 
 /// Parse `short_term_ref_pic_set(stRpsIdx)` (7.3.7), resolving inter-RPS prediction. `None` for a
 /// value out of its 7.4.8 range or a set past [`MAX_RPS`] pictures.
+#[allow(clippy::too_many_lines)]
 fn parse_short_term_rps(
     r: &mut BitReader,
     st_rps_idx: u32,
@@ -1084,7 +1085,7 @@ fn parse_short_term_rps(
 }
 
 // Once per parameter set, not per frame.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
 pub fn parse_sps(nal: &[u8]) -> Option<Sps> {
     if nal.len() < 3 {
         return None;
@@ -1324,7 +1325,7 @@ pub fn parse_sps(nal: &[u8]) -> Option<Sps> {
 }
 
 // Once per parameter set, not per frame.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
 pub fn parse_pps(nal: &[u8]) -> Option<Pps> {
     if nal.len() < 3 {
         return None;
@@ -1629,7 +1630,7 @@ fn slice_segment_tail(
     Some((num_entry_point_offsets, slice_data_bits))
 }
 
-#[allow(unused_assignments)]
+#[allow(unused_assignments, clippy::too_many_lines)]
 fn parse_slice_header_rbsp(
     rbsp: &[u8],
     nal_type: u8,
@@ -2057,7 +2058,7 @@ impl ShortTermRps {
 
 #[cfg(test)]
 // Test vectors, not an element hot path.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

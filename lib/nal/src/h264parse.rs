@@ -276,7 +276,7 @@ impl Sps {
 
 /// Parse an SPS (7.3.2.1) from the raw NAL.
 // Once per parameter set, not per frame.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
 pub fn parse_sps(nal: &[u8]) -> Option<Sps> {
     let rbsp = rbsp_of(nal);
     let mut r = BitReader::new(&rbsp);
@@ -848,6 +848,7 @@ pub fn parse_slice_header(
     parse_slice_header_rbsp(&rbsp_of(nal), unit_type, ref_idc, sps, pps)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_slice_header_rbsp(
     rbsp: &[u8],
     unit_type: u8,
@@ -1331,6 +1332,7 @@ impl PocState {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

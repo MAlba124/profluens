@@ -15,6 +15,7 @@ path = "examples/pftags.rs"
 [[example]]
 name = "scan_alloc_check"
 path = "examples/scan_alloc_check.rs"
+required-features = ["fixture"]
 
 [[example]]
 name = "bench_scan"
@@ -33,6 +34,9 @@ pf-open = { path = "../../lib/open" }
 
 [features]
 default = []
+# The test file builders in `pf_tags::fixture`, for tests and fuzz targets. Outside semver.
+fixture = []
 
 [dev-dependencies]
 pf-sim = { path = "../../lib/sim" }
+pf-tags = { path = ".", features = ["fixture"] }

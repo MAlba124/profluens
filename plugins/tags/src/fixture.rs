@@ -1,5 +1,7 @@
 //! Hand-built minimal media files, byte for byte from their specs. Shared by unit tests,
 //! integration tests and the alloc harness. Builders, not fast paths, they allocate freely.
+//! Built only for the crate's own tests and with the `fixture` feature. Hidden from the docs
+//! and outside semver.
 
 #![allow(clippy::disallowed_methods)] // test and harness-only builders
 

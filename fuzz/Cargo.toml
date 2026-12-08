@@ -23,7 +23,7 @@ pf-flv = { path = "../plugins/formats/flv" }
 pf-ogg = { path = "../plugins/formats/ogg" }
 pf-text = { path = "../plugins/text" }
 pf-subparse = { path = "../plugins/subparse" }
-pf-tags = { path = "../plugins/tags" }
+pf-tags = { path = "../plugins/tags", features = ["fixture"] }
 pf-hdr = { path = "../plugins/video/hdr" }
 pf-libflac = { path = "../plugins/audio/libflac", features = ["encoder"] }
 pf-mp3 = { path = "../plugins/audio/mp3" }

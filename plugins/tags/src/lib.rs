@@ -6,6 +6,8 @@
 mod aiff;
 mod ape;
 mod chapters;
+#[cfg(any(test, feature = "fixture"))]
+#[doc(hidden)]
 pub mod fixture;
 mod flac;
 pub mod flacmeta;

@@ -471,6 +471,7 @@ dependencies = [
  "pf-open",
  "pf-reactor",
  "pf-sim",
+ "pf-tags",
  "profluens-core",
 ]
 

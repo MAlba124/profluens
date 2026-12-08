@@ -302,8 +302,8 @@ impl Track {
     /// The delay an audio track declares, in media ticks, and zero for any other. Audio is
     /// stamped in media time with the priming declared as delay, like Matroska's `CodecDelay`
     /// (RFC 9559 5.1.4.1.25), and the decoder cuts what falls before zero. Audio of a family
-    /// without priming keeps only the sample its first edit splits and declares what the edit
-    /// cuts of it, less than that sample.
+    /// without priming keeps only the sample its first edit splits, none behind an empty edit,
+    /// and declares what the edit cuts of it, less than that sample.
     pub fn delay_ticks(&self) -> i64 {
         match self.kind() {
             TrackKind::Audio if primes(self.entry.family) => self.media_time.max(0),

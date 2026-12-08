@@ -186,3 +186,11 @@ fn a_seek_in_trimmed_pcm_restarts_within_a_group_of_its_point() {
     );
     assert_eq!(tables.tracks()[0].delay_ticks(), 40_000 - 39 * 1024);
 }
+
+/// An empty second, then the media from 0.5 s. Nothing the edit cuts is presented, the group it
+/// splits included, so the audio starts with the first group wholly inside the edit.
+#[test]
+fn pcm_cut_by_an_edit_behind_an_empty_edit_is_not_presented() {
+    let (out, delay) = presented(&grouped(80_000, &[(1_000, -1), (5_000, 4_000)]));
+    assert_eq!((delay, out[0]), (0, (4096 + 4096, 1_012_000_000)), "{:?}", &out[..3]);
+}

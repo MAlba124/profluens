@@ -1043,7 +1043,9 @@ impl TrackTable {
         let edits = &list.edits;
         let first_media = edits.first().map(|e| e.media);
         let priming = kind == TrackKind::Audio && primed;
-        let cut = kind == TrackKind::Audio && !primed;
+        // behind an empty edit a delay cannot cut what the edit leaves out of the split sample
+        let cut =
+            kind == TrackKind::Audio && !primed && edits.first().is_some_and(|e| e.start == 0);
         let mut shown = vec![(u32::MAX, 0u32); edits.len()];
         // the samples an edit or the priming keeps, the first, the last and how many
         let mut kept = (u32::MAX, 0u32, 0u32);

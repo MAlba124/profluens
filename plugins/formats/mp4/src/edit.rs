@@ -214,7 +214,7 @@ pub(crate) fn apply_lead(
     let first = edits[0];
     let lead = match kind {
         TrackKind::Audio if primed => Lead::Priming,
-        TrackKind::Audio => {
+        TrackKind::Audio if first.start == 0 => {
             let before = samples.iter().map(Sample::pts).filter(|&m| m < first.media).max();
             let at_edit = samples.iter().any(|s| s.pts() == first.media);
             before.filter(|_| !at_edit).map_or(Lead::Nothing, Lead::Split)

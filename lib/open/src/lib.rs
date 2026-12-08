@@ -389,35 +389,6 @@ impl Opened {
         !matches!(self.meta.0, parts::Meta::None)
     }
 
-    /// Whether the open read an index that places the key frames, a Matroska file's Cues, an AVI
-    /// file's whole index or an MP4 file's sample tables. False when [`Want::index`] was not
-    /// asked, for a partial AVI index and for the other containers.
-    pub fn has_index(&self) -> bool {
-        match &self.index.0 {
-            parts::Index::Mkv(parsed) => !parsed.cues.is_empty(),
-            parts::Index::Avi(index) => index.whole,
-            parts::Index::Mp4(_) => true,
-            parts::Index::None | parts::Index::Bare(_) => false,
-        }
-    }
-
-    /// Whether the open holds the bytes chapters are read from, a Matroska Chapters element, an
-    /// MP4 `moov`, an Ogg stream's Vorbis comment or a FLAC file's comment blocks. Those may state
-    /// no chapter, false means `pf_tags::item::chapters` finds none. False when neither
-    /// [`Want::meta`] nor [`Want::chapters`] was asked, once the meta was taken and once
-    /// [`Opened::shed_head`] let go of the `moov`.
-    pub fn has_chapters(&self) -> bool {
-        match (&self.meta.0, &self.chapters.0) {
-            (parts::Meta::Mkv(meta), _) => !meta.chapters.is_empty(),
-            (parts::Meta::Moov(_) | parts::Meta::Ogg(_), _) => true,
-            (parts::Meta::Bare { raw, flac, .. }, _) => *flac && !raw.comments.is_empty(),
-            (parts::Meta::None, parts::Chapters::Mkv { chapters, .. }) => !chapters.is_empty(),
-            (parts::Meta::None, parts::Chapters::None) => false,
-            (parts::Meta::None, parts::Chapters::Moov(_) | parts::Chapters::Ogg(_)) => true,
-            (parts::Meta::None, parts::Chapters::Flac(blocks)) => !blocks.is_empty(),
-        }
-    }
-
     /// Outside semver, for pf-tags and the tests. pf-tags pins pf-open exactly.
     #[doc(hidden)]
     pub fn index(&self) -> &Index {

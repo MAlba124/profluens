@@ -303,3 +303,49 @@ fn tracks_of_declares_the_delay_the_folded_tables_declare() {
         assert_eq!((described, folded), (want, want), "{shape}");
     }
 }
+
+/// `head` with an `mvex` behind its track, a fragmented movie's.
+fn fragmented(head: &[u8]) -> Vec<u8> {
+    let ftyp = 20;
+    let mvex = boxed(b"mvex", &full(b"trex", &be32(&[1, 1, 0, 0, 0])));
+    [&head[..ftyp], &boxed(b"moov", &[&head[ftyp + 8..], &mvex[..]].concat())[..]].concat()
+}
+
+/// Tables that state no sample, fewer times than samples or chunks short of their entries, as a
+/// head rebuilt without its tables holds them, leave the delay of trimmed PCM unknown. A
+/// fragmented movie's tables state no sample and it keeps the media time its fragments take.
+#[test]
+fn tables_short_of_their_samples_leave_the_delay_of_trimmed_pcm_unknown() {
+    let (entry, edits) = (twos(), [(200, 2500)]);
+    let shape = |stsz: &[u8], stts: &[u8], stsc: &[u8], chunks: &[u32]| {
+        let frames = 4096;
+        movie_of(&Shape {
+            entry: &entry,
+            stsz,
+            stts,
+            stsc,
+            chunks,
+            ctts: None,
+            frames,
+            edits: &edits,
+        })
+    };
+    let (empty, four, grouped) = (be32(&[0]), be32(&[1024, 4]), be32(&[1, 4096]));
+    let (times, one_chunk, frames) =
+        (be32(&[1, 4, 1024]), be32(&[1, 1, 4, 1]), be32(&[1, 4096, 1]));
+    let no_sample = shape(&be32(&[1024, 0]), &times, &empty, &[]);
+    let cases = [
+        ("no sample", no_sample.clone()),
+        ("no time", shape(&four, &empty, &one_chunk, &[4096])),
+        ("fewer times", shape(&four, &be32(&[1, 2, 1024]), &one_chunk, &[4096])),
+        ("no chunk", shape(&grouped, &frames, &empty, &[])),
+        ("no chunk map", shape(&grouped, &frames, &empty, &[4096])),
+    ];
+    for (form, head) in cases {
+        assert_eq!(Tables::tracks_of(&head).expect("tracks")[0].delay_ticks(), 0, "{form}");
+    }
+    let whole = shape(&four, &times, &one_chunk, &[4096]);
+    assert_eq!(Tables::tracks_of(&whole).expect("tracks")[0].delay_ticks(), 452);
+    let fragments = Tables::tracks_of(&fragmented(&no_sample)).expect("tracks");
+    assert_eq!(fragments[0].delay_ticks(), 2500);
+}

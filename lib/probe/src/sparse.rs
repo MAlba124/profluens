@@ -31,8 +31,9 @@ const STCO: u8 = 8;
 pub enum Sparse {
     /// The `ftyp` and a `moov` rebuilt of the boxes read. Each `stbl` not held whole keeps its
     /// `stsd`, the first runs of its `stts` and empty tables in place of the others, so a
-    /// track's bitrate from its sample sizes is unknown and its frame duration that of the
-    /// first runs. Byte offsets in it are not the file's.
+    /// track's bitrate from its sample sizes and the delay of audio without priming behind an
+    /// edit are unknown, and its frame duration is that of the first runs. Byte offsets in it
+    /// are not the file's.
     Head(Vec<u8>),
     /// The file needs its whole head, a fragmented movie or a layout the walk does not take.
     Whole,

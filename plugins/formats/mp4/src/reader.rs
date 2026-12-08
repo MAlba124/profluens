@@ -283,7 +283,7 @@ pub struct Track {
     /// movie's `trex` default. 0 for unknown.
     pub frame_ticks: u32,
     /// The delay of audio without priming, what the first edit cuts of the sample it splits,
-    /// else the whole media time where no edit was followed on the tables.
+    /// else the whole media time where no edit was followed on the tables, 0 for unknown.
     pub(crate) cut_delay: i64,
 }
 
@@ -307,7 +307,9 @@ impl Track {
     /// and declares what the edit cuts of it, less than that sample. [`Tables::tracks_of`] finds
     /// that sample by decode time among every sample the tables state, so it declares what the
     /// folded tables do but for a track of a sample an entry whose `ctts` offsets are not all 0
-    /// and for a file whose end cuts samples the tables state.
+    /// and for a file whose end cuts samples the tables state. Where the tables of a movie that
+    /// is not fragmented state no sample, fewer times than samples or chunks that do not hold
+    /// them, as a head rebuilt without its tables does, it declares 0, unknown.
     pub fn delay_ticks(&self) -> i64 {
         match self.kind() {
             TrackKind::Audio if primes(self.entry.family) => self.media_time.max(0),
@@ -2484,9 +2486,13 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
             track.cut_delay = table.cut_delay().unwrap_or(track.cut_delay);
         }
     } else {
+        let fragmented = mvex.is_some();
         for (track, stbl) in tracks.iter_mut().zip(&stbls) {
-            let delay = stbl.as_ref().and_then(crate::stbl::cut_delay_of);
-            track.cut_delay = delay.unwrap_or(track.cut_delay);
+            track.cut_delay = match stbl.as_ref().map(crate::stbl::split_delay_of) {
+                Some(Ok(Some(delay))) => delay,
+                Some(Err(crate::stbl::Unstated)) if !fragmented => 0,
+                _ => track.cut_delay,
+            };
         }
     }
 

@@ -474,42 +474,56 @@ impl Starts<'_> {
     }
 }
 
+/// Tables that do not state the samples [`split_delay_of`] reads a split off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unstated;
+
 /// What [`TrackTable::cut_delay`] gives for audio without priming once `stbl` is folded, read
 /// off its `stts` and `stsc` runs alone. Decode times, so a `ctts` of a track of a sample an
 /// entry is not read, and every sample the tables state, so not where the file's end cuts them.
-/// None where the fold follows no edit, for any other track, and for tables the fold refuses.
+/// None where the fold follows no edit and for any other track. [`Unstated`] where the tables
+/// state no sample, fewer times than samples, or for grouped PCM chunks that do not map every
+/// entry, as a head rebuilt without its tables states them.
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn cut_delay_of(stbl: &Stbl<'_>) -> Option<i64> {
-    let list = stbl.edits.as_ref().filter(|_| stbl.kind == TrackKind::Audio && !stbl.primed)?;
+pub(crate) fn split_delay_of(stbl: &Stbl<'_>) -> Result<Option<i64>, Unstated> {
+    let audio = stbl.kind == TrackKind::Audio && !stbl.primed;
+    let Some(list) = stbl.edits.as_ref().filter(|_| audio) else { return Ok(None) };
     let be32 = |body: &[u8], at: usize| {
-        body.get(at..at + 4).map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
+        let word = body.get(at..at + 4).ok_or(Unstated)?;
+        Ok(u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
     };
     let (entries, chunks) = (be32(stbl.sizes, 8)?, be32(stbl.offsets, 4)?);
-    let (rows, stated) = stts_rows(stbl.stts).ok()?;
-    if stated < u64::from(entries) {
-        return None;
+    let (rows, stated) = stts_rows(stbl.stts).map_err(|_| Unstated)?;
+    if entries == 0 || stated < u64::from(entries) {
+        return Err(Unstated);
     }
-    let times = build_time_runs(rows, u64::from(entries)).ok()?;
+    let times = build_time_runs(rows, u64::from(entries)).map_err(|_| Unstated)?;
     let group = crate::reader::pcm_group(stbl.sizes, stbl.stz2, stbl.pcm_frame);
     let runs = match group {
         0 => Box::default(),
         _ => {
-            let stsc = build_stsc_runs(stsc_rows(stbl.stsc).ok()?, chunks as usize, 0).ok()?;
-            (stsc.mapped == u64::from(entries)).then_some(stsc.runs)?
+            let rows = stsc_rows(stbl.stsc).map_err(|_| Unstated)?;
+            let stsc = build_stsc_runs(rows, chunks as usize, 0).map_err(|_| Unstated)?;
+            (stsc.mapped == u64::from(entries)).then_some(stsc.runs).ok_or(Unstated)?
         }
     };
     let span = if group == 0 { 1 } else { PCM_GROUP };
     let starts = Starts { times: &times, runs: &runs, span, entries };
     let edits = &list.edits;
     if !starts.shown(edits) {
-        return None;
+        return Ok(None);
     }
     let split = match edits.first() {
         Some(first) if cuts(stbl.kind, stbl.primed, edits) => starts.split(first.media),
         _ => None,
     };
-    Some(delay_of(edits, split.map_or(Lead::Nothing, |(_, at)| Lead::Split(at))))
+    Ok(Some(delay_of(edits, split.map_or(Lead::Nothing, |(_, at)| Lead::Split(at)))))
+}
+
+#[cfg(test)]
+fn cut_delay_of(stbl: &Stbl<'_>) -> Option<i64> {
+    split_delay_of(stbl).ok().flatten()
 }
 
 /// When a sample numbered `n` that the media presents at `m` is presented by `edits`, and

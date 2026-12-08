@@ -76,7 +76,8 @@ pub struct Caps {
     /// An MP4 opened for its tracks alone ([`Want::TRACKS`]) is read without its sample tables,
     /// see `pf_probe::sparse`. [`Opened::head`] is then a `moov` rebuilt for describing, not
     /// one a demuxer starts from, a track's bitrate is known only where its entry or a constant
-    /// sample size states it, and its frame duration is that of the first `stts` runs.
+    /// sample size states it, and its frame duration is that of the first `stts` runs. The delay
+    /// of audio without priming behind an edit is 0, unknown, where its tables were not held.
     pub sparse_moov: bool,
 }
 

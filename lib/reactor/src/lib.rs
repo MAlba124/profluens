@@ -56,6 +56,8 @@ const MAX_PENDING: usize = 1024;
 const TABLE: usize = 64;
 const MAX_SLOTS: usize = 4096;
 const MAX_TIMERS: usize = 4096;
+/// A timer further out fires this far out, which no run outlives.
+const FARTHEST_TIMER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 const MAX_PARKED: usize = 64;
 const MAX_FDS: usize = 1 << 16;
 const NONE: u32 = u32::MAX;
@@ -943,7 +945,7 @@ impl Reactor for OsReactor {
                     }
                 }
                 Op::Timer { after } if self.timers.len() < MAX_TIMERS => {
-                    let (at, seq) = (Instant::now() + after, self.timer_seq);
+                    let (at, seq) = (Instant::now() + after.min(FARTHEST_TIMER), self.timer_seq);
                     self.timer_seq += 1;
                     self.timers.push(Timer { at, seq, op: s.op, element: s.element, user: s.user });
                 }

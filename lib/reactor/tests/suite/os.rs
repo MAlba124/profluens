@@ -387,6 +387,20 @@ fn timers_complete_in_deadline_order_and_not_early() {
 }
 
 #[test]
+fn a_timer_of_duration_max_waits_until_cancelled() {
+    let mut r = rig(64);
+    let never = r.submit(Op::Timer { after: Duration::MAX }, None);
+    let soon = r.submit(Op::Timer { after: Duration::from_millis(5) }, None);
+    assert_eq!(r.wait(soon).result, IoResult::Ok(0));
+    assert!(!r.done(never), "a timer of Duration::MAX fired");
+    let year = Duration::from_secs(365 * 24 * 3600);
+    assert!(r.r.due_in().expect("the timer waits") > year, "{:?}", r.r.due_in());
+    r.submit(Op::Cancel { target: never }, None);
+    assert_eq!(r.wait(never).result, IoResult::Cancelled);
+    assert!(r.r.due_in().is_none());
+}
+
+#[test]
 fn a_name_resolves_and_an_unknown_one_fails() {
     let mut r = rig(64);
     let name =

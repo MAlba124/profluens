@@ -37,20 +37,29 @@ use rustix::io::Errno;
 use stein_io::queue::{self, Cqe, Key, Owned, Queue, Setup};
 
 pub use disk::Reads;
+/// Outside semver, for the tests and examples.
+#[doc(hidden)]
 pub use hygiene::{
-    HYGIENE_WINDOW, Hint, POSIX_FADV_DONTNEED, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL,
-    SYNC_FILE_RANGE_WRITE, StreamHygiene,
+    Hint, POSIX_FADV_DONTNEED, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, SYNC_FILE_RANGE_WRITE,
+    StreamHygiene,
 };
+/// Outside semver, for the punt bench.
+#[doc(hidden)]
 pub use punt::{PuntStats, ReadPunting};
 pub use stein_io::Backend;
 pub use stein_io::queue::Want;
+/// Outside semver, for the tests and examples.
+#[doc(hidden)]
 pub use sys::{fadvise, physical, sync_file_range};
 
 use bell::EventBell;
+use hygiene::HYGIENE_WINDOW;
 use resolve::Resolver;
 
 const MAX_OPS: usize = 256;
 /// The least room [`OsReactor::sized`] gives, the bell's read and a cancel beside a few ops.
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub const MIN_OPS: usize = 16;
 const MAX_PENDING: usize = 1024;
 const TABLE: usize = 64;
@@ -65,6 +74,8 @@ const BELL: u64 = u64::MAX;
 const HINT: u64 = 1 << 62;
 const REAP: usize = 64;
 /// Passes `run_once` leaves owed entries for the park's wait to carry before it enters itself.
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub const HOLD: u8 = 2;
 /// Passes epoll leaves a receive armed before unpolled, in a group that never parks.
 const ARMED_HOLD: u8 = 16;
@@ -93,7 +104,9 @@ pub fn factory_on(want: Want) -> ReactorFactory {
 #[allow(clippy::disallowed_methods)]
 static PARKED: Mutex<Vec<UdpSocket>> = Mutex::new(Vec::new());
 
-/// Leave a bound UDP socket for the reactor that binds its address to adopt.
+/// Leave a bound UDP socket for the reactor that binds its address to adopt. Outside semver, for
+/// the tests.
+#[doc(hidden)]
 pub fn park_udp(sock: UdpSocket) -> Result<SocketAddr, IoError> {
     let addr = sock.local_addr().map_err(|e| io_error(&e))?;
     let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -104,7 +117,9 @@ pub fn park_udp(sock: UdpSocket) -> Result<SocketAddr, IoError> {
     Ok(addr)
 }
 
-/// Kernel enters per reactor, added to the process totals on drop.
+/// Kernel enters per reactor, added to the process totals on drop. Outside semver, for the tests
+/// and the punt bench.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Enters {
     pub submits: u64,
@@ -114,17 +129,18 @@ pub struct Enters {
 static SUBMITS: AtomicU64 = AtomicU64::new(0);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 
-pub fn enters() -> Enters {
+#[allow(dead_code)]
+pub(crate) fn enters() -> Enters {
     Enters { submits: SUBMITS.load(Ordering::Relaxed), waits: WAITS.load(Ordering::Relaxed) }
 }
 
-pub fn take_parked(addr: SocketAddr) -> Option<UdpSocket> {
+pub(crate) fn take_parked(addr: SocketAddr) -> Option<UdpSocket> {
     let mut parked = PARKED.lock().unwrap_or_else(|e| e.into_inner());
     let at = parked.iter().position(|p| p.local_addr().is_ok_and(|a| a == addr))?;
     Some(parked.swap_remove(at))
 }
 
-pub fn io_error(e: &io::Error) -> IoError {
+pub(crate) fn io_error(e: &io::Error) -> IoError {
     match e.kind() {
         ErrorKind::NotFound => IoError::NotFound,
         ErrorKind::PermissionDenied => IoError::Denied,
@@ -359,6 +375,8 @@ impl OsReactor {
         Self::sized(want, MAX_OPS)
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn sized(want: Want, ops: usize) -> Result<Self, IoError> {
         Self::made(want, ops, Waits::Any)
     }
@@ -449,10 +467,14 @@ impl OsReactor {
         }
     }
 
+    /// Outside semver, for the tests and the punt bench.
+    #[doc(hidden)]
     pub fn enters(&self) -> Enters {
         self.enters
     }
 
+    /// Outside semver, for the tests.
+    #[doc(hidden)]
     pub fn set_hygiene_window(&mut self, bytes: u64) {
         self.hygiene_window = bytes;
         for s in &mut self.slots {
@@ -468,11 +490,15 @@ impl OsReactor {
         self.reads = reads;
     }
 
-    /// How positioned file reads use `io_uring` workers for files opened from now on.
+    /// How positioned file reads use `io_uring` workers for files opened from now on. Outside
+    /// semver, for the punt bench.
+    #[doc(hidden)]
     pub fn set_punting(&mut self, punting: ReadPunting) {
         self.punting = punting;
     }
 
+    /// Outside semver, for the punt bench.
+    #[doc(hidden)]
     pub fn punt_stats(&self) -> PuntStats {
         self.punt_stats
     }

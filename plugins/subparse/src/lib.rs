@@ -3,6 +3,11 @@
 
 //! profluens-subparse (`pf-subparse`), text subtitle parsers, the flat `subtitle/cue-ir` cue
 //! and the `subparse` element, plus `vttwrite`, cues to WebVTT segments.
+//!
+//! # License
+//!
+//! This crate is LGPL-2.1-or-later, the text is in its `LICENSE` file. Its parsers are ports of
+//! the GStreamer subparse elements. The rest of the profluens workspace is MIT.
 
 // The one audited exception is `pod`, the record casts of the wire layouts.
 #![deny(unsafe_code)]

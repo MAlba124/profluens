@@ -15,7 +15,7 @@ cargo nextest run --cargo-profile fasttest
 
 ## License
 
-The profluens code is MIT, see [LICENSE](LICENSE). Some crates build or carry third-party code under its own license:
+The profluens code is MIT, see [LICENSE](LICENSE), apart from `pf-subparse`, which is LGPL-2.1-or-later because its parsers are ports of the GStreamer subparse elements, see [plugins/subparse/LICENSE](plugins/subparse/LICENSE). Some crates build or carry third-party code under its own license:
 
 | crate | third-party code | license | text |
 |---|---|---|---|

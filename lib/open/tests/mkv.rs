@@ -784,13 +784,13 @@ fn an_mkv_open_keeps_attached_pictures_within_max_pictures() {
         b.extend(el(&[0x46, 0x5C], &vec![0x11; size]));
         body.extend(el(&[0x61, 0xA7], &b));
     }
-    let f = mkv_file(2);
-    let cut = f.clusters[0] as usize;
-    let file = [&f.bytes[..cut], &el(&[0x19, 0x41, 0xA4, 0x69], &body), &f.bytes[cut..]].concat();
+    let synth = mkv_file(2);
+    let cut = synth.clusters[0] as usize;
+    let attachments = el(&[0x19, 0x41, 0xA4, 0x69], &body);
+    let file = [&synth.bytes[..cut], &attachments, &synth.bytes[cut..]].concat();
     let caps = Caps { max_picture: size as u64, max_pictures: 4 * size as u64, ..Caps::default() };
-    let (o, _) = open_with(&file, Want::ALL, caps);
-    let o = o.unwrap();
-    let Meta::Mkv(m) = &o.meta else { panic!("{:?}", o.meta) };
-    assert_eq!(m.pictures.len(), 4);
-    assert!(m.pictures.iter().all(|p| p.data.len() == size));
+    let opened = open_with(&file, Want::ALL, caps).0.unwrap();
+    let Meta::Mkv(meta) = &opened.meta else { panic!("{:?}", opened.meta) };
+    assert_eq!(meta.pictures.len(), 4);
+    assert!(meta.pictures.iter().all(|picture| picture.data.len() == size));
 }

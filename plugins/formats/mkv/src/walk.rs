@@ -412,7 +412,7 @@ impl MetaWalk {
         let fits = |held: u64| held.saturating_add(len) <= self.max_pictures;
         if !fits(self.held) && is_cover_name(&self.pic.name) {
             let covers = &self.meta.pictures[..self.covers];
-            if fits(covers.iter().map(|a| a.data.len() as u64).sum()) {
+            if fits(covers.iter().map(|cover| cover.data.len() as u64).sum()) {
                 while !fits(self.held)
                     && let Some(dropped) = self.meta.pictures.pop()
                 {
@@ -1457,22 +1457,24 @@ mod tests {
         let one = attached("art.png", "image/png", &[7; 16]);
         let att = master(id::ATTACHMENTS, &vec![one; MAX_ATTACHMENTS + 8]);
         let (file, head, _, _) = meta_file(&att);
-        let m = drive_slice(&mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20), &file).unwrap();
-        assert!(m.error.is_none(), "{:?}", m.error);
-        assert_eq!(m.pictures.len(), MAX_ATTACHMENTS);
+        let walk = &mut MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20);
+        let meta = drive_slice(walk, &file).unwrap();
+        assert!(meta.error.is_none(), "{:?}", meta.error);
+        assert_eq!(meta.pictures.len(), MAX_ATTACHMENTS);
     }
 
     /// Images past the budget are left out unread, a cover drops those that are none to fit.
     #[test]
     fn the_images_kept_stay_within_the_byte_budget_covers_first() {
         let names = ["a.png", "b.png", "cover.jpg", "d.png", "big.png"];
-        let files: Vec<_> = names.iter().map(|n| attached(n, "image/png", &[7; 40])).collect();
+        let files: Vec<_> =
+            names.iter().map(|name| attached(name, "image/png", &[7; 40])).collect();
         let (file, head, _, _) = meta_file(&master(id::ATTACHMENTS, &files));
         let mut log = Vec::new();
         let walk = &mut MetaAt::new(&file[..head], 1 << 20, 100, 100);
-        let m = drive_slice_log(walk, &file, &mut log).unwrap();
-        let kept: Vec<_> = m.pictures.iter().map(|a| a.name.as_str()).collect();
+        let meta = drive_slice_log(walk, &file, &mut log).unwrap();
+        let kept: Vec<_> = meta.pictures.iter().map(|pic| pic.name.as_str()).collect();
         assert_eq!(kept, ["cover.jpg", "a.png"]);
-        assert_eq!(log.iter().filter(|n| n.len == 40).count(), 3, "{log:?}");
+        assert_eq!(log.iter().filter(|need| need.len == 40).count(), 3, "{log:?}");
     }
 }

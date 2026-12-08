@@ -157,7 +157,7 @@ impl Scan {
                     self.reader.recycle(p.data);
                     return;
                 }
-                let held = self.streams.iter().any(|s| s.serial == p.serial);
+                let held = self.streams.iter().any(|stream| stream.serial == p.serial);
                 if held || self.streams.len() == MAX_STREAMS {
                     self.reader.recycle(p.data);
                     continue;
@@ -288,8 +288,9 @@ fn last_pages(streams: &mut [Stream], tail: &[u8]) {
             continue;
         }
         let serial = page.serial();
-        if let Some(s) = streams.iter_mut().find(|s| s.serial == serial && s.last.is_empty()) {
-            s.last = start..start + page.len();
+        let unseen = |stream: &&mut Stream| stream.serial == serial && stream.last.is_empty();
+        if let Some(stream) = streams.iter_mut().find(unseen) {
+            stream.last = start..start + page.len();
             left -= 1;
         }
     }

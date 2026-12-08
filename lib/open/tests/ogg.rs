@@ -275,19 +275,19 @@ fn speex_and_theora_fixtures_are_timed() {
 #[test]
 fn an_ogg_open_keeps_at_most_256_streams_and_one_per_serial() {
     let head = opus_head(2, 0);
-    let mut f = Vec::new();
+    let mut file = Vec::new();
     for serial in (1000..1300).chain([1000]) {
-        pf_ogg::write_page(&mut f, 0x02, 0, serial, 0, &[head.len() as u8], &head);
+        pf_ogg::write_page(&mut file, 0x02, 0, serial, 0, &[head.len() as u8], &head);
     }
     for (serial, secs) in [(1000, 2), (1255, 3), (1299, 9)] {
-        pf_ogg::write_page(&mut f, 0, secs * 48_000, serial, 1, &[1], &[0x08]);
+        pf_ogg::write_page(&mut file, 0, secs * 48_000, serial, 1, &[1], &[0x08]);
     }
-    let o = open(&f);
-    assert_eq!(o.tracks.len(), 256);
-    let streams: Vec<u32> = o.tracks.iter().map(|t| t.stream).collect();
+    let opened = open(&file);
+    assert_eq!(opened.tracks.len(), 256);
+    let streams: Vec<u32> = opened.tracks.iter().map(|track| track.stream).collect();
     assert_eq!(streams, (1000..1256).collect::<Vec<_>>());
-    assert_eq!(o.tracks[0].duration_ns, 2_000 * MS);
-    assert_eq!(o.tracks[255].duration_ns, 3_000 * MS);
-    assert!(o.tracks[1..255].iter().all(|t| t.duration_ns == 0));
-    assert_eq!(o.duration_ns, 3_000 * MS, "the stream past the cap is not timed");
+    assert_eq!(opened.tracks[0].duration_ns, 2_000 * MS);
+    assert_eq!(opened.tracks[255].duration_ns, 3_000 * MS);
+    assert!(opened.tracks[1..255].iter().all(|track| track.duration_ns == 0));
+    assert_eq!(opened.duration_ns, 3_000 * MS, "the stream past the cap is not timed");
 }

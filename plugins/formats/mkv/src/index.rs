@@ -670,7 +670,7 @@ mod tests {
         let cues = [cue(1, 10 * S, 1_000_000, None), cue(2, 9 * S, 2_000_000, None)];
         let tracks = [track(1, "V_VP9"), track(2, "A_OPUS")];
         let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
-        let key = entries.iter().find(|e| e.time_ns == 10 * S).unwrap();
+        let key = entries.iter().find(|entry| entry.time_ns == 10 * S).unwrap();
         assert_eq!((key.restart, key.restart_ns), (1_000_000, 9 * S));
     }
 

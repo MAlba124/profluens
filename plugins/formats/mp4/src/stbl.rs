@@ -4,7 +4,7 @@
 //! of the runs, so the walk forward keeps a place a track and the tables cost what the boxes do.
 
 use crate::boxes::{self, BoxError, SampleSizes};
-use crate::edit::{self, Edit, EditList};
+use crate::edit::{self, Edit, EditList, Lead};
 use crate::reader::{
     MAX_SAMPLES, MAX_TRACKS, Mp4Error, PACE_RESUME, PACE_SLACK, PCM_GROUP, Room, Sample, SizeStats,
     Stbl, TrackKind,
@@ -315,8 +315,8 @@ enum Edits {
         /// The sample numbers a video edit decodes from its sync sample to its last shown,
         /// ascending and apart. One of them outside every edit is hidden.
         needed: Box<[(u32, u32)]>,
-        /// Audio keeps what lies before its first edit as priming.
-        audio: bool,
+        /// What audio keeps of what lies before its first edit.
+        lead: Lead,
         /// The sample numbers kept, from the first to past the last, when they are a run
         /// of them. None when the walk has to tell.
         kept: Option<(u32, u32)>,
@@ -408,7 +408,7 @@ fn bisect(len: usize, before: impl Fn(usize) -> bool) -> usize {
 fn presented(
     edits: &[Edit],
     needed: &[(u32, u32)],
-    audio: bool,
+    lead: Lead,
     n: u32,
     m: i64,
 ) -> Option<(i64, bool)> {
@@ -420,7 +420,7 @@ fn presented(
     match edit::edit_of(edits, m) {
         Some(k) => Some((edits[k].start.saturating_add(m.saturating_sub(edits[k].media)), false)),
         None if within() => Some((edit::hidden_stamp(edits, m), true)),
-        None if audio && m < first.media => {
+        None if m < first.media && lead.keeps(m) => {
             Some((first.start.saturating_add(m.saturating_sub(first.media)), false))
         }
         None => None,
@@ -1020,7 +1020,7 @@ impl TrackTable {
         };
         // The edits go by the track's order, read before the chunks are put in the file's.
         let presented = match &s.edits {
-            Some(list) if !table.first().done => table.follow(track, s.kind, list),
+            Some(list) if !table.first().done => table.follow(track, s.kind, s.primed, list),
             _ => true,
         };
         if !ascends {
@@ -1039,29 +1039,37 @@ impl TrackTable {
     /// the times then move back by its first media time.
     // Cold path, once per track.
     #[allow(clippy::disallowed_methods)]
-    fn follow(&mut self, track: u16, kind: TrackKind, list: &EditList) -> bool {
+    fn follow(&mut self, track: u16, kind: TrackKind, primed: bool, list: &EditList) -> bool {
         let edits = &list.edits;
         let first_media = edits.first().map(|e| e.media);
-        let priming = |m: i64| kind == TrackKind::Audio && first_media.is_some_and(|f| m < f);
+        let priming = kind == TrackKind::Audio && primed;
+        let cut = kind == TrackKind::Audio && !primed;
         let mut shown = vec![(u32::MAX, 0u32); edits.len()];
         // the samples an edit or the priming keeps, the first, the last and how many
         let mut kept = (u32::MAX, 0u32, 0u32);
+        // the last sample before the first edit and its time, and whether one starts at it
+        let (mut before, mut at_edit) = (None::<(u32, i64)>, false);
         let mut see = |n: u32, m: i64| {
             let k = edit::edit_of(edits, m);
             if let Some(k) = k {
                 let (first, last) = &mut shown[k];
                 (*first, *last) = ((*first).min(n), (*last).max(n));
             }
-            if k.is_some() || priming(m) {
+            let early = first_media.is_some_and(|f| m < f);
+            if k.is_some() || (priming && early) {
                 kept = (kept.0.min(n), kept.1.max(n), kept.2 + 1);
             }
+            if cut && early && before.is_none_or(|(_, last)| m > last) {
+                before = Some((n, m));
+            }
+            at_edit |= first_media == Some(m);
         };
         // With every sample in the file and one an entry, the times are read off the runs.
-        let direct = self.group == 0 && self.prefix;
+        let direct = self.group == 0 && self.prefix && !(cut && !self.offsets.is_empty());
         if direct && self.offsets.is_empty() {
-            self.follow_monotone(edits, kind == TrackKind::Audio, &mut shown, &mut kept);
+            self.follow_monotone(edits, priming, &mut shown, &mut kept);
         } else if direct {
-            self.follow_ctts(edits, kind == TrackKind::Audio, &mut shown, &mut kept);
+            self.follow_ctts(edits, priming, &mut shown, &mut kept);
         } else {
             let mut h = self.first();
             while let Some((id, s)) = self.kept(track, &mut h) {
@@ -1073,6 +1081,19 @@ impl TrackTable {
             self.edits = Edits::Shift(list.first_media());
             return false;
         }
+        let split = match (cut, direct, edits.first()) {
+            (true, true, Some(first)) => self.split_monotone(first.media),
+            (true, false, _) => before.filter(|_| !at_edit).map(|(n, m)| (n, n, m)),
+            _ => None,
+        };
+        let lead = match split {
+            _ if priming => Lead::Priming,
+            Some((from, to, m)) => {
+                kept = (kept.0.min(from), kept.1.max(to), kept.2 + (to - from + 1));
+                Lead::Split(m)
+            }
+            None => Lead::Nothing,
+        };
         let mut needed: Vec<(u32, u32)> = Vec::new();
         if kind == TrackKind::Video {
             let mut firsts: Vec<(u32, u32)> =
@@ -1127,10 +1148,33 @@ impl TrackTable {
         self.edits = Edits::Followed {
             edits: edits.clone().into_boxed_slice(),
             needed: needed.into_boxed_slice(),
-            audio: kind == TrackKind::Audio,
+            lead,
             kept: run.filter(|_| direct),
         };
         true
+    }
+
+    /// The samples of a monotone track that start at the last time before `media`, first and
+    /// last, and that time. None when a sample starts at `media` or none lies before it.
+    fn split_monotone(&self, media: i64) -> Option<(u32, u32, i64)> {
+        let total = self.total as usize;
+        let upto = bisect(total, |n| self.dts_at(n as u32) < media) as u32;
+        let last = upto.checked_sub(1).filter(|_| self.dts_at(upto) != media)?;
+        let at = self.dts_at(last);
+        let from = bisect(total, |n| self.dts_at(n as u32) < at) as u32;
+        Some((from, last, at))
+    }
+
+    /// The delay of audio without priming, what its first edit cuts of the sample it splits.
+    /// None when no edit was followed.
+    pub(crate) fn cut_delay(&self) -> Option<i64> {
+        match &self.edits {
+            Edits::Followed { edits, lead: Lead::Split(at), .. } => {
+                Some(edits.first().map_or(0, |e| e.media.saturating_sub(*at)))
+            }
+            Edits::Followed { .. } => Some(0),
+            _ => None,
+        }
     }
 
     fn dts_at(&self, entry: u32) -> i64 {
@@ -1565,8 +1609,8 @@ impl TrackTable {
         match &self.edits {
             Edits::None => {}
             Edits::Shift(by) => s.back(*by),
-            Edits::Followed { edits, needed, audio, .. } => {
-                let (pts, hidden) = presented(edits, needed, *audio, n, s.pts())?;
+            Edits::Followed { edits, needed, lead, .. } => {
+                let (pts, hidden) = presented(edits, needed, *lead, n, s.pts())?;
                 if hidden {
                     s.hide();
                 }
@@ -1628,8 +1672,8 @@ impl TrackTable {
         match &self.edits {
             Edits::None => dts,
             Edits::Shift(by) => dts.saturating_sub(*by),
-            Edits::Followed { edits, needed, audio, .. } => {
-                presented(edits, needed, *audio, n, dts).map_or(dts, |at| at.0)
+            Edits::Followed { edits, needed, lead, .. } => {
+                presented(edits, needed, *lead, n, dts).map_or(dts, |at| at.0)
             }
         }
     }
@@ -2609,6 +2653,7 @@ mod tests {
                 stss: self.stss.as_deref(),
                 edits: self.edits.clone(),
                 kind: self.kind,
+                primed: self.pcm_frame == 0,
             }
         }
     }

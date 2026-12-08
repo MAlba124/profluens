@@ -209,7 +209,7 @@ fn fold_track(track_index: u16, s: &Stbl<'_>, out: &mut SampleIndex) -> Result<b
     let Some(list) = s.edits.as_ref().filter(|_| out.len() > from) else {
         return Ok(true);
     };
-    match edit::apply(&mut out[from..], s.kind, list) {
+    match edit::apply_lead(&mut out[from..], s.kind, s.primed, list) {
         Some(kept) => {
             out.truncate(from + kept);
             Ok(true)

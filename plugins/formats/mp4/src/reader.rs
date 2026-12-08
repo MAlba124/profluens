@@ -281,6 +281,9 @@ pub struct Track {
     /// The sample delta most samples take in media ticks, the `stts` one, else a fragmented
     /// movie's `trex` default. 0 for unknown.
     pub frame_ticks: u32,
+    /// The delay of audio without priming, what the first edit cuts of the sample it splits,
+    /// else the whole media time where no edit was followed on the tables.
+    pub(crate) cut_delay: i64,
 }
 
 impl Track {
@@ -298,11 +301,13 @@ impl Track {
 
     /// The delay an audio track declares, in media ticks, and zero for any other. Audio is
     /// stamped in media time with the priming declared as delay, like Matroska's `CodecDelay`
-    /// (RFC 9559 5.1.4.1.25), and the decoder cuts what falls before zero. Every audio track
-    /// keeps what lies before its first edit, so every one declares it.
+    /// (RFC 9559 5.1.4.1.25), and the decoder cuts what falls before zero. Audio of a family
+    /// without priming keeps only the sample its first edit splits and declares what the edit
+    /// cuts of it, less than that sample.
     pub fn delay_ticks(&self) -> i64 {
         match self.kind() {
-            TrackKind::Audio => self.media_time.max(0),
+            TrackKind::Audio if primes(self.entry.family) => self.media_time.max(0),
+            TrackKind::Audio => self.cut_delay,
             _ => 0,
         }
     }
@@ -328,6 +333,11 @@ impl Track {
         };
         pre_roll_ns(self.entry.family, core.unwrap_or(self.entry.sample_rate), self.timescale)
     }
+}
+
+/// Whether audio of `family` keeps what lies before its first edit as the decoder's priming.
+fn primes(family: &str) -> bool {
+    matches!(family, "aac" | "opus" | "ac3" | "eac3" | "mp3" | "flac")
 }
 
 /// At the sample entry's rate, else the media timescale, else 48 kHz, since `lead_of` takes a
@@ -434,6 +444,7 @@ impl Room {
 struct Rule {
     kind: TrackKind,
     timescale: u32,
+    /// The priming a seek starts ahead of its point, none for a family that cuts its lead.
     delay_ticks: i64,
     pre_roll_ns: u64,
     media_time: i64,
@@ -442,7 +453,7 @@ struct Rule {
 }
 
 impl Rule {
-    /// The stream time of a sample presented at `pts`, `shift` nanoseconds taken off.
+    /// The time a gate takes a sample presented at `pts` at, `shift` nanoseconds taken off.
     fn stamp(&self, pts: i64, shift: i128) -> u64 {
         let ns = ticks_to_ns(pts.saturating_add(self.delay_ticks), self.timescale);
         (i128::from(ns) - shift).clamp(0, i128::from(u64::MAX)) as u64
@@ -2464,6 +2475,9 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
         for track_index in unpresented {
             tracks[track_index].edit_refused = Some(EditRefusal::NothingPresented);
         }
+        for (track, table) in tracks.iter_mut().zip(&stbl) {
+            track.cut_delay = table.cut_delay().unwrap_or(track.cut_delay);
+        }
     }
 
     let Some(mvex) = mvex else {
@@ -2503,7 +2517,7 @@ fn rules_of(tracks: &[Track]) -> Vec<Rule> {
         .map(|track| Rule {
             kind: track.kind(),
             timescale: track.timescale,
-            delay_ticks: track.delay_ticks(),
+            delay_ticks: if primes(track.family()) { track.delay_ticks() } else { 0 },
             pre_roll_ns: track.pre_roll_ns(),
             media_time: track.media_time,
             rap: rap_of(track),
@@ -2830,6 +2844,7 @@ fn resolve_track(
                     .map(|h| h.body(stbl_body)),
                 edits: edits.clone(),
                 kind,
+                primed: primes(entry.family),
             })
         }
         _ if fragmented => None,
@@ -2870,6 +2885,7 @@ fn resolve_track(
         forced,
         bitrate,
         frame_ticks,
+        cut_delay: media_time.max(0),
     };
     Ok(Some((track, stbl)))
 }
@@ -3084,6 +3100,8 @@ pub(crate) struct Stbl<'a> {
     pub(crate) stss: Option<&'a [u8]>,
     pub(crate) edits: Option<EditList>,
     pub(crate) kind: TrackKind,
+    /// Audio that keeps what lies before its first edit as priming.
+    pub(crate) primed: bool,
 }
 
 fn track_kind(family: &str) -> TrackKind {

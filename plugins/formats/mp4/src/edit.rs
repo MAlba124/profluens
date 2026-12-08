@@ -1,6 +1,6 @@
 //! Edit lists (`elst`, ISO/IEC 14496-12 8.6.6) folded onto each sample's times at resolution.
 //! Samples outside every edit that a video edit needs are kept hidden, audio priming is kept as
-//! delay.
+//! delay. Audio without priming keeps only the sample its first edit splits.
 
 use crate::boxes::ElstEntry;
 use crate::reader::{Sample, TrackKind};
@@ -119,6 +119,27 @@ pub fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<EditList>
     Some(list)
 }
 
+/// What an audio track keeps of the media before its first edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lead {
+    Nothing,
+    /// All of it, the decoder priming.
+    Priming,
+    /// The samples from this media time on, the one the edit splits.
+    Split(i64),
+}
+
+impl Lead {
+    /// Whether a sample at media time `m` before the first edit is kept.
+    pub(crate) fn keeps(self, m: i64) -> bool {
+        match self {
+            Lead::Nothing => false,
+            Lead::Priming => true,
+            Lead::Split(from) => m >= from,
+        }
+    }
+}
+
 pub(crate) fn edit_of(edits: &[Edit], m: i64) -> Option<usize> {
     let after = edits.partition_point(|e| e.media <= m);
     let k = after.checked_sub(1)?;
@@ -137,6 +158,19 @@ pub(crate) fn hidden_stamp(edits: &[Edit], m: i64) -> i64 {
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
 pub fn apply(samples: &mut [Sample], kind: TrackKind, list: &EditList) -> Option<usize> {
+    apply_lead(samples, kind, true, list)
+}
+
+/// [`apply`], audio keeping what lies before its first edit as priming when `primed`, else only
+/// the sample the edit splits.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn apply_lead(
+    samples: &mut [Sample],
+    kind: TrackKind,
+    primed: bool,
+    list: &EditList,
+) -> Option<usize> {
     let edits = &list.edits;
     let mut shown = vec![(usize::MAX, 0usize); edits.len()];
     let mut any = false;
@@ -178,6 +212,15 @@ pub fn apply(samples: &mut [Sample], kind: TrackKind, list: &EditList) -> Option
         needed = merged;
     }
     let first = edits[0];
+    let lead = match kind {
+        TrackKind::Audio if primed => Lead::Priming,
+        TrackKind::Audio => {
+            let before = samples.iter().map(Sample::pts).filter(|&m| m < first.media).max();
+            let at_edit = samples.iter().any(|s| s.pts() == first.media);
+            before.filter(|_| !at_edit).map_or(Lead::Nothing, Lead::Split)
+        }
+        _ => Lead::Nothing,
+    };
     let (mut kept, mut range) = (0usize, 0usize);
     for i in 0..samples.len() {
         let mut s = samples[i];
@@ -191,7 +234,7 @@ pub fn apply(samples: &mut [Sample], kind: TrackKind, list: &EditList) -> Option
                 s.hide();
                 Some(hidden_stamp(edits, m))
             }
-            None if kind == TrackKind::Audio && m < first.media => {
+            None if m < first.media && lead.keeps(m) => {
                 Some(first.start.saturating_add(m - first.media))
             }
             None => None,

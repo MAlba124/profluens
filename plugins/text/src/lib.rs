@@ -1,6 +1,6 @@
-//! profluens-text (`profluens-text`), subtitle rendering. The bitmap subtitle decoders (PGS, DVB,
-//! VobSub), the flat `subtitle/bitmap` payload they write, and `suboverlay`, a latest-wins
-//! compositor that never blocks the video.
+//! profluens-text, subtitle rendering. The bitmap subtitle decoders (PGS, DVB, VobSub), the flat
+//! `subtitle/bitmap` payload they write, and `suboverlay`, a latest-wins compositor that never
+//! blocks the video.
 
 // The one exception is the `Pod` marker on the two bitmap records.
 #![deny(unsafe_code)]

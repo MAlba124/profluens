@@ -394,7 +394,7 @@ impl Topology {
 
     fn post(st: &mut Staging, control: &Control) {
         while let Some(step) = st.outbox.front().copied() {
-            match control.append(Command::Splice { step }) {
+            match control.append_with(Command::Splice { step }, &[]) {
                 Err(CommandError::Full) => return,
                 Ok(_) | Err(_) => st.outbox.pop_front(),
             };

@@ -29,7 +29,7 @@ pub const COMMAND_LOG_CAP: usize = 64;
 pub type Target = (ElementId, u64, Timestamp);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Command {
+pub(crate) enum Command {
     /// Flush and present from `to_time`. The log assigns `seek_gen`.
     Seek {
         seek_gen: u64,
@@ -54,6 +54,35 @@ pub enum Command {
     Splice {
         step: u32,
     },
+}
+
+/// What an app asks of a run through [`Control::append`]. Stops go through
+/// [`Control::stop`], seeks through [`Control::seek`] and its siblings.
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    /// Freeze running time.
+    Pause,
+    /// Continue where running time stopped.
+    Resume,
+    /// Move the presentation point to `to_time` without a flush.
+    SkipTo { to_time: Timestamp },
+    /// Play at `rate`.
+    SetRate { rate: Rate },
+    /// Present what sink `element` shows `by` ns later, earlier when negative.
+    SetOffset { element: ElementId, by: i64 },
+}
+
+impl Request {
+    fn command(self) -> Command {
+        match self {
+            Request::Pause => Command::Pause,
+            Request::Resume => Command::Resume,
+            Request::SkipTo { to_time } => Command::SkipTo { to_time },
+            Request::SetRate { rate } => Command::SetRate { rate },
+            Request::SetOffset { element, by } => Command::SetOffset { element, by },
+        }
+    }
 }
 
 /// Why a command did not enter the log.
@@ -333,9 +362,10 @@ impl Control {
         let _ = self.view.set(view);
     }
 
-    /// Append `cmd` and wake every group, or say why the log refused it.
-    pub fn append(&self, cmd: Command) -> Result<u64, CommandError> {
-        self.append_with(cmd, &[])
+    /// Append `request` to the log and wake every group, or say why the log refused it. Returns
+    /// the request's place in the log. Never blocks.
+    pub fn append(&self, request: Request) -> Result<u64, CommandError> {
+        self.append_with(request.command(), &[])
     }
 
     /// Seek to `to` in stream time, by a seek, a skip or held until an index lands. Never blocks.
@@ -422,7 +452,7 @@ impl Control {
         mode: SeekMode,
     ) -> Result<(), CommandError> {
         match plan {
-            SeekPlan::Skip { to_time } => self.append(Command::SkipTo { to_time }).map(drop),
+            SeekPlan::Skip { to_time } => self.append(Request::SkipTo { to_time }).map(drop),
             SeekPlan::Seek { to_time, .. } => self.append_seek(to_time, targets, mode).map(drop),
             SeekPlan::Deferred | SeekPlan::Unseekable => Ok(()),
         }
@@ -550,7 +580,7 @@ impl Control {
         self.stop_asked.store(true, Ordering::Release);
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).0 = None;
         self.holding.store(false, Ordering::Release);
-        if self.append(Command::Stop).is_err() {
+        if self.append_with(Command::Stop, &[]).is_err() {
             self.abort();
         }
     }
@@ -1224,7 +1254,7 @@ mod tests {
         use crate::topology::{Flight, Joining, Part};
         let (control, _, _) = running(1);
         let mut filled = 0;
-        while control.append(seek(filled + 1)).is_ok() {
+        while control.append_with(seek(filled + 1), &[]).is_ok() {
             filled += 1;
         }
         assert!(filled > 0, "the log is full");
@@ -1333,7 +1363,7 @@ mod tests {
         let skip = Command::SkipTo { to_time: Timestamp(55) };
         let sent = [seek(7), Command::Pause, skip, seek(9), Command::Resume, Command::Stop];
         for (seq, cmd) in sent.into_iter().enumerate() {
-            assert_eq!(control.append(cmd), Ok(seq as u64));
+            assert_eq!(control.append_with(cmd, &[]), Ok(seq as u64));
         }
         let want = [
             Command::Seek { seek_gen: 1, to_time: Timestamp(70) },
@@ -1352,7 +1382,7 @@ mod tests {
     fn the_log_wraps_past_its_capacity_behind_a_reader() {
         let (control, cursors, _) = running(1);
         for k in 0..3 * CAP + 5 {
-            assert_eq!(control.append(seek(k)), Ok(k));
+            assert_eq!(control.append_with(seek(k), &[]), Ok(k));
             let want = Command::Seek { seek_gen: k + 1, to_time: Timestamp(k * 10) };
             assert_eq!(drain(&control, &cursors[0]), [want]);
         }
@@ -1362,10 +1392,10 @@ mod tests {
     fn the_log_is_full_while_one_cursor_lags_a_whole_capacity() {
         let (control, cursors, _) = running(2);
         for k in 0..CAP {
-            assert_eq!(control.append(seek(k)), Ok(k));
+            assert_eq!(control.append_with(seek(k), &[]), Ok(k));
             assert_eq!(drain(&control, &cursors[0]).len(), 1);
         }
-        assert_eq!(control.append(seek(CAP)), Err(CommandError::Full));
+        assert_eq!(control.append_with(seek(CAP), &[]), Err(CommandError::Full));
         assert_eq!(control.seek_gen(), CAP, "a refused seek takes no generation");
         assert!(!control.applied_by_all(0), "the laggard has applied nothing");
         let missed = drain(&control, &cursors[1]);
@@ -1374,7 +1404,7 @@ mod tests {
             .collect();
         assert_eq!(missed, want);
         assert!(control.applied_by_all(CAP - 1));
-        assert_eq!(control.append(seek(CAP)), Ok(CAP));
+        assert_eq!(control.append_with(seek(CAP), &[]), Ok(CAP));
     }
 
     #[test]
@@ -1382,13 +1412,13 @@ mod tests {
         let (control, cursors, _) = running(2);
         control.retire(&cursors[1], &Arc::new(Station::new()), ALL);
         for k in 0..2 * CAP {
-            assert_eq!(control.append(seek(k)), Ok(k));
+            assert_eq!(control.append_with(seek(k), &[]), Ok(k));
             drain(&control, &cursors[0]);
         }
         assert!(control.applied_by_all(2 * CAP - 1));
         control.retire(&cursors[0], &Arc::new(Station::new()), ALL);
         for k in 0..2 * CAP {
-            assert_eq!(control.append(seek(k)), Ok(2 * CAP + k));
+            assert_eq!(control.append_with(seek(k), &[]), Ok(2 * CAP + k));
         }
         assert!(control.applied_by_all(4 * CAP - 1));
     }
@@ -1399,14 +1429,14 @@ mod tests {
         assert!(control.settled(), "before a run there is nothing to apply");
         let (control, cursors, _) = running(2);
         assert!(control.settled());
-        assert_eq!(control.append(seek(1)), Ok(0));
+        assert_eq!(control.append_with(seek(1), &[]), Ok(0));
         assert!(!control.settled());
         drain(&control, &cursors[0]);
         assert!(!control.settled(), "one group has not flushed for it");
         drain(&control, &cursors[1]);
         assert!(control.settled() && control.applied_by_all(0));
-        assert_eq!(control.append(Command::SkipTo { to_time: MS(5) }), Ok(1));
-        assert_eq!(control.append(Command::Pause), Ok(2));
+        assert_eq!(control.append_with(Command::SkipTo { to_time: MS(5) }, &[]), Ok(1));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(2));
         drain(&control, &cursors[0]);
         assert!(!control.settled());
         control.retire(&cursors[1], &Arc::new(Station::new()), ALL);
@@ -1416,13 +1446,13 @@ mod tests {
     #[test]
     fn a_command_that_changes_nothing_is_not_appended() {
         let (control, _, _) = running(1);
-        assert_eq!(control.append(Command::Resume), Err(CommandError::Redundant));
-        assert_eq!(control.append(Command::Pause), Ok(0));
-        assert_eq!(control.append(Command::Pause), Err(CommandError::Redundant));
+        assert_eq!(control.append_with(Command::Resume, &[]), Err(CommandError::Redundant));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(0));
+        assert_eq!(control.append_with(Command::Pause, &[]), Err(CommandError::Redundant));
         assert!(control.is_paused());
-        assert_eq!(control.append(Command::Resume), Ok(1));
-        assert_eq!(control.append(Command::Stop), Ok(2));
-        assert_eq!(control.append(Command::Stop), Err(CommandError::Redundant));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(1));
+        assert_eq!(control.append_with(Command::Stop, &[]), Ok(2));
+        assert_eq!(control.append_with(Command::Stop, &[]), Err(CommandError::Redundant));
         assert!(control.is_stopped());
         control.send(Command::Stop);
         control.send(Command::Resume);
@@ -1437,7 +1467,7 @@ mod tests {
         let pause = Arc::clone(&control);
         let stop = Arc::clone(&control);
         let seen = station.epoch();
-        assert_eq!(control.append(Command::Resume), Err(CommandError::Redundant));
+        assert_eq!(control.append_with(Command::Resume, &[]), Err(CommandError::Redundant));
         assert_eq!(station.epoch(), seen);
         pause.resume();
         assert_eq!((control.log.head(), station.epoch()), (0, seen + 1));
@@ -1472,11 +1502,15 @@ mod tests {
     fn before_the_first_run_a_seek_is_refused_and_a_pause_latches_for_the_run() {
         let base = Arc::new(AtomicI64::new(crate::time::BASE_UNSET));
         let control = Control::new(Arc::clone(&base));
-        assert_eq!(control.append(seek(1)), Err(CommandError::NotRunning));
+        assert_eq!(control.append_with(seek(1), &[]), Err(CommandError::NotRunning));
         let skip = Command::SkipTo { to_time: MS(1) };
-        assert_eq!(control.append(skip), Err(CommandError::NotRunning), "nothing to skip in");
+        assert_eq!(
+            control.append_with(skip, &[]),
+            Err(CommandError::NotRunning),
+            "nothing to skip in"
+        );
         assert_eq!((control.seek_gen(), control.log.head()), (0, 0));
-        assert_eq!(control.append(Command::Pause), Ok(0));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(0));
         assert!(control.applied_by_all(0), "no group is live to apply it");
         assert_eq!(base.load(Ordering::Acquire), crate::time::BASE_UNSET, "no base to shift yet");
 
@@ -1488,7 +1522,7 @@ mod tests {
         assert_eq!((cursors[0].get(), seek_gen), (1, 0));
         assert_eq!(drain(&control, &cursors[0]), [Command::Pause]);
         clock.advance(MS(20));
-        assert_eq!(control.append(Command::Resume), Ok(2));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(2));
         assert_eq!(base.load(Ordering::Acquire), 25_000_000);
     }
 
@@ -1498,11 +1532,11 @@ mod tests {
     fn a_resume_while_the_run_starts_leaves_the_base_on_the_runs_clock() {
         let base = Arc::new(AtomicI64::new(crate::time::BASE_UNSET));
         let control = Control::new(Arc::clone(&base));
-        assert_eq!(control.append(Command::Pause), Ok(0));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(0));
         let clock = MockClock::starting_at(MS(5));
         base.store(crate::time::base_from_clock(clock.now()), Ordering::Release);
         assert!(control.running(clock.now()).is_none(), "no run time frozen yet");
-        assert_eq!(control.append(Command::Resume), Ok(1));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(1));
         assert_eq!(base.load(Ordering::Acquire), 5_000_000, "the base as the run built it");
 
         let stations = vec![Arc::new(Station::new())];
@@ -1538,14 +1572,14 @@ mod tests {
         let seek_to = |to_time| Command::Seek { seek_gen: 0, to_time };
         let ms = |v: i64| v * 1_000_000;
         clock.advance(MS(100));
-        assert_eq!(control.append(seek_to(MS(30))), Ok(0));
+        assert_eq!(control.append_with(seek_to(MS(30)), &[]), Ok(0));
         assert_eq!(base.load(Ordering::Acquire), ms(70), "running time reads 30 ms now");
-        assert_eq!(control.append(Command::Pause), Ok(1));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(1));
         clock.advance(MS(40));
-        assert_eq!(control.append(seek_to(MS(500))), Ok(2));
+        assert_eq!(control.append_with(seek_to(MS(500)), &[]), Ok(2));
         assert_eq!(base.load(Ordering::Acquire), ms(140 - 500), "signed, the target is ahead");
         clock.advance(MS(10));
-        assert_eq!(control.append(Command::Resume), Ok(3));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(3));
         assert_eq!(base.load(Ordering::Acquire), ms(150 - 500), "running time reads 500 ms");
     }
 
@@ -1554,23 +1588,26 @@ mod tests {
         let (control, _cursors, clock) = running(1);
         let now = || (control.running(clock.now()), control.presented(clock.now()));
         clock.advance(MS(100));
-        assert_eq!(control.append(Command::Pause), Ok(0));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(0));
         clock.advance(MS(900));
         assert_eq!(now(), (MS(100), MS(100)), "what it read at the pause");
-        assert_eq!(control.append(Command::Seek { seek_gen: 0, to_time: MS(5_000) }), Ok(1));
+        assert_eq!(
+            control.append_with(Command::Seek { seek_gen: 0, to_time: MS(5_000) }, &[]),
+            Ok(1)
+        );
         clock.advance(MS(50));
         assert_eq!(now(), (MS(5_000), MS(5_000)));
-        assert_eq!(control.append(Command::Resume), Ok(2));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(2));
         assert_eq!(now().0, MS(5_000), "and it goes on from there, with no step");
         clock.advance(MS(7));
         assert_eq!(now(), (MS(5_007), MS(5_007)));
-        assert_eq!(control.append(Command::Pause), Ok(3));
-        assert_eq!(control.append(Command::Resume), Ok(4));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(3));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(4));
         assert_eq!(now().0, MS(5_007));
         let fresh = Control::new(Arc::new(AtomicI64::new(crate::time::BASE_UNSET)));
-        assert_eq!(fresh.append(Command::Pause), Ok(0));
+        assert_eq!(fresh.append_with(Command::Pause, &[]), Ok(0));
         assert!(fresh.running(MS(3)).is_none() && fresh.presented(MS(3)).is_none());
-        assert_eq!(fresh.append(Command::Resume), Ok(1));
+        assert_eq!(fresh.append_with(Command::Resume, &[]), Ok(1));
         assert!(fresh.running(MS(3)).is_none());
     }
 
@@ -1586,22 +1623,22 @@ mod tests {
         let ms = |v: i64| v * 1_000_000;
         clock.advance(MS(100));
         let seen = station.epoch();
-        assert_eq!(control.append(skip(MS(30))), Ok(0));
+        assert_eq!(control.append_with(skip(MS(30)), &[]), Ok(0));
         assert_eq!(base.load(Ordering::Acquire), ms(70), "running time reads 30 ms now");
         assert_eq!((control.seek_gen(), station.epoch()), (0, seen + 1), "no generation, one wake");
         assert_eq!(drain(&control, &cursors[0]), [skip(MS(30))]);
-        assert_eq!(control.append(Command::Pause), Ok(1));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(1));
         clock.advance(MS(40));
-        assert_eq!(control.append(skip(MS(500))), Ok(2));
+        assert_eq!(control.append_with(skip(MS(500)), &[]), Ok(2));
         assert_eq!(base.load(Ordering::Acquire), ms(140 - 500), "signed, the point is ahead");
         clock.advance(MS(10));
-        assert_eq!(control.append(Command::Resume), Ok(3));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(3));
         assert_eq!(base.load(Ordering::Acquire), ms(150 - 500), "running time reads 500 ms");
         for k in 4..=CAP {
-            assert_eq!(control.append(skip(MS(500))), Ok(k));
+            assert_eq!(control.append_with(skip(MS(500)), &[]), Ok(k));
         }
         clock.advance(MS(10));
-        assert_eq!(control.append(skip(MS(900))), Err(CommandError::Full));
+        assert_eq!(control.append_with(skip(MS(900)), &[]), Err(CommandError::Full));
         assert_eq!(base.load(Ordering::Acquire), ms(150 - 500), "a refused skip rebases nothing");
         assert_eq!(control.seek_gen(), 0);
     }
@@ -1610,18 +1647,21 @@ mod tests {
     fn a_skip_leaves_the_ended_slots_current_and_the_finish_is_unaffected() {
         let (control, cursors, _) = running(2);
         cursors[0].end(0);
-        assert_eq!(control.append(Command::SkipTo { to_time: MS(5) }), Ok(0));
+        assert_eq!(control.append_with(Command::SkipTo { to_time: MS(5) }, &[]), Ok(0));
         assert_eq!(control.try_finish(), Finish::NotYet, "one sink still plays");
         cursors[1].end(0);
         assert_eq!(control.try_finish(), Finish::Done, "with the skip applied by nobody");
-        assert_eq!(control.append(Command::SkipTo { to_time: MS(9) }), Err(CommandError::Finished));
+        assert_eq!(
+            control.append_with(Command::SkipTo { to_time: MS(9) }, &[]),
+            Err(CommandError::Finished)
+        );
     }
 
     #[test]
     fn a_full_log_makes_a_handle_wait_for_the_slowest_group() {
         let (control, cursors, _) = running(1);
         for k in 0..CAP {
-            assert_eq!(control.append(seek(k)), Ok(k));
+            assert_eq!(control.append_with(seek(k), &[]), Ok(k));
         }
         let waiter = {
             let control = Arc::clone(&control);
@@ -1638,7 +1678,7 @@ mod tests {
     fn a_stop_gets_past_a_handle_that_waits_for_room() {
         let (control, cursors, _) = running(1);
         for k in 0..CAP {
-            assert_eq!(control.append(seek(k)), Ok(k));
+            assert_eq!(control.append_with(seek(k), &[]), Ok(k));
         }
         let waiter = {
             let control = Arc::clone(&control);
@@ -1664,7 +1704,7 @@ mod tests {
     fn a_stop_on_a_full_log_does_not_wait_and_raises_the_flag() {
         let (control, _cursors, _) = running(1);
         for k in 0..CAP {
-            assert_eq!(control.append(seek(k)), Ok(k));
+            assert_eq!(control.append_with(seek(k), &[]), Ok(k));
         }
         let handle = Arc::clone(&control);
         assert!(!handle.is_stopped());
@@ -1697,37 +1737,45 @@ mod tests {
     #[test]
     fn a_rate_with_no_retimer_starts_a_piece_at_what_is_being_presented() {
         let fresh = Control::new(Arc::new(AtomicI64::new(0)));
-        assert_eq!(fresh.append(set_rate(2, 1)), Err(CommandError::NotRunning));
+        assert_eq!(fresh.append_with(set_rate(2, 1), &[]), Err(CommandError::NotRunning));
         let (control, cursors, clock) = running(1);
-        assert_eq!(control.append(set_rate(1, 1)), Err(CommandError::Redundant), "it plays at one");
+        assert_eq!(
+            control.append_with(set_rate(1, 1), &[]),
+            Err(CommandError::Redundant),
+            "it plays at one"
+        );
         clock.advance(MS(100));
-        assert_eq!(control.append(set_rate(3, 2)), Ok(0));
+        assert_eq!(control.append_with(set_rate(3, 2), &[]), Ok(0));
         assert_eq!(drain(&control, &cursors[0]), [set_rate(3, 2)], "whole through the log");
         assert_eq!(newest(&control), (100, 100, rate(3, 2)));
-        assert_eq!(control.append(set_rate(6, 4)), Err(CommandError::Redundant), "the same rate");
+        assert_eq!(
+            control.append_with(set_rate(6, 4), &[]),
+            Err(CommandError::Redundant),
+            "the same rate"
+        );
         assert_eq!(position(&control, 100), 100 * NS);
         assert_eq!(position(&control, 160), 190 * NS);
         assert_eq!(control.timeline.running(MS(190)), 160 * NS as i128);
         assert_eq!(control.timeline.running(MS(40)), 40 * NS as i128, "what was presented stands");
         clock.advance(MS(60));
-        assert_eq!(control.append(set_rate(3, 4)), Ok(1));
+        assert_eq!(control.append_with(set_rate(3, 4), &[]), Ok(1));
         assert_eq!(newest(&control), (190, 160, rate(3, 4)));
         assert_eq!(position(&control, 200), 220 * NS);
         cursors[0].end(0);
         assert_eq!(control.try_finish(), Finish::Done);
-        assert_eq!(control.append(set_rate(2, 1)), Err(CommandError::Finished));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Err(CommandError::Finished));
     }
 
     #[test]
     fn a_rate_while_paused_starts_at_what_the_pause_froze() {
         let (control, _cursors, clock) = running(1);
         clock.advance(MS(100));
-        assert_eq!(control.append(Command::Pause), Ok(0));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(0));
         clock.advance(MS(40));
-        assert_eq!(control.append(set_rate(2, 1)), Ok(1));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Ok(1));
         assert_eq!(newest(&control), (100, 100, rate(2, 1)));
         clock.advance(MS(10));
-        assert_eq!(control.append(Command::Resume), Ok(2));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(2));
         assert_eq!(position(&control, 150), 100 * NS, "the pause is excised");
         assert_eq!(position(&control, 160), 120 * NS, "and it plays at two from there");
     }
@@ -1736,18 +1784,21 @@ mod tests {
     fn a_seek_restarts_the_timeline_at_one_piece_at_the_rate_last_asked_for() {
         let (control, _cursors, clock) = running(1);
         clock.advance(MS(100));
-        assert_eq!(control.append(set_rate(2, 1)), Ok(0));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Ok(0));
         clock.advance(MS(50));
-        assert_eq!(control.append(Command::Seek { seek_gen: 0, to_time: MS(500) }), Ok(1));
+        assert_eq!(
+            control.append_with(Command::Seek { seek_gen: 0, to_time: MS(500) }, &[]),
+            Ok(1)
+        );
         assert_eq!(newest(&control), (500, 500, rate(2, 1)));
         assert_eq!(position(&control, 150), 500 * NS, "the target is presented now");
         assert_eq!(position(&control, 160), 520 * NS);
         assert_eq!(control.timeline.running(MS(480)), 490 * NS as i128);
-        assert_eq!(control.append(Command::Pause), Ok(2));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(2));
         clock.advance(MS(30));
-        assert_eq!(control.append(Command::Seek { seek_gen: 0, to_time: MS(40) }), Ok(3));
+        assert_eq!(control.append_with(Command::Seek { seek_gen: 0, to_time: MS(40) }, &[]), Ok(3));
         clock.advance(MS(20));
-        assert_eq!(control.append(Command::Resume), Ok(4));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(4));
         assert_eq!((newest(&control), position(&control, 200)), ((40, 40, rate(2, 1)), 40 * NS));
         assert_eq!(position(&control, 205), 50 * NS);
     }
@@ -1756,13 +1807,13 @@ mod tests {
     fn a_skip_keeps_the_pieces_and_moves_the_base_to_where_its_time_maps() {
         let (control, _cursors, clock) = running(1);
         clock.advance(MS(100));
-        assert_eq!(control.append(set_rate(2, 1)), Ok(0));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Ok(0));
         clock.advance(MS(50));
-        assert_eq!(control.append(Command::SkipTo { to_time: MS(300) }), Ok(1));
+        assert_eq!(control.append_with(Command::SkipTo { to_time: MS(300) }, &[]), Ok(1));
         assert_eq!(newest(&control), (100, 100, rate(2, 1)), "no piece was written");
         assert_eq!(position(&control, 150), 300 * NS);
         assert_eq!(position(&control, 160), 320 * NS);
-        assert_eq!(control.append(Command::SkipTo { to_time: MS(60) }), Ok(2));
+        assert_eq!(control.append_with(Command::SkipTo { to_time: MS(60) }, &[]), Ok(2));
         assert_eq!(position(&control, 150), 60 * NS);
         assert_eq!(position(&control, 190), 100 * NS, "at one up to the join");
         assert_eq!(position(&control, 200), 120 * NS, "and at two behind it");
@@ -1776,7 +1827,7 @@ mod tests {
         assert_eq!(control.claim(ElementId(9)), Err(RETIMER), "one timeline, one retimer");
         clock.advance(MS(100));
         for (seq, r) in [(3, 2), (2, 1), (3, 4)].into_iter().enumerate() {
-            assert_eq!(control.append(set_rate(r.0, r.1)), Ok(seq as u64));
+            assert_eq!(control.append_with(set_rate(r.0, r.1), &[]), Ok(seq as u64));
         }
         assert_eq!(newest(&control), (0, 0, Rate::ONE));
         assert_eq!(position(&control, 250), 250 * NS, "it still plays at one");
@@ -1784,7 +1835,7 @@ mod tests {
         control.retime(&cursors[0], MS(300), rate(3, 4));
         assert_eq!(newest(&control), (300, 300, rate(3, 4)));
         assert_eq!((position(&control, 300), position(&control, 340)), (300 * NS, 330 * NS));
-        assert_eq!(control.append(set_rate(1, 1)), Ok(3));
+        assert_eq!(control.append_with(set_rate(1, 1), &[]), Ok(3));
         control.retime(&cursors[0], MS(390), Rate::ONE);
         assert_eq!(newest(&control), (390, 420, Rate::ONE));
         control.retime(&cursors[0], MS(500), Rate::ONE);
@@ -1798,10 +1849,13 @@ mod tests {
     fn a_retimers_piece_from_before_a_seek_is_dropped_and_the_restart_stands() {
         let (control, cursors, clock) = running(1);
         assert_eq!(control.claim(RETIMER), Ok(()));
-        assert_eq!(control.append(set_rate(2, 1)), Ok(0));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Ok(0));
         drain(&control, &cursors[0]);
         clock.advance(MS(100));
-        assert_eq!(control.append(Command::Seek { seek_gen: 0, to_time: MS(700) }), Ok(1));
+        assert_eq!(
+            control.append_with(Command::Seek { seek_gen: 0, to_time: MS(700) }, &[]),
+            Ok(1)
+        );
         assert_eq!(newest(&control), (700, 700, rate(2, 1)));
         control.retime(&cursors[0], MS(140), rate(2, 1));
         control.retime(&cursors[0], MS(140), rate(3, 2));
@@ -1820,16 +1874,16 @@ mod tests {
         let (control, cursors, clock) = running(1);
         assert_eq!(control.claim(RETIMER), Ok(()));
         clock.advance(MS(100));
-        assert_eq!(control.append(set_rate(2, 1)), Ok(0));
-        assert_eq!(control.append(Command::SkipTo { to_time: MS(900) }), Ok(1));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Ok(0));
+        assert_eq!(control.append_with(Command::SkipTo { to_time: MS(900) }, &[]), Ok(1));
         assert_eq!(position(&control, 100), 900 * NS);
         control.retime(&cursors[0], MS(250), rate(2, 1));
         assert_eq!(newest(&control), (900, 900, rate(2, 1)), "the piece is at the point");
         assert_eq!(position(&control, 100), 900 * NS, "which is still presented now");
         assert_eq!(position(&control, 130), 960 * NS);
         clock.advance(MS(30));
-        assert_eq!(control.append(set_rate(1, 2)), Ok(2));
-        assert_eq!(control.append(Command::SkipTo { to_time: MS(920) }), Ok(3));
+        assert_eq!(control.append_with(set_rate(1, 2), &[]), Ok(2));
+        assert_eq!(control.append_with(Command::SkipTo { to_time: MS(920) }, &[]), Ok(3));
         control.retime(&cursors[0], MS(1000), rate(1, 2));
         assert_eq!(newest(&control), (1000, 950, rate(1, 2)));
         assert_eq!(position(&control, 130), 920 * NS, "the skip's instant");
@@ -1842,11 +1896,11 @@ mod tests {
         let (control, cursors, clock) = running(1);
         assert_eq!(control.claim(RETIMER), Ok(()));
         clock.advance(MS(100));
-        assert_eq!(control.append(set_rate(2, 1)), Ok(0));
-        assert_eq!(control.append(Command::Pause), Ok(1));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Ok(0));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(1));
         clock.advance(MS(500));
         control.retime(&cursors[0], MS(160), rate(2, 1));
-        assert_eq!(control.append(Command::Resume), Ok(2));
+        assert_eq!(control.append_with(Command::Resume, &[]), Ok(2));
         assert_eq!(position(&control, 600), 100 * NS, "the pause is excised");
         assert_eq!(position(&control, 660), 160 * NS);
         assert_eq!(position(&control, 670), 180 * NS);
@@ -1857,24 +1911,35 @@ mod tests {
         let (control, cursors, clock) = running(1);
         assert_eq!(control.claim(RETIMER), Ok(()));
         clock.advance(MS(100));
-        assert_eq!(control.append(set_rate(64, 1)), Ok(0));
+        assert_eq!(control.append_with(set_rate(64, 1), &[]), Ok(0));
         drain(&control, &cursors[0]);
         control.retime(&cursors[0], MS(120), Rate::ONE);
         assert_eq!(newest(&control), (0, 0, Rate::ONE));
-        assert_eq!(control.append(Command::Seek { seek_gen: 0, to_time: MS(300) }), Ok(1));
+        assert_eq!(
+            control.append_with(Command::Seek { seek_gen: 0, to_time: MS(300) }, &[]),
+            Ok(1)
+        );
         assert_eq!(newest(&control), (300, 300, Rate::ONE));
-        assert_eq!(control.append(set_rate(64, 1)), Ok(2), "and asking again is no repeat");
+        assert_eq!(
+            control.append_with(set_rate(64, 1), &[]),
+            Ok(2),
+            "and asking again is no repeat"
+        );
     }
 
     #[test]
     fn a_rate_written_before_the_retimer_claimed_is_taken_back_to_the_restart() {
         let (control, cursors, clock) = running(1);
         clock.advance(MS(3));
-        assert_eq!(control.append(set_rate(2, 1)), Ok(0));
+        assert_eq!(control.append_with(set_rate(2, 1), &[]), Ok(0));
         assert_eq!(newest(&control), (3, 3, rate(2, 1)));
         assert_eq!(control.claim(RETIMER), Ok(()));
         assert_eq!(newest(&control), (0, 0, Rate::ONE));
-        assert_eq!(control.append(set_rate(2, 1)), Err(CommandError::Redundant), "still asked for");
+        assert_eq!(
+            control.append_with(set_rate(2, 1), &[]),
+            Err(CommandError::Redundant),
+            "still asked for"
+        );
         assert_eq!(drain(&control, &cursors[0]), [set_rate(2, 1)]);
         control.retime(&cursors[0], Timestamp::ZERO, rate(2, 1));
         assert_eq!(newest(&control), (0, 0, rate(2, 1)));
@@ -1912,7 +1977,7 @@ mod tests {
         assert_eq!(control.try_finish(), Finish::NotYet, "decided once");
         let skip = Command::SkipTo { to_time: MS(1) };
         for cmd in [seek(1), skip, Command::Pause, Command::Resume, Command::Stop] {
-            assert_eq!(control.append(cmd), Err(CommandError::Finished), "{cmd:?}");
+            assert_eq!(control.append_with(cmd, &[]), Err(CommandError::Finished), "{cmd:?}");
         }
         assert_eq!((control.log.head(), control.seek_gen(), control.is_paused()), (0, 0, false));
         assert_eq!(base.load(Ordering::Acquire), 0, "and a refused skip rebased nothing");
@@ -1925,7 +1990,7 @@ mod tests {
         let (control, cursors, _) = running(2);
         cursors[0].end(0);
         cursors[1].end(0);
-        assert_eq!(control.append(seek(3)), Ok(0));
+        assert_eq!(control.append_with(seek(3), &[]), Ok(0));
         assert_eq!(control.try_finish(), Finish::NotYet, "both ended, a generation ago");
         cursors[0].end(1);
         assert_eq!(control.try_finish(), Finish::NotYet, "the other has yet to end again");
@@ -1939,10 +2004,10 @@ mod tests {
         cursors[0].end(0);
         assert_eq!(control.while_appending(|| control.try_finish()), Finish::Busy);
         assert!(!control.is_finished() && !control.is_stopped(), "nothing was decided");
-        assert_eq!(control.append(Command::Stop), Ok(0));
+        assert_eq!(control.append_with(Command::Stop, &[]), Ok(0));
         assert_eq!(control.try_finish(), Finish::NotYet);
         assert!(!control.is_finished(), "it was stopped first");
-        assert_eq!(control.append(seek(1)), Ok(1), "a stopped run is not a finished one");
+        assert_eq!(control.append_with(seek(1), &[]), Ok(1), "a stopped run is not a finished one");
         control.clear_stop();
         let clock = Arc::new(clock);
         let station = || vec![Arc::new(Station::new())];
@@ -1953,7 +2018,7 @@ mod tests {
         control.begin_run(clock, station(), &[true], false);
         assert!(!control.is_finished());
         assert_eq!(control.try_finish(), Finish::NotYet, "the old run's slot is not this run's");
-        assert_eq!(control.append(Command::Pause), Ok(2));
+        assert_eq!(control.append_with(Command::Pause, &[]), Ok(2));
     }
 }
 
@@ -2090,7 +2155,7 @@ mod loom_tests {
             let (control, cursors) = two_sinks();
             cursors[0].end(0);
             let last = sink(&control, &cursors[1]);
-            let seek = control.append(cmd(0));
+            let seek = control.append_with(cmd(0), &[]);
             let finish = last.join().unwrap();
             let Ok(seq) = seek else {
                 assert_eq!(seek, Err(CommandError::Finished));
@@ -2112,7 +2177,7 @@ mod loom_tests {
         model.check(|| {
             let (control, cursors) = two_sinks();
             let sinks = [sink(&control, &cursors[0]), sink(&control, &cursors[1])];
-            let seek = control.append(cmd(0));
+            let seek = control.append_with(cmd(0), &[]);
             let done = sinks.map(|s| (s.join().unwrap() == Finish::Done) as u32);
             assert_eq!(done[0] + done[1], seek.is_err() as u32);
             assert_eq!(control.is_finished(), seek.is_err());

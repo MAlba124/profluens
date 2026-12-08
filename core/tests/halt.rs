@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
+use profluens_core::command::{CommandError, Request};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -105,4 +106,35 @@ fn a_run_posts_its_start_on_the_bus() {
     let started =
         std::iter::from_fn(|| bus.try_recv()).any(|m| matches!(m, BusMessage::StateChanged { .. }));
     assert!(started, "StateChanged on the bus at the run's start");
+}
+
+fn within(done: impl Fn() -> bool) -> bool {
+    let started = Instant::now();
+    while !done() {
+        if started.elapsed() > Duration::from_secs(5) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// A pause and a resume an app sends through `append` reach every group. A stop or a splice
+/// cannot be sent that way, as `Request` has no variant for either.
+#[test]
+fn a_pause_and_a_resume_sent_through_append_reach_every_group() {
+    let (mut p, pushed) = pipeline();
+    let control = p.control();
+    let run = std::thread::spawn(move || p.run());
+    assert!(within(|| pushed.load(Ordering::Relaxed) > 0), "the run is under way");
+    let pause = control.append(Request::Pause).expect("the log takes the pause");
+    assert!(control.is_paused());
+    assert!(within(|| control.applied_by_all(pause)), "every group applied the pause");
+    assert_eq!(control.append(Request::Pause), Err(CommandError::Redundant));
+    let resume = control.append(Request::Resume).expect("the log takes the resume");
+    assert!(!control.is_paused());
+    assert!(within(|| control.applied_by_all(resume)), "every group applied the resume");
+    control.stop();
+    assert!(run.join().expect("the run thread").is_ok());
+    assert!(control.is_stopped() && !control.is_finished(), "stopped, not run out");
 }

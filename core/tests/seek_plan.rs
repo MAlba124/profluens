@@ -423,7 +423,7 @@ mod published {
 
     use profluens_core::batch::Inputs;
     use profluens_core::clock::{Clock, MockClock};
-    use profluens_core::command::{COMMAND_LOG_CAP, Command};
+    use profluens_core::command::{COMMAND_LOG_CAP, Request};
     use profluens_core::ctx::Ctx;
     use profluens_core::element::{
         Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -565,7 +565,7 @@ mod published {
         assert_eq!(run.control().seek(to, SeekMode::Accurate), Ok(SeekPlan::Deferred));
         assert_eq!(run.control().pending(), Some((to, SeekMode::Accurate)));
         let mut sent = 0;
-        while run.control().append(Command::SetOffset { element: drain, by: sent }).is_ok() {
+        while run.control().append(Request::SetOffset { element: drain, by: sent }).is_ok() {
             sent += 1;
         }
         assert_eq!(sent as usize, COMMAND_LOG_CAP, "the log is full");

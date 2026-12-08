@@ -2838,7 +2838,7 @@ mod tests {
                             Command::Seek { to_time, .. } => {
                                 control.seek_bytes(to_time, &[(ALL, 20, to_time)]).unwrap()
                             }
-                            _ => control.append(cmd).unwrap(),
+                            _ => control.append_with(cmd, &[]).unwrap(),
                         };
                     }
                     if self.reload.is_some() {
@@ -3055,7 +3055,7 @@ mod tests {
     }
 
     fn send(r: &Rig, cmd: Command) -> u64 {
-        r.control.append(cmd).expect("the command enters the log")
+        r.control.append_with(cmd, &[]).expect("the command enters the log")
     }
 
     fn seek_to(r: &Rig, to_byte: u64, to_time: Timestamp) -> u64 {
@@ -3989,7 +3989,7 @@ mod tests {
         assert!(r.up[0].0.try_push(batch(&r.pool, 1)).is_ok());
         let pause = send(&r, Command::Pause);
         let stop = send(&r, Command::Stop);
-        assert_eq!(r.control.append(Command::Stop), Err(CommandError::Redundant));
+        assert_eq!(r.control.append_with(Command::Stop, &[]), Err(CommandError::Redundant));
         seek(&r);
         assert_eq!(r.group.pass().unwrap(), Outcome::Exit);
         assert!(log(&r, 0).is_empty(), "nothing is applied in a run that is over");
@@ -4034,7 +4034,7 @@ mod tests {
             send(&r, Command::Pause);
             send(&r, Command::Resume);
         }
-        assert_eq!(r.control.append(Command::Pause), Err(CommandError::Full));
+        assert_eq!(r.control.append_with(Command::Pause, &[]), Err(CommandError::Full));
         assert_eq!(r.group.pass().unwrap(), IDLE);
         send(&r, Command::Pause);
     }
@@ -4210,7 +4210,7 @@ mod tests {
         assert_eq!(r.group.pass().unwrap(), IDLE);
         assert_eq!(log(&r, 0), [Saw::Eos, Saw::Skip(MS(40))], "applied, and no second Eos");
         assert!(r.control.is_finished(), "the stream ended in the generation that is newest");
-        let late = r.control.append(Command::SkipTo { to_time: MS(50) });
+        let late = r.control.append_with(Command::SkipTo { to_time: MS(50) }, &[]);
         assert_eq!(late, Err(CommandError::Finished));
         assert_eq!(r.group.pass().unwrap(), Outcome::Exit);
     }
@@ -5247,7 +5247,7 @@ mod tests {
         let rest = [b.clone(), b.clone(), Saw::Offset(i64::MIN), b];
         assert_eq!(log(&r, 0), [&events[..], &rest[..]].concat());
         let stray = Command::SetOffset { element: ElementId(1), by };
-        assert_eq!(r.control.append(stray), Err(crate::command::CommandError::NotASink));
+        assert_eq!(r.control.append_with(stray, &[]), Err(crate::command::CommandError::NotASink));
     }
 
     #[test]
@@ -5266,7 +5266,10 @@ mod tests {
         send(&r, Command::SetRate { rate: half });
         send(&r, Command::SetOffset { element: ElementId(1), by: 9 });
         let not_a_sink = Command::SetOffset { element: first, by: 9 };
-        assert_eq!(r.control.append(not_a_sink), Err(crate::command::CommandError::NotASink));
+        assert_eq!(
+            r.control.append_with(not_a_sink, &[]),
+            Err(crate::command::CommandError::NotASink)
+        );
         r.group.apply_commands().unwrap();
         assert_eq!(log(&r, 0), [Saw::Rate(1, 2)]);
         assert_eq!(log(&r, 1), [Saw::Rate(1, 2), Saw::Offset(9)]);

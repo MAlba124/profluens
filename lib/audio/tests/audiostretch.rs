@@ -560,7 +560,7 @@ mod raw_src {
     use super::Act;
     use profluens_audio::{FAMILY, FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE, position_at, time_at};
     use profluens_core::batch::Inputs;
-    use profluens_core::command::{Command, CommandError, Control};
+    use profluens_core::command::{CommandError, Control, Request};
     use profluens_core::ctx::Ctx;
     use profluens_core::element::{
         Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -652,7 +652,7 @@ mod raw_src {
             match act {
                 Act::Rate(num, den) => {
                     let answer =
-                        seek.append(Command::SetRate { rate: Rate::new(num, den).unwrap() });
+                        seek.append(Request::SetRate { rate: Rate::new(num, den).unwrap() });
                     self.answers.lock().unwrap().push(answer);
                 }
                 Act::Seek(ms) => {

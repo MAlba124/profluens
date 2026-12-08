@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
-use profluens_core::command::Command;
+use profluens_core::command::Request;
 use profluens_core::counters::TapHandle;
 use profluens_core::couple::Coupling;
 use profluens_core::ctx::{Ctx, Disposition, Stream, StreamKind};
@@ -1190,17 +1190,17 @@ impl App {
             // Ahead only. A skip back leaves every stream ahead of the clock, and a paced sink then
             // holds the demuxer that long.
             Act::Skip(seq) if seq >= self.position() => {
-                if run.control().append(Command::SkipTo { to_time: Timestamp(seq * STEP) }).is_ok()
+                if run.control().append(Request::SkipTo { to_time: Timestamp(seq * STEP) }).is_ok()
                 {
                     self.sought = seq;
                     self.moved();
                 }
             }
-            Act::Pause => self.paused |= run.control().append(Command::Pause).is_ok(),
-            Act::Resume => self.paused &= run.control().append(Command::Resume).is_err(),
+            Act::Pause => self.paused |= run.control().append(Request::Pause).is_ok(),
+            Act::Resume => self.paused &= run.control().append(Request::Resume).is_err(),
             Act::Rate(num, den) => {
                 if let Ok(rate) = Rate::new(num, den) {
-                    let _ = run.control().append(Command::SetRate { rate });
+                    let _ = run.control().append(Request::SetRate { rate });
                 }
             }
             Act::Stop => {
@@ -1399,7 +1399,7 @@ fn play(sc: &Scenario, tape: &Tape) -> Result<Summary, Verdict> {
                 _ if next < sc.script.len() => step = sc.script[next].0,
                 _ if app.paused && !app.stopped => {
                     app.paused = false;
-                    let _ = run.control().append(Command::Resume);
+                    let _ = run.control().append(Request::Resume);
                 }
                 _ => break,
             }

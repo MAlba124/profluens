@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
-use profluens_core::command::{ALL, Command, CommandError, Control};
+use profluens_core::command::{ALL, CommandError, Control, Request};
 use profluens_core::ctx::{Ctx, Disposition, StopReason, Stream, StreamKind};
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -950,7 +950,7 @@ enum Act {
     Leave,
     Seek(Timestamp),
     Stop,
-    Command(Command),
+    Command(Request),
 }
 
 #[test]
@@ -960,10 +960,10 @@ fn every_command_meets_a_join_and_a_leave_in_flight_in_either_order() {
         let (mut run, mut rng) = (r.step(), Rng(seed ^ 0x51ed));
         let commands = [
             Act::Seek(Timestamp(100 * STEP.0)),
-            Act::Command(Command::SkipTo { to_time: Timestamp(300 * STEP.0) }),
-            Act::Command(Command::Pause),
-            Act::Command(Command::Resume),
-            Act::Command(Command::SetRate {
+            Act::Command(Request::SkipTo { to_time: Timestamp(300 * STEP.0) }),
+            Act::Command(Request::Pause),
+            Act::Command(Request::Resume),
+            Act::Command(Request::SetRate {
                 rate: profluens_core::time::Rate::new(2, 1).expect("rate"),
             }),
             Act::Stop,
@@ -1008,15 +1008,15 @@ fn every_command_meets_a_join_and_a_leave_in_flight_in_either_order() {
                 Act::Command(c) => {
                     let taken = run.control().append(c).is_ok();
                     paused = match c {
-                        Command::Pause if taken => true,
-                        Command::Resume if taken => false,
+                        Request::Pause if taken => true,
+                        Request::Resume if taken => false,
                         _ => paused,
                     };
                 }
             }
         }
         if paused && !stopped {
-            run.control().append(Command::Resume).expect("resume");
+            run.control().append(Request::Resume).expect("resume");
         }
         assert!(r.run(&mut run, &mut rng, None), "seed {seed}: the run ends");
         run.finish().expect("finish");
@@ -2225,7 +2225,7 @@ fn a_splice_held_by_a_full_log_posts_once_a_group_catches_up() {
         let b = joined.expect("edited").expect("joined");
         // The attach posted, and every slot left fills while the source sits in `process`.
         let mut sent = 0;
-        while handle.append(Command::SetOffset { element: sink, by: sent }).is_ok() {
+        while handle.append(Request::SetOffset { element: sink, by: sent }).is_ok() {
             sent += 1;
         }
         assert!(sent > 0, "the log fills");
@@ -2313,7 +2313,7 @@ fn a_branch_that_drains_presents_from_a_skip() {
     quiesce(&mut run);
     assert_eq!(r.count(sink, What::Stop), 0, "it holds what is not due");
     let to = before + 3;
-    run.control().append(Command::SkipTo { to_time: Timestamp(to * STEP.0) }).expect("skip");
+    run.control().append(Request::SkipTo { to_time: Timestamp(to * STEP.0) }).expect("skip");
     assert!(r.run(&mut run, &mut Rng(0), None), "the run ends, {:?}", outcomes(&run));
     run.finish().expect("finish");
     let dropped: Vec<u64> = r
@@ -2799,7 +2799,7 @@ fn a_change_failed_before_its_attach_is_posted_lets_the_run_finish() {
         assert!(!rig.run(&mut run, &mut rng, Some(60)), "seed {seed}");
         drop(bus(&rig.p));
         let mut sent = 0;
-        while run.control().append(Command::SetOffset { element: sink, by: 0 }).is_ok() {
+        while run.control().append(Request::SetOffset { element: sink, by: 0 }).is_ok() {
             sent += 1;
         }
         assert!(sent > 0, "seed {seed}: the log filled");

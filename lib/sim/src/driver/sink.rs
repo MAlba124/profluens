@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::Buffer;
-use profluens_core::command::{ALL, Command, CommandError, Control};
+use profluens_core::command::{ALL, CommandError, Control, Request};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{Element, ElementDesc, Flow};
 use profluens_core::error::Error;
@@ -108,12 +108,12 @@ pub fn send(control: &Control, kind: ActionKind) -> Answer {
         ActionKind::Seek { to } => {
             return answer(control.seek_bytes(Timestamp(to), &[(ALL, 0, Timestamp(to))]));
         }
-        ActionKind::Pause => Command::Pause,
-        ActionKind::Resume => Command::Resume,
+        ActionKind::Pause => Request::Pause,
+        ActionKind::Resume => Request::Resume,
         ActionKind::Stop => return stop(control),
-        ActionKind::SkipTo { to } => Command::SkipTo { to_time: Timestamp(to) },
+        ActionKind::SkipTo { to } => Request::SkipTo { to_time: Timestamp(to) },
         ActionKind::SetRate { num, den } => match Rate::new(num as i64, den as i64) {
-            Ok(rate) => Command::SetRate { rate },
+            Ok(rate) => Request::SetRate { rate },
             Err(_) => return Answer::NotDriven,
         },
         _ => return Answer::NotDriven,

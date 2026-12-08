@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::Clock;
 use profluens_core::command::CommandError;
-use profluens_core::command::{ALL, Command};
+use profluens_core::command::{ALL, Request};
 use profluens_core::counters::TapHandle;
 use profluens_core::error::{Error, FormatError};
 use profluens_core::pipeline::{SeekMode, SeekPlan};
@@ -550,7 +550,7 @@ impl Worker {
                 control.seek_bytes(Timestamp(to_time), &[(ALL, to_byte, Timestamp(at))]),
             ),
             (Carry::Skip { to_time, .. }, None) => {
-                sink::answer(control.append(Command::SkipTo { to_time: Timestamp(to_time) }))
+                sink::answer(control.append(Request::SkipTo { to_time: Timestamp(to_time) }))
             }
         };
         self.trace.push(live.step, Did::Sent { action: index as u16, answer: said });
@@ -697,7 +697,7 @@ impl Worker {
                 let named =
                     rig.sinks.get(sink as usize).filter(|_| (sink as usize) < sc.sink_count());
                 let element = named.copied().unwrap_or(rig.source);
-                sink::answer(run.control().append(Command::SetOffset { element, by }))
+                sink::answer(run.control().append(Request::SetOffset { element, by }))
             }
             _ => sink::send(run.control(), kind),
         };

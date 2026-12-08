@@ -5,7 +5,7 @@ use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
-use profluens_core::command::{Command, CommandError, Control};
+use profluens_core::command::{CommandError, Control, Request};
 use profluens_core::counters::{CounterSnapshot, LatencySnapshot};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -366,7 +366,7 @@ impl Element for Node {
             }
             Role::Meddle => {
                 if std::mem::take(&mut self.fresh) {
-                    self.control.append(Command::Pause).expect("room in the log");
+                    self.control.append(Request::Pause).expect("room in the log");
                 }
                 self.mark(ctx, What::Tick);
             }
@@ -517,10 +517,10 @@ impl App {
     fn send(&mut self, run: &Stepped, act: Act) -> Result<bool, String> {
         let finished = run.control().is_finished();
         let sent = match act {
-            Act::Pause => run.control().append(Command::Pause),
-            Act::Resume => run.control().append(Command::Resume),
+            Act::Pause => run.control().append(Request::Pause),
+            Act::Resume => run.control().append(Request::Resume),
             Act::Seek(start) => seek_to(run.control(), start),
-            Act::Skip(to_time) => run.control().append(Command::SkipTo { to_time }),
+            Act::Skip(to_time) => run.control().append(Request::SkipTo { to_time }),
             Act::Stop => {
                 let over = run.control().is_stopped();
                 run.control().stop();
@@ -1505,7 +1505,7 @@ fn a_failed_start_ends_the_run_before_its_first_pass() {
     assert_eq!(rig.marks(src), [What::Start, What::Stop], "the group before it is stopped");
     assert!(rig.marks(bad).is_empty() && rig.marks(sink).is_empty());
     for k in 0..200 {
-        let cmd = if k % 2 == 0 { Command::Pause } else { Command::Resume };
+        let cmd = if k % 2 == 0 { Request::Pause } else { Request::Resume };
         assert!(rig.p.control().append(cmd).is_ok(), "command {k}");
     }
 }
@@ -1567,12 +1567,12 @@ fn readiness_follows_signals_and_deadlines_and_nothing_else() {
     assert_eq!(pass(&mut run, 1), Outcome::Progressed);
     let third = Timestamp(2 * STEP.0);
     assert_eq!(pass(&mut run, 1), Outcome::Idle { until: third, within: Duration::MAX });
-    run.control().append(Command::Pause).expect("room in the log");
+    run.control().append(Request::Pause).expect("room in the log");
     assert!(run.ready(1));
     assert!(matches!(pass(&mut run, 1), Outcome::Idle { until: Timestamp::NONE, .. }));
     rig.clock.advance(Timestamp::from_secs(1));
     assert_eq!((run.ready(1), run.next_deadline()), (false, None));
-    run.control().append(Command::Resume).expect("room in the log");
+    run.control().append(Request::Resume).expect("room in the log");
     assert!(run.ready(1));
     assert_eq!(pass(&mut run, 1), Outcome::Idle { until: third, within: Duration::MAX });
     let late = Timestamp(third.0 + Timestamp::from_secs(1).0);
@@ -1626,7 +1626,7 @@ fn a_deadline_that_stays_ripe_is_served_once_per_signal() {
     assert_eq!((run.ready(0), run.next_deadline()), (false, None));
     rig.clock.advance(Timestamp::from_secs(1));
     assert!(!run.ready(0));
-    run.control().append(Command::Pause).expect("room in the log");
+    run.control().append(Request::Pause).expect("room in the log");
     assert!(run.ready(0));
     assert_eq!(run.pass(0).expect("pass"), idle);
     assert!(run.ready(0), "the deadline gets its one pass again");
@@ -1793,7 +1793,7 @@ fn an_append_after_the_finish_is_refused_as_finished() {
     assert!(run.control().is_finished(), "the last sink asked first");
     assert!((0..run.groups()).all(|g| run.ready(g)), "the finish woke every group");
     assert_eq!(seek_to(run.control(), 0), Err(CommandError::Finished));
-    for cmd in [Command::Pause, Command::Resume] {
+    for cmd in [Request::Pause, Request::Resume] {
         assert_eq!(run.control().append(cmd), Err(CommandError::Finished), "{cmd:?}");
     }
     rig.p.control().pause();
@@ -1819,14 +1819,14 @@ fn a_paused_run_does_not_end_at_a_timed_sink_and_ends_after_the_resume() {
     let mut run = rig.step();
     drain(&mut run);
     assert_eq!(rig.rows(sink).len(), 1, "the first buffer is due at once");
-    run.control().append(Command::Pause).expect("room in the log");
+    run.control().append(Request::Pause).expect("room in the log");
     play_out(&mut run, &rig.clock);
     rig.clock.advance(Timestamp::from_secs(60));
     play_out(&mut run, &rig.clock);
     assert_eq!((rig.rows(sink).len(), rig.count(sink, What::Eos)), (1, 0));
     assert!(!run.control().is_finished() && !all_gone(&run));
     assert_eq!(rig.marks(src), [What::Start, What::Eos, What::Paused], "the source rests, paused");
-    run.control().append(Command::Resume).expect("room in the log");
+    run.control().append(Request::Resume).expect("room in the log");
     play_out(&mut run, &rig.clock);
     assert!(all_gone(&run) && run.control().is_finished(), "{}", stall_report(&run));
     run.finish().expect("finish");
@@ -1837,11 +1837,11 @@ fn a_paused_run_does_not_end_at_a_timed_sink_and_ends_after_the_resume() {
 #[test]
 fn a_sink_at_rest_applies_a_pause_and_a_resume_and_the_run_still_ends() {
     let (Uneven { rig, short, long, .. }, mut run) = uneven();
-    run.control().append(Command::Pause).expect("room in the log");
+    run.control().append(Request::Pause).expect("room in the log");
     play_out(&mut run, &rig.clock);
     assert_eq!(rig.marks(short), [What::Start, What::Eos, What::Paused]);
     assert!(!run.control().is_finished(), "the long sink is paused short of its end");
-    run.control().append(Command::Resume).expect("room in the log");
+    run.control().append(Request::Resume).expect("room in the log");
     play_out(&mut run, &rig.clock);
     assert!(all_gone(&run) && run.control().is_finished(), "{}", stall_report(&run));
     run.finish().expect("finish");
@@ -1908,7 +1908,7 @@ fn a_skip_presents_nothing_before_the_point_and_everything_from_it_once() {
         play_until(&mut run, &rig, sink, 5);
         let waiting: usize = (0..run.groups()).map(|g| run.held(g)).sum();
         assert!(waiting >= 8, "the rings hold buffers the skip has to sort, {waiting}");
-        run.control().append(Command::SkipTo { to_time }).expect("the run is on");
+        run.control().append(Request::SkipTo { to_time }).expect("the run is on");
         play_out(&mut run, &rig.clock);
         assert!(all_gone(&run) && run.control().is_finished(), "{}", stall_report(&run));
         run.finish().expect("finish");
@@ -1965,13 +1965,13 @@ fn a_skip_while_paused_presents_exactly_the_frame_at_the_point() {
         let (mut rig, [_, _, sink]) = skip_rig(Role::Screen);
         let mut run = rig.step();
         play_until(&mut run, &rig, sink, 3);
-        run.control().append(Command::Pause).expect("room in the log");
+        run.control().append(Request::Pause).expect("room in the log");
         play_out(&mut run, &rig.clock);
         assert_eq!(seqs(&rig.rows(sink)), [0, 1, 2], "paused, and nothing more is due");
         rig.clock.advance(Timestamp::from_secs(7));
         let sent = match jump {
             "seek" => seek_to(run.control(), 20),
-            _ => run.control().append(Command::SkipTo { to_time: Timestamp(20 * STEP.0) }),
+            _ => run.control().append(Request::SkipTo { to_time: Timestamp(20 * STEP.0) }),
         };
         sent.expect("room in the log");
         play_out(&mut run, &rig.clock);
@@ -1983,7 +1983,7 @@ fn a_skip_while_paused_presents_exactly_the_frame_at_the_point() {
         assert_eq!(rig.count(sink, What::Flush), flushes);
         assert!(!run.control().is_finished(), "{}", stall_report(&run));
 
-        run.control().append(Command::Resume).expect("room in the log");
+        run.control().append(Request::Resume).expect("room in the log");
         play_out(&mut run, &rig.clock);
         assert!(all_gone(&run) && run.control().is_finished(), "{}", stall_report(&run));
         run.finish().expect("finish");
@@ -2000,7 +2000,7 @@ fn a_skip_while_paused_presents_exactly_the_frame_at_the_point() {
 fn a_skip_past_the_end_ends_every_sink_once_and_the_run_with_them() {
     let (Uneven { rig, short, long, sources }, mut run) = uneven();
     let beyond = Timestamp::from_secs(3600);
-    run.control().append(Command::SkipTo { to_time: beyond }).expect("the run is not over");
+    run.control().append(Request::SkipTo { to_time: beyond }).expect("the run is not over");
     let resting = group_of(&run, short);
     assert!(run.ready(resting), "the skip woke the sink at rest");
     assert!(matches!(run.pass(resting), Ok(Outcome::Idle { .. })));
@@ -2028,9 +2028,9 @@ fn skips_drained_together_reach_a_group_as_the_last_of_them() {
     let [up, mid, down] = [src, fwd, sink].map(|el| group_of(&run, el));
     assert!(up != mid && mid != down, "three groups");
     let (far, back) = (Timestamp(30 * STEP.0), Timestamp(10 * STEP.0));
-    run.control().append(Command::SkipTo { to_time: far }).expect("room in the log");
+    run.control().append(Request::SkipTo { to_time: far }).expect("room in the log");
     run.pass(mid).expect("pass");
-    run.control().append(Command::SkipTo { to_time: back }).expect("room in the log");
+    run.control().append(Request::SkipTo { to_time: back }).expect("room in the log");
     play_out(&mut run, &rig.clock);
     assert!(all_gone(&run) && run.control().is_finished(), "{}", stall_report(&run));
     run.finish().expect("finish");
@@ -2051,7 +2051,7 @@ fn a_skip_back_behind_a_seek_plays_on_from_the_seek() {
     play_until(&mut run, &rig, sink, 3);
     seek_to(run.control(), 30).expect("room in the log");
     run.control()
-        .append(Command::SkipTo { to_time: Timestamp(10 * STEP.0) })
+        .append(Request::SkipTo { to_time: Timestamp(10 * STEP.0) })
         .expect("room in the log");
     play_out(&mut run, &rig.clock);
     assert!(all_gone(&run) && run.control().is_finished(), "{}", stall_report(&run));
@@ -2076,7 +2076,7 @@ fn a_pass_begun_before_a_skip_takes_the_end_of_stream_ahead_of_it() {
     assert_eq!(rig.marks(sink), [What::Start], "the end is in its input");
     assert_eq!(run.pass_to(down, Cut::Drained).expect("the top"), None);
     let beyond = Timestamp::from_secs(3600);
-    run.control().append(Command::SkipTo { to_time: beyond }).expect("room in the log");
+    run.control().append(Request::SkipTo { to_time: beyond }).expect("room in the log");
     run.pass(down).expect("the rest");
     assert_eq!(rig.marks(sink), [What::Start, What::Eos], "not told the skip yet");
     assert_eq!(seqs(&rig.rows(sink)), [0, 1, 2, 3], "judged by the old point");
@@ -2094,7 +2094,7 @@ fn a_pass_begun_before_a_skip_takes_the_end_of_stream_ahead_of_it() {
 fn a_skip_appended_before_the_last_sink_asks_does_not_hold_the_finish() {
     let (rig, sink, mut run, g) = at_the_last_ask(4);
     let to_time = Timestamp(2 * STEP.0);
-    run.control().append(Command::SkipTo { to_time }).expect("the skip is first");
+    run.control().append(Request::SkipTo { to_time }).expect("the skip is first");
     assert!(matches!(run.pass(g).expect("pass"), Outcome::Idle { .. }));
     assert!(run.control().is_finished(), "the sink applied the skip and asked");
     assert_eq!(rig.marks(sink), [What::Start, What::Eos, What::Skip(to_time)]);
@@ -2243,7 +2243,7 @@ fn a_group_at_a_cut_is_ready_and_a_signal_in_the_gap_brings_it_back() {
     assert_eq!(run.pass_to(down, Cut::Drained).expect("the top"), None);
     assert!(run.ready(down), "a thread inside its pass waits for nothing");
     assert_eq!(run.outcome(down), None, "the outcome is the last whole pass's");
-    run.control().append(Command::Pause).expect("room in the log");
+    run.control().append(Request::Pause).expect("room in the log");
     assert!(matches!(run.pass(down).expect("the rest"), Outcome::Idle { .. }));
     assert_eq!(rig.marks(sink), [What::Start], "the next drain applies it");
     assert!(run.ready(down), "the epoch was sampled before the top, so the append shows");

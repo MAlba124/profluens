@@ -1,5 +1,7 @@
 //! Big endian MSB first bit reader. Reading past the end is `None`.
 
+/// Outside semver, for the fuzz target.
+#[doc(hidden)]
 #[derive(Clone)]
 pub struct Bits<'a> {
     data: &'a [u8],

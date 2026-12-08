@@ -88,7 +88,9 @@ pub fn start_code(data: &[u8], from: usize) -> Option<usize> {
     annexb::start_code(data, from)
 }
 
-/// The NAL units of an Annex B access unit (Annex B.2), trailing zero bytes off each.
+/// The NAL units of an Annex B access unit (Annex B.2), trailing zero bytes off each. Outside
+/// semver, for pf-open and the pf-vaapi tests.
+#[doc(hidden)]
 pub fn annexb_nals(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = annexb::start_code(unit, 0).map_or(&[][..], |at| &unit[at + 3..]);
     std::iter::from_fn(move || {
@@ -161,7 +163,9 @@ pub fn scan_nals<'a>(
     }
 }
 
-/// The VUI video signal type and chroma location (H.264 E.1.1, H.265 E.2.1).
+/// The VUI video signal type and chroma location (H.264 E.1.1, H.265 E.2.1). Outside semver,
+/// for the fuzz target.
+#[doc(hidden)]
 pub fn vui_colour(b: &mut crate::bits::Bits<'_>) -> Option<crate::color::StreamColor> {
     use crate::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
     let mut c = StreamColor::default();

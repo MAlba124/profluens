@@ -244,10 +244,8 @@ pub fn describe_desc(desc: &ElementDesc) -> String {
     );
     let _ = writeln!(
         s,
-        "  latency: min {}  max {}  jitter {}  live: {}",
+        "  latency: min {}  live: {}",
         fmt_ts(desc.latency.min),
-        fmt_ts(desc.latency.max),
-        fmt_ts(desc.latency.jitter),
         if desc.latency.is_live { "yes" } else { "no" },
     );
 
@@ -631,10 +629,8 @@ mod tests {
         sched: SchedHint::Passive,
         inputs: InputPolicy::Any,
         latency: LatencyDesc {
-            min: profluens_core::time::Timestamp::ZERO,
-            max: profluens_core::time::Timestamp::from_millis(5),
+            min: profluens_core::time::Timestamp::from_millis(5),
             is_live: true,
-            jitter: profluens_core::time::Timestamp::ZERO,
         },
         make_default: None,
         io: false,
@@ -651,7 +647,7 @@ mod tests {
             "scheduling: Passive",
             "inputs: Any",
             "typed only (no make_default)",
-            "max 5ms",
+            "min 5ms",
             "live: yes",
             "sink (sink)",
             "src (src)",

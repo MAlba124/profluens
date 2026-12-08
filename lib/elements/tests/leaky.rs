@@ -30,12 +30,7 @@ static SRC_DESC: ElementDesc = ElementDesc {
     props: &[],
     sched: SchedHint::Active,
     inputs: InputPolicy::None,
-    latency: LatencyDesc {
-        min: Timestamp::ZERO,
-        max: Timestamp::ZERO,
-        is_live: true,
-        jitter: Timestamp::ZERO,
-    },
+    latency: LatencyDesc { min: Timestamp::ZERO, is_live: true },
     make_default: None,
     io: false,
     couplings: &[],

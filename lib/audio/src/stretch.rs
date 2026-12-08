@@ -33,8 +33,6 @@ const BYPASS_CHUNK: usize = 1024;
 pub const RATE_MIN: (u16, u16) = (1, 4);
 pub const RATE_MAX: (u16, u16) = (4, 1);
 
-const WINDOW_LATENCY_NS: u64 = 3 * 1_000_000_000 / MIN_PITCH_HZ as u64;
-
 static SAMPLE_VALUES: [ValueDesc; 5] = [
     ValueDesc::Id("u8"),
     ValueDesc::Id("s16"),
@@ -71,12 +69,7 @@ static DESC: ElementDesc = ElementDesc {
     props: &PROPS,
     sched: SchedHint::Passive,
     inputs: InputPolicy::Any,
-    latency: LatencyDesc {
-        min: Timestamp::ZERO,
-        max: Timestamp::from_nanos(WINDOW_LATENCY_NS),
-        is_live: false,
-        jitter: Timestamp::ZERO,
-    },
+    latency: LatencyDesc { min: Timestamp::ZERO, is_live: false },
     make_default: Some(|| Box::new(AudioStretch::new(Rate::ONE))),
     io: false,
     couplings: &[Coupling::through(0, 0)],

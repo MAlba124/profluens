@@ -795,12 +795,7 @@ fn a_relink_that_waits_or_is_taken_back_leaves_the_live_links_level_in_view() {
 }
 
 static LATE: ElementDesc = ElementDesc {
-    latency: LatencyDesc {
-        min: Timestamp::from_millis(30),
-        max: Timestamp::from_millis(30),
-        is_live: true,
-        jitter: Timestamp::ZERO,
-    },
+    latency: LatencyDesc { min: Timestamp::from_millis(30), is_live: true },
     ..desc("tlate", &[], &TWO_OUT, SchedHint::Active)
 };
 

@@ -2539,12 +2539,7 @@ mod tests {
             props: &[],
             sched,
             inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any },
-            latency: LatencyDesc {
-                min: Timestamp::ZERO,
-                max: Timestamp::ZERO,
-                is_live: false,
-                jitter: Timestamp::ZERO,
-            },
+            latency: LatencyDesc { min: Timestamp::ZERO, is_live: false },
             make_default: None,
             io: false,
             couplings: &[],

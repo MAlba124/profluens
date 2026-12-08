@@ -28,12 +28,7 @@ static SHIM_DESC: ElementDesc = ElementDesc {
     props: &[],
     sched: SchedHint::Passive,
     inputs: InputPolicy::Any,
-    latency: LatencyDesc {
-        min: Timestamp::ZERO,
-        max: Timestamp::ZERO,
-        is_live: false,
-        jitter: Timestamp::ZERO,
-    },
+    latency: LatencyDesc { min: Timestamp::ZERO, is_live: false },
     make_default: None,
     io: false,
     couplings: &[],

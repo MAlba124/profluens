@@ -77,7 +77,7 @@ const fn slow(
     sched: SchedHint,
     latency: Ns,
 ) -> ElementDesc {
-    let (held, none) = (Timestamp(latency), Timestamp::ZERO);
+    let held = Timestamp(latency);
     ElementDesc {
         name,
         sinks,
@@ -85,7 +85,7 @@ const fn slow(
         props: &[],
         sched,
         inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any },
-        latency: LatencyDesc { min: held, max: held, is_live: false, jitter: none },
+        latency: LatencyDesc { min: held, is_live: false },
         make_default: None,
         io: false,
         couplings: &[],

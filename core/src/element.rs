@@ -65,20 +65,15 @@ pub enum InputPolicy {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LatencyDesc {
+    /// The delay the element adds. [`Ctx::path_latency`] sums it along the longest upstream path.
     pub min: Timestamp,
-    pub max: Timestamp,
+    /// Marks the paths through the element live in the latency report.
     pub is_live: bool,
-    pub jitter: Timestamp,
 }
 
 impl LatencyDesc {
     /// Adds no latency and is not live.
-    pub const NONE: Self = Self {
-        min: Timestamp::ZERO,
-        max: Timestamp::ZERO,
-        is_live: false,
-        jitter: Timestamp::ZERO,
-    };
+    pub const NONE: Self = Self { min: Timestamp::ZERO, is_live: false };
 }
 
 /// One pad, its side given by the [`ElementDesc`] list it is in.

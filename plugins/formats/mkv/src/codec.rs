@@ -1,9 +1,11 @@
 //! CodecID to family mapping and the length-prefixed to Annex B NAL reframing (RFC 9559 section 12,
 //! ISO/IEC 14496-15). CodecPrivate and Block bytes are untrusted, errors never panic.
 
+use std::fmt;
+
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
-use pf_nal::record::ReframeError;
+use pf_nal::record::RecordError;
 
 use crate::reader::Track;
 use crate::restate::Head;
@@ -424,6 +426,34 @@ fn flac_block(head: &[u8]) -> Option<u32> {
 
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
+/// A block [`Reframer`] could not rewrite, a length prefixed NAL unit or a PCM block cut short or
+/// malformed, with the field where it stops. A record error converts into it unchanged.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ReframeError {
+    Truncated(&'static str),
+    Malformed(&'static str),
+}
+
+impl fmt::Display for ReframeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReframeError::Truncated(what) => write!(f, "truncated, {what}"),
+            ReframeError::Malformed(what) => write!(f, "malformed, {what}"),
+        }
+    }
+}
+
+impl std::error::Error for ReframeError {}
+
+impl From<RecordError> for ReframeError {
+    fn from(error: RecordError) -> Self {
+        match error {
+            RecordError::Truncated(what) => ReframeError::Truncated(what),
+            RecordError::Malformed(what) => ReframeError::Malformed(what),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reframer {
     Passthrough,
@@ -815,6 +845,23 @@ mod tests {
         assert!(Reframer::Passthrough.reframe_in_place(&mut two));
         let mut empty: [u8; 0] = [];
         assert!(four.reframe_in_place(&mut empty));
+    }
+
+    #[test]
+    fn a_record_error_becomes_the_reframe_error_of_the_same_field_and_text() {
+        let record_errors = [
+            RecordError::Truncated("avcC SPS"),
+            RecordError::Malformed("hvcC configurationVersion != 1"),
+        ];
+        for record_error in record_errors {
+            let text = record_error.to_string();
+            let reframe_error = ReframeError::from(record_error);
+            assert_eq!(reframe_error.to_string(), text);
+        }
+        assert_eq!(
+            ReframeError::from(RecordError::Truncated("avcC SPS")),
+            ReframeError::Truncated("avcC SPS")
+        );
     }
 
     #[test]

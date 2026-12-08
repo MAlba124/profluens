@@ -2,12 +2,12 @@
 
 use std::fmt;
 
+use crate::codec::ReframeError;
 use crate::ebml::ReadError;
 use crate::encoding::Refusal;
 use crate::inflate::InflateError;
 use crate::writer::WriteError;
 use pf_nal::config::ConfigError;
-use pf_nal::record::ReframeError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MkvError {

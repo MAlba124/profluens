@@ -5,39 +5,40 @@ use std::fmt;
 
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
+/// An avcC or hvcC record that does not parse, with the field where it stops.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub enum ReframeError {
+pub enum RecordError {
     Truncated(&'static str),
     Malformed(&'static str),
 }
 
-impl fmt::Display for ReframeError {
+impl fmt::Display for RecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ReframeError::Truncated(what) => write!(f, "truncated, {what}"),
-            ReframeError::Malformed(what) => write!(f, "malformed, {what}"),
+            RecordError::Truncated(what) => write!(f, "truncated, {what}"),
+            RecordError::Malformed(what) => write!(f, "malformed, {what}"),
         }
     }
 }
 
-impl std::error::Error for ReframeError {}
+impl std::error::Error for RecordError {}
 
 /// The Annex B parameter-set head of an avcC or hvcC record and the NAL length size.
 pub fn nal_head_from_config(
     codec_private: &[u8],
     is_hevc: bool,
-) -> Result<(Vec<u8>, usize), ReframeError> {
+) -> Result<(Vec<u8>, usize), RecordError> {
     if is_hevc { parse_hvcc(codec_private) } else { parse_avcc(codec_private) }
 }
 
 /// `AVCDecoderConfigurationRecord` (ISO/IEC 14496-15 section 5.3.3.1).
 // Cold path, once per stream.
 #[allow(clippy::disallowed_methods)]
-fn parse_avcc(data: &[u8]) -> Result<(Vec<u8>, usize), ReframeError> {
+fn parse_avcc(data: &[u8]) -> Result<(Vec<u8>, usize), RecordError> {
     let mut r = Cursor::new(data);
     let version = r.u8("avcC configurationVersion")?;
     if version != 1 {
-        return Err(ReframeError::Malformed("avcC configurationVersion != 1"));
+        return Err(RecordError::Malformed("avcC configurationVersion != 1"));
     }
     r.skip(3, "avcC profile/compat/level")?; // profile, compatibility, level
     let length_size = (r.u8("avcC lengthSizeMinusOne")? & 0x03) as usize + 1;
@@ -56,11 +57,11 @@ fn parse_avcc(data: &[u8]) -> Result<(Vec<u8>, usize), ReframeError> {
 /// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15 section 8.3.3.1).
 // Cold path, once per stream.
 #[allow(clippy::disallowed_methods)]
-fn parse_hvcc(data: &[u8]) -> Result<(Vec<u8>, usize), ReframeError> {
+fn parse_hvcc(data: &[u8]) -> Result<(Vec<u8>, usize), RecordError> {
     let mut r = Cursor::new(data);
     let version = r.u8("hvcC configurationVersion")?;
     if version != 1 {
-        return Err(ReframeError::Malformed("hvcC configurationVersion != 1"));
+        return Err(RecordError::Malformed("hvcC configurationVersion != 1"));
     }
     // Octet 21's low 2 bits are lengthSizeMinusOne.
     let fixed = r.take(21, "hvcC fixed prefix")?;
@@ -92,31 +93,31 @@ impl<'a> Cursor<'a> {
         Self { data, at: 0 }
     }
 
-    fn u8(&mut self, what: &'static str) -> Result<u8, ReframeError> {
-        let b = *self.data.get(self.at).ok_or(ReframeError::Truncated(what))?;
+    fn u8(&mut self, what: &'static str) -> Result<u8, RecordError> {
+        let b = *self.data.get(self.at).ok_or(RecordError::Truncated(what))?;
         self.at += 1;
         Ok(b)
     }
 
-    fn u16(&mut self, what: &'static str) -> Result<u16, ReframeError> {
+    fn u16(&mut self, what: &'static str) -> Result<u16, RecordError> {
         let hi = self.u8(what)? as u16;
         let lo = self.u8(what)? as u16;
         Ok((hi << 8) | lo)
     }
 
-    fn skip(&mut self, n: usize, what: &'static str) -> Result<(), ReframeError> {
+    fn skip(&mut self, n: usize, what: &'static str) -> Result<(), RecordError> {
         let _ = self.take(n, what)?;
         Ok(())
     }
 
-    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], ReframeError> {
-        let end = self.at.checked_add(n).ok_or(ReframeError::Malformed(what))?;
-        let s = self.data.get(self.at..end).ok_or(ReframeError::Truncated(what))?;
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], RecordError> {
+        let end = self.at.checked_add(n).ok_or(RecordError::Malformed(what))?;
+        let s = self.data.get(self.at..end).ok_or(RecordError::Truncated(what))?;
         self.at = end;
         Ok(s)
     }
 
-    fn length_prefixed_u16(&mut self, what: &'static str) -> Result<&'a [u8], ReframeError> {
+    fn length_prefixed_u16(&mut self, what: &'static str) -> Result<&'a [u8], RecordError> {
         let len = self.u16(what)? as usize;
         self.take(len, what)
     }

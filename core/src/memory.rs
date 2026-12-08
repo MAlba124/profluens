@@ -2145,7 +2145,10 @@ impl std::fmt::Debug for Memory {
 impl Clone for Memory {
     fn clone(&self) -> Self {
         if let Some(r) = self.region() {
-            r.counts[self.slot as usize].fetch_add(1, Ordering::Relaxed);
+            // As in `Arc`, leaked clones abort before the count can wrap.
+            if r.counts[self.slot as usize].fetch_add(1, Ordering::Relaxed) > i32::MAX as u32 {
+                std::process::abort();
+            }
         }
         Memory {
             region: self.region,
@@ -2218,6 +2221,30 @@ mod tests {
         a.as_mut_full_words().unwrap()[0] = 9;
         assert_eq!(b.words().unwrap()[0], 7, "the reader keeps its words");
         assert_eq!(a.words().unwrap()[0], 9);
+    }
+
+    #[test]
+    fn clones_abort_before_the_view_count_wraps() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "PF_VIEW_COUNT_CHILD";
+        const NAME: &str = "memory::tests::clones_abort_before_the_view_count_wraps";
+        if std::env::var_os(CHILD).is_some() {
+            let pool = Pool::bounded(64, 1);
+            let held = pool.try_acquire().unwrap();
+            let count = &held.region().unwrap().counts[held.slot as usize];
+            count.store(i32::MAX as u32, Ordering::Relaxed);
+            std::mem::forget(held.clone());
+            std::mem::forget(held.clone());
+            std::process::exit(0);
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(6), "a clone past i32::MAX views aborts, got {status}");
     }
 
     use super::*;

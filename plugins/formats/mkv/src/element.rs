@@ -4270,7 +4270,7 @@ pub(crate) mod annexb_tests {
     use profluens_core::batch::Batch;
     use profluens_core::bus::Bus;
     use profluens_core::error::Scope;
-    use profluens_core::id::ElementId;
+    use profluens_core::harness::{bare_ctx, set_sink_format};
     use profluens_core::memory::Pool;
 
     pub(crate) const SPS: [u8; 23] = [
@@ -4313,10 +4313,9 @@ pub(crate) mod annexb_tests {
     /// A ctx with `sinks` sink pads negotiated.
     pub(crate) fn ctx_of(sinks: u32) -> Ctx {
         let (tx, _bus) = Bus::channel();
-        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
-        ctx.configure_pads(1, sinks as usize);
+        let mut ctx = bare_ctx(Pool::new(4096), tx, 1, sinks as usize);
         for pad in 0..sinks {
-            ctx.set_negotiated_sink(SinkPad(pad), FixedFormat::new(FormatId(1)));
+            set_sink_format(&mut ctx, SinkPad(pad), FixedFormat::new(FormatId(1)));
         }
         ctx
     }

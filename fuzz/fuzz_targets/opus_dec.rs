@@ -28,9 +28,11 @@ use profluens_core::ctx::Ctx;
 use profluens_core::element::Element;
 use profluens_core::event::Event;
 use profluens_core::format::{FixedFormat, Value, ValueDesc, Vocabulary};
-use profluens_core::id::{ElementId, FieldId, FormatId, Interner, SinkPad, SrcPad};
+use profluens_core::harness::{
+    after_process, bare_ctx, feed, process_once, set_sink_format, set_src_takes, set_vocabulary,
+};
+use profluens_core::id::{FieldId, FormatId, Interner, SinkPad, SrcPad};
 use profluens_core::memory::Pool;
-use profluens_core::sched::{after_process, process_once};
 use profluens_core::time::Timestamp;
 
 /// 120 ms at 48 kHz, RFC 6716 section 3.2.5.
@@ -404,16 +406,15 @@ impl Rig {
         let vocab = Arc::new(v);
         let pool = Pool::new(16 << 10);
         let (tx, bus) = Bus::channel();
-        let mut ctx = Ctx::new(pool.clone(), tx, ElementId(0), FormatId(0), 1);
-        ctx.configure_pads(1, 1);
-        ctx.set_vocabulary(Arc::clone(&vocab));
-        ctx.set_negotiated_sink(SinkPad(0), fixed);
+        let mut ctx = bare_ctx(pool.clone(), tx, 1, 1);
+        set_vocabulary(&mut ctx, Arc::clone(&vocab));
+        set_sink_format(&mut ctx, SinkPad(0), fixed);
         let field = |n: &str| vocab.field_id(n).expect("an interned field");
         if let Some(rate) = cfg.rate {
-            ctx.set_src_takes(SrcPad(0), field("rate"), &[Value::Int(i64::from(rate))]);
+            set_src_takes(&mut ctx, SrcPad(0), field("rate"), &[Value::Int(i64::from(rate))]);
         }
         let sample = vocab.value_id(if cfg.f32 { "f32" } else { "s16" }).expect("a value");
-        ctx.set_src_takes(SrcPad(0), field("sample"), &[Value::Id(sample)]);
+        set_src_takes(&mut ctx, SrcPad(0), field("sample"), &[Value::Id(sample)]);
         let mut el = OpusDec::new();
         el.start(&mut ctx).expect("start");
         let ran = Ran {
@@ -444,10 +445,10 @@ impl Rig {
                 sync: None,
             });
         }
-        self.ctx.input_append(&mut batch);
+        feed(&mut self.ctx, &mut batch);
         // An unbounded pool never holds input back, the cap only guards a stall.
         for _ in 0..=group.len() {
-            if process_once(&mut self.el, &mut self.ctx, true).is_err() {
+            if process_once(&mut self.el, &mut self.ctx).is_err() {
                 self.ran.failed = true;
             }
             self.settle();

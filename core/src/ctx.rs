@@ -274,7 +274,7 @@ fn set_flag(flags: &mut Vec<bool>, at: usize, on: bool) {
 impl Ctx {
     // Once per element at setup, empty Vecs allocate nothing.
     #[allow(clippy::disallowed_methods)]
-    pub fn new(
+    pub(crate) fn new(
         pool: Pool,
         bus: BusSender,
         element: ElementId,
@@ -389,7 +389,8 @@ impl Ctx {
     /// Record the menus of the pads src pad `pad` feeds, for a harness.
     // Test setup, once per pad.
     #[allow(clippy::disallowed_methods)]
-    pub fn set_src_peers(&mut self, pad: SrcPad, menus: &[&[OfferSpec<'_>]]) {
+    #[cfg(test)]
+    pub(crate) fn set_src_peers(&mut self, pad: SrcPad, menus: &[&[OfferSpec<'_>]]) {
         let menu = |offers: &&[OfferSpec<'_>]| -> PeerMenu {
             offers.iter().map(|o| (o.family.into(), o.is_wildcard())).collect()
         };
@@ -403,7 +404,8 @@ impl Ctx {
     /// Record what src pad `pad`'s consumers take of `field`, for a harness.
     // Test setup, once per field.
     #[allow(clippy::disallowed_methods)]
-    pub fn set_src_takes(&mut self, pad: SrcPad, field: FieldId, values: &[Value]) {
+    #[cfg(any(test, feature = "harness"))]
+    pub(crate) fn set_src_takes(&mut self, pad: SrcPad, field: FieldId, values: &[Value]) {
         self.negotiated.hold_to(pad, &[(field, values.to_vec())]);
     }
 
@@ -442,11 +444,11 @@ impl Ctx {
         std::mem::take(&mut self.announced)
     }
 
-    pub fn set_negotiated_sink(&mut self, pad: SinkPad, format: FixedFormat) {
+    pub(crate) fn set_negotiated_sink(&mut self, pad: SinkPad, format: FixedFormat) {
         set_slot(&mut self.negotiated.sinks, pad.0, format);
     }
 
-    pub fn set_negotiated_src(&mut self, pad: SrcPad, format: FixedFormat) {
+    pub(crate) fn set_negotiated_src(&mut self, pad: SrcPad, format: FixedFormat) {
         set_slot(&mut self.negotiated.srcs, pad.0, format);
     }
 
@@ -461,11 +463,15 @@ impl Ctx {
         }
     }
 
-    pub fn set_vocabulary(&mut self, vocabulary: Arc<Vocabulary>) {
+    pub(crate) fn set_vocabulary(&mut self, vocabulary: Arc<Vocabulary>) {
         self.vocabulary = Some(vocabulary);
     }
 
-    pub fn set_clock(&mut self, clock: Arc<dyn Clock>, base: Arc<std::sync::atomic::AtomicI64>) {
+    pub(crate) fn set_clock(
+        &mut self,
+        clock: Arc<dyn Clock>,
+        base: Arc<std::sync::atomic::AtomicI64>,
+    ) {
         self.clock = Some(clock);
         self.running_base = base;
     }
@@ -507,7 +513,7 @@ impl Ctx {
         self.streams.len() as u32 - 1
     }
 
-    pub fn take_streams(&mut self) -> Vec<Stream> {
+    pub(crate) fn take_streams(&mut self) -> Vec<Stream> {
         std::mem::take(&mut self.streams)
     }
 
@@ -516,7 +522,7 @@ impl Ctx {
         self.stream_pads.iter().find(|(s, _)| *s == stream).map(|(_, pad)| *pad)
     }
 
-    pub fn set_stream_pad(&mut self, stream: u32, pad: SrcPad) {
+    pub(crate) fn set_stream_pad(&mut self, stream: u32, pad: SrcPad) {
         self.stream_pads.retain(|(s, _)| *s != stream);
         self.stream_pads.push((stream, pad));
     }
@@ -583,7 +589,7 @@ impl Ctx {
         (self.control, self.applied_seek_gen) = (Some((control, cursor)), seek_gen);
     }
 
-    pub fn set_seek_target(
+    pub(crate) fn set_seek_target(
         &mut self,
         seek_gen: u64,
         to_time: Timestamp,
@@ -597,13 +603,13 @@ impl Ctx {
         self.seek_target = target;
     }
 
-    pub fn set_presentation(&mut self, to_time: Timestamp) {
+    pub(crate) fn set_presentation(&mut self, to_time: Timestamp) {
         self.present_from = to_time.is_some().then_some(to_time);
         self.preview = false;
     }
 
     /// The seek just applied wants a preview, see [`take_preview`](Self::take_preview).
-    pub fn arm_preview(&mut self) {
+    pub(crate) fn arm_preview(&mut self) {
         self.preview = self.present_from.is_some();
     }
 
@@ -859,7 +865,7 @@ impl Ctx {
         self.end_held = true;
     }
 
-    pub fn take_end_held(&mut self) -> bool {
+    pub(crate) fn take_end_held(&mut self) -> bool {
         std::mem::take(&mut self.end_held)
     }
 
@@ -955,7 +961,7 @@ impl Ctx {
     }
 
     /// The most buffers this element's pool has out at once.
-    pub fn pool_slots(&self) -> u32 {
+    pub(crate) fn pool_slots(&self) -> u32 {
         self.pool.max_slots()
     }
 
@@ -1207,11 +1213,11 @@ impl Ctx {
         self.wake_within = self.wake_within.min(interval);
     }
 
-    pub fn take_wake_within(&mut self) -> Duration {
+    pub(crate) fn take_wake_within(&mut self) -> Duration {
         std::mem::replace(&mut self.wake_within, Duration::MAX)
     }
 
-    pub fn take_wake_at(&mut self) -> Option<Timestamp> {
+    pub(crate) fn take_wake_at(&mut self) -> Option<Timestamp> {
         let at = std::mem::replace(&mut self.wake_at, Timestamp::NONE);
         at.is_some().then_some(at)
     }
@@ -1223,7 +1229,11 @@ impl Ctx {
         table.get(idx)
     }
 
-    pub fn set_props(&mut self, descs: &'static [crate::element::PropDesc], table: Arc<PropTable>) {
+    pub(crate) fn set_props(
+        &mut self,
+        descs: &'static [crate::element::PropDesc],
+        table: Arc<PropTable>,
+    ) {
         self.props = Some((descs, table));
     }
 
@@ -1295,7 +1305,7 @@ impl Ctx {
     }
 
     /// Sizes the output table and counts the pads, so added pads get the ids past them.
-    pub fn configure_pads(&mut self, nsrcs: usize, nsinks: usize) {
+    pub(crate) fn configure_pads(&mut self, nsrcs: usize, nsinks: usize) {
         self.outs = (0..nsrcs).map(|_| Batch::new(self.out_format)).collect();
         self.nsrcs = nsrcs as u32;
         self.nsinks = nsinks as u32;
@@ -1377,7 +1387,7 @@ impl Ctx {
         (std::mem::take(&mut self.added_srcs), std::mem::take(&mut self.added_sinks))
     }
 
-    pub fn output_on(&mut self, pad: SrcPad) -> &mut Batch {
+    pub(crate) fn output_on(&mut self, pad: SrcPad) -> &mut Batch {
         self.out_slot(pad)
     }
 
@@ -1418,7 +1428,7 @@ impl Ctx {
     }
 
     /// The newest stamp put out in this pass on any pad, `NONE` for none.
-    pub fn newest_out(&self) -> Timestamp {
+    pub(crate) fn newest_out(&self) -> Timestamp {
         self.outs.iter().map(Batch::newest).filter(|t| t.is_some()).max().unwrap_or(Timestamp::NONE)
     }
 
@@ -1441,7 +1451,7 @@ impl Ctx {
         self.input = input;
     }
 
-    pub fn input_append(&mut self, other: &mut Batch) {
+    pub(crate) fn input_append(&mut self, other: &mut Batch) {
         self.input.append(other);
     }
 
@@ -1472,6 +1482,7 @@ impl Ctx {
         inputs + self.io.inbox.len() + self.serving.asks.len()
     }
 
+    #[cfg(any(test, feature = "harness"))]
     pub(crate) fn held(&self) -> usize {
         let done = self.io.inbox.iter().filter(|c| c.buf.is_some()).count();
         let asks = self.serving.asks.len() + self.pulling.asks.len();
@@ -1638,7 +1649,7 @@ impl Ctx {
 
     /// Drops staged pipeline data on a flush, keeping state events and the IO mailbox.
     // Clearing the mailbox would desync a source's count of reads in flight.
-    pub fn discard_buffers(&mut self) {
+    pub(crate) fn discard_buffers(&mut self) {
         self.input.retain_state();
         for o in &mut self.outs {
             o.retain_state();

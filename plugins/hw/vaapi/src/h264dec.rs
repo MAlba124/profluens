@@ -1641,7 +1641,7 @@ fn pack_pic_fields(sps: &Sps, pps: &Pps, field_pic: bool, is_ref: bool) -> u32 {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use profluens_core::bus::Bus;
-    use profluens_core::id::{ElementId, FormatId};
+    use profluens_core::harness::bare_ctx;
     use profluens_core::memory::{Pool, PoolConfig};
 
     use super::*;
@@ -1713,7 +1713,7 @@ mod tests {
     fn lost(d: &mut VaapiH264Dec, slice: &[u8]) {
         let (bus_tx, _bus) = Bus::channel();
         let pool = Pool::with_config(PoolConfig::heap(64, 1));
-        let mut ctx = Ctx::new(pool, bus_tx, ElementId(0), FormatId(0), 1);
+        let mut ctx = bare_ctx(pool, bus_tx, 0, 0);
         let mut sc = AuScratch::default();
         sc.nals.push(Nal {
             ref_idc: slice[0] >> 5 & 3,

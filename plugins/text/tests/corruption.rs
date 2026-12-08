@@ -16,11 +16,9 @@ use pf_text::vobsubdec::MAX_BITMAP_BYTES as VOBSUB_MAX_BITMAP;
 use pf_text::{DvbSubDec, PgsDec, SubtitleOverlay, VobSubDec};
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::Bus;
-use profluens_core::ctx::Ctx;
 use profluens_core::element::Element;
 use profluens_core::event::Event;
-use profluens_core::harness::Harness;
-use profluens_core::id::{ElementId, FormatId};
+use profluens_core::harness::{Harness, bare_ctx};
 use profluens_core::memory::Pool;
 use profluens_core::time::Timestamp;
 use profluens_video::format::PixelFormat;
@@ -694,7 +692,7 @@ fn overlay_target(bytes: &[u8], _: Chunking) {
     let mut frame = vec![128u8; frame_size(pixfmt, w, h)];
     let mut overlay = SubtitleOverlay::new();
     let (bus, _messages) = Bus::channel();
-    let mut ctx = Ctx::new(Pool::bounded(64, 1), bus, ElementId(0), FormatId(0), 1);
+    let mut ctx = bare_ctx(Pool::bounded(64, 1), bus, 0, 0);
     overlay.start(&mut ctx).expect("start");
     let mut composites = 0u64;
     let mut paint = |overlay: &mut SubtitleOverlay, pts: Timestamp| {

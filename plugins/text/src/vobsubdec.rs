@@ -709,8 +709,7 @@ mod tests {
     use super::*;
     use crate::pgs::{DisplaySet, decode_bitmap};
     use profluens_core::bus::Bus;
-    use profluens_core::harness::Harness;
-    use profluens_core::id::{ElementId, FormatId};
+    use profluens_core::harness::{Harness, bare_ctx};
     use profluens_core::memory::Pool;
 
     struct Rig {
@@ -728,7 +727,7 @@ mod tests {
     impl Rig {
         fn new(idx: Option<&[u8]>) -> Self {
             let (tx, bus) = Bus::channel();
-            let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
+            let mut ctx = bare_ctx(Pool::new(4096), tx, 0, 0);
             let mut dec = VobSubDec::new();
             dec.start(&mut ctx).expect("start");
             let mut rig = Rig { dec, ctx, _bus: bus };

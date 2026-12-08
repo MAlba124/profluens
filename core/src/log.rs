@@ -769,6 +769,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Sweep a run's drains on the calling thread, a stepped run's pass.
+#[cfg(any(test, feature = "harness"))]
 pub(crate) fn sweep_lane(lane: &Lane) {
     if let Some(drains) = lock(lane).as_mut() {
         drains.sweep();

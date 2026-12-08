@@ -1803,10 +1803,7 @@ mod tests {
         use profluens_core::memory::{Pool, PoolConfig};
         let pool = Pool::with_config(PoolConfig::heap(slot, slots));
         let (bus_tx, bus) = profluens_core::bus::Bus::channel();
-        let ids = (profluens_core::id::ElementId(0), profluens_core::id::FormatId(0));
-        let mut ctx = Ctx::new(pool, bus_tx, ids.0, ids.1, 1);
-        ctx.configure_pads(1, 1);
-        (ctx, bus)
+        (profluens_core::harness::bare_ctx(pool, bus_tx, 1, 1), bus)
     }
 
     type Out = profluens_core::buffer::Buffer;

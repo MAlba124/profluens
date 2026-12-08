@@ -30,7 +30,10 @@ pub mod publish;
 pub mod pull;
 pub mod rate;
 pub mod ring;
+#[cfg(feature = "harness")]
 pub mod sched;
+#[cfg(not(feature = "harness"))]
+pub(crate) mod sched;
 pub mod scratch;
 pub(crate) mod seeker;
 pub(crate) mod slots;

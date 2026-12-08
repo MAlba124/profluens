@@ -523,11 +523,10 @@ fn a_frame_size_override_past_the_sequence_maximum_is_rejected() {
 #[test]
 fn a_refused_frame_lets_go_of_the_slots_of_frames_never_decoded() {
     use profluens_core::bus::Bus;
-    use profluens_core::id::{ElementId, FormatId};
+    use profluens_core::harness::bare_ctx;
     use profluens_core::memory::{Pool, PoolConfig};
     let (bus_tx, _bus) = Bus::channel();
-    let mut ctx =
-        Ctx::new(Pool::with_config(PoolConfig::heap(64, 1)), bus_tx, ElementId(0), FormatId(0), 1);
+    let mut ctx = bare_ctx(Pool::with_config(PoolConfig::heap(64, 1)), bus_tx, 0, 0);
     let mut d = VaapiAv1Dec::new();
     let h = parsed(&mut d, &[enc_frame(true, 0, 0xff)]);
     let mut ev = Events::new();

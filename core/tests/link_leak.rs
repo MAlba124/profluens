@@ -35,6 +35,7 @@ pub(crate) fn alloc_calls() -> u64 {
 }
 
 /// Bytes asked of the allocator on this thread, a realloc's new size included.
+#[cfg(feature = "harness")]
 pub(crate) fn alloc_bytes() -> u64 {
     BYTES.with(Cell::get)
 }

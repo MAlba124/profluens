@@ -19,7 +19,9 @@ use crate::io::{Completion, Reactor, ReactorFactory, Waker};
 use crate::level::Gauge;
 use crate::log::{Level, Log};
 use crate::memory::{Pool, Refused};
-use crate::pipeline::{BYTES, RunEnd, RunReport, SeekMode};
+use crate::pipeline::{BYTES, SeekMode};
+#[cfg(any(test, feature = "harness"))]
+use crate::pipeline::{RunEnd, RunReport};
 use crate::props::PropTable;
 use crate::pull::{Mode, START};
 use crate::ring::{Consumer, Leaky, Producer};
@@ -100,7 +102,8 @@ pub(crate) fn deliver_event(
     told
 }
 
-pub fn process_once(
+#[cfg(any(test, feature = "harness"))]
+pub(crate) fn process_once(
     elem: &mut dyn Element,
     ctx: &mut Ctx,
     with_input: bool,
@@ -125,7 +128,7 @@ fn process_within(
 }
 
 /// Reclaim scratch after a `process()` call and resolve what the element announced.
-pub fn after_process(
+pub(crate) fn after_process(
     ctx: &mut Ctx,
     vocabulary: &Vocabulary,
     sink: impl FnMut(&mut Ctx, SrcPad, u32, FixedFormat),
@@ -135,7 +138,7 @@ pub fn after_process(
 }
 
 /// Hand each announced format that differs from the link's to `sink`, in announce order.
-pub fn resolve_announcements(
+pub(crate) fn resolve_announcements(
     ctx: &mut Ctx,
     vocabulary: &Vocabulary,
     mut sink: impl FnMut(&mut Ctx, SrcPad, u32, FixedFormat),
@@ -324,6 +327,7 @@ pub enum Outcome {
 }
 
 /// Where the stepped driver may stop a pass and let other groups run.
+#[cfg(any(test, feature = "harness"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cut {
     /// Past the stop check and the command drain, before any ring is touched.
@@ -2037,6 +2041,7 @@ impl Group {
         }
     }
 
+    #[cfg(any(test, feature = "harness"))]
     fn held(&self) -> usize {
         let staged = self.downstream.iter().filter_map(|d| d.staged.as_ref()).map(Batch::len);
         self.ctxs.iter().map(Ctx::held).sum::<usize>() + staged.sum::<usize>()
@@ -2215,6 +2220,7 @@ fn stalled(rests: impl Iterator<Item = (ElementId, RestOn)>) -> Error {
     Error::Stalled(rests.map(|(head, on)| Stall { head, on }).collect())
 }
 
+#[cfg(any(test, feature = "harness"))]
 struct Seat {
     group: Option<Group>,
     tag: Tag,
@@ -2227,6 +2233,7 @@ struct Seat {
 }
 
 /// A run under the stepped driver, from [`Pipeline::step`](crate::pipeline::Pipeline::step).
+#[cfg(any(test, feature = "harness"))]
 pub struct Stepped {
     /// Seats of the groups not closed, `open[i]` the handle of `seats[i]`, ascending.
     seats: Vec<Seat>,
@@ -2239,10 +2246,12 @@ pub struct Stepped {
     end: Option<RunEnd>,
 }
 
+#[cfg(any(test, feature = "harness"))]
 fn ripe(clock: &dyn Clock, group: &Group, until: Timestamp) -> bool {
     until.is_some() && clock.nap(group.clock_deadline(until)) == Nap::Due
 }
 
+#[cfg(any(test, feature = "harness"))]
 impl Stepped {
     // One seat per group, once per run.
     #[allow(clippy::disallowed_methods)]
@@ -2482,6 +2491,7 @@ impl Stepped {
     }
 }
 
+#[cfg(any(test, feature = "harness"))]
 impl Drop for Stepped {
     fn drop(&mut self) {
         if !std::thread::panicking() {

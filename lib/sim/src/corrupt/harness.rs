@@ -9,7 +9,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
-use profluens_core::harness::Harness;
+use profluens_core::harness::{Harness, output_on, set_stream_pad, take_streams};
 use profluens_core::id::{FormatId, SrcPad};
 use profluens_core::memory::{Pool, PoolConfig};
 use profluens_core::time::Timestamp;
@@ -43,11 +43,11 @@ pub struct Shim<E> {
 /// Left on the added pads, output would hold pool slots for good.
 fn funnel(ctx: &mut Ctx) {
     for pad in 1..ctx.src_pad_count() {
-        if ctx.output_on(SrcPad(pad)).is_empty() {
+        if output_on(ctx, SrcPad(pad)).is_empty() {
             continue;
         }
         let mut batch = ctx.take_output(SrcPad(pad));
-        ctx.output_on(SrcPad(0)).append(&mut batch);
+        output_on(ctx, SrcPad(0)).append(&mut batch);
     }
 }
 
@@ -58,8 +58,8 @@ impl<E: Element> Element for Shim<E> {
 
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         self.inner.preroll(ctx)?;
-        for stream in 0..ctx.take_streams().len() {
-            ctx.set_stream_pad(stream as u32, SrcPad(0));
+        for stream in 0..take_streams(ctx).len() {
+            set_stream_pad(ctx, stream as u32, SrcPad(0));
         }
         let started = self.inner.start(ctx);
         funnel(ctx);

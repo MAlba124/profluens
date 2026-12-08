@@ -43,7 +43,7 @@ required-features = ["driver"]
 # `corrupt::harness` drivers that feed a case to a core element.
 harness = ["dep:profluens-core", "profluens-core/harness"]
 # Fake elements, run loop and seed farm over core's stepped driver.
-driver = ["dep:profluens-core"]
+driver = ["dep:profluens-core", "profluens-core/harness"]
 
 [dependencies]
 profluens-core = { path = "../../core", optional = true }

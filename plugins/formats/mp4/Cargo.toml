@@ -20,6 +20,7 @@ profluens-audio = { path = "../../../lib/audio" }
 profluens-video = { path = "../../../lib/video" }
 
 [dev-dependencies]
+profluens-core = { path = "../../../core", features = ["harness"] }
 pf-reactor = { path = "../../../lib/reactor" }
 pf-sim = { path = "../../../lib/sim", features = ["harness"] }
 pf-libav = { path = "../../libav" }

@@ -15,7 +15,7 @@ use crate::format::{FixedFormat, Value, Vocabulary};
 use crate::id::{Interner, SinkPad, SrcPad};
 use crate::memory::{Pool, PoolConfig};
 use crate::props::PropTable;
-use crate::sched::{after_process, process_once, resolve_announcements};
+use crate::sched::{self, resolve_announcements};
 use crate::time::Timestamp;
 
 /// Format id of an un-negotiated pad, the pipeline's `BYTES` sentinel.
@@ -434,9 +434,9 @@ impl Harness {
     /// Unlike the scheduler this also resolves announcements after a failed `process()`.
     fn run_process(&mut self) -> Result<Flow, Error> {
         self.ctx.take_end_held();
-        let flow = process_once(&mut *self.element, &mut self.ctx, true);
+        let flow = sched::process_once(&mut *self.element, &mut self.ctx, true);
         let (announced, changes) = (&mut self.announced, &mut self.format_changes);
-        after_process(&mut self.ctx, &self.vocabulary, |_, _, _, f| {
+        sched::after_process(&mut self.ctx, &self.vocabulary, |_, _, _, f| {
             *announced = Some(f);
             *changes += 1;
         });
@@ -499,6 +499,80 @@ fn make_mut_vocabulary(this: &mut Arc<Vocabulary>) -> &mut Vocabulary {
     };
     *this = Arc::new(cloned);
     Arc::get_mut(this).expect("freshly-created Arc is unique")
+}
+
+/// A context outside any pipeline, for a test that drives an element's methods by hand. It has
+/// `srcs` src pads and `sinks` sink pads, none negotiated, and posts to `bus`.
+pub fn bare_ctx(pool: Pool, bus: BusSender, srcs: usize, sinks: usize) -> Ctx {
+    let mut ctx = new_ctx(&pool, &bus);
+    ctx.configure_pads(srcs, sinks);
+    ctx
+}
+
+/// Installs `format` on sink pad `pad` as a link does, with no event delivered.
+pub fn set_sink_format(ctx: &mut Ctx, pad: SinkPad, format: FixedFormat) {
+    ctx.set_negotiated_sink(pad, format);
+}
+
+/// Hands `ctx` the names it resolves announcements and ids by, as a run does at its start.
+pub fn set_vocabulary(ctx: &mut Ctx, vocabulary: Arc<Vocabulary>) {
+    ctx.set_vocabulary(vocabulary);
+}
+
+/// Records that the consumers of src pad `pad` take only `values` of `field`.
+pub fn set_src_takes(ctx: &mut Ctx, pad: SrcPad, field: crate::id::FieldId, values: &[Value]) {
+    ctx.set_src_takes(pad, field, values);
+}
+
+/// Moves the buffers and events of `batch` behind the element's queued input.
+pub fn feed(ctx: &mut Ctx, batch: &mut Batch) {
+    ctx.input_append(batch);
+}
+
+/// Runs `element.process` once over the queued input, which keeps what the element leaves.
+pub fn process_once(element: &mut dyn Element, ctx: &mut Ctx) -> Result<Flow, Error> {
+    sched::process_once(element, ctx, true)
+}
+
+/// Resets the pass's scratch and hands each format the element announced that differs from its
+/// pad's to `sink`, in announce order, as the scheduler does after every pass.
+pub fn after_process(
+    ctx: &mut Ctx,
+    vocabulary: &Vocabulary,
+    sink: impl FnMut(&mut Ctx, SrcPad, u32, FixedFormat),
+) {
+    sched::after_process(ctx, vocabulary, sink);
+}
+
+/// Whether the element held the end since the last call, which clears it.
+pub fn take_end_held(ctx: &mut Ctx) -> bool {
+    ctx.take_end_held()
+}
+
+/// Applies seek generation `seek_gen` with `target` and the presentation point `to_time` to
+/// `ctx`, as the scheduler does before it delivers the seek's `FlushStart`.
+pub fn set_seek_target(
+    ctx: &mut Ctx,
+    seek_gen: u64,
+    to_time: Timestamp,
+    target: Option<SeekTarget>,
+) {
+    ctx.set_seek_target(seek_gen, to_time, target);
+}
+
+/// Takes the streams the element described so far.
+pub fn take_streams(ctx: &mut Ctx) -> Vec<crate::ctx::Stream> {
+    ctx.take_streams()
+}
+
+/// Selects stream `stream` onto src pad `pad`, as a selection at preroll does.
+pub fn set_stream_pad(ctx: &mut Ctx, stream: u32, pad: SrcPad) {
+    ctx.set_stream_pad(stream, pad);
+}
+
+/// The output queued on src pad `pad`, left in place.
+pub fn output_on(ctx: &mut Ctx, pad: SrcPad) -> &mut Batch {
+    ctx.output_on(pad)
 }
 
 #[cfg(test)]

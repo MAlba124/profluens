@@ -248,15 +248,14 @@ mod tests {
     use crate::pgs::fixtures::*;
     use crate::pgs::{DisplaySet, decode_rects};
     use profluens_core::bus::Bus;
-    use profluens_core::harness::Harness;
-    use profluens_core::id::{ElementId, FormatId};
+    use profluens_core::harness::{Harness, bare_ctx};
     use profluens_core::memory::Pool;
 
     /// Each Block at its time in seconds, the bitmaps put out and the drops.
     #[allow(clippy::disallowed_methods)]
     fn run(blocks: &[(Vec<u8>, u64)]) -> (Vec<Vec<DisplaySet>>, u64) {
         let (tx, _bus) = Bus::channel();
-        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
+        let mut ctx = bare_ctx(Pool::new(4096), tx, 0, 0);
         let mut dec = PgsDec::new();
         dec.start(&mut ctx).expect("start");
         for (b, secs) in blocks {

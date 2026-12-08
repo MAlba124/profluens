@@ -25,6 +25,7 @@ harness = false
 [[bench]]
 name = "solve"
 harness = false
+required-features = ["harness"]
 
 [features]
 # `profluens_core::harness`, the threadless element rig for tests.

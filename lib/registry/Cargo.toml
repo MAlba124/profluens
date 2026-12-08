@@ -12,6 +12,7 @@ name = "pf_registry"
 profluens-core = { path = "../../core" }
 
 [dev-dependencies]
+profluens-core = { path = "../../core", features = ["harness"] }
 # Converters for the convert tests.
 profluens-audio = { path = "../audio" }
 # The catalog test, every plugin set a player links.

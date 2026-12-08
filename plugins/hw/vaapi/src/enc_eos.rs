@@ -5,12 +5,11 @@
 #![allow(clippy::disallowed_methods)]
 
 use profluens_core::bus::Bus;
-use profluens_core::ctx::Ctx;
 use profluens_core::element::Element;
 use profluens_core::event::Event;
-use profluens_core::id::{ElementId, FormatId, SrcPad};
+use profluens_core::harness::{bare_ctx, process_once, take_end_held};
+use profluens_core::id::SrcPad;
 use profluens_core::memory::{Pool, PoolConfig};
-use profluens_core::sched::process_once;
 use profluens_core::time::Timestamp;
 
 use crate::enc::{Staged, Stamp};
@@ -29,8 +28,7 @@ pub(crate) trait Stage {
 fn ends_after_every_frame(name: &str, mut el: impl Element + Stage) {
     let pool = Pool::with_config(PoolConfig::heap(4096, SLOTS));
     let (bus_tx, _bus) = Bus::channel();
-    let mut ctx = Ctx::new(pool, bus_tx, ElementId(0), FormatId(0), 1);
-    ctx.configure_pads(1, 1);
+    let mut ctx = bare_ctx(pool, bus_tx, 1, 1);
     for i in 0..FRAMES {
         let stamp =
             Stamp { pts: Timestamp(i), duration: Timestamp::NONE, key: false, preview: false };
@@ -46,12 +44,12 @@ fn ends_after_every_frame(name: &str, mut el: impl Element + Stage) {
             assert_eq!(buf.memory.data(), &[buf.pts.0 as u8; 64], "{name} bytes of {}", buf.pts.0);
             out.push(buf.pts.0);
         }
-        if !ctx.take_end_held() {
+        if !take_end_held(&mut ctx) {
             break;
         }
         passes += 1;
         assert!(passes < PASSES_MAX, "{name} holds the end with nothing left to send");
-        process_once(&mut el, &mut ctx, true).expect("process");
+        process_once(&mut el, &mut ctx).expect("process");
     }
     let want: Vec<u64> = (0..FRAMES).collect();
     assert_eq!(out, want, "{name} lost frames staged at the end");

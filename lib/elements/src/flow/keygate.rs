@@ -163,7 +163,8 @@ mod tests {
     use super::*;
     use profluens_core::batch::Batch;
     use profluens_core::bus::Bus;
-    use profluens_core::id::{ElementId, FormatId};
+    use profluens_core::harness::{bare_ctx, set_seek_target};
+    use profluens_core::id::FormatId;
     use profluens_core::memory::Pool;
 
     const HEVC_EOS: [u8; 6] = [0, 0, 0, 1, 0x48, 0x01];
@@ -172,7 +173,7 @@ mod tests {
 
     fn ctx(pool: &Pool) -> (Ctx, impl Sized) {
         let (bus, rx) = Bus::channel();
-        (Ctx::new(pool.clone(), bus, ElementId(0), FormatId(0), 0), rx)
+        (bare_ctx(pool.clone(), bus, 0, 0), rx)
     }
 
     fn unit(pool: &Pool, ms: u64, flags: BufferFlags) -> Buffer {
@@ -215,7 +216,7 @@ mod tests {
         let sealed = [0, 0, 0, 1, 0x2a, 0x01, 0xaf, 0x08, 0, 0, 0, 1, 0x48, 0x01];
         let mut gate = KeyGate::new(&HEVC_EOS, TOL_NS);
         for shared in [false, true] {
-            ctx.set_seek_target(1, Timestamp(2_000_000_000), None);
+            set_seek_target(&mut ctx, 1, Timestamp(2_000_000_000), None);
             gate.event(&mut ctx, &Event::FlushStart).expect("an event");
             let key = unit(&pool, 2_000, BufferFlags::KEYFRAME);
             let kept = shared.then(|| key.memory.clone());
@@ -244,7 +245,7 @@ mod tests {
         let pool = Pool::new(64);
         let (mut ctx, _rx) = ctx(&pool);
         let mut gate = KeyGate::new(&HEVC_EOS, TOL_NS);
-        ctx.set_seek_target(1, Timestamp(9_297_789_000_000), None);
+        set_seek_target(&mut ctx, 1, Timestamp(9_297_789_000_000), None);
         gate.event(&mut ctx, &Event::FlushStart).expect("an event");
         let mut batch = Batch::new(FormatId(0));
         batch.push(unit(&pool, 9_297_413, BufferFlags::KEYFRAME));

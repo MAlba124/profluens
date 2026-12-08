@@ -33,9 +33,11 @@ use crate::memory::{Allocator, Pool, PoolConfig, PoolStats};
 use crate::props::{PropHandle, PropTable, validate_and_set};
 use crate::publish::{Publisher, published};
 use crate::ring::{Producer, spsc};
+#[cfg(any(test, feature = "harness"))]
+use crate::sched::Stepped;
 use crate::sched::{
-    DownLink, GROUP_PARK_BACKSTOP, GroupSetup, GroupShared, StallWatch, Stepped, Tag, UpLink,
-    judge, retire_group, run_group,
+    DownLink, GROUP_PARK_BACKSTOP, GroupSetup, GroupShared, StallWatch, Tag, UpLink, judge,
+    retire_group, run_group,
 };
 use crate::slots::Slots;
 use crate::solve::{Fail, FailKind, List, NONE, Reason, Scope, Solver};
@@ -1585,6 +1587,7 @@ impl Pipeline {
     }
 
     /// The `meet` calls of the last solve, a measure of its cost.
+    #[cfg(any(test, feature = "harness"))]
     pub fn solve_meets(&self) -> u64 {
         self.solver.as_ref().map_or(0, |s| s.meets)
     }
@@ -1830,6 +1833,7 @@ impl Pipeline {
     }
 
     /// Rows the per-element tables hold, the free ones among them, and the edges held.
+    #[cfg(any(test, feature = "harness"))]
     pub fn table_rows(&self) -> (usize, usize, usize) {
         (self.slots.len(), self.slots.len() - self.slots.map().len(), self.edges.len())
     }
@@ -2181,6 +2185,7 @@ impl Pipeline {
     }
 
     /// Build a run driven one pass at a time on the caller's thread.
+    #[cfg(any(test, feature = "harness"))]
     pub fn step(&mut self, clock: Arc<dyn Clock>) -> Result<Stepped, Error> {
         // A refusal left on this thread by an earlier run or the app is no member's of this run.
         let _ = crate::memory::take_heap_refused();
@@ -3724,12 +3729,14 @@ pub(crate) struct RunEnd {
 }
 
 impl RunEnd {
+    #[cfg(any(test, feature = "harness"))]
     pub(crate) fn drain_logs(&mut self) {
         if let Some(lane) = &self.logs {
             crate::log::sweep_lane(lane);
         }
     }
 
+    #[cfg(any(test, feature = "harness"))]
     pub(crate) fn warn(&self, msg: std::fmt::Arguments<'_>) {
         plog(self.writer.as_deref(), self.log_rank, Level::Warn, msg);
     }

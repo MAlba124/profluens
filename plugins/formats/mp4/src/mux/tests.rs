@@ -48,15 +48,14 @@ fn adts_headers_give_an_audio_specific_config() {
 mod spill {
     use super::*;
     use profluens_core::bus::Bus;
-    use profluens_core::id::ElementId;
+    use profluens_core::harness::{bare_ctx, set_sink_format};
     use profluens_core::time::Timestamp;
 
     fn rig() -> (Mp4Mux, Ctx) {
         let (tx, _bus) = Bus::channel();
-        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
-        ctx.configure_pads(1, 2);
+        let mut ctx = bare_ctx(Pool::new(4096), tx, 1, 2);
         for pad in [SinkPad(0), SinkPad(1)] {
-            ctx.set_negotiated_sink(pad, FixedFormat::new(FormatId(1)));
+            set_sink_format(&mut ctx, pad, FixedFormat::new(FormatId(1)));
         }
         let mut mux = Mp4Mux::tracks(Mode::Fragmented, 2);
         mux.start(&mut ctx).unwrap();
@@ -119,9 +118,8 @@ mod spill {
     /// One progressive AAC lane, its head taken from `upstream`.
     fn one_lane(upstream: &Pool) -> (Mp4Mux, Ctx) {
         let (tx, _bus) = Bus::channel();
-        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
-        ctx.configure_pads(1, 1);
-        ctx.set_negotiated_sink(SinkPad(0), FixedFormat::new(FormatId(1)));
+        let mut ctx = bare_ctx(Pool::new(4096), tx, 1, 1);
+        set_sink_format(&mut ctx, SinkPad(0), FixedFormat::new(FormatId(1)));
         let mut mux = Mp4Mux::tracks(Mode::Progressive, 1);
         mux.start(&mut ctx).unwrap();
         (mux.lanes[0].setup, mux.lanes[0].rate, mux.lanes[0].channels) = (Setup::Aac, 48_000, 2);
@@ -181,7 +179,7 @@ thread_local! {
 mod annexb {
     use super::*;
     use profluens_core::bus::Bus;
-    use profluens_core::id::ElementId;
+    use profluens_core::harness::{bare_ctx, set_sink_format};
     use profluens_core::time::Timestamp;
 
     const SPS: [u8; 23] = [
@@ -216,9 +214,8 @@ mod annexb {
     /// One progressive H.264 lane past its first picture.
     fn rig() -> (Mp4Mux, Ctx) {
         let (tx, _bus) = Bus::channel();
-        let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
-        ctx.configure_pads(1, 1);
-        ctx.set_negotiated_sink(SinkPad(0), FixedFormat::new(FormatId(1)));
+        let mut ctx = bare_ctx(Pool::new(4096), tx, 1, 1);
+        set_sink_format(&mut ctx, SinkPad(0), FixedFormat::new(FormatId(1)));
         let mut mux = Mp4Mux::tracks(Mode::Progressive, 1);
         mux.start(&mut ctx).unwrap();
         mux.lanes[0].setup = Setup::AnnexB(ParamSets::new(NalCodec::H264));
@@ -270,9 +267,8 @@ mod annexb {
         let upstream = Pool::bounded(8192, SLOTS);
         for (copy_len, pooled) in [(6000usize, false), (2000, true)] {
             let (tx, _bus) = Bus::channel();
-            let mut ctx = Ctx::new(Pool::new(4096), tx, ElementId(0), FormatId(0), 1);
-            ctx.configure_pads(1, 1);
-            ctx.set_negotiated_sink(SinkPad(0), FixedFormat::new(FormatId(1)));
+            let mut ctx = bare_ctx(Pool::new(4096), tx, 1, 1);
+            set_sink_format(&mut ctx, SinkPad(0), FixedFormat::new(FormatId(1)));
             let mut mux = Mp4Mux::tracks(Mode::Progressive, 1);
             mux.start(&mut ctx).unwrap();
             mux.lanes[0].setup = Setup::AnnexB(ParamSets::new(NalCodec::H264));

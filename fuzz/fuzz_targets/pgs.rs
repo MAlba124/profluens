@@ -27,9 +27,11 @@ use profluens_core::ctx::Ctx;
 use profluens_core::element::Element;
 use profluens_core::event::Event;
 use profluens_core::format::Vocabulary;
-use profluens_core::id::{ElementId, FormatId, Interner, SinkPad, SrcPad};
+use profluens_core::harness::{
+    after_process, bare_ctx, feed, process_once, set_sink_format, set_vocabulary,
+};
+use profluens_core::id::{FormatId, Interner, SinkPad, SrcPad};
 use profluens_core::memory::Pool;
-use profluens_core::sched::{after_process, process_once};
 use profluens_core::time::Timestamp;
 
 const CEILINGS: [usize; 8] = [1, 2, 3, 7, 16, 64, 512, usize::MAX];
@@ -263,10 +265,9 @@ impl<E: Element, F: FnMut(&Out, &[[u8; 4]])> Rig<E, F> {
         let vocab = Arc::new(v);
         let pool = Pool::new(64 << 10);
         let (tx, bus) = Bus::channel();
-        let mut ctx = Ctx::new(pool.clone(), tx, ElementId(0), FormatId(0), 1);
-        ctx.configure_pads(1, 1);
-        ctx.set_vocabulary(Arc::clone(&vocab));
-        ctx.set_negotiated_sink(SinkPad(0), fixed);
+        let mut ctx = bare_ctx(pool.clone(), tx, 1, 1);
+        set_vocabulary(&mut ctx, Arc::clone(&vocab));
+        set_sink_format(&mut ctx, SinkPad(0), fixed);
         el.start(&mut ctx).expect("start");
         after_process(&mut ctx, &vocab, |_, _, _, _| {});
         Self { el, ctx, vocab, pool, _bus: bus, check, out: Vec::new() }
@@ -287,8 +288,8 @@ impl<E: Element, F: FnMut(&Out, &[[u8; 4]])> Rig<E, F> {
             format: FormatId(0),
             sync: None,
         });
-        self.ctx.input_append(&mut batch);
-        process_once(&mut self.el, &mut self.ctx, true).expect("a Block failed the element");
+        feed(&mut self.ctx, &mut batch);
+        process_once(&mut self.el, &mut self.ctx).expect("a Block failed the element");
         after_process(&mut self.ctx, &self.vocab, |_, _, _, _| {});
         self.drain();
     }

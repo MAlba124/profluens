@@ -141,6 +141,18 @@ fn a_refused_bare_head_states_its_cause_once_in_an_error_chain() {
     assert_eq!(chain.matches(cause.as_str()).count(), 1, "{chain}");
 }
 
+#[test]
+fn a_batch_error_of_a_refused_head_leads_to_the_same_cause() {
+    let mut cut = bare("tone.flac");
+    cut.truncate(30);
+    let (opened, _) = open_with(&cut, Want::ALL, Caps::default());
+    let Err(refused @ OpenError::Bare(_)) = opened else { panic!("{opened:?}") };
+    let cause = std::error::Error::source(&refused).unwrap().to_string();
+    let batched = pf_open::BatchError::Fetch(refused);
+    let got = std::error::Error::source(&batched).map(ToString::to_string);
+    assert_eq!(got, Some(cause));
+}
+
 fn flac_parts() -> (Vec<u8>, Vec<u8>) {
     let src = bare("tone.flac");
     let mut pos = 4usize;

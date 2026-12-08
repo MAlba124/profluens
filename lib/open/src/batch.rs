@@ -71,7 +71,15 @@ impl fmt::Display for BatchError {
     }
 }
 
-impl std::error::Error for BatchError {}
+impl std::error::Error for BatchError {
+    /// A refused open's cause, as [`OpenError`] gives it.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            BatchError::Fetch(error) => error.source(),
+            _ => None,
+        }
+    }
+}
 
 /// What one file's open read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

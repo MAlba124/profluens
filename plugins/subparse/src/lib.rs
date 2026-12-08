@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! profluens-subparse (`pf-subparse`), text subtitle parsers, the flat `subtitle/cue-ir` cue
 //! and the `subparse` element, plus `vttwrite`, cues to WebVTT segments.

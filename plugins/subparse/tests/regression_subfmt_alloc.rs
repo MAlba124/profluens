@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! Allocation counts of the cue builder, linear growth on a cold one and none on a warm one.
 

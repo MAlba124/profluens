@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! DKS parser, a port of the C `parse_dks`. See `specs/dks.md`.
 

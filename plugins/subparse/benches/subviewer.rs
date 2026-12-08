@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 // A std-only bench, its corpus lives on the heap.
 #![allow(clippy::disallowed_methods)]

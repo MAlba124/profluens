@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! Plain-old-data casts for the wire records. The one place this crate reads a record out of a
 //! byte slice without copying it field by field.

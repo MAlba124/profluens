@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! Subtitle bytes to UTF-8 text. A byte-order mark decides outright. Otherwise clean UTF-8 is
 //! released as it comes, and from the first illegal sequence on the bytes wait in a window until

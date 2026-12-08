@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! Subtitle format auto-detection, a hand port (no regex) of the C
 //! `gst_sub_parse_data_format_autodetect`. Order and match rules follow the C.

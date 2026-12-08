@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! WebVTT segments (RFC 8216bis section 3.1.4, W3C WebVTT) from `subtitle/cue-ir` cues, on a
 //! segment grid the caller gives as starts and an end. A cue goes into every segment it shows

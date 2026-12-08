@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: LGPL-2.1-or-later
 
 //! The styled cue, `subtitle/cue-ir`. One definition serves the parsers, the wire and the
 //! renderer: flat little-endian `#[repr(C)]` records behind a header, then one UTF-8 string

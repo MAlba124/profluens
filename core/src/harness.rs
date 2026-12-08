@@ -1,5 +1,11 @@
 //! Threadless single-element test rig with a mock clock. It is the inline caller,
 //! not a scheduler, so there are no rings, thread groups or seek generations.
+//!
+//! Test support for the workspace's own crates, behind the `harness` feature. It is outside semver
+//! and may change in any release. It differs from the scheduler in what an element sees. Events
+//! go straight to `Element::event`, so `Ctx::event_pad` is not set and a `FormatChange` the pad
+//! does not admit is not refused. It keeps its own copy of the `BYTES` format id, and `eos()`
+//! and `drain_outputs()` return only what src pad 0 put out.
 
 use std::sync::Arc;
 

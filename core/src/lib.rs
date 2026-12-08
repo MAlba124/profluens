@@ -1,3 +1,11 @@
+//! The core of profluens: elements, pads, formats, buffers, the scheduler and the pipeline.
+//!
+//! # Features
+//!
+//! - `harness` turns on the `harness` module, a threadless rig that drives one element, and the
+//!   stepped scheduler hooks the workspace's tests use. It is test support for the workspace's own
+//!   crates, outside semver, and may change in any release.
+
 // unsafe only in audited modules (memory, ring, publish, scratch), which opt in locally.
 #![deny(unsafe_code)]
 

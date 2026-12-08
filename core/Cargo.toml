@@ -28,7 +28,9 @@ harness = false
 required-features = ["harness"]
 
 [features]
-# `profluens_core::harness`, the threadless element rig for tests.
+# `profluens_core::harness`, the threadless element rig for tests. Test support for the
+# workspace's own crates, outside semver, may change in any release. Unlike the scheduler it hands
+# events straight to the element, keeps its own BYTES format id, and eos() reports src pad 0 only.
 harness = []
 
 [dependencies]

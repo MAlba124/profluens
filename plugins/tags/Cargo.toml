@@ -21,6 +21,19 @@ required-features = ["fixture"]
 name = "bench_scan"
 path = "examples/bench_scan.rs"
 
+# Built from `pf_tags::fixture`, the self dev-dependency turns it on in the workspace.
+[[test]]
+name = "scan"
+required-features = ["fixture"]
+
+[[test]]
+name = "corruption"
+required-features = ["fixture"]
+
+[[test]]
+name = "opened"
+required-features = ["fixture"]
+
 [dependencies]
 profluens-core = { path = "../../core" }
 pf-reactor = { path = "../../lib/reactor" }

@@ -2,7 +2,7 @@
 //!
 //! Run on NVMe or a mounted HDD partition, for example
 //! `cargo run --release -p profluens-reactor --example punt_bench -- --dir
-//! /run/media/merb/vol2/pf-punt-bench`
+//! /path/on/the/disk/punt-bench`
 
 // Benchmark harness creates fixture files and times runs directly.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]

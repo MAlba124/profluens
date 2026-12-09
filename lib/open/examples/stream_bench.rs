@@ -1040,28 +1040,10 @@ fn display_name(path: &Path) -> &str {
     path.file_name().and_then(|name| name.to_str()).unwrap_or("file")
 }
 
-fn default_files() -> Vec<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/merb".to_string());
-    let base = PathBuf::from(home).join("Videos");
-    let candidates = [
-        "Ali G Who Iz I 2026 1080p WEBRip HEVC DDP5.1-CSP/Ali G Who Iz I 2026 1080p WEBRip HEVC DDP5.1-CSP.mkv",
-        "Ocean's.Twelve.2004.1080p.BluRay.AV1.Opus-Ewillian9.mkv",
-        "HDR10Plus_PA_DTSX.mkv",
-        "tunnel_demo/h264_4k24_400mbps.mkv",
-        "The Drama (2026) [1080p] [WEBRip] [5.1] [YTS.BZ]/The.Drama.2026.1080p.WEBRip.x264.AAC5.1-[YTS.BZ].mp4",
-        "Hjem til jul [KOIF40008010].mp4",
-        "2020 LG OLED l  The Black 4K HDR 60fps [njX2bu-_Vw4].mp4",
-        "COSTA RICA IN 4K 60fps HDR (ULTRA HD) [LXb3EKWsInQ].webm",
-        "Nord.2009.720p.BRRip.XviD.AC3-ViSiON.avi",
-    ];
-    candidates.iter().map(|name| base.join(name)).filter(|path| path.is_file()).collect()
-}
-
 fn run() -> Result<(), BenchError> {
-    let args: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
-    let files = if args.is_empty() { default_files() } else { args };
+    let files: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     if files.is_empty() {
-        return Err(BenchError::Open("no media files found, pass file paths on argv".to_string()));
+        return Err(BenchError::Open("no media files, pass file paths on argv".to_string()));
     }
     if let Some(largest) = files.iter().max_by_key(|path| path.metadata().map_or(0, |m| m.len())) {
         bench_nvme_floor(largest)?;

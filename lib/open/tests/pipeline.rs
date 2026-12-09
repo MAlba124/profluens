@@ -34,7 +34,9 @@ use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
 use profluens_libav::LibavAudioDec;
 use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
-use profluens_open::pipeline::{BuildError, DEMUX_BYTES, Out, demuxer, demuxer_with, route};
+use profluens_open::pipeline::{
+    BuildError, DEMUX_BYTES, Out, demuxer, demuxer_from_source, demuxer_with, route,
+};
 use profluens_open::{Caps, Kind, OpenAt, Opened, TrackKind, Want};
 
 static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];
@@ -100,10 +102,19 @@ fn plays_at(path: &Path, kind: Kind) {
 
 /// The buffers each audio and video track of the open `o` of `path` sends, played to its end.
 fn counted(path: &Path, o: &Opened) -> Vec<(u32, u64)> {
+    counted_by(path, o, |p| demuxer(p, File::open(path).unwrap(), path, o, false).unwrap())
+}
+
+/// The buffers each audio and video track sends out of the demuxer `build` adds, played to its end.
+fn counted_by(
+    path: &Path,
+    o: &Opened,
+    build: impl FnOnce(&mut Pipeline) -> ElementId,
+) -> Vec<(u32, u64)> {
     let rel = path.display();
     let mut p = profluens_reactor::pipeline();
     p.set_select_all(false);
-    let demux = demuxer(&mut p, File::open(path).unwrap(), path, o, false).unwrap();
+    let demux = build(&mut p);
     p.preroll().unwrap();
     let mut counts = Vec::new();
     for t in o.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Audio | TrackKind::Video)) {
@@ -117,6 +128,34 @@ fn counted(path: &Path, o: &Opened) -> Vec<(u32, u64)> {
     assert!(!counts.is_empty(), "{rel}");
     p.run().unwrap();
     counts.into_iter().map(|(id, n)| (id, n.load(Ordering::Relaxed))).collect()
+}
+
+#[test]
+fn a_caller_built_file_source_demuxes_as_demuxer_with_does() {
+    for rel in [
+        "plugins/containers/tests/fixtures/mp4/cues_last.mkv",
+        "plugins/containers/tests/fixtures/mp4/tiny_av.mp4",
+    ] {
+        let path = path_of(rel);
+        let opened = opened_at(&path);
+        let from_source = counted_by(&path, &opened, |pipeline| {
+            let file_src = FileSrc::from_file(File::open(&path).unwrap(), &path);
+            let src = pipeline.add(file_src);
+            demuxer_from_source(pipeline, src, FileSrc::OUT, &opened, false, EXACT_MAX).unwrap()
+        });
+        let with_file = counted_by(&path, &opened, |pipeline| {
+            let file = File::open(&path).unwrap();
+            demuxer_with(pipeline, file, &path, &opened, false, EXACT_MAX).unwrap()
+        });
+        assert_eq!(from_source, with_file, "{rel}");
+        assert!(from_source.iter().all(|&(_, count)| count > 0), "{rel} {from_source:?}");
+    }
+    let path = path_of("plugins/containers/tests/fixtures/bare/tone.flac");
+    let opened = opened_at(&path);
+    let mut pipeline = profluens_reactor::pipeline();
+    let src = pipeline.add(FileSrc::from_file(File::open(&path).unwrap(), &path));
+    let refused = demuxer_from_source(&mut pipeline, src, FileSrc::OUT, &opened, false, EXACT_MAX);
+    assert!(matches!(refused, Err(BuildError::Unsupported(Kind::Flac))), "{refused:?}");
 }
 
 #[test]

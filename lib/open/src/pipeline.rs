@@ -114,6 +114,13 @@ pub fn demuxer_with(
 
 /// Links a caller-provided byte source element (`bytes` offer on `src_pad`) into the matching
 /// container demuxer for `opened`.
+///
+/// - A bare or elementary file returns [`BuildError::Unsupported`], only [`demuxer_with`] builds
+///   its `baresrc`.
+/// - `held` holds only the demuxer. A held caller holds its own source, or the source reads from
+///   byte 0 for nothing.
+/// - The Matroska and MP4 demuxers pull byte ranges, so the source must answer pulls at any offset,
+///   not only push from the start.
 pub fn demuxer_from_source(
     pipeline: &mut Pipeline,
     src_id: ElementId,

@@ -52,8 +52,10 @@ pub static DESC: ElementDesc = ElementDesc {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackBufferConfig {
     pub max_back_ns: u64,
+    /// Bytes kept behind the read cursor, payload plus per packet and header bookkeeping.
     pub max_back_bytes: usize,
     pub max_ahead_ns: u64,
+    /// Bytes held ahead of the read cursor, counted as for `max_back_bytes`.
     pub max_ahead_bytes: usize,
     /// Set true for audio/subtitle streams where every packet is independently decodable.
     pub all_keyframes: bool,
@@ -170,6 +172,8 @@ struct BufferShared {
     applied_seek_packed: AtomicU64,
     #[cfg(test)]
     header_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    packet_count: std::sync::atomic::AtomicUsize,
 }
 
 fn pack_applied(seq: u64, applied: bool) -> u64 {
@@ -203,6 +207,8 @@ impl PlaybackBufferHandle {
                 applied_seek_packed: AtomicU64::new(0),
                 #[cfg(test)]
                 header_count: std::sync::atomic::AtomicUsize::new(0),
+                #[cfg(test)]
+                packet_count: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -497,6 +503,15 @@ struct PinnedHeader {
     format: FormatId,
 }
 
+fn packet_cost(pkt: &PacketMeta) -> usize {
+    let key_cost = if pkt.is_key && pkt.pts.is_some() { size_of::<KeyEntry>() } else { 0 };
+    pkt.len + size_of::<PacketMeta>() + key_cost
+}
+
+fn header_cost(header: &PinnedHeader) -> usize {
+    header.bytes.len() + size_of::<PinnedHeader>()
+}
+
 pub struct PlaybackBuffer {
     config: PlaybackBufferConfig,
     handle: PlaybackBufferHandle,
@@ -594,11 +609,13 @@ impl PlaybackBuffer {
         if buf.flags.contains(BufferFlags::HEADER) {
             #[allow(clippy::disallowed_methods)]
             {
-                self.headers.push(PinnedHeader {
+                let header = PinnedHeader {
                     at_seq: self.next_pkt_seq,
                     bytes: buf.memory.data().to_vec(),
                     format: buf.format,
-                });
+                };
+                self.ahead_bytes = self.ahead_bytes.saturating_add(header_cost(&header));
+                self.headers.push(header);
             }
             #[cfg(test)]
             self.handle.shared.header_count.store(self.headers.len(), Ordering::Release);
@@ -621,11 +638,10 @@ impl PlaybackBuffer {
         let seq = self.next_pkt_seq;
         self.next_pkt_seq = seq.saturating_add(1);
         let (slab_id, offset, len) = self.arena.store(buf.memory.data());
-        self.ahead_bytes = self.ahead_bytes.saturating_add(len);
         if is_key && buf.pts.is_some() {
             self.pending_keys.push(KeyEntry { pkt_seq: seq, pts: buf.pts });
         }
-        self.packets.push_back(PacketMeta {
+        let meta = PacketMeta {
             seq,
             slab_id,
             offset,
@@ -636,7 +652,9 @@ impl PlaybackBuffer {
             flags: buf.flags,
             format: buf.format,
             is_key,
-        });
+        };
+        self.ahead_bytes = self.ahead_bytes.saturating_add(packet_cost(&meta));
+        self.packets.push_back(meta);
     }
 
     fn evict_backward(&mut self) {
@@ -660,11 +678,12 @@ impl PlaybackBuffer {
             };
             for _ in 0..drop_count {
                 if let Some(evicted) = self.packets.pop_front() {
-                    self.back_bytes = self.back_bytes.saturating_sub(evicted.len);
+                    self.back_bytes = self.back_bytes.saturating_sub(packet_cost(&evicted));
                     self.read_idx = self.read_idx.saturating_sub(1);
                     self.arena.release_packet(evicted.slab_id);
                 }
             }
+            self.prune_headers();
         }
         self.prune_headers();
     }
@@ -680,7 +699,9 @@ impl PlaybackBuffer {
             None => self.next_header_idx.saturating_sub(1),
         };
         if removable > 0 {
-            self.headers.drain(0..removable);
+            for header in self.headers.drain(0..removable) {
+                self.back_bytes = self.back_bytes.saturating_sub(header_cost(&header));
+            }
             self.next_header_idx -= removable;
             self.reemit_header_idx =
                 self.reemit_header_idx.map(|idx| idx.saturating_sub(removable));
@@ -708,13 +729,13 @@ impl PlaybackBuffer {
         });
         let applied = if let Some(idx) = target_idx {
             self.read_idx = idx;
-            self.recompute_byte_counts();
             self.local_land_pts = req.land_pts;
             self.need_discont = true;
             let target_seq = self.packets[idx].seq;
             let after = self.headers.partition_point(|hdr| hdr.at_seq <= target_seq);
             self.reemit_header_idx = after.checked_sub(1);
             self.next_header_idx = after;
+            self.recompute_byte_counts();
             self.ended = false;
             true
         } else {
@@ -728,9 +749,16 @@ impl PlaybackBuffer {
         let mut ahead = 0usize;
         for (idx, pkt) in self.packets.iter().enumerate() {
             if idx < self.read_idx {
-                back = back.saturating_add(pkt.len);
+                back = back.saturating_add(packet_cost(pkt));
             } else {
-                ahead = ahead.saturating_add(pkt.len);
+                ahead = ahead.saturating_add(packet_cost(pkt));
+            }
+        }
+        for (idx, header) in self.headers.iter().enumerate() {
+            if idx < self.next_header_idx {
+                back = back.saturating_add(header_cost(header));
+            } else {
+                ahead = ahead.saturating_add(header_cost(header));
             }
         }
         self.back_bytes = back;
@@ -774,6 +802,15 @@ impl PlaybackBuffer {
         Ok(true)
     }
 
+    fn pass_header(&mut self) {
+        if let Some(header) = self.headers.get(self.next_header_idx) {
+            let cost = header_cost(header);
+            self.ahead_bytes = self.ahead_bytes.saturating_sub(cost);
+            self.back_bytes = self.back_bytes.saturating_add(cost);
+        }
+        self.next_header_idx += 1;
+    }
+
     fn emit_downstream(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         if let Some(hdr_idx) = self.reemit_header_idx {
             match self.emit_header_at(ctx, hdr_idx) {
@@ -794,10 +831,10 @@ impl PlaybackBuffer {
             {
                 let idx = self.next_header_idx;
                 match self.emit_header_at(ctx, idx) {
-                    Ok(true) => self.next_header_idx += 1,
+                    Ok(true) => self.pass_header(),
                     Ok(false) => return Ok(()),
                     Err(err) => {
-                        self.next_header_idx += 1;
+                        self.pass_header();
                         return Err(err);
                     }
                 }
@@ -805,8 +842,8 @@ impl PlaybackBuffer {
             let Some(payload) = self.arena.slice(meta.slab_id, meta.offset, meta.len) else {
                 debug_assert!(false, "playbackbuffer missing slab for packet");
                 self.read_idx += 1;
-                self.back_bytes = self.back_bytes.saturating_add(meta.len);
-                self.ahead_bytes = self.ahead_bytes.saturating_sub(meta.len);
+                self.back_bytes = self.back_bytes.saturating_add(packet_cost(&meta));
+                self.ahead_bytes = self.ahead_bytes.saturating_sub(packet_cost(&meta));
                 self.need_discont = true;
                 continue;
             };
@@ -816,8 +853,8 @@ impl PlaybackBuffer {
                 Ok(None) => break,
                 Err(err) => {
                     self.read_idx += 1;
-                    self.back_bytes = self.back_bytes.saturating_add(meta.len);
-                    self.ahead_bytes = self.ahead_bytes.saturating_sub(meta.len);
+                    self.back_bytes = self.back_bytes.saturating_add(packet_cost(&meta));
+                    self.ahead_bytes = self.ahead_bytes.saturating_sub(packet_cost(&meta));
                     self.need_discont = true;
                     return Err(err);
                 }
@@ -854,18 +891,18 @@ impl PlaybackBuffer {
 
             ctx.out(Self::OUT).push(out_buf);
             self.read_idx += 1;
-            self.back_bytes = self.back_bytes.saturating_add(meta.len);
-            self.ahead_bytes = self.ahead_bytes.saturating_sub(meta.len);
+            self.back_bytes = self.back_bytes.saturating_add(packet_cost(&meta));
+            self.ahead_bytes = self.ahead_bytes.saturating_sub(packet_cost(&meta));
             emitted += 1;
         }
         if self.read_idx >= self.packets.len() {
             while self.next_header_idx < self.headers.len() {
                 let idx = self.next_header_idx;
                 match self.emit_header_at(ctx, idx) {
-                    Ok(true) => self.next_header_idx += 1,
+                    Ok(true) => self.pass_header(),
                     Ok(false) => return Ok(()),
                     Err(err) => {
-                        self.next_header_idx += 1;
+                        self.pass_header();
                         return Err(err);
                     }
                 }
@@ -904,6 +941,8 @@ impl PlaybackBuffer {
             ended: self.ended,
             ahead_full: self.ahead_full(),
         };
+        #[cfg(test)]
+        self.handle.shared.packet_count.store(self.packets.len(), Ordering::Release);
         let cleared = std::mem::take(&mut self.index_cleared);
         self.handle.publish_delta(
             snapshot,
@@ -1419,8 +1458,10 @@ mod tests {
 
     #[test]
     fn in_band_headers_are_pruned_when_older_packets_evict() {
+        let packet_and_header =
+            32 + size_of::<PacketMeta>() + size_of::<KeyEntry>() + 8 + size_of::<PinnedHeader>();
         let config = PlaybackBufferConfig {
-            max_back_bytes: 64,
+            max_back_bytes: 2 * packet_and_header,
             max_back_ns: 0,
             max_ahead_bytes: 1024,
             max_ahead_ns: 0,
@@ -1497,5 +1538,41 @@ mod tests {
             .expect("AG-N7 regression: DATA packet missing after refused header re-emit");
         assert!(!emitted.flags.contains(BufferFlags::HEADER));
         assert_eq!(emitted.memory.data(), b"DATA");
+    }
+
+    #[test]
+    fn tiny_and_empty_packets_with_one_pts_stay_within_the_byte_limits() {
+        let config = PlaybackBufferConfig {
+            max_back_bytes: 4096,
+            max_ahead_bytes: 4096,
+            ..PlaybackBufferConfig::default()
+        };
+        let packet_bound =
+            (config.max_back_bytes + config.max_ahead_bytes) / size_of::<PacketMeta>() + 2;
+        let (buf_elem, handle) = PlaybackBuffer::new(config);
+        let mut harness = Harness::with_pool(buf_elem, 64, 8192);
+        let packet_count =
+            |handle: &PlaybackBufferHandle| handle.shared.packet_count.load(Ordering::Acquire);
+
+        let mut batch = profluens_core::batch::Batch::new(FormatId(0));
+        batch.push(make_pkt(&mut harness, 0, true, b"K"));
+        for step in 0..6000usize {
+            let payload: &[u8] = if step % 2 == 0 { b"x" } else { b"" };
+            batch.push(make_pkt(&mut harness, 0, false, payload));
+        }
+        harness.push_batch(batch).unwrap();
+        let first_pass = packet_count(&handle);
+        assert!(first_pass <= packet_bound, "one pass admitted {first_pass} packets");
+
+        while harness.input_len() > 0 {
+            while harness.pull(PlaybackBuffer::OUT).is_some() {}
+            harness.crank().unwrap();
+            let count = packet_count(&handle);
+            assert!(count <= packet_bound, "ring holds {count} packets, bound {packet_bound}");
+        }
+        while harness.pull(PlaybackBuffer::OUT).is_some() {}
+        harness.crank().unwrap();
+        let snapshot = handle.snapshot();
+        assert!(snapshot.back_bytes <= 4096 && snapshot.ahead_bytes <= 4096, "{snapshot:?}");
     }
 }

@@ -5768,10 +5768,10 @@ mod tests {
             }
         }
 
-        // Video buffer has tiny 256-byte ahead cap so it hits ahead_full at ~500ms while audio
+        // Video buffer has a 4 KiB ahead cap so it hits ahead_full at ~500ms while audio
         // buffer is NOT full and stays below recovery_ms (2000ms) (R3-8, SK-S13).
         let (vid_elem, vid_handle) = PlaybackBuffer::new(PlaybackBufferConfig {
-            max_ahead_bytes: 256,
+            max_ahead_bytes: 4096,
             max_ahead_ns: 10_000_000_000,
             all_keyframes: true,
             ..PlaybackBufferConfig::default()
@@ -5854,7 +5854,7 @@ mod tests {
         assert!(player.buffering_paused.load(Ordering::Acquire));
 
         // 2. Push 40 audio packets (8 ahead = 350ms < 2000ms recovery, not full) and saturate
-        // video's 256-byte ahead cap with 40 x 64-byte packets so vid.ahead_full becomes true.
+        // video's 4 KiB ahead cap so vid.ahead_full becomes true.
         let mut aud_batch = profluens_core::batch::Batch::new(profluens_core::id::FormatId(0));
         for idx in 0..40u64 {
             let mut pkt = aud_harness.alloc(&[2u8; 16]);
@@ -5867,7 +5867,7 @@ mod tests {
         assert!(!aud_handle.snapshot().ahead_full);
 
         // Push 32 tiny 1-byte packets (emitted in one EMIT_BATCH_LIMIT=32 pass) followed by a
-        // 256-byte packet that remains in the ahead queue and saturates max_ahead_bytes=256 (R3-8).
+        // 4 KiB packet that remains in the ahead queue and saturates max_ahead_bytes (R3-8).
         let mut vid_batch = profluens_core::batch::Batch::new(profluens_core::id::FormatId(0));
         for idx in 0..32u64 {
             let mut pkt = vid_harness.alloc(&[0xAAu8; 1]);
@@ -5876,7 +5876,7 @@ mod tests {
             pkt.flags.insert(BufferFlags::KEYFRAME);
             vid_batch.push(pkt);
         }
-        let mut big_pkt = vid_harness.alloc(&[0xBBu8; 256]);
+        let mut big_pkt = vid_harness.alloc(&[0xBBu8; 4096]);
         big_pkt.pts = Timestamp::from_millis(5320);
         big_pkt.duration = Timestamp::from_millis(40);
         big_pkt.flags.insert(BufferFlags::KEYFRAME);
@@ -5884,7 +5884,7 @@ mod tests {
         vid_harness.push_batch(vid_batch).unwrap();
         assert!(
             vid_handle.snapshot().ahead_full,
-            "expected video buffer to hit 256-byte ahead cap"
+            "expected video buffer to hit its 4 KiB ahead cap"
         );
 
         // 3. step_rebuffer must recover even though audio is NOT full and buffered_ms < 2000ms

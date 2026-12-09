@@ -14,6 +14,9 @@ pub const DEFAULT_KEY_SPACING_NS: u64 = 2_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeekSnap {
     Accurate,
+    /// Accurate seek that presents the first decoded keyframe immediately while prerolling
+    /// to target (`SeekMode::Preview` on source seeks).
+    Preview,
     /// Snaps to the latest keyframe at or before target (maps to `SeekMode::Keyframe` on source
     /// seeks).
     SnapBefore,
@@ -29,8 +32,13 @@ impl SeekSnap {
         match self {
             SeekSnap::KeyPreview => SeekMode::Key,
             SeekSnap::SnapBefore => SeekMode::Keyframe,
+            SeekSnap::Preview => SeekMode::Preview,
             SeekSnap::Accurate | SeekSnap::SnapAfter | SeekSnap::SnapNearest => SeekMode::Accurate,
         }
+    }
+
+    pub const fn is_exact(self) -> bool {
+        matches!(self, SeekSnap::Accurate | SeekSnap::Preview)
     }
 }
 
@@ -103,7 +111,7 @@ pub fn plan_skip(input: &SkipInput, rebuffer: &RebufferMachine) -> SkipPlan {
     }
 
     let near_shown = input.has_video
-        && input.snap == SeekSnap::Accurate
+        && input.snap.is_exact()
         && input.frame_ns > 0
         && input.position_pts.saturating_sub(input.target_pts).0 < input.frame_ns / 2;
     if !near_shown {
@@ -126,7 +134,7 @@ pub fn plan_skip(input: &SkipInput, rebuffer: &RebufferMachine) -> SkipPlan {
 
 fn shown_past(input: &SkipInput) -> bool {
     input.has_video
-        && input.snap == SeekSnap::Accurate
+        && input.snap.is_exact()
         && input.shown_pts.is_some()
         && input.target_pts > input.position_pts
         && input.target_pts <= input.shown_pts
@@ -189,7 +197,7 @@ fn plan_back(input: &SkipInput, fallback: SkipPlan) -> SkipPlan {
     let past = best_key_past(&input.video_keys, input.target_pts);
 
     let (cut_pts, land_pts) = match input.snap {
-        SeekSnap::Accurate => (kept_by, input.target_pts),
+        SeekSnap::Accurate | SeekSnap::Preview => (kept_by, input.target_pts),
         SeekSnap::SnapBefore => (kept_by, kept_by),
         SeekSnap::SnapAfter => {
             if kept_by == input.target_pts {
@@ -229,7 +237,7 @@ fn plan_ahead(input: &SkipInput, rebuffer: &RebufferMachine, fallback: SkipPlan)
     } else {
         let keys = &input.video_keys;
         match input.snap {
-            SeekSnap::Accurate => {
+            SeekSnap::Accurate | SeekSnap::Preview => {
                 if !keys.ahead_reached && !keys.snapshot.eos {
                     return fallback;
                 }
@@ -313,7 +321,7 @@ fn snap_merged_key(snap: SeekSnap, target_pts: Timestamp, keys: &BufferKeys) -> 
             let dist_past = past.saturating_sub(target_pts).0;
             if dist_by <= dist_past { by } else { past }
         }
-        SeekSnap::Accurate | SeekSnap::KeyPreview => Timestamp::NONE,
+        SeekSnap::Accurate | SeekSnap::Preview | SeekSnap::KeyPreview => Timestamp::NONE,
     }
 }
 
@@ -600,6 +608,42 @@ mod tests {
             SkipPlan::LocalBack {
                 cut_pts: Timestamp::from_secs(8),
                 land_pts: Timestamp::from_secs(8),
+            }
+        );
+    }
+
+    #[test]
+    fn preview_snap_uses_ram_skips_and_falls_back_to_preview_source_seek() {
+        let rebuffer = RebufferMachine::new(RebufferConfig::default());
+        let mut input = sample_input();
+        input.snap = SeekSnap::Preview;
+
+        // In-RAM backward rewind stays LocalBack.
+        input.target_pts = Timestamp::from_secs(5);
+        assert_eq!(
+            plan_skip(&input, &rebuffer),
+            SkipPlan::LocalBack {
+                cut_pts: Timestamp::from_secs(4),
+                land_pts: Timestamp::from_secs(5),
+            }
+        );
+
+        // In-GOP forward skip stays LocalThrough without flush.
+        input.target_pts = Timestamp::from_secs(12);
+        input.video_keys.ahead_by_pts = Timestamp::NONE;
+        assert_eq!(
+            plan_skip(&input, &rebuffer),
+            SkipPlan::LocalThrough { land_pts: Timestamp::from_secs(12) }
+        );
+
+        // Out-of-buffer target falls back to SeekMode::Preview.
+        input.target_pts = Timestamp::from_secs(45);
+        input.video_keys.ahead_reached = false;
+        assert_eq!(
+            plan_skip(&input, &rebuffer),
+            SkipPlan::SourceSeek {
+                target_pts: Timestamp::from_secs(45),
+                mode: SeekMode::Preview,
             }
         );
     }

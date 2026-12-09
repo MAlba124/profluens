@@ -8,6 +8,7 @@ use profluens_audio::format::{AudioFormat, negotiated_audio_format};
 use profluens_audio::trim::{position_at, time_at};
 use profluens_core::batch::Inputs;
 use profluens_core::command::Control;
+use profluens_core::couple::Coupling;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -559,6 +560,7 @@ impl GaplessTimeline {
 static WILDCARD_OFFERS: [OfferDesc; 1] = [OfferDesc::wildcard()];
 static SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &WILDCARD_OFFERS }];
 static SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &WILDCARD_OFFERS }];
+static COUPLINGS: [Coupling; 1] = [Coupling::through(0, 0)];
 
 pub static DESC: ElementDesc = ElementDesc {
     name: "branchstamper",
@@ -570,7 +572,7 @@ pub static DESC: ElementDesc = ElementDesc {
     latency: LatencyDesc::NONE,
     make_default: None,
     io: false,
-    couplings: &[],
+    couplings: &COUPLINGS,
 };
 
 /// Zero-copy pass-through element that offsets an item's timestamps onto the continuous

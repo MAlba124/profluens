@@ -80,8 +80,13 @@ impl ScrubMachine {
                 self.update_refine(target, snap);
                 Some(dispatch)
             }
-            ScrubState::Dispatching { .. } | ScrubState::InFlight { .. } => {
-                self.queued = Some(dispatch);
+            ScrubState::Dispatching { target: active_target, snap: active_snap }
+            | ScrubState::InFlight { target: active_target, snap: active_snap, .. } => {
+                if active_target == target && active_snap == snap {
+                    self.queued = None;
+                } else {
+                    self.queued = Some(dispatch);
+                }
                 self.update_refine(target, snap);
                 None
             }
@@ -232,5 +237,38 @@ mod tests {
         scrub.reset();
         assert_eq!(scrub.state(), ScrubState::Idle);
         assert_eq!(scrub.queued(), None);
+    }
+
+    #[test]
+    fn duplicate_in_flight_seek_does_not_queue_redundant_replay() {
+        let mut scrub = ScrubMachine::new();
+        let first =
+            scrub.request(Timestamp::from_secs(9), SeekSnap::Preview, SeekKind::Smart).unwrap();
+        scrub.mark_dispatched(first, 1);
+
+        // Identical target and snap while in flight must not re-run the seek on settle.
+        assert_eq!(
+            scrub.request(Timestamp::from_secs(9), SeekSnap::Preview, SeekKind::Smart),
+            None
+        );
+        assert_eq!(scrub.queued(), None);
+        assert_eq!(scrub.on_settled(1), None);
+        assert_eq!(scrub.state(), ScrubState::Idle);
+
+        // Moving to a new target then back to the active target cancels the queued detour.
+        let second =
+            scrub.request(Timestamp::from_secs(5), SeekSnap::Preview, SeekKind::Smart).unwrap();
+        scrub.mark_dispatched(second, 2);
+        assert_eq!(
+            scrub.request(Timestamp::from_secs(12), SeekSnap::Preview, SeekKind::Smart),
+            None
+        );
+        assert!(scrub.queued().is_some());
+        assert_eq!(
+            scrub.request(Timestamp::from_secs(5), SeekSnap::Preview, SeekKind::Smart),
+            None
+        );
+        assert_eq!(scrub.queued(), None);
+        assert_eq!(scrub.on_settled(2), None);
     }
 }

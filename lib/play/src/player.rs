@@ -351,6 +351,7 @@ pub struct Player {
     pending_rate: Mutex<Option<Rate>>,
     pending_initial_seek: Option<SeekDispatch>,
     pending_rebase: Option<PendingRebase>,
+    pending_through: Option<(ItemId, Timestamp)>,
     buffers_by_item: ItemBufferStore,
     #[cfg(feature = "pipewire")]
     audio_shared: Option<Arc<OutShared>>,
@@ -500,6 +501,7 @@ impl Player {
             pending_rate: Mutex::new(None),
             pending_initial_seek: None,
             pending_rebase: None,
+            pending_through: None,
             buffers_by_item: parts.buffers_by_item,
             #[cfg(feature = "pipewire")]
             audio_shared: parts.audio_shared,
@@ -778,8 +780,25 @@ impl Player {
 
     /// Launches a caller-constructed pipeline (for network, HLS, DASH, RAOP, or AirPlay sources).
     pub fn start_pipeline(
+        pipeline: Pipeline,
+        handles: CustomHandles,
+    ) -> Result<Self, PlayError> {
+        let drive_rebuffer = handles.video_buffer.is_some() || handles.audio_buffer.is_some();
+        Self::start_pipeline_with_scope(
+            pipeline,
+            handles,
+            BranchScope::new([], []),
+            drive_rebuffer,
+        )
+    }
+
+    /// Launches a caller-constructed pipeline with an explicit local-seek `branch_scope`
+    /// and rebuffer-loop toggle.
+    pub fn start_pipeline_with_scope(
         mut pipeline: Pipeline,
         handles: CustomHandles,
+        branch_scope: Arc<BranchScope>,
+        drive_rebuffer: bool,
     ) -> Result<Self, PlayError> {
         handles.rebuffer.validate()?;
         pipeline.preroll()?;
@@ -796,7 +815,6 @@ impl Player {
             tracks: handles.tracks,
             elements: empty_elements,
         });
-        let drive_rebuffer = handles.video_buffer.is_some() || handles.audio_buffer.is_some();
         #[allow(clippy::disallowed_methods)]
         let buffers_by_item = Arc::new(Mutex::new(Vec::with_capacity(2)));
         push_item_buffers(
@@ -805,7 +823,7 @@ impl Player {
             ItemBuffers {
                 video: handles.video_buffer,
                 audio: handles.audio_buffer,
-                branch_scope: BranchScope::new([], []),
+                branch_scope,
             },
         );
         let (run_thread, run_error, run_finished) = spawn_run_thread(pipeline)?;
@@ -1004,6 +1022,7 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        self.pending_through = None;
         if let Some(splice_arc) = &self.splice {
             let mut guard = splice_arc.lock().unwrap_or_else(|err| err.into_inner());
             guard.queued_next = None;
@@ -1027,11 +1046,13 @@ impl Player {
     }
 
     pub fn seek(&mut self, target: Timestamp, mode: SeekMode) -> Result<SeekStatus, PlayError> {
+        self.pending_through = None;
         self.rebuffer.reset_for_seek();
         let snap = match mode {
             SeekMode::Key => SeekSnap::KeyPreview,
             SeekMode::Keyframe => SeekSnap::SnapBefore,
-            _ => SeekSnap::Accurate,
+            SeekMode::Preview => SeekSnap::Preview,
+            SeekMode::Accurate => SeekSnap::Accurate,
         };
         let Some(dispatch) = self.scrub.request(target, snap, SeekKind::Source) else {
             return Ok(SeekStatus::Coalesced);
@@ -1120,6 +1141,7 @@ impl Player {
 
         // Route item N>1 (base > 0) seeks through SourceSeek so decoders rebase cleanly to 0 (NF1).
         if base_pts > Timestamp::ZERO {
+            self.pending_through = None;
             let source_dispatch = SeekDispatch { target, snap, kind: SeekKind::Source };
             return match self.dispatch_source_seek(source_dispatch) {
                 Ok(SeekStatus::Deferred) => Ok(SmartSeekOutcome::Deferred { target_pts: target }),
@@ -1135,6 +1157,20 @@ impl Player {
         }
 
         let item_bufs = maybe_bufs.unwrap_or_default();
+        let mut effective_position_pts = position_pts;
+        if let Some((active_item, active_land)) = self.pending_through {
+            let still_advancing = active_item == item_id
+                && item_bufs.video.is_some()
+                && (shown_pts.is_none() || shown_pts < active_land);
+            if !still_advancing || target < active_land {
+                self.pending_through = None;
+            } else if snap.is_exact() && target == active_land {
+                return self.handle_already_shown(item_id, dispatch, active_land);
+            } else if snap.is_exact() && target > active_land && item_bufs.audio.is_none() {
+                effective_position_pts = position_pts.min(active_land);
+            }
+        }
+
         let video_keys = match cached_video_keys {
             Some(keys) => keys,
             None => item_bufs
@@ -1148,7 +1184,7 @@ impl Player {
             .map_or_else(BufferKeys::default, |handle| handle.query_keys(target));
 
         let input = SkipInput {
-            position_pts,
+            position_pts: effective_position_pts,
             shown_pts,
             target_pts: target,
             frame_ns,
@@ -1162,37 +1198,8 @@ impl Player {
         let plan = plan_skip(&input, &self.rebuffer);
 
         match plan {
-            SkipPlan::AlreadyShown { .. } => {
-                match self.check_splice_gate(item_id) {
-                    SpliceSeekGate::InEdit => {
-                        self.pending_initial_seek = Some(dispatch);
-                        self.scrub.mark_immediate_done();
-                        return Ok(SmartSeekOutcome::Deferred { target_pts: target });
-                    }
-                    SpliceSeekGate::CommittedAhead(live_item, live_anchor) => {
-                        let source_dispatch = SeekDispatch { target, snap, kind: SeekKind::Source };
-                        return match self.dispatch_source_seek_resolved(
-                            source_dispatch,
-                            live_item,
-                            Some(live_anchor),
-                        ) {
-                            Ok(SeekStatus::Deferred) => {
-                                Ok(SmartSeekOutcome::Deferred { target_pts: target })
-                            }
-                            Ok(_) => Ok(SmartSeekOutcome::Planned(SkipPlan::SourceSeek {
-                                target_pts: target,
-                                mode: snap.to_core_mode(),
-                            })),
-                            Err(err) => {
-                                self.scrub.on_dispatch_failed();
-                                Err(err)
-                            }
-                        };
-                    }
-                    SpliceSeekGate::Ready => {}
-                }
-                self.pending_initial_seek = None;
-                self.scrub.mark_immediate_done();
+            SkipPlan::AlreadyShown { land_pts } => {
+                return self.handle_already_shown(item_id, dispatch, land_pts);
             }
             SkipPlan::LocalThrough { land_pts } => {
                 let pipeline_land = base_pts.saturating_add(land_pts);
@@ -1206,6 +1213,7 @@ impl Player {
                         return Ok(SmartSeekOutcome::Deferred { target_pts: target });
                     }
                     LocalPost::SpliceCommitted(live_item, live_anchor) => {
+                        self.pending_through = None;
                         let source_dispatch = SeekDispatch { target, snap, kind: SeekKind::Source };
                         return match self.dispatch_source_seek_resolved(
                             source_dispatch,
@@ -1227,6 +1235,9 @@ impl Player {
                     }
                     LocalPost::Posted(Ok(_)) => {
                         self.pending_initial_seek = None;
+                        if item_bufs.video.is_some() {
+                            self.pending_through = Some((item_id, land_pts));
+                        }
                         self.scrub.mark_immediate_done();
                     }
                     LocalPost::Posted(Err(CommandError::NotRunning)) => {
@@ -1242,11 +1253,13 @@ impl Player {
             }
             SkipPlan::LocalBack { cut_pts, land_pts }
             | SkipPlan::LocalCut { cut_pts, land_pts } => {
+                self.pending_through = None;
                 return self.execute_local_cut_seek(
                     item_id, dispatch, plan, &item_bufs, audio_keys, base_pts, cut_pts, land_pts,
                 );
             }
             SkipPlan::SourceSeek { target_pts, .. } => {
+                self.pending_through = None;
                 let source_dispatch =
                     SeekDispatch { target: target_pts, snap, kind: SeekKind::Source };
                 return match self.dispatch_source_seek(source_dispatch) {
@@ -1260,6 +1273,48 @@ impl Player {
             }
         }
         Ok(SmartSeekOutcome::Planned(plan))
+    }
+
+    fn handle_already_shown(
+        &mut self,
+        item_id: ItemId,
+        dispatch: SeekDispatch,
+        land_pts: Timestamp,
+    ) -> Result<SmartSeekOutcome, PlayError> {
+        let target = dispatch.target;
+        let snap = dispatch.snap;
+        match self.check_splice_gate(item_id) {
+            SpliceSeekGate::InEdit => {
+                self.pending_initial_seek = Some(dispatch);
+                self.scrub.mark_immediate_done();
+                return Ok(SmartSeekOutcome::Deferred { target_pts: target });
+            }
+            SpliceSeekGate::CommittedAhead(live_item, live_anchor) => {
+                self.pending_through = None;
+                let source_dispatch = SeekDispatch { target, snap, kind: SeekKind::Source };
+                return match self.dispatch_source_seek_resolved(
+                    source_dispatch,
+                    live_item,
+                    Some(live_anchor),
+                ) {
+                    Ok(SeekStatus::Deferred) => {
+                        Ok(SmartSeekOutcome::Deferred { target_pts: target })
+                    }
+                    Ok(_) => Ok(SmartSeekOutcome::Planned(SkipPlan::SourceSeek {
+                        target_pts: target,
+                        mode: snap.to_core_mode(),
+                    })),
+                    Err(err) => {
+                        self.scrub.on_dispatch_failed();
+                        Err(err)
+                    }
+                };
+            }
+            SpliceSeekGate::Ready => {}
+        }
+        self.pending_initial_seek = None;
+        self.scrub.mark_immediate_done();
+        Ok(SmartSeekOutcome::Planned(SkipPlan::AlreadyShown { land_pts }))
     }
 
     fn with_local_seek_guard<T>(
@@ -1312,9 +1367,14 @@ impl Player {
             };
             if cut.is_none() || cut > land_pts {
                 // Audio keys no longer cover land_pts, fall back cleanly to source seek.
+                let fallback_snap = if dispatch.snap == SeekSnap::Preview {
+                    SeekSnap::Preview
+                } else {
+                    SeekSnap::Accurate
+                };
                 let fallback = SeekDispatch {
                     target: land_pts,
-                    snap: SeekSnap::Accurate,
+                    snap: fallback_snap,
                     kind: SeekKind::Source,
                 };
                 return match self.dispatch_source_seek(fallback) {
@@ -1323,7 +1383,7 @@ impl Player {
                     }
                     Ok(_) => Ok(SmartSeekOutcome::Planned(SkipPlan::SourceSeek {
                         target_pts: land_pts,
-                        mode: SeekMode::Accurate,
+                        mode: fallback_snap.to_core_mode(),
                     })),
                     Err(err) => {
                         self.scrub.on_dispatch_failed();

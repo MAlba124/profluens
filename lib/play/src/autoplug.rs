@@ -562,6 +562,9 @@ pub fn attach_video_branch(
     });
 
     let linked = (|| -> Result<(), PlayError> {
+        if spec.gpu_channel.is_some() {
+            pipeline.preroll()?;
+        }
         pipeline.link(spec.src_element.src(spec.src_pad), buf_id.sink(PlaybackBuffer::IN))?;
         if let Some(id) = dec_id {
             pipeline.link(buf_id.src(PlaybackBuffer::OUT), id.sink(SinkPad(0)))?;

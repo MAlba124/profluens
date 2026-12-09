@@ -735,3 +735,32 @@ fn an_unknown_property_is_refused_at_the_call_site() {
     assert!(p.set(dec, "frame_delay", Value::Int(1)).is_ok());
     assert!(p.set(dec, "cores", Value::Int(2)).is_err());
 }
+
+fn run_pipeline_with_slot(
+    units: Vec<Vec<u8>>,
+    initial_slot: usize,
+) -> Vec<(Timestamp, Vec<u8>)> {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = Pipeline::new();
+    pipeline.set_pool(initial_slot, 8);
+    let source = pipeline.add(FrameSrc { units, next: 0 });
+    let decoder = pipeline.add(Av1Dec::new());
+    let sink = pipeline.add(PlaneRecordSink { frames: Arc::clone(&frames) });
+    pipeline.link(source.src(SrcPad(0)), decoder.sink(Av1Dec::IN)).expect("link src to dec");
+    pipeline.link(decoder.src(Av1Dec::OUT), sink.sink(SinkPad(0))).expect("link dec to sink");
+    pipeline.run().expect("run");
+    frames.lock().unwrap().clone()
+}
+
+#[test]
+fn output_pool_grows_for_first_frame_and_midstream_resize() {
+    for (name, initial_slot) in [("tiles_256x128", 8 * 1024), ("resize_64x48_96x64", 6 * 1024)] {
+        let clip = fixture(name);
+        let decoded = run_pipeline_with_slot(clip.units, initial_slot);
+        assert_eq!(decoded.len(), clip.expected.len(), "{name} frame count");
+        for (index, (pts, bytes)) in decoded.iter().enumerate() {
+            assert_eq!(*pts, at(index), "{name} frame {index} pts");
+            assert_eq!(md5::md5_hex(bytes), clip.expected[index].md5, "{name} frame {index} md5");
+        }
+    }
+}

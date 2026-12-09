@@ -189,7 +189,15 @@ impl Av1 {
         let pts = from_dav1d(picture.timestamp());
         let duration = from_dav1d(picture.duration());
         if let Some(bytes) = picture.bytes() {
+            let prev = supply.wanted();
             supply.want(bytes);
+            // Grow the output pool before the first held picture is emitted so VideoDec::emit
+            // sees frame-sized slots even in raw software mode.
+            if bytes > prev
+                && let Some(memory) = out.frame_memory(bytes)
+            {
+                supply.feed(memory);
+            }
         }
         if out.decode_only(pts) {
             return;

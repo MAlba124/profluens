@@ -1,15 +1,16 @@
-//! The profluens-flv tag reader, AMF0 `onMetaData` and tag headers on raw bytes, no element. Input is a
-//! knob byte, its low 3 bits the piece size, then bits for the expectation and a restart, then
-//! the bytes. Tags must not depend on how the input is cut and must be the file's own bytes.
+//! The `profluens_containers::flv` tag reader, AMF0 `onMetaData` and tag headers on raw bytes, no
+//! element. Input is a knob byte, its low 3 bits the piece size, then bits for the expectation and
+//! a restart, then the bytes. Tags must not depend on how the input is cut and must be the file's
+//! own bytes.
 
 #![no_main]
 // Fuzz target, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use profluens_flv::codec;
-use profluens_flv::tag::{self, Expect, Reader, TAG_HEADER, Tag};
-use profluens_flv::{amf, index};
+use profluens_containers::flv::codec;
+use profluens_containers::flv::tag::{self, Expect, Reader, TAG_HEADER, Tag};
+use profluens_containers::flv::{amf, index};
 
 const PIECES: [usize; 8] = [1, 3, 7, 11, 64, 1000, 4096, usize::MAX];
 const EXPECT: [Expect; 4] = [

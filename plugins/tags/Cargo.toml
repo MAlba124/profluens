@@ -40,10 +40,7 @@ required-features = ["fixture"]
 profluens-core = { path = "../../core", version = "0.1.0" }
 profluens-reactor = { path = "../../lib/reactor", version = "0.1.0" }
 # Metadata-only entry points, no decoders.
-profluens-mkv = { path = "../formats/mkv", version = "0.1.0" }
-profluens-mp3 = { path = "../audio/mp3", version = "0.1.0" }
-profluens-mp4 = { path = "../formats/mp4", version = "0.1.0" }
-profluens-ogg = { path = "../formats/ogg", version = "0.1.0" }
+profluens-containers = { path = "../containers", version = "0.1.0" }
 # The tag bytes an open read, profluens-open depends on no tags crate.
 # Exact, profluens-tags matches the hidden profluens_open::parts, which may change in any profluens-open release.
 profluens-open = { path = "../../lib/open", version = "=0.1.0" }

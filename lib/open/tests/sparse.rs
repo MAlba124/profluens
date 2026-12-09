@@ -26,8 +26,8 @@ fn bytes_of(log: &[Need]) -> usize {
 }
 
 const FIXTURES: [&str; 6] = [
-    "plugins/formats/mp4/tests/fixtures/tiny_av.mp4",
-    "plugins/formats/mp4/tests/fixtures/moov_last.mp4",
+    "plugins/containers/tests/fixtures/mp4/tiny_av.mp4",
+    "plugins/containers/tests/fixtures/mp4/moov_last.mp4",
     "lib/open/tests/fixtures/av1.mp4",
     "lib/open/tests/fixtures/opus_5_1.mp4",
     "lib/open/tests/fixtures/par_pasp.mp4",
@@ -55,7 +55,7 @@ fn a_sparse_open_of_a_small_file_is_the_whole_one() {
 /// whole and gives the file's own bytes.
 #[test]
 fn an_open_for_more_than_tracks_is_not_sparse() {
-    let file = fixture("plugins/formats/mp4/tests/fixtures/moov_last.mp4");
+    let file = fixture("plugins/containers/tests/fixtures/mp4/moov_last.mp4");
     for want in
         [Want::ALL, Want { index: true, ..Want::TRACKS }, Want { meta: true, ..Want::TRACKS }]
     {

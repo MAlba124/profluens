@@ -1,4 +1,5 @@
-//! MP4 / M4A metadata. Finds `moov` through the box walk and hands it to [`profluens_mp4::ilst`].
+//! MP4 / M4A metadata. Finds `moov` through the box walk and hands it to
+//! [`profluens_containers::mp4::ilst`].
 
 use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
@@ -18,12 +19,14 @@ pub(crate) fn locate(window: &[u8], base: u64, file_len: u64) -> Plan {
     let Some(remaining) = file_len.checked_sub(base) else {
         return Plan::None;
     };
-    match profluens_mp4::ilst::locate_moov(window, remaining) {
-        profluens_mp4::ilst::MoovExtent::InPrefix { offset, len } => Plan::Here { at: offset, len },
-        profluens_mp4::ilst::MoovExtent::Beyond { offset, len } => {
+    match profluens_containers::mp4::ilst::locate_moov(window, remaining) {
+        profluens_containers::mp4::ilst::MoovExtent::InPrefix { offset, len } => {
+            Plan::Here { at: offset, len }
+        }
+        profluens_containers::mp4::ilst::MoovExtent::Beyond { offset, len } => {
             Plan::Need { at: base + offset, len }
         }
-        profluens_mp4::ilst::MoovExtent::NotFound => Plan::None,
+        profluens_containers::mp4::ilst::MoovExtent::NotFound => Plan::None,
     }
 }
 
@@ -39,12 +42,12 @@ pub(crate) fn parse(
     let Some(moov) = at.checked_add(len).and_then(|end| window.get(at..end)) else {
         return props;
     };
-    let p = profluens_mp4::ilst::props_from_moov(moov);
+    let p = profluens_containers::mp4::ilst::props_from_moov(moov);
     props.duration_ns = p.duration_ns;
     props.duration_exact = p.duration_ns.is_some();
     props.sample_rate = p.sample_rate;
     props.channels = p.channels;
-    profluens_mp4::ilst::parse_moov_tags(moov, arena, sink);
+    profluens_containers::mp4::ilst::parse_moov_tags(moov, arena, sink);
     props
 }
 

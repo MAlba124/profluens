@@ -23,14 +23,14 @@ fn root() -> PathBuf {
 fn inputs() -> Vec<PathBuf> {
     let dirs = [
         "lib/open/tests/fixtures",
-        "plugins/formats/mp4/tests/fixtures",
-        "plugins/formats/mkv/tests/fixtures",
-        "plugins/formats/avi/tests/fixtures",
-        "plugins/formats/ogg/tests/fixtures",
-        "plugins/formats/flv/tests/fixtures",
-        "plugins/formats/ts/tests/fixtures",
-        "plugins/formats/tsdemux/tests/fixtures",
-        "plugins/formats/ps/tests/fixtures",
+        "plugins/containers/tests/fixtures/mp4",
+        "plugins/containers/tests/fixtures/mkv",
+        "plugins/containers/tests/fixtures/avi",
+        "plugins/containers/tests/fixtures/ogg",
+        "plugins/containers/tests/fixtures/flv",
+        "plugins/containers/tests/fixtures/mpegts",
+        "plugins/containers/tests/fixtures/tsdemux",
+        "plugins/containers/tests/fixtures/ps",
         "fixtures/out",
     ];
     let mut paths = Vec::new();
@@ -295,7 +295,7 @@ fn files_shorter_than_their_stated_length_end_and_the_rest_open() {
     let mut reactor = Scrambled::new(in_memory(&paths), 1000, 0);
     // a transport stream whose streams' heads are cut off, a Matroska file cut inside its head
     let cuts = [
-        ("plugins/formats/ts/tests/fixtures/h264_aac.ts", 6000),
+        ("plugins/containers/tests/fixtures/mpegts/h264_aac.ts", 6000),
         ("fixtures/out/chapters.mkv", 100),
     ];
     let mut alone = Vec::new();

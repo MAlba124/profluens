@@ -13,7 +13,7 @@ fn track() -> (Vec<u8>, Vec<Vec<u8>>) {
     let path =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sines_5_1.mka");
     let file = std::fs::read(path).expect("the fixture");
-    let mut reader = profluens_mkv::MatroskaReader::new();
+    let mut reader = profluens_containers::mkv::MatroskaReader::new();
     reader.push(&file).expect("the fixture parses");
     let head = reader.tracks()[0].codec_private.clone();
     (head, std::iter::from_fn(|| reader.next_frame()).map(|f| f.data).collect())

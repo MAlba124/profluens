@@ -1,4 +1,4 @@
-# Box fourccs of plugins/formats/mp4/src, others ISO/IEC 14496-12 and -15 name, size forms.
+# Box fourccs of plugins/containers/src/mp4, others ISO/IEC 14496-12 and -15 name, size forms.
 box1="aART"
 box2="abcd"
 box3="ac-3"

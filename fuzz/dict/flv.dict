@@ -1,4 +1,4 @@
-# FLV file header, tag types, the AMF0 onMetaData keys and markers of plugins/formats/flv/src,
+# FLV file header, tag types, the AMF0 onMetaData keys and markers of plugins/containers/src/flv,
 # the Enhanced RTMP FourCCs and video header octets.
 flv="FLV\x01"
 flv_av="FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"

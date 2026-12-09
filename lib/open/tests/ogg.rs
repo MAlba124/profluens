@@ -10,7 +10,7 @@ use profluens_open::{Caps, Kind, OpenError, SkipWhy, Skipped, TrackKind, Want};
 /// What the tunnel opener reads today, 64 KiB of head and the last 64 KiB.
 fn fhs_tunnel(len: usize) -> Vec<Need> {
     let head = Need { at: 0, len: len.min(64 << 10) };
-    let at = len.saturating_sub(profluens_ogg::OGG_TAIL_LEN);
+    let at = len.saturating_sub(profluens_containers::ogg::OGG_TAIL_LEN);
     vec![head, Need { at: at as u64, len: len - at }]
 }
 
@@ -18,7 +18,7 @@ fn pages(f: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = 0;
     while at < f.len() {
-        let n = profluens_ogg::PageHeader::parse(&f[at..]).unwrap().len();
+        let n = profluens_containers::ogg::PageHeader::parse(&f[at..]).unwrap().len();
         out.push(f[at..at + n].to_vec());
         at += n;
     }
@@ -55,10 +55,13 @@ fn a_file_longer_than_the_window_reads_only_its_ends() {
     assert!(f.len() > 2 * window);
     let (o, log) = open_with(&f, Want::ALL, Caps::default());
     assert_eq!(o.unwrap().duration_ns, 6_000 * 20 * MS);
-    let tail = f.len() - profluens_ogg::OGG_TAIL_LEN;
+    let tail = f.len() - profluens_containers::ogg::OGG_TAIL_LEN;
     assert_eq!(
         log,
-        [Need { at: 0, len: window }, Need { at: tail as u64, len: profluens_ogg::OGG_TAIL_LEN }]
+        [
+            Need { at: 0, len: window },
+            Need { at: tail as u64, len: profluens_containers::ogg::OGG_TAIL_LEN }
+        ]
     );
     assert_eq!(log.len(), fhs_tunnel(f.len()).len());
 }
@@ -66,7 +69,7 @@ fn a_file_longer_than_the_window_reads_only_its_ends() {
 #[test]
 fn every_stream_has_an_id_and_a_head_that_does_not_parse_is_skipped() {
     // the identification packet on a bos page of its own, RFC 3533 section 4
-    let mut w = profluens_ogg::OggWriter::new(2);
+    let mut w = profluens_containers::ogg::OggWriter::new(2);
     let mut vorbis = Vec::new();
     for (p, g) in
         [(&b"\x01vorbis-ident"[..], 0), (b"\x03vorbis", 0), (b"\x05vorbis", 0), (b"x", 10)]
@@ -87,7 +90,7 @@ fn every_stream_has_an_id_and_a_head_that_does_not_parse_is_skipped() {
 fn refusals() {
     let (o, _) = open_with(b"not an ogg file", Want::ALL, Caps::default());
     assert!(matches!(o, Err(OpenError::Unknown(_))));
-    let bad = profluens_ogg::mux_packets(1, &[(b"OpusHead", 0)]);
+    let bad = profluens_containers::ogg::mux_packets(1, &[(b"OpusHead", 0)]);
     let (o, _) = open_with(&bad, Want::ALL, Caps::default());
     assert_eq!(o.err(), Some(OpenError::NoStreams));
 }
@@ -168,7 +171,7 @@ fn opus_fixtures() {
     assert_eq!((t.family, t.channels, t.rate), ("opus", 2, 48_000));
     // the last granule less the pre-skip
     assert!((o.duration_ns as i64 - 4_000_000_000).abs() < MS as i64, "{}", o.duration_ns);
-    let o = open(&fixture("plugins/formats/ogg/tests/fixtures/celt-fb-stereo-128kbps.opus"));
+    let o = open(&fixture("plugins/containers/tests/fixtures/ogg/celt-fb-stereo-128kbps.opus"));
     assert!((o.duration_ns as i64 - 1_500_000_000).abs() < MS as i64, "{}", o.duration_ns);
 }
 
@@ -189,7 +192,7 @@ fn a_theora_track_has_its_picture_size_and_frame_duration() {
     ident.extend_from_slice(&1_001u32.to_be_bytes());
     ident.extend_from_slice(&[0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 6 << 5]);
     let file = |ident: &[u8]| {
-        let mut w = profluens_ogg::OggWriter::new(3);
+        let mut w = profluens_containers::ogg::OggWriter::new(3);
         let mut f = Vec::new();
         for (p, g) in [(ident, 0), (b"\x81theora", 0), (b"\x82theora", 0), (b"\x30", 1 << 6)] {
             w.write_packet(&mut f, p, g).unwrap();
@@ -226,7 +229,7 @@ fn large_theora_comment_keeps_all_three_headers_under_tracks_and_playback() {
     big_comment.extend_from_slice(&(field.len() as u32).to_le_bytes());
     big_comment.extend_from_slice(&field);
 
-    let mut writer = profluens_ogg::OggWriter::new(3);
+    let mut writer = profluens_containers::ogg::OggWriter::new(3);
     let mut file = Vec::new();
     for (packet, granule) in [
         (&ident[..], 0),
@@ -283,10 +286,26 @@ fn an_ogg_open_keeps_at_most_256_streams_and_one_per_serial() {
     let head = opus_head(2, 0);
     let mut file = Vec::new();
     for serial in (1000..1300).chain([1000]) {
-        profluens_ogg::write_page(&mut file, 0x02, 0, serial, 0, &[head.len() as u8], &head);
+        profluens_containers::ogg::write_page(
+            &mut file,
+            0x02,
+            0,
+            serial,
+            0,
+            &[head.len() as u8],
+            &head,
+        );
     }
     for (serial, secs) in [(1000, 2), (1255, 3), (1299, 9)] {
-        profluens_ogg::write_page(&mut file, 0, secs * 48_000, serial, 1, &[1], &[0x08]);
+        profluens_containers::ogg::write_page(
+            &mut file,
+            0,
+            secs * 48_000,
+            serial,
+            1,
+            &[1],
+            &[0x08],
+        );
     }
     let opened = open(&file);
     assert_eq!(opened.tracks.len(), 256);

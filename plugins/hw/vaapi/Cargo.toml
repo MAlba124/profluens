@@ -29,7 +29,7 @@ harness = false
 [dev-dependencies]
 profluens-reactor = { path = "../../../lib/reactor" }
 profluens-core = { path = "../../../core", features = ["harness"] }
-profluens-mkv = { path = "../../formats/mkv" }
+profluens-containers = { path = "../../containers" }
 # The bench opens Matroska and MP4 files through profluens-open's demuxer builder.
 profluens-open = { path = "../../../lib/open", features = ["pipeline"] }
 # Software decoders for the encode round-trip and VP9 PSNR gates.

@@ -16,6 +16,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use profluens_containers::mkv::{MatroskaWriter, TrackConfig};
+use profluens_containers::mp4::writer::{self, Entry, Table, TrackMoov};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -32,8 +34,6 @@ use profluens_core::time::Timestamp;
 use profluens_elements::io::FileSrc;
 use profluens_libav::LibavAudioDec;
 use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
-use profluens_mkv::{MatroskaWriter, TrackConfig};
-use profluens_mp4::writer::{self, Entry, Table, TrackMoov};
 use profluens_open::pipeline::{BuildError, DEMUX_BYTES, Out, demuxer, demuxer_with, route};
 use profluens_open::{Caps, Kind, OpenAt, Opened, TrackKind, Want};
 
@@ -121,29 +121,29 @@ fn counted(path: &Path, o: &Opened) -> Vec<(u32, u64)> {
 
 #[test]
 fn every_container_plays_its_tracks_through_the_routes() {
-    plays("plugins/formats/mp4/tests/fixtures/cues_last.mkv", Kind::Mkv);
+    plays("plugins/containers/tests/fixtures/mp4/cues_last.mkv", Kind::Mkv);
     plays("lib/open/tests/fixtures/tone.webm", Kind::Mkv);
-    plays("plugins/formats/mp4/tests/fixtures/tiny_av.mp4", Kind::Mp4);
-    plays("plugins/formats/mp4/tests/fixtures/moov_last.mp4", Kind::Mp4);
-    plays("plugins/formats/avi/tests/fixtures/tiny.avi", Kind::Avi);
+    plays("plugins/containers/tests/fixtures/mp4/tiny_av.mp4", Kind::Mp4);
+    plays("plugins/containers/tests/fixtures/mp4/moov_last.mp4", Kind::Mp4);
+    plays("plugins/containers/tests/fixtures/avi/tiny.avi", Kind::Avi);
     plays("lib/open/tests/fixtures/tone.opus", Kind::Ogg);
-    plays("plugins/formats/flv/tests/fixtures/h264_aac.flv", Kind::Flv);
-    plays("plugins/formats/bare/tests/fixtures/tone.flac", Kind::Flac);
-    plays("plugins/formats/bare/tests/fixtures/tone.mp3", Kind::Mp3);
-    plays("plugins/formats/bare/tests/fixtures/tone.aac", Kind::AdtsAac);
-    plays("plugins/formats/ts/tests/fixtures/h264_aac.ts", Kind::Ts);
-    plays("plugins/formats/ts/tests/fixtures/hevc_eac3_dvb.ts", Kind::Ts);
-    plays("plugins/formats/tsdemux/tests/fixtures/dvbsub.ts", Kind::Ts);
-    plays("plugins/formats/ps/tests/fixtures/mpeg2_ac3.vob", Kind::Ps);
-    plays("plugins/formats/ps/tests/fixtures/lpcm16.vob", Kind::Ps);
-    plays("plugins/formats/ps/tests/fixtures/mpeg1_mp2.mpg", Kind::Ps);
+    plays("plugins/containers/tests/fixtures/flv/h264_aac.flv", Kind::Flv);
+    plays("plugins/containers/tests/fixtures/bare/tone.flac", Kind::Flac);
+    plays("plugins/containers/tests/fixtures/bare/tone.mp3", Kind::Mp3);
+    plays("plugins/containers/tests/fixtures/bare/tone.aac", Kind::AdtsAac);
+    plays("plugins/containers/tests/fixtures/mpegts/h264_aac.ts", Kind::Ts);
+    plays("plugins/containers/tests/fixtures/mpegts/hevc_eac3_dvb.ts", Kind::Ts);
+    plays("plugins/containers/tests/fixtures/tsdemux/dvbsub.ts", Kind::Ts);
+    plays("plugins/containers/tests/fixtures/ps/mpeg2_ac3.vob", Kind::Ps);
+    plays("plugins/containers/tests/fixtures/ps/lpcm16.vob", Kind::Ps);
+    plays("plugins/containers/tests/fixtures/ps/mpeg1_mp2.mpg", Kind::Ps);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let made = |name: &str, bytes: Vec<u8>| {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
     };
-    use profluens_bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
+    use profluens_containers::bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
     let ac3 = made("plays.ac3", (0..200).flat_map(|_| ac3_frame(0, 192, false, 2)).collect());
     plays_at(&ac3, Kind::Ac3);
     let eac3 = made("plays.eac3", (0..200).flat_map(|_| eac3_frame(512, 0, 0)).collect());
@@ -263,8 +263,8 @@ fn seek_unread(
 #[test]
 fn the_index_read_at_open_is_published() {
     for rel in [
-        "plugins/formats/mp4/tests/fixtures/cues_last.mkv",
-        "plugins/formats/avi/tests/fixtures/tiny.avi",
+        "plugins/containers/tests/fixtures/mp4/cues_last.mkv",
+        "plugins/containers/tests/fixtures/avi/tiny.avi",
     ] {
         let o = opened(rel);
         let mut p = profluens_reactor::pipeline();
@@ -281,8 +281,8 @@ fn the_index_read_at_open_is_published() {
 #[test]
 fn an_mp4_run_takes_the_tables_of_the_open() {
     for rel in [
-        "plugins/formats/mp4/tests/fixtures/tiny_av.mp4",
-        "plugins/formats/mp4/tests/fixtures/moov_last.mp4",
+        "plugins/containers/tests/fixtures/mp4/tiny_av.mp4",
+        "plugins/containers/tests/fixtures/mp4/moov_last.mp4",
     ] {
         let o = opened(rel);
         let profluens_open::parts::Index::Mp4(tables) = o.index().parts() else {
@@ -325,9 +325,9 @@ fn sheds(path: &Path) {
 #[test]
 fn an_mp4_sheds_its_head_and_plays_from_its_tables() {
     for rel in [
-        "plugins/formats/mp4/tests/fixtures/tiny_av.mp4",
-        "plugins/formats/mp4/tests/fixtures/moov_last.mp4",
-        "plugins/formats/mp4/tests/fixtures/bframes_h264.mp4",
+        "plugins/containers/tests/fixtures/mp4/tiny_av.mp4",
+        "plugins/containers/tests/fixtures/mp4/moov_last.mp4",
+        "plugins/containers/tests/fixtures/mp4/bframes_h264.mp4",
     ] {
         sheds(&path_of(rel));
     }
@@ -465,14 +465,14 @@ fn the_exact_ceiling_given_reaches_the_demuxer() {
 #[test]
 fn a_head_a_run_reads_is_not_shed() {
     for rel in [
-        "plugins/formats/mp4/tests/fixtures/cues_last.mkv",
-        "plugins/formats/avi/tests/fixtures/tiny.avi",
+        "plugins/containers/tests/fixtures/mp4/cues_last.mkv",
+        "plugins/containers/tests/fixtures/avi/tiny.avi",
     ] {
         let mut o = opened(rel);
         let (head, meta) = (Arc::clone(&o.head), o.meta().clone());
         assert_eq!((o.shed_head(), &o.head, o.meta()), (0, &head, &meta), "{rel}");
     }
-    let path = path_of("plugins/formats/mp4/tests/fixtures/tiny_av.mp4");
+    let path = path_of("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
     let f = File::open(&path).unwrap();
     let len = f.metadata().unwrap().len();
     let mut log = Vec::new();
@@ -488,7 +488,7 @@ fn a_head_a_run_reads_is_not_shed() {
 /// bytes nor a copy of them, so it parses nothing again.
 #[test]
 fn a_matroska_run_takes_the_head_the_open_parsed() {
-    let rel = "plugins/formats/mp4/tests/fixtures/cues_last.mkv";
+    let rel = "plugins/containers/tests/fixtures/mp4/cues_last.mkv";
     let o = opened(rel);
     let profluens_open::parts::Index::Mkv(parsed) = o.index().parts() else {
         panic!("{:?}", o.index())
@@ -513,7 +513,7 @@ fn a_matroska_run_takes_the_head_the_open_parsed() {
 
 #[test]
 fn a_track_of_another_kind_or_number_has_no_route() {
-    let rel = "plugins/formats/mp4/tests/fixtures/tiny_av.mp4";
+    let rel = "plugins/containers/tests/fixtures/mp4/tiny_av.mp4";
     let o = opened(rel);
     let mut p = profluens_reactor::pipeline();
     let path = path_of(rel);
@@ -665,9 +665,9 @@ fn play(path: &Path, way: Way, to: Option<Timestamp>) -> Played {
     }
 }
 
-const TONE_FLAC: &str = "plugins/formats/bare/tests/fixtures/tone.flac";
-const TONE_MP3: &str = "plugins/formats/bare/tests/fixtures/tone.mp3";
-const TONE_AAC: &str = "plugins/formats/bare/tests/fixtures/tone.aac";
+const TONE_FLAC: &str = "plugins/containers/tests/fixtures/bare/tone.flac";
+const TONE_MP3: &str = "plugins/containers/tests/fixtures/bare/tone.mp3";
+const TONE_AAC: &str = "plugins/containers/tests/fixtures/bare/tone.aac";
 
 /// A bare file the paths are compared on.
 struct Bare {
@@ -886,7 +886,7 @@ fn held_start_fragmented_mp4_reads_nothing_until_seek() {
         }
     }
 
-    let rel = "plugins/formats/mp4/tests/fixtures/frag/frag_sidx.mp4";
+    let rel = "plugins/containers/tests/fixtures/mp4/frag/frag_sidx.mp4";
     let path = path_of(rel);
     let open = opened(rel);
     let reads = Arc::new(Mutex::new(Vec::new()));

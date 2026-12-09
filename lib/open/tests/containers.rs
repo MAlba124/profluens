@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use profluens_avi::Idx1At;
+use profluens_containers::avi::Idx1At;
 use profluens_core::fetch::{Need, Window};
 use profluens_open::parts::{Index, Meta};
 use profluens_open::probe::head::{AviHeadAt, Mp4HeadAt};
@@ -19,7 +19,7 @@ fn fhs_mp4(b: &[u8]) -> Vec<Need> {
 
 #[test]
 fn a_faststart_mp4_head_is_the_window_cut_at_the_mdat() {
-    let b = fixture("plugins/formats/mp4/tests/fixtures/tiny_av.mp4");
+    let b = fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
     let (o, log) = open_with(&b, Want::ALL, Caps::default());
     let o = o.unwrap();
     assert_eq!(log.len(), 1);
@@ -58,7 +58,7 @@ fn a_faststart_mp4_head_is_the_window_cut_at_the_mdat() {
 
 #[test]
 fn a_moov_behind_the_mdat_is_one_more_read() {
-    let small = fixture("plugins/formats/mp4/tests/fixtures/moov_last.mp4");
+    let small = fixture("plugins/containers/tests/fixtures/mp4/moov_last.mp4");
     let o = open(&small);
     assert_eq!(o.tracks.len(), 2);
     assert_eq!(o.duration_ns, 4_000 * MS);
@@ -89,7 +89,7 @@ fn fhs_avi(b: &[u8]) -> Vec<Need> {
 
 #[test]
 fn an_avi_reads_its_idx1_once() {
-    let b = fixture("plugins/formats/avi/tests/fixtures/tiny.avi");
+    let b = fixture("plugins/containers/tests/fixtures/avi/tiny.avi");
     let (o, log) = open_with(&b, Want::ALL, Caps::default());
     let o = o.unwrap();
     assert_eq!(log.len(), 1, "the window holds the file and its idx1");
@@ -109,14 +109,15 @@ fn an_avi_reads_its_idx1_once() {
     let Index::Avi(ix) = o.index().parts() else { panic!("{:?}", o.index()) };
     assert!(ix.whole);
     // the idx1 as the demuxer's machine reads it
-    let movi = profluens_avi::probe_header(&o.head).unwrap().1.unwrap();
+    let movi = profluens_containers::avi::probe_header(&o.head).unwrap().1.unwrap();
     let mut want = Vec::new();
     let idx1 = reads(&mut Idx1At::new(movi.movi_end, b.len() as u64), &b, &mut want).unwrap();
     assert!(idx1.is_some());
     // the XviD VOL, in the first key chunk only, is the video track's head
     let vol = o.codec_head(v);
-    let first = profluens_avi::first_chunk_of(&b[movi.movi_data_start as usize..], 0).unwrap();
-    assert_eq!(Some(vol), profluens_avi::vol_prefix(first));
+    let first =
+        profluens_containers::avi::first_chunk_of(&b[movi.movi_data_start as usize..], 0).unwrap();
+    assert_eq!(Some(vol), profluens_containers::avi::vol_prefix(first));
     assert!(vol.starts_with(&[0, 0, 1, 0xB0]), "{vol:x?}");
     let caps = Caps { window: 4096, ..Caps::default() };
     let (o2, log) = open_with(&b, Want { meta: true, ..Want::TRACKS }, caps);
@@ -209,7 +210,7 @@ fn an_avi_with_the_vol_in_its_strf_has_it_whole_as_the_head() {
     assert!(size > 40, "biSize {size} counts the extradata");
     let vol = o.codec_head(v);
     assert_eq!(vol, &b[strf + 40..strf + size]);
-    assert_eq!(profluens_avi::vol_prefix(vol), Some(vol), "{vol:x?}");
+    assert_eq!(profluens_containers::avi::vol_prefix(vol), Some(vol), "{vol:x?}");
     let movi = b.windows(4).position(|w| w == b"movi").unwrap();
     let in_band = |w: &[u8]| w[..3] == [0, 0, 1] && w[3] & 0xF0 == 0x20;
     assert!(!b[movi..].windows(4).any(in_band), "no VOL in a chunk");
@@ -217,7 +218,7 @@ fn an_avi_with_the_vol_in_its_strf_has_it_whole_as_the_head() {
 
 #[test]
 fn an_flv_describes_what_its_head_states() {
-    let b = fixture("plugins/formats/flv/tests/fixtures/h264_aac.flv");
+    let b = fixture("plugins/containers/tests/fixtures/flv/h264_aac.flv");
     let (o, log) = open_with(&b, Want::ALL, Caps::default());
     let o = o.unwrap();
     assert_eq!(log, [Need { at: 0, len: b.len() }], "the HLS source read a prefix and the head");
@@ -240,7 +241,7 @@ fn an_flv_describes_what_its_head_states() {
         o.duration_ns
     );
     assert_eq!(&o.head[..], &b[..], "a file under the demuxer's head whole");
-    let o = open(&fixture("plugins/formats/flv/tests/fixtures/flv1_mp3.flv"));
+    let o = open(&fixture("plugins/containers/tests/fixtures/flv/flv1_mp3.flv"));
     let fams: Vec<_> = o.tracks.iter().map(|t| (t.family, t.rate)).collect();
     assert_eq!(fams[0].0, "flv1");
     assert_eq!(fams[1].0, "mp3");
@@ -254,8 +255,8 @@ fn an_flv_describes_what_its_head_states() {
 #[test]
 fn every_kind_the_sniff_tells_opens() {
     for (rel, kind) in [
-        ("plugins/formats/ts/tests/fixtures/h264_aac.ts", Kind::Ts),
-        ("plugins/formats/ps/tests/fixtures/mpeg2_ac3.vob", Kind::Ps),
+        ("plugins/containers/tests/fixtures/mpegts/h264_aac.ts", Kind::Ts),
+        ("plugins/containers/tests/fixtures/ps/mpeg2_ac3.vob", Kind::Ps),
     ] {
         let (o, _) = open_with(&fixture(rel), Want::ALL, Caps::default());
         assert_eq!(o.map(|o| o.kind), Ok(kind), "{rel}");
@@ -267,7 +268,7 @@ fn an_open_states_its_brand() {
     assert_eq!(open(&own("tone.webm")).brand(), Brand::WebM);
     assert_eq!(open(&own("tagged.mkv")).brand(), Brand::Matroska);
     assert_eq!(open(&own("tone.m4a")).brand(), Brand::M4a);
-    let mut b = fixture("plugins/formats/mp4/tests/fixtures/tiny_av.mp4");
+    let mut b = fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
     assert_eq!(open(&b).brand(), Brand::Mp4);
     // the same movie stated QuickTime, the major and every compatible brand
     for at in (8..32).step_by(4).filter(|&at| at != 12) {

@@ -1,6 +1,6 @@
 # AIFF / AIFF-C — field reference
 
-Reference material for `plugins/tags/src/aiff.rs`. Written in the `plugins/formats/mp4/spec/NOTES.md` style: the
+Reference material for `plugins/tags/src/aiff.rs`. Written in the `plugins/containers/spec/mp4/NOTES.md` style: the
 normative documents are **Apple's**, and Apple's papers carry no redistribution grant, so
 they are **not vendored**. This file instead records every field, offset, width, endianness
 and semantic the parser relies on — completely enough that a future clean-room
@@ -21,7 +21,7 @@ implementation needs no network access.
 - **"EA IFF 85" Standard for Interchange Format Files**, Electronic Arts, 1985 — the
   chunk grammar AIFF inherits (cited by the Apple paper rather than reproduced here).
 - **`id3v2.4.0-structure` / `id3v2.3.0`** for the payload of the `ID3 ` chunk. Parsing is
-  `profluens_mp3::id3`'s, not this crate's.
+  `profluens_containers::mp3::id3`'s, not this crate's.
 
 Clean-room: written from the documents above only. No tag-library source was consulted.
 
@@ -229,7 +229,7 @@ iTunes and several taggers store a complete ID3v2 tag as the body of a chunk who
 lowercase `id3 ` variant; both are accepted.
 
 The chunk body is a **complete ID3v2 tag starting at its `"ID3"` magic**, exactly as it
-would appear at the front of an MP3, so it is handed to `profluens_mp3::id3::parse_v2` unchanged.
+would appear at the front of an MP3, so it is handed to `profluens_containers::mp3::id3::parse_v2` unchanged.
 
 ### Precedence: ID3 wins
 

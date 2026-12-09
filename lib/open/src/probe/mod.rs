@@ -481,9 +481,9 @@ mod tests {
     fn committed_fixtures_probe_as_their_extension() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut seen = 0;
-        let dirs = ["formats/ts", "formats/tsdemux", "formats/mp4", "formats/avi", "formats/ogg"];
-        for dir in dirs.into_iter().chain(["formats/ps"]) {
-            let dir = root.join("plugins").join(dir).join("tests/fixtures");
+        let dirs = ["mpegts", "tsdemux", "mp4", "avi", "ogg"];
+        for dir in dirs.into_iter().chain(["ps"]) {
+            let dir = root.join("plugins/containers/tests/fixtures").join(dir);
             for e in std::fs::read_dir(&dir).unwrap() {
                 let path = e.unwrap().path();
                 let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default();

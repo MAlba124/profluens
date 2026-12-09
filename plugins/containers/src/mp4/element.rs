@@ -1,0 +1,1791 @@
+//! `Mp4Demux`, the ISO-BMFF demuxer element. Tracks resolve from a head given at
+//! construction, since a mid-pipeline element gets no input during preroll.
+
+use profluens_core::batch::Inputs;
+use profluens_core::buffer::{Buffer, BufferFlags};
+use profluens_core::bus::BusMessage;
+use profluens_core::ctx::{Ctx, SeekTarget, Stream, StreamKind};
+use profluens_core::element::{
+    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
+};
+use profluens_core::error::Error;
+use profluens_core::event::Event;
+use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
+use profluens_core::id::{FormatId, SinkPad, SrcPad};
+use profluens_core::log;
+use profluens_core::log::Level;
+use profluens_core::memory::{EXACT_MAX, Memory};
+use profluens_core::pull::Ask;
+use profluens_core::rate;
+use profluens_core::time::Timestamp;
+use profluens_video::color::{COLOR_OFFER_FIELDS, StreamColor};
+
+use crate::mp4::boxes::FourCc;
+use crate::mp4::codec::{self, Reframer};
+use crate::mp4::pull::{GAP, Plan, RUN, SMALL, State};
+use crate::mp4::reader::{
+    IndexDrop, Keyed, Limits, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload,
+};
+
+static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
+
+const FAMILY_BYTES: &str = "bytes";
+
+/// What an audio pad names to declare a track's delay, `crate::mkv::codec::FIELD_DELAY` in ns.
+static DELAY_FIELDS: [FieldDesc; 1] = [FieldDesc {
+    field: crate::mkv::codec::FIELD_DELAY,
+    allowed: ConstraintDesc::Any,
+    preferred: None,
+}];
+
+static RAW_SAMPLES: [ValueDesc; 5] = [
+    ValueDesc::Id("u8"),
+    ValueDesc::Id("s16"),
+    ValueDesc::Id("s24"),
+    ValueDesc::Id("s32"),
+    ValueDesc::Id("f32"),
+];
+static RAW_FIELDS: [FieldDesc; 3] = [
+    FieldDesc { field: profluens_audio::FIELD_RATE, allowed: ConstraintDesc::Any, preferred: None },
+    FieldDesc {
+        field: profluens_audio::FIELD_CHANNELS,
+        allowed: ConstraintDesc::Any,
+        preferred: None,
+    },
+    FieldDesc {
+        field: profluens_audio::FIELD_SAMPLE,
+        allowed: ConstraintDesc::Set(&RAW_SAMPLES),
+        preferred: None,
+    },
+];
+
+pub(crate) static DEMUX_SRC_OFFERS: [OfferDesc; 28] = [
+    OfferDesc::any(FAMILY_BYTES),
+    OfferDesc::any("h264/annexb"),
+    OfferDesc::any("h265/annexb"),
+    OfferDesc { family: "h264/annexb", fields: &COLOR_OFFER_FIELDS },
+    OfferDesc { family: "h265/annexb", fields: &COLOR_OFFER_FIELDS },
+    OfferDesc { family: "vp9", fields: &COLOR_OFFER_FIELDS },
+    OfferDesc { family: "av1", fields: &COLOR_OFFER_FIELDS },
+    // `mp4v` by its esds, led in band by the DecoderSpecificInfo.
+    OfferDesc { family: "mpeg4/asp", fields: &COLOR_OFFER_FIELDS },
+    OfferDesc { family: "mpeg2", fields: &COLOR_OFFER_FIELDS },
+    OfferDesc { family: "mpeg1", fields: &COLOR_OFFER_FIELDS },
+    // Remux framings. Samples stay length-prefixed, led by the raw record (RFC 9559 12).
+    OfferDesc::any("h264/avcc"),
+    OfferDesc::any("h265/hvcc"),
+    OfferDesc::any("vp9"),
+    OfferDesc::any("av1"),
+    OfferDesc::any("mpeg4/asp"),
+    OfferDesc::any("mpeg2"),
+    OfferDesc::any("mpeg1"),
+    OfferDesc { family: "opus", fields: &DELAY_FIELDS },
+    // Raw AAC access units led in-band by the ASC, no ADTS (RFC 9559 12).
+    OfferDesc { family: "aac", fields: &DELAY_FIELDS },
+    OfferDesc { family: "ac3", fields: &DELAY_FIELDS },
+    OfferDesc { family: "eac3", fields: &DELAY_FIELDS },
+    OfferDesc { family: "flac", fields: &DELAY_FIELDS },
+    OfferDesc { family: "mp3", fields: &DELAY_FIELDS },
+    OfferDesc::any("alac"),
+    OfferDesc { family: "audio/raw", fields: &RAW_FIELDS },
+    OfferDesc::any("subtitle/srt"),
+    OfferDesc::any("subtitle/vtt"),
+    OfferDesc::any("subtitle/ttml"),
+];
+
+/// Every family the src pads offer, `bytes` aside.
+pub static EMITS: &[&str] = &[
+    "h264/annexb",
+    "h265/annexb",
+    "vp9",
+    "av1",
+    "mpeg4/asp",
+    "mpeg2",
+    "mpeg1",
+    "h264/avcc",
+    "h265/hvcc",
+    "opus",
+    "aac",
+    "ac3",
+    "eac3",
+    "flac",
+    "mp3",
+    "alac",
+    "audio/raw",
+    "subtitle/srt",
+    "subtitle/vtt",
+    "subtitle/ttml",
+];
+
+static DEMUX_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &SINK_OFFERS }];
+
+pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
+    name: "mp4demux",
+    sinks: &DEMUX_PADS,
+    srcs: &[],
+    props: &[],
+    sched: SchedHint::Passive,
+    inputs: InputPolicy::Any,
+    latency: LatencyDesc::NONE,
+    // Not name-constructible: needs the file head at construction (see `register`).
+    make_default: None,
+    io: false,
+    couplings: &[],
+};
+
+struct PadTrack {
+    stream: u32,
+    pad: SrcPad,
+    /// Cached so pts can be stamped while a sample still borrows the reader.
+    timescale: u32,
+    family: &'static str,
+    codec_head: Vec<u8>,
+    reframer: Reframer,
+    announce: Announce,
+    started: bool,
+    delay_ticks: i64,
+    text: Option<FourCc>,
+    duration_ns: u64,
+    /// An AVC or HEVC track with its record, its units can leave as stored.
+    can_store: bool,
+    /// Its units leave as stored, wired as in remux mode, as `h264/avcc` or `h265/hvcc`. Read
+    /// off the pad's consumers each time the pad starts.
+    stored: bool,
+    /// A sample of the track was dropped, the next one out is marked a discontinuity.
+    discont: bool,
+    video: bool,
+    nal_rap: bool,
+    linked: bool,
+}
+
+/// A sample entry of length prefixed NAL units led by an `avcC` or `hvcC` record.
+fn is_nal_entry(kind: &FourCc) -> bool {
+    matches!(kind, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" | b"dva1" | b"dvav")
+}
+
+/// Whether every consumer of `pad`, the track's, names the track's stored family ahead of its
+/// Annex B one. Then the samples go out untouched, neither rewritten here nor scanned for start
+/// codes there. A consumer that takes any family is one of Annex B, as it always was.
+fn takes_stored(ctx: &Ctx, pad: SrcPad, track: &crate::mp4::reader::Track) -> bool {
+    let Some(stored) = crate::mkv::stored_family(track.family()) else {
+        return false;
+    };
+    ctx.src_peers_prefer(pad, &[track.family(), stored]) == Some(stored)
+}
+
+/// The fields the pipeline can name. An announcement with a name nothing declared is dropped
+/// whole, which a change of family must not be.
+fn nameable(ctx: &Ctx, fields: &mut Vec<(&'static str, ValueDesc)>) {
+    let known = |v: &ValueDesc| match v {
+        ValueDesc::Id(name) => ctx.value_id(name).is_some(),
+        _ => true,
+    };
+    fields.retain(|(name, v)| ctx.field_id(name).is_some() && known(v));
+}
+
+fn text_of(track: &crate::mp4::reader::Track) -> Option<FourCc> {
+    matches!(&track.entry.kind, b"tx3g" | b"wvtt").then_some(track.entry.kind)
+}
+
+#[derive(Clone, Copy)]
+enum Announce {
+    /// `duration_ns` is set only in passthrough. A decode pipeline never interns the field
+    /// and an announcement with an un-interned name is dropped whole.
+    Video {
+        width: u32,
+        height: u32,
+        duration_ns: u64,
+        colour: StreamColor,
+        rotation: u16,
+    },
+    Audio {
+        rate: u32,
+        channels: u32,
+        duration_ns: u64,
+        delay_ns: u64,
+        sample: Option<&'static str>,
+    },
+    Bare,
+}
+
+struct Carry {
+    pad: SrcPad,
+    pts_ns: Option<u64>,
+    dur_ns: Option<u64>,
+    flags: BufferFlags,
+    payload: CarryPayload,
+    off: usize,
+}
+
+enum CarryPayload {
+    Owned(Vec<u8>),
+    Slice(Memory),
+}
+
+/// How bytes copied out went.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// In a pooled buffer, or there were none.
+    Out,
+    /// The pool is short, the bytes wait.
+    Wait,
+    /// Past the pool's sized budget, in an exact buffer. The pass ends.
+    Exact,
+    /// Past what an exact buffer holds, dropped with a warning.
+    Dropped,
+}
+
+/// Bytes to put out, kept as they are when they wait.
+enum Bytes<'a> {
+    Lent(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl Bytes<'_> {
+    fn data(&self) -> &[u8] {
+        match self {
+            Bytes::Lent(data) => data,
+            Bytes::Owned(data) => data,
+        }
+    }
+
+    fn owned(self) -> Vec<u8> {
+        match self {
+            Bytes::Lent(data) => own_remainder(data, 0),
+            Bytes::Owned(data) => data,
+        }
+    }
+}
+
+/// What the samples of a pass go out through, the bytes parked on a short pool and whether an
+/// exact buffer ended the pass.
+struct Outbox<'a> {
+    pending: &'a mut std::collections::VecDeque<Carry>,
+    ended: &'a mut bool,
+    exact_max: usize,
+}
+
+impl Outbox<'_> {
+    /// Nothing waits and the pass goes on.
+    fn free(&self) -> bool {
+        self.pending.is_empty() && !*self.ended
+    }
+
+    /// `bytes` out on `pad`, parked while anything waits before them or the pass ended. One past
+    /// the pool's sized budget goes out in an exact buffer and ends the pass.
+    fn send(
+        &mut self,
+        ctx: &mut Ctx,
+        (pad, stamps, flags): (SrcPad, (Option<u64>, Option<u64>), BufferFlags),
+        bytes: Bytes<'_>,
+    ) -> Sent {
+        let sent = match self.free() {
+            true => {
+                Mp4Demux::emit_bounded(ctx, pad, stamps, flags, bytes.data(), 0, self.exact_max)
+            }
+            false => Sent::Wait,
+        };
+        match sent {
+            Sent::Wait => {
+                let (pts_ns, dur_ns, payload) = (stamps.0, stamps.1, bytes.owned());
+                let payload = CarryPayload::Owned(payload);
+                self.pending.push_back(Carry { pad, pts_ns, dur_ns, flags, payload, off: 0 });
+            }
+            Sent::Exact => *self.ended = true,
+            Sent::Out | Sent::Dropped => {}
+        }
+        sent
+    }
+
+    fn send_slice(
+        &mut self,
+        ctx: &mut Ctx,
+        (pad, pts_ns, flags): (SrcPad, Option<u64>, BufferFlags),
+        mem: Memory,
+        (format, how): (FormatId, Emit),
+    ) {
+        if how == Emit::Exact || self.free() {
+            return Mp4Demux::emit_slice(ctx, pad, pts_ns, flags, mem, format);
+        }
+        let payload = CarryPayload::Slice(mem);
+        self.pending.push_back(Carry { pad, pts_ns, dur_ns: None, flags, payload, off: 0 });
+    }
+}
+
+/// An exact buffer of `len` bytes for one past the pool's sized budget. None past `exact_max` or
+/// when the heap refuses it, told as a buffer's failure.
+fn exact_for(ctx: &mut Ctx, len: usize, exact_max: usize) -> Option<Buffer> {
+    let buf = (len <= exact_max).then(|| ctx.alloc_exact(len)).flatten();
+    match buf.is_some() {
+        true => log!(&*ctx, Level::Debug, "unpooled", bytes = len),
+        false => {
+            let (element, error) = (ctx.element(), ctx.exact_refused(len));
+            ctx.post(BusMessage::Warning { element, error });
+        }
+    }
+    buf
+}
+
+/// The most buffers the pool grows to for a track starving behind another in a far-apart file.
+const GROWN_SLOTS: u64 = 1024;
+
+fn grow(ctx: &mut Ctx) -> Option<u32> {
+    let stats = ctx.pool_stats();
+    let more = (stats.max_slots + stats.max_slots / 2).min(GROWN_SLOTS) as u32;
+    (ctx.behind() && ctx.grow_slot_cap(more)).then_some(more)
+}
+
+pub struct Mp4Demux {
+    head: Vec<u8>,
+    limits: Limits,
+    /// Remux mode. NAL tracks keep their stored framing and lead with the raw config record.
+    passthrough: bool,
+    pad_tracks: Vec<PadTrack>,
+    reader: Option<Mp4Reader>,
+    /// Emissions stalled on pool exhaustion. While non-empty no input is consumed.
+    pending: std::collections::VecDeque<Carry>,
+    /// Probed once at `start` so zero-copy slices match pooled buffers.
+    out_fmt: FormatId,
+    reframe_buf: Vec<u8>,
+    epoch: u32,
+    plan: Plan,
+    ask_caps: AskCaps,
+    rated: Option<profluens_core::pipeline::Index>,
+    /// The input was pushed. A caption track that joins is then not read from before the
+    /// restart, the index names its captions so the restart goes back for them.
+    pushed: bool,
+    teller: rate::Teller,
+    /// Samples dropped as malformed since start.
+    dropped: u64,
+    /// The most a sample past the pool's sized budget takes in an exact buffer.
+    exact_max: usize,
+    /// An exact buffer went out this pass, which then ends.
+    exact_out: bool,
+    /// Samples read since the index was published.
+    read_since: u64,
+    /// `rated` leaves out false keys the published index names.
+    stale: bool,
+    /// One video sync sample already emitted for the active `SeekMode::Key` seek.
+    still_done: bool,
+    /// Initial-start hold state.
+    hold: Hold,
+    /// Entries and captions copied to publish the false keys found, for a test to bound.
+    #[cfg(test)]
+    pub(crate) copied: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Times the false keys found were left out of the published index for now.
+    #[cfg(test)]
+    pub(crate) deferred: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Off,
+    Armed,
+    Holding,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AskCaps {
+    bytes: u64,
+    ranges: u32,
+    small: u32,
+    /// The pool's slots at the start, what the samples put out may hold whatever is read ahead.
+    slots: u32,
+}
+
+/// The most the pool charges for a buffer of `n` bytes, its size class. Powers of two up
+/// to 256, then at most a quarter past `n`.
+fn charge_of(n: u32) -> u64 {
+    let n = u64::from(n);
+    if n <= 256 { n.next_power_of_two().max(64) } else { n + n / 4 }
+}
+
+/// An index of more entries and captions than this is copied to publish its false keys at
+/// most once per a quarter of their count in samples read.
+const READS_PER_COPY: u64 = 4;
+
+/// Entries and captions an index is copied at once with to publish its false keys, twice
+/// what a pulled run's entries reach.
+const PUBLISH_AT_ONCE: u64 = 2 * crate::mp4::reader::MAX_INDEX_ENTRIES as u64;
+
+fn within(n: u64) -> u32 {
+    (n - n / 5).min(u64::from(u32::MAX)) as u32
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Own {
+    Pushed,
+    Whole,
+    Shared,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Emit {
+    Bounded,
+    Exact,
+}
+
+fn shifted(ns: u64, shift: i64) -> u64 {
+    (i128::from(ns) - i128::from(shift)).clamp(0, i128::from(u64::MAX)) as u64
+}
+
+impl Mp4Demux {
+    pub const IN: SinkPad = SinkPad(0);
+
+    /// `head` must hold `ftyp` and the whole `moov`, or for a `moov` after the `mdat` those
+    /// bytes with the `moov` appended. A malformed head errors in `preroll`.
+    // Cold path, once per element.
+    #[allow(clippy::disallowed_methods)]
+    pub fn new(head: Vec<u8>) -> Self {
+        Self {
+            head,
+            limits: Limits::default(),
+            passthrough: false,
+            pad_tracks: Vec::new(),
+            reader: None, // resolved in `preroll`
+            pending: std::collections::VecDeque::new(),
+            out_fmt: FormatId(0), // probed at `start`
+            reframe_buf: Vec::new(),
+            epoch: 0,
+            plan: Plan::default(),
+            ask_caps: AskCaps::default(),
+            rated: None,
+            pushed: false,
+            teller: rate::Teller::default(),
+            dropped: 0,
+            exact_max: EXACT_MAX,
+            exact_out: false,
+            read_since: 0,
+            stale: false,
+            still_done: false,
+            hold: Hold::Off,
+            #[cfg(test)]
+            copied: std::sync::Arc::default(),
+            #[cfg(test)]
+            deferred: std::sync::Arc::default(),
+        }
+    }
+
+    // Cold path, once per element.
+    #[allow(clippy::disallowed_methods)]
+    pub fn resolved(reader: Mp4Reader) -> Self {
+        let mut d = Self::new(Vec::new());
+        d.reader = Some(reader);
+        d
+    }
+
+    /// Remux mode. NAL tracks go out length-prefixed as stored, led by the raw `avcC`/`hvcC`
+    /// record, the shape Matroska wants (RFC 9559 12).
+    pub fn passthrough(head: Vec<u8>) -> Self {
+        let mut d = Self::new(head);
+        d.passthrough = true;
+        d
+    }
+
+    /// The sample tables `preroll` resolves are held to `limits`. Pass the file length when known.
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// The most a sample past the pool's sized budget takes in a buffer of its own, [`EXACT_MAX`]
+    /// and no more. One past it is dropped with a warning and the track's next buffer is marked a
+    /// discontinuity.
+    pub fn exact_max(mut self, bytes: usize) -> Self {
+        self.exact_max = bytes.min(EXACT_MAX);
+        self
+    }
+
+    /// Holds reads at start until a seek arrives, avoiding wasted I/O at byte 0 on resume.
+    pub fn with_held_start(mut self) -> Self {
+        self.hold = Hold::Armed;
+        self
+    }
+
+    /// The tracks discovered during `preroll`, empty before it.
+    pub fn track_count(&self) -> usize {
+        self.pad_tracks.len()
+    }
+
+    /// The src pad a track (0-based index) routes to, if discovered.
+    pub fn pad_for(&self, track_index: usize) -> Option<SrcPad> {
+        self.pad_tracks.get(track_index).map(|pt| pt.pad)
+    }
+
+    /// `bytes` from `off` out in a pooled buffer, one past the pool's sized budget in an exact
+    /// buffer of at most `exact_max`.
+    fn emit_bounded(
+        ctx: &mut Ctx,
+        pad: SrcPad,
+        stamps: (Option<u64>, Option<u64>),
+        flags: BufferFlags,
+        bytes: &[u8],
+        off: usize,
+        exact_max: usize,
+    ) -> Sent {
+        let rest = &bytes[off..];
+        if rest.is_empty() {
+            return Sent::Out;
+        }
+        let (buf, sent) = match ctx.try_alloc_sized(rest.len()) {
+            Ok(Some(buf)) => (buf, Sent::Out),
+            Ok(None) if grow(ctx).is_some() => match ctx.try_alloc_sized(rest.len()) {
+                Ok(Some(buf)) => (buf, Sent::Out),
+                _ => return Sent::Wait,
+            },
+            Ok(None) => return Sent::Wait,
+            Err(_) => match exact_for(ctx, rest.len(), exact_max) {
+                Some(buf) => (buf, Sent::Exact),
+                None => return Sent::Dropped,
+            },
+        };
+        Self::fill(ctx, pad, buf, stamps, flags, rest);
+        sent
+    }
+
+    /// False when the heap refused the buffer.
+    fn emit_exact(
+        ctx: &mut Ctx,
+        pad: SrcPad,
+        stamps: (Option<u64>, Option<u64>),
+        flags: BufferFlags,
+        bytes: &[u8],
+        off: usize,
+    ) -> bool {
+        let rest = &bytes[off..];
+        if rest.is_empty() {
+            return true;
+        }
+        let Some(buf) = ctx.alloc_exact(rest.len()) else {
+            let (element, error) = (ctx.element(), ctx.exact_refused(rest.len()));
+            ctx.post(BusMessage::Warning { element, error });
+            return false;
+        };
+        Self::fill(ctx, pad, buf, stamps, flags, rest);
+        true
+    }
+
+    fn fill(
+        ctx: &mut Ctx,
+        pad: SrcPad,
+        mut buf: Buffer,
+        (pts_ns, dur_ns): (Option<u64>, Option<u64>),
+        flags: BufferFlags,
+        bytes: &[u8],
+    ) {
+        buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+        buf.memory.set_len(bytes.len());
+        if let Some(t) = pts_ns {
+            buf.pts = Timestamp::from_nanos(t);
+        }
+        if let Some(d) = dur_ns {
+            buf.duration = Timestamp::from_nanos(d);
+        }
+        buf.flags = flags;
+        ctx.out(pad).push(buf);
+    }
+
+    fn emit_slice(
+        ctx: &mut Ctx,
+        pad: SrcPad,
+        pts_ns: Option<u64>,
+        flags: BufferFlags,
+        memory: Memory,
+        format: FormatId,
+    ) {
+        ctx.out(pad).push(Buffer {
+            memory,
+            pts: pts_ns.map_or(Timestamp::NONE, Timestamp::from_nanos),
+            dts: Timestamp::NONE,
+            duration: Timestamp::NONE,
+            flags,
+            format,
+            sync: None,
+        });
+    }
+
+    /// False while the front waits on the pool or once an exact buffer ended the pass.
+    fn drain_pending(&mut self, ctx: &mut Ctx) -> bool {
+        while let Some(c) = self.pending.pop_front() {
+            match c.payload {
+                CarryPayload::Owned(bytes) => {
+                    let stamps = (c.pts_ns, c.dur_ns);
+                    let max = self.exact_max;
+                    match Self::emit_bounded(ctx, c.pad, stamps, c.flags, &bytes, c.off, max) {
+                        Sent::Out => {}
+                        Sent::Wait => {
+                            self.pending.push_front(Carry {
+                                pad: c.pad,
+                                pts_ns: c.pts_ns,
+                                dur_ns: c.dur_ns,
+                                flags: c.flags,
+                                payload: CarryPayload::Owned(bytes),
+                                off: c.off,
+                            });
+                            return false;
+                        }
+                        Sent::Exact => {
+                            self.exact_out = true;
+                            return false;
+                        }
+                        Sent::Dropped => self.mark_next(c.pad),
+                    }
+                }
+                CarryPayload::Slice(mem) => {
+                    Self::emit_slice(ctx, c.pad, c.pts_ns, c.flags, mem, self.out_fmt);
+                }
+            }
+        }
+        true
+    }
+
+    /// Bytes of `pad` were dropped, its next buffer is marked a discontinuity.
+    fn mark_next(&mut self, pad: SrcPad) {
+        match self.pending.iter_mut().find(|carry| carry.pad == pad) {
+            Some(next) => next.flags |= BufferFlags::DISCONT,
+            None => {
+                let track = self.pad_tracks.iter_mut().find(|pt| pt.pad == pad);
+                track.into_iter().for_each(|pt| pt.discont = true);
+            }
+        }
+    }
+
+    // Cold path, once per track.
+    #[allow(clippy::disallowed_methods)]
+    fn track_wiring(
+        track: &crate::mp4::reader::Track,
+        passthrough: bool,
+    ) -> Result<(&'static str, Vec<u8>, Reframer), Mp4Error> {
+        if passthrough && is_nal_entry(&track.entry.kind) {
+            let k = &track.entry.kind;
+            if track.entry.config_record.is_empty() {
+                return Err(Mp4Error::NoConfigRecord { entry: *k });
+            }
+            let is_hevc = crate::mp4::codec::is_hevc_entry(k);
+            let family = if is_hevc { "h265/hvcc" } else { "h264/avcc" };
+            return Ok((family, track.entry.config_record.clone(), Reframer::Passthrough));
+        }
+        Ok((track.family(), track.codec_head().to_vec(), *track.reframer()))
+    }
+
+    fn announce_of(
+        track: &crate::mp4::reader::Track,
+        family: &'static str,
+        passthrough: bool,
+    ) -> Announce {
+        let duration_ns = if passthrough { track.duration_ns } else { 0 };
+        let audio = matches!(family, "opus" | "aac" | "ac3" | "eac3" | "flac" | "mp3" | "alac")
+            || track.entry.sample_rate != 0
+            || track.entry.channels != 0;
+        if codec::is_video_family(track.family()) {
+            Announce::Video {
+                width: track.width,
+                height: track.height,
+                duration_ns,
+                colour: track.entry.colour,
+                rotation: track.rotation,
+            }
+        } else if audio {
+            Announce::Audio {
+                rate: track.entry.sample_rate,
+                channels: track.entry.channels,
+                duration_ns,
+                delay_ns: crate::mp4::reader::ticks_to_ns(track.delay_ticks(), track.timescale),
+                sample: track.entry.pcm.map(|p| p.sample),
+            }
+        } else {
+            Announce::Bare
+        }
+    }
+
+    fn can_store_track(track: &crate::mp4::reader::Track, passthrough: bool) -> bool {
+        if passthrough || !is_nal_entry(&track.entry.kind) || track.entry.config_record.is_empty() {
+            return false;
+        }
+        let is_hevc = crate::mp4::codec::is_hevc_entry(&track.entry.kind);
+        matches!(track.reframer(), Reframer::Nal { .. })
+            && profluens_codec_parsers::record::nal_head_from_config(
+                &track.entry.config_record,
+                is_hevc,
+            )
+            .is_ok()
+    }
+
+    fn rewire(
+        ctx: &Ctx,
+        pad_tracks: &mut [PadTrack],
+        tracks: &[crate::mp4::reader::Track],
+        passthrough: bool,
+    ) {
+        for (pt, track) in pad_tracks.iter_mut().zip(tracks) {
+            pt.can_store = Self::can_store_track(track, passthrough);
+            let stored = passthrough || (pt.stored && pt.can_store);
+            let Ok((family, codec_head, reframer)) = Self::track_wiring(track, stored) else {
+                let (id, fourcc) = (track.track_id, track.entry.kind);
+                log!(ctx, Level::Warn, "rewire_failed", track = id, fourcc = fourcc);
+                continue;
+            };
+            (pt.family, pt.codec_head, pt.reframer) = (family, codec_head, reframer);
+            pt.announce = Self::announce_of(track, family, passthrough);
+            (pt.timescale, pt.delay_ticks, pt.started) =
+                (track.timescale, track.delay_ticks(), false);
+            (pt.text, pt.duration_ns) = (text_of(track), track.duration_ns);
+        }
+    }
+
+    fn check(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(());
+        };
+        let Some(error) = reader.take_error() else {
+            return Ok(());
+        };
+        let element = ctx.element();
+        let error = Error::element_failed(element, error);
+        if reader.is_lost() {
+            return Err(error);
+        }
+        ctx.post(BusMessage::Warning { element, error });
+        Ok(())
+    }
+
+    /// The next sample out, its keyframe flag from its NAL types.
+    fn next_sample(
+        &mut self,
+        ctx: &Ctx,
+        pulled: bool,
+        back: bool,
+    ) -> Option<(ResolvedSample, Own)> {
+        loop {
+            let (mut s, own, index) = self.read_sample(ctx, pulled)?;
+            self.read_since = self.read_since.saturating_add(1);
+            let Some(reader) = self.reader.as_mut() else { return Some((s, own)) };
+            match reader.keyed(s.track_index, index, s.sync, s.payload.data(), back) {
+                Keyed::Put { key } => {
+                    s.sync = key;
+                    return Some((s, own));
+                }
+                Keyed::Skip => log!(ctx, Level::Debug, "key_wait", track = s.track_index),
+                Keyed::Back => {
+                    let at = index.map_or(u64::MAX, |id| id.offset());
+                    log!(ctx, Level::Debug, "key_back", track = s.track_index, at = at);
+                    self.unplan_all();
+                }
+            }
+        }
+    }
+
+    /// The next sample read and its index in the tables, None for a fragment's.
+    fn read_sample(
+        &mut self,
+        ctx: &Ctx,
+        pulled: bool,
+    ) -> Option<(ResolvedSample, Own, Option<crate::mp4::reader::SampleId>)> {
+        if pulled {
+            return loop {
+                let p = self.plan.pop_ready()?;
+                let s = p.sample;
+                let (payload, own) = match p.state {
+                    State::Ready(mem, true) => (SamplePayload::Slice(mem), Own::Whole),
+                    State::Ready(mem, false) => (SamplePayload::Slice(mem), Own::Shared),
+                    State::Empty => (SamplePayload::Copied(empty()), Own::Pushed),
+                    State::Refused => {
+                        let track = self.pad_tracks.get_mut(s.track());
+                        track.into_iter().for_each(|pt| pt.discont = true);
+                        continue;
+                    }
+                    State::Dropped | State::Waiting => continue,
+                };
+                let (track_index, pts, dts, sync, hidden) =
+                    (s.track(), s.pts(), s.dts(), s.sync(), s.hidden());
+                let span = self.reader.as_ref().and_then(|r| r.span_at(p.index));
+                break Some((
+                    ResolvedSample { track_index, pts, dts, sync, hidden, span, payload },
+                    own,
+                    Some(p.index),
+                ));
+            };
+        }
+        let reader = self.reader.as_mut()?;
+        let s = reader.next_sample()?;
+        if reader.init_epoch() != self.epoch {
+            self.epoch = reader.init_epoch();
+            log!(ctx, Level::Debug, "init_changed", epoch = self.epoch);
+            Self::rewire(ctx, &mut self.pad_tracks, reader.tracks(), self.passthrough);
+        }
+        Some((s, Own::Pushed, reader.last_index()))
+    }
+
+    fn still_video(&self, ctx: &Ctx) -> bool {
+        ctx.still() && self.pad_tracks.iter().any(|pt| pt.linked && pt.video)
+    }
+
+    /// False while something waits on the pool or once an exact buffer ended the pass.
+    fn drain(&mut self, ctx: &mut Ctx) -> bool {
+        self.exact_out = false;
+        if !self.drain_pending(ctx) {
+            return false;
+        }
+        if self.still_done {
+            return true;
+        }
+        let pulled = ctx.pulls(Self::IN);
+        let still_video = self.still_video(ctx);
+        while let Some((s, own)) = self.next_sample(ctx, pulled, pulled) {
+            let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
+            if still_video && !(is_video && s.sync) {
+                continue;
+            }
+            let sync = s.sync;
+            let (free, emitted) = self.put_sample(ctx, s, own, Emit::Bounded);
+            if still_video && is_video && sync && emitted {
+                self.still_done = true;
+                self.plan.reset().for_each(drop);
+                return free;
+            }
+            if !free {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// While anything is parked a sample parks behind it, so a pad's bytes never leave out of
+    /// order. Returns `(free, emitted)` where `free` is false while something waits or once an
+    /// exact buffer ended the pass, and `emitted` is true when a non-empty media buffer was
+    /// pushed or parked.
+    fn put_sample(
+        &mut self,
+        ctx: &mut Ctx,
+        s: ResolvedSample,
+        own: Own,
+        how: Emit,
+    ) -> (bool, bool) {
+        let fmt = self.out_fmt;
+        let turned = match self.pad_tracks.get(s.track_index) {
+            // ahead of the sample the pad starts with, which the answer frames
+            Some(pt) if !pt.started => self.wire(ctx, s.track_index),
+            _ => false,
+        };
+        let Self {
+            reader,
+            pad_tracks,
+            pending,
+            reframe_buf,
+            passthrough,
+            dropped,
+            exact_out,
+            exact_max,
+            ..
+        } = self;
+        let (ended, exact_max) = (exact_out, *exact_max);
+        let shift = reader.as_ref().map_or(0, |r| r.shift_ns());
+        let (idx, sync) = (s.track_index, s.sync);
+        let Some(pt) = pad_tracks.get_mut(idx) else {
+            return (true, false);
+        };
+        let mut out = Outbox { pending, ended, exact_max };
+        let pts_ns =
+            crate::mp4::reader::ticks_to_ns(s.pts.saturating_add(pt.delay_ticks), pt.timescale);
+        let pts_ns = Some(shifted(pts_ns, shift));
+        // DELTA is explicit. Untagged reads as unknown, which a muxer defaults to keyframe.
+        let mut flags = if sync { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
+        if s.hidden {
+            flags |= BufferFlags::DECODE_ONLY;
+        }
+        if std::mem::take(&mut pt.discont) {
+            flags |= BufferFlags::DISCONT;
+        }
+        if !pt.started {
+            pt.started = true;
+            let (pad, family, ann) = (pt.pad, pt.family, pt.announce);
+            let head = std::mem::take(&mut pt.codec_head);
+            Self::announce(ctx, pad, family, ann, turned || pt.stored);
+            if !head.is_empty() && how == Emit::Exact {
+                Self::emit_exact(ctx, pad, (pts_ns, None), BufferFlags::HEADER, &head, 0);
+            } else if !head.is_empty() {
+                out.send(ctx, (pad, (pts_ns, None), BufferFlags::HEADER), Bytes::Owned(head));
+            }
+        }
+        let (pad, reframer) = (pt.pad, pt.reframer);
+        if let Some(kind) = pt.text {
+            // A cue shows to the next sample of its track, the last to the track's end.
+            let span = s.span.map(|ticks| crate::mp4::reader::ticks_to_ns(ticks, pt.timescale));
+            let end =
+                pts_ns.filter(|_| pt.duration_ns != 0).map(|at| pt.duration_ns.saturating_sub(at));
+            let dur_ns = span.or(end).filter(|d| *d != 0);
+            let data = s.payload.data();
+            pt.discont |= Self::put_cues(
+                ctx,
+                &mut out,
+                (pad, kind),
+                (pts_ns, dur_ns),
+                data,
+                (how, reframe_buf),
+            );
+            return (out.free(), false);
+        }
+        let mut payload = s.payload;
+        let as_is = match (&payload, own) {
+            (SamplePayload::Slice(_), Own::Pushed) => matches!(reframer, Reframer::Passthrough),
+            (SamplePayload::Slice(_), Own::Shared) => {
+                *passthrough && matches!(reframer, Reframer::Passthrough)
+            }
+            (SamplePayload::Copied(_), _) => false,
+            (SamplePayload::Slice(_), Own::Whole) => {
+                let SamplePayload::Slice(mem) = &mut payload else { unreachable!() };
+                let n = mem.len();
+                reframer.reframe_in_place(&mut mem.as_mut_full()[..n])
+            }
+        };
+        let copy = !as_is && matches!(payload, SamplePayload::Slice(_));
+        let stamp = (pad, (pts_ns, None), flags);
+        if !as_is && (copy || !matches!(reframer, Reframer::Passthrough)) {
+            return match reframer.reframe_into(payload.data(), reframe_buf) {
+                Ok([]) => (out.free(), false),
+                Ok(bytes) if how == Emit::Exact => {
+                    let ok = Self::emit_exact(ctx, pad, (pts_ns, None), flags, bytes, 0);
+                    pt.discont |= !ok;
+                    (true, ok)
+                }
+                Ok(bytes) => {
+                    let sent = out.send(ctx, stamp, Bytes::Lent(bytes));
+                    pt.discont |= sent == Sent::Dropped;
+                    (out.free(), sent != Sent::Dropped)
+                }
+                Err(e) => (Self::reframe_failed(ctx, dropped, idx, e, how), false),
+            };
+        }
+        let emitted = match payload {
+            SamplePayload::Slice(mem) if mem.is_empty() => false,
+            SamplePayload::Slice(mem) => {
+                out.send_slice(ctx, (pad, pts_ns, flags), mem, (fmt, how));
+                true
+            }
+            SamplePayload::Copied(owned) if owned.is_empty() => false,
+            SamplePayload::Copied(owned) if how == Emit::Exact => {
+                let ok = Self::emit_exact(ctx, pad, (pts_ns, None), flags, &owned, 0);
+                pt.discont |= !ok;
+                ok
+            }
+            SamplePayload::Copied(owned) => {
+                let sent = out.send(ctx, stamp, Bytes::Owned(owned));
+                pt.discont |= sent == Sent::Dropped;
+                sent != Sent::Dropped
+            }
+        };
+        (out.free(), emitted)
+    }
+
+    /// Whether a cue was dropped.
+    fn put_cues(
+        ctx: &mut Ctx,
+        out: &mut Outbox<'_>,
+        (pad, kind): (SrcPad, FourCc),
+        stamps: (Option<u64>, Option<u64>),
+        data: &[u8],
+        (how, vtt): (Emit, &mut Vec<u8>),
+    ) -> bool {
+        let mut cues: [core::ops::Range<usize>; codec::MAX_CUES] = Default::default();
+        let n = codec::text_cues(kind, data, &mut cues);
+        let flags = BufferFlags::KEYFRAME;
+        let mut dropped = false;
+        for cue in &cues[..n] {
+            let text = match &kind {
+                b"wvtt" => {
+                    codec::vtt_cue(&data[cue.clone()], vtt);
+                    &vtt[..]
+                }
+                _ => &data[cue.clone()],
+            };
+            dropped |= match how {
+                Emit::Exact => !Self::emit_exact(ctx, pad, stamps, flags, text, 0),
+                Emit::Bounded => {
+                    out.send(ctx, (pad, stamps, flags), Bytes::Lent(text)) == Sent::Dropped
+                }
+            };
+        }
+        dropped
+    }
+
+    fn reframe_failed(
+        ctx: &mut Ctx,
+        dropped: &mut u64,
+        track: usize,
+        cause: crate::mkv::ReframeError,
+        how: Emit,
+    ) -> bool {
+        *dropped += 1;
+        if how == Emit::Bounded {
+            let element = ctx.element();
+            let error = Error::element_failed(element, Mp4Error::SampleDropped { track, cause });
+            ctx.post(BusMessage::Warning { element, error });
+        }
+        true
+    }
+
+    fn flush_exact(&mut self, ctx: &mut Ctx) {
+        let fmt = self.out_fmt;
+        while let Some(c) = self.pending.pop_front() {
+            match c.payload {
+                CarryPayload::Owned(bytes) => {
+                    let stamps = (c.pts_ns, c.dur_ns);
+                    if !Self::emit_exact(ctx, c.pad, stamps, c.flags, &bytes, c.off) {
+                        self.mark_next(c.pad);
+                    }
+                }
+                CarryPayload::Slice(mem) => {
+                    Self::emit_slice(ctx, c.pad, c.pts_ns, c.flags, mem, fmt)
+                }
+            }
+        }
+        if self.still_done {
+            return;
+        }
+        // nothing more is read at the end, a landing cannot go back
+        let pulled = ctx.pulls(Self::IN);
+        let still_video = self.still_video(ctx);
+        while let Some((s, own)) = self.next_sample(ctx, pulled, false) {
+            let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
+            if still_video && !(is_video && s.sync) {
+                continue;
+            }
+            let sync = s.sync;
+            let (_, emitted) = self.put_sample(ctx, s, own, Emit::Exact);
+            if still_video && is_video && sync && emitted {
+                self.still_done = true;
+                self.plan.reset().for_each(drop);
+                break;
+            }
+        }
+    }
+
+    fn plan_ranges(&mut self, ctx: &mut Ctx) {
+        let still_video = self.still_video(ctx);
+        if self.still_done || (still_video && !self.plan.items.is_empty()) {
+            return;
+        }
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let AskCaps { bytes, ranges, small: most, .. } = self.ask_caps;
+        // A source that reads in order is asked few long ranges, the samples of every track
+        // copied out of them. One that reads them at once keeps a sample that is reframed in a
+        // buffer of its own, rewritten where it lies.
+        let in_order = ctx.pulls_in_order(Self::IN);
+        let (pad_tracks, remux) = (&self.pad_tracks, self.passthrough);
+        let small = |s: &crate::mp4::reader::Sample| {
+            let as_is = pad_tracks
+                .get(s.track())
+                .is_some_and(|pt| matches!(pt.reframer, Reframer::Passthrough));
+            s.size() <= most && (in_order || as_is)
+        };
+        let gap = if in_order { GAP } else { 0 };
+        while ctx.asks_left(Self::IN) > 0
+            && self.plan.held < bytes
+            && self.plan.ranges < ranges
+            && !self.plan.full()
+        {
+            let Some(first) = next_wanted_for(reader, pad_tracks, still_video) else {
+                // a landing may go back for an earlier sample while one is planned
+                let held = reader.is_landing() && !self.plan.items.is_empty();
+                if !self.plan.asked_all && !held {
+                    reader.landed();
+                    self.plan.asked_all = true;
+                    ctx.end_asks(Self::IN);
+                }
+                return;
+            };
+            // a remux puts samples out as views of their range, a small pool needs many to one
+            let run = if in_order && !remux { self.plan.run() } else { RUN };
+            let (offset, room) = (first.1.offset(), run.min(within(bytes - self.plan.held)));
+            let next = |from: u64| {
+                if still_video {
+                    return None;
+                }
+                let next = reader.next_wanted()?;
+                Some((next, reader.clear(from, &next.1)))
+            };
+            let (len, past) = self.plan.join(first, (room, gap), small, next);
+            past.inspect(|at| reader.rewind_to(*at));
+            if len == 0 {
+                self.plan.asked(0);
+                if still_video {
+                    return;
+                }
+                continue;
+            }
+            // A range past what the plan may hold waits for the plan to empty, so the rest of
+            // the pool always holds a codec head or a reframed copy.
+            if self.plan.held > 0 && self.plan.held + charge_of(len) > bytes {
+                reader.rewind(self.plan.unplan());
+                return;
+            }
+            let buf = match ctx.try_alloc_sized(len as usize) {
+                Ok(Some(buf)) => buf,
+                Ok(None) => {
+                    reader.rewind(self.plan.unplan());
+                    let Some(more) = grow(ctx) else { return };
+                    log!(&*ctx, Level::Debug, "pool_grown", slots = more);
+                    self.ask_caps.ranges = (more - more / 4).max(1);
+                    continue;
+                }
+                // A sample past the pool's sized budget is read into a buffer of its own. It
+                // is read alone and its charge is past what the plan holds, so it is the only
+                // one planned.
+                Err(_) => match exact_for(ctx, len as usize, self.exact_max) {
+                    Some(buf) => buf,
+                    None => {
+                        self.plan.drop_range();
+                        continue;
+                    }
+                },
+            };
+            let charge = buf.memory.capacity().min(u32::MAX as usize) as u32;
+            let ask = Ask { offset, len, tag: self.plan.next_tag, buf };
+            if ctx.ask(Self::IN, ask).is_err() {
+                log!(&*ctx, Level::Debug, "ask_refused", at = offset, bytes = len);
+                reader.rewind(self.plan.unplan());
+                return;
+            }
+            self.plan.asked(charge);
+            if still_video {
+                return;
+            }
+        }
+    }
+
+    /// A sample that waits for a slot while the demuxer holds some itself, ranges read past it or
+    /// samples parked behind it, grows the pool by those, to the slots of the start beside them.
+    /// What it holds never takes the slots the samples put out need, so a consumer that holds
+    /// what it took until its other pad is fed, as a muxer does, gets them as from a pushed run.
+    /// Whether the pool grew.
+    fn make_room(&self, ctx: &mut Ctx) -> bool {
+        let stats = ctx.pool_stats();
+        let slice = |carry: &&Carry| matches!(carry.payload, CarryPayload::Slice(_));
+        let parked = self.pending.iter().filter(slice);
+        let own = self.plan.ranges.saturating_add(parked.count() as u32);
+        let want = self.ask_caps.slots.saturating_add(own);
+        let out_of_slots = stats.outstanding >= stats.max_slots;
+        let grew = out_of_slots && own > 0 && ctx.grow_slot_cap(want);
+        if grew {
+            log!(&*ctx, Level::Debug, "pool_room", slots = want, held = own);
+        }
+        grew
+    }
+
+    fn pull(&mut self, ctx: &mut Ctx, inputs: &mut Inputs<'_>) -> Result<Flow, Error> {
+        while let Some((tag, buf)) = ctx.next_served(Self::IN, inputs) {
+            if let (Err(short), false) = (self.plan.served(tag, buf.memory), self.plan.warned) {
+                self.plan.warned = true;
+                let element = ctx.element();
+                ctx.post(BusMessage::Warning {
+                    element,
+                    error: Error::element_failed(element, short),
+                });
+            }
+        }
+        // A full plan of samples that read nothing waits on no range, so it drains here
+        loop {
+            if !self.drain(ctx) {
+                // a pass an exact buffer ended puts out no more
+                if !self.exact_out && self.make_room(ctx) {
+                    continue;
+                }
+                ctx.hold_end();
+                return Ok(Flow::Ok);
+            }
+            if self.still_done {
+                return Ok(Flow::Ok);
+            }
+            self.plan_ranges(ctx);
+            if !self.plan.front_ready() {
+                return Ok(Flow::Ok);
+            }
+        }
+    }
+
+    fn unplan_all(&mut self) {
+        let unread = self.plan.reset();
+        match self.reader.as_mut() {
+            Some(reader) => reader.rewind(unread),
+            None => unread.for_each(drop),
+        }
+    }
+
+    // Cold path, once per pad.
+    #[allow(clippy::disallowed_methods)]
+    /// `sure` for a family the pad turns to or from, its announcement keeps the fields the
+    /// pipeline names and loses the others.
+    fn announce(ctx: &mut Ctx, pad: SrcPad, family: &'static str, announce: Announce, sure: bool) {
+        match announce {
+            Announce::Video { width, height, duration_ns, colour, rotation }
+                if width != 0 && height != 0 =>
+            {
+                let mut fields = vec![
+                    ("width", ValueDesc::Int(width as i64)),
+                    ("height", ValueDesc::Int(height as i64)),
+                ];
+                if duration_ns != 0 {
+                    // Passthrough only, the muxer writes `Info\Duration` from it.
+                    fields.push(("duration", ValueDesc::Int(duration_ns as i64)));
+                }
+                let mut colour_fields =
+                    [("", ValueDesc::Int(0)); profluens_video::color::FIELDS.len()];
+                let n = colour.write_fields(&mut colour_fields);
+                fields.extend_from_slice(&colour_fields[..n]);
+                // only where an element declares it, an un-interned name drops the whole
+                // announcement
+                let turn = profluens_video::color::FIELD_ROTATION;
+                if rotation != 0 && ctx.field_id(turn).is_some() {
+                    fields.push((turn, ValueDesc::Int(i64::from(rotation))));
+                }
+                if sure {
+                    nameable(ctx, &mut fields);
+                }
+                ctx.announce_format(pad, family, &fields);
+            }
+            Announce::Audio { rate, channels, duration_ns, delay_ns, sample }
+                if rate != 0 || channels != 0 =>
+            {
+                let mut fields = vec![
+                    ("rate", ValueDesc::Int(rate as i64)),
+                    ("channels", ValueDesc::Int(channels as i64)),
+                ];
+                fields.extend(sample.map(|s| (profluens_audio::FIELD_SAMPLE, ValueDesc::Id(s))));
+                if duration_ns != 0 {
+                    fields.push(("duration", ValueDesc::Int(duration_ns as i64)));
+                }
+                if delay_ns != 0 {
+                    let delay = delay_ns.min(i64::MAX as u64) as i64;
+                    fields.push((crate::mkv::codec::FIELD_DELAY, ValueDesc::Int(delay)));
+                }
+                ctx.announce_format(pad, family, &fields);
+            }
+            _ => ctx.announce_format(pad, family, &[]),
+        }
+    }
+
+    /// Restarts the walk where the source restarted. Video from the sync sample at or before T,
+    /// audio from T less its pre-roll, anything else whole.
+    // Cold path, once per start and seek.
+    #[allow(clippy::disallowed_methods)]
+    fn tell_rate(&mut self, ctx: &mut Ctx) {
+        let Some(index) = &self.rated else { return };
+        self.teller.tell(ctx, Self::IN, |at| rate::of_index(index, at));
+    }
+
+    fn restart(&mut self, ctx: &Ctx, target: Option<SeekTarget>) -> Result<(), Error> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Err(Error::element_failed(ctx.element(), Mp4Error::NotPrerolled));
+        };
+        match target {
+            None => reader.reset_stream(),
+            Some(target) => {
+                let point = ctx.presentation_point().and_then(|point| point.nanos());
+                let video_from = target.at.nanos().or(point).unwrap_or(0);
+                let r = reader.seek_stream(target.to_byte, point, video_from);
+                let (at, from) = (target.to_byte, r.to_byte);
+                log!(ctx, Level::Debug, "seek", target = target.at, at = at, from = from);
+            }
+        }
+        for pt in &mut self.pad_tracks {
+            (pt.started, pt.discont) = (false, false);
+        }
+        for (pt, t) in self.pad_tracks.iter_mut().zip(reader.tracks()) {
+            let wiring = Self::track_wiring(t, self.passthrough || pt.stored);
+            pt.codec_head = wiring.map(|(_, head, _)| head).unwrap_or_default();
+        }
+        self.pending.clear();
+        self.plan.reset().for_each(drop);
+        self.still_done = false;
+        Ok(())
+    }
+}
+
+impl Mp4Demux {
+    /// A seek index of the tables named by stream, kept for the rate teller. With `aside` a
+    /// caption track that joins is read from its sample up wherever that is stored, see
+    /// [`Mp4Reader::rejoin_up`], so it restarts at the key and the index names no caption.
+    fn indexed(
+        &mut self,
+        mut index: profluens_core::pipeline::Index,
+        aside: bool,
+    ) -> profluens_core::pipeline::Index {
+        if aside {
+            index.captions.clear();
+            index.uncued.clear();
+        }
+        let stream = |track: u32| self.pad_tracks.get(track as usize).map(|pt| pt.stream);
+        index.stream = index.stream.and_then(stream);
+        index.captions.retain_mut(|c| match stream(c.stream) {
+            Some(s) => {
+                c.stream = s;
+                true
+            }
+            None => false,
+        });
+        index.uncued.retain_mut(|track| stream(*track).map(|s| *track = s).is_some());
+        self.rated = Some(index.clone());
+        index
+    }
+
+    /// A sync sample read was no random access point, the index published last goes without it
+    /// from now on.
+    fn keys_found(&mut self, ctx: &Ctx) {
+        let (Some(reader), Some(index)) = (self.reader.as_mut(), self.rated.as_mut()) else {
+            return;
+        };
+        match reader.drop_false_keys(index) {
+            IndexDrop::Same => {}
+            IndexDrop::Patched => self.stale = true,
+            IndexDrop::Rebuild => return self.republish(ctx),
+        }
+        self.publish_stale(ctx, false);
+    }
+
+    /// Publishes `rated` where it leaves out false keys the published index names, at once
+    /// where the copy of its entries and captions is within [`PUBLISH_AT_ONCE`]. A larger one,
+    /// a pushed run's that names its captions, is published once the samples read since pay
+    /// for the copy, or `now`. Until then a seek planned on a false key found lands on the
+    /// next true key past its target, not on the one before.
+    fn publish_stale(&mut self, ctx: &Ctx, now: bool) {
+        let Some(index) = self.rated.as_ref().filter(|_| self.stale) else { return };
+        let size = (index.entries.len() + index.captions.len()) as u64;
+        let paid = self.read_since.saturating_mul(READS_PER_COPY) >= size;
+        if now || size <= PUBLISH_AT_ONCE || paid {
+            #[cfg(test)]
+            self.copied.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            ctx.publish_index(index.clone());
+            (self.stale, self.read_since) = (false, 0);
+        } else {
+            #[cfg(test)]
+            self.deferred.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Publishes the index again for the tracks selected now.
+    fn republish(&mut self, ctx: &Ctx) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let on: Vec<bool> = (0..self.pad_tracks.len()).map(|i| reader.is_on(i)).collect();
+        let aside = !self.pushed && !reader.is_fragmented();
+        let index = reader.seek_index(&|i| on.get(i).is_some_and(|on| *on), !aside);
+        let was_uncued = self.rated.as_ref().is_some_and(|rated| !rated.uncued.is_empty());
+        let index = self.indexed(index, aside);
+        if !was_uncued && !index.uncued.is_empty() {
+            log!(ctx, Level::Warn, "captions_uncued", tracks = index.uncued.len());
+        }
+        ctx.publish_index(index);
+        (self.stale, self.read_since) = (false, 0);
+    }
+
+    /// A restart drops what the track parked for a full pool, it was read ahead of the restart
+    /// and would go out ahead of the codec head and again when read. The other tracks keep
+    /// theirs, their gates resume past them.
+    fn relink(&mut self, ctx: &Ctx, pad: SrcPad, on: bool, restart: Option<SeekTarget>) {
+        let of = |pt: &PadTrack| ctx.stream_pad(pt.stream) == Some(pad);
+        let Some(idx) = self.pad_tracks.iter().position(of) else {
+            return;
+        };
+        self.unplan_all();
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        match restart.filter(|_| on) {
+            Some(target) => {
+                let old = self.pad_tracks[idx].pad;
+                self.pending.retain(|c| c.pad != pad && c.pad != old);
+                reader.rejoin(idx, target.to_byte, target.at.nanos().unwrap_or(0));
+                if ctx.pulls(Self::IN) {
+                    reader.rejoin_up(idx, target.at.nanos().unwrap_or(0));
+                }
+            }
+            None => reader.select(idx, on),
+        }
+        let is_video = self.pad_tracks[idx].video;
+        if is_video {
+            self.still_done = false;
+        }
+        let pt = &mut self.pad_tracks[idx];
+        (pt.pad, pt.linked, pt.started) = (pad, on, false);
+    }
+
+    /// Wires track `idx` for the consumers its pad has, at the pad's start. Its units leave as
+    /// stored where they name that first, as its entry frames them otherwise. Whether the
+    /// family turned.
+    fn wire(&mut self, ctx: &Ctx, idx: usize) -> bool {
+        let track = self.reader.as_ref().and_then(|reader| reader.tracks().get(idx));
+        let (Some(track), Some(pt)) = (track, self.pad_tracks.get_mut(idx)) else {
+            return false;
+        };
+        let was = pt.stored;
+        pt.stored = pt.can_store && takes_stored(ctx, pt.pad, track);
+        // a track that does not wire keeps its family and goes without a head
+        let wiring = Self::track_wiring(track, self.passthrough || pt.stored);
+        let (family, head, reframer) = wiring.unwrap_or((pt.family, empty(), pt.reframer));
+        (pt.family, pt.codec_head, pt.reframer) = (family, head, reframer);
+        pt.announce = Self::announce_of(track, family, self.passthrough);
+        was != pt.stored
+    }
+
+    /// A pad that left as stored lost its link. What it told is withdrawn, or the next consumer
+    /// were first told the stored one, which it may not take.
+    fn untell(&mut self, ctx: &mut Ctx, pad: SrcPad) {
+        let of = |pt: &PadTrack| pt.stored && ctx.stream_pad(pt.stream) == Some(pad);
+        let Some(idx) = self.pad_tracks.iter().position(of) else {
+            return;
+        };
+        ctx.withdraw_format(pad);
+        // told again at the pad's next start, whatever its consumer reads
+        self.pad_tracks[idx].stored = false;
+    }
+}
+
+impl Mp4Demux {
+    fn greet(&mut self, ctx: &mut Ctx, pad: SrcPad) {
+        let Some(idx) = self.pad_tracks.iter().position(|pt| pt.pad == pad) else {
+            return;
+        };
+        let track = self.reader.as_ref().and_then(|reader| reader.tracks().get(idx));
+        let pt = &mut self.pad_tracks[idx];
+        if track.is_some_and(|t| (pt.can_store && takes_stored(ctx, pad, t)) != pt.stored) {
+            // the one that joined reads the other framing, the pad starts again for all of them
+            pt.started = false;
+            return;
+        }
+        let stored = self.passthrough || pt.stored;
+        if let Some((_, head, _)) = track.and_then(|t| Self::track_wiring(t, stored).ok()) {
+            Self::emit_exact(ctx, pad, (None, None), BufferFlags::HEADER, &head, 0);
+        }
+    }
+}
+
+impl Element for Mp4Demux {
+    fn desc(&self) -> &'static ElementDesc {
+        &DEMUX_DESC
+    }
+
+    fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        let mut reader = match self.reader.take() {
+            Some(reader) => reader,
+            None => {
+                let r = Mp4Reader::bounded(&self.head, &[], self.limits)
+                    .map_err(|e| Error::element_failed(ctx.element(), e))?;
+                // the tables hold all the run needs, a big moov stays only once
+                drop(std::mem::take(&mut self.head));
+                r
+            }
+        };
+        for (i, track) in reader.tracks().iter().enumerate() {
+            let (family, codec_head, reframer) = Self::track_wiring(track, self.passthrough)
+                .map_err(|e| Error::element_failed(ctx.element(), e))?;
+            let announce = Self::announce_of(track, family, self.passthrough);
+            log_track(ctx, track, family, announce);
+            // remux mode stores every NAL track already, a track without a valid record falls back
+            // to Annex B
+            let can_store = Self::can_store_track(track, self.passthrough);
+            let name = format!("src_track{}", track.track_id);
+            let stream = ctx.add_stream(Stream {
+                kind: match track.kind() {
+                    crate::mp4::reader::TrackKind::Video => StreamKind::Video,
+                    crate::mp4::reader::TrackKind::Audio => StreamKind::Audio,
+                    _ if family.starts_with("subtitle/") => StreamKind::Text,
+                    _ => StreamKind::Other,
+                },
+                codec: track.family(),
+                language: match track.language_tag.is_empty() {
+                    true => std::str::from_utf8(&track.language).unwrap_or("und").into(),
+                    false => track.language_tag.as_str().into(),
+                },
+                title: track.title.as_str().into(),
+                // ffmpeg marks the default track of each kind enabled and clears the
+                // others, so `track_enabled` is the default flag here.
+                default: track.enabled,
+                forced: track.forced,
+                disposition: track.disposition,
+                channels: track.entry.channels.min(u32::from(u16::MAX)) as u16,
+                duration: if track.duration_ns == 0 {
+                    Timestamp::NONE
+                } else {
+                    Timestamp(track.duration_ns)
+                },
+                sparse: !matches!(
+                    track.kind(),
+                    crate::mp4::reader::TrackKind::Video | crate::mp4::reader::TrackKind::Audio
+                ),
+                name: name.into(),
+                offers: &DEMUX_SRC_OFFERS,
+            });
+            self.pad_tracks.push(PadTrack {
+                stream,
+                pad: SrcPad(u32::MAX),
+                timescale: track.timescale,
+                family,
+                codec_head,
+                reframer,
+                announce,
+                started: false,
+                delay_ticks: track.delay_ticks(),
+                text: text_of(track),
+                duration_ns: track.duration_ns,
+                can_store,
+                stored: false,
+                discont: false,
+                video: track.kind() == crate::mp4::reader::TrackKind::Video,
+                nal_rap: matches!(track.family(), "h264/annexb" | "h265/annexb"),
+                linked: false,
+            });
+            if let Some(refused) = track.edit_refused {
+                let element = ctx.element();
+                let error = Error::element_failed(
+                    element,
+                    Mp4Error::EditList { track: track.track_id, refused },
+                );
+                ctx.post(BusMessage::Warning { element, error });
+            }
+            let _ = i;
+        }
+        let tables = reader.tables();
+        if tables.skipped_tracks() > 0 {
+            // Traks are left unread only once MAX_TRACKS of them are skipped, so it rides here.
+            let (count, unread) = (tables.skipped_tracks(), tables.traks_unread());
+            log!(&*ctx, Level::Warn, "tracks_skipped", count = count, unread = unread);
+        }
+        // No pad is linked at the open, the start publishes again for the caption tracks that are
+        let aside = !reader.is_fragmented();
+        let index = self.indexed(reader.seek_index(&|_| false, !aside), aside);
+        log!(
+            &*ctx,
+            Level::Info,
+            "opened",
+            tracks = self.pad_tracks.len(),
+            samples = tables.sample_count(),
+            fragmented = reader.is_fragmented(),
+            duration = index.duration,
+        );
+        match index.entries.len() {
+            0 => log!(&*ctx, Level::Warn, "index_empty", complete = index.complete),
+            n => log!(&*ctx, Level::Info, "index", entries = n, complete = index.complete),
+        }
+        if !index.uncued.is_empty() {
+            log!(&*ctx, Level::Warn, "captions_uncued", tracks = index.uncued.len());
+        }
+        ctx.publish_index(index);
+        self.reader = Some(reader);
+        Ok(())
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        self.out_fmt = ctx.out_format();
+        self.dropped = 0;
+        if self.reader.as_ref().is_some_and(|r| !r.is_fragmented()) {
+            ctx.want_ranges(Self::IN);
+            let stats = ctx.pool_stats();
+            let most = |n: u64| n - n / 4;
+            let bytes = most(stats.bytes_budget).clamp(1, profluens_core::memory::IO_DEPTH_BYTES);
+            let beside = within(stats.bytes_budget.saturating_sub(bytes));
+            let small = if self.passthrough { SMALL } else { SMALL.min(beside) };
+            let (ranges, slots) = (most(stats.max_slots).max(1) as u32, stats.max_slots as u32);
+            self.ask_caps = AskCaps { bytes, ranges, small, slots };
+        }
+        for (i, pt) in self.pad_tracks.iter_mut().enumerate() {
+            let pad = ctx.stream_pad(pt.stream);
+            pt.pad = pad.unwrap_or(SrcPad(u32::MAX));
+            pt.linked = pad.is_some_and(|pad| ctx.pad_linked(pad));
+            if let Some(reader) = self.reader.as_mut() {
+                reader.select(i, pt.linked);
+            }
+        }
+        self.still_done = false;
+        self.republish(ctx);
+        self.restart(ctx, None)
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if let Some(from) = ctx.pull_reset(Self::IN) {
+            let start = from.to_byte == 0 && from.at == Timestamp::ZERO;
+            self.hold = match self.hold {
+                Hold::Armed if start => Hold::Holding,
+                _ => Hold::Off,
+            };
+            self.unplan_all();
+            if !ctx.pulls(Self::IN) {
+                self.restart(ctx, ctx.seek_target())?;
+            }
+        }
+        if !ctx.pulls(Self::IN) && self.hold == Hold::Armed {
+            self.hold = Hold::Holding;
+        }
+        if self.hold == Hold::Holding {
+            return Ok(Flow::Ok);
+        }
+        // ranges are read in any order, a pushed file in the order stored
+        if let Some(reader) = self.reader.as_mut() {
+            reader.pace(ctx.pulls(Self::IN));
+        }
+        if ctx.pulls(Self::IN) {
+            let flow = self.pull(ctx, &mut inputs);
+            self.check(ctx)?;
+            self.keys_found(ctx);
+            if self.still_done {
+                self.publish_stale(ctx, true);
+            }
+            self.tell_rate(ctx);
+            return flow;
+        }
+        if !self.pushed {
+            self.pushed = true;
+            if self.reader.as_ref().is_some_and(|r| !r.is_fragmented()) {
+                self.republish(ctx);
+            }
+        }
+        // Backpressure. Consume input only while emission keeps up.
+        let drained = self.drain(ctx);
+        self.check(ctx)?;
+        if !drained {
+            ctx.hold_end();
+            return Ok(Flow::Ok);
+        }
+        if self.still_done {
+            return Ok(Flow::Ok);
+        }
+        while let Some(buf) = inputs.pop() {
+            // Retaining the chunk keeps its pool slot outstanding, the demuxer's backpressure.
+            if let Some(reader) = self.reader.as_mut() {
+                if buf.flags.contains(BufferFlags::SEGMENT) {
+                    let reset = buf.flags.contains(BufferFlags::DISCONT);
+                    log!(&*ctx, Level::Debug, "segment", reset = reset, pts = buf.pts);
+                    reader.mark(reset, buf.pts.nanos(), buf.dts.nanos());
+                }
+                reader.push(buf.memory);
+            }
+            let drained = self.drain(ctx);
+            self.check(ctx)?;
+            if !drained {
+                ctx.hold_end();
+                break;
+            }
+            if self.still_done {
+                break;
+            }
+        }
+        self.keys_found(ctx);
+        if self.still_done {
+            self.publish_stale(ctx, true);
+        }
+        self.tell_rate(ctx);
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        match event {
+            Event::Eos => {
+                self.flush_exact(ctx);
+                self.publish_stale(ctx, true);
+                match self.dropped {
+                    0 => log!(&*ctx, Level::Info, "eos", tracks = self.pad_tracks.len()),
+                    n => {
+                        log!(&*ctx, Level::Warn, "eos", tracks = self.pad_tracks.len(), dropped = n)
+                    }
+                }
+            }
+            Event::FlushStart => {
+                log!(&*ctx, Level::Debug, "flush", seek = ctx.seek_target().is_some());
+                self.hold = Hold::Off;
+                self.publish_stale(ctx, true);
+                self.teller.restart();
+                self.restart(ctx, ctx.seek_target())?;
+            }
+            Event::SrcLinked { pad, on, restart } => {
+                if !*on {
+                    self.untell(ctx, *pad);
+                }
+                self.relink(ctx, *pad, *on, *restart);
+                self.republish(ctx);
+            }
+            Event::SrcJoined { pad } => self.greet(ctx, *pad),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self, ctx: &mut Ctx) {
+        self.flush_exact(ctx);
+        if let Some(reader) = self.reader.as_mut() {
+            reader.reset_stream();
+        }
+        self.pending.clear();
+        self.plan.reset().for_each(drop);
+        self.still_done = false;
+        self.hold = Hold::Off;
+    }
+}
+
+fn next_wanted_for(
+    reader: &mut Mp4Reader,
+    pad_tracks: &[PadTrack],
+    still_video: bool,
+) -> Option<(crate::mp4::reader::SampleId, crate::mp4::reader::Sample)> {
+    loop {
+        let candidate = reader.next_wanted()?;
+        if !still_video {
+            return Some(candidate);
+        }
+        let sample = &candidate.1;
+        let Some(pt) = pad_tracks.get(sample.track()) else {
+            continue;
+        };
+        if pt.video && sample.size() > 0 && (sample.sync() || pt.nal_rap) {
+            return Some(candidate);
+        }
+    }
+}
+
+fn log_track(ctx: &Ctx, track: &crate::mp4::reader::Track, family: &'static str, ann: Announce) {
+    let (id, fourcc) = (track.track_id, track.entry.kind);
+    if family == FAMILY_BYTES {
+        log!(ctx, Level::Warn, "track_unknown", track = id, fourcc = fourcc);
+        return;
+    }
+    match ann {
+        Announce::Video { width, height, .. } => {
+            log!(
+                ctx,
+                Level::Info,
+                "track",
+                track = id,
+                fourcc = fourcc,
+                width = width,
+                height = height
+            )
+        }
+        Announce::Audio { rate, channels, .. } => {
+            log!(
+                ctx,
+                Level::Info,
+                "track",
+                track = id,
+                fourcc = fourcc,
+                rate = rate,
+                channels = channels
+            )
+        }
+        Announce::Bare => {
+            log!(ctx, Level::Info, "track", track = id, family = family, fourcc = fourcc)
+        }
+    }
+}
+
+// Cold path, only on pool exhaustion.
+#[allow(clippy::disallowed_methods)]
+fn own_remainder(bytes: &[u8], off: usize) -> Vec<u8> {
+    bytes[off..].to_vec()
+}
+
+/// The payload of a sample of no bytes. `Vec::new` allocates nothing.
+#[allow(clippy::disallowed_methods)]
+fn empty() -> Vec<u8> {
+    Vec::new()
+}

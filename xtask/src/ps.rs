@@ -1,4 +1,5 @@
-//! `fixtures-ps <out>`, the program stream fixtures of profluens-ps and their ffprobe oracles.
+//! `fixtures-ps <out>`, the program stream fixtures of `profluens_containers::ps` and their ffprobe
+//! oracles.
 
 use std::fs::File;
 use std::path::Path;

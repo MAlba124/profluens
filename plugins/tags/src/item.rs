@@ -23,8 +23,8 @@ pub const MAX_PICTURES: usize = 8;
 pub const MAX_PICTURE: usize = 16 << 20;
 /// A stated MIME type is cut to this.
 pub const MAX_MIME: usize = 64;
-/// A Matroska Tags element past this is left out, the cap to read [`profluens_mkv::walk::Meta`]
-/// with.
+/// A Matroska Tags element past this is left out, the cap to read
+/// [`profluens_containers::mkv::walk::Meta`] with.
 pub const MAX_MKV_TAGS: u64 = 4 << 20;
 /// ID3v2 APIC picture type of the front cover, what a folder image is taken as.
 pub const FRONT_COVER: u8 = 3;
@@ -36,7 +36,7 @@ const FIRST: [&str; 8] =
     ["TITLE", "ARTIST", "ALBUM", "ALBUMARTIST", "TRACKNUMBER", "DISCNUMBER", "DATE", "GENRE"];
 
 /// The track statistics mkvmerge writes per track (its `_STATISTICS_TAGS` list), numbers no tv
-/// shows, profluens-mkv passes a track's tags on as the file's.
+/// shows, `profluens_containers::mkv` passes a track's tags on as the file's.
 const STATISTICS: [&str; 4] = ["BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -290,8 +290,8 @@ fn picture_block_into(c: &mut Collect, block: &[u8]) {
     }
 }
 
-/// The tags of FLAC VORBIS_COMMENT and PICTURE block bodies, as profluens-bare's RawTags spans
-/// them. A comment that is no UTF-8 is kept, each invalid run as U+FFFD.
+/// The tags of FLAC VORBIS_COMMENT and PICTURE block bodies, as `profluens_containers::bare`'s
+/// RawTags spans them. A comment that is no UTF-8 is kept, each invalid run as U+FFFD.
 pub fn flac<'b>(
     comments: impl IntoIterator<Item = &'b [u8]>,
     pictures: impl IntoIterator<Item = &'b [u8]>,
@@ -306,11 +306,11 @@ pub fn flac<'b>(
 /// the ID3v2 tag holds no text, their pictures dropped.
 pub fn id3(id3v2: &[u8], ape: &[u8], v1: &[u8], scratch: &Arena) -> ItemTags {
     let mut c = Collect::default();
-    profluens_mp3::id3::parse_v2(id3v2, scratch, &mut c);
+    profluens_containers::mp3::id3::parse_v2(id3v2, scratch, &mut c);
     if c.text.is_empty() {
         c.no_pictures = true;
-        profluens_mp3::id3::parse_ape(ape, &mut c);
-        profluens_mp3::id3::parse_v1(v1, scratch, &mut c);
+        profluens_containers::mp3::id3::parse_ape(ape, &mut c);
+        profluens_containers::mp3::id3::parse_v1(v1, scratch, &mut c);
     }
     c.finish()
 }
@@ -318,7 +318,7 @@ pub fn id3(id3v2: &[u8], ape: &[u8], v1: &[u8], scratch: &Arena) -> ItemTags {
 /// The `ilst` tags of a whole `moov` box, header included.
 pub fn moov(moov: &[u8], scratch: &Arena) -> ItemTags {
     let mut c = Collect::default();
-    profluens_mp4::parse_moov_tags(moov, scratch, &mut c);
+    profluens_containers::mp4::parse_moov_tags(moov, scratch, &mut c);
     c.finish()
 }
 
@@ -326,23 +326,25 @@ pub fn moov(moov: &[u8], scratch: &Arena) -> ItemTags {
 /// comment that is no UTF-8 is kept as [`flac`] keeps it, pictures read as its blocks are.
 pub fn ogg(comment: &[u8], scratch: &Arena) -> ItemTags {
     let mut c = Collect { no_pictures: true, ..Collect::default() };
-    profluens_ogg::parse_comment_body_lossy(comment, scratch, &mut c);
+    profluens_containers::ogg::parse_comment_body_lossy(comment, scratch, &mut c);
     c.no_pictures = false;
-    profluens_ogg::picture_blocks(comment, scratch).for_each(|b| picture_block_into(&mut c, b));
+    profluens_containers::ogg::picture_blocks(comment, scratch)
+        .for_each(|b| picture_block_into(&mut c, b));
     c.finish()
 }
 
-/// The tags and image attachments of a Matroska file as its [`profluens_mkv::walk::MetaAt`] read
-/// them. All or nothing, a walk that stopped on an error gives none.
-pub fn mkv(meta: profluens_mkv::walk::Meta) -> ItemTags {
+/// The tags and image attachments of a Matroska file as its
+/// [`profluens_containers::mkv::walk::MetaAt`] read them. All or nothing, a walk that stopped on an
+/// error gives none.
+pub fn mkv(meta: profluens_containers::mkv::walk::Meta) -> ItemTags {
     mkv_titled(meta, None)
 }
 
 /// [`mkv`] with the Segment's `title` as the TITLE no tag states, whether the walk failed or not.
-fn mkv_titled(meta: profluens_mkv::walk::Meta, title: Option<&str>) -> ItemTags {
+fn mkv_titled(meta: profluens_containers::mkv::walk::Meta, title: Option<&str>) -> ItemTags {
     let mut c = Collect::default();
     if meta.error.is_none() {
-        profluens_mkv::tags::parse_tags(&meta.tags, &mut MkvText(&mut c));
+        profluens_containers::mkv::tags::parse_tags(&meta.tags, &mut MkvText(&mut c));
         c.pictures = meta
             .pictures
             .into_iter()

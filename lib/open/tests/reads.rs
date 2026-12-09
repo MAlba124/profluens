@@ -3,10 +3,10 @@
 mod common;
 
 use common::*;
-use profluens_bare::BareKind;
+use profluens_containers::bare::BareKind;
+use profluens_containers::mkv::CuesAt;
+use profluens_containers::mkv::walk::MetaAt;
 use profluens_core::fetch::{Need, Window};
-use profluens_mkv::CuesAt;
-use profluens_mkv::walk::MetaAt;
 use profluens_open::probe::head::{AviHeadAt, MkvHeadAt, Mp4HeadAt};
 use profluens_open::{Caps, Want};
 
@@ -29,7 +29,7 @@ fn today(b: &[u8], kind: &str) -> Vec<Need> {
         }
         "ogg" => {
             reads(&mut Window::new(0, (64 << 10).min(b.len())), b, &mut log);
-            let at = len.saturating_sub(profluens_ogg::OGG_TAIL_LEN as u64);
+            let at = len.saturating_sub(profluens_containers::ogg::OGG_TAIL_LEN as u64);
             reads(&mut Window::new(at, (len - at) as usize), b, &mut log);
         }
         "flac" | "mp3" | "aac" => {
@@ -38,12 +38,12 @@ fn today(b: &[u8], kind: &str) -> Vec<Need> {
                 "mp3" => BareKind::Mp3,
                 _ => BareKind::Adts,
             };
-            reads(&mut profluens_bare::OpenAt::new(len, k), b, &mut log).unwrap();
+            reads(&mut profluens_containers::bare::OpenAt::new(len, k), b, &mut log).unwrap();
         }
         _ => {
             // the HLS source, the sniff prefix then the demuxer's head
             log.push(Need { at: 0, len: profluens_open::probe::PREFIX_LEN });
-            log.push(Need { at: 0, len: b.len().min(profluens_flv::HEAD) });
+            log.push(Need { at: 0, len: b.len().min(profluens_containers::flv::HEAD) });
         }
     }
     log
@@ -53,8 +53,9 @@ fn today(b: &[u8], kind: &str) -> Vec<Need> {
 #[test]
 fn no_open_reads_more_than_today() {
     let big = mkv_with(MkvParts { secs: 40, tags: true, pad: 2000, front: false }).bytes;
-    let mut moov_last = fixture("plugins/formats/mp4/tests/fixtures/moov_last.mp4")[..40].to_vec();
-    let small = fixture("plugins/formats/mp4/tests/fixtures/moov_last.mp4");
+    let mut moov_last =
+        fixture("plugins/containers/tests/fixtures/mp4/moov_last.mp4")[..40].to_vec();
+    let small = fixture("plugins/containers/tests/fixtures/mp4/moov_last.mp4");
     let mdat = 82510 + (1 << 20);
     moov_last.extend_from_slice(&(mdat as u32).to_be_bytes());
     moov_last.extend_from_slice(b"mdat");
@@ -67,7 +68,7 @@ fn no_open_reads_more_than_today() {
         (
             "mp4 faststart",
             "mp4",
-            fixture("plugins/formats/mp4/tests/fixtures/tiny_av.mp4"),
+            fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4"),
             Want::ALL,
         ),
         ("mp4 moov behind 1 MB", "mp4", moov_last, Want::ALL),
@@ -75,14 +76,14 @@ fn no_open_reads_more_than_today() {
         (
             "avi, idx1 left to the demuxer",
             "avi",
-            fixture("plugins/formats/avi/tests/fixtures/tiny.avi"),
+            fixture("plugins/containers/tests/fixtures/avi/tiny.avi"),
             Want { meta: true, ..Want::TRACKS },
         ),
         ("ogg 700 KB", "ogg", opus_file(7, 6_000, 0, 0), Want::ALL),
-        ("flac", "flac", fixture("plugins/formats/bare/tests/fixtures/tone.flac"), Want::ALL),
-        ("mp3", "mp3", fixture("plugins/formats/bare/tests/fixtures/tone.mp3"), Want::ALL),
-        ("adts", "aac", fixture("plugins/formats/bare/tests/fixtures/tone.aac"), Want::ALL),
-        ("flv", "flv", fixture("plugins/formats/flv/tests/fixtures/h264_aac.flv"), Want::ALL),
+        ("flac", "flac", fixture("plugins/containers/tests/fixtures/bare/tone.flac"), Want::ALL),
+        ("mp3", "mp3", fixture("plugins/containers/tests/fixtures/bare/tone.mp3"), Want::ALL),
+        ("adts", "aac", fixture("plugins/containers/tests/fixtures/bare/tone.aac"), Want::ALL),
+        ("flv", "flv", fixture("plugins/containers/tests/fixtures/flv/h264_aac.flv"), Want::ALL),
     ];
     for (name, kind, b, want) in cases {
         let (o, log) = open_with(&b, want, Caps::default());

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 mod support;
 
+use profluens_containers::ogg::{OggDemux, OggMux};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -21,7 +22,6 @@ use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::FileSrc;
 use profluens_libflac::SampleFormat;
 use profluens_libflac::{FlacDec, FlacDecoder, FlacEncoder, FlacError, OggFlacDec, OggFlacDeframe};
-use profluens_ogg::{OggDemux, OggMux};
 use profluens_registry::decoder_for;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../fixtures/out/ogg_flac.oga");

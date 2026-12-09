@@ -16,7 +16,7 @@ fn frame_ns(bytes: &[u8]) -> u64 {
 #[test]
 fn an_mp4_frame_lasts_the_delta_most_samples_take() {
     assert_eq!(frame_ns(&own("rate_120.mp4")), 8_333_333);
-    let b = fixture("plugins/formats/mp4/tests/fixtures/tiny_av.mp4");
+    let b = fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
     assert_eq!(frame_ns(&b), 66_666_666, "15 fps");
 }
 
@@ -24,7 +24,7 @@ fn an_mp4_frame_lasts_the_delta_most_samples_take() {
 /// in the head, their stamps whole ms.
 #[test]
 fn an_flv_frame_lasts_its_stated_rate_else_its_tags_step() {
-    let mut b = fixture("plugins/formats/flv/tests/fixtures/h264_aac.flv");
+    let mut b = fixture("plugins/containers/tests/fixtures/flv/h264_aac.flv");
     assert_eq!(frame_ns(&b), 66_666_667, "framerate 15");
     patch_last(&mut b, b"framerate", b"framerXte");
     let f = frame_ns(&b);

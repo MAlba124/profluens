@@ -16,11 +16,11 @@ pub enum Index {
     None,
     /// The head parsed, its tracks and where the rest lies, with every track's CuePoints, empty
     /// when not read or absent. The demuxer of each run parses none of it again.
-    Mkv(Arc<profluens_mkv::Parsed>),
-    Avi(Arc<profluens_avi::AviIndex>),
-    Bare(Arc<profluens_bare::BareHead>),
+    Mkv(Arc<profluens_containers::mkv::Parsed>),
+    Avi(Arc<profluens_containers::avi::AviIndex>),
+    Bare(Arc<profluens_containers::bare::BareHead>),
     /// The MP4 tracks and sample tables, the demuxer of each run reads these.
-    Mp4(Arc<profluens_mp4::Tables>),
+    Mp4(Arc<profluens_containers::mp4::Tables>),
 }
 
 impl fmt::Debug for Index {
@@ -45,10 +45,10 @@ impl fmt::Debug for Index {
 pub enum Meta {
     #[default]
     None,
-    Mkv(profluens_mkv::walk::Meta),
+    Mkv(profluens_containers::mkv::walk::Meta),
     /// A FLAC file's blocks, an MPEG audio or ADTS file's ID3 and APE tags or a WAV file's INFO.
     Bare {
-        raw: profluens_bare::RawTags,
+        raw: profluens_containers::bare::RawTags,
         flac: bool,
         /// A WAV file's `LIST INFO` chunk behind its form, from before or behind the data, in
         /// [`crate::Opened::arena`].

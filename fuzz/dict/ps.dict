@@ -1,4 +1,4 @@
-# Start codes and header forms of plugins/formats/ps/src, H.222.0 2.5, ISO/IEC 11172-1 and
+# Start codes and header forms of plugins/containers/src/ps, H.222.0 2.5, ISO/IEC 11172-1 and
 # the DVD-Video private stream 1 sub-streams.
 pack="\x00\x00\x01\xba"
 pack2="\x00\x00\x01\xba\x44\x00\x04\x00\x04\x01\x01\x89\xc3\xf8"

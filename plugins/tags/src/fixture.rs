@@ -814,19 +814,19 @@ fn ogg_packet(
     flags: u8,
     granule: u64,
 ) {
-    use profluens_ogg::page::{GRANULE_NONE, write_page};
+    use profluens_containers::ogg::page::{GRANULE_NONE, write_page};
     let table = lacing(packet.len());
     let pages = table.len().div_ceil(255);
     let mut at = 0usize;
     for (i, chunk) in table.chunks(255).enumerate() {
         let bytes: usize = chunk.iter().map(|&b| b as usize).sum();
         let mut header = if i == 0 {
-            flags & profluens_ogg::page::flags::BOS
+            flags & profluens_containers::ogg::page::flags::BOS
         } else {
-            profluens_ogg::page::flags::CONTINUED
+            profluens_containers::ogg::page::flags::CONTINUED
         };
         if i + 1 == pages {
-            header |= flags & profluens_ogg::page::flags::EOS;
+            header |= flags & profluens_containers::ogg::page::flags::EOS;
         }
         let g = if i + 1 == pages { granule } else { GRANULE_NONE };
         write_page(out, header, g, serial, *seq, chunk, &packet[at..at + bytes]);
@@ -878,14 +878,21 @@ pub fn ogg_opus(
 
     let mut f = Vec::new();
     let mut seq = 0u32;
-    ogg_packet(&mut f, 0x5C0F_FEE5, &mut seq, &head, profluens_ogg::page::flags::BOS, 0);
+    ogg_packet(
+        &mut f,
+        0x5C0F_FEE5,
+        &mut seq,
+        &head,
+        profluens_containers::ogg::page::flags::BOS,
+        0,
+    );
     ogg_packet(&mut f, 0x5C0F_FEE5, &mut seq, &tags, 0, 0);
     ogg_packet(
         &mut f,
         0x5C0F_FEE5,
         &mut seq,
         &[0xFCu8; 160],
-        profluens_ogg::page::flags::EOS,
+        profluens_containers::ogg::page::flags::EOS,
         last_granule,
     );
     f
@@ -912,7 +919,7 @@ pub fn ogg_vorbis(channels: u8, rate: u32, comments: &[&str], last_granule: u64)
     let mut f = Vec::new();
     let mut seq = 0u32;
     let serial = 0x0A11_CE00;
-    ogg_packet(&mut f, serial, &mut seq, &ident, profluens_ogg::page::flags::BOS, 0);
+    ogg_packet(&mut f, serial, &mut seq, &ident, profluens_containers::ogg::page::flags::BOS, 0);
     ogg_packet(&mut f, serial, &mut seq, &comment, 0, 0);
     ogg_packet(&mut f, serial, &mut seq, &setup, 0, 0);
     ogg_packet(
@@ -920,7 +927,7 @@ pub fn ogg_vorbis(channels: u8, rate: u32, comments: &[&str], last_granule: u64)
         serial,
         &mut seq,
         &[0x55u8; 96],
-        profluens_ogg::page::flags::EOS,
+        profluens_containers::ogg::page::flags::EOS,
         last_granule,
     );
     f
@@ -961,14 +968,14 @@ pub fn ogg_speex(
     let mut f = Vec::new();
     let mut seq = 0u32;
     let serial = 0x5BEE_0001;
-    ogg_packet(&mut f, serial, &mut seq, &head, profluens_ogg::page::flags::BOS, 0);
+    ogg_packet(&mut f, serial, &mut seq, &head, profluens_containers::ogg::page::flags::BOS, 0);
     ogg_packet(&mut f, serial, &mut seq, &comment, 0, 0);
     ogg_packet(
         &mut f,
         serial,
         &mut seq,
         &[0x3Cu8; 128],
-        profluens_ogg::page::flags::EOS,
+        profluens_containers::ogg::page::flags::EOS,
         last_granule,
     );
     f
@@ -993,7 +1000,7 @@ pub fn ogg_flac(
     let mut f = Vec::new();
     let mut seq = 0u32;
     let serial = 0xF1AC_0001;
-    ogg_packet(&mut f, serial, &mut seq, &first, profluens_ogg::page::flags::BOS, 0);
+    ogg_packet(&mut f, serial, &mut seq, &first, profluens_containers::ogg::page::flags::BOS, 0);
     ogg_packet(&mut f, serial, &mut seq, &comment, 0, 0);
     if let Some((mime, data)) = picture {
         let block = flac_block(true, 6, &picture_block(mime, data));
@@ -1004,7 +1011,7 @@ pub fn ogg_flac(
         serial,
         &mut seq,
         &[0xFFu8, 0xF8, 0x69, 0x18],
-        profluens_ogg::page::flags::EOS,
+        profluens_containers::ogg::page::flags::EOS,
         total_samples,
     );
     f
@@ -1015,41 +1022,41 @@ pub fn ogg_flac(
 pub fn mkv_master(element_id: &[u8], children: &[Vec<u8>]) -> Vec<u8> {
     let body: Vec<u8> = children.concat();
     let mut out = Vec::new();
-    profluens_mkv::ebml::write_id(&mut out, element_id);
-    profluens_mkv::ebml::write_size(&mut out, body.len() as u64);
+    profluens_containers::mkv::ebml::write_id(&mut out, element_id);
+    profluens_containers::mkv::ebml::write_size(&mut out, body.len() as u64);
     out.extend_from_slice(&body);
     out
 }
 
 fn mkv_uint(element_id: &[u8], v: u64) -> Vec<u8> {
     let mut out = Vec::new();
-    profluens_mkv::ebml::write_uint(&mut out, element_id, v);
+    profluens_containers::mkv::ebml::write_uint(&mut out, element_id, v);
     out
 }
 
 fn mkv_utf8(element_id: &[u8], v: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    profluens_mkv::ebml::write_string(&mut out, element_id, v);
+    profluens_containers::mkv::ebml::write_string(&mut out, element_id, v);
     out
 }
 
 fn mkv_binary(element_id: &[u8], v: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    profluens_mkv::ebml::write_binary(&mut out, element_id, v);
+    profluens_containers::mkv::ebml::write_binary(&mut out, element_id, v);
     out
 }
 
 pub fn mkv_info(scale: u64, duration_ticks: f64) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     let mut dur = Vec::new();
-    profluens_mkv::ebml::write_f64(&mut dur, id::DURATION, duration_ticks);
+    profluens_containers::mkv::ebml::write_f64(&mut dur, id::DURATION, duration_ticks);
     mkv_master(id::INFO, &[mkv_uint(id::TIMESTAMP_SCALE, scale), dur])
 }
 
 pub fn mkv_tracks(rate: f64, channels: u64) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     let mut freq = Vec::new();
-    profluens_mkv::ebml::write_f64(&mut freq, id::SAMPLING_FREQUENCY, rate);
+    profluens_containers::mkv::ebml::write_f64(&mut freq, id::SAMPLING_FREQUENCY, rate);
     let audio = mkv_master(id::AUDIO, &[freq, mkv_uint(id::CHANNELS, channels)]);
     let entry = mkv_master(
         id::TRACK_ENTRY,
@@ -1064,7 +1071,7 @@ pub fn mkv_tracks(rate: f64, channels: u64) -> Vec<u8> {
 }
 
 pub fn mkv_tags(entries: &[(&str, &str)]) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     let simples: Vec<Vec<u8>> = entries
         .iter()
         .map(|(name, value)| {
@@ -1080,7 +1087,7 @@ pub fn mkv_tags(entries: &[(&str, &str)]) -> Vec<u8> {
 }
 
 pub fn mkv_attachments(mime: &str, data: &[u8]) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     let ext = mime.rsplit('/').next().unwrap_or("jpeg");
     let file = mkv_master(
         id::ATTACHED_FILE,
@@ -1095,7 +1102,7 @@ pub fn mkv_attachments(mime: &str, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn mkv_seek_head(entries: &[(&[u8], u64)]) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     let seeks: Vec<Vec<u8>> = entries
         .iter()
         .map(|(target, pos)| {
@@ -1109,7 +1116,7 @@ pub fn mkv_seek_head(entries: &[(&[u8], u64)]) -> Vec<u8> {
 }
 
 pub fn mkv_cluster(n: usize) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     mkv_master(
         id::CLUSTER,
         &[mkv_uint(id::TIMESTAMP, 0), mkv_binary(id::SIMPLE_BLOCK, &vec![0u8; n])],
@@ -1117,7 +1124,7 @@ pub fn mkv_cluster(n: usize) -> Vec<u8> {
 }
 
 pub fn mkv_ebml_header(doc_type: &str) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     mkv_master(
         id::EBML,
         &[
@@ -1134,8 +1141,11 @@ pub fn mkv_segment(doc_type: &str, level1: &[Vec<u8>]) -> (Vec<u8>, u64) {
     let header = mkv_ebml_header(doc_type);
     let body: Vec<u8> = level1.concat();
     let mut seg = Vec::new();
-    profluens_mkv::ebml::write_id(&mut seg, profluens_mkv::ebml::id::SEGMENT);
-    profluens_mkv::ebml::write_size(&mut seg, body.len() as u64);
+    profluens_containers::mkv::ebml::write_id(
+        &mut seg,
+        profluens_containers::mkv::ebml::id::SEGMENT,
+    );
+    profluens_containers::mkv::ebml::write_size(&mut seg, body.len() as u64);
     let data_start = (header.len() + seg.len()) as u64;
     let mut out = header;
     out.extend_from_slice(&seg);
@@ -1150,7 +1160,7 @@ pub fn mkv(
     tag_entries: &[(&str, &str)],
     picture: Option<(&str, &[u8])>,
 ) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     let info = mkv_info(1_000_000, duration_ticks);
     let tracks = mkv_tracks(rate, channels);
     let tags = (!tag_entries.is_empty()).then(|| mkv_tags(tag_entries));
@@ -1195,7 +1205,7 @@ pub fn mkv_trailing(
     picture: Option<(&str, &[u8])>,
     filler: usize,
 ) -> Vec<u8> {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     let info = mkv_info(1_000_000, duration_ticks);
     let tracks = mkv_tracks(rate, channels);
     let tags = mkv_tags(tag_entries);

@@ -3,8 +3,8 @@
 // Head copied once per input.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::element::Element;
-use profluens_mp4::{Mp4Demux, Mp4Reader};
 
 use crate::rig::{Bounds, Made, Target};
 
@@ -73,8 +73,8 @@ pub fn head(file: &[u8]) -> Option<Vec<u8>> {
 fn mfra(file: &[u8]) -> &[u8] {
     let len = file.len() as u64;
     let tail = &file[file.len().saturating_sub(16)..];
-    let size =
-        profluens_mp4::frag::mfra_size(tail).filter(|size| (16..=MAX_MFRA.min(len)).contains(size));
+    let size = profluens_containers::mp4::frag::mfra_size(tail)
+        .filter(|size| (16..=MAX_MFRA.min(len)).contains(size));
     size.map_or(&[], |size| &file[(len - size) as usize..])
 }
 

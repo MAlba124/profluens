@@ -9,6 +9,7 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
+use profluens_containers::ogg::OggDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
@@ -27,7 +28,6 @@ use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
 use profluens_elements::flow::Queue;
 use profluens_libav::{LibavAudioDec, LibavTheoraDec};
-use profluens_ogg::OggDemux;
 
 const SLOT: usize = 1024 * 1024;
 

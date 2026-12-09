@@ -41,7 +41,7 @@ fn fixture() -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
     let ogg = support::make("tiny.ogv", &args)?;
     let yuv =
         support::oracle("tiny.ogv", "tiny.ogv.yuv", &["-f", "rawvideo", "-pix_fmt", "yuv420p"])?;
-    let packets = profluens_ogg::demux_all(&ogg).into_iter().map(|p| p.data).collect();
+    let packets = profluens_containers::ogg::demux_all(&ogg).into_iter().map(|p| p.data).collect();
     Some((packets, yuv))
 }
 
@@ -171,7 +171,7 @@ fn gop_fixture() -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
     let ogg = support::make("gop.ogv", &args)?;
     let yuv =
         support::oracle("gop.ogv", "gop.ogv.yuv", &["-f", "rawvideo", "-pix_fmt", "yuv420p"])?;
-    let packets = profluens_ogg::demux_all(&ogg).into_iter().map(|p| p.data).collect();
+    let packets = profluens_containers::ogg::demux_all(&ogg).into_iter().map(|p| p.data).collect();
     Some((packets, yuv))
 }
 

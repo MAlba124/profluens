@@ -28,7 +28,7 @@ fn tags(rel: &str) -> ItemTags {
 
 #[test]
 fn flac_comments_and_cover() {
-    let t = tags("plugins/formats/bare/tests/fixtures/tone.flac");
+    let t = tags("plugins/containers/tests/fixtures/bare/tone.flac");
     assert_eq!(t.get("TITLE"), Some("Tone"));
     assert_eq!(t.get("ARTIST"), Some("Box"));
     assert_eq!(t.get("ALBUM"), Some("Fixtures"));
@@ -44,7 +44,7 @@ fn flac_comments_and_cover() {
 
 #[test]
 fn mp3_id3_tag_and_its_typed_picture() {
-    let t = tags("plugins/formats/bare/tests/fixtures/tone.mp3");
+    let t = tags("plugins/containers/tests/fixtures/bare/tone.mp3");
     assert_eq!(t.get("TITLE"), Some("Tone"));
     assert_eq!(t.pictures.len(), 1);
     assert_eq!(
@@ -251,7 +251,7 @@ fn ogg_comments() {
 #[test]
 fn no_meta_wanted_is_no_tags() {
     for rel in [
-        "plugins/formats/bare/tests/fixtures/tone.flac",
+        "plugins/containers/tests/fixtures/bare/tone.flac",
         "lib/open/tests/fixtures/tagged.mkv",
         "lib/open/tests/fixtures/tone.m4a",
     ] {
@@ -314,12 +314,12 @@ fn chapters_of_every_container_are_one_form() {
 /// chapters whose titles live in chapter-targeted Tags.
 #[test]
 fn want_playback_exposes_chapters_without_tags_or_cover_art() {
-    use profluens_mkv::ebml::{id, write_binary, write_string, write_uint};
+    use profluens_containers::mkv::ebml::{id, write_binary, write_string, write_uint};
     use profluens_tags::item::{chapters, taken_with_chapters};
 
     for rel in [
         "lib/open/tests/fixtures/tone.m4a",
-        "plugins/formats/bare/tests/fixtures/tone.flac",
+        "plugins/containers/tests/fixtures/bare/tone.flac",
         "lib/open/tests/fixtures/tagged.mkv",
         "fixtures/out/chapters.mkv",
         "fixtures/out/chapters.mp4",

@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use profluens_containers::mkv::MkvDemux;
+use profluens_containers::mkv::ebml::id;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -17,8 +19,6 @@ use profluens_core::event::Event;
 use profluens_core::format::{OfferDesc, Value};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
-use profluens_mkv::MkvDemux;
-use profluens_mkv::ebml::id;
 use profluens_opus::OpusDec;
 
 const RATE: f64 = 48_000.0;
@@ -224,7 +224,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 static HEAP: Counting = Counting;
 
 fn track(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let mut reader = profluens_mkv::MatroskaReader::new();
+    let mut reader = profluens_containers::mkv::MatroskaReader::new();
     reader.push(file).expect("the fixture parses");
     let head = reader.tracks()[0].codec_private.clone();
     (head, std::iter::from_fn(|| reader.next_frame()).map(|f| f.data).collect())

@@ -17,7 +17,7 @@ profluens-codec-parsers = { path = "../../lib/codec-parsers" }
 profluens-audio = { path = "../../lib/audio" }
 # FFmpeg as one static archive and a flat shim. FFI confined to src/lav.rs.
 profluens-libav-sys = { path = "../../sys/libav-sys" }
-profluens-mp3 = { path = "../audio/mp3" }
+profluens-containers = { path = "../containers" }
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }
@@ -25,8 +25,6 @@ profluens-core = { path = "../../core", features = ["harness"] }
 profluens-memory = { path = "../../lib/memory" }
 libc = "0.2"
 profluens-elements = { path = "../../lib/elements" }
-profluens-ogg = { path = "../formats/ogg" }
-profluens-mp4 = { path = "../formats/mp4" }
 
 # TODO: add each codec as a feature to enable/disable them at build time to not bloat the compile times and binary size
 # [features]

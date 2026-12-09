@@ -64,7 +64,9 @@ pub(crate) fn walk_pass(
         (b"COMM", _) => comm(body, props),
         // Not in the Apple papers. A complete ID3v2 tag as a chunk body, as ffmpeg and iTunes
         // write.
-        (b"ID3 " | b"id3 ", Pass::Id3) => profluens_mp3::id3::parse_v2(body, arena, sink),
+        (b"ID3 " | b"id3 ", Pass::Id3) => {
+            profluens_containers::mp3::id3::parse_v2(body, arena, sink)
+        }
         (_, Pass::Text) => {
             if let Some(key) = text_key(id) {
                 // Spec says pure ASCII with no terminator. Real files carry a NUL and Latin-1 or

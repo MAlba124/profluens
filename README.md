@@ -15,7 +15,7 @@ cargo nextest run --cargo-profile fasttest
 
 ## Releases
 
-The profluens crates are released together, all at one version. A few crates use `#[doc(hidden)]` items of a sibling in a normal build, such as `profluens-mp4` with `profluens_mkv::config` and `profluens-text` with `profluens_subparse::pod`. Hidden items are outside semver, so these edges name the exact version (`version = "=0.1.0"` beside the `path`) and a release bumps them together.
+The profluens crates are released together, all at one version. A few crates use `#[doc(hidden)]` items of a sibling in a normal build, such as `profluens-tags` with `profluens_open::parts` and `profluens-text` with `profluens_subparse::pod`. Hidden items are outside semver, so these edges name the exact version (`version = "=0.1.0"` beside the `path`) and a release bumps them together.
 
 ## License
 

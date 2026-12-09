@@ -10,14 +10,7 @@ profluens-vaapi plugins/hw/vaapi
 profluens-av1 plugins/video/av1
 profluens-text plugins/text
 profluens-open lib/open
-profluens-avi plugins/formats/avi
-profluens-bare plugins/formats/bare
-profluens-flv plugins/formats/flv
-profluens-mkv plugins/formats/mkv
-profluens-mp4 plugins/formats/mp4
-profluens-ogg plugins/formats/ogg
-profluens-ps plugins/formats/ps
-profluens-tsdemux plugins/formats/tsdemux
+profluens-containers plugins/containers
 profluens-libflac plugins/audio/libflac
 profluens-opus plugins/audio/opus
 profluens-subparse plugins/subparse

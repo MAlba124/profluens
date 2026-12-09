@@ -1,4 +1,4 @@
-# EBML element ids of plugins/formats/mkv/src/ebml.rs, codec ids, vint sizes.
+# EBML element ids of plugins/containers/src/mkv/ebml.rs, codec ids, vint sizes.
 ebml="\x1A\x45\xDF\xA3"
 ebml_version="\x42\x86"
 ebml_read_version="\x42\xF7"

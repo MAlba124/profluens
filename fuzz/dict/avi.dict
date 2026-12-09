@@ -1,4 +1,4 @@
-# RIFF list and chunk four-CCs of plugins/formats/avi/src, stream handlers and wave
+# RIFF list and chunk four-CCs of plugins/containers/src/avi, stream handlers and wave
 # format tags, the AVI 1.0 and OpenDML 1.02 forms.
 riff="RIFF"
 avi="AVI "

@@ -37,7 +37,7 @@ fn fixture() -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 fn packets(ogg: &[u8]) -> Vec<Vec<u8>> {
-    profluens_ogg::demux_all(ogg).into_iter().map(|p| p.data).collect()
+    profluens_containers::ogg::demux_all(ogg).into_iter().map(|p| p.data).collect()
 }
 
 fn announced(h: &Harness, field: &str) -> Option<i64> {

@@ -153,7 +153,7 @@ fn ogg_bos(page: &[u8]) -> Format {
     if id.starts_with(b"\x7fFLAC") {
         return Format::OggFlac;
     }
-    if id.starts_with(profluens_ogg::ident::SPEEX_MAGIC) {
+    if id.starts_with(profluens_containers::ogg::ident::SPEEX_MAGIC) {
         return Format::OggSpeex;
     }
     Format::Unknown

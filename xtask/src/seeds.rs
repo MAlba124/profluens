@@ -109,15 +109,14 @@ fn copy_all(dir: &Path, suffix: &str, to: &Path) -> Result<(), Error> {
 }
 
 fn committed(root: &Path, raw: &Path) -> Result<(), Error> {
-    let formats = root.join("plugins/formats");
+    let formats = root.join("plugins/containers/tests/fixtures");
     let mkv = raw.join("mkv");
-    copy_all(&formats.join("mkv/tests/fixtures"), ".mkv", &mkv)?;
-    copy_all(&formats.join("mp4/tests/fixtures"), ".mkv", &mkv)?;
+    copy_all(&formats.join("mkv"), ".mkv", &mkv)?;
+    copy_all(&formats.join("mp4"), ".mkv", &mkv)?;
     copy_all(&root.join("plugins/audio/opus/tests/fixtures"), ".mka", &mkv)?;
-    let mp4_fixtures = formats.join("mp4/tests/fixtures");
+    let mp4_fixtures = formats.join("mp4");
     let frag = mp4_fixtures.join("frag");
-    for dir in [&mp4_fixtures, &frag] {
-        let prefix = util::file_name(dir).to_string_lossy();
+    for (prefix, dir) in [("fixtures", &mp4_fixtures), ("frag", &frag)] {
         for f in util::glob(dir, ".mp4") {
             let to = format!("{prefix}_{}", util::file_name(&f).to_string_lossy());
             util::copy(&f, &raw.join("mp4").join(to))?;
@@ -138,13 +137,13 @@ fn committed(root: &Path, raw: &Path) -> Result<(), Error> {
         }
         util::write(&raw.join(format!("mp4/frag_dash{s}.mp4")), &joined)?;
     }
-    copy_all(&formats.join("ts/tests/fixtures"), ".ts", &raw.join("ts"))?;
-    copy_all(&formats.join("tsdemux/tests/fixtures"), ".ts", &raw.join("ts"))?;
-    copy_all(&formats.join("avi/tests/fixtures"), ".avi", &raw.join("avi"))?;
-    copy_all(&formats.join("flv/tests/fixtures"), ".flv", &raw.join("flv"))?;
-    copy_all(&formats.join("ps/tests/fixtures"), ".vob", &raw.join("ps"))?;
-    copy_all(&formats.join("ps/tests/fixtures"), ".mpg", &raw.join("ps"))?;
-    copy_all(&formats.join("ogg/tests/fixtures"), "", &raw.join("ogg"))
+    copy_all(&formats.join("mpegts"), ".ts", &raw.join("ts"))?;
+    copy_all(&formats.join("tsdemux"), ".ts", &raw.join("ts"))?;
+    copy_all(&formats.join("avi"), ".avi", &raw.join("avi"))?;
+    copy_all(&formats.join("flv"), ".flv", &raw.join("flv"))?;
+    copy_all(&formats.join("ps"), ".vob", &raw.join("ps"))?;
+    copy_all(&formats.join("ps"), ".mpg", &raw.join("ps"))?;
+    copy_all(&formats.join("ogg"), "", &raw.join("ogg"))
 }
 
 const V: &str = "testsrc2=size=160x90:rate=25:duration=1";

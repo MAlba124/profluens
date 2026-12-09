@@ -1,0 +1,1231 @@
+//! The seek index `mkvdemux` publishes, from the Cues or grown from the Clusters read past.
+//! An entry restarts for its worst target, one on the keyframe.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+pub(crate) use profluens_core::pipeline::CAPTION_REACH;
+use profluens_core::pipeline::IndexEntry;
+
+use crate::mkv::codec::{family_for, is_audio_family, is_video_family, lead_of};
+use crate::mkv::cued::{IN_FLIGHT, Ref};
+use crate::mkv::cues::{Cues, TrackView};
+use crate::mkv::reader::Track;
+
+/// A caption track's cue as `(track, start, end, byte)`.
+pub(crate) type CaptionSpan = (u64, u64, u64, u64);
+
+/// The longest pre-roll an audio track may go without beside linked video, its restart then the
+/// video keyframe's own Cluster. AC3, E-AC3, AAC, DTS and FLAC are under it. MP3, Vorbis and Opus
+/// are over and go back only within `PRE_ROLL_BYTES`. Audio may then start up to a packet after
+/// the picture, the read saved is the whole group before (megabytes, a cold disk seek). An audio
+/// only run keeps every lead.
+pub(crate) const SHORT_PRE_ROLL: u64 = 25_000_000;
+
+/// The most a long pre-roll steps back of the keyframe's Cluster beside linked video, read in
+/// order ahead of the keyframe, 17 ms of a 30 MB/s disk. The step back over it was a whole group
+/// for a few KB of audio. Audio then starts without pre-roll, as in ffmpeg.
+pub const PRE_ROLL_BYTES: u64 = 512 << 10;
+
+/// The most a restart steps back of the keyframe's Cluster for a caption beside linked video.
+/// A caption up at a key was read from its block, up to [`CAPTION_REACH`] of the stream before
+/// the picture, 160 MB of a 64 Mbit/s film. Within this the step is a few reads, 8 s of an
+/// 8 Mbit/s film. A caption stored further back shows from its track's next one.
+pub(crate) const CAPTION_BYTES: u64 = 8 << 20;
+
+/// The first video track the Cues name (RFC 9559 section 22.1), else the first audio track.
+pub(crate) fn key_track(cues: &Cues, tracks: &[Track]) -> Option<u64> {
+    let cued = |t: &&Track| cues.track(t.track_number).is_some();
+    let of =
+        |is: fn(&str) -> bool| tracks.iter().filter(|t| is(family_for(&t.codec_id))).find(cued);
+    of(is_video_family).or_else(|| of(is_audio_family)).map(|t| t.track_number)
+}
+
+pub(crate) fn audio_lead(track: &Track, tick: u64) -> u64 {
+    let lead = lead_of(track);
+    lead.pre_roll.saturating_add(lead.packet).saturating_add(tick)
+}
+
+/// A track's cues as `(time, Cluster)`.
+fn points<'a>(v: TrackView<'a>) -> impl Iterator<Item = (u64, u64)> + 'a {
+    v.times().iter().copied().zip(v.clusters().iter().copied())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cue_entries(
+    cues: &Cues,
+    tracks: &[Track],
+    linked: &dyn Fn(u64) -> bool,
+    tick: u64,
+) -> Vec<IndexEntry> {
+    let (spans, left_out) = captions(cues, tracks);
+    let key = key_track(cues, tracks);
+    cue_entries_of(cues, tracks, (&spans, &left_out), key, linked, tick)
+}
+
+/// [`cue_entries`] from the [`captions`] and the [`key_track`] of `cues`, which the linked
+/// tracks leave as they are.
+// Cold path, once per linked set.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn cue_entries_of(
+    cues: &Cues,
+    tracks: &[Track],
+    (spans, left_out): (&[CaptionSpan], &[u64]),
+    key: Option<u64>,
+    linked: &dyn Fn(u64) -> bool,
+    tick: u64,
+) -> Vec<IndexEntry> {
+    let of = |track: u64| cues.track(track).into_iter().flat_map(points);
+    let mut keys: Vec<(u64, u64)> = match key {
+        Some(k) => of(k).collect(),
+        None => cues.iter().map(|c| (c.time_ns, c.byte)).collect(),
+    };
+    keys.dedup_by_key(|k| k.0);
+    let on = |t: &&Track| linked(t.track_number);
+    let video = tracks.iter().filter(on).any(|t| is_video_family(family_for(&t.codec_id)));
+    let audio: Vec<(Vec<(u64, u64)>, u64)> = tracks
+        .iter()
+        .filter(on)
+        .filter(|t| is_audio_family(family_for(&t.codec_id)))
+        .filter(|t| !video || lead_of(t).pre_roll > SHORT_PRE_ROLL)
+        .map(|t| (of(t.track_number).collect(), audio_lead(t, tick)))
+        .collect();
+    let mut captions: Vec<(u64, u64, u64)> = spans
+        .iter()
+        .filter(|c| linked(c.0))
+        .map(|&(_, start, end, byte)| (start, end, byte))
+        .collect();
+    captions.sort_unstable();
+    // A linked caption track the Cues leave out may have a caption up at any key, so every
+    // entry goes back the reach for it.
+    let uncued = left_out.iter().any(|&t| linked(t));
+    let floor =
+        |list: &[(u64, u64)], ns: u64| list[..list.partition_point(|p| p.0 <= ns)].last().copied();
+    // A caption up at a key, or starting before the next key, restarts at the key below its
+    // block. A remux writes a bitmap block by its decode time, ahead of the key of the time it
+    // shows at, so the one up at a target past the key may lie before the key's Cluster. The
+    // keys are also held ascending by byte, and the captions are swept once in key time order.
+    // Both were a scan per key, minutes on a Cues of a few hundred thousand points.
+    let mut by_byte: Vec<(u64, u64)> = keys.iter().map(|&(t, b)| (b, t)).collect();
+    by_byte.sort_unstable();
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&i| keys[i].0);
+    let mut text: Vec<Option<(u64, u64)>> = vec![None; keys.len()];
+    let mut up: BinaryHeap<Reverse<(u64, u64, u64)>> = BinaryHeap::new();
+    let mut next = 0;
+    for (n, &i) in order.iter().enumerate() {
+        let time = keys[i].0;
+        let until = order.get(n + 1).map_or(u64::MAX, |&k| keys[k].0);
+        while let Some(&(start, end, byte)) = captions.get(next).filter(|c| c.0 < until) {
+            up.push(Reverse((byte, start, end)));
+            next += 1;
+        }
+        let reach = time.saturating_sub(CAPTION_REACH);
+        let byte = keys[i].1;
+        let below = |block: u64| {
+            let n = by_byte.partition_point(|k| k.0 <= block);
+            by_byte[..n].last().map(|&(b, t)| (t, b))
+        };
+        // Beside video a block whose key lies over the cap below this one is not gone back
+        // for. Later keys lie further on, Cues out of byte order lose the step.
+        let far = |block: u64| {
+            video && below(block).is_some_and(|at| byte.saturating_sub(at.1) > CAPTION_BYTES)
+        };
+        // Gone, out of reach or too far stays so, the keys only move forward.
+        while let Some(Reverse((block, start, end))) = up.peek()
+            && (*start < reach || *end <= time || far(*block))
+        {
+            up.pop();
+        }
+        text[i] = up.peek().and_then(|Reverse((block, _, _))| below(*block));
+    }
+    if uncued {
+        uncued_back(&keys, video, &mut text);
+    }
+    keys.iter()
+        .zip(text)
+        .map(|(&(time, byte), text)| {
+            let mut earliest = (time, byte);
+            let near = |at: &(u64, u64)| !video || byte.saturating_sub(at.1) <= PRE_ROLL_BYTES;
+            for (own, lead) in &audio {
+                let list = if own.is_empty() { &keys[..] } else { &own[..] };
+                if let Some(at) = floor(list, time.saturating_sub(*lead)).filter(near) {
+                    earliest = earliest.min(at);
+                }
+            }
+            if let Some(at) = text {
+                earliest = earliest.min(at);
+            }
+            let (restart_ns, restart) = restart_of(earliest, time, byte);
+            IndexEntry { time_ns: time, byte, restart, restart_ns }
+        })
+        .collect()
+}
+
+/// The stamp and byte a key at `time` and `byte` restarts at for the `earliest` its tracks ask.
+/// Cues out of byte order may put that byte past the key's, which is then read from the key's
+/// Cluster on.
+fn restart_of(earliest: (u64, u64), time: u64, byte: u64) -> (u64, u64) {
+    if earliest.0 < time { (earliest.0, earliest.1.min(byte)) } else { (time, byte) }
+}
+
+/// Takes into `text` what a linked caption track the Cues leave out asks of each of `keys`,
+/// ascending by time. That is the first key from the last at or before the reach, else the
+/// first, beside video the first whose byte is at most [`CAPTION_BYTES`] below the key's. A
+/// scan per key was O(keys x keys in reach), minutes on a crafted Cues.
+// Cold path, once per linked set.
+#[allow(clippy::disallowed_methods)]
+fn uncued_back(keys: &[(u64, u64)], video: bool, text: &mut [Option<(u64, u64)>]) {
+    // The keys from `pushed` on that lie over every byte before them from there, nearest on
+    // top. Each pushed and popped once, the reach only moves back as the keys are walked back.
+    let mut chain: Vec<usize> = Vec::new();
+    let mut pushed = keys.len();
+    for (place, &(time, byte)) in keys.iter().enumerate().rev() {
+        let reach = time.saturating_sub(CAPTION_REACH);
+        let from = keys.partition_point(|key| key.0 <= reach).saturating_sub(1);
+        while pushed > from {
+            pushed -= 1;
+            while chain.last().is_some_and(|&top| keys[top].1 <= keys[pushed].1) {
+                uncued_step();
+                chain.pop();
+            }
+            uncued_step();
+            chain.push(pushed);
+        }
+        // The first key from `from` at or over the floor lies over all before it, so on the
+        // chain, the nearest of those at or over it. The key itself is one.
+        let least = if video { byte.saturating_sub(CAPTION_BYTES) } else { 0 };
+        let over = chain.partition_point(|&link| {
+            uncued_step();
+            keys[link].1 >= least
+        });
+        if let Some(&at) = over.checked_sub(1).and_then(|below| chain.get(below))
+            && let Some(slot) = text.get_mut(place)
+        {
+            *slot = Some(slot.map_or(keys[at], |own| own.min(keys[at])));
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys looked at going back for an uncued caption track, for the bound test.
+    static UNCUED_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn uncued_step() {
+    #[cfg(test)]
+    UNCUED_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
+
+fn is_caption(t: &Track) -> bool {
+    !is_audio_family(family_for(&t.codec_id)) && !is_video_family(family_for(&t.codec_id))
+}
+
+/// Every cue of every caption track as `(track, start, end, byte)` in cue order, and the
+/// caption tracks the Cues leave out. A cue without a duration, a bitmap composition, is up
+/// until its track's next cue.
+// Cold path, once per stream and link change.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn captions(cues: &Cues, tracks: &[Track]) -> (Vec<CaptionSpan>, Vec<u64>) {
+    let (mut spans, mut left_out) = (Vec::new(), Vec::new());
+    for t in tracks.iter().filter(|t| is_caption(t)) {
+        let Some(own) = cues.track(t.track_number) else {
+            left_out.push(t.track_number);
+            continue;
+        };
+        let times = own.times();
+        for (i, (time, byte)) in points(own).enumerate() {
+            let end = match own.duration_ns(i) {
+                Some(d) => time.saturating_add(d),
+                None => times.get(i + 1).map_or(time.saturating_add(CAPTION_REACH), |&n| n),
+            };
+            spans.push((t.track_number, time, end.max(time), byte));
+        }
+    }
+    (spans, left_out)
+}
+
+/// The caption tracks whose every cue places its block (`CueRelativePosition`). A pulled restart
+/// reads their captions up at its point by the cue alone, so no restart goes back for them.
+// Cold path, once per Cues.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn placed(cues: &Cues, tracks: &[Track]) -> Vec<u64> {
+    let all = |t: &u64| cues.track(*t).is_some_and(|v| v.placed());
+    tracks.iter().filter(|t| is_caption(t)).map(|t| t.track_number).filter(all).collect()
+}
+
+/// The blocks a restart at `byte` reads past of the `aside` tracks' captions still to show at
+/// `point`, ascending by time. One up at the point, and one a remux stored ahead of its time,
+/// both in a Cluster before `byte`. The latest [`IN_FLIGHT`] when a hostile Cues names more.
+// Cold path, once per restart.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn up_at(
+    cues: &Cues,
+    ends: &[CueEnd],
+    aside: &dyn Fn(u64) -> bool,
+    byte: u64,
+    point: u64,
+) -> Vec<Ref> {
+    let reach = |start: u64| start.saturating_add(CAPTION_REACH);
+    let mut refs: Vec<Ref> = Vec::new();
+    for v in cues.tracks().filter(|v| aside(v.track())) {
+        let track = v.track();
+        let within = v.times().partition_point(|&t| t < reach(point));
+        for (i, (time_ns, cluster)) in points(v).take(within).enumerate() {
+            let duration_ns = v.duration_ns(i);
+            let end = match duration_ns {
+                Some(d) => time_ns.saturating_add(d),
+                None => cue_end(ends, track, time_ns).unwrap_or(reach(time_ns)),
+            };
+            if let Some(relative) = v.relative(i).filter(|_| cluster < byte && end > point) {
+                refs.push(Ref { track, time_ns, cluster, relative, duration_ns });
+            }
+        }
+    }
+    refs.sort_unstable_by_key(|r| (r.time_ns, r.cluster, r.relative));
+    refs.dedup_by_key(|r| (r.cluster, r.relative));
+    refs.drain(..refs.len().saturating_sub(IN_FLIGHT));
+    refs
+}
+
+/// A caption cue as `(track, start, end)`.
+pub(crate) type CueEnd = (u64, u64, Option<u64>);
+
+/// Every cue of every caption track by track then start, ending at its CueDuration, else at its
+/// track's next cue. A track's last cue without a duration has no end.
+// Cold path, once per Cues read.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn cue_ends(cues: &Cues, tracks: &[Track]) -> Vec<CueEnd> {
+    let caption = |n: u64| tracks.iter().any(|t| t.track_number == n && is_caption(t));
+    let mut ends: Vec<CueEnd> = Vec::new();
+    // by track then start as the tables hold them
+    for v in cues.tracks().filter(|v| caption(v.track())) {
+        let end = |(i, &start): (usize, &u64)| {
+            (v.track(), start, v.duration_ns(i).map(|d| start.saturating_add(d)))
+        };
+        ends.extend(v.times().iter().enumerate().map(end));
+    }
+    ends.dedup_by_key(|&mut (track, start, _)| (track, start));
+    for i in 1..ends.len() {
+        let (track, start, _) = ends[i];
+        let prev = &mut ends[i - 1];
+        if prev.0 == track && prev.2.is_none() {
+            prev.2 = Some(start);
+        }
+    }
+    ends
+}
+
+/// The end of the caption cue of `track` at exactly `pts`. A block the Cues do not name has
+/// none, its next cue may not be its next block.
+pub(crate) fn cue_end(ends: &[CueEnd], track: u64, pts: u64) -> Option<u64> {
+    let at = ends.partition_point(|&(t, start, _)| (t, start) < (track, pts));
+    let &(t, start, end) = ends.get(at)?;
+    end.filter(|&end| t == track && start == pts && end > pts)
+}
+
+pub(crate) fn segment_end(header: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    loop {
+        let h = crate::mkv::ebml::read_element_header(header, at).ok()?;
+        if h.id == crate::mkv::ebml::id::SEGMENT {
+            return h.size.and_then(|size| size.checked_add(h.data_start as u64));
+        }
+        at = h.data_end().ok()??.max(at + 1);
+    }
+}
+
+pub const MAX_GROWN: usize = 1 << 18;
+
+/// Where the read stands for the grown index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Run {
+    /// From the start of the file, no keyframe indexed yet.
+    #[default]
+    Start,
+    /// After a jump, the stretch up to the next keyframe is not read.
+    Broken,
+    /// On from the indexed keyframe at this time.
+    At(u64),
+}
+
+#[derive(Default)]
+pub(crate) struct Grown {
+    pub(crate) key: Option<u64>,
+    cluster: Option<u64>,
+    pub(crate) entries: Vec<IndexEntry>,
+    /// Ascending times of the entries the stretch before was not read, see `Index::unread`.
+    unread: Vec<u64>,
+    run: Run,
+    pub(crate) published: usize,
+    /// A stretch not read was read since the last publication.
+    closed: bool,
+    /// The widest gap between keyframes read side by side up to [`SPACING_SEEN_MAX`], 0 before
+    /// two.
+    spacing: u64,
+}
+
+pub(crate) const GROWN_EVERY: usize = 64;
+
+/// Neighbouring keyframes further apart are taken for a stretch not read, not for the spacing.
+pub(crate) const SPACING_SEEN_MAX: u64 = 20_000_000_000;
+
+/// How far ahead of its target a seek to an estimated byte aims, the keyframe spacing read and a
+/// second for the reorder of presentation behind decode, at most [`BACK_MAX`], [`BACK_UNKNOWN`]
+/// before any. Chosen, not measured.
+pub(crate) const BACK_MAX: u64 = 11_000_000_000;
+pub(crate) const BACK_UNKNOWN: u64 = 5_000_000_000;
+const REORDER: u64 = 1_000_000_000;
+
+impl Grown {
+    pub(crate) fn cluster(&mut self, byte: u64) {
+        self.cluster = Some(byte);
+    }
+
+    /// Reading goes on elsewhere, `start` at the start of the file.
+    pub(crate) fn jump(&mut self, start: bool) {
+        self.run = if start { Run::Start } else { Run::Broken };
+        self.cluster = None;
+    }
+
+    pub(crate) fn block(&mut self, track: u64, pts_ns: u64, keyframe: bool) -> bool {
+        if !keyframe || self.key != Some(track) {
+            return false;
+        }
+        let Some(byte) = self.cluster.take() else {
+            return false;
+        };
+        let at = self.entries.partition_point(|e| e.time_ns < pts_ns);
+        let next = self.entries.get(at);
+        if next.is_some_and(|e| (e.time_ns, e.byte) == (pts_ns, byte)) {
+            if self.read(at, pts_ns)
+                && let Ok(n) = self.unread.binary_search(&pts_ns)
+            {
+                self.unread.remove(n);
+                self.closed = true;
+            }
+            return false;
+        }
+        let after = next.is_some_and(|e| e.time_ns == pts_ns || e.byte <= byte);
+        let before =
+            at.checked_sub(1).and_then(|n| self.entries.get(n)).is_some_and(|e| e.byte >= byte);
+        if after || before || self.entries.len() >= MAX_GROWN {
+            // a keyframe left out, the stretch read on from it joins no entry
+            self.run = Run::Broken;
+            return false;
+        }
+        // a stretch read whole holds the keyframes inside it
+        let whole = next.is_some_and(|e| self.unread.binary_search(&e.time_ns).is_err());
+        if !self.read(at, pts_ns) && !whole {
+            let n = self.unread.partition_point(|&t| t < pts_ns);
+            self.unread.insert(n, pts_ns);
+        }
+        self.entries.insert(at, IndexEntry::key(pts_ns, byte));
+        // Every publish clones the whole index, so the step grows with it, or a long walk of tiny
+        // Clusters copies it quadratically.
+        self.entries.len() >= self.published + GROWN_EVERY.max(self.published / 2)
+    }
+
+    /// The keyframe at `time` is read as entry `at`. True when the read came on to it from the
+    /// entry before, or the start for the first, the stretch between then read.
+    fn read(&mut self, at: usize, time: u64) -> bool {
+        let from = at.checked_sub(1).map_or(Run::Start, |n| Run::At(self.entries[n].time_ns));
+        let on = self.run == from;
+        if let Run::At(before) = from
+            && on
+            && time - before <= SPACING_SEEN_MAX
+        {
+            self.spacing = self.spacing.max(time - before);
+        }
+        self.run = Run::At(time);
+        on
+    }
+
+    /// How far ahead of its target a seek to an estimated byte aims, so a keyframe comes at or
+    /// before the target.
+    pub(crate) fn back(&self) -> u64 {
+        match self.spacing {
+            0 => BACK_UNKNOWN,
+            s => (s + REORDER).min(BACK_MAX),
+        }
+    }
+
+    /// Whether `byte` is an entry's, a keyframe's Cluster rather than an estimate.
+    pub(crate) fn keyed(&self, byte: u64) -> bool {
+        self.entries.binary_search_by_key(&byte, |e| e.byte).is_ok()
+    }
+
+    /// Drops the entries at the times `near` names, a stretch through one not read stays not
+    /// read. True when one went.
+    pub(crate) fn drop_near(&mut self, near: impl Fn(u64) -> bool) -> bool {
+        let (n, mut carry) = (self.entries.len(), false);
+        for e in &self.entries {
+            match (near(e.time_ns), self.unread.binary_search(&e.time_ns)) {
+                (true, Ok(k)) => {
+                    self.unread.remove(k);
+                    carry = true;
+                }
+                (true, Err(_)) => {}
+                (false, Err(k)) if carry => {
+                    self.unread.insert(k, e.time_ns);
+                    carry = false;
+                }
+                (false, _) => carry = false,
+            }
+        }
+        self.entries.retain(|e| !near(e.time_ns));
+        self.entries.len() < n
+    }
+
+    pub(crate) fn unpublished(&self) -> bool {
+        self.entries.len() != self.published || self.closed
+    }
+
+    /// The entries and the stretches not read, counted as published.
+    // Cold path, one copy per publication.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn publish(&mut self) -> (Vec<IndexEntry>, Vec<u64>) {
+        (self.published, self.closed) = (self.entries.len(), false);
+        (self.entries.clone(), self.unread.clone())
+    }
+}
+
+#[cfg(test)]
+// Test fixtures allocate freely.
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use crate::mkv::reader::Cue;
+
+    const S: u64 = 1_000_000_000;
+
+    fn cue_entries(
+        cues: &[Cue],
+        tracks: &[Track],
+        linked: &dyn Fn(u64) -> bool,
+        tick: u64,
+    ) -> Vec<IndexEntry> {
+        super::cue_entries(&Cues::of(cues), tracks, linked, tick)
+    }
+
+    fn track(track_number: u64, codec: &str) -> Track {
+        Track {
+            track_number,
+            codec_id: codec.into(),
+            codec_private: Vec::new(),
+            codec_delay_ns: 0,
+            seek_pre_roll_ns: 0,
+            language: String::new(),
+            name: String::new(),
+            flag_default: true,
+            flag_forced: false,
+            disposition: Default::default(),
+            sampling_frequency: 48_000.0,
+            output_sampling_frequency: 0.0,
+            channels: 2,
+            bit_depth: 0,
+            pixel_width: 0,
+            pixel_height: 0,
+            display_width: 0,
+            display_height: 0,
+            display_unit: 0,
+            rotation: 0,
+            uid: 0,
+            bitrate: 0,
+            colour_matrix: 2,
+            colour_range: 0,
+            colour_transfer: 2,
+            colour_primaries: 2,
+            hdr: Default::default(),
+            chroma_siting: (0, 0),
+            dovi: None,
+            t35_add_id: 4,
+            default_duration_ns: None,
+            coding: Default::default(),
+        }
+    }
+
+    fn cue(track: u64, time_ns: u64, byte: u64, duration_ns: Option<u64>) -> Cue {
+        Cue { time_ns, track, byte, duration_ns, relative: None }
+    }
+
+    fn film(audio_cued: bool) -> (Vec<Cue>, Vec<Track>) {
+        let mut cues: Vec<Cue> =
+            (0..8).map(|n| cue(1, n * 2 * S, 1_000 + n * 1_000, None)).collect();
+        if audio_cued {
+            cues.extend((0..16).map(|n| cue(2, n * S, 1_000 + n * 500, None)));
+        }
+        cues.sort_by_key(|c| c.time_ns);
+        (cues, vec![track(1, "V_VP9"), track(2, "A_OPUS")])
+    }
+
+    fn restarts(entries: &[IndexEntry]) -> Vec<(u64, u64)> {
+        entries.iter().map(|e| (e.restart, e.restart_ns / (S / 10))).collect()
+    }
+
+    #[test]
+    fn the_entries_are_the_video_keyframes_and_the_audio_restarts_the_entry_before() {
+        let (cues, tracks) = film(false);
+        let lead = audio_lead(&tracks[1], 1_000_000);
+        assert!(lead > 0 && lead < S, "{lead}");
+        let entries = cue_entries(&cues, &tracks, &|n| n == 2, 1_000_000);
+        let keys: Vec<(u64, u64)> = entries.iter().map(|e| (e.time_ns, e.byte)).collect();
+        assert_eq!(keys, (0..8).map(|n| (n * 2 * S, 1_000 + n * 1_000)).collect::<Vec<_>>());
+        let want: Vec<(u64, u64)> = (0..8u64)
+            .map(|n| (1_000 + n.saturating_sub(1) * 1_000, n.saturating_sub(1) * 20))
+            .collect();
+        assert_eq!(restarts(&entries), want);
+        let silent = cue_entries(&cues, &tracks, &|_| false, 1_000_000);
+        assert!(
+            silent.iter().all(|e| (e.restart, e.restart_ns) == (e.byte, e.time_ns)),
+            "{silent:?}"
+        );
+    }
+
+    /// Beside linked video an audio track with a short pre-roll restarts at the keyframe, one
+    /// with a long one and an audio only run go back for their lead.
+    #[test]
+    fn short_pre_roll_audio_beside_video_restarts_at_the_keyframe() {
+        let (cues, mut tracks) = film(false);
+        let keys: Vec<(u64, u64)> = (0..8u64).map(|n| (1_000 + n * 1_000, n * 20)).collect();
+        for codec in ["A_AC3", "A_EAC3", "A_AAC", "A_DTS", "A_FLAC"] {
+            tracks[1] = track(2, codec);
+            let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+            assert_eq!(restarts(&entries), keys, "{codec} beside video");
+            let alone = cue_entries(&cues, &tracks, &|n| n == 2, 1_000_000);
+            assert_ne!(restarts(&alone), keys, "{codec} alone keeps its lead");
+        }
+        for codec in ["A_OPUS", "A_MPEG/L3", "A_VORBIS"] {
+            tracks[1] = track(2, codec);
+            let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+            assert_ne!(restarts(&entries), keys, "{codec} keeps its pre-roll");
+        }
+    }
+
+    /// Video keys 2 s apart at `bytes` beside an uncued audio track of `codec`.
+    fn spaced(bytes: &[u64], codec: &str) -> (Vec<Cue>, Vec<Track>) {
+        let cues = bytes.iter().zip(0..).map(|(&b, n)| cue(1, n * 2 * S, b, None)).collect();
+        (cues, vec![track(1, "V_VP9"), track(2, codec)])
+    }
+
+    fn own(entries: &[IndexEntry]) -> Vec<(u64, u64)> {
+        entries.iter().map(|e| (e.byte, e.time_ns)).collect()
+    }
+
+    fn back(entries: &[IndexEntry]) -> Vec<(u64, u64)> {
+        entries.iter().map(|e| (e.restart, e.restart_ns)).collect()
+    }
+
+    const LONG: [&str; 3] = ["A_OPUS", "A_VORBIS", "A_MPEG/L3"];
+
+    #[test]
+    fn long_pre_roll_beside_video_goes_back_only_within_the_cap() {
+        for (gap, steps) in [(PRE_ROLL_BYTES + 1, false), (PRE_ROLL_BYTES, true), (8 << 20, false)]
+        {
+            let bytes: Vec<u64> = (0..6).map(|n| 4_000 + n * gap).collect();
+            for codec in LONG {
+                let (cues, tracks) = spaced(&bytes, codec);
+                let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+                let want: Vec<(u64, u64)> = match steps {
+                    false => own(&entries),
+                    true => (0..6).map(|n: usize| own(&entries)[n.saturating_sub(1)]).collect(),
+                };
+                assert_eq!(back(&entries), want, "{codec}, keys {gap} bytes apart");
+            }
+        }
+    }
+
+    #[test]
+    fn entries_under_the_cap_step_back_and_those_over_it_do_not() {
+        let gaps = [1_000, PRE_ROLL_BYTES + 1, 300_000, 3 << 20, PRE_ROLL_BYTES];
+        let mut bytes = vec![4_000];
+        for g in gaps {
+            bytes.push(bytes[bytes.len() - 1] + g);
+        }
+        for codec in LONG {
+            let (cues, tracks) = spaced(&bytes, codec);
+            let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+            let keys = own(&entries);
+            let want = [keys[0], keys[0], keys[2], keys[2], keys[4], keys[4]];
+            assert_eq!(back(&entries), want, "{codec}");
+        }
+    }
+
+    #[test]
+    fn audio_alone_keeps_its_lead_past_the_cap() {
+        let bytes: Vec<u64> = (0..4).map(|n| 4_000 + n * (8 << 20)).collect();
+        for codec in LONG {
+            let (cues, tracks) = spaced(&bytes, codec);
+            let entries = cue_entries(&cues, &tracks, &|n| n == 2, 1_000_000);
+            let keys = own(&entries);
+            assert_eq!(back(&entries), [keys[0], keys[0], keys[1], keys[2]], "{codec}");
+        }
+    }
+
+    /// An audio cue before the key in time but past it in the file, Cues out of byte order,
+    /// keeps its stamp and restarts at the key's Cluster, never past it.
+    #[test]
+    fn a_restart_stays_at_or_before_its_keyframe_when_the_cues_are_out_of_byte_order() {
+        let cues = [cue(1, 10 * S, 1_000_000, None), cue(2, 9 * S, 2_000_000, None)];
+        let tracks = [track(1, "V_VP9"), track(2, "A_OPUS")];
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        let key = entries.iter().find(|entry| entry.time_ns == 10 * S).unwrap();
+        assert_eq!((key.restart, key.restart_ns), (1_000_000, 9 * S));
+    }
+
+    /// An audio cue in the cap is gone back to, one past it is not.
+    #[test]
+    fn an_audio_cue_of_its_own_beside_video_is_taken_within_the_cap() {
+        let gap = 4 * PRE_ROLL_BYTES;
+        let (mut cues, tracks) =
+            spaced(&(0..6).map(|n| 4_000 + n * gap).collect::<Vec<_>>(), "A_OPUS");
+        let near = |n: u64| if n.is_multiple_of(2) { 1_000 } else { PRE_ROLL_BYTES + 1 };
+        cues.extend((1..6).map(|n| cue(2, n * 2 * S - S / 2, 4_000 + n * gap - near(n), None)));
+        cues.sort_by_key(|c| c.time_ns);
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        let want: Vec<(u64, u64)> = (0..6u64)
+            .map(|n| match n {
+                0 | 1 | 3 | 5 => (4_000 + n * gap, n * 2 * S),
+                n => (4_000 + n * gap - 1_000, n * 2 * S - S / 2),
+            })
+            .collect();
+        assert_eq!(back(&entries), want);
+    }
+
+    /// A caption has a cap of its own past the audio's, a key over it below the block's key
+    /// restarts at itself.
+    #[test]
+    fn a_caption_goes_back_past_the_audio_cap_within_its_own() {
+        let gap = 8 << 20;
+        let (mut cues, mut tracks) =
+            spaced(&(0..8).map(|n| 4_000 + n * gap).collect::<Vec<_>>(), "A_OPUS");
+        tracks.push(track(3, "S_TEXT/UTF8"));
+        cues.push(cue(3, 55 * S / 10, 4_000 + 2 * gap + 10, Some(4 * S)));
+        cues.sort_by_key(|c| c.time_ns);
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        let keys = own(&entries);
+        assert!(gap > PRE_ROLL_BYTES && gap == CAPTION_BYTES);
+        let want = [keys[0], keys[1], keys[2], keys[2], keys[4], keys[5], keys[6], keys[7]];
+        assert_eq!(back(&entries), want);
+
+        let (cues, mut tracks) =
+            spaced(&(0..20).map(|n| 4_000 + n * gap).collect::<Vec<_>>(), "A_OPUS");
+        tracks.push(track(3, "S_TEXT/UTF8"));
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        let keys = own(&entries);
+        let want: Vec<(u64, u64)> = (0..20).map(|n: usize| keys[n.saturating_sub(1)]).collect();
+        assert_eq!(back(&entries), want, "an uncued caption track goes back within the cap");
+    }
+
+    #[test]
+    fn an_audio_track_with_cues_of_its_own_restarts_at_its_cue() {
+        let (cues, tracks) = film(true);
+        let entries = cue_entries(&cues, &tracks, &|n| n == 2, 1_000_000);
+        assert_eq!(entries.len(), 8, "the audio's cues are no entries");
+        let want: Vec<(u64, u64)> = (0..8u64)
+            .map(|n| match n {
+                0 => (1_000, 0),
+                n => (1_000 + (2 * n - 1) * 500, (2 * n - 1) * 10),
+            })
+            .collect();
+        assert_eq!(restarts(&entries), want);
+    }
+
+    /// The Cues say nothing of what is up on a caption track they leave out, so every entry
+    /// goes back the reach for it, and none while the track is not linked.
+    #[test]
+    fn an_uncued_caption_track_restarts_the_reach_before_every_entry() {
+        let cues: Vec<Cue> = (0..20).map(|n| cue(1, n * 2 * S, 1_000 + n * 1_000, None)).collect();
+        let tracks = vec![track(1, "V_VP9"), track(2, "A_OPUS"), track(3, "S_TEXT/UTF8")];
+        let entries = cue_entries(&cues, &tracks, &|n| n == 3, 1_000_000);
+        let want: Vec<(u64, u64)> = (0..20u64)
+            .map(|n| {
+                let k = (n * 2 * S).saturating_sub(CAPTION_REACH) / (2 * S);
+                (1_000 + k * 1_000, k * 20)
+            })
+            .collect();
+        assert_eq!(restarts(&entries), want);
+        let unlinked = cue_entries(&cues, &tracks, &|n| n == 1, 1_000_000);
+        assert!(unlinked.iter().all(|e| (e.restart, e.restart_ns) == (e.byte, e.time_ns)));
+    }
+
+    #[test]
+    fn a_caption_on_screen_restarts_at_the_entry_below_its_block() {
+        let (mut cues, mut tracks) = film(false);
+        tracks.push(track(3, "S_TEXT/UTF8"));
+        cues.push(cue(3, 55 * S / 10, 3_400, Some(4 * S)));
+        cues.push(cue(3, 11 * S, 6_100, Some(60 * S)));
+        cues.sort_by_key(|c| c.time_ns);
+        let entries = cue_entries(&cues, &tracks, &|n| n == 3, 1_000_000);
+        assert_eq!(entries.len(), 8, "the captions' cues are no entries");
+        let at = |n: usize| (entries[n].restart, entries[n].restart_ns / (S / 10));
+        assert_eq!(at(2), (3_000, 40), "4 s, nothing up");
+        assert_eq!(at(3), (3_000, 40), "6 s, the caption from 5.5 is up");
+        assert_eq!(at(4), (3_000, 40), "8 s, still up");
+        assert_eq!(at(5), (6_000, 100), "10 s, gone, the keyframe's own");
+        assert_eq!(
+            at(6),
+            (6_000, 100),
+            "12 s, the long one from 11 is up, in the Cluster of the keyframe at ten"
+        );
+        let hidden = cue_entries(&cues, &tracks, &|_| false, 1_000_000);
+        assert_eq!((hidden[3].restart, hidden[3].restart_ns), (4_000, 6 * S));
+    }
+
+    /// A caption cue without a duration, a bitmap composition, is up until its track's next cue,
+    /// the last one for the reach.
+    #[test]
+    fn a_caption_cue_without_a_duration_is_up_until_the_next() {
+        let (mut cues, mut tracks) = film(false);
+        tracks.push(track(3, "S_HDMV/PGS"));
+        cues.push(cue(3, 55 * S / 10, 3_400, None));
+        cues.push(cue(3, 9 * S, 5_600, None));
+        cues.sort_by_key(|c| c.time_ns);
+        let entries = cue_entries(&cues, &tracks, &|n| n == 3, 1_000_000);
+        let at = |n: usize| (entries[n].restart, entries[n].restart_ns / (S / 10));
+        assert_eq!(at(2), (3_000, 40), "4 s, nothing up");
+        assert_eq!(at(3), (3_000, 40), "6 s, the composition from 5.5 is up");
+        assert_eq!(at(4), (3_000, 40), "8 s, still up");
+        assert_eq!(at(5), (5_000, 80), "10 s, the one from 9 replaced it, under the key at 8");
+        assert_eq!(at(7), (5_000, 80), "14 s, the last one is up for the reach");
+    }
+
+    #[test]
+    fn a_caption_block_ends_at_its_tracks_next_cue_the_last_without_one() {
+        let (mut cues, mut tracks) = film(false);
+        tracks.push(track(3, "S_HDMV/PGS"));
+        tracks.push(track(4, "S_TEXT/UTF8"));
+        cues.push(cue(3, 55 * S / 10, 3_400, None));
+        cues.push(cue(3, 9 * S, 5_600, None));
+        cues.push(cue(4, 6 * S, 4_000, Some(S / 2)));
+        cues.push(cue(4, 7 * S, 4_500, None));
+        cues.sort_by_key(|c| c.time_ns);
+        let ends = cue_ends(&Cues::of(&cues), &tracks);
+        assert_eq!(cue_end(&ends, 3, 55 * S / 10), Some(9 * S), "up until the next composition");
+        assert_eq!(cue_end(&ends, 3, 9 * S), None, "the last one");
+        assert_eq!(cue_end(&ends, 4, 6 * S), Some(65 * S / 10), "its CueDuration");
+        assert_eq!(cue_end(&ends, 4, 7 * S), None, "another track's cue is not its end");
+        assert_eq!(cue_end(&ends, 3, 6 * S), None, "a block the Cues do not name");
+        assert_eq!(cue_end(&ends, 1, 2 * S), None, "video is no caption");
+    }
+
+    /// A remux stores a bitmap block ahead of its time, so a caption starting between a key and
+    /// the next may lie before the key's Cluster, and is gone back for from that key on.
+    #[test]
+    fn a_caption_starting_before_the_next_key_restarts_at_the_key_below_its_block() {
+        let (mut cues, mut tracks) = film(false);
+        tracks.push(track(3, "S_HDMV/PGS"));
+        cues.push(cue(3, 65 * S / 10, 3_400, Some(3 * S)));
+        cues.sort_by_key(|c| c.time_ns);
+        let entries = cue_entries(&cues, &tracks, &|n| n == 3, 1_000_000);
+        let at = |n: usize| (entries[n].restart, entries[n].restart_ns / (S / 10));
+        assert_eq!(at(2), (3_000, 40), "4 s, the key below the block is its own");
+        assert_eq!(at(3), (3_000, 40), "6 s, the caption from 6.5 is stored before this key");
+        assert_eq!(at(4), (3_000, 40), "8 s, still up");
+        assert_eq!(at(5), (6_000, 100), "10 s, gone");
+    }
+
+    #[test]
+    fn a_caption_up_longer_than_the_reach_is_not_gone_back_for() {
+        let (mut cues, mut tracks) = film(false);
+        tracks.push(track(3, "S_TEXT/UTF8"));
+        cues.extend((8..20).map(|n| cue(1, n * 2 * S, 1_000 + n * 1_000, None)));
+        cues.push(cue(3, S, 1_500, Some(60 * S)));
+        cues.sort_by_key(|c| c.time_ns);
+        let entries = cue_entries(&cues, &tracks, &|n| n == 3, 1_000_000);
+        assert_eq!(entries[10].restart, 1_000, "20 s up, the reach");
+        assert_eq!(entries[11].restart, entries[11].byte, "22 s up, past it");
+    }
+
+    /// What a scan per key would take minutes over, half keys and half captions up for long
+    /// inside one reach, with the restart checked against the rule stated plainly.
+    #[test]
+    fn a_cues_of_many_keys_and_captions_indexes_in_one_sweep() {
+        const N: u64 = 60_000;
+        let mut cues: Vec<Cue> =
+            (0..N).map(|n| cue(1, n * S / 10, 1_000 + n * 1_000, None)).collect();
+        // Every caption starts within the reach of every later key for a while, bytes shuffled.
+        cues.extend((0..N).map(|n| {
+            let byte = 1_000 + ((n * 7_919) % N) * 1_000;
+            cue(3, n * S / 10 + 1, byte, Some(15 * S))
+        }));
+        cues.sort_by_key(|c| c.time_ns);
+        let tracks = vec![track(1, "V_VP9"), track(3, "S_TEXT/UTF8")];
+        let entries = cue_entries(&cues, &tracks, &|n| n == 3, 1_000_000);
+        assert_eq!(entries.len(), N as usize);
+        let check = |n: u64| {
+            let e = &entries[n as usize];
+            let time = e.time_ns;
+            let reach = time.saturating_sub(CAPTION_REACH);
+            let up = cues
+                .iter()
+                .filter(|c| c.track == 3 && c.time_ns >= reach && c.time_ns <= time)
+                .filter(|c| time < c.time_ns + 15 * S)
+                .map(|c| c.byte)
+                .min();
+            let want = up.map_or(e.byte, |block| {
+                cues.iter()
+                    .filter(|c| c.track == 1 && c.byte <= block)
+                    .map(|c| c.byte)
+                    .max()
+                    .unwrap_or(e.byte)
+            });
+            assert_eq!(e.restart, want.min(e.byte), "key {n}");
+        };
+        [0, 1, 99, 1_000, 12_345, N / 2, N - 151, N - 1].into_iter().for_each(check);
+    }
+
+    /// Keys 10 ms apart and each over [`CAPTION_BYTES`] past the one before, 2000 in every
+    /// reach, beside an uncued caption track. A scan per key back the reach was 4e7 steps
+    /// here and 4e10 on a crafted 32 MiB Cues.
+    #[test]
+    fn an_uncued_caption_track_goes_back_in_steps_near_the_key_count() {
+        const N: u64 = 20_000;
+        let cues: Vec<Cue> =
+            (0..N).map(|n| cue(1, n * S / 100, 1_000 + n * (CAPTION_BYTES + 1), None)).collect();
+        let tracks = vec![track(1, "V_VP9"), track(3, "S_TEXT/UTF8")];
+        UNCUED_STEPS.with(|steps| steps.set(0));
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        let steps = UNCUED_STEPS.with(std::cell::Cell::get);
+        assert_eq!(entries.len(), N as usize);
+        assert!(entries.iter().all(|e| (e.restart, e.restart_ns) == (e.byte, e.time_ns)));
+        // a push, a pop and a binary search over the keys per key
+        assert!(steps <= 32 * N, "{steps} steps for {N} keys");
+    }
+
+    /// A splitmix64 step.
+    fn next(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = *state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
+    }
+
+    /// Seeded Cues over a minute on 250 ms steps, so times repeat, in any order, with bytes
+    /// near and far within and past the caps and out of time order.
+    fn random_cues(state: &mut u64, cued: &[u64]) -> Vec<Cue> {
+        let count = 4 + next(state) % 60;
+        let far = 3 * CAPTION_BYTES;
+        (0..count)
+            .map(|_| {
+                let track = cued[(next(state) % cued.len() as u64) as usize];
+                let time_ns = (next(state) % 240) * S / 4;
+                // on grids of the caps too, so a byte lies right on one from another
+                let byte = match next(state) % 4 {
+                    0 => (next(state) % 8) * (PRE_ROLL_BYTES / 2),
+                    1 => (next(state) % 12) * (CAPTION_BYTES / 4),
+                    2 => next(state) % (2 * PRE_ROLL_BYTES),
+                    _ => next(state) % far,
+                };
+                let duration_ns = next(state).is_multiple_of(2).then(|| (next(state) % 30) * S);
+                cue(track, time_ns, byte, duration_ns)
+            })
+            .collect()
+    }
+
+    /// The new [`cue_entries_of`] gives what the scan per key gave, on seeded Cues with and
+    /// without video, captions cued and left out, and keys from every track.
+    #[test]
+    fn cue_entries_match_the_scan_per_key_on_random_cues() {
+        let tracks = vec![
+            track(1, "V_VP9"),
+            track(2, "A_OPUS"),
+            track(3, "S_TEXT/UTF8"),
+            track(4, "S_HDMV/PGS"),
+            track(5, "A_AAC"),
+            track(6, "S_TEXT/ASS"),
+        ];
+        let mut state = 7;
+        let mut uncued_runs = 0;
+        for seed in 0..400 {
+            // a mask over the six tracks for those the Cues name, the rest left out
+            let named = next(&mut state) % 64;
+            let cued: Vec<u64> = (1..=6).filter(|t| named & (1 << (t - 1)) != 0).collect();
+            if cued.is_empty() {
+                continue;
+            }
+            let cues = Cues::of(&random_cues(&mut state, &cued));
+            let (spans, left_out) = captions(&cues, &tracks);
+            let key = key_track(&cues, &tracks);
+            for _ in 0..4 {
+                let mask = next(&mut state) % 64;
+                let linked = |t: u64| (1..=6).contains(&t) && mask & (1 << (t - 1)) != 0;
+                uncued_runs += usize::from(left_out.iter().any(|&t| linked(t)));
+                let args = (&spans[..], &left_out[..]);
+                let got = cue_entries_of(&cues, &tracks, args, key, &linked, 1_000_000);
+                let want = cue_entries_before(&cues, &tracks, args, key, &linked, 1_000_000);
+                assert_eq!(got, want, "seed {seed} named {named:b} linked {mask:b}");
+            }
+        }
+        assert!(uncued_runs > 200, "{uncued_runs} runs with an uncued caption linked");
+    }
+
+    /// [`cue_entries_of`] as it was, an uncued caption track scanning back the reach per key.
+    fn cue_entries_before(
+        cues: &Cues,
+        tracks: &[Track],
+        (spans, left_out): (&[CaptionSpan], &[u64]),
+        key: Option<u64>,
+        linked: &dyn Fn(u64) -> bool,
+        tick: u64,
+    ) -> Vec<IndexEntry> {
+        let of = |track: u64| cues.track(track).into_iter().flat_map(points);
+        let mut keys: Vec<(u64, u64)> = match key {
+            Some(k) => of(k).collect(),
+            None => cues.iter().map(|c| (c.time_ns, c.byte)).collect(),
+        };
+        keys.dedup_by_key(|k| k.0);
+        let on = |t: &&Track| linked(t.track_number);
+        let video = tracks.iter().filter(on).any(|t| is_video_family(family_for(&t.codec_id)));
+        let audio: Vec<(Vec<(u64, u64)>, u64)> = tracks
+            .iter()
+            .filter(on)
+            .filter(|t| is_audio_family(family_for(&t.codec_id)))
+            .filter(|t| !video || lead_of(t).pre_roll > SHORT_PRE_ROLL)
+            .map(|t| (of(t.track_number).collect(), audio_lead(t, tick)))
+            .collect();
+        let mut captions: Vec<(u64, u64, u64)> = spans
+            .iter()
+            .filter(|c| linked(c.0))
+            .map(|&(_, start, end, byte)| (start, end, byte))
+            .collect();
+        captions.sort_unstable();
+        let uncued = left_out.iter().any(|&t| linked(t));
+        let floor = |list: &[(u64, u64)], ns: u64| {
+            list[..list.partition_point(|p| p.0 <= ns)].last().copied()
+        };
+        let mut by_byte: Vec<(u64, u64)> = keys.iter().map(|&(t, b)| (b, t)).collect();
+        by_byte.sort_unstable();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_by_key(|&i| keys[i].0);
+        let mut text: Vec<Option<(u64, u64)>> = vec![None; keys.len()];
+        let mut up: BinaryHeap<Reverse<(u64, u64, u64)>> = BinaryHeap::new();
+        let mut next = 0;
+        for (n, &i) in order.iter().enumerate() {
+            let time = keys[i].0;
+            let until = order.get(n + 1).map_or(u64::MAX, |&k| keys[k].0);
+            while let Some(&(start, end, byte)) = captions.get(next).filter(|c| c.0 < until) {
+                up.push(Reverse((byte, start, end)));
+                next += 1;
+            }
+            let reach = time.saturating_sub(CAPTION_REACH);
+            let byte = keys[i].1;
+            let below = |block: u64| {
+                let n = by_byte.partition_point(|k| k.0 <= block);
+                by_byte[..n].last().map(|&(b, t)| (t, b))
+            };
+            let far = |block: u64| {
+                video && below(block).is_some_and(|at| byte.saturating_sub(at.1) > CAPTION_BYTES)
+            };
+            while let Some(Reverse((block, start, end))) = up.peek()
+                && (*start < reach || *end <= time || far(*block))
+            {
+                up.pop();
+            }
+            text[i] = up.peek().and_then(|Reverse((block, _, _))| below(*block));
+        }
+        keys.iter()
+            .zip(text)
+            .map(|(&(time, byte), text)| {
+                let mut earliest = (time, byte);
+                let near = |at: &(u64, u64)| !video || byte.saturating_sub(at.1) <= PRE_ROLL_BYTES;
+                for (own, lead) in &audio {
+                    let list = if own.is_empty() { &keys[..] } else { &own[..] };
+                    if let Some(at) = floor(list, time.saturating_sub(*lead)).filter(near) {
+                        earliest = earliest.min(at);
+                    }
+                }
+                if let Some(at) = text {
+                    earliest = earliest.min(at);
+                }
+                if uncued {
+                    let reach = time.saturating_sub(CAPTION_REACH);
+                    let from = keys.partition_point(|k| k.0 <= reach).saturating_sub(1);
+                    let within = |k: &&(u64, u64)| {
+                        k.0 <= time && (!video || byte.saturating_sub(k.1) <= CAPTION_BYTES)
+                    };
+                    if let Some(at) = keys[from..].iter().take_while(|k| k.0 <= time).find(within) {
+                        earliest = earliest.min(*at);
+                    }
+                }
+                let (restart_ns, restart) = restart_of(earliest, time, byte);
+                IndexEntry { time_ns: time, byte, restart, restart_ns }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audio_alone_is_its_own_index_and_restarts_its_pre_roll_ahead() {
+        let tracks = vec![track(2, "A_OPUS")];
+        let cues: Vec<Cue> = (0..4).map(|n| cue(2, n * S, 100 + n * 100, None)).collect();
+        assert_eq!(key_track(&Cues::of(&cues), &tracks), Some(2));
+        let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
+        assert_eq!(restarts(&entries), [(100, 0), (100, 0), (200, 10), (300, 20)]);
+    }
+
+    #[test]
+    fn a_grown_index_takes_the_first_keyframe_of_each_cluster_once() {
+        let mut g = Grown { key: Some(1), ..Grown::default() };
+        g.cluster(100);
+        assert!(!g.block(2, 0, true), "another track");
+        assert!(!g.block(1, 0, true));
+        assert!(!g.block(1, 40, true), "the second keyframe of the Cluster");
+        g.cluster(900);
+        assert!(!g.block(1, 80, false), "no keyframe yet");
+        assert!(!g.block(1, 120, true));
+        g.cluster(100);
+        assert!(!g.block(1, 0, true));
+        assert_eq!(g.entries, [IndexEntry::key(0, 100), IndexEntry::key(120, 900)]);
+        g.cluster(5_000);
+        g.block(1, 4_000, true);
+        g.cluster(2_000);
+        g.block(1, 1_000, true);
+        let times: Vec<u64> = g.entries.iter().map(|e| e.time_ns).collect();
+        assert_eq!(times, [0, 120, 1_000, 4_000]);
+        assert!(g.unpublished());
+    }
+
+    #[test]
+    fn a_grown_index_says_when_to_publish() {
+        let mut g = Grown { key: Some(1), ..Grown::default() };
+        let said: Vec<bool> = (0..130u64)
+            .map(|n| {
+                g.cluster(n * 10);
+                g.block(1, n, true)
+            })
+            .collect();
+        assert_eq!(
+            said.iter().filter(|s| **s).count(),
+            67,
+            "every one from the 64th on, until published"
+        );
+        g.published = g.entries.len();
+        assert!(!g.unpublished());
+        g.published = 100_000;
+        g.entries.extend((130..149_998u64).map(|n| IndexEntry::key(n, n * 10)));
+        g.cluster(1_500_000);
+        assert!(!g.block(1, 150_000, true), "a step of half the published, not 64");
+        g.cluster(1_500_010);
+        assert!(g.block(1, 150_001, true), "the step reached");
+    }
+
+    /// Reads the keyframe at `secs` heading its Cluster, at a thousand bytes a second.
+    fn key(g: &mut Grown, secs: u64) {
+        g.cluster(secs * 1_000);
+        g.block(1, secs * S, true);
+    }
+
+    fn unread(g: &Grown) -> Vec<u64> {
+        g.unread.iter().map(|t| t / S).collect()
+    }
+
+    #[test]
+    fn a_grown_index_keeps_the_stretches_its_jumps_left_unread() {
+        let mut g = Grown { key: Some(1), ..Grown::default() };
+        [0, 2, 4].into_iter().for_each(|s| key(&mut g, s));
+        assert_eq!(unread(&g), [] as [u64; 0], "read from the start");
+        g.jump(false);
+        [20, 22].into_iter().for_each(|s| key(&mut g, s));
+        assert_eq!(unread(&g), [20], "4 s to 20 s");
+        g.jump(false);
+        [10, 12].into_iter().for_each(|s| key(&mut g, s));
+        assert_eq!(unread(&g), [10, 20], "a landing inside it splits it");
+        let _ = g.publish();
+        assert!(!g.unpublished());
+        [14, 16, 18, 20].into_iter().for_each(|s| key(&mut g, s));
+        assert_eq!(unread(&g), [10], "read on into 20 s");
+        let (entries, published) = g.publish();
+        assert_eq!((entries.len(), published), (10, vec![10 * S]));
+        g.jump(false);
+        key(&mut g, 20);
+        assert!(!g.unpublished(), "a keyframe read again changes nothing");
+        g.jump(true);
+        key(&mut g, 0);
+        assert_eq!(unread(&g), [10], "the start read again");
+    }
+
+    #[test]
+    fn a_keyframe_left_out_or_dropped_leaves_the_stretch_over_it_unread() {
+        let mut g = Grown { key: Some(1), ..Grown::default() };
+        [0, 2, 4].into_iter().for_each(|s| key(&mut g, s));
+        g.jump(false);
+        [10, 12].into_iter().for_each(|s| key(&mut g, s));
+        assert_eq!(unread(&g), [10]);
+        g.jump(false);
+        key(&mut g, 1);
+        assert_eq!(unread(&g), [10], "inside a stretch read whole");
+        assert!(g.drop_near(|t| t == 10 * S));
+        assert_eq!(unread(&g), [12], "4 s to 12 s");
+        assert!(g.drop_near(|t| t == 2 * S) && !g.drop_near(|t| t == 3 * S));
+        assert_eq!(unread(&g), [12]);
+        g.jump(false);
+        key(&mut g, 12);
+        g.cluster(5_000);
+        assert!(!g.block(1, 14 * S, true), "out of order with the bytes");
+        key(&mut g, 16);
+        assert_eq!(unread(&g), [12, 16], "nothing joins the read past it");
+    }
+
+    #[test]
+    fn a_grown_index_aims_back_by_the_widest_gap_read_side_by_side() {
+        let mut g = Grown { key: Some(1), ..Grown::default() };
+        key(&mut g, 0);
+        assert_eq!(g.back(), BACK_UNKNOWN, "one keyframe");
+        g.jump(false);
+        key(&mut g, 3);
+        assert_eq!(g.back(), BACK_UNKNOWN, "not side by side");
+        key(&mut g, 7);
+        assert_eq!(g.back(), 5 * S, "4 s and a second");
+        key(&mut g, 40);
+        assert_eq!(g.back(), 5 * S, "far apart, a stretch not read");
+        key(&mut g, 52);
+        assert_eq!(g.back(), BACK_MAX);
+        assert!(g.keyed(7_000) && !g.keyed(7_001));
+    }
+
+    /// A restart reads aside the captions stored before its byte that still show, one up at
+    /// the point by its duration or its track's next cue, and one stored ahead of its time.
+    /// A track with a cue that places no block is not read aside at all.
+    #[test]
+    fn the_captions_up_at_a_restart_are_the_ones_stored_before_it_still_to_show() {
+        let cue = |track: u64, s: u64, dur: Option<u64>, byte: u64, rel: Option<u64>| Cue {
+            time_ns: s * S,
+            track,
+            byte,
+            duration_ns: dur.map(|d| d * S),
+            relative: rel,
+        };
+        let tracks = [track(1, "V_VP9"), track(3, "S_TEXT/UTF8"), track(4, "S_HDMV/PGS")];
+        let cues = [
+            cue(1, 0, None, 100, None),
+            cue(3, 2, Some(3), 100, Some(10)),
+            cue(4, 3, None, 100, Some(20)),
+            cue(3, 6, Some(30), 100, Some(30)),
+            cue(4, 9, None, 100, Some(40)),
+            cue(1, 10, None, 200, None),
+            cue(4, 12, None, 100, Some(50)),
+            cue(3, 13, Some(1), 200, Some(10)),
+        ];
+        let packed = Cues::of(&cues);
+        assert_eq!(placed(&packed, &tracks), [3, 4]);
+        let ends = cue_ends(&packed, &tracks);
+        let up = |on: &dyn Fn(u64) -> bool, byte: u64, at: u64| -> Vec<(u64, u64)> {
+            let refs = up_at(&packed, &ends, on, byte, at * S);
+            refs.iter().map(|r| (r.track, r.time_ns / S)).collect()
+        };
+        let both = |_: u64| true;
+        // the text of 2 s ended, the one of 6 s lasts, the bitmap of 9 s is up until 12 s,
+        // and the one of 12 s was stored ahead
+        assert_eq!(up(&both, 200, 11), [(3, 6), (4, 9), (4, 12)]);
+        assert_eq!(up(&both, 200, 12), [(3, 6), (4, 12)], "ended where the next starts");
+        assert_eq!(up(&|t| t == 3, 200, 11), [(3, 6)], "the linked track alone");
+        assert_eq!(up(&both, 100, 11), [], "nothing lies before the first Cluster");
+        assert_eq!(up(&both, 300, 40), [], "the last bitmap is past its reach");
+        let mut unplaced = cues;
+        unplaced[3].relative = None;
+        assert_eq!(placed(&Cues::of(&unplaced), &tracks), [4]);
+    }
+}

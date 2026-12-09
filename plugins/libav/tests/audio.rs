@@ -154,7 +154,7 @@ fn raw_aac_units_behind_their_config_decode_as_the_adts_stream() {
 
 /// The cookie then the samples of an MP4's first track.
 fn mp4_units(file: &[u8]) -> Vec<Vec<u8>> {
-    let r = profluens_mp4::reader::Mp4Reader::new(file).expect("mp4");
+    let r = profluens_containers::mp4::reader::Mp4Reader::new(file).expect("mp4");
     let t = r.tables();
     let mut out = vec![t.tracks()[0].codec_head().to_vec()];
     out.extend(t.samples().map(|s| file[s.offset() as usize..][..s.size() as usize].to_vec()));
@@ -492,7 +492,7 @@ impl profluens_core::element::Element for Drops {
 #[test]
 fn an_mp3_read_from_a_file_publishes_its_index() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../audio/mp3/tests/fixtures/mono_128_id3.mp3");
+        .join("../containers/tests/fixtures/mp3/mono_128_id3.mp3");
     let file = std::fs::read(path).expect("the fixture");
     let len = file.len() as u64;
     let mut p = profluens_core::pipeline::Pipeline::new();
@@ -507,7 +507,7 @@ fn an_mp3_read_from_a_file_publishes_its_index() {
     assert_eq!(index.duration, Timestamp::from_nanos(350_000_000));
     assert!(index.complete && index.entries.len() == 1, "{index:?}");
     assert_eq!((index.entries[0].time_ns, index.entries[0].byte), (0, 111));
-    let mp3dec = profluens_mp3::index::index_of(
+    let mp3dec = profluens_containers::mp3::index::index_of(
         &file[111..111 + 8192.min(file.len() - 111)],
         111,
         Some(len),

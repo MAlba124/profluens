@@ -149,7 +149,7 @@ fn packet_fixtures() -> Vec<Fixture> {
 fn surround_5_1() -> Fixture {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sines_5_1.mka");
     let file = std::fs::read(path).expect("the 5.1 fixture");
-    let mut reader = profluens_mkv::MatroskaReader::new();
+    let mut reader = profluens_containers::mkv::MatroskaReader::new();
     reader.push(&file).expect("the fixture parses");
     let head = reader.tracks()[0].codec_private.clone();
     let packets: Vec<Vec<u8>> =

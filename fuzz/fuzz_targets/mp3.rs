@@ -1,5 +1,6 @@
-//! profluens-mp3 readers on untrusted bytes, and the tag readers against tags written here.
-//! Knob bits 0-2 head scan piece size, 3 known length, 4-5 probe audio length, 6-7 ID3v2 mode.
+//! `profluens_containers::mp3` readers on untrusted bytes, and the tag readers against tags written
+//! here. Knob bits 0-2 head scan piece size, 3 known length, 4-5 probe audio length, 6-7 ID3v2
+//! mode.
 
 #![no_main]
 // Fuzz target, not an element.
@@ -9,9 +10,9 @@ use std::cell::RefCell;
 
 use libfuzzer_sys::fuzz_target;
 use profluens_codec_parsers::mpeg_audio::Header;
-use profluens_mp3::id3;
-use profluens_mp3::index::{HeadScan, WINDOW, index_of};
-use profluens_mp3::{TAG_FRAME_PROBE, TagFrame, XingToc, probe_props, tag_frame};
+use profluens_containers::mp3::id3;
+use profluens_containers::mp3::index::{HeadScan, WINDOW, index_of};
+use profluens_containers::mp3::{TAG_FRAME_PROBE, TagFrame, XingToc, probe_props, tag_frame};
 use profluens_core::event::TagSink;
 use profluens_core::pipeline::Index;
 use profluens_core::scratch::Arena;

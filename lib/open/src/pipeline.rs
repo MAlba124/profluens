@@ -6,19 +6,19 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-use profluens_avi::AviDemux;
-use profluens_bare::BareSrc;
+use profluens_containers::avi::AviDemux;
+use profluens_containers::bare::BareSrc;
+use profluens_containers::flv::FlvDemux;
+use profluens_containers::mkv::MkvDemux;
+use profluens_containers::mp4::{Limits, Mp4Demux, Mp4Reader};
+use profluens_containers::ogg::OggDemux;
+use profluens_containers::ps::PsDemux;
+use profluens_containers::tsdemux::TsDemux;
 use profluens_core::error::Error;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::memory::EXACT_MAX;
 use profluens_core::pipeline::Pipeline;
 use profluens_elements::io::FileSrc;
-use profluens_flv::FlvDemux;
-use profluens_mkv::MkvDemux;
-use profluens_mp4::{Limits, Mp4Demux, Mp4Reader};
-use profluens_ogg::OggDemux;
-use profluens_ps::PsDemux;
-use profluens_tsdemux::TsDemux;
 
 use crate::parts::Index;
 use crate::{Kind, Opened, TrackDesc, TrackKind};
@@ -172,7 +172,7 @@ fn add_container_demuxer(
             // head without one leaves the demuxer what it finds itself
             let vols = opened.tracks.iter().filter(|track| track.family == "mpeg4/asp");
             for (track, vol) in vols.filter_map(|track| {
-                Some((track, profluens_avi::vol_prefix(opened.codec_head(track))?))
+                Some((track, profluens_containers::avi::vol_prefix(opened.codec_head(track))?))
             }) {
                 built = built.with_codec_head(track.stream as usize, vol.to_vec());
             }

@@ -42,7 +42,7 @@ fn fixture() -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 fn packets(ogg: &[u8]) -> Vec<(Vec<u8>, u64)> {
-    profluens_ogg::demux_all(ogg).into_iter().map(|p| (p.data, p.granule)).collect()
+    profluens_containers::ogg::demux_all(ogg).into_iter().map(|p| (p.data, p.granule)).collect()
 }
 
 fn laced(heads: &[(Vec<u8>, u64)]) -> Vec<u8> {

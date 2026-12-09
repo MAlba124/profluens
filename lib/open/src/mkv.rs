@@ -1,9 +1,11 @@
 // App-side setup, the Cues and the track list once per open.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_mkv::ebml::{id, read_element_header, read_vint};
-use profluens_mkv::reader::block_addition;
-use profluens_mkv::{DemuxError, Parsed, Track, is_audio_family, is_video_family, track_family};
+use profluens_containers::mkv::ebml::{id, read_element_header, read_vint};
+use profluens_containers::mkv::reader::block_addition;
+use profluens_containers::mkv::{
+    DemuxError, Parsed, Track, is_audio_family, is_video_family, track_family,
+};
 
 use crate::{Desc, Hdr10Plus, OpenError, SkipWhy, TrackDesc, TrackKind, id_of, plus, ratio};
 
@@ -74,7 +76,7 @@ pub(crate) fn doc_type(head: &[u8]) -> Option<&[u8]> {
         let h = read_element_header(head, at).ok()?;
         let next = h.data_end().ok()??;
         if h.id == id::DOC_TYPE {
-            return head.get(h.data_start..next).map(profluens_mkv::ebml::read_string);
+            return head.get(h.data_start..next).map(profluens_containers::mkv::ebml::read_string);
         }
         at = next;
     }
@@ -94,17 +96,24 @@ pub(crate) fn places(p: &Parsed) -> (Option<u64>, Passed) {
 }
 
 /// The Cues at the start of `b`, the held bytes from where the SeekHead puts them, as
-/// `profluens_mkv::CuesAt` reads them. None when `b` holds less than that read and is not the end
-/// of the file.
-pub(crate) fn cues_in(b: &[u8], eof: bool, max: u64, p: &Parsed) -> Option<profluens_mkv::Cues> {
+/// `profluens_containers::mkv::CuesAt` reads them. None when `b` holds less than that read and is
+/// not the end of the file.
+pub(crate) fn cues_in(
+    b: &[u8],
+    eof: bool,
+    max: u64,
+    p: &Parsed,
+) -> Option<profluens_containers::mkv::Cues> {
     let hd = &b[..b.len().min(EL_HEAD)];
     if hd.len() < EL_HEAD && !eof {
         return None;
     }
-    let Ok(h) = read_element_header(hd, 0) else { return Some(profluens_mkv::Cues::default()) };
+    let Ok(h) = read_element_header(hd, 0) else {
+        return Some(profluens_containers::mkv::Cues::default());
+    };
     let len = h.size.and_then(|s| (h.data_start as u64).checked_add(s));
     let Some(len) = len.filter(|&len| h.id == id::CUES && len <= max) else {
-        return Some(profluens_mkv::Cues::default());
+        return Some(profluens_containers::mkv::Cues::default());
     };
     let len = usize::try_from(len).ok()?;
     if b.len() < len && !eof {
@@ -112,7 +121,7 @@ pub(crate) fn cues_in(b: &[u8], eof: bool, max: u64, p: &Parsed) -> Option<profl
     }
     let sh = p.seek_head?;
     let body = &b[..len.min(b.len())];
-    Some(profluens_mkv::Cues::parse(body, sh.segment_data_start, sh.timestamp_scale))
+    Some(profluens_containers::mkv::Cues::parse(body, sh.segment_data_start, sh.timestamp_scale))
 }
 
 fn kind_of(family: &str) -> TrackKind {
@@ -172,7 +181,7 @@ fn track(t: &Track, d: &mut Desc) {
     out.bitrate = t.bitrate;
     out.delay_ns = t.codec_delay_ns;
     out.seek_preroll_ns = t.seek_pre_roll_ns;
-    out.colour = profluens_mkv::track_colour(t);
+    out.colour = profluens_containers::mkv::track_colour(t);
     d.push(out);
 }
 

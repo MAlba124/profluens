@@ -3,9 +3,9 @@
 mod common;
 
 use common::*;
+use profluens_containers::mkv::CuesAt;
+use profluens_containers::mkv::walk::MetaAt;
 use profluens_core::fetch::Need;
-use profluens_mkv::CuesAt;
-use profluens_mkv::walk::MetaAt;
 use profluens_open::parts::{Index, Meta};
 use profluens_open::probe::head::{MkvHeadAt, MkvHeadError};
 use profluens_open::{Caps, Kind, OpenError, Opened, TrackKind, Want};
@@ -404,8 +404,8 @@ fn an_he_aac_track_is_described_at_its_output_rate() {
     let asc = vec![0x2B, 0x11, 0x88, 0x00];
     let parsed = profluens_codec_parsers::asc::parse(&asc).unwrap();
     assert_eq!((parsed.rate, parsed.out_rate, parsed.sbr), (24_000, 48_000, true));
-    let track = profluens_mkv::TrackConfig::audio(1, "A_AAC", asc, 24_000.0, 2, 0);
-    let mut w = profluens_mkv::MatroskaWriter::new(vec![track]);
+    let track = profluens_containers::mkv::TrackConfig::audio(1, "A_AAC", asc, 24_000.0, 2, 0);
+    let mut w = profluens_containers::mkv::MatroskaWriter::new(vec![track]);
     let mut file = Vec::new();
     w.write_header(&mut file).unwrap();
     for i in 0..20u64 {
@@ -418,7 +418,7 @@ fn an_he_aac_track_is_described_at_its_output_rate() {
 }
 
 fn synth_mkv_extras_elements() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
 
     let chap_display = el(
         id::CHAPTER_DISPLAY,
@@ -482,7 +482,7 @@ fn synth_mkv_extras(
     seek_attachments: bool,
     att_before_tags: bool,
 ) -> (Vec<u8>, std::ops::Range<u64>, std::ops::Range<u64>) {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
 
     let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();
     let ebml = el(id::EBML, &el(id::DOC_TYPE, b"matroska"));
@@ -620,7 +620,7 @@ fn want_chapters_reads_mkv_chapters_and_chapter_tags_without_attachments() {
 /// EOF.
 #[test]
 fn mkv_earlier_chapters_past_max_tail_still_coalesces_eof_attachments() {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
 
     let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();
     let ebml = el(id::EBML, &el(id::DOC_TYPE, b"matroska"));
@@ -700,7 +700,7 @@ fn mkv_earlier_chapters_past_max_tail_still_coalesces_eof_attachments() {
 /// without reading the trailing attachment bytes.
 #[test]
 fn mkv_playback_cues_prefetch_skips_unlisted_trailing_attachments() {
-    use profluens_mkv::ebml::id;
+    use profluens_containers::mkv::ebml::id;
     use profluens_open::parts::Chapters;
 
     let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();

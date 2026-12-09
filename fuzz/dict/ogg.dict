@@ -1,4 +1,4 @@
-# Page header forms and the identification packets of plugins/formats/ogg/src, RFC 3533,
+# Page header forms and the identification packets of plugins/containers/src/ogg, RFC 3533,
 # RFC 7845 and the Vorbis, FLAC, Theora, Speex and Skeleton mappings.
 capture="OggS"
 page_bos="OggS\x00\x02"

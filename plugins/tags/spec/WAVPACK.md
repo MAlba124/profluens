@@ -167,4 +167,4 @@ Which is byte-for-byte the layout `plugins/tags/src/tail.rs` already measures fo
 Audio and Musepack. §4.0 lists the recommended APEv2 field names (`Artist`, `Title`,
 `Album`, `Track`, `Year`, `Genre`, `Comment`, `Replaygain_*`, `Cover Art (Front)`, …) but
 explicitly places "no restrictions on what field names may be used"; the key mapping is
-`profluens_mp3::id3::parse_ape`'s.
+`profluens_containers::mp3::id3::parse_ape`'s.

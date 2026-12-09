@@ -3,8 +3,8 @@
 // Head copied once per input.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_ogg::OggDemux;
-use profluens_ogg::duration::OGG_TAIL_LEN;
+use profluens_containers::ogg::OggDemux;
+use profluens_containers::ogg::duration::OGG_TAIL_LEN;
 
 use crate::rig::{Bounds, Made, Target};
 

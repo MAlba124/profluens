@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use profluens_bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
+use profluens_containers::bare::fixture::{ac3_frame, dts_frame, eac3_frame, wav_file};
 
 use profluens_open::parts::{Index, Meta};
 use profluens_open::{Caps, Kind, OpenError, TrackKind, Want};
@@ -11,9 +11,9 @@ use profluens_open::{Caps, Kind, OpenError, TrackKind, Want};
 /// A fixture, the family, width and rate of each track, and the milliseconds it lasts.
 type Expect = (&'static str, &'static [(&'static str, u32, u32)], u64);
 
-const TS: &str = "plugins/formats/ts/tests/fixtures";
-const TSD: &str = "plugins/formats/tsdemux/tests/fixtures";
-const PS: &str = "plugins/formats/ps/tests/fixtures";
+const TS: &str = "plugins/containers/tests/fixtures/mpegts";
+const TSD: &str = "plugins/containers/tests/fixtures/tsdemux";
+const PS: &str = "plugins/containers/tests/fixtures/ps";
 
 #[test]
 fn a_hand_built_transport_stream_opens_its_program() {
@@ -63,12 +63,8 @@ fn transport_stream_fixtures_open() {
         ("mpeg2.ts", &[("mpeg2", 128, 0)], 2_000),
         ("audio_mp2.ts", &[("mp3", 0, 48_000)], 1_992),
         ("wrap.ts", &[("h264/annexb", 128, 0), ("aac", 0, 48_000)], 2_117),
-        ("../../../tsdemux/tests/fixtures/mpeg4.ts", &[("mpeg4/asp", 128, 0)], 2_000),
-        (
-            "../../../tsdemux/tests/fixtures/dvbsub.ts",
-            &[("mpeg2", 64, 0), ("subtitle/dvb", 0, 0)],
-            6_040,
-        ),
+        ("../tsdemux/mpeg4.ts", &[("mpeg4/asp", 128, 0)], 2_000),
+        ("../tsdemux/dvbsub.ts", &[("mpeg2", 64, 0), ("subtitle/dvb", 0, 0)], 6_040),
     ];
     for (name, tracks, ms) in want {
         let b = fixture(&format!("{TS}/{name}"));

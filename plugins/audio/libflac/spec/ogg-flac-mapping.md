@@ -4,7 +4,7 @@ Interpretation notes for FLAC-in-Ogg de-framing, per the codec conventions (spec
 First-party codecs — "Spec errata and interpretation decisions get documented in
 `spec/NOTES.md` per crate"). The normative text is the xiph "Ogg Mapping for FLAC"
 (<https://xiph.org/flac/ogg_mapping.html>), which layers a FLAC elementary stream on top
-of the Ogg container (RFC 3533, `../../../formats/ogg/spec/rfc3533.txt`). The FLAC bitstream itself
+of the Ogg container (RFC 3533, `../../../containers/spec/ogg/rfc3533.txt`). The FLAC bitstream itself
 is `rfc9639.txt` (RFC 9639). This mapping is what [`OggFlacDeframe`](../src/oggflac.rs)
 implements; it is the inverse of a muxer that wraps a native FLAC stream into Ogg packets.
 

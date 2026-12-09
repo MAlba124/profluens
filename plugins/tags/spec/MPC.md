@@ -35,7 +35,7 @@ and
 `https://web.archive.org/web/20221207225144id_/http://trac.musepack.net/musepack/wiki/SV7Specification`.
 
 They carry **no licence statement of any kind**, so they are cited rather than committed —
-which is the `plugins/formats/mp4/spec/NOTES.md` treatment for material whose redistribution is doubtful. The
+which is the `plugins/containers/spec/mp4/NOTES.md` treatment for material whose redistribution is doubtful. The
 BSD-licensed reference reader above states the same layout normatively and *is* committed, so
 nothing below depends on a page that may not be re-fetchable. Short passages are quoted with
 attribution.

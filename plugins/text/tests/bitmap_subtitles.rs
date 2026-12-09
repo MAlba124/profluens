@@ -6,11 +6,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use profluens_containers::mkv::reader::MatroskaReader;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::element::Element;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
-use profluens_mkv::reader::MatroskaReader;
 use profluens_text::pgs::{self, DisplaySet, decode_bitmap, decode_rects};
 use profluens_text::{DvbSubDec, PgsDec, VobSubDec};
 

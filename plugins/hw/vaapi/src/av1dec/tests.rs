@@ -233,7 +233,7 @@ fn the_first_units_of_the_mkv_fixture() {
         eprintln!("skip: {MKV} absent");
         return;
     };
-    let mut reader = profluens_mkv::MatroskaReader::new();
+    let mut reader = profluens_containers::mkv::MatroskaReader::new();
     reader.push(&data).unwrap();
     let track = reader.tracks().iter().find(|t| t.codec_id == "V_AV1").unwrap().clone();
     let mut units = Vec::new();

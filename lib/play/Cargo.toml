@@ -37,11 +37,4 @@ profluens-pipewire = { path = "../../plugins/audio/pipewire", optional = true }
 profluens-core = { path = "../../core", features = ["harness"] }
 profluens-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
 profluens-registry = { path = "../registry" }
-profluens-avi = { path = "../../plugins/formats/avi" }
-profluens-bare = { path = "../../plugins/formats/bare" }
-profluens-flv = { path = "../../plugins/formats/flv" }
-profluens-mkv = { path = "../../plugins/formats/mkv" }
-profluens-mp4 = { path = "../../plugins/formats/mp4" }
-profluens-ogg = { path = "../../plugins/formats/ogg" }
-profluens-ps = { path = "../../plugins/formats/ps" }
-profluens-tsdemux = { path = "../../plugins/formats/tsdemux" }
+profluens-containers = { path = "../../plugins/containers" }

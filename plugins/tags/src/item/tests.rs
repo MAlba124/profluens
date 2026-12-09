@@ -415,17 +415,17 @@ fn mkv_tags(pairs: &[(&str, &str)]) -> Vec<u8> {
     el(&[0x12, 0x54, 0xC3, 0x67], &el(&[0x73, 0x73], &tag))
 }
 
-fn attachment(mime: &str, data: Vec<u8>) -> profluens_mkv::Attachment {
-    profluens_mkv::Attachment {
+fn attachment(mime: &str, data: Vec<u8>) -> profluens_containers::mkv::Attachment {
+    profluens_containers::mkv::Attachment {
         media_type: mime.to_string(),
         data,
-        ..profluens_mkv::Attachment::default()
+        ..profluens_containers::mkv::Attachment::default()
     }
 }
 
 #[test]
 fn matroska_tags_and_attachments_read_all_or_nothing() {
-    let meta = profluens_mkv::walk::Meta {
+    let meta = profluens_containers::mkv::walk::Meta {
         tags: mkv_tags(&[("title", "A film"), ("BPS", "1"), ("year", "1999")]),
         pictures: vec![
             attachment("image/jpeg", png(5, 4)),
@@ -442,8 +442,8 @@ fn matroska_tags_and_attachments_read_all_or_nothing() {
         (KIND_UNKNOWN, "image/png", 5),
         "typed by the bytes"
     );
-    let broken = profluens_mkv::walk::Meta {
-        error: Some(profluens_mkv::walk::WalkError::Malformed { at: 7 }),
+    let broken = profluens_containers::mkv::walk::Meta {
+        error: Some(profluens_containers::mkv::walk::WalkError::Malformed { at: 7 }),
         ..meta
     };
     assert_eq!(mkv(broken), ItemTags::default());
@@ -452,17 +452,17 @@ fn matroska_tags_and_attachments_read_all_or_nothing() {
 /// The Segment's title stands in for the TITLE no tag states, a broken walk keeps it.
 #[test]
 fn a_matroska_segment_title_is_the_title_no_tag_states() {
-    let meta = |tags: &[(&str, &str)]| profluens_mkv::walk::Meta {
+    let meta = |tags: &[(&str, &str)]| profluens_containers::mkv::walk::Meta {
         tags: mkv_tags(tags),
-        ..profluens_mkv::walk::Meta::default()
+        ..profluens_containers::mkv::walk::Meta::default()
     };
     let t = mkv_titled(meta(&[("ARTIST", "Band")]), Some("Segment"));
     assert_eq!(t.tags, [pair("TITLE", "Segment"), pair("ARTIST", "Band")]);
     let t = mkv_titled(meta(&[("title", "Tagged"), ("ARTIST", "Band")]), Some("Segment"));
     assert_eq!(t.tags, [pair("TITLE", "Tagged"), pair("ARTIST", "Band")]);
     assert_eq!(mkv_titled(meta(&[]), None), ItemTags::default());
-    let broken = profluens_mkv::walk::Meta {
-        error: Some(profluens_mkv::walk::WalkError::Malformed { at: 7 }),
+    let broken = profluens_containers::mkv::walk::Meta {
+        error: Some(profluens_containers::mkv::walk::WalkError::Malformed { at: 7 }),
         ..meta(&[("TITLE", "Tagged")])
     };
     assert_eq!(mkv_titled(broken, Some("Segment")).tags, [pair("TITLE", "Segment")]);

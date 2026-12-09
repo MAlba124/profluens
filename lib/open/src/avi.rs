@@ -1,4 +1,4 @@
-use profluens_avi::{
+use profluens_containers::avi::{
     AviError, MoviLocation, StreamKind, family_for, first_chunk_of, probe_header, vol_prefix,
 };
 

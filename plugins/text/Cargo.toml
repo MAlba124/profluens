@@ -19,6 +19,6 @@ profluens-subparse = { path = "../subparse", version = "=0.1.0" } # exact, the b
 profluens-core = { path = "../../core", features = ["harness"] }
 profluens-elements = { path = "../../lib/elements" }
 # The end-to-end examples, neither depends on profluens-text.
-profluens-mkv = { path = "../formats/mkv" }
+profluens-containers = { path = "../containers" }
 profluens-libav = { path = "../libav" }
 profluens-sim = { path = "../../lib/sim", features = ["harness"] }

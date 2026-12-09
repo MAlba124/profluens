@@ -160,14 +160,14 @@ pub fn fix_ogg_crcs(bytes: &mut [u8]) {
             at += 4;
             continue;
         }
-        let crc = profluens_ogg::page::page_crc(&bytes[at..end]);
+        let crc = profluens_containers::ogg::page::page_crc(&bytes[at..end]);
         bytes[at + 22..at + 26].copy_from_slice(&crc.to_le_bytes());
         at = end;
     }
 }
 
 pub fn ogg_paged(packets: &[&[u8]], per_page: usize, last_granule: u64) -> Vec<u8> {
-    use profluens_ogg::page::{GRANULE_NONE, flags, write_page};
+    use profluens_containers::ogg::page::{GRANULE_NONE, flags, write_page};
     let mut out = Vec::new();
     let mut sequence = 0u32;
     for (n, packet) in packets.iter().enumerate() {

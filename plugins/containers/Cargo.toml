@@ -1,0 +1,32 @@
+[package]
+name = "profluens-containers"
+description = "Container muxers and demuxers for profluens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+include = ["/src/**", "/LICENSE"]
+
+[lib]
+name = "profluens_containers"
+
+[dependencies]
+profluens-core = { path = "../../core", version = "0.1.0" }
+profluens-registry = { path = "../../lib/registry", version = "0.1.0" }
+profluens-audio = { path = "../../lib/audio", version = "0.1.0" }
+profluens-video = { path = "../../lib/video", version = "0.1.0" }
+profluens-codec-parsers = { path = "../../lib/codec-parsers", version = "0.1.0" }
+stein-arena = { workspace = true }
+
+[dev-dependencies]
+profluens-core = { path = "../../core", features = ["harness"] }
+profluens-reactor = { path = "../../lib/reactor" }
+profluens-sim = { path = "../../lib/sim", features = ["harness", "driver"] }
+profluens-elements = { path = "../../lib/elements" }
+profluens-libflac = { path = "../audio/libflac", features = ["encoder"] }
+profluens-libav = { path = "../libav" }
+profluens-text = { path = "../text" }
+
+[[bench]]
+name = "mpegts_demux_throughput"
+harness = false

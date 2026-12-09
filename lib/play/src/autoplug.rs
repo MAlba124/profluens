@@ -1034,13 +1034,13 @@ mod tests {
 
         // Derive every family from the demuxers' EMITS lists instead of hardcoding them (R3-7).
         let demuxer_emits: [&[&str]; 7] = [
-            profluens_avi::EMITS,
-            profluens_flv::EMITS,
-            profluens_mkv::EMITS,
-            profluens_mp4::EMITS,
-            profluens_ogg::EMITS,
-            profluens_ps::EMITS,
-            profluens_tsdemux::EMITS,
+            profluens_containers::avi::EMITS,
+            profluens_containers::flv::EMITS,
+            profluens_containers::mkv::EMITS,
+            profluens_containers::mp4::EMITS,
+            profluens_containers::ogg::EMITS,
+            profluens_containers::ps::EMITS,
+            profluens_containers::tsdemux::EMITS,
         ];
         let decoder_sets: &[Elements] = &[
             profluens_opus::ELEMENTS,
@@ -1052,8 +1052,10 @@ mod tests {
 
         let mut emitted: Vec<&'static str> =
             demuxer_emits.into_iter().flat_map(|list| list.iter().copied()).collect();
-        // Include bare-stream audio families from profluens-bare as well (R3-7).
-        emitted.extend(profluens_bare::ELEMENTS[0].srcs[0].offers.iter().map(|offer| offer.family));
+        // Include bare-stream audio families from profluens_containers::bare as well (R3-7).
+        emitted.extend(
+            profluens_containers::bare::ELEMENTS[0].srcs[0].offers.iter().map(|offer| offer.family),
+        );
         emitted.sort_unstable();
         emitted.dedup();
 

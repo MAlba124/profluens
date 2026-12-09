@@ -103,14 +103,14 @@ fn an_ogg_stream_shorter_than_stated_opens_what_is_there() {
 fn every_container_shorter_than_stated_ends() {
     let dirs = [
         "lib/open/tests/fixtures",
-        "plugins/formats/mp4/tests/fixtures",
-        "plugins/formats/mkv/tests/fixtures",
-        "plugins/formats/avi/tests/fixtures",
-        "plugins/formats/ogg/tests/fixtures",
-        "plugins/formats/flv/tests/fixtures",
-        "plugins/formats/ts/tests/fixtures",
-        "plugins/formats/tsdemux/tests/fixtures",
-        "plugins/formats/ps/tests/fixtures",
+        "plugins/containers/tests/fixtures/mp4",
+        "plugins/containers/tests/fixtures/mkv",
+        "plugins/containers/tests/fixtures/avi",
+        "plugins/containers/tests/fixtures/ogg",
+        "plugins/containers/tests/fixtures/flv",
+        "plugins/containers/tests/fixtures/mpegts",
+        "plugins/containers/tests/fixtures/tsdemux",
+        "plugins/containers/tests/fixtures/ps",
         "fixtures/out",
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

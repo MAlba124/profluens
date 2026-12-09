@@ -1,6 +1,6 @@
-use profluens_flv::amf;
-use profluens_flv::codec::{self, Audio, Packet, Video};
-use profluens_flv::tag::{self, Reader, Tag};
+use profluens_containers::flv::amf;
+use profluens_containers::flv::codec::{self, Audio, Packet, Video};
+use profluens_containers::flv::tag::{self, Reader, Tag};
 
 use crate::{Desc, OpenError, SkipWhy, TrackDesc, TrackKind};
 

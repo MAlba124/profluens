@@ -1,4 +1,4 @@
-# MPEG audio headers, VBR tags, ID3v2 frame ids, ID3v1 and APEv2, plugins/audio/mp3/src.
+# MPEG audio headers, VBR tags, ID3v2 frame ids, ID3v1 and APEv2, plugins/containers/src/mp3.
 mpeg1_l3="\xFF\xFB\x90\x00"
 mpeg1_l3_crc="\xFF\xFA\x92\xC0"
 mpeg2_l3="\xFF\xF3\x80\x00"

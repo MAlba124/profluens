@@ -353,7 +353,7 @@ pub struct Opened {
     pub(crate) chapters: Chapters,
     /// An MP4's QuickTime chapter track with its samples read, when [`Want::meta`] or
     /// [`Want::chapters`] asks for it, else empty.
-    pub(crate) chapter_track: profluens_mp4::chapters::ChapterTrack,
+    pub(crate) chapter_track: profluens_containers::mp4::chapters::ChapterTrack,
     pub skipped: Vec<Skipped>,
 }
 
@@ -424,7 +424,7 @@ impl Opened {
 
     /// Outside semver, for profluens-tags, which pins profluens-open exactly.
     #[doc(hidden)]
-    pub fn chapter_track(&self) -> &profluens_mp4::chapters::ChapterTrack {
+    pub fn chapter_track(&self) -> &profluens_containers::mp4::chapters::ChapterTrack {
         &self.chapter_track
     }
 
@@ -459,7 +459,7 @@ impl Opened {
     pub fn cue_before(&self, track: u64, t_ns: u64) -> Option<u64> {
         let parts::Index::Mkv(p) = &self.index.0 else { return None };
         // a track's latest cue at or before the time, the lowest Cluster of those at one time
-        let last = |v: profluens_mkv::TrackView<'_>| {
+        let last = |v: profluens_containers::mkv::TrackView<'_>| {
             let time = v.times()[v.floor(t_ns)?];
             let from = v.times().partition_point(|&t| t < time);
             let same = v.times()[from..].iter().take_while(|&&t| t == time).count();
@@ -528,11 +528,11 @@ pub enum OpenError {
 }
 
 impl OpenError {
-    pub(crate) fn mp4(cause: profluens_mp4::Mp4Error) -> OpenError {
+    pub(crate) fn mp4(cause: profluens_containers::mp4::Mp4Error) -> OpenError {
         OpenError::Mp4(ContainerError(Container::Mp4(cause)))
     }
 
-    pub(crate) fn bare(cause: profluens_bare::BareError) -> OpenError {
+    pub(crate) fn bare(cause: profluens_containers::bare::BareError) -> OpenError {
         OpenError::Bare(ContainerError(Container::Bare(cause)))
     }
 }
@@ -570,8 +570,8 @@ pub struct ContainerError(Container);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Container {
-    Mp4(profluens_mp4::Mp4Error),
-    Bare(profluens_bare::BareError),
+    Mp4(profluens_containers::mp4::Mp4Error),
+    Bare(profluens_containers::bare::BareError),
 }
 
 impl ContainerError {
@@ -955,7 +955,7 @@ mod tests {
     #[test]
     fn a_head_in_the_window_is_the_machines() {
         for rel in [
-            "plugins/formats/mp4/tests/fixtures/cues_last.mkv",
+            "plugins/containers/tests/fixtures/mp4/cues_last.mkv",
             "lib/open/tests/fixtures/tagged.mkv",
         ] {
             let b = fixture(rel);
@@ -974,13 +974,13 @@ mod tests {
             assert_eq!(mkv::head_in(&b, 10), None, "past the cap");
             assert_eq!(mkv::head_in(&b[..want.head.len()], 64 << 20), None, "the Cluster unseen");
         }
-        let b = fixture("plugins/formats/mp4/tests/fixtures/tiny_av.mp4");
+        let b = fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
         let want = drive_slice(&mut probe::head::Mp4HeadAt::new(&b, b.len() as u64), &b).unwrap();
         assert_eq!(mp4::head_in(&b, b.len() as u64), Some(want.len()));
-        let last = fixture("plugins/formats/mp4/tests/fixtures/moov_last.mp4");
+        let last = fixture("plugins/containers/tests/fixtures/mp4/moov_last.mp4");
         assert_eq!(mp4::head_in(&last, last.len() as u64), None, "the moov behind the mdat");
         assert_eq!(mp4::head_in(&b[..100], b.len() as u64), None, "the moov cut");
-        let avi = fixture("plugins/formats/avi/tests/fixtures/tiny.avi");
+        let avi = fixture("plugins/containers/tests/fixtures/avi/tiny.avi");
         let want = drive_slice(&mut probe::head::AviHeadAt::new(16 << 20), &avi).unwrap();
         assert_eq!(avi::movi_in(&avi, 16 << 20), Some(want.len()));
         assert_eq!(avi::movi_in(&avi, 100), None);
@@ -1011,10 +1011,10 @@ mod tests {
 
     #[test]
     fn an_mp4_error_states_its_own_text_and_the_cause_as_source() {
-        let e = OpenError::mp4(profluens_mp4::Mp4Error::Missing("stsz"));
+        let e = OpenError::mp4(profluens_containers::mp4::Mp4Error::Missing("stsz"));
         let cause = std::error::Error::source(&e).unwrap();
         assert_eq!(e.to_string(), "the MP4 boxes or sample tables are refused");
         assert_eq!(cause.to_string(), "mp4demux: required box/table missing, stsz");
-        assert!(cause.downcast_ref::<profluens_mp4::Mp4Error>().is_some());
+        assert!(cause.downcast_ref::<profluens_containers::mp4::Mp4Error>().is_some());
     }
 }

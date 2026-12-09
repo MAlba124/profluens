@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 # Declared so cargo flags a double-link of the system libva.
 links = "va"
 

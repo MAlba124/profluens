@@ -10,11 +10,11 @@ repository.workspace = true
 name = "profluens_flv"
 
 [dependencies]
-profluens-core = { path = "../../../core" }
-profluens-registry = { path = "../../../lib/registry" }
+profluens-core = { path = "../../../core", version = "0.1.0" }
+profluens-registry = { path = "../../../lib/registry", version = "0.1.0" }
 # Shared avcC/hvcC reframers and the per-codec offer menus.
-profluens-mkv = { path = "../mkv" }
-profluens-nal = { path = "../../../lib/nal" }
+profluens-mkv = { path = "../mkv", version = "0.1.0" }
+profluens-nal = { path = "../../../lib/nal", version = "0.1.0" }
 
 [dev-dependencies]
 profluens-sim = { path = "../../../lib/sim", features = ["harness"] }

@@ -19,27 +19,27 @@ default = []
 pipeline = ["dep:profluens-elements"]
 
 [dependencies]
-profluens-core = { path = "../../core" }
+profluens-core = { path = "../../core", version = "0.1.0" }
 # The SPS colour, size and depth a container leaves out.
-profluens-nal = { path = "../nal" }
+profluens-nal = { path = "../nal", version = "0.1.0" }
 # The HDR SEI a codec head carries.
-profluens-hdr = { path = "../../plugins/video/hdr" }
+profluens-hdr = { path = "../../plugins/video/hdr", version = "0.1.0" }
 # The speaker bits of an audio head's layout.
-profluens-audio = { path = "../audio" }
-profluens-mkv = { path = "../../plugins/formats/mkv" }
-profluens-mp4 = { path = "../../plugins/formats/mp4" }
-profluens-avi = { path = "../../plugins/formats/avi" }
-profluens-ogg = { path = "../../plugins/formats/ogg" }
-profluens-bare = { path = "../../plugins/formats/bare" }
-profluens-flv = { path = "../../plugins/formats/flv" }
-profluens-mpegts = { path = "../../plugins/formats/ts" }
+profluens-audio = { path = "../audio", version = "0.1.0" }
+profluens-mkv = { path = "../../plugins/formats/mkv", version = "0.1.0" }
+profluens-mp4 = { path = "../../plugins/formats/mp4", version = "0.1.0" }
+profluens-avi = { path = "../../plugins/formats/avi", version = "0.1.0" }
+profluens-ogg = { path = "../../plugins/formats/ogg", version = "0.1.0" }
+profluens-bare = { path = "../../plugins/formats/bare", version = "0.1.0" }
+profluens-flv = { path = "../../plugins/formats/flv", version = "0.1.0" }
+profluens-mpegts = { path = "../../plugins/formats/ts", version = "0.1.0" }
 # The program choice, the ADTS and sequence header reads and the demuxer of a transport stream.
-profluens-tsdemux = { path = "../../plugins/formats/tsdemux" }
-profluens-ps = { path = "../../plugins/formats/ps" }
+profluens-tsdemux = { path = "../../plugins/formats/tsdemux", version = "0.1.0" }
+profluens-ps = { path = "../../plugins/formats/ps", version = "0.1.0" }
 # The MPEG audio header of a transport or program stream's first frame.
-profluens-mp3 = { path = "../../plugins/audio/mp3" }
+profluens-mp3 = { path = "../../plugins/audio/mp3", version = "0.1.0" }
 # The filesrc in front of a demuxer.
-profluens-elements = { path = "../elements", optional = true }
+profluens-elements = { path = "../elements", version = "0.1.0", optional = true }
 
 [dev-dependencies]
 # Pipelines the built demuxers run in.

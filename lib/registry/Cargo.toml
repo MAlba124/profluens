@@ -10,7 +10,7 @@ repository.workspace = true
 name = "profluens_registry"
 
 [dependencies]
-profluens-core = { path = "../../core" }
+profluens-core = { path = "../../core", version = "0.1.0" }
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }

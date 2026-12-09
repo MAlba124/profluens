@@ -11,8 +11,8 @@ name = "profluens_ogg"
 
 [dependencies]
 # Core only for the elements, the reader/writer library is core-independent.
-profluens-core = { path = "../../../core" }
-profluens-registry = { path = "../../../lib/registry" }
+profluens-core = { path = "../../../core", version = "0.1.0" }
+profluens-registry = { path = "../../../lib/registry", version = "0.1.0" }
 
 [dev-dependencies]
 profluens-reactor = { path = "../../../lib/reactor" }

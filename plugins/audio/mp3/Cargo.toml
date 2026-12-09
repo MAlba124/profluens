@@ -10,7 +10,7 @@ repository.workspace = true
 name = "profluens_mp3"
 
 [dependencies]
-profluens-core = { path = "../../../core" }
+profluens-core = { path = "../../../core", version = "0.1.0" }
 
 [dev-dependencies]
 # Seeded corruption rig for tests/corruption.rs.

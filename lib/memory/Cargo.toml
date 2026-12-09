@@ -10,6 +10,6 @@ repository.workspace = true
 name = "profluens_memory"
 
 [dependencies]
-profluens-core = { path = "../../core" }
+profluens-core = { path = "../../core", version = "0.1.0" }
 # Syscalls core does not make.
 libc = "0.2"

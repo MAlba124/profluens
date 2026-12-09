@@ -10,16 +10,16 @@ repository.workspace = true
 name = "profluens_mp4"
 
 [dependencies]
-profluens-core = { path = "../../../core" }
-profluens-registry = { path = "../../../lib/registry" }
+profluens-core = { path = "../../../core", version = "0.1.0" }
+profluens-registry = { path = "../../../lib/registry", version = "0.1.0" }
 # Shared avcC/hvcC reframers.
 profluens-mkv = { path = "../mkv", version = "=0.1.0" } # exact, the muxer uses hidden profluens_mkv::config items
 # The ID3v1 genre table behind `gnre`.
-profluens-mp3 = { path = "../../audio/mp3" }
+profluens-mp3 = { path = "../../audio/mp3", version = "0.1.0" }
 stein-arena = { workspace = true }
-profluens-audio = { path = "../../../lib/audio" }
-profluens-hdr = { path = "../../video/hdr" }
-profluens-nal = { path = "../../../lib/nal" }
+profluens-audio = { path = "../../../lib/audio", version = "0.1.0" }
+profluens-hdr = { path = "../../video/hdr", version = "0.1.0" }
+profluens-nal = { path = "../../../lib/nal", version = "0.1.0" }
 
 [dev-dependencies]
 profluens-core = { path = "../../../core", features = ["harness"] }

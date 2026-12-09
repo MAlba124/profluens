@@ -10,7 +10,7 @@ repository.workspace = true
 name = "profluens_nal"
 
 [dependencies]
-profluens-hdr = { path = "../../plugins/video/hdr" }
+profluens-hdr = { path = "../../plugins/video/hdr", version = "0.1.0" }
 memchr = "2.8"
 
 [lints]

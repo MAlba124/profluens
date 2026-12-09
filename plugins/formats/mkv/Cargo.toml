@@ -10,11 +10,11 @@ repository.workspace = true
 name = "profluens_mkv"
 
 [dependencies]
-profluens-core = { path = "../../../core" }
-profluens-registry = { path = "../../../lib/registry" }
-profluens-audio = { path = "../../../lib/audio" }
-profluens-nal = { path = "../../../lib/nal" }
-profluens-hdr = { path = "../../video/hdr" }
+profluens-core = { path = "../../../core", version = "0.1.0" }
+profluens-registry = { path = "../../../lib/registry", version = "0.1.0" }
+profluens-audio = { path = "../../../lib/audio", version = "0.1.0" }
+profluens-nal = { path = "../../../lib/nal", version = "0.1.0" }
+profluens-hdr = { path = "../../video/hdr", version = "0.1.0" }
 
 [dev-dependencies]
 profluens-reactor = { path = "../../../lib/reactor" }

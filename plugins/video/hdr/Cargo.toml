@@ -10,5 +10,5 @@ repository.workspace = true
 name = "profluens_hdr"
 
 [dependencies]
-profluens-core = { path = "../../../core" }
+profluens-core = { path = "../../../core", version = "0.1.0" }
 memchr = "2.8"

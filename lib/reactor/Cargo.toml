@@ -10,9 +10,9 @@ repository.workspace = true
 name = "profluens_reactor"
 
 [dependencies]
-profluens-core = { path = "../../core" }
+profluens-core = { path = "../../core", version = "0.1.0" }
 # Names pool regions in the process maps.
-profluens-memory = { path = "../memory" }
+profluens-memory = { path = "../memory", version = "0.1.0" }
 # Completion queue, io_uring or epoll.
 stein-io = { workspace = true }
 # Same version stein-io pins, so one copy is in the graph.

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license = "MIT AND OFL-1.1"
 repository.workspace = true
+publish = false
 
 [lib]
 name = "profluens_text"

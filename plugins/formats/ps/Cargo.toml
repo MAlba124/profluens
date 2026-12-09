@@ -10,13 +10,13 @@ repository.workspace = true
 name = "profluens_ps"
 
 [dependencies]
-profluens-core = { path = "../../../core" }
-profluens-audio = { path = "../../../lib/audio" }
-profluens-registry = { path = "../../../lib/registry" }
+profluens-core = { path = "../../../core", version = "0.1.0" }
+profluens-audio = { path = "../../../lib/audio", version = "0.1.0" }
+profluens-registry = { path = "../../../lib/registry", version = "0.1.0" }
 # PES headers, the 33-bit unwrapper, CRC-32 and the stream types.
-profluens-mpegts = { path = "../ts" }
+profluens-mpegts = { path = "../ts", version = "0.1.0" }
 # The grown seek index.
-profluens-tsdemux = { path = "../tsdemux" }
+profluens-tsdemux = { path = "../tsdemux", version = "0.1.0" }
 
 [dev-dependencies]
 profluens-sim = { path = "../../../lib/sim", features = ["harness"] }

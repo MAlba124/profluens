@@ -21,10 +21,10 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 
-pub const DEFAULT_BACK_NS: u64 = 15 * 1_000_000_000;
-pub const DEFAULT_BACK_BYTES: usize = 32 << 20;
-pub const DEFAULT_AHEAD_NS: u64 = 15 * 1_000_000_000;
-pub const DEFAULT_AHEAD_BYTES: usize = 32 << 20;
+pub(crate) const DEFAULT_BACK_NS: u64 = 15 * 1_000_000_000;
+pub(crate) const DEFAULT_BACK_BYTES: usize = 32 << 20;
+pub(crate) const DEFAULT_AHEAD_NS: u64 = 15 * 1_000_000_000;
+pub(crate) const DEFAULT_AHEAD_BYTES: usize = 32 << 20;
 const SLAB_BYTES: usize = 1 << 20;
 const MAX_FREE_SLABS: usize = 16;
 const MAX_FREE_OVERSIZED: usize = 4;
@@ -256,12 +256,15 @@ impl PlaybackBufferHandle {
 
     /// Requests an in-buffer rewind or jump to `cut_pts` (presenting from `land_pts`).
     /// Applied atomically when `Event::SkippedTo { to_time: land_pts }` arrives.
-    pub fn request_local_seek(&self, cut_pts: Timestamp, land_pts: Timestamp) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn request_local_seek(&self, cut_pts: Timestamp, land_pts: Timestamp) -> u64 {
         self.request_local_seek_for(cut_pts, land_pts, land_pts)
     }
 
-    /// Requests an in-buffer rewind or jump applied only when `Event::SkippedTo` matches
-    /// `expected_to_time`.
+    /// Arms an in-buffer rewind or jump to `cut_pts`, presenting from `land_pts`, and returns its
+    /// sequence number. It applies only when `Event::SkippedTo` arrives with `expected_to_time`.
+    /// Arm it, then call `Control::branch_flush_scope` with the same `to_time`, and call
+    /// `cancel_pending_seek` when that call fails.
     pub fn request_local_seek_for(
         &self,
         cut_pts: Timestamp,
@@ -294,7 +297,8 @@ impl PlaybackBufferHandle {
         unpack_applied(self.shared.applied_seek_packed.load(Ordering::Acquire)).0
     }
 
-    pub fn applied_local_seek_status(&self) -> (u64, bool) {
+    #[cfg(test)]
+    pub(crate) fn applied_local_seek_status(&self) -> (u64, bool) {
         unpack_applied(self.shared.applied_seek_packed.load(Ordering::Acquire))
     }
 
@@ -573,10 +577,6 @@ impl PlaybackBuffer {
             ended: false,
         };
         (elem, handle)
-    }
-
-    pub fn handle(&self) -> PlaybackBufferHandle {
-        self.handle.clone()
     }
 
     fn ahead_full(&self) -> bool {

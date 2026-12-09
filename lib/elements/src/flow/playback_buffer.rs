@@ -516,6 +516,11 @@ fn header_cost(header: &PinnedHeader) -> usize {
     header.bytes.len() + size_of::<PinnedHeader>()
 }
 
+/// Coded packet ring with backward history and read-ahead.
+///
+/// Events are not stored. `FormatChange`, `Gap`, `Segment`, `Tags` and `Patch` are forwarded when
+/// they arrive, ahead of packets the buffer still holds. After a local rewind the replayed packets
+/// go out under the last announced format.
 pub struct PlaybackBuffer {
     config: PlaybackBufferConfig,
     handle: PlaybackBufferHandle,

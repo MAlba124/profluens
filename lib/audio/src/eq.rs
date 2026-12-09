@@ -24,16 +24,16 @@ use crate::layout::negotiated_layout;
 use crate::trim::span_at;
 
 pub const MAX_BANDS: usize = 16;
-pub const DEFAULT_RATE: f64 = 48_000.0;
-pub const RAMP_FRAMES: u32 = 1024;
+pub(crate) const DEFAULT_RATE: f64 = 48_000.0;
+pub(crate) const RAMP_FRAMES: u32 = 1024;
 
-pub const FREQ_MIN_HZ: f32 = 10.0;
-pub const FREQ_MAX_HZ: f32 = 23_000.0;
-pub const GAIN_MAX_DB: f32 = 30.0;
-pub const Q_MIN: f32 = 0.05;
-pub const Q_MAX: f32 = 30.0;
-pub const SHELF_Q_MIN: f32 = 0.3;
-pub const SHELF_Q_MAX: f32 = 1.0;
+pub(crate) const FREQ_MIN_HZ: f32 = 10.0;
+pub(crate) const FREQ_MAX_HZ: f32 = 23_000.0;
+pub(crate) const GAIN_MAX_DB: f32 = 30.0;
+pub(crate) const Q_MIN: f32 = 0.05;
+pub(crate) const Q_MAX: f32 = 30.0;
+pub(crate) const SHELF_Q_MIN: f32 = 0.3;
+pub(crate) const SHELF_Q_MAX: f32 = 1.0;
 
 const SUBNORMAL_FLUSH: f64 = 1e-30;
 
@@ -102,7 +102,7 @@ impl Default for Band {
 
 /// Normalized biquad coefficients with `a0` divided out.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Coeffs {
+pub(crate) struct Coeffs {
     pub b0: f64,
     pub b1: f64,
     pub b2: f64,
@@ -179,7 +179,7 @@ impl EqParams {
     }
 }
 
-pub fn clamped_band(band: Band) -> Band {
+pub(crate) fn clamped_band(band: Band) -> Band {
     let finite = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
     let (q_min, q_max) = match band.kind {
         BandKind::LowShelf | BandKind::HighShelf => (SHELF_Q_MIN, SHELF_Q_MAX),
@@ -194,7 +194,7 @@ pub fn clamped_band(band: Band) -> Band {
 }
 
 /// Computes RBJ cookbook biquad coefficients for `band` at `sample_rate`.
-pub fn design_band(band: Band, sample_rate: f64) -> Coeffs {
+pub(crate) fn design_band(band: Band, sample_rate: f64) -> Coeffs {
     let safe_rate = sample_rate.max(1000.0);
     let band = clamped_band(band);
     if matches!(band.kind, BandKind::Peak | BandKind::LowShelf | BandKind::HighShelf)
@@ -261,7 +261,7 @@ pub fn design_band(band: Band, sample_rate: f64) -> Coeffs {
     Coeffs { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 }
 }
 
-pub fn coeffs_response_db(coeffs: Coeffs, freq_hz: f64, sample_rate: f64) -> f64 {
+pub(crate) fn coeffs_response_db(coeffs: Coeffs, freq_hz: f64, sample_rate: f64) -> f64 {
     let omega = std::f64::consts::TAU * freq_hz / sample_rate.max(1000.0);
     let (sin1, cos1) = omega.sin_cos();
     let (sin2, cos2) = (2.0 * omega).sin_cos();
@@ -274,14 +274,14 @@ pub fn coeffs_response_db(coeffs: Coeffs, freq_hz: f64, sample_rate: f64) -> f64
     10.0 * power.max(1e-300).log10()
 }
 
-pub fn response_db(bands: &[Band], freq_hz: f64, sample_rate: f64) -> f64 {
+pub(crate) fn response_db(bands: &[Band], freq_hz: f64, sample_rate: f64) -> f64 {
     bands
         .iter()
         .map(|band| coeffs_response_db(design_band(*band, sample_rate), freq_hz, sample_rate))
         .sum()
 }
 
-pub fn log_freq(index: usize, points: usize, low_hz: f64, high_hz: f64) -> f64 {
+pub(crate) fn log_freq(index: usize, points: usize, low_hz: f64, high_hz: f64) -> f64 {
     let span = (points.max(2) - 1) as f64;
     low_hz * (high_hz / low_hz).powf(index as f64 / span)
 }
@@ -290,7 +290,7 @@ fn coeffs_slice_response_db(coeffs: &[Coeffs], freq_hz: f64, sample_rate: f64) -
     coeffs.iter().map(|band_coeffs| coeffs_response_db(*band_coeffs, freq_hz, sample_rate)).sum()
 }
 
-pub fn applied_preamp_db(
+pub(crate) fn applied_preamp_db(
     preamp_db: f32,
     bands: &[Band],
     sample_rate: f64,
@@ -322,7 +322,7 @@ pub fn applied_preamp_db(
     if over > 0.0 { (clamped_preamp - over) as f32 } else { clamped_preamp as f32 }
 }
 
-pub fn db_to_gain(db: f64) -> f64 {
+pub(crate) fn db_to_gain(db: f64) -> f64 {
     10f64.powf(db / 20.0)
 }
 
@@ -573,7 +573,7 @@ pub struct EqHandle {
 impl EqHandle {
     // Cold constructor.
     #[allow(clippy::disallowed_methods)]
-    pub fn new(initial: EqParams) -> Self {
+    pub(crate) fn new(initial: EqParams) -> Self {
         Self {
             shared: Arc::new(EqShared {
                 params: Mutex::new(initial),

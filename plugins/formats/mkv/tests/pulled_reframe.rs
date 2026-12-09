@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use profluens_color::side::FrameMeta;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
@@ -12,7 +13,6 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pull::Ask;
-use profluens_hdr::side::FrameMeta;
 use profluens_mkv::ebml::{self, id};
 use profluens_mkv::{MatroskaWriter, MkvDemux, TrackConfig};
 
@@ -260,7 +260,8 @@ fn master(out: &mut Vec<u8>, element_id: &[u8], fill: impl FnOnce(&mut Vec<u8>))
 
 fn hdr10plus(maxscl: u32) -> Vec<u8> {
     let mut message = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    message.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
+    message
+        .extend(profluens_color::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
     message
 }
 

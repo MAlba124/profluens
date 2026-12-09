@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use profluens_color::color::StreamColor;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -20,7 +21,6 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
-use profluens_hdr::color::StreamColor;
 use profluens_nal::level;
 use profluens_video::keys::keyed;
 
@@ -1569,7 +1569,7 @@ mod tests {
     /// an input that states none writes none.
     #[test]
     fn the_sps_states_the_colour_it_was_given() {
-        use profluens_hdr::color::{Matrix, Primaries, Range, TransferFn};
+        use profluens_color::color::{Matrix, Primaries, Range, TransferFn};
         let sd = StreamColor {
             matrix: Matrix::from_h273(6),
             primaries: Primaries::from_h273(6),

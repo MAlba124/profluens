@@ -150,6 +150,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "profluens-color"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "profluens-core",
+]
+
+[[package]]
 name = "profluens-core"
 version = "0.1.0"
 dependencies = [
@@ -174,9 +182,9 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bitstream",
+ "profluens-color",
  "profluens-core",
  "profluens-flv",
- "profluens-hdr",
  "profluens-libav",
  "profluens-libflac",
  "profluens-mkv",
@@ -196,20 +204,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-hdr"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "profluens-core",
-]
-
-[[package]]
 name = "profluens-libav"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-color",
  "profluens-core",
- "profluens-hdr",
  "profluens-libav-sys",
  "profluens-mp3",
  "profluens-nal",
@@ -262,8 +262,8 @@ name = "profluens-mkv"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-color",
  "profluens-core",
- "profluens-hdr",
  "profluens-nal",
  "profluens-registry",
 ]
@@ -280,8 +280,8 @@ name = "profluens-mp4"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-color",
  "profluens-core",
- "profluens-hdr",
  "profluens-mkv",
  "profluens-mp3",
  "profluens-nal",
@@ -298,7 +298,7 @@ name = "profluens-nal"
 version = "0.1.0"
 dependencies = [
  "memchr",
- "profluens-hdr",
+ "profluens-color",
 ]
 
 [[package]]
@@ -316,9 +316,9 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bare",
+ "profluens-color",
  "profluens-core",
  "profluens-flv",
- "profluens-hdr",
  "profluens-mkv",
  "profluens-mp3",
  "profluens-mp4",
@@ -407,8 +407,8 @@ dependencies = [
 name = "profluens-tsdemux"
 version = "0.1.0"
 dependencies = [
+ "profluens-color",
  "profluens-core",
- "profluens-hdr",
  "profluens-mpegts",
  "profluens-registry",
 ]
@@ -419,8 +419,8 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-bitstream",
+ "profluens-color",
  "profluens-core",
- "profluens-hdr",
  "profluens-memory",
  "profluens-nal",
  "profluens-registry",
@@ -433,8 +433,8 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "libc",
+ "profluens-color",
  "profluens-core",
- "profluens-hdr",
  "profluens-memory",
  "profluens-nal",
  "profluens-registry",

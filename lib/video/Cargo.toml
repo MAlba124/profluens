@@ -10,7 +10,7 @@ include = ["/src/**", "/LICENSE"]
 [dependencies]
 profluens-core = { path = "../../core", version = "0.1.0" }
 # Re-exported as `color`.
-profluens-hdr = { path = "../../plugins/video/hdr", version = "0.1.0" }
+profluens-color = { path = "../../plugins/video/color", version = "0.1.0" }
 profluens-nal = { path = "../nal", version = "0.1.0" }
 profluens-registry = { path = "../registry", version = "0.1.0" }
 # The decoder shell's dmabuf mode.

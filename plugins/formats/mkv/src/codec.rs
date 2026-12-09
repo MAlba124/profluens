@@ -261,7 +261,7 @@ static RAW_FIELDS: [FieldDesc; 4] = [
 pub const FIELD_DELAY: &str = profluens_audio::FIELD_DELAY;
 
 static VIDEO_FIELDS: [FieldDesc; 12] = {
-    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_color::color::COLOR_OFFER_FIELDS;
     [
         FieldDesc { field: "width", allowed: ConstraintDesc::Any, preferred: None },
         FieldDesc { field: "height", allowed: ConstraintDesc::Any, preferred: None },

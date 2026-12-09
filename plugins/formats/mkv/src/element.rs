@@ -63,7 +63,7 @@ static MUX_AUDIO_FIELDS: [FieldDesc; 3] = [
     },
 ];
 static MUX_VIDEO_FIELDS: [FieldDesc; 13] = {
-    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_color::color::COLOR_OFFER_FIELDS;
     [
         FieldDesc { field: "width", allowed: ConstraintDesc::Any, preferred: None },
         FieldDesc { field: "height", allowed: ConstraintDesc::Any, preferred: None },
@@ -1294,7 +1294,7 @@ impl MkvDemux {
             reader: MatroskaReader::new(),
             scratch: Vec::new(),
             reframe_buf: Vec::new(),
-            side_buf: vec![0u8; profluens_hdr::side::SIDE_CAP].into_boxed_slice(),
+            side_buf: vec![0u8; profluens_color::side::SIDE_CAP].into_boxed_slice(),
             pending: std::collections::VecDeque::new(),
             park_free: Vec::new(),
             posted_duration: false,
@@ -2948,7 +2948,7 @@ impl MkvDemux {
                 ("height", ValueDesc::Int(track.pixel_height as i64)),
             ];
             let colour = crate::color_map::colour_of(track);
-            let mut stated = [("", ValueDesc::Int(0)); profluens_hdr::color::FIELDS.len()];
+            let mut stated = [("", ValueDesc::Int(0)); profluens_color::color::FIELDS.len()];
             let n = colour.write_fields(&mut stated);
             fields.extend_from_slice(&stated[..n]);
             ctx.announce_format(pad, family, &fields);
@@ -4106,11 +4106,11 @@ fn side_records(t35: &Bytes, out: &mut [u8]) -> usize {
         Bytes::Owned(v) => &v[..],
         Bytes::View(m, _) => m.data(),
     };
-    if matches!(profluens_hdr::t35::classify(msg), profluens_hdr::t35::T35Kind::Other) {
+    if matches!(profluens_color::t35::classify(msg), profluens_color::t35::T35Kind::Other) {
         return 0;
     }
-    let mut w = profluens_hdr::side::Writer::new(out);
-    w.push(profluens_hdr::side::Kind::T35, msg);
+    let mut w = profluens_color::side::Writer::new(out);
+    w.push(profluens_color::side::Kind::T35, msg);
     w.len()
 }
 

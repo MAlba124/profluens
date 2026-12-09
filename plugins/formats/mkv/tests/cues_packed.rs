@@ -13,7 +13,7 @@ use profluens_mkv::{Cue, Cues, MatroskaWriter, TrackConfig, parse_cue_tracks, pa
 const FIXTURES: [&str; 5] = [
     "../../../lib/open/tests/fixtures",
     "../../audio/opus/tests/fixtures",
-    "../../video/hdr/tests/fixtures",
+    "../../video/color/tests/fixtures",
     "../bare/tests/fixtures",
     "../mp4/tests/fixtures",
 ];

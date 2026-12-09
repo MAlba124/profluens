@@ -168,35 +168,35 @@ static RAW_ANY_FIELDS: [FieldDesc; 14] = {
         any(FIELD_FPS),
         // Absent colour fields stay unspecified and the consumer defaults by resolution.
         FieldDesc {
-            field: profluens_hdr::color::FIELD_MATRIX,
-            allowed: ConstraintDesc::Set(&profluens_hdr::color::MATRIX_VALUES),
+            field: profluens_color::color::FIELD_MATRIX,
+            allowed: ConstraintDesc::Set(&profluens_color::color::MATRIX_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: profluens_hdr::color::FIELD_RANGE,
-            allowed: ConstraintDesc::Set(&profluens_hdr::color::RANGE_VALUES),
+            field: profluens_color::color::FIELD_RANGE,
+            allowed: ConstraintDesc::Set(&profluens_color::color::RANGE_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: profluens_hdr::color::FIELD_TRANSFER,
-            allowed: ConstraintDesc::Set(&profluens_hdr::color::TRANSFER_VALUES),
+            field: profluens_color::color::FIELD_TRANSFER,
+            allowed: ConstraintDesc::Set(&profluens_color::color::TRANSFER_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: profluens_hdr::color::FIELD_PRIMARIES,
-            allowed: ConstraintDesc::Set(&profluens_hdr::color::PRIMARIES_VALUES),
+            field: profluens_color::color::FIELD_PRIMARIES,
+            allowed: ConstraintDesc::Set(&profluens_color::color::PRIMARIES_VALUES),
             preferred: None,
         },
-        any(profluens_hdr::color::FIELD_MASTERING_RG),
-        any(profluens_hdr::color::FIELD_MASTERING_BW),
-        any(profluens_hdr::color::FIELD_MASTERING_LUMINANCE),
-        any(profluens_hdr::color::FIELD_CONTENT_LIGHT),
+        any(profluens_color::color::FIELD_MASTERING_RG),
+        any(profluens_color::color::FIELD_MASTERING_BW),
+        any(profluens_color::color::FIELD_MASTERING_LUMINANCE),
+        any(profluens_color::color::FIELD_CONTENT_LIGHT),
         FieldDesc {
-            field: profluens_hdr::color::FIELD_CHROMA_SITE,
-            allowed: ConstraintDesc::Set(&profluens_hdr::color::CHROMA_SITE_VALUES),
+            field: profluens_color::color::FIELD_CHROMA_SITE,
+            allowed: ConstraintDesc::Set(&profluens_color::color::CHROMA_SITE_VALUES),
             preferred: None,
         },
-        any(profluens_hdr::color::FIELD_DOVI),
+        any(profluens_color::color::FIELD_DOVI),
     ]
 };
 

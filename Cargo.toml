@@ -33,7 +33,7 @@ members = [
     "plugins/tags",
     "plugins/text",
     "plugins/video/av1",
-    "plugins/video/hdr",
+    "plugins/video/color",
     "sys/libav-sys",
     "sys/libdav1d-sys",
     "sys/libflac-sys",

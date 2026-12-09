@@ -5,10 +5,10 @@
 #![allow(clippy::disallowed_methods)]
 
 use crate::boxes::{self, BoxError, BoxHeader};
-use profluens_hdr::color::{
+use profluens_color::color::{
     ChromaSite, ContentLight, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
 };
-use profluens_hdr::dovi::DoviConfig;
+use profluens_color::dovi::DoviConfig;
 
 pub(crate) use profluens_mkv::Reframer;
 use profluens_nal::record::nal_head_from_config;

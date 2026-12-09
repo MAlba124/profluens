@@ -24,7 +24,7 @@ profluens-core = { path = "../../core", version = "0.1.0" }
 # The SPS colour, size and depth a container leaves out.
 profluens-nal = { path = "../nal", version = "0.1.0" }
 # The HDR SEI a codec head carries.
-profluens-hdr = { path = "../../plugins/video/hdr", version = "0.1.0" }
+profluens-color = { path = "../../plugins/video/color", version = "0.1.0" }
 # The speaker bits of an audio head's layout.
 profluens-audio = { path = "../audio", version = "0.1.0" }
 profluens-mkv = { path = "../../plugins/formats/mkv", version = "0.1.0" }

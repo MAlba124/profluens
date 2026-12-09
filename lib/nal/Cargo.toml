@@ -11,7 +11,7 @@ include = ["/src/**", "/LICENSE"]
 name = "profluens_nal"
 
 [dependencies]
-profluens-hdr = { path = "../../plugins/video/hdr", version = "0.1.0" }
+profluens-color = { path = "../../plugins/video/color", version = "0.1.0" }
 memchr = "2.8"
 
 [lints]

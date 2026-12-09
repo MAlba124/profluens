@@ -513,9 +513,9 @@ name = "profluens-av1"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
- "profluens-hdr",
  "profluens-libdav1d-sys",
  "profluens-memory",
  "profluens-registry",
@@ -555,6 +555,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "profluens-color"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "profluens-core",
+]
+
+[[package]]
 name = "profluens-core"
 version = "0.1.0"
 dependencies = [
@@ -586,14 +594,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-hdr"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "profluens-core",
-]
-
-[[package]]
 name = "profluens-hls"
 version = "0.1.0"
 
@@ -603,9 +603,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-audio",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
- "profluens-hdr",
  "profluens-libav-sys",
  "profluens-memory",
  "profluens-mp3",
@@ -673,9 +673,9 @@ name = "profluens-mkv"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
- "profluens-hdr",
  "profluens-libav",
  "profluens-libflac",
  "profluens-nal",
@@ -697,9 +697,9 @@ name = "profluens-mp4"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
- "profluens-hdr",
  "profluens-libav",
  "profluens-mkv",
  "profluens-mp3",
@@ -719,7 +719,7 @@ name = "profluens-nal"
 version = "0.1.0"
 dependencies = [
  "memchr",
- "profluens-hdr",
+ "profluens-color",
 ]
 
 [[package]]
@@ -740,10 +740,10 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bare",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-flv",
- "profluens-hdr",
  "profluens-libav",
  "profluens-libflac",
  "profluens-mkv",
@@ -791,10 +791,10 @@ dependencies = [
  "profluens-av1",
  "profluens-avi",
  "profluens-bare",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-flv",
- "profluens-hdr",
  "profluens-libav",
  "profluens-libflac",
  "profluens-mkv",
@@ -915,9 +915,9 @@ dependencies = [
 name = "profluens-tsdemux"
 version = "0.1.0"
 dependencies = [
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
- "profluens-hdr",
  "profluens-libav",
  "profluens-mpegts",
  "profluens-reactor",
@@ -933,9 +933,9 @@ dependencies = [
  "libc",
  "profluens-av1",
  "profluens-bitstream",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
- "profluens-hdr",
  "profluens-libav",
  "profluens-libdav1d-sys",
  "profluens-memory",
@@ -953,9 +953,9 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "libc",
+ "profluens-color",
  "profluens-core",
  "profluens-elements",
- "profluens-hdr",
  "profluens-memory",
  "profluens-nal",
  "profluens-reactor",

@@ -94,7 +94,7 @@ Per cue on a video track with `CueRelativePosition`:
 
 In `plugins/formats/mkv/src/element.rs:1012-1230`:
 - **`reader: MatroskaReader`** is embedded directly in `MkvDemux` even though pulled range-mode (`FileSrc`) uses `pull: Pulled` instead. Put `MatroskaReader` behind `Option<Box<MatroskaReader>>`, allocated only if pushed input arrives.
-- **`side_buf: Box<[u8]>`** (`profluens_hdr::side::SIDE_CAP`) is eagerly allocated on every `MkvDemux`, even for SDR or audio-only streams that never carry `BlockAdditions`. Allocate lazily on first `t35` / side-data hit.
+- **`side_buf: Box<[u8]>`** (`profluens_color::side::SIDE_CAP`) is eagerly allocated on every `MkvDemux`, even for SDR or audio-only streams that never carry `BlockAdditions`. Allocate lazily on first `t35` / side-data hit.
 - **`pad_tracks`** clones each `Track` (including `codec_id`, `codec_private`, `language`, `name`) out of `Arc<Parsed>`. Storing only a `track_idx: u16` into `seek.parsed.tracks` (plus per-pad runtime state) avoids duplicating track metadata and `CodecPrivate` per worker.
 
 ---

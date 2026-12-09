@@ -56,9 +56,9 @@ pub struct Track {
     pub colour_range: u8,
     pub colour_transfer: u8,
     pub colour_primaries: u8,
-    pub hdr: profluens_hdr::color::HdrStatic,
+    pub hdr: profluens_color::color::HdrStatic,
     pub chroma_siting: (u8, u8),
-    pub dovi: Option<profluens_hdr::dovi::DoviConfig>,
+    pub dovi: Option<profluens_color::dovi::DoviConfig>,
     /// The BlockAddID whose BlockAdditional a frame carries, a type 4 mapping's
     /// `BlockAddIDValue`, else 4, what WebM uses unmapped for HDR10+. `S_TEXT/WEBVTT`'s cue
     /// settings and identifier for that codec.
@@ -886,7 +886,7 @@ fn parse_addition_mapping(data: &[u8], track: &mut Track) -> Result<(), ReadErro
     match kind {
         T35_ADD_ID if value >= 2 => track.t35_add_id = value,
         ADD_ID_TYPE_DVCC | ADD_ID_TYPE_DVVC => {
-            track.dovi = profluens_hdr::dovi::DoviConfig::from_record(extra).ok()
+            track.dovi = profluens_color::dovi::DoviConfig::from_record(extra).ok()
         }
         _ => {}
     }
@@ -1059,7 +1059,10 @@ fn parse_colour(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
 }
 
 /// Stored in H.265 mastering display SEI units (D.3.28) so container and bitstream compare equal.
-fn parse_mastering(data: &[u8], m: &mut profluens_hdr::color::Mastering) -> Result<(), ReadError> {
+fn parse_mastering(
+    data: &[u8],
+    m: &mut profluens_color::color::Mastering,
+) -> Result<(), ReadError> {
     let xy = |v: f64| (v * 50_000.0).round().clamp(0.0, 50_000.0) as u16;
     let nits = |v: f64| (v * 10_000.0).round().clamp(0.0, u32::MAX as f64) as u32;
     let mut at = 0;

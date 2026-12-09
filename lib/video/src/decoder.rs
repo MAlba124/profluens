@@ -34,10 +34,10 @@ use crate::gpuframe::{
     FrameToken, FrameTx, GPU_FRAME_HEADER_LEN, GpuFrame, GpuFrameChannel, GpuFrameHeader, Planes,
 };
 use crate::simd::{self, Lanes};
-use profluens_hdr::carry::Carry;
-use profluens_hdr::color;
-pub use profluens_hdr::h26x::Scan;
-use profluens_hdr::side::Writer;
+use profluens_color::carry::Carry;
+use profluens_color::color;
+pub use profluens_color::h26x::Scan;
+use profluens_color::side::Writer;
 
 const SINK_PAD: SinkPad = SinkPad(0);
 const SRC_PAD: SrcPad = SrcPad(0);
@@ -104,7 +104,7 @@ pub const fn src_fields(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 7] {
 /// Every colour name is listed, since an announced value survives interning only if some offer
 /// names it.
 pub const fn src_fields_stating_color(pixfmts: &'static [ValueDesc]) -> [FieldDesc; 13] {
-    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_color::color::COLOR_OFFER_FIELDS;
     [
         any(FIELD_WIDTH),
         any(FIELD_HEIGHT),
@@ -2103,7 +2103,7 @@ fn attach_side(ctx: &Ctx, memory: &mut Memory, side: &[u8]) {
 // At construction, never per unit.
 #[allow(clippy::disallowed_methods)]
 fn side_buffer() -> Box<[u8]> {
-    vec![0u8; profluens_hdr::side::SIDE_CAP].into_boxed_slice()
+    vec![0u8; profluens_color::side::SIDE_CAP].into_boxed_slice()
 }
 
 fn announce_gpu(

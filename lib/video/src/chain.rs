@@ -2,10 +2,10 @@
 //! encodes, and the pools and scheduling its elements get. A backend builds the elements from it.
 
 use crate::gpuframe::{DmabufFormat, GpuFrameChannel};
+use profluens_color::color::StreamColor;
 use profluens_core::element::Element;
 use profluens_core::id::ElementId;
 use profluens_core::memory::Allocator;
-use profluens_hdr::color::StreamColor;
 use std::sync::Arc;
 
 /// A picture box, the largest a picture is fitted into, and its bits a sample.

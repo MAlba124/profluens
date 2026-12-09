@@ -4,9 +4,9 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_color::color::{Primaries, StreamColor, TransferFn};
 use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
-use profluens_hdr::color::{Primaries, StreamColor, TransferFn};
 use profluens_vaapi::ffi;
 use profluens_vaapi::va::{Display, ReadbackImage, UploadImage};
 use profluens_vaapi::vpp::format::{self, Kind, P010};

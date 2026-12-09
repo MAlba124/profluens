@@ -7,6 +7,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use profluens_color::color::{
+    ChromaSite, FIELD_ROTATION, Matrix, Primaries, Range, StreamColor, TransferFn,
+};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::ctx::Ctx;
@@ -19,9 +22,6 @@ use profluens_core::format::{OfferDesc, OfferSpec, Value};
 use profluens_core::id::SinkPad;
 use profluens_core::memory::Memory;
 use profluens_core::time::Timestamp;
-use profluens_hdr::color::{
-    ChromaSite, FIELD_ROTATION, Matrix, Primaries, Range, StreamColor, TransferFn,
-};
 use profluens_video::format::{
     FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat, RAW_ANY_OFFER,
 };
@@ -530,19 +530,19 @@ fn read_id<'ctx>(
 
 fn read_color(ctx: &Ctx, fixed: &profluens_core::format::FixedFormat) -> StreamColor {
     let mut color = StreamColor::default();
-    if let Some(name) = read_id(ctx, fixed, profluens_hdr::color::FIELD_MATRIX) {
+    if let Some(name) = read_id(ctx, fixed, profluens_color::color::FIELD_MATRIX) {
         color.matrix = Matrix::from_caps_name(name);
     }
-    if let Some(name) = read_id(ctx, fixed, profluens_hdr::color::FIELD_RANGE) {
+    if let Some(name) = read_id(ctx, fixed, profluens_color::color::FIELD_RANGE) {
         color.range = Range::from_caps_name(name);
     }
-    if let Some(name) = read_id(ctx, fixed, profluens_hdr::color::FIELD_TRANSFER) {
+    if let Some(name) = read_id(ctx, fixed, profluens_color::color::FIELD_TRANSFER) {
         color.transfer = TransferFn::from_caps_name(name);
     }
-    if let Some(name) = read_id(ctx, fixed, profluens_hdr::color::FIELD_PRIMARIES) {
+    if let Some(name) = read_id(ctx, fixed, profluens_color::color::FIELD_PRIMARIES) {
         color.primaries = Primaries::from_caps_name(name);
     }
-    if let Some(name) = read_id(ctx, fixed, profluens_hdr::color::FIELD_CHROMA_SITE) {
+    if let Some(name) = read_id(ctx, fixed, profluens_color::color::FIELD_CHROMA_SITE) {
         color.chroma = ChromaSite::from_caps_name(name);
     }
     color

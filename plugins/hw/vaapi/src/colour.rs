@@ -1,7 +1,7 @@
 //! The colour an H.264 or H.265 bitstream states: the VUI signal type (H.264 E.1.1, H.265 E.2.1)
 //! and the HDR SEI, mastering display (137) and content light level (144), H.265 D.2.28 and D.2.35.
 
-use profluens_hdr::color::{
+use profluens_color::color::{
     ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
 };
 pub use profluens_nal::color::vui_signal;
@@ -96,10 +96,10 @@ pub fn sei_hdr(rbsp: &[u8], hdr: &mut HdrStatic) -> bool {
 }
 
 pub struct HdrCarry {
-    carry: profluens_hdr::carry::Carry,
+    carry: profluens_color::carry::Carry,
     side: Box<[u8]>,
     scratch: Box<[u8]>,
-    pub dovi: Option<profluens_hdr::dovi::DoviConfig>,
+    pub dovi: Option<profluens_color::dovi::DoviConfig>,
 }
 
 impl HdrCarry {
@@ -107,8 +107,8 @@ impl HdrCarry {
     #[allow(clippy::disallowed_methods)]
     pub fn new() -> HdrCarry {
         HdrCarry {
-            carry: profluens_hdr::carry::Carry::new(),
-            side: vec![0u8; profluens_hdr::side::SIDE_CAP].into_boxed_slice(),
+            carry: profluens_color::carry::Carry::new(),
+            side: vec![0u8; profluens_color::side::SIDE_CAP].into_boxed_slice(),
             scratch: vec![0u8; 8192].into_boxed_slice(),
             dovi: None,
         }
@@ -118,15 +118,15 @@ impl HdrCarry {
     /// once.
     pub fn gather<'a>(
         &mut self,
-        codec: profluens_hdr::h26x::Codec,
+        codec: profluens_color::h26x::Codec,
         nals: impl Iterator<Item = &'a [u8]>,
         unit: &profluens_core::memory::Memory,
         pts: u64,
         hdr: &mut HdrStatic,
     ) -> bool {
         let mut scan =
-            profluens_hdr::h26x::Scan::new(profluens_hdr::side::Writer::new(&mut self.side));
-        profluens_hdr::h26x::scan_nals(codec, nals, &mut self.scratch, &mut scan);
+            profluens_color::h26x::Scan::new(profluens_color::side::Writer::new(&mut self.side));
+        profluens_color::h26x::scan_nals(codec, nals, &mut self.scratch, &mut scan);
         settle(&mut self.carry, &mut self.dovi, scan, unit, pts, hdr)
     }
 
@@ -137,8 +137,8 @@ impl HdrCarry {
         hdr: &mut HdrStatic,
     ) -> bool {
         let mut scan =
-            profluens_hdr::h26x::Scan::new(profluens_hdr::side::Writer::new(&mut self.side));
-        profluens_hdr::av1::scan(unit.data(), &mut scan);
+            profluens_color::h26x::Scan::new(profluens_color::side::Writer::new(&mut self.side));
+        profluens_color::av1::scan(unit.data(), &mut scan);
         settle(&mut self.carry, &mut self.dovi, scan, unit, pts, hdr)
     }
 
@@ -164,9 +164,9 @@ impl Default for HdrCarry {
 }
 
 fn settle(
-    carry: &mut profluens_hdr::carry::Carry,
-    dovi: &mut Option<profluens_hdr::dovi::DoviConfig>,
-    mut scan: profluens_hdr::h26x::Scan<'_>,
+    carry: &mut profluens_color::carry::Carry,
+    dovi: &mut Option<profluens_color::dovi::DoviConfig>,
+    mut scan: profluens_color::h26x::Scan<'_>,
     unit: &profluens_core::memory::Memory,
     pts: u64,
     hdr: &mut HdrStatic,
@@ -177,9 +177,9 @@ fn settle(
         light: scan.light.unwrap_or(hdr.light),
     };
     if dovi.is_none() {
-        let meta = profluens_hdr::side::FrameMeta::read(scan.side.bytes()).ok();
+        let meta = profluens_color::side::FrameMeta::read(scan.side.bytes()).ok();
         let rpu = meta.and_then(|m| Some((m.dovi_rpu_header()?.ok()?, m.dovi_el())));
-        *dovi = rpu.and_then(|(h, el)| profluens_hdr::dovi::DoviConfig::derived(&h, el));
+        *dovi = rpu.and_then(|(h, el)| profluens_color::dovi::DoviConfig::derived(&h, el));
     }
     scan.side.merge_under(unit.side());
     carry.put(pts, scan.side.bytes());

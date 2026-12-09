@@ -39,7 +39,7 @@ use crate::va::{
 use crate::vpp::Target;
 use profluens_bitstream::h264 as bs;
 use profluens_bitstream::{Event as DpbEvent, Events, Fate, Slot};
-use profluens_hdr::color::{self as colour, COLOR_OFFER_FIELDS, HdrStatic};
+use profluens_color::color::{self as colour, COLOR_OFFER_FIELDS, HdrStatic};
 use profluens_nal::prefixed::Framing;
 use profluens_video::decoder::{Color, color_fields};
 
@@ -1415,7 +1415,7 @@ impl Element for VaapiH264Dec {
             let head = inbuf.flags.contains(BufferFlags::HEADER);
             h264parse::split_framed_into(au, head, &mut self.framing, &mut sc.nals);
             if self.side.gather(
-                profluens_hdr::h26x::Codec::H264,
+                profluens_color::h26x::Codec::H264,
                 sc.nals.iter().map(|n| n.raw(au)),
                 &inbuf.memory,
                 inbuf.pts.0,

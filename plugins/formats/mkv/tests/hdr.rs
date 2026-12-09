@@ -6,6 +6,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use profluens_color::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
+use profluens_color::dovi::DoviConfig;
+use profluens_color::side::FrameMeta;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -16,9 +19,6 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_elements::io::FileSrc;
-use profluens_hdr::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
-use profluens_hdr::dovi::DoviConfig;
-use profluens_hdr::side::FrameMeta;
 use profluens_mkv::ebml::{self, id};
 use profluens_mkv::{MatroskaReader, MatroskaWriter, MkvDemux, TrackConfig};
 
@@ -42,7 +42,7 @@ fn block(track: u8, rel: i16, flags: u8, frame: &[u8]) -> Vec<u8> {
 
 fn hdr10plus(maxscl: u32) -> Vec<u8> {
     let mut m = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    m.extend(profluens_hdr::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
+    m.extend(profluens_color::hdr10plus::sample_payload([maxscl, maxscl / 2, maxscl / 4], 400));
     m
 }
 
@@ -240,7 +240,7 @@ fn hdr10plus_additions_ride_each_frame_as_side_data_pushed_and_pulled() {
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../video/hdr/tests/fixtures")
+        .join("../../video/color/tests/fixtures")
         .join(name);
     std::fs::read(path).expect("the fixture")
 }

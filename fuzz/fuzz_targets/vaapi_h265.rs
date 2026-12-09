@@ -1,6 +1,6 @@
-//! The profluens-vaapi H.265 parser, no display. Input is a knob byte then the bytes. `knob & 3` picks
-//! the mode, 0 and 1 an Annex B stream, 2 the tile, scan and log helpers, 3 an SPS, a PPS and a
-//! slice NAL each behind a `u16` LE length. Parsed values must stay in the spec's ranges, and a
+//! The profluens-vaapi H.265 parser, no display. Input is a knob byte then the bytes. `knob & 3`
+//! picks the mode, 0 and 1 an Annex B stream, 2 the tile, scan and log helpers, 3 an SPS, a PPS and
+//! a slice NAL each behind a `u16` LE length. Parsed values must stay in the spec's ranges, and a
 //! slice header must not depend on the bytes past it.
 
 #![no_main]
@@ -8,7 +8,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use profluens_hdr::color::HdrStatic;
+use profluens_color::color::HdrStatic;
 use profluens_vaapi::colour;
 use profluens_vaapi::h264parse::BitReader;
 use profluens_vaapi::h265parse::{
@@ -319,7 +319,8 @@ fn helpers(b: &[u8]) {
     // Tiles as the decoder asks for them into VA's 19 widths or 21 heights, up to 20 columns or
     // 22 rows of a 1024 CTB picture. A full grid leaves its last tile to the rest.
     let uniform = c[0] & 1 != 0;
-    let (len, most) = if c[0] & 2 == 0 { (19, p::TILE_COLUMNS_MAX) } else { (21, p::TILE_ROWS_MAX) };
+    let (len, most) =
+        if c[0] & 2 == 0 { (19, p::TILE_COLUMNS_MAX) } else { (21, p::TILE_ROWS_MAX) };
     let count = u32::from(c[1]) % most + 1;
     let ctbs = (u32::from(u16::from_le_bytes([c[2], c[3]])) % 1024 + 1).max(count);
     let coded: Vec<u32> = rest.chunks(2).map(|w| u32::from(w[0]) % 64).collect();

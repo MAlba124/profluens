@@ -11,13 +11,13 @@ mod chain;
 
 use std::sync::mpsc;
 
+use profluens_color::color::{
+    ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
+};
 use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
-use profluens_hdr::color::{
-    ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
-};
 
 use profluens_vaapi::gpuframe::GpuFrameChannel;
 use profluens_vaapi::{VaapiH265Dec, VaapiH265Enc};

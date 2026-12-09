@@ -1,5 +1,5 @@
-use profluens_hdr::color::{ContentLight, HdrStatic, Mastering};
-use profluens_hdr::h26x::{SEI_CONTENT_LIGHT, SEI_MASTERING_DISPLAY, sei_messages};
+use profluens_color::color::{ContentLight, HdrStatic, Mastering};
+use profluens_color::h26x::{SEI_CONTENT_LIGHT, SEI_MASTERING_DISPLAY, sei_messages};
 use profluens_nal::bits::de_emulate;
 use profluens_nal::config::{NalCodec, nal_ranges};
 use profluens_nal::{h264parse, h265parse};
@@ -11,7 +11,7 @@ struct Stated {
     width: u32,
     height: u32,
     depth: u8,
-    colour: profluens_hdr::color::StreamColor,
+    colour: profluens_color::color::StreamColor,
     sar: (u16, u16),
     chroma: Chroma,
 }

@@ -263,7 +263,7 @@ fn vp8_remux_preserves_colour() {
 
 #[test]
 fn vp8_remux_preserves_hdr_static_metadata() {
-    use profluens_hdr::color::{ContentLight, HdrStatic, Mastering};
+    use profluens_color::color::{ContentLight, HdrStatic, Mastering};
     let hdr = HdrStatic {
         mastering: Mastering {
             primaries: [[35400, 14600], [8500, 39850], [6550, 2300]],

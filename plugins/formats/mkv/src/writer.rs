@@ -52,9 +52,9 @@ pub struct ColourConfig {
     pub range: u8,
     pub transfer: u8,
     pub primaries: u8,
-    pub hdr: profluens_hdr::color::HdrStatic,
+    pub hdr: profluens_color::color::HdrStatic,
     pub chroma_siting: (u8, u8),
-    pub dovi: Option<profluens_hdr::dovi::DoviConfig>,
+    pub dovi: Option<profluens_color::dovi::DoviConfig>,
 }
 
 impl Default for ColourConfig {
@@ -434,7 +434,7 @@ impl MatroskaWriter {
 
     /// The Dolby Vision mapping as FFmpeg's matroskaenc writes it. A record past profile 10 has no
     /// type and is left out.
-    fn write_dovi_mapping(out: &mut Vec<u8>, dovi: &profluens_hdr::dovi::DoviConfig) {
+    fn write_dovi_mapping(out: &mut Vec<u8>, dovi: &profluens_color::dovi::DoviConfig) {
         if dovi.profile > 10 {
             return;
         }
@@ -504,7 +504,7 @@ impl MatroskaWriter {
     }
 
     /// HDR static metadata back from H.265 SEI units (D.3.28) to cd/m2 and CIE 1931 floats.
-    fn write_hdr(out: &mut Vec<u8>, hdr: &profluens_hdr::color::HdrStatic) {
+    fn write_hdr(out: &mut Vec<u8>, hdr: &profluens_color::color::HdrStatic) {
         if hdr.light.max_cll != 0 {
             ebml::write_uint(out, id::MAX_CLL, u64::from(hdr.light.max_cll));
         }

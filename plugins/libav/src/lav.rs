@@ -8,10 +8,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use profluens_core::memory::Memory;
-use profluens_hdr::color::{
+use profluens_color::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, TransferFn,
 };
+use profluens_core::memory::Memory;
 use profluens_libav_sys as ffi;
 use profluens_video::decoder::{self, Color, HeldLayout, Planar, PlaneRef};
 use profluens_video::{PixelFormat, PixelFormats};

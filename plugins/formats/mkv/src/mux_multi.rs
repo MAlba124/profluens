@@ -112,7 +112,7 @@ static MUXN_AAC_FIELDS: [FieldDesc; 4] = [
     FieldDesc { field: crate::codec::FIELD_DELAY, allowed: ConstraintDesc::Any, preferred: None },
 ];
 static MUXN_VIDEO_FIELDS: [FieldDesc; 13] = {
-    let c = profluens_hdr::color::COLOR_OFFER_FIELDS;
+    let c = profluens_color::color::COLOR_OFFER_FIELDS;
     [
         FieldDesc { field: "width", allowed: ConstraintDesc::Any, preferred: None },
         FieldDesc { field: "height", allowed: ConstraintDesc::Any, preferred: None },

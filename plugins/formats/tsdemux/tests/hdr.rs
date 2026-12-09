@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use profluens_color::dovi::DoviConfig;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -14,7 +15,6 @@ use profluens_core::event::Event;
 use profluens_core::format::{OfferDesc, Value};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
-use profluens_hdr::dovi::DoviConfig;
 use profluens_tsdemux::TsDemux;
 
 fn fixture() -> Vec<u8> {
@@ -139,11 +139,11 @@ impl Element for Rec {
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         if let Event::FormatChange(f) = event {
-            let dovi = match ctx.field_id(profluens_hdr::color::FIELD_DOVI).and_then(|id| f.get(id))
-            {
-                Some(Value::Int(v)) => Some(v),
-                _ => None,
-            };
+            let dovi =
+                match ctx.field_id(profluens_color::color::FIELD_DOVI).and_then(|id| f.get(id)) {
+                    Some(Value::Int(v)) => Some(v),
+                    _ => None,
+                };
             let family = ctx.family_name(f.family).unwrap_or("?").to_string();
             self.0.lock().unwrap().push((family, dovi));
         }

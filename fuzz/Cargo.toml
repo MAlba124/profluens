@@ -24,7 +24,7 @@ profluens-ogg = { path = "../plugins/formats/ogg" }
 profluens-text = { path = "../plugins/text" }
 profluens-subparse = { path = "../plugins/subparse" }
 profluens-tags = { path = "../plugins/tags", features = ["fixture"] }
-profluens-hdr = { path = "../plugins/video/hdr" }
+profluens-color = { path = "../plugins/video/color" }
 profluens-libflac = { path = "../plugins/audio/libflac", features = ["encoder"] }
 profluens-mp3 = { path = "../plugins/audio/mp3" }
 profluens-video = { path = "../lib/video" }

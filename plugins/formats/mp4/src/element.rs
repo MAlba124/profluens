@@ -1,6 +1,7 @@
 //! `Mp4Demux`, the ISO-BMFF demuxer element. Tracks resolve from a head given at
 //! construction, since a mid-pipeline element gets no input during preroll.
 
+use profluens_color::color::{COLOR_OFFER_FIELDS, StreamColor};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -18,7 +19,6 @@ use profluens_core::memory::{EXACT_MAX, Memory};
 use profluens_core::pull::Ask;
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
-use profluens_hdr::color::{COLOR_OFFER_FIELDS, StreamColor};
 
 use crate::boxes::FourCc;
 use crate::codec::{self, Reframer};
@@ -1225,12 +1225,12 @@ impl Mp4Demux {
                     fields.push(("duration", ValueDesc::Int(duration_ns as i64)));
                 }
                 let mut colour_fields =
-                    [("", ValueDesc::Int(0)); profluens_hdr::color::FIELDS.len()];
+                    [("", ValueDesc::Int(0)); profluens_color::color::FIELDS.len()];
                 let n = colour.write_fields(&mut colour_fields);
                 fields.extend_from_slice(&colour_fields[..n]);
                 // only where an element declares it, an un-interned name drops the whole
                 // announcement
-                let turn = profluens_hdr::color::FIELD_ROTATION;
+                let turn = profluens_color::color::FIELD_ROTATION;
                 if rotation != 0 && ctx.field_id(turn).is_some() {
                     fields.push((turn, ValueDesc::Int(i64::from(rotation))));
                 }

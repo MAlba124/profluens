@@ -1,5 +1,6 @@
 //! Malformed and truncated input never panics, fed whole and byte by byte.
 
+#![cfg(feature = "mkv_demux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

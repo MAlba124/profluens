@@ -241,6 +241,7 @@ pub fn parse_tkhd(body: &[u8]) -> Result<Tkhd, BoxError> {
     Ok(Tkhd { track_id, width, height, enabled: head.flags & 1 != 0, alternate_group, rotation })
 }
 
+#[cfg(feature = "mp4_demux")]
 pub(crate) fn parse_kind(body: &[u8]) -> Option<(&[u8], &[u8])> {
     let rest = body.get(4..)?;
     let end = rest.iter().position(|b| *b == 0)?;
@@ -249,6 +250,7 @@ pub(crate) fn parse_kind(body: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((scheme, value))
 }
 
+#[cfg(feature = "mp4_demux")]
 pub(crate) fn parse_elng(body: &[u8]) -> Option<&str> {
     let tag = body.get(4..)?.split(|b| *b == 0).next()?;
     std::str::from_utf8(tag).ok().filter(|t| !t.is_empty())
@@ -268,6 +270,7 @@ fn mdhd_language(packed: u16) -> [u8; 3] {
     if code.iter().all(u8::is_ascii_lowercase) { code } else { *b"und" }
 }
 
+#[cfg(feature = "mp4_demux")]
 pub(crate) fn parse_hdlr_name(body: &[u8]) -> &str {
     let name = body.get(24..).unwrap_or(&[]);
     let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
@@ -568,6 +571,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "mp4_demux")]
     #[test]
     fn track_header_kind_and_extended_language() {
         let mut tkhd = vec![0, 0, 0, 3];

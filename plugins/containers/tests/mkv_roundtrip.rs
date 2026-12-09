@@ -1,6 +1,7 @@
 //! Structural round-trip of the writer, read back with the test EBML reader in `common/`.
 //! An `ffmpeg` oracle runs when the binary is present.
 
+#![cfg(feature = "mkv_mux")]
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods)]
 

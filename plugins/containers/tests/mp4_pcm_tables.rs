@@ -1,5 +1,6 @@
 //! Uncompressed audio sample tables that a hostile or unusual file declares.
 
+#![cfg(feature = "mp4_demux")]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

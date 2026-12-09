@@ -1,5 +1,6 @@
 //! Robustness, the demuxer recovers at the next valid page after garbage or truncation.
 
+#![cfg(all(feature = "ogg_demux", feature = "ogg_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

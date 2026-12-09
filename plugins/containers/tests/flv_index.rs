@@ -1,6 +1,7 @@
 //! The seek index from `keyframes` and grown without it, and seeks to an index byte and to
 //! a byte inside a tag, which a resync reads on from.
 
+#![cfg(feature = "flv_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/flv/mod.rs"]

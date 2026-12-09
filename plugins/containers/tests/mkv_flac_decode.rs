@@ -1,5 +1,6 @@
 //! A muxed A_FLAC track demuxes and decodes bit-exact through `FlacDec`.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

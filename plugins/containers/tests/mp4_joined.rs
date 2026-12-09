@@ -1,6 +1,7 @@
 //! A pulled `mp4demux` asks a source that reads in order for few long ranges and one that reads
 //! at once for a range a reframed sample, and puts out what a pushed one does either way.
 
+#![cfg(feature = "mp4_demux")]
 // Tests own their fixtures and their recordings.
 #![allow(clippy::disallowed_methods)]
 

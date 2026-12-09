@@ -1,5 +1,6 @@
 //! `MkvMuxN` end to end in a real pipeline, plus its loud failure modes.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

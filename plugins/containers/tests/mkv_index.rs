@@ -1,5 +1,6 @@
 //! The seek index `mkvdemux` publishes, from read Cues, grown from Clusters, or handed over.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // A test's own fixtures and threads, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

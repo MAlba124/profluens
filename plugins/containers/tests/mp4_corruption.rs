@@ -1,6 +1,7 @@
 //! Untrusted-input gate. Seeded corruptions of well-formed MP4 must not panic, hang or grow heap
 //! or output past a bound. `profluens_sim::corrupt` documents the seed and replay variables.
 
+#![cfg(feature = "mp4_demux")]
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 

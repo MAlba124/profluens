@@ -4,42 +4,68 @@
 
 #![deny(unsafe_code)]
 
+#[cfg(feature = "ts_demux")]
 pub mod es;
 pub mod index;
+#[cfg(feature = "ts_demux")]
 pub mod seek;
 
+#[cfg(feature = "ts_demux")]
 use std::collections::VecDeque;
+#[cfg(feature = "ts_demux")]
 use std::fmt;
+#[cfg(feature = "ts_demux")]
 use std::sync::Arc;
 
+#[cfg(feature = "ts_demux")]
 use crate::mpegts::{
     Codec, Config, ConfigError, Demux, Encryption, Limits, PesUnit, Span, Spans, Step, StreamInfo,
     Unwrapper, congruent,
 };
+#[cfg(feature = "ts_demux")]
 use crate::mpegts::{UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED};
+#[cfg(feature = "ts_demux")]
 use profluens_core::batch::Inputs;
+#[cfg(feature = "ts_demux")]
 use profluens_core::buffer::BufferFlags;
+#[cfg(feature = "ts_demux")]
 use profluens_core::bus::BusMessage;
+#[cfg(feature = "ts_demux")]
 use profluens_core::ctx::{Ctx, Disposition, SeekTarget, Stream, StreamKind};
+#[cfg(feature = "ts_demux")]
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
+#[cfg(feature = "ts_demux")]
 use profluens_core::error::Error;
+#[cfg(feature = "ts_demux")]
 use profluens_core::event::Event;
+#[cfg(feature = "ts_demux")]
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
+#[cfg(feature = "ts_demux")]
 use profluens_core::id::{SinkPad, SrcPad};
+#[cfg(feature = "ts_demux")]
 use profluens_core::log;
+#[cfg(feature = "ts_demux")]
 use profluens_core::log::Level;
+#[cfg(feature = "ts_demux")]
 use profluens_core::memory::Memory;
+#[cfg(feature = "ts_demux")]
 use profluens_core::pull::{Fed, Feed};
+#[cfg(feature = "ts_demux")]
 use profluens_core::rate;
+#[cfg(feature = "ts_demux")]
 use profluens_core::time::Timestamp;
 use profluens_registry::{Elements, Registry};
 
+#[cfg(feature = "ts_demux")]
 use es::Adts;
+#[cfg(feature = "ts_demux")]
 use index::{Grown, Key, Placed};
+#[cfg(feature = "ts_demux")]
 use seek::{Base, Bisect, Landing};
 
+#[cfg(feature = "ts_demux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TsError {
     Config(ConfigError),
@@ -52,6 +78,7 @@ pub enum TsError {
     NotPrerolled,
 }
 
+#[cfg(feature = "ts_demux")]
 impl fmt::Display for TsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -70,10 +97,13 @@ impl fmt::Display for TsError {
     }
 }
 
+#[cfg(feature = "ts_demux")]
 impl std::error::Error for TsError {}
 
+#[cfg(feature = "ts_demux")]
 static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 
+#[cfg(feature = "ts_demux")]
 static VIDEO_FIELDS: [FieldDesc; 1] = [FieldDesc {
     field: profluens_video::color::FIELD_DOVI,
     allowed: ConstraintDesc::Any,
@@ -81,6 +111,7 @@ static VIDEO_FIELDS: [FieldDesc; 1] = [FieldDesc {
 }];
 
 /// Video families again with the record's field, after the bare ones so a link fixes none.
+#[cfg(feature = "ts_demux")]
 static SRC_OFFERS: [OfferDesc; 13] = [
     OfferDesc::any("bytes"),
     OfferDesc::any("h264/annexb"),
@@ -98,6 +129,7 @@ static SRC_OFFERS: [OfferDesc; 13] = [
 ];
 
 /// Every family the src pads offer, `bytes` aside.
+#[cfg(feature = "ts_demux")]
 pub static EMITS: &[&str] = &[
     "h264/annexb",
     "h265/annexb",
@@ -112,14 +144,18 @@ pub static EMITS: &[&str] = &[
 ];
 
 /// As Matroska `S_DVBSUB` names it and `dvbsubdec` takes it.
+#[cfg(feature = "ts_demux")]
 const DVB_FAMILY: &str = "subtitle/dvb";
 
 /// Composition and ancillary page ids and subtitling_type, the `S_DVBSUB` CodecPrivate layout
 /// (Matroska subtitles, DVB section), which `dvbsubdec` reads from its first buffer.
+#[cfg(feature = "ts_demux")]
 type Pages = [u8; 5];
 
+#[cfg(feature = "ts_demux")]
 static PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &SINK_OFFERS }];
 
+#[cfg(feature = "ts_demux")]
 static DESC: ElementDesc = ElementDesc {
     name: "tsdemux",
     sinks: &PADS,
@@ -135,29 +171,38 @@ static DESC: ElementDesc = ElementDesc {
 };
 
 /// A transport packet ends at most one unit, so a piece ends at most 22.
+#[cfg(feature = "ts_demux")]
 const PIECE: usize = 22 * 188;
 
 /// Pulled windows, as large as a pool slot holds, and how many are out at once.
+#[cfg(feature = "ts_demux")]
 const WINDOW: u32 = 256 << 10;
+#[cfg(feature = "ts_demux")]
 const WINDOW_DEPTH: u32 = 4;
+#[cfg(feature = "ts_demux")]
 const PROBE_TAG: u32 = 1;
 
 /// The PCR_PID of a program without a PCR (2.4.4.9).
+#[cfg(feature = "ts_demux")]
 const PID_NONE: u16 = 0x1FFF;
 
 /// Slack below a file's first decode time for a stamp behind a seek, streams start within 1 s.
+#[cfg(feature = "ts_demux")]
 const ORIGIN_SLACK: i64 = 10 * 90_000;
 
+#[cfg(feature = "ts_demux")]
 fn ticks_ns(ticks: i64) -> i64 {
     (i128::from(ticks) * 100_000 / 9).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
+#[cfg(feature = "ts_demux")]
 fn ns_ticks(ns: u64) -> i64 {
     (u128::from(ns) * 9 / 100_000).min(i64::MAX as u128) as i64
 }
 
 /// The families `crate::ps` and `crate::mkv` emit for the same codecs. MPEG-1 video is `mpeg1`,
 /// which libavmpeg2dec takes beside `mpeg2`.
+#[cfg(feature = "ts_demux")]
 fn family_of(codec: Codec) -> (&'static str, StreamKind) {
     match codec {
         Codec::Mpeg1Video => ("mpeg1", StreamKind::Video),
@@ -176,6 +221,7 @@ fn family_of(codec: Codec) -> (&'static str, StreamKind) {
     }
 }
 
+#[cfg(feature = "ts_demux")]
 struct Track {
     /// The PID the stream is read from now, and the one it was mapped at, which names its pad.
     pid: u16,
@@ -219,11 +265,13 @@ struct Track {
     owed: bool,
 }
 
+#[cfg(feature = "ts_demux")]
 enum Parked {
     Unit { pad: SrcPad, pts: Option<u64>, flags: BufferFlags, from: usize, to: usize },
     Format { pad: SrcPad, family: &'static str, rate: u32, channels: u32, dovi: Option<i64> },
 }
 
+#[cfg(feature = "ts_demux")]
 #[derive(Default)]
 struct Park {
     bytes: Vec<u8>,
@@ -233,6 +281,7 @@ struct Park {
 /// A file's earliest decode time is zero across seeks. A segment mark with a `pts` anchors the next
 /// decode time there. A new time base (PCR discontinuity, a 10 s step, DTS going back) resumes,
 /// and a seek takes up the one read at its byte.
+#[cfg(feature = "ts_demux")]
 struct Clock {
     unwrap: Unwrapper,
     shift: i64,
@@ -249,6 +298,7 @@ struct Clock {
     marked: bool,
 }
 
+#[cfg(feature = "ts_demux")]
 impl Clock {
     /// `(decode, presentation)` in stream time ns, `None` for a unit without timestamps. `file`
     /// when the unit's offset is a file byte.
@@ -308,6 +358,7 @@ impl Clock {
 }
 
 /// One sink pad, one src pad per elementary stream.
+#[cfg(feature = "ts_demux")]
 pub struct TsDemux {
     /// Read at preroll for the program map.
     head: Vec<u8>,
@@ -346,6 +397,7 @@ pub struct TsDemux {
     rejoined: bool,
 }
 
+#[cfg(feature = "ts_demux")]
 impl TsDemux {
     pub const IN: SinkPad = SinkPad(0);
 
@@ -904,6 +956,7 @@ impl TsDemux {
 
 /// Each track whose PID the new map `streams` left out follows the stream of its type at its
 /// place among that type's streams, onto a PID no other track reads. `(from, to)` per move.
+#[cfg(feature = "ts_demux")]
 fn follow(tracks: &mut [Track], streams: &[StreamInfo], moved: &mut Vec<(u16, u16)>) {
     for at in 0..tracks.len() {
         let t = &tracks[at];
@@ -925,6 +978,7 @@ fn follow(tracks: &mut [Track], streams: &[StreamInfo], moved: &mut Vec<(u16, u1
 }
 
 /// The first linked video stream, else the first linked audio stream.
+#[cfg(feature = "ts_demux")]
 fn key_of(tracks: &[Track]) -> Option<Key> {
     let linked = |kind: StreamKind| tracks.iter().find(|t| t.pad.is_some() && t.kind == kind);
     let track = linked(StreamKind::Video).or_else(|| linked(StreamKind::Audio))?;
@@ -932,12 +986,14 @@ fn key_of(tracks: &[Track]) -> Option<Key> {
 }
 
 /// From the subtitling_descriptor `crate::mpegts` read, `None` without one, so every page decodes.
+#[cfg(feature = "ts_demux")]
 fn pages_of(info: &StreamInfo) -> Option<Pages> {
     let (c, a) = (info.composition_page.to_be_bytes(), info.ancillary_page.to_be_bytes());
     let pages = [c[0], c[1], a[0], a[1], info.subtitling_type];
     (info.codec == Codec::DvbSubtitle && pages != [0; 5]).then_some(pages)
 }
 
+#[cfg(feature = "ts_demux")]
 #[derive(Default)]
 struct Found {
     mapped: bool,
@@ -951,6 +1007,7 @@ struct Found {
     mpeg12: Vec<(u16, Codec)>,
 }
 
+#[cfg(feature = "ts_demux")]
 impl Element for TsDemux {
     fn desc(&self) -> &'static ElementDesc {
         &DESC
@@ -1180,6 +1237,7 @@ impl Element for TsDemux {
     }
 }
 
+#[cfg(feature = "ts_demux")]
 impl TsDemux {
     /// The run's counts, and each drop kept quiet past its first.
     fn log_end(&self, ctx: &Ctx) {
@@ -1405,11 +1463,13 @@ impl TsDemux {
 
 /// What the demuxer and an opener of the same file read the head with, so both find the same
 /// program and streams.
+#[cfg(feature = "ts_demux")]
 pub fn limits() -> Limits {
     Limits { max_programs: 16, max_streams_per_program: 32, max_pes_pids: 16, ..Limits::default() }
 }
 
 /// Each ADTS stream's AudioSpecificConfig in `head` by pad name `src_<pid>`, from its first frame.
+#[cfg(feature = "ts_demux")]
 #[allow(clippy::disallowed_methods)] // once per lane
 pub fn aac_configs(head: &[u8]) -> Vec<(Box<str>, [u8; 2])> {
     let Ok(mut probe) = Demux::new(Config { limits: limits(), select_all: true }) else {
@@ -1434,18 +1494,22 @@ pub fn aac_configs(head: &[u8]) -> Vec<(Box<str>, [u8; 2])> {
     found.into_iter().map(|(pid, config)| (format!("src_{pid}").into(), config)).collect()
 }
 
+#[cfg(feature = "ts_demux")]
 const HEADS_KEPT: usize = 8;
 
 /// Configs a demuxer put out with the stream time they apply from, seeded by [`aac_configs`],
 /// so a decoder joining behind a branch gets the right one ([`AacHeads::at`]).
+#[cfg(feature = "ts_demux")]
 #[derive(Debug, Default)]
 pub struct AacHeads {
     said: std::sync::Mutex<Vec<Said>>,
 }
 
 /// `None` stream time for a seed or an unstamped config.
+#[cfg(feature = "ts_demux")]
 type Said = (u16, Option<u64>, [u8; 2]);
 
+#[cfg(feature = "ts_demux")]
 impl AacHeads {
     #[allow(clippy::disallowed_methods)] // once per lane
     pub fn of(head: &[u8]) -> Arc<AacHeads> {
@@ -1480,13 +1544,16 @@ impl AacHeads {
     }
 }
 
-pub static ELEMENTS: Elements = &[&DESC];
+pub static ELEMENTS: Elements = &[
+    #[cfg(feature = "ts_demux")]
+    &DESC,
+];
 
 pub fn register(registry: &mut Registry) {
     registry.register_all(ELEMENTS);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ts_demux"))]
 mod tests {
     use super::*;
 

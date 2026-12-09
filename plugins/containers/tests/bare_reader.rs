@@ -2,6 +2,7 @@
 //! each bare file beside the same stream remuxed into Matroska, the heads and units must be the
 //! Matroska track's.
 
+#![cfg(all(feature = "bare_demux", feature = "mkv_demux"))]
 #![deny(
     unsafe_code,
     clippy::unwrap_used,

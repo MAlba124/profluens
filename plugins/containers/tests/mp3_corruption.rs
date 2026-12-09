@@ -1,6 +1,7 @@
 //! Seeded corruption gate for `profluens_containers::mp3`. Tag parsers and the probe must not panic
 //! and must stay within their step budget and heap limit.
 
+#![cfg(any(feature = "bare_demux", feature = "mp4_demux"))]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

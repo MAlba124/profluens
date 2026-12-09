@@ -1,5 +1,7 @@
 //! After build and first PID mapping or buffer growth, demuxing makes no allocator call.
 
+#![cfg(any(feature = "ps_demux", feature = "ts_demux"))]
+
 #[path = "common/mpegts/mod.rs"]
 mod common;
 

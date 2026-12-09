@@ -2,20 +2,29 @@
 
 use std::fmt;
 
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::codec::ReframeError;
 use crate::mkv::ebml::ReadError;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::encoding::Refusal;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::inflate::InflateError;
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::writer::WriteError;
+#[cfg(feature = "mkv_mux")]
 use profluens_codec_parsers::config::ConfigError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MkvError {
+    #[cfg(feature = "mkv_demux")]
     Demux(DemuxError),
+    #[cfg(feature = "mkv_mux")]
     Mux(MuxError),
+    #[cfg(feature = "mkv_mux")]
     MuxN(MuxError),
 }
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DemuxError {
     Header(ReadError),
@@ -46,6 +55,7 @@ pub enum DemuxError {
     },
 }
 
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MuxError {
     FlacMagic,
@@ -109,6 +119,7 @@ pub enum MuxError {
 }
 
 /// What a track's stream changed of what its TrackEntry states.
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderChange {
     Codec {
@@ -143,6 +154,7 @@ pub enum HeaderChange {
     },
 }
 
+#[cfg(feature = "mkv_mux")]
 impl fmt::Display for HeaderChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -161,9 +173,11 @@ impl fmt::Display for HeaderChange {
 }
 
 /// A set of `mkvmuxn` sink pads. Bit `i` is `sink_i`.
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SinkPads(pub u8);
 
+#[cfg(feature = "mkv_mux")]
 impl SinkPads {
     pub fn insert(&mut self, pad: u32) {
         debug_assert!(pad < 8, "mkvmuxn has sink_0..sink_7");
@@ -183,6 +197,7 @@ impl SinkPads {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 impl fmt::Display for SinkPads {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut first = true;
@@ -200,13 +215,17 @@ impl fmt::Display for SinkPads {
 impl fmt::Display for MkvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "mkv_demux")]
             MkvError::Demux(e) => write!(f, "mkvdemux: {e}"),
+            #[cfg(feature = "mkv_mux")]
             MkvError::Mux(e) => write!(f, "mkvmux: {e}"),
+            #[cfg(feature = "mkv_mux")]
             MkvError::MuxN(e) => write!(f, "mkvmuxn: {e}"),
         }
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 impl fmt::Display for DemuxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -240,6 +259,7 @@ impl fmt::Display for DemuxError {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 impl fmt::Display for MuxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -332,6 +352,7 @@ impl fmt::Display for ReadError {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -343,13 +364,17 @@ impl fmt::Display for WriteError {
 }
 
 impl std::error::Error for MkvError {}
+#[cfg(feature = "mkv_demux")]
 impl std::error::Error for DemuxError {}
+#[cfg(feature = "mkv_mux")]
 impl std::error::Error for MuxError {}
+#[cfg(feature = "mkv_mux")]
 impl std::error::Error for HeaderChange {}
 impl std::error::Error for ReadError {}
+#[cfg(feature = "mkv_mux")]
 impl std::error::Error for WriteError {}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 mod tests {
     use super::*;
 

@@ -1,5 +1,6 @@
 //! The demultiplexer on hand-built packets, one behaviour per test.
 
+#![cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/mpegts/mod.rs"]

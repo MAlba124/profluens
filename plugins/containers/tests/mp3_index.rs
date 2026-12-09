@@ -1,5 +1,6 @@
 //! The seek index of a bare MP3 from `HeadScan`, against values worked out by hand.
 
+#![cfg(any(feature = "bare_demux", feature = "mp4_demux"))]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

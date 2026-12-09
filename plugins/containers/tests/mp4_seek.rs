@@ -2,6 +2,7 @@
 //! beside 48 kHz AAC, audio chunks first and 213 ms long, so a time's audio lies ahead of its
 //! video.
 
+#![cfg(feature = "mp4_demux")]
 // Tests own their fixtures and staging `Vec`s.
 #![allow(clippy::disallowed_methods)]
 

@@ -336,6 +336,7 @@ pub fn read_element_header(data: &[u8], at: usize) -> Result<ElementHeader<'_>, 
 }
 
 /// A child's header in a master body held whole, where running out is damage and never a wait.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn read_child_header(data: &[u8], at: usize) -> Result<ElementHeader<'_>, ReadError> {
     read_element_header(data, at).map_err(|error| match error {
         ReadError::Incomplete => ReadError::Malformed("child header runs past its master"),

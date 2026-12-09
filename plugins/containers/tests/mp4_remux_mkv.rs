@@ -1,5 +1,6 @@
 //! MP4 to MKV passthrough remux checked against `Mp4Reader` as the oracle.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux", feature = "mp4_demux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

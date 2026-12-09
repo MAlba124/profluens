@@ -1,6 +1,7 @@
 //! HDR metadata through the Matroska demuxer and muxer, the Colour element, Dolby Vision and
 //! HDR10+.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test code. The allocation ban is for element hot paths.
 #![allow(clippy::disallowed_methods)]
 

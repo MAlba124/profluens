@@ -1,6 +1,7 @@
 //! A chained Ogg file (RFC 3533 section 4) read by `oggdemux` from its head, the links going on
 //! in the tracks of the first.
 
+#![cfg(all(feature = "ogg_demux", feature = "ogg_mux"))]
 // A test's own files and clock, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

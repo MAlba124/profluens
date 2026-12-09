@@ -1,3 +1,4 @@
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test code and a test rig, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

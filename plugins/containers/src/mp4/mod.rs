@@ -6,29 +6,45 @@
 /// Outside semver, for the tests.
 #[doc(hidden)]
 pub mod boxes;
+#[cfg(feature = "mp4_demux")]
 pub mod chapters;
+#[cfg(feature = "mp4_mux")]
 pub mod cmaf;
 pub mod codec;
+#[cfg(feature = "mp4_demux")]
 pub mod edit;
+#[cfg(feature = "mp4_demux")]
 pub mod element;
+#[cfg(feature = "mp4_mux")]
 pub mod es;
-#[cfg(test)]
+#[cfg(all(test, feature = "mp4_demux"))]
 mod flat;
+#[cfg(feature = "mp4_demux")]
 pub mod frag;
+#[cfg(feature = "mp4_demux")]
 pub mod ilst;
+#[cfg(feature = "mp4_mux")]
 pub mod mux;
+#[cfg(feature = "mp4_demux")]
 pub(crate) mod pull;
+#[cfg(feature = "mp4_demux")]
 pub mod reader;
+#[cfg(feature = "mp4_demux")]
 mod stbl;
 pub mod writer;
 
 pub use boxes::{BoxError, FourCc};
 pub use codec::{SampleEntry, family_for};
+#[cfg(feature = "mp4_demux")]
 pub use element::{EMITS, Mp4Demux};
+#[cfg(feature = "mp4_demux")]
 pub use ilst::{MoovExtent, Mp4Props, locate_moov, parse_moov_tags, props_from_moov};
+#[cfg(feature = "mp4_mux")]
 pub use mux::{Mode, Mp4Mux};
+#[cfg(feature = "mp4_demux")]
 #[doc(hidden)]
 pub use reader::Keyed;
+#[cfg(feature = "mp4_demux")]
 pub use reader::{
     Limits, Mp4Error, Mp4Reader, ResolvedSample, Restart, Sample, SampleId, SamplePayload, Samples,
     Tables, Track, TrackKind,
@@ -36,7 +52,12 @@ pub use reader::{
 
 use profluens_registry::{Elements, Registry};
 
-pub static ELEMENTS: Elements = &[&element::DEMUX_DESC, &mux::DESC];
+pub static ELEMENTS: Elements = &[
+    #[cfg(feature = "mp4_demux")]
+    &element::DEMUX_DESC,
+    #[cfg(feature = "mp4_mux")]
+    &mux::DESC,
+];
 
 /// Registers `mp4demux` and `mp4mux`. Only `mp4mux` is constructible by name, `Mp4Demux`
 /// needs the file head through `moov`.
@@ -48,6 +69,7 @@ pub fn register(registry: &mut Registry) {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "mp4_demux")]
     #[test]
     fn emits_is_every_src_offer_family() {
         for o in &element::DEMUX_SRC_OFFERS {
@@ -68,6 +90,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "mp4_demux", feature = "mp4_mux"))]
     #[test]
     fn register_exposes_the_demuxer_and_the_muxer() {
         let mut reg = Registry::new();

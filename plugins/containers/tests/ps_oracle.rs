@@ -1,5 +1,6 @@
 //! The demuxer and framers against the ffprobe tables recorded by `cargo xtask fixtures-ps`.
 
+#![cfg(feature = "ps_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/ps/mod.rs"]

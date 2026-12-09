@@ -1,6 +1,7 @@
 //! Cross-checks `Mp4Reader` sample enumeration against ffprobe over the committed fixtures.
 //! Skips if ffprobe is absent.
 
+#![cfg(feature = "mp4_demux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

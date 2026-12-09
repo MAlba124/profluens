@@ -172,5 +172,5 @@ pub fn chunk(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mp4_demux", feature = "mp4_mux"))]
 mod tests;

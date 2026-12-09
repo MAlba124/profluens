@@ -1,6 +1,7 @@
 //! Remux through `mp4mux` and `mkvmuxn` from ffmpeg-made files, checked by ffmpeg.
 //! Skipped where ffmpeg is absent. It runs without the devshell `LD_LIBRARY_PATH`, which breaks it.
 
+#![cfg(all(feature = "mkv_demux", feature = "mp4_demux", feature = "mp4_mux"))]
 // Tests own their fixtures, temp files and staging Vecs.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

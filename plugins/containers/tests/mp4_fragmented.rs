@@ -1,5 +1,6 @@
 //! Fragmented MP4 (ISO/IEC 14496-12 8.8) through `Mp4Reader` and `Mp4Demux`.
 
+#![cfg(feature = "mp4_demux")]
 // Tests own their fixtures.
 #![allow(clippy::disallowed_methods)]
 

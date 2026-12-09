@@ -3428,6 +3428,7 @@ mod tests {
     /// tx3g samples spread over a last track where there are any. Video track `t` lists every
     /// `video[t].0`th sample in its stss and every `video[t].1`th is an IDR, its other sync
     /// samples are I slices of trailing pictures.
+    #[cfg(feature = "mp4_mux")]
     // Test code.
     #[allow(clippy::disallowed_methods)]
     fn false_keyed_movie(frames: usize, video: &[(usize, usize)], captions: usize) -> Vec<u8> {
@@ -3498,6 +3499,7 @@ mod tests {
 
     /// A movie of one H.264 track of 8 samples and `flood` empty `trak` boxes in its `moov`,
     /// the good one before them or after.
+    #[cfg(feature = "mp4_mux")]
     // Test code.
     #[allow(clippy::disallowed_methods)]
     fn flooded_movie(flood: usize, good_first: bool) -> Vec<u8> {
@@ -3527,6 +3529,7 @@ mod tests {
     /// A `moov` of 300000 empty `trak` boxes, 2.4 MB, is looked at only up to a bound and holds
     /// nothing per box. The good track before them plays, one behind them is not reached and
     /// the open fails as for too many tracks.
+    #[cfg(feature = "mp4_mux")]
     #[test]
     fn a_flood_of_empty_traks_is_looked_at_up_to_a_bound() {
         const FLOOD: usize = 300_000;
@@ -3562,6 +3565,7 @@ mod tests {
     /// Each false key found leaves the published index at a cost of what it changes, not a
     /// rebuild of the index. The lead track's leaves its entry, the other video track's moves
     /// the restarts behind it back to its sync sample before, as a rebuild would.
+    #[cfg(feature = "mp4_mux")]
     #[test]
     fn a_false_key_found_costs_what_it_changes_in_the_index() {
         let file = false_keyed_movie(2400, &[(8, 64), (12, 48)], 0);
@@ -3597,6 +3601,7 @@ mod tests {
     /// keys found leave their entries with none in their place, so the index is built again
     /// once a quarter of its keys or entries are gone, a few times over the whole file, and
     /// ends holding every true key as a rebuild does.
+    #[cfg(feature = "mp4_mux")]
     #[test]
     fn a_thinned_index_is_built_again_a_few_times_and_keeps_the_true_keys() {
         let file = false_keyed_movie(40_000, &[(1, 48)], 0);
@@ -3622,6 +3627,7 @@ mod tests {
 
     /// False keys found in the order that takes an entry out each time, as seeks to them would,
     /// build the index again at most once per 1024 of them beside the log 4/3 of its keys.
+    #[cfg(feature = "mp4_mux")]
     // Test code.
     #[allow(clippy::disallowed_methods)]
     #[test]
@@ -3656,20 +3662,27 @@ mod tests {
     }
 
     /// A source that pushes the bytes it holds, `chunk` at a time.
+    #[cfg(feature = "mp4_mux")]
     struct PushSrc(Vec<u8>, usize);
 
     /// A sink that takes what it is given and keeps none of it.
+    #[cfg(feature = "mp4_mux")]
     struct Drain;
 
+    #[cfg(feature = "mp4_mux")]
     static SRC_OFFERS: [profluens_core::format::OfferDesc; 1] =
         [profluens_core::format::OfferDesc::any("bytes")];
+    #[cfg(feature = "mp4_mux")]
     static ANY: [profluens_core::format::OfferDesc; 1] =
         [profluens_core::format::OfferDesc::wildcard()];
+    #[cfg(feature = "mp4_mux")]
     static SRC_PADS: [profluens_core::element::PadDesc; 1] =
         [profluens_core::element::PadDesc { name: "src", offers: &SRC_OFFERS }];
+    #[cfg(feature = "mp4_mux")]
     static SINK_PADS: [profluens_core::element::PadDesc; 1] =
         [profluens_core::element::PadDesc { name: "sink", offers: &ANY }];
 
+    #[cfg(feature = "mp4_mux")]
     const fn test_desc(
         name: &'static str,
         sinks: &'static [profluens_core::element::PadDesc],
@@ -3690,11 +3703,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mp4_mux")]
     static PUSH_DESC: profluens_core::element::ElementDesc =
         test_desc("pushsrc", &[], &SRC_PADS, profluens_core::element::InputPolicy::None);
+    #[cfg(feature = "mp4_mux")]
     static DRAIN_DESC: profluens_core::element::ElementDesc =
         test_desc("drain", &SINK_PADS, &[], profluens_core::element::InputPolicy::Any);
 
+    #[cfg(feature = "mp4_mux")]
     impl profluens_core::element::Element for PushSrc {
         fn desc(&self) -> &'static profluens_core::element::ElementDesc {
             &PUSH_DESC
@@ -3720,6 +3736,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mp4_mux")]
     impl profluens_core::element::Element for Drain {
         fn desc(&self) -> &'static profluens_core::element::ElementDesc {
             &DRAIN_DESC
@@ -3738,6 +3755,7 @@ mod tests {
     /// A pushed run of `captions` over 2400 frames, 262 of its sync samples false keys. The
     /// index it published last, the entries and captions copied to publish false keys, and the
     /// times it left them out of the published index for now.
+    #[cfg(feature = "mp4_mux")]
     fn pushed_run(captions: usize) -> (std::sync::Arc<Index>, u64, u64) {
         use profluens_core::id::{SinkPad, SrcPad};
         use std::sync::atomic::Ordering;
@@ -3762,6 +3780,7 @@ mod tests {
 
     /// A pushed run whose index and captions are many publishes the false keys it found once
     /// the samples read since pay for the copy, not each time it finds one.
+    #[cfg(feature = "mp4_mux")]
     #[test]
     fn a_pushed_run_copies_the_index_by_the_samples_it_reads() {
         let captions = 20_000;
@@ -3774,6 +3793,7 @@ mod tests {
 
     /// A pushed run of few captions publishes each false key it found at once, so a seek
     /// planned next lands on the true key before it.
+    #[cfg(feature = "mp4_mux")]
     #[test]
     fn a_pushed_run_of_a_small_index_publishes_its_false_keys_at_once() {
         let (index, copied, deferred) = pushed_run(100);
@@ -3786,6 +3806,7 @@ mod tests {
 
     /// False keys found in any order, as seeks back find them, leave the index as a rebuild
     /// would.
+    #[cfg(feature = "mp4_mux")]
     // Test code.
     #[allow(clippy::disallowed_methods)]
     #[test]

@@ -1,3 +1,4 @@
+#![cfg(feature = "mp4_demux")]
 // Tests own their fixtures and clock.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

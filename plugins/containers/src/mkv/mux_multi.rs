@@ -948,7 +948,7 @@ impl Element for MkvMuxN {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 // Test fixtures allocate freely.
 #[allow(clippy::disallowed_methods)]
 mod tests {

@@ -1,5 +1,6 @@
 //! `mkvdemux` grows its pool for a track that starves behind another in a far-apart file.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // A test's own fixtures, not an element.
 #![allow(clippy::disallowed_methods)]
 

@@ -1,5 +1,6 @@
 //! A selection of subtitle tracks alone is read where the Cues place its blocks.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test code. The allocation ban is for element hot paths.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

@@ -1,6 +1,7 @@
 //! The packed Cues tables hold what the plain parse reads, for every Matroska fixture checked in
 //! and for the Cues the writer makes.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test code. The allocation and file bans are for element hot paths.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

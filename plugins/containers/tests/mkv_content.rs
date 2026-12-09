@@ -1,5 +1,6 @@
 //! ContentEncodings, DefaultDuration, codec heads, attachments and chapters through the demuxer.
 
+#![cfg(feature = "mkv_demux")]
 // A test's own fixtures and files, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

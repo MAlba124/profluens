@@ -5,30 +5,41 @@
 // Cold path, once per file or fragment.
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(feature = "mp4_mux")]
 use stein_arena::Grow;
 
+#[cfg(feature = "mp4_mux")]
 pub const MOVIE_TIMESCALE: u32 = 1000;
 /// The MPEG 90 kHz, which holds a millisecond and the integer frame rates exactly, but not the
 /// NTSC rates, whose frames it times 3753 and 3754 ticks in turn at 24000/1001.
+#[cfg(feature = "mp4_mux")]
 pub const VIDEO_TIMESCALE: u32 = 90_000;
 /// The NTSC frame rates, frames over seconds. Each one's numerator times its frame in whole ticks.
+#[cfg(feature = "mp4_mux")]
 const NTSC_RATES: [(u32, u32); 3] = [(24_000, 1001), (30_000, 1001), (60_000, 1001)];
 /// Stamps a video track needs before they say its frame rate.
+#[cfg(feature = "mp4_mux")]
 const RATE_STAMPS: usize = 4;
 /// The span of stamps a fit within [`FIT_NS`] needs. An integer rate drifts off the NTSC grid
 /// nearest it by 1 ms a second, so past 2.5 s it no longer fits.
+#[cfg(feature = "mp4_mux")]
 const RATE_SPAN_NS: i64 = 2_500_000_000;
 /// How far a stamp may lie from its frame and still be on the grid, half a ms of Matroska
 /// rounding at each end. It also holds stamps of a 90 kHz clock, off by 5.6 us at most.
+#[cfg(feature = "mp4_mux")]
 const FIT_NS: i64 = 1_000_000;
+#[cfg(feature = "mp4_mux")]
 pub const TEXT_TIMESCALE: u32 = 1000;
+#[cfg(feature = "mp4_mux")]
 pub const TABLE_SAMPLES: usize = 1 << 22;
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteError {
     TableFull { track: u32 },
 }
 
+#[cfg(feature = "mp4_mux")]
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -39,8 +50,10 @@ impl std::fmt::Display for WriteError {
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 impl std::error::Error for WriteError {}
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handler {
     Video,
@@ -48,6 +61,7 @@ pub enum Handler {
     Text,
 }
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     Avc(Vec<u8>),
@@ -68,6 +82,7 @@ pub enum Entry {
     Tx3g,
 }
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Debug)]
 pub struct TrackHead {
     pub id: u32,
@@ -83,6 +98,7 @@ pub struct TrackHead {
 }
 
 /// A video track timed at [`VIDEO_TIMESCALE`].
+#[cfg(feature = "mp4_mux")]
 pub fn video_head(id: u32, entry: Entry, width: u32, height: u32) -> TrackHead {
     TrackHead {
         id,
@@ -99,6 +115,7 @@ pub fn video_head(id: u32, entry: Entry, width: u32, height: u32) -> TrackHead {
 
 /// The media clock of a video track. A stamp on its grid is timed whole frames past the grid's
 /// origin, any other rounds to the nearest tick.
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VideoClock {
     pub timescale: u32,
@@ -106,6 +123,7 @@ pub struct VideoClock {
 }
 
 /// Frames of an NTSC rate from the earliest stamp, each `frame` ticks of the rate's numerator.
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grid {
     origin_ns: i64,
@@ -115,6 +133,7 @@ struct Grid {
     within: i64,
 }
 
+#[cfg(feature = "mp4_mux")]
 impl Grid {
     /// The frames past the origin `ns` lies on at `timescale`, `None` off the grid. Both sides
     /// are times `timescale`, so the test is exact in integers.
@@ -128,6 +147,7 @@ impl Grid {
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 impl VideoClock {
     pub fn ticks(&self, ns: i64) -> i64 {
         let on_grid = self.grid.and_then(|grid| Some((grid, grid.frames(ns, self.timescale)?)));
@@ -144,6 +164,7 @@ impl VideoClock {
 /// a ns over a shorter one, the rate's numerator times its frame whole. A short clip at an
 /// integer rate with ms stamps could fit within a ms, so only exact stamps fit there. Else
 /// [`VIDEO_TIMESCALE`], also for fewer than [`RATE_STAMPS`] stamps.
+#[cfg(feature = "mp4_mux")]
 pub fn video_clock(stamps: impl Iterator<Item = i64> + Clone) -> VideoClock {
     let plain = VideoClock { timescale: VIDEO_TIMESCALE, grid: None };
     let (mut earliest, mut latest, mut count) = (i64::MAX, i64::MIN, 0usize);
@@ -167,6 +188,7 @@ pub fn video_clock(stamps: impl Iterator<Item = i64> + Clone) -> VideoClock {
 }
 
 /// An audio track timed in its own samples.
+#[cfg(feature = "mp4_mux")]
 pub fn audio_head(id: u32, entry: Entry, rate: u32, channels: u16) -> TrackHead {
     TrackHead {
         id,
@@ -181,6 +203,7 @@ pub fn audio_head(id: u32, entry: Entry, rate: u32, channels: u16) -> TrackHead 
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edit {
     pub empty: u64,
@@ -188,18 +211,21 @@ pub struct Edit {
     pub duration: u64,
 }
 
+#[cfg(feature = "mp4_mux")]
 impl Edit {
     fn needed(&self) -> bool {
         self.empty != 0 || self.media_time != 0
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chunk {
     pub offset: u64,
     pub first: u32,
 }
 
+#[cfg(feature = "mp4_mux")]
 pub struct Table {
     pub sizes: Grow<u32>,
     pub pts: Grow<i64>,
@@ -208,6 +234,7 @@ pub struct Table {
     pub chunks: Grow<Chunk>,
 }
 
+#[cfg(feature = "mp4_mux")]
 impl Table {
     pub fn new(track: u32) -> Result<Table, WriteError> {
         let full = |_| WriteError::TableFull { track };
@@ -244,6 +271,7 @@ impl Table {
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sample {
     pub size: u32,
@@ -254,6 +282,7 @@ pub struct Sample {
 
 /// Decode times of a run in decode order, from presentation stamps and hints, returning the reorder
 /// shift. Video sorts the stamps and moves them back so no sample decodes after it shows.
+#[cfg(feature = "mp4_mux")]
 pub fn decode_times(
     handler: Handler,
     timescale: u32,
@@ -301,6 +330,7 @@ pub fn decode_times(
     used
 }
 
+#[cfg(feature = "mp4_mux")]
 pub fn duration_at(dts: &[i64], hints: &[u32], i: usize, fallback: u32) -> u32 {
     if i + 1 < dts.len() {
         return (dts[i + 1] - dts[i]).clamp(0, u32::MAX as i64) as u32;
@@ -312,6 +342,7 @@ pub fn duration_at(dts: &[i64], hints: &[u32], i: usize, fallback: u32) -> u32 {
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 pub fn progressive_edit(
     head: &TrackHead,
     table: &Table,
@@ -344,18 +375,21 @@ pub fn progressive_edit(
     (edit, media_duration)
 }
 
+#[cfg(feature = "mp4_mux")]
 pub fn ticks(ns: i64, timescale: u32) -> i64 {
     let t = i128::from(ns) * i128::from(timescale);
     let half = if t >= 0 { 500_000_000 } else { -500_000_000 };
     ((t + half) / 1_000_000_000) as i64
 }
 
+#[cfg(feature = "mp4_mux")]
 pub fn rescale(v: i64, from: u32, to: u32) -> i64 {
     let t = i128::from(v) * i128::from(to);
     let f = i128::from(from.max(1));
     ((t + f / 2) / f) as i64
 }
 
+#[cfg(feature = "mp4_mux")]
 fn open(out: &mut Vec<u8>, kind: &[u8; 4]) -> usize {
     let at = out.len();
     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -364,36 +398,43 @@ fn open(out: &mut Vec<u8>, kind: &[u8; 4]) -> usize {
 }
 
 /// ISO/IEC 14496-12 4.2.
+#[cfg(feature = "mp4_mux")]
 fn open_full(out: &mut Vec<u8>, kind: &[u8; 4], version: u8, flags: u32) -> usize {
     let at = open(out, kind);
     out.extend_from_slice(&((u32::from(version) << 24) | (flags & 0xFF_FFFF)).to_be_bytes());
     at
 }
 
+#[cfg(feature = "mp4_mux")]
 fn close(out: &mut [u8], at: usize) {
     let n = (out.len() - at) as u32;
     out[at..at + 4].copy_from_slice(&n.to_be_bytes());
 }
 
+#[cfg(feature = "mp4_mux")]
 fn u16be(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+#[cfg(feature = "mp4_mux")]
 fn u32be(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
+#[cfg(feature = "mp4_mux")]
 fn u64be(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
 /// ISO/IEC 14496-12 8.2.2.2.
+#[cfg(feature = "mp4_mux")]
 fn matrix(out: &mut Vec<u8>) {
     for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
         u32be(out, v);
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 pub fn ftyp(out: &mut Vec<u8>, fragmented: bool) {
     let at = open(out, b"ftyp");
     out.extend_from_slice(b"isom");
@@ -406,6 +447,7 @@ pub fn ftyp(out: &mut Vec<u8>, fragmented: bool) {
 }
 
 /// `mdat` head with a 64-bit `largesize`, patched at the returned offset.
+#[cfg(feature = "mp4_mux")]
 pub fn mdat_head(out: &mut Vec<u8>) -> usize {
     u32be(out, 1);
     out.extend_from_slice(b"mdat");
@@ -414,8 +456,10 @@ pub fn mdat_head(out: &mut Vec<u8>) -> usize {
     at
 }
 
+#[cfg(feature = "mp4_mux")]
 pub const MDAT_HEAD: u64 = 16;
 
+#[cfg(feature = "mp4_mux")]
 pub struct TrackMoov<'a> {
     pub head: &'a TrackHead,
     pub edit: Edit,
@@ -424,6 +468,7 @@ pub struct TrackMoov<'a> {
     pub media_duration: u64,
 }
 
+#[cfg(feature = "mp4_mux")]
 pub fn moov(out: &mut Vec<u8>, tracks: &[TrackMoov<'_>], fragmented: bool) {
     let at = open(out, b"moov");
     let movie_duration = tracks.iter().map(|t| t.edit.empty + edit_duration(t)).max().unwrap_or(0);
@@ -447,6 +492,7 @@ pub fn moov(out: &mut Vec<u8>, tracks: &[TrackMoov<'_>], fragmented: bool) {
     close(out, at);
 }
 
+#[cfg(feature = "mp4_mux")]
 fn edit_duration(t: &TrackMoov<'_>) -> u64 {
     if t.edit.duration != 0 {
         return t.edit.duration;
@@ -455,6 +501,7 @@ fn edit_duration(t: &TrackMoov<'_>) -> u64 {
     rescale(shown, t.head.timescale, MOVIE_TIMESCALE) as u64
 }
 
+#[cfg(feature = "mp4_mux")]
 fn mvhd(out: &mut Vec<u8>, duration: u64, next_track: u32) {
     let v1 = duration > u64::from(u32::MAX);
     let at = open_full(out, b"mvhd", u8::from(v1), 0);
@@ -478,6 +525,7 @@ fn mvhd(out: &mut Vec<u8>, duration: u64, next_track: u32) {
     close(out, at);
 }
 
+#[cfg(feature = "mp4_mux")]
 fn trak(out: &mut Vec<u8>, t: &TrackMoov<'_>) {
     let at = open(out, b"trak");
     let h = t.head;
@@ -592,8 +640,10 @@ fn trak(out: &mut Vec<u8>, t: &TrackMoov<'_>) {
     close(out, at);
 }
 
+#[cfg(feature = "mp4_mux")]
 type Columns<'a> = (&'a [u32], &'a [i64], &'a [u32], &'a [u32], &'a [Chunk]);
 
+#[cfg(feature = "mp4_mux")]
 fn stbl(out: &mut Vec<u8>, t: &TrackMoov<'_>) {
     let at = open(out, b"stbl");
     let stsd = open_full(out, b"stsd", 0, 0);
@@ -693,6 +743,7 @@ fn stbl(out: &mut Vec<u8>, t: &TrackMoov<'_>) {
 }
 
 /// ISO/IEC 14496-1 8.3.3. Size in four bytes, as ffmpeg writes it.
+#[cfg(feature = "mp4_mux")]
 fn descriptor(out: &mut Vec<u8>, tag: u8, size: usize) {
     out.push(tag);
     for shift in [21, 14, 7] {
@@ -702,6 +753,7 @@ fn descriptor(out: &mut Vec<u8>, tag: u8, size: usize) {
 }
 
 /// ISO/IEC 14496-14 5.6.
+#[cfg(feature = "mp4_mux")]
 fn esds(out: &mut Vec<u8>, id: u32, oti: u8, asc: &[u8]) {
     let at = open_full(out, b"esds", 0, 0);
     let dsi = if asc.is_empty() { 0 } else { 5 + asc.len() };
@@ -726,6 +778,7 @@ fn esds(out: &mut Vec<u8>, id: u32, oti: u8, asc: &[u8]) {
 }
 
 /// The pixel aspect ratio of `h` where it is not square.
+#[cfg(feature = "mp4_mux")]
 fn anamorphic(h: &TrackHead) -> Option<(u32, u32)> {
     let (n, d) = h.par;
     (n > 0 && d > 0 && n != d).then_some((n, d))
@@ -733,6 +786,7 @@ fn anamorphic(h: &TrackHead) -> Option<(u32, u32)> {
 
 /// The presentation size of a video track (8.3.2.3), its coded size stretched by its pixel
 /// aspect ratio along the short side.
+#[cfg(feature = "mp4_mux")]
 fn shown(h: &TrackHead) -> (u32, u32) {
     let grow = |v: u32, a: u32, b: u32| {
         ((u64::from(v) * u64::from(a) + u64::from(b) / 2) / u64::from(b)).min(0xFFFF) as u32
@@ -744,6 +798,7 @@ fn shown(h: &TrackHead) -> (u32, u32) {
     }
 }
 
+#[cfg(feature = "mp4_mux")]
 fn sample_entry(out: &mut Vec<u8>, h: &TrackHead) {
     let kind: &[u8; 4] = match &h.entry {
         Entry::Avc(_) => b"avc1",
@@ -851,6 +906,7 @@ pub fn opus_head_from_dops(dops: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// RFC 7845 5.1. `None` for a short head or another magic.
+#[cfg(feature = "mp4_mux")]
 pub fn dops_from_opus_head(head: &[u8]) -> Option<Vec<u8>> {
     if head.len() < 19 || &head[..8] != b"OpusHead" {
         return None;
@@ -874,6 +930,7 @@ pub fn dops_from_opus_head(head: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(feature = "mp4_mux")]
 pub fn dops(channels: u8, pre_skip: u16, rate: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(11);
     out.push(0);
@@ -885,6 +942,7 @@ pub fn dops(channels: u8, pre_skip: u16, rate: u32) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Copy)]
 pub struct Run<'a> {
     pub track: u32,
@@ -896,6 +954,7 @@ pub struct Run<'a> {
 }
 
 /// Data offsets count from the `moof` (`default-base-is-moof`). Returns the `mdat` payload size.
+#[cfg(feature = "mp4_mux")]
 pub fn moof(out: &mut Vec<u8>, sequence: u32, runs: &[Run<'_>]) -> u64 {
     let start = out.len();
     let at = open(out, b"moof");
@@ -956,5 +1015,5 @@ pub fn moof(out: &mut Vec<u8>, sequence: u32, runs: &[Run<'_>]) -> u64 {
     payload
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mp4_demux", feature = "mp4_mux"))]
 mod tests;

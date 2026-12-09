@@ -3,8 +3,10 @@
 
 use profluens_video::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
 
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::reader::Track;
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn colour_of(track: &Track) -> StreamColor {
     StreamColor {
         matrix: Matrix::from_h273(track.colour_matrix),
@@ -17,6 +19,7 @@ pub(crate) fn colour_of(track: &Track) -> StreamColor {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 pub(crate) fn colour_from_format(
     ctx: &profluens_core::ctx::Ctx,
     f: &profluens_core::format::FixedFormat,

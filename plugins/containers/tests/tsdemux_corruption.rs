@@ -1,5 +1,6 @@
 //! The untrusted-input gate for `tsdemux`, seeded corruptions whole and in pieces, and a seek.
 
+#![cfg(feature = "ts_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 use profluens_containers::tsdemux::TsDemux;

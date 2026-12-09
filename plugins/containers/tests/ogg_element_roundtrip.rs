@@ -1,5 +1,6 @@
 //! `OggMux` and `OggDemux` end to end in a real [`Pipeline`].
 
+#![cfg(all(feature = "ogg_demux", feature = "ogg_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

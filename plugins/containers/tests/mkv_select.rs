@@ -1,6 +1,7 @@
 //! Stream selection in `mkvdemux`. A switch while playing sends the source back for the new track
 //! alone, and the tracks that play on put nothing out twice.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

@@ -4,65 +4,116 @@
 #![deny(unsafe_code)]
 
 pub mod codec;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 mod color_map;
 /// Outside semver, for `crate::mp4`.
+#[cfg(feature = "mkv_mux")]
 #[doc(hidden)]
 pub mod config;
+#[cfg(feature = "mkv_demux")]
 pub(crate) mod cued;
+#[cfg(feature = "mkv_demux")]
 pub mod cues;
+#[cfg(feature = "mkv_mux")]
 pub mod drain;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 pub mod ebml;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 pub mod element;
+#[cfg(feature = "mkv_demux")]
 pub mod encoding;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 pub mod error;
+#[cfg(feature = "mkv_demux")]
 pub mod extras;
+#[cfg(feature = "mkv_demux")]
 mod false_keys;
+#[cfg(feature = "mkv_demux")]
 pub mod index;
 /// Outside semver, for the tests.
+#[cfg(feature = "mkv_demux")]
 #[doc(hidden)]
 pub mod inflate;
+#[cfg(feature = "mkv_mux")]
 pub mod mux_multi;
+#[cfg(feature = "mkv_demux")]
 pub mod parsed;
+#[cfg(feature = "mkv_demux")]
 pub(crate) mod pull;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 pub mod reader;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 mod restate;
+#[cfg(feature = "mkv_demux")]
 pub mod tags;
+#[cfg(feature = "mkv_demux")]
 pub mod walk;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux", feature = "mp4_demux"))]
 pub mod writer;
 
 pub use codec::{
-    EMITS, Lead, ReframeError, Reframer, family_for, is_audio_family, is_video_family, lead_of,
-    stored_family, track_family, track_offers,
+    EMITS, Lead, ReframeError, Reframer, family_for, is_audio_family, is_video_family,
+    stored_family,
 };
+#[cfg(feature = "mkv_demux")]
+pub use codec::{lead_of, track_family, track_offers};
+#[cfg(feature = "mkv_demux")]
 pub use cues::{Cues, TrackView};
-pub use element::{MkvDemux, MkvMux};
+#[cfg(feature = "mkv_demux")]
+pub use element::MkvDemux;
+#[cfg(feature = "mkv_mux")]
+pub use element::MkvMux;
 
+#[cfg(feature = "mkv_demux")]
 pub fn track_colour(track: &Track) -> profluens_video::color::StreamColor {
     color_map::colour_of(track)
 }
+#[cfg(feature = "mkv_demux")]
 pub use encoding::{Coding, Refusal};
-pub use error::{DemuxError, HeaderChange, MkvError, MuxError, SinkPads};
+#[cfg(feature = "mkv_demux")]
+pub use error::DemuxError;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
+pub use error::MkvError;
+#[cfg(feature = "mkv_mux")]
+pub use error::{HeaderChange, MuxError, SinkPads};
+#[cfg(feature = "mkv_demux")]
 pub use extras::{
     Attachment, Chapter, ChapterTagTitle, ChapterTitle, Chapters, Edition, Extras, MkvExtras,
     chapter_tag_titles, parse_attachments, parse_chapters,
 };
+#[cfg(feature = "mkv_demux")]
 pub use inflate::InflateError;
+#[cfg(feature = "mkv_mux")]
 pub use mux_multi::MkvMuxN;
+#[cfg(feature = "mkv_demux")]
 pub use parsed::Parsed;
+#[cfg(feature = "mkv_demux")]
 pub use reader::{
     Cue, CueIndex, CuesAt, Frame, MatroskaReader, PTS_NONE, SeekHeadInfo, Track, parse_seek_head,
 };
+#[cfg(feature = "mkv_demux")]
 #[doc(hidden)]
 pub use reader::{cluster_timestamp, parse_cue_tracks, parse_cues};
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux", feature = "mp4_demux"))]
+pub use writer::CLUSTER_BYTES_MAX;
+#[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
+pub use writer::DEFAULT_TIMESTAMP_SCALE;
+#[cfg(feature = "mkv_mux")]
 pub use writer::{
-    APP_NAME, AudioConfig, CLUSTER_BLOCKS_MAX, CLUSTER_BYTES_MAX, ColourConfig,
-    DEFAULT_TIMESTAMP_SCALE, MatroskaWriter, MuxOut, MuxPiece, TrackConfig, VideoConfig,
-    WriteError,
+    APP_NAME, AudioConfig, CLUSTER_BLOCKS_MAX, ColourConfig, MatroskaWriter, MuxOut, MuxPiece,
+    TrackConfig, VideoConfig, WriteError,
 };
 
 use profluens_registry::{Elements, Registry};
 
-pub static ELEMENTS: Elements = &[&element::MUX_DESC, &mux_multi::MUXN_DESC, &element::DEMUX_DESC];
+pub static ELEMENTS: Elements = &[
+    #[cfg(feature = "mkv_mux")]
+    &element::MUX_DESC,
+    #[cfg(feature = "mkv_mux")]
+    &mux_multi::MUXN_DESC,
+    #[cfg(feature = "mkv_demux")]
+    &element::DEMUX_DESC,
+];
 
 /// Register this crate's elements by name. `mkvdemux` has no default since it needs the header
 /// bytes.
@@ -70,7 +121,7 @@ pub fn register(registry: &mut Registry) {
     registry.register_all(ELEMENTS);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 mod tests {
     use super::*;
 

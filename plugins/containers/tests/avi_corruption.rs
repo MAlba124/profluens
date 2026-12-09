@@ -1,3 +1,4 @@
+#![cfg(feature = "avi_demux")]
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 

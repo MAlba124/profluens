@@ -1,6 +1,7 @@
 //! Cross-validation against libogg/libVorbis via the `oggenc` CLI, a dev-only oracle never linked
 //! in.
 
+#![cfg(feature = "ogg_demux")]
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

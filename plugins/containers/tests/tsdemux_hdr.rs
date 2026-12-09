@@ -1,5 +1,6 @@
 //! The Dolby Vision record of a TS DOVI descriptor reaches the video pad's format.
 
+#![cfg(feature = "ts_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 use std::sync::{Arc, Mutex};

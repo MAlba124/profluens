@@ -170,12 +170,14 @@ impl<'a> PageHeader<'a> {
 }
 
 /// The CRC bytes a read by range may spend on failed candidates ahead of the bytes it passed.
+#[cfg(feature = "ogg_demux")]
 pub(crate) const RANGE_CRC_MAX: usize = 2 * MAX_PAGE_SIZE;
 
 /// CRC bytes spent on candidates that failed, less the input bytes passed over since. Over its
 /// allowance only a candidate ending where a capture pattern or the input ends is checked, and
 /// one failing is passed over whole. The CRC work then stays within the allowance, two pages and
 /// twice the input, however false candidates and good pages interleave.
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CrcDebt {
     owed: usize,
@@ -184,6 +186,7 @@ pub(crate) struct CrcDebt {
     passed: usize,
 }
 
+#[cfg(feature = "ogg_demux")]
 impl CrcDebt {
     pub(crate) const fn new(allowance: usize) -> CrcDebt {
         CrcDebt { owed: 0, allowance, passed: 0 }
@@ -232,7 +235,7 @@ thread_local! {
 }
 
 /// Bytes [`PageHeader::parse`] has checksummed on this thread, the CRC work a test bounds.
-#[cfg(test)]
+#[cfg(all(test, feature = "ogg_demux"))]
 pub(crate) fn crc_checked() -> u64 {
     CRC_CHECKED.with(std::cell::Cell::get)
 }

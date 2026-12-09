@@ -1,6 +1,7 @@
 //! H.264-in-MP4 playback through `mp4demux ! h264dec` on a baseline fixture, swept over chunk
 //! sizes.
 
+#![cfg(feature = "mp4_demux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

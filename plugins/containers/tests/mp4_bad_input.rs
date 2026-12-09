@@ -1,5 +1,6 @@
 //! Malformed and truncated MP4 input never panics, at resolution or while streaming.
 
+#![cfg(feature = "mp4_demux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

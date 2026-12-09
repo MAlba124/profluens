@@ -1,6 +1,7 @@
 //! `psdemux` in a pipeline: families, stamps against ffprobe, LPCM against ffmpeg, the wrap,
 //! concatenated VOBs, the program stream map, junk, subpictures and decoding.
 
+#![cfg(feature = "ps_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/ps/mod.rs"]

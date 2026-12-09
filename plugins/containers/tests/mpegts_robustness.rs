@@ -1,6 +1,7 @@
 //! Seeded damage, random bytes and hostile tables. No panic, every byte accounted, limits and
 //! chunking invariance hold, and units starting after a damaged region match the clean run.
 
+#![cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/mpegts/mod.rs"]

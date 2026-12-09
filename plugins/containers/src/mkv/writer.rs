@@ -4,32 +4,44 @@
 //! nothing.
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(feature = "mkv_mux")]
 use std::collections::VecDeque;
 
+#[cfg(feature = "mkv_mux")]
 use profluens_core::memory::Memory;
 
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::ebml::{self, id};
 
 pub const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
+#[cfg(feature = "mkv_mux")]
 pub const APP_NAME: &str = "profluens-mkv";
 
+#[cfg(feature = "mkv_mux")]
 const TRACK_TYPE_VIDEO: u64 = 1;
+#[cfg(feature = "mkv_mux")]
 const TRACK_TYPE_AUDIO: u64 = 2;
 
+#[cfg(feature = "mkv_mux")]
 const BLOCK_FLAG_KEYFRAME: u8 = 0x80;
 
+#[cfg(feature = "mkv_mux")]
 const REL_TS_MAX: i64 = i16::MAX as i64;
+#[cfg(feature = "mkv_mux")]
 const REL_TS_MIN: i64 = i16::MIN as i64;
 
 /// Body bytes at which a Cluster closes, keyframe or not, as ffmpeg's matroskaenc does.
 pub const CLUSTER_BYTES_MAX: u64 = 5 << 20;
 
 /// Blocks at which a Cluster closes, so a muxer holds fewer buffers than an upstream default pool.
+#[cfg(feature = "mkv_mux")]
 pub const CLUSTER_BLOCKS_MAX: usize = 32;
 /// An audio anchor is all keyframes, so its Clusters split on time, not on every frame.
+#[cfg(feature = "mkv_mux")]
 pub const AUDIO_CLUSTER_NS: u64 = 5_000_000_000;
 
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioConfig {
     pub sampling_frequency: f64,
@@ -37,6 +49,7 @@ pub struct AudioConfig {
     pub bit_depth: u32,
 }
 
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoConfig {
     pub pixel_width: u32,
@@ -46,6 +59,7 @@ pub struct VideoConfig {
 
 /// `Colour` children as H.273 code points (RFC 9559 section 5.1.4.1.31). A child at its default is
 /// not written.
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColourConfig {
     pub matrix: u8,
@@ -57,6 +71,7 @@ pub struct ColourConfig {
     pub dovi: Option<profluens_video::dovi::DoviConfig>,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl Default for ColourConfig {
     fn default() -> Self {
         Self {
@@ -71,6 +86,7 @@ impl Default for ColourConfig {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 impl ColourConfig {
     pub fn is_empty(self) -> bool {
         self == Self::default()
@@ -82,6 +98,7 @@ impl ColourConfig {
 }
 
 /// One track to mux. A track is audio unless it carries a [`VideoConfig`].
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Debug)]
 pub struct TrackConfig {
     pub track_number: u64,
@@ -93,6 +110,7 @@ pub struct TrackConfig {
     pub video: Option<VideoConfig>,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl TrackConfig {
     pub fn flac(
         track_number: u64,
@@ -156,6 +174,7 @@ impl TrackConfig {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WriteError {
     UnknownTrack(u64),
@@ -163,6 +182,7 @@ pub enum WriteError {
     BadTracks,
 }
 
+#[cfg(feature = "mkv_mux")]
 struct OpenCluster {
     base_tick: i64,
     /// Staged until the Cluster closes so its real size is written. mpv rejects blocks in
@@ -174,6 +194,7 @@ struct OpenCluster {
     has_cue_key: bool,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl OpenCluster {
     fn body_size(&self) -> u64 {
         self.buf.len() as u64 + self.piece_bytes
@@ -181,6 +202,7 @@ impl OpenCluster {
 }
 
 /// Multi-track Matroska muxer. Write the header, then frames, then [`finalize`](Self::finalize).
+#[cfg(feature = "mkv_mux")]
 pub struct MatroskaWriter {
     tracks: Vec<TrackConfig>,
     timestamp_scale: u64,
@@ -197,6 +219,7 @@ pub struct MatroskaWriter {
     spare: (Vec<u8>, Vec<(usize, Memory)>),
 }
 
+#[cfg(feature = "mkv_mux")]
 struct CueState {
     segment_data_start: u64,
     info_pos: u64,
@@ -209,14 +232,17 @@ struct CueState {
 
 /// SeekHead (4+8 octets) plus three Seek entries of <= 29 octets is <= 99, so 128 leaves room for
 /// the Void header.
+#[cfg(feature = "mkv_mux")]
 const SEEKHEAD_RESERVE: usize = 128;
 
 /// The SeekHead back-patch, `bytes` replace the reservation at absolute stream offset `offset`.
+#[cfg(feature = "mkv_mux")]
 pub struct SeekHeadPatch {
     pub offset: u64,
     pub bytes: Vec<u8>,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl MatroskaWriter {
     pub fn new(tracks: Vec<TrackConfig>) -> Self {
         Self::with_timestamp_scale(tracks, DEFAULT_TIMESTAMP_SCALE)
@@ -811,6 +837,7 @@ impl MatroskaWriter {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 fn write_cues(out: &mut Vec<u8>, cues: &CueState) {
     ebml::write_id(out, id::CUES);
     let size_at = ebml::reserve_size(out);
@@ -841,6 +868,7 @@ fn write_cues(out: &mut Vec<u8>, cues: &CueState) {
     ebml::patch_size(out, size_at, len);
 }
 
+#[cfg(feature = "mkv_mux")]
 fn write_cue_point(out: &mut Vec<u8>, (time, track, pos, rel): (u64, u64, u64, Option<u64>)) {
     ebml::write_id(out, id::CUE_POINT);
     let p_at = ebml::reserve_size(out);
@@ -860,6 +888,7 @@ fn write_cue_point(out: &mut Vec<u8>, (time, track, pos, rel): (u64, u64, u64, O
     ebml::patch_size(out, p_at, p_len);
 }
 
+#[cfg(feature = "mkv_mux")]
 fn build_seekhead(cues: &CueState, cues_pos: u64) -> Vec<u8> {
     let mut sh = Vec::with_capacity(SEEKHEAD_RESERVE);
     ebml::write_id(&mut sh, id::SEEK_HEAD);
@@ -887,6 +916,7 @@ fn build_seekhead(cues: &CueState, cues_pos: u64) -> Vec<u8> {
 }
 
 /// Scatter muxer output, header byte runs interleaved with refcounted payload slices.
+#[cfg(feature = "mkv_mux")]
 #[derive(Default)]
 pub struct MuxOut {
     bytes: Vec<u8>,
@@ -895,11 +925,13 @@ pub struct MuxOut {
     emitted: u64,
 }
 
+#[cfg(feature = "mkv_mux")]
 pub enum MuxPiece {
     Bytes { start: usize, end: usize },
     Payload(Memory),
 }
 
+#[cfg(feature = "mkv_mux")]
 impl MuxOut {
     pub fn new() -> Self {
         Self::default()
@@ -966,7 +998,7 @@ impl MuxOut {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 mod tests {
     use super::*;
 

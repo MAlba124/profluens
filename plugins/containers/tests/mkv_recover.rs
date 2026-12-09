@@ -1,6 +1,7 @@
 //! `mkvdemux` played pushed and pulled through damage, trailing garbage, truncation, seeks sent
 //! before the stream head was read, and Block timing.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test fixtures and a test rig, not an element.
 #![allow(clippy::disallowed_methods)]
 

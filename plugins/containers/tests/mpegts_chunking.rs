@@ -1,5 +1,6 @@
 //! Chunk boundaries never show in events or counters, for every packet size and broken streams too.
 
+#![cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/mpegts/mod.rs"]

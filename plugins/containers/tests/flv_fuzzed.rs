@@ -1,5 +1,6 @@
 //! The `flv_demux` fuzzer rig (fuzz/src/rig.rs) over the fixtures, and replay of what it finds.
 
+#![cfg(feature = "flv_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "../../../fuzz/src/flv.rs"]

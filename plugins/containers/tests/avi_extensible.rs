@@ -1,3 +1,4 @@
+#![cfg(feature = "avi_demux")]
 // A test's own fixtures and sinks, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

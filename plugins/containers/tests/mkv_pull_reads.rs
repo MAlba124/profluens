@@ -1,5 +1,6 @@
 //! The reads a pulled playback asks of a high bitrate file, with every track or audio alone.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

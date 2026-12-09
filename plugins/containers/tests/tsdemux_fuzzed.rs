@@ -1,5 +1,6 @@
 //! The `ts_demux` fuzzer rig (fuzz/src/rig.rs) over a fixture, and replay of what it finds.
 
+#![cfg(feature = "ts_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "../../../fuzz/src/rig.rs"]

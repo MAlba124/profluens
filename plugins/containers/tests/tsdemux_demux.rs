@@ -1,5 +1,6 @@
 //! `tsdemux` on the ts fixtures against `ffprobe`, decoding, rollover, splices, segments, restarts.
 
+#![cfg(feature = "ts_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 use std::sync::{Arc, Mutex};

@@ -1,5 +1,7 @@
 //! Past construction, demuxing and cutting video units makes no allocator call.
 
+#![cfg(feature = "ps_demux")]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

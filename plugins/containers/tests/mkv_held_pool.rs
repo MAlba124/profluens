@@ -2,6 +2,7 @@
 //! `mkvmuxn` and in the open Cluster of both muxers. A pool too small for that hold sent nothing
 //! more and the run hung. Stepped on a mock clock so a timed way out shows in the elapsed time.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

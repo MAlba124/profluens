@@ -1,5 +1,6 @@
 //! A link made to an `oggdemux` pad mid-run is handed the stream's header packets first.
 
+#![cfg(feature = "ogg_demux")]
 // A test's own fixtures and clock, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

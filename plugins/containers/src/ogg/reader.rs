@@ -450,7 +450,7 @@ pub fn demux_all(stream: &[u8]) -> Vec<Packet> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ogg_demux", feature = "ogg_mux"))]
 // Test vectors, not an element hot path.
 #[allow(clippy::disallowed_methods)]
 mod tests {

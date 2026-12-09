@@ -1,3 +1,4 @@
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 #![allow(clippy::disallowed_methods)]
 
 use std::sync::{Arc, Mutex};

@@ -1,6 +1,7 @@
 //! Demux seeks in a real pipeline, driven from inside the source, and each track restarting at its
 //! own point.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

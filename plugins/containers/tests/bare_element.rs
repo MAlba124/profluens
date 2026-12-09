@@ -1,3 +1,4 @@
+#![cfg(feature = "bare_demux")]
 #![deny(
     unsafe_code,
     clippy::unwrap_used,

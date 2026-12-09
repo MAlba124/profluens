@@ -1,6 +1,7 @@
 //! The untrusted-input gate. Seeded corruptions of well-formed Matroska must not panic, must
 //! return in bounded steps, and must not grow heap or output past a multiple of the input.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 

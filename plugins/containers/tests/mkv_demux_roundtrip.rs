@@ -1,5 +1,6 @@
 //! Mux then demux in a real pipeline reads every track back bit-exact, with its timestamps.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

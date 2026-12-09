@@ -2,12 +2,18 @@
 //! the written header. Core installs a new format on the pad before the event runs, so the pad's
 //! negotiated format is never the reference.
 
+#[cfg(feature = "mkv_mux")]
 use profluens_core::buffer::{Buffer, BufferFlags};
+#[cfg(feature = "mkv_mux")]
 use profluens_core::ctx::Ctx;
+#[cfg(feature = "mkv_mux")]
 use profluens_core::format::{FixedFormat, Value};
+#[cfg(feature = "mkv_mux")]
 use profluens_core::id::FormatId;
 
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::error::HeaderChange;
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::writer::ColourConfig;
 
 /// How a track's codec head travels in band ahead of its frames.
@@ -20,13 +26,17 @@ pub(crate) enum Head {
     Avcc,
     /// An hvcC record (ISO/IEC 14496-15 section 8.3.3.1).
     Hvcc,
+    #[cfg(feature = "mkv_mux")]
     Flac,
+    #[cfg(feature = "mkv_mux")]
     Opus,
     /// A bare AudioSpecificConfig, known only by its HEADER flag.
+    #[cfg(feature = "mkv_mux")]
     Aac,
 }
 
 impl Head {
+    #[cfg(feature = "mkv_mux")]
     fn of(family: &str) -> Head {
         match family {
             "h264/avcc" => Head::Avcc,
@@ -40,6 +50,7 @@ impl Head {
 
     /// Whether a buffer flagged as a header is this head. A record by its version alone, readers
     /// ignore the reserved bits and some writers leave them clear.
+    #[cfg(feature = "mkv_mux")]
     fn opens(self, data: &[u8]) -> bool {
         match self {
             Head::Avcc | Head::Hvcc => data.first() == Some(&1),
@@ -57,17 +68,23 @@ impl Head {
                 let reserved = [(13, 0xF0), (15, 0xFC), (16, 0xFC), (17, 0xF8), (18, 0xF8)];
                 data.first() == Some(&1) && reserved.iter().all(|(at, mask)| ones(*at, *mask))
             }
+            #[cfg(feature = "mkv_mux")]
             Head::Flac => data.starts_with(b"fLaC"),
+            #[cfg(feature = "mkv_mux")]
             Head::Opus => data.starts_with(b"OpusHead"),
-            Head::None | Head::Aac => false,
+            Head::None => false,
+            #[cfg(feature = "mkv_mux")]
+            Head::Aac => false,
         }
     }
 }
 
 /// A field as stated, as restated, and the change it would be.
+#[cfg(feature = "mkv_mux")]
 type FieldCheck = (Option<i64>, Option<i64>, fn(i64, i64) -> HeaderChange);
 
 /// The announced fields a TrackEntry states. The duration is the Segment's, patched at the end.
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stated {
     family: FormatId,
@@ -80,6 +97,7 @@ pub(crate) struct Stated {
     colour: Option<ColourConfig>,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl Stated {
     pub(crate) fn of(ctx: &Ctx, format: &FixedFormat) -> Stated {
         let int = |name: &str| match ctx.field_id(name).and_then(|id| format.get(id)) {
@@ -122,6 +140,7 @@ impl Stated {
 }
 
 /// What a later announcement leaves a track to do.
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Restated {
     /// It changes nothing the TrackEntry states.
@@ -132,12 +151,14 @@ pub(crate) enum Restated {
 
 /// One track's guard, the announcement its TrackEntry was built from and whether a restatement
 /// left its codec head due in band.
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Guard {
     stated: Option<Stated>,
     head_due: bool,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl Guard {
     pub(crate) fn built(stated: Stated) -> Guard {
         Guard { stated: Some(stated), head_due: false }
@@ -196,7 +217,7 @@ impl Guard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_mux"))]
 mod tests {
     use super::*;
 

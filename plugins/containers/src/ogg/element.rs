@@ -1,39 +1,58 @@
 //! `OggDemux` and `OggMux`, the elements over the `OggReader` and `OggWriter` library (RFC 3533).
 
 use profluens_core::batch::Inputs;
+#[cfg(feature = "ogg_demux")]
 use profluens_core::buffer::{Buffer, BufferFlags};
+#[cfg(feature = "ogg_demux")]
 use profluens_core::bus::BusMessage;
-use profluens_core::ctx::{Ctx, Disposition, SeekTarget, Stream, StreamKind};
+use profluens_core::ctx::Ctx;
+#[cfg(feature = "ogg_demux")]
+use profluens_core::ctx::{Disposition, SeekTarget, Stream, StreamKind};
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
 use profluens_core::error::Error;
 use profluens_core::event::Event;
+#[cfg(feature = "ogg_demux")]
 use profluens_core::feedback::Bitrate;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
+#[cfg(feature = "ogg_demux")]
 use profluens_core::memory::EXACT_MAX;
+#[cfg(feature = "ogg_demux")]
 use profluens_core::pipeline::Index;
+#[cfg(feature = "ogg_demux")]
 use profluens_core::pull::{Fed, Feed, RangeError};
+#[cfg(feature = "ogg_demux")]
 use profluens_core::rate;
+#[cfg(feature = "ogg_demux")]
 use profluens_core::time::Timestamp;
 
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::chain::{self, ChainScan, Links};
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::duration::{
     GranuleClock, OGG_TAIL_FIRST, OGG_TAIL_LEN, OPUS_GRANULE_RATE, granule_clock, last_granule,
 };
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::ident::{
     Mapping, flac_frame_samples, opus_packet_samples, speex_packet_samples, theora_frames,
 };
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::page::GRANULE_NONE;
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::reader::{OggReader, Packet};
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::seek::{Bisect, Landing, Step};
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::streams::{channels_of, scan_head};
+#[cfg(feature = "ogg_mux")]
 use crate::ogg::writer::OggWriter;
 
 /// Ogg has no concept of time (RFC 3533 section 4), so the muxer stamps granule 0.
+#[cfg(feature = "ogg_mux")]
 const DEFAULT_GRANULE: u64 = 0;
 
 /// The default serial number for [`OggMux::new`].
@@ -41,11 +60,15 @@ pub const DEFAULT_SERIAL: u32 = 0x5C_09_67_67; // "\x5C" + "Ogg"-ish, just a con
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 /// A video decoder takes its family alone, the audio ones take bytes too.
+#[cfg(feature = "ogg_demux")]
 static THEORA_OFFERS: [OfferDesc; 2] = [OfferDesc::any("theora"), OfferDesc::any("bytes")];
 
+#[cfg(feature = "ogg_demux")]
 static DEMUX_SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &OFFERS }];
+#[cfg(feature = "ogg_demux")]
 static DEMUX_SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &OFFERS }];
 
+#[cfg(feature = "ogg_demux")]
 pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
     name: "oggdemux",
     sinks: &DEMUX_SINKS,
@@ -61,6 +84,7 @@ pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
+#[cfg(feature = "ogg_demux")]
 pub(crate) static STREAMS_DESC: ElementDesc = ElementDesc {
     name: "oggdemux",
     sinks: &DEMUX_SINKS,
@@ -76,28 +100,40 @@ pub(crate) static STREAMS_DESC: ElementDesc = ElementDesc {
 
 /// Packets one `process()` emits before yielding. Ogg packets are small, so the byte budget alone
 /// let one pass turn a whole buffered file into one batch. 32 measured best per allocation.
+#[cfg(feature = "ogg_demux")]
 const EMIT_BUDGET: usize = 32;
 
+#[cfg(feature = "ogg_demux")]
 const WINDOW: u32 = 256 * 1024;
+#[cfg(feature = "ogg_demux")]
 const WINDOW_DEPTH: u32 = 2;
+#[cfg(feature = "ogg_demux")]
 const WINDOW_FIRST: u32 = 16 << 10;
+#[cfg(feature = "ogg_demux")]
 const WINDOW_TIME: u64 = 250_000_000;
 /// A page of the largest size. Under about 2 Mbit/s a quarter second is less, read in reads that
 /// small a disk shared with other readers seeks for each.
+#[cfg(feature = "ogg_demux")]
 const PACED_MIN: u32 = 64 << 10;
 
+#[cfg(feature = "ogg_demux")]
 fn paced_window(bits_per_second: u64) -> u32 {
     let bytes = u128::from(bits_per_second) * u128::from(WINDOW_TIME) / 8_000_000_000;
     bytes.clamp(u128::from(PACED_MIN), u128::from(WINDOW)) as u32
 }
 
+#[cfg(feature = "ogg_demux")]
 const TAIL_TAG: u32 = 1;
+#[cfg(feature = "ogg_demux")]
 const PROBE_TAG: u32 = 2;
 /// A read of the link scan, its count in the bits above the two of the tag.
+#[cfg(feature = "ogg_demux")]
 const CHAIN_TAG: u32 = 3;
 /// How far ahead of a target Opus starts decoding to converge (RFC 7845 section 4.6).
+#[cfg(feature = "ogg_demux")]
 const OPUS_PREROLL_NS: u64 = 80_000_000;
 
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tail {
     Absent,
@@ -109,10 +145,12 @@ enum Tail {
 /// A packet parked on the byte budget. At most one exists, the reader holds the rest.
 /// Whether `packet` opens with a FLAC frame sync code, a metadata block header byte never
 /// does. A mapping header's count read wrong would otherwise keep every frame as a header.
+#[cfg(feature = "ogg_demux")]
 fn flac_frame(packet: &[u8]) -> bool {
     packet.len() >= 2 && packet[0] == 0xFF && packet[1] & 0xFC == 0xF8
 }
 
+#[cfg(feature = "ogg_demux")]
 struct Carry {
     data: Vec<u8>,
     track: usize,
@@ -122,8 +160,10 @@ struct Carry {
 
 /// The most header bytes a track keeps for a later link. Cover art in a FLAC PICTURE block or
 /// a comment header runs to a few MB, a mapping header count read wrong would keep the media.
+#[cfg(feature = "ogg_demux")]
 const KEPT_MAX: usize = 4 << 20;
 
+#[cfg(feature = "ogg_demux")]
 struct Track {
     serial: Option<u32>,
     stream: u32,
@@ -156,6 +196,7 @@ struct Track {
 
 /// What a chained link keeps of the one before for its packets to go on in the same track, the
 /// decoder set up for that one.
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Config {
     mapping: Mapping,
@@ -163,6 +204,7 @@ struct Config {
     clock: Option<GranuleClock>,
 }
 
+#[cfg(feature = "ogg_demux")]
 impl Config {
     fn of(ident: &[u8]) -> Config {
         let mapping = Mapping::identify(ident);
@@ -175,12 +217,14 @@ impl Config {
 }
 
 /// The link scan in flight, `asked` while a read is out under the tag of `seq`.
+#[cfg(feature = "ogg_demux")]
 struct Scan {
     m: ChainScan,
     asked: bool,
     seq: u32,
 }
 
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Chained {
     Unknown,
@@ -188,6 +232,7 @@ enum Chained {
     Known,
 }
 
+#[cfg(feature = "ogg_demux")]
 impl Track {
     // Cold, once per stream.
     #[allow(clippy::disallowed_methods)]
@@ -255,6 +300,7 @@ impl Track {
 /// The clock of a track whose packet lengths the demuxer reads, Opus, FLAC, Speex and Theora. A
 /// stamp anchors it, the packets after go out at the anchor plus the samples between. Each page's
 /// granule keeps it on time, a packet lost to a bad page costs no drift.
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Run {
     /// Ticks, samples or Theora frames, `rate` over `den` seconds. 0 for a mapping whose packet
@@ -270,6 +316,7 @@ struct Run {
 }
 
 /// How a packet's length in ticks is read.
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lengths {
     Opus,
@@ -284,6 +331,7 @@ enum Lengths {
     },
 }
 
+#[cfg(feature = "ogg_demux")]
 impl Default for Run {
     fn default() -> Self {
         Run {
@@ -297,6 +345,7 @@ impl Default for Run {
     }
 }
 
+#[cfg(feature = "ogg_demux")]
 impl Run {
     fn identify(&mut self, ident: &[u8]) {
         (self.rate, self.den, self.lengths) = match (Mapping::identify(ident), granule_clock(ident))
@@ -401,6 +450,7 @@ impl Run {
 }
 
 /// What putting a packet out came to.
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sent {
     /// Out in a pool buffer, or dropped on a refusal.
@@ -412,6 +462,7 @@ enum Sent {
 }
 
 /// Where a seek pulled goes.
+#[cfg(feature = "ogg_demux")]
 enum Plan {
     Bisect(Bisect),
     /// The start of the chained link of this number.
@@ -423,11 +474,13 @@ enum Plan {
 }
 
 /// What a head that names no stream fails with.
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemuxError {
     NoStreams,
 }
 
+#[cfg(feature = "ogg_demux")]
 impl std::fmt::Display for DemuxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -436,9 +489,11 @@ impl std::fmt::Display for DemuxError {
     }
 }
 
+#[cfg(feature = "ogg_demux")]
 impl std::error::Error for DemuxError {}
 
 /// Demultiplexes an Ogg byte stream into one reassembled codec packet per output buffer.
+#[cfg(feature = "ogg_demux")]
 pub struct OggDemux {
     reader: OggReader,
     key: Option<u32>,
@@ -495,6 +550,7 @@ pub struct OggDemux {
     exact_max: usize,
 }
 
+#[cfg(feature = "ogg_demux")]
 impl Default for OggDemux {
     // Cold, one-time constructor, the one track of the single stream demuxer.
     #[allow(clippy::disallowed_methods)]
@@ -547,6 +603,7 @@ impl Default for OggDemux {
     }
 }
 
+#[cfg(feature = "ogg_demux")]
 impl OggDemux {
     pub const IN: SinkPad = SinkPad(0);
     pub const OUT: SrcPad = SrcPad(0);
@@ -1529,6 +1586,7 @@ impl OggDemux {
     }
 }
 
+#[cfg(feature = "ogg_demux")]
 impl Element for OggDemux {
     fn desc(&self) -> &'static ElementDesc {
         match self.streams {
@@ -1621,9 +1679,12 @@ impl Element for OggDemux {
     }
 }
 
+#[cfg(feature = "ogg_mux")]
 static MUX_SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &OFFERS }];
+#[cfg(feature = "ogg_mux")]
 static MUX_SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &OFFERS }];
 
+#[cfg(feature = "ogg_mux")]
 pub(crate) static MUX_DESC: ElementDesc = ElementDesc {
     name: "oggmux",
     sinks: &MUX_SINKS,
@@ -1640,6 +1701,7 @@ pub(crate) static MUX_DESC: ElementDesc = ElementDesc {
 };
 
 /// Multiplexes a single logical bitstream, one Ogg packet per input buffer.
+#[cfg(feature = "ogg_mux")]
 pub struct OggMux {
     serial: u32,
     writer: Option<OggWriter>,
@@ -1648,12 +1710,14 @@ pub struct OggMux {
     late: u64,
 }
 
+#[cfg(feature = "ogg_mux")]
 impl Default for OggMux {
     fn default() -> Self {
         Self::with_serial(DEFAULT_SERIAL)
     }
 }
 
+#[cfg(feature = "ogg_mux")]
 impl OggMux {
     pub const IN: SinkPad = SinkPad(0);
     pub const OUT: SrcPad = SrcPad(0);
@@ -1705,6 +1769,7 @@ impl OggMux {
     }
 }
 
+#[cfg(feature = "ogg_mux")]
 impl Element for OggMux {
     fn desc(&self) -> &'static ElementDesc {
         &MUX_DESC
@@ -1755,7 +1820,7 @@ impl Element for OggMux {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ogg_demux", feature = "ogg_mux"))]
 mod tests {
     use super::*;
 

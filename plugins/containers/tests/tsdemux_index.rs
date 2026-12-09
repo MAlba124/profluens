@@ -1,5 +1,6 @@
 //! The grown seek index against `ffprobe` keyframes of a stream ffmpeg writes, skipped without it.
 
+#![cfg(feature = "ts_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 use std::path::PathBuf;

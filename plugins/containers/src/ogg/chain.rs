@@ -431,5 +431,5 @@ pub fn last_page_serial(tail: &[u8]) -> Option<u32> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ogg_demux", feature = "ogg_mux"))]
 mod tests;

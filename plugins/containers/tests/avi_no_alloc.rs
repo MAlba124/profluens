@@ -1,5 +1,7 @@
 //! Past warming up, walking chunks and cutting frames makes no allocator call.
 
+#![cfg(feature = "avi_demux")]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 

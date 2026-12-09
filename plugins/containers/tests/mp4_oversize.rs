@@ -2,6 +2,7 @@
 //! with their stamps and key flags. Each pass puts out at most one, so a consumer that takes
 //! nothing holds a bounded count of them.
 
+#![cfg(all(feature = "mp4_demux", feature = "mp4_mux"))]
 // Tests own their fixtures and their recordings.
 #![allow(clippy::disallowed_methods)]
 

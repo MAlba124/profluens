@@ -1,5 +1,6 @@
 //! Xiph, EBML and fixed-size lacing (RFC 9559 section 10.3) on hand-built blocks.
 
+#![cfg(feature = "mkv_demux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

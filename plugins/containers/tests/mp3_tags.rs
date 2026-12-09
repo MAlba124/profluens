@@ -1,5 +1,6 @@
 //! ID3v2, ID3v1 and APEv2 parsing over hand-built byte fixtures, with truncation sweeps.
 
+#![cfg(any(feature = "bare_demux", feature = "mp4_demux"))]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

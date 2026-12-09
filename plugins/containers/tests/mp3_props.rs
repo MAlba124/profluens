@@ -1,5 +1,6 @@
 //! `probe_props` over hand-built MPEG audio frames with Xing, VBRI or no VBR header.
 
+#![cfg(any(feature = "bare_demux", feature = "mp4_demux"))]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

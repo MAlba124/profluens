@@ -1,5 +1,6 @@
 //! Replays what the `mp4_demux` fuzzer found through its own rig (fuzz/src/rig.rs).
 
+#![cfg(feature = "mp4_demux")]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

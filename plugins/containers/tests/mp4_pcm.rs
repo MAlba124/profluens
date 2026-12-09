@@ -1,6 +1,7 @@
 //! QuickTime and ISO/IEC 23003-5 uncompressed audio against ffmpeg's decode of the same file,
 //! byte for byte after the reframer. Skips if ffmpeg is absent.
 
+#![cfg(feature = "mp4_demux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

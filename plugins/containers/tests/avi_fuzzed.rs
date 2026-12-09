@@ -1,3 +1,4 @@
+#![cfg(feature = "avi_demux")]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

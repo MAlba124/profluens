@@ -1,6 +1,7 @@
 //! `mp4v` sample entries promoted by the esds objectTypeIndication (ISO/IEC 14496-1 7.2.6.6)
 //! to `mpeg4/asp`, `mpeg2` and `mpeg1`, through `Mp4Reader`, `Mp4Demux` and profluens-libav.
 
+#![cfg(feature = "mp4_demux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

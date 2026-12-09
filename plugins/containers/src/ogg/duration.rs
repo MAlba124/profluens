@@ -1,8 +1,10 @@
 //! Stream duration from the last page's granule position (RFC 3533 section 6, RFC 7845 section 4).
 
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::ident::{
     TheoraIdent, parse_speex_head, parse_theora_ident, theora_frames, theora_keyframe,
 };
+#[cfg(feature = "ogg_demux")]
 use crate::ogg::page::{CAPTURE_PATTERN, GRANULE_NONE, PageError, PageHeader};
 
 /// Opus granule positions count 48 kHz samples whatever the input rate (RFC 7845 section 4).
@@ -10,20 +12,25 @@ pub const OPUS_GRANULE_RATE: u32 = 48_000;
 
 /// The bytes at the end of a file read for its last page, more than the largest page (65 307 bytes,
 /// section 6), so a whole page is always among them.
+#[cfg(feature = "ogg_demux")]
 pub const OGG_TAIL_LEN: usize = 64 * 1024;
 
 /// The bytes at the end read first by a demuxer that pulls, a page or two of a stream's last
 /// second, so a slow link is not held on the whole tail ahead of the stream.
+#[cfg(feature = "ogg_demux")]
 pub const OGG_TAIL_FIRST: usize = 16 * 1024;
 
+#[cfg(feature = "ogg_demux")]
 const NANOS_PER_SEC: u128 = 1_000_000_000;
 
 /// The bytes of candidate pages failing their CRC a tail scan takes before it gives up, capture
 /// patterns every few bytes would cost a CRC of up to 64 KiB each.
+#[cfg(feature = "ogg_demux")]
 pub(crate) const TAIL_CRC_MAX: usize = 4 << 20;
 
 /// Scan `tail` backwards for the last valid Ogg page and return its granule position (RFC 3533
 /// section 6, field 4).
+#[cfg(feature = "ogg_demux")]
 pub fn last_granule(tail: &[u8], serial: Option<u32>) -> Option<u64> {
     if tail.len() < CAPTURE_PATTERN.len() {
         return None;
@@ -61,6 +68,7 @@ pub fn last_granule(tail: &[u8], serial: Option<u32>) -> Option<u64> {
 
 /// Duration of an Opus stream in nanoseconds, from its last granule position and the `pre_skip` of
 /// its ID header (RFC 7845 section 4 and section 5.1).
+#[cfg(feature = "ogg_demux")]
 pub fn opus_duration_ns(last_granule: u64, pre_skip: u16) -> u64 {
     let samples = last_granule.saturating_sub(pre_skip as u64);
     let ns = samples as u128 * NANOS_PER_SEC / OPUS_GRANULE_RATE as u128;
@@ -68,6 +76,7 @@ pub fn opus_duration_ns(last_granule: u64, pre_skip: u16) -> u64 {
 }
 
 /// Duration of a Vorbis stream in nanoseconds from its last granule and its header's sample rate.
+#[cfg(feature = "ogg_demux")]
 pub fn vorbis_duration_ns(last_granule: u64, sample_rate: u32) -> Option<u64> {
     if sample_rate == 0 {
         return None;
@@ -76,12 +85,15 @@ pub fn vorbis_duration_ns(last_granule: u64, sample_rate: u32) -> Option<u64> {
     Some(ns.min(u64::MAX as u128) as u64)
 }
 
+#[cfg(feature = "ogg_demux")]
 const OGG_FLAC_MAGIC: [u8; 5] = [0x7F, b'F', b'L', b'A', b'C'];
 
+#[cfg(feature = "ogg_demux")]
 const OGG_FLAC_STREAMINFO: usize = 9 + 4 + 4;
 
 /// The duration of the logical stream `serial` whose identification packet, the first of its bos
 /// page, is `bos`, with `tail` the last bytes of the file, nanoseconds.
+#[cfg(feature = "ogg_demux")]
 pub fn stream_duration_ns(bos: &[u8], tail: &[u8], serial: u32) -> Option<u64> {
     let clock = granule_clock(bos)?;
     let total = flac_streaminfo(bos).map_or(0, |(_, total)| total);
@@ -91,6 +103,7 @@ pub fn stream_duration_ns(bos: &[u8], tail: &[u8], serial: u32) -> Option<u64> {
 
 /// What a granule position of a logical stream counts, read off its identification packet, so a
 /// demuxer has the stream time of a page as it reads.
+#[cfg(feature = "ogg_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GranuleClock {
     /// 48 kHz samples, the first `pre_skip` of them priming (RFC 7845 section 4).
@@ -102,6 +115,7 @@ pub enum GranuleClock {
     Theora(TheoraIdent),
 }
 
+#[cfg(feature = "ogg_demux")]
 impl GranuleClock {
     /// The stream time of `granule`, nanoseconds.
     pub fn ns(self, granule: u64) -> Option<u64> {
@@ -133,12 +147,14 @@ impl GranuleClock {
     }
 }
 
+#[cfg(feature = "ogg_demux")]
 fn frames_ns(frames: u64, t: TheoraIdent) -> u64 {
     let ns = u128::from(frames) * NANOS_PER_SEC * u128::from(t.fps_den) / u128::from(t.fps_num);
     ns.min(u64::MAX as u128) as u64
 }
 
 /// The clock of the stream whose identification packet is `bos`, `None` for another mapping.
+#[cfg(feature = "ogg_demux")]
 pub fn granule_clock(bos: &[u8]) -> Option<GranuleClock> {
     if let Some(id) = crate::ogg::ident::parse_opus_head(bos) {
         return Some(GranuleClock::Opus { pre_skip: id.pre_skip });
@@ -156,6 +172,7 @@ pub fn granule_clock(bos: &[u8]) -> Option<GranuleClock> {
     flac_streaminfo(bos).map(|(rate, _)| GranuleClock::Rate(rate))
 }
 
+#[cfg(feature = "ogg_demux")]
 fn flac_streaminfo(bos: &[u8]) -> Option<(u32, u64)> {
     if !bos.starts_with(&OGG_FLAC_MAGIC) || bos.get(9..13) != Some(b"fLaC") {
         return None;
@@ -167,7 +184,7 @@ fn flac_streaminfo(bos: &[u8]) -> Option<(u32, u64)> {
     Some((rate, total))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ogg_demux"))]
 // Tests build page fixtures.
 #[allow(clippy::disallowed_methods)]
 mod tests {

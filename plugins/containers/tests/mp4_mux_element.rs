@@ -1,3 +1,4 @@
+#![cfg(all(feature = "mkv_demux", feature = "mp4_demux", feature = "mp4_mux"))]
 // Tests own their fixtures and staging Vecs.
 #![allow(clippy::disallowed_methods)]
 

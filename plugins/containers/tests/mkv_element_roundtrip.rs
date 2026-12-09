@@ -1,5 +1,6 @@
 //! `MkvMux` in a real pipeline produces a well-formed single-track MKV.
 
+#![cfg(feature = "mkv_mux")]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

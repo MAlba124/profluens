@@ -1,5 +1,6 @@
 //! Packets past the demuxer's sized pool budget go out whole, header packets among them.
 
+#![cfg(all(feature = "ogg_demux", feature = "ogg_mux"))]
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

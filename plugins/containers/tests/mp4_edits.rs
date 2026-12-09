@@ -1,5 +1,6 @@
 //! Edit lists (ISO/IEC 14496-12 8.6.6) on the presentation timeline, end to end.
 
+#![cfg(feature = "mp4_demux")]
 // Tests own their fixtures and their recordings.
 #![allow(clippy::disallowed_methods)]
 

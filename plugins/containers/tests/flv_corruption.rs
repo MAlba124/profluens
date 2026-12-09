@@ -1,6 +1,7 @@
 //! The untrusted-input gate for `flvdemux`, seeded corruptions whole and in pieces, and a file
 //! with broken tags read on past them.
 
+#![cfg(feature = "flv_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/flv/mod.rs"]

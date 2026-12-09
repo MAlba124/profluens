@@ -1,3 +1,4 @@
+#![cfg(feature = "mkv_demux")]
 // Test code, not an element.
 #![allow(clippy::disallowed_methods)]
 

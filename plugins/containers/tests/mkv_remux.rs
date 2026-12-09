@@ -1,5 +1,6 @@
 //! `mkvdemux ! mkvmux` remux in a real pipeline, the muxer configured by announcements alone.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Tests own their fixtures and staging Vecs.
 #![allow(clippy::disallowed_methods)]
 

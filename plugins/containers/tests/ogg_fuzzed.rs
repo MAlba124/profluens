@@ -1,5 +1,6 @@
 //! The `ogg_demux` fuzzer's rig (fuzz/src/rig.rs) over a fixture, and what it finds replayed.
 
+#![cfg(feature = "ogg_demux")]
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 

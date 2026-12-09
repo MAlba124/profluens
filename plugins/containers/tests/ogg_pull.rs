@@ -1,5 +1,6 @@
 //! `oggdemux` pulling by range.
 
+#![cfg(feature = "ogg_demux")]
 // A test's own fixtures, files and clock, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

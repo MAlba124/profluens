@@ -1,5 +1,6 @@
 //! `oggmuxn` in a real pipeline.
 
+#![cfg(all(feature = "ogg_demux", feature = "ogg_mux"))]
 // A test's own fixtures and staging, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

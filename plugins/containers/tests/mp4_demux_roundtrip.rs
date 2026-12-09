@@ -1,3 +1,4 @@
+#![cfg(all(feature = "mp4_demux", feature = "mp4_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

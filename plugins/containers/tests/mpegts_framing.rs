@@ -1,5 +1,6 @@
 //! 188, 192 and 204 byte packets are told apart, give equal output, and survive damage.
 
+#![cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/mpegts/mod.rs"]

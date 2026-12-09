@@ -1,6 +1,7 @@
 //! A pulled `mp4demux` keeps the tracks of a file that stores them far apart near each other in
 //! time, so a consumer that takes its pads in time order goes on and holds a bounded count.
 
+#![cfg(all(feature = "mkv_demux", feature = "mp4_demux", feature = "mp4_mux"))]
 // Tests own their fixtures and their recordings.
 #![allow(clippy::disallowed_methods)]
 

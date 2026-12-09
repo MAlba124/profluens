@@ -7,7 +7,9 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
 use profluens_codec_parsers::record::RecordError;
 
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::reader::Track;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::restate::Head;
 
 /// The announce family of each CodecID (RFC 9559 section 12), matching the decoders' sink offers.
@@ -114,6 +116,7 @@ pub fn is_audio_family(family: &str) -> bool {
 
 /// [`family_for`] refined by the track, for a refused encoding, a VFW fourcc or an unnamed PCM
 /// depth.
+#[cfg(feature = "mkv_demux")]
 pub fn track_family(track: &Track) -> &'static str {
     if let Some(why) = track.coding.refused {
         return why.family();
@@ -125,6 +128,7 @@ pub fn track_family(track: &Track) -> &'static str {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 pub fn track_offers(track: &Track) -> &'static [OfferDesc] {
     static ENCRYPTED: [OfferDesc; 2] = [OfferDesc::any("encrypted"), OfferDesc::any("bytes")];
     static COMPRESSED: [OfferDesc; 2] = [OfferDesc::any("compressed"), OfferDesc::any("bytes")];
@@ -183,6 +187,7 @@ pub fn stored_family(family: &str) -> Option<&'static str> {
 }
 
 /// The family of a VFW track from the BITMAPINFOHEADER `biCompression` fourcc at offset 16.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn vfw_family(bitmapinfoheader: &[u8]) -> &'static str {
     let Some(cc) = bitmapinfoheader.get(16..20) else {
         return "vfw";
@@ -204,6 +209,7 @@ pub(crate) fn vfw_family(bitmapinfoheader: &[u8]) -> &'static str {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn vfw_extradata(bitmapinfoheader: &[u8]) -> &[u8] {
     let Some(size) = bitmapinfoheader.get(..4) else {
         return &[];
@@ -215,6 +221,7 @@ pub(crate) fn vfw_extradata(bitmapinfoheader: &[u8]) -> &[u8] {
 /// The `audio/raw` sample name of a PCM track. Integer samples are signed but for 8 bits.
 /// An integer sample of any depth up to 32 is named by the octets it takes. A depth short of
 /// them, 20 in 3, is taken left aligned in them, as a WAV's samples are and mkvmerge copies them.
+#[cfg(feature = "mkv_demux")]
 pub fn pcm_sample(track: &Track) -> Option<&'static str> {
     match (track.codec_id.as_str(), track.bit_depth) {
         ("A_PCM/INT/LIT" | "A_PCM/INT/BIG", 1..=32) => match track.bit_depth.div_ceil(8) {
@@ -228,6 +235,7 @@ pub fn pcm_sample(track: &Track) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn pcm_reframer(track: &Track) -> Reframer {
     match (track.codec_id.as_str(), track.bit_depth) {
         ("A_PCM/INT/BIG", 9..=32) => Reframer::Swap { width: track.bit_depth.div_ceil(8) as u8 },
@@ -384,6 +392,7 @@ pub fn is_video_family(family: &str) -> bool {
 pub use profluens_audio::Lead;
 
 /// The length of an Opus packet in ns, from its TOC byte and frame count (RFC 6716 section 3.1).
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn opus_ns(packet: &[u8]) -> Option<u64> {
     let toc = *packet.first()?;
     let config = toc >> 3;
@@ -405,6 +414,7 @@ pub(crate) fn opus_ns(packet: &[u8]) -> Option<u64> {
 
 /// The track's `SeekPreRoll` (RFC 9559 section 5.1.4.1.26) or the measured row, whichever is
 /// larger.
+#[cfg(feature = "mkv_demux")]
 pub fn lead_of(track: &Track) -> Lead {
     let family = family_for(&track.codec_id);
     let packet = if family == "flac" { flac_block(&track.codec_private) } else { None };
@@ -412,12 +422,14 @@ pub fn lead_of(track: &Track) -> Lead {
 }
 
 /// A missing or nonsense rate has the default of 8000 (RFC 9559 section 5.1.4.1.29.1).
+#[cfg(feature = "mkv_demux")]
 fn track_rate(track: &Track) -> u64 {
     let hz = track.sampling_frequency;
     if hz.is_finite() && hz >= 1.0 { hz as u64 } else { 8_000 }
 }
 
 /// The longest block of a FLAC stream, the second 16 bits of STREAMINFO (RFC 9639 section 8.2).
+#[cfg(feature = "mkv_demux")]
 fn flac_block(head: &[u8]) -> Option<u32> {
     let max = head.get(10..12)?;
     let block = u32::from(u16::from_be_bytes([max[0], max[1]]));
@@ -603,6 +615,7 @@ pub(crate) fn start_codes_in_place(block: &mut [u8]) {
 
 /// Whether a unit's header is sound, its forbidden bit clear and for HEVC a temporal id, and
 /// then whether it is a sequence parameter set.
+#[cfg(feature = "mkv_demux")]
 fn unit_header(nal: &[u8], hevc: bool) -> Option<bool> {
     let header = *nal.first().filter(|header| *header & 0x80 == 0)?;
     match hevc {
@@ -613,6 +626,7 @@ fn unit_header(nal: &[u8], hevc: bool) -> Option<bool> {
 
 /// `block` read as units behind lengths of `length_size` octets, None unless they tile it
 /// exactly with sound headers, else whether one is a sequence parameter set.
+#[cfg(feature = "mkv_demux")]
 fn prefixed_units(block: &[u8], length_size: usize, hevc: bool) -> Option<bool> {
     if !(1..=4).contains(&length_size) || block.is_empty() {
         return None;
@@ -631,6 +645,7 @@ fn prefixed_units(block: &[u8], length_size: usize, hevc: bool) -> Option<bool> 
 
 /// `block` read as Annex B, None unless it opens with a start code and every unit is sound,
 /// else whether one is a sequence parameter set.
+#[cfg(feature = "mkv_demux")]
 fn annex_b_units(block: &[u8], hevc: bool) -> Option<bool> {
     if !opens_annex_b(block) {
         return None;
@@ -644,12 +659,14 @@ fn annex_b_units(block: &[u8], hevc: bool) -> Option<bool> {
 }
 
 /// Whether `data` opens with an Annex B start code.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn opens_annex_b(data: &[u8]) -> bool {
     data.starts_with(&[0, 0, 1]) || data.starts_with(&START_CODE)
 }
 
 /// The NAL length size a record that does not parse still states, read where its version and
 /// reserved bits are as written and the size is one of 1, 2 or 4, else 4, what muxers write.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn stated_length_size(codec_private: &[u8], hevc: bool) -> usize {
     let (head, at) = if hevc { (Head::Hvcc, 21) } else { (Head::Avcc, 4) };
     match codec_private.get(at).map(|octet| octet & 0x03) {
@@ -660,8 +677,10 @@ pub(crate) fn stated_length_size(codec_private: &[u8], hevc: bool) -> usize {
 
 /// Blocks a track with no usable record drops before it is given up on, untold or no longer
 /// matching what it was told. Blocks ahead of the first parameter set do not decode anyway.
+#[cfg(feature = "mkv_demux")]
 pub(crate) const UNTOLD_MOST: u16 = 256;
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NalFraming {
     /// Not told yet, `missed` blocks dropped.
@@ -678,6 +697,7 @@ pub(crate) enum NalFraming {
 /// block that shows a sequence parameter set, which the decoder needs before any picture, read
 /// one way only tells it for the track. A block that does not match is dropped, so none
 /// leaves as other than the Annex B the track announces.
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Unstated {
     pub(crate) length_size: usize,
@@ -685,6 +705,7 @@ pub(crate) struct Unstated {
     pub(crate) framing: NalFraming,
 }
 
+#[cfg(feature = "mkv_demux")]
 impl Unstated {
     pub(crate) fn new(codec_private: &[u8], hevc: bool) -> Unstated {
         let length_size = stated_length_size(codec_private, hevc);
@@ -763,7 +784,7 @@ fn length_prefixed_to_annex_b_into(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 #[allow(clippy::disallowed_methods)]
 fn length_prefixed_to_annex_b(block: &[u8], length_size: usize) -> Result<Vec<u8>, ReframeError> {
     let mut out = Vec::new();
@@ -778,12 +799,14 @@ fn append_nal(out: &mut Vec<u8>, nal: &[u8]) {
 
 /// The BlockAddID of an `S_TEXT/WEBVTT` block's cue settings and identifier, the default one
 /// mkvmerge leaves unwritten.
+#[cfg(feature = "mkv_demux")]
 pub(crate) const WEBVTT_ADD_ID: u64 = 1;
 
 /// A WebVTT cue in WebM's `D_WEBVTT` block form, its identifier, a line feed, its settings, a
 /// line feed, its text, which every `subtitle/vtt` buffer holds. From an `S_TEXT/WEBVTT`
 /// block's text and its BlockAdditional, which holds the settings line then the identifier
 /// line, comments after them left off.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn webm_vtt(text: &[u8], addition: &[u8], out: &mut Vec<u8>) {
     let mut lines = addition.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let settings = lines.next().unwrap_or_default();
@@ -807,7 +830,7 @@ fn flip(block: &mut [u8], w: usize, big: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 // Test vectors, not an element hot path.
 #[allow(clippy::disallowed_methods)]
 mod tests {

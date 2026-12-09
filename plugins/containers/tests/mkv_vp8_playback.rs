@@ -1,6 +1,7 @@
 //! A `V_VP8` track muxed, demuxed and decoded in a real pipeline matches the reference decode
 //! bit-exact.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

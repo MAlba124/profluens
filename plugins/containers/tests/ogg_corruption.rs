@@ -1,5 +1,6 @@
 //! The untrusted-input gate.
 
+#![cfg(all(feature = "ogg_demux", feature = "ogg_mux"))]
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 

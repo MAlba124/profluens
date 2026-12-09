@@ -1,6 +1,7 @@
 //! Seeks in a VOB ffmpeg writes, pulled with the bisection and pushed from the estimate. Skipped
 //! without ffmpeg. A restart for one track, on a fixture and on that VOB.
 
+#![cfg(feature = "ps_demux")]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // test fixtures and rig
 
 #[path = "common/ps/mod.rs"]

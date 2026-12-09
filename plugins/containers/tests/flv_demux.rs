@@ -1,5 +1,6 @@
 //! `flvdemux` on the flv fixtures against `ffprobe`, the codecs it refuses, decoding and restarts.
 
+#![cfg(feature = "flv_demux")]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/flv/mod.rs"]

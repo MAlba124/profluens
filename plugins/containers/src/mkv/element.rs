@@ -1,53 +1,90 @@
 //! `MkvMux` and `MkvDemux`, the Matroska elements around the writer and the reader.
 
 use profluens_core::batch::Inputs;
-use profluens_core::buffer::{Buffer, BufferFlags};
+#[cfg(feature = "mkv_demux")]
+use profluens_core::buffer::Buffer;
+use profluens_core::buffer::BufferFlags;
+#[cfg(feature = "mkv_demux")]
 use profluens_core::bus::BusMessage;
-use profluens_core::ctx::{Ctx, SeekTarget, Stream, StreamKind};
+use profluens_core::ctx::Ctx;
+#[cfg(feature = "mkv_demux")]
+use profluens_core::ctx::{SeekTarget, Stream, StreamKind};
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
 use profluens_core::error::Error;
 use profluens_core::event::Event;
-use profluens_core::format::{ConstraintDesc, FieldDesc, FixedFormat, OfferDesc, Value, ValueDesc};
-use profluens_core::id::{FormatId, SinkPad, SrcPad};
+#[cfg(feature = "mkv_mux")]
+use profluens_core::format::{ConstraintDesc, FieldDesc, FixedFormat, Value};
+use profluens_core::format::{OfferDesc, ValueDesc};
+#[cfg(feature = "mkv_mux")]
+use profluens_core::id::FormatId;
+use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::memory::{EXACT_MAX, Memory, RESERVE_FLOOR, SIZED_TOP};
+use profluens_core::memory::Memory;
+#[cfg(feature = "mkv_demux")]
+use profluens_core::memory::{EXACT_MAX, RESERVE_FLOOR, SIZED_TOP};
+#[cfg(feature = "mkv_demux")]
 use profluens_core::pipeline::{Caption, Index, IndexEntry};
+#[cfg(feature = "mkv_demux")]
 use profluens_core::pull::Ask;
+#[cfg(feature = "mkv_demux")]
 use profluens_core::rate;
+#[cfg(feature = "mkv_demux")]
 use profluens_core::time::Timestamp;
 
+#[cfg(feature = "mkv_demux")]
 use profluens_codec_parsers::rap::{NalSyntax, length_size, random_access};
 
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::codec::{self, NalFraming, Reframer, Unstated};
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::config::{self, SampleError};
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::cued::{Cued, CuedFrame};
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::cues::Cues;
-use crate::mkv::error::{DemuxError, MkvError, MuxError};
+#[cfg(feature = "mkv_demux")]
+use crate::mkv::error::DemuxError;
+use crate::mkv::error::MkvError;
+#[cfg(feature = "mkv_mux")]
+use crate::mkv::error::MuxError;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::extras::{Extras, MkvExtras, parse_attachments, parse_chapters};
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::false_keys::{FalseCues, near};
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::index::{
     CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of, placed, up_at,
 };
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::mux_multi::HeldPools;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::parsed::Parsed;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::pull::{Need, PROBE, Plan, Planned, Room, Span, State, Step, Walk, Window};
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::reader::{Frame, MatroskaReader, PTS_NONE, Track, cues_typical, seek_head_pos};
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::restate::{Guard, Restated, Stated};
+#[cfg(feature = "mkv_mux")]
 use crate::mkv::writer::{MatroskaWriter, MuxOut, TrackConfig};
+#[cfg(feature = "mkv_mux")]
 use profluens_codec_parsers::config::{ConfigError, NalCodec, ParamSets};
 
+#[cfg(feature = "mkv_mux")]
 const TRACK: u64 = 1;
 
 /// Largest FLAC head absorbed as CodecPrivate. A block is at most 16 MiB (RFC 9639 section 8.1) and
 /// their count is open.
+#[cfg(feature = "mkv_mux")]
 pub(crate) const MAX_FLAC_HEAD: usize = 64 << 20;
 
 static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 /// The sink declares every field and value name its announcements carry, since declaring is what
 /// interns them.
+#[cfg(feature = "mkv_mux")]
 static MUX_SAMPLE_VALUES: [ValueDesc; 5] = [
     ValueDesc::Id("u8"),
     ValueDesc::Id("s16"),
@@ -55,6 +92,7 @@ static MUX_SAMPLE_VALUES: [ValueDesc; 5] = [
     ValueDesc::Id("s32"),
     ValueDesc::Id("f32"),
 ];
+#[cfg(feature = "mkv_mux")]
 static MUX_AUDIO_FIELDS: [FieldDesc; 3] = [
     FieldDesc { field: "rate", allowed: ConstraintDesc::Any, preferred: None },
     FieldDesc { field: "channels", allowed: ConstraintDesc::Any, preferred: None },
@@ -64,6 +102,7 @@ static MUX_AUDIO_FIELDS: [FieldDesc; 3] = [
         preferred: None,
     },
 ];
+#[cfg(feature = "mkv_mux")]
 static MUX_VIDEO_FIELDS: [FieldDesc; 13] = {
     let c = profluens_video::color::COLOR_OFFER_FIELDS;
     [
@@ -82,6 +121,7 @@ static MUX_VIDEO_FIELDS: [FieldDesc; 13] = {
         c[9],
     ]
 };
+#[cfg(feature = "mkv_mux")]
 static MUX_SINK_OFFERS: [OfferDesc; 9] = [
     OfferDesc { family: "flac", fields: &MUX_AUDIO_FIELDS },
     OfferDesc { family: "vp8", fields: &MUX_VIDEO_FIELDS },
@@ -95,10 +135,13 @@ static MUX_SINK_OFFERS: [OfferDesc; 9] = [
     OfferDesc::any("bytes"),
 ];
 
+#[cfg(feature = "mkv_mux")]
 static MUX_SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &MUX_SINK_OFFERS }];
+#[cfg(feature = "mkv_mux")]
 static MUX_SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &OFFERS }];
 
 // Cold path, once at construction.
+#[cfg(feature = "mkv_mux")]
 #[allow(clippy::disallowed_methods)]
 pub(crate) static MUX_DESC: ElementDesc = ElementDesc {
     name: "mkvmux",
@@ -113,6 +156,7 @@ pub(crate) static MUX_DESC: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
+#[cfg(feature = "mkv_mux")]
 enum Setup {
     Fixed,
     AwaitCaps,
@@ -133,6 +177,7 @@ enum Setup {
     },
 }
 
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Copy)]
 pub(crate) struct BuiltVideo {
     pub(crate) framing: Framing,
@@ -142,7 +187,7 @@ pub(crate) struct BuiltVideo {
     pub(crate) colour: Option<crate::mkv::writer::ColourConfig>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_mux"))]
 thread_local! {
     /// Makes `sample_copy` refuse, as a heap out of memory or a length past the exact cap does.
     pub(crate) static REFUSE_SAMPLE_COPY: std::cell::Cell<bool> =
@@ -150,6 +195,7 @@ thread_local! {
 }
 
 /// An exact buffer for a block's length-prefixed copy, refused on demand under test.
+#[cfg(feature = "mkv_mux")]
 fn sample_copy(ctx: &mut Ctx, len: usize) -> Option<Memory> {
     #[cfg(test)]
     if REFUSE_SAMPLE_COPY.get() {
@@ -158,6 +204,7 @@ fn sample_copy(ctx: &mut Ctx, len: usize) -> Option<Memory> {
     ctx.alloc_exact(len).map(|buffer| buffer.memory)
 }
 
+#[cfg(feature = "mkv_mux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Framing {
     Verbatim,
@@ -165,6 +212,7 @@ pub(crate) enum Framing {
     Av1,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl Framing {
     /// A frame as its block, `NoPicture` for one with nothing to store.
     pub(crate) fn block(self, ctx: &mut Ctx, mem: Memory) -> Result<Memory, SampleError> {
@@ -187,6 +235,7 @@ impl Framing {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 impl BuiltVideo {
     // Cold path, once per track.
     #[allow(clippy::disallowed_methods)]
@@ -236,6 +285,7 @@ impl BuiltVideo {
 }
 
 /// Muxes one track into Matroska, one encoded frame per input buffer.
+#[cfg(feature = "mkv_mux")]
 pub struct MkvMux {
     track: Option<TrackConfig>,
     setup: Setup,
@@ -256,6 +306,7 @@ pub struct MkvMux {
     lost: u64,
 }
 
+#[cfg(feature = "mkv_mux")]
 impl MkvMux {
     pub const IN: SinkPad = SinkPad(0);
     pub const OUT: SrcPad = SrcPad(0);
@@ -493,6 +544,7 @@ impl MkvMux {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 impl Element for MkvMux {
     fn desc(&self) -> &'static ElementDesc {
         &MUX_DESC
@@ -690,10 +742,13 @@ impl Element for MkvMux {
 
 const CODEC_A_FLAC: &str = "A_FLAC";
 
+#[cfg(feature = "mkv_demux")]
 const FAMILY_FLAC: &str = "flac";
 
+#[cfg(feature = "mkv_demux")]
 static DEMUX_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &OFFERS }];
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
     name: "mkvdemux",
     sinks: &DEMUX_PADS,
@@ -707,6 +762,7 @@ pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
+#[cfg(feature = "mkv_demux")]
 struct PadTrack {
     track_number: u64,
     stream: u32,
@@ -746,6 +802,7 @@ struct PadTrack {
     discont: bool,
 }
 
+#[cfg(feature = "mkv_demux")]
 impl PadTrack {
     /// Whether every consumer of the pad names the stored family ahead of Annex B. Then the
     /// blocks go out untouched, neither rewritten here nor scanned for start codes there. A
@@ -773,12 +830,15 @@ impl PadTrack {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 const GAP_EVERY_NS: u64 = 500_000_000;
 
 /// How far the other tracks run past a caption without a duration before it goes without one.
 /// Under the tv's first 2 s window, so a held caption never waits on the credit of its picture.
+#[cfg(feature = "mkv_demux")]
 const CUE_WAIT_NS: u64 = 1_000_000_000;
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Video,
@@ -786,6 +846,7 @@ enum Kind {
     Other,
 }
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Gate {
     Open,
@@ -808,9 +869,11 @@ enum Gate {
 /// The cues a seek walks back past false keyframes of the key track before the video gate takes
 /// the container's flag, as ffmpeg trusts it. A false key with a random access point read this
 /// many cues before it leaves the index.
+#[cfg(feature = "mkv_demux")]
 pub const MAX_KEY_BACKS: usize = 2;
 
 /// What became of a false keyframe of the key track.
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FalseKey {
     /// Went out as a delta, the video gate open or not at its point.
@@ -822,9 +885,11 @@ enum FalseKey {
 }
 
 /// Pictures are stamped out of order by less than this.
+#[cfg(feature = "mkv_demux")]
 const RESUME_SLACK: u64 = 10_000_000_000;
 
 /// What a [`Gate`] does with a frame.
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pass {
     Out,
@@ -838,6 +903,7 @@ enum Pass {
 }
 
 /// The gate state machine. `held` is the first held frame's stamp and the count held.
+#[cfg(feature = "mkv_demux")]
 fn pass(
     gate: &mut Gate,
     kind: Kind,
@@ -886,22 +952,27 @@ fn pass(
 }
 
 /// A lace is at most 256 frames (RFC 9559 section 10.3).
+#[cfg(feature = "mkv_demux")]
 const MAX_HELD: usize = 256;
 /// Blocks the reserve holds at once, the few the demuxer has in flight, more take slots of
 /// their own classes within the pool's budget.
+#[cfg(feature = "mkv_demux")]
 const RESERVE_SLOTS: u64 = 3;
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Emit {
     Bounded,
     Exact,
 }
 
+#[cfg(feature = "mkv_demux")]
 enum Bytes {
     Owned(Vec<u8>),
     View(Memory, bool),
 }
 
+#[cfg(feature = "mkv_demux")]
 struct Out {
     track_number: u64,
     pts_ns: u64,
@@ -912,6 +983,7 @@ struct Out {
     discard_ns: u64,
 }
 
+#[cfg(feature = "mkv_demux")]
 impl Out {
     fn owned(frame: Frame) -> Out {
         let Frame { track_number, pts_ns, duration_ns, keyframe, data, t35, discard_ns } = frame;
@@ -945,6 +1017,7 @@ impl Out {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 struct Pulled {
     walk: Walk,
     plan: Plan,
@@ -958,6 +1031,7 @@ struct Pulled {
     stash: Option<Step>,
 }
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CuesRead {
     Done,
@@ -965,17 +1039,23 @@ enum CuesRead {
     Asked { tag: u64, at: u64, len: u32 },
 }
 
+#[cfg(feature = "mkv_demux")]
 const CUES_FIRST: u32 = 64 << 10;
 
 /// Cues past this are not read. A file of many subtitle tracks cues every block of each, 9 MB
 /// for half an hour of 36 tracks.
+#[cfg(feature = "mkv_demux")]
 const MAX_CUES: u64 = 32 << 20;
 
+#[cfg(feature = "mkv_demux")]
 const SIDE_FIRST: u32 = 64 << 10;
 
+#[cfg(feature = "mkv_demux")]
 const MAX_ATTACHED: u64 = 64 << 20;
+#[cfg(feature = "mkv_demux")]
 const MAX_CHAPTERED: u64 = 1 << 20;
 
+#[cfg(feature = "mkv_demux")]
 struct Side {
     read: [CuesRead; 2],
     now: Extras,
@@ -983,6 +1063,7 @@ struct Side {
     handle: MkvExtras,
 }
 
+#[cfg(feature = "mkv_demux")]
 impl Side {
     const IDS: [&'static [u8]; 2] =
         [crate::mkv::ebml::id::ATTACHMENTS, crate::mkv::ebml::id::CHAPTERS];
@@ -1002,11 +1083,13 @@ impl Side {
 }
 
 /// Bytes the demuxer owns, or shares with the other runs over one file.
+#[cfg(feature = "mkv_demux")]
 enum Held<T: 'static> {
     Own(Vec<T>),
     Shared(std::sync::Arc<[T]>),
 }
 
+#[cfg(feature = "mkv_demux")]
 impl<T> std::ops::Deref for Held<T> {
     type Target = [T];
 
@@ -1018,6 +1101,7 @@ impl<T> std::ops::Deref for Held<T> {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 struct Seek {
     /// The head parsed, by the open or at preroll.
     parsed: std::sync::Arc<Parsed>,
@@ -1049,6 +1133,7 @@ struct Seek {
 /// What the published index takes from the Cues apart from the linked tracks, and the entries
 /// of the last few linked sets. A publish for a set seen lately computes none again, a few
 /// hundred thousand cues take milliseconds.
+#[cfg(feature = "mkv_demux")]
 #[derive(Default)]
 struct OfCues {
     key: Option<u64>,
@@ -1065,19 +1150,24 @@ struct OfCues {
 }
 
 /// Linked sets whose entries are kept, a track switched to and back and the set between.
+#[cfg(feature = "mkv_demux")]
 const LINKED_SETS: usize = 4;
 
 /// A cued track's `(track, last cue, widest gap between two cues)`.
+#[cfg(feature = "mkv_demux")]
 type Tail = (u64, u64, u64);
 
 /// Stream read past a cued track's last block and last cue before its pad ends, at least, or
 /// twice its widest gap between cues. ffmpeg writes an encoder's last delayed pictures up to
 /// its 10 s interleave delta behind the other tracks.
+#[cfg(feature = "mkv_demux")]
 const OVER_NS: u64 = 30_000_000_000;
 /// The same for a track without cues, where only the stream read says it ended. Beyond the
 /// spread of a badly interleaved remux.
+#[cfg(feature = "mkv_demux")]
 const OVER_UNCUED_NS: u64 = 60_000_000_000;
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy)]
 struct Stamp {
     pad: SrcPad,
@@ -1088,6 +1178,7 @@ struct Stamp {
 
 /// Demultiplexes a Matroska/WebM byte stream into one src pad per track. Header bytes come
 /// at construction since a mid-pipeline element gets no input during preroll.
+#[cfg(feature = "mkv_demux")]
 pub struct MkvDemux {
     /// The bytes before the first Cluster until preroll parses them, None for a demuxer given
     /// them parsed.
@@ -1155,6 +1246,7 @@ pub struct MkvDemux {
 
 /// A pulled start that a seek follows reads nothing until that seek, the bytes at the head of
 /// the file would only be thrown away and hold the disk from the seek's.
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hold {
     Off,
@@ -1168,12 +1260,17 @@ enum Hold {
 /// on in order, what it holds past the first frames a slow disk reads before them. Over an
 /// emulated 30 MB/s disk a 7 Mbit/s film's seek took 22 ms behind FUSE and 34 ms under ext4 with
 /// 128 KiB, 42 and 36 ms with 512 KiB.
+#[cfg(feature = "mkv_demux")]
 const LEAD_MIN: u32 = 128 << 10;
+#[cfg(feature = "mkv_demux")]
 const LEAD_MAX: u32 = 4 << 20;
+#[cfg(feature = "mkv_demux")]
 const LEAD_NS: u64 = 150_000_000;
 /// Room past a seen keyframe for the Cluster's head and blocks before it.
+#[cfg(feature = "mkv_demux")]
 const LEAD_SLACK: u32 = 64 << 10;
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Read {
     Walk,
@@ -1181,16 +1278,20 @@ enum Read {
     Cued,
 }
 
+#[cfg(feature = "mkv_demux")]
 const MAX_PARK_FREE: usize = 8;
 
+#[cfg(feature = "mkv_demux")]
 const GROWN_SLOTS: u64 = 1024;
 
+#[cfg(feature = "mkv_demux")]
 fn grow_pool(ctx: &mut Ctx) -> Option<u32> {
     let stats = ctx.pool_stats();
     let more = (stats.max_slots + stats.max_slots / 2).min(GROWN_SLOTS) as u32;
     (ctx.behind() && ctx.grow_slot_cap(more)).then_some(more)
 }
 
+#[cfg(feature = "mkv_demux")]
 fn recycle_park(free: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
     if free.len() < MAX_PARK_FREE {
         free.push(buf);
@@ -1198,10 +1299,12 @@ fn recycle_park(free: &mut Vec<Vec<u8>>, buf: Vec<u8>) {
 }
 
 /// Whether a linked pad takes the frames of track `number`.
+#[cfg(feature = "mkv_demux")]
 fn taken(pads: &[PadTrack], number: u64) -> bool {
     pads.iter().any(|pt| pt.linked && pt.track_number == number)
 }
 
+#[cfg(feature = "mkv_demux")]
 enum Pooled {
     Buffer(Buffer),
     Starved,
@@ -1210,6 +1313,7 @@ enum Pooled {
 }
 
 /// How a frame's bytes went out.
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sent {
     /// In a pooled buffer, or there were none.
@@ -1223,6 +1327,7 @@ enum Sent {
 }
 
 /// Why the walk has no buffer for a read.
+#[cfg(feature = "mkv_demux")]
 enum NoBuf {
     Starved,
     /// Past the pool's sized budget and what an exact buffer holds, told as a buffer's failure.
@@ -1231,6 +1336,7 @@ enum NoBuf {
 
 /// An exact buffer of `len` bytes for one past the pool's sized budget. None past `exact_max` or
 /// when the heap refuses it, told as a buffer's failure.
+#[cfg(feature = "mkv_demux")]
 fn exact_for(ctx: &mut Ctx, len: usize, exact_max: usize) -> Option<Buffer> {
     let buf = (len <= exact_max).then(|| ctx.alloc_exact(len)).flatten();
     match buf.is_some() {
@@ -1243,6 +1349,7 @@ fn exact_for(ctx: &mut Ctx, len: usize, exact_max: usize) -> Option<Buffer> {
     buf
 }
 
+#[cfg(feature = "mkv_demux")]
 struct Carry {
     stamp: Stamp,
     bytes: Vec<u8>,
@@ -1251,6 +1358,7 @@ struct Carry {
     side: usize,
 }
 
+#[cfg(feature = "mkv_demux")]
 impl Carry {
     fn payload(&self) -> (&[u8], &[u8]) {
         self.bytes.split_at(self.bytes.len() - self.side)
@@ -1258,6 +1366,7 @@ impl Carry {
 }
 
 // Cold path until the free-list warms.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 fn own_remainder(free: &mut Vec<Vec<u8>>, bytes: &[u8]) -> Vec<u8> {
     let mut buf = free.pop().unwrap_or_default();
@@ -1266,6 +1375,7 @@ fn own_remainder(free: &mut Vec<Vec<u8>>, bytes: &[u8]) -> Vec<u8> {
     buf
 }
 
+#[cfg(feature = "mkv_demux")]
 impl MkvDemux {
     pub const IN: SinkPad = SinkPad(0);
 
@@ -2975,6 +3085,7 @@ impl MkvDemux {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 impl MkvDemux {
     // Cold path, once at preroll.
     #[allow(clippy::disallowed_methods)]
@@ -3658,6 +3769,7 @@ impl MkvDemux {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 fn want_frame(pads: &[PadTrack], track: u64, keyframe: bool, still_video: bool) -> bool {
     pads.iter().any(|pt| {
         pt.linked
@@ -3668,6 +3780,7 @@ fn want_frame(pads: &[PadTrack], track: u64, keyframe: bool, still_video: bool) 
 
 /// A pool buffer of `len` for the walk when `want`, one past the pool's sized budget an exact
 /// buffer of at most `exact_max`.
+#[cfg(feature = "mkv_demux")]
 fn walk_buf(
     ctx: &mut Ctx,
     want: bool,
@@ -3684,22 +3797,26 @@ fn walk_buf(
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 fn refused(ctx: &mut Ctx, e: profluens_core::memory::TooLarge) {
     let element = ctx.element();
     ctx.post(BusMessage::Warning { element, error: Error::element_failed(element, e) });
 }
 
+#[cfg(feature = "mkv_demux")]
 fn asked_again(read: &mut CuesRead) {
     if let CuesRead::Asked { at, len, .. } = *read {
         *read = CuesRead::Want { at, len };
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 fn mux_failed(ctx: &Ctx, e: MuxError) -> Error {
     Error::element_failed(ctx.element(), MkvError::Mux(e))
 }
 
 /// Moves a head absorbed under an earlier announcement into the setup built from the next.
+#[cfg(feature = "mkv_mux")]
 fn carry(setup: &mut Setup, carried: Setup) {
     match (setup, carried) {
         (Setup::FlacHead { head, scanned }, Setup::FlacHead { head: h, scanned: s }) => {
@@ -3714,20 +3831,24 @@ fn carry(setup: &mut Setup, carried: Setup) {
     }
 }
 
+#[cfg(feature = "mkv_mux")]
 fn changed(ctx: &Ctx, change: crate::mkv::error::HeaderChange) -> Error {
     mux_failed(ctx, MuxError::FormatChangeAfterHeader { track: TRACK, change })
 }
 
+#[cfg(feature = "mkv_demux")]
 fn demux_failed(ctx: &Ctx, e: DemuxError) -> Error {
     Error::element_failed(ctx.element(), MkvError::Demux(e))
 }
 
+#[cfg(feature = "mkv_demux")]
 fn damaged(ctx: &mut Ctx, at: u64, cause: crate::mkv::ebml::ReadError) {
     let element = ctx.element();
     let error = demux_failed(ctx, DemuxError::Damaged { at, cause });
     ctx.post(BusMessage::Warning { element, error });
 }
 
+#[cfg(feature = "mkv_demux")]
 fn log_track(ctx: &Ctx, track: &Track, family: &'static str, kind: Kind) {
     let number = track.track_number;
     match kind {
@@ -3746,6 +3867,7 @@ fn log_track(ctx: &Ctx, track: &Track, family: &'static str, kind: Kind) {
 
 /// Whether linked picture or sound track `pt` is read past, the stream at `at`, by its cue tail
 /// when it has one. A track with nothing read since the restart at `from` stands there.
+#[cfg(feature = "mkv_demux")]
 fn over_now(pt: &PadTrack, at: u64, from: u64, tails: &[Tail]) -> bool {
     if !pt.linked || pt.over || pt.kind == Kind::Other {
         return false;
@@ -3760,6 +3882,7 @@ fn over_now(pt: &PadTrack, at: u64, from: u64, tails: &[Tail]) -> bool {
 }
 
 /// Each cued track's last cue and widest gap between cues.
+#[cfg(feature = "mkv_demux")]
 fn tails(cues: &Cues) -> Vec<Tail> {
     let tail = |v: crate::mkv::cues::TrackView<'_>| {
         let times = v.times();
@@ -3770,6 +3893,7 @@ fn tails(cues: &Cues) -> Vec<Tail> {
 }
 
 /// A walked block's keyframe flag by its NAL types where its bytes are read and stored plain.
+#[cfg(feature = "mkv_demux")]
 fn walked_key(pads: &[PadTrack], tracks: &[Track], p: &Planned) -> bool {
     let State::Ready(view, _) = &p.state else { return p.keyframe };
     let nal = pads.iter().find(|pt| pt.track_number == p.track).and_then(|pt| pt.nal);
@@ -3780,6 +3904,7 @@ fn walked_key(pads: &[PadTrack], tracks: &[Track], p: &Planned) -> bool {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 fn nal_of(track: &Track) -> Option<(NalSyntax, u8)> {
     let syntax = match track.codec_id.as_str() {
         "V_MPEG4/ISO/AVC" => NalSyntax::Avc,
@@ -3789,6 +3914,7 @@ fn nal_of(track: &Track) -> Option<(NalSyntax, u8)> {
     Some((syntax, length_size(syntax, &track.codec_private)))
 }
 
+#[cfg(feature = "mkv_demux")]
 fn sample_name(bit_depth: u32) -> &'static str {
     match bit_depth {
         8 => "s8",
@@ -3798,6 +3924,7 @@ fn sample_name(bit_depth: u32) -> &'static str {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 impl Element for MkvDemux {
     fn desc(&self) -> &'static ElementDesc {
         &DEMUX_DESC
@@ -3974,6 +4101,7 @@ impl Element for MkvDemux {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 impl MkvDemux {
     fn demux(&mut self, ctx: &mut Ctx, inputs: &mut Inputs<'_>) -> Result<Flow, Error> {
         if let Some(from) = ctx.pull_reset(Self::IN) {
@@ -4118,6 +4246,7 @@ impl MkvDemux {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 fn side_records(t35: &Bytes, out: &mut [u8]) -> usize {
     let msg = match t35 {
         Bytes::Owned(v) => &v[..],
@@ -4131,6 +4260,7 @@ fn side_records(t35: &Bytes, out: &mut [u8]) -> usize {
     w.len()
 }
 
+#[cfg(feature = "mkv_demux")]
 fn attach_side(memory: &mut Memory, side: &[u8]) {
     if !side.is_empty() {
         let _ = memory.set_side(side);
@@ -4138,12 +4268,13 @@ fn attach_side(memory: &mut Memory, side: &[u8]) {
 }
 
 /// The bytes of nothing. `Vec::new` allocates nothing.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 fn empty() -> Vec<u8> {
     Vec::new()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 // Test fixtures allocate freely.
 #[allow(clippy::disallowed_methods)]
 mod tests {
@@ -4280,7 +4411,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 // Test fixtures allocate freely.
 #[allow(clippy::disallowed_methods)]
 pub(crate) mod annexb_tests {

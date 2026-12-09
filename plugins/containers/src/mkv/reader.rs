@@ -1,18 +1,28 @@
 //! Incremental Matroska structure reader (RFC 9559, RFC 8794). It buffers partial elements
 //! across pushes and never panics on untrusted input.
 
+#[cfg(feature = "mkv_demux")]
 use std::collections::VecDeque;
 
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::cues::Cues;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::ebml::{self, ReadError, id};
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::encoding::{self, Coding};
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::inflate::InflateError;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::pull::PASSED;
+#[cfg(feature = "mkv_demux")]
 use profluens_core::ctx::Disposition;
+#[cfg(feature = "mkv_demux")]
 use profluens_core::fetch::{Need, Step};
+#[cfg(feature = "mkv_demux")]
 use profluens_core::memory::{Demand, Known};
 
 /// A track discovered in the Tracks master.
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub track_number: u64,
@@ -68,10 +78,12 @@ pub struct Track {
 }
 
 /// The stamp of a frame whose time the Block leaves undetermined, `Timestamp::NONE`'s value.
+#[cfg(feature = "mkv_demux")]
 pub const PTS_NONE: u64 = u64::MAX;
 
 /// One decoded frame. A laced block yields several, frame `k` stamped `k` DefaultDurations
 /// after the block's, else [`PTS_NONE`] past the first (RFC 9559 section 10.3.5).
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
     pub track_number: u64,
@@ -90,11 +102,13 @@ pub struct Frame {
 
 /// A queued frame. A coded one is undone as it leaves, so a push of zlib frames holds their
 /// coded size and not what they inflate to.
+#[cfg(feature = "mkv_demux")]
 struct Queued {
     frame: Frame,
     coded: bool,
 }
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
     /// Element by element, the head and then the Clusters.
@@ -103,27 +117,34 @@ enum Phase {
     Resyncing,
 }
 
+#[cfg(feature = "mkv_demux")]
 const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
 /// Largest element buffered whole. A declared size is untrusted.
+#[cfg(feature = "mkv_demux")]
 pub(crate) const MAX_HELD_ELEMENT: u64 = 256 << 20;
 
 /// Largest block the push reader takes. It buffers a block before it can look where the block
 /// ends, so inside an unknown-size Cluster one flipped size bit would otherwise buffer up to
 /// [`MAX_HELD_ELEMENT`] of the media after it. The pull walk reads the octets there first and
 /// takes larger ones.
+#[cfg(feature = "mkv_demux")]
 pub(crate) const MAX_BLOCK: u64 = profluens_core::memory::SIZED_TOP as u64;
 
 /// A block's 1-octet track VINT reaches 126, so this is well above any real file.
+#[cfg(feature = "mkv_demux")]
 const MAX_TRACKS: usize = 256;
 
 /// Largest Info taken, a title and a few apps' names are hundreds of octets.
+#[cfg(feature = "mkv_demux")]
 pub(crate) const MAX_INFO: u64 = 1 << 20;
 /// Largest Tracks taken, room for [`MAX_TRACKS`] entries with records of tens of KB.
+#[cfg(feature = "mkv_demux")]
 pub(crate) const MAX_TRACKS_LEN: u64 = 16 << 20;
 
 /// The most a parsed element other than a block holds. A Timestamp is a uint of 8 octets at most
 /// (RFC 9559 section 5.1.3.1), a larger one is damage and not buffered for.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn parsed_max(id: &[u8]) -> Option<u64> {
     if id == id::TIMESTAMP {
         Some(8)
@@ -137,30 +158,39 @@ pub(crate) fn parsed_max(id: &[u8]) -> Option<u64> {
 }
 
 /// A Cluster Timestamp, clamped as [`cluster_timestamp`] clamps it.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn cluster_tick(body: &[u8]) -> i64 {
     read_uint(body).min(i64::MAX as u64) as i64
 }
 
 /// The chain scratch keeps its peak capacity, so past this it is given back after use.
+#[cfg(feature = "mkv_demux")]
 const SCRATCH_KEEP: usize = 1 << 20;
 
+#[cfg(feature = "mkv_demux")]
 const CLASS_MIN_SHIFT: u32 = 6;
+#[cfg(feature = "mkv_demux")]
 const CLASS_MAX_SHIFT: u32 = 26;
 /// Quarter-octave size classes, so a class is at most 25 percent larger than its frame.
+#[cfg(feature = "mkv_demux")]
 const CLASSES: usize = ((CLASS_MAX_SHIFT - CLASS_MIN_SHIFT) * 4 + 1) as usize;
 
+#[cfg(feature = "mkv_demux")]
 const MIN_FREE_BYTES: usize = 256 << 10;
 /// Hard ceiling, so an adversarial huge Cluster cannot turn the pool into a memory bomb.
+#[cfg(feature = "mkv_demux")]
 const MAX_FREE_BYTES: usize = 32 << 20;
 
 /// Recycled frame-payload buffers bucketed by size class and bounded by retained bytes.
 /// One push decodes thousands of frames before any drain, so a count cap would not hold.
+#[cfg(feature = "mkv_demux")]
 struct FreePool {
     class: [Vec<Vec<u8>>; CLASSES],
     bytes: usize,
 }
 
 /// Round `n` up to its quarter-octave class. Past the pooled range it is returned unrounded.
+#[cfg(feature = "mkv_demux")]
 fn class_size(n: usize) -> usize {
     let min = 1usize << CLASS_MIN_SHIFT;
     if n <= min {
@@ -174,12 +204,14 @@ fn class_size(n: usize) -> usize {
 }
 
 /// The class a capacity can serve, rounded down so it never promises room it lacks.
+#[cfg(feature = "mkv_demux")]
 fn class_index(cap: usize) -> usize {
     let k = cap.ilog2();
     let quarter = (cap >> (k - 2)) - 4;
     ((k - CLASS_MIN_SHIFT) * 4) as usize + quarter
 }
 
+#[cfg(feature = "mkv_demux")]
 impl FreePool {
     // Cold path, empty stacks, `Vec::new` does not allocate.
     #[allow(clippy::disallowed_methods)]
@@ -216,6 +248,7 @@ impl FreePool {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 pub struct MatroskaReader {
     buf: Vec<u8>,
     pos: usize,
@@ -248,12 +281,14 @@ pub struct MatroskaReader {
     damage_at: u64,
 }
 
+#[cfg(feature = "mkv_demux")]
 impl Default for MatroskaReader {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 impl MatroskaReader {
     // Cold path, construction.
     #[allow(clippy::disallowed_methods)]
@@ -686,6 +721,7 @@ impl MatroskaReader {
 
 // Free functions so a borrowed `buf` slice and `&mut pending` coexist without a copy.
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn parse_info(data: &[u8]) -> Result<(Option<u64>, Option<f64>), ReadError> {
     let mut at = 0;
     let mut scale = None;
@@ -713,6 +749,7 @@ pub(crate) fn parse_info(data: &[u8]) -> Result<(Option<u64>, Option<f64>), Read
 }
 
 // Cold path, once per stream.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
     let mut tracks: Vec<Track> = Vec::new();
@@ -744,6 +781,7 @@ pub(crate) fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
 }
 
 // Cold path, once per track.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError> {
     let mut track = Track {
@@ -858,10 +896,12 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
     Ok(track)
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) const T35_ADD_ID: u64 = 4;
 pub(crate) const ADD_ID_TYPE_DVCC: u64 = u32::from_be_bytes(*b"dvcC") as u64;
 pub(crate) const ADD_ID_TYPE_DVVC: u64 = u32::from_be_bytes(*b"dvvC") as u64;
 
+#[cfg(feature = "mkv_demux")]
 fn parse_addition_mapping(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let (mut value, mut kind, mut extra) = (0u64, 0u64, &[][..]);
     let mut at = 0;
@@ -895,6 +935,7 @@ fn parse_addition_mapping(data: &[u8], track: &mut Track) -> Result<(), ReadErro
 
 /// The BlockAdditional of BlockAddID `want` in a BlockAdditions body, a BlockMore stating none
 /// is 1 (RFC 9559 section 5.1.3.5.2.3).
+#[cfg(feature = "mkv_demux")]
 pub fn block_addition(data: &[u8], want: u64) -> Option<std::ops::Range<usize>> {
     let mut at = 0;
     while at < data.len() {
@@ -930,6 +971,7 @@ pub fn block_addition(data: &[u8], want: u64) -> Option<std::ops::Range<usize>> 
     None
 }
 
+#[cfg(feature = "mkv_demux")]
 fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     // The defaults where the Audio master leaves them out (RFC 9559 sections 5.1.4.1.29.1 and
     // 5.1.4.1.29.3).
@@ -963,6 +1005,7 @@ fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     Ok(())
 }
 
+#[cfg(feature = "mkv_demux")]
 fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let mut at = 0;
     while at < data.len() {
@@ -995,6 +1038,7 @@ fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
 
 /// The quarter turn clockwise a rectangular Projection's pose shows the picture at, its roll
 /// counter-clockwise (RFC 9559 section 5.1.4.1.28.46). 0 for a yaw or pitch, a flip or a sphere.
+#[cfg(feature = "mkv_demux")]
 fn projection_turn(data: &[u8]) -> Result<u16, ReadError> {
     let (mut kind, mut pose) = (0, [0.0f64; 3]);
     let mut at = 0;
@@ -1025,6 +1069,7 @@ fn projection_turn(data: &[u8]) -> Result<u16, ReadError> {
     })
 }
 
+#[cfg(feature = "mkv_demux")]
 fn parse_colour(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let mut at = 0;
     while at < data.len() {
@@ -1059,6 +1104,7 @@ fn parse_colour(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
 }
 
 /// Stored in H.265 mastering display SEI units (D.3.28) so container and bitstream compare equal.
+#[cfg(feature = "mkv_demux")]
 fn parse_mastering(
     data: &[u8],
     m: &mut profluens_video::color::Mastering,
@@ -1098,6 +1144,7 @@ fn parse_mastering(
     Ok(())
 }
 
+#[cfg(feature = "mkv_demux")]
 fn decode_block_group(
     data: &[u8],
     cluster_base_tick: i64,
@@ -1113,6 +1160,7 @@ fn decode_block_group(
     Ok(())
 }
 
+#[cfg(feature = "mkv_demux")]
 struct Queue<'a> {
     out: &'a mut VecDeque<Queued>,
     queued: &'a mut usize,
@@ -1121,6 +1169,7 @@ struct Queue<'a> {
     tracks: &'a [Track],
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) struct GroupParts {
     pub(crate) block: Option<(usize, usize)>,
     pub(crate) keyframe: bool,
@@ -1129,6 +1178,7 @@ pub(crate) struct GroupParts {
     pub(crate) discard_ns: u64,
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn block_group_parts(data: &[u8], scale: u64) -> Result<GroupParts, ReadError> {
     let mut at = 0;
     let mut has_reference = false;
@@ -1160,6 +1210,7 @@ pub(crate) fn block_group_parts(data: &[u8], scale: u64) -> Result<GroupParts, R
     Ok(GroupParts { block, keyframe: !has_reference, duration_ns, additions, discard_ns })
 }
 
+#[cfg(feature = "mkv_demux")]
 fn decode_simple_block(
     data: &[u8],
     cluster_base_tick: i64,
@@ -1171,6 +1222,7 @@ fn decode_simple_block(
     decode_block(data, keyframe, (cluster_base_tick, scale, None, 0), &[], q)
 }
 
+#[cfg(feature = "mkv_demux")]
 fn decode_block(
     data: &[u8],
     keyframe: bool,
@@ -1198,6 +1250,7 @@ fn decode_block(
 }
 
 /// A copy of `data` in a recycled buffer.
+#[cfg(feature = "mkv_demux")]
 fn pooled(free: &mut FreePool, data: Option<&[u8]>) -> Vec<u8> {
     match data {
         Some(b) if !b.is_empty() => {
@@ -1212,6 +1265,7 @@ fn pooled(free: &mut FreePool, data: Option<&[u8]>) -> Vec<u8> {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn lace_stamp(
     pts_ns: u64,
     k: usize,
@@ -1230,6 +1284,7 @@ pub(crate) fn lace_stamp(
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn block_frames(
     data: &[u8],
     cluster_base_tick: i64,
@@ -1271,6 +1326,7 @@ pub(crate) fn block_frames(
     Ok(())
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn parse_block_header(data: &[u8]) -> Result<(u64, i16, u8, usize), ReadError> {
     let (track, track_len, _ao) = ebml::read_vint(data, 0).map_err(|error| match error {
         ReadError::Incomplete => ReadError::Malformed("block header truncated (track number)"),
@@ -1285,11 +1341,13 @@ pub(crate) fn parse_block_header(data: &[u8]) -> Result<(u64, i16, u8, usize), R
     Ok((track, rel_ts, flags, after_track + 3))
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn block_pts_ns(cluster_base_tick: i64, rel_ts: i16, scale: u64) -> u64 {
     let abs_tick = cluster_base_tick.saturating_add(rel_ts as i64).max(0) as u64;
     abs_tick.saturating_mul(scale).min(PTS_NONE - 1)
 }
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CuedBlock {
     pub track: u64,
@@ -1300,6 +1358,7 @@ pub(crate) struct CuedBlock {
 }
 
 /// Outside semver, for the tests.
+#[cfg(feature = "mkv_demux")]
 #[doc(hidden)]
 pub fn cluster_timestamp(data: &[u8]) -> Option<i64> {
     let mut at = 0;
@@ -1317,6 +1376,7 @@ pub fn cluster_timestamp(data: &[u8]) -> Option<i64> {
     None
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<CuedBlock, ReadError> {
     let h = ebml::read_element_header(el, 0)?;
     let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size block"))?;
@@ -1346,6 +1406,7 @@ pub(crate) fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<Cue
 }
 
 /// A frame's timing as the Block gives it.
+#[cfg(feature = "mkv_demux")]
 struct Stamp {
     pts_ns: u64,
     duration_ns: Option<u64>,
@@ -1353,6 +1414,7 @@ struct Stamp {
     discard_ns: u64,
 }
 
+#[cfg(feature = "mkv_demux")]
 fn push_frame(
     out: &mut VecDeque<Queued>,
     free: &mut FreePool,
@@ -1374,6 +1436,7 @@ fn push_frame(
 }
 
 /// Xiph lacing sizes (RFC 9559 section 10.3.2).
+#[cfg(feature = "mkv_demux")]
 fn xiph_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, ReadError> {
     let count_minus_one =
         *payload.first().ok_or(ReadError::Malformed("Xiph lace: missing frame count"))?;
@@ -1399,6 +1462,7 @@ fn xiph_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, Read
 }
 
 /// EBML lacing sizes (RFC 9559 section 10.3.3), signed VINT deltas after the first.
+#[cfg(feature = "mkv_demux")]
 fn ebml_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, ReadError> {
     let count_minus_one =
         *payload.first().ok_or(ReadError::Malformed("EBML lace: missing frame count"))?;
@@ -1441,6 +1505,7 @@ fn ebml_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, Read
 }
 
 /// Fixed-size lacing sizes (RFC 9559 section 10.3.4).
+#[cfg(feature = "mkv_demux")]
 fn fixed_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, ReadError> {
     let count_minus_one =
         *payload.first().ok_or(ReadError::Malformed("fixed lace: missing frame count"))?;
@@ -1461,6 +1526,7 @@ fn fixed_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, Rea
 /// Whether the Cluster header at `at` leads with its Timestamp, which comes first or after a
 /// CRC-32, Position or PrevSize (RFC 9559 section 5.1.3.1). A Cluster ID found by a scan is
 /// otherwise taken for four octets of a payload. `None` while the octets run out.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn cluster_led(data: &[u8], at: usize) -> Option<bool> {
     const CRC_32: &[u8] = &[0xBF];
     const POSITION: &[u8] = &[0xA7];
@@ -1490,6 +1556,7 @@ pub(crate) fn cluster_led(data: &[u8], at: usize) -> Option<bool> {
     Some(false)
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
@@ -1498,6 +1565,7 @@ pub(crate) fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Cues position and geometry from a front SeekHead and Info (RFC 9559 section 5.1.1).
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeekHeadInfo {
     /// Segment Positions (RFC 9559 section 4) are measured from here.
@@ -1510,6 +1578,7 @@ pub struct SeekHeadInfo {
 
 /// Extract the front SeekHead and TimestampScale from the header bytes. `None` when no Segment is
 /// found.
+#[cfg(feature = "mkv_demux")]
 pub fn parse_seek_head(header: &[u8]) -> Option<SeekHeadInfo> {
     let mut at = 0usize;
     let segment_data_start = loop {
@@ -1556,6 +1625,7 @@ pub fn parse_seek_head(header: &[u8]) -> Option<SeekHeadInfo> {
 }
 
 /// The Segment Position a SeekHead body gives the element `target`.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn seek_head_pos(data: &[u8], target: &[u8]) -> Option<u64> {
     let mut at = 0usize;
     while at < data.len() {
@@ -1574,6 +1644,7 @@ pub(crate) fn seek_head_pos(data: &[u8], target: &[u8]) -> Option<u64> {
     None
 }
 
+#[cfg(feature = "mkv_demux")]
 fn seek_entry_pos(data: &[u8], target: &[u8]) -> Option<u64> {
     let mut at = 0usize;
     let mut is_target = false;
@@ -1598,6 +1669,7 @@ fn seek_entry_pos(data: &[u8], target: &[u8]) -> Option<u64> {
 /// Parse a `Cues` element (with its header) into sorted `(time_ns, absolute_byte)` (RFC 9559
 /// section 5.1.5). Outside semver, for the tests.
 // Cold path, once per stream.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 #[doc(hidden)]
 pub fn parse_cues(
@@ -1632,6 +1704,7 @@ pub fn parse_cues(
     out
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn cues_body(cues_bytes: &[u8]) -> Option<&[u8]> {
     let h = ebml::read_element_header(cues_bytes, 0).ok()?;
     if h.id != id::CUES {
@@ -1644,6 +1717,7 @@ pub(crate) fn cues_body(cues_bytes: &[u8]) -> Option<&[u8]> {
     cues_bytes.get(h.data_start..end)
 }
 
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cue {
     pub time_ns: u64,
@@ -1656,6 +1730,7 @@ pub struct Cue {
 /// Every position of every CuePoint with its track, ascending by time, a struct per cue.
 /// [`Cues::parse`] reads the same into the tables a demuxer holds. Outside semver, for the tests.
 // Cold path, once per stream.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 #[doc(hidden)]
 pub fn parse_cue_tracks(
@@ -1687,6 +1762,7 @@ pub fn parse_cue_tracks(
 }
 
 /// A file's Cues as read once, every track's, for every demuxer of it to take.
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CueIndex {
     pub cues: Cues,
@@ -1695,9 +1771,11 @@ pub struct CueIndex {
 }
 
 /// The bytes an element header takes at most, a 4 octet ID and an 8 octet size.
+#[cfg(feature = "mkv_demux")]
 pub(crate) const ELEMENT_HEAD: usize = 12;
 
 /// The read in flight of [`CuesAt`].
+#[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CuesState {
     Start,
@@ -1710,6 +1788,7 @@ enum CuesState {
 /// The Cues the front SeekHead of a header names, every track's, their element head read and
 /// then the whole of them. Empty for a file without them, for a position that holds no Cues and
 /// for Cues past `max` bytes, which are not read.
+#[cfg(feature = "mkv_demux")]
 #[derive(Debug)]
 pub struct CuesAt {
     /// Where the Cues start, None when the header names none.
@@ -1724,6 +1803,7 @@ pub struct CuesAt {
 }
 
 // Cold path, once per file.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 impl CuesAt {
     pub fn new(header: &[u8], max: u64) -> Self {
@@ -1743,6 +1823,7 @@ impl CuesAt {
 }
 
 // Cold path, once per file.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 impl profluens_core::fetch::Fetch for CuesAt {
     type Out = CueIndex;
@@ -1793,6 +1874,7 @@ impl profluens_core::fetch::Fetch for CuesAt {
 /// The spans between cued Clusters, the last one's to the Cues or the file's end, none with
 /// fewer than two.
 // Cold path, once per open.
+#[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 fn cue_spans(cues: &Cues, cues_at: u64, file_len: u64) -> Vec<u64> {
     let mut at: Vec<u64> = cues.tracks().flat_map(|v| v.clusters()).copied().collect();
@@ -1812,7 +1894,8 @@ fn cue_spans(cues: &Cues, cues_at: u64, file_len: u64) -> Vec<u64> {
 }
 
 /// The largest span between cued Clusters bounds a block, `None` with fewer than two.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(feature = "mkv_demux")]
+#[cfg_attr(not(all(test, feature = "mkv_mux")), allow(dead_code))]
 pub(crate) fn cues_demand(cues: &Cues, cues_at: u64, file_len: u64) -> Demand {
     match cue_spans(cues, cues_at, file_len).into_iter().max() {
         Some(largest) => Demand { known: Known::Clusters, largest, peak: 0, window: 0 },
@@ -1822,6 +1905,7 @@ pub(crate) fn cues_demand(cues: &Cues, cues_at: u64, file_len: u64) -> Demand {
 
 /// The span nine in ten cued Clusters fit in, what the demuxer's blocks are sized for, 0 with
 /// fewer than two.
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn cues_typical(cues: &Cues, cues_at: u64, file_len: u64) -> u64 {
     let mut spans = cue_spans(cues, cues_at, file_len);
     if spans.is_empty() {
@@ -1831,6 +1915,7 @@ pub(crate) fn cues_typical(cues: &Cues, cues_at: u64, file_len: u64) -> u64 {
     *spans.select_nth_unstable(at).1
 }
 
+#[cfg(feature = "mkv_demux")]
 fn cue_point_tracks(data: &[u8], segment_data_start: u64, scale: u64, out: &mut Vec<Cue>) {
     let first = out.len();
     let mut time = None;
@@ -1857,6 +1942,7 @@ fn cue_point_tracks(data: &[u8], segment_data_start: u64, scale: u64, out: &mut 
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 fn cue_track_position(data: &[u8], segment_data_start: u64, scale: u64) -> Option<Cue> {
     let (mut track, mut pos, mut duration_ns, mut relative) = (None, None, None, None);
     let mut at = 0usize;
@@ -1882,6 +1968,7 @@ fn cue_track_position(data: &[u8], segment_data_start: u64, scale: u64) -> Optio
     Some(Cue { time_ns: 0, track: track?, byte, duration_ns, relative })
 }
 
+#[cfg(feature = "mkv_demux")]
 fn parse_cue_point(data: &[u8]) -> Option<(u64, u64)> {
     let mut at = 0usize;
     let mut time = None;
@@ -1905,6 +1992,7 @@ fn parse_cue_point(data: &[u8]) -> Option<(u64, u64)> {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 fn cue_track_positions_cluster(data: &[u8]) -> Option<u64> {
     let mut at = 0usize;
     let mut pos = None;
@@ -1923,6 +2011,7 @@ fn cue_track_positions_cluster(data: &[u8]) -> Option<u64> {
 }
 
 /// A big-endian two's complement EBML signed integer (RFC 8794 section 7.1).
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn read_int(data: &[u8]) -> i64 {
     match data.len() {
         0 => 0,
@@ -1931,6 +2020,7 @@ pub(crate) fn read_int(data: &[u8]) -> i64 {
     }
 }
 
+#[cfg(feature = "mkv_demux")]
 pub(crate) fn read_uint(data: &[u8]) -> u64 {
     let mut v = 0u64;
     for &b in data.iter().take(8) {
@@ -1939,6 +2029,7 @@ pub(crate) fn read_uint(data: &[u8]) -> u64 {
     v
 }
 
+#[cfg(feature = "mkv_demux")]
 fn read_float(data: &[u8]) -> Result<f64, ReadError> {
     match data.len() {
         0 => Ok(0.0),
@@ -1950,7 +2041,7 @@ fn read_float(data: &[u8]) -> Result<f64, ReadError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
 // Test vectors, not an element hot path.
 #[allow(clippy::disallowed_methods)]
 mod tests {

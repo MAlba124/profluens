@@ -99,7 +99,7 @@ pub fn scan_head(head: &[u8]) -> Vec<HeadStream> {
     found
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ogg_demux", feature = "ogg_mux"))]
 // Tests build page fixtures, the scan allocates once per open.
 #[allow(clippy::disallowed_methods)]
 mod tests {

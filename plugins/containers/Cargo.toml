@@ -10,13 +10,51 @@ include = ["/src/**", "/LICENSE"]
 [lib]
 name = "profluens_containers"
 
+[features]
+default = [
+    "avi_demux",
+    "bare_demux",
+    "flv_demux",
+    "mkv_demux",
+    "mkv_mux",
+    "mp4_demux",
+    "mp4_mux",
+    "ogg_demux",
+    "ogg_mux",
+    "ps_demux",
+    "ts_demux",
+]
+# The AVI demuxer.
+avi_demux = []
+# Audio files with no container, FLAC, MPEG audio, ADTS AAC, AC-3, DTS and WAV.
+bare_demux = []
+# The FLV demuxer.
+flv_demux = []
+# The Matroska demuxer, its reader and the tag, chapter and cue readers.
+mkv_demux = []
+# The Matroska muxers and writer.
+mkv_mux = []
+# The MP4 demuxer, its reader and the tag and chapter readers.
+mp4_demux = ["dep:stein-arena"]
+# The MP4 muxer and writer.
+# mp4mux is built on the Matroska muxer's FLAC head reads, drain and lane limits.
+mp4_mux = ["mkv_mux", "dep:stein-arena"]
+# The Ogg demuxer and reader.
+ogg_demux = []
+# The Ogg muxers and writer.
+ogg_mux = []
+# The MPEG program stream demuxer.
+ps_demux = []
+# The MPEG-TS demuxer.
+ts_demux = []
+
 [dependencies]
 profluens-core = { path = "../../core", version = "0.1.0" }
 profluens-registry = { path = "../../lib/registry", version = "0.1.0" }
 profluens-audio = { path = "../../lib/audio", version = "0.1.0" }
 profluens-video = { path = "../../lib/video", version = "0.1.0" }
 profluens-codec-parsers = { path = "../../lib/codec-parsers", version = "0.1.0" }
-stein-arena = { workspace = true }
+stein-arena = { workspace = true, optional = true }
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }
@@ -27,6 +65,43 @@ profluens-libflac = { path = "../audio/libflac", features = ["encoder"] }
 profluens-libav = { path = "../libav" }
 profluens-text = { path = "../text" }
 
+[[example]]
+name = "avi_probe"
+required-features = ["avi_demux"]
+
+[[example]]
+name = "mkv_check"
+required-features = ["mkv_demux"]
+
+[[example]]
+name = "mkv_dump_track"
+required-features = ["mkv_demux"]
+
+[[example]]
+name = "mkv_mkv_read_alloc_check"
+required-features = ["mkv_demux"]
+
+[[example]]
+name = "mp4_remux"
+required-features = ["mkv_demux", "mp4_demux", "mp4_mux"]
+
+[[example]]
+name = "mp4_remux_alloc_check"
+required-features = ["mkv_mux", "mp4_demux"]
+
+[[example]]
+name = "mp4_remux_to_mkv"
+required-features = ["mkv_demux", "mkv_mux", "mp4_demux"]
+
+[[example]]
+name = "ogg_bench"
+required-features = ["ogg_demux", "ogg_mux"]
+
+[[example]]
+name = "ogg_ogg_read_alloc_check"
+required-features = ["ogg_demux"]
+
 [[bench]]
 name = "mpegts_demux_throughput"
+required-features = ["ts_demux"]
 harness = false

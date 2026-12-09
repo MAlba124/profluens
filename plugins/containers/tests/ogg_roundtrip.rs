@@ -1,5 +1,6 @@
 //! The correctness gate, mux then demux recovers the exact packets with bos/eos and granule.
 
+#![cfg(all(feature = "ogg_demux", feature = "ogg_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

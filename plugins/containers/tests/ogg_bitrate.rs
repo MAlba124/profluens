@@ -1,5 +1,6 @@
 //! `oggdemux` tells its source the stream's bitrate up its sink pad.
 
+#![cfg(feature = "ogg_demux")]
 // A test's own fixtures and threads, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 

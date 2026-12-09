@@ -1,6 +1,7 @@
 //! The demuxer against ffprobe tables recorded by `cargo xtask fixtures-ts`. A unit covers a run
 //! of oracle packets since ffprobe splits frames, video runs have length one.
 
+#![cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 #![allow(clippy::disallowed_methods)] // test fixtures
 
 #[path = "common/mpegts/mod.rs"]

@@ -1,6 +1,7 @@
 //! AVC and HEVC tracks demux to an Annex B head and start-code access units, through the element,
 //! or as stored to a consumer that takes them so.
 
+#![cfg(all(feature = "mkv_demux", feature = "mkv_mux"))]
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 

@@ -123,27 +123,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-avi"
-version = "0.1.0"
-dependencies = [
- "profluens-audio",
- "profluens-codec-parsers",
- "profluens-core",
- "profluens-registry",
-]
-
-[[package]]
-name = "profluens-bare"
-version = "0.1.0"
-dependencies = [
- "profluens-audio",
- "profluens-codec-parsers",
- "profluens-core",
- "profluens-mp3",
- "profluens-registry",
-]
-
-[[package]]
 name = "profluens-bitstream"
 version = "0.1.0"
 dependencies = [
@@ -159,20 +138,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-core"
+name = "profluens-containers"
 version = "0.1.0"
 dependencies = [
+ "profluens-audio",
+ "profluens-codec-parsers",
+ "profluens-core",
+ "profluens-registry",
+ "profluens-video",
  "stein-arena",
 ]
 
 [[package]]
-name = "profluens-flv"
+name = "profluens-core"
 version = "0.1.0"
 dependencies = [
- "profluens-codec-parsers",
- "profluens-core",
- "profluens-mkv",
- "profluens-registry",
+ "stein-arena",
 ]
 
 [[package]]
@@ -181,25 +162,18 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "profluens-audio",
- "profluens-avi",
  "profluens-bitstream",
  "profluens-codec-parsers",
+ "profluens-containers",
  "profluens-core",
- "profluens-flv",
  "profluens-libav",
  "profluens-libflac",
- "profluens-mkv",
- "profluens-mp3",
- "profluens-mp4",
- "profluens-ogg",
  "profluens-open",
  "profluens-opus",
- "profluens-ps",
  "profluens-sim",
  "profluens-subparse",
  "profluens-tags",
  "profluens-text",
- "profluens-tsdemux",
  "profluens-vaapi",
  "profluens-video",
 ]
@@ -210,9 +184,9 @@ version = "0.1.0"
 dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
+ "profluens-containers",
  "profluens-core",
  "profluens-libav-sys",
- "profluens-mp3",
  "profluens-registry",
  "profluens-video",
 ]
@@ -258,66 +232,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-mkv"
-version = "0.1.0"
-dependencies = [
- "profluens-audio",
- "profluens-codec-parsers",
- "profluens-core",
- "profluens-registry",
- "profluens-video",
-]
-
-[[package]]
-name = "profluens-mp3"
-version = "0.1.0"
-dependencies = [
- "profluens-codec-parsers",
- "profluens-core",
-]
-
-[[package]]
-name = "profluens-mp4"
-version = "0.1.0"
-dependencies = [
- "profluens-audio",
- "profluens-codec-parsers",
- "profluens-core",
- "profluens-mkv",
- "profluens-mp3",
- "profluens-registry",
- "profluens-video",
- "stein-arena",
-]
-
-[[package]]
-name = "profluens-mpegts"
-version = "0.1.0"
-
-[[package]]
-name = "profluens-ogg"
-version = "0.1.0"
-dependencies = [
- "profluens-core",
- "profluens-registry",
-]
-
-[[package]]
 name = "profluens-open"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
- "profluens-avi",
- "profluens-bare",
  "profluens-codec-parsers",
+ "profluens-containers",
  "profluens-core",
- "profluens-flv",
- "profluens-mkv",
- "profluens-mp4",
- "profluens-mpegts",
- "profluens-ogg",
- "profluens-ps",
- "profluens-tsdemux",
  "profluens-video",
 ]
 
@@ -329,17 +250,6 @@ dependencies = [
  "profluens-core",
  "profluens-libopus-sys",
  "profluens-registry",
-]
-
-[[package]]
-name = "profluens-ps"
-version = "0.1.0"
-dependencies = [
- "profluens-audio",
- "profluens-core",
- "profluens-mpegts",
- "profluens-registry",
- "profluens-tsdemux",
 ]
 
 [[package]]
@@ -376,11 +286,8 @@ dependencies = [
 name = "profluens-tags"
 version = "0.1.0"
 dependencies = [
+ "profluens-containers",
  "profluens-core",
- "profluens-mkv",
- "profluens-mp3",
- "profluens-mp4",
- "profluens-ogg",
  "profluens-open",
  "profluens-reactor",
 ]
@@ -392,16 +299,6 @@ dependencies = [
  "profluens-core",
  "profluens-registry",
  "profluens-subparse",
- "profluens-video",
-]
-
-[[package]]
-name = "profluens-tsdemux"
-version = "0.1.0"
-dependencies = [
- "profluens-core",
- "profluens-mpegts",
- "profluens-registry",
  "profluens-video",
 ]
 

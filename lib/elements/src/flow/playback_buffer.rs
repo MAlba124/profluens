@@ -51,11 +51,15 @@ pub static DESC: ElementDesc = ElementDesc {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackBufferConfig {
+    /// Pts span kept behind the read cursor, trimmed at keyframes. 0 sets no time limit.
     pub max_back_ns: u64,
     /// Bytes kept behind the read cursor, payload plus per packet and header bookkeeping.
+    /// 0 keeps nothing behind the cursor, so no local rewind is possible.
     pub max_back_bytes: usize,
+    /// Pts span read ahead of the cursor. 0 sets no time limit.
     pub max_ahead_ns: u64,
-    /// Bytes held ahead of the read cursor, counted as for `max_back_bytes`.
+    /// Bytes held ahead of the read cursor, counted as for `max_back_bytes`. Input is always
+    /// admitted while nothing is ahead, so 0 passes one packet at a time.
     pub max_ahead_bytes: usize,
     /// Set true for audio/subtitle streams where every packet is independently decodable.
     pub all_keyframes: bool,
@@ -571,6 +575,11 @@ impl PlaybackBuffer {
     }
 
     fn ahead_full(&self) -> bool {
+        let nothing_ahead =
+            self.read_idx >= self.packets.len() && self.next_header_idx >= self.headers.len();
+        if nothing_ahead {
+            return false;
+        }
         if self.ahead_bytes >= self.config.max_ahead_bytes {
             return true;
         }
@@ -1574,5 +1583,26 @@ mod tests {
         harness.crank().unwrap();
         let snapshot = handle.snapshot();
         assert!(snapshot.back_bytes <= 4096 && snapshot.ahead_bytes <= 4096, "{snapshot:?}");
+    }
+
+    #[test]
+    fn zero_ahead_bytes_still_passes_packets_one_at_a_time() {
+        let config = PlaybackBufferConfig { max_ahead_bytes: 0, ..PlaybackBufferConfig::default() };
+        let (buf_elem, handle) = PlaybackBuffer::new(config);
+        let mut harness = Harness::new(buf_elem);
+
+        let mut batch = profluens_core::batch::Batch::new(FormatId(0));
+        for (pts_ms, tag) in [(0, b"PKT0"), (100, b"PKT1"), (200, b"PKT2")] {
+            batch.push(make_pkt(&mut harness, pts_ms, true, tag));
+        }
+        harness.push_batch(batch).unwrap();
+        for tag in [b"PKT0", b"PKT1", b"PKT2"] {
+            let out = harness.pull(PlaybackBuffer::OUT).expect("packet passes with no read-ahead");
+            assert_eq!(out.memory.data(), tag);
+            assert!(harness.pull(PlaybackBuffer::OUT).is_none(), "one packet per pass");
+            harness.crank().unwrap();
+        }
+        assert_eq!(harness.input_len(), 0);
+        assert_eq!(handle.snapshot().ahead_bytes, 0);
     }
 }

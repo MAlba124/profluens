@@ -14,7 +14,7 @@ name = "profluens_tsdemux"
 profluens-core = { path = "../../../core", version = "0.1.0" }
 profluens-registry = { path = "../../../lib/registry", version = "0.1.0" }
 profluens-mpegts = { path = "../ts", version = "0.1.0" }
-profluens-color = { path = "../../video/color", version = "0.1.0" }
+profluens-video = { path = "../../../lib/video", version = "0.1.0" }
 
 [dev-dependencies]
 profluens-sim = { path = "../../../lib/sim", features = ["harness"] }

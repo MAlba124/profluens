@@ -13,7 +13,6 @@ name = "profluens_libav"
 profluens-core = { path = "../../core" }
 profluens-registry = { path = "../../lib/registry" }
 profluens-video = { path = "../../lib/video" }
-profluens-color = { path = "../video/color" }
 profluens-nal = { path = "../../lib/nal" }
 profluens-audio = { path = "../../lib/audio" }
 # FFmpeg as one static archive and a flat shim. FFI confined to src/lav.rs.

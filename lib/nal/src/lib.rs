@@ -4,19 +4,21 @@
 //! levels an encoder states, the bounded list the slice header parsers fill, and the AAC
 //! AudioSpecificConfig.
 //!
-//! Depends on profluens-color, and through it on profluens-core, for two things. The SPS parsers
-//! state their colour as a [`profluens_color::color::StreamColor`], and [`annexb::start_code`] is
-//! profluens-color's start code search re-exported. Nothing here takes part in a pipeline.
+//! Depends on profluens-video, and through it on profluens-core, for three things. The SPS parsers
+//! state their colour as a [`profluens_video::color::StreamColor`], [`annexb::start_code`] is
+//! profluens-video's start code search re-exported, and so is the bounded list, [`fixed`]. Nothing
+//! here takes part in a pipeline.
 
 pub mod annexb;
 pub mod asc;
 pub mod bits;
 pub mod color;
 pub mod config;
-pub mod fixed;
 pub mod h264parse;
 pub mod h265parse;
 pub mod level;
 pub mod prefixed;
 pub mod rap;
 pub mod record;
+
+pub use profluens_video::fixed;

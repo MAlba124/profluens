@@ -168,35 +168,35 @@ static RAW_ANY_FIELDS: [FieldDesc; 14] = {
         any(FIELD_FPS),
         // Absent colour fields stay unspecified and the consumer defaults by resolution.
         FieldDesc {
-            field: profluens_color::color::FIELD_MATRIX,
-            allowed: ConstraintDesc::Set(&profluens_color::color::MATRIX_VALUES),
+            field: crate::color::FIELD_MATRIX,
+            allowed: ConstraintDesc::Set(&crate::color::MATRIX_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: profluens_color::color::FIELD_RANGE,
-            allowed: ConstraintDesc::Set(&profluens_color::color::RANGE_VALUES),
+            field: crate::color::FIELD_RANGE,
+            allowed: ConstraintDesc::Set(&crate::color::RANGE_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: profluens_color::color::FIELD_TRANSFER,
-            allowed: ConstraintDesc::Set(&profluens_color::color::TRANSFER_VALUES),
+            field: crate::color::FIELD_TRANSFER,
+            allowed: ConstraintDesc::Set(&crate::color::TRANSFER_VALUES),
             preferred: None,
         },
         FieldDesc {
-            field: profluens_color::color::FIELD_PRIMARIES,
-            allowed: ConstraintDesc::Set(&profluens_color::color::PRIMARIES_VALUES),
+            field: crate::color::FIELD_PRIMARIES,
+            allowed: ConstraintDesc::Set(&crate::color::PRIMARIES_VALUES),
             preferred: None,
         },
-        any(profluens_color::color::FIELD_MASTERING_RG),
-        any(profluens_color::color::FIELD_MASTERING_BW),
-        any(profluens_color::color::FIELD_MASTERING_LUMINANCE),
-        any(profluens_color::color::FIELD_CONTENT_LIGHT),
+        any(crate::color::FIELD_MASTERING_RG),
+        any(crate::color::FIELD_MASTERING_BW),
+        any(crate::color::FIELD_MASTERING_LUMINANCE),
+        any(crate::color::FIELD_CONTENT_LIGHT),
         FieldDesc {
-            field: profluens_color::color::FIELD_CHROMA_SITE,
-            allowed: ConstraintDesc::Set(&profluens_color::color::CHROMA_SITE_VALUES),
+            field: crate::color::FIELD_CHROMA_SITE,
+            allowed: ConstraintDesc::Set(&crate::color::CHROMA_SITE_VALUES),
             preferred: None,
         },
-        any(profluens_color::color::FIELD_DOVI),
+        any(crate::color::FIELD_DOVI),
     ]
 };
 

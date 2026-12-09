@@ -6,10 +6,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use profluens_color::color::{
-    self, COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range,
-    StreamColor, TransferFn,
-};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -22,6 +18,10 @@ use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_video::color::{
+    self, COLOR_OFFER_FIELDS, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range,
+    StreamColor, TransferFn,
+};
 
 use profluens_vaapi::VaapiH265Dec;
 use profluens_vaapi::gpuframe::{self, DmabufFormat, FrameRx, GpuFrameChannel, GpuFrameHeader};
@@ -298,7 +298,7 @@ fn the_same_colour_reaches_a_zero_copy_sink_on_video_gpu() {
 /// A suffix SEI NAL (type 40) of one HDR10+ message, H.265 D.2.6.
 fn hdr10plus_suffix_sei(maxscl: u32) -> Vec<u8> {
     let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    t35.extend(profluens_color::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
+    t35.extend(profluens_video::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
     let mut body = vec![4u8, t35.len() as u8];
     body.extend(t35);
     body.push(0x80);
@@ -332,7 +332,7 @@ fn hdr10plus_rides_each_picture_on_video_raw() {
     assert_eq!(out.len(), 6);
     for b in &out {
         let i = (b.pts.nanos().unwrap() / 40_000_000) as u32;
-        let meta = profluens_color::side::FrameMeta::read(b.memory.side()).expect("valid");
+        let meta = profluens_video::side::FrameMeta::read(b.memory.side()).expect("valid");
         assert_eq!(
             meta.hdr10plus().unwrap().unwrap().windows[0].maxscl[0],
             1000 * (i + 1),

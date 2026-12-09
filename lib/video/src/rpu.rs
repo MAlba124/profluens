@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::bits::{BitWriter, Bits, unescape_into};
 use crate::dovi::{DoviError, RpuForm, unwrap_emdf};
 use crate::side::SIDE_CAP;

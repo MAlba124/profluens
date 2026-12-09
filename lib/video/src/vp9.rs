@@ -1,5 +1,8 @@
 //! The colour a VP9 frame header states (VP9 spec 6.2.2 `color_config`).
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::bits::Bits;
 use crate::color::{Matrix, Range, StreamColor};
 

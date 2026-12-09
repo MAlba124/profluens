@@ -1,5 +1,8 @@
 //! HDR metadata OBUs of an AV1 temporal unit (AV1 5.8).
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::color::{ContentLight, Mastering};
 use crate::h26x::Scan;
 use crate::side::Kind;

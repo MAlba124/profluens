@@ -27,7 +27,7 @@ pub use at::OpenAt;
 pub use batch::{BatchError, OpenBatch, Reads};
 pub use probe::Kind;
 use probe::{AviHeadError, MkvHeadError, Mp4HeadError};
-use profluens_color::color::{HdrStatic, StreamColor};
+use profluens_video::color::{HdrStatic, StreamColor};
 
 /// What an open reads past the tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -688,8 +688,8 @@ pub(crate) fn ratio(a: u64, b: u64) -> (u32, u32) {
 #[allow(clippy::disallowed_methods, clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use profluens_color::color::{ContentLight, Mastering};
     use profluens_core::fetch::drive_slice;
+    use profluens_video::color::{ContentLight, Mastering};
 
     /// The VPS, SPS and PPS of a 10 bit PQ BT.2020 HEVC stream whose VUI states its colour.
     const PQ_SETS: [u8; 86] = [
@@ -759,7 +759,7 @@ mod tests {
         assert_eq!((t.width, t.height, t.depth), (128, 128, 10));
         let mut vp9 = TrackDesc::new(2, TrackKind::Video, "vp9");
         vp9.head = d.put(&PQ_SETS);
-        vp9.colour.matrix = profluens_color::color::Matrix::from_h273(1);
+        vp9.colour.matrix = profluens_video::color::Matrix::from_h273(1);
         d.push(vp9);
         assert_eq!(codes(&d.tracks[1].colour), [1, 2, 2, 0]);
         assert_eq!(d.tracks[1].depth, 0);

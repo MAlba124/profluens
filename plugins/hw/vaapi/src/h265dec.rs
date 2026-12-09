@@ -39,8 +39,8 @@ use crate::va::{
 use crate::vpp::Target;
 use profluens_bitstream::h265::{self as bs, RpsSet, Seq};
 use profluens_bitstream::{Event as DpbEvent, Events, Fate, Slot};
-use profluens_color::color::{self as colour, COLOR_OFFER_FIELDS, HdrStatic};
 use profluens_nal::prefixed::Framing;
+use profluens_video::color::{self as colour, COLOR_OFFER_FIELDS, HdrStatic};
 use profluens_video::decoder::{Color, color_fields};
 
 const FAMILY: &str = "video/raw";
@@ -1533,7 +1533,7 @@ impl Element for VaapiH265Dec {
             let head = inbuf.flags.contains(BufferFlags::HEADER);
             h265parse::split_framed_into(au, head, &mut self.framing, &mut sc.nals);
             if self.side.gather(
-                profluens_color::h26x::Codec::H265,
+                profluens_video::h26x::Codec::H265,
                 sc.nals.iter().map(|n| n.raw(au)),
                 &inbuf.memory,
                 inbuf.pts.0,

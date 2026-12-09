@@ -418,9 +418,9 @@ fn vp9_entry_reads_back_with_its_vpcc() {
     assert_eq!((e.family, e.width, e.height), ("vp9", 640, 360));
     assert_eq!(e.par, (0, 0), "square states no pasp");
     let c = e.colour;
-    assert_eq!(c.range, Some(profluens_color::color::Range::from_flag(true)));
-    assert_eq!(c.matrix, profluens_color::color::Matrix::from_h273(1));
-    assert_eq!(c.chroma, Some(profluens_color::color::ChromaSite::TopLeft));
+    assert_eq!(c.range, Some(profluens_video::color::Range::from_flag(true)));
+    assert_eq!(c.matrix, profluens_video::color::Matrix::from_h273(1));
+    assert_eq!(c.chroma, Some(profluens_video::color::ChromaSite::TopLeft));
     let at = stsd.windows(4).position(|w| w == b"vpcC").unwrap();
     assert_eq!(&stsd[at + 4..at + 8], &[1, 0, 0, 0], "a version 1 FullBox");
     assert_eq!(&stsd[at + 8..], &vpcc);

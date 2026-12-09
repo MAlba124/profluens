@@ -150,7 +150,7 @@ fn whole_sets_read_as_written() {
     let hevc = h265parse::parse_sps(&hevc_main_1080p()).expect("hevc");
     assert_eq!((hevc.width(), hevc.height(), hevc.chroma_format_idc), (1920, 1080, 1));
     assert_eq!(hevc.sar, (1, 1));
-    assert_eq!(hevc.colour.matrix, Some(profluens_color::color::Matrix::Bt709));
+    assert_eq!(hevc.colour.matrix, Some(profluens_video::color::Matrix::Bt709));
 }
 
 #[test]

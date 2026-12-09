@@ -8,8 +8,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
-use profluens_color::color::{Matrix, Range};
-use profluens_color::side::{FrameMeta, Kind, Writer};
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::element::{Element, ElementDesc, PadDesc};
@@ -19,6 +17,7 @@ use profluens_core::format::{FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::harness::Harness;
 use profluens_core::memory::{Memory, Pool, PoolConfig};
 use profluens_core::time::Timestamp;
+use profluens_video::color::{Matrix, Range};
 use profluens_video::decoder::{
     self, Codec, Color, Held, HeldLayout, MAX_SLOTS, Out, Picture, Planar, PlaneRef, SILENT_UNITS,
     SLOT_SLACK, Sent, VideoDec, VideoDecError, pack_gray, pack_p010, pack_planes, pack_reduced,
@@ -28,6 +27,7 @@ use profluens_video::gpuframe::{
     F_HEIGHT, F_LAYOUT, F_MODIFIER, F_WIDTH, FAMILY_VIDEO_GPU, GpuFrameChannel, GpuFrameHeader,
     LAYOUT_I420_DMABUF, LAYOUT_NV12_DMABUF, LAYOUT_P010_DMABUF,
 };
+use profluens_video::side::{FrameMeta, Kind, Writer};
 use profluens_video::{FAMILY, PixelFormat};
 
 const SHOW: u8 = b'S';
@@ -1780,7 +1780,7 @@ fn a_ten_bit_picture_moves_a_gpu_link_to_p010_or_fails_by_name() {
 fn unit_with_hdr10plus(h: &mut Harness, op: u8, pts_ns: u64, maxscl: u32) -> Buffer {
     let mut b = unit(h, op, 2, pts_ns);
     let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    t35.extend(profluens_color::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
+    t35.extend(profluens_video::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
     let mut side = [0u8; 256];
     let mut w = Writer::new(&mut side);
     w.push(Kind::T35, &t35);

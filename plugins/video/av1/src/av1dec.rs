@@ -331,7 +331,7 @@ impl Codec for Av1 {
     }
 
     fn scan(&mut self, unit: &[u8], scan: &mut Scan<'_>) {
-        profluens_color::av1::scan(unit, scan);
+        profluens_video::av1::scan(unit, scan);
     }
 
     fn reset(&mut self) {

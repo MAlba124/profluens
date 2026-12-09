@@ -1,7 +1,7 @@
 //! The `Colour` element's H.273 code points to and from the pipeline's colour (RFC 9559 section
 //! 5.1.4.1.31).
 
-use profluens_color::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
+use profluens_video::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
 
 use crate::reader::Track;
 

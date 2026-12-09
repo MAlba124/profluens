@@ -1,5 +1,8 @@
 //! Dolby Vision configuration record and RPU header.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::bits::{Bits, unescape_into};
 
 /// The decoder configuration record, `Copy` and small enough for one format field.

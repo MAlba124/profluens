@@ -1,7 +1,7 @@
 //! The NAL units of an Annex B byte stream (ITU-T H.264 and H.265 Annex B).
 //! Reads headers only, emulation prevention bytes are left in place.
 
-pub use profluens_color::h26x::start_code;
+pub use profluens_video::h26x::start_code;
 
 /// An H.264 end of sequence NAL behind a four byte start code (7.3.2.5).
 pub const H264_EOS: [u8; 5] = [0, 0, 0, 1, 0x0a];

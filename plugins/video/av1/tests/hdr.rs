@@ -2,11 +2,11 @@
 #![allow(clippy::disallowed_methods)]
 
 use profluens_av1::Av1Dec;
-use profluens_color::bits::BitWriter;
-use profluens_color::dovi::RpuForm;
-use profluens_color::side::FrameMeta;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_video::bits::BitWriter;
+use profluens_video::dovi::RpuForm;
+use profluens_video::side::FrameMeta;
 
 fn ivf_units(bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -40,7 +40,7 @@ fn t35_obu(t35: &[u8]) -> Vec<u8> {
 
 fn hdr10plus(maxscl: u32) -> Vec<u8> {
     let mut m = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-    m.extend(profluens_color::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
+    m.extend(profluens_video::hdr10plus::sample_payload([maxscl, 1, 1], 1000));
     m
 }
 

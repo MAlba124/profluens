@@ -2,7 +2,7 @@
 
 Three frames of a 64x64 `testsrc2` at 24 frames a second, HDR10 signalled, made
 once with ffmpeg 8.1.2 from `nix shell nixpkgs#ffmpeg` (x265, SVT-AV1, libvpx) and
-committed. Shared by the tests of `profluens-color`, the demuxers, the decoders and `profluens-play`.
+committed. Shared by the tests of `profluens-video`, the demuxers, the decoders and `profluens-play`.
 
 HDR10+ and Dolby Vision are not here: this x265 is built without HDR10+ (its
 `dhdr10-info` writes nothing) and no free encoder writes an RPU, so those tests build

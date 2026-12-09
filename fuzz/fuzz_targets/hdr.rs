@@ -1,25 +1,25 @@
-//! profluens-color parsers round trip and stay in range. Input is a knob byte, its low nibble the
-//! parser and its high nibble that parser's mode, then the bytes.
+//! profluens-video colour and HDR parsers round trip and stay in range. Input is a knob byte, its
+//! low nibble the parser and its high nibble that parser's mode, then the bytes.
 
 #![no_main]
 // Fuzz target, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use profluens_color::bits::{BitWriter, Bits};
-use profluens_color::carry::{Carry, ENTRIES};
-use profluens_color::color::{
+use profluens_core::format::ValueDesc;
+use profluens_video::bits::{BitWriter, Bits};
+use profluens_video::carry::{Carry, ENTRIES};
+use profluens_video::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor,
     TransferFn,
 };
-use profluens_color::dovi::{DoviConfig, DoviError, RpuForm, RpuHeader};
-use profluens_color::h26x::{self, Codec, Scan};
-use profluens_color::hdr10plus::{Hdr10Plus, Hdr10PlusError, MAX_PAYLOAD, PeakGrid};
-use profluens_color::rpu::{Fit, crc32, single_layer};
-use profluens_color::side::{self, FrameMeta, Kind, SIDE_CAP, SideError, Writer};
-use profluens_color::t35::{self, T35, T35Kind};
-use profluens_color::{av1, vp9};
-use profluens_core::format::ValueDesc;
+use profluens_video::dovi::{DoviConfig, DoviError, RpuForm, RpuHeader};
+use profluens_video::h26x::{self, Codec, Scan};
+use profluens_video::hdr10plus::{Hdr10Plus, Hdr10PlusError, MAX_PAYLOAD, PeakGrid};
+use profluens_video::rpu::{Fit, crc32, single_layer};
+use profluens_video::side::{self, FrameMeta, Kind, SIDE_CAP, SideError, Writer};
+use profluens_video::t35::{self, T35, T35Kind};
+use profluens_video::{av1, vp9};
 
 const HDR10PLUS_CODES: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
 const DOVI_CODES: [u8; 7] = [0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];

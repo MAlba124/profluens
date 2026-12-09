@@ -3407,7 +3407,7 @@ mod tests {
             "plugins/formats/mp4/tests/fixtures",
             "plugins/formats/mp4/tests/fixtures/frag",
             "lib/open/tests/fixtures",
-            "plugins/video/color/tests/fixtures",
+            "lib/video/tests/fixtures",
         ];
         let (mut files, mut samples) = (0, 0);
         for dir in dirs {

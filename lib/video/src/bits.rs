@@ -1,5 +1,8 @@
 //! Big endian MSB first bit reader. Reading past the end is `None`.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 /// Outside semver, for the fuzz target.
 #[doc(hidden)]
 #[derive(Clone)]

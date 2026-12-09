@@ -1,11 +1,11 @@
 //! Whether a video track's first key unit carries an HDR10+ (ST 2094-40) T.35 message, in an
 //! H.264 or H.265 SEI, an AV1 metadata OBU or a Matroska BlockAdditional.
 
-use profluens_color::color::{Primaries, TransferFn};
-use profluens_color::h26x::{Codec, Scan, scan_annexb, scan_nals};
-use profluens_color::side::{FrameMeta, SIDE_CAP, Writer};
-use profluens_color::t35::{T35Kind, classify};
 use profluens_nal::prefixed;
+use profluens_video::color::{Primaries, TransferFn};
+use profluens_video::h26x::{Codec, Scan, scan_annexb, scan_nals};
+use profluens_video::side::{FrameMeta, SIDE_CAP, Writer};
+use profluens_video::t35::{T35Kind, classify};
 
 use crate::{TrackDesc, TrackKind};
 
@@ -51,7 +51,7 @@ pub(crate) fn in_unit(family: &str, nal_length: u8, unit: &[u8]) -> bool {
         "av1" => {
             let mut side = [0u8; SIDE_CAP];
             let mut scan = Scan::new(Writer::new(&mut side));
-            profluens_color::av1::scan(unit, &mut scan);
+            profluens_video::av1::scan(unit, &mut scan);
             return has_plus(scan.side.bytes());
         }
         _ => return false,

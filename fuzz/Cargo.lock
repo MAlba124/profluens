@@ -150,14 +150,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-color"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "profluens-core",
-]
-
-[[package]]
 name = "profluens-core"
 version = "0.1.0"
 dependencies = [
@@ -182,7 +174,6 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bitstream",
- "profluens-color",
  "profluens-core",
  "profluens-flv",
  "profluens-libav",
@@ -208,7 +199,6 @@ name = "profluens-libav"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
- "profluens-color",
  "profluens-core",
  "profluens-libav-sys",
  "profluens-mp3",
@@ -262,10 +252,10 @@ name = "profluens-mkv"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
- "profluens-color",
  "profluens-core",
  "profluens-nal",
  "profluens-registry",
+ "profluens-video",
 ]
 
 [[package]]
@@ -280,12 +270,12 @@ name = "profluens-mp4"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
- "profluens-color",
  "profluens-core",
  "profluens-mkv",
  "profluens-mp3",
  "profluens-nal",
  "profluens-registry",
+ "profluens-video",
  "stein-arena",
 ]
 
@@ -298,7 +288,7 @@ name = "profluens-nal"
 version = "0.1.0"
 dependencies = [
  "memchr",
- "profluens-color",
+ "profluens-video",
 ]
 
 [[package]]
@@ -316,7 +306,6 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bare",
- "profluens-color",
  "profluens-core",
  "profluens-flv",
  "profluens-mkv",
@@ -327,6 +316,7 @@ dependencies = [
  "profluens-ogg",
  "profluens-ps",
  "profluens-tsdemux",
+ "profluens-video",
 ]
 
 [[package]]
@@ -407,10 +397,10 @@ dependencies = [
 name = "profluens-tsdemux"
 version = "0.1.0"
 dependencies = [
- "profluens-color",
  "profluens-core",
  "profluens-mpegts",
  "profluens-registry",
+ "profluens-video",
 ]
 
 [[package]]
@@ -419,7 +409,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-bitstream",
- "profluens-color",
  "profluens-core",
  "profluens-memory",
  "profluens-nal",
@@ -433,10 +422,9 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "libc",
- "profluens-color",
+ "memchr",
  "profluens-core",
  "profluens-memory",
- "profluens-nal",
  "profluens-registry",
 ]
 

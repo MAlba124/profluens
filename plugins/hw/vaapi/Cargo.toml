@@ -17,7 +17,6 @@ profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
 profluens-nal = { path = "../../../lib/nal" }
 profluens-bitstream = { path = "../../../lib/bitstream" }
-profluens-color = { path = "../../video/color" }
 # udmabuf slots a software decoder hands over, imported as surfaces.
 profluens-memory = { path = "../../../lib/memory" }
 libc = "0.2"

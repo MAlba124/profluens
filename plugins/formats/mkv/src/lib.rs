@@ -37,7 +37,7 @@ pub use codec::{
 pub use cues::{Cues, TrackView};
 pub use element::{MkvDemux, MkvMux};
 
-pub fn track_colour(track: &Track) -> profluens_color::color::StreamColor {
+pub fn track_colour(track: &Track) -> profluens_video::color::StreamColor {
     color_map::colour_of(track)
 }
 pub use encoding::{Coding, Refusal};

@@ -1,5 +1,8 @@
 //! SMPTE ST 2094-40 (HDR10+) dynamic metadata, as FFmpeg reads it from T.35.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::bits::{BitWriter, Bits};
 
 /// Units of 1/100000 of 10000 cd/m2 (ST 2094-40).

@@ -1,6 +1,6 @@
-//! The colour an H.264 or H.265 VUI states, in the vocabulary of [`profluens_color::color`].
+//! The colour an H.264 or H.265 VUI states, in the vocabulary of [`profluens_video::color`].
 
-use profluens_color::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
+use profluens_video::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
 
 use crate::bits::BitReader;
 

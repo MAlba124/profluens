@@ -1,6 +1,19 @@
 //! A list of at most `N` items held inline, for spec-bounded lists such as slice header tables
 //! and the planes of a dmabuf frame.
 
+#![forbid(unsafe_code)]
+#![warn(dead_code)]
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::too_many_lines
+)]
+#![warn(clippy::excessive_nesting)]
+
 use std::fmt;
 use std::ops::Deref;
 

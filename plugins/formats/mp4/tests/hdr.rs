@@ -1,12 +1,12 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_color::color::{Matrix, Primaries, Range, TransferFn};
+use profluens_video::color::{Matrix, Primaries, Range, TransferFn};
 
 #[test]
 fn an_hvc1_entry_states_its_colr() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../video/color/tests/fixtures/hdr10_x265.mp4");
+        .join("../../../lib/video/tests/fixtures/hdr10_x265.mp4");
     let bytes = std::fs::read(path).expect("the fixture");
     let reader = profluens_mp4::Mp4Reader::new(&bytes).expect("the tables");
     let e = &reader.tracks()[0].entry;

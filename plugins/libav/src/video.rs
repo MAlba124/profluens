@@ -930,11 +930,11 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
 
     fn scan(&mut self, unit: &[u8], scan: &mut Scan<'_>) {
         let codec = match KIND {
-            H264 => profluens_color::h26x::Codec::H264,
-            H265 => profluens_color::h26x::Codec::H265,
+            H264 => profluens_video::h26x::Codec::H264,
+            H265 => profluens_video::h26x::Codec::H265,
             _ => return,
         };
-        profluens_color::h26x::scan_annexb(codec, unit, &mut self.sei_scratch, scan);
+        profluens_video::h26x::scan_annexb(codec, unit, &mut self.sei_scratch, scan);
     }
 
     fn disposable(&self, unit: &[u8]) -> bool {

@@ -1,5 +1,8 @@
 //! Per-frame side data records. Each is a kind byte, a little endian `u16` length and the bytes.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::dovi::{RpuForm, RpuHeader};
 use crate::hdr10plus::{Hdr10Plus, Hdr10PlusError};
 use crate::t35::{T35Kind, classify};

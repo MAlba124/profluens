@@ -75,7 +75,7 @@ impl std::error::Error for TsError {}
 static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 
 static VIDEO_FIELDS: [FieldDesc; 1] = [FieldDesc {
-    field: profluens_color::color::FIELD_DOVI,
+    field: profluens_video::color::FIELD_DOVI,
     allowed: ConstraintDesc::Any,
     preferred: None,
 }];
@@ -498,7 +498,7 @@ impl TsDemux {
                 Some(d) => ctx.announce_format(
                     pad,
                     family,
-                    &[(profluens_color::color::FIELD_DOVI, ValueDesc::Int(d))],
+                    &[(profluens_video::color::FIELD_DOVI, ValueDesc::Int(d))],
                 ),
                 None => ctx.announce_format(pad, family, &[]),
             },
@@ -1086,13 +1086,13 @@ impl Element for TsDemux {
                 },
                 dovi: (kind == StreamKind::Video)
                     .then(|| {
-                        profluens_color::dovi::DoviConfig::from_ts_descriptor(
+                        profluens_video::dovi::DoviConfig::from_ts_descriptor(
                             &info.dovi[..usize::from(info.dovi_len)],
                         )
                         .ok()
                     })
                     .flatten()
-                    .map(profluens_color::dovi::DoviConfig::pack),
+                    .map(profluens_video::dovi::DoviConfig::pack),
                 pages: pages_of(info),
                 pages_due: true,
                 scrambled: 0,

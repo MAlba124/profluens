@@ -34,9 +34,9 @@ use crate::h264parse;
 use crate::probe;
 use crate::stats::Stats;
 use crate::va::{self, Buffer as VaBuffer, Display, SurfaceFormat};
-use profluens_color::color::StreamColor;
-use profluens_color::rpu::Fit;
 use profluens_nal::level;
+use profluens_video::color::StreamColor;
+use profluens_video::rpu::Fit;
 
 const FAM_ANNEXB: &str = "h265/annexb";
 const FAM_HVCC: &str = "h265/hvcc";
@@ -1679,7 +1679,7 @@ mod tests {
     /// out, and a described one writes all three code points.
     #[test]
     fn the_sps_states_full_range_alone_and_the_described_colour() {
-        use profluens_color::color::{Primaries, Range, TransferFn};
+        use profluens_video::color::{Primaries, Range, TransferFn};
         let fmt = InFormat { width: 1920, height: 1080, pixfmt: RawPixFmt::Nv12, fps: (25, 1) };
         let parse = |c: &StreamColor| {
             let sps = write_sps((1920, 1088), fmt, 120, 6, 2, colour::vui_colour(c));
@@ -1911,8 +1911,8 @@ mod tests {
         input: StreamColor,
         dovi: bool,
     ) -> Option<Vec<Coded>> {
-        use profluens_color::rpu::{Sample, nal_form, sample};
-        use profluens_color::side::{FrameMeta, Kind, Writer};
+        use profluens_video::rpu::{Sample, nal_form, sample};
+        use profluens_video::side::{FrameMeta, Kind, Writer};
         let Some(caps) = crate::probe() else {
             eprintln!("skip {test}: no VA-API device");
             return None;
@@ -1938,7 +1938,7 @@ mod tests {
             let mut b = hx.alloc(&frame);
             b.pts = Timestamp::from_nanos(i * 40_000_000);
             let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
-            t35.extend(profluens_color::hdr10plus::sample_payload(
+            t35.extend(profluens_video::hdr10plus::sample_payload(
                 [1000 * (i as u32 + 1), 1, 1],
                 1000,
             ));
@@ -1956,11 +1956,11 @@ mod tests {
         let out = hx.eos().expect("the end");
         assert_eq!(out.len(), 3, "{test} every picture coded");
         let read = |au: &[u8]| {
-            let kinds = profluens_color::h26x::annexb_nals(au).map(|n| n[0] >> 1 & 0x3F).collect();
+            let kinds = profluens_video::h26x::annexb_nals(au).map(|n| n[0] >> 1 & 0x3F).collect();
             let (mut side, mut scratch) = ([0u8; 2048], [0u8; 2048]);
-            let mut scan = profluens_color::h26x::Scan::new(Writer::new(&mut side));
-            profluens_color::h26x::scan_annexb(
-                profluens_color::h26x::Codec::H265,
+            let mut scan = profluens_video::h26x::Scan::new(Writer::new(&mut side));
+            profluens_video::h26x::scan_annexb(
+                profluens_video::h26x::Codec::H265,
                 au,
                 &mut scratch,
                 &mut scan,
@@ -1981,8 +1981,8 @@ mod tests {
 
     fn pq() -> StreamColor {
         StreamColor {
-            transfer: Some(profluens_color::color::TransferFn::Pq),
-            primaries: Some(profluens_color::color::Primaries::Bt2020),
+            transfer: Some(profluens_video::color::TransferFn::Pq),
+            primaries: Some(profluens_video::color::Primaries::Bt2020),
             ..StreamColor::default()
         }
     }
@@ -2004,7 +2004,7 @@ mod tests {
 
     #[test]
     fn each_picture_carries_its_own_rpu_behind_its_slices_as_a_single_layers() {
-        use profluens_color::rpu::{Sample, nal_form, sample};
+        use profluens_video::rpu::{Sample, nal_form, sample};
         let test = "each_picture_carries_its_own_rpu_behind_its_slices_as_a_single_layers";
         let Some(out) = coded_with_side(test, pq(), StreamColor::default(), true) else { return };
         for (i, c) in out.iter().enumerate() {
@@ -2015,7 +2015,7 @@ mod tests {
             assert_eq!(c.rpu.as_deref(), Some(&want[..]), "{test} picture {i} its own");
             assert_eq!(
                 kinds.last(),
-                Some(&profluens_color::h26x::H265_DOVI_RPU),
+                Some(&profluens_video::h26x::H265_DOVI_RPU),
                 "{test} {kinds:?}"
             );
             assert_eq!(kinds.iter().filter(|&&k| k >= 62).count(), 1, "{test} {kinds:?}");
@@ -2027,7 +2027,7 @@ mod tests {
     fn an_sdr_session_writes_no_side_records() {
         let test = "an_sdr_session_writes_no_side_records";
         let sdr = StreamColor {
-            transfer: Some(profluens_color::color::TransferFn::Bt709),
+            transfer: Some(profluens_video::color::TransferFn::Bt709),
             ..StreamColor::default()
         };
         let Some(out) = coded_with_side(test, sdr, StreamColor::default(), true) else { return };
@@ -2042,7 +2042,7 @@ mod tests {
     /// to BT.709 writes none of it, one pinned to PQ writes the static SEI on its IDRs.
     #[test]
     fn a_session_pinned_to_sdr_drops_the_sources_static_sei() {
-        use profluens_color::color::{ContentLight, HdrStatic, TransferFn};
+        use profluens_video::color::{ContentLight, HdrStatic, TransferFn};
         let test = "a_session_pinned_to_sdr_drops_the_sources_static_sei";
         let hdr = HdrStatic {
             light: ContentLight { max_cll: 1000, max_fall: 400 },

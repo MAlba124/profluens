@@ -1,5 +1,8 @@
 //! HDR SEI messages and Dolby Vision NAL units of H.264 and H.265 access units.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::bits::unescape_into;
 use crate::color::{ContentLight, Mastering};
 use crate::side::{Kind, Writer};

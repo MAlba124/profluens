@@ -1,4 +1,4 @@
-# T.35 codes, SEI and NAL bytes, AV1 OBU headers and the EMDF head of plugins/video/color/src.
+# T.35 codes, SEI and NAL bytes, AV1 OBU headers and the EMDF head of lib/video/src.
 t35_hdr10plus="\xB5\x00\x3C\x00\x01\x04"
 t35_dovi="\xB5\x00\x3B\x00\x00\x08\x00"
 t35_a53="\xB5\x00\x31GA94"

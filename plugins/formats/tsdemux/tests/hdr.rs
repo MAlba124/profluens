@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use profluens_color::dovi::DoviConfig;
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -16,6 +15,7 @@ use profluens_core::format::{OfferDesc, Value};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_tsdemux::TsDemux;
+use profluens_video::dovi::DoviConfig;
 
 fn fixture() -> Vec<u8> {
     let path = format!("{}/../ts/tests/fixtures/hevc_ac3.ts", env!("CARGO_MANIFEST_DIR"));
@@ -140,7 +140,7 @@ impl Element for Rec {
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         if let Event::FormatChange(f) = event {
             let dovi =
-                match ctx.field_id(profluens_color::color::FIELD_DOVI).and_then(|id| f.get(id)) {
+                match ctx.field_id(profluens_video::color::FIELD_DOVI).and_then(|id| f.get(id)) {
                     Some(Value::Int(v)) => Some(v),
                     _ => None,
                 };

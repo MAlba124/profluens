@@ -117,7 +117,7 @@ pub struct StreamInfo {
     pub subtitling_type: u8,
     /// `SF_*` bits.
     pub flags: u8,
-    /// `dovi_len` body bytes, for `profluens_color::dovi::DoviConfig::from_ts_descriptor`.
+    /// `dovi_len` body bytes, for `profluens_video::dovi::DoviConfig::from_ts_descriptor`.
     pub dovi: [u8; DOVI_BODY_MAX],
     pub dovi_len: u8,
     /// From the HEVC_video_descriptor, 0xFF without one, 3 is no indication.

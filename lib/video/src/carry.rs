@@ -1,5 +1,8 @@
 //! Side data carried from a unit to its picture through a decoder, keyed by pts.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::side::SIDE_CAP;
 
 pub const ENTRIES: usize = 32;

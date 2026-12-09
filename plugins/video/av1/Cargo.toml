@@ -13,7 +13,6 @@ name = "profluens_av1"
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
-profluens-color = { path = "../color" }
 # dav1d, built from a submodule and linked static.
 profluens-libdav1d-sys = { path = "../../../sys/libdav1d-sys" }
 # Pictures that do not fit a fed slot live in libc memory.

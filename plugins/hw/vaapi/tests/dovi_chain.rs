@@ -6,12 +6,12 @@ mod chain;
 
 use std::sync::{Arc, mpsc};
 
-use profluens_color::h26x::{H265_DOVI_EL, H265_DOVI_RPU, Scan, annexb_nals, scan_annexb};
-use profluens_color::rpu::{Sample, nal_form, sample};
-use profluens_color::side::{FrameMeta, Writer};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_video::h26x::{H265_DOVI_EL, H265_DOVI_RPU, Scan, annexb_nals, scan_annexb};
+use profluens_video::rpu::{Sample, nal_form, sample};
+use profluens_video::side::{FrameMeta, Writer};
 
 use profluens_vaapi::VaapiH265Enc;
 use profluens_vaapi::gpuframe::GpuFrameChannel;
@@ -41,7 +41,7 @@ fn kinds(au: &[u8]) -> Vec<u8> {
 fn rpu_of(au: &[u8]) -> Option<Vec<u8>> {
     let (mut side, mut scratch) = ([0u8; 2048], [0u8; 4096]);
     let mut scan = Scan::new(Writer::new(&mut side));
-    scan_annexb(profluens_color::h26x::Codec::H265, au, &mut scratch, &mut scan);
+    scan_annexb(profluens_video::h26x::Codec::H265, au, &mut scratch, &mut scan);
     let n = scan.side.len();
     let m = FrameMeta::read(&side[..n]).ok()?;
     assert!(!m.dovi_el(), "no enhancement layer comes out");

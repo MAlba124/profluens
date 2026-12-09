@@ -1,5 +1,8 @@
 //! ITU-T T.35 messages, carrying HDR10+ and Dolby Vision RPUs.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 /// `itu_t_t35_country_code` of the United States.
 pub const COUNTRY_US: u8 = 0xB5;
 /// The terminal provider code of Samsung, whose application 4 is ST 2094-40 (HDR10+).

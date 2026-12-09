@@ -4,7 +4,6 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_color::color::{Primaries, StreamColor, TransferFn};
 use profluens_core::format::ValueDesc;
 use profluens_core::harness::Harness;
 use profluens_vaapi::ffi;
@@ -12,6 +11,7 @@ use profluens_vaapi::va::{Display, ReadbackImage, UploadImage};
 use profluens_vaapi::vpp::format::{self, Kind, P010};
 use profluens_vaapi::vpp::proc::{Color, Hdr10, Out, Proc, Src, surfaces};
 use profluens_vaapi::vpp::{Target, VaapiPostProc};
+use profluens_video::color::{Primaries, StreamColor, TransferFn};
 
 /// 10 bit limited range PQ codes of 1, 100 and 10000 cd/m2.
 const BANDS: [u16; 3] = [195, 509, 940];

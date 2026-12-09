@@ -1,3 +1,6 @@
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use crate::dovi::{DoviError, RpuForm};
 use crate::h26x::{H265_DOVI_RPU, H265_PREFIX_SEI, SEI_T35};
 use crate::hdr10plus::{Hdr10Plus, Hdr10PlusError};

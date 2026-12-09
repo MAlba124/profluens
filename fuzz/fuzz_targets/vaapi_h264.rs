@@ -8,12 +8,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use profluens_color::color::HdrStatic;
 use profluens_vaapi::colour;
 use profluens_vaapi::h264parse::{
     self as p, BitReader, Nal, PocState, Pps, SliceHeader, SliceType, Sps, non_reference,
     parse_pps, parse_slice_header, parse_sps, split_nals, split_nals_into,
 };
+use profluens_video::color::HdrStatic;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&knob, rest)) = data.split_first() else {

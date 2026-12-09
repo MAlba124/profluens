@@ -13,9 +13,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use profluens_color::color::{
-    self as colour, COLOR_OFFER_FIELDS, ChromaSite, HdrStatic, Matrix, Primaries, Range, TransferFn,
-};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -30,6 +27,9 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
+use profluens_video::color::{
+    self as colour, COLOR_OFFER_FIELDS, ChromaSite, HdrStatic, Matrix, Primaries, Range, TransferFn,
+};
 use profluens_video::decoder::{COLOR_FIELDS, Color, color_fields};
 
 use crate::error::{Transient, VaapiErrorKind as K, Verdict, Warned, failed, log_fatal};

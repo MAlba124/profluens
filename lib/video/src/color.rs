@@ -1,5 +1,8 @@
 //! Colorimetry vocabulary and its ITU-T H.273 code points.
 
+#![deny(unsafe_code)]
+#![warn(dead_code)]
+
 use profluens_core::ctx::Ctx;
 use profluens_core::format::{
     ConstraintDesc, FieldDesc, FixedFormat, Value, ValueDesc, Vocabulary,

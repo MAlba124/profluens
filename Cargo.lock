@@ -513,7 +513,6 @@ name = "profluens-av1"
 version = "0.1.0"
 dependencies = [
  "libc",
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-libdav1d-sys",
@@ -552,14 +551,6 @@ name = "profluens-bitstream"
 version = "0.1.0"
 dependencies = [
  "profluens-nal",
-]
-
-[[package]]
-name = "profluens-color"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "profluens-core",
 ]
 
 [[package]]
@@ -603,7 +594,6 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-audio",
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-libav-sys",
@@ -673,7 +663,6 @@ name = "profluens-mkv"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-libav",
@@ -682,6 +671,7 @@ dependencies = [
  "profluens-reactor",
  "profluens-registry",
  "profluens-sim",
+ "profluens-video",
 ]
 
 [[package]]
@@ -697,7 +687,6 @@ name = "profluens-mp4"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-libav",
@@ -707,6 +696,7 @@ dependencies = [
  "profluens-reactor",
  "profluens-registry",
  "profluens-sim",
+ "profluens-video",
  "stein-arena",
 ]
 
@@ -719,7 +709,7 @@ name = "profluens-nal"
 version = "0.1.0"
 dependencies = [
  "memchr",
- "profluens-color",
+ "profluens-video",
 ]
 
 [[package]]
@@ -740,7 +730,6 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bare",
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-flv",
@@ -791,7 +780,6 @@ dependencies = [
  "profluens-av1",
  "profluens-avi",
  "profluens-bare",
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-flv",
@@ -915,7 +903,6 @@ dependencies = [
 name = "profluens-tsdemux"
 version = "0.1.0"
 dependencies = [
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-libav",
@@ -924,6 +911,7 @@ dependencies = [
  "profluens-registry",
  "profluens-sim",
  "profluens-text",
+ "profluens-video",
 ]
 
 [[package]]
@@ -933,7 +921,6 @@ dependencies = [
  "libc",
  "profluens-av1",
  "profluens-bitstream",
- "profluens-color",
  "profluens-core",
  "profluens-elements",
  "profluens-libav",
@@ -953,11 +940,10 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "libc",
- "profluens-color",
+ "memchr",
  "profluens-core",
  "profluens-elements",
  "profluens-memory",
- "profluens-nal",
  "profluens-reactor",
  "profluens-registry",
 ]

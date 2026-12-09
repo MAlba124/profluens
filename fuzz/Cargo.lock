@@ -87,24 +87,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-libav-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
-
-[[package]]
-name = "profluens-libflac-sys"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
 
 [[package]]
 name = "libfuzzer-sys"
@@ -113,13 +99,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
 dependencies = [
  "arbitrary",
- "cc",
-]
-
-[[package]]
-name = "profluens-libopus-sys"
-version = "0.1.0"
-dependencies = [
  "cc",
 ]
 
@@ -136,22 +115,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "profluens-audio"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
+ "profluens-registry",
+]
+
+[[package]]
 name = "profluens-avi"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
  "profluens-core",
+ "profluens-nal",
  "profluens-registry",
- "profluens-video",
 ]
 
 [[package]]
 name = "profluens-bare"
 version = "0.1.0"
 dependencies = [
- "profluens-mp3",
  "profluens-audio",
  "profluens-core",
+ "profluens-mp3",
  "profluens-registry",
 ]
 
@@ -159,15 +146,23 @@ dependencies = [
 name = "profluens-bitstream"
 version = "0.1.0"
 dependencies = [
- "profluens-video",
+ "profluens-nal",
+]
+
+[[package]]
+name = "profluens-core"
+version = "0.1.0"
+dependencies = [
+ "stein-arena",
 ]
 
 [[package]]
 name = "profluens-flv"
 version = "0.1.0"
 dependencies = [
- "profluens-mkv",
  "profluens-core",
+ "profluens-mkv",
+ "profluens-nal",
  "profluens-registry",
 ]
 
@@ -176,8 +171,10 @@ name = "profluens-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "profluens-audio",
  "profluens-avi",
  "profluens-bitstream",
+ "profluens-core",
  "profluens-flv",
  "profluens-hdr",
  "profluens-libav",
@@ -195,8 +192,6 @@ dependencies = [
  "profluens-text",
  "profluens-tsdemux",
  "profluens-vaapi",
- "profluens-audio",
- "profluens-core",
  "profluens-video",
 ]
 
@@ -212,24 +207,46 @@ dependencies = [
 name = "profluens-libav"
 version = "0.1.0"
 dependencies = [
- "profluens-libav-sys",
- "profluens-hdr",
- "profluens-mp3",
  "profluens-audio",
  "profluens-core",
+ "profluens-hdr",
+ "profluens-libav-sys",
+ "profluens-mp3",
+ "profluens-nal",
  "profluens-registry",
  "profluens-video",
+]
+
+[[package]]
+name = "profluens-libav-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
 name = "profluens-libflac"
 version = "0.1.0"
 dependencies = [
- "profluens-libflac-sys",
- "profluens-tags",
  "profluens-audio",
  "profluens-core",
+ "profluens-libflac-sys",
  "profluens-registry",
+ "profluens-tags",
+]
+
+[[package]]
+name = "profluens-libflac-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "profluens-libopus-sys"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -244,12 +261,11 @@ dependencies = [
 name = "profluens-mkv"
 version = "0.1.0"
 dependencies = [
- "memchr",
- "profluens-hdr",
  "profluens-audio",
  "profluens-core",
+ "profluens-hdr",
+ "profluens-nal",
  "profluens-registry",
- "profluens-video",
 ]
 
 [[package]]
@@ -263,18 +279,27 @@ dependencies = [
 name = "profluens-mp4"
 version = "0.1.0"
 dependencies = [
- "profluens-mkv",
- "profluens-mp3",
  "profluens-audio",
  "profluens-core",
+ "profluens-hdr",
+ "profluens-mkv",
+ "profluens-mp3",
+ "profluens-nal",
  "profluens-registry",
- "profluens-video",
  "stein-arena",
 ]
 
 [[package]]
 name = "profluens-mpegts"
 version = "0.1.0"
+
+[[package]]
+name = "profluens-nal"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "profluens-hdr",
+]
 
 [[package]]
 name = "profluens-ogg"
@@ -288,29 +313,29 @@ dependencies = [
 name = "profluens-open"
 version = "0.1.0"
 dependencies = [
+ "profluens-audio",
  "profluens-avi",
  "profluens-bare",
+ "profluens-core",
  "profluens-flv",
  "profluens-hdr",
  "profluens-mkv",
  "profluens-mp3",
  "profluens-mp4",
  "profluens-mpegts",
+ "profluens-nal",
  "profluens-ogg",
  "profluens-ps",
  "profluens-tsdemux",
- "profluens-audio",
- "profluens-core",
- "profluens-video",
 ]
 
 [[package]]
 name = "profluens-opus"
 version = "0.1.0"
 dependencies = [
- "profluens-libopus-sys",
  "profluens-audio",
  "profluens-core",
+ "profluens-libopus-sys",
  "profluens-registry",
 ]
 
@@ -318,11 +343,11 @@ dependencies = [
 name = "profluens-ps"
 version = "0.1.0"
 dependencies = [
- "profluens-mpegts",
- "profluens-tsdemux",
  "profluens-audio",
  "profluens-core",
+ "profluens-mpegts",
  "profluens-registry",
+ "profluens-tsdemux",
 ]
 
 [[package]]
@@ -330,10 +355,17 @@ name = "profluens-reactor"
 version = "0.1.0"
 dependencies = [
  "libc",
- "profluens-memory",
  "profluens-core",
+ "profluens-memory",
  "rustix",
  "stein-io",
+]
+
+[[package]]
+name = "profluens-registry"
+version = "0.1.0"
+dependencies = [
+ "profluens-core",
 ]
 
 [[package]]
@@ -352,22 +384,22 @@ dependencies = [
 name = "profluens-tags"
 version = "0.1.0"
 dependencies = [
+ "profluens-core",
  "profluens-mkv",
  "profluens-mp3",
  "profluens-mp4",
  "profluens-ogg",
  "profluens-open",
  "profluens-reactor",
- "profluens-core",
 ]
 
 [[package]]
 name = "profluens-text"
 version = "0.1.0"
 dependencies = [
- "profluens-subparse",
  "profluens-core",
  "profluens-registry",
+ "profluens-subparse",
  "profluens-video",
 ]
 
@@ -375,9 +407,9 @@ dependencies = [
 name = "profluens-tsdemux"
 version = "0.1.0"
 dependencies = [
+ "profluens-core",
  "profluens-hdr",
  "profluens-mpegts",
- "profluens-core",
  "profluens-registry",
 ]
 
@@ -387,33 +419,12 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-bitstream",
+ "profluens-core",
  "profluens-hdr",
  "profluens-memory",
- "profluens-core",
+ "profluens-nal",
  "profluens-registry",
  "profluens-video",
-]
-
-[[package]]
-name = "profluens-audio"
-version = "0.1.0"
-dependencies = [
- "profluens-core",
- "profluens-registry",
-]
-
-[[package]]
-name = "profluens-core"
-version = "0.1.0"
-dependencies = [
- "stein-arena",
-]
-
-[[package]]
-name = "profluens-registry"
-version = "0.1.0"
-dependencies = [
- "profluens-core",
 ]
 
 [[package]]
@@ -422,9 +433,10 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "libc",
+ "profluens-core",
  "profluens-hdr",
  "profluens-memory",
- "profluens-core",
+ "profluens-nal",
  "profluens-registry",
 ]
 
@@ -456,7 +468,8 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "stein-arena"
 version = "0.1.0"
-source = "git+https://github.com/MAlba124/steinlibs.git?rev=3b28d6a7773c2dbb6e7d008cd5c1a6810d4d7d62#3b28d6a7773c2dbb6e7d008cd5c1a6810d4d7d62"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88e4a3561a6b77b57e781fc94a3b09a8e8f8aa37cf09b299b0299621f12953ce"
 dependencies = [
  "rustix",
 ]
@@ -464,7 +477,8 @@ dependencies = [
 [[package]]
 name = "stein-io"
 version = "0.1.0"
-source = "git+https://github.com/MAlba124/steinlibs.git?rev=3b28d6a7773c2dbb6e7d008cd5c1a6810d4d7d62#3b28d6a7773c2dbb6e7d008cd5c1a6810d4d7d62"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34ab90071dffb73dd18f0bf1f6b5c02d75dd5442a512c8ec06e50af1bac69dc3"
 dependencies = [
  "io-uring",
  "libc",

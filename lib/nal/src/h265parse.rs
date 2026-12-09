@@ -99,14 +99,19 @@ pub fn split_nals(au: &[u8]) -> Vec<Nal> {
 /// [`split_nals`] into `out`, cleared first, which a decoder keeps across units. One pass.
 pub fn split_nals_into(au: &[u8], out: &mut Vec<Nal>) {
     out.clear();
+    for_each_nal(au, |nal| out.push(nal));
+}
+
+/// Visits each base layer Annex-B NAL of `au` in order without allocating.
+pub fn for_each_nal(au: &[u8], mut visit: impl FnMut(Nal)) {
     let Some(first) = start_code(au, 0) else { return };
     let mut open = first + 3;
-    while let Some(i) = start_code(au, open) {
-        let end = if i > open && au[i - 1] == 0 { i - 1 } else { i };
-        push_nal(au, open, end, out);
-        open = i + 3;
+    while let Some(pos) = start_code(au, open) {
+        let end = if pos > open && au[pos - 1] == 0 { pos - 1 } else { pos };
+        emit_nal(au, open, end, &mut visit);
+        open = pos + 3;
     }
-    push_nal(au, open, au.len(), out);
+    emit_nal(au, open, au.len(), &mut visit);
 }
 
 /// The NALs of a length prefixed sample into `out`, cleared first. See [`prefixed::for_each`].
@@ -153,12 +158,16 @@ pub fn layer_id(header: [u8; 2]) -> u8 {
 /// Keeps base layer NALs only. A version 1 decoder ignores nuh_layer_id above 0 (7.4.2.2), such
 /// as the second view of MV-HEVC.
 fn push_nal(au: &[u8], start: usize, end: usize, out: &mut Vec<Nal>) {
+    emit_nal(au, start, end, &mut |nal| out.push(nal));
+}
+
+fn emit_nal(au: &[u8], start: usize, end: usize, visit: &mut impl FnMut(Nal)) {
     if end < start + 2 || layer_id([au[start], au[start + 1]]) != 0 {
         return;
     }
     let nal_type = (au[start] >> 1) & 0x3f;
     let temporal_id = (au[start + 1] & 0x07).wrapping_sub(1);
-    out.push(Nal { nal_type, temporal_id, start: start as u32, end: end as u32 });
+    visit(Nal { nal_type, temporal_id, start: start as u32, end: end as u32 });
 }
 
 /// De-emulate an RBSP past the 2-byte header (7.3.1.1), with the count of bytes removed.

@@ -17,7 +17,7 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::Memory;
 use profluens_core::time::Timestamp;
-use profluens_nal::h264parse;
+use profluens_nal::{h264parse, h265parse};
 use profluens_video::FAMILY;
 use profluens_video::decoder::{self, Codec, Held, Out, PlaneRef, Scan, Sent, VideoDec};
 use profluens_video::gpuframe::{DmabufFormat, GpuFrameChannel};
@@ -309,6 +309,7 @@ pub struct LavVideo<const KIND: u8> {
     threads: u32,
     /// Units of parameter sets alone held for the next unit under frame threads, see `decode`.
     lead: Vec<u8>,
+    h265_top_sub_layer: Option<u8>,
 }
 
 /// Whether a Theora inter frame has its reference pictures. vp3.c decodes one with none against
@@ -672,6 +673,53 @@ fn h264_head(unit: &[u8]) -> Head {
     head
 }
 
+fn h264_disposable(unit: &[u8]) -> bool {
+    let mut slices = 0u32;
+    let mut blocked = false;
+    h264parse::for_each_nal(unit, |nal| {
+        if blocked {
+            return;
+        }
+        match nal.unit_type {
+            h264parse::NAL_SLICE_NON_IDR if nal.ref_idc == 0 => slices += 1,
+            h264parse::NAL_SEI | h264parse::NAL_AUD | h264parse::NAL_FILLER => {}
+            _ => blocked = true,
+        }
+    });
+    !blocked && slices > 0
+}
+
+fn h265_disposable(unit: &[u8], top_sub_layer: u8) -> bool {
+    let mut slices = 0u32;
+    let mut blocked = false;
+    h265parse::for_each_nal(unit, |nal| {
+        if blocked {
+            return;
+        }
+        match nal.nal_type {
+            h265parse::NAL_AUD
+            | h265parse::NAL_FD
+            | h265parse::NAL_PREFIX_SEI
+            | h265parse::NAL_SUFFIX_SEI => {}
+            0..=15 if nal.nal_type % 2 == 0 && nal.temporal_id == top_sub_layer => slices += 1,
+            _ => blocked = true,
+        }
+    });
+    !blocked && slices > 0
+}
+
+fn h265_sps_top_sub_layer(unit: &[u8]) -> Option<u8> {
+    let mut found = None;
+    h265parse::for_each_nal(unit, |nal| {
+        if nal.nal_type == h265parse::NAL_SPS
+            && let Some(sps) = h265parse::parse_sps(nal.raw(unit))
+        {
+            found = Some(sps.max_sub_layers_minus1);
+        }
+    });
+    found
+}
+
 fn from_lav(v: i64) -> Timestamp {
     if v < 0 { Timestamp::NONE } else { Timestamp::from_nanos(v as u64) }
 }
@@ -777,6 +825,7 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
             refs: Refs::Wanted,
             threads: DEFAULT_THREADS,
             lead: Vec::new(),
+            h265_top_sub_layer: None,
         }
     }
 
@@ -796,6 +845,7 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
         self.open_failed = false;
         self.failed = 0;
         self.lost = 0;
+        self.h265_top_sub_layer = None;
     }
 
     fn reset(&mut self) {
@@ -819,6 +869,11 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
         };
         if config_unit(KIND, unit) {
             return self.configure(unit, out);
+        }
+        if KIND == H265
+            && let Some(top) = h265_sps_top_sub_layer(unit)
+        {
+            self.h265_top_sub_layer = Some(top);
         }
         if unit.is_empty() || !self.ensure_open(extradata, unit, out) || !self.top_up(out) {
             return;
@@ -880,6 +935,14 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
             _ => return,
         };
         profluens_hdr::h26x::scan_annexb(codec, unit, &mut self.sei_scratch, scan);
+    }
+
+    fn disposable(&self, unit: &[u8]) -> bool {
+        match KIND {
+            H264 => h264_disposable(unit),
+            H265 => self.h265_top_sub_layer.is_some_and(|top| h265_disposable(unit, top)),
+            _ => false,
+        }
     }
 
     fn late(&mut self, late: bool) {
@@ -973,5 +1036,39 @@ mod tests {
         let seq = [0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24];
         assert!(!config_unit(MPEG2, &seq));
         assert!(!config_unit(H264, &[0, 0, 0, 1, 0x67, 0x42]));
+    }
+
+    #[test]
+    fn h264_and_h265_disposable_units_match_non_reference_rules() {
+        let h264_nonref = [0, 0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x06, 0x05, 0, 0, 1, 0x01, 0x9A];
+        assert!(h264_disposable(&h264_nonref));
+        let h264_ref = [0, 0, 0, 1, 0x41, 0x9A];
+        assert!(!h264_disposable(&h264_ref));
+        let h264_idr = [0, 0, 0, 1, 0x65, 0x88];
+        assert!(!h264_disposable(&h264_idr));
+        let h264_sps_and_nonref = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x01, 0x9A];
+        assert!(!h264_disposable(&h264_sps_and_nonref));
+        let h264_sei_only = [0, 0, 0, 1, 0x06, 0x05];
+        assert!(!h264_disposable(&h264_sei_only));
+
+        // TRAIL_N (type 0) with temporal_id = 0 (byte1 = 1) and temporal_id = 1 (byte1 = 2).
+        let h265_trail_n_t0 = [0, 0, 0, 1, 0x46, 0x01, 0x10, 0, 0, 1, 0x00, 0x01, 0xAA];
+        let h265_trail_n_t1 = [0, 0, 0, 1, 0x00, 0x02, 0xAA];
+        let h265_trail_r_t0 = [0, 0, 0, 1, 0x02, 0x01, 0xAA];
+        let h265_idr = [0, 0, 0, 1, 0x26, 0x01, 0xAA];
+        assert!(h265_disposable(&h265_trail_n_t0, 0));
+        assert!(!h265_disposable(&h265_trail_n_t0, 1));
+        assert!(h265_disposable(&h265_trail_n_t1, 1));
+        assert!(!h265_disposable(&h265_trail_r_t0, 0));
+        assert!(!h265_disposable(&h265_idr, 0));
+
+        let mut h265_codec = LavVideo::<H265>::new();
+        assert!(!h265_codec.disposable(&h265_trail_n_t0));
+        h265_codec.h265_top_sub_layer = Some(0);
+        assert!(h265_codec.disposable(&h265_trail_n_t0));
+
+        let h264_codec = LavVideo::<H264>::new();
+        assert!(h264_codec.disposable(&h264_nonref));
+        assert!(!h264_codec.disposable(&h264_ref));
     }
 }

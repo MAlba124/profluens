@@ -540,6 +540,7 @@ name = "profluens-bare"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-mkv",
  "profluens-mp3",
@@ -686,6 +687,7 @@ dependencies = [
 name = "profluens-mp3"
 version = "0.1.0"
 dependencies = [
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-sim",
 ]
@@ -737,7 +739,6 @@ dependencies = [
  "profluens-libav",
  "profluens-libflac",
  "profluens-mkv",
- "profluens-mp3",
  "profluens-mp4",
  "profluens-mpegts",
  "profluens-ogg",

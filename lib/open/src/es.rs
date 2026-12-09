@@ -194,7 +194,7 @@ pub(crate) fn audio(family: &str, payload: &[u8]) -> Option<(u32, u16)> {
         "aac" => return adts_at(payload).map(|(_, a)| (a.rate(), u16::from(a.channels))),
         "mp3" => {
             let h = (0..payload.len().saturating_sub(3)).find_map(|i| {
-                let h = profluens_mp3::frame::Header::parse(&payload[i..])?;
+                let h = profluens_codec_parsers::mpeg_audio::Header::parse(&payload[i..])?;
                 h.frame_len().map(|_| h)
             })?;
             return Some((h.sample_rate_hz, u16::from(h.channel_count())));

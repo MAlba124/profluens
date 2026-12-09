@@ -1,7 +1,7 @@
 //! No-decode MP3 property probing, duration included, from the Xing/Info or VBRI header in the
 //! first frame (ISO/IEC 11172-3 2.4.1.3, 2.4.2.3).
 
-use crate::frame::{Framed, Header, next_frame};
+use profluens_codec_parsers::mpeg_audio::{Framed, Header, next_frame};
 
 /// Xing/Info 100-point seek table (flags bit 2). Entry `i` is the byte position of `i`/100 of the
 /// duration, in 256ths of the stream bytes.

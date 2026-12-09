@@ -10,8 +10,8 @@ use crate::flac::{self, MAX_HEADER, STREAMINFO_LEN, StreamInfo};
 use crate::reader::header;
 use crate::sync::{self, SyncKind};
 use profluens_audio::{SampleFormat, WavError};
+use profluens_codec_parsers::mpeg_audio::Header as MpaHeader;
 use profluens_core::fetch::{Fetch, Need, Step};
-use profluens_mp3::frame::Header as MpaHeader;
 use std::ops::Range;
 
 /// The head read at open, the metadata or the ID3v2 tag and the first frames.

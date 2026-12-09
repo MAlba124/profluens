@@ -4,9 +4,9 @@
 // Test fixtures allocate freely.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_codec_parsers::mpeg_audio::Header;
 use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
-use profluens_mp3::frame::Header;
 use profluens_mp3::id3::{ape_tail_len, parse_ape, parse_v1, parse_v2, v2_total_len};
 use profluens_mp3::{XingToc, probe_props};
 use profluens_sim::corrupt::{

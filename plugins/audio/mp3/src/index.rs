@@ -2,11 +2,11 @@
 //! frames on a straight line, else the Xing table, else a bitrate estimate. Times exclude the
 //! header frame, LAME's encoder delay and the decoder's 529 samples, as FFmpeg does.
 
+use profluens_codec_parsers::mpeg_audio::{Framed, Header, next_frame};
 use profluens_core::ctx::Ctx;
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
 
-use crate::frame::{Framed, Header, next_frame};
 use crate::props::{AudioProps, TAG_FRAME_PROBE, TagFrame, XingToc, probe_props, tag_frame};
 
 /// Audio past the tag searched for the first frame. A Layer III frame is at most 1441 bytes.

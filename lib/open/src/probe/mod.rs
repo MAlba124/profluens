@@ -8,7 +8,7 @@ pub(crate) mod sparse;
 
 use std::fmt;
 
-use profluens_mp3::frame::Header as MpaHeader;
+use profluens_codec_parsers::mpeg_audio::Header as MpaHeader;
 
 pub use head::{AviHeadError, MkvHeadError, Mp4HeadError};
 
@@ -375,7 +375,8 @@ mod tests {
 
     /// `n` frames of the header `h`, each as long as it states, its body zero.
     fn frames(h: &[u8; 4], n: usize) -> Vec<u8> {
-        let len = profluens_mp3::frame::Header::parse(h).unwrap().frame_len().unwrap();
+        let len =
+            profluens_codec_parsers::mpeg_audio::Header::parse(h).unwrap().frame_len().unwrap();
         let mut f = vec![0u8; len];
         f[..4].copy_from_slice(h);
         f.repeat(n)
@@ -436,7 +437,10 @@ mod tests {
         let text = "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello there\r\n\r\n".repeat(100);
         let mut srt = vec![0xFF, 0xFE];
         srt.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        assert!(profluens_mp3::frame::Header::parse(&srt).is_some(), "the mark is a header");
+        assert!(
+            profluens_codec_parsers::mpeg_audio::Header::parse(&srt).is_some(),
+            "the mark is a header"
+        );
         assert!(probe(&srt[..PREFIX_LEN]).is_err());
         assert!(probe(&srt[..300]).is_err(), "a short one");
         assert!(probe(text.as_bytes()).is_err(), "UTF-8");

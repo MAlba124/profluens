@@ -13,8 +13,10 @@ name = "profluens_bare"
 [dependencies]
 profluens-core = { path = "../../../core", version = "0.1.0" }
 profluens-registry = { path = "../../../lib/registry", version = "0.1.0" }
-# The MPEG audio frame header, the Xing layout and the ID3 and APE lengths.
+# The Xing layout and the ID3 and APE lengths.
 profluens-mp3 = { path = "../../audio/mp3", version = "0.1.0" }
+# The MPEG audio frame header.
+profluens-codec-parsers = { path = "../../../lib/codec-parsers", version = "0.1.0" }
 # The delay field a decoder takes off the stamps.
 profluens-audio = { path = "../../../lib/audio", version = "0.1.0" }
 

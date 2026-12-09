@@ -26,6 +26,7 @@ profluens-subparse = { path = "../plugins/subparse" }
 profluens-tags = { path = "../plugins/tags", features = ["fixture"] }
 profluens-libflac = { path = "../plugins/audio/libflac", features = ["encoder"] }
 profluens-mp3 = { path = "../plugins/audio/mp3" }
+profluens-codec-parsers = { path = "../lib/codec-parsers" }
 profluens-video = { path = "../lib/video" }
 profluens-audio = { path = "../lib/audio" }
 profluens-sim = { path = "../lib/sim" }

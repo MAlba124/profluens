@@ -104,7 +104,7 @@ impl Header {
     }
 }
 
-pub(crate) enum Framed {
+pub enum Framed {
     Frame {
         offset: usize,
         header: Header,
@@ -119,7 +119,7 @@ pub(crate) enum Framed {
 
 /// Frame the first MPEG audio frame of `buf`. A candidate needs the next frame's sync at its end,
 /// except for a single whole frame at the end of the buffer.
-pub(crate) fn next_frame(buf: &[u8]) -> Framed {
+pub fn next_frame(buf: &[u8]) -> Framed {
     let mut i = 0usize;
     while i + 4 <= buf.len() {
         if buf[i] != 0xFF || buf[i + 1] & 0xE0 != 0xE0 {
@@ -149,7 +149,7 @@ pub(crate) fn next_frame(buf: &[u8]) -> Framed {
 
 #[cfg(test)]
 // Test fixtures allocate freely.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 
 use libfuzzer_sys::fuzz_target;
-use profluens_mp3::frame::Header;
+use profluens_codec_parsers::mpeg_audio::Header;
 use profluens_mp3::id3;
 use profluens_mp3::index::{HeadScan, WINDOW, index_of};
 use profluens_mp3::{TAG_FRAME_PROBE, TagFrame, XingToc, probe_props, tag_frame};

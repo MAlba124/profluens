@@ -959,7 +959,7 @@ impl Group {
             }
             return Ok(());
         };
-        if let Some(pivot_idx) = self.ids.iter().position(|id| scope.pivots.contains(id)) {
+        if let Some(pivot_idx) = self.ids.iter().position(|id| scope.pivots().contains(id)) {
             self.in_seek_gen = Some(prev_min);
             self.seek_gen = seek_gen;
             for idx in 0..=pivot_idx {
@@ -1002,7 +1002,7 @@ impl Group {
             }
             return Ok(());
         }
-        if self.ids.iter().any(|id| scope.flush.contains(id)) {
+        if self.ids.iter().any(|id| scope.flush().contains(id)) {
             for ctx in self.ctxs.iter_mut() {
                 ctx.set_seek_target(seek_gen, to_time, None);
                 ctx.set_still(false);
@@ -6765,7 +6765,7 @@ mod tests {
 
         let expanded = control.branch_scope_of(1).expect("stored branch scope");
         assert!(
-            expanded.flush.contains(&sink_id),
+            expanded.flush().contains(&sink_id),
             "B-4 regression: expand_branch_scope omitted downstream element {sink_id:?}"
         );
         assert_eq!(n(&piv_seen.flushes), 0, "pivot itself receives SkippedTo, not FlushStart");

@@ -1414,7 +1414,7 @@ impl Player {
             }
         };
 
-        if !item_bufs.branch_scope.pivots.is_empty() {
+        if !item_bufs.branch_scope.pivots().is_empty() {
             let outcome = self.with_local_seek_guard(item_id, || {
                 arm_buffers();
                 self.control.branch_flush_scope(pipeline_land, Arc::clone(&item_bufs.branch_scope))

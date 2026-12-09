@@ -273,11 +273,13 @@ struct Held {
 /// Prebuilt branch scope for [`Control::branch_flush_scope`], avoiding per-seek allocations.
 #[derive(Clone, Debug)]
 pub struct BranchScope {
-    pub pivots: Arc<[ElementId]>,
-    pub flush: Arc<[ElementId]>,
+    pivots: Arc<[ElementId]>,
+    flush: Arc<[ElementId]>,
 }
 
 impl BranchScope {
+    /// Builds the scope in an `Arc`. The control stores it per flush and the groups read it, so
+    /// a scope built once serves every flush without a copy.
     // Cold setup helper, once per item branch.
     #[allow(clippy::disallowed_methods)]
     pub fn new(
@@ -285,6 +287,17 @@ impl BranchScope {
         flush: impl Into<Arc<[ElementId]>>,
     ) -> Arc<Self> {
         Arc::new(Self { pivots: pivots.into(), flush: flush.into() })
+    }
+
+    /// Elements that keep their data. A pivot and the members before it in its group get
+    /// `Event::SkippedTo`, the members after it are flushed.
+    pub fn pivots(&self) -> &[ElementId] {
+        &self.pivots
+    }
+
+    /// Elements whose groups are flushed whole. A flush adds every element downstream of the scope.
+    pub fn flush(&self) -> &[ElementId] {
+        &self.flush
     }
 
     fn contains(&self, elem: ElementId) -> bool {

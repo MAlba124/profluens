@@ -101,10 +101,40 @@ pub fn demuxer_with(
     held: bool,
     exact_max: usize,
 ) -> Result<ElementId, BuildError> {
+    if let (kind, Index::Bare(head)) = (opened.kind, &opened.index.0)
+        && kind.is_elementary()
+    {
+        return Ok(pipeline.add(BareSrc::new(file, (**head).clone(), opened.len).for_decoder()));
+    }
+    let (demux, input) = add_container_demuxer(pipeline, opened, held, exact_max)?;
+    let hold_src = held && matches!(opened.kind, Kind::Mkv | Kind::Mp4);
+    link(pipeline, file, path, demux, input, hold_src)?;
+    Ok(demux)
+}
+
+/// Links a caller-provided byte source element (`bytes` offer on `src_pad`) into the matching
+/// container demuxer for `opened`.
+pub fn demuxer_from_source(
+    pipeline: &mut Pipeline,
+    src_id: ElementId,
+    src_pad: SrcPad,
+    opened: &Opened,
+    held: bool,
+    exact_max: usize,
+) -> Result<ElementId, BuildError> {
+    let (demux, input) = add_container_demuxer(pipeline, opened, held, exact_max)?;
+    pipeline.link(src_id.src(src_pad), demux.sink(input))?;
+    pipeline.set_element_pool_bytes(demux, POOL_SLOT, POOL_SLOTS, DEMUX_BYTES);
+    Ok(demux)
+}
+
+fn add_container_demuxer(
+    pipeline: &mut Pipeline,
+    opened: &Opened,
+    held: bool,
+    exact_max: usize,
+) -> Result<(ElementId, SinkPad), BuildError> {
     let (demux, input) = match (opened.kind, &opened.index.0) {
-        (kind, Index::Bare(head)) if kind.is_elementary() => {
-            return Ok(pipeline.add(BareSrc::new(file, (**head).clone(), opened.len).for_decoder()));
-        }
         (Kind::Mkv, index) => {
             let built = match index {
                 Index::Mkv(parsed) => MkvDemux::with_parsed(Arc::clone(parsed)),
@@ -174,9 +204,7 @@ pub fn demuxer_with(
         }
         (kind, _) => return Err(BuildError::Unsupported(kind)),
     };
-    let hold_src = held && matches!(opened.kind, Kind::Mkv | Kind::Mp4);
-    link(pipeline, file, path, demux, input, hold_src)?;
-    Ok(demux)
+    Ok((demux, input))
 }
 
 fn link(

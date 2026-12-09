@@ -627,6 +627,7 @@ pub struct Pipeline {
     change_hook: Option<Box<dyn FnMut(u32, bool) + Send>>,
     pending_change_hooks: Vec<(u32, bool)>,
     driver_hook: Option<DriverHook>,
+    driver_hook_cleared: bool,
 }
 
 impl Pipeline {
@@ -713,6 +714,7 @@ impl Pipeline {
             change_hook: None,
             pending_change_hooks: Vec::new(),
             driver_hook: None,
+            driver_hook_cleared: false,
         };
         p.control.set_view(p.view.reader());
         p
@@ -733,17 +735,32 @@ impl Pipeline {
         self.reactor_factory = Some(factory);
     }
 
-    /// Installs a hook called on the run thread whenever a committed topology change settles.
-    /// The boolean is true when the change succeeded and false when it was rolled back.
+    /// Installs a hook called with a committed change's number, true when it spliced and false
+    /// when it was rolled back. It runs inside [`settle`](Self::settle), which `commit_at`,
+    /// `changing` and `cancel` call, on the thread that calls them, so it can run nested in the
+    /// driver hook or an `edit` closure. A failure is reported at once, a success only after every
+    /// live group applied the splice, so a later failure can arrive before an earlier success.
     #[allow(clippy::disallowed_methods)]
     pub fn set_change_hook(&mut self, hook: impl FnMut(u32, bool) + Send + 'static) {
         self.change_hook = Some(Box::new(hook));
     }
 
-    /// Installs a hook invoked on the run thread whenever the driver wakes.
+    /// Installs a hook [`run`](Self::run) calls on its thread each time the driver wakes. `step`
+    /// does not call it. A panic in the hook drops it. `Control::edit` from inside it returns
+    /// `OnRunThread`.
     #[allow(clippy::disallowed_methods)]
     pub fn set_driver_hook(&mut self, hook: impl FnMut(&mut Pipeline) + Send + 'static) {
         self.driver_hook = Some(Box::new(hook));
+    }
+
+    /// Removes the change hook. Successes it still waited on are not reported.
+    pub fn clear_change_hook(&mut self) {
+        self.change_hook = None;
+    }
+
+    /// Removes the driver hook. A call from inside the hook removes it too.
+    pub fn clear_driver_hook(&mut self) {
+        (self.driver_hook, self.driver_hook_cleared) = (None, true);
     }
 
     fn need_reactor(&self, ids: &[ElementId]) -> Result<(), Error> {
@@ -2192,8 +2209,9 @@ impl Pipeline {
                 edit(Ok(self));
             }
             if let Some(mut hook) = self.driver_hook.take() {
+                self.driver_hook_cleared = false;
                 hook(self);
-                if self.driver_hook.is_none() {
+                if self.driver_hook.is_none() && !self.driver_hook_cleared {
                     self.driver_hook = Some(hook);
                 }
             }
@@ -3119,7 +3137,8 @@ impl Pipeline {
         self.live_run.is_some() && !self.control.is_stopped()
     }
 
-    /// Whether a committed change has not spliced yet, so a commit would be refused.
+    /// Whether a committed change has not spliced yet, so a commit would be refused. It settles
+    /// first, so it can run the change hook.
     pub fn changing(&mut self) -> bool {
         self.settle();
         self.live_run.as_ref().is_some_and(|run| run.flight.is_some())
@@ -3927,9 +3946,7 @@ mod change_hook_tests {
     use crate::topology::{Flight, Joining, Part};
     use std::sync::Mutex;
 
-    #[test]
-    fn change_hook_waits_for_applied_by_all_before_firing() {
-        let mut pipeline = Pipeline::new();
+    fn staged_change(pipeline: &mut Pipeline) -> (u32, Vec<Arc<Cursor>>) {
         let clock: Arc<dyn Clock> = Arc::new(MockClock::new());
         let stations = vec![Arc::new(Station::new()), Arc::new(Station::new())];
         let (cursors, _) =
@@ -3981,6 +3998,13 @@ mod change_hook_tests {
             gate: None,
             drains,
         });
+        (change_id, cursors)
+    }
+
+    #[test]
+    fn change_hook_waits_for_applied_by_all_before_firing() {
+        let mut pipeline = Pipeline::new();
+        let (change_id, cursors) = staged_change(&mut pipeline);
 
         let fired = Arc::new(Mutex::new(Vec::new()));
         let fired_clone = Arc::clone(&fired);
@@ -4015,5 +4039,24 @@ mod change_hook_tests {
         pipeline.control.log.advance(&cursors[1], head);
         pipeline.settle();
         assert_eq!(*fired.lock().unwrap(), vec![(change_id, true)]);
+    }
+
+    #[test]
+    fn a_cleared_change_hook_is_not_called() {
+        let mut pipeline = Pipeline::new();
+        let (_, cursors) = staged_change(&mut pipeline);
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        let fired_clone = Arc::clone(&fired);
+        pipeline.set_change_hook(move |change, ok| {
+            fired_clone.lock().unwrap().push((change, ok));
+        });
+        pipeline.clear_change_hook();
+        pipeline.settle();
+        let head = pipeline.control.log.head();
+        for cursor in &cursors {
+            pipeline.control.log.advance(cursor, head);
+        }
+        pipeline.settle();
+        assert!(fired.lock().unwrap().is_empty());
     }
 }

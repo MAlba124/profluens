@@ -114,3 +114,40 @@ fn a_wake_has_a_held_sink_look_again() {
     assert!(run.control().is_finished());
     run.finish().expect("finish");
 }
+
+#[test]
+fn a_driver_hook_that_clears_itself_stays_cleared() {
+    let (open, taken) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let mut p = Pipeline::new();
+    let src = p.add(Count(3));
+    let gate = p.add(Gate { open: Arc::clone(&open), taken: Arc::clone(&taken) });
+    p.link(src.src(OUT), gate.sink(IN)).expect("link");
+    let calls = Arc::new(AtomicU64::new(0));
+    let hook_calls = Arc::clone(&calls);
+    p.set_driver_hook(move |pipeline| {
+        hook_calls.fetch_add(1, Ordering::AcqRel);
+        pipeline.clear_driver_hook();
+    });
+    let control = p.control();
+    let opener_calls = Arc::clone(&calls);
+    let opener = std::thread::spawn(move || {
+        let nap = std::time::Duration::from_millis(1);
+        for _ in 0..5000 {
+            if opener_calls.load(Ordering::Acquire) > 0 {
+                break;
+            }
+            control.wake_driver();
+            std::thread::sleep(nap);
+        }
+        for _ in 0..20 {
+            control.wake_driver();
+            std::thread::sleep(nap);
+        }
+        open.store(true, Ordering::Release);
+        control.wake();
+    });
+    p.run().expect("run");
+    opener.join().expect("opener");
+    assert_eq!(calls.load(Ordering::Acquire), 1, "the hook ran again after clearing itself");
+    assert_eq!(taken.load(Ordering::Relaxed), 3);
+}

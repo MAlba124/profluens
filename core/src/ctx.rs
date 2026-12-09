@@ -659,7 +659,9 @@ impl Ctx {
         self.control.as_ref().is_some_and(|(control, cursor)| control.log.head() != cursor.get())
     }
 
-    /// The newest seek generation the app issued, which may run ahead of the group.
+    /// The newest generation a seek or a branch flush took, which may run ahead of the group.
+    /// Only the members a branch flush flushed see its generation as applied, so an element must
+    /// not treat `seek_gen() > applied_seek_gen()` as a pending flush.
     pub fn seek_gen(&self) -> u64 {
         self.control.as_ref().map_or(0, |(control, _)| control.seek_gen())
     }

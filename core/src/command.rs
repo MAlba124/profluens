@@ -611,6 +611,9 @@ impl Control {
 
     /// Flush only downstream branches starting after `pivots` (flushing groups containing `flush`
     /// and any elements reachable downstream of them) and rebase presentation to `to_time`.
+    /// A `flush` entry flushes its whole scheduling group, so a source in that group gets no seek
+    /// target and restarts at byte 0. Data in flight toward a flushed group from a producer outside
+    /// the scope is dropped and not replayed. The flush advances the seek generation.
     #[allow(clippy::disallowed_methods)]
     pub fn branch_flush(
         &self,
@@ -622,8 +625,9 @@ impl Control {
         self.branch_flush_scope(to_time, scope)
     }
 
-    /// Zero-allocation variant of [`Self::branch_flush`] using a prebuilt [`BranchScope`].
-    /// Expands the flush set automatically if live topology edges reach elements outside `scope`.
+    /// [`Self::branch_flush`] with a prebuilt [`BranchScope`], under the same contract. Expands the
+    /// flush set automatically if live topology edges reach elements outside `scope`. Past its
+    /// first calls it allocates only when `scope` misses an element below it.
     #[allow(clippy::disallowed_methods)]
     pub fn branch_flush_scope(
         &self,
@@ -1190,7 +1194,8 @@ impl Control {
         self.paused.load(Ordering::Acquire)
     }
 
-    /// The newest seek's generation, zero before any seek.
+    /// The newest generation a seek or a branch flush took, zero before either. See
+    /// [`Ctx::seek_gen`](crate::ctx::Ctx::seek_gen) for what a branch flush leaves unapplied.
     pub fn seek_gen(&self) -> u64 {
         self.seek_gen.load(Ordering::Acquire)
     }

@@ -22,7 +22,7 @@ pipeline = ["dep:profluens-elements"]
 [dependencies]
 profluens-core = { path = "../../core", version = "0.1.0" }
 # The SPS colour, size and depth a container leaves out.
-profluens-nal = { path = "../nal", version = "0.1.0" }
+profluens-codec-parsers = { path = "../codec-parsers", version = "0.1.0" }
 # The HDR SEI a codec head carries.
 profluens-video = { path = "../video", version = "0.1.0" }
 # The speaker bits of an audio head's layout.

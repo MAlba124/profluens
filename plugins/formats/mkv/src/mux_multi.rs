@@ -24,7 +24,7 @@ use crate::element::{BuiltVideo, Framing, MkvMux};
 use crate::error::{HeaderChange, MkvError, MuxError, SinkPads};
 use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
-use profluens_nal::config::ParamSets;
+use profluens_codec_parsers::config::ParamSets;
 
 /// The sink pad menu size, the most input tracks one `MkvMuxN` muxes.
 pub const MAX_TRACKS: usize = 8;

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use profluens_codec_parsers::rap::{NalSyntax, length_size, random_access};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -27,7 +28,6 @@ use profluens_mkv::index::PRE_ROLL_BYTES;
 use profluens_mkv::{
     Cues, MatroskaReader, MatroskaWriter, MkvDemux, Parsed, TrackConfig, parse_seek_head,
 };
-use profluens_nal::rap::{NalSyntax, length_size, random_access};
 use profluens_sim::prng::Prng;
 
 const S: u64 = 1_000_000_000;

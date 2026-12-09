@@ -6,12 +6,12 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use profluens_codec_parsers::rap::{self, NalSyntax};
 use profluens_core::ctx::Disposition;
 use profluens_core::memory::{Demand, IO_DEPTH_BYTES, Known, Memory};
 pub use profluens_core::pipeline::CAPTION_REACH as CAPTION_REACH_NS;
 use profluens_core::pipeline::{Caption, Index, IndexEntry};
 use profluens_core::time::Timestamp;
-use profluens_nal::rap::{self, NalSyntax};
 
 use crate::boxes::{self, BoxError, BoxHeader};
 use crate::codec::{self, Reframer, SampleEntry};
@@ -334,7 +334,7 @@ impl Track {
     pub fn pre_roll_ns(&self) -> u64 {
         // an SBR frame is 1024 samples of the core rate, the entry states the output rate
         let core = match self.entry.family {
-            "aac" => profluens_nal::asc::parse(&self.entry.config_record).map(|a| a.rate),
+            "aac" => profluens_codec_parsers::asc::parse(&self.entry.config_record).map(|a| a.rate),
             _ => None,
         };
         pre_roll_ns(self.entry.family, core.unwrap_or(self.entry.sample_rate), self.timescale)

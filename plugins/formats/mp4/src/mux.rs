@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 
+use profluens_codec_parsers::config::{ConfigError, NalCodec, ParamSets};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -24,7 +25,6 @@ use profluens_mkv::MkvMux;
 use profluens_mkv::config::{self, SampleError};
 use profluens_mkv::drain;
 use profluens_mkv::writer::MuxOut;
-use profluens_nal::config::{ConfigError, NalCodec, ParamSets};
 
 use crate::writer::{
     self, Edit, Entry, Handler, Run, Sample, Table, TrackHead, TrackMoov, VideoClock, WriteError,
@@ -542,7 +542,7 @@ impl Mp4Mux {
             Setup::AnnexB(sets) => {
                 sets.absorb(data).map_err(|cause| MuxError::Config { pad, cause })?;
                 let codec = sets.codec();
-                if !profluens_nal::config::scan(codec, data).vcl {
+                if !profluens_codec_parsers::config::scan(codec, data).vcl {
                     return Ok(());
                 }
                 let record = sets.record().map_err(|cause| MuxError::Config { pad, cause })?;
@@ -551,11 +551,14 @@ impl Mp4Mux {
                     NalCodec::H264 => Entry::Avc(record),
                     NalCodec::H265 => {
                         if w == 0 || h == 0 {
-                            let sps = profluens_nal::config::nal_ranges(data)
+                            let sps = profluens_codec_parsers::config::nal_ranges(data)
                                 .map(|(a, b)| &data[a..b])
-                                .find(|n| codec.kind(n[0]) == profluens_nal::config::NalKind::Sps);
+                                .find(|n| {
+                                    codec.kind(n[0])
+                                        == profluens_codec_parsers::config::NalKind::Sps
+                                });
                             if let Some(s) =
-                                sps.and_then(|s| profluens_nal::config::hevc_sps(s).ok())
+                                sps.and_then(|s| profluens_codec_parsers::config::hevc_sps(s).ok())
                             {
                                 (w, h) = (s.width, s.height);
                             }
@@ -578,7 +581,7 @@ impl Mp4Mux {
                 return Self::ready(lane, head, Framing::Verbatim, Hint::None, mode);
             }
             Setup::Av1 => {
-                let (record, seq) = profluens_nal::config::av1c(data)
+                let (record, seq) = profluens_codec_parsers::config::av1c(data)
                     .map_err(|cause| MuxError::Config { pad, cause })?;
                 let (w, h) = match (lane.width, lane.height) {
                     (0, _) | (_, 0) => (seq.width, seq.height),
@@ -1467,19 +1470,19 @@ fn adts_config(d: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let aot = (d[2] >> 6) + 1;
     let sfi = (d[2] >> 2) & 0x0F;
     let ch = ((d[2] & 1) << 2) | (d[3] >> 6);
-    let rate = *profluens_nal::asc::AAC_RATES.get(usize::from(sfi))?;
+    let rate = *profluens_codec_parsers::asc::AAC_RATES.get(usize::from(sfi))?;
     let asc = vec![(aot << 3) | (sfi >> 1), ((sfi & 1) << 7) | (ch << 3)];
     Some((asc, rate, u32::from(ch)))
 }
 
 /// The core rate and the channels, 0 for what the ASC does not state.
 fn asc_rate_channels(asc: &[u8]) -> (u32, u32) {
-    profluens_nal::asc::parse(asc).map_or((0, 0), |a| (a.rate, a.channels().unwrap_or(0)))
+    profluens_codec_parsers::asc::parse(asc).map_or((0, 0), |a| (a.rate, a.channels().unwrap_or(0)))
 }
 
 /// 1024 samples, or 960 where the GASpecificConfig says so.
 fn aac_hint(asc: &[u8], timescale: u32) -> Hint {
-    let Some(a) = profluens_nal::asc::parse(asc).filter(|a| a.rate != 0) else {
+    let Some(a) = profluens_codec_parsers::asc::parse(asc).filter(|a| a.rate != 0) else {
         return Hint::None;
     };
     let (core, frame) = (a.rate, if a.short_frame { 960u32 } else { 1024 });

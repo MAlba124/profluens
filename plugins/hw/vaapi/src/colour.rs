@@ -1,7 +1,7 @@
 //! The colour an H.264 or H.265 bitstream states: the VUI signal type (H.264 E.1.1, H.265 E.2.1)
 //! and the HDR SEI, mastering display (137) and content light level (144), H.265 D.2.28 and D.2.35.
 
-pub use profluens_nal::color::vui_signal;
+pub use profluens_codec_parsers::color::vui_signal;
 use profluens_video::color::{
     ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
 };

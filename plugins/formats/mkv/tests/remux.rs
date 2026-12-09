@@ -392,7 +392,7 @@ fn av1_without_a_sequence_header_fails_loudly() {
     assert_eq!(
         typed,
         Some(&MkvError::Mux(MuxError::Config(
-            profluens_nal::config::ConfigError::NoSequenceHeader
+            profluens_codec_parsers::config::ConfigError::NoSequenceHeader
         )))
     );
 }

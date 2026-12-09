@@ -10,6 +10,7 @@ use std::collections::BinaryHeap;
 use std::fmt;
 use std::sync::Arc;
 
+use profluens_codec_parsers::{h264parse, h265parse};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{Element, ElementDesc, PadDesc, PropDesc};
 use profluens_core::format::{Constraint, FieldDesc, OfferDesc, Value, ValueDesc};
@@ -17,7 +18,6 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::Memory;
 use profluens_core::time::Timestamp;
-use profluens_nal::{h264parse, h265parse};
 use profluens_video::FAMILY;
 use profluens_video::decoder::{self, Codec, Held, Out, PlaneRef, Scan, Sent, VideoDec};
 use profluens_video::gpuframe::{DmabufFormat, GpuFrameChannel};

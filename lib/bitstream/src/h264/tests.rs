@@ -1,7 +1,7 @@
 // Test fixtures.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_nal::h264parse::{
+use profluens_codec_parsers::h264parse::{
     self as hp, MmcoOp, Nal, RefListMod, SliceHeader, SliceType, Sps,
 };
 

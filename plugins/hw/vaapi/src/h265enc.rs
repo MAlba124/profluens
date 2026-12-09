@@ -34,7 +34,7 @@ use crate::h264parse;
 use crate::probe;
 use crate::stats::Stats;
 use crate::va::{self, Buffer as VaBuffer, Display, SurfaceFormat};
-use profluens_nal::level;
+use profluens_codec_parsers::level;
 use profluens_video::color::StreamColor;
 use profluens_video::rpu::Fit;
 

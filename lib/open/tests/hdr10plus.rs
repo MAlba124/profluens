@@ -22,7 +22,7 @@ fn sei(msg: &[u8]) -> Vec<u8> {
     rbsp.extend_from_slice(msg);
     rbsp.push(0x80);
     let mut nal = vec![0x06];
-    profluens_nal::bits::push_ebsp(&rbsp, &mut nal);
+    profluens_codec_parsers::bits::push_ebsp(&rbsp, &mut nal);
     nal
 }
 

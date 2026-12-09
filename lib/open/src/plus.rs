@@ -1,7 +1,7 @@
 //! Whether a video track's first key unit carries an HDR10+ (ST 2094-40) T.35 message, in an
 //! H.264 or H.265 SEI, an AV1 metadata OBU or a Matroska BlockAdditional.
 
-use profluens_nal::prefixed;
+use profluens_codec_parsers::prefixed;
 use profluens_video::color::{Primaries, TransferFn};
 use profluens_video::h26x::{Codec, Scan, scan_annexb, scan_nals};
 use profluens_video::side::{FrameMeta, SIDE_CAP, Writer};
@@ -106,7 +106,7 @@ pub(crate) mod tests {
             true => vec![39 << 1, 0x01],
             false => vec![0x06],
         };
-        profluens_nal::bits::push_ebsp(&rbsp, &mut nal);
+        profluens_codec_parsers::bits::push_ebsp(&rbsp, &mut nal);
         nal
     }
 

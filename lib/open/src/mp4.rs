@@ -118,7 +118,7 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
         out.depth = match kind {
             TrackKind::Video => match family {
                 "h265/annexb" | "av1" => {
-                    profluens_nal::config::config_depth(family, &e.config_record)
+                    profluens_codec_parsers::config::config_depth(family, &e.config_record)
                 }
                 _ => 0,
             },

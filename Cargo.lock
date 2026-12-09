@@ -527,9 +527,9 @@ name = "profluens-avi"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-elements",
- "profluens-nal",
  "profluens-reactor",
  "profluens-registry",
  "profluens-sim",
@@ -550,7 +550,15 @@ dependencies = [
 name = "profluens-bitstream"
 version = "0.1.0"
 dependencies = [
- "profluens-nal",
+ "profluens-codec-parsers",
+]
+
+[[package]]
+name = "profluens-codec-parsers"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "profluens-video",
 ]
 
 [[package]]
@@ -576,10 +584,10 @@ dependencies = [
 name = "profluens-flv"
 version = "0.1.0"
 dependencies = [
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-libav",
  "profluens-mkv",
- "profluens-nal",
  "profluens-registry",
  "profluens-sim",
 ]
@@ -594,13 +602,13 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-elements",
  "profluens-libav-sys",
  "profluens-memory",
  "profluens-mp3",
  "profluens-mp4",
- "profluens-nal",
  "profluens-ogg",
  "profluens-registry",
  "profluens-video",
@@ -663,11 +671,11 @@ name = "profluens-mkv"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-elements",
  "profluens-libav",
  "profluens-libflac",
- "profluens-nal",
  "profluens-reactor",
  "profluens-registry",
  "profluens-sim",
@@ -687,12 +695,12 @@ name = "profluens-mp4"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-elements",
  "profluens-libav",
  "profluens-mkv",
  "profluens-mp3",
- "profluens-nal",
  "profluens-reactor",
  "profluens-registry",
  "profluens-sim",
@@ -703,14 +711,6 @@ dependencies = [
 [[package]]
 name = "profluens-mpegts"
 version = "0.1.0"
-
-[[package]]
-name = "profluens-nal"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "profluens-video",
-]
 
 [[package]]
 name = "profluens-ogg"
@@ -730,6 +730,7 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bare",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-elements",
  "profluens-flv",
@@ -739,7 +740,6 @@ dependencies = [
  "profluens-mp3",
  "profluens-mp4",
  "profluens-mpegts",
- "profluens-nal",
  "profluens-ogg",
  "profluens-ps",
  "profluens-reactor",
@@ -780,6 +780,7 @@ dependencies = [
  "profluens-av1",
  "profluens-avi",
  "profluens-bare",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-elements",
  "profluens-flv",
@@ -787,7 +788,6 @@ dependencies = [
  "profluens-libflac",
  "profluens-mkv",
  "profluens-mp4",
- "profluens-nal",
  "profluens-ogg",
  "profluens-open",
  "profluens-opus",
@@ -921,13 +921,13 @@ dependencies = [
  "libc",
  "profluens-av1",
  "profluens-bitstream",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-elements",
  "profluens-libav",
  "profluens-libdav1d-sys",
  "profluens-memory",
  "profluens-mkv",
- "profluens-nal",
  "profluens-open",
  "profluens-reactor",
  "profluens-registry",

@@ -439,7 +439,8 @@ fn random_units_walk_as_the_old_functions_did() {
 
 /// Throughput of the per unit walk over 10 s of a synthetic 80 Mbit H.264 stream, the old
 /// scalar `strip_param_sets` path against `scan_unit`. Run with
-/// `cargo test --release -p profluens-nal --lib walk_throughput -- --ignored --nocapture`.
+/// `cargo test --release -p profluens-codec-parsers --lib walk_throughput -- --ignored
+/// --nocapture`.
 #[test]
 #[ignore]
 fn walk_throughput() {

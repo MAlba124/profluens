@@ -5,7 +5,7 @@ use std::fmt;
 
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
-use profluens_nal::record::RecordError;
+use profluens_codec_parsers::record::RecordError;
 
 use crate::reader::Track;
 use crate::restate::Head;
@@ -154,7 +154,7 @@ pub fn track_offers(track: &Track) -> &'static [OfferDesc] {
     static H265: [OfferDesc; 5] = nal("h265/annexb", "h265/hvcc");
     // A record of no parameter sets leaves no head to lead stored units, as the element finds.
     let stores = |hevc| {
-        profluens_nal::record::nal_head_from_config(&track.codec_private, hevc)
+        profluens_codec_parsers::record::nal_head_from_config(&track.codec_private, hevc)
             .is_ok_and(|(head, _)| !head.is_empty())
     };
     match track_family(track) {
@@ -636,7 +636,7 @@ fn annex_b_units(block: &[u8], hevc: bool) -> Option<bool> {
         return None;
     }
     let (mut any, mut sps) = (false, false);
-    for (begin, end) in profluens_nal::config::nal_ranges(block) {
+    for (begin, end) in profluens_codec_parsers::config::nal_ranges(block) {
         sps |= unit_header(&block[begin..end], hevc)?;
         any = true;
     }

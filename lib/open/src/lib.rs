@@ -785,7 +785,7 @@ mod tests {
         rbsp.push(0x80);
         let mut head = PQ_SETS.to_vec();
         head.extend_from_slice(&[0, 0, 0, 1, 0x4E, 0x01]);
-        profluens_nal::bits::push_ebsp(&rbsp, &mut head);
+        profluens_codec_parsers::bits::push_ebsp(&rbsp, &mut head);
         // the luminance's zeros take emulation prevention bytes
         assert!(head.len() > PQ_SETS.len() + 6 + rbsp.len());
         let mut d = Desc::default();
@@ -808,7 +808,7 @@ mod tests {
     /// An H.264 High 4:2:2 SPS states its chroma, an AV1 config record its subsampling.
     #[test]
     fn the_chroma_is_what_the_sps_or_the_av1_record_states() {
-        let mut w = profluens_nal::bits::BitWriter::new();
+        let mut w = profluens_codec_parsers::bits::BitWriter::new();
         w.u(122, 8);
         w.u(0, 8);
         w.u(40, 8);
@@ -830,7 +830,7 @@ mod tests {
         }
         w.rbsp_trailing_bits();
         let mut head = vec![0, 0, 0, 1, 0x67];
-        profluens_nal::bits::push_ebsp(w.as_bytes(), &mut head);
+        profluens_codec_parsers::bits::push_ebsp(w.as_bytes(), &mut head);
         let mut d = Desc::default();
         let mut t = TrackDesc::new(1, TrackKind::Video, "h264/annexb");
         t.head = d.put(&head);
@@ -861,7 +861,7 @@ mod tests {
     /// An H.264 High 10 SPS states 10 bits over the 8 a Matroska avcC is read as.
     #[test]
     fn the_depth_is_what_the_sps_states_over_the_containers() {
-        let mut w = profluens_nal::bits::BitWriter::new();
+        let mut w = profluens_codec_parsers::bits::BitWriter::new();
         w.u(110, 8);
         w.u(0, 8);
         w.u(30, 8);
@@ -883,7 +883,7 @@ mod tests {
         }
         w.rbsp_trailing_bits();
         let mut head = vec![0, 0, 0, 1, 0x67];
-        profluens_nal::bits::push_ebsp(w.as_bytes(), &mut head);
+        profluens_codec_parsers::bits::push_ebsp(w.as_bytes(), &mut head);
         let mut d = Desc::default();
         let mut t = TrackDesc::new(1, TrackKind::Video, "h264/annexb");
         t.head = d.put(&head);

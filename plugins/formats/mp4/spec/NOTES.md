@@ -55,7 +55,7 @@ standard revisions.
   structured video in the ISO base media file format*. The `AVCDecoderConfigurationRecord`
   (§5.3.3.1) and `HEVCDecoderConfigurationRecord` (§8.3.3.1) carried in the `avcC` / `hvcC`
   child of an `avc1` / `hvc1` sample entry. **This crate does not re-parse these records**:
-  the identical record rides an MKV `CodecPrivate`, so `src/codec.rs` reuses `profluens-nal`'s
+  the identical record rides an MKV `CodecPrivate`, so `src/codec.rs` reuses `profluens-codec-parsers`'s
   already-tested `nal_head_from_config` (see "Reframer reuse" below). Edition: 2022.
 
 - **RFC 6381** — *The 'Codecs' and 'Profiles' Parameters for "Bucket" Media Types*. The
@@ -69,8 +69,8 @@ standard revisions.
 parameter sets in an `avcC`/`hvcC` configuration record — byte-for-byte the same record
 Matroska carries in `CodecPrivate`, and the same length-prefixed → Annex B reframing MKV
 Blocks need. Rather than copy the tested `parse_avcc`/`parse_hvcc` +
-`length_prefixed_to_annex_b`, profluens-mp4 depends on profluens-nal and profluens-mkv and reuses
-`profluens_nal::record::nal_head_from_config` + `profluens_mkv::Reframer`. One implementation, tested once. This
+`length_prefixed_to_annex_b`, profluens-mp4 depends on profluens-codec-parsers and profluens-mkv and reuses
+`profluens_codec_parsers::record::nal_head_from_config` + `profluens_mkv::Reframer`. One implementation, tested once. This
 is **not** a container dependency: the MP4 box grammar, sample-table resolution, and
 streaming slicer are all hand-written in this crate; only the codec-record parser (a
 14496-15 concern, not a 14496-12 one) is shared.

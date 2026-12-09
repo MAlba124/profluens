@@ -19,7 +19,7 @@ use profluens_core::pull::Ask;
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
 
-use profluens_nal::rap::{NalSyntax, length_size, random_access};
+use profluens_codec_parsers::rap::{NalSyntax, length_size, random_access};
 
 use crate::codec::{self, NalFraming, Reframer, Unstated};
 use crate::config::{self, SampleError};
@@ -35,7 +35,7 @@ use crate::pull::{Need, PROBE, Plan, Planned, Room, Span, State, Step, Walk, Win
 use crate::reader::{Frame, MatroskaReader, PTS_NONE, Track, cues_typical, seek_head_pos};
 use crate::restate::{Guard, Restated, Stated};
 use crate::writer::{MatroskaWriter, MuxOut, TrackConfig};
-use profluens_nal::config::{ConfigError, NalCodec, ParamSets};
+use profluens_codec_parsers::config::{ConfigError, NalCodec, ParamSets};
 
 const TRACK: u64 = 1;
 
@@ -198,7 +198,7 @@ impl BuiltVideo {
             Framing::AnnexB(codec) => {
                 let sets = sets.get_or_insert_with(|| ParamSets::new(codec));
                 sets.absorb(data).map_err(MuxError::Config)?;
-                if !profluens_nal::config::scan(codec, data).vcl {
+                if !profluens_codec_parsers::config::scan(codec, data).vcl {
                     return Ok(None);
                 }
                 let id =
@@ -211,7 +211,8 @@ impl BuiltVideo {
                 (id, record, sets.size())
             }
             Framing::Av1 => {
-                let (record, seq) = profluens_nal::config::av1c(data).map_err(MuxError::Config)?;
+                let (record, seq) =
+                    profluens_codec_parsers::config::av1c(data).map_err(MuxError::Config)?;
                 ("V_AV1", record, Some((seq.width, seq.height)))
             }
             Framing::Verbatim => return Ok(None),
@@ -1794,7 +1795,10 @@ impl MkvDemux {
             }
             "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" => {
                 let is_hevc = track.codec_id == "V_MPEGH/ISO/HEVC";
-                match profluens_nal::record::nal_head_from_config(&track.codec_private, is_hevc) {
+                match profluens_codec_parsers::record::nal_head_from_config(
+                    &track.codec_private,
+                    is_hevc,
+                ) {
                     Ok((head, length_size)) => (head, Reframer::Nal { length_size }),
                     // Annex B sets as the record, the muxer took the whole track in Annex B
                     Err(_) if codec::opens_annex_b(&track.codec_private) => {

@@ -285,7 +285,7 @@ fn vaapi_supports_profile(
                 return false;
             }
             if let Some(sps_nal) = find_annexb_nal(profile.codec_head, |nal| (nal[0] & 0x1f) == 7)
-                && let Some(sps) = profluens_nal::h264parse::parse_sps(sps_nal)
+                && let Some(sps) = profluens_codec_parsers::h264parse::parse_sps(sps_nal)
             {
                 if sps.chroma_format_idc != 1
                     || sps.bit_depth_luma_minus8 > 0
@@ -310,7 +310,7 @@ fn vaapi_supports_profile(
             let mut bit_depth = if profile.depth == 0 { 8 } else { profile.depth };
             if let Some(sps_nal) =
                 find_annexb_nal(profile.codec_head, |nal| ((nal[0] >> 1) & 0x3f) == 33)
-                && let Some(sps) = profluens_nal::h265parse::parse_sps(sps_nal)
+                && let Some(sps) = profluens_codec_parsers::h265parse::parse_sps(sps_nal)
             {
                 if sps.chroma_format_idc != 1 {
                     return false;

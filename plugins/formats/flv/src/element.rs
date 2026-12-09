@@ -141,22 +141,24 @@ impl Track {
         self.record.extend_from_slice(record);
         match self.codec {
             Codec::Video(v) if v.nal() => {
-                (self.head, self.nal) =
-                    match profluens_nal::record::nal_head_from_config(record, v == Video::Hevc) {
-                        Ok((head, length)) => (head, Some(Reframer::Nal { length_size: length })),
-                        // In band parameter sets may still come, so frames go on as 4 octet
-                        // lengths.
-                        Err(_) => {
-                            log!(
-                                ctx,
-                                Level::Warn,
-                                "record_bad",
-                                family = self.family,
-                                bytes = record.len()
-                            );
-                            (Vec::new(), Some(NAL4))
-                        }
-                    };
+                (self.head, self.nal) = match profluens_codec_parsers::record::nal_head_from_config(
+                    record,
+                    v == Video::Hevc,
+                ) {
+                    Ok((head, length)) => (head, Some(Reframer::Nal { length_size: length })),
+                    // In band parameter sets may still come, so frames go on as 4 octet
+                    // lengths.
+                    Err(_) => {
+                        log!(
+                            ctx,
+                            Level::Warn,
+                            "record_bad",
+                            family = self.family,
+                            bytes = record.len()
+                        );
+                        (Vec::new(), Some(NAL4))
+                    }
+                };
             }
             Codec::Audio(Audio::Aac) => {
                 self.head.clear();

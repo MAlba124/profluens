@@ -7,7 +7,7 @@ use crate::ebml::ReadError;
 use crate::encoding::Refusal;
 use crate::inflate::InflateError;
 use crate::writer::WriteError;
-use profluens_nal::config::ConfigError;
+use profluens_codec_parsers::config::ConfigError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MkvError {

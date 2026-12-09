@@ -15,7 +15,7 @@ name = "profluens_vaapi"
 profluens-core = { path = "../../../core" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
-profluens-nal = { path = "../../../lib/nal" }
+profluens-codec-parsers = { path = "../../../lib/codec-parsers" }
 profluens-bitstream = { path = "../../../lib/bitstream" }
 # udmabuf slots a software decoder hands over, imported as surfaces.
 profluens-memory = { path = "../../../lib/memory" }

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use profluens_codec_parsers::config::{NalCodec, ParamSets};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::clock::{Clock, MockClock};
@@ -22,7 +23,6 @@ use profluens_mkv::mux_multi::HELD_BUFS;
 use profluens_mkv::{MatroskaReader, MkvMux, MkvMuxN};
 use profluens_mp4::Mp4Reader;
 use profluens_mp4::mux::{Mode, Mp4Mux, short_free};
-use profluens_nal::config::{NalCodec, ParamSets};
 
 static FIELDS: [FieldDesc; 5] = [
     FieldDesc { field: "width", allowed: ConstraintDesc::Any, preferred: None },
@@ -266,7 +266,7 @@ fn hex(s: &str) -> Vec<u8> {
 
 fn sets() -> Vec<u8> {
     let rec = hex("0142c00affe100176742c00ad9020db0110000030001000003001e0f12264801000568cb83cb20");
-    profluens_nal::record::nal_head_from_config(&rec, false).unwrap().0
+    profluens_codec_parsers::record::nal_head_from_config(&rec, false).unwrap().0
 }
 
 fn picture(k: usize, key: bool) -> Vec<u8> {

@@ -1,8 +1,8 @@
 // Test fixtures.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_nal::fixed::FixedList;
-use profluens_nal::h265parse::{self as hp, Nal, SliceHeader, SliceType};
+use profluens_codec_parsers::fixed::FixedList;
+use profluens_codec_parsers::h265parse::{self as hp, Nal, SliceHeader, SliceType};
 
 use super::*;
 use crate::Event::{Output, Release};

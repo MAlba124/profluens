@@ -4,9 +4,9 @@
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use profluens_codec_parsers::record::nal_head_from_config;
 use profluens_mkv::MatroskaReader;
 use profluens_mkv::codec::{Reframer, family_for};
-use profluens_nal::record::nal_head_from_config;
 use std::io::{Read, Write};
 
 fn main() {

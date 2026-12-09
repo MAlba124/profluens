@@ -22,5 +22,5 @@ profluens-libflac plugins/audio/libflac
 profluens-opus plugins/audio/opus
 profluens-subparse plugins/subparse
 profluens-registry lib/registry
-profluens-nal lib/nal
+profluens-codec-parsers lib/codec-parsers
 xtask xtask

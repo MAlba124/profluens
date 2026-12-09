@@ -23,7 +23,7 @@ profluens-audio = { path = "../audio" }
 profluens-elements = { path = "../elements" }
 profluens-video = { path = "../video" }
 profluens-open = { path = "../open", features = ["pipeline"] }
-profluens-nal = { path = "../nal" }
+profluens-codec-parsers = { path = "../codec-parsers" }
 profluens-reactor = { path = "../reactor" }
 profluens-libav = { path = "../../plugins/libav" }
 profluens-opus = { path = "../../plugins/audio/opus" }

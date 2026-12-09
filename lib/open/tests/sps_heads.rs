@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use profluens_nal::bits::{BitWriter, push_ebsp};
+use profluens_codec_parsers::bits::{BitWriter, push_ebsp};
 use profluens_open::TrackKind;
 
 /// Main profile 1280x720, frames only, no crop, no VUI.
@@ -38,7 +38,7 @@ fn idr(len: usize) -> Vec<u8> {
 
 #[test]
 fn a_head_whose_first_sps_is_cut_states_the_next_whole_one() {
-    assert!(profluens_nal::h264parse::parse_sps(&SPS).is_none(), "the first SPS is cut");
+    assert!(profluens_codec_parsers::h264parse::parse_sps(&SPS).is_none(), "the first SPS is cut");
     let (mut out, mut table_cc, mut video_cc) = (Vec::new(), [0u8; 2], 0u8);
     tables(0x1000, &[(0x1B, 0x100)], &mut out, &mut table_cc);
     for frame in 0..3u64 {

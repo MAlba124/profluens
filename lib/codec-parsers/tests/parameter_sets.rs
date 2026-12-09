@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::expect_used)]
 
-use profluens_nal::bits::{BitWriter, push_ebsp};
-use profluens_nal::{h264parse, h265parse};
+use profluens_codec_parsers::bits::{BitWriter, push_ebsp};
+use profluens_codec_parsers::{h264parse, h265parse};
 
 fn nal_of(header: &[u8], w: &BitWriter) -> Vec<u8> {
     let mut nal = header.to_vec();

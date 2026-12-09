@@ -1,5 +1,5 @@
-use profluens_nal::bits::{BitReader, de_emulate};
-use profluens_nal::h264parse::{
+use profluens_codec_parsers::bits::{BitReader, de_emulate};
+use profluens_codec_parsers::h264parse::{
     self as hp, MmcoOp, Nal, PocState, RefListMod, SliceHeader, SliceType, Sps,
 };
 

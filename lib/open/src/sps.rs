@@ -1,6 +1,6 @@
-use profluens_nal::bits::de_emulate;
-use profluens_nal::config::{NalCodec, nal_ranges};
-use profluens_nal::{h264parse, h265parse};
+use profluens_codec_parsers::bits::de_emulate;
+use profluens_codec_parsers::config::{NalCodec, nal_ranges};
+use profluens_codec_parsers::{h264parse, h265parse};
 use profluens_video::color::{ContentLight, HdrStatic, Mastering};
 use profluens_video::h26x::{SEI_CONTENT_LIGHT, SEI_MASTERING_DISPLAY, sei_messages};
 

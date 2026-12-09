@@ -2,7 +2,9 @@
 //! entries want, and the RFC 6381 `codecs` names a playlist lists them by. H.264 and H.265 from
 //! Annex B, VP9 from a keyframe's uncompressed header, AV1 from an `av1C` or a sequence header.
 
-use profluens_nal::config::{self, ConfigError, NalCodec, NalKind, ParamSets, nal_ranges};
+use profluens_codec_parsers::config::{
+    self, ConfigError, NalCodec, NalKind, ParamSets, nal_ranges,
+};
 
 use crate::writer::Entry;
 

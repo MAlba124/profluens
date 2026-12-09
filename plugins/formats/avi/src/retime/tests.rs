@@ -1,5 +1,5 @@
 use super::*;
-use profluens_nal::bits::BitWriter;
+use profluens_codec_parsers::bits::BitWriter;
 
 const STEP: u64 = 40;
 

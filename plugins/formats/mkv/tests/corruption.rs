@@ -4,6 +4,7 @@
 // Test code builds its inputs on the heap.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_codec_parsers::record::nal_head_from_config;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::event::{Event, TagSink};
 use profluens_core::format::ValueDesc;
@@ -17,7 +18,6 @@ use profluens_mkv::{
     MatroskaReader, MatroskaWriter, MkvDemux, MkvMux, MkvMuxN, Reframer, TrackConfig, parse_cues,
     parse_seek_head,
 };
-use profluens_nal::record::nal_head_from_config;
 use profluens_sim::corrupt::harness::{
     Fed, collect, feed_bytes, input_buffer, pool_allowance, pool_config, settle,
 };

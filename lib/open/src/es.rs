@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use profluens_bare::sync::{self, SyncKind};
-use profluens_nal::config::{NalCodec, nal_ranges};
+use profluens_codec_parsers::config::{NalCodec, nal_ranges};
 
 use crate::TrackDesc;
 

@@ -127,8 +127,8 @@ name = "profluens-avi"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
- "profluens-nal",
  "profluens-registry",
 ]
 
@@ -146,7 +146,15 @@ dependencies = [
 name = "profluens-bitstream"
 version = "0.1.0"
 dependencies = [
- "profluens-nal",
+ "profluens-codec-parsers",
+]
+
+[[package]]
+name = "profluens-codec-parsers"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "profluens-video",
 ]
 
 [[package]]
@@ -160,9 +168,9 @@ dependencies = [
 name = "profluens-flv"
 version = "0.1.0"
 dependencies = [
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-mkv",
- "profluens-nal",
  "profluens-registry",
 ]
 
@@ -199,10 +207,10 @@ name = "profluens-libav"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-libav-sys",
  "profluens-mp3",
- "profluens-nal",
  "profluens-registry",
  "profluens-video",
 ]
@@ -252,8 +260,8 @@ name = "profluens-mkv"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
- "profluens-nal",
  "profluens-registry",
  "profluens-video",
 ]
@@ -270,10 +278,10 @@ name = "profluens-mp4"
 version = "0.1.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-mkv",
  "profluens-mp3",
- "profluens-nal",
  "profluens-registry",
  "profluens-video",
  "stein-arena",
@@ -282,14 +290,6 @@ dependencies = [
 [[package]]
 name = "profluens-mpegts"
 version = "0.1.0"
-
-[[package]]
-name = "profluens-nal"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "profluens-video",
-]
 
 [[package]]
 name = "profluens-ogg"
@@ -306,13 +306,13 @@ dependencies = [
  "profluens-audio",
  "profluens-avi",
  "profluens-bare",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-flv",
  "profluens-mkv",
  "profluens-mp3",
  "profluens-mp4",
  "profluens-mpegts",
- "profluens-nal",
  "profluens-ogg",
  "profluens-ps",
  "profluens-tsdemux",
@@ -409,9 +409,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-bitstream",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-memory",
- "profluens-nal",
  "profluens-registry",
  "profluens-video",
 ]

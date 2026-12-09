@@ -133,7 +133,7 @@ fn track(t: &Track, d: &mut Desc) {
     let mut out = TrackDesc::new(id, kind, family);
     match family {
         "h264/annexb" | "h265/annexb" => {
-            match profluens_nal::record::nal_head_from_config(
+            match profluens_codec_parsers::record::nal_head_from_config(
                 &t.codec_private,
                 family == "h265/annexb",
             ) {
@@ -153,12 +153,12 @@ fn track(t: &Track, d: &mut Desc) {
     out.rate = if output > 0.0 { output } else { t.sampling_frequency } as u32;
     if family == "aac"
         && output <= 0.0
-        && let Some(asc) = profluens_nal::asc::parse(&t.codec_private).filter(|a| a.sbr)
+        && let Some(asc) = profluens_codec_parsers::asc::parse(&t.codec_private).filter(|a| a.sbr)
     {
         out.rate = asc.out_rate;
     }
     out.depth = match kind {
-        TrackKind::Video => profluens_nal::config::config_depth(family, &t.codec_private),
+        TrackKind::Video => profluens_codec_parsers::config::config_depth(family, &t.codec_private),
         _ => t.bit_depth.min(255) as u8,
     };
     (out.width, out.height) = (t.pixel_width, t.pixel_height);

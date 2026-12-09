@@ -711,7 +711,7 @@ fn h264_mastering_luminance_with_a_zero_minimum_survives() {
     sei.extend_from_slice(&[0, 0, 0, 1]);
     // Every picture states it, one without would announce again without it.
     for unit in &mut units {
-        let nals = profluens_nal::h264parse::split_nals(unit);
+        let nals = profluens_codec_parsers::h264parse::split_nals(unit);
         let slice = nals.iter().find(|n| matches!(n.unit_type, 1 | 5)).expect("a slice");
         let at = slice.start as usize;
         unit.splice(at..at, sei.iter().copied());

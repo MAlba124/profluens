@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use profluens_codec_parsers::config::{self, NalCodec, NalPrefix};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::command::{CommandError, Control};
@@ -29,7 +30,6 @@ use profluens_core::id::{ElementId, SinkPad};
 use profluens_core::level::Limit;
 use profluens_core::pipeline::{SeekMode, SeekPlan};
 use profluens_core::time::Timestamp;
-use profluens_nal::config::{self, NalCodec, NalPrefix};
 use profluens_open::pipeline::{demuxer, route};
 use profluens_open::{Caps, OpenAt, OpenError, Opened, TrackKind, Want};
 
@@ -238,10 +238,11 @@ impl BenchSink {
         if buf.flags.contains(BufferFlags::HEADER) {
             if let SinkMode::ReframeStored(codec) = self.mode {
                 let syntax = match codec {
-                    NalCodec::H264 => profluens_nal::rap::NalSyntax::Avc,
-                    NalCodec::H265 => profluens_nal::rap::NalSyntax::Hevc,
+                    NalCodec::H264 => profluens_codec_parsers::rap::NalSyntax::Avc,
+                    NalCodec::H265 => profluens_codec_parsers::rap::NalSyntax::Hevc,
                 };
-                let parsed_len = profluens_nal::rap::length_size(syntax, buf.memory.data());
+                let parsed_len =
+                    profluens_codec_parsers::rap::length_size(syntax, buf.memory.data());
                 if matches!(parsed_len, 1 | 2 | 4) {
                     self.nal_len_size = parsed_len;
                 }
@@ -269,7 +270,7 @@ impl BenchSink {
             SinkMode::ReframeStored(codec) => {
                 let data = buf.memory.data();
                 let mut kept_len = 0usize;
-                profluens_nal::prefixed::for_each(data, self.nal_len_size, |from, to| {
+                profluens_codec_parsers::prefixed::for_each(data, self.nal_len_size, |from, to| {
                     let nal = &data[from..to];
                     if !nal.is_empty() && !is_param_set(codec, nal[0]) {
                         kept_len += 4 + nal.len();

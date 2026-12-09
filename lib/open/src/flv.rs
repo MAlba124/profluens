@@ -104,7 +104,7 @@ pub(crate) fn describe(head: &[u8], d: &mut Desc) -> Result<u64, OpenError> {
                     // a broken record leaves the parameter sets in band, the units 4 octet long
                     t.nal_length = 4;
                     if let Ok((h, n)) =
-                        profluens_nal::record::nal_head_from_config(rec, v == Video::Hevc)
+                        profluens_codec_parsers::record::nal_head_from_config(rec, v == Video::Hevc)
                     {
                         (t.head, t.nal_length) = (d.put(&h), n as u8);
                     }

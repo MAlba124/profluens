@@ -5,12 +5,12 @@
 
 use std::path::Path;
 
+use profluens_codec_parsers::record::nal_head_from_config;
 use profluens_core::event::Event;
 use profluens_core::format::Value;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 use profluens_mkv::{MatroskaReader, Reframer};
-use profluens_nal::record::nal_head_from_config;
 
 use profluens_vaapi::VaapiH264Dec;
 

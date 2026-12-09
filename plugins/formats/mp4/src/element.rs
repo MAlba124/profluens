@@ -702,8 +702,11 @@ impl Mp4Demux {
         }
         let is_hevc = crate::codec::is_hevc_entry(&track.entry.kind);
         matches!(track.reframer(), Reframer::Nal { .. })
-            && profluens_nal::record::nal_head_from_config(&track.entry.config_record, is_hevc)
-                .is_ok()
+            && profluens_codec_parsers::record::nal_head_from_config(
+                &track.entry.config_record,
+                is_hevc,
+            )
+            .is_ok()
     }
 
     fn rewire(

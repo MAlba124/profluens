@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
-use profluens_nal::annexb;
-use profluens_nal::config::{self, NalCodec, ParamSets};
-use profluens_nal::h264parse;
-use profluens_nal::prefixed;
-use profluens_nal::rap::{self, NalSyntax};
-use profluens_nal::record::nal_head_from_config;
+use profluens_codec_parsers::annexb;
+use profluens_codec_parsers::config::{self, NalCodec, ParamSets};
+use profluens_codec_parsers::h264parse;
+use profluens_codec_parsers::prefixed;
+use profluens_codec_parsers::rap::{self, NalSyntax};
+use profluens_codec_parsers::record::nal_head_from_config;
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()

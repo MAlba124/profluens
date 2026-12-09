@@ -1,10 +1,10 @@
 //! Annex B access units and AV1 temporal units as the samples a muxer stores. The parameter
-//! set and NAL code is `profluens_nal::config`.
+//! set and NAL code is `profluens_codec_parsers::config`.
 
 use std::fmt;
 
+use profluens_codec_parsers::config as nal;
 use profluens_core::memory::Memory;
-use profluens_nal::config as nal;
 
 /// Why an Annex B access unit gave no sample. Outside semver, for profluens-mp4.
 #[doc(hidden)]
@@ -89,7 +89,8 @@ mod tests {
             mem
         };
         let (head, _) =
-            profluens_nal::record::nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
+            profluens_codec_parsers::record::nal_head_from_config(&hex(AVCC_BASELINE), false)
+                .unwrap();
         let refuse = |_: usize| None;
         let lone_sets = annexb_sample(nal::NalCodec::H264, memory_of(&head), refuse);
         assert_eq!(lone_sets.err(), Some(SampleError::NoPicture));
@@ -108,7 +109,8 @@ mod tests {
     #[test]
     fn a_sample_rewritten_in_place_reframes_to_its_unit() {
         let (head, _) =
-            profluens_nal::record::nal_head_from_config(&hex(AVCC_BASELINE), false).unwrap();
+            profluens_codec_parsers::record::nal_head_from_config(&hex(AVCC_BASELINE), false)
+                .unwrap();
         let mut tight = head.clone();
         tight.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x21]);
         let mut in_place = tight.clone();

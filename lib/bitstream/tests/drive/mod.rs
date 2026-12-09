@@ -7,9 +7,9 @@ use profluens_bitstream::h264::{self, MAX_LIST as LIST4, NO_REF as NO_REF4};
 use profluens_bitstream::h265::{self, MAX_LIST as LIST5, NO_REF as NO_REF5, Seq};
 use profluens_bitstream::vp9::{self, parse::FrameType as Vp9Type};
 use profluens_bitstream::{DpbError, Event, Events, Fate, Slot};
-use profluens_nal::fixed::FixedList;
-use profluens_nal::h264parse::{self as hp4, MmcoOp, RefListMod, Sps};
-use profluens_nal::h265parse::{self as hp5, LongTermRef};
+use profluens_codec_parsers::fixed::FixedList;
+use profluens_codec_parsers::h264parse::{self as hp4, MmcoOp, RefListMod, Sps};
+use profluens_codec_parsers::h265parse::{self as hp5, LongTermRef};
 
 /// Slots the driver hands out, past what any DPB can hold at once.
 pub const POOL: usize = 48;

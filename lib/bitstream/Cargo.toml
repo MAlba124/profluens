@@ -10,4 +10,4 @@ publish = false
 name = "profluens_bitstream"
 
 [dependencies]
-profluens-nal = { path = "../nal" }
+profluens-codec-parsers = { path = "../codec-parsers" }

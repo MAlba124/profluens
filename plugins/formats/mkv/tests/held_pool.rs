@@ -381,7 +381,7 @@ fn annexb(frames: &[Frame]) -> (Track, Vec<Frame>) {
         .step_by(2)
         .map(|at| u8::from_str_radix(&record[at..at + 2], 16).unwrap())
         .collect();
-    let head = profluens_nal::record::nal_head_from_config(&record, false).unwrap().0;
+    let head = profluens_codec_parsers::record::nal_head_from_config(&record, false).unwrap().0;
     let fields = vec![("width", ValueDesc::Int(128)), ("height", ValueDesc::Int(96))];
     let coded = frames.iter().enumerate().map(|(index, frame)| {
         let code: &[u8] = if frame.key || index % 3 == 0 { &[0, 0, 1] } else { &[0, 0, 0, 1] };

@@ -19,7 +19,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::harness::Harness;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_libflac::SampleFormat;
 use profluens_libflac::{FlacDec, FlacDecoder, FlacEncoder, FlacError, OggFlacDec, OggFlacDeframe};
 use profluens_registry::decoder_for;
@@ -392,7 +392,7 @@ fn decode_relinked(cut: bool) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     use profluens_core::sched::{Outcome, Stepped};
     use profluens_core::time::Timestamp;
     use profluens_core::topology::Leave;
-    use profluens_elements::flow::Queue;
+    use profluens_core_elements::flow::Queue;
 
     fn pass(run: &mut Stepped) -> bool {
         run.service();

@@ -34,7 +34,7 @@ use profluens_core::pipeline::{Index, Pipeline};
 use profluens_core::pull::Ask;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_sim::driver::reactor::{Faults, World};
 use profluens_sim::time::MS;
 

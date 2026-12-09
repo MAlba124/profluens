@@ -13,7 +13,7 @@ use profluens_containers::mp4::{Mp4Demux, Mp4Reader, Tables, Track};
 use profluens_core::id::ElementId;
 use profluens_core::memory::SIZED_TOP;
 use profluens_core::pipeline::Pipeline;
-use profluens_elements::io::{FileSink, FileSrc};
+use profluens_core_elements::io::{FileSink, FileSrc};
 
 /// Bytes before `mdat`, plus `moov` when it lies behind `mdat` (ISO/IEC 14496-12 8.2.1).
 fn read_head(path: &str) -> std::io::Result<Vec<u8>> {

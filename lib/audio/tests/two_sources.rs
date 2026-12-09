@@ -20,7 +20,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {

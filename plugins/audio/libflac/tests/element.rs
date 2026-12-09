@@ -1,7 +1,7 @@
 // A test's own fixtures and sockets, not an element.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_elements::io::{FileSink, FileSrc};
+use profluens_core_elements::io::{FileSink, FileSrc};
 use profluens_libflac::{FlacDecoder, FlacEnc, SampleFormat};
 
 fn temp_path(tag: &str) -> std::path::PathBuf {

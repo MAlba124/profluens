@@ -22,7 +22,7 @@ use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::{Index, IndexEntry, Pipeline, Reach, SeekMode, SeekPlan};
 use profluens_core::pull::Ask;
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 const MS: u64 = 1_000_000;
 

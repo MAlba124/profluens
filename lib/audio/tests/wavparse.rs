@@ -4,7 +4,7 @@
 use profluens_audio::{AudioFormat, SampleFormat, WavParse, parse_wav_header, write_pcm_wav};
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
-use profluens_elements::io::{FileSink, FileSrc};
+use profluens_core_elements::io::{FileSink, FileSrc};
 
 fn temp_path(tag: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();

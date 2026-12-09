@@ -19,7 +19,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::{Index, IndexEntry, Pipeline, SeekMode, SeekPlan};
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 const MS: u64 = 1_000_000;
 const TINY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/avi/tiny.avi");

@@ -18,7 +18,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value};
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
-use profluens_elements::flow::Queue;
+use profluens_core_elements::flow::Queue;
 use profluens_libav::LibavAudioDec;
 use profluens_libav::LibavH264Dec as H264Dec;
 

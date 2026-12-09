@@ -17,7 +17,7 @@ profluens-subparse = { path = "../subparse", version = "=0.1.0" } # exact, the b
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }
-profluens-elements = { path = "../../lib/elements" }
+profluens-core-elements = { path = "../../lib/core-elements" }
 # The end-to-end examples, neither depends on profluens-text.
 profluens-containers = { path = "../containers" }
 profluens-libav = { path = "../libav" }

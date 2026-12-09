@@ -10,7 +10,7 @@ use std::path::Path;
 use profluens_containers::mkv::{MatroskaReader, MkvDemux, MkvMux, MkvMuxN};
 use profluens_containers::mp4::{Mode, Mp4Demux, Mp4Mux, Mp4Reader};
 use profluens_core::id::SinkPad;
-use profluens_elements::io::{FileSink, FileSrc};
+use profluens_core_elements::io::{FileSink, FileSrc};
 
 fn mkv_head(file: &[u8]) -> Vec<u8> {
     let at = file.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).unwrap_or(file.len());

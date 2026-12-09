@@ -60,7 +60,7 @@ stein-arena = { workspace = true, optional = true }
 profluens-core = { path = "../../core", features = ["harness"] }
 profluens-reactor = { path = "../../lib/reactor" }
 profluens-sim = { path = "../../lib/sim", features = ["harness", "driver"] }
-profluens-elements = { path = "../../lib/elements" }
+profluens-core-elements = { path = "../../lib/core-elements" }
 profluens-libflac = { path = "../audio/libflac", features = ["encoder"] }
 profluens-libav = { path = "../libav" }
 profluens-text = { path = "../text" }

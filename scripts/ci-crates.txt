@@ -1,7 +1,7 @@
 profluens-core core
 profluens-audio lib/audio
 profluens-video lib/video
-profluens-elements lib/elements
+profluens-core-elements lib/core-elements
 profluens-pipewire plugins/audio/pipewire
 profluens-play lib/play
 profluens-libav plugins/libav

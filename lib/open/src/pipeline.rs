@@ -18,7 +18,7 @@ use profluens_core::error::Error;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::memory::EXACT_MAX;
 use profluens_core::pipeline::Pipeline;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 use crate::parts::Index;
 use crate::{Kind, Opened, TrackDesc, TrackKind};

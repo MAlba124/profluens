@@ -26,7 +26,7 @@ use profluens_core::log::DebugSpec;
 use profluens_core::pipeline::Pipeline;
 use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
-use profluens_elements::flow::Queue;
+use profluens_core_elements::flow::Queue;
 use profluens_libav::{LibavAudioDec, LibavTheoraDec};
 
 const SLOT: usize = 1024 * 1024;

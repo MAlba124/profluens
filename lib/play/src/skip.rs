@@ -4,7 +4,7 @@
 
 use profluens_core::pipeline::SeekMode;
 use profluens_core::time::Timestamp;
-use profluens_elements::flow::BufferKeys;
+use profluens_core_elements::flow::BufferKeys;
 
 use crate::rebuffer::RebufferMachine;
 
@@ -329,7 +329,7 @@ fn snap_merged_key(snap: SeekSnap, target_pts: Timestamp, keys: &BufferKeys) -> 
 mod tests {
     use super::*;
     use crate::rebuffer::RebufferConfig;
-    use profluens_elements::flow::BufferSnapshot;
+    use profluens_core_elements::flow::BufferSnapshot;
 
     fn sample_input() -> SkipInput {
         let video_snap = BufferSnapshot {

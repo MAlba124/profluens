@@ -16,7 +16,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
-use profluens_elements::flow::{Queue, Tee};
+use profluens_core_elements::flow::{Queue, Tee};
 use profluens_video::format::PixelFormat;
 use profluens_video::geometry::frame_size;
 

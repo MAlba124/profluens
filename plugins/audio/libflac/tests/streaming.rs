@@ -12,7 +12,7 @@ use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::{FixedFormat, OfferDesc, Value};
 use profluens_core::id::SinkPad;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_libflac::{FlacDec, FlacDecoder, FlacEncoder, SampleFormat, StreamDecoder};
 
 fn encode_s16(samples: &[i16], channels: u32, rate: u32) -> Vec<u8> {

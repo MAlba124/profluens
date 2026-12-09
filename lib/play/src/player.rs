@@ -22,7 +22,7 @@ use profluens_core::pipeline::{Pipeline, SeekMode, SeekPlan as CoreSeekPlan};
 use profluens_core::props::PropHandle;
 use profluens_core::time::{Rate, Timestamp};
 use profluens_core::topology::Leave;
-use profluens_elements::flow::{
+use profluens_core_elements::flow::{
     BufferKeys, BufferSnapshot, PlaybackBufferConfig, PlaybackBufferHandle,
 };
 use profluens_open::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
@@ -4133,7 +4133,7 @@ mod tests {
     fn failed_branch_flush_cancels_pending_local_seek_in_player() {
         use profluens_core::buffer::BufferFlags;
         use profluens_core::harness::Harness;
-        use profluens_elements::flow::PlaybackBuffer;
+        use profluens_core_elements::flow::PlaybackBuffer;
 
         let dir = std::env::temp_dir().join(format!("pf-play-nf14-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -4882,7 +4882,7 @@ mod tests {
     fn post_splice_window_local_back_routes_through_source_seek_and_rejects_item_left() {
         use profluens_core::buffer::BufferFlags;
         use profluens_core::harness::Harness;
-        use profluens_elements::flow::PlaybackBuffer;
+        use profluens_core_elements::flow::PlaybackBuffer;
 
         let dir = std::env::temp_dir().join(format!("pf-play-nf4-route-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -5589,7 +5589,7 @@ mod tests {
         {
             use profluens_core::buffer::BufferFlags;
             use profluens_core::harness::Harness;
-            use profluens_elements::flow::PlaybackBuffer;
+            use profluens_core_elements::flow::PlaybackBuffer;
 
             let orig_bufs = lookup_item_buffers(&player.buffers_by_item, ItemId(1)).unwrap();
             let (buf_elem, fake_audio) = PlaybackBuffer::new(PlaybackBufferConfig {
@@ -5713,7 +5713,7 @@ mod tests {
         };
         use profluens_core::format::OfferDesc;
         use profluens_core::harness::Harness;
-        use profluens_elements::flow::PlaybackBuffer;
+        use profluens_core_elements::flow::PlaybackBuffer;
 
         static WILDCARD: [OfferDesc; 1] = [OfferDesc::wildcard()];
         static SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &WILDCARD }];
@@ -6489,7 +6489,7 @@ mod tests {
         {
             use profluens_core::buffer::BufferFlags;
             use profluens_core::harness::Harness;
-            use profluens_elements::flow::PlaybackBuffer;
+            use profluens_core_elements::flow::PlaybackBuffer;
 
             let (buf_elem, buf_handle) = PlaybackBuffer::new(PlaybackBufferConfig {
                 all_keyframes: true,
@@ -6805,7 +6805,7 @@ mod tests {
     fn local_cut_falls_back_to_source_seek_when_audio_keys_miss_land() {
         use profluens_core::buffer::BufferFlags;
         use profluens_core::harness::Harness;
-        use profluens_elements::flow::PlaybackBuffer;
+        use profluens_core_elements::flow::PlaybackBuffer;
 
         let dir = std::env::temp_dir().join(format!("pf-play-sks3-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -6914,7 +6914,7 @@ mod tests {
             Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
         };
         use profluens_core::format::OfferDesc;
-        use profluens_elements::flow::PlaybackBuffer;
+        use profluens_core_elements::flow::PlaybackBuffer;
 
         // Build a Player with BOTH an audio PlaybackBuffer branch AND an out-of-scope subtitle
         // CueSink branch, execute a BranchFlush RAM rewind on audio, and verify EOS still fires
@@ -8207,7 +8207,7 @@ mod tests {
         // through dispatch_source_seek_resolved and return ItemLeft instead of returning
         // AlreadyShown.
         use profluens_core::buffer::BufferFlags;
-        use profluens_elements::flow::PlaybackBuffer;
+        use profluens_core_elements::flow::PlaybackBuffer;
 
         let dir = std::env::temp_dir().join(format!("pf-play-nf4-shown-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);

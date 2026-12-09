@@ -12,7 +12,7 @@ use profluens_containers::mkv::{MatroskaReader, MkvDemux, MkvMux, MkvMuxN};
 use profluens_containers::mp4::mux::{Mode, Mp4Mux};
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::id::SinkPad;
-use profluens_elements::io::{FileSink, FileSrc};
+use profluens_core_elements::io::{FileSink, FileSrc};
 
 fn dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mp4mux");

@@ -24,7 +24,7 @@ profluens-core = { path = "../../core", features = ["harness"] }
 # Dmabuf mode on udmabuf slots, tests/dmabuf.rs.
 profluens-memory = { path = "../../lib/memory" }
 libc = "0.2"
-profluens-elements = { path = "../../lib/elements" }
+profluens-core-elements = { path = "../../lib/core-elements" }
 
 # TODO: add each codec as a feature to enable/disable them at build time to not bloat the compile times and binary size
 # [features]

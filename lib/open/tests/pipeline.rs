@@ -31,7 +31,7 @@ use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::memory::{EXACT_MAX, SIZED_TOP};
 use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan, Seekable};
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_libav::LibavAudioDec;
 use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
 use profluens_open::pipeline::{

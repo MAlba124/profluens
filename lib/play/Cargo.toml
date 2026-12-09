@@ -20,7 +20,7 @@ pipewire = ["dep:profluens-pipewire"]
 [dependencies]
 profluens-core = { path = "../../core" }
 profluens-audio = { path = "../audio" }
-profluens-elements = { path = "../elements" }
+profluens-core-elements = { path = "../core-elements" }
 profluens-video = { path = "../video" }
 profluens-open = { path = "../open", features = ["pipeline"] }
 profluens-codec-parsers = { path = "../codec-parsers" }

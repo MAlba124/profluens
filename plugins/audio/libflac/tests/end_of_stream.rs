@@ -184,7 +184,8 @@ fn a_pool_of_a_slot_or_a_few_decodes_the_whole_file() {
         let counted = Arc::new(Counted::default());
         let mut p = profluens_reactor::pipeline();
         p.set_pool(SLOT, slots);
-        let src = p.add(profluens_elements::io::FileSrc::new(path.to_str().expect("a utf-8 path")));
+        let src =
+            p.add(profluens_core_elements::io::FileSrc::new(path.to_str().expect("a utf-8 path")));
         let dec = p.add(FlacDec::new());
         let sink = p.add(CountSink(Arc::clone(&counted)));
         p.link(src.src(SrcPad(0)), dec.sink(FlacDec::IN)).expect("filesrc -> flacdec");

@@ -18,7 +18,7 @@ use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_libflac::FlacDec;
 use profluens_opus::OpusEnc;
 

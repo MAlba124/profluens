@@ -14,7 +14,7 @@ use profluens_core::pipeline::Pipeline;
 #[cfg(feature = "pipewire")]
 use profluens_core::time::Rate;
 use profluens_core::topology::Leave;
-use profluens_elements::flow::{PlaybackBuffer, PlaybackBufferConfig, PlaybackBufferHandle};
+use profluens_core_elements::flow::{PlaybackBuffer, PlaybackBufferConfig, PlaybackBufferHandle};
 use profluens_libav::{
     LibavAudioDec, LibavFlv1Dec, LibavH264Dec, LibavH265Dec, LibavMpeg2Dec, LibavMpeg4Dec,
     LibavTheoraDec, LibavVp6Dec, LibavVp6aDec, LibavVp6fDec, LibavVp7Dec, LibavVp8Dec, LibavVp9Dec,
@@ -720,7 +720,7 @@ mod tests {
         TimelineSegment,
     };
     use profluens_core::time::Timestamp;
-    use profluens_elements::testing::TestSrc;
+    use profluens_core_elements::testing::TestSrc;
 
     fn dummy_timeline() -> Arc<GaplessTimeline> {
         GaplessTimeline::new(TimelineSegment {

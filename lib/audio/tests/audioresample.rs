@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use profluens_audio::{AudioFormat, AudioResample, SampleFormat, output_len};
-use profluens_elements::io::FileSink;
+use profluens_core_elements::io::FileSink;
 
 const PI: f64 = std::f64::consts::PI;
 

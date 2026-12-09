@@ -18,7 +18,7 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::{Rational, Timestamp};
 
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_video::format::PixelFormat;
 use profluens_video::geometry::{frame_size, plane_count, plane_geometry, plane_offset};
 use profluens_video::sink::checksum;

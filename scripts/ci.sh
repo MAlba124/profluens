@@ -9,7 +9,7 @@ PLAY_SUITE_CRATES=(
   -p profluens-core
   -p profluens-audio
   -p profluens-video
-  -p profluens-elements
+  -p profluens-core-elements
   -p profluens-pipewire
   -p profluens-play
   -p profluens-libav

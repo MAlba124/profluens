@@ -20,7 +20,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_core::pipeline::Index;
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
 
 const RATE: u32 = 44_100;

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use profluens_text::pgs;
 use profluens_text::{PgsDec, SubtitleOverlay};
 
-use profluens_elements::flow::Queue;
+use profluens_core_elements::flow::Queue;
 
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;

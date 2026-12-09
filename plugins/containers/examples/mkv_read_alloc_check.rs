@@ -20,7 +20,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);

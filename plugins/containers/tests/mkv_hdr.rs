@@ -18,7 +18,7 @@ use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_video::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
 use profluens_video::dovi::DoviConfig;
 use profluens_video::side::FrameMeta;

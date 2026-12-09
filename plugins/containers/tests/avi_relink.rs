@@ -17,7 +17,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 use profluens_core::topology::Leave;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 const TINY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/avi/tiny.avi");
 

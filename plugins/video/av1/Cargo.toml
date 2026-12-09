@@ -23,4 +23,4 @@ profluens-core = { path = "../../../core", features = ["harness"] }
 # Dmabuf mode on udmabuf slots, tests/dmabuf.rs.
 profluens-memory = { path = "../../../lib/memory" }
 profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
-profluens-elements = { path = "../../../lib/elements" }
+profluens-core-elements = { path = "../../../lib/core-elements" }

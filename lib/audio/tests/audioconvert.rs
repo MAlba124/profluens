@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use profluens_audio::{AudioConvert, AudioFormat, SampleFormat, convert_interleaved_vec};
-use profluens_elements::io::{FileSink, FileSrc};
+use profluens_core_elements::io::{FileSink, FileSrc};
 
 fn temp_path(tag: &str) -> std::path::PathBuf {
     let mut p = std::env::temp_dir();

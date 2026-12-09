@@ -25,7 +25,7 @@ use profluens_core::log::DebugSpec;
 use profluens_core::pipeline::{Index, Pipeline, Reach, SeekMode, SeekPlan};
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 const VIDEO_PID: u16 = 0x100;
 

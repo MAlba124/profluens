@@ -5,7 +5,7 @@ members = [
     "lib/audio",
     "lib/bitstream",
     "lib/codec-parsers",
-    "lib/elements",
+    "lib/core-elements",
     "lib/memory",
     "lib/open",
     "lib/play",

@@ -501,7 +501,7 @@ name = "profluens-audio"
 version = "0.1.0"
 dependencies = [
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libflac",
  "profluens-reactor",
  "profluens-registry",
@@ -514,7 +514,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libdav1d-sys",
  "profluens-memory",
  "profluens-registry",
@@ -544,7 +544,7 @@ dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libav",
  "profluens-libflac",
  "profluens-reactor",
@@ -565,7 +565,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-elements"
+name = "profluens-core-elements"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -587,7 +587,7 @@ dependencies = [
  "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libav-sys",
  "profluens-memory",
  "profluens-registry",
@@ -615,7 +615,7 @@ dependencies = [
  "profluens-audio",
  "profluens-containers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libflac",
  "profluens-libflac-sys",
  "profluens-reactor",
@@ -654,7 +654,7 @@ dependencies = [
  "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libav",
  "profluens-libflac",
  "profluens-reactor",
@@ -668,7 +668,7 @@ dependencies = [
  "profluens-audio",
  "profluens-containers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libflac",
  "profluens-libopus-sys",
  "profluens-reactor",
@@ -695,7 +695,7 @@ dependencies = [
  "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libav",
  "profluens-libflac",
  "profluens-open",
@@ -714,7 +714,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-memory",
  "rustix",
  "stein-io",
@@ -772,7 +772,7 @@ version = "0.1.0"
 dependencies = [
  "profluens-containers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libav",
  "profluens-registry",
  "profluens-sim",
@@ -790,7 +790,7 @@ dependencies = [
  "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-libav",
  "profluens-libdav1d-sys",
  "profluens-memory",
@@ -808,7 +808,7 @@ dependencies = [
  "libc",
  "memchr",
  "profluens-core",
- "profluens-elements",
+ "profluens-core-elements",
  "profluens-memory",
  "profluens-reactor",
  "profluens-registry",

@@ -305,7 +305,7 @@ fn av_mp4_remuxes_to_two_track_mkv() {
 /// reads, or an 8 slot demuxer pool runs dry with the Cluster still open.
 #[test]
 fn pulled_single_gop_remux_fits_a_small_pool() {
-    use profluens_elements::io::FileSrc;
+    use profluens_core_elements::io::FileSrc;
     let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.push("tests/fixtures/mp4/tiny_av.mp4");
     let file = std::fs::read(&path).expect("fixture");

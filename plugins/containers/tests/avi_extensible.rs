@@ -19,7 +19,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::id::SinkPad;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 /// One second of testsrc as MJPEG beside a sine at `rate` coded with `audio`, made once by
 /// ffmpeg, None without it.

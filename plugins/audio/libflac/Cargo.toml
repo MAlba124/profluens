@@ -26,7 +26,7 @@ profluens-tags = { path = "../../tags" }
 profluens-libflac = { path = ".", features = ["encoder"] }
 profluens-reactor = { path = "../../../lib/reactor" }
 profluens-core = { path = "../../../core", features = ["harness"] }
-profluens-elements = { path = "../../../lib/elements" }
+profluens-core-elements = { path = "../../../lib/core-elements" }
 profluens-containers = { path = "../../containers" }
 profluens-sim = { path = "../../../lib/sim", features = ["harness"] }
 

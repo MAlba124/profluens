@@ -21,4 +21,4 @@ rustix = { version = "1.1.5", features = ["event", "net", "fs", "process", "std"
 libc = "0.2"
 
 [dev-dependencies]
-profluens-elements = { path = "../elements" }
+profluens-core-elements = { path = "../core-elements" }

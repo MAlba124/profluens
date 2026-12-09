@@ -4,7 +4,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use profluens_audio::{AudioFormat, SampleFormat, WavParse, parse_wav_header, write_pcm_wav};
-use profluens_elements::io::{FileSink, FileSrc};
+use profluens_core_elements::io::{FileSink, FileSrc};
 use profluens_libflac::{FlacDecoder, FlacEnc, SampleFormat as FlacFmt};
 
 fn map_format(f: SampleFormat) -> Option<FlacFmt> {

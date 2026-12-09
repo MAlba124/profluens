@@ -12,7 +12,7 @@ use profluens_libav::LibavH264Dec as H264Dec;
 use profluens_subparse::SubParse;
 use profluens_text::SubtitleOverlay;
 
-use profluens_elements::flow::Queue;
+use profluens_core_elements::flow::Queue;
 
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;

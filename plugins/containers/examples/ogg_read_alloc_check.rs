@@ -19,7 +19,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
 use profluens_core::time::Timestamp;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 

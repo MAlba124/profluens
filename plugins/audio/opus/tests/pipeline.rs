@@ -11,7 +11,7 @@ use profluens_core::error::Error;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
 use profluens_core::id::SrcPad;
 use profluens_core::pipeline::Pipeline;
-use profluens_elements::testing::TestSink;
+use profluens_core_elements::testing::TestSink;
 
 use profluens_opus::{OpusDec, OpusEnc};
 

@@ -17,7 +17,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 use profluens_libflac::{FlacEnc, SampleFormat as FlacFmt};
 
 use std::alloc::{GlobalAlloc, Layout, System};

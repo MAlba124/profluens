@@ -35,7 +35,7 @@ pub use player::{
     BufferStats, CustomHandles, Player, PlayerConfig, PlayerEvent, SeekStatus, SmartSeekOutcome,
 };
 pub use profluens_audio::{Band, BandKind, EqHandle, EqParams};
-pub use profluens_elements::flow::{
+pub use profluens_core_elements::flow::{
     BufferKeys, BufferSnapshot, PlaybackBuffer, PlaybackBufferConfig, PlaybackBufferHandle,
 };
 pub use rebuffer::{

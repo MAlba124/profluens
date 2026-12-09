@@ -15,7 +15,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::SinkPad;
-use profluens_elements::io::FileSrc;
+use profluens_core_elements::io::FileSrc;
 
 const TINY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/avi/tiny.avi");
 const AC3: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/out/avi_mpeg4_ac3.avi");

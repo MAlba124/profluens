@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+#[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
 use profluens_codec_parsers::record::RecordError;
@@ -244,6 +245,7 @@ pub(crate) fn pcm_reframer(track: &Track) -> Reframer {
     }
 }
 
+#[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
 static RAW_SAMPLES: [profluens_core::format::ValueDesc; 5] = [
     profluens_core::format::ValueDesc::Id("u8"),
     profluens_core::format::ValueDesc::Id("s16"),
@@ -251,6 +253,7 @@ static RAW_SAMPLES: [profluens_core::format::ValueDesc; 5] = [
     profluens_core::format::ValueDesc::Id("s32"),
     profluens_core::format::ValueDesc::Id("f32"),
 ];
+#[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
 static RAW_FIELDS: [FieldDesc; 4] = [
     FieldDesc { field: profluens_audio::FIELD_RATE, allowed: ConstraintDesc::Any, preferred: None },
     FieldDesc {
@@ -266,8 +269,9 @@ static RAW_FIELDS: [FieldDesc; 4] = [
     FieldDesc { field: FIELD_DELAY, allowed: ConstraintDesc::Any, preferred: None },
 ];
 
-pub const FIELD_DELAY: &str = profluens_audio::FIELD_DELAY;
+pub(crate) const FIELD_DELAY: &str = profluens_audio::FIELD_DELAY;
 
+#[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
 static VIDEO_FIELDS: [FieldDesc; 12] = {
     let c = profluens_video::color::COLOR_OFFER_FIELDS;
     [
@@ -287,6 +291,7 @@ static VIDEO_FIELDS: [FieldDesc; 12] = {
 };
 // Every name an audio announcement states. A copy links no decoder to name the rate, and an
 // announcement with a name no offer declared is dropped whole.
+#[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
 static AUDIO_FIELDS: [FieldDesc; 3] = [
     FieldDesc { field: profluens_audio::FIELD_RATE, allowed: ConstraintDesc::Any, preferred: None },
     FieldDesc {
@@ -298,7 +303,8 @@ static AUDIO_FIELDS: [FieldDesc; 3] = [
 ];
 
 /// One menu per track so link-time intersection cannot admit a wrong decoder.
-pub fn offers_for(codec_id: &str) -> &'static [OfferDesc] {
+#[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
+pub(crate) fn offers_for(codec_id: &str) -> &'static [OfferDesc] {
     const fn audio(family: &'static str) -> [OfferDesc; 2] {
         [OfferDesc { family, fields: &AUDIO_FIELDS }, OfferDesc::any("bytes")]
     }

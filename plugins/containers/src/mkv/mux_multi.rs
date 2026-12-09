@@ -30,7 +30,7 @@ use profluens_codec_parsers::config::ParamSets;
 pub const MAX_TRACKS: usize = 8;
 
 /// Pre-header queue bounds, so a linked pad that never announces fails loudly.
-pub const PRECONFIG_MAX_BYTES: usize = 64 << 20;
+pub(crate) const PRECONFIG_MAX_BYTES: usize = 64 << 20;
 pub const PRECONFIG_MAX_BUFS: usize = 4096;
 
 /// How far the others may lead an empty pad before it is no longer waited for, ns.
@@ -40,7 +40,7 @@ pub const STALL_NS: u64 = 1_000_000_000;
 /// Frames held across the pads past which no stalled pad is waited for, since what a
 /// muxer holds may be what its upstream waits on.
 pub const HELD_BUFS: usize = 48;
-pub const HELD_BYTES: usize = 4 << 20;
+pub(crate) const HELD_BYTES: usize = 4 << 20;
 
 /// Free slots of a pool of `cap` at or below which a mux writes what it holds, a quarter and at
 /// least one. What it holds keeps its slots, so a pool smaller than its wait would send no more.

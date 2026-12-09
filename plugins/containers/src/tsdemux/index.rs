@@ -23,11 +23,12 @@ pub const SPACING_SEEN_MAX: u64 = 20_000_000_000;
 /// the reorder of presentation behind decode, at most [`BACK_MAX`], [`BACK_UNKNOWN`] before any.
 pub const BACK_MAX: u64 = 11_000_000_000;
 pub const BACK_UNKNOWN: u64 = 5_000_000_000;
+#[cfg(feature = "ts_demux")]
 const REORDER: u64 = 1_000_000_000;
 
 /// Whether the counted bytes are file bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Placed {
+pub(crate) enum Placed {
     File,
     /// Behind a flush with no target or a break in the input, until the next flush.
     Lost,
@@ -35,13 +36,13 @@ pub enum Placed {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Key {
+pub(crate) struct Key {
     pub pid: u16,
     pub stream: u32,
     pub video: bool,
 }
 
-pub struct Grown {
+pub(crate) struct Grown {
     pub key: Option<Key>,
     pub placed: Placed,
     pub entries: Vec<IndexEntry>,
@@ -52,6 +53,7 @@ pub struct Grown {
     /// Every keyframe from the start on is in `entries`, none skipped over or refused.
     pub gapless: bool,
     /// The furthest byte read while gapless.
+    #[cfg(feature = "ts_demux")]
     pub reached: u64,
     pub complete: bool,
     /// The widest gap between neighbouring keyframes up to [`SPACING_SEEN_MAX`], 0 before two.
@@ -69,6 +71,7 @@ impl Grown {
             file_len: None,
             duration: None,
             gapless: true,
+            #[cfg(feature = "ts_demux")]
             reached: 0,
             complete: false,
             spacing: 0,
@@ -76,18 +79,21 @@ impl Grown {
     }
 
     /// A run reads the file from its start.
+    #[cfg(feature = "ts_demux")]
     pub fn open(&mut self) {
         (self.gapless, self.reached) = (true, 0);
     }
 
     /// Reading goes on at `to` from `at`, `to` being `None` for no file byte. Ahead of what was
     /// read it skips a stretch.
+    #[cfg(feature = "ts_demux")]
     pub fn jump(&mut self, at: u64, to: Option<u64>) {
         self.reached = self.reached.max(at);
         self.gapless &= to.is_some_and(|to| to <= self.reached);
     }
 
     /// At the end of the input, true when the index is due again.
+    #[cfg(feature = "ts_demux")]
     pub fn end(&mut self) -> bool {
         let whole = self.gapless && self.placed == Placed::File && self.key.is_some();
         let due = self.unpublished() || (whole && !self.complete);
@@ -139,6 +145,7 @@ impl Grown {
     }
 
     /// How far ahead of its target a bisected seek lands, so a keyframe comes at or before it.
+    #[cfg(feature = "ts_demux")]
     pub fn back(&self) -> u64 {
         match self.spacing {
             0 => BACK_UNKNOWN,
@@ -148,6 +155,7 @@ impl Grown {
 
     /// Whether a seek to `target_ns` planned from the entry at `byte` and `time_ns` starts at a
     /// keyframe read no further back than the spacing, so it needs no bisection.
+    #[cfg(feature = "ts_demux")]
     pub fn near_key(&self, byte: u64, time_ns: u64, target_ns: u64) -> bool {
         let at = self.entries.partition_point(|e| e.time_ns < time_ns);
         self.entries.get(at).is_some_and(|e| (e.time_ns, e.byte) == (time_ns, byte))
@@ -156,6 +164,7 @@ impl Grown {
 
     /// The bytes a landing `aim_ns` ahead of `target_ns` lies between by the entries, the last a
     /// reorder ahead of the aim and the first a reorder past the target, else `0` and `len`.
+    #[cfg(feature = "ts_demux")]
     pub fn bracket(&self, aim_ns: u64, target_ns: u64, len: u64) -> (u64, u64) {
         let lo = self.entries.partition_point(|e| e.time_ns.saturating_add(REORDER) <= aim_ns);
         let hi = self.entries.partition_point(|e| e.time_ns <= target_ns.saturating_add(REORDER));
@@ -190,7 +199,7 @@ impl Default for Grown {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ts_demux"))]
 mod tests {
     use super::*;
 

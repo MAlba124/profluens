@@ -398,7 +398,7 @@ impl MkvMux {
 
     /// Length of a complete native FLAC head (RFC 9639 section 8), `None` while `b` is a prefix of
     /// one. `scanned` is the resume cursor, zero for a fresh head.
-    pub fn flac_head_len(b: &[u8], scanned: &mut usize) -> Result<Option<usize>, MuxError> {
+    pub(crate) fn flac_head_len(b: &[u8], scanned: &mut usize) -> Result<Option<usize>, MuxError> {
         if b.len() >= 4 && &b[..4] != b"fLaC" {
             return Err(MuxError::FlacMagic);
         }
@@ -426,7 +426,7 @@ impl MkvMux {
     }
 
     /// Audio params from the STREAMINFO of a native FLAC head (RFC 9639 section 8.2).
-    pub fn flac_streaminfo_params(head: &[u8]) -> Result<(f64, u32, u32), MuxError> {
+    pub(crate) fn flac_streaminfo_params(head: &[u8]) -> Result<(f64, u32, u32), MuxError> {
         let si = head.get(8..8 + 34).ok_or(MuxError::FlacHeadShort { len: head.len() })?;
         if head[4] & 0x7f != 0 {
             return Err(MuxError::FlacNotStreamInfo { block_type: head[4] & 0x7f });

@@ -6,16 +6,14 @@
 pub mod codec;
 #[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 mod color_map;
-/// Outside semver, for `crate::mp4`.
 #[cfg(feature = "mkv_mux")]
-#[doc(hidden)]
-pub mod config;
+pub(crate) mod config;
 #[cfg(feature = "mkv_demux")]
 pub(crate) mod cued;
 #[cfg(feature = "mkv_demux")]
 pub mod cues;
 #[cfg(feature = "mkv_mux")]
-pub mod drain;
+pub(crate) mod drain;
 #[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 pub mod ebml;
 #[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]

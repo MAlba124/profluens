@@ -4,6 +4,7 @@ description = "Text subtitle parsers for profluens"
 version.workspace = true
 license = "LGPL-2.1-or-later"
 repository.workspace = true
+include = ["/src/**", "/LICENSE"]
 edition.workspace = true
 
 [lib]

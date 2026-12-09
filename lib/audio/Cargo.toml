@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["/src/**", "/LICENSE"]
 
 [dependencies]
 profluens-core = { path = "../../core", version = "0.1.0" }

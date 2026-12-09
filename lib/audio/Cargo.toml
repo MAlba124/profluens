@@ -1,5 +1,6 @@
 [package]
 name = "profluens-audio"
+description = "Audio extension to profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "profluens-mpegts"
+description = "MPEG-TS parser"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

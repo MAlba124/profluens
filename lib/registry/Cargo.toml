@@ -1,5 +1,6 @@
 [package]
 name = "profluens-registry"
+description = "Element registry and launch syntax for profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,5 +1,6 @@
 [package]
 name = "profluens-bare"
+description = "Containerless audio file support for profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

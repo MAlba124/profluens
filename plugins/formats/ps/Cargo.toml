@@ -1,5 +1,6 @@
 [package]
 name = "profluens-ps"
+description = "MPEG program stream demuxer for profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

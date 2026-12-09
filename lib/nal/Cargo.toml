@@ -1,5 +1,6 @@
 [package]
 name = "profluens-nal"
+description = "H.264, H.265 and AV1 header parsing for profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

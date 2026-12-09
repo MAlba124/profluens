@@ -1,5 +1,6 @@
 [package]
 name = "profluens-hdr"
+description = "Color and HDR metadata for profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

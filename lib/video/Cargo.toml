@@ -1,5 +1,6 @@
 [package]
 name = "profluens-video"
+description = "Video extension to profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

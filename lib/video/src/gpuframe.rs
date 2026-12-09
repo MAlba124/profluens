@@ -404,6 +404,7 @@ impl FrameRx {
     /// `token`. `prev_last` is the highest token already consumed from the previous producer, so
     /// any queued frame with `token > prev_last` is from the old producer while `token <=
     /// prev_last` belongs to the restarted producer. Stops once the new producer passes `token`.
+    #[doc(hidden)]
     pub fn take_after_reset(
         &mut self,
         token: FrameToken,
@@ -716,6 +717,33 @@ mod tests {
         assert!(released(&mut tx).is_empty(), "and their bits were of the stretch before");
         drop(rx.take(3).expect("the frame behind the seek"));
         assert_eq!((released(&mut tx), pool.in_use().0), (vec![3], 0));
+    }
+
+    #[test]
+    fn after_a_reset_old_producer_frames_drop_and_the_new_producer_keeps_what_passed_the_token() {
+        let pool = profluens_core::memory::Pool::bounded(64, 8);
+        let channel = GpuFrameChannel::new();
+        let (mut tx, mut rx) = (channel.take_tx().unwrap(), channel.take_rx().unwrap());
+        for token in [8, 9] {
+            assert!(tx.push(frame(token, 0), pool.try_acquire().unwrap()));
+        }
+        tx.reset();
+        for token in [1, 2] {
+            assert!(tx.push(frame(token, 0), pool.try_acquire().unwrap()));
+        }
+        let first = rx.take_after_reset(1, 7).expect("token 1 of the new producer");
+        assert_eq!(first.token, 1);
+        assert_eq!(pool.in_use().0, 2, "the old producer's 8 and 9 gave their slots back");
+        assert_eq!(rx.take(2).map(|frame| frame.token), Some(2));
+        drop(first);
+
+        for token in [8, 2, 3] {
+            assert!(tx.push(frame(token, 0), pool.try_acquire().unwrap()));
+        }
+        assert!(rx.take_after_reset(1, 7).is_none(), "token 1 never came");
+        assert_eq!(rx.take(2).map(|frame| frame.token), Some(2), "kept past the wanted token");
+        assert_eq!(rx.take(3).map(|frame| frame.token), Some(3));
+        assert_eq!(pool.in_use().0, 0);
     }
 
     #[test]

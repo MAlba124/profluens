@@ -1,5 +1,5 @@
 //! Steady-state allocation audit of the Matroska read path in raw, recycle and pipeline modes.
-//!     cargo run --release -p profluens-containers --example mkv_mkv_read_alloc_check -- file.mkv
+//!     cargo run --release -p profluens-containers --example mkv_read_alloc_check -- file.mkv
 //! [mode]
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // one-shot measurement harness

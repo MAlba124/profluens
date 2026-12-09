@@ -78,7 +78,7 @@ name = "mkv_dump_track"
 required-features = ["mkv_demux"]
 
 [[example]]
-name = "mkv_mkv_read_alloc_check"
+name = "mkv_read_alloc_check"
 required-features = ["mkv_demux"]
 
 [[example]]
@@ -98,7 +98,7 @@ name = "ogg_bench"
 required-features = ["ogg_demux", "ogg_mux"]
 
 [[example]]
-name = "ogg_ogg_read_alloc_check"
+name = "ogg_read_alloc_check"
 required-features = ["ogg_demux"]
 
 [[bench]]

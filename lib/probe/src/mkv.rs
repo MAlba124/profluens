@@ -9,7 +9,7 @@ use profluens_containers::mkv::{
 
 use crate::{Desc, Hdr10Plus, OpenError, SkipWhy, TrackDesc, TrackKind, id_of, plus, ratio};
 
-/// Top level elements walked for the first Cluster, as `crate::probe::head::MkvHeadAt` walks them.
+/// Top level elements walked for the first Cluster, as `crate::sniff::head::MkvHeadAt` walks them.
 const MAX_TOP: usize = 4096;
 /// An element head at most, a 4 octet id and an 8 octet size.
 const EL_HEAD: usize = 12;
@@ -23,7 +23,7 @@ pub(crate) struct Passed {
     pub(crate) chapters: Option<u64>,
 }
 
-/// The head [`crate::probe::head::MkvHeadAt`] reads when `window` holds every element before the
+/// The head [`crate::sniff::head::MkvHeadAt`] reads when `window` holds every element before the
 /// first Cluster, no more than `max` long. Its length, the first Cluster and what the walk passed,
 /// the head ending before the Attachments once Tracks is read.
 pub(crate) fn head_in(window: &[u8], max: u64) -> Option<(usize, u64, Passed)> {

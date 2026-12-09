@@ -358,8 +358,8 @@ fn mkv_titled(meta: profluens_containers::mkv::walk::Meta, title: Option<&str>) 
 }
 
 /// The Info Title of a Matroska file's head.
-fn segment_title(o: &profluens_open::Opened) -> Option<&str> {
-    let profluens_open::parts::Index::Mkv(p) = o.index().parts() else { return None };
+fn segment_title(o: &profluens_probe::Opened) -> Option<&str> {
+    let profluens_probe::parts::Index::Mkv(p) = o.index().parts() else { return None };
     let at = usize::try_from(p.index?.info?).ok()?;
     crate::mkv::info_title(o.head.get(at..)?)
 }
@@ -374,29 +374,29 @@ pub fn riff_info(body: &[u8]) -> ItemTags {
 /// The tags and pictures of a file as its open read them, none when they were not wanted. A
 /// Matroska file's pictures are copied, [`taken`] moves them, its Info Title is the TITLE no tag
 /// states.
-pub fn of(o: &profluens_open::Opened) -> ItemTags {
+pub fn of(o: &profluens_probe::Opened) -> ItemTags {
     match o.meta().parts() {
-        profluens_open::parts::Meta::Mkv(m) => mkv_titled(m.clone(), segment_title(o)),
+        profluens_probe::parts::Meta::Mkv(m) => mkv_titled(m.clone(), segment_title(o)),
         meta => read(o, meta),
     }
 }
 
 /// [`of`] with the tag bytes moved out of the open.
-pub fn taken(o: &mut profluens_open::Opened) -> ItemTags {
+pub fn taken(o: &mut profluens_probe::Opened) -> ItemTags {
     match o.take_meta().into_parts() {
-        profluens_open::parts::Meta::Mkv(m) => mkv_titled(m, segment_title(o)),
+        profluens_probe::parts::Meta::Mkv(m) => mkv_titled(m, segment_title(o)),
         meta => read(o, &meta),
     }
 }
 
 /// [`taken`] with the [`chapters`] read before the meta moves.
-pub fn taken_with_chapters(o: &mut profluens_open::Opened) -> (ItemTags, ItemChapters) {
+pub fn taken_with_chapters(o: &mut profluens_probe::Opened) -> (ItemTags, ItemChapters) {
     let c = chapters(o);
     (taken(o), c)
 }
 
-fn read(o: &profluens_open::Opened, meta: &profluens_open::parts::Meta) -> ItemTags {
-    use profluens_open::parts::Meta;
+fn read(o: &profluens_probe::Opened, meta: &profluens_probe::parts::Meta) -> ItemTags {
+    use profluens_probe::parts::Meta;
     let scratch = Arena::default();
     match meta {
         Meta::None | Meta::Mkv(_) => ItemTags::default(),

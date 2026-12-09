@@ -43,7 +43,7 @@ pub(crate) fn vol_from_movi(movi: &[u8], d: &mut Desc) -> bool {
 }
 
 /// The head's length through the `movi` four-CC when `window` holds it, the head
-/// [`crate::probe::head::AviHeadAt`] reads then.
+/// [`crate::sniff::head::AviHeadAt`] reads then.
 pub(crate) fn movi_in(window: &[u8], max: usize) -> Option<usize> {
     let window = &window[..window.len().min(max)];
     window.windows(4).position(|w| w == b"movi").map(|p| p + 4)

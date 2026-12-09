@@ -18,7 +18,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
-use profluens_open::TrackKind;
+use profluens_probe::TrackKind;
 
 use crate::tracks::TrackInfo;
 

@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use profluens_open::TrackKind;
+use profluens_probe::TrackKind;
 
 /// The video track's pixel aspect ratio.
 fn par(name: &str) -> (u32, u32) {

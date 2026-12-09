@@ -14,9 +14,9 @@ use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::parts::{Chapters, Index, Meta};
 use crate::plus::{self, Key};
-use crate::probe::head::{AviHeadAt, MkvHead, MkvHeadAt, Mp4HeadOwned};
-use crate::probe::sparse::{Mp4SparseAt, Sparse};
-use crate::probe::{Kind, PREFIX_LEN, probe};
+use crate::sniff::head::{AviHeadAt, MkvHead, MkvHeadAt, Mp4HeadOwned};
+use crate::sniff::sparse::{Mp4SparseAt, Sparse};
+use crate::sniff::{Kind, PREFIX_LEN, probe};
 use crate::{
     Caps, Desc, OpenError, Opened, Span, Want, avi, bare, flv, mkv, mp4, ogg, ps, ts, wav,
 };

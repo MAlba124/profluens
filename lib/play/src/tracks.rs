@@ -1,6 +1,6 @@
 //! Media track metadata shared between `gapless` timeline tracking and `player`.
 
-use profluens_open::TrackKind;
+use profluens_probe::TrackKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackInfo {

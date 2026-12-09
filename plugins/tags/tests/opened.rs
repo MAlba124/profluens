@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use profluens_core::fetch::{Need, drive_slice, drive_slice_log};
-use profluens_open::{Caps, OpenAt, Opened, Want};
+use profluens_probe::{Caps, OpenAt, Opened, Want};
 use profluens_tags::item::{FRONT_COVER, ItemTags, KIND_UNKNOWN, taken};
 use profluens_tags::{ScanConfig, Scanner};
 
@@ -56,7 +56,7 @@ fn mp3_id3_tag_and_its_typed_picture() {
 
 #[test]
 fn m4a_ilst_and_its_untyped_cover() {
-    let t = tags("lib/open/tests/fixtures/tone.m4a");
+    let t = tags("lib/probe/tests/fixtures/tone.m4a");
     assert_eq!(t.get("TITLE"), Some("Tone"));
     assert_eq!(t.get("ARTIST"), Some("Box"));
     let p = &t.pictures[..];
@@ -72,7 +72,7 @@ fn m4a_ilst_and_its_untyped_cover() {
 /// file and the cover beside a font in the head, less the track's DURATION.
 #[test]
 fn a_matroskas_tags_are_the_scanners() {
-    let rel = "lib/open/tests/fixtures/tagged.mkv";
+    let rel = "lib/probe/tests/fixtures/tagged.mkv";
     let read = tags(rel);
     let mut scanned = ItemTags::default();
     let mut sc = Scanner::new(ScanConfig { in_flight: 1, ..ScanConfig::default() });
@@ -242,9 +242,9 @@ fn a_matroska_segment_title_is_the_title_no_tag_states() {
 
 #[test]
 fn ogg_comments() {
-    let t = tags("lib/open/tests/fixtures/tone.opus");
-    let o = opened("lib/open/tests/fixtures/tone.opus", Want::ALL);
-    assert!(matches!(o.meta().parts(), profluens_open::parts::Meta::Ogg(_)), "{:?}", o.meta());
+    let t = tags("lib/probe/tests/fixtures/tone.opus");
+    let o = opened("lib/probe/tests/fixtures/tone.opus", Want::ALL);
+    assert!(matches!(o.meta().parts(), profluens_probe::parts::Meta::Ogg(_)), "{:?}", o.meta());
     assert_eq!(t.get("ENCODER"), Some("Lavc62.28.102 libopus"));
 }
 
@@ -252,8 +252,8 @@ fn ogg_comments() {
 fn no_meta_wanted_is_no_tags() {
     for rel in [
         "plugins/containers/tests/fixtures/bare/tone.flac",
-        "lib/open/tests/fixtures/tagged.mkv",
-        "lib/open/tests/fixtures/tone.m4a",
+        "lib/probe/tests/fixtures/tagged.mkv",
+        "lib/probe/tests/fixtures/tone.m4a",
     ] {
         let o = opened(rel, Want::TRACKS);
         assert_eq!(profluens_tags::of(&o), ItemTags::default(), "{rel}");
@@ -318,9 +318,9 @@ fn want_playback_exposes_chapters_without_tags_or_cover_art() {
     use profluens_tags::item::{chapters, taken_with_chapters};
 
     for rel in [
-        "lib/open/tests/fixtures/tone.m4a",
+        "lib/probe/tests/fixtures/tone.m4a",
         "plugins/containers/tests/fixtures/bare/tone.flac",
-        "lib/open/tests/fixtures/tagged.mkv",
+        "lib/probe/tests/fixtures/tagged.mkv",
         "fixtures/out/chapters.mkv",
         "fixtures/out/chapters.mp4",
         "fixtures/out/chapters.mov",

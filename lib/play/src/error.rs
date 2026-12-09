@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use profluens_core::command::CommandError;
 use profluens_core::error::Error as CoreError;
 use profluens_core::time::Timestamp;
-use profluens_open::pipeline::BuildError;
-use profluens_open::{OpenError, TrackKind};
+use profluens_probe::pipeline::BuildError;
+use profluens_probe::{OpenError, TrackKind};
 
 use crate::gapless::ItemId;
 use crate::rebuffer::RebufferConfigError;

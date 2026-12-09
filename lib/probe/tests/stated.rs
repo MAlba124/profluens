@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use profluens_core::fetch::{Fetch, Need, Step};
-use profluens_open::{Caps, Kind, OpenAt, OpenError, Opened, Want};
+use profluens_probe::{Caps, Kind, OpenAt, OpenError, Opened, Want};
 
 /// More reads than any open of these files makes, an open past it never ends.
 const MAX_READS: usize = 4096;
@@ -102,7 +102,7 @@ fn an_ogg_stream_shorter_than_stated_opens_what_is_there() {
 #[test]
 fn every_container_shorter_than_stated_ends() {
     let dirs = [
-        "lib/open/tests/fixtures",
+        "lib/probe/tests/fixtures",
         "plugins/containers/tests/fixtures/mp4",
         "plugins/containers/tests/fixtures/mkv",
         "plugins/containers/tests/fixtures/avi",

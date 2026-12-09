@@ -522,7 +522,7 @@ fn seek_behind(path: &str, head: &[u8], len: u64, shared: Option<Arc<AviIndex>>)
     (first(&rows[0]), first(&rows[1]))
 }
 
-/// The head lib/open hands on ends at `movi`, no chunk of it is known. An `idx1` of absolute
+/// The head lib/probe hands on ends at `movi`, no chunk of it is known. An `idx1` of absolute
 /// offsets and one of movi-relative offsets seek to the same keyframe, the chunk's own place.
 #[test]
 fn absolute_and_relative_idx1_seek_alike_behind_a_head_ending_at_movi() {

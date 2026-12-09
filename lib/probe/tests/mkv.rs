@@ -6,9 +6,9 @@ use common::*;
 use profluens_containers::mkv::CuesAt;
 use profluens_containers::mkv::walk::MetaAt;
 use profluens_core::fetch::Need;
-use profluens_open::parts::{Index, Meta};
-use profluens_open::probe::head::{MkvHeadAt, MkvHeadError};
-use profluens_open::{Caps, Kind, OpenError, Opened, TrackKind, Want};
+use profluens_probe::parts::{Index, Meta};
+use profluens_probe::sniff::head::{MkvHeadAt, MkvHeadError};
+use profluens_probe::{Caps, Kind, OpenError, Opened, TrackKind, Want};
 
 /// What the tunnel opener reads today, the head a top level element head at a time, the Cues and
 /// the Tags with the attached pictures, each through its own machine.
@@ -22,7 +22,7 @@ fn fhs_tunnel(bytes: &[u8]) -> Vec<Need> {
 
 /// The HLS source, the sniff prefix, the head under 8 MB and the Cues.
 fn fhs_hls(bytes: &[u8]) -> Vec<Need> {
-    let mut log = vec![Need { at: 0, len: profluens_open::probe::PREFIX_LEN }];
+    let mut log = vec![Need { at: 0, len: profluens_probe::sniff::PREFIX_LEN }];
     let h = reads(&mut MkvHeadAt::new(8 << 20), bytes, &mut log).unwrap();
     reads(&mut CuesAt::new(&h.head, 32 << 20), bytes, &mut log);
     log
@@ -367,10 +367,10 @@ fn a_two_octet_nal_length_is_stated() {
     assert_eq!(o.tracks.len(), 2);
     assert_eq!(
         o.skipped,
-        [profluens_open::Skipped {
+        [profluens_probe::Skipped {
             id: 1,
             family: "h264/annexb",
-            why: profluens_open::SkipWhy::BadHead
+            why: profluens_probe::SkipWhy::BadHead
         }]
     );
 }
@@ -558,7 +558,7 @@ fn synth_mkv_extras(
 
 #[test]
 fn want_chapters_reads_mkv_chapters_and_chapter_tags_without_attachments() {
-    use profluens_open::parts::Chapters;
+    use profluens_probe::parts::Chapters;
 
     let overlaps = |log: &[Need], range: &std::ops::Range<u64>| {
         log.iter().any(|need| need.at < range.end && need.at + need.len as u64 > range.start)
@@ -701,7 +701,7 @@ fn mkv_earlier_chapters_past_max_tail_still_coalesces_eof_attachments() {
 #[test]
 fn mkv_playback_cues_prefetch_skips_unlisted_trailing_attachments() {
     use profluens_containers::mkv::ebml::id;
-    use profluens_open::parts::Chapters;
+    use profluens_probe::parts::Chapters;
 
     let (chapters_el, tags_block, attachments_el) = synth_mkv_extras_elements();
     let ebml = el(id::EBML, &el(id::DOC_TYPE, b"matroska"));

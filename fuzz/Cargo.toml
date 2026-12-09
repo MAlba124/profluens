@@ -26,7 +26,7 @@ profluens-sim = { path = "../lib/sim" }
 profluens-vaapi = { path = "../plugins/hw/vaapi" }
 profluens-bitstream = { path = "../lib/bitstream" }
 profluens-opus = { path = "../plugins/audio/opus" }
-profluens-open = { path = "../lib/open" }
+profluens-probe = { path = "../lib/probe" }
 profluens-libav = { path = "../plugins/libav" }
 
 # Own workspace, so the root one neither builds nor excludes it.

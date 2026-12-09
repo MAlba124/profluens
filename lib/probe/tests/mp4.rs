@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use profluens_audio::layout::{BL, BR, FC, FL, FR, LFE};
-use profluens_open::TrackKind;
+use profluens_probe::TrackKind;
 
 const SINE: [&str; 4] = ["-f", "lavfi", "-i", "sine=d=1:r=48000"];
 
@@ -100,14 +100,14 @@ fn a_fragmented_movie_without_mehd_lasts_its_fragments() {
         let video = o.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
         assert_eq!(video.frame_ns, 40 * MS, "{name}");
         assert!(o.tracks.iter().all(|t| t.duration_ns.abs_diff(6 * SECOND) < 40 * MS), "{name}");
-        let profluens_open::parts::Index::Mp4(tables) = o.index().parts() else {
+        let profluens_probe::parts::Index::Mp4(tables) = o.index().parts() else {
             panic!("{name} {:?}", o.index())
         };
         let index = tables.seek_index(&|_| false);
         let last = index.entries.last().map(|e| e.time_ns);
         assert_eq!((index.entries.len(), last), (6, Some(5 * SECOND)), "{name}");
         let (tracks, _) =
-            open_with(&b, profluens_open::Want::TRACKS, profluens_open::Caps::default());
+            open_with(&b, profluens_probe::Want::TRACKS, profluens_probe::Caps::default());
         assert_eq!(tracks.unwrap().duration_ns, o.duration_ns, "{name} described alone");
     }
 }

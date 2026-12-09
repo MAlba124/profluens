@@ -5,9 +5,9 @@ mod common;
 use common::*;
 use profluens_containers::bare::BareKind;
 use profluens_core::fetch::{Need, Window};
-use profluens_open::parts::{Index, Meta};
-use profluens_open::probe::head::Mp4HeadAt;
-use profluens_open::{Caps, Kind, OpenError, Opened, TrackKind, Want};
+use profluens_probe::parts::{Index, Meta};
+use profluens_probe::sniff::head::Mp4HeadAt;
+use profluens_probe::{Caps, Kind, OpenError, Opened, TrackKind, Want};
 
 fn bare(name: &str) -> Vec<u8> {
     fixture(&format!("plugins/containers/tests/fixtures/bare/{name}"))
@@ -150,7 +150,7 @@ fn a_batch_error_of_a_refused_head_leads_to_the_same_cause() {
     let (opened, _) = open_with(&cut, Want::ALL, Caps::default());
     let Err(refused @ OpenError::Bare(_)) = opened else { panic!("{opened:?}") };
     let cause = std::error::Error::source(&refused).unwrap().to_string();
-    let batched = profluens_open::BatchError::Fetch(refused);
+    let batched = profluens_probe::BatchError::Fetch(refused);
     let got = std::error::Error::source(&batched).map(ToString::to_string);
     assert_eq!(got, Some(cause));
 }
@@ -197,7 +197,7 @@ fn flac_chapter_comment() -> Vec<u8> {
 /// while still reading a following VORBIS_COMMENT block for chapters.
 #[test]
 fn flac_playback_skips_picture_block_without_reading_it() {
-    use profluens_open::parts::Chapters;
+    use profluens_probe::parts::Chapters;
 
     let (streaminfo, audio_frames) = flac_parts();
     let comment = flac_chapter_comment();

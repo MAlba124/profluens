@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use profluens_codec_parsers::bits::{BitWriter, push_ebsp};
-use profluens_open::TrackKind;
+use profluens_probe::TrackKind;
 
 /// Main profile 1280x720, frames only, no crop, no VUI.
 fn avc_main_720p() -> Vec<u8> {

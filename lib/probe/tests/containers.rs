@@ -5,9 +5,9 @@ mod common;
 use common::*;
 use profluens_containers::avi::Idx1At;
 use profluens_core::fetch::{Need, Window};
-use profluens_open::parts::{Index, Meta};
-use profluens_open::probe::head::{AviHeadAt, Mp4HeadAt};
-use profluens_open::{Brand, Caps, Kind, TrackKind, Want};
+use profluens_probe::parts::{Index, Meta};
+use profluens_probe::sniff::head::{AviHeadAt, Mp4HeadAt};
+use profluens_probe::{Brand, Caps, Kind, TrackKind, Want};
 
 /// The MP4 opener today, 256 KiB then the head machine over it.
 fn fhs_mp4(b: &[u8]) -> Vec<Need> {
@@ -77,7 +77,7 @@ fn a_moov_behind_the_mdat_is_one_more_read() {
     assert_eq!(&o.head[o.head.len() - 3049..], &small[82550..], "the moov appended");
     assert_eq!(o.tracks.len(), 2);
     let (o, _) = open_with(&b, Want::ALL, Caps { max_head: 1000, ..Caps::default() });
-    assert_eq!(o.err(), Some(profluens_open::OpenError::TooLarge));
+    assert_eq!(o.err(), Some(profluens_probe::OpenError::TooLarge));
 }
 
 /// The AVI opener today, the head a step at a time, the demuxer reading the idx1 at each run.

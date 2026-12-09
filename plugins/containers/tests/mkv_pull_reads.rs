@@ -50,7 +50,7 @@ static DROP: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
-/// As `profluens_open` sizes a demuxer's pool.
+/// As `profluens_probe` sizes a demuxer's pool.
 const POOL_SLOT: usize = 128 << 10;
 const POOL_SLOTS: u32 = 1024;
 const DEMUX_BYTES: u64 = 64 << 20;

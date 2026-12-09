@@ -45,9 +45,9 @@ profluens-containers = { path = "../containers", version = "0.1.0", default-feat
     "mp4_demux",
     "ogg_demux",
 ] }
-# The tag bytes an open read, profluens-open depends on no tags crate.
-# Exact, profluens-tags matches the hidden profluens_open::parts, which may change in any profluens-open release.
-profluens-open = { path = "../../lib/open", version = "=0.1.0" }
+# The tag bytes an open read, profluens-probe depends on no tags crate.
+# Exact, profluens-tags matches the hidden profluens_probe::parts, which may change in any profluens-probe release.
+profluens-probe = { path = "../../lib/probe", version = "=0.1.0" }
 
 [features]
 default = []

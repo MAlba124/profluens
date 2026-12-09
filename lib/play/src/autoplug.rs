@@ -20,10 +20,10 @@ use profluens_libav::{
     LibavTheoraDec, LibavVp6Dec, LibavVp6aDec, LibavVp6fDec, LibavVp7Dec, LibavVp8Dec, LibavVp9Dec,
 };
 use profluens_libflac::{FlacDec, OggFlacDec};
-use profluens_open::{Chroma, TrackKind};
 use profluens_opus::OpusDec;
 #[cfg(feature = "pipewire")]
 use profluens_pipewire::{OutConfig, OutShared, PipeWireSink, Renderer};
+use profluens_probe::{Chroma, TrackKind};
 use profluens_subparse::SubParse;
 use profluens_video::FAMILY as VIDEO_RAW_FAMILY;
 use profluens_video::gpuframe::{DmabufFormat, GpuFrameChannel};
@@ -1029,7 +1029,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn decoder_tables_match_element_sink_offers_and_ogg_flac_demuxer() {
         use profluens_core::fetch::drive_slice;
-        use profluens_open::{Caps, OpenAt, Want};
+        use profluens_probe::{Caps, OpenAt, Want};
         use profluens_registry::{Elements, Raw, decoder_for, raw_of};
 
         // Derive every family from the demuxers' EMITS lists instead of hardcoding them (R3-7).
@@ -1158,7 +1158,7 @@ mod tests {
             );
         }
 
-        // Synthesize a minimal Ogg FLAC BOS page and verify profluens_open's emitted family is
+        // Synthesize a minimal Ogg FLAC BOS page and verify profluens_probe's emitted family is
         // playable (R3-7).
         let mut flac_bos = Vec::with_capacity(51);
         flac_bos.extend_from_slice(&[0x7F, b'F', b'L', b'A', b'C', 1, 0, 0, 0]);

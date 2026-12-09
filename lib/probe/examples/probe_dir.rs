@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use profluens_core::fetch::{Fetch, FileError, Need, Step, drive_file_log};
-use profluens_open::{BatchError, Caps, Kind, OpenAt, OpenBatch, OpenError, Want};
+use profluens_probe::{BatchError, Caps, Kind, OpenAt, OpenBatch, OpenError, Want};
 
 const VIDEO_EXT: &[&str] = &[
     "mkv", "mka", "webm", "mp4", "m4v", "m4a", "mov", "avi", "ts", "m2ts", "mts", "mpg", "mpeg",
@@ -150,13 +150,13 @@ fn main() {
 /// A track as both opens must agree on it, the fields a sparse head leaves unknown apart.
 #[derive(PartialEq, Debug)]
 struct Agreed {
-    track: profluens_open::TrackDesc,
+    track: profluens_probe::TrackDesc,
     head: Vec<u8>,
     language: String,
     title: String,
 }
 
-fn agreed(opened: &profluens_open::Opened) -> Vec<Agreed> {
+fn agreed(opened: &profluens_probe::Opened) -> Vec<Agreed> {
     opened
         .tracks
         .iter()

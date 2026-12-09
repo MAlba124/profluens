@@ -1,7 +1,7 @@
 //! The parts of [`crate::Index`], [`crate::Meta`] and [`crate::Chapters`]. Outside semver, for
-//! profluens-tags and the tests, they change with the containers profluens-open opens.
-//! profluens-tags depends on one exact profluens-open version, and every profluens-open release is
-//! followed by a profluens-tags release.
+//! profluens-tags and the tests, they change with the containers profluens-probe opens.
+//! profluens-tags depends on one exact profluens-probe version, and every profluens-probe release
+//! is followed by a profluens-tags release.
 
 use std::fmt;
 use std::ops::Range;

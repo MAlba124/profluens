@@ -647,21 +647,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-open"
-version = "0.1.0"
-dependencies = [
- "profluens-audio",
- "profluens-codec-parsers",
- "profluens-containers",
- "profluens-core",
- "profluens-core-elements",
- "profluens-libav",
- "profluens-libflac",
- "profluens-reactor",
- "profluens-video",
-]
-
-[[package]]
 name = "profluens-opus"
 version = "0.1.0"
 dependencies = [
@@ -698,13 +683,28 @@ dependencies = [
  "profluens-core-elements",
  "profluens-libav",
  "profluens-libflac",
- "profluens-open",
  "profluens-opus",
  "profluens-pipewire",
+ "profluens-probe",
  "profluens-reactor",
  "profluens-registry",
  "profluens-subparse",
  "profluens-vaapi",
+ "profluens-video",
+]
+
+[[package]]
+name = "profluens-probe"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-codec-parsers",
+ "profluens-containers",
+ "profluens-core",
+ "profluens-core-elements",
+ "profluens-libav",
+ "profluens-libflac",
+ "profluens-reactor",
  "profluens-video",
 ]
 
@@ -760,7 +760,7 @@ version = "0.1.0"
 dependencies = [
  "profluens-containers",
  "profluens-core",
- "profluens-open",
+ "profluens-probe",
  "profluens-reactor",
  "profluens-sim",
  "profluens-tags",
@@ -794,7 +794,7 @@ dependencies = [
  "profluens-libav",
  "profluens-libdav1d-sys",
  "profluens-memory",
- "profluens-open",
+ "profluens-probe",
  "profluens-reactor",
  "profluens-registry",
  "profluens-video",

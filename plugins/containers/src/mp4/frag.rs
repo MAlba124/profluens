@@ -632,7 +632,7 @@ pub(crate) fn summarize(
     Ok(())
 }
 
-/// The most an `mfra` is read to, as `profluens_open::probe` reads it.
+/// The most an `mfra` is read to, as `profluens_probe::sniff` reads it.
 const MAX_MFRA: u64 = 16 << 20;
 /// The first read at the last `moof`, most hold the whole atom.
 const MOOF_FIRST: u64 = 64 << 10;

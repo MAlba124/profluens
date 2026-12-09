@@ -3406,7 +3406,7 @@ mod tests {
         let dirs = [
             "plugins/containers/tests/fixtures/mp4",
             "plugins/containers/tests/fixtures/mp4/frag",
-            "lib/open/tests/fixtures",
+            "lib/probe/tests/fixtures",
             "lib/video/tests/fixtures",
         ];
         let (mut files, mut samples) = (0, 0);

@@ -9,7 +9,7 @@ profluens-reactor lib/reactor
 profluens-vaapi plugins/hw/vaapi
 profluens-av1 plugins/video/av1
 profluens-text plugins/text
-profluens-open lib/open
+profluens-probe lib/probe
 profluens-containers plugins/containers
 profluens-libflac plugins/audio/libflac
 profluens-opus plugins/audio/opus

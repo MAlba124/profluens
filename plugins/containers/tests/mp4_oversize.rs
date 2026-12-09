@@ -32,7 +32,7 @@ const SMALL_POOL: (usize, u32, u64) = (16 << 10, 16, BUDGET);
 const BUDGET: u64 = 256 << 10;
 /// A pool every sample of these files fits.
 const ROOMY_POOL: (usize, u32, u64) = (64 << 10, 512, 32 << 20);
-/// lib/open's demuxer pool.
+/// lib/probe's demuxer pool.
 const OPEN_POOL: (usize, u32, u64) = (128 << 10, 1024, 64 << 20);
 /// A quarter past the small budget.
 const LARGE: u32 = (BUDGET + BUDGET / 4) as u32;
@@ -327,7 +327,7 @@ fn a_consumer_that_takes_nothing_holds_a_bounded_count_of_large_samples() {
     }
 }
 
-/// A 20 MiB picture through the pipeline's default pool and lib/open's.
+/// A 20 MiB picture through the pipeline's default pool and lib/probe's.
 #[test]
 fn a_20_mib_sample_goes_out_through_the_default_pool_and_lib_opens() {
     let mut sizes = vec![SMALL; 12];

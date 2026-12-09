@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_methods, clippy::unwrap_used, clippy::too_many_lines, dead_code)]
 
 use profluens_core::fetch::{Fetch, Need, drive_slice_log};
-use profluens_open::{Caps, OpenAt, OpenError, Opened, Want};
+use profluens_probe::{Caps, OpenAt, OpenError, Opened, Want};
 
 pub const MS: u64 = 1_000_000;
 
@@ -13,7 +13,7 @@ pub fn fixture(path: &str) -> Vec<u8> {
 }
 
 pub fn own(name: &str) -> Vec<u8> {
-    fixture(&format!("lib/open/tests/fixtures/{name}"))
+    fixture(&format!("lib/probe/tests/fixtures/{name}"))
 }
 
 /// What ffmpeg writes for `args` into a file named `name`, made once per argument set, None

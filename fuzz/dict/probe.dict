@@ -1,4 +1,4 @@
-# Container magics profluens-open's probe matches and the box, EBML and RIFF names its head readers walk.
+# Container magics profluens-probe's probe matches and the box, EBML and RIFF names its head readers walk.
 ebml="\x1a\x45\xdf\xa3"
 cluster="\x1f\x43\xb6\x75"
 ftyp="ftyp"

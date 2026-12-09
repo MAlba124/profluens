@@ -465,8 +465,8 @@ pub fn vorbis_chapters<'b>(
 /// The chapters of a file as its open read them, none when neither meta nor chapters were
 /// wanted. Call it before [`crate::item::taken`], which moves the meta out. ID3v2 `CHAP`
 /// frames are not read.
-pub fn chapters(opened: &profluens_open::Opened) -> ItemChapters {
-    use profluens_open::parts::{Chapters, Meta};
+pub fn chapters(opened: &profluens_probe::Opened) -> ItemChapters {
+    use profluens_probe::parts::{Chapters, Meta};
     match opened.meta().parts() {
         Meta::Mkv(mkv_meta) => mkv_chapters(&mkv_meta.chapters, &mkv_meta.tags, opened.duration_ns),
         Meta::Moov(range) => {

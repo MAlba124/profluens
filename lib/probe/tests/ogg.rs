@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use profluens_core::fetch::Need;
-use profluens_open::parts::Meta;
-use profluens_open::{Caps, Kind, OpenError, SkipWhy, Skipped, TrackKind, Want};
+use profluens_probe::parts::Meta;
+use profluens_probe::{Caps, Kind, OpenError, SkipWhy, Skipped, TrackKind, Want};
 
 /// What the tunnel opener reads today, 64 KiB of head and the last 64 KiB.
 fn fhs_tunnel(len: usize) -> Vec<Need> {
@@ -135,7 +135,7 @@ fn a_comment_past_the_window_grows_the_head() {
     let (opened_small, _) = open_with(&small_ogg, Want::PLAYBACK, Caps::default());
     let opened_small = opened_small.unwrap();
     assert!(!opened_small.has_meta());
-    assert!(matches!(opened_small.chapters().parts(), profluens_open::parts::Chapters::Ogg(_)));
+    assert!(matches!(opened_small.chapters().parts(), profluens_probe::parts::Chapters::Ogg(_)));
 }
 
 /// A Vorbis stream's head is its three header packets Xiph laced, the Matroska CodecPrivate.

@@ -13,7 +13,7 @@ use std::time::Duration;
 use profluens_core::fetch::{FileError, drive_file, drive_slice};
 use profluens_core::id::ElementId;
 use profluens_core::io::{Completion, Handle, IoError, IoResult, Op, Reactor, Submission};
-use profluens_open::{BatchError, Caps, OpenAt, OpenBatch, Opened, Want};
+use profluens_probe::{BatchError, Caps, OpenAt, OpenBatch, Opened, Want};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -22,7 +22,7 @@ fn root() -> PathBuf {
 /// Every committed media fixture, a source file no container leads and a missing path.
 fn inputs() -> Vec<PathBuf> {
     let dirs = [
-        "lib/open/tests/fixtures",
+        "lib/probe/tests/fixtures",
         "plugins/containers/tests/fixtures/mp4",
         "plugins/containers/tests/fixtures/mkv",
         "plugins/containers/tests/fixtures/avi",
@@ -59,8 +59,8 @@ fn inputs() -> Vec<PathBuf> {
     }
     paths.sort();
     assert!(paths.len() >= 20, "{} fixtures", paths.len());
-    paths.push(root().join("lib/open/src/batch.rs"));
-    paths.push(root().join("lib/open/tests/no such file.mkv"));
+    paths.push(root().join("lib/probe/src/batch.rs"));
+    paths.push(root().join("lib/probe/tests/no such file.mkv"));
     paths
 }
 

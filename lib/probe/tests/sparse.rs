@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use profluens_core::fetch::Need;
-use profluens_open::{Caps, Opened, TrackDesc, Want};
+use profluens_probe::{Caps, Opened, TrackDesc, Want};
 
 fn sparse(window: usize) -> Caps {
     Caps { window, sparse_moov: true, ..Caps::default() }
@@ -28,10 +28,10 @@ fn bytes_of(log: &[Need]) -> usize {
 const FIXTURES: [&str; 6] = [
     "plugins/containers/tests/fixtures/mp4/tiny_av.mp4",
     "plugins/containers/tests/fixtures/mp4/moov_last.mp4",
-    "lib/open/tests/fixtures/av1.mp4",
-    "lib/open/tests/fixtures/opus_5_1.mp4",
-    "lib/open/tests/fixtures/par_pasp.mp4",
-    "lib/open/tests/fixtures/tone.m4a",
+    "lib/probe/tests/fixtures/av1.mp4",
+    "lib/probe/tests/fixtures/opus_5_1.mp4",
+    "lib/probe/tests/fixtures/par_pasp.mp4",
+    "lib/probe/tests/fixtures/tone.m4a",
 ];
 
 /// Small files hold their tables in a read or two, the sparse open then tells all the whole

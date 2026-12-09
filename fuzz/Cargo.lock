@@ -168,8 +168,8 @@ dependencies = [
  "profluens-core",
  "profluens-libav",
  "profluens-libflac",
- "profluens-open",
  "profluens-opus",
+ "profluens-probe",
  "profluens-sim",
  "profluens-subparse",
  "profluens-tags",
@@ -232,17 +232,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-open"
-version = "0.1.0"
-dependencies = [
- "profluens-audio",
- "profluens-codec-parsers",
- "profluens-containers",
- "profluens-core",
- "profluens-video",
-]
-
-[[package]]
 name = "profluens-opus"
 version = "0.1.0"
 dependencies = [
@@ -250,6 +239,17 @@ dependencies = [
  "profluens-core",
  "profluens-libopus-sys",
  "profluens-registry",
+]
+
+[[package]]
+name = "profluens-probe"
+version = "0.1.0"
+dependencies = [
+ "profluens-audio",
+ "profluens-codec-parsers",
+ "profluens-containers",
+ "profluens-core",
+ "profluens-video",
 ]
 
 [[package]]
@@ -288,7 +288,7 @@ version = "0.1.0"
 dependencies = [
  "profluens-containers",
  "profluens-core",
- "profluens-open",
+ "profluens-probe",
  "profluens-reactor",
 ]
 

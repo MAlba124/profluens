@@ -30,8 +30,8 @@ use profluens_core::id::{ElementId, SinkPad};
 use profluens_core::level::Limit;
 use profluens_core::pipeline::{SeekMode, SeekPlan};
 use profluens_core::time::Timestamp;
-use profluens_open::pipeline::{demuxer, route};
-use profluens_open::{Caps, OpenAt, OpenError, Opened, TrackKind, Want};
+use profluens_probe::pipeline::{demuxer, route};
+use profluens_probe::{Caps, OpenAt, OpenError, Opened, TrackKind, Want};
 
 const POOL_SLOT_BYTES: usize = 128 << 10;
 const POOL_SLOTS: u32 = 1024;
@@ -517,10 +517,10 @@ fn bench_nvme_floor(path: &Path) -> Result<(), BenchError> {
 }
 
 fn streamer_sniff(file: &File, len: u64) -> Result<bool, BenchError> {
-    let mut prefix = [0u8; profluens_open::probe::PREFIX_LEN];
+    let mut prefix = [0u8; profluens_probe::sniff::PREFIX_LEN];
     let got = read_exact_at(file, 0, &mut prefix)?;
     let slice = &prefix[..got];
-    if profluens_open::probe::probe(slice).is_err() {
+    if profluens_probe::sniff::probe(slice).is_err() {
         return Ok(false);
     }
     let mut machine =
@@ -606,7 +606,7 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
         probe_after_sniff_ms,
         cold_sniff_ms + probe_after_sniff_ms,
         after_needs.len() + 1,
-        (profluens_open::probe::PREFIX_LEN as u64
+        (profluens_probe::sniff::PREFIX_LEN as u64
             + after_needs.iter().map(|n| n.len as u64).sum::<u64>()) as f64
             / 1024.0
     );
@@ -648,15 +648,15 @@ fn bench_startup_probe(path: &Path) -> Result<Arc<Opened>, BenchError> {
     Ok(Arc::new(cold_all.opened))
 }
 
-fn meta_label(meta: &profluens_open::parts::Meta) -> &'static str {
+fn meta_label(meta: &profluens_probe::parts::Meta) -> &'static str {
     match meta {
-        profluens_open::parts::Meta::None => "none",
-        profluens_open::parts::Meta::Mkv(mkv) if !mkv.chapters.is_empty() => "mkv+chapters",
-        profluens_open::parts::Meta::Mkv(mkv) if !mkv.pictures.is_empty() => "mkv+pics",
-        profluens_open::parts::Meta::Mkv(_) => "mkv",
-        profluens_open::parts::Meta::Moov(_) => "moov",
-        profluens_open::parts::Meta::Ogg(_) => "ogg",
-        profluens_open::parts::Meta::Bare { .. } => "bare",
+        profluens_probe::parts::Meta::None => "none",
+        profluens_probe::parts::Meta::Mkv(mkv) if !mkv.chapters.is_empty() => "mkv+chapters",
+        profluens_probe::parts::Meta::Mkv(mkv) if !mkv.pictures.is_empty() => "mkv+pics",
+        profluens_probe::parts::Meta::Mkv(_) => "mkv",
+        profluens_probe::parts::Meta::Moov(_) => "moov",
+        profluens_probe::parts::Meta::Ogg(_) => "ogg",
+        profluens_probe::parts::Meta::Bare { .. } => "bare",
     }
 }
 

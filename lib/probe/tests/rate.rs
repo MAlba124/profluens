@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use profluens_open::TrackKind;
+use profluens_probe::TrackKind;
 
 /// The video track's frame duration, ns.
 fn frame_ns(bytes: &[u8]) -> u64 {

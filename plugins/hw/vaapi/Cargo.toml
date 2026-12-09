@@ -30,8 +30,8 @@ harness = false
 profluens-reactor = { path = "../../../lib/reactor" }
 profluens-core = { path = "../../../core", features = ["harness"] }
 profluens-containers = { path = "../../containers" }
-# The bench opens Matroska and MP4 files through profluens-open's demuxer builder.
-profluens-open = { path = "../../../lib/open", features = ["pipeline"] }
+# The bench opens Matroska and MP4 files through profluens-probe's demuxer builder.
+profluens-probe = { path = "../../../lib/probe", features = ["pipeline"] }
 # Software decoders for the encode round-trip and VP9 PSNR gates.
 profluens-libav = { path = "../../libav" }
 profluens-core-elements = { path = "../../../lib/core-elements" }

@@ -13,8 +13,8 @@ pub mod parts;
 #[cfg(feature = "pipeline")]
 pub mod pipeline;
 mod plus;
-pub mod probe;
 mod ps;
+pub mod sniff;
 mod sps;
 mod ts;
 mod wav;
@@ -25,9 +25,9 @@ use std::sync::Arc;
 
 pub use at::OpenAt;
 pub use batch::{BatchError, OpenBatch, Reads};
-pub use probe::Kind;
-use probe::{AviHeadError, MkvHeadError, Mp4HeadError};
 use profluens_video::color::{HdrStatic, StreamColor};
+pub use sniff::Kind;
+use sniff::{AviHeadError, MkvHeadError, Mp4HeadError};
 
 /// What an open reads past the tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,7 +293,7 @@ pub struct Skipped {
 pub struct Index(pub(crate) parts::Index);
 
 impl Index {
-    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-probe
     /// exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Index {
@@ -306,14 +306,14 @@ impl Index {
 pub struct Meta(pub(crate) parts::Meta);
 
 impl Meta {
-    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-probe
     /// exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Meta {
         &self.0
     }
 
-    /// Outside semver, for profluens-tags, which pins profluens-open exactly.
+    /// Outside semver, for profluens-tags, which pins profluens-probe exactly.
     #[doc(hidden)]
     pub fn into_parts(self) -> parts::Meta {
         self.0
@@ -326,7 +326,7 @@ impl Meta {
 pub struct Chapters(pub(crate) parts::Chapters);
 
 impl Chapters {
-    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-probe
     /// exactly.
     #[doc(hidden)]
     pub fn parts(&self) -> &parts::Chapters {
@@ -394,14 +394,14 @@ impl Opened {
         !matches!(self.meta.0, parts::Meta::None)
     }
 
-    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-probe
     /// exactly.
     #[doc(hidden)]
     pub fn index(&self) -> &Index {
         &self.index
     }
 
-    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-probe
     /// exactly.
     #[doc(hidden)]
     pub fn meta(&self) -> &Meta {
@@ -409,20 +409,20 @@ impl Opened {
     }
 
     /// The meta moved out, none left behind. Outside semver, for profluens-tags, which pins
-    /// profluens-open exactly.
+    /// profluens-probe exactly.
     #[doc(hidden)]
     pub fn take_meta(&mut self) -> Meta {
         std::mem::take(&mut self.meta)
     }
 
-    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-open
+    /// Outside semver, for profluens-tags and the tests. profluens-tags pins profluens-probe
     /// exactly.
     #[doc(hidden)]
     pub fn chapters(&self) -> &Chapters {
         &self.chapters
     }
 
-    /// Outside semver, for profluens-tags, which pins profluens-open exactly.
+    /// Outside semver, for profluens-tags, which pins profluens-probe exactly.
     #[doc(hidden)]
     pub fn chapter_track(&self) -> &profluens_containers::mp4::chapters::ChapterTrack {
         &self.chapter_track
@@ -509,8 +509,8 @@ impl Brand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenError {
     /// No supported container or codec leads the file.
-    Unknown(probe::ProbeError),
-    /// A container profluens-open does not open.
+    Unknown(sniff::ProbeError),
+    /// A container profluens-probe does not open.
     Unsupported(Kind),
     /// No track in the head, or a program stream with neither audio nor video.
     NoStreams,
@@ -956,10 +956,10 @@ mod tests {
     fn a_head_in_the_window_is_the_machines() {
         for rel in [
             "plugins/containers/tests/fixtures/mp4/cues_last.mkv",
-            "lib/open/tests/fixtures/tagged.mkv",
+            "lib/probe/tests/fixtures/tagged.mkv",
         ] {
             let b = fixture(rel);
-            let want = drive_slice(&mut probe::head::MkvHeadAt::new(64 << 20), &b).unwrap();
+            let want = drive_slice(&mut sniff::head::MkvHeadAt::new(64 << 20), &b).unwrap();
             let passed = mkv::Passed {
                 tags: want.tags,
                 attachments: want.attachments,
@@ -975,13 +975,13 @@ mod tests {
             assert_eq!(mkv::head_in(&b[..want.head.len()], 64 << 20), None, "the Cluster unseen");
         }
         let b = fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
-        let want = drive_slice(&mut probe::head::Mp4HeadAt::new(&b, b.len() as u64), &b).unwrap();
+        let want = drive_slice(&mut sniff::head::Mp4HeadAt::new(&b, b.len() as u64), &b).unwrap();
         assert_eq!(mp4::head_in(&b, b.len() as u64), Some(want.len()));
         let last = fixture("plugins/containers/tests/fixtures/mp4/moov_last.mp4");
         assert_eq!(mp4::head_in(&last, last.len() as u64), None, "the moov behind the mdat");
         assert_eq!(mp4::head_in(&b[..100], b.len() as u64), None, "the moov cut");
         let avi = fixture("plugins/containers/tests/fixtures/avi/tiny.avi");
-        let want = drive_slice(&mut probe::head::AviHeadAt::new(16 << 20), &avi).unwrap();
+        let want = drive_slice(&mut sniff::head::AviHeadAt::new(16 << 20), &avi).unwrap();
         assert_eq!(avi::movi_in(&avi, 16 << 20), Some(want.len()));
         assert_eq!(avi::movi_in(&avi, 100), None);
     }

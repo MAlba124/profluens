@@ -34,10 +34,10 @@ use profluens_core::time::Timestamp;
 use profluens_core_elements::io::FileSrc;
 use profluens_libav::LibavAudioDec;
 use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
-use profluens_open::pipeline::{
+use profluens_probe::pipeline::{
     BuildError, DEMUX_BYTES, Out, demuxer, demuxer_from_source, demuxer_with, route,
 };
-use profluens_open::{Caps, Kind, OpenAt, Opened, TrackKind, Want};
+use profluens_probe::{Caps, Kind, OpenAt, Opened, TrackKind, Want};
 
 static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];
 static PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &ANY }];
@@ -161,11 +161,11 @@ fn a_caller_built_file_source_demuxes_as_demuxer_with_does() {
 #[test]
 fn every_container_plays_its_tracks_through_the_routes() {
     plays("plugins/containers/tests/fixtures/mp4/cues_last.mkv", Kind::Mkv);
-    plays("lib/open/tests/fixtures/tone.webm", Kind::Mkv);
+    plays("lib/probe/tests/fixtures/tone.webm", Kind::Mkv);
     plays("plugins/containers/tests/fixtures/mp4/tiny_av.mp4", Kind::Mp4);
     plays("plugins/containers/tests/fixtures/mp4/moov_last.mp4", Kind::Mp4);
     plays("plugins/containers/tests/fixtures/avi/tiny.avi", Kind::Avi);
-    plays("lib/open/tests/fixtures/tone.opus", Kind::Ogg);
+    plays("lib/probe/tests/fixtures/tone.opus", Kind::Ogg);
     plays("plugins/containers/tests/fixtures/flv/h264_aac.flv", Kind::Flv);
     plays("plugins/containers/tests/fixtures/bare/tone.flac", Kind::Flac);
     plays("plugins/containers/tests/fixtures/bare/tone.mp3", Kind::Mp3);
@@ -324,7 +324,7 @@ fn an_mp4_run_takes_the_tables_of_the_open() {
         "plugins/containers/tests/fixtures/mp4/moov_last.mp4",
     ] {
         let o = opened(rel);
-        let profluens_open::parts::Index::Mp4(tables) = o.index().parts() else {
+        let profluens_probe::parts::Index::Mp4(tables) = o.index().parts() else {
             panic!("{rel} {:?}", o.index())
         };
         assert_eq!(Arc::strong_count(tables), 1);
@@ -354,7 +354,11 @@ fn sheds(path: &Path) {
     let shed = o.shed_head();
     assert!(shed > 0 && o.head.len() == len - shed, "{rel} shed {shed} of {len}");
     assert!(o.head.len() <= 64, "{rel} keeps {}", o.head.len());
-    assert_eq!((o.brand(), o.meta().parts()), (brand, &profluens_open::parts::Meta::None), "{rel}");
+    assert_eq!(
+        (o.brand(), o.meta().parts()),
+        (brand, &profluens_probe::parts::Meta::None),
+        "{rel}"
+    );
     assert_eq!(o.shed_head(), 0, "{rel} once");
     for run in 1..=2 {
         assert_eq!(counted(path, &o), whole, "{rel} run {run}");
@@ -517,7 +521,7 @@ fn a_head_a_run_reads_is_not_shed() {
     let mut log = Vec::new();
     let mut o =
         drive_file_log(&mut OpenAt::new(len, Want::TRACKS, Caps::default()), &f, &mut log).unwrap();
-    assert!(matches!(o.index().parts(), profluens_open::parts::Index::None), "{:?}", o.index());
+    assert!(matches!(o.index().parts(), profluens_probe::parts::Index::None), "{:?}", o.index());
     let head = o.head.len();
     assert_eq!((o.shed_head(), o.head.len()), (0, head));
     assert!(counted(&path, &o).iter().all(|c| c.1 > 0), "the run folds from the head");
@@ -529,7 +533,7 @@ fn a_head_a_run_reads_is_not_shed() {
 fn a_matroska_run_takes_the_head_the_open_parsed() {
     let rel = "plugins/containers/tests/fixtures/mp4/cues_last.mkv";
     let o = opened(rel);
-    let profluens_open::parts::Index::Mkv(parsed) = o.index().parts() else {
+    let profluens_probe::parts::Index::Mkv(parsed) = o.index().parts() else {
         panic!("{:?}", o.index())
     };
     assert!(!parsed.cues.is_empty() && !parsed.tracks.is_empty());
@@ -616,7 +620,7 @@ enum Way {
     /// `filesrc ! decoder`, the decoder framing the bytes and publishing the index, as fhs HLS
     /// reads a bare file today.
     Today,
-    /// profluens-open's `baresrc ! decoder`.
+    /// profluens-probe's `baresrc ! decoder`.
     Open,
 }
 
@@ -765,7 +769,7 @@ fn synth_flac(secs: u32, table: bool) -> Vec<u8> {
 /// The audio frames of `rel`, past its tags and Xing frame, `times` over.
 fn repeated(rel: &str, times: usize) -> Vec<u8> {
     let o = opened(rel);
-    let profluens_open::parts::Index::Bare(h) = o.index().parts() else {
+    let profluens_probe::parts::Index::Bare(h) = o.index().parts() else {
         panic!("{rel} is not bare")
     };
     std::fs::read(path_of(rel)).unwrap()[h.first as usize..h.end as usize].repeat(times)
@@ -802,7 +806,7 @@ fn bare_files() -> &'static [Bare] {
 /// The rate, bytes a sample frame and samples a codec frame of `path`, the decoders put out s16.
 fn shape(path: &Path) -> (u32, usize, u32) {
     let o = opened_at(path);
-    let profluens_open::parts::Index::Bare(h) = o.index().parts() else {
+    let profluens_probe::parts::Index::Bare(h) = o.index().parts() else {
         panic!("{} is not bare", path.display())
     };
     (o.tracks[0].rate, usize::from(o.tracks[0].channels) * 2, h.spf)

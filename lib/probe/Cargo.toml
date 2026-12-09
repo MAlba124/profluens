@@ -1,6 +1,6 @@
 [package]
-name = "profluens-open"
-description = "Media file opening and probing for profluens"
+name = "profluens-probe"
+description = "Media file probing for profluens"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ repository.workspace = true
 include = ["/src/**", "/LICENSE"]
 
 [lib]
-name = "profluens_open"
+name = "profluens_probe"
 
 [[example]]
 name = "stream_bench"

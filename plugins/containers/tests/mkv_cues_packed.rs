@@ -14,7 +14,7 @@ use profluens_containers::mkv::{
 
 /// The directories of the repository that hold Matroska fixtures, from this crate.
 const FIXTURES: [&str; 5] = [
-    "../../lib/open/tests/fixtures",
+    "../../lib/probe/tests/fixtures",
     "../audio/opus/tests/fixtures",
     "../../lib/video/tests/fixtures",
     "tests/fixtures/bare",

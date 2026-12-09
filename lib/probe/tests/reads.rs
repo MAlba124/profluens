@@ -7,8 +7,8 @@ use profluens_containers::bare::BareKind;
 use profluens_containers::mkv::CuesAt;
 use profluens_containers::mkv::walk::MetaAt;
 use profluens_core::fetch::{Need, Window};
-use profluens_open::probe::head::{AviHeadAt, MkvHeadAt, Mp4HeadAt};
-use profluens_open::{Caps, Want};
+use profluens_probe::sniff::head::{AviHeadAt, MkvHeadAt, Mp4HeadAt};
+use profluens_probe::{Caps, Want};
 
 /// The reads fhs makes today to open `b` for the tunnel, by the machines its openers run.
 fn today(b: &[u8], kind: &str) -> Vec<Need> {
@@ -42,7 +42,7 @@ fn today(b: &[u8], kind: &str) -> Vec<Need> {
         }
         _ => {
             // the HLS source, the sniff prefix then the demuxer's head
-            log.push(Need { at: 0, len: profluens_open::probe::PREFIX_LEN });
+            log.push(Need { at: 0, len: profluens_probe::sniff::PREFIX_LEN });
             log.push(Need { at: 0, len: b.len().min(profluens_containers::flv::HEAD) });
         }
     }

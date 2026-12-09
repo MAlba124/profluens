@@ -7,7 +7,7 @@ members = [
     "lib/codec-parsers",
     "lib/core-elements",
     "lib/memory",
-    "lib/open",
+    "lib/probe",
     "lib/play",
     "lib/reactor",
     "lib/registry",

@@ -25,9 +25,9 @@ use profluens_core::topology::Leave;
 use profluens_core_elements::flow::{
     BufferKeys, BufferSnapshot, PlaybackBufferConfig, PlaybackBufferHandle,
 };
-use profluens_open::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
 #[cfg(feature = "pipewire")]
 use profluens_pipewire::{DEFAULT_RATE, OutShared, Renderer};
+use profluens_probe::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
 use profluens_video::gpuframe::GpuFrameChannel;
 
 use crate::autoplug::{
@@ -2790,7 +2790,7 @@ fn build_item_branches(
     expected_base: Timestamp,
     created_out: &mut Vec<ElementId>,
 ) -> Result<BuiltItem, PlayError> {
-    let demux_id = profluens_open::pipeline::demuxer(
+    let demux_id = profluens_probe::pipeline::demuxer(
         pipeline,
         prepared.file,
         &prepared.path,
@@ -2848,7 +2848,7 @@ fn build_item_branches(
 
     if let (Some(track), Some(video_sink_id)) = (video_track, tails.video_sink)
         && let Some(route) =
-            profluens_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
+            profluens_probe::pipeline::route(pipeline, demux_id, &prepared.opened, track)
     {
         let pad = route.pad(pipeline, demux_id)?;
         let stamper = BranchStamper::new(
@@ -2892,7 +2892,7 @@ fn build_item_branches(
 
     if let (Some(track), Some(audio_join_id)) = (audio_track, tails.audio_join)
         && let Some(route) =
-            profluens_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
+            profluens_probe::pipeline::route(pipeline, demux_id, &prepared.opened, track)
     {
         let pad = route.pad(pipeline, demux_id)?;
         let stamper = BranchStamper::new(
@@ -2933,7 +2933,7 @@ fn build_item_branches(
 
     if let (Some(track), Some(subtitle_sink_id)) = (text_track, tails.subtitle_sink)
         && let Some(route) =
-            profluens_open::pipeline::route(pipeline, demux_id, &prepared.opened, track)
+            profluens_probe::pipeline::route(pipeline, demux_id, &prepared.opened, track)
     {
         let pad = route.pad(pipeline, demux_id)?;
         let stamper = BranchStamper::new(
@@ -8281,7 +8281,7 @@ mod tests {
             duration: Some(Timestamp::from_secs(2)),
             tracks: vec![TrackInfo {
                 id: 0,
-                kind: profluens_open::TrackKind::Video,
+                kind: profluens_probe::TrackKind::Video,
                 family: "h264/annexb",
                 language: String::new(),
                 title: String::new(),

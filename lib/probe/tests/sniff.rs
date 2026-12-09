@@ -5,8 +5,8 @@ mod common;
 use std::process::Command;
 
 use common::*;
-use profluens_open::probe::{PREFIX_LEN, probe};
-use profluens_open::{Kind, OpenError, TrackKind};
+use profluens_probe::sniff::{PREFIX_LEN, probe};
+use profluens_probe::{Kind, OpenError, TrackKind};
 
 /// What ffmpeg writes from `args` as `name`, None when it cannot, the test then skips.
 fn ffmpeg(name: &str, args: &[&str]) -> Option<Vec<u8>> {
@@ -88,7 +88,7 @@ fn a_subtitle_text_is_unknown() {
     let bom8 = [&[0xEF, 0xBB, 0xBF][..], text.as_bytes()].concat();
     for b in [text.as_bytes(), &le, &be, &bom8, &le[..200]] {
         assert_eq!(sniff(b), None, "{:02X?}", &b[..4]);
-        let (o, _) = open_with(b, profluens_open::Want::ALL, profluens_open::Caps::default());
+        let (o, _) = open_with(b, profluens_probe::Want::ALL, profluens_probe::Caps::default());
         assert!(matches!(o, Err(OpenError::Unknown(_))), "{:02X?}", &b[..4]);
     }
 }

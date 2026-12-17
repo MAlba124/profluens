@@ -319,7 +319,7 @@ pub fn expand(
     movie: &Movie<'_>,
     place: Place,
     next_dts: &mut [u64],
-    out: &mut Vec<Sample>,
+    out: &mut Vec<(Sample, u32)>,
 ) -> Result<Option<u64>, Mp4Error> {
     // A sample holds an octet at least, and they are disjoint.
     let room = place.mdat.1.saturating_sub(place.mdat.0).min(MAX_FRAGMENT_SAMPLES as u64) as usize;
@@ -408,7 +408,8 @@ pub fn expand(
                 }
                 let pts = stamp(raw + i128::from(row.offset));
                 let sync = flags & NON_SYNC == 0;
-                out.push(Sample::new(index as u16, offset, size, stamp(raw), pts, sync)?);
+                let sample = Sample::new(index as u16, offset, size, stamp(raw), pts, sync)?;
+                out.push((sample, duration));
                 offset = end;
             }
         }

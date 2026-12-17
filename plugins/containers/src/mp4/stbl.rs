@@ -1780,21 +1780,35 @@ impl TrackTable {
         self.span().filter(|_| shown && self.offsets.is_empty())
     }
 
+    /// The first entry of sample `n` and the entries it holds, more than one for grouped PCM.
+    /// None for a group number past the runs.
+    fn entries_of(&self, n: u32) -> Option<(u32, u32)> {
+        if self.group == 0 {
+            return Some((n, 1));
+        }
+        let groups = &self.groups;
+        let r = upto(groups.len(), |i| groups[i], n, &mut 0).checked_sub(1)?;
+        let (run, into) = (self.runs[r], n - groups[r]);
+        let each = run.per_chunk.div_ceil(PCM_GROUP).max(1);
+        let frames = (into / each).wrapping_mul(run.per_chunk);
+        let k = into % each * PCM_GROUP;
+        let first = run.first_entry.wrapping_add(frames).wrapping_add(k);
+        Some((first, run.per_chunk.saturating_sub(k).min(PCM_GROUP)))
+    }
+
+    /// The ticks sample `n` lasts by its `stts` deltas, the last sample's included. None for a
+    /// track without them.
+    pub(crate) fn lasts(&self, n: u32) -> Option<i64> {
+        let (first, count) = self.entries_of(n).filter(|_| !self.times.is_empty())?;
+        let mut hint = 0;
+        let from = self.dts(first, &mut hint);
+        let to = self.dts(first.saturating_add(count), &mut hint);
+        Some(to.saturating_sub(from).min(i64::MAX as u64) as i64)
+    }
+
     /// When sample `n` of a [`TrackTable::rising`] track is presented.
     fn pts_of(&self, n: u32) -> i64 {
-        let entry = match self.group {
-            0 => n,
-            _ => {
-                let groups = &self.groups;
-                let Some(r) = upto(groups.len(), |i| groups[i], n, &mut 0).checked_sub(1) else {
-                    return 0;
-                };
-                let (run, into) = (self.runs[r], n - groups[r]);
-                let each = run.per_chunk.div_ceil(PCM_GROUP).max(1);
-                let frames = (into / each).wrapping_mul(run.per_chunk);
-                run.first_entry.wrapping_add(frames).wrapping_add(into % each * PCM_GROUP)
-            }
-        };
+        let Some((entry, _)) = self.entries_of(n) else { return 0 };
         let dts = self.dts(entry, &mut 0).min(i64::MAX as u64) as i64;
         match &self.edits {
             Edits::None => dts,

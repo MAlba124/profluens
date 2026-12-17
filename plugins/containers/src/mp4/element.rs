@@ -208,10 +208,24 @@ enum Announce {
     Bare,
 }
 
+/// The times a buffer is stamped with in ns, None where unstated.
+#[derive(Clone, Copy, Default)]
+struct Stamps {
+    pts: Option<u64>,
+    /// The sample's decode time, None where it falls before 0.
+    dts: Option<u64>,
+    dur: Option<u64>,
+}
+
+impl Stamps {
+    fn at(pts: Option<u64>) -> Stamps {
+        Stamps { pts, ..Stamps::default() }
+    }
+}
+
 struct Carry {
     pad: SrcPad,
-    pts_ns: Option<u64>,
-    dur_ns: Option<u64>,
+    stamps: Stamps,
     flags: BufferFlags,
     payload: CarryPayload,
     off: usize,
@@ -276,7 +290,7 @@ impl Outbox<'_> {
     fn send(
         &mut self,
         ctx: &mut Ctx,
-        (pad, stamps, flags): (SrcPad, (Option<u64>, Option<u64>), BufferFlags),
+        (pad, stamps, flags): (SrcPad, Stamps, BufferFlags),
         bytes: Bytes<'_>,
     ) -> Sent {
         let sent = match self.free() {
@@ -287,9 +301,8 @@ impl Outbox<'_> {
         };
         match sent {
             Sent::Wait => {
-                let (pts_ns, dur_ns, payload) = (stamps.0, stamps.1, bytes.owned());
-                let payload = CarryPayload::Owned(payload);
-                self.pending.push_back(Carry { pad, pts_ns, dur_ns, flags, payload, off: 0 });
+                let payload = CarryPayload::Owned(bytes.owned());
+                self.pending.push_back(Carry { pad, stamps, flags, payload, off: 0 });
             }
             Sent::Exact => *self.ended = true,
             Sent::Out | Sent::Dropped => {}
@@ -300,15 +313,15 @@ impl Outbox<'_> {
     fn send_slice(
         &mut self,
         ctx: &mut Ctx,
-        (pad, pts_ns, flags): (SrcPad, Option<u64>, BufferFlags),
+        (pad, stamps, flags): (SrcPad, Stamps, BufferFlags),
         mem: Memory,
         (format, how): (FormatId, Emit),
     ) {
         if how == Emit::Exact || self.free() {
-            return Mp4Demux::emit_slice(ctx, pad, pts_ns, flags, mem, format);
+            return Mp4Demux::emit_slice(ctx, pad, stamps, flags, mem, format);
         }
         let payload = CarryPayload::Slice(mem);
-        self.pending.push_back(Carry { pad, pts_ns, dur_ns: None, flags, payload, off: 0 });
+        self.pending.push_back(Carry { pad, stamps, flags, payload, off: 0 });
     }
 }
 
@@ -429,6 +442,17 @@ fn shifted(ns: u64, shift: i64) -> u64 {
     (i128::from(ns) - i128::from(shift)).clamp(0, i128::from(u64::MAX)) as u64
 }
 
+/// Decode time `ticks` and `delay` at `timescale` in ns less `shift`, on the clock of the pts.
+/// None below 0, which an unsigned stamp cannot hold.
+fn decode_ns(ticks: i64, delay: i64, timescale: u32, shift: i64) -> Option<u64> {
+    let ticks = i128::from(ticks) + i128::from(delay);
+    let ns = match timescale {
+        0 => ticks,
+        scale => (ticks * 1_000_000_000).div_euclid(i128::from(scale)),
+    };
+    u64::try_from(ns - i128::from(shift)).ok()
+}
+
 impl Mp4Demux {
     pub const IN: SinkPad = SinkPad(0);
 
@@ -517,7 +541,7 @@ impl Mp4Demux {
     fn emit_bounded(
         ctx: &mut Ctx,
         pad: SrcPad,
-        stamps: (Option<u64>, Option<u64>),
+        stamps: Stamps,
         flags: BufferFlags,
         bytes: &[u8],
         off: usize,
@@ -547,7 +571,7 @@ impl Mp4Demux {
     fn emit_exact(
         ctx: &mut Ctx,
         pad: SrcPad,
-        stamps: (Option<u64>, Option<u64>),
+        stamps: Stamps,
         flags: BufferFlags,
         bytes: &[u8],
         off: usize,
@@ -569,16 +593,17 @@ impl Mp4Demux {
         ctx: &mut Ctx,
         pad: SrcPad,
         mut buf: Buffer,
-        (pts_ns, dur_ns): (Option<u64>, Option<u64>),
+        stamps: Stamps,
         flags: BufferFlags,
         bytes: &[u8],
     ) {
         buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
         buf.memory.set_len(bytes.len());
-        if let Some(t) = pts_ns {
+        if let Some(t) = stamps.pts {
             buf.pts = Timestamp::from_nanos(t);
         }
-        if let Some(d) = dur_ns {
+        buf.dts = stamps.dts.map_or(Timestamp::NONE, Timestamp::from_nanos);
+        if let Some(d) = stamps.dur {
             buf.duration = Timestamp::from_nanos(d);
         }
         buf.flags = flags;
@@ -588,16 +613,17 @@ impl Mp4Demux {
     fn emit_slice(
         ctx: &mut Ctx,
         pad: SrcPad,
-        pts_ns: Option<u64>,
+        stamps: Stamps,
         flags: BufferFlags,
         memory: Memory,
         format: FormatId,
     ) {
+        let stamp = |ns: Option<u64>| ns.map_or(Timestamp::NONE, Timestamp::from_nanos);
         ctx.out(pad).push(Buffer {
             memory,
-            pts: pts_ns.map_or(Timestamp::NONE, Timestamp::from_nanos),
-            dts: Timestamp::NONE,
-            duration: Timestamp::NONE,
+            pts: stamp(stamps.pts),
+            dts: stamp(stamps.dts),
+            duration: stamp(stamps.dur),
             flags,
             format,
             sync: None,
@@ -609,15 +635,13 @@ impl Mp4Demux {
         while let Some(c) = self.pending.pop_front() {
             match c.payload {
                 CarryPayload::Owned(bytes) => {
-                    let stamps = (c.pts_ns, c.dur_ns);
                     let max = self.exact_max;
-                    match Self::emit_bounded(ctx, c.pad, stamps, c.flags, &bytes, c.off, max) {
+                    match Self::emit_bounded(ctx, c.pad, c.stamps, c.flags, &bytes, c.off, max) {
                         Sent::Out => {}
                         Sent::Wait => {
                             self.pending.push_front(Carry {
                                 pad: c.pad,
-                                pts_ns: c.pts_ns,
-                                dur_ns: c.dur_ns,
+                                stamps: c.stamps,
                                 flags: c.flags,
                                 payload: CarryPayload::Owned(bytes),
                                 off: c.off,
@@ -632,7 +656,7 @@ impl Mp4Demux {
                     }
                 }
                 CarryPayload::Slice(mem) => {
-                    Self::emit_slice(ctx, c.pad, c.pts_ns, c.flags, mem, self.out_fmt);
+                    Self::emit_slice(ctx, c.pad, c.stamps, c.flags, mem, self.out_fmt);
                 }
             }
         }
@@ -888,6 +912,10 @@ impl Mp4Demux {
         let pts_ns =
             crate::mp4::reader::ticks_to_ns(s.pts.saturating_add(pt.delay_ticks), pt.timescale);
         let pts_ns = Some(shifted(pts_ns, shift));
+        let dts_ns = decode_ns(s.dts, pt.delay_ticks, pt.timescale, shift);
+        // an audio sample's span is the ticks its frame decodes to, video states none
+        let dur_ns = s.span.map(|ticks| crate::mp4::reader::ticks_to_ns(ticks, pt.timescale));
+        let stamps = Stamps { pts: pts_ns, dts: dts_ns, dur: dur_ns };
         // DELTA is explicit. Untagged reads as unknown, which a muxer defaults to keyframe.
         let mut flags = if sync { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
         if s.hidden {
@@ -902,24 +930,24 @@ impl Mp4Demux {
             let head = std::mem::take(&mut pt.codec_head);
             Self::announce(ctx, pad, family, ann, turned || pt.stored);
             if !head.is_empty() && how == Emit::Exact {
-                Self::emit_exact(ctx, pad, (pts_ns, None), BufferFlags::HEADER, &head, 0);
+                Self::emit_exact(ctx, pad, Stamps::at(pts_ns), BufferFlags::HEADER, &head, 0);
             } else if !head.is_empty() {
-                out.send(ctx, (pad, (pts_ns, None), BufferFlags::HEADER), Bytes::Owned(head));
+                let header = (pad, Stamps::at(pts_ns), BufferFlags::HEADER);
+                out.send(ctx, header, Bytes::Owned(head));
             }
         }
         let (pad, reframer) = (pt.pad, pt.reframer);
         if let Some(kind) = pt.text {
             // A cue shows to the next sample of its track, the last to the track's end.
-            let span = s.span.map(|ticks| crate::mp4::reader::ticks_to_ns(ticks, pt.timescale));
             let end =
                 pts_ns.filter(|_| pt.duration_ns != 0).map(|at| pt.duration_ns.saturating_sub(at));
-            let dur_ns = span.or(end).filter(|d| *d != 0);
+            let dur_ns = dur_ns.or(end).filter(|d| *d != 0);
             let data = s.payload.data();
             pt.discont |= Self::put_cues(
                 ctx,
                 &mut out,
                 (pad, kind),
-                (pts_ns, dur_ns),
+                Stamps { dur: dur_ns, ..stamps },
                 data,
                 (how, reframe_buf),
             );
@@ -939,12 +967,12 @@ impl Mp4Demux {
             }
         };
         let copy = !as_is && matches!(payload, SamplePayload::Slice(_));
-        let stamp = (pad, (pts_ns, None), flags);
+        let stamp = (pad, stamps, flags);
         if !as_is && (copy || !matches!(reframer, Reframer::Passthrough)) {
             return match reframer.reframe_into(payload.data(), reframe_buf) {
                 Ok([]) => (out.free(), false),
                 Ok(bytes) if how == Emit::Exact => {
-                    let ok = Self::emit_exact(ctx, pad, (pts_ns, None), flags, bytes, 0);
+                    let ok = Self::emit_exact(ctx, pad, stamps, flags, bytes, 0);
                     pt.discont |= !ok;
                     (true, ok)
                 }
@@ -959,12 +987,12 @@ impl Mp4Demux {
         let emitted = match payload {
             SamplePayload::Slice(mem) if mem.is_empty() => false,
             SamplePayload::Slice(mem) => {
-                out.send_slice(ctx, (pad, pts_ns, flags), mem, (fmt, how));
+                out.send_slice(ctx, stamp, mem, (fmt, how));
                 true
             }
             SamplePayload::Copied(owned) if owned.is_empty() => false,
             SamplePayload::Copied(owned) if how == Emit::Exact => {
-                let ok = Self::emit_exact(ctx, pad, (pts_ns, None), flags, &owned, 0);
+                let ok = Self::emit_exact(ctx, pad, stamps, flags, &owned, 0);
                 pt.discont |= !ok;
                 ok
             }
@@ -982,7 +1010,7 @@ impl Mp4Demux {
         ctx: &mut Ctx,
         out: &mut Outbox<'_>,
         (pad, kind): (SrcPad, FourCc),
-        stamps: (Option<u64>, Option<u64>),
+        stamps: Stamps,
         data: &[u8],
         (how, vtt): (Emit, &mut Vec<u8>),
     ) -> bool {
@@ -1029,13 +1057,12 @@ impl Mp4Demux {
         while let Some(c) = self.pending.pop_front() {
             match c.payload {
                 CarryPayload::Owned(bytes) => {
-                    let stamps = (c.pts_ns, c.dur_ns);
-                    if !Self::emit_exact(ctx, c.pad, stamps, c.flags, &bytes, c.off) {
+                    if !Self::emit_exact(ctx, c.pad, c.stamps, c.flags, &bytes, c.off) {
                         self.mark_next(c.pad);
                     }
                 }
                 CarryPayload::Slice(mem) => {
-                    Self::emit_slice(ctx, c.pad, c.pts_ns, c.flags, mem, fmt)
+                    Self::emit_slice(ctx, c.pad, c.stamps, c.flags, mem, fmt)
                 }
             }
         }
@@ -1457,7 +1484,7 @@ impl Mp4Demux {
         }
         let stored = self.passthrough || pt.stored;
         if let Some((_, head, _)) = track.and_then(|t| Self::track_wiring(t, stored).ok()) {
-            Self::emit_exact(ctx, pad, (None, None), BufferFlags::HEADER, &head, 0);
+            Self::emit_exact(ctx, pad, Stamps::default(), BufferFlags::HEADER, &head, 0);
         }
     }
 }

@@ -285,6 +285,8 @@ pub struct Track {
     /// The delay of audio without priming, what the first edit cuts of the sample it splits,
     /// else the whole media time where no edit was followed on the tables, 0 for unknown.
     pub(crate) cut_delay: i64,
+    /// The ticks every frame decodes to where the codec fixes it, AAC and AC-3, else 0.
+    pub(crate) frame_decodes: u32,
 }
 
 impl Track {
@@ -324,6 +326,16 @@ impl Track {
 
     pub fn is_text(&self) -> bool {
         self.entry.family.starts_with("subtitle/")
+    }
+
+    /// The ticks an audio sample decodes to, the codec's frame where it fixes one, else
+    /// `stated`, what the timing tables give. A muxer shortens the last frame's `stts` delta to
+    /// the real end and stretches a first `trun` duration over a gap, the frame decodes whole.
+    fn decodes(&self, stated: impl FnOnce() -> Option<i64>) -> Option<i64> {
+        match self.frame_decodes {
+            0 => stated(),
+            frame => Some(i64::from(frame)),
+        }
     }
 
     pub fn kind(&self) -> TrackKind {
@@ -830,6 +842,18 @@ impl Tables {
         Some(next.pts().saturating_sub(s.pts()))
     }
 
+    /// The ticks audio sample `id` decodes to, see [`Track::decodes`], its track's last
+    /// included. None for another kind.
+    pub(crate) fn lasts(&self, id: SampleId) -> Option<i64> {
+        let track = self.tracks.get(id.track()).filter(|t| t.kind() == TrackKind::Audio)?;
+        track.decodes(|| self.stbl.get(id.track()).and_then(|table| table.lasts(id.number())))
+    }
+
+    /// What [`ResolvedSample::span`] holds for sample `id`.
+    fn span_of(&self, id: SampleId) -> Option<i64> {
+        self.span(id).or_else(|| self.lasts(id))
+    }
+
     pub fn fragments(&self) -> &[FragmentRef] {
         self.frag.as_ref().map_or(&[], |frag| &frag.fragments)
     }
@@ -1275,7 +1299,7 @@ struct Walk {
     at: u64,
     head: Vec<u8>,
     moof: Option<u64>,
-    run: Vec<Sample>,
+    run: Vec<(Sample, u32)>,
     next: usize,
     next_dts: Vec<u64>,
     gates: Vec<Gate>,
@@ -1717,13 +1741,22 @@ impl Mp4Reader {
         };
         let mut sample = self.slice(s)?;
         self.cursor.advance(&self.tables.stbl);
-        if self.tables.tracks.get(s.track()).is_some_and(Track::is_text) {
-            // up until its track's next, which the walk now stands at
-            let next = self.cursor.front(s.track());
-            sample.span = next.map(|(_, next)| next.pts().saturating_sub(s.pts()));
-        }
+        sample.span = self.span_ahead(id, s);
         self.last = Some(id);
         Some(sample)
+    }
+
+    /// The span of sample `id` of the tables the walk just passed. A text sample's is up until
+    /// its track's next, which the walk now stands at.
+    fn span_ahead(&self, id: SampleId, s: Sample) -> Option<i64> {
+        match self.tables.tracks.get(s.track()) {
+            Some(track) if track.is_text() => {
+                let next = self.cursor.front(s.track());
+                next.map(|(_, next)| next.pts().saturating_sub(s.pts()))
+            }
+            Some(_) => self.tables.lasts(id),
+            None => None,
+        }
     }
 
     /// The next sample a gate lets out, the walk left at it.
@@ -1736,7 +1769,7 @@ impl Mp4Reader {
     }
 
     pub(crate) fn span_at(&self, id: SampleId) -> Option<i64> {
-        self.tables.span(id)
+        self.tables.span_of(id)
     }
 
     /// The sample [`Self::next_sample`] gave last, None for a fragment's.
@@ -2021,17 +2054,22 @@ impl Mp4Reader {
                 Step::Mdat { end } => {
                     let walk = self.walk.as_mut()?;
                     match walk.run.get(walk.next).copied() {
-                        Some(s) => {
+                        Some((s, duration)) => {
                             let mut sample = self.slice(s)?;
                             let walk = self.walk.as_mut()?;
-                            if self.tables.tracks.get(s.track()).is_some_and(Track::is_text) {
-                                let media_time = self.tables.tracks[s.track()].media_time;
+                            if let Some(track) = self.tables.tracks.get(s.track()) {
+                                // the fragment's end of the track, where its last sample ends
                                 let end = walk
                                     .next_dts
                                     .get(s.track())
-                                    .map(|n| (*n).min(i64::MAX as u64) as i64 - media_time);
-                                sample.span =
-                                    span_in(&walk.run, walk.next).or(end.map(|e| e - s.pts()));
+                                    .map(|n| (*n).min(i64::MAX as u64) as i64 - track.media_time);
+                                sample.span = match track.kind() {
+                                    _ if track.is_text() => {
+                                        span_in(&walk.run, walk.next).or(end.map(|e| e - s.pts()))
+                                    }
+                                    TrackKind::Audio => track.decodes(|| Some(i64::from(duration))),
+                                    _ => None,
+                                };
                             }
                             walk.next += 1;
                             return Some(sample);
@@ -2043,17 +2081,14 @@ impl Mp4Reader {
                     }
                 }
                 Step::Tables { end } => {
-                    let Some(wanted) = self.wanted_within(end) else {
+                    let Some((id, wanted)) = self.wanted_within(end) else {
                         let walk = self.walk.as_mut()?;
                         (walk.at, walk.step) = (end, Step::Box);
                         continue;
                     };
                     let mut sample = self.slice(wanted)?;
                     self.cursor.advance(&self.tables.stbl);
-                    if self.tables.tracks.get(wanted.track()).is_some_and(Track::is_text) {
-                        let next = self.cursor.front(wanted.track());
-                        sample.span = next.map(|(_, next)| next.pts().saturating_sub(wanted.pts()));
-                    }
+                    sample.span = self.span_ahead(id, wanted);
                     return Some(sample);
                 }
                 Step::Box => {
@@ -2164,9 +2199,9 @@ impl Mp4Reader {
             return self.enter_tables(body, end);
         }
         // Disjoint offsets, so an unstable sort loses nothing and allocates nothing.
-        walk.run.sort_unstable_by_key(|s| s.offset());
+        walk.run.sort_unstable_by_key(|(s, _)| s.offset());
         let mut covered = body;
-        for s in &walk.run {
+        for (s, _) in &walk.run {
             if s.offset() < covered {
                 walk.error.get_or_insert(Mp4Error::Inconsistent("samples overlap in the fragment"));
                 walk.run.clear();
@@ -2233,12 +2268,12 @@ impl Mp4Reader {
 
     /// The next sample of the tables a gate lets out of an `mdat` ending at `end`, the walk
     /// left at it.
-    fn wanted_within(&mut self, end: u64) -> Option<Sample> {
+    fn wanted_within(&mut self, end: u64) -> Option<(SampleId, Sample)> {
         let Self { tables, cursor, gates, .. } = self;
-        while let Some((_, sample)) = cursor.peek().filter(|(_, sample)| sample.offset() < end) {
+        while let Some((id, sample)) = cursor.peek().filter(|(_, sample)| sample.offset() < end) {
             let inside = sample.offset().saturating_add(u64::from(sample.size())) <= end;
             if inside && sample.offset() >= gates[sample.track()] {
-                return Some(sample);
+                return Some((id, sample));
             }
             cursor.advance(&tables.stbl);
         }
@@ -2312,6 +2347,8 @@ pub struct ResolvedSample {
     pub dts: i64,
     pub sync: bool,
     pub hidden: bool,
+    /// The ticks the sample lasts. A text sample's up to its track's next, an audio sample's
+    /// the ticks its frame decodes to, the last of a track included. None for any other.
     pub span: Option<i64>,
     pub payload: SamplePayload,
 }
@@ -2339,9 +2376,9 @@ pub(crate) fn ticks_to_ns(ticks: i64, timescale: u32) -> u64 {
     ns.clamp(0, u64::MAX as i128) as u64
 }
 
-fn span_in(samples: &[Sample], at: usize) -> Option<i64> {
-    let s = samples.get(at)?;
-    let next = samples.get(at + 1..)?.iter().find(|n| n.track_index() == s.track_index())?;
+fn span_in(samples: &[(Sample, u32)], at: usize) -> Option<i64> {
+    let (s, _) = samples.get(at)?;
+    let (next, _) = samples.get(at + 1..)?.iter().find(|(n, _)| n.track() == s.track())?;
     Some(next.pts().saturating_sub(s.pts()))
 }
 
@@ -2703,7 +2740,7 @@ impl Walk {
     /// The first byte of what the walk has not let out, the run is in file order.
     fn resume(&self, cursor: &Cursor) -> u64 {
         match self.step {
-            Step::Mdat { end } => self.run.get(self.next).map_or(end, |s| s.offset()),
+            Step::Mdat { end } => self.run.get(self.next).map_or(end, |(s, _)| s.offset()),
             Step::Tables { end } => {
                 cursor.peek().map_or(end, |(_, sample)| sample.offset().min(end))
             }
@@ -2724,7 +2761,7 @@ impl Walk {
         for (track, (gate, rule)) in self.gates.iter_mut().zip(rules).enumerate() {
             let video = rule.kind == TrackKind::Video;
             let stamp = |pts: i64| rule.stamp(pts, shift);
-            let of = self.run.iter().filter(|s| s.track() == track);
+            let of = self.run.iter().map(|(s, _)| s).filter(|s| s.track() == track);
             cut[track] = match *gate {
                 Gate::Open => 0,
                 Gate::Shut => usize::MAX,
@@ -2767,7 +2804,7 @@ impl Walk {
             };
         }
         let mut seen = [0usize; MAX_TRACKS];
-        self.run.retain(|s| {
+        self.run.retain(|(s, _)| {
             let n = seen[s.track()];
             seen[s.track()] += 1;
             n >= cut[s.track()]
@@ -2912,6 +2949,7 @@ fn resolve_track(
             duration_ns = spans;
         }
     }
+    let frame_decodes = frame_decodes(&entry, mdhd.timescale);
     let track = Track {
         track_id,
         timescale: mdhd.timescale,
@@ -2932,8 +2970,31 @@ fn resolve_track(
         bitrate,
         frame_ticks,
         cut_delay: media_time.max(0),
+        frame_decodes,
     };
     Ok(Some((track, stbl)))
+}
+
+/// The ticks at `timescale` every frame of `entry` decodes to where its codec fixes the frame,
+/// 1024 or 960 samples of an AAC core (ISO/IEC 14496-3 4.5.1.1) and 1536 of AC-3 (ATSC A/52
+/// 5.4), 0 for any other or where the ticks are not whole.
+fn frame_decodes(entry: &SampleEntry, timescale: u32) -> u32 {
+    let (samples, rate): (u32, u32) = match entry.family {
+        "aac" => match profluens_codec_parsers::asc::parse(&entry.config_record) {
+            Some(asc) if matches!(asc.object, 1..=4) => {
+                (if asc.short_frame { 960 } else { 1024 }, asc.rate)
+            }
+            _ => return 0,
+        },
+        "ac3" => (1536, entry.sample_rate),
+        _ => return 0,
+    };
+    let ticks = u64::from(samples) * u64::from(timescale);
+    match u64::from(rate) {
+        0 => 0,
+        rate if ticks.is_multiple_of(rate) => u32::try_from(ticks / rate).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Summary of an `stsz` or `stz2` box collected in a single scan.

@@ -350,3 +350,23 @@ fn tables_short_of_their_samples_leave_the_delay_of_trimmed_pcm_unknown() {
     let fragments = Tables::tracks_of(&fragmented(&no_sample)).expect("tracks");
     assert_eq!(fragments[0].delay_ticks(), 2500);
 }
+
+/// The ticks each sample of `head` lasts, its frames at octet 4096 on, read as pushed.
+fn spans(head: &[u8], frames: usize) -> Vec<Option<i64>> {
+    let mut file = head.to_vec();
+    file.resize(4096 + frames, 0x80);
+    let mut reader = Mp4Reader::new(&file).expect("resolves");
+    reader.push_bytes(&file);
+    std::iter::from_fn(|| reader.next_sample().map(|s| s.span)).collect()
+}
+
+/// 2600 frames in groups of 1024, the last group 552, each lasting the frames it holds, as a
+/// table of one sample a group states them too.
+#[test]
+fn a_pcm_group_lasts_the_frames_it_holds() {
+    assert_eq!(spans(&grouped(2600, &[]), 2600), [Some(1024), Some(1024), Some(552)]);
+    let (sizes, times, chunk) =
+        (be32(&[0, 3, 1024, 1024, 552]), be32(&[2, 2, 1024, 1, 552]), be32(&[1, 1, 3, 1]));
+    let head = movie(&sizes, &times, &chunk, 2600, 4096, &[]);
+    assert_eq!(spans(&head, 2600), [Some(1024), Some(1024), Some(552)]);
+}

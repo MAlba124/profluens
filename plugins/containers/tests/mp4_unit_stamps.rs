@@ -1,0 +1,382 @@
+//! What an MP4 unit carries besides its presentation time, its decode time and, for audio, the
+//! duration its frame decodes to, pushed and pulled, plain and fragmented.
+
+#![cfg(all(feature = "mp4_demux", feature = "mp4_mux"))]
+// Tests own their fixtures and their recordings.
+#![allow(clippy::disallowed_methods)]
+
+use std::sync::{Arc, Mutex};
+
+use profluens_containers::mp4::cmaf::{self, Rows, Scratch};
+use profluens_containers::mp4::writer::{self, Edit, Entry, Sample, Table, TrackMoov};
+use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
+use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
+use profluens_core::ctx::Ctx;
+use profluens_core::element::{
+    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
+};
+use profluens_core::error::Error;
+use profluens_core::format::OfferDesc;
+use profluens_core::id::{SinkPad, SrcPad};
+use profluens_core::pipeline::Pipeline;
+use profluens_core::pull::Ask;
+
+const MS: i64 = 1_000_000;
+/// 1024 samples at 48 kHz, floored to the ns as every stamp is.
+const AAC_FRAME_NS: u64 = 21_333_333;
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mp4").join(name);
+    std::fs::read(path).expect("the fixture")
+}
+
+static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
+static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
+static SRC_DESC: ElementDesc = ElementDesc {
+    name: "bytesrc",
+    sinks: &[],
+    srcs: &SRC_PADS,
+    props: &[],
+    sched: SchedHint::Active,
+    inputs: InputPolicy::None,
+    latency: LatencyDesc::NONE,
+    make_default: None,
+    io: false,
+    couplings: &[],
+};
+
+struct ByteSrc(Vec<u8>, usize);
+
+impl Element for ByteSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC_DESC
+    }
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if self.1 >= self.0.len() {
+            return Ok(Flow::Eos);
+        }
+        let Some(mut buf) = ctx.try_alloc() else {
+            return Ok(Flow::Ok);
+        };
+        let n = buf.memory.capacity().min(self.0.len() - self.1).min(4096);
+        buf.memory.as_mut_full()[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
+        buf.memory.set_len(n);
+        ctx.out(SrcPad(0)).push(buf);
+        self.1 += n;
+        Ok(Flow::Ok)
+    }
+}
+
+/// Serves the demuxer's asks, a pulled run.
+struct RangeSrc(Vec<u8>);
+
+impl Element for RangeSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC_DESC
+    }
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        ctx.offer_ranges(SrcPad(0));
+        Ok(())
+    }
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(SrcPad(0)) {
+            let from = (offset as usize).min(self.0.len());
+            let to = (from + len as usize).min(self.0.len());
+            buf.memory.as_mut_full()[..to - from].copy_from_slice(&self.0[from..to]);
+            buf.memory.set_len(to - from);
+            ctx.serve(SrcPad(0), tag, buf);
+        }
+        Ok(if ctx.asks_over(SrcPad(0)) { Flow::Eos } else { Flow::Ok })
+    }
+}
+
+static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];
+static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &ANY }];
+static RECORD_DESC: ElementDesc = ElementDesc {
+    name: "record",
+    sinks: &SINK_PADS,
+    srcs: &[],
+    props: &[],
+    sched: SchedHint::Active,
+    inputs: InputPolicy::Any,
+    latency: LatencyDesc::NONE,
+    make_default: None,
+    io: false,
+    couplings: &[],
+};
+
+/// A media buffer's pts, dts and duration, the header buffers left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unit {
+    pts: Option<u64>,
+    dts: Option<u64>,
+    dur: Option<u64>,
+}
+
+struct Record(Arc<Mutex<Vec<Unit>>>);
+
+impl Element for Record {
+    fn desc(&self) -> &'static ElementDesc {
+        &RECORD_DESC
+    }
+    fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        let mut rec = self.0.lock().unwrap();
+        while let Some(buf) = inputs.pop() {
+            if buf.flags.0 & BufferFlags::HEADER.0 != 0 {
+                continue;
+            }
+            rec.push(Unit {
+                pts: buf.pts.nanos(),
+                dts: buf.dts.nanos(),
+                dur: buf.duration.nanos(),
+            });
+        }
+        Ok(Flow::Ok)
+    }
+}
+
+/// Every pad's units in track order, the file pushed or pulled.
+fn every_pad(file: &[u8], pull: bool) -> Vec<Vec<Unit>> {
+    let mut p = Pipeline::new();
+    let src = match pull {
+        true => p.add(RangeSrc(file.to_vec())),
+        false => p.add(ByteSrc(file.to_vec(), 0)),
+    };
+    let demux = p.add(Mp4Demux::new(file.to_vec()));
+    p.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).expect("link");
+    let added = p.preroll().expect("preroll").srcs;
+    let recs: Vec<_> = added
+        .iter()
+        .map(|pad| {
+            let rec = Arc::new(Mutex::new(Vec::new()));
+            let sink = p.add(Record(Arc::clone(&rec)));
+            p.link(pad.element.src(pad.pad), sink.sink(SinkPad(0))).expect("link");
+            rec
+        })
+        .collect();
+    p.run().expect("run");
+    recs.iter().map(|rec| std::mem::take(&mut *rec.lock().unwrap())).collect()
+}
+
+/// Stated decode times never go back.
+fn rising(units: &[Unit]) -> bool {
+    let stated: Vec<u64> = units.iter().filter_map(|u| u.dts).collect();
+    stated.windows(2).all(|w| w[0] <= w[1])
+}
+
+fn ns(ticks: i64, timescale: u32) -> i128 {
+    i128::from(ticks) * 1_000_000_000 / i128::from(timescale)
+}
+
+/// A CMAF video track of one segment, decode order I P B B presented 0 120 40 80 ms.
+fn ipbb() -> Vec<u8> {
+    let mut rows = Rows::default();
+    for (i, &pts) in [0, 120 * MS, 40 * MS, 80 * MS].iter().enumerate() {
+        rows.push(pts, 40 * MS, i == 0, |data| data.extend_from_slice(&[i as u8 + 1; 10]));
+    }
+    let vpcc = vec![0, 10, 0x80, 2, 2, 2, 0, 0];
+    let (mut init, mut seg) = (Vec::new(), Vec::new());
+    cmaf::init(&mut init, &cmaf::video_head(Entry::Vp9(vpcc), 64, 48));
+    cmaf::segment(&mut seg, 1, 90_000, &rows, None, &mut Scratch::default()).expect("segment");
+    [init, seg].concat()
+}
+
+// A fragmented movie is read as it is pushed, the element asks no ranges of it.
+#[test]
+fn a_b_picture_presented_before_it_decodes_carries_its_signed_offset() {
+    let units = &every_pad(&ipbb(), false)[0];
+    let ms = |stamp: Option<u64>| stamp.map(|ns| ns as i64 / MS);
+    let pts: Vec<_> = units.iter().map(|u| ms(u.pts)).collect();
+    let dts: Vec<_> = units.iter().map(|u| ms(u.dts)).collect();
+    assert_eq!(pts, [Some(0), Some(120), Some(40), Some(80)]);
+    assert_eq!(dts, [Some(0), Some(40), Some(80), Some(120)]);
+    let offsets: Vec<i64> =
+        units.iter().map(|u| u.pts.unwrap() as i64 - u.dts.unwrap() as i64).collect();
+    assert_eq!(offsets, [0, 80 * MS, -40 * MS, -40 * MS]);
+    assert!(rising(units));
+}
+
+/// bframes_h264.mp4 decodes two pictures ahead of its edit, `elst` media_time 2048 of 15360, so
+/// its first two decode times fall below 0.
+#[test]
+fn a_decode_time_the_edit_puts_below_0_is_none_and_the_rest_are_stated() {
+    let file = fixture("bframes_h264.mp4");
+    let reader = Mp4Reader::new(&file).expect("resolves");
+    let scale = reader.tracks()[0].timescale;
+    let table: Vec<(i64, i64)> = reader.samples().map(|s| (s.pts(), s.dts())).collect();
+    assert_eq!(table.iter().filter(|s| s.1 < 0).count(), 2, "{table:?}");
+    for pull in [false, true] {
+        let units = &every_pad(&file, pull)[0];
+        assert_eq!(units.len(), table.len(), "pulled {pull}");
+        for (unit, &(pts, dts)) in units.iter().zip(&table) {
+            assert_eq!(unit.pts.map(i128::from), Some(ns(pts, scale)), "pulled {pull}");
+            match dts < 0 {
+                true => assert_eq!(unit.dts, None, "pulled {pull} {unit:?}"),
+                false => {
+                    let stated = unit.dts.map(i128::from);
+                    assert_eq!(stated, Some(ns(dts, scale)), "pulled {pull} {unit:?}");
+                    // each stamp floored to the ns, the offset is the table's within one
+                    let offset = i128::from(unit.pts.unwrap()) - stated.unwrap();
+                    let exact = i128::from(pts - dts) * 1_000_000_000;
+                    assert!((offset * i128::from(scale) - exact).abs() < i128::from(scale));
+                }
+            }
+        }
+        assert!(rising(units), "pulled {pull}");
+    }
+}
+
+/// An audio track whose frame `n` is stored at `n * frame` ticks, `last` ticks the last
+/// frame's `stts` delta, with `fragment` more frames in a `moof` behind the tables, the last of
+/// them `last` long in place of the tables' last.
+fn audio_movie(entry: Entry, frames: u32, frame: u32, last: u32, fragment: u32) -> Vec<u8> {
+    let head = writer::audio_head(1, entry, 48_000, 2);
+    let tail = |n: u32, count: u32| if n + 1 == count { last } else { frame };
+    let hint = |n: u32| if fragment == 0 { tail(n, frames) } else { frame };
+    let build = |offset: u64| {
+        let mut table = Table::new(1).expect("table");
+        let mut dts = Vec::new();
+        for n in 0..frames {
+            let sample = Sample { size: 8, pts: i64::from(n * frame), hint: hint(n), sync: true };
+            table.push(1, sample, (n == 0).then_some(offset)).expect("push");
+            dts.push(i64::from(n * frame));
+        }
+        let media_duration: u64 = (0..frames).map(|n| u64::from(hint(n))).sum();
+        let edit = Edit { empty: 0, media_time: 2112, duration: 0 };
+        let track = TrackMoov { head: &head, edit, table: Some(&table), dts: &dts, media_duration };
+        let mut out = Vec::new();
+        writer::ftyp(&mut out, fragment != 0);
+        writer::moov(&mut out, &[track], fragment != 0);
+        out
+    };
+    let head_len = build(0).len() as u64;
+    let mut file = build(head_len + 8);
+    file.extend_from_slice(&(8 + frames * 8).to_be_bytes());
+    file.extend_from_slice(b"mdat");
+    for n in 0..frames {
+        file.extend_from_slice(&[n as u8; 8]);
+    }
+    if fragment != 0 {
+        let sizes = vec![8; fragment as usize];
+        let durations: Vec<u32> = (0..fragment).map(|n| tail(n, fragment)).collect();
+        let (cts, sync) = (vec![0; fragment as usize], vec![true; fragment as usize]);
+        let base_dts = u64::from(frames * frame);
+        let (sizes, durations) = (&sizes[..], &durations[..]);
+        let run = writer::Run { track: 1, base_dts, sizes, durations, cts: &cts, sync: &sync };
+        writer::moof(&mut file, 1, &[run]);
+        for n in 0..fragment {
+            file.extend_from_slice(&[n as u8; 8]);
+        }
+    }
+    file
+}
+
+fn aac() -> Entry {
+    Entry::Aac(vec![0x11, 0x90])
+}
+
+fn durations(units: &[Unit]) -> Vec<Option<u64>> {
+    units.iter().map(|u| u.dur).collect()
+}
+
+#[test]
+fn every_aac_frame_of_a_plain_file_lasts_its_whole_frame_the_last_included() {
+    // the last delta as stated, then shortened to the real end as ffmpeg writes it
+    for last in [1024, 448] {
+        let file = audio_movie(aac(), 12, 1024, last, 0);
+        for pull in [false, true] {
+            let units = &every_pad(&file, pull)[0];
+            assert_eq!(units.len(), 12, "last {last} pulled {pull}");
+            assert_eq!(durations(units), [Some(AAC_FRAME_NS); 12], "last {last} pulled {pull}");
+            assert!(units.iter().all(|u| u.dts == u.pts), "last {last} pulled {pull}");
+        }
+    }
+}
+
+/// tiny_av.mp4, AAC at 48 kHz, `stts` 47 frames of 1024 and a last of 896.
+#[test]
+fn ffmpegs_shortened_last_aac_frame_still_lasts_its_whole_frame() {
+    let file = fixture("tiny_av.mp4");
+    for pull in [false, true] {
+        let audio = &every_pad(&file, pull)[1];
+        assert_eq!(audio.len(), 48, "pulled {pull}");
+        assert_eq!(audio[24].dur, Some(AAC_FRAME_NS), "a middle frame, pulled {pull}");
+        assert_eq!(audio[47].dur, Some(AAC_FRAME_NS), "the last frame, pulled {pull}");
+        assert!(durations(audio).iter().all(|d| *d == Some(AAC_FRAME_NS)), "pulled {pull}");
+    }
+}
+
+/// frag_av.mp4, ffmpeg's fragments, the AAC rows of the first `trun` stated with a first of
+/// 6400, the second's left to the `tfhd` default of 1024, the third's ending on 640.
+#[test]
+fn every_aac_frame_of_a_fragmented_file_lasts_its_whole_frame() {
+    let pads = every_pad(&fixture("frag/frag_av.mp4"), false);
+    let audio = &pads[1];
+    assert_eq!(audio.len(), 142);
+    assert_eq!(audio[42 + 20].dur, Some(AAC_FRAME_NS), "a defaulted frame");
+    assert_eq!(audio[141].dur, Some(AAC_FRAME_NS), "the last frame");
+    assert!(durations(audio).iter().all(|d| *d == Some(AAC_FRAME_NS)));
+    assert!(rising(&pads[0]) && pads[0].iter().all(|u| u.dts.is_some()));
+    assert!(pads[0].iter().all(|u| u.dur.is_none()), "video keeps no duration");
+}
+
+/// A CMAF AAC track in two segments, the frames timed by their rows.
+#[test]
+fn a_cmaf_aac_frame_lasts_its_frame_in_the_middle_and_at_the_end() {
+    let frame = 1024 * 1_000_000_000 / 48_000;
+    let mut file = Vec::new();
+    cmaf::init(&mut file, &cmaf::audio_head(Entry::Aac(vec![0x11, 0x90]), 48_000, 2));
+    let (mut seg, mut scratch) = (Vec::new(), Scratch::default());
+    for (seq, first) in [(1u32, 0i64), (2, 10)] {
+        let mut rows = Rows::default();
+        for n in first..first + 10 {
+            rows.push(n * frame, frame, true, |data| data.extend_from_slice(&[n as u8; 6]));
+        }
+        let end = (seq == 1).then_some(10 * frame);
+        cmaf::segment(&mut seg, seq, 48_000, &rows, end, &mut scratch).expect("segment");
+        file.extend_from_slice(&seg);
+    }
+    let audio = &every_pad(&file, false)[0];
+    assert_eq!(durations(audio), [Some(AAC_FRAME_NS); 20]);
+}
+
+/// Six frames in the tables of a fragmented `moov`, six more in a `moof`, the last 448 ticks.
+#[test]
+fn a_fragmented_moovs_aac_frames_and_its_fragments_last_their_whole_frame() {
+    let file = audio_movie(aac(), 6, 1024, 448, 6);
+    let audio = &every_pad(&file, false)[0];
+    assert_eq!(durations(audio), [Some(AAC_FRAME_NS); 12]);
+    assert!(audio.iter().all(|u| u.dts == u.pts));
+}
+
+/// Opus frames vary, the timing tables give each its ticks, the last's as stated.
+#[test]
+fn an_opus_frame_lasts_what_the_tables_give_it_the_last_included() {
+    let opus = || Entry::Opus(writer::dops(2, 312, 48_000));
+    let (frame_ns, last_ns) = (Some(20_000_000), Some(10_000_000));
+    for pull in [false, true] {
+        let units = &every_pad(&audio_movie(opus(), 10, 960, 480, 0), pull)[0];
+        let mut want = vec![frame_ns; 10];
+        want[9] = last_ns;
+        assert_eq!(durations(units), want, "pulled {pull}");
+    }
+    let units = &every_pad(&audio_movie(opus(), 4, 960, 480, 4), false)[0];
+    assert_eq!(
+        durations(units),
+        [frame_ns, frame_ns, frame_ns, frame_ns, frame_ns, frame_ns, frame_ns, last_ns]
+    );
+}
+
+#[test]
+fn an_empty_row_does_not_extend_the_preceding_opus_frame() {
+    let opus = Entry::Opus(writer::dops(2, 312, 48_000));
+    let mut file = audio_movie(opus, 4, 960, 480, 4);
+    let trun = file.windows(4).position(|w| w == b"trun").unwrap();
+    // The second row has duration but no payload.
+    file[trun + 32..trun + 36].fill(0);
+    let pads = every_pad(&file, false);
+    assert_eq!(pads[0].len(), 7);
+    assert_eq!(pads[0][4].dur, Some(20_000_000));
+}

@@ -201,6 +201,10 @@ pub struct TrackDesc {
     /// stream and transport stream demuxers hand every audio stream so but ADTS AAC and PCM.
     pub unframed: bool,
     pub duration_ns: u64,
+    /// Where an audio track's real audio ends on the clock of its unit stamps less `delay_ns`,
+    /// the decoded frames past it padding. An MP4's last edit, else its iTunSMPB, an MP3's LAME
+    /// tag, an Ogg Opus or Vorbis stream's last granule. 0 where the container states none.
+    pub audio_end_ns: u64,
     /// Where the track's first unit carries an HDR10+ T.35 message, an MP4's first sync sample,
     /// a Matroska track's first block, HDR10+ riding every picture. None unless
     /// [`Want::hdr10plus`] asks, and for AVI, FLV, Ogg, program streams, bare files and
@@ -264,6 +268,7 @@ impl TrackDesc {
             nal_length: 0,
             unframed: false,
             duration_ns: 0,
+            audio_end_ns: 0,
             hdr10plus: Hdr10Plus::None,
         }
     }

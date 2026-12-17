@@ -61,6 +61,8 @@ pub(crate) struct EditList {
     /// The movie ticks the list spans, 0 where it states no length, as empty edits alone or an
     /// edit open to the end of the media, the form a fragmented movie uses.
     pub movie_len: u64,
+    /// The movie ticks to the end of the last edit presenting media, 0 where `movie_len` is.
+    pub shown_end: u64,
 }
 
 impl EditList {
@@ -115,8 +117,10 @@ pub(crate) fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<Ed
         }
         open |= len == i64::MAX;
         list.edits.push(edit);
+        list.shown_end = at;
     }
     list.movie_len = if open || list.edits.is_empty() { 0 } else { at };
+    list.shown_end = if list.movie_len == 0 { 0 } else { list.shown_end };
     Some(list)
 }
 
@@ -298,6 +302,17 @@ mod tests {
         assert_eq!(list.movie_len, 0);
         assert_eq!(follow(&[entry(80, -1)], 12_800, 1000).unwrap().movie_len, 0);
         assert_eq!(follow(&[entry(80, -1), entry(920, 0)], 12_800, 1000).unwrap().movie_len, 1000);
+    }
+
+    #[test]
+    fn the_shown_end_is_the_last_presenting_edits_not_a_trailing_empty_ones() {
+        let ends = |entries: &[ElstEntry]| {
+            let list = follow(entries, 12_800, 1000).unwrap();
+            (list.movie_len, list.shown_end)
+        };
+        assert_eq!(ends(&[entry(80, -1), entry(920, 0), entry(100, -1)]), (1100, 1000));
+        assert_eq!(ends(&[entry(500, 0), entry(400, 9000)]), (900, 900));
+        assert_eq!(ends(&[entry(80, -1), entry(0, 1024)]), (0, 0));
     }
 
     #[test]

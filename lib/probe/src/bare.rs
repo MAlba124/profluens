@@ -13,6 +13,7 @@ pub(crate) fn describe(h: &BareHead, d: &mut Desc) {
     // the LAME encoder delay, the stamps are not trimmed by it
     t.delay_ns = h.ns(u64::from(h.gapless.0)).max(0) as u64;
     t.duration_ns = h.duration_ns.max(0) as u64;
+    t.audio_end_ns = h.audio_end_ns();
     d.push(t);
     // a WAVE header states its speakers, `Desc::push` reads codec heads only
     if let (Some(t), l) = (d.tracks.last_mut(), h.layout())

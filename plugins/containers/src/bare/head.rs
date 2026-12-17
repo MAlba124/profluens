@@ -109,6 +109,20 @@ impl BareHead {
             as i64
     }
 
+    /// Where an MP3's real audio ends in ns on the clock of its stamps less the LAME delay, from
+    /// the stream's samples less the delay and the padding, the decoder's 529 samples ahead of
+    /// them. 0 without a LAME tag or a sample count.
+    pub fn audio_end_ns(&self) -> u64 {
+        let (delay, padding) = (u64::from(self.gapless.0), u64::from(self.gapless.1));
+        match self.codec {
+            Codec::Mpa { .. } if self.gapless != (0, 0) && self.samples != 0 => {
+                let real = self.samples.saturating_sub(delay).saturating_sub(padding);
+                self.ns(real + crate::mp3::index::DECODER_DELAY).max(0) as u64
+            }
+            _ => 0,
+        }
+    }
+
     /// The sample at `ns`, rounded, so the stamp of a sample gives that sample back.
     pub(crate) fn sample_at(&self, ns: i64) -> u64 {
         ((u128::from(ns.max(0) as u64) * u128::from(self.rate) + 500_000_000) / 1_000_000_000)

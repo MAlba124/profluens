@@ -38,6 +38,7 @@ struct Stream {
     comment: Option<Span>,
     /// Its last page in the tail that ends a packet, empty when none.
     last: Range<usize>,
+    eos: bool,
 }
 
 /// The LANGUAGE and TITLE comments into the arena.
@@ -175,6 +176,7 @@ impl Scan {
                     title: empty,
                     comment: None,
                     last: 0..0,
+                    eos: false,
                 });
                 self.reader.recycle(p.data);
                 continue;
@@ -227,7 +229,7 @@ impl Scan {
         len: u64,
         d: &mut Desc,
     ) -> Result<(u64, Option<Span>), OpenError> {
-        last_pages(&mut self.streams, tail);
+        last_pages(&mut self.streams, tail, &mut self.chained);
         let mut duration = 0;
         for (i, s) in self.streams.iter().enumerate() {
             let id = i as u32 + 1;
@@ -245,6 +247,10 @@ impl Scan {
             };
             (t.stream, t.head, t.language, t.title) = (s.serial, head, s.language, s.title);
             t.duration_ns = ns;
+            // the last granule of Opus and Vorbis ends the real audio (RFC 7845 4.4, Vorbis I A.2)
+            if !self.chained && s.eos && matches!(s.mapping, Mapping::Opus | Mapping::Vorbis) {
+                t.audio_end_ns = ns;
+            }
             duration = duration.max(ns);
             d.push(t);
         }
@@ -263,7 +269,7 @@ impl Scan {
 }
 
 /// Each stream's last page in `tail` that ends a packet, in one pass from the end.
-fn last_pages(streams: &mut [Stream], tail: &[u8]) {
+fn last_pages(streams: &mut [Stream], tail: &[u8], chained: &mut bool) {
     let Some(end) = tail.len().checked_sub(CAPTURE_PATTERN.len()) else { return };
     let (mut left, mut spent) = (streams.len(), 0usize);
     for start in (0..=end).rev() {
@@ -288,8 +294,13 @@ fn last_pages(streams: &mut [Stream], tail: &[u8]) {
             continue;
         }
         let serial = page.serial();
-        let unseen = |stream: &&mut Stream| stream.serial == serial && stream.last.is_empty();
-        if let Some(stream) = streams.iter_mut().find(unseen) {
+        // A later link can continue on the same pad past the first serial's end.
+        let Some(stream) = streams.iter_mut().find(|s| s.serial == serial) else {
+            *chained = true;
+            continue;
+        };
+        if stream.last.is_empty() {
+            stream.eos = page.is_eos();
             stream.last = start..start + page.len();
             left -= 1;
         }

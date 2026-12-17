@@ -143,6 +143,7 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
             out.nal_length = length_size.min(255) as u8;
         }
         out.duration_ns = t.duration_ns;
+        out.audio_end_ns = t.audio_end_ns;
         duration = duration.max(t.duration_ns);
         d.push(out);
     }

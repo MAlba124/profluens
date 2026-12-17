@@ -123,15 +123,7 @@ fn probe_box(prefix: &[u8], at: usize, file_len: u64) -> Probe {
 /// genre is emitted last and only when no item gave a `GENRE`.
 pub fn parse_moov_tags(moov: &[u8], scratch: &Arena, sink: &mut impl TagSink) {
     let Some(body) = moov_body(moov) else { return };
-
-    let via_udta = boxes::find_child(body, UDTA).ok().flatten().and_then(|u| {
-        let udta = u.body(body);
-        boxes::find_child(udta, META).ok().flatten().map(|m| m.body(udta))
-    });
-    let meta =
-        via_udta.or_else(|| boxes::find_child(body, META).ok().flatten().map(|m| m.body(body)));
-    let Some(meta) = meta else { return };
-    let Some(ilst) = ilst_children(meta) else {
+    let Some(ilst) = moov_ilst(body) else {
         return;
     };
 
@@ -175,6 +167,56 @@ fn legacy_genre(item: &[u8]) -> Option<&'static str> {
     let data = boxes::find_child(item, DATA).ok().flatten()?.body(item);
     let n = u16::from_be_bytes([*data.get(8)?, *data.get(9)?]);
     crate::mp3::id3::v1_genre(u8::try_from(n.checked_sub(1)?).ok()?)
+}
+
+/// The items of the `ilst` in `udta/meta` of a `moov` body, else in its own `meta`.
+fn moov_ilst(body: &[u8]) -> Option<&[u8]> {
+    let via_udta = boxes::find_child(body, UDTA).ok().flatten().and_then(|u| {
+        let udta = u.body(body);
+        boxes::find_child(udta, META).ok().flatten().map(|m| m.body(udta))
+    });
+    let meta =
+        via_udta.or_else(|| boxes::find_child(body, META).ok().flatten().map(|m| m.body(body)));
+    ilst_children(meta?)
+}
+
+/// The priming and the sample count of the `iTunSMPB` item in a `moov` body, the second and
+/// fourth of the hex words iTunes writes, its first reserved and its third the padding.
+pub(crate) fn itunsmpb(moov_body: &[u8]) -> Option<(u64, u64)> {
+    let ilst = moov_ilst(moov_body)?;
+    let mut found = None;
+    let _ = boxes::for_each_child(ilst, |item| {
+        if item.kind == *b"----" && found.is_none() {
+            found = smpb_item(item.body(ilst));
+        }
+        Ok(())
+    });
+    found
+}
+
+fn smpb_item(item: &[u8]) -> Option<(u64, u64)> {
+    let mean = boxes::find_child(item, *b"mean").ok().flatten()?.body(item).get(4..)?;
+    if mean != b"com.apple.iTunes" {
+        return None;
+    }
+    let name = boxes::find_child(item, NAME).ok().flatten()?.body(item).get(4..)?;
+    if !name.eq_ignore_ascii_case(b"iTunSMPB") {
+        return None;
+    }
+    let mut found = None;
+    for_each_data(item, |ty, payload| {
+        if ty == TYPE_UTF8 && found.is_none() {
+            found = smpb_words(payload);
+        }
+    });
+    found
+}
+
+fn smpb_words(text: &[u8]) -> Option<(u64, u64)> {
+    let mut words = core::str::from_utf8(text).ok()?.split_ascii_whitespace().skip(1);
+    let mut word = || words.next().and_then(|w| u64::from_str_radix(w, 16).ok());
+    let (priming, _padding, samples) = (word()?, word()?, word()?);
+    (samples != 0).then_some((priming, samples))
 }
 
 fn moov_body(moov: &[u8]) -> Option<&[u8]> {

@@ -380,3 +380,18 @@ fn an_empty_row_does_not_extend_the_preceding_opus_frame() {
     assert_eq!(pads[0].len(), 7);
     assert_eq!(pads[0][4].dur, Some(20_000_000));
 }
+
+/// tiny_av.mp4's AAC, 48000 real samples behind 1024 of priming, its edit 1 s. On the stamps less
+/// the delay the real audio ends 1 s in, 128 samples before its last frame does.
+#[test]
+fn the_audio_end_falls_inside_the_last_frame_on_the_stamps_less_the_delay() {
+    let file = fixture("tiny_av.mp4");
+    let reader = Mp4Reader::new(&file).expect("resolves");
+    let track = &reader.tracks()[1];
+    let delay_ns = (track.delay_ticks() * 1_000_000_000 / i64::from(track.timescale)) as u64;
+    assert_eq!((delay_ns, track.audio_end_ns), (21_333_333, 1_000_000_000));
+    let last = every_pad(&file, false)[1][47];
+    let frame_end = last.pts.unwrap() - delay_ns + last.dur.unwrap();
+    assert_eq!(frame_end - track.audio_end_ns, 128 * 1_000_000_000 / 48_000);
+    assert_eq!(reader.tracks()[0].audio_end_ns, 0, "video states none");
+}

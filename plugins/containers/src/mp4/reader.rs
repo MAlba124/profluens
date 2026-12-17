@@ -287,6 +287,12 @@ pub struct Track {
     pub(crate) cut_delay: i64,
     /// The ticks every frame decodes to where the codec fixes it, AAC and AC-3, else 0.
     pub(crate) frame_decodes: u32,
+    /// Where an audio track's real audio ends in ns on the clock of [`Track::stamp_ns`] less
+    /// [`Track::delay_ticks`], the end of its last edit, else what an iTunSMPB item states for
+    /// the movie's one AAC track. 0 for unknown and for a track of another kind.
+    pub audio_end_ns: u64,
+    /// The media ticks the first edit starts at on the movie's timeline, 0 without one.
+    pub(crate) lead: i64,
 }
 
 impl Track {
@@ -2539,6 +2545,9 @@ pub(crate) fn fold_tables(
 fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Error> {
     let Traks { mut tracks, stbls, skipped, unread, mvex, movie_scale } =
         resolve_traks(moov_body, limits.is_some())?;
+    if let Some((priming, samples)) = crate::mp4::ilst::itunsmpb(moov_body) {
+        gapless_end(&mut tracks, priming, samples);
+    }
 
     let (mut stbl, mut count) = (tracks.iter().map(|_| TrackTable::default()).collect(), 0);
     if let Some(limits) = limits {
@@ -2546,6 +2555,7 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
         (stbl, count, unpresented) = fold_tables(&stbls, limits)?;
         for track_index in unpresented {
             tracks[track_index].edit_refused = Some(EditRefusal::NothingPresented);
+            tracks[track_index].audio_end_ns = 0;
         }
         for (track, table) in tracks.iter_mut().zip(&stbl) {
             track.cut_delay = table.cut_delay().unwrap_or(track.cut_delay);
@@ -2950,6 +2960,14 @@ fn resolve_track(
         }
     }
     let frame_decodes = frame_decodes(&entry, mdhd.timescale);
+    // the stamps less the delay run on the edits' timeline, the last one ends the audio
+    let audio_end_ns = match edits.as_ref() {
+        Some(list) if kind == TrackKind::Audio && list.refused.is_none() && movie_scale != 0 => {
+            ticks_to_ns(list.shown_end.min(i64::MAX as u64) as i64, movie_scale)
+        }
+        _ => 0,
+    };
+    let lead = edits.as_ref().and_then(|list| list.edits.first()).map_or(0, |edit| edit.start);
     let track = Track {
         track_id,
         timescale: mdhd.timescale,
@@ -2971,8 +2989,31 @@ fn resolve_track(
         frame_ticks,
         cut_delay: media_time.max(0),
         frame_decodes,
+        audio_end_ns,
+        lead,
     };
     Ok(Some((track, stbl)))
+}
+
+/// The audio end an iTunSMPB item states as `priming` and `samples` for the movie's one audio
+/// track, when it is AAC and no edit states the end or takes priming off. Its stamps keep the
+/// priming, the real audio ends behind it.
+fn gapless_end(tracks: &mut [Track], priming: u64, samples: u64) {
+    let mut audio = tracks.iter_mut().filter(|track| track.kind() == TrackKind::Audio);
+    let (Some(track), None) = (audio.next(), audio.next()) else { return };
+    let unedited = track.media_time == 0 && track.edit_refused.is_none();
+    if track.family() != "aac" || track.audio_end_ns != 0 || !unedited {
+        return;
+    }
+    let end = priming.saturating_add(samples).min(i64::MAX as u64) as i64;
+    let rate = profluens_codec_parsers::asc::parse(&track.entry.config_record)
+        .map(|asc| asc.out_rate)
+        .filter(|&rate| rate != 0)
+        .unwrap_or(track.entry.sample_rate);
+    if rate != 0 {
+        track.audio_end_ns =
+            ticks_to_ns(end, rate).saturating_add(ticks_to_ns(track.lead, track.timescale));
+    }
 }
 
 /// The ticks at `timescale` every frame of `entry` decodes to where its codec fixes the frame,

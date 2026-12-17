@@ -3641,6 +3641,7 @@ mod tests {
         let partial_edit = EditList {
             edits: vec![Edit { start: 0, media: 0, len: i64::from((total_chunks * 2 - 1) * 500) }],
             movie_len: 0,
+            shown_end: 0,
             refused: None,
         };
         check_disjoint(&strict_a, &strict_b, Some(partial_edit));
@@ -3692,6 +3693,7 @@ mod tests {
                 Some(EditList {
                     edits: vec![Edit { start: 0, media, len }],
                     movie_len: 0,
+                    shown_end: 0,
                     refused: None,
                 }),
             );
@@ -3716,6 +3718,7 @@ mod tests {
         let huge_edit = EditList {
             edits: vec![Edit { start: 0, media: 1000, len: i64::from(HUGE_SAMPLES - 2) * 1000 }],
             movie_len: 0,
+            shown_end: 0,
             refused: None,
         };
         let huge_box = Boxes {
@@ -3795,6 +3798,7 @@ mod tests {
                 EditList {
                     edits: vec![Edit { start: 0, media: 250, len: 800 }],
                     movie_len: 0,
+                    shown_end: 0,
                     refused: None,
                 },
             ),
@@ -3803,6 +3807,7 @@ mod tests {
                 EditList {
                     edits: vec![Edit { start: 0, media: 350, len: 600 }],
                     movie_len: 0,
+                    shown_end: 0,
                     refused: None,
                 },
             ),
@@ -3811,6 +3816,7 @@ mod tests {
                 EditList {
                     edits: vec![Edit { start: 0, media: 50_000, len: 100 }],
                     movie_len: 0,
+                    shown_end: 0,
                     refused: None,
                 },
             ),

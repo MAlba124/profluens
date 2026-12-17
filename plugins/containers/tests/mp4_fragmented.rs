@@ -384,6 +384,47 @@ fn a_seek_restarts_each_track_at_its_own_sample() {
     );
 }
 
+/// A seek to the last picture a fragment shows starts at that fragment's key, its pictures
+/// show past where their decode times end.
+#[test]
+fn a_seek_to_the_last_picture_of_a_fragment_starts_at_its_key() {
+    let file = fixture("frag_av.mp4");
+    let size = frag::mfra_size(&file).expect("an mfra") as usize;
+    let mut reader = Mp4Reader::indexed(&file, &file[file.len() - size..]).expect("resolves");
+    for group in 0..3u64 {
+        let (key, last) = ((15 * group + 2) * SECOND / 15, (15 * group + 16) * SECOND / 15);
+        let restart = reader.tables().restart(last, last, &|_| true);
+        let out = seek_and_read(&file, &mut reader, restart.to_byte, last);
+        let video: Vec<u64> =
+            out.iter().filter(|unit| unit.track == 0).map(|unit| unit.pts_ns).collect();
+        let near = |pts: u64, want: u64| pts.abs_diff(want) <= 2;
+        assert!(
+            video.first().is_some_and(|&pts| near(pts, key)),
+            "group {group} starts at {video:?}"
+        );
+        assert!(
+            video.iter().any(|&pts| near(pts, last)),
+            "group {group} lacks {last} in {video:?}"
+        );
+    }
+}
+
+#[test]
+fn the_last_picture_covers_the_time_until_the_next_key() {
+    let file = fixture("frag_av.mp4");
+    let mut reader = Mp4Reader::new(&file).expect("resolves");
+    for group in 0..3 {
+        let next = (15 * group + 17) * SECOND / 15;
+        for point in [next - 1, next] {
+            let out = seek_and_read(&file, &mut reader, 0, point);
+            let video = out.iter().find(|unit| unit.track == 0);
+            let expected =
+                if point < next { Some(next - SECOND) } else { (group < 2).then_some(next) };
+            assert_eq!(video.map(|unit| unit.pts_ns), expected, "seek to {point}");
+        }
+    }
+}
+
 #[test]
 fn a_seek_with_no_index_reads_from_the_first_fragment_to_the_same_samples() {
     let file = fixture("frag_av.mp4");
@@ -410,7 +451,7 @@ fn a_seek_into_the_samples_a_fragmented_moov_holds_gives_them() {
     let start = tables.restart(0, 0, &|_| true).to_byte;
     let first = tables.seek_index(&|_| true).entries[0];
     assert_eq!((first.time_ns, first.byte), (0, start), "the index names the moov's samples");
-    for point in [0, SECOND / 2] {
+    for point in [0, SECOND / 2, 14 * SECOND / 15, SECOND - 1] {
         let to_byte = tables.restart(point, point, &|_| true).to_byte;
         let out = seek_and_read(&file, &mut indexed, to_byte, point);
         assert_eq!((out.len(), out[0].pts_ns, out[0].sync), (45, 0, true), "a seek to {point}");

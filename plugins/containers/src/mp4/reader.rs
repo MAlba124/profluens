@@ -475,7 +475,6 @@ struct Rule {
     /// The priming a seek starts ahead of its point, none for a family that cuts its lead.
     delay_ticks: i64,
     pre_roll_ns: u64,
-    media_time: i64,
     /// The NAL syntax and length size a sample's random access is read by.
     rap: Option<(NalSyntax, u8)>,
 }
@@ -2315,10 +2314,10 @@ impl Mp4Reader {
             gates.fill(0);
             return;
         }
-        let (mut first, mut best, mut past) =
-            ([SHUT; MAX_TRACKS], [SHUT; MAX_TRACKS], [false; MAX_TRACKS]);
+        let (mut first, mut best) = ([SHUT; MAX_TRACKS], [SHUT; MAX_TRACKS]);
+        let mut last = [None; MAX_TRACKS];
         let shift = i128::from(walk.shift);
-        while let Some((_, sample)) = cursor.peek().filter(|(_, sample)| sample.offset() < end) {
+        while let Some((id, sample)) = cursor.peek().filter(|(_, sample)| sample.offset() < end) {
             cursor.advance(&tables.stbl);
             let (track, offset) = (sample.track(), sample.offset());
             let (Some(gate), Some(rule)) = (walk.gates.get(track), tables.rules.get(track)) else {
@@ -2333,7 +2332,8 @@ impl Mp4Reader {
                 Gate::Past { byte } if offset >= byte => first[track] = first[track].min(offset),
                 Gate::From { bound_ns } => {
                     let early = rule.stamp(sample.pts(), shift) <= bound_ns;
-                    past[track] |= !early;
+                    let shown = (sample.pts(), id.number());
+                    last[track] = last[track].max(Some(shown));
                     if lands {
                         first[track] = first[track].min(offset);
                         best[track] = if early { offset } else { best[track] };
@@ -2347,8 +2347,18 @@ impl Mp4Reader {
                 Gate::Open => 0,
                 Gate::Shut => SHUT,
                 Gate::From { .. } if best[track] == SHUT => first[track],
-                Gate::From { .. } if !past[track] => SHUT,
-                Gate::From { .. } => best[track],
+                Gate::From { bound_ns } => {
+                    let Some((pts, n)) = last[track] else { continue };
+                    let rule = &tables.rules[track];
+                    let duration = tables.stbl[track].lasts(n).unwrap_or(0);
+                    if rule.stamp(pts, shift) >= bound_ns
+                        || rule.stamp(pts.saturating_add(duration), shift) > bound_ns
+                    {
+                        best[track]
+                    } else {
+                        SHUT
+                    }
+                }
                 Gate::NextSync | Gate::Past { .. } => first[track],
             };
             if *byte != SHUT {
@@ -2698,7 +2708,6 @@ fn rules_of(tracks: &[Track]) -> Vec<Rule> {
             timescale: track.timescale,
             delay_ticks: if primes(track.family()) { track.delay_ticks() } else { 0 },
             pre_roll_ns: track.pre_roll_ns(),
-            media_time: track.media_time,
             rap: rap_of(track),
         })
         .collect()
@@ -2900,11 +2909,11 @@ impl Walk {
         for (track, (gate, rule)) in self.gates.iter_mut().zip(rules).enumerate() {
             let video = rule.kind == TrackKind::Video;
             let stamp = |pts: i64| rule.stamp(pts, shift);
-            let of = self.run.iter().map(|(s, _)| s).filter(|s| s.track() == track);
+            let of = self.run.iter().filter(|(s, _)| s.track() == track);
             cut[track] = match *gate {
                 Gate::Open => 0,
                 Gate::Shut => usize::MAX,
-                Gate::NextSync => match of.clone().position(|s| s.sync() || !video) {
+                Gate::NextSync => match of.clone().position(|(s, _)| s.sync() || !video) {
                     Some(n) => {
                         *gate = Gate::Open;
                         n
@@ -2913,14 +2922,19 @@ impl Walk {
                 },
                 Gate::From { bound_ns } => {
                     let (mut best, mut first) = (None, None);
-                    let end =
-                        self.next_dts.get(track).copied().unwrap_or(0).min(i64::MAX as u64) as i64;
-                    let mut past = stamp(end.saturating_sub(rule.media_time)) > bound_ns;
-                    for (n, s) in of.enumerate().filter(|(_, s)| s.sync() || !video) {
-                        first.get_or_insert(n);
-                        match stamp(s.pts()) <= bound_ns {
-                            true => best = Some(n),
-                            false => past = true,
+                    let mut past = false;
+                    for (n, (sample, duration)) in of.enumerate() {
+                        let pts = sample.pts();
+                        let shown = stamp(pts);
+                        if !past {
+                            past = shown >= bound_ns
+                                || stamp(pts.saturating_add(i64::from(*duration))) > bound_ns;
+                        }
+                        if sample.sync() || !video {
+                            first.get_or_insert(n);
+                            if shown <= bound_ns {
+                                best = Some(n);
+                            }
                         }
                     }
                     let from = match (best, first, past) {
@@ -2933,7 +2947,7 @@ impl Walk {
                     }
                     from.unwrap_or(usize::MAX)
                 }
-                Gate::Past { byte } => match of.clone().position(|s| s.offset() >= byte) {
+                Gate::Past { byte } => match of.clone().position(|(s, _)| s.offset() >= byte) {
                     Some(n) => {
                         *gate = Gate::Open;
                         n

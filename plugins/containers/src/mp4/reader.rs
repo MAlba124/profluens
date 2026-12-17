@@ -414,6 +414,8 @@ struct FragTables {
     fragments: Vec<FragmentRef>,
     start: u64,
     duration_ns: u64,
+    /// A `sidx` or an `mfra` listed every fragment, else those past the last listed are unknown.
+    whole: bool,
 }
 
 impl std::fmt::Debug for Tables {
@@ -616,8 +618,14 @@ impl Tables {
         let rules = rules_of(&movie.tracks);
         let frag = movie.trex.map(|trex| {
             let mut fragments = Vec::new();
-            let indexed_to = index_head(head, moov.end, &movie.tracks, &mut fragments);
+            let (indexed_to, past) = index_head(head, moov.end, &movie.tracks, &mut fragments);
+            let listed = fragments.len();
             index_mfra(mfra, &movie.tracks, &mut fragments);
+            // A local sidx can cover only the first segment.
+            let len = limits.file_len.unwrap_or(head.len() as u64);
+            let trailer =
+                len == head.len() as u64 && past < len && frag::mfra_size(head) == Some(len - past);
+            let whole = fragments.len() > listed || (listed > 0 && (past == len || trailer));
             fragments.sort_unstable();
             fragments.dedup_by_key(|f| f.offset);
             thin(&mut fragments);
@@ -627,7 +635,7 @@ impl Tables {
                 Some(offset) if offset < moov.body_start as u64 => 0,
                 _ => moov.end as u64,
             };
-            FragTables { trex, fragments, start, duration_ns }
+            FragTables { trex, fragments, start, duration_ns, whole }
         });
         let (skipped, unread) = (movie.skipped, movie.unread);
         let (stbl, count) = (movie.stbl, movie.count);
@@ -769,7 +777,7 @@ impl Tables {
     /// first any track needs.
     pub fn restart(&self, point: u64, video_from: u64, on: &dyn Fn(usize) -> bool) -> Restart {
         if let Some(frag) = &self.frag {
-            return frag.restart(point, video_from, &self.rules);
+            return frag.restart(point, video_from, &self.rules, &[]);
         }
         let mut gates = [0u64; MAX_TRACKS];
         self.gates(Some(point), video_from, 0, on, &[], &mut gates)
@@ -909,11 +917,13 @@ impl Tables {
         }
         let stride = refs.div_ceil(MAX_INDEX_ENTRIES).max(1);
         let (mut at, mut walked, mut taken) = (0usize, 0u64, 0usize);
+        let mut past = 0;
         for &end in &tail.sidx_ends {
             let Ok(h) = boxes::read_box_header(&tail.sidx, at) else { break };
             at = h.end;
             let Ok(sidx) = frag::parse_sidx(h.body(&tail.sidx)) else { continue };
             let index = tracks.iter().position(|t| t.track_id == sidx.reference_id);
+            past = past.max(frag::sidx_past(&sidx, end));
             let from = frag.fragments.len();
             frag::sidx_fragments(&sidx, end, index.map(|i| &tracks[i]), &mut frag.fragments);
             let mut kept = from;
@@ -934,6 +944,7 @@ impl Tables {
         frag.fragments.sort_unstable();
         frag.fragments.dedup_by_key(|f| f.offset);
         thin(&mut frag.fragments);
+        frag.whole = (frag.whole || (refs > 0 && past == len)) && tail.capped_at.is_none();
         let ns = match tail.capped_at {
             Some(at) if at > 0 => (u128::from(walked) * u128::from(len) / u128::from(at))
                 .min(u128::from(u64::MAX)) as u64,
@@ -947,7 +958,7 @@ impl Tables {
     /// per indexed fragment. An entry restarts ahead for audio pre-roll and for the sample up
     /// on a caption track `on`.
     pub fn seek_index(&self, on: &dyn Fn(usize) -> bool) -> Index {
-        self.index_without(on, &[], true).0
+        self.index_without(on, &[], true, &[]).0
     }
 
     /// The track the seek index takes its entries from, the first video track else the first
@@ -1016,6 +1027,7 @@ impl Tables {
         on: &dyn Fn(usize) -> bool,
         false_keys: &[SampleId],
         captions: bool,
+        walked: &[FragmentRef],
     ) -> (Index, usize) {
         let longest = self.tracks.iter().map(|t| t.duration_ns).max().unwrap_or(0);
         let ns = match (longest, &self.frag) {
@@ -1033,11 +1045,12 @@ impl Tables {
             entries.last().is_none_or(|last| time_ns > last.time_ns && byte >= last.byte)
         };
         if let Some(frag) = &self.frag {
-            let first = (frag.fragments.is_empty() || self.count > 0)
+            let first = ((frag.fragments.is_empty() && walked.is_empty()) || self.count > 0)
                 .then_some(FragmentRef { time_ns: 0, offset: frag.start });
-            for f in first.into_iter().chain(frag.fragments.iter().copied()) {
+            let listed = frag.fragments.iter().chain(walked).copied();
+            for f in first.into_iter().chain(listed) {
                 if ascends(&entries, f.time_ns, f.offset) {
-                    let r = frag.restart(f.time_ns, f.time_ns, &self.rules);
+                    let r = frag.restart(f.time_ns, f.time_ns, &self.rules, walked);
                     entries.push(IndexEntry {
                         time_ns: f.time_ns,
                         byte: f.offset,
@@ -1047,7 +1060,7 @@ impl Tables {
                 }
             }
             let index = Index {
-                complete: true,
+                complete: frag.whole,
                 entries,
                 file_len: None,
                 duration,
@@ -1154,7 +1167,7 @@ impl Tables {
 
     pub fn track_restart(&self, track: usize, point: u64, on: &dyn Fn(usize) -> bool) -> Restart {
         if let Some(frag) = &self.frag {
-            return frag.restart(point, point, &self.rules);
+            return frag.restart(point, point, &self.rules, &[]);
         }
         let mut gates = [0u64; MAX_TRACKS];
         self.gates(Some(point), point, 0, on, &[], &mut gates);
@@ -1267,13 +1280,23 @@ impl Sweep<'_> {
 }
 
 impl FragTables {
-    fn restart(&self, point: u64, video_from: u64, rules: &[Rule]) -> Restart {
+    /// `walked` are the fragments read on past the last listed, see [`Walk::walked`].
+    fn restart(
+        &self,
+        point: u64,
+        video_from: u64,
+        rules: &[Rule],
+        walked: &[FragmentRef],
+    ) -> Restart {
         let audio = rules.iter().filter(|rule| rule.kind == TrackKind::Audio);
         let lead = audio.map(|rule| rule.pre_roll_ns).max().unwrap_or(0);
         let bound = point.saturating_sub(lead).min(video_from);
-        let behind = self.fragments.partition_point(|f| f.time_ns <= bound);
-        match behind.checked_sub(1).and_then(|at| self.fragments.get(at)) {
-            Some(f) => Restart { to_byte: f.offset, at_ns: f.time_ns },
+        let behind = |list: &[FragmentRef]| {
+            let at = list.partition_point(|fragment| fragment.time_ns <= bound).checked_sub(1)?;
+            list.get(at).copied()
+        };
+        match behind(walked).or_else(|| behind(&self.fragments)) {
+            Some(fragment) => Restart { to_byte: fragment.offset, at_ns: fragment.time_ns },
             None => Restart { to_byte: self.start, at_ns: 0 },
         }
     }
@@ -1316,6 +1339,23 @@ struct Walk {
     epoch: u32,
     marked: bool,
     error: Option<Mp4Error>,
+    /// The fragments read on past the last a `sidx` or an `mfra` listed, ascending, at most
+    /// [`MAX_INDEX_ENTRIES`].
+    walked: Vec<FragmentRef>,
+    /// How many of `walked` the index built last holds.
+    published: usize,
+    reach: Reach,
+}
+
+/// Where the walk stands on the fragments the index lists, see [`Walk::walked`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reach {
+    /// The list is whole, or the stream is joined from segments, no fragment joins it.
+    Off,
+    /// A stretch since the last fragment listed was not read.
+    Behind,
+    /// Read on from the last fragment listed, or from the start with none listed.
+    Edge,
 }
 
 pub struct Mp4Reader {
@@ -1416,7 +1456,10 @@ impl Mp4Reader {
     // Cold path, once at construction.
     #[allow(clippy::disallowed_methods)]
     pub fn shared(tables: Arc<Tables>) -> Self {
-        let walk = tables.frag.as_ref().map(|_| Walk::new(tables.tracks.len()));
+        let walk = tables.frag.as_ref().map(|frag| Walk {
+            reach: if frag.whole { Reach::Off } else { Reach::Behind },
+            ..Walk::new(tables.tracks.len())
+        });
         let cursor = Cursor::new(&tables.stbl);
         let priors = vec![None; tables.tracks.len()];
         let mut reader = Self {
@@ -1460,9 +1503,11 @@ impl Mp4Reader {
         self.buffered = 0;
         self.gates = self.off.map(|off| if off { SHUT } else { 0 });
         self.landing = [Land::Off; MAX_TRACKS];
+        let (listed, start) = self.listed();
         let Self { walk, off, .. } = self;
         if let Some(walk) = walk {
             walk.restart(0);
+            walk.rejoin(0, listed, start);
             (walk.shift, walk.anchor) = (0, None);
             for (gate, off) in walk.gates.iter_mut().zip(off.iter()) {
                 *gate = if *off { Gate::Shut } else { Gate::Open };
@@ -1620,8 +1665,10 @@ impl Mp4Reader {
         for track in 0..self.tables.rules.len().min(MAX_TRACKS) {
             self.land(track, !self.off[track]);
         }
+        let (listed, start) = self.listed();
         if let Some(walk) = self.walk.as_mut() {
             walk.restart(to_byte);
+            walk.rejoin(to_byte, listed, start);
             for ((gate, rule), off) in walk.gates.iter_mut().zip(&self.tables.rules).zip(self.off) {
                 *gate = match (rule.kind, point, off) {
                     (_, _, true) => Gate::Shut,
@@ -1651,6 +1698,23 @@ impl Mp4Reader {
         self.walk.is_some()
     }
 
+    /// Whether the tables list a fragment, and the first byte past the `moov` one may take.
+    fn listed(&self) -> (bool, u64) {
+        self.tables
+            .frag
+            .as_ref()
+            .map_or((false, 0), |frag| (!frag.fragments.is_empty(), frag.start))
+    }
+
+    /// Fragments walked past the list joined the index since it was built, as many as pay for
+    /// a copy of it unless `now`.
+    pub(crate) fn walked_due(&self, now: bool) -> bool {
+        let Some(walk) = &self.walk else { return false };
+        let fresh = walk.walked.len().saturating_sub(walk.published);
+        let held = self.tables.fragments().len() + walk.published;
+        fresh > 0 && (now || fresh >= held / 2)
+    }
+
     /// The next buffer starts a media segment. A walk not at a box boundary, or told to
     /// `reset`, drops what it holds. `media_ns` is the media time that lands on `stream_ns`.
     /// Outside semver, for the tests.
@@ -1672,6 +1736,7 @@ impl Mp4Reader {
             false => walk.restart(end),
         }
         walk.marked = true;
+        walk.reach = Reach::Off;
         if let Some(stream) = stream_ns {
             let to = i64::try_from(stream).unwrap_or(i64::MAX);
             match media_ns {
@@ -1877,7 +1942,11 @@ impl Mp4Reader {
     /// The seek index of the tables without the false keys found so far, naming the captions
     /// of the text tracks where `captions`. The false keys found are in it.
     pub(crate) fn seek_index(&mut self, on: &dyn Fn(usize) -> bool, captions: bool) -> Index {
-        let (index, keys) = self.tables.index_without(on, &self.false_keys, captions);
+        let walked = self.walk.as_mut().map_or(&[][..], |walk| {
+            walk.published = walk.walked.len();
+            &walk.walked
+        });
+        let (index, keys) = self.tables.index_without(on, &self.false_keys, captions, walked);
         self.found.clear();
         let entries = index.entries.len() as u64;
         self.built = Built { keys: keys as u64, entries, ..Built::default() };
@@ -2184,15 +2253,32 @@ impl Mp4Reader {
             walk.next = 0;
             let movie = frag::Movie { tracks: &tables.tracks, trex: &tables_frag.trex };
             let place = frag::Place { moof, mdat: (body, end) };
-            let first =
+            let (first, independent) =
                 match frag::expand(&walk.head, &movie, place, &mut walk.next_dts, &mut walk.run) {
-                    Ok(first) => first,
+                    Ok(run) => (run.first, run.independent),
                     Err(e) => {
                         walk.error.get_or_insert(e);
-                        None
+                        (None, false)
                     }
                 };
             walk.head.clear();
+            if walk.reach != Reach::Off {
+                let lead = tables.lead();
+                // A restart clears next_dts, so an inherited decode time cannot anchor a seek.
+                let key = walk
+                    .run
+                    .iter()
+                    .map(|(sample, _)| sample)
+                    .find(|sample| Some(sample.track()) == lead && sample.sync());
+                let key_ns = key.and_then(|sample| {
+                    Some(tables.tracks.get(sample.track())?.stamp_ns(sample.pts()))
+                });
+                if !independent && key_ns.is_some() {
+                    walk.reach = Reach::Behind;
+                } else {
+                    walk.reached(moof, key_ns, &tables_frag.fragments);
+                }
+            }
             if let (Some(stream), Some(first)) = (walk.anchor, first) {
                 let (first, stream) = (
                     i64::try_from(first).unwrap_or(i64::MAX),
@@ -2323,10 +2409,12 @@ impl Mp4Reader {
             return;
         }
         walk.epoch = walk.epoch.wrapping_add(1);
+        walk.walked.clear();
+        (walk.published, walk.reach) = (0, Reach::Off);
         let rules = rules_of(&movie.tracks);
         let start = self.tables.frag.as_ref().map_or(0, |f| f.start);
-        let frag =
-            FragTables { trex, fragments: Vec::new(), start, duration_ns: movie.duration_ns };
+        let duration_ns = movie.duration_ns;
+        let frag = FragTables { trex, fragments: Vec::new(), start, duration_ns, whole: true };
         let stbl: Vec<TrackTable> = movie.tracks.iter().map(|_| TrackTable::default()).collect();
         self.cursor = Cursor::new(&stbl);
         self.tables = Arc::new(Tables {
@@ -2626,8 +2714,13 @@ fn rap_of(track: &Track) -> Option<(NalSyntax, u8)> {
 }
 
 /// The fragments the `sidx` atoms behind the `moov` index, and the end of the last.
-fn index_head(head: &[u8], mut at: usize, tracks: &[Track], out: &mut Vec<FragmentRef>) -> u64 {
-    let mut end_ns = 0u64;
+fn index_head(
+    head: &[u8],
+    mut at: usize,
+    tracks: &[Track],
+    out: &mut Vec<FragmentRef>,
+) -> (u64, u64) {
+    let (mut end_ns, mut past) = (0u64, 0u64);
     while let Ok(h) = boxes::read_box_header(head, at) {
         if h.kind == boxes::boxtype::MOOF || h.kind == boxes::boxtype::MDAT {
             break;
@@ -2637,11 +2730,12 @@ fn index_head(head: &[u8], mut at: usize, tracks: &[Track], out: &mut Vec<Fragme
         {
             let track = tracks.iter().find(|t| t.track_id == sidx.reference_id);
             frag::sidx_fragments(&sidx, h.end as u64, track, out);
+            past = past.max(frag::sidx_past(&sidx, h.end as u64));
             end_ns = end_ns.max(frag::sidx_ns(&sidx, track, frag::sidx_end(&sidx)));
         }
         at = h.end;
     }
-    end_ns
+    (end_ns, past)
 }
 
 /// A fragmented track's frame delta, its `stts`'s, else the one most rows of the first `moof`
@@ -2731,6 +2825,9 @@ impl Walk {
             epoch: 0,
             marked: false,
             error: None,
+            walked: Vec::new(),
+            published: 0,
+            reach: Reach::Off,
         }
     }
 
@@ -2745,6 +2842,38 @@ impl Walk {
         self.error.get_or_insert(error);
         self.restart(self.at);
         self.step = Step::Lost;
+        if self.reach != Reach::Off {
+            self.reach = Reach::Behind;
+        }
+    }
+
+    /// Restarted at byte `at`. From the start with no fragment listed it reads on from the
+    /// start, `start` the first byte past the `moov` a fragment may take.
+    fn rejoin(&mut self, at: u64, listed: bool, start: u64) {
+        if self.reach != Reach::Off {
+            let edge = !listed && self.walked.is_empty() && at <= start;
+            self.reach = if edge { Reach::Edge } else { Reach::Behind };
+        }
+    }
+
+    /// The `moof` at byte `moof` was read, its lead track's first sync sample shows at `key_ns`.
+    /// `listed` holds the fragments the tables list.
+    fn reached(&mut self, moof: u64, key_ns: Option<u64>, listed: &[FragmentRef]) {
+        let last = self.walked.last().or(listed.last()).copied();
+        match self.reach {
+            Reach::Off => {}
+            _ if last.is_some_and(|last| last.offset == moof) => self.reach = Reach::Edge,
+            Reach::Edge if last.is_none_or(|last| moof > last.offset) => {
+                let ascends = |time_ns: &u64| last.is_none_or(|last| *time_ns > last.time_ns);
+                if let Some(time_ns) = key_ns.filter(ascends)
+                    && self.walked.len() + listed.len() < MAX_INDEX_ENTRIES
+                {
+                    self.walked.push(FragmentRef { time_ns, offset: moof });
+                }
+            }
+            Reach::Edge => self.reach = Reach::Behind,
+            Reach::Behind => {}
+        }
     }
 
     /// The first byte of what the walk has not let out, the run is in file order.
@@ -3934,5 +4063,70 @@ mod tests {
             reader.drop_false_keys(&mut index);
             assert_eq!(index, reader.seek_index(&on, false), "as a rebuild, round {round}");
         }
+    }
+
+    /// A fragmented fixture, three groups of pictures in a fragment each and an `mfra` at the end.
+    // Test code.
+    #[allow(clippy::disallowed_methods)]
+    fn frag_av() -> Vec<u8> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::read(root.join("tests/fixtures/mp4/frag/frag_av.mp4")).unwrap()
+    }
+
+    fn walk_all(reader: &mut Mp4Reader, bytes: &[u8]) {
+        for piece in bytes.chunks(4096) {
+            reader.push_bytes(piece);
+            while reader.next_sample().is_some() {}
+        }
+    }
+
+    /// With neither a `sidx` nor an `mfra` the index holds the first fragment and states the
+    /// stretch past it unread. Each fragment the walk reads on from the start joins it as the
+    /// `mfra` lists it, the stretch past the last stays unread.
+    #[test]
+    fn a_fragment_list_unknown_grows_by_the_fragments_walked_from_the_start() {
+        let file = frag_av();
+        let on = |_: usize| true;
+        let mfra = &file[file.len() - frag::mfra_size(&file).unwrap() as usize..];
+        let listed = Mp4Reader::indexed(&file, mfra).unwrap().seek_index(&on, false);
+        assert_eq!((listed.complete, listed.entries.len()), (true, 3), "the mfra lists them");
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        let first = reader.seek_index(&on, false);
+        assert_eq!((first.complete, first.entries.len()), (false, 1));
+        assert_eq!(first.keyframe(Timestamp(2_500_000_000)), None, "past the first unknown");
+        walk_all(&mut reader, &file);
+        let walked = reader.seek_index(&on, false);
+        assert_eq!((walked.complete, &walked.entries), (false, &listed.entries));
+        assert_eq!(walked.keyframe(Timestamp(1_500_000_000)), listed.entries.get(1));
+    }
+
+    /// A walk that starts past the last fragment listed reads on behind a stretch not read, the
+    /// fragments it reads stay out of the index until a walk reaches them from the list.
+    #[test]
+    fn fragments_walked_behind_a_stretch_not_read_stay_out_of_the_index() {
+        let file = frag_av();
+        let on = |_: usize| true;
+        let mfra = &file[file.len() - frag::mfra_size(&file).unwrap() as usize..];
+        let listed = Mp4Reader::indexed(&file, mfra).unwrap().seek_index(&on, false);
+        let second = listed.entries[1];
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        reader.seek_stream(second.byte, Some(second.time_ns), second.time_ns);
+        walk_all(&mut reader, &file[second.byte as usize..]);
+        assert_eq!(reader.seek_index(&on, false).entries.len(), 1, "behind a gap");
+        reader.reset_stream();
+        walk_all(&mut reader, &file);
+        assert_eq!(reader.seek_index(&on, false).entries, listed.entries, "from the start");
+    }
+
+    #[test]
+    fn a_fragment_without_a_decode_base_cannot_restart_the_walk() {
+        let mut file = frag_av();
+        while let Some(at) = file.windows(4).position(|w| w == b"tfdt") {
+            file[at..at + 4].copy_from_slice(b"free");
+        }
+        let mut reader = Mp4Reader::new(&file).unwrap();
+        let first = reader.seek_index(&|_| true, false);
+        walk_all(&mut reader, &file);
+        assert_eq!(reader.seek_index(&|_| true, false), first);
     }
 }

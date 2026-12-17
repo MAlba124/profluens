@@ -1357,6 +1357,14 @@ impl Mp4Demux {
         index
     }
 
+    /// Publishes the index again with the fragments walked past its list, `now` or once they pay
+    /// for the copy.
+    fn publish_walked(&mut self, ctx: &Ctx, now: bool) {
+        if self.reader.as_ref().is_some_and(|reader| reader.walked_due(now)) {
+            self.republish(ctx);
+        }
+    }
+
     /// A sync sample read was no random access point, the index published last goes without it
     /// from now on.
     fn keys_found(&mut self, ctx: &Ctx) {
@@ -1655,6 +1663,7 @@ impl Element for Mp4Demux {
         if ctx.pulls(Self::IN) {
             let flow = self.pull(ctx, &mut inputs);
             self.check(ctx)?;
+            self.publish_walked(ctx, false);
             self.keys_found(ctx);
             if self.still_done {
                 self.publish_stale(ctx, true);
@@ -1698,6 +1707,7 @@ impl Element for Mp4Demux {
                 break;
             }
         }
+        self.publish_walked(ctx, false);
         self.keys_found(ctx);
         if self.still_done {
             self.publish_stale(ctx, true);
@@ -1710,6 +1720,7 @@ impl Element for Mp4Demux {
         match event {
             Event::Eos => {
                 self.flush_exact(ctx);
+                self.publish_walked(ctx, true);
                 self.publish_stale(ctx, true);
                 match self.dropped {
                     0 => log!(&*ctx, Level::Info, "eos", tracks = self.pad_tracks.len()),
@@ -1721,6 +1732,7 @@ impl Element for Mp4Demux {
             Event::FlushStart => {
                 log!(&*ctx, Level::Debug, "flush", seek = ctx.seek_target().is_some());
                 self.hold = Hold::Off;
+                self.publish_walked(ctx, true);
                 self.publish_stale(ctx, true);
                 self.teller.restart();
                 self.restart(ctx, ctx.seek_target())?;

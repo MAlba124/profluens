@@ -321,7 +321,34 @@ fn a_fragmented_movie_indexes_its_fragments_or_its_first() {
     let bare = Mp4Reader::new(&file).expect("resolves").tables();
     let first = bare.restart(0, 0, &|_| true).to_byte;
     assert_eq!(&file[first as usize + 4..first as usize + 8], b"moof");
-    assert_eq!(bare.seek_index(&|_| true).entries, [IndexEntry::key(0, first)]);
+    let index = bare.seek_index(&|_| true);
+    assert_eq!((index.complete, index.entries), (false, vec![IndexEntry::key(0, first)]));
+}
+
+/// The demuxer of a fragmented file with no list of its fragments publishes those it walked,
+/// as an `mfra` lists them, the stretch past the last unread.
+#[test]
+fn the_demuxer_publishes_the_fragments_it_walked() {
+    use profluens_core_elements::testing::TestSink;
+    let file = fixture("frag_av.mp4");
+    let mfra = &file[file.len() - frag::mfra_size(&file).expect("an mfra") as usize..];
+    let listed = Mp4Reader::indexed(&file, mfra).expect("resolves").tables();
+    let listed: Vec<u64> = listed.fragments().iter().map(|fragment| fragment.time_ns).collect();
+    let mut p = Pipeline::new();
+    let segments = vec![(None, file.clone())];
+    let src = p.add(SegmentSrc { segments, chunk: 4096, at: (0, 0) });
+    let demux = p.add(Mp4Demux::new(file.clone()));
+    p.link(src.src(SegmentSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src to demux");
+    for added in p.preroll().expect("preroll").srcs {
+        let (sink, _) = TestSink::new();
+        let sink = p.add(sink);
+        p.link(added.element.src(added.pad), sink.sink(TestSink::IN)).expect("demux to sink");
+    }
+    p.run().expect("the run ends");
+    let index = p.index(demux).expect("published");
+    let times: Vec<u64> = index.entries.iter().map(|entry| entry.time_ns).collect();
+    assert_eq!((index.complete, times.len()), (false, 3));
+    assert_eq!(times, listed);
 }
 
 fn seek_and_read(file: &[u8], reader: &mut Mp4Reader, to_byte: u64, point: u64) -> Vec<Out> {
@@ -919,6 +946,7 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
     .unwrap();
     assert!(first.tracks().iter().all(|t| t.duration_ns == 0), "{:?}", first.tracks());
     assert_eq!(first.fragments().len(), 1);
+    assert!(!first.seek_index(&|_| true).complete);
 
     let mut log = Vec::new();
     let mut at = frag::TailAt::new(len, frag::sidx_chain(head));

@@ -314,13 +314,21 @@ pub struct Place {
 
 /// Outside semver, for the tests.
 #[doc(hidden)]
+pub struct Expansion {
+    pub first: Option<u64>,
+    pub independent: bool,
+}
+
+/// Outside semver, for the tests.
+#[doc(hidden)]
 pub fn expand(
     moof: &[u8],
     movie: &Movie<'_>,
     place: Place,
     next_dts: &mut [u64],
     out: &mut Vec<(Sample, u32)>,
-) -> Result<Option<u64>, Mp4Error> {
+) -> Result<Expansion, Mp4Error> {
+    let mut independent = true;
     // A sample holds an octet at least, and they are disjoint.
     let room = place.mdat.1.saturating_sub(place.mdat.0).min(MAX_FRAGMENT_SAMPLES as u64) as usize;
     let mut first: Option<u64> = None;
@@ -356,7 +364,10 @@ pub fn expand(
             (&movie.tracks[index], movie.trex.get(index).copied().unwrap_or_default());
         let mut dts = match boxes::find_child(traf, boxtype::TFDT)? {
             Some(tfdt) => parse_tfdt(tfdt.body(traf))?,
-            None => next_dts.get(index).copied().unwrap_or(0),
+            None => {
+                independent = false;
+                next_dts.get(index).copied().unwrap_or(0)
+            }
         };
         if !tfhd.empty {
             let start =
@@ -418,7 +429,7 @@ pub fn expand(
             *next = dts;
         }
     }
-    Ok(first)
+    Ok(Expansion { first, independent })
 }
 
 /// Where the data of a traf of a track not read ends, None when a size is the track's default

@@ -111,3 +111,31 @@ fn a_fragmented_movie_without_mehd_lasts_its_fragments() {
         assert_eq!(tracks.unwrap().duration_ns, o.duration_ns, "{name} described alone");
     }
 }
+
+/// A fragmented movie's index is complete where a `sidx` or an `mfra` lists its fragments,
+/// with neither it holds the first and states the stretch past it unread.
+#[test]
+fn a_fragmented_movie_index_is_complete_only_with_its_fragments_listed() {
+    const SECOND: u64 = 1_000 * MS;
+    let forms = [
+        ("listed_dash.mp4", "+dash", true),
+        ("listed_global.mp4", "+global_sidx", true),
+        ("listed_mfra.mp4", "", true),
+        ("listed_sidx_chain.mp4", "+dash+skip_trailer", true),
+        ("listed_none.mp4", "+skip_trailer", false),
+    ];
+    for (name, flags, listed) in forms {
+        let Some(bytes) = late_fragments(name, flags) else { return };
+        let opened = open(&bytes);
+        let profluens_probe::parts::Index::Mp4(tables) = opened.index().parts() else {
+            panic!("{name} {:?}", opened.index())
+        };
+        let index = tables.seek_index(&|_| false);
+        let times: Vec<u64> = index.entries.iter().map(|entry| entry.time_ns).collect();
+        let every: Vec<u64> = (0..6).map(|second| second * SECOND).collect();
+        match listed {
+            true => assert_eq!((index.complete, times), (true, every), "{name}"),
+            false => assert_eq!((index.complete, times), (false, vec![0]), "{name}"),
+        }
+    }
+}

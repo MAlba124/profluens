@@ -88,10 +88,11 @@ static GPU_SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: OfferDesc::PROBE
 
 type MakeFn = fn() -> Box<dyn Element>;
 
-/// The box's sides, live, the next picture is fitted to the new one.
-static PROPS: [PropDesc; 2] = [
+/// The box's sides and HDR tone mapping, live, the next picture uses the new settings.
+static PROPS: [PropDesc; 3] = [
     PropDesc { name: "max-width", allowed: Constraint::Any, live: true },
     PropDesc { name: "max-height", allowed: Constraint::Any, live: true },
+    PropDesc { name: "tone-map", allowed: Constraint::Any, live: true },
 ];
 
 const fn desc(
@@ -318,6 +319,7 @@ enum Sink {
 /// VA-API scale and convert, `video/raw` or `video/gpu` in and out.
 pub struct VaapiPostProc {
     target: Target,
+    tone_map: bool,
     fixed: bool,
     /// Degrees clockwise each picture is turned.
     rotation: u16,
@@ -353,6 +355,7 @@ impl VaapiPostProc {
     pub fn new(target: Target) -> Self {
         VaapiPostProc {
             target,
+            tone_map: false,
             fixed: false,
             rotation: 0,
             par: (1, 1),
@@ -489,6 +492,12 @@ impl VaapiPostProc {
         self
     }
 
+    /// Forces HDR inputs to NV12 SDR tone mapping while keeping SDR 10-bit depth intact.
+    pub fn with_tone_map(mut self, enabled: bool) -> Self {
+        self.tone_map = enabled;
+        self
+    }
+
     pub fn with_coded_align(mut self, align: u32) -> Self {
         if let Some(g) = &mut self.gpu_out {
             g.align = align.max(2);
@@ -551,9 +560,24 @@ impl VaapiPostProc {
         log!(ctx, Level::Debug, "box", width = w, height = h);
     }
 
+    fn set_tone_map(&mut self, ctx: &Ctx, enabled: bool) {
+        if self.tone_map == enabled {
+            return;
+        }
+        self.tone_map = enabled;
+        self.session = None;
+        self.announced = None;
+        self.tone_refused = None;
+        log!(ctx, Level::Debug, "tone_map", enabled = enabled);
+    }
+
     fn plan_of(&self, f: InFormat) -> Option<Plan> {
         let (w, h) = shown(f.width, f.height, self.par);
-        Plan::turned(w, h, f.kind(), self.target, self.rotation, self.fixed)
+        let mut target = self.target;
+        if self.tone_map && is_hdr(&self.color) {
+            target.depth = 8;
+        }
+        Plan::turned(w, h, f.kind(), target, self.rotation, self.fixed)
     }
 
     fn session(&mut self, ctx: &Ctx, f: InFormat, p: Plan) -> Result<(), K> {
@@ -1146,7 +1170,7 @@ impl VaapiPostProc {
         if !cpu {
             match self.imported(frame, kind, modifier) {
                 Ok(id) => return Ok(id),
-                Err(e) if either => {
+                Err(e) if either && modifier == profluens_video::gpuframe::DRM_FORMAT_MOD_LINEAR => {
                     log!(ctx, Level::Warn, "import_refused", layout = kind.name, err = e.name());
                     if let Some(g) = &mut self.gpu_in {
                         g.cpu = true;
@@ -1349,7 +1373,7 @@ impl Element for VaapiPostProc {
             return Ok(());
         }
         let either = self.gpu_in.as_ref().is_some_and(|g| g.either);
-        let tiled = self.gpu_out.is_some() || self.gpu_in.as_ref().is_some_and(|g| !g.either);
+        let tiled = self.gpu_out.is_some() || self.gpu_in.is_some();
         let formats = match tiled.then(|| self.display()) {
             Some(Ok(d)) => exported(d, &[SurfaceFormat::NV12, SurfaceFormat::P010]),
             Some(Err(e)) => {
@@ -1359,7 +1383,6 @@ impl Element for VaapiPostProc {
             None => Vec::new(),
         };
         if either {
-            // dmabufs first so a decoder offering both hands its slots over
             let linear = match linear_imports() {
                 Ok(l) => l,
                 Err(e) => {
@@ -1367,7 +1390,12 @@ impl Element for VaapiPostProc {
                     &[]
                 }
             };
-            gpuframe::with_gpu_offers(linear, |gpu| {
+            let pairs = formats
+                .iter()
+                .chain(linear.iter())
+                .flat_map(|entry| entry.modifiers.iter().map(move |&modifier| (entry.fourcc, modifier)));
+            let (combined, _) = DmabufFormat::group(pairs);
+            gpuframe::with_gpu_offers(&combined, |gpu| {
                 let mut all: Vec<OfferSpec<'_>> = gpu.to_vec();
                 all.extend_from_slice(&IN_OFFERS);
                 ctx.offer_sink(IN_PAD, &all)
@@ -1444,8 +1472,11 @@ impl Element for VaapiPostProc {
                     self.announced = None;
                 }
                 if let Some(g) = &mut self.gpu_in {
-                    g.link = read_link(ctx, Some(f)).or(g.link);
+                    g.link = read_link(ctx, Some(f));
                 }
+            }
+            Event::PropChanged { name: "tone-map", value: Value::Int(val) } => {
+                self.set_tone_map(ctx, *val != 0);
             }
             Event::PropChanged { name, value: Value::Int(v) } => self.set_side(ctx, name, *v),
             Event::FlushStart => {
@@ -1644,5 +1675,18 @@ mod tests {
         assert!(to.side().is_empty());
         carry_side(&[], &mut to, false).unwrap();
         assert!(to.side().is_empty());
+    }
+
+    #[test]
+    fn tone_map_flag_drops_hdr_to_nv12_while_keeping_sdr_10bit() {
+        let target = Target { max_width: 1920, max_height: 1080, depth: 10 };
+        let mut vpp = VaapiPostProc::new(target).with_tone_map(true);
+        let p010_in = InFormat { width: 1920, height: 1080, pixfmt: PixelFormat::P010, fps: None };
+        vpp.color = sdr();
+        assert_eq!(vpp.plan_of(p010_in).map(|plan| plan.out), Some(P010));
+        vpp.color = hdr10(1000);
+        assert_eq!(vpp.plan_of(p010_in).map(|plan| plan.out), Some(NV12));
+        vpp.tone_map = false;
+        assert_eq!(vpp.plan_of(p010_in).map(|plan| plan.out), Some(P010));
     }
 }

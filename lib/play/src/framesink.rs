@@ -19,9 +19,7 @@ use profluens_core::format::{OfferDesc, OfferSpec, Value};
 use profluens_core::id::SinkPad;
 use profluens_core::memory::Memory;
 use profluens_core::time::Timestamp;
-use profluens_video::color::{
-    ChromaSite, FIELD_ROTATION, Matrix, Primaries, Range, StreamColor, TransferFn,
-};
+use profluens_video::color::{FIELD_ROTATION, StreamColor};
 use profluens_video::format::{
     FIELD_HEIGHT, FIELD_PIXFMT, FIELD_WIDTH, PixelFormat, RAW_ANY_OFFER,
 };
@@ -325,9 +323,12 @@ impl FrameSink {
     }
 
     fn refresh_meta(&mut self, ctx: &Ctx) {
-        let Some(fixed) = ctx.negotiated_sink(Self::IN) else {
-            return;
-        };
+        if let Some(fixed) = ctx.negotiated_sink(Self::IN).cloned() {
+            self.apply_format(ctx, &fixed);
+        }
+    }
+
+    fn apply_format(&mut self, ctx: &Ctx, fixed: &profluens_core::format::FixedFormat) {
         let is_gpu = ctx.family_name(fixed.family) == Some(FAMILY_VIDEO_GPU);
         let modifier = link_modifier(ctx, Some(fixed)).unwrap_or(DRM_FORMAT_MOD_INVALID);
 
@@ -341,7 +342,7 @@ impl FrameSink {
         let rotation = read_int(ctx, fixed, FIELD_ROTATION)
             .and_then(|val| u16::try_from(val).ok())
             .unwrap_or(0);
-        let color = read_color(ctx, fixed);
+        let color = StreamColor::read(ctx, fixed);
 
         self.meta = LinkMeta { is_gpu, modifier, width, height, pixfmt, color, rotation };
     }
@@ -437,7 +438,7 @@ impl Element for FrameSink {
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         match event {
-            Event::FormatChange(_) => self.refresh_meta(ctx),
+            Event::FormatChange(fixed) => self.apply_format(ctx, fixed),
             Event::SkippedTo { .. } => {
                 self.fresh = true;
             }
@@ -526,26 +527,6 @@ fn read_id<'ctx>(
         Value::Id(val_id) => ctx.value_name(val_id),
         _ => None,
     }
-}
-
-fn read_color(ctx: &Ctx, fixed: &profluens_core::format::FixedFormat) -> StreamColor {
-    let mut color = StreamColor::default();
-    if let Some(name) = read_id(ctx, fixed, profluens_video::color::FIELD_MATRIX) {
-        color.matrix = Matrix::from_caps_name(name);
-    }
-    if let Some(name) = read_id(ctx, fixed, profluens_video::color::FIELD_RANGE) {
-        color.range = Range::from_caps_name(name);
-    }
-    if let Some(name) = read_id(ctx, fixed, profluens_video::color::FIELD_TRANSFER) {
-        color.transfer = TransferFn::from_caps_name(name);
-    }
-    if let Some(name) = read_id(ctx, fixed, profluens_video::color::FIELD_PRIMARIES) {
-        color.primaries = Primaries::from_caps_name(name);
-    }
-    if let Some(name) = read_id(ctx, fixed, profluens_video::color::FIELD_CHROMA_SITE) {
-        color.chroma = ChromaSite::from_caps_name(name);
-    }
-    color
 }
 
 #[cfg(test)]

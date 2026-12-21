@@ -33,7 +33,8 @@ use profluens_video::gpuframe::GpuFrameChannel;
 use crate::autoplug::{
     AudioBranchSpec, AudioTarget, SinkChoice, SubtitleBranchSpec, VideoBranchSpec,
     VideoDecoderFactory, VideoProfileHint, attach_audio_branch, attach_subtitle_branch,
-    attach_video_branch, build_audio_tail, build_subtitle_tail, build_video_tail, can_decode,
+    attach_video_branch, build_audio_tail, build_subtitle_tail, build_video_tail_scaled,
+    can_decode,
 };
 use crate::cuesink::{ActiveCue, CueBoard};
 use crate::error::PlayError;
@@ -61,6 +62,8 @@ const PENDING_CMD_RESUME: u8 = 2;
 #[derive(Clone)]
 pub struct PlayerConfig {
     pub sink: SinkChoice,
+    pub video_scale: Option<[u32; 2]>,
+    pub hdr_tone_map: bool,
     pub audio: AudioTarget,
     pub use_hardware_decode: bool,
     pub video_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
@@ -80,6 +83,8 @@ impl Default for PlayerConfig {
     fn default() -> Self {
         Self {
             sink: SinkChoice::Raw,
+            video_scale: None,
+            hdr_tone_map: true,
             audio: AudioTarget::default(),
             use_hardware_decode: true,
             video_decoder_factory: None,
@@ -151,6 +156,8 @@ pub struct CustomHandles {
 
 #[derive(Clone)]
 struct TailIds {
+    video_entry: Option<ElementId>,
+    video_vpp: Option<ElementId>,
     video_sink: Option<ElementId>,
     gpu_channel: Option<Arc<GpuFrameChannel>>,
     audio_join: Option<ElementId>,
@@ -164,8 +171,9 @@ struct TailIds {
 impl TailIds {
     #[allow(clippy::disallowed_methods)]
     fn media_tail_elements(&self) -> Vec<ElementId> {
-        let mut out = Vec::with_capacity(6);
+        let mut out = Vec::with_capacity(7);
         for id in [
+            self.video_vpp,
             self.video_sink,
             self.audio_join,
             self.audio_stretch,
@@ -311,6 +319,7 @@ struct PlayerParts {
     bus: Bus,
     timeline: Arc<GaplessTimeline>,
     frame_slot: Option<FrameSlot>,
+    video_vpp_element: Option<ElementId>,
     cue_board: Option<CueBoard>,
     eq_handle: Option<EqHandle>,
     gain_element: Option<ElementId>,
@@ -337,6 +346,7 @@ pub struct Player {
     timeline: Arc<GaplessTimeline>,
     announced_item: ItemId,
     frame_slot: Option<FrameSlot>,
+    video_vpp_element: Option<ElementId>,
     cue_board: Option<CueBoard>,
     eq_handle: Option<EqHandle>,
     gain_element: Option<ElementId>,
@@ -487,6 +497,7 @@ impl Player {
             timeline: parts.timeline,
             announced_item: ItemId(1),
             frame_slot: parts.frame_slot,
+            video_vpp_element: parts.video_vpp_element,
             cue_board: parts.cue_board,
             eq_handle: parts.eq_handle,
             gain_element: parts.gain_element,
@@ -586,7 +597,16 @@ impl Player {
         )
         .is_some();
 
-        let video_tail = has_video.then(|| build_video_tail(&mut pipeline, &config.sink));
+        let video_tail = if has_video {
+            Some(build_video_tail_scaled(
+                &mut pipeline,
+                &config.sink,
+                config.video_scale,
+                config.hdr_tone_map,
+            )?)
+        } else {
+            None
+        };
         let audio_tail = if has_audio_track {
             build_audio_tail(&mut pipeline, &config.audio, config.eq, config.gain)?
         } else {
@@ -599,9 +619,15 @@ impl Player {
         }
 
         let audio_handles = AudioTailHandles::from_tail(audio_tail, &config);
-        let (video_sink, frame_slot, gpu_channel) = match video_tail {
-            Some(tail) => (Some(tail.sink_id), Some(tail.frame_slot), tail.gpu_channel),
-            None => (None, None, None),
+        let (video_entry, video_vpp, video_sink, frame_slot, gpu_channel) = match video_tail {
+            Some(tail) => (
+                Some(tail.entry_id),
+                tail.vpp_id,
+                Some(tail.sink_id),
+                Some(tail.frame_slot),
+                tail.gpu_channel,
+            ),
+            None => (None, None, None, None, None),
         };
         let (subtitle_sink, cue_board) = match subtitle_tail {
             Some(tail) => (Some(tail.sink_id), Some(tail.cue_board)),
@@ -609,6 +635,8 @@ impl Player {
         };
 
         let tails = TailIds {
+            video_entry,
+            video_vpp,
             video_sink,
             gpu_channel,
             audio_join: audio_handles.join_id,
@@ -758,6 +786,7 @@ impl Player {
             bus,
             timeline,
             frame_slot,
+            video_vpp_element: video_vpp,
             cue_board,
             eq_handle: audio_handles.eq_handle,
             gain_element: audio_handles.gain_id,
@@ -834,6 +863,7 @@ impl Player {
             bus,
             timeline,
             frame_slot: handles.frame_slot,
+            video_vpp_element: None,
             cue_board: handles.cue_board,
             eq_handle: handles.eq_handle,
             gain_element: handles.gain_element,
@@ -1595,6 +1625,27 @@ impl Player {
 
     pub fn eq_params(&self) -> EqParams {
         self.eq_handle.as_ref().map_or_else(EqParams::default, EqHandle::params)
+    }
+
+    /// Updates the VA-API VPP HQ scaler target size live without restarting playback.
+    pub fn set_video_size(&self, width: u32, height: u32) -> Result<(), PlayError> {
+        let Some(vpp_id) = self.video_vpp_element else {
+            return Ok(());
+        };
+        let clamped_w = (width & !1).max(2);
+        let clamped_h = (height & !1).max(2);
+        self.props.set(vpp_id, "max-width", Value::Int(i64::from(clamped_w)))?;
+        self.props.set(vpp_id, "max-height", Value::Int(i64::from(clamped_h)))?;
+        Ok(())
+    }
+
+    /// Toggles VA-API HDR-to-SDR tone mapping live without restarting playback.
+    pub fn set_hdr_tone_map(&self, enabled: bool) -> Result<(), PlayError> {
+        let Some(vpp_id) = self.video_vpp_element else {
+            return Ok(());
+        };
+        self.props.set(vpp_id, "tone-map", Value::Int(i64::from(enabled)))?;
+        Ok(())
     }
 
     /// Updates linear track gain (for ReplayGain or loudness normalization) via ramped `AudioGain`.
@@ -2846,7 +2897,7 @@ fn build_item_branches(
     let mut pivots = Vec::with_capacity(2);
     let mut downstream_flush = tails.media_tail_elements();
 
-    if let (Some(track), Some(video_sink_id)) = (video_track, tails.video_sink)
+    if let (Some(track), Some(video_entry_id)) = (video_track, tails.video_entry)
         && let Some(route) =
             profluens_probe::pipeline::route(pipeline, demux_id, &prepared.opened, track)
     {
@@ -2869,7 +2920,7 @@ fn build_item_branches(
                     chroma: track.chroma,
                     codec_head: prepared.opened.codec_head(track),
                 },
-                tail_sink_id: video_sink_id,
+                tail_sink_id: video_entry_id,
                 gpu_channel: tails.gpu_channel.as_ref(),
                 use_hardware: build_config.use_hardware_decode,
                 custom_factory: build_config.video_decoder_factory.as_ref(),
@@ -4656,6 +4707,8 @@ mod tests {
             player.announced_item = ItemId(2);
             player.splice = Some(Arc::new(Mutex::new(SpliceState {
                 tails: TailIds {
+                    video_entry: None,
+                    video_vpp: None,
                     video_sink: None,
                     gpu_channel: None,
                     audio_join: None,
@@ -4764,6 +4817,8 @@ mod tests {
             player.announced_item = ItemId(2);
             player.splice = Some(Arc::new(Mutex::new(SpliceState {
                 tails: TailIds {
+                    video_entry: None,
+                    video_vpp: None,
                     video_sink: None,
                     gpu_channel: None,
                     audio_join: None,
@@ -5357,6 +5412,8 @@ mod tests {
         player.announced_item = ItemId(2);
         player.splice = Some(Arc::new(Mutex::new(SpliceState {
             tails: TailIds {
+                video_entry: None,
+                video_vpp: None,
                 video_sink: None,
                 gpu_channel: None,
                 audio_join: None,
@@ -6161,6 +6218,8 @@ mod tests {
         let anchor = GaplessAnchor::new(BRANCH_AUDIO, false);
         let splice = Arc::new(Mutex::new(SpliceState {
             tails: TailIds {
+                video_entry: None,
+                video_vpp: None,
                 video_sink: None,
                 gpu_channel: None,
                 audio_join: None,
@@ -8798,6 +8857,8 @@ mod tests {
             });
             player.splice = Some(Arc::new(Mutex::new(SpliceState {
                 tails: TailIds {
+                    video_entry: None,
+                    video_vpp: None,
                     video_sink: None,
                     gpu_channel: None,
                     audio_join: None,

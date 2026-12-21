@@ -97,6 +97,8 @@ impl Default for AudioTarget {
 }
 
 pub struct VideoTail {
+    pub entry_id: ElementId,
+    pub vpp_id: Option<ElementId>,
     pub sink_id: ElementId,
     pub frame_slot: FrameSlot,
     pub gpu_channel: Option<Arc<GpuFrameChannel>>,
@@ -447,7 +449,53 @@ pub fn build_video_tail(pipeline: &mut Pipeline, sink_choice: &SinkChoice) -> Vi
         }
     };
     let sink_id = pipeline.add(sink);
-    VideoTail { sink_id, frame_slot, gpu_channel }
+    VideoTail { entry_id: sink_id, vpp_id: None, sink_id, frame_slot, gpu_channel }
+}
+
+/// Builds the permanent video tail, optionally placing VA-API VPP HQ scaling and HDR tone mapping
+/// ahead of `FrameSink`.
+pub fn build_video_tail_scaled(
+    pipeline: &mut Pipeline,
+    sink_choice: &SinkChoice,
+    scale_target: Option<[u32; 2]>,
+    hdr_tone_map: bool,
+) -> Result<VideoTail, PlayError> {
+    #[cfg(feature = "video")]
+    if let (Some([target_w, target_h]), SinkChoice::Dmabuf(formats)) = (scale_target, sink_choice)
+        && target_w >= 2
+        && target_h >= 2
+        && profluens_vaapi::probe().is_some_and(|caps| caps.video_proc)
+    {
+        let decode_channel = GpuFrameChannel::queued();
+        let sink_channel = GpuFrameChannel::queued();
+        let target = profluens_vaapi::Target {
+            max_width: target_w & !1,
+            max_height: target_h & !1,
+            depth: 10,
+        };
+        let vpp = profluens_vaapi::VaapiPostProc::new(target)
+            .with_dmabuf_input(Arc::clone(&decode_channel))
+            .with_gpu_output(Arc::clone(&sink_channel))
+            .with_fixed_size()
+            .with_tone_map(hdr_tone_map);
+        let vpp_id = pipeline.add(vpp);
+        let (frame_sink, frame_slot) =
+            FrameSink::dmabuf(Arc::clone(&sink_channel), formats.clone());
+        let sink_id = pipeline.add(frame_sink);
+        pipeline.preroll()?;
+        pipeline
+            .link(vpp_id.src(profluens_vaapi::VaapiPostProc::OUT), sink_id.sink(FrameSink::IN))?;
+        return Ok(VideoTail {
+            entry_id: vpp_id,
+            vpp_id: Some(vpp_id),
+            sink_id,
+            frame_slot,
+            gpu_channel: Some(decode_channel),
+        });
+    }
+    #[cfg(not(feature = "video"))]
+    let _ = (scale_target, hdr_tone_map);
+    Ok(build_video_tail(pipeline, sink_choice))
 }
 
 #[cfg(feature = "pipewire")]

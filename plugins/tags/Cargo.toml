@@ -1,7 +1,7 @@
 [package]
 name = "profluens-tags"
 description = "Media tag and metadata reader for profluens"
-version.workspace = true
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -40,14 +40,14 @@ required-features = ["fixture"]
 profluens-core = { path = "../../core", version = "0.1.0" }
 profluens-reactor = { path = "../../lib/reactor", version = "0.1.0" }
 # Metadata-only entry points, no decoders.
-profluens-containers = { path = "../containers", version = "0.1.0", default-features = false, features = [
+profluens-containers = { path = "../containers", version = "0.2.0", default-features = false, features = [
     "mkv_demux",
     "mp4_demux",
     "ogg_demux",
 ] }
 # The tag bytes an open read, profluens-probe depends on no tags crate.
 # Exact, profluens-tags matches the hidden profluens_probe::parts, which may change in any profluens-probe release.
-profluens-probe = { path = "../../lib/probe", version = "=0.1.0" }
+profluens-probe = { path = "../../lib/probe", version = "=0.2.0" }
 
 [features]
 default = []

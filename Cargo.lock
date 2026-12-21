@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-containers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-probe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-tags"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-containers",
  "profluens-core",

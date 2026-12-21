@@ -287,7 +287,7 @@ fn is_scanf_space(b: u8) -> bool {
 }
 
 /// Port of `parse_webvtt_cue_settings` plus the modern `name:value` syntax the C does not know.
-pub(crate) fn parse_cue_settings(settings: &str) -> CueSettings {
+pub fn parse_cue_settings(settings: &str) -> CueSettings {
     let mut cs = CueSettings::default();
 
     for tok in settings.split([' ', '\t']) {

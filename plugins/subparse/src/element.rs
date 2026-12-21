@@ -68,7 +68,7 @@ pub(crate) static DESC: ElementDesc = ElementDesc {
     sinks: &SINKS,
     srcs: &SRCS,
     props: &PROPS,
-    sched: SchedHint::Passive,
+    sched: SchedHint::Active,
     inputs: InputPolicy::Any,
     latency: LatencyDesc::NONE,
     // Cold, registry make_default, boxes one element instance at plugin-registration time.

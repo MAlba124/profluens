@@ -20,7 +20,7 @@ use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::time::Timestamp;
 use profluens_probe::TrackKind;
 
-use crate::tracks::TrackInfo;
+use crate::tracks::{ChapterInfo, TrackInfo};
 
 pub const BRANCH_AUDIO: u8 = 1 << 0;
 pub const BRANCH_VIDEO: u8 = 1 << 1;
@@ -397,6 +397,7 @@ pub struct TimelineSegment {
 /// Shared timeline mapping monotonic pipeline timestamps back to individual gapless items.
 pub struct GaplessTimeline {
     segments: Mutex<Vec<TimelineSegment>>,
+    chapters: Mutex<Vec<(ItemId, Vec<ChapterInfo>)>>,
 }
 
 impl GaplessTimeline {
@@ -405,7 +406,29 @@ impl GaplessTimeline {
     pub fn new(first: TimelineSegment) -> Arc<Self> {
         let mut segments = Vec::with_capacity(4);
         segments.push(first);
-        Arc::new(Self { segments: Mutex::new(segments) })
+        Arc::new(Self {
+            segments: Mutex::new(segments),
+            chapters: Mutex::new(Vec::with_capacity(4)),
+        })
+    }
+
+    pub fn set_chapters(&self, item_id: ItemId, list: Vec<ChapterInfo>) {
+        let mut guard = self.chapters.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == item_id) {
+            *existing = list;
+            return;
+        }
+        guard.push((item_id, list));
+        if guard.len() > MAX_TIMELINE_SEGMENTS {
+            guard.remove(0);
+        }
+    }
+
+    // Cold UI query, once per opened or spliced item.
+    #[allow(clippy::disallowed_methods)]
+    pub fn chapters_for(&self, item_id: ItemId) -> Vec<ChapterInfo> {
+        let guard = self.chapters.lock().unwrap_or_else(|err| err.into_inner());
+        guard.iter().find(|(id, _)| *id == item_id).map_or_else(Vec::new, |(_, list)| list.clone())
     }
 
     pub fn register_segment(&self, segment: TimelineSegment) {
@@ -426,6 +449,8 @@ impl GaplessTimeline {
     pub fn remove(&self, item_id: ItemId) {
         let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
         guard.retain(|entry| entry.item_id != item_id);
+        let mut ch_guard = self.chapters.lock().unwrap_or_else(|err| err.into_inner());
+        ch_guard.retain(|(id, _)| *id != item_id);
     }
 
     pub fn update_base(&self, item_id: ItemId, base_pts: Timestamp) {
@@ -459,9 +484,12 @@ impl GaplessTimeline {
     }
 
     pub fn reset_to(&self, segment: TimelineSegment) {
+        let keep_id = segment.item_id;
         let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
         guard.clear();
         guard.push(segment);
+        let mut ch_guard = self.chapters.lock().unwrap_or_else(|err| err.into_inner());
+        ch_guard.retain(|(id, _)| *id == keep_id);
     }
 
     /// Zero-allocation lookup of `(base_pts, video_frame_ns)` for hot scrub paths.

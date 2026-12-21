@@ -19,7 +19,12 @@ use profluens_core::id::SinkPad;
 use profluens_core::time::Timestamp;
 use profluens_subparse::ir::{CUE_IR_FAMILY, CueIr};
 
-static OFFERS: [OfferDesc; 2] = [OfferDesc::any(CUE_IR_FAMILY), OfferDesc::any("bytes")];
+pub const MULTI_CUE_FAMILY: &str = "subtitle/cue-track";
+/// 8-byte aligned track header `[track_id: u32 LE, reserved: u32]` preserving `CueIr::ALIGN`.
+pub const MULTI_CUE_HEADER_BYTES: usize = 8;
+
+static OFFERS: [OfferDesc; 3] =
+    [OfferDesc::any(MULTI_CUE_FAMILY), OfferDesc::any(CUE_IR_FAMILY), OfferDesc::any("bytes")];
 static SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &OFFERS }];
 
 // Cold registry descriptor.
@@ -37,9 +42,15 @@ pub static DESC: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
-const MAX_RETAINED_CUES: usize = 64;
-/// Retain 30 seconds of past cues so in-RAM LocalBack rewinds keep displaying subtitles.
+const MAX_RETAINED_CUES_PER_TRACK: usize = 64;
+/// Retain 30 seconds of past cues so in-RAM LocalBack rewinds and instant track switches work.
 const CUE_HISTORY_NS: u64 = 30 * 1_000_000_000;
+/// Lead window for multi-track subtitle delivery so tracks never head-of-line block each other.
+const MULTI_TRACK_LEAD_NS: u64 = 1_000_000_000;
+
+const TRACK_ANY: u64 = u64::MAX;
+const TRACK_OFF: u64 = u64::MAX - 1;
+const TRACK_DEFAULT: u32 = 0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveCue {
@@ -65,6 +76,7 @@ impl ActiveCue {
 
 #[derive(Clone, Debug)]
 struct StoredCue {
+    track_id: u32,
     raw_start: Timestamp,
     raw_end: Timestamp,
     cue: ActiveCue,
@@ -78,6 +90,7 @@ struct BoardInner {
 struct BoardState {
     inner: Mutex<BoardInner>,
     seq: AtomicU64,
+    active_track: AtomicU64,
 }
 
 fn shift_timestamp(pts: Timestamp, offset_ns: i64) -> Timestamp {
@@ -107,6 +120,7 @@ impl CueBoard {
             state: Arc::new(BoardState {
                 inner: Mutex::new(BoardInner { cues: Vec::new(), offset_ns: 0 }),
                 seq: AtomicU64::new(0),
+                active_track: AtomicU64::new(TRACK_ANY),
             }),
         }
     }
@@ -115,12 +129,35 @@ impl CueBoard {
         self.state.seq.load(Ordering::Acquire)
     }
 
+    /// Selects which subtitle track `fill_active` returns (`None` disables subtitles).
+    pub fn set_active_track(&self, track_id: Option<u32>) {
+        let encoded = track_id.map_or(TRACK_OFF, u64::from);
+        let prev = self.state.active_track.swap(encoded, Ordering::AcqRel);
+        if prev != encoded {
+            self.state.seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Returns the currently selected subtitle track ID, or `None` when off or wildcard.
+    pub fn active_track(&self) -> Option<u32> {
+        let raw = self.state.active_track.load(Ordering::Acquire);
+        if raw == TRACK_ANY || raw == TRACK_OFF { None } else { Some(raw as u32) }
+    }
+
+    fn matches_track(active: u64, track_id: u32) -> bool {
+        active == TRACK_ANY || u64::from(track_id) == active
+    }
+
     /// Reuses `out` to collect all cues active at pipeline timestamp `position`.
     pub fn fill_active(&self, position: Timestamp, out: &mut Vec<ActiveCue>) {
         out.clear();
+        let active = self.state.active_track.load(Ordering::Acquire);
+        if active == TRACK_OFF {
+            return;
+        }
         let guard = self.state.inner.lock().unwrap_or_else(|err| err.into_inner());
         for stored in &guard.cues {
-            if stored.cue.is_active_at(position) {
+            if Self::matches_track(active, stored.track_id) && stored.cue.is_active_at(position) {
                 out.push(stored.cue.clone());
             }
         }
@@ -128,9 +165,13 @@ impl CueBoard {
 
     /// Visits active cues at pipeline timestamp `position` without allocating a `Vec`.
     pub fn visit_active(&self, position: Timestamp, mut visit: impl FnMut(&ActiveCue)) {
+        let active = self.state.active_track.load(Ordering::Acquire);
+        if active == TRACK_OFF {
+            return;
+        }
         let guard = self.state.inner.lock().unwrap_or_else(|err| err.into_inner());
         for stored in &guard.cues {
-            if stored.cue.is_active_at(position) {
+            if Self::matches_track(active, stored.track_id) && stored.cue.is_active_at(position) {
                 visit(&stored.cue);
             }
         }
@@ -163,7 +204,7 @@ impl CueBoard {
         self.state.seq.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn close_open_cues(&self, raw_end: Timestamp) {
+    fn close_open_cues(&self, track_id: u32, raw_end: Timestamp) {
         if raw_end.is_none() {
             return;
         }
@@ -172,7 +213,10 @@ impl CueBoard {
         let shifted_end = shift_timestamp(raw_end, offset_ns);
         let mut changed = false;
         for existing in &mut guard.cues {
-            if existing.raw_end.is_none() && existing.raw_start <= raw_end {
+            if existing.track_id == track_id
+                && existing.raw_end.is_none()
+                && existing.raw_start <= raw_end
+            {
                 existing.raw_end = raw_end;
                 existing.cue.end = shifted_end;
                 changed = true;
@@ -183,7 +227,7 @@ impl CueBoard {
         }
     }
 
-    fn push_raw(&self, raw_start: Timestamp, raw_end: Timestamp, text: String) {
+    fn push_raw(&self, track_id: u32, raw_start: Timestamp, raw_end: Timestamp, text: String) {
         if raw_start.is_none() {
             return;
         }
@@ -192,25 +236,32 @@ impl CueBoard {
         let shifted_start = shift_timestamp(raw_start, offset_ns);
         let shifted_end = shift_timestamp(raw_end, offset_ns);
 
-        // Close any earlier open-ended cue at the start of the new cue.
+        // Close any earlier open-ended cue on the same track at the start of the new cue.
         for existing in &mut guard.cues {
-            if existing.raw_end.is_none() && existing.raw_start < raw_start {
+            if existing.track_id == track_id
+                && existing.raw_end.is_none()
+                && existing.raw_start < raw_start
+            {
                 existing.raw_end = raw_start;
                 existing.cue.end = shifted_start;
             }
         }
 
-        // Retain recent history behind the newest cue so LocalBack rewinds keep subtitles.
+        // Retain recent history per track so LocalBack rewinds and instant track switches work.
         let history_cutoff = shifted_start.saturating_sub(Timestamp::from_nanos(CUE_HISTORY_NS));
-        guard
-            .cues
-            .retain(|existing| existing.cue.end.is_none() || existing.cue.end > history_cutoff);
+        guard.cues.retain(|existing| {
+            existing.track_id != track_id
+                || existing.cue.end.is_none()
+                || existing.cue.end > history_cutoff
+        });
 
-        if guard.cues.len() >= MAX_RETAINED_CUES {
-            let evict_idx = guard
+        let track_count = guard.cues.iter().filter(|entry| entry.track_id == track_id).count();
+        if track_count >= MAX_RETAINED_CUES_PER_TRACK
+            && let Some(evict_idx) = guard
                 .cues
                 .iter()
                 .enumerate()
+                .filter(|(_, entry)| entry.track_id == track_id)
                 .min_by_key(|(_, entry)| {
                     if entry.cue.end.is_some() {
                         (0u8, entry.cue.end.0)
@@ -218,11 +269,13 @@ impl CueBoard {
                         (1u8, entry.cue.start.0)
                     }
                 })
-                .map_or(0, |(idx, _)| idx);
+                .map(|(idx, _)| idx)
+        {
             guard.cues.remove(evict_idx);
         }
 
         guard.cues.push(StoredCue {
+            track_id,
             raw_start,
             raw_end,
             cue: ActiveCue { start: shifted_start, end: shifted_end, text },
@@ -241,6 +294,7 @@ pub struct CueSink {
     board: CueBoard,
     offset_ns: i64,
     fresh: bool,
+    multi_track: bool,
 }
 
 impl CueSink {
@@ -248,7 +302,13 @@ impl CueSink {
 
     pub fn new() -> (Self, CueBoard) {
         let board = CueBoard::new();
-        (Self { board: board.clone(), offset_ns: 0, fresh: false }, board)
+        (Self { board: board.clone(), offset_ns: 0, fresh: false, multi_track: false }, board)
+    }
+
+    fn refresh_mode(&mut self, ctx: &Ctx) {
+        self.multi_track =
+            ctx.negotiated_sink(Self::IN).and_then(|fixed| ctx.family_name(fixed.family))
+                == Some(MULTI_CUE_FAMILY);
     }
 }
 
@@ -257,9 +317,10 @@ impl Element for CueSink {
         &DESC
     }
 
-    fn start(&mut self, _ctx: &mut Ctx) -> Result<(), Error> {
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         self.offset_ns = 0;
         self.fresh = true;
+        self.refresh_mode(ctx);
         self.board.set_offset(0);
         Ok(())
     }
@@ -278,11 +339,16 @@ impl Element for CueSink {
                 inputs.pop();
                 continue;
             }
+            let due_pts = if self.multi_track {
+                front.pts.saturating_sub(Timestamp::from_nanos(MULTI_TRACK_LEAD_NS))
+            } else {
+                front.pts
+            };
             let ready = if self.fresh {
                 self.fresh = false;
                 true
             } else {
-                ctx.due(front.pts)
+                ctx.due(due_pts)
             };
             if !ready {
                 break;
@@ -290,23 +356,34 @@ impl Element for CueSink {
             let Some(buf) = inputs.pop() else {
                 break;
             };
-            if let Some(text) = decode_cue_text(buf.memory.data()) {
+            let (track_id, payload) = if self.multi_track {
+                let data = buf.memory.data();
+                if data.len() < MULTI_CUE_HEADER_BYTES {
+                    continue;
+                }
+                let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                (id, &data[MULTI_CUE_HEADER_BYTES..])
+            } else {
+                (TRACK_DEFAULT, buf.memory.data())
+            };
+            if let Some(text) = decode_cue_text(payload) {
                 let raw_end = if buf.duration.is_some() && buf.duration != Timestamp::ZERO {
                     buf.pts.saturating_add(buf.duration)
                 } else {
                     Timestamp::NONE
                 };
-                self.board.push_raw(buf.pts, raw_end, text);
+                self.board.push_raw(track_id, buf.pts, raw_end, text);
             } else {
                 // Empty clear cue closes any preceding open-ended cue at buf.pts (SK-N7).
-                self.board.close_open_cues(buf.pts);
+                self.board.close_open_cues(track_id, buf.pts);
             }
         }
         Ok(Flow::Ok)
     }
 
-    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         match event {
+            Event::FormatChange(_) => self.refresh_mode(ctx),
             Event::FlushStart => {
                 self.fresh = true;
                 self.board.clear();
@@ -470,15 +547,44 @@ mod tests {
     fn cap_evicts_earliest_ending_cue_not_long_active_cue() {
         let board = CueBoard::new();
         // Long-running cue from 0s to 20s.
-        board.push_raw(Timestamp::ZERO, Timestamp::from_secs(20), String::from("Long"));
-        for idx in 1..=(MAX_RETAINED_CUES + 5) as u64 {
+        board.push_raw(
+            TRACK_DEFAULT,
+            Timestamp::ZERO,
+            Timestamp::from_secs(20),
+            String::from("Long"),
+        );
+        for idx in 1..=(MAX_RETAINED_CUES_PER_TRACK + 5) as u64 {
             let start = Timestamp::from_millis(idx * 100);
             let end = Timestamp::from_millis(idx * 100 + 50);
-            board.push_raw(start, end, format!("Short {idx}"));
+            board.push_raw(TRACK_DEFAULT, start, end, format!("Short {idx}"));
         }
         let active = board.active_at(Timestamp::from_secs(15));
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].text, "Long");
+    }
+
+    #[test]
+    fn multi_track_switches_instantly_without_losing_cues() {
+        let board = CueBoard::new();
+        board.push_raw(
+            3,
+            Timestamp::from_secs(1),
+            Timestamp::from_secs(5),
+            String::from("English"),
+        );
+        board.push_raw(4, Timestamp::from_secs(1), Timestamp::from_secs(5), String::from("Norsk"));
+
+        board.set_active_track(Some(3));
+        assert_eq!(board.active_track(), Some(3));
+        assert_eq!(board.active_at(Timestamp::from_secs(2))[0].text, "English");
+
+        board.set_active_track(Some(4));
+        assert_eq!(board.active_track(), Some(4));
+        assert_eq!(board.active_at(Timestamp::from_secs(2))[0].text, "Norsk");
+
+        board.set_active_track(None);
+        assert_eq!(board.active_track(), None);
+        assert!(board.active_at(Timestamp::from_secs(2)).is_empty());
     }
 
     #[test]

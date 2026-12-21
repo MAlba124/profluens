@@ -12,6 +12,7 @@ pub mod player;
 pub mod rebuffer;
 pub mod scrub;
 pub mod skip;
+pub mod submux;
 pub mod tracks;
 
 pub use autoplug::{
@@ -22,7 +23,7 @@ pub use autoplug::{
     build_video_tail, can_decode, can_decode_audio, can_decode_subtitle, can_decode_video,
     default_audio_preroll_ns,
 };
-pub use cuesink::{ActiveCue, CueBoard, CueSink};
+pub use cuesink::{ActiveCue, CueBoard, CueSink, MULTI_CUE_FAMILY};
 pub use error::PlayError;
 pub use framesink::{
     FrameSink, FrameSinkError, FrameSlot, PresentedFrame, PresentedGpuFrame, PresentedRawFrame,
@@ -46,4 +47,5 @@ pub use scrub::{ScrubMachine, ScrubState, SeekDispatch, SeekKind};
 pub use skip::{
     DEFAULT_KEY_SPACING_NS, SeekSnap, SkipInput, SkipPlan, plan_skip, should_scrub_exact,
 };
-pub use tracks::TrackInfo;
+pub use submux::SubMux;
+pub use tracks::{ChapterInfo, SelectedTracks, TrackChoice, TrackInfo, TrackKind, TrackSelection};

@@ -31,12 +31,11 @@ use profluens_probe::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
 use profluens_video::gpuframe::GpuFrameChannel;
 
 use crate::autoplug::{
-    AudioBranchSpec, AudioTarget, SinkChoice, SubtitleBranchSpec, VideoBranchSpec,
-    VideoDecoderFactory, VideoProfileHint, attach_audio_branch, attach_subtitle_branch,
-    attach_video_branch, build_audio_tail, build_subtitle_tail, build_video_tail_scaled,
-    can_decode,
+    AudioBranchSpec, AudioTarget, SinkChoice, VideoBranchSpec, VideoDecoderFactory,
+    VideoProfileHint, attach_audio_branch, attach_video_branch, build_audio_tail,
+    build_subtitle_tail, build_video_tail_scaled, can_decode, can_decode_subtitle,
 };
-use crate::cuesink::{ActiveCue, CueBoard};
+use crate::cuesink::{ActiveCue, CueBoard, CueSink};
 use crate::error::PlayError;
 use crate::framesink::FrameSlot;
 use crate::gapless::{
@@ -46,7 +45,8 @@ use crate::gapless::{
 use crate::rebuffer::{BufferSample, RebufferAction, RebufferConfig, RebufferMachine};
 use crate::scrub::{ScrubMachine, SeekDispatch, SeekKind};
 use crate::skip::{SeekSnap, SkipInput, SkipPlan, plan_skip, should_scrub_exact};
-use crate::tracks::TrackInfo;
+use crate::submux::SubMux;
+use crate::tracks::{ChapterInfo, SelectedTracks, TrackChoice, TrackInfo, TrackSelection};
 
 #[cfg(not(feature = "pipewire"))]
 const DEFAULT_AUDIO_RATE: u32 = 48_000;
@@ -77,6 +77,7 @@ pub struct PlayerConfig {
     pub rebuffer: RebufferConfig,
     pub enable_rebuffer: bool,
     pub initial_next: Option<PathBuf>,
+    pub tracks: TrackSelection,
 }
 
 impl Default for PlayerConfig {
@@ -98,6 +99,7 @@ impl Default for PlayerConfig {
             rebuffer: RebufferConfig::default(),
             enable_rebuffer: false,
             initial_next: None,
+            tracks: TrackSelection::default(),
         }
     }
 }
@@ -196,6 +198,7 @@ struct BranchBuildConfig {
     video_decoder_factory: Option<Arc<dyn VideoDecoderFactory>>,
     audio_sample_rate: u32,
     buffer_config: PlaybackBufferConfig,
+    tracks: TrackSelection,
 }
 
 // Holds an opened file descriptor for the pre-opened next gapless item.
@@ -206,6 +209,7 @@ struct PreparedFile {
     path: PathBuf,
     opened: Opened,
     tracks: Vec<TrackInfo>,
+    chapters: Vec<ChapterInfo>,
 }
 
 #[derive(Clone)]
@@ -318,6 +322,7 @@ struct PlayerParts {
     props: PropHandle,
     bus: Bus,
     timeline: Arc<GaplessTimeline>,
+    selected_tracks: SelectedTracks,
     frame_slot: Option<FrameSlot>,
     video_vpp_element: Option<ElementId>,
     cue_board: Option<CueBoard>,
@@ -345,6 +350,7 @@ pub struct Player {
     bus: Bus,
     timeline: Arc<GaplessTimeline>,
     announced_item: ItemId,
+    selected_tracks: SelectedTracks,
     frame_slot: Option<FrameSlot>,
     video_vpp_element: Option<ElementId>,
     cue_board: Option<CueBoard>,
@@ -496,6 +502,7 @@ impl Player {
             bus: parts.bus,
             timeline: parts.timeline,
             announced_item: ItemId(1),
+            selected_tracks: parts.selected_tracks,
             frame_slot: parts.frame_slot,
             video_vpp_element: parts.video_vpp_element,
             cue_board: parts.cue_board,
@@ -578,6 +585,7 @@ impl Player {
         let has_video = pick_track(
             &prepared.opened.tracks,
             TrackKind::Video,
+            config.tracks.video,
             config.use_hardware_decode,
             config.video_decoder_factory.as_ref(),
         )
@@ -585,6 +593,7 @@ impl Player {
         let has_audio_track = pick_track(
             &prepared.opened.tracks,
             TrackKind::Audio,
+            config.tracks.audio,
             config.use_hardware_decode,
             config.video_decoder_factory.as_ref(),
         )
@@ -592,6 +601,7 @@ impl Player {
         let has_text = pick_track(
             &prepared.opened.tracks,
             TrackKind::Text,
+            TrackChoice::Auto,
             config.use_hardware_decode,
             config.video_decoder_factory.as_ref(),
         )
@@ -651,6 +661,7 @@ impl Player {
             video_decoder_factory: config.video_decoder_factory,
             audio_sample_rate: config.audio_sample_rate,
             buffer_config: config.buffer_config,
+            tracks: config.tracks,
         };
 
         let initial_tracks = prepared.tracks.clone();
@@ -683,6 +694,10 @@ impl Player {
             Timestamp::ZERO,
             &mut built_elements,
         )?;
+        let selected_tracks = built.selected_tracks;
+        if let Some(board) = &cue_board {
+            board.set_active_track(selected_tracks.subtitle);
+        }
         timeline.register_segment(TimelineSegment {
             item_id: ItemId(1),
             base_pts: Timestamp::ZERO,
@@ -785,6 +800,7 @@ impl Player {
             props,
             bus,
             timeline,
+            selected_tracks,
             frame_slot,
             video_vpp_element: video_vpp,
             cue_board,
@@ -862,6 +878,7 @@ impl Player {
             props,
             bus,
             timeline,
+            selected_tracks: SelectedTracks::default(),
             frame_slot: handles.frame_slot,
             video_vpp_element: None,
             cue_board: handles.cue_board,
@@ -1815,6 +1832,51 @@ impl Player {
         self.timeline.segment_for(item_id).map_or_else(Vec::new, |seg| seg.tracks)
     }
 
+    // Cold UI query, not on media thread.
+    #[allow(clippy::disallowed_methods)]
+    pub fn chapters(&self) -> Vec<ChapterInfo> {
+        let item_id = self.current_item();
+        self.timeline.chapters_for(item_id)
+    }
+
+    pub fn selected_tracks(&self) -> SelectedTracks {
+        self.selected_tracks
+    }
+
+    /// Switches the active subtitle track in-place without seeking or disturbing video/audio.
+    pub fn select_subtitle(&mut self, choice: TrackChoice) -> Option<u32> {
+        let tracks = self.tracks();
+        let resolved = match choice {
+            TrackChoice::Off => None,
+            TrackChoice::Id(target_id) => tracks
+                .iter()
+                .find(|track| {
+                    track.kind == TrackKind::Text
+                        && track.id == target_id
+                        && can_decode_subtitle(track.family)
+                })
+                .map(|track| track.id),
+            TrackChoice::Auto => tracks
+                .iter()
+                .find(|track| {
+                    track.kind == TrackKind::Text
+                        && can_decode_subtitle(track.family)
+                        && track.default
+                })
+                .or_else(|| {
+                    tracks.iter().find(|track| {
+                        track.kind == TrackKind::Text && can_decode_subtitle(track.family)
+                    })
+                })
+                .map(|track| track.id),
+        };
+        self.selected_tracks.subtitle = resolved;
+        if let Some(board) = &self.cue_board {
+            board.set_active_track(resolved);
+        }
+        resolved
+    }
+
     pub fn frame_slot(&self) -> Option<&FrameSlot> {
         self.frame_slot.as_ref()
     }
@@ -2433,6 +2495,7 @@ struct BuiltItem {
     anchor: Arc<GaplessAnchor>,
     item_buffers: ItemBuffers,
     tracks: Vec<TrackInfo>,
+    selected_tracks: SelectedTracks,
 }
 
 enum SpliceOutcome {
@@ -2501,6 +2564,7 @@ fn splice_next_on_run_thread(
     let backup_path = prepared.path.clone();
     let backup_opened = prepared.opened.clone();
     let backup_tracks = prepared.tracks.clone();
+    let backup_chapters = prepared.chapters.clone();
     let next_duration = (prepared.opened.duration_ns > 0)
         .then(|| Timestamp::from_nanos(prepared.opened.duration_ns));
     let expected_base = old_anchor.end_pts();
@@ -2668,6 +2732,7 @@ fn splice_next_on_run_thread(
                     path: backup_path.clone(),
                     opened: backup_opened,
                     tracks: backup_tracks,
+                    chapters: backup_chapters,
                 })
             });
             {
@@ -2718,6 +2783,7 @@ fn splice_next_on_run_thread(
                     path: backup_path.clone(),
                     opened: backup_opened,
                     tracks: backup_tracks,
+                    chapters: backup_chapters,
                 })
             });
             // Drop splice lock BEFORE calling pipeline.changing() because changing() runs settle()
@@ -2862,12 +2928,14 @@ fn build_item_branches(
         tracks: prepared.tracks.clone(),
         elements: created_out.clone(),
     });
+    timeline.set_chapters(prepared.item_id, prepared.chapters);
     pipeline.preroll()?;
 
     let video_track = tails.video_sink.and_then(|_| {
         pick_track(
             &prepared.opened.tracks,
             TrackKind::Video,
+            build_config.tracks.video,
             build_config.use_hardware_decode,
             build_config.video_decoder_factory.as_ref(),
         )
@@ -2876,6 +2944,7 @@ fn build_item_branches(
         pick_track(
             &prepared.opened.tracks,
             TrackKind::Audio,
+            build_config.tracks.audio,
             build_config.use_hardware_decode,
             build_config.video_decoder_factory.as_ref(),
         )
@@ -2884,6 +2953,7 @@ fn build_item_branches(
         pick_track(
             &prepared.opened.tracks,
             TrackKind::Text,
+            build_config.tracks.subtitle,
             build_config.use_hardware_decode,
             build_config.video_decoder_factory.as_ref(),
         )
@@ -2891,6 +2961,7 @@ fn build_item_branches(
 
     let own_anchor = GaplessAnchor::new(0, initial_has_next);
     let mut attached_mask = 0u8;
+    let mut selected_tracks = SelectedTracks::default();
     let mut video_buffer = None;
     let mut audio_buffer = None;
     #[allow(clippy::disallowed_methods)]
@@ -2929,6 +3000,7 @@ fn build_item_branches(
             stamper,
         )?;
         attached_mask |= BRANCH_VIDEO;
+        selected_tracks.video = Some(track.id);
         if let Some(buf_id) = attached.buffer_id {
             pivots.push(buf_id);
         }
@@ -2970,6 +3042,7 @@ fn build_item_branches(
             stamper,
         )?;
         attached_mask |= BRANCH_AUDIO;
+        selected_tracks.audio = Some(track.id);
         if let Some(buf_id) = attached.buffer_id {
             pivots.push(buf_id);
         }
@@ -2982,30 +3055,43 @@ fn build_item_branches(
         created_out.extend(attached.elements);
     }
 
-    if let (Some(track), Some(subtitle_sink_id)) = (text_track, tails.subtitle_sink)
-        && let Some(route) =
-            profluens_probe::pipeline::route(pipeline, demux_id, &prepared.opened, track)
-    {
-        let pad = route.pad(pipeline, demux_id)?;
-        let stamper = BranchStamper::new(
-            prepared.item_id,
-            StampKind::Text,
-            prev_anchor,
-            Arc::clone(&own_anchor),
-            Arc::clone(&timeline),
-        );
-        if let Some(attached) = attach_subtitle_branch(
-            pipeline,
-            &SubtitleBranchSpec {
-                src_element: demux_id,
-                src_pad: pad,
-                family: track.family,
-                tail_sink_id: subtitle_sink_id,
-            },
-            stamper,
-        )? {
+    if let Some(subtitle_sink_id) = tails.subtitle_sink {
+        #[allow(clippy::disallowed_methods)]
+        let mut sub_routes = Vec::new();
+        for track in &prepared.opened.tracks {
+            if track.kind == TrackKind::Text
+                && can_decode_subtitle(track.family)
+                && let Some(route) =
+                    profluens_probe::pipeline::route(pipeline, demux_id, &prepared.opened, track)
+            {
+                let pad = route.pad(pipeline, demux_id)?;
+                sub_routes.push((track.id, track.family, pad));
+            }
+        }
+        if !sub_routes.is_empty() {
+            #[allow(clippy::disallowed_methods)]
+            let specs: Vec<(u32, &'static str)> =
+                sub_routes.iter().map(|&(id, family, _)| (id, family)).collect();
+            let submux_id = pipeline.add(SubMux::new(specs));
+            created_out.push(submux_id);
+            pipeline.preroll()?;
+            let stamper = BranchStamper::new(
+                prepared.item_id,
+                StampKind::Text,
+                prev_anchor,
+                Arc::clone(&own_anchor),
+                Arc::clone(&timeline),
+            );
+            let stamper_id = pipeline.add(stamper);
+            created_out.push(stamper_id);
+            for (index, &(_, _, src_pad)) in sub_routes.iter().enumerate() {
+                pipeline.link(demux_id.src(src_pad), submux_id.sink(SinkPad(index as u32)))?;
+            }
+            pipeline.link(submux_id.src(SubMux::OUT), stamper_id.sink(BranchStamper::IN))?;
+            pipeline
+                .link(stamper_id.src(BranchStamper::OUT), subtitle_sink_id.sink(CueSink::IN))?;
             attached_mask |= BRANCH_TEXT;
-            created_out.extend(attached.elements);
+            selected_tracks.subtitle = text_track.map(|track| track.id);
         }
     }
 
@@ -3024,6 +3110,7 @@ fn build_item_branches(
             branch_scope: BranchScope::new(pivots, downstream_flush),
         },
         tracks: prepared.tracks,
+        selected_tracks,
     })
 }
 
@@ -3034,7 +3121,8 @@ fn prepare_file(path: &Path, item_id: ItemId) -> Result<PreparedFile, PlayError>
         .map_err(|source| PlayError::FileOpen { path: path.to_path_buf(), source })?;
     let opened = open_file_header(path, &file)?;
     let tracks = collect_track_info(&opened);
-    Ok(PreparedFile { item_id, file, path: path.to_path_buf(), opened, tracks })
+    let chapters = collect_chapter_info(&opened);
+    Ok(PreparedFile { item_id, file, path: path.to_path_buf(), opened, tracks, chapters })
 }
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -3076,19 +3164,55 @@ fn collect_track_info(opened: &Opened) -> Vec<TrackInfo> {
         .collect()
 }
 
+// Cold chapter metadata conversion, once per opened file.
+#[allow(clippy::disallowed_methods)]
+fn collect_chapter_info(opened: &Opened) -> Vec<ChapterInfo> {
+    let parsed = profluens_tags::item::chapters(opened);
+    parsed
+        .default_chapters()
+        .iter()
+        .filter(|chapter| !chapter.hidden && chapter.enabled)
+        .map(|chapter| {
+            let best = chapter
+                .titles
+                .iter()
+                .find(|title| {
+                    let lang = title.language.as_str();
+                    !title.text.trim().is_empty()
+                        && (lang.eq_ignore_ascii_case("en")
+                            || lang.eq_ignore_ascii_case("eng")
+                            || lang.to_ascii_lowercase().starts_with("en-"))
+                })
+                .or_else(|| chapter.titles.iter().find(|title| !title.text.trim().is_empty()));
+            let (title, language) = match best {
+                Some(entry) => (entry.text.trim().to_string(), entry.language.clone()),
+                None => (String::new(), String::new()),
+            };
+            ChapterInfo { start_ns: chapter.start_ns, end_ns: chapter.end_ns, title, language }
+        })
+        .collect()
+}
+
 fn pick_track<'a>(
     tracks: &'a [TrackDesc],
     kind: TrackKind,
+    choice: TrackChoice,
     use_hardware: bool,
     custom_factory: Option<&Arc<dyn VideoDecoderFactory>>,
 ) -> Option<&'a TrackDesc> {
     let decodable = |track: &&TrackDesc| {
         track.kind == kind && can_decode(kind, track.family, use_hardware, custom_factory)
     };
-    tracks
-        .iter()
-        .find(|track| decodable(track) && track.default)
-        .or_else(|| tracks.iter().find(decodable))
+    match choice {
+        TrackChoice::Off => None,
+        TrackChoice::Id(target_id) => {
+            tracks.iter().find(|track| track.id == target_id && decodable(track))
+        }
+        TrackChoice::Auto => tracks
+            .iter()
+            .find(|track| decodable(track) && track.default)
+            .or_else(|| tracks.iter().find(decodable)),
+    }
 }
 
 #[cfg(test)]
@@ -4723,6 +4847,7 @@ mod tests {
                     video_decoder_factory: None,
                     audio_sample_rate: DEFAULT_AUDIO_RATE,
                     buffer_config: PlaybackBufferConfig::default(),
+                    tracks: TrackSelection::default(),
                 },
                 control: Arc::clone(&player.control),
                 timeline: Arc::clone(&player.timeline),
@@ -4833,6 +4958,7 @@ mod tests {
                     video_decoder_factory: None,
                     audio_sample_rate: DEFAULT_AUDIO_RATE,
                     buffer_config: PlaybackBufferConfig::default(),
+                    tracks: TrackSelection::default(),
                 },
                 control: Arc::clone(&player.control),
                 timeline: Arc::clone(&player.timeline),
@@ -5428,6 +5554,7 @@ mod tests {
                 video_decoder_factory: None,
                 audio_sample_rate: DEFAULT_AUDIO_RATE,
                 buffer_config: PlaybackBufferConfig::default(),
+                tracks: TrackSelection::default(),
             },
             control: Arc::clone(&player.control),
             timeline: Arc::clone(&player.timeline),
@@ -6234,6 +6361,7 @@ mod tests {
                 video_decoder_factory: None,
                 audio_sample_rate: DEFAULT_AUDIO_RATE,
                 buffer_config: PlaybackBufferConfig::default(),
+                tracks: TrackSelection::default(),
             },
             control: Arc::clone(&player.control),
             timeline: Arc::clone(&player.timeline),
@@ -8873,6 +9001,7 @@ mod tests {
                     video_decoder_factory: None,
                     audio_sample_rate: DEFAULT_AUDIO_RATE,
                     buffer_config: PlaybackBufferConfig::default(),
+                    tracks: TrackSelection::default(),
                 },
                 control: Arc::clone(&player.control),
                 timeline: Arc::clone(&player.timeline),

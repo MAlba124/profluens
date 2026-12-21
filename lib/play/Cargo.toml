@@ -29,6 +29,7 @@ profluens-libav = { path = "../../plugins/libav" }
 profluens-opus = { path = "../../plugins/audio/opus" }
 profluens-libflac = { path = "../../plugins/audio/libflac" }
 profluens-subparse = { path = "../../plugins/subparse" }
+profluens-tags = { path = "../../plugins/tags" }
 profluens-vaapi = { path = "../../plugins/hw/vaapi", optional = true }
 profluens-av1 = { path = "../../plugins/video/av1", optional = true }
 profluens-pipewire = { path = "../../plugins/audio/pipewire", optional = true }

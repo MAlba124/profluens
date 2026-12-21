@@ -689,6 +689,7 @@ dependencies = [
  "profluens-reactor",
  "profluens-registry",
  "profluens-subparse",
+ "profluens-tags",
  "profluens-vaapi",
  "profluens-video",
 ]

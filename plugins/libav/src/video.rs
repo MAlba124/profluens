@@ -902,6 +902,19 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
             joined.clear();
         }
         self.lead = joined;
+        if out.ctx().still()
+            && let Some(decoder) = &mut self.decoder
+        {
+            if let Err(err) = decoder.drain() {
+                log!(out.ctx(), Level::Warn, "still_drain_failed", err = err.code());
+            } else {
+                self.receive_all(out);
+            }
+            if let Some(decoder) = &mut self.decoder {
+                decoder.flush();
+            }
+            self.stamps.clear();
+        }
     }
 
     fn finish(&mut self, out: &mut Out<'_>) {

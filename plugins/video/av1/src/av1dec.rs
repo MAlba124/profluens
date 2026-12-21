@@ -262,6 +262,7 @@ impl Av1 {
         };
         last.note(*serial, tu::shown(bytes, seq));
         *serial += 1;
+        let still = out.ctx().still();
         let mut emit = |p: Picture| last.take(p.serial(), p, |p| Self::place(held, supply, p, out));
         let sent = match unit {
             Unit::Bytes(b) => decoder.decode(b, stamps, &mut emit),
@@ -269,6 +270,13 @@ impl Av1 {
         };
         if let Err(e) = sent {
             out.warn(Av1DecError::Unit(e));
+        } else if still {
+            let drained = decoder
+                .drain(|p| last.take(p.serial(), p, |p| Self::place(held, supply, p, out)));
+            last.flush(|p| Self::place(held, supply, p, out));
+            if let Err(e) = drained {
+                out.warn(Av1DecError::Unit(e));
+            }
         }
     }
 }

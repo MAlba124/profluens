@@ -380,6 +380,7 @@ pub fn expand(
                 crate::mp4::reader::ticks_to_ns(dts.min(i64::MAX as u64) as i64, track.timescale);
             first = Some(first.map_or(start, |f| f.min(start)));
         }
+        let hidden_to = track.late_priming();
         let mut offset = base;
         let mut child = 0usize;
         while child + 8 <= traf.len() && !tfhd.empty {
@@ -425,7 +426,10 @@ pub fn expand(
                 }
                 let pts = stamp(raw + i128::from(row.offset));
                 let sync = flags & NON_SYNC == 0;
-                let sample = Sample::new(index as u16, offset, size, stamp(raw), pts, sync)?;
+                let mut sample = Sample::new(index as u16, offset, size, stamp(raw), pts, sync)?;
+                if hidden_to.is_some_and(|to| pts.saturating_add(i64::from(duration)) <= to) {
+                    sample.hide();
+                }
                 out.push((sample, duration));
                 offset = end;
             }

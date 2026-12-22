@@ -232,6 +232,16 @@ fn a_decode_time_the_edit_puts_below_0_is_none_and_the_rest_are_stated() {
 /// frame's `stts` delta, with `fragment` more frames in a `moof` behind the tables, the last of
 /// them `last` long in place of the tables' last.
 fn audio_movie(entry: Entry, frames: u32, frame: u32, last: u32, fragment: u32) -> Vec<u8> {
+    let edit = Edit { empty: 0, media_time: 2112, duration: 0 };
+    edited_movie(entry, edit, (frames, fragment), (frame, last))
+}
+
+fn edited_movie(
+    entry: Entry,
+    edit: Edit,
+    (frames, fragment): (u32, u32),
+    (frame, last): (u32, u32),
+) -> Vec<u8> {
     let head = writer::audio_head(1, entry, 48_000, 2);
     let tail = |n: u32, count: u32| if n + 1 == count { last } else { frame };
     let hint = |n: u32| if fragment == 0 { tail(n, frames) } else { frame };
@@ -244,7 +254,6 @@ fn audio_movie(entry: Entry, frames: u32, frame: u32, last: u32, fragment: u32) 
             dts.push(i64::from(n * frame));
         }
         let media_duration: u64 = (0..frames).map(|n| u64::from(hint(n))).sum();
-        let edit = Edit { empty: 0, media_time: 2112, duration: 0 };
         let track = TrackMoov { head: &head, edit, table: Some(&table), dts: &dts, media_duration };
         let mut out = Vec::new();
         writer::ftyp(&mut out, fragment != 0);
@@ -340,6 +349,46 @@ fn a_cmaf_aac_frame_lasts_its_frame_in_the_middle_and_at_the_end() {
     }
     let audio = &every_pad(&file, false)[0];
     assert_eq!(durations(audio), [Some(AAC_FRAME_NS); 20]);
+}
+
+/// The samples of the first track, stored in the tables and in a fragment, as the element gives
+/// them, when each is shown in ticks and whether it is hidden.
+fn shown(file: &[u8]) -> Vec<(i64, bool)> {
+    let mut reader = Mp4Reader::new(file).expect("resolves");
+    reader.push_bytes(file);
+    std::iter::from_fn(|| reader.next_sample()).map(|s| (s.pts, s.hidden)).collect()
+}
+
+/// AAC 500 ms late whose edit cuts priming off. The delay is a time from 0 the decoder cuts up
+/// to, so behind an empty edit it cuts nothing. The frames that end by the edit are hidden, the
+/// one it splits is shown whole.
+#[test]
+fn audio_priming_behind_an_empty_edit_is_hidden_up_to_the_frame_the_edit_splits() {
+    let late = |media_time| Edit { empty: 500, media_time, duration: 0 };
+    for split in [(4, 0), (3, 1), (0, 4)] {
+        let of = |edit| shown(&edited_movie(aac(), edit, split, (1024, 1024)));
+        assert_eq!(
+            of(late(1024)),
+            [(22_976, true), (24_000, false), (25_024, false), (26_048, false)],
+            "{split:?}"
+        );
+        assert_eq!(
+            of(late(1536)),
+            [(22_464, true), (23_488, false), (24_512, false), (25_536, false)],
+            "{split:?}"
+        );
+        assert_eq!(
+            of(late(500)),
+            [(23_500, false), (24_524, false), (25_548, false), (26_572, false)],
+            "{split:?}"
+        );
+        let prompt = Edit { empty: 0, media_time: 1024, duration: 0 };
+        assert_eq!(
+            of(prompt),
+            [(-1024, false), (0, false), (1024, false), (2048, false)],
+            "{split:?}, the decoder cuts it"
+        );
+    }
 }
 
 /// Six frames in the tables of a fragmented `moov`, six more in a `moof`, the last 448 ticks.

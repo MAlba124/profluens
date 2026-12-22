@@ -527,7 +527,8 @@ fn cut_delay_of(stbl: &Stbl<'_>) -> Option<i64> {
 }
 
 /// When a sample numbered `n` that the media presents at `m` is presented by `edits`, and
-/// whether hidden, one a video edit decodes and does not show. None for one left out.
+/// whether hidden, one a video edit decodes and does not show or priming behind an empty edit.
+/// None for one left out.
 fn presented(
     edits: &[Edit],
     needed: &[(u32, u32)],
@@ -544,7 +545,7 @@ fn presented(
         Some(k) => Some((edits[k].start.saturating_add(m.saturating_sub(edits[k].media)), false)),
         None if within() => Some((edit::hidden_stamp(edits, m), true)),
         None if m < first.media && lead.keeps(m) => {
-            Some((first.start.saturating_add(m.saturating_sub(first.media)), false))
+            Some((first.start.saturating_add(m.saturating_sub(first.media)), lead.hides(m)))
         }
         None => None,
     }
@@ -1177,9 +1178,11 @@ impl TrackTable {
         let first_media = edits.first().map(|e| e.media);
         let priming = kind == TrackKind::Audio && primed;
         let cut = cuts(kind, primed, edits);
+        let late = priming && edits.first().is_some_and(|first| first.start != 0);
+        let splits = cut || late;
         // times that rise with the entries give the split off the runs, else the walk does
         let by_runs = self.prefix && (self.group != 0 || self.offsets.is_empty());
-        let walk_split = cut && !by_runs;
+        let walk_split = splits && !by_runs;
         let mut shown = vec![(u32::MAX, 0u32); edits.len()];
         // the samples an edit or the priming keeps, the first, the last and how many
         let mut kept = (u32::MAX, 0u32, 0u32);
@@ -1201,7 +1204,7 @@ impl TrackTable {
             at_edit |= first_media == Some(m);
         };
         // With every sample in the file and one an entry, the times are read off the runs.
-        let direct = self.group == 0 && self.prefix && !(cut && !self.offsets.is_empty());
+        let direct = self.group == 0 && self.prefix && !(splits && !self.offsets.is_empty());
         if direct && self.offsets.is_empty() {
             self.follow_monotone(edits, priming, &mut shown, &mut kept);
         } else if direct {
@@ -1218,16 +1221,20 @@ impl TrackTable {
             return false;
         }
         let split = match edits.first() {
-            Some(first) if cut && by_runs => self.starts(entries).split(first.media),
+            Some(first) if splits && by_runs => self.starts(entries).split(first.media),
             _ if walk_split => before.filter(|_| !at_edit),
             _ => None,
         };
         // a direct track's split sample is its entry, kept with those that start with it
-        if let Some((last, at)) = split.filter(|_| direct) {
+        if let Some((last, at)) = split.filter(|_| direct && cut) {
             let from = bisect(self.total as usize, |sample| self.dts_at(sample as u32) < at) as u32;
             kept = (kept.0.min(from), kept.1.max(last), kept.2 + (last - from + 1));
         }
         let lead = match split {
+            _ if late => {
+                let at_edit = first_media.unwrap_or(0);
+                Lead::Late(split.map_or(at_edit, |(_, at)| at))
+            }
             _ if priming => Lead::Priming,
             Some((_, at)) => Lead::Split(at),
             None => Lead::Nothing,

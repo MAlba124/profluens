@@ -177,9 +177,12 @@ stays inside it, the starts summed in movie ticks so they do not drift.
   the units so flagged and hides the first picture out under each) hides those and no
   other. The VA-API decoders take the flag with the unit. An audio sample ahead of the
   first edit is the encoder's priming. It is kept as before, and the first edit's media
-  time is the track's declared delay, which the decoder cuts. Every other sample outside
-  every edit is dropped from the index. The seek index, `Tables::restart` and the sample
-  a track restarts at all go by the presentation stamps.
+  time is the track's declared delay, which the decoder cuts. That cut ends at time 0, so
+  behind an empty edit the priming is flagged `DECODE_ONLY` too, all but the sample the edit
+  splits, which is shown whole and starts early by what the edit cuts of it. The audio
+  decoders here do not read the flag and put that priming out. Every other sample
+  outside every edit is dropped from the index. The seek index, `Tables::restart` and the
+  sample a track restarts at all go by the presentation stamps.
 - **Audio across edits.** An audio decoder stamps by counting samples on from its first,
   so the audio of two edits back to back plays back to back, and a gap or a dwell between
   two edits of an audio track is not heard as silence.

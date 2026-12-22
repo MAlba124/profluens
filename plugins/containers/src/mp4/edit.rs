@@ -1,7 +1,7 @@
 //! Edit lists (`elst`, ISO/IEC 14496-12 8.6.6) folded onto each sample's times at resolution.
 //! Samples outside every edit that a video edit needs are kept hidden, audio priming is kept as
-//! delay. Audio without priming keeps only the sample its first edit splits, none behind an
-//! empty edit.
+//! delay, hidden behind an empty edit where the delay cuts none of it. Audio without priming
+//! keeps only the sample its first edit splits, none behind an empty edit.
 
 use crate::mp4::boxes::ElstEntry;
 use crate::mp4::reader::{Sample, TrackKind};
@@ -130,6 +130,9 @@ pub(crate) enum Lead {
     Nothing,
     /// All of it, the decoder priming.
     Priming,
+    /// The decoder priming behind an empty edit, hidden but for the samples from this media
+    /// time on, the one the edit splits.
+    Late(i64),
     /// The samples from this media time on, the one the edit splits.
     Split(i64),
 }
@@ -139,9 +142,14 @@ impl Lead {
     pub(crate) fn keeps(self, media: i64) -> bool {
         match self {
             Lead::Nothing => false,
-            Lead::Priming => true,
+            Lead::Priming | Lead::Late(_) => true,
             Lead::Split(from) => media >= from,
         }
+    }
+
+    /// Whether a sample it keeps at media time `media` is decoded and not shown.
+    pub(crate) fn hides(self, media: i64) -> bool {
+        matches!(self, Lead::Late(from) if media < from)
     }
 }
 
@@ -218,13 +226,15 @@ pub(crate) fn apply_lead(
         needed = merged;
     }
     let first = edits[0];
-    let lead = match kind {
-        TrackKind::Audio if primed => Lead::Priming,
-        TrackKind::Audio if first.start == 0 => {
-            let before = samples.iter().map(Sample::pts).filter(|&pts| pts < first.media).max();
-            let at_edit = samples.iter().any(|sample| sample.pts() == first.media);
-            before.filter(|_| !at_edit).map_or(Lead::Nothing, Lead::Split)
-        }
+    let split = || {
+        let before = samples.iter().map(Sample::pts).filter(|&pts| pts < first.media).max();
+        let at_edit = samples.iter().any(|sample| sample.pts() == first.media);
+        before.filter(|_| !at_edit)
+    };
+    let lead = match (kind, primed, first.start) {
+        (TrackKind::Audio, true, 0) => Lead::Priming,
+        (TrackKind::Audio, true, _) => Lead::Late(split().unwrap_or(first.media)),
+        (TrackKind::Audio, false, 0) => split().map_or(Lead::Nothing, Lead::Split),
         _ => Lead::Nothing,
     };
     let (mut kept, mut range) = (0usize, 0usize);
@@ -241,6 +251,9 @@ pub(crate) fn apply_lead(
                 Some(hidden_stamp(edits, m))
             }
             None if m < first.media && lead.keeps(m) => {
+                if lead.hides(m) {
+                    s.hide();
+                }
                 Some(first.start.saturating_add(m - first.media))
             }
             None => None,

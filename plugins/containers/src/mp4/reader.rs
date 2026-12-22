@@ -336,6 +336,12 @@ impl Track {
         self.media_time.saturating_sub(self.lead)
     }
 
+    /// When the first edit is shown where it cuts priming off audio behind an empty edit. The
+    /// delay cuts up to 0 alone, so none of it.
+    pub(crate) fn late_priming(&self) -> Option<i64> {
+        (primes(self.entry.family) && self.lead > 0).then_some(self.lead)
+    }
+
     pub fn is_text(&self) -> bool {
         self.entry.family.starts_with("subtitle/")
     }

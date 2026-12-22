@@ -138,6 +138,9 @@ fn ga_config(r: &mut Bits<'_>, object: u8, a: &mut Asc) -> Option<()> {
     Some(())
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {

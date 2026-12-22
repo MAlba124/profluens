@@ -19,6 +19,7 @@ pub enum Suite {
     Bits,
     Ebml,
     Boxes,
+    Mpegts,
     Bitstream,
 }
 
@@ -30,6 +31,7 @@ impl Suite {
             "bits" => Some(Self::Bits),
             "ebml" => Some(Self::Ebml),
             "boxes" => Some(Self::Boxes),
+            "mpegts" => Some(Self::Mpegts),
             "bitstream" => Some(Self::Bitstream),
             _ => None,
         }
@@ -70,6 +72,18 @@ const BOXES_TARGET: Target = Target {
     ],
 };
 
+const MPEGTS_TARGET: Target = Target {
+    label: "mpegts",
+    args: &[
+        "kani",
+        "-p",
+        "profluens-containers",
+        "--no-default-features",
+        "--features",
+        "ts_demux",
+    ],
+};
+
 const BITSTREAM_TARGET: Target =
     Target { label: "bitstream", args: &["kani", "-p", "profluens-bitstream"] };
 
@@ -88,11 +102,19 @@ pub fn run(root: &Path, suite: Suite) -> Result<(), Error> {
     let rustflags = rustflags_with_allocator_api(std::env::var("RUSTFLAGS").ok().as_deref());
 
     let targets: &[&Target] = match suite {
-        Suite::All => &[&CORE_TARGET, &BITS_TARGET, &EBML_TARGET, &BOXES_TARGET, &BITSTREAM_TARGET],
+        Suite::All => &[
+            &CORE_TARGET,
+            &BITS_TARGET,
+            &EBML_TARGET,
+            &BOXES_TARGET,
+            &MPEGTS_TARGET,
+            &BITSTREAM_TARGET,
+        ],
         Suite::Core => &[&CORE_TARGET],
         Suite::Bits => &[&BITS_TARGET],
         Suite::Ebml => &[&EBML_TARGET],
         Suite::Boxes => &[&BOXES_TARGET],
+        Suite::Mpegts => &[&MPEGTS_TARGET],
         Suite::Bitstream => &[&BITSTREAM_TARGET],
     };
 
@@ -186,6 +208,7 @@ mod tests {
         assert_eq!(Suite::parse("bits"), Some(Suite::Bits));
         assert_eq!(Suite::parse("ebml"), Some(Suite::Ebml));
         assert_eq!(Suite::parse("boxes"), Some(Suite::Boxes));
+        assert_eq!(Suite::parse("mpegts"), Some(Suite::Mpegts));
         assert_eq!(Suite::parse("bitstream"), Some(Suite::Bitstream));
         assert_eq!(Suite::parse("unknown"), None);
     }

@@ -147,6 +147,9 @@ pub fn next_frame(buf: &[u8]) -> Framed {
     Framed::NoSync
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 // Test fixtures allocate freely.
 #[allow(clippy::disallowed_methods, clippy::expect_used, clippy::panic)]

@@ -156,7 +156,7 @@ pub fn parse_mpeg1_pes_header(data: &[u8]) -> Result<Option<PesHeader>, PesError
         _ if b == 0x0F => (0, at + 1),
         _ => return Err(PesError::Syntax),
     };
-    if header_len > end {
+    if header_len > end || header_len > usize::from(u16::MAX) {
         return Err(PesError::Length);
     }
     let Some(fields) = data.get(at..header_len) else { return Ok(None) };
@@ -173,6 +173,9 @@ pub fn parse_mpeg1_pes_header(data: &[u8]) -> Result<Option<PesHeader>, PesError
     let payload_len = Some((end - header_len) as u32);
     Ok(Some(PesHeader { pts, dts, payload_len, header_len: header_len as u16, stream_id, flags }))
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 // Test vectors, not an element hot path.
@@ -332,5 +335,24 @@ mod tests {
         bad[2] &= 0xFE;
         let p = parse_mpeg1_pes_header(&mpeg1(0xC0, &bad, 0)).unwrap().unwrap();
         assert_eq!((p.pts, p.flags), (None, PH_BAD_TIMESTAMP));
+    }
+
+    #[test]
+    fn mpeg1_header_len_cannot_truncate_u16() {
+        let mut overlong = vec![0xFFu8; 6 + usize::from(u16::MAX)];
+        overlong[0] = 0;
+        overlong[1] = 0;
+        overlong[2] = 1;
+        overlong[3] = 0xC0;
+        overlong[4] = 0xFF;
+        overlong[5] = 0xFF;
+        overlong[usize::from(u16::MAX)] = 0x0F;
+        assert_eq!(parse_mpeg1_pes_header(&overlong), Err(PesError::Length));
+
+        let mut max_valid = overlong;
+        max_valid[usize::from(u16::MAX) - 1] = 0x0F;
+        let parsed = parse_mpeg1_pes_header(&max_valid).unwrap().unwrap();
+        assert_eq!(parsed.header_len, u16::MAX);
+        assert_eq!(parsed.payload_len, Some(6));
     }
 }

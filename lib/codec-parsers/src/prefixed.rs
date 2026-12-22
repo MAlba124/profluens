@@ -124,6 +124,9 @@ pub fn hvcc(record: &[u8], mut f: impl FnMut(usize, usize)) -> Option<u8> {
     Some(length_size)
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 // Test vectors built once.
 #[allow(clippy::disallowed_methods)]

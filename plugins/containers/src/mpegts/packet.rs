@@ -115,6 +115,9 @@ pub fn parse_packet(raw: &[u8; PACKET_LEN]) -> Result<Packet, PacketError> {
     })
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

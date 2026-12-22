@@ -40,7 +40,7 @@ commands:
                             regenerate a struct layout .rs file from its C generator
   libav-config <target>     sys/libav-sys/config/<target> from the FFmpeg submodule
   play-guards               verify lib/play clippy.toml superset and Pipeline wrapper rules
-  kani [all|core|bits|ebml|boxes|bitstream]
+  kani [all|core|bits|ebml|boxes|mpegts|bitstream]
                             run Kani proof suites (KANI_JOBS overrides default 2)
   help                      this text
 ";
@@ -193,6 +193,7 @@ mod tests {
         assert_eq!(parse(&args(&["kani", "bits"])).ok(), Some(Cmd::Kani(KaniSuite::Bits)));
         assert_eq!(parse(&args(&["kani", "ebml"])).ok(), Some(Cmd::Kani(KaniSuite::Ebml)));
         assert_eq!(parse(&args(&["kani", "boxes"])).ok(), Some(Cmd::Kani(KaniSuite::Boxes)));
+        assert_eq!(parse(&args(&["kani", "mpegts"])).ok(), Some(Cmd::Kani(KaniSuite::Mpegts)));
         assert_eq!(
             parse(&args(&["kani", "bitstream"])).ok(),
             Some(Cmd::Kani(KaniSuite::Bitstream))

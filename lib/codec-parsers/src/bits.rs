@@ -51,10 +51,23 @@ impl<'a> BitReader<'a> {
         ((self.data[byte] >> shift) & 1) as u32
     }
 
-    pub fn u(&mut self, n: u32) -> u32 {
+    pub fn u(&mut self, mut n: u32) -> u32 {
         let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | self.bit();
+        while n > 0 {
+            let byte = self.pos >> 3;
+            let avail = 8 - (self.pos & 7) as u32;
+            let take = n.min(avail);
+            if byte >= self.data.len() {
+                self.pos += take as usize;
+                v <<= take;
+            } else {
+                let shift = avail - take;
+                let mask = ((1u32 << take) - 1) as u8;
+                let chunk = ((self.data[byte] >> shift) & mask) as u32;
+                self.pos += take as usize;
+                v = (v << take) | chunk;
+            }
+            n -= take;
         }
         v
     }
@@ -63,46 +76,101 @@ impl<'a> BitReader<'a> {
         self.bit() != 0
     }
 
-    /// Unsigned Exp-Golomb `ue(v)` (9.1).
-    pub fn ue(&mut self) -> u32 {
+    /// Counts leading zero bits up to `limit`, consuming the terminating 1 bit if reached within
+    /// `limit`.
+    fn count_leading_zeros(&mut self, limit: u32) -> u32 {
         let mut zeros = 0u32;
-        while self.bit() == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                self.overlong = true;
-                return 0;
+        while zeros <= limit {
+            let byte_idx = self.pos >> 3;
+            let bit_off = (self.pos & 7) as u32;
+            let avail = 8 - bit_off;
+            if byte_idx >= self.data.len() {
+                let step = (limit + 1 - zeros).min(avail);
+                self.pos += step as usize;
+                zeros += step;
+                continue;
             }
+            let shifted = self.data[byte_idx] << bit_off;
+            let leading = shifted.leading_zeros().min(avail);
+            if leading < avail {
+                let total = zeros + leading;
+                if total <= limit {
+                    self.pos += (leading + 1) as usize;
+                    return total;
+                }
+                let step = limit + 1 - zeros;
+                self.pos += step as usize;
+                return limit + 1;
+            }
+            let step = (limit + 1 - zeros).min(avail);
+            self.pos += step as usize;
+            zeros += step;
+        }
+        zeros
+    }
+
+    fn ue_u64(&mut self) -> Option<u64> {
+        let zeros = self.count_leading_zeros(32);
+        if zeros > 32 {
+            self.overlong = true;
+            return None;
         }
         if zeros == 0 {
-            return 0;
+            return Some(0);
         }
-        let suffix = self.u(zeros);
-        (1u32 << zeros) - 1 + suffix
+        let suffix = u64::from(self.u(zeros));
+        Some(((1u64 << zeros) - 1) + suffix)
+    }
+
+    /// Unsigned Exp-Golomb `ue(v)` (9.1).
+    pub fn ue(&mut self) -> u32 {
+        let Some(code_num) = self.ue_u64() else {
+            return 0;
+        };
+        match u32::try_from(code_num) {
+            Ok(val) => val,
+            Err(_) => {
+                self.overlong = true;
+                0
+            }
+        }
     }
 
     /// Signed Exp-Golomb `se(v)` (9.1.1).
     pub fn se(&mut self) -> i32 {
-        let k = self.ue();
-        let mag = ((k + 1) >> 1) as i32;
-        if k & 1 == 1 { mag } else { -mag }
+        let Some(code_num) = self.ue_u64() else {
+            return 0;
+        };
+        if code_num & 1 == 1 {
+            let mag = (code_num + 1) >> 1;
+            match i32::try_from(mag) {
+                Ok(val) => val,
+                Err(_) => {
+                    self.overlong = true;
+                    0
+                }
+            }
+        } else {
+            let mag = code_num >> 1;
+            if mag > (i32::MAX as u64) + 1 {
+                self.overlong = true;
+                0
+            } else {
+                (0i64 - mag as i64) as i32
+            }
+        }
     }
 
     /// `more_rbsp_data` (7.2).
     pub fn more_rbsp_data(&self) -> bool {
-        let total_bits = self.data.len() * 8;
-        let mut last_one = None;
-        for i in (0..total_bits).rev() {
-            let byte = i >> 3;
-            let shift = 7 - (i & 7);
-            if (self.data[byte] >> shift) & 1 == 1 {
-                last_one = Some(i);
-                break;
+        for byte_idx in (0..self.data.len()).rev() {
+            let byte = self.data[byte_idx];
+            if byte != 0 {
+                let stop = byte_idx * 8 + (7 - byte.trailing_zeros() as usize);
+                return self.pos < stop;
             }
         }
-        match last_one {
-            Some(stop) => self.pos < stop,
-            None => false,
-        }
+        false
     }
 }
 
@@ -135,50 +203,72 @@ impl BitWriter {
         self.bytes.len() as u32 * 8 - self.free
     }
 
+    fn write_bits_u64(&mut self, val: u64, mut n: u32) {
+        debug_assert!(n <= 64);
+        if n == 0 {
+            return;
+        }
+        let extra = n.saturating_sub(self.free).div_ceil(8) as usize;
+        let mut cursor = if self.free == 0 { self.bytes.len() } else { self.bytes.len() - 1 };
+        if extra > 0 {
+            self.bytes.extend_from_slice(&[0u8; 9][..extra]);
+        }
+        // Up to 64 bits span at most 9 bytes regardless of starting bit offset.
+        for _ in 0..9 {
+            if n == 0 {
+                break;
+            }
+            if self.free == 0 {
+                self.free = 8;
+            }
+            let take = n.min(self.free);
+            let shift = n - take;
+            let mask = (1u64 << take) - 1;
+            let chunk = ((val >> shift) & mask) as u8;
+            self.free -= take;
+            self.bytes[cursor] |= chunk << self.free;
+            if self.free == 0 {
+                cursor += 1;
+            }
+            n -= take;
+        }
+    }
+
     pub fn u(&mut self, val: u32, n: u32) {
         debug_assert!(n <= 32);
         debug_assert!(n == 32 || val < (1u64 << n) as u32, "u({val},{n}) overflows the field");
-        for i in (0..n).rev() {
-            let bit = (val >> i) & 1;
-            if self.free == 0 {
-                self.bytes.push(0);
-                self.free = 8;
-            }
-            self.free -= 1;
-            if let Some(last) = self.bytes.last_mut() {
-                *last |= (bit as u8) << self.free;
-            }
-        }
+        self.write_bits_u64(u64::from(val), n);
     }
 
     pub fn flag(&mut self, b: bool) {
         self.u(b as u32, 1);
     }
 
+    fn ue_code(&mut self, code: u64) {
+        let bits = 64 - code.leading_zeros(); // floor(log2(code)) + 1
+        if bits > 32 {
+            // bits == 33 for u32::MAX (code == 2^32) and se(i32::MIN) (code == 2^32 + 1).
+            self.write_bits_u64(0, 1);
+            self.write_bits_u64(code, 64);
+        } else {
+            self.write_bits_u64(code, 2 * bits - 1);
+        }
+    }
+
     /// `ue(v)`, H.264 section 9.1.
     pub fn ue(&mut self, v: u32) {
-        let code = v as u64 + 1;
-        let bits = 64 - code.leading_zeros(); // floor(log2(code)) + 1
-        self.u(0, bits - 1);
-        if bits > 32 {
-            self.u((code >> 32) as u32, bits - 32);
-            self.u(code as u32, 32);
-        } else {
-            self.u(code as u32, bits);
-        }
+        self.ue_code(u64::from(v) + 1);
     }
 
     /// `se(v)`, H.264 section 9.1.1.
     pub fn se(&mut self, v: i32) {
-        let code = if v > 0 { (v as u32) * 2 - 1 } else { (-(v as i64) as u32) * 2 };
-        self.ue(code);
+        let code_num = if v > 0 { (v as u64) * 2 - 1 } else { u64::from(v.unsigned_abs()) * 2 };
+        self.ue_code(code_num + 1);
     }
 
     pub fn rbsp_trailing_bits(&mut self) {
         self.flag(true);
-        while self.free != 0 {
-            self.flag(false);
-        }
+        self.free = 0;
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
@@ -212,6 +302,9 @@ pub fn annexb_nal(header: &[u8], rbsp: &[u8]) -> Vec<u8> {
     push_ebsp(rbsp, &mut out);
     out
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 // Test vectors, not an element hot path.
@@ -279,6 +372,41 @@ mod tests {
         assert_eq!(to_ebsp(&[0, 0, 4]), &[0, 0, 4]); // > 3: legal, untouched
         assert_eq!(to_ebsp(&[1, 0, 0]), &[1, 0, 0]); // trailing zeros: no third byte
         assert_eq!(to_ebsp(&[0, 0, 0, 0, 1]), &[0, 0, 3, 0, 0, 3, 1]);
+    }
+
+    #[test]
+    fn exp_golomb_extremes_round_trip() {
+        for value in [0u32, 1, 2, u32::MAX - 1, u32::MAX] {
+            let mut writer = BitWriter::new();
+            writer.ue(value);
+            let mut reader = BitReader::new(writer.as_bytes());
+            assert_eq!(reader.ue(), value);
+            assert!(!reader.overran());
+            assert_eq!(reader.bit_pos(), writer.bit_len() as usize);
+        }
+
+        for value in [i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX] {
+            let mut writer = BitWriter::new();
+            writer.se(value);
+            let mut reader = BitReader::new(writer.as_bytes());
+            assert_eq!(reader.se(), value);
+            assert!(!reader.overran());
+            assert_eq!(reader.bit_pos(), writer.bit_len() as usize);
+        }
+
+        // codeNum = u32::MAX maps to +2^31 in se(v), which overflows i32.
+        let mut writer = BitWriter::new();
+        writer.ue(u32::MAX);
+        let mut reader = BitReader::new(writer.as_bytes());
+        assert_eq!(reader.se(), 0);
+        assert!(reader.overran());
+
+        // codeNum = 2^32 (se(i32::MIN)) overflows u32 when read as ue(v).
+        let mut writer = BitWriter::new();
+        writer.se(i32::MIN);
+        let mut reader = BitReader::new(writer.as_bytes());
+        assert_eq!(reader.ue(), 0);
+        assert!(reader.overran());
     }
 
     #[test]

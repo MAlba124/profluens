@@ -397,6 +397,9 @@ pub fn read_string(data: &[u8]) -> &[u8] {
     &data[..end]
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 // Test vectors, not an element hot path.
 #[allow(clippy::disallowed_methods)]

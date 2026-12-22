@@ -442,10 +442,10 @@ fn a_target_ahead_of_the_first_entry_restarts_the_source_by_the_lead() {
 }
 
 #[test]
-fn a_stream_linked_ahead_of_the_first_entry_restarts_by_the_lead_unless_the_entries_are_its_own() {
+fn a_stream_linked_ahead_of_the_first_entry_restarts_by_the_lead() {
     let mut index = late_pictures();
     assert_eq!(index.restart_for(1, MS(4_300)), Some((3_300, MS(4_300))));
-    assert_eq!(index.restart_for(0, MS(4_300)), Some((9_000, MS(10_000))));
+    assert_eq!(index.restart_for(0, MS(4_300)), Some((3_300, MS(4_300))), "the entries are its");
     assert_eq!(index.restart_for(1, MS(10_000)), Some((9_000, MS(10_000))));
     index.captions =
         vec![Caption { stream: 2, time_ns: MS(3_000).0, end_ns: MS(5_000).0, byte: 9 }];

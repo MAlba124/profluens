@@ -320,8 +320,9 @@ pub struct Index {
     /// or for the first back to the start. While not `complete` the keyframe there is unknown and
     /// a target there estimated.
     pub unread: Vec<u64>,
-    /// Where the streams the entries are not of restart for a target ahead of the first entry,
-    /// `(time, byte)` ascending from the start of the media at 0. Empty when nothing lies there.
+    /// Where the source restarts for a target ahead of the first entry, for the other streams
+    /// there, `(time, byte)` ascending from the start of the media at 0. Empty when nothing lies
+    /// there.
     pub lead: Vec<(u64, u64)>,
 }
 
@@ -434,15 +435,15 @@ impl Index {
 
     /// Where the source restarts to link stream `stream` at `at`, the entry at or before `at`, or
     /// for a caption stream the one below the block of a caption of the stream up at `at` or
-    /// stored between that entry and the next. Ahead of the first entry any stream but the one of
-    /// the entries restarts by `lead`. Where [`Self::keyframe`] is unknown it is resolved as a
-    /// seek there. None without an entry.
+    /// stored between that entry and the next. Ahead of the first entry every stream restarts by
+    /// `lead`, the one of the entries for the others that play there. Where [`Self::keyframe`] is
+    /// unknown it is resolved as a seek there. None without an entry.
     pub fn restart_for(&self, stream: u32, at: Timestamp) -> Option<(u64, Timestamp)> {
         let ns = at.nanos()?;
         if self.unknown(ns) {
             return self.resolve(at);
         }
-        if let Some((_, byte)) = self.ahead(ns).filter(|_| self.stream != Some(stream)) {
+        if let Some((_, byte)) = self.ahead(ns) {
             // the lead may be built without a caption stream that is not linked yet
             let up = |c: &Caption| c.stream == stream && c.end_ns > ns && c.byte < byte;
             let behind = self.captions.iter().any(up) || self.uncued.contains(&stream);

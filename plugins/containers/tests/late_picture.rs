@@ -452,6 +452,23 @@ fn a_track_that_joins_ahead_of_the_first_picture_starts_where_it_joins() {
     }
 }
 
+#[test]
+fn a_video_that_joins_ahead_of_its_first_picture_leaves_no_hole_in_the_sound() {
+    for film in [mp4((2_000, 0), &[]), mkv((2_000, 0), &[])] {
+        let Some(film) = film else { return };
+        let opened = film.opened();
+        for pushed in [false, true] {
+            // the seek away and back leaves an index of the keyframes in both
+            let away = [Do::Till(SOUND, 150), Do::Seek(3_000, SeekMode::Accurate)];
+            let back = [Do::Till(SOUND, 5), Do::Seek(0, SeekMode::Accurate), Do::Till(SOUND, 10)];
+            let steps = [&away[..], &back, &[Do::On(VIDEO, 300), Do::End]].concat();
+            let ran = film.play(pushed, &[SOUND], &steps);
+            assert_eq!(ran.seen[SOUND], opened.seen[SOUND], "pushed {pushed}");
+            assert_eq!(ran.seen[VIDEO], opened.seen[VIDEO], "pushed {pushed}");
+        }
+    }
+}
+
 #[cfg(feature = "flv_demux")]
 #[test]
 fn an_flv_plays_its_sound_from_a_seek_ahead_of_the_first_picture() {

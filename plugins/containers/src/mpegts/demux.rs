@@ -269,7 +269,7 @@ pub const UF_ENCRYPTED: u8 = 0x40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PesUnit<'a> {
-    /// Borrowed from the pushed chunk when it fit one transport packet, else from the PID's
+    /// Borrowed from the input when it fit one transport packet, else from the PID's
     /// buffer.
     pub payload: &'a [u8],
     /// 90 kHz ticks.
@@ -321,12 +321,6 @@ const ATS_NONE: u32 = u32::MAX;
 #[inline]
 fn arrival_of(raw: u32) -> Option<u32> {
     (raw != ATS_NONE).then_some(raw)
-}
-
-#[derive(Clone, Copy)]
-struct Origin {
-    offset: u64,
-    arrival: u32,
 }
 
 const EF_PCR: u8 = 0x01;
@@ -402,8 +396,154 @@ struct PesSlot {
 
 const BLOCK_NONE: u16 = u16::MAX;
 
+/// Where the machine goes on once what is due has gone out, first the PCR of the packet, then
+/// anomalies, then the rest of a table. A unit is a step of its own, so it comes behind what was
+/// raised ahead of it. One byte, what a step needs is in [`Hand`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Between packets.
+    Packet,
+    /// A packet is at hand and counted. Held tables come first, then its header.
+    Head,
+    /// The unit in progress is ready in the buffer, the payload starts another.
+    Ended,
+    /// The payload goes to the slot.
+    Payload,
+    /// A unit is ready in the buffer, completed by the packet.
+    Full,
+    /// A unit is ready that lies whole in the packet.
+    Whole,
+    /// More sections may follow in the packet.
+    Sections,
+    /// The input has ended, held tables come first.
+    End,
+    /// Units still in progress at the end, one slot after another.
+    Flush,
+    /// The unit of the slot is ready in the buffer.
+    Flushed,
+}
+
+/// The rest of a table applied, run ahead of the [`Step`] that read it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Table {
+    Idle,
+    Pat,
+    /// Units end on the PIDs the new map of a program left out, one slot after another.
+    Follow {
+        program: u16,
+        slot: u16,
+    },
+    Pmt {
+        program: u16,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The front of the caller's input, taken off once the packet is read through.
+    Input,
+    Carry,
+}
+
+/// The packet at hand, or the end of the input.
+#[derive(Clone, Copy)]
+struct Hand {
+    offset: u64,
+    /// With `pid` and `jump` valid when `pcr_due`.
+    pcr: u64,
+    arrival: u32,
+    pid: u16,
+    /// Of `pes` or `psi_slots`, by the kind of the PID.
+    slot: u16,
+    /// Bytes into the packet, where the next section or the unit in it starts.
+    from: u8,
+    /// Of the unit in the packet.
+    len: u8,
+    /// The discontinuity_indicator.
+    jump: bool,
+    pcr_due: bool,
+}
+
+const HAND_INIT: Hand = Hand {
+    offset: 0,
+    pcr: 0,
+    arrival: ATS_NONE,
+    pid: PID_NULL,
+    slot: 0,
+    from: 0,
+    len: 0,
+    jump: false,
+    pcr_due: false,
+};
+
+/// Anomalies in the order raised, sized for the most one table can raise.
+struct Raised {
+    rows: Vec<Anomaly>,
+    out: usize,
+}
+
+impl Raised {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.out = 0;
+    }
+
+    #[inline(never)]
+    fn take(&mut self) -> Option<Anomaly> {
+        let next = self.rows.get(self.out).copied();
+        self.out += 1;
+        if self.out >= self.rows.len() {
+            self.clear();
+        }
+        next
+    }
+}
+
+/// An event as indices, turned into an [`Event`] once the machine stands still.
+enum Ready<'d> {
+    Anomaly(Anomaly),
+    Pcr,
+    Pat,
+    Pmt { program: u16 },
+    Unit { slot: u16, body: Body<'d> },
+}
+
+enum Body<'d> {
+    Buffer,
+    Carry { from: usize, len: usize },
+    Input(&'d [u8]),
+}
+
+#[inline(never)]
+fn note(
+    stats: &mut Stats,
+    raised: &mut Raised,
+    kind: AnomalyKind,
+    pid: u16,
+    offset: u64,
+    detail: u32,
+) {
+    stats.anomalies[kind as usize] += 1;
+    debug_assert!(raised.rows.len() < raised.rows.capacity());
+    if raised.rows.len() < raised.rows.capacity() {
+        raised.rows.push(Anomaly { offset, detail, pid, kind });
+    }
+}
+
 pub struct Demux {
     cfg: Config,
+    step: Step,
+    table: Table,
+    source: Source,
+    /// No more input follows, see [`Demux::finish`].
+    ending: bool,
+    hand: Hand,
+    raised: Raised,
     locked: bool,
     /// Of the current lock, or of the last one while hunting.
     size: PacketSize,
@@ -412,9 +552,9 @@ pub struct Demux {
     carry: [u8; FRAMED_MAX],
     /// `sync_confirm` packets of the largest size after up to one TP_extra_header already passed.
     hunt: Vec<u8>,
+    /// The first position not judged yet, or while locked the first packet not read yet.
     hunt_at: usize,
     resync_left: u32,
-    arrival: u32,
     pos: u64,
     /// Dropped since alignment was lost, not reported yet.
     skipped: u64,
@@ -447,41 +587,6 @@ pub struct Demux {
     held_count: usize,
 }
 
-#[inline]
-fn note<F: FnMut(Event<'_>)>(
-    stats: &mut Stats,
-    sink: &mut F,
-    kind: AnomalyKind,
-    pid: u16,
-    offset: u64,
-    detail: u32,
-) {
-    stats.anomalies[kind as usize] += 1;
-    sink(Event::Anomaly(Anomaly { offset, detail, pid, kind }));
-}
-
-#[inline]
-fn emit_unit<F: FnMut(Event<'_>)>(
-    s: &PesSlot,
-    payload: &[u8],
-    extra: u8,
-    stats: &mut Stats,
-    sink: &mut F,
-) {
-    stats.pes_units += 1;
-    stats.pes_bytes += payload.len() as u64;
-    sink(Event::Pes(PesUnit {
-        payload,
-        pts: s.pts,
-        dts: s.dts,
-        offset: s.offset,
-        arrival: arrival_of(s.arrival),
-        pid: s.pid,
-        stream_id: s.stream_id,
-        flags: s.flags | s.always | extra,
-    }));
-}
-
 enum Grow {
     TooLarge,
     Alloc,
@@ -504,25 +609,20 @@ fn push_bytes(buf: &mut Vec<u8>, data: &[u8], max: usize) -> Result<(), Grow> {
     Ok(())
 }
 
-fn apply_header<F: FnMut(Event<'_>)>(
-    s: &mut PesSlot,
-    h: &PesHeader,
-    stats: &mut Stats,
-    sink: &mut F,
-) {
-    s.stream_id = h.stream_id;
-    s.pts = h.pts;
-    s.dts = h.dts;
-    s.bounded = h.payload_len.is_some();
-    s.remaining = h.payload_len.unwrap_or(0);
-    if h.flags & PH_DATA_ALIGNED != 0 {
-        s.flags |= UF_DATA_ALIGNED;
+fn apply_header(slot: &mut PesSlot, header: &PesHeader, stats: &mut Stats, raised: &mut Raised) {
+    slot.stream_id = header.stream_id;
+    slot.pts = header.pts;
+    slot.dts = header.dts;
+    slot.bounded = header.payload_len.is_some();
+    slot.remaining = header.payload_len.unwrap_or(0);
+    if header.flags & PH_DATA_ALIGNED != 0 {
+        slot.flags |= UF_DATA_ALIGNED;
     }
-    if h.flags & PH_SCRAMBLED != 0 {
-        s.flags |= UF_SCRAMBLED;
+    if header.flags & PH_SCRAMBLED != 0 {
+        slot.flags |= UF_SCRAMBLED;
     }
-    if h.flags & PH_BAD_TIMESTAMP != 0 {
-        note(stats, sink, AnomalyKind::PesTimestamp, s.pid, s.offset, 0);
+    if header.flags & PH_BAD_TIMESTAMP != 0 {
+        note(stats, raised, AnomalyKind::PesTimestamp, slot.pid, slot.offset, 0);
     }
 }
 
@@ -533,199 +633,175 @@ fn pes_error_kind(e: PesError) -> AnomalyKind {
     }
 }
 
-fn pes_drop<F: FnMut(Event<'_>)>(
-    s: &mut PesSlot,
-    why: Grow,
-    max: usize,
+/// The unit in progress is lost whole and the rest of it is skipped.
+fn pes_drop(
+    slot: &mut PesSlot,
+    kind: AnomalyKind,
+    detail: usize,
     stats: &mut Stats,
-    sink: &mut F,
+    raised: &mut Raised,
 ) {
-    let (kind, detail) = match why {
-        Grow::TooLarge => (AnomalyKind::PesTooLarge, max as u32),
-        Grow::Alloc => (AnomalyKind::PesAlloc, 0),
-    };
-    note(stats, sink, kind, s.pid, s.offset, detail);
-    s.buf.clear();
-    s.state = PesState::Skip;
-    s.pending |= UF_DISCONTINUITY;
+    note(stats, raised, kind, slot.pid, slot.offset, detail as u32);
+    slot.state = PesState::Skip;
+    slot.pending |= UF_DISCONTINUITY;
 }
 
-fn pes_first_body<F: FnMut(Event<'_>)>(
-    s: &mut PesSlot,
-    h: &PesHeader,
-    body: &[u8],
-    max: usize,
-    stats: &mut Stats,
-    sink: &mut F,
-) {
-    if h.flags & PH_PADDING != 0 {
-        s.state = PesState::Skip;
-        return;
-    }
-    match h.payload_len {
-        Some(n) => {
-            let n = n as usize;
-            if body.len() >= n {
-                // The whole PES packet sits in this transport packet, no copy.
-                emit_unit(s, &body[..n], 0, stats, sink);
-                s.state = PesState::Idle;
-            } else if n > max {
-                note(stats, sink, AnomalyKind::PesTooLarge, s.pid, s.offset, n as u32);
-                s.state = PesState::Skip;
-                s.pending |= UF_DISCONTINUITY;
-            } else {
-                match push_bytes(&mut s.buf, body, max) {
-                    Ok(()) => {
-                        s.remaining = (n - body.len()) as u32;
-                        s.state = PesState::Payload;
-                    }
-                    Err(why) => pes_drop(s, why, max, stats, sink),
-                }
-            }
-        }
-        None => match push_bytes(&mut s.buf, body, max) {
-            Ok(()) => s.state = PesState::Payload,
-            Err(why) => pes_drop(s, why, max, stats, sink),
-        },
-    }
-}
-
-fn pes_header_more<F: FnMut(Event<'_>)>(
-    s: &mut PesSlot,
+/// Adds to the unit in progress, false when it was dropped instead.
+#[inline]
+fn pes_append(
+    slot: &mut PesSlot,
     data: &[u8],
     max: usize,
     stats: &mut Stats,
-    sink: &mut F,
-) {
-    if let Err(why) = push_bytes(&mut s.buf, data, max) {
-        pes_drop(s, why, max, stats, sink);
-        return;
+    raised: &mut Raised,
+) -> bool {
+    match push_bytes(&mut slot.buf, data, max) {
+        Ok(()) => return true,
+        Err(Grow::TooLarge) => pes_drop(slot, AnomalyKind::PesTooLarge, max, stats, raised),
+        Err(Grow::Alloc) => pes_drop(slot, AnomalyKind::PesAlloc, 0, stats, raised),
     }
-    let h = match parse_pes_header(&s.buf) {
-        Ok(Some(h)) => h,
-        Ok(None) => return,
-        Err(e) => {
-            note(stats, sink, pes_error_kind(e), s.pid, s.offset, 0);
-            s.buf.clear();
-            s.state = PesState::Skip;
-            s.pending |= UF_DISCONTINUITY;
-            return;
-        }
-    };
-    apply_header(s, &h, stats, sink);
-    s.buf.drain(..usize::from(h.header_len).min(s.buf.len()));
-    if h.flags & PH_PADDING != 0 {
-        s.buf.clear();
-        s.state = PesState::Skip;
-        return;
-    }
-    s.state = PesState::Payload;
-    if let Some(n) = h.payload_len {
-        let n = n as usize;
-        if s.buf.len() >= n {
-            s.buf.truncate(n);
-            emit_unit(s, &s.buf, 0, stats, sink);
-            s.buf.clear();
-            s.state = PesState::Idle;
-        } else if n > max {
-            note(stats, sink, AnomalyKind::PesTooLarge, s.pid, s.offset, n as u32);
-            s.buf.clear();
-            s.state = PesState::Skip;
-            s.pending |= UF_DISCONTINUITY;
-        } else {
-            s.remaining = (n - s.buf.len()) as u32;
-        }
-    }
+    false
 }
 
-fn pes_packet<F: FnMut(Event<'_>)>(
-    s: &mut PesSlot,
+/// The unit in progress ends early, true when it is to go out.
+fn pes_end(slot: &mut PesSlot, stats: &mut Stats, raised: &mut Raised) -> bool {
+    let was = slot.state;
+    match was {
+        PesState::Payload if slot.bounded => {
+            note(stats, raised, AnomalyKind::PesTruncated, slot.pid, slot.offset, slot.remaining);
+            slot.flags |= UF_TRUNCATED;
+        }
+        PesState::Payload => {}
+        // The unit is lost whole, the one starting next may build on it.
+        PesState::Header => {
+            note(stats, raised, AnomalyKind::PesHeader, slot.pid, slot.offset, 0);
+            slot.pending |= UF_DISCONTINUITY;
+        }
+        _ => return false,
+    }
+    slot.state = PesState::Idle;
+    was == PesState::Payload
+}
+
+/// The header of a unit, in `data` from byte `hand.from` of the packet on, or in the buffer with
+/// `data` behind it when it did not fit the packets before.
+#[inline(never)]
+fn pes_header(
+    slot: &mut PesSlot,
+    hand: &mut Hand,
+    data: &[u8],
+    max: usize,
+    stats: &mut Stats,
+    raised: &mut Raised,
+) -> Step {
+    let split = slot.state == PesState::Header;
+    if split && !pes_append(slot, data, max, stats, raised) {
+        return Step::Packet;
+    }
+    let bytes = if split { &slot.buf[..] } else { data };
+    let header = match parse_pes_header(bytes) {
+        Ok(Some(header)) => header,
+        Ok(None) => {
+            if !split && pes_append(slot, data, max, stats, raised) {
+                slot.state = PesState::Header;
+            }
+            return Step::Packet;
+        }
+        Err(e) => {
+            pes_drop(slot, pes_error_kind(e), 0, stats, raised);
+            return Step::Packet;
+        }
+    };
+    let head = usize::from(header.header_len).min(bytes.len());
+    let have = bytes.len() - head;
+    apply_header(slot, &header, stats, raised);
+    if header.flags & PH_PADDING != 0 {
+        slot.state = PesState::Skip;
+        return Step::Packet;
+    }
+    if split {
+        slot.buf.drain(..head);
+    }
+    if let Some(len) = header.payload_len {
+        let len = len as usize;
+        if have >= len {
+            slot.state = PesState::Idle;
+            if split {
+                slot.buf.truncate(len);
+                return Step::Full;
+            }
+            // Both lie inside one packet.
+            (hand.from, hand.len) = (hand.from + head as u8, len as u8);
+            return Step::Whole;
+        }
+        if len > max {
+            pes_drop(slot, AnomalyKind::PesTooLarge, len, stats, raised);
+            return Step::Packet;
+        }
+        slot.remaining = (len - have) as u32;
+    }
+    if split || pes_append(slot, &data[head..], max, stats, raised) {
+        slot.state = PesState::Payload;
+    }
+    Step::Packet
+}
+
+#[inline]
+fn pes_packet(
+    slot: &mut PesSlot,
+    hand: &mut Hand,
     pkt: &Packet,
     data: &[u8],
-    origin: Origin,
     max: usize,
     stats: &mut Stats,
-    sink: &mut F,
-) {
-    let offset = origin.offset;
+    raised: &mut Raised,
+) -> Step {
     if pkt.flags & PF_UNIT_START != 0 {
         // H.222.0 2.4.3.3, exactly one PES packet starts here, so the previous one ends.
-        match s.state {
-            PesState::Payload => {
-                let mut extra = 0;
-                if s.bounded {
-                    note(stats, sink, AnomalyKind::PesTruncated, s.pid, s.offset, s.remaining);
-                    extra = UF_TRUNCATED;
-                }
-                emit_unit(s, &s.buf, extra, stats, sink);
-            }
-            // The unit is lost whole, the one starting here may build on it.
-            PesState::Header => {
-                note(stats, sink, AnomalyKind::PesHeader, s.pid, s.offset, 0);
-                s.pending |= UF_DISCONTINUITY;
-            }
-            _ => {}
+        if pes_end(slot, stats, raised) {
+            return Step::Ended;
         }
-        s.buf.clear();
-        s.flags = s.pending;
-        s.pending = 0;
-        s.offset = offset;
-        s.arrival = origin.arrival;
-        match parse_pes_header(data) {
-            Ok(Some(h)) => {
-                apply_header(s, &h, stats, sink);
-                let body = data.get(usize::from(h.header_len)..).unwrap_or(&[]);
-                pes_first_body(s, &h, body, max, stats, sink);
-            }
-            Ok(None) => match push_bytes(&mut s.buf, data, max) {
-                Ok(()) => s.state = PesState::Header,
-                Err(why) => pes_drop(s, why, max, stats, sink),
-            },
-            Err(e) => {
-                note(stats, sink, pes_error_kind(e), s.pid, offset, 0);
-                s.state = PesState::Skip;
-                s.pending |= UF_DISCONTINUITY;
-            }
-        }
-        return;
+        slot.buf.clear();
+        slot.flags = slot.pending;
+        slot.pending = 0;
+        slot.offset = hand.offset;
+        slot.arrival = hand.arrival;
+        hand.from = pkt.payload_start;
+        return pes_header(slot, hand, data, max, stats, raised);
     }
-    match s.state {
+    match slot.state {
         PesState::Payload => {
-            let take = if s.bounded { data.len().min(s.remaining as usize) } else { data.len() };
-            if let Err(why) = push_bytes(&mut s.buf, &data[..take], max) {
-                pes_drop(s, why, max, stats, sink);
-                return;
-            }
-            if s.bounded {
-                s.remaining -= take as u32;
-                if s.remaining == 0 {
-                    emit_unit(s, &s.buf, 0, stats, sink);
-                    s.buf.clear();
-                    s.state = PesState::Idle;
+            let take =
+                if slot.bounded { data.len().min(slot.remaining as usize) } else { data.len() };
+            if pes_append(slot, &data[..take], max, stats, raised) && slot.bounded {
+                slot.remaining -= take as u32;
+                if slot.remaining == 0 {
+                    slot.state = PesState::Idle;
+                    return Step::Full;
                 }
             }
+            Step::Packet
         }
-        PesState::Header => pes_header_more(s, data, max, stats, sink),
-        _ => stats.orphan_packets += 1,
+        PesState::Header => pes_header(slot, hand, data, max, stats, raised),
+        _ => {
+            stats.orphan_packets += 1;
+            Step::Packet
+        }
     }
 }
 
-fn pes_break<F: FnMut(Event<'_>)>(s: &mut PesSlot, stats: &mut Stats, sink: &mut F) {
-    match s.state {
-        PesState::Payload => {
-            if !s.buf.is_empty() {
-                emit_unit(s, &s.buf, UF_CORRUPT, stats, sink);
-            }
-            s.buf.clear();
-            s.state = PesState::Skip;
-        }
-        PesState::Header => {
-            s.buf.clear();
-            s.state = PesState::Skip;
-        }
-        _ => {}
+/// Packets are missing, true when the part of the unit before them is to go out. Nothing is left
+/// to do the second time.
+fn pes_break(slot: &mut PesSlot) -> bool {
+    let out = slot.state == PesState::Payload && !slot.buf.is_empty();
+    if out {
+        slot.flags |= UF_CORRUPT;
     }
-    s.pending |= UF_DISCONTINUITY;
+    if matches!(slot.state, PesState::Payload | PesState::Header) {
+        slot.state = PesState::Skip;
+    }
+    slot.pending |= UF_DISCONTINUITY;
+    out
 }
 
 impl Demux {
@@ -756,6 +832,9 @@ impl Demux {
         let programs = usize::from(l.max_programs);
         let streams = usize::from(l.max_streams_per_program);
         let psi_slots = programs + 1;
+        // One per row of a section, at least four bytes, one per stream of every program in the
+        // rebuild behind it, and a few of the packet itself or the table as a whole.
+        let raised = usize::from(l.max_section_bytes) / 4 + programs * streams + 8;
         let blank_stream = stream_info(0, PID_NULL, &[]);
         let mut pes = Vec::with_capacity(usize::from(l.max_pes_pids));
         for _ in 0..l.max_pes_pids {
@@ -778,6 +857,12 @@ impl Demux {
         }
         let mut d = Demux {
             cfg,
+            step: Step::Packet,
+            table: Table::Idle,
+            source: Source::Input,
+            ending: false,
+            hand: HAND_INIT,
+            raised: Raised { rows: Vec::with_capacity(raised), out: 0 },
             locked: false,
             size: PacketSize::Ts188,
             sized: false,
@@ -786,7 +871,6 @@ impl Demux {
             hunt: Vec::with_capacity(usize::from(l.sync_confirm) * FRAMED_MAX + EXTRA_HEADER_LEN),
             hunt_at: 0,
             resync_left: 0,
-            arrival: ATS_NONE,
             pos: 0,
             skipped: 0,
             pids: vec![PID_ENTRY_INIT; PID_COUNT],
@@ -819,8 +903,14 @@ impl Demux {
         Ok(d)
     }
 
-    /// Back to the state after [`Demux::new`], keeping all memory.
+    /// Back to the state after [`Demux::new`], keeping all memory. Events not polled yet are
+    /// dropped.
     pub fn reset(&mut self) {
+        self.step = Step::Packet;
+        self.table = Table::Idle;
+        self.hand.pcr_due = false;
+        self.ending = false;
+        self.raised.clear();
         self.locked = false;
         self.size = PacketSize::Ts188;
         self.sized = false;
@@ -868,7 +958,19 @@ impl Demux {
 
     /// The next bytes do not follow the previous ones. Partial state is dropped silently, the next
     /// unit per PID carries [`UF_DISCONTINUITY`], tables and offset are kept, every size is tried.
+    /// Events not polled yet are dropped with the packet they are from and so is a
+    /// [`Demux::finish`], a table among them stays applied.
+    #[inline(never)]
     pub fn discontinuity(&mut self) {
+        if let Table::Follow { program, .. } = self.table {
+            self.follow(program);
+            self.map_dirty = true;
+        }
+        self.step = Step::Packet;
+        self.table = Table::Idle;
+        self.hand.pcr_due = false;
+        self.ending = false;
+        self.raised.clear();
         self.locked = false;
         self.carry_len = 0;
         self.hunt.clear();
@@ -891,11 +993,13 @@ impl Demux {
         }
     }
 
+    /// Offset of the next packet read, one with events left keeps its own.
     pub fn set_position(&mut self, offset: u64) {
         self.pos = offset;
     }
 
-    /// Offset of the first byte not yet consumed as a packet.
+    /// Offset of the first byte not yet consumed as a packet, one with events left counts as
+    /// consumed.
     pub fn position(&self) -> u64 {
         self.pos
     }
@@ -943,8 +1047,8 @@ impl Demux {
         self.pes.iter().filter(|s| s.state != PesState::Free).count()
     }
 
-    /// Overrides [`Config::select_all`] from the next push or flush. The only way to get the units
-    /// of an encrypted stream.
+    /// Overrides [`Config::select_all`] from the next packet read, one with events left goes on
+    /// as it was. The only way to get the units of an encrypted stream.
     pub fn select(&mut self, pid: u16, on: bool) {
         if let Some(e) = self.pids.get_mut(usize::from(pid)) {
             e.flags = (e.flags & !(EF_ON | EF_OFF)) | if on { EF_ON } else { EF_OFF };
@@ -952,141 +1056,330 @@ impl Demux {
         }
     }
 
-    /// Chunk boundaries never change the events. `sink` gets each event in stream order.
-    pub fn push<F: FnMut(Event<'_>)>(&mut self, mut data: &[u8], sink: &mut F) {
-        if self.map_dirty {
-            self.rebuild(self.pos, sink);
-            self.table_debt += self.table_cost(0);
-        }
-        self.stats.bytes += data.len() as u64;
+    /// The input ends with what [`Demux::poll`] is given until its next `None`. Units in progress
+    /// and held tables follow it and leftover bytes are counted, then all is as after
+    /// [`Demux::discontinuity`].
+    pub fn finish(&mut self) {
+        self.ending = true;
+    }
+
+    /// The next event in stream order, `None` once `input` is used up. Chunk boundaries never
+    /// change the events. A packet with events left stays at the front of `input`, so what is
+    /// left of it goes into the next call until there is none.
+    #[inline]
+    pub fn poll<'e, 'd: 'e>(&'e mut self, input: &mut &'d [u8]) -> Option<Event<'e>> {
+        let before = input.len();
+        let ready = self.advance(input);
+        self.stats.bytes += (before - input.len()) as u64;
+        Some(match ready? {
+            Ready::Anomaly(anomaly) => Event::Anomaly(anomaly),
+            Ready::Pcr => Event::Pcr {
+                pid: self.hand.pid,
+                pcr: self.hand.pcr,
+                discontinuity: self.hand.jump,
+                offset: self.hand.offset,
+                arrival: arrival_of(self.hand.arrival),
+            },
+            Ready::Pat => Event::Pat {
+                transport_stream_id: self.transport_stream_id,
+                version: self.pat_version,
+                programs: &self.programs,
+            },
+            Ready::Pmt { program } => {
+                let program = self.programs.get(usize::from(program))?;
+                Event::Pmt { program, streams: self.streams(program) }
+            }
+            Ready::Unit { slot, body } => {
+                let held = self.pes.get(usize::from(slot))?;
+                let payload = match body {
+                    Body::Buffer => &held.buf,
+                    Body::Carry { from, len } => self.carry.get(from..from + len).unwrap_or(&[]),
+                    Body::Input(payload) => payload,
+                };
+                self.stats.pes_units += 1;
+                self.stats.pes_bytes += payload.len() as u64;
+                Event::Pes(PesUnit {
+                    payload,
+                    pts: held.pts,
+                    dts: held.dts,
+                    offset: held.offset,
+                    arrival: arrival_of(held.arrival),
+                    pid: held.pid,
+                    stream_id: held.stream_id,
+                    flags: held.flags | held.always,
+                })
+            }
+        })
+    }
+
+    /// Runs until an event is ready or the input is used up.
+    #[inline(never)]
+    fn advance<'d>(&mut self, input: &mut &'d [u8]) -> Option<Ready<'d>> {
         loop {
-            if !self.locked {
-                data = self.hunt(data, sink);
-                if !self.locked {
-                    return;
+            if self.hand.pcr_due {
+                self.hand.pcr_due = false;
+                return Some(Ready::Pcr);
+            }
+            if !self.raised.is_empty()
+                && let Some(anomaly) = self.raised.take()
+            {
+                return Some(Ready::Anomaly(anomaly));
+            }
+            if self.table != Table::Idle {
+                match self.table_step() {
+                    Some(ready) => return Some(ready),
+                    None => continue,
                 }
             }
-            if self.carry_len > 0 && !self.finish_carry(&mut data, sink) {
-                if self.locked {
-                    return;
+            match self.step {
+                Step::Packet if self.map_dirty => {
+                    self.reselect(!self.ending || !input.is_empty());
                 }
-                continue;
-            }
-            if self.size == PacketSize::Ts188 {
-                while let Some((raw, rest)) = data.split_first_chunk::<PACKET_LEN>() {
-                    if raw[0] != SYNC_BYTE {
-                        self.lose_sync(sink);
-                        break;
+                Step::Packet => {
+                    if self.read(input) || !self.raised.is_empty() {
+                        continue;
                     }
-                    let offset = self.pos;
-                    self.pos += PACKET_LEN as u64;
-                    data = rest;
-                    self.packet(raw, offset, sink);
+                    if !self.ending {
+                        return None;
+                    }
+                    self.ending = false;
+                    self.hand.offset = self.pos;
+                    self.step = Step::End;
                 }
-            } else {
-                data = self.framed(data, sink);
-            }
-            if self.locked {
-                if let Some(carry) = self.carry.get_mut(..data.len()) {
-                    carry.copy_from_slice(data);
-                    self.carry_len = data.len();
+                Step::Whole => {
+                    let body = self.whole(input);
+                    self.packet_read(input);
+                    return Some(Ready::Unit { slot: self.hand.slot, body });
                 }
-                return;
+                Step::Full => {
+                    self.packet_read(input);
+                    return Some(Ready::Unit { slot: self.hand.slot, body: Body::Buffer });
+                }
+                Step::Ended => {
+                    self.step = Step::Payload;
+                    return Some(Ready::Unit { slot: self.hand.slot, body: Body::Buffer });
+                }
+                Step::Head | Step::Payload | Step::Sections => self.resume(input),
+                // The last tables read hold at the end, whatever is owed.
+                Step::End if self.held_count > 0 => self.release_held(),
+                Step::End => self.count_leftover(),
+                Step::Flush => {
+                    if !self.flush_slot() {
+                        self.discontinuity();
+                        if input.is_empty() {
+                            return None;
+                        }
+                    }
+                }
+                Step::Flushed => {
+                    let slot = self.hand.slot;
+                    (self.hand.slot, self.step) = (slot + 1, Step::Flush);
+                    return Some(Ready::Unit { slot, body: Body::Buffer });
+                }
             }
         }
     }
 
-    /// False when the input ran out first or the packet lost the alignment.
-    fn finish_carry<F: FnMut(Event<'_>)>(&mut self, data: &mut &[u8], sink: &mut F) -> bool {
-        let len = framed_len(self.size);
+    /// Applies [`Demux::select`], for nothing when only the end follows.
+    #[inline(never)]
+    fn reselect(&mut self, charge: bool) {
+        self.rebuild(self.pos);
+        if charge {
+            self.table_debt += self.table_cost(0);
+        }
+    }
+
+    /// The packet at hand has nothing left, the next one follows.
+    fn packet_read(&mut self, input: &mut &[u8]) {
+        self.step = Step::Packet;
+        if self.source == Source::Input {
+            *input = input.get(framed_len(self.size)..).unwrap_or(&[]);
+        }
+    }
+
+    /// The unit that lies in the packet at hand.
+    fn whole<'d>(&self, input: &&'d [u8]) -> Body<'d> {
+        let from = sync_offset(self.size) + usize::from(self.hand.from);
+        let len = usize::from(self.hand.len);
+        match self.source {
+            Source::Input => Body::Input(input.get(from..from + len).unwrap_or(&[])),
+            Source::Carry => Body::Carry { from, len },
+        }
+    }
+
+    /// Goes on in the packet at hand, given up when `input` was changed for less than it.
+    fn resume(&mut self, input: &mut &[u8]) {
+        let carry;
+        let unit = match self.source {
+            Source::Input => *input,
+            Source::Carry => {
+                carry = self.carry;
+                &carry[..]
+            }
+        };
+        let raw =
+            unit.get(sync_offset(self.size)..).and_then(|bytes| bytes.first_chunk::<PACKET_LEN>());
+        let step = match (raw, self.step) {
+            (Some(raw), Step::Sections) => self.sections(raw),
+            (Some(raw), from) => self.packet(raw, from),
+            (None, _) => Step::Packet,
+        };
+        match step {
+            Step::Packet => self.packet_read(input),
+            step => self.step = step,
+        }
+    }
+
+    /// Reads packets until one has something to tell, false when the input is used up.
+    fn read(&mut self, input: &mut &[u8]) -> bool {
+        if !self.locked {
+            return self.hunt(input);
+        }
+        let size = self.size;
+        let len = framed_len(size);
+        if !self.hunt.is_empty() {
+            self.read_window(len);
+            return true;
+        }
+        if self.carry_len > 0 {
+            return self.read_carry(input, len);
+        }
+        // Told the size, the loop of the common one needs no arithmetic.
+        match size {
+            PacketSize::Ts188 => self.run(input, PacketSize::Ts188),
+            _ => self.run(input, size),
+        }
+    }
+
+    /// The packets that lie whole in `input`, what is left goes to the carry.
+    #[inline(always)]
+    fn run(&mut self, input: &mut &[u8], size: PacketSize) -> bool {
+        let len = framed_len(size);
+        self.source = Source::Input;
+        let mut data = *input;
+        while let Some((unit, rest)) = data.split_at_checked(len) {
+            let Some(step) = self.unit(unit, size) else {
+                *input = data;
+                self.lose_sync();
+                return true;
+            };
+            if step != Step::Packet {
+                *input = data;
+                self.step = step;
+                return true;
+            }
+            data = rest;
+            if self.hand.pcr_due || !self.raised.is_empty() {
+                *input = data;
+                return true;
+            }
+        }
+        if let Some(carry) = self.carry.get_mut(..data.len()) {
+            carry.copy_from_slice(data);
+            self.carry_len = data.len();
+        }
+        *input = &[];
+        false
+    }
+
+    /// Completes a packet cut by the end of the last input, false when this one is too short.
+    #[inline(never)]
+    fn read_carry(&mut self, input: &mut &[u8], len: usize) -> bool {
         let have = self.carry_len.min(len);
-        let (head, rest) = data.split_at(data.len().min(len - have));
+        let (head, rest) = input.split_at(input.len().min(len - have));
         if let Some(room) = self.carry.get_mut(have..have + head.len()) {
             room.copy_from_slice(head);
         }
-        *data = rest;
+        *input = rest;
         self.carry_len = have + head.len();
         if self.carry_len < len {
             return false;
         }
         self.carry_len = 0;
-        let unit = self.carry;
-        let unit = unit.get(..len).unwrap_or(&[]);
-        if self.unit(unit, sink) {
-            return true;
+        if !self.carried(len) {
+            self.lose_sync();
+            self.hunt.extend_from_slice(self.carry.get(..len).unwrap_or(&[]));
         }
-        self.lose_sync(sink);
-        self.hunt.extend_from_slice(unit);
-        false
-    }
-
-    /// Returns the leftover input, starting at the packet that lost alignment if one did.
-    fn framed<'d, F: FnMut(Event<'_>)>(&mut self, mut data: &'d [u8], sink: &mut F) -> &'d [u8] {
-        let len = framed_len(self.size);
-        while let Some((unit, rest)) = data.split_at_checked(len) {
-            if !self.unit(unit, sink) {
-                self.lose_sync(sink);
-                break;
-            }
-            data = rest;
-        }
-        data
-    }
-
-    /// False, consuming nothing, when it lacks the sync byte.
-    #[inline]
-    fn unit<F: FnMut(Event<'_>)>(&mut self, unit: &[u8], sink: &mut F) -> bool {
-        let raw = unit.get(sync_offset(self.size)..).and_then(|u| u.first_chunk::<PACKET_LEN>());
-        let Some(raw) = raw.filter(|raw| raw[0] == SYNC_BYTE) else { return false };
-        if self.size == PacketSize::M2ts192 {
-            self.arrival =
-                unit.first_chunk::<EXTRA_HEADER_LEN>().map_or(ATS_NONE, arrival_time_stamp);
-        }
-        let offset = self.pos;
-        self.pos += unit.len() as u64;
-        self.stats.framing_bytes += (unit.len() - PACKET_LEN) as u64;
-        self.packet(raw, offset, sink);
         true
     }
 
-    /// Delivers pending units, counts leftover bytes and resets as [`Demux::discontinuity`] does.
-    pub fn flush<F: FnMut(Event<'_>)>(&mut self, sink: &mut F) {
-        if self.map_dirty {
-            self.rebuild(self.pos, sink);
+    /// Reads the next packet of the window the lock was found in, by way of the carry.
+    #[inline(never)]
+    fn read_window(&mut self, len: usize) {
+        let rest = self.hunt.get(self.hunt_at..).unwrap_or(&[]);
+        let have = rest.len().min(len);
+        if let (Some(carry), Some(rest)) = (self.carry.get_mut(..have), rest.get(..have)) {
+            carry.copy_from_slice(rest);
         }
-        // The last tables read hold at the end, whatever is owed.
-        self.release_held(self.pos, true, sink);
+        if have < len {
+            self.carry_len = have;
+            self.hunt.clear();
+            self.hunt_at = 0;
+        } else if self.carried(len) {
+            self.hunt_at += len;
+        } else {
+            self.hunt.drain(..self.hunt_at);
+            self.lose_sync();
+        }
+    }
+
+    /// Reads the packet in the carry, false when it lacks the sync byte.
+    fn carried(&mut self, len: usize) -> bool {
+        self.source = Source::Carry;
+        let carry = self.carry;
+        let step = self.unit(carry.get(..len).unwrap_or(&[]), self.size);
+        self.step = step.unwrap_or(Step::Packet);
+        step.is_some()
+    }
+
+    /// Where the packet goes on, `None`, consuming nothing, when it lacks the sync byte.
+    #[inline]
+    fn unit(&mut self, unit: &[u8], size: PacketSize) -> Option<Step> {
+        let raw = unit.get(sync_offset(size)..).and_then(|bytes| bytes.first_chunk::<PACKET_LEN>());
+        let raw = raw.filter(|raw| raw[0] == SYNC_BYTE)?;
+        if size == PacketSize::M2ts192 {
+            self.hand.arrival =
+                unit.first_chunk::<EXTRA_HEADER_LEN>().map_or(ATS_NONE, arrival_time_stamp);
+        }
+        self.hand.offset = self.pos;
+        self.pos += unit.len() as u64;
+        self.stats.framing_bytes += (unit.len() - PACKET_LEN) as u64;
+        self.stats.packets += 1;
+        self.table_debt = self.table_debt.saturating_sub(TABLE_WORK_PER_PACKET);
+        Some(self.packet(raw, Step::Head))
+    }
+
+    /// Ends the packets, the units follow.
+    #[inline(never)]
+    fn count_leftover(&mut self) {
+        (self.hand.slot, self.step) = (0, Step::Flush);
         let leftover = if self.locked { self.carry_len } else { self.hunt.len() } as u64;
         let dropped = self.skipped + leftover;
         if dropped > 0 {
             let detail = dropped.min(u64::from(u32::MAX)) as u32;
-            note(&mut self.stats, sink, AnomalyKind::SyncSkipped, PID_NULL, self.pos, detail);
+            self.note_sync(AnomalyKind::SyncSkipped, self.pos, detail);
         }
         self.pos += leftover;
-        for s in &mut self.pes {
-            if s.state == PesState::Payload {
-                let mut extra = 0;
-                if s.bounded {
-                    note(
-                        &mut self.stats,
-                        sink,
-                        AnomalyKind::PesTruncated,
-                        s.pid,
-                        s.offset,
-                        s.remaining,
-                    );
-                    extra = UF_TRUNCATED;
-                }
-                emit_unit(s, &s.buf, extra, &mut self.stats, sink);
-            } else if s.state == PesState::Header {
-                note(&mut self.stats, sink, AnomalyKind::PesHeader, s.pid, s.offset, 0);
-            }
-        }
-        self.discontinuity();
     }
 
-    fn lose_sync<F: FnMut(Event<'_>)>(&mut self, sink: &mut F) {
-        note(&mut self.stats, sink, AnomalyKind::SyncLost, PID_NULL, self.pos, 0);
+    /// Ends the unit of the slot, false past the last slot.
+    #[inline(never)]
+    fn flush_slot(&mut self) -> bool {
+        let Some(held) = self.pes.get_mut(usize::from(self.hand.slot)) else { return false };
+        match pes_end(held, &mut self.stats, &mut self.raised) {
+            true => self.step = Step::Flushed,
+            false => self.hand.slot += 1,
+        }
+        true
+    }
+
+    fn note_sync(&mut self, kind: AnomalyKind, offset: u64, detail: u32) {
+        note(&mut self.stats, &mut self.raised, kind, PID_NULL, offset, detail);
+    }
+
+    #[inline(never)]
+    fn lose_sync(&mut self) {
+        self.note_sync(AnomalyKind::SyncLost, self.pos, 0);
         self.locked = false;
         self.skipped = 0;
         self.hunt_at = 0;
@@ -1094,291 +1387,269 @@ impl Demux {
     }
 
     /// A search that finds nothing still reports once per [`RESYNC_BUDGET`] bytes.
-    fn skip<F: FnMut(Event<'_>)>(&mut self, n: usize, sink: &mut F) {
+    fn skip(&mut self, n: usize) {
         self.pos += n as u64;
         self.skipped += n as u64;
         // `n` is at most one search window, which is smaller than the budget.
         if self.skipped >= u64::from(RESYNC_BUDGET) {
             self.skipped -= u64::from(RESYNC_BUDGET);
-            let offset = self.pos - self.skipped;
-            note(&mut self.stats, sink, AnomalyKind::SyncSkipped, PID_NULL, offset, RESYNC_BUDGET);
+            self.note_sync(AnomalyKind::SyncSkipped, self.pos - self.skipped, RESYNC_BUDGET);
         }
     }
 
-    /// Returns unconsumed input. After a loss only the lost size is tried for [`RESYNC_BUDGET`]
-    /// positions so damage cannot flip it, then every size, which picks up a real size change.
-    fn hunt<'d, F: FnMut(Event<'_>)>(&mut self, mut data: &'d [u8], sink: &mut F) -> &'d [u8] {
+    /// Judges one window, false when that takes more input. After a loss only the lost size is
+    /// tried for [`RESYNC_BUDGET`] positions so damage cannot flip it, then every size, which
+    /// picks up a real size change.
+    #[inline(never)]
+    fn hunt(&mut self, input: &mut &[u8]) -> bool {
         let confirm = usize::from(self.cfg.limits.sync_confirm);
-        loop {
-            let room = self.hunt.capacity().saturating_sub(self.hunt.len());
-            let (head, rest) = data.split_at(room.min(data.len()));
-            self.hunt.extend_from_slice(head);
-            data = rest;
-            let resync = self.resync_left > 0;
-            let (allowed, limit) = if resync {
-                (only(self.size), self.resync_left as usize)
-            } else {
-                (ANY_SIZE, usize::MAX)
-            };
-            let found = scan(&self.hunt, self.hunt_at, confirm, allowed, limit);
-            let judged = found.at.saturating_sub(self.hunt_at);
-            self.resync_left = self.resync_left.saturating_sub(judged as u32);
-            if let Some(size) = found.size {
-                if self.lock(size, found.at.saturating_sub(sync_offset(size)), sink) {
-                    return data;
-                }
-                continue;
-            }
-            // The last bytes passed over stay, they may be the header of a 192-byte packet.
-            let drop = found.at.saturating_sub(EXTRA_HEADER_LEN);
-            self.hunt.drain(..drop);
-            self.hunt_at = found.at - drop;
-            self.skip(drop, sink);
-            // Judge again when the candidate set widened, or when new input fits.
-            let widened = resync && self.resync_left == 0;
-            if !widened && (data.is_empty() || judged == 0) {
-                return data;
-            }
+        let room = self.hunt.capacity().saturating_sub(self.hunt.len());
+        let (head, rest) = input.split_at(room.min(input.len()));
+        self.hunt.extend_from_slice(head);
+        *input = rest;
+        let resync = self.resync_left > 0;
+        let (allowed, limit) = if resync {
+            (only(self.size), self.resync_left as usize)
+        } else {
+            (ANY_SIZE, usize::MAX)
+        };
+        let found = scan(&self.hunt, self.hunt_at, confirm, allowed, limit);
+        let judged = found.at.saturating_sub(self.hunt_at);
+        self.resync_left = self.resync_left.saturating_sub(judged as u32);
+        if let Some(size) = found.size {
+            self.lock(size, found.at.saturating_sub(sync_offset(size)));
+            return true;
         }
+        // The last bytes passed over stay, they may be the header of a 192-byte packet.
+        let drop = found.at.saturating_sub(EXTRA_HEADER_LEN);
+        self.hunt.drain(..drop);
+        self.hunt_at = found.at - drop;
+        self.skip(drop);
+        // Judge again when the candidate set widened, or when new input fits.
+        let widened = resync && self.resync_left == 0;
+        if !widened && judged == 0 {
+            *input = &[];
+        }
+        widened || !input.is_empty()
     }
 
-    /// False when a packet in the window lacks its sync byte, the search resumes there.
-    fn lock<F: FnMut(Event<'_>)>(&mut self, size: PacketSize, start: usize, sink: &mut F) -> bool {
-        self.skip(start, sink);
+    /// The packets are read from `start` of the window on.
+    fn lock(&mut self, size: PacketSize, start: usize) {
+        self.skip(start);
         if self.skipped > 0 {
             let detail = self.skipped.min(u64::from(u32::MAX)) as u32;
-            note(&mut self.stats, sink, AnomalyKind::SyncSkipped, PID_NULL, self.pos, detail);
+            self.note_sync(AnomalyKind::SyncSkipped, self.pos, detail);
             self.skipped = 0;
         }
         if self.sized && size != self.size {
             let detail = framed_len(size) as u32;
-            note(&mut self.stats, sink, AnomalyKind::PacketSizeChanged, PID_NULL, self.pos, detail);
+            self.note_sync(AnomalyKind::PacketSizeChanged, self.pos, detail);
         }
         self.size = size;
         self.sized = true;
         self.locked = true;
         self.resync_left = 0;
-        self.arrival = ATS_NONE;
-        let len = framed_len(size);
-        let window = std::mem::take(&mut self.hunt);
-        let mut used = start;
-        let mut kept = true;
-        while let Some(unit) = window.get(used..used + len) {
-            if !self.unit(unit, sink) {
-                kept = false;
-                break;
-            }
-            used += len;
-        }
-        self.hunt = window;
-        self.hunt_at = 0;
-        if kept {
-            let rest = self.hunt.get(used..).unwrap_or(&[]);
-            if let Some(carry) = self.carry.get_mut(..rest.len()) {
-                carry.copy_from_slice(rest);
-                self.carry_len = rest.len();
-            }
-            self.hunt.clear();
-        } else {
-            self.lose_sync(sink);
-            self.hunt.drain(..used.min(self.hunt.len()));
-        }
-        kept
+        self.hand.arrival = ATS_NONE;
+        self.hunt_at = start;
     }
 
-    #[inline]
-    fn packet<F: FnMut(Event<'_>)>(&mut self, raw: &[u8; PACKET_LEN], offset: u64, sink: &mut F) {
-        self.stats.packets += 1;
-        self.table_debt = self.table_debt.saturating_sub(TABLE_WORK_PER_PACKET);
-        if self.held_count > 0 && self.table_debt <= TABLE_WORK_ALLOWANCE {
-            self.release_held(offset, false, sink);
+    /// Reads the packet at hand from `Head` or `Payload` on, its header each time as that
+    /// costs less than to keep it.
+    fn packet(&mut self, raw: &[u8; PACKET_LEN], from: Step) -> Step {
+        if from == Step::Head && self.held_count > 0 && self.table_debt <= TABLE_WORK_ALLOWANCE {
+            self.release_held();
+            return Step::Head;
         }
         let pkt = match parse_packet(raw) {
             Ok(pkt) => pkt,
             Err(e) => {
-                let (kind, detail) = match e {
-                    PacketError::Sync => (AnomalyKind::SyncLost, 0),
-                    PacketError::TransportError => (AnomalyKind::TransportError, 0),
-                    PacketError::ReservedControl => (AnomalyKind::AdaptationField, 0),
-                    PacketError::AdaptationLength => {
-                        (AnomalyKind::AdaptationField, u32::from(raw[4]))
-                    }
-                };
-                note(&mut self.stats, sink, kind, pid_of(raw), offset, detail);
-                return;
+                self.refuse(raw, e);
+                return Step::Packet;
             }
         };
+        // Only a unit in progress is ever ended ahead of the payload.
+        let mut broke = false;
+        let mut kind = KIND_PES;
+        if from != Step::Payload {
+            match self.look(raw, &pkt) {
+                Ok(looked) => (kind, broke) = looked,
+                Err(step) => return step,
+            }
+        }
+        let slot = usize::from(self.hand.slot);
+        let lost = broke || pkt.scrambling != 0;
+        if kind == KIND_PES {
+            let Some(s) = self.pes.get_mut(slot) else { return Step::Packet };
+            if lost && pes_break(s) {
+                return Step::Ended;
+            }
+            if pkt.scrambling != 0 {
+                return Step::Packet;
+            }
+            let max = self.cfg.limits.max_pes_bytes as usize;
+            let (stats, raised) = (&mut self.stats, &mut self.raised);
+            return pes_packet(s, &mut self.hand, &pkt, payload(raw, &pkt), max, stats, raised);
+        }
+        if lost && let Some(s) = self.psi_slots.get_mut(slot) {
+            s.len = 0;
+        }
+        match pkt.scrambling {
+            0 => self.psi_packet(raw, &pkt),
+            _ => Step::Packet,
+        }
+    }
+
+    /// The kind of the PID, its slot in [`Hand`] and whether packets of it are missing, or where
+    /// to go when there is no payload to deliver. Inlined, a [`Packet`] passed on through memory
+    /// costs more than reading it.
+    #[inline(always)]
+    fn look(&mut self, raw: &[u8; PACKET_LEN], pkt: &Packet) -> Result<(u8, bool), Step> {
+        let offset = self.hand.offset;
         // H.222.0 2.4.3.3, null packets have no defined continuity or payload.
         if pkt.pid == PID_NULL {
             self.stats.null_packets += 1;
-            return;
+            return Err(Step::Packet);
         }
         let index = usize::from(pkt.pid);
-        let Some(&entry) = self.pids.get(index) else { return };
-        let mut e = entry;
-        let slot = usize::from(e.slot);
-        let max_pes = self.cfg.limits.max_pes_bytes as usize;
-
+        let Some(entry) = self.pids.get_mut(index) else { return Err(Step::Packet) };
         if pkt.flags & (PF_PCR | PF_PCR_INVALID) != 0 {
             if pkt.flags & PF_PCR_INVALID != 0 {
-                note(&mut self.stats, sink, AnomalyKind::PcrInvalid, pkt.pid, offset, 0);
-            } else if e.flags & EF_PCR != 0 {
-                sink(Event::Pcr {
-                    pid: pkt.pid,
-                    pcr: pkt.pcr,
-                    discontinuity: pkt.flags & PF_DISCONTINUITY != 0,
-                    offset,
-                    arrival: arrival_of(self.arrival),
-                });
+                let kind = AnomalyKind::PcrInvalid;
+                note(&mut self.stats, &mut self.raised, kind, pkt.pid, offset, 0);
+            } else if entry.flags & EF_PCR != 0 {
+                (self.hand.pcr, self.hand.pid) = (pkt.pcr, pkt.pid);
+                self.hand.jump = pkt.flags & PF_DISCONTINUITY != 0;
+                self.hand.pcr_due = true;
             }
         }
         // Both describe the next PES packet on the PID (2.4.3.5), even on a packet without payload.
-        if e.kind == KIND_PES
+        if entry.kind == KIND_PES
             && pkt.flags & (PF_DISCONTINUITY | PF_RANDOM_ACCESS) != 0
-            && let Some(s) = self.pes.get_mut(slot)
+            && let Some(held) = self.pes.get_mut(usize::from(entry.slot))
         {
             if pkt.flags & PF_RANDOM_ACCESS != 0 {
-                s.pending |= UF_RANDOM_ACCESS;
+                held.pending |= UF_RANDOM_ACCESS;
             }
             if pkt.flags & PF_DISCONTINUITY != 0 {
-                s.pending |= UF_DISCONTINUITY;
+                held.pending |= UF_DISCONTINUITY;
             }
         }
         // The counter does not advance without payload (2.4.3.3), nothing left to do.
         if pkt.flags & PF_PAYLOAD == 0 {
-            return;
+            return Err(Step::Packet);
         }
 
         let finger = fingerprint(raw, pkt.payload_start);
         let mut broke = false;
-        if e.cc != CC_UNSEEN {
-            let expected = (e.cc + 1) & 0x0F;
+        if entry.cc != CC_UNSEEN {
+            let expected = (entry.cc + 1) & 0x0F;
             if pkt.continuity == expected {
-                e.flags &= !EF_DUP;
-            } else if pkt.continuity == e.cc && e.flags & EF_DUP == 0 && finger == e.finger {
+                entry.flags &= !EF_DUP;
+            } else if pkt.continuity == entry.cc
+                && entry.flags & EF_DUP == 0
+                && finger == entry.finger
+            {
                 // Sent at most twice (2.4.3.3), the copy carries nothing new.
-                e.flags |= EF_DUP;
-                self.pids[index] = e;
-                note(&mut self.stats, sink, AnomalyKind::Duplicate, pkt.pid, offset, 0);
-                return;
+                entry.flags |= EF_DUP;
+                let kind = AnomalyKind::Duplicate;
+                note(&mut self.stats, &mut self.raised, kind, pkt.pid, offset, 0);
+                return Err(Step::Packet);
             } else {
-                e.flags &= !EF_DUP;
+                entry.flags &= !EF_DUP;
                 broke = true;
                 // A jump announced by discontinuity_indicator is legal, not a loss.
                 if pkt.flags & PF_DISCONTINUITY == 0 {
                     let detail = (u32::from(expected) << 8) | u32::from(pkt.continuity);
-                    note(
-                        &mut self.stats,
-                        sink,
-                        AnomalyKind::ContinuityLoss,
-                        pkt.pid,
-                        offset,
-                        detail,
-                    );
+                    let kind = AnomalyKind::ContinuityLoss;
+                    note(&mut self.stats, &mut self.raised, kind, pkt.pid, offset, detail);
                 }
             }
         }
-        e.cc = pkt.continuity;
-        e.finger = finger;
-
-        let scrambled = pkt.scrambling != 0;
-        if scrambled {
+        entry.cc = pkt.continuity;
+        entry.finger = finger;
+        if pkt.scrambling != 0 {
             self.stats.scrambled_packets += 1;
-            if e.flags & EF_SCRAMBLED == 0 {
-                e.flags |= EF_SCRAMBLED;
-                let detail = u32::from(pkt.scrambling);
-                note(&mut self.stats, sink, AnomalyKind::Scrambled, pkt.pid, offset, detail);
+            if entry.flags & EF_SCRAMBLED == 0 {
+                entry.flags |= EF_SCRAMBLED;
+                let (kind, detail) = (AnomalyKind::Scrambled, u32::from(pkt.scrambling));
+                note(&mut self.stats, &mut self.raised, kind, pkt.pid, offset, detail);
             }
         } else {
-            e.flags &= !EF_SCRAMBLED;
+            entry.flags &= !EF_SCRAMBLED;
         }
-        self.pids[index] = e;
-
-        match e.kind {
-            KIND_PES => {
-                let Some(s) = self.pes.get_mut(slot) else { return };
-                if broke || scrambled {
-                    pes_break(s, &mut self.stats, sink);
-                }
-                if !scrambled {
-                    let origin = Origin { offset, arrival: self.arrival };
-                    pes_packet(s, &pkt, payload(raw, &pkt), origin, max_pes, &mut self.stats, sink);
-                }
-            }
-            KIND_PSI => {
-                if (broke || scrambled)
-                    && let Some(s) = self.psi_slots.get_mut(slot)
-                {
-                    s.len = 0;
-                }
-                if !scrambled {
-                    self.psi_packet(slot, &pkt, payload(raw, &pkt), offset, sink);
-                }
-            }
-            _ => {}
+        if entry.kind == KIND_NONE {
+            return Err(Step::Packet);
         }
+        self.hand.slot = entry.slot;
+        Ok((entry.kind, broke))
     }
 
-    fn psi_packet<F: FnMut(Event<'_>)>(
-        &mut self,
-        slot: usize,
-        pkt: &Packet,
-        mut data: &[u8],
-        offset: u64,
-        sink: &mut F,
-    ) {
-        let max = usize::from(self.cfg.limits.max_section_bytes);
-        // The section bytes live outside `self` while tables are updated from them.
-        let mut buf = std::mem::take(&mut self.psi_buf);
-        'feed: {
-            let Some(area) = buf.get_mut(slot * max..(slot + 1) * max) else { break 'feed };
-            let Some(pid) = self.psi_slots.get(slot).map(|s| s.pid) else { break 'feed };
-            if pkt.flags & PF_UNIT_START == 0 {
-                if self.psi_slots[slot].len > 0 {
-                    self.section_bytes(slot, area, data, offset, sink);
-                }
-                break 'feed;
+    #[inline(never)]
+    fn refuse(&mut self, raw: &[u8; PACKET_LEN], why: PacketError) {
+        let (kind, detail) = match why {
+            PacketError::Sync => (AnomalyKind::SyncLost, 0),
+            PacketError::TransportError => (AnomalyKind::TransportError, 0),
+            PacketError::ReservedControl => (AnomalyKind::AdaptationField, 0),
+            PacketError::AdaptationLength => (AnomalyKind::AdaptationField, u32::from(raw[4])),
+        };
+        note(&mut self.stats, &mut self.raised, kind, pid_of(raw), self.hand.offset, detail);
+    }
+
+    #[inline(never)]
+    fn psi_packet(&mut self, raw: &[u8; PACKET_LEN], pkt: &Packet) -> Step {
+        let slot = usize::from(self.hand.slot);
+        let Some(&PsiSlot { pid, len, .. }) = self.psi_slots.get(slot) else {
+            return Step::Packet;
+        };
+        let data = payload(raw, pkt);
+        if pkt.flags & PF_UNIT_START == 0 {
+            if len > 0 {
+                self.section_bytes(slot, data);
             }
-            // 2.4.4.2, pointer_field counts the bytes before the first section start.
-            let Some((&pointer, rest)) = data.split_first() else {
-                note(&mut self.stats, sink, AnomalyKind::PsiPointer, pid, offset, 0);
-                break 'feed;
-            };
-            let pointer = usize::from(pointer);
-            if pointer > rest.len() {
-                note(&mut self.stats, sink, AnomalyKind::PsiPointer, pid, offset, pointer as u32);
-                self.psi_slots[slot].len = 0;
-                break 'feed;
+            self.hand.from = PACKET_LEN as u8;
+            return self.sections(raw);
+        }
+        // 2.4.4.2, pointer_field counts the bytes before the first section start.
+        let (kind, offset) = (AnomalyKind::PsiPointer, self.hand.offset);
+        let Some((&pointer, rest)) = data.split_first() else {
+            note(&mut self.stats, &mut self.raised, kind, pid, offset, 0);
+            return Step::Packet;
+        };
+        let tail = rest.get(..usize::from(pointer));
+        if let Some(tail) = tail.filter(|_| len > 0) {
+            self.section_bytes(slot, tail);
+        }
+        self.psi_slots[slot].len = 0;
+        if tail.is_none() {
+            note(&mut self.stats, &mut self.raised, kind, pid, offset, u32::from(pointer));
+            return Step::Packet;
+        }
+        self.hand.from = pkt.payload_start + 1 + pointer;
+        self.sections(raw)
+    }
+
+    /// Sections follow back to back until stuffing (2.4.4) or the packet end, read until one
+    /// raises something or changes a table.
+    fn sections(&mut self, raw: &[u8; PACKET_LEN]) -> Step {
+        loop {
+            if self.table != Table::Idle || !self.raised.is_empty() {
+                return Step::Sections;
             }
-            let (tail, starts) = rest.split_at(pointer);
-            if self.psi_slots[slot].len > 0 {
-                self.section_bytes(slot, area, tail, offset, sink);
+            let data = raw.get(usize::from(self.hand.from)..).unwrap_or(&[]);
+            if data.first().is_none_or(|&table_id| table_id == 0xFF) {
+                return Step::Packet;
             }
-            self.psi_slots[slot].len = 0;
-            data = starts;
-            // Sections follow back to back until stuffing (2.4.4) or the packet end.
-            while let Some(&table_id) = data.first() {
-                if table_id == 0xFF {
-                    break;
-                }
-                match self.section_bytes(slot, area, data, offset, sink) {
-                    Some(used) if used > 0 => data = &data[used.min(data.len())..],
-                    _ => break,
-                }
+            match self.section_bytes(usize::from(self.hand.slot), data) {
+                Some(used) if used > 0 => self.hand.from += used as u8,
+                _ => return Step::Packet,
             }
         }
-        self.psi_buf = buf;
     }
 
     /// Returns the bytes consumed, `None` to skip the rest of the packet.
-    fn section_bytes<F: FnMut(Event<'_>)>(
-        &mut self,
-        slot: usize,
-        area: &mut [u8],
-        data: &[u8],
-        offset: u64,
-        sink: &mut F,
-    ) -> Option<usize> {
+    fn section_bytes(&mut self, slot: usize, data: &[u8]) -> Option<usize> {
+        let max = usize::from(self.cfg.limits.max_section_bytes);
+        let area = self.psi_buf.get_mut(slot * max..(slot + 1) * max)?;
         let s = self.psi_slots.get_mut(slot)?;
         let mut len = usize::from(s.len);
         let mut need = usize::from(s.need);
@@ -1395,8 +1666,8 @@ impl Demux {
             need = section_total_len(area[1], area[2]);
             if need > area.len() {
                 s.len = 0;
-                let pid = s.pid;
-                note(&mut self.stats, sink, AnomalyKind::SectionTooLong, pid, offset, need as u32);
+                let (kind, detail) = (AnomalyKind::SectionTooLong, need as u32);
+                note(&mut self.stats, &mut self.raised, kind, s.pid, self.hand.offset, detail);
                 return None;
             }
             s.need = need as u16;
@@ -1411,18 +1682,14 @@ impl Demux {
         }
         s.len = 0;
         let pid = s.pid;
-        self.section(slot, pid, area.get(..need)?, offset, sink);
+        // The section bytes live outside `self` while tables are updated from them.
+        let buf = std::mem::take(&mut self.psi_buf);
+        self.section(slot, pid, buf.get(slot * max..slot * max + need).unwrap_or(&[]));
+        self.psi_buf = buf;
         Some(used)
     }
 
-    fn section<F: FnMut(Event<'_>)>(
-        &mut self,
-        slot: usize,
-        pid: u16,
-        sec: &[u8],
-        offset: u64,
-        sink: &mut F,
-    ) {
+    fn section(&mut self, slot: usize, pid: u16, sec: &[u8]) {
         // Only table_id 0 on PID 0, a map PID may also carry private sections (2.4.4, 2.4.4.10).
         let expect = if slot == 0 { TABLE_ID_PAT } else { TABLE_ID_PMT };
         if sec.first() != Some(&expect) {
@@ -1431,19 +1698,12 @@ impl Demux {
         }
         let h = match check_section(sec) {
             Ok(h) => h,
-            Err(PsiError::Crc) => {
-                note(
-                    &mut self.stats,
-                    sink,
-                    AnomalyKind::SectionCrc,
-                    pid,
-                    offset,
-                    u32::from(expect),
-                );
-                return;
-            }
-            Err(_) => {
-                note(&mut self.stats, sink, AnomalyKind::PsiMalformed, pid, offset, 0);
+            Err(e) => {
+                let (kind, detail) = match e {
+                    PsiError::Crc => (AnomalyKind::SectionCrc, u32::from(expect)),
+                    _ => (AnomalyKind::PsiMalformed, 0),
+                };
+                note(&mut self.stats, &mut self.raised, kind, pid, self.hand.offset, detail);
                 return;
             }
         };
@@ -1456,24 +1716,38 @@ impl Demux {
             self.hold(slot, pid, sec);
             return;
         }
-        self.apply_table(slot, pid, sec, &h, offset, sink);
+        self.apply_table(slot, pid, sec, &h);
     }
 
-    fn apply_table<F: FnMut(Event<'_>)>(
-        &mut self,
-        slot: usize,
-        pid: u16,
-        sec: &[u8],
-        h: &SectionHeader,
-        offset: u64,
-        sink: &mut F,
-    ) {
+    /// Updates the programs and streams and charges the table, [`Table`] says what follows.
+    fn apply_table(&mut self, slot: usize, pid: u16, sec: &[u8], h: &SectionHeader) {
+        let offset = self.hand.offset;
         let applied = match slot {
-            0 => self.pat(sec, h, offset, sink),
-            _ => self.pmt(sec, h, pid, offset, sink),
+            0 => self.pat(sec, h, offset),
+            _ => self.pmt(sec, h, pid, offset),
         };
         if let Some(entries) = applied {
             self.table_debt += self.table_cost(entries);
+        }
+    }
+
+    /// The rest of the table applied last, one event at a time.
+    #[inline(never)]
+    fn table_step<'d>(&mut self) -> Option<Ready<'d>> {
+        match std::mem::replace(&mut self.table, Table::Idle) {
+            Table::Idle => None,
+            Table::Pat => Some(Ready::Pat),
+            Table::Pmt { program } => Some(Ready::Pmt { program }),
+            Table::Follow { program, slot } => {
+                if let Some(slot) = self.next_gone(program, slot) {
+                    self.table = Table::Follow { program, slot: slot + 1 };
+                    return Some(Ready::Unit { slot, body: Body::Buffer });
+                }
+                self.follow(program);
+                self.rebuild(self.hand.offset);
+                self.table = Table::Pmt { program };
+                None
+            }
         }
     }
 
@@ -1520,42 +1794,39 @@ impl Demux {
         *held = (pid, sec.len() as u16);
     }
 
-    /// Applies held tables, the PAT first, while the debt allows or every one with `all`.
-    fn release_held<F: FnMut(Event<'_>)>(&mut self, offset: u64, all: bool, sink: &mut F) {
+    /// Applies the first held table, the PAT ahead of the maps.
+    #[inline(never)]
+    fn release_held(&mut self) {
+        let Some(slot) = self.held.iter().position(|held| held.1 > 0) else {
+            self.held_count = 0;
+            return;
+        };
         let max = usize::from(self.cfg.limits.max_section_bytes);
+        let (pid, len) = std::mem::take(&mut self.held[slot]);
+        self.held_count -= 1;
+        // A map PID the PAT has since dropped has no table to apply.
+        let routed = self.psi_slots.get(slot).is_some_and(|psi| psi.used && psi.pid == pid);
         let buf = std::mem::take(&mut self.held_buf);
-        for slot in 0..self.held.len() {
-            if self.held_count == 0 || (!all && self.table_debt > TABLE_WORK_ALLOWANCE) {
-                break;
-            }
-            let (pid, len) = self.held[slot];
-            if len == 0 {
-                continue;
-            }
-            self.held[slot] = (0, 0);
-            self.held_count -= 1;
-            // A map PID the PAT has since dropped has no table to apply.
-            let routed = self.psi_slots.get(slot).is_some_and(|psi| psi.used && psi.pid == pid);
-            let sec = buf.get(slot * max..slot * max + usize::from(len)).unwrap_or(&[]);
-            if let (true, Ok(h)) = (slot == 0 || routed, check_section(sec)) {
-                self.apply_table(slot, pid, sec, &h, offset, sink);
-            }
+        let sec = buf.get(slot * max..slot * max + usize::from(len)).unwrap_or(&[]);
+        if let (true, Ok(h)) = (slot == 0 || routed, check_section(sec)) {
+            self.apply_table(slot, pid, sec, &h);
         }
         self.held_buf = buf;
     }
 
     /// H.222.0 2.4.4.3.
     /// The rows of a table applied, `None` when nothing changed.
-    fn pat<F: FnMut(Event<'_>)>(
-        &mut self,
-        sec: &[u8],
-        h: &SectionHeader,
-        offset: u64,
-        sink: &mut F,
-    ) -> Option<usize> {
+    fn pat(&mut self, sec: &[u8], h: &SectionHeader, offset: u64) -> Option<usize> {
         if h.section_number != 0 {
             let detail = u32::from(h.section_number);
-            note(&mut self.stats, sink, AnomalyKind::PatSectionIgnored, PID_PAT, offset, detail);
+            note(
+                &mut self.stats,
+                &mut self.raised,
+                AnomalyKind::PatSectionIgnored,
+                PID_PAT,
+                offset,
+                detail,
+            );
             return None;
         }
         // The CRC is compared too, some sources change the table without a new version.
@@ -1563,7 +1834,7 @@ impl Demux {
             return None;
         }
         let Ok(rows) = pat_rows(sec) else {
-            note(&mut self.stats, sink, AnomalyKind::PsiMalformed, PID_PAT, offset, 0);
+            note(&mut self.stats, &mut self.raised, AnomalyKind::PsiMalformed, PID_PAT, offset, 0);
             return None;
         };
         self.pat_seen = true;
@@ -1597,7 +1868,7 @@ impl Demux {
             {
                 note(
                     &mut self.stats,
-                    sink,
+                    &mut self.raised,
                     AnomalyKind::PsiMalformed,
                     e.pid,
                     offset,
@@ -1650,26 +1921,22 @@ impl Demux {
         std::mem::swap(&mut self.programs, &mut self.programs_next);
         self.network_pid = network_pid;
         if ignored > 0 {
-            note(&mut self.stats, sink, AnomalyKind::ProgramLimit, PID_PAT, offset, ignored);
+            note(
+                &mut self.stats,
+                &mut self.raised,
+                AnomalyKind::ProgramLimit,
+                PID_PAT,
+                offset,
+                ignored,
+            );
         }
-        self.rebuild(offset, sink);
-        sink(Event::Pat {
-            transport_stream_id: h.id,
-            version: h.version,
-            programs: &self.programs,
-        });
+        self.rebuild(offset);
+        self.table = Table::Pat;
         Some(rows.len())
     }
 
     /// H.222.0 2.4.4.8. The streams of a table applied, `None` when nothing changed.
-    fn pmt<F: FnMut(Event<'_>)>(
-        &mut self,
-        sec: &[u8],
-        h: &SectionHeader,
-        pid: u16,
-        offset: u64,
-        sink: &mut F,
-    ) -> Option<usize> {
+    fn pmt(&mut self, sec: &[u8], h: &SectionHeader, pid: u16, offset: u64) -> Option<usize> {
         let Some(index) = self.programs.iter().position(|p| p.number == h.id && p.pmt_pid == pid)
         else {
             self.stats.other_sections += 1;
@@ -1689,7 +1956,7 @@ impl Demux {
             _ => {
                 note(
                     &mut self.stats,
-                    sink,
+                    &mut self.raised,
                     AnomalyKind::PsiMalformed,
                     pid,
                     offset,
@@ -1716,7 +1983,7 @@ impl Demux {
             if !pid_is_assignable(es.pid) {
                 note(
                     &mut self.stats,
-                    sink,
+                    &mut self.raised,
                     AnomalyKind::PsiMalformed,
                     es.pid,
                     offset,
@@ -1732,7 +1999,14 @@ impl Demux {
             truncated |= info.flags & SF_DESCRIPTORS_TRUNCATED != 0;
             if info.encryption != Encryption::None {
                 let detail = u32::from(es.stream_type);
-                note(&mut self.stats, sink, AnomalyKind::EncryptedStream, es.pid, offset, detail);
+                note(
+                    &mut self.stats,
+                    &mut self.raised,
+                    AnomalyKind::EncryptedStream,
+                    es.pid,
+                    offset,
+                    detail,
+                );
             }
             area[count] = info;
             count += 1;
@@ -1743,41 +2017,45 @@ impl Demux {
         p.mapped = true;
         p.stream_count = count as u16;
         if ignored > 0 {
-            note(&mut self.stats, sink, AnomalyKind::StreamLimit, pid, offset, ignored);
+            note(&mut self.stats, &mut self.raised, AnomalyKind::StreamLimit, pid, offset, ignored);
         }
         if truncated {
             note(
                 &mut self.stats,
-                sink,
+                &mut self.raised,
                 AnomalyKind::DescriptorTruncated,
                 pid,
                 offset,
                 u32::from(h.id),
             );
         }
-        self.follow(start, count, sink);
-        self.rebuild(offset, sink);
-        if let (Some(program), Some(streams)) =
-            (self.programs.get(index), self.streams.get(start..start + count))
-        {
-            sink(Event::Pmt { program, streams });
-        }
+        self.table = Table::Follow { program: index as u16, slot: 0 };
         Some(parsed)
     }
 
-    /// A selected stream the new map at `start` moved to another PID is selected there, the one
-    /// of its stream type at its place among that type's streams, unless that PID was told. The
-    /// unbounded unit in progress on a PID the map left out ends there.
-    fn follow<F: FnMut(Event<'_>)>(&mut self, start: usize, count: usize, sink: &mut F) {
-        let Some(now) = self.streams.get(start..start + count) else { return };
-        for s in &mut self.pes {
-            let gone = self.was.iter().any(|w| w.0 == s.pid) && !now.iter().any(|n| n.pid == s.pid);
-            if gone && s.state == PesState::Payload && !s.bounded {
-                emit_unit(s, &s.buf, 0, &mut self.stats, sink);
-                s.state = PesState::Free;
-                s.buf.clear();
-            }
-        }
+    /// The next slot from `from` on whose unbounded unit in progress ends as the new map left its
+    /// PID out.
+    fn next_gone(&mut self, program: u16, from: u16) -> Option<u16> {
+        let now = self.streams(self.programs.get(usize::from(program))?);
+        let slot = self.pes.iter().enumerate().skip(usize::from(from)).position(|(_, s)| {
+            self.was.iter().any(|w| w.0 == s.pid)
+                && !now.iter().any(|n| n.pid == s.pid)
+                && s.state == PesState::Payload
+                && !s.bounded
+        })? + usize::from(from);
+        self.pes.get_mut(slot)?.state = PesState::Free;
+        Some(slot as u16)
+    }
+
+    /// A selected stream the new map of the program moved to another PID is selected there, the
+    /// one of its stream type at its place among that type's streams, unless that PID was told.
+    fn follow(&mut self, program: u16) {
+        let per = usize::from(self.cfg.limits.max_streams_per_program);
+        let Some(p) = self.programs.get(usize::from(program)) else { return };
+        let start = usize::from(p.block) * per;
+        let Some(now) = self.streams.get(start..start + usize::from(p.stream_count)) else {
+            return;
+        };
         for (n, &(pid, kind)) in self.was.iter().enumerate() {
             let on = self.pids.get(usize::from(pid)).is_some_and(|e| e.flags & EF_ON != 0);
             if !on || now.iter().any(|s| s.pid == pid) {
@@ -1794,7 +2072,7 @@ impl Demux {
     }
 
     /// Slots of PIDs still in use keep their state, the rest are released.
-    fn rebuild<F: FnMut(Event<'_>)>(&mut self, offset: u64, sink: &mut F) {
+    fn rebuild(&mut self, offset: u64) {
         self.map_dirty = false;
         let select_all = self.cfg.select_all;
         let per = usize::from(self.cfg.limits.max_streams_per_program);
@@ -1875,7 +2153,7 @@ impl Demux {
                 if e.kind == KIND_PSI {
                     note(
                         &mut self.stats,
-                        sink,
+                        &mut self.raised,
                         AnomalyKind::PidConflict,
                         info.pid,
                         offset,
@@ -1897,14 +2175,28 @@ impl Demux {
                     .position(|s| s.state != PesState::Free && s.pid == info.pid)
                     .or_else(|| self.pes.iter().position(|s| s.state == PesState::Free));
                 let Some(i) = found else {
-                    note(&mut self.stats, sink, AnomalyKind::PesPidLimit, info.pid, offset, 0);
+                    note(
+                        &mut self.stats,
+                        &mut self.raised,
+                        AnomalyKind::PesPidLimit,
+                        info.pid,
+                        offset,
+                        0,
+                    );
                     continue;
                 };
                 let s = &mut self.pes[i];
                 if s.state == PesState::Free {
                     s.buf.clear();
                     if s.buf.try_reserve_exact(reserve).is_err() {
-                        note(&mut self.stats, sink, AnomalyKind::PesAlloc, info.pid, offset, 0);
+                        note(
+                            &mut self.stats,
+                            &mut self.raised,
+                            AnomalyKind::PesAlloc,
+                            info.pid,
+                            offset,
+                            0,
+                        );
                         continue;
                     }
                     s.state = PesState::Idle;

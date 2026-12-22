@@ -8,7 +8,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use common::{FIXTURES, Rng, SIZES, reframe};
+use common::{FIXTURES, Rng, SIZES, reframe, skip_end};
 use profluens_containers::mpegts::{Config, Demux, Event, Limits};
 
 // Per thread so parallel tests don't interfere, const init so reading it never allocates.
@@ -59,15 +59,16 @@ struct Seen {
 }
 
 fn pass(demux: &mut Demux, data: &[u8], chunk: usize, seen: &mut Seen) {
-    let mut sink = |event: Event<'_>| match event {
-        Event::Pes(u) => {
-            seen.units += 1;
-            seen.bytes += u.payload.len() as u64;
+    for mut piece in data.chunks(chunk) {
+        while let Some(event) = demux.poll(&mut piece) {
+            match event {
+                Event::Pes(u) => {
+                    seen.units += 1;
+                    seen.bytes += u.payload.len() as u64;
+                }
+                _ => seen.other += 1,
+            }
         }
-        _ => seen.other += 1,
-    };
-    for piece in data.chunks(chunk) {
-        demux.push(piece, &mut sink);
     }
 }
 
@@ -95,7 +96,7 @@ fn steady_state_makes_no_allocation() {
             for round in 0..20 {
                 pass(&mut demux, &data, 1 + round * 331, &mut seen);
             }
-            demux.flush(&mut |_| {});
+            skip_end(&mut demux);
             assert_eq!(calls() - before, 0, "{} as {size:?} steady state", f.name);
             assert!(seen.units > 100 && seen.bytes > 0 && seen.other > 0);
         }
@@ -127,7 +128,7 @@ fn searching_for_the_packet_size_makes_no_allocation() {
         match round % 5 {
             0 => pass(&mut demux, &junk[..rng.below(junk.len())], 613, &mut seen),
             1 => demux.discontinuity(),
-            2 => demux.flush(&mut |_| {}),
+            2 => skip_end(&mut demux),
             _ => {}
         }
     }
@@ -153,7 +154,7 @@ fn damage_and_control_calls_make_no_allocation() {
         let cut = rng.below(f.data.len());
         pass(&mut demux, &f.data[..cut], 777, &mut seen);
         match round % 4 {
-            0 => demux.flush(&mut |_| {}),
+            0 => skip_end(&mut demux),
             1 => demux.discontinuity(),
             2 => {
                 demux.select(0x101, round % 8 == 2);
@@ -168,7 +169,7 @@ fn damage_and_control_calls_make_no_allocation() {
     let before = calls();
     demux.reset();
     pass(&mut demux, f.data, 4096, &mut seen);
-    demux.flush(&mut |_| {});
+    skip_end(&mut demux);
     assert_eq!(calls() - before, 0);
 }
 

@@ -97,9 +97,10 @@ impl Scan {
     }
 
     /// The next bytes of the file.
-    pub(crate) fn push(&mut self, b: &[u8]) {
-        let st = &mut self.st;
-        self.demux.push(b, &mut |e| st.event(e));
+    pub(crate) fn push(&mut self, mut b: &[u8]) {
+        while let Some(e) = self.demux.poll(&mut b) {
+            self.st.event(e);
+        }
     }
 
     /// Whether the map or a stream's head is still to come.
@@ -120,9 +121,9 @@ impl Scan {
     /// The streams of the program described, and how long the file lasts, 0 when it does not
     /// tell. With `hdr10plus` each video stream's first payloads are looked in for HDR10+.
     pub(crate) fn finish(&mut self, d: &mut Desc, hdr10plus: bool) -> Result<u64, OpenError> {
-        let st = &mut self.st;
-        self.demux.flush(&mut |e| st.event(e));
-        st.describe(d, hdr10plus)
+        self.demux.finish();
+        self.push(&[]);
+        self.st.describe(d, hdr10plus)
     }
 }
 

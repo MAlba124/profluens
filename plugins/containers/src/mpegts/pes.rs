@@ -54,6 +54,7 @@ fn timestamp(b: &[u8], prefix: u8) -> Option<u64> {
 }
 
 /// `Ok(None)` needs more bytes, which never happens once [`PES_HEADER_MAX`] are present.
+#[inline(always)]
 pub fn parse_pes_header(data: &[u8]) -> Result<Option<PesHeader>, PesError> {
     let Some(start) = data.get(..6) else {
         let prefix = [0u8, 0, 1];

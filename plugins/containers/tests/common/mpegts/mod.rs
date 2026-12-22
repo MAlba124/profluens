@@ -53,6 +53,27 @@ pub fn own(event: Event<'_>) -> Owned {
     }
 }
 
+pub fn feed(demux: &mut Demux, mut data: &[u8], events: &mut Vec<Owned>) {
+    while let Some(event) = demux.poll(&mut data) {
+        events.push(own(event));
+    }
+}
+
+/// What the end of the input still yields.
+pub fn end(demux: &mut Demux, events: &mut Vec<Owned>) {
+    demux.finish();
+    feed(demux, &[], events);
+}
+
+pub fn skip(demux: &mut Demux, mut data: &[u8]) {
+    while demux.poll(&mut data).is_some() {}
+}
+
+pub fn skip_end(demux: &mut Demux) {
+    demux.finish();
+    skip(demux, &[]);
+}
+
 pub fn run_with(
     demux: &mut Demux,
     data: &[u8],
@@ -62,10 +83,10 @@ pub fn run_with(
     let mut rest = data;
     while !rest.is_empty() {
         let n = next_size().clamp(1, rest.len());
-        demux.push(&rest[..n], &mut |e| events.push(own(e)));
+        feed(demux, &rest[..n], events);
         rest = &rest[n..];
     }
-    demux.flush(&mut |e| events.push(own(e)));
+    end(demux, events);
 }
 
 pub fn run(cfg: Config, data: &[u8]) -> (Vec<Owned>, Stats) {
@@ -556,10 +577,16 @@ pub fn digest_with(demux: &mut Demux, data: &[u8], mut next_size: impl FnMut() -
     let mut rest = data;
     while !rest.is_empty() {
         let n = next_size().clamp(1, rest.len());
-        demux.push(&rest[..n], &mut |e| d.take(e));
+        let mut piece = &rest[..n];
+        while let Some(event) = demux.poll(&mut piece) {
+            d.take(event);
+        }
         rest = &rest[n..];
     }
-    demux.flush(&mut |e| d.take(e));
+    demux.finish();
+    while let Some(event) = demux.poll(&mut rest) {
+        d.take(event);
+    }
     d
 }
 

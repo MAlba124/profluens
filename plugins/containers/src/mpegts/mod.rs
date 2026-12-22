@@ -1,5 +1,5 @@
 //! Sans-IO MPEG-TS demuxer (ISO/IEC 13818-1, EN 300 468, A/52), no dependencies, IO or clock.
-//! Events go to a callback so a unit borrows its PID's buffer instead of being copied twice.
+//! Events are polled one at a time and a unit borrows the input or its PID's buffer until the next.
 //! The earliest sync byte with `sync_confirm` repeats locks, ties going 188, then 192, then 204.
 //! Not covered are RS correction, PAT sections past 0, tables past PAT and PMT, decryption and
 //! ES parsing.

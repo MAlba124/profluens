@@ -7,8 +7,8 @@
 mod common;
 
 use common::{
-    AF_DISCONTINUITY, AF_RANDOM_ACCESS, Fill, Owned, Ts, anomalies, anomaly_kinds, own,
-    pat_section, pattern, pes_bytes, pmt_section, pmts, run, start, units, units_of,
+    AF_DISCONTINUITY, AF_RANDOM_ACCESS, Fill, Owned, Ts, anomalies, anomaly_kinds, end, feed,
+    pat_section, pattern, pes_bytes, pmt_section, pmts, run, skip, start, units, units_of,
 };
 use profluens_containers::mpegts::{
     AnomalyKind as K, Codec, Config, ConfigError, Demux, Encryption, Limits, TABLE_WORK_ALLOWANCE,
@@ -97,12 +97,12 @@ fn unbounded_unit_ends_at_the_next_start_or_at_flush() {
 
     let mut demux = Demux::new(Config::default()).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
     let got = units(&events);
     assert_eq!(got.len(), 1);
     assert_eq!((got[0].pts, got[0].dts), (Some(6000), Some(3000)));
     assert_eq!(got[0].payload, first);
-    demux.flush(&mut |e| events.push(own(e)));
+    end(&mut demux, &mut events);
     let got = units(&events);
     assert_eq!(got.len(), 2);
     assert_eq!((got[1].pts, got[1].dts, got[1].flags), (Some(9000), None, 0));
@@ -492,7 +492,7 @@ fn pat_change_keeps_surviving_programs_and_releases_the_rest() {
 
     let mut demux = Demux::new(Config::default()).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
     assert_eq!(demux.network_pid(), None);
     assert_eq!(demux.transport_stream_id(), Some(9));
     assert_eq!(demux.pes_pids(), 1);
@@ -528,7 +528,7 @@ fn network_pid_is_remembered() {
     ts.section(0, &pat_section(9, 0, &[(0, 0x10), (1, 0x1000)]));
     ts.tail();
     let mut demux = Demux::new(Config::default()).unwrap();
-    demux.push(&ts.out, &mut |_| {});
+    skip(&mut demux, &ts.out);
     assert_eq!(demux.network_pid(), Some(0x10));
     assert_eq!(demux.programs().len(), 1);
 }
@@ -549,8 +549,8 @@ fn pes_larger_than_the_limit_is_dropped() {
 
     let mut demux = Demux::new(cfg).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
-    demux.flush(&mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
+    end(&mut demux, &mut events);
     let list = anomalies(&events);
     assert_eq!(
         list.iter().map(|a| (a.kind, a.pid, a.detail)).collect::<Vec<_>>(),
@@ -578,7 +578,7 @@ fn a_pat_swapping_every_program_at_the_limit_maps_the_new_ones() {
     ts.tail();
     let mut demux = Demux::new(limits(|l| l.max_programs = 1)).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
     assert_eq!(pmts(&events).len(), 2);
     assert_eq!(units_of(&events, AUDIO).iter().map(|u| u.pts).collect::<Vec<_>>(), [Some(4)]);
 }
@@ -592,7 +592,7 @@ fn program_limit() {
     ts.tail();
     let mut demux = Demux::new(limits(|l| l.max_programs = 2)).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
     let list = anomalies(&events);
     assert_eq!(list.iter().map(|a| (a.kind, a.detail)).collect::<Vec<_>>(), [(K::ProgramLimit, 2)]);
     assert_eq!(demux.programs().iter().map(|p| p.number).collect::<Vec<_>>(), [1, 2]);
@@ -621,7 +621,7 @@ fn pes_pid_limit() {
     ts.tail();
     let mut demux = Demux::new(limits(|l| l.max_pes_pids = 1)).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
     let list = anomalies(&events);
     assert_eq!(list.iter().map(|a| (a.kind, a.pid)).collect::<Vec<_>>(), [(K::PesPidLimit, AUDIO)]);
     assert_eq!(units(&events).len(), 1);
@@ -1006,14 +1006,14 @@ fn selection() {
     let mut demux = Demux::new(nothing).unwrap();
     demux.select(AUDIO, true);
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
     assert_eq!(units(&events).iter().map(|u| u.pid).collect::<Vec<_>>(), [AUDIO]);
     assert_eq!(demux.pes_pids(), 1);
 
     let mut demux = Demux::new(Config::default()).unwrap();
     demux.select(AUDIO, false);
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
     assert_eq!(units(&events).iter().map(|u| u.pid).collect::<Vec<_>>(), [VIDEO]);
 
     demux.select(AUDIO, true);
@@ -1022,7 +1022,7 @@ fn selection() {
         more.null();
     }
     demux.discontinuity();
-    demux.push(&more.out, &mut |_| {});
+    skip(&mut demux, &more.out);
     assert_eq!(demux.pes_pids(), 2);
 }
 
@@ -1035,7 +1035,7 @@ fn discontinuity_and_reset() {
 
     let mut demux = Demux::new(Config::default()).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out[..half], &mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out[..half], &mut events);
     assert!(demux.is_locked());
     demux.discontinuity();
     assert!(!demux.is_locked());
@@ -1047,8 +1047,8 @@ fn discontinuity_and_reset() {
     let at = second.pes(VIDEO, 0, &pes_bytes(0xE0, Some(2), None, &pattern(2, 300), true));
     second.pes(VIDEO, 0, &pes_bytes(0xE0, Some(3), None, &pattern(3, 300), true));
     second.tail();
-    demux.push(&second.out, &mut |e| events.push(own(e)));
-    demux.flush(&mut |e| events.push(own(e)));
+    feed(&mut demux, &second.out, &mut events);
+    end(&mut demux, &mut events);
     assert_eq!(anomalies(&events), []);
     let got = units_of(&events, VIDEO);
     assert_eq!(
@@ -1063,8 +1063,8 @@ fn discontinuity_and_reset() {
     assert_eq!(demux.stats().packets, 0);
     assert_eq!(demux.pes_pids(), 0);
     let mut again = Vec::new();
-    demux.push(&ts.out, &mut |e| again.push(own(e)));
-    demux.flush(&mut |e| again.push(own(e)));
+    feed(&mut demux, &ts.out, &mut again);
+    end(&mut demux, &mut again);
     let (fresh, _) = run(Config::default(), &ts.out);
     assert_eq!(again, fresh);
 }
@@ -1258,8 +1258,8 @@ fn an_encrypted_stream_is_listed_and_not_reassembled() {
     let mut demux = Demux::new(Config::default()).unwrap();
     demux.select(AUDIO, true);
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |e| events.push(own(e)));
-    demux.flush(&mut |e| events.push(own(e)));
+    feed(&mut demux, &ts.out, &mut events);
+    end(&mut demux, &mut events);
     assert_eq!(anomaly_kinds(&events), [K::EncryptedStream]);
     let audio = units_of(&events, AUDIO);
     assert_eq!(audio.len(), 1);
@@ -1323,7 +1323,7 @@ fn pats_taking_turns_every_packet_are_held_to_the_work_bound() {
     ts.tail();
     let mut demux = Demux::new(Config::default()).unwrap();
     let mut events = Vec::new();
-    demux.push(&ts.out, &mut |event| events.push(own(event)));
+    feed(&mut demux, &ts.out, &mut events);
     let applied = pat_events(&events);
     assert!(applied <= tables_allowed(ts.out.len()), "{applied} PATs applied");
     assert_eq!(demux.programs().iter().map(|program| program.number).collect::<Vec<_>>(), [2]);

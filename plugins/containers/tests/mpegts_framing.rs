@@ -7,8 +7,8 @@
 mod common;
 
 use common::{
-    FIXTURES, Fill, Owned, Rng, SIZES, Ts, anomalies, anomaly_kinds, arrival_of_packet, own,
-    pattern, pes_bytes, piece, reframe, run, run_with, start, units, units_of,
+    FIXTURES, Fill, Owned, Rng, SIZES, Ts, anomalies, anomaly_kinds, arrival_of_packet, end, feed,
+    pattern, pes_bytes, piece, reframe, run, run_with, skip, skip_end, start, units, units_of,
 };
 use profluens_containers::mpegts::{
     AnomalyKind as K, Config, Demux, Limits, PacketSize, RESYNC_BUDGET, Stats, anomaly_count,
@@ -130,12 +130,12 @@ fn the_packet_size_is_reported_once_locked() {
         let data = reframe(&plain, size);
         let mut demux = Demux::new(Config::default()).unwrap();
         assert_eq!(demux.packet_size(), None);
-        demux.push(&data[..4 * framed_len(size)], &mut |_| {});
+        skip(&mut demux, &data[..4 * framed_len(size)]);
         assert_eq!((demux.is_locked(), demux.packet_size()), (false, None));
-        demux.push(&data[4 * framed_len(size)..], &mut |_| {});
+        skip(&mut demux, &data[4 * framed_len(size)..]);
         assert_eq!((demux.is_locked(), demux.packet_size()), (true, Some(size)));
         assert_eq!(demux.position(), data.len() as u64);
-        demux.flush(&mut |_| {});
+        skip_end(&mut demux);
         assert_eq!((demux.is_locked(), demux.packet_size()), (false, Some(size)));
         demux.reset();
         assert_eq!(demux.packet_size(), None);
@@ -163,7 +163,7 @@ fn payload_sync_bytes_at_another_stride_do_not_change_the_size() {
     let mut other = ts.out.clone();
     other[4 * 188] = 0x00;
     let mut demux = Demux::new(Config::default()).unwrap();
-    demux.push(&other[..6 * 204], &mut |_| {});
+    skip(&mut demux, &other[..6 * 204]);
     assert_eq!(demux.packet_size(), Some(PacketSize::Fec204));
 }
 
@@ -253,7 +253,7 @@ fn the_same_run_at_the_start_is_a_lock_that_the_stream_then_replaces() {
         data.extend_from_slice(&reframe(f.data, size));
         let mut demux = Demux::new(Config::default()).unwrap();
         let mut events = Vec::new();
-        demux.push(&data[..1000], &mut |e| events.push(own(e)));
+        feed(&mut demux, &data[..1000], &mut events);
         assert_eq!(demux.packet_size(), Some(PacketSize::Ts188));
         run_with(&mut demux, &data[1000..], || usize::MAX, &mut events);
         assert_eq!(demux.packet_size(), Some(size));
@@ -323,7 +323,7 @@ fn a_declared_discontinuity_takes_any_packet_size_at_once() {
         let b = reframe(f.data, second);
         let mut demux = Demux::new(Config::default()).unwrap();
         let mut events = Vec::new();
-        demux.push(&head, &mut |e| events.push(own(e)));
+        feed(&mut demux, &head, &mut events);
         assert_eq!(demux.packet_size(), Some(PacketSize::Ts188));
         demux.discontinuity();
         events.clear();
@@ -348,14 +348,14 @@ fn a_search_that_finds_nothing_reports_what_it_dropped() {
         let mut demux = Demux::new(Config::default()).unwrap();
         let mut events = Vec::new();
         for chunk in junk.chunks(pieces.min(junk.len())) {
-            demux.push(chunk, &mut |e| events.push(own(e)));
+            feed(&mut demux, chunk, &mut events);
         }
         let got: Vec<_> = anomalies(&events).iter().map(|a| (a.kind, a.detail, a.offset)).collect();
         let report = |k: u64| (K::SyncSkipped, RESYNC_BUDGET, k * budget);
         assert_eq!(got, [report(1), report(2), report(3)], "pieces of {pieces}");
         assert!(!demux.is_locked());
         events.clear();
-        demux.flush(&mut |e| events.push(own(e)));
+        end(&mut demux, &mut events);
         let rest = anomalies(&events);
         assert_eq!(rest.len(), 1);
         assert_eq!(u64::from(rest[0].detail), junk.len() as u64 - 3 * budget);

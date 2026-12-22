@@ -850,56 +850,58 @@ impl TsDemux {
         let heads = heads.as_deref();
         let Some(demux) = demux.as_mut() else { return };
         let exact = *ending;
-        let mut sink = |event: crate::mpegts::Event<'_>| match event {
-            crate::mpegts::Event::Pes(unit) => Self::on_unit(
-                ctx,
-                tracks,
-                clock,
-                park,
-                grown,
-                (measured, teller),
-                heads,
-                exact,
-                &unit,
-            ),
-            // Another program's PCR is another time base (2.4.4.9), it moves nothing played.
-            crate::mpegts::Event::Pcr { discontinuity: true, pid, offset, .. }
-                if pid == *pcr_pid =>
-            {
-                log!(&*ctx, Level::Debug, "pcr_break", pid = pid, at = offset);
-                clock.broke = true
-            }
-            crate::mpegts::Event::Pat { version, programs, .. } => {
-                log!(&*ctx, Level::Debug, "pat", version = version, programs = programs.len());
-            }
-            crate::mpegts::Event::Pmt { program, streams } => {
-                let (of, version) = (program.number, program.version);
-                let n = streams.len();
-                log!(&*ctx, Level::Debug, "pmt", program = of, version = version, streams = n);
-                if of == *number {
-                    *pcr_pid = program.pcr_pid;
-                    let from = moved.len();
-                    follow(tracks, streams, moved);
-                    for &(from, to) in &moved[from..] {
-                        log!(&*ctx, Level::Info, "pid_moved", from = from, to = to);
+        if end {
+            demux.finish();
+        }
+        let mut rest = data;
+        while let Some(event) = demux.poll(&mut rest) {
+            match event {
+                crate::mpegts::Event::Pes(unit) => Self::on_unit(
+                    ctx,
+                    tracks,
+                    clock,
+                    park,
+                    grown,
+                    (measured, teller),
+                    heads,
+                    exact,
+                    &unit,
+                ),
+                // Another program's PCR is another time base (2.4.4.9), it moves nothing played.
+                crate::mpegts::Event::Pcr { discontinuity: true, pid, offset, .. }
+                    if pid == *pcr_pid =>
+                {
+                    log!(&*ctx, Level::Debug, "pcr_break", pid = pid, at = offset);
+                    clock.broke = true
+                }
+                crate::mpegts::Event::Pat { version, programs, .. } => {
+                    log!(&*ctx, Level::Debug, "pat", version = version, programs = programs.len());
+                }
+                crate::mpegts::Event::Pmt { program, streams } => {
+                    let (of, version) = (program.number, program.version);
+                    let n = streams.len();
+                    log!(&*ctx, Level::Debug, "pmt", program = of, version = version, streams = n);
+                    if of == *number {
+                        *pcr_pid = program.pcr_pid;
+                        let from = moved.len();
+                        follow(tracks, streams, moved);
+                        for &(from, to) in &moved[from..] {
+                            log!(&*ctx, Level::Info, "pid_moved", from = from, to = to);
+                        }
                     }
                 }
+                crate::mpegts::Event::Anomaly(a) => {
+                    // A unit without a stamp is legal and common, so neither warns nor counts.
+                    let legal = a.kind == crate::mpegts::AnomalyKind::PesTimestamp;
+                    let level = if legal || *anomalies > 0 { Level::Trace } else { Level::Warn };
+                    let (kind, pid, at, detail) = (a.kind.name(), a.pid, a.offset, a.detail);
+                    log!(&*ctx, level, "anomaly", kind = kind, pid = pid, at = at, detail = detail);
+                    *anomalies += u64::from(!legal);
+                }
+                _ => {}
             }
-            crate::mpegts::Event::Anomaly(a) => {
-                // A unit without a stamp is legal and common, so neither warns nor counts.
-                let legal = a.kind == crate::mpegts::AnomalyKind::PesTimestamp;
-                let level = if legal || *anomalies > 0 { Level::Trace } else { Level::Warn };
-                let (kind, pid, at, detail) = (a.kind.name(), a.pid, a.offset, a.detail);
-                log!(&*ctx, level, "anomaly", kind = kind, pid = pid, at = at, detail = detail);
-                *anomalies += u64::from(!legal);
-            }
-            _ => {}
-        };
-        match end {
-            false => demux.push(data, &mut sink),
-            true => demux.flush(&mut sink),
         }
-        // From the next push, what was read past the map in this one is lost.
+        // From the next feed, what was read past the map in this one is lost.
         for (from, to) in moved.drain(..) {
             let on = tracks.iter().any(|t| t.pid == to && t.pad.is_some());
             demux.select(from, false);
@@ -1020,6 +1022,49 @@ struct Found {
 }
 
 #[cfg(feature = "ts_demux")]
+impl Found {
+    /// Takes what the head says of program `want` or else the first mapped, `fed` bytes in.
+    #[allow(clippy::disallowed_methods)] // once per element
+    fn event(&mut self, event: &crate::mpegts::Event<'_>, want: Option<u16>, fed: usize) {
+        match event {
+            crate::mpegts::Event::Pmt { program, streams } if !self.mapped => {
+                if want.is_none_or(|number| number == program.number) {
+                    (self.mapped, self.program) = (true, program.number);
+                    self.pcr_pid = program.pcr_pid;
+                    self.mapped_by = fed;
+                    self.streams = streams.to_vec();
+                }
+            }
+            crate::mpegts::Event::Pes(unit) => {
+                let at = self.streams.iter().position(|s| s.pid == unit.pid);
+                let mpeg12 = at
+                    .map(|at| self.streams[at].codec)
+                    .is_some_and(|codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video));
+                if mpeg12
+                    && !self.mpeg12.iter().any(|(pid, _)| *pid == unit.pid)
+                    && let Some(mpeg1) = es::sequence_is_mpeg1(unit.payload)
+                {
+                    let codec = if mpeg1 { Codec::Mpeg1Video } else { Codec::Mpeg2Video };
+                    self.mpeg12.push((unit.pid, codec));
+                }
+                // One unwrapper, so all streams share a timeline.
+                let stamp = unit.dts.or(unit.pts).filter(|_| at.is_some());
+                if let Some(raw) =
+                    stamp.filter(|_| !self.seen.iter().any(|(pid, _)| *pid == unit.pid))
+                {
+                    let ticks =
+                        self.clock.get_or_insert_with(Unwrapper::for_timestamps).unwrap(raw).ticks;
+                    self.seen.push((unit.pid, ticks));
+                    let (first, least) = self.opening.unwrap_or((ticks, ticks));
+                    self.opening = Some((first, least.min(ticks)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "ts_demux")]
 impl Element for TsDemux {
     fn desc(&self) -> &'static ElementDesc {
         &DESC
@@ -1030,48 +1075,18 @@ impl Element for TsDemux {
         let config = Config { limits: self.limits, select_all: true };
         let mut probe = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
         let mut found = Found::default();
-        let fed = std::cell::Cell::new(0);
-        let want = self.program;
-        let mut sink = |event: crate::mpegts::Event<'_>| match event {
-            crate::mpegts::Event::Pmt { program, streams } if !found.mapped => {
-                if want.is_none_or(|number| number == program.number) {
-                    (found.mapped, found.program) = (true, program.number);
-                    found.pcr_pid = program.pcr_pid;
-                    found.mapped_by = fed.get();
-                    found.streams = streams.to_vec();
-                }
-            }
-            crate::mpegts::Event::Pes(unit) => {
-                let at = found.streams.iter().position(|s| s.pid == unit.pid);
-                let mpeg12 = at
-                    .map(|at| found.streams[at].codec)
-                    .is_some_and(|codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video));
-                if mpeg12
-                    && !found.mpeg12.iter().any(|(pid, _)| *pid == unit.pid)
-                    && let Some(mpeg1) = es::sequence_is_mpeg1(unit.payload)
-                {
-                    let codec = if mpeg1 { Codec::Mpeg1Video } else { Codec::Mpeg2Video };
-                    found.mpeg12.push((unit.pid, codec));
-                }
-                // One unwrapper, so all streams share a timeline.
-                let stamp = unit.dts.or(unit.pts).filter(|_| at.is_some());
-                if let Some(raw) =
-                    stamp.filter(|_| !found.seen.iter().any(|(pid, _)| *pid == unit.pid))
-                {
-                    let ticks =
-                        found.clock.get_or_insert_with(Unwrapper::for_timestamps).unwrap(raw).ticks;
-                    found.seen.push((unit.pid, ticks));
-                    let (first, least) = found.opening.unwrap_or((ticks, ticks));
-                    found.opening = Some((first, least.min(ticks)));
-                }
-            }
-            _ => {}
-        };
+        let (mut fed, want) = (0, self.program);
         for piece in self.head.chunks(PIECE) {
-            fed.set(fed.get() + piece.len());
-            probe.push(piece, &mut sink);
+            fed += piece.len();
+            let mut rest = piece;
+            while let Some(event) = probe.poll(&mut rest) {
+                found.event(&event, want, fed);
+            }
         }
-        probe.flush(&mut sink);
+        probe.finish();
+        while let Some(event) = probe.poll(&mut &[][..]) {
+            found.event(&event, want, fed);
+        }
         if !found.mapped {
             return Err(Self::failed(
                 ctx,
@@ -1429,8 +1444,9 @@ impl TsDemux {
     fn learn(&mut self) {
         let Some(demux) = self.demux.as_mut() else { return };
         if !demux.programs().iter().any(|p| p.mapped && p.number == self.number) {
-            demux.push(&self.head, &mut |_| {});
-            demux.flush(&mut |_| {});
+            demux.finish();
+            let mut head = &self.head[..];
+            while demux.poll(&mut head).is_some() {}
         }
     }
 
@@ -1508,21 +1524,23 @@ pub fn aac_configs(head: &[u8]) -> Vec<(Box<str>, [u8; 2])> {
         return Vec::new();
     };
     let (mut aac, mut found): (Vec<u16>, Vec<(u16, [u8; 2])>) = (Vec::new(), Vec::new());
-    let mut sink = |event: crate::mpegts::Event<'_>| match event {
-        crate::mpegts::Event::Pmt { streams, .. } if aac.is_empty() => {
-            aac = streams.iter().filter(|s| s.codec == Codec::AacAdts).map(|s| s.pid).collect();
-        }
-        crate::mpegts::Event::Pes(unit)
-            if aac.contains(&unit.pid) && !found.iter().any(|(pid, _)| *pid == unit.pid) =>
-        {
-            if let Some(h) = Adts::parse(unit.payload) {
-                found.push((unit.pid, h.config()));
+    probe.finish();
+    let mut rest = head;
+    while let Some(event) = probe.poll(&mut rest) {
+        match event {
+            crate::mpegts::Event::Pmt { streams, .. } if aac.is_empty() => {
+                aac = streams.iter().filter(|s| s.codec == Codec::AacAdts).map(|s| s.pid).collect();
             }
+            crate::mpegts::Event::Pes(unit)
+                if aac.contains(&unit.pid) && !found.iter().any(|(pid, _)| *pid == unit.pid) =>
+            {
+                if let Some(h) = Adts::parse(unit.payload) {
+                    found.push((unit.pid, h.config()));
+                }
+            }
+            _ => {}
         }
-        _ => {}
-    };
-    probe.push(head, &mut sink);
-    probe.flush(&mut sink);
+    }
     found.into_iter().map(|(pid, config)| (format!("src_{pid}").into(), config)).collect()
 }
 

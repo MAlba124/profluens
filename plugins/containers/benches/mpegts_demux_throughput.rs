@@ -55,18 +55,20 @@ struct Totals {
 }
 
 fn run(demux: &mut Demux, data: &[u8], passes: usize, totals: &mut Totals) {
-    let mut sink = |event: Event<'_>| match event {
-        Event::Pes(unit) => {
-            totals.units += 1;
-            totals.payload += black_box(unit.payload).len() as u64;
-        }
-        Event::Pcr { pcr, .. } => totals.pcrs += black_box(pcr) & 1,
-        Event::Anomaly(_) => totals.anomalies += 1,
-        Event::Pat { .. } | Event::Pmt { .. } => {}
-    };
     for _ in 0..passes {
         for chunk in data.chunks(CHUNK) {
-            demux.push(black_box(chunk), &mut sink);
+            let mut chunk = black_box(chunk);
+            while let Some(event) = demux.poll(&mut chunk) {
+                match event {
+                    Event::Pes(unit) => {
+                        totals.units += 1;
+                        totals.payload += black_box(unit.payload).len() as u64;
+                    }
+                    Event::Pcr { pcr, .. } => totals.pcrs += black_box(pcr) & 1,
+                    Event::Anomaly(_) => totals.anomalies += 1,
+                    Event::Pat { .. } | Event::Pmt { .. } => {}
+                }
+            }
         }
     }
 }

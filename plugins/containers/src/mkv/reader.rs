@@ -15,6 +15,8 @@ use crate::mkv::inflate::InflateError;
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::pull::PASSED;
 #[cfg(feature = "mkv_demux")]
+use crate::mkv::tags::next_child;
+#[cfg(feature = "mkv_demux")]
 use profluens_core::ctx::Disposition;
 #[cfg(feature = "mkv_demux")]
 use profluens_core::fetch::{Need, Step};
@@ -726,24 +728,18 @@ pub(crate) fn parse_info(data: &[u8]) -> Result<(Option<u64>, Option<f64>), Read
     let mut at = 0;
     let mut scale = None;
     let mut duration_ticks = None;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Info"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("Info child runs past its master"));
-        }
-        if h.id == id::TIMESTAMP_SCALE {
-            let v = read_uint(&data[h.data_start..end]);
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Info"))? {
+        if id == id::TIMESTAMP_SCALE {
+            let v = read_uint(body);
             if v != 0 {
                 scale = Some(v);
             }
-        } else if h.id == id::DURATION {
-            let v = read_float(&data[h.data_start..end])?;
+        } else if id == id::DURATION {
+            let v = read_float(body)?;
             if v.is_finite() && v > 0.0 {
                 duration_ticks = Some(v);
             }
         }
-        at = end;
     }
     Ok((scale, duration_ticks))
 }
@@ -756,26 +752,20 @@ pub(crate) fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
     // Undone CodecPrivate octets so far, a bound on what a header of zlib bombs costs.
     let (mut undone, mut entries) = (0usize, 0usize);
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Tracks"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("Tracks child runs past its master"));
-        }
-        if h.id == id::TRACK_ENTRY {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Tracks"))? {
+        if id == id::TRACK_ENTRY {
             // Refused before the entry is parsed, so the count bounds the parse as well.
             if entries == MAX_TRACKS {
                 return Err(ReadError::Malformed("more tracks than the reader accepts"));
             }
             entries += 1;
-            let track = parse_track_entry(&data[h.data_start..end], &mut undone)?;
+            let track = parse_track_entry(body, &mut undone)?;
             // The first entry of a number is the track, a repeat would split one stream in two
             // and leave the second pad silent.
             if !tracks.iter().any(|t| t.track_number == track.track_number) {
                 tracks.push(track);
             }
         }
-        at = end;
     }
     Ok(tracks)
 }
@@ -821,60 +811,52 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
     let mut bcp47 = false;
     let mut private_steps = Vec::new();
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in TrackEntry"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("TrackEntry child runs past its master"));
-        }
-        let body = &data[h.data_start..end];
-        if h.id == id::TRACK_NUMBER {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("TrackEntry"))? {
+        if id == id::TRACK_NUMBER {
             track.track_number = read_uint(body);
-        } else if h.id == id::TRACK_UID {
+        } else if id == id::TRACK_UID {
             track.uid = read_uint(body);
-        } else if h.id == id::CODEC_ID {
-            track.codec_id = String::from_utf8_lossy(ebml::read_string(body)).into_owned();
-        } else if h.id == id::CODEC_PRIVATE {
+        } else if id == id::CODEC_ID {
+            track.codec_id = ebml::read_text(body);
+        } else if id == id::CODEC_PRIVATE {
             track.codec_private = body.to_vec();
-        } else if h.id == id::CODEC_DELAY {
+        } else if id == id::CODEC_DELAY {
             track.codec_delay_ns = read_uint(body);
-        } else if h.id == id::SEEK_PRE_ROLL {
+        } else if id == id::SEEK_PRE_ROLL {
             track.seek_pre_roll_ns = read_uint(body);
-        } else if h.id == id::LANGUAGE_BCP47 {
-            (track.language, bcp47) =
-                (String::from_utf8_lossy(ebml::read_string(body)).into_owned(), true);
-        } else if h.id == id::LANGUAGE && !bcp47 {
-            track.language = String::from_utf8_lossy(ebml::read_string(body)).into_owned();
-        } else if h.id == id::NAME {
-            track.name = String::from_utf8_lossy(ebml::read_string(body)).into_owned();
-        } else if h.id == id::FLAG_DEFAULT {
+        } else if id == id::LANGUAGE_BCP47 {
+            (track.language, bcp47) = (ebml::read_text(body), true);
+        } else if id == id::LANGUAGE && !bcp47 {
+            track.language = ebml::read_text(body);
+        } else if id == id::NAME {
+            track.name = ebml::read_text(body);
+        } else if id == id::FLAG_DEFAULT {
             track.flag_default = read_uint(body) != 0;
-        } else if h.id == id::FLAG_FORCED {
+        } else if id == id::FLAG_FORCED {
             track.flag_forced = read_uint(body) != 0;
-        } else if h.id == id::FLAG_ENABLED {
+        } else if id == id::FLAG_ENABLED {
             track.disposition.enabled = read_uint(body) != 0;
-        } else if h.id == id::FLAG_COMMENTARY {
+        } else if id == id::FLAG_COMMENTARY {
             track.disposition.commentary = read_uint(body) != 0;
-        } else if h.id == id::FLAG_HEARING_IMPAIRED {
+        } else if id == id::FLAG_HEARING_IMPAIRED {
             track.disposition.hearing_impaired = read_uint(body) != 0;
-        } else if h.id == id::FLAG_VISUAL_IMPAIRED {
+        } else if id == id::FLAG_VISUAL_IMPAIRED {
             track.disposition.visual_impaired = read_uint(body) != 0;
-        } else if h.id == id::FLAG_TEXT_DESCRIPTIONS {
+        } else if id == id::FLAG_TEXT_DESCRIPTIONS {
             track.disposition.descriptions = read_uint(body) != 0;
-        } else if h.id == id::FLAG_ORIGINAL {
+        } else if id == id::FLAG_ORIGINAL {
             track.disposition.original = read_uint(body) != 0;
-        } else if h.id == id::DEFAULT_DURATION {
+        } else if id == id::DEFAULT_DURATION {
             track.default_duration_ns = Some(read_uint(body)).filter(|d| *d > 0);
-        } else if h.id == id::CONTENT_ENCODINGS {
+        } else if id == id::CONTENT_ENCODINGS {
             (track.coding, private_steps) = encoding::parse(body)?;
-        } else if h.id == id::AUDIO {
+        } else if id == id::AUDIO {
             parse_audio(body, &mut track)?;
-        } else if h.id == id::VIDEO {
+        } else if id == id::VIDEO {
             parse_video(body, &mut track)?;
-        } else if h.id == id::BLOCK_ADDITION_MAPPING {
+        } else if id == id::BLOCK_ADDITION_MAPPING {
             parse_addition_mapping(body, &mut track)?;
         }
-        at = end;
     }
     if track.codec_id == "S_TEXT/WEBVTT" {
         track.t35_add_id = crate::mkv::codec::WEBVTT_ADD_ID;
@@ -905,23 +887,15 @@ pub(crate) const ADD_ID_TYPE_DVVC: u64 = u32::from_be_bytes(*b"dvvC") as u64;
 fn parse_addition_mapping(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let (mut value, mut kind, mut extra) = (0u64, 0u64, &[][..]);
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h
-            .data_end()?
-            .ok_or(ReadError::Malformed("unknown-size child in BlockAdditionMapping"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("BlockAdditionMapping child runs past its master"));
-        }
-        let body = &data[h.data_start..end];
-        if h.id == id::BLOCK_ADD_ID_VALUE {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("BlockAdditionMapping"))?
+    {
+        if id == id::BLOCK_ADD_ID_VALUE {
             value = read_uint(body);
-        } else if h.id == id::BLOCK_ADD_ID_TYPE {
+        } else if id == id::BLOCK_ADD_ID_TYPE {
             kind = read_uint(body);
-        } else if h.id == id::BLOCK_ADD_ID_EXTRA_DATA {
+        } else if id == id::BLOCK_ADD_ID_EXTRA_DATA {
             extra = body;
         }
-        at = end;
     }
     match kind {
         T35_ADD_ID if value >= 2 => track.t35_add_id = value,
@@ -938,35 +912,23 @@ fn parse_addition_mapping(data: &[u8], track: &mut Track) -> Result<(), ReadErro
 #[cfg(feature = "mkv_demux")]
 pub fn block_addition(data: &[u8], want: u64) -> Option<std::ops::Range<usize>> {
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_element_header(data, at).ok()?;
-        let end = h.data_end().ok()??;
-        if end > data.len() {
-            return None;
+    while let Some((id, more)) = ebml::child(data, &mut at, ebml::UNSAID).ok()? {
+        if id != id::BLOCK_MORE {
+            continue;
         }
-        if h.id == id::BLOCK_MORE {
-            let (mut add_id, mut bytes) = (1u64, None);
-            let mut inner = h.data_start;
-            while inner < end {
-                let c = ebml::read_element_header(data, inner).ok()?;
-                let c_end = c.data_end().ok()??;
-                if c_end > end {
-                    return None;
-                }
-                if c.id == id::BLOCK_ADD_ID {
-                    add_id = read_uint(&data[c.data_start..c_end]);
-                } else if c.id == id::BLOCK_ADDITIONAL {
-                    bytes = Some(c.data_start..c_end);
-                }
-                inner = c_end;
-            }
-            if add_id == want
-                && let Some(r) = bytes
-            {
-                return Some(r);
+        let start = at - more.len();
+        let (mut add_id, mut bytes) = (1u64, None);
+        let mut inner = 0;
+        while let Some((id, body)) = ebml::child(more, &mut inner, ebml::UNSAID).ok()? {
+            if id == id::BLOCK_ADD_ID {
+                add_id = read_uint(body);
+            } else if id == id::BLOCK_ADDITIONAL {
+                bytes = Some(start + inner - body.len()..start + inner);
             }
         }
-        at = end;
+        if add_id == want && bytes.is_some() {
+            return bytes;
+        }
     }
     None
 }
@@ -977,30 +939,23 @@ fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     // 5.1.4.1.29.3).
     (track.sampling_frequency, track.channels) = (8_000.0, 1);
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Audio"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("Audio child runs past its master"));
-        }
-        let body = &data[h.data_start..end];
-        if h.id == id::SAMPLING_FREQUENCY {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Audio"))? {
+        if id == id::SAMPLING_FREQUENCY {
             // NaN, zero or negative would ride the format as an Int rate, the default stands.
             let v = read_float(body)?;
             if v.is_finite() && v > 0.0 {
                 track.sampling_frequency = v;
             }
-        } else if h.id == id::OUTPUT_SAMPLING_FREQUENCY {
+        } else if id == id::OUTPUT_SAMPLING_FREQUENCY {
             let v = read_float(body)?;
             if v.is_finite() && v > 0.0 {
                 track.output_sampling_frequency = v;
             }
-        } else if h.id == id::CHANNELS {
+        } else if id == id::CHANNELS {
             track.channels = read_uint(body) as u32;
-        } else if h.id == id::BIT_DEPTH {
+        } else if id == id::BIT_DEPTH {
             track.bit_depth = read_uint(body) as u32;
         }
-        at = end;
     }
     Ok(())
 }
@@ -1008,30 +963,23 @@ fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
 #[cfg(feature = "mkv_demux")]
 fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Video"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("Video child runs past its master"));
-        }
-        let body = &data[h.data_start..end];
-        if h.id == id::PIXEL_WIDTH {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Video"))? {
+        if id == id::PIXEL_WIDTH {
             track.pixel_width = read_uint(body) as u32;
-        } else if h.id == id::PIXEL_HEIGHT {
+        } else if id == id::PIXEL_HEIGHT {
             track.pixel_height = read_uint(body) as u32;
-        } else if h.id == id::DISPLAY_WIDTH {
+        } else if id == id::DISPLAY_WIDTH {
             track.display_width = read_uint(body).min(u64::from(u32::MAX)) as u32;
-        } else if h.id == id::DISPLAY_HEIGHT {
+        } else if id == id::DISPLAY_HEIGHT {
             track.display_height = read_uint(body).min(u64::from(u32::MAX)) as u32;
-        } else if h.id == id::DISPLAY_UNIT {
+        } else if id == id::DISPLAY_UNIT {
             track.display_unit = read_uint(body).min(u64::from(u8::MAX)) as u8;
-        } else if h.id == id::PROJECTION {
+        } else if id == id::PROJECTION {
             // a pose that does not parse is no turn, the track plays as stored
             track.rotation = projection_turn(body).unwrap_or(0);
-        } else if h.id == id::COLOUR {
+        } else if id == id::COLOUR {
             parse_colour(body, track)?;
         }
-        at = end;
     }
     Ok(())
 }
@@ -1042,20 +990,13 @@ fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
 fn projection_turn(data: &[u8]) -> Result<u16, ReadError> {
     let (mut kind, mut pose) = (0, [0.0f64; 3]);
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Projection"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("Projection child runs past its master"));
-        }
-        let body = &data[h.data_start..end];
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Projection"))? {
         let axes = [id::PROJECTION_POSE_YAW, id::PROJECTION_POSE_PITCH, id::PROJECTION_POSE_ROLL];
-        if h.id == id::PROJECTION_TYPE {
+        if id == id::PROJECTION_TYPE {
             kind = read_uint(body);
-        } else if let Some(axis) = axes.iter().position(|a| h.id == *a) {
+        } else if let Some(axis) = axes.iter().position(|a| id == *a) {
             pose[axis] = read_float(body)?;
         }
-        at = end;
     }
     let [yaw, pitch, roll] = pose;
     if kind != 0 || yaw != 0.0 || pitch != 0.0 || !roll.is_finite() {
@@ -1072,33 +1013,26 @@ fn projection_turn(data: &[u8]) -> Result<u16, ReadError> {
 #[cfg(feature = "mkv_demux")]
 fn parse_colour(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in Colour"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("Colour child runs past its master"));
-        }
-        let body = &data[h.data_start..end];
-        if h.id == id::MATRIX_COEFFICIENTS {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Colour"))? {
+        if id == id::MATRIX_COEFFICIENTS {
             track.colour_matrix = read_uint(body) as u8;
-        } else if h.id == id::COLOUR_RANGE {
+        } else if id == id::COLOUR_RANGE {
             track.colour_range = read_uint(body) as u8;
-        } else if h.id == id::TRANSFER_CHARACTERISTICS {
+        } else if id == id::TRANSFER_CHARACTERISTICS {
             track.colour_transfer = read_uint(body) as u8;
-        } else if h.id == id::PRIMARIES {
+        } else if id == id::PRIMARIES {
             track.colour_primaries = read_uint(body) as u8;
-        } else if h.id == id::MAX_CLL {
+        } else if id == id::MAX_CLL {
             track.hdr.light.max_cll = read_uint(body).min(u64::from(u16::MAX)) as u16;
-        } else if h.id == id::MAX_FALL {
+        } else if id == id::MAX_FALL {
             track.hdr.light.max_fall = read_uint(body).min(u64::from(u16::MAX)) as u16;
-        } else if h.id == id::MASTERING_METADATA {
+        } else if id == id::MASTERING_METADATA {
             parse_mastering(body, &mut track.hdr.mastering)?;
-        } else if h.id == id::CHROMA_SITING_HORZ {
+        } else if id == id::CHROMA_SITING_HORZ {
             track.chroma_siting.0 = read_uint(body).min(3) as u8;
-        } else if h.id == id::CHROMA_SITING_VERT {
+        } else if id == id::CHROMA_SITING_VERT {
             track.chroma_siting.1 = read_uint(body).min(3) as u8;
         }
-        at = end;
     }
     Ok(())
 }
@@ -1112,16 +1046,9 @@ fn parse_mastering(
     let xy = |v: f64| (v * 50_000.0).round().clamp(0.0, 50_000.0) as u16;
     let nits = |v: f64| (v * 10_000.0).round().clamp(0.0, u32::MAX as f64) as u32;
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end =
-            h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in MasteringMetadata"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("MasteringMetadata child runs past its master"));
-        }
-        let float =
-            || read_float(&data[h.data_start..end]).map(|v| if v.is_finite() { v } else { 0.0 });
-        let slot = match h.id {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("MasteringMetadata"))? {
+        let float = || read_float(body).map(|v| if v.is_finite() { v } else { 0.0 });
+        let slot = match id {
             x if x == id::PRIMARY_R_X => Some((0, 0)),
             x if x == id::PRIMARY_R_Y => Some((0, 1)),
             x if x == id::PRIMARY_G_X => Some((1, 0)),
@@ -1135,11 +1062,10 @@ fn parse_mastering(
         match slot {
             Some((3, c)) => m.white[c] = xy(float()?),
             Some((p, c)) => m.primaries[p][c] = xy(float()?),
-            None if h.id == id::LUMINANCE_MAX => m.max_luminance = nits(float()?),
-            None if h.id == id::LUMINANCE_MIN => m.min_luminance = nits(float()?),
+            None if id == id::LUMINANCE_MAX => m.max_luminance = nits(float()?),
+            None if id == id::LUMINANCE_MIN => m.min_luminance = nits(float()?),
             None => {}
         }
-        at = end;
     }
     Ok(())
 }
@@ -1186,25 +1112,19 @@ pub(crate) fn block_group_parts(data: &[u8], scale: u64) -> Result<GroupParts, R
     let mut duration_ticks: Option<u64> = None;
     let mut additions = None;
     let mut discard_ns = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h.data_end()?.ok_or(ReadError::Malformed("unknown-size child in BlockGroup"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed("BlockGroup child runs past its master"));
-        }
-        if h.id == id::BLOCK {
-            block = Some((h.data_start, end));
-        } else if h.id == id::REFERENCE_BLOCK {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("BlockGroup"))? {
+        if id == id::BLOCK {
+            block = Some((at - body.len(), at));
+        } else if id == id::REFERENCE_BLOCK {
             has_reference = true;
-        } else if h.id == id::BLOCK_DURATION {
-            duration_ticks = Some(read_uint(&data[h.data_start..end]));
-        } else if h.id == id::BLOCK_ADDITIONS {
-            additions = Some((h.data_start, end));
-        } else if h.id == id::DISCARD_PADDING {
+        } else if id == id::BLOCK_DURATION {
+            duration_ticks = Some(read_uint(body));
+        } else if id == id::BLOCK_ADDITIONS {
+            additions = Some((at - body.len(), at));
+        } else if id == id::DISCARD_PADDING {
             // Signed, so a negative value is padding at the start, not cut here.
-            discard_ns = read_int(&data[h.data_start..end]).max(0) as u64;
+            discard_ns = read_int(body).max(0) as u64;
         }
-        at = end;
     }
     let duration_ns = duration_ticks.map(|t| t.saturating_mul(scale));
     Ok(GroupParts { block, keyframe: !has_reference, duration_ns, additions, discard_ns })
@@ -1596,24 +1516,16 @@ pub fn parse_seek_head(header: &[u8]) -> Option<SeekHeadInfo> {
     let (mut cues_pos, mut next_head) = (None, None);
     let mut timestamp_scale = DEFAULT_TIMESTAMP_SCALE;
     let mut at = segment_data_start as usize;
-    while at < header.len() {
-        let Ok(h) = ebml::read_element_header(header, at) else {
-            break;
-        };
+    while let Some((h, body, end)) = next_child(header, at) {
         if h.id == id::CLUSTER {
             break; // frames begin, nothing more of interest in the header
         }
-        let Ok(Some(end)) = h.data_end() else { break };
-        if end > header.len() {
-            break;
-        }
         if h.id == id::SEEK_HEAD {
-            let body = &header[h.data_start..end];
             cues_pos = seek_head_pos(body, id::CUES).or(cues_pos);
             let beyond = |p: &u64| segment_data_start.saturating_add(*p) >= header.len() as u64;
             next_head = seek_head_pos(body, id::SEEK_HEAD).filter(beyond).or(next_head);
         } else if h.id == id::INFO
-            && let Ok((Some(scale), _)) = parse_info(&header[h.data_start..end])
+            && let Ok((Some(scale), _)) = parse_info(body)
         {
             timestamp_scale = scale;
         }
@@ -1627,41 +1539,28 @@ pub fn parse_seek_head(header: &[u8]) -> Option<SeekHeadInfo> {
 /// The Segment Position a SeekHead body gives the element `target`.
 #[cfg(feature = "mkv_demux")]
 pub(crate) fn seek_head_pos(data: &[u8], target: &[u8]) -> Option<u64> {
-    let mut at = 0usize;
-    while at < data.len() {
-        let h = ebml::read_element_header(data, at).ok()?;
-        let end = h.data_end().ok()??;
-        if end > data.len() {
-            return None;
-        }
-        if h.id == id::SEEK
-            && let Some(p) = seek_entry_pos(&data[h.data_start..end], target)
+    let mut at = 0;
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::UNSAID).ok()? {
+        if id == id::SEEK
+            && let Some(p) = seek_entry_pos(body, target)
         {
             return Some(p);
         }
-        at = end;
     }
     None
 }
 
 #[cfg(feature = "mkv_demux")]
 fn seek_entry_pos(data: &[u8], target: &[u8]) -> Option<u64> {
-    let mut at = 0usize;
+    let mut at = 0;
     let mut is_target = false;
     let mut pos = None;
-    while at < data.len() {
-        let h = ebml::read_element_header(data, at).ok()?;
-        let end = h.data_end().ok()??;
-        if end > data.len() {
-            return None;
-        }
-        let body = &data[h.data_start..end];
-        if h.id == id::SEEK_ID {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::UNSAID).ok()? {
+        if id == id::SEEK_ID {
             is_target = body == target;
-        } else if h.id == id::SEEK_POSITION {
+        } else if id == id::SEEK_POSITION {
             pos = Some(read_uint(body));
         }
-        at = end;
     }
     if is_target { pos } else { None }
 }
@@ -1877,7 +1776,8 @@ impl profluens_core::fetch::Fetch for CuesAt {
 #[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
 fn cue_spans(cues: &Cues, cues_at: u64, file_len: u64) -> Vec<u64> {
-    let mut at: Vec<u64> = cues.tracks().flat_map(|v| v.clusters()).copied().collect();
+    let mut at: Vec<u64> = Vec::with_capacity(cues.len());
+    cues.tracks().for_each(|v| at.extend_from_slice(v.clusters()));
     at.sort_unstable();
     at.dedup();
     let (Some(&last), true) = (at.last(), at.len() > 1) else {
@@ -1912,7 +1812,9 @@ pub(crate) fn cues_typical(cues: &Cues, cues_at: u64, file_len: u64) -> u64 {
         return 0;
     }
     let at = (spans.len() - 1) * 9 / 10;
-    *spans.select_nth_unstable(at).1
+    // Sorted whole, a selection is 4 KB of its own beside the sort [`cue_spans`] has.
+    spans.sort_unstable();
+    spans[at]
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -2021,12 +1923,13 @@ pub(crate) fn read_int(data: &[u8]) -> i64 {
 }
 
 #[cfg(feature = "mkv_demux")]
+// Not inlined, some sixty fields are read by it and a copy each was 10 KB.
+#[inline(never)]
 pub(crate) fn read_uint(data: &[u8]) -> u64 {
-    let mut v = 0u64;
-    for &b in data.iter().take(8) {
-        v = (v << 8) | b as u64;
+    match data.first_chunk() {
+        Some(octets) => u64::from_be_bytes(*octets),
+        None => data.iter().fold(0, |value, &octet| value << 8 | u64::from(octet)),
     }
-    v
 }
 
 #[cfg(feature = "mkv_demux")]

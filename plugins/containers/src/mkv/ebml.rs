@@ -278,23 +278,26 @@ pub enum ReadError {
 }
 
 pub fn read_vint(data: &[u8], at: usize) -> Result<(u64, usize, bool), ReadError> {
-    let first = *data.get(at).ok_or(ReadError::Incomplete)?;
-    if first == 0x00 {
-        return Err(ReadError::VintTooLong); // width would exceed 8 octets (RFC 8794 section 4.4)
+    let rest = data.get(at..).filter(|rest| !rest.is_empty()).ok_or(ReadError::Incomplete)?;
+    // The eight octets from `at`, zeros past the end.
+    let word = match rest.first_chunk() {
+        Some(octets) => u64::from_be_bytes(*octets),
+        None => {
+            let mut octets = [0; 8];
+            octets[..rest.len()].copy_from_slice(rest);
+            u64::from_be_bytes(octets)
+        }
+    };
+    let len = word.leading_zeros() as usize + 1; // marker is the first 1 bit
+    if len > 8 {
+        return Err(ReadError::VintTooLong); // RFC 8794 section 4.4
     }
-    let len = first.leading_zeros() as usize + 1; // marker is the first 1 bit
-    if at + len > data.len() {
+    if len > rest.len() {
         return Err(ReadError::Incomplete);
     }
-    // `0xFF >> len` in u16 avoids the u8 overflow at len 8.
-    let mask = (0xFFu16 >> len) as u64;
-    let mut value = (first as u64) & mask;
-    let mut all_ones = value == mask;
-    for &b in &data[at + 1..at + len] {
-        value = (value << 8) | b as u64;
-        all_ones &= b == 0xFF;
-    }
-    Ok((value, len, all_ones))
+    let ones = (1u64 << (7 * len)) - 1;
+    let value = word >> (64 - 8 * len) & ones;
+    Ok((value, len, value == ones))
 }
 
 /// An ID includes its length bits, so it is returned verbatim (RFC 8794 section 5).
@@ -329,19 +332,63 @@ fn end_within(start: usize, size: u64, space: u64) -> Result<usize, ReadError> {
         .ok_or(ReadError::Malformed("element size overflows the address space"))
 }
 
+// Not inlined, some thirty parsers call it and a copy each was 4 to 11 KB.
+#[inline(never)]
 pub fn read_element_header(data: &[u8], at: usize) -> Result<ElementHeader<'_>, ReadError> {
     let (id, id_len) = read_id(data, at)?;
     let (size, size_len) = read_size(data, at + id_len)?;
     Ok(ElementHeader { id, data_start: at + id_len + size_len, size })
 }
 
-/// A child's header in a master body held whole, where running out is damage and never a wait.
+/// The damage [`child`] tells of the master named.
 #[cfg(feature = "mkv_demux")]
-pub(crate) fn read_child_header(data: &[u8], at: usize) -> Result<ElementHeader<'_>, ReadError> {
-    read_element_header(data, at).map_err(|error| match error {
+macro_rules! damage {
+    ($master:literal) => {
+        [
+            concat!("unknown-size child in ", $master),
+            concat!($master, " child runs past its master"),
+        ]
+    };
+}
+#[cfg(feature = "mkv_demux")]
+pub(crate) use damage;
+
+/// The damage [`child`] tells where none is passed on.
+#[cfg(feature = "mkv_demux")]
+pub(crate) const UNSAID: [&str; 2] = ["unknown-size child", "child runs past its master"];
+
+/// A child's ID and body.
+#[cfg(feature = "mkv_demux")]
+pub(crate) type Child<'a> = (&'a [u8], &'a [u8]);
+
+/// The child at `at` in the master body `data`, `at` then the end of it, and
+/// `None` past the last. The master is held whole, so running out is damage and never a wait.
+/// `damage` names a child of unknown size and one past the end.
+#[cfg(feature = "mkv_demux")]
+pub(crate) fn child<'a>(
+    data: &'a [u8],
+    at: &mut usize,
+    damage: [&'static str; 2],
+) -> Result<Option<Child<'a>>, ReadError> {
+    if *at >= data.len() {
+        return Ok(None);
+    }
+    let header = read_element_header(data, *at).map_err(|error| match error {
         ReadError::Incomplete => ReadError::Malformed("child header runs past its master"),
         other => other,
-    })
+    })?;
+    let end = header.data_end()?.ok_or(ReadError::Malformed(damage[0]))?;
+    let body = data.get(header.data_start..end).ok_or(ReadError::Malformed(damage[1]))?;
+    *at = end;
+    Ok(Some((header.id, body)))
+}
+
+/// A string element's value as text, what is not UTF-8 replaced.
+// Cold path, once per string of the metadata.
+#[cfg(feature = "mkv_demux")]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn read_text(data: &[u8]) -> String {
+    String::from_utf8_lossy(read_string(data)).into_owned()
 }
 
 /// The value ends at the first NUL (RFC 8794 section 13), dropping padding other muxers write.
@@ -366,6 +413,56 @@ mod tests {
         let wide = usize::try_from(size + 16).ok();
         assert_eq!(end_within(16, size, u64::MAX).ok(), wide, "taken where usize holds it");
         assert!(end_within(16, u64::MAX, u64::MAX).is_err());
+    }
+
+    /// The octet at a time read [`read_vint`] stands for.
+    fn plain_vint(data: &[u8], at: usize) -> Result<(u64, usize, bool), ReadError> {
+        let first = *data.get(at).ok_or(ReadError::Incomplete)?;
+        if first == 0 {
+            return Err(ReadError::VintTooLong);
+        }
+        let len = first.leading_zeros() as usize + 1;
+        let rest = data.get(at + 1..at + len).ok_or(ReadError::Incomplete)?;
+        let mask = (0xFFu16 >> len) as u8;
+        let value = rest.iter().fold(u64::from(first & mask), |v, &b| v << 8 | u64::from(b));
+        Ok((value, len, first & mask == mask && rest.iter().all(|&b| b == 0xFF)))
+    }
+
+    /// Every first octet with every count of octets left, those behind it of each kind.
+    #[test]
+    fn a_vint_reads_the_same_whole_and_near_the_end() {
+        for first in 0..=u8::MAX {
+            for behind in 0..12 {
+                for fill in [0x00, 0x5A, 0xFF] {
+                    let mut data = vec![0xEE, first];
+                    data.resize(2 + behind, fill);
+                    for at in 0..data.len() + 2 {
+                        assert_eq!(read_vint(&data, at), plain_vint(&data, at), "{data:x?} {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "mkv_demux")]
+    #[test]
+    fn a_child_is_read_whole_or_names_its_masters_damage() {
+        let what = damage!("Info");
+        let walk = |data: &[u8]| {
+            let (mut at, mut ends) = (0, Vec::new());
+            while let Some((id, body)) = child(data, &mut at, what)? {
+                ends.push((id.to_vec(), body.to_vec(), at));
+            }
+            Ok(ends)
+        };
+        let two = [0xEC, 0x82, 1, 2, 0xE7, 0x80];
+        assert_eq!(walk(&two), Ok(vec![(vec![0xEC], vec![1, 2], 4), (vec![0xE7], vec![], 6)]));
+        assert_eq!(walk(&[]), Ok(vec![]));
+        let malformed = |why| Err(ReadError::Malformed(why));
+        assert_eq!(walk(&two[..3]), malformed("Info child runs past its master"));
+        assert_eq!(walk(&two[..5]), malformed("child header runs past its master"));
+        assert_eq!(walk(&[0xEC, 0xFF]), malformed("unknown-size child in Info"));
+        assert_eq!(walk(&[0x00, 0x80]), Err(ReadError::VintTooLong));
     }
 
     #[test]

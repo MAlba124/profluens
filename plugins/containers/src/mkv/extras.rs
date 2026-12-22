@@ -92,9 +92,9 @@ pub fn parse_attachments(element: &[u8]) -> Vec<Attachment> {
         let mut a = Attachment::default();
         for_each_child(file, |h, v| match h.id {
             i if i == id::FILE_UID => a.uid = read_uint(v),
-            i if i == id::FILE_NAME => a.name = text(v),
-            i if i == id::FILE_MEDIA_TYPE => a.media_type = text(v),
-            i if i == id::FILE_DESCRIPTION => a.description = text(v),
+            i if i == id::FILE_NAME => a.name = ebml::read_text(v),
+            i if i == id::FILE_MEDIA_TYPE => a.media_type = ebml::read_text(v),
+            i if i == id::FILE_DESCRIPTION => a.description = ebml::read_text(v),
             i if i == id::FILE_DATA => a.data = v.to_vec(),
             _ => {}
         });
@@ -152,7 +152,7 @@ fn atoms(entry: &[u8], edition: usize, out: &mut Vec<Chapter>) {
         let mut c = Chapter { edition, parent, depth, enabled: true, ..Chapter::default() };
         for_each_child(atom, |h, v| match h.id {
             i if i == id::CHAPTER_UID => c.uid = read_uint(v),
-            i if i == id::CHAPTER_STRING_UID => c.string_uid = text(v),
+            i if i == id::CHAPTER_STRING_UID => c.string_uid = ebml::read_text(v),
             i if i == id::CHAPTER_TIME_START => c.start_ns = read_uint(v),
             i if i == id::CHAPTER_TIME_END => c.end_ns = Some(read_uint(v)),
             i if i == id::CHAPTER_FLAG_HIDDEN => c.hidden = read_uint(v) != 0,
@@ -227,9 +227,9 @@ fn tag_title(simple: &[u8]) -> Option<ChapterTitle> {
     let mut t = ChapterTitle { text: String::new(), language: String::from("und") };
     for_each_child(simple, |h, v| match h.id {
         i if i == id::TAG_NAME => named = ebml::read_string(v).eq_ignore_ascii_case(b"TITLE"),
-        i if i == id::TAG_STRING => t.text = text(v),
-        i if i == id::TAG_LANGUAGE_BCP47 => (t.language, bcp47) = (text(v), true),
-        i if i == id::TAG_LANGUAGE && !bcp47 => t.language = text(v),
+        i if i == id::TAG_STRING => t.text = ebml::read_text(v),
+        i if i == id::TAG_LANGUAGE_BCP47 => (t.language, bcp47) = (ebml::read_text(v), true),
+        i if i == id::TAG_LANGUAGE && !bcp47 => t.language = ebml::read_text(v),
         _ => {}
     });
     (named && !t.text.is_empty()).then_some(t)
@@ -241,18 +241,14 @@ fn title(display: &[u8]) -> ChapterTitle {
     let mut t = ChapterTitle { text: String::new(), language: String::from("eng") };
     let (mut bcp47, mut first) = (false, true);
     for_each_child(display, |h, v| match h.id {
-        i if i == id::CHAP_STRING => t.text = text(v),
-        i if i == id::CHAP_LANGUAGE_BCP47 => (t.language, bcp47) = (text(v), true),
-        i if i == id::CHAP_LANGUAGE && !bcp47 && first => (t.language, first) = (text(v), false),
+        i if i == id::CHAP_STRING => t.text = ebml::read_text(v),
+        i if i == id::CHAP_LANGUAGE_BCP47 => (t.language, bcp47) = (ebml::read_text(v), true),
+        i if i == id::CHAP_LANGUAGE && !bcp47 && first => {
+            (t.language, first) = (ebml::read_text(v), false)
+        }
         _ => {}
     });
     t
-}
-
-// Cold path, once per field.
-#[allow(clippy::disallowed_methods)]
-fn text(v: &[u8]) -> String {
-    String::from_utf8_lossy(ebml::read_string(v)).into_owned()
 }
 
 #[derive(Clone, Debug, Default)]

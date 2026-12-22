@@ -1668,8 +1668,8 @@ impl MkvDemux {
         let caption = |&(t, time_ns, end_ns, byte): &CaptionSpan| {
             Some(Caption { stream: stream(t)?, time_ns, end_ns, byte })
         };
-        let mut captions: Vec<Caption> = spans.iter().filter_map(caption).collect();
-        captions.sort_unstable_by_key(|c| c.time_ns);
+        let captions: Vec<Caption> = spans.iter().filter_map(caption).collect();
+        let captions = crate::captions_by_time(&captions);
         let uncued = left_out.iter().filter_map(|&t| stream(t)).collect();
         let key = crate::mkv::index::key_track(&seek.cues, tracks);
         let aside = placed(&seek.cues, tracks);

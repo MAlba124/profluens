@@ -85,14 +85,15 @@ impl Bits<'_> {
     }
 }
 
-struct Huffman<const N: usize> {
+/// Room for the largest code, one size so the decoder is compiled once.
+struct Huffman {
     count: [u16; MAX_BITS + 1],
-    symbol: [u16; N],
+    symbol: [u16; FIX_LCODES],
 }
 
-impl<const N: usize> Huffman<N> {
+impl Huffman {
     fn build(lengths: &[u8]) -> (Self, i32) {
-        let mut h = Huffman { count: [0; MAX_BITS + 1], symbol: [0; N] };
+        let mut h = Huffman { count: [0; MAX_BITS + 1], symbol: [0; FIX_LCODES] };
         for &l in lengths {
             h.count[l as usize] += 1;
         }
@@ -191,8 +192,8 @@ fn inflate(
                 lengths[256..280].fill(7);
                 lengths[280..FIX_LCODES].fill(8);
                 lengths[FIX_LCODES..].fill(5);
-                let (lcode, _) = Huffman::<FIX_LCODES>::build(&lengths[..FIX_LCODES]);
-                let (dcode, _) = Huffman::<MAX_DCODES>::build(&lengths[FIX_LCODES..]);
+                let (lcode, _) = Huffman::build(&lengths[..FIX_LCODES]);
+                let (dcode, _) = Huffman::build(&lengths[FIX_LCODES..]);
                 codes(bits, out, start, limit, &lcode, &dcode)?;
             }
             2 => dynamic(bits, out, start, limit)?,
@@ -248,7 +249,7 @@ fn dynamic(
     for &at in &ORDER[..ncode] {
         lengths[at] = bits.need(3)? as u8;
     }
-    let (lencode, left) = Huffman::<19>::build(&lengths[..19]);
+    let (lencode, left) = Huffman::build(&lengths[..19]);
     if left != 0 {
         return Err(InflateError::Codes("code length code incomplete"));
     }
@@ -277,24 +278,24 @@ fn dynamic(
         return Err(InflateError::Codes("no end of block code"));
     }
     // An incomplete code is taken only when it is a single code of one bit.
-    let (lcode, left) = Huffman::<MAX_LCODES>::build(&lengths[..nlen]);
+    let (lcode, left) = Huffman::build(&lengths[..nlen]);
     if left < 0 || (left > 0 && nlen != (lcode.count[0] + lcode.count[1]) as usize) {
         return Err(InflateError::Codes("literal and length code"));
     }
-    let (dcode, left) = Huffman::<MAX_DCODES>::build(&lengths[nlen..nlen + ndist]);
+    let (dcode, left) = Huffman::build(&lengths[nlen..nlen + ndist]);
     if left < 0 || (left > 0 && ndist != (dcode.count[0] + dcode.count[1]) as usize) {
         return Err(InflateError::Codes("distance code"));
     }
     codes(bits, out, start, limit, &lcode, &dcode)
 }
 
-fn codes<const L: usize, const D: usize>(
+fn codes(
     bits: &mut Bits<'_>,
     out: &mut Vec<u8>,
     start: usize,
     limit: usize,
-    lcode: &Huffman<L>,
-    dcode: &Huffman<D>,
+    lcode: &Huffman,
+    dcode: &Huffman,
 ) -> Result<(), InflateError> {
     loop {
         let symbol = lcode.decode(bits)? as usize;

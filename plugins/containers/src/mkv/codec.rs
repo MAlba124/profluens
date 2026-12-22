@@ -513,18 +513,6 @@ impl Reframer {
                 length_prefixed_to_annex_b_into(block, *length_size, out)?;
                 Ok(out)
             }
-            Reframer::Swap { width } => {
-                let w = *width as usize;
-                if w == 0 || !block.len().is_multiple_of(w) {
-                    return Err(ReframeError::Malformed("PCM block not a whole number of samples"));
-                }
-                out.clear();
-                out.reserve(block.len());
-                for sample in block.chunks_exact(w) {
-                    out.extend(sample.iter().rev());
-                }
-                Ok(out)
-            }
             Reframer::Narrow { big } => {
                 let (samples, []) = block.as_chunks::<8>() else {
                     return Err(ReframeError::Malformed(
@@ -540,15 +528,15 @@ impl Reframer {
                 }
                 Ok(out)
             }
-            Reframer::Flip { width, big } => {
-                let w = *width as usize;
-                if w == 0 || !block.len().is_multiple_of(w) {
-                    return Err(ReframeError::Malformed("PCM block not a whole number of samples"));
-                }
+            Reframer::Swap { .. } | Reframer::Flip { .. } => {
                 out.clear();
                 out.extend_from_slice(block);
-                flip(out, w, *big);
-                Ok(out)
+                match self.reframe_in_place(out) {
+                    true => Ok(out),
+                    false => {
+                        Err(ReframeError::Malformed("PCM block not a whole number of samples"))
+                    }
+                }
             }
         }
     }
@@ -563,22 +551,8 @@ impl Reframer {
         let length_size = match self {
             Reframer::Passthrough => return true,
             Reframer::Narrow { .. } => return false,
-            Reframer::Flip { width, big } => {
-                let w = *width as usize;
-                if w == 0 || !block.len().is_multiple_of(w) {
-                    return false;
-                }
-                flip(block, w, *big);
-                return true;
-            }
-            Reframer::Swap { width } => {
-                let w = *width as usize;
-                if w == 0 || !block.len().is_multiple_of(w) {
-                    return false;
-                }
-                block.chunks_exact_mut(w).for_each(|sample| sample.reverse());
-                return true;
-            }
+            Reframer::Flip { width, big } => return to_little(block, *width, *big, 0x80),
+            Reframer::Swap { width } => return to_little(block, *width, true, 0),
             Reframer::Nal { length_size } => length_size,
         };
         // Checked whole before a byte changes, so a block that fails is left for the copy.
@@ -826,14 +800,21 @@ pub(crate) fn webm_vtt(text: &[u8], addition: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(text);
 }
 
-/// Little-endian samples of `w` octets with the sign bit of each flipped, in place.
-fn flip(block: &mut [u8], w: usize, big: bool) {
-    for sample in block.chunks_exact_mut(w) {
-        if big {
-            sample.reverse();
-        }
-        sample[w - 1] ^= 0x80;
+/// Samples of `width` octets to little-endian in place, the top octet of each xored with `sign`.
+/// `false` when `block` is not a whole number of them.
+fn to_little(block: &mut [u8], width: u8, big: bool, sign: u8) -> bool {
+    let width = width as usize;
+    if width == 0 || !block.len().is_multiple_of(width) {
+        return false;
     }
+    for sample in block.chunks_exact_mut(width) {
+        if big {
+            // Not `reverse`, its vector paths are 2 KB for a sample of a few octets.
+            (0..width / 2).for_each(|low| sample.swap(low, width - 1 - low));
+        }
+        sample[width - 1] ^= sign;
+    }
+    true
 }
 
 #[cfg(all(test, feature = "mkv_demux", feature = "mkv_mux"))]
@@ -891,6 +872,38 @@ mod tests {
             ReframeError::from(RecordError::Truncated("avcC SPS")),
             ReframeError::Truncated("avcC SPS")
         );
+    }
+
+    /// Samples of any width turn around alike copied and in place, a part of one is refused.
+    #[test]
+    fn pcm_samples_of_any_width_turn_around() {
+        let block: Vec<u8> = (0..120).collect();
+        let mut out = Vec::new();
+        for width in [1u8, 2, 3, 4, 5, 8] {
+            let turned: Vec<u8> =
+                block.chunks(width.into()).flat_map(|s| s.iter().rev().copied()).collect();
+            let mut flipped = turned.clone();
+            flipped
+                .iter_mut()
+                .skip(width as usize - 1)
+                .step_by(width.into())
+                .for_each(|b| *b ^= 0x80);
+            let swap = Reframer::Swap { width };
+            for (how, want) in [(swap, turned), (Reframer::Flip { width, big: true }, flipped)] {
+                assert_eq!(how.reframe_into(&block, &mut out).expect("whole samples"), want);
+                let mut own = block.clone();
+                assert!(how.reframe_in_place(&mut own));
+                assert_eq!(own, want, "{how:?}");
+                if width > 1 {
+                    assert!(how.reframe_into(&block[1..], &mut out).is_err());
+                    assert!(!how.reframe_in_place(&mut own[1..]));
+                    assert_eq!(own, want, "left as it was");
+                }
+            }
+        }
+        let none = Reframer::Swap { width: 0 };
+        assert!(none.reframe_into(&block, &mut out).is_err());
+        assert!(!none.reframe_in_place(&mut block.clone()));
     }
 
     #[test]

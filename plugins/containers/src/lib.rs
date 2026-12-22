@@ -46,3 +46,37 @@ pub mod ps;
 pub mod tsdemux;
 #[cfg(any(feature = "flv_demux", feature = "ps_demux", feature = "ts_demux"))]
 mod unread;
+
+/// `captions` ascending by time, those of one time in the order given.
+// Cold path, once per index.
+#[cfg(any(feature = "mkv_demux", feature = "mp4_demux"))]
+#[allow(clippy::disallowed_methods)]
+fn captions_by_time(
+    captions: &[profluens_core::pipeline::Caption],
+) -> Vec<profluens_core::pipeline::Caption> {
+    let mut order: Vec<(u64, u64)> = captions.iter().map(|c| c.time_ns).zip(0..).collect();
+    order.sort_unstable();
+    order.iter().map(|&(_, n)| captions[n as usize]).collect()
+}
+
+#[cfg(all(test, any(feature = "mkv_demux", feature = "mp4_demux")))]
+// Test fixtures allocate freely.
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use profluens_core::pipeline::Caption;
+
+    #[test]
+    fn captions_of_one_time_keep_the_order_given() {
+        let caption = |n: u32| Caption {
+            stream: n,
+            time_ns: u64::from(n * 7 % 5),
+            end_ns: u64::from(n) + 9,
+            byte: u64::from(100 - n),
+        };
+        let given: Vec<Caption> = (0..100).map(caption).collect();
+        let mut want = given.clone();
+        want.sort_by_key(|c| c.time_ns);
+        assert_eq!(super::captions_by_time(&given), want);
+        assert!(super::captions_by_time(&[]).is_empty());
+    }
+}

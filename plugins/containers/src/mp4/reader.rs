@@ -1199,8 +1199,7 @@ impl Tables {
                 captions.push(Caption { stream: i as u32, time_ns, end_ns, byte: s.offset() });
             }
         }
-        captions.sort_unstable_by_key(|c| c.time_ns);
-        (captions, uncued)
+        (crate::captions_by_time(&captions), uncued)
     }
 
     pub fn track_restart(&self, track: usize, point: u64, on: &dyn Fn(usize) -> bool) -> Restart {

@@ -58,13 +58,6 @@ fn head_in(b: &[u8], at: u64) -> Result<Option<Head>, WalkError> {
     Ok(Some(Head { id, id_len, data, end }))
 }
 
-/// A string element's value as read.
-// Cold path, once per attachment field.
-#[allow(clippy::disallowed_methods)]
-fn label(b: &[u8]) -> String {
-    String::from_utf8_lossy(ebml::read_string(b)).into_owned()
-}
-
 /// A file's Tags, Chapters and image attachments as [`MetaAt`] reads them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Meta {
@@ -252,10 +245,10 @@ struct MetaWalk {
 /// Keeps `b` as the image's `field`, a label or the UID.
 fn keep(pic: &mut Attachment, field: usize, b: &[u8]) {
     match field {
-        MIME => pic.media_type = label(b),
+        MIME => pic.media_type = ebml::read_text(b),
         UID => pic.uid = read_uint(b),
-        NAME => pic.name = label(b),
-        _ => pic.description = label(b),
+        NAME => pic.name = ebml::read_text(b),
+        _ => pic.description = ebml::read_text(b),
     }
 }
 

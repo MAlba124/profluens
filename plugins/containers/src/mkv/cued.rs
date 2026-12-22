@@ -25,6 +25,34 @@ pub(crate) struct Ref {
     pub(crate) duration_ns: Option<u64>,
 }
 
+/// `refs` ascending by time then by where the blocks lie, those alike in the order given. A
+/// relative position and a count of cues each fit `u32`, see [`Cues`].
+// Cold path, once per cued read.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn in_order(refs: &[Ref]) -> Vec<Ref> {
+    let key = |(r, n): (&Ref, u64)| (r.time_ns, r.cluster, r.relative << 32 | n);
+    let mut order: Vec<(u64, u64, u64)> = refs.iter().zip(0..).map(key).collect();
+    order.sort_unstable();
+    order.iter().map(|&(_, _, key)| refs[key as u32 as usize]).collect()
+}
+
+/// Leaves a block cued at several times its earliest cue, `refs` ascending by time.
+// Cold path, once per cued read.
+#[allow(clippy::disallowed_methods)]
+fn cued_once(refs: &mut Vec<Ref>) {
+    let place = |r: &Ref| (r.cluster, r.relative);
+    let mut places: Vec<(u64, u64)> = refs.iter().map(place).collect();
+    places.sort_unstable();
+    if places.windows(2).all(|pair| pair[0] != pair[1]) {
+        return;
+    }
+    let mut seen = vec![false; places.len()];
+    refs.retain(|r| {
+        let first = places.partition_point(|&other| other < place(r));
+        !std::mem::replace(&mut seen[first], true)
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Head {
     Unknown,
@@ -85,18 +113,18 @@ impl Cued {
                 duration_ns: v.duration_ns(i),
             }));
         }
-        refs.sort_by_key(|r| (r.cluster, r.relative, r.time_ns));
-        refs.dedup_by_key(|r| (r.cluster, r.relative));
-        refs.sort_by_key(|r| r.time_ns);
+        let mut refs = in_order(&refs);
+        cued_once(&mut refs);
         Some(refs)
     }
 
     // Cold path, once per cued read.
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn new(refs: Vec<Ref>, scale: u64, from_ns: u64) -> Cued {
-        let mut heads: Vec<(u64, Head)> = refs.iter().map(|r| (r.cluster, Head::Unknown)).collect();
-        heads.sort_by_key(|h| h.0);
-        heads.dedup_by_key(|h| h.0);
+        let mut clusters: Vec<u64> = refs.iter().map(|r| r.cluster).collect();
+        clusters.sort_unstable();
+        clusters.dedup();
+        let heads = clusters.into_iter().map(|cluster| (cluster, Head::Unknown)).collect();
         let mut c = Cued {
             refs,
             heads,
@@ -487,6 +515,75 @@ mod tests {
         assert_eq!(texts, [None, Some("b")]);
         assert_eq!(cued.dropped, 1);
         assert!(!cued.untrusted(), "the first dropped for its size and not its place");
+    }
+
+    /// A block cued again at a later time is read at its earliest alone. A restart between the
+    /// two would else open on the later one, whose stamp is off, and have the file walked.
+    #[test]
+    fn a_block_cued_at_two_times_is_read_at_the_earliest() {
+        let ms = 1_000_000;
+        let blocks: &[(i16, &str)] = &[(0, "a"), (1_000, "b"), (4_000, "c")];
+        let (bytes, mut cues) = file(&[(0, blocks)], 0);
+        let clean = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
+        cues.push(Cue { time_ns: 3_000 * ms, ..cues[0] });
+        // a tick on, so near that the read would take it for the same block and send it twice
+        cues.push(Cue { time_ns: 1_001 * ms, ..cues[1] });
+        let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
+        assert_eq!(refs, clean);
+        for (from, want) in [(0, &["a", "b", "c"][..]), (2_000, &["c"][..])] {
+            let mut cued = Cued::new(refs.clone(), ms, from * ms);
+            let got = read(&mut cued, &bytes);
+            let texts: Vec<_> = got.iter().filter_map(|frame| frame.1.as_deref()).collect();
+            assert_eq!(texts, want, "from {from} ms");
+            assert!(!cued.untrusted() && cued.dropped == 0, "from {from} ms");
+        }
+    }
+
+    /// The order by two stable sorts [`Cued::refs`] stands for.
+    #[test]
+    fn refs_are_in_the_order_of_the_stable_sorts() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |most: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % most
+        };
+        for round in 0..200u64 {
+            // from nearly every block cued twice to nearly none
+            let spread = 2 + round * round / 4;
+            let mut cues: Vec<Cue> = (0..below(150))
+                .map(|n| Cue {
+                    time_ns: below(20 + round),
+                    track: 3 + below(3),
+                    byte: below(spread),
+                    duration_ns: Some(n),
+                    relative: Some(below(4)),
+                })
+                .collect();
+            cues.extend([3, 4, 5].map(|track| Cue {
+                time_ns: 7,
+                track,
+                byte: 1,
+                duration_ns: None,
+                relative: Some(2),
+            }));
+            let packed = Cues::of(&cues);
+            let mut want: Vec<Ref> = Vec::new();
+            for view in [5, 3, 4].map(|track| packed.track(track).expect("cued")) {
+                want.extend(view.iter().map(|cue| Ref {
+                    track: cue.track,
+                    time_ns: cue.time_ns,
+                    cluster: cue.byte,
+                    relative: cue.relative.expect("placed"),
+                    duration_ns: cue.duration_ns,
+                }));
+            }
+            want.sort_by_key(|r| (r.cluster, r.relative, r.time_ns));
+            want.dedup_by_key(|r| (r.cluster, r.relative));
+            want.sort_by_key(|r| r.time_ns);
+            assert_eq!(Cued::refs(&packed, &[5, 3, 4]), Some(want), "round {round}");
+        }
     }
 
     /// Each bogus Cluster costs one head read, and finding the read among the in-flight asks

@@ -2,10 +2,11 @@
 //! cue, the optional fields only on the tracks that state them.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 
 use crate::mkv::ebml::{self, id};
 use crate::mkv::reader::{Cue, cues_body, read_uint};
+use crate::mkv::tags::next_child;
 
 /// No column for a track, no value in a narrow column.
 const NONE: u32 = u32::MAX;
@@ -15,7 +16,7 @@ const WIDE: u32 = u32::MAX - 1;
 const NONE_WIDE: u64 = u64::MAX;
 /// The most cues held, every column then starts below `WIDE`. Those past it are left out.
 const MAX_POINTS: usize = (u32::MAX / 4) as usize;
-/// Track numbers below this are found by a table, the rest by a tree.
+/// Track numbers below this are found by a table, the rest by a search.
 const SMALL: usize = 256;
 
 /// Every track's CuePoints, each track's ascending by time in the order the file states them.
@@ -233,66 +234,56 @@ struct Slot {
     sorted: bool,
 }
 
-/// Where each track's [`Slot`] lies, in the order the Cues first name them.
+/// A slot for each number below [`SMALL`] then one for each of `large`, so ascending by track.
+/// One no cue names stays empty.
 struct Slots {
-    small: [u32; SMALL],
-    large: BTreeMap<u64, u32>,
+    of: Vec<Slot>,
+    /// The track numbers from [`SMALL`] on, ascending.
+    large: Vec<u64>,
 }
 
 impl Slots {
-    fn get(&self, track: u64) -> Option<usize> {
-        let at = match self.small.get(track as usize).filter(|_| track < SMALL as u64) {
-            Some(&at) => Some(at).filter(|&at| at != NONE),
-            None => self.large.get(&track).copied(),
+    // Cold path, once per Cues.
+    #[allow(clippy::disallowed_methods)]
+    fn new(large: Vec<u64>) -> Slots {
+        let empty = |track: u64| Slot {
+            at: TrackCues { track, len: 0, wide_at: 0, relative_at: 0, duration_at: 0 },
+            relative: false,
+            duration: Width::None,
+            filled: 0,
+            last: 0,
+            sorted: true,
         };
-        at.map(|at| at as usize)
+        let of = (0..SMALL as u64).chain(large.iter().copied()).map(empty).collect();
+        Slots { of, large }
     }
 
-    /// The slot of `track`, `next` for one not seen before.
-    fn of(&mut self, track: u64, next: usize) -> usize {
-        if let Some(at) = self.get(track) {
-            return at;
-        }
-        match track < SMALL as u64 {
-            true => self.small[track as usize] = next as u32,
-            false => {
-                self.large.insert(track, next as u32);
-            }
-        }
-        next
+    fn get(&mut self, track: u64) -> Option<&mut Slot> {
+        let at = match track < SMALL as u64 {
+            true => track as usize,
+            false => SMALL + self.large.binary_search(&track).ok()?,
+        };
+        self.of.get_mut(at)
     }
 }
 
 /// Passes every cue to its argument, the same ones in the same order on each call.
 type Each<'a> = &'a dyn Fn(&mut dyn FnMut(Raw));
 
-/// The tables of the cues `each` passes, the same ones on each of its two runs. The first run
-/// counts what each track takes, so the columns are allocated once at their size.
+/// Counts what each track takes into `slots` and gives the cues held and the track numbers
+/// without a slot, once a cue.
 // Cold path, once per Cues.
 #[allow(clippy::disallowed_methods)]
-fn build(tick: u64, each: Each<'_>) -> Cues {
-    let mut slots = Slots { small: [NONE; SMALL], large: BTreeMap::new() };
-    let mut of: Vec<Slot> = Vec::new();
-    let mut total = 0usize;
+fn count(slots: &mut Slots, each: Each<'_>) -> (usize, Vec<u64>) {
+    let (mut total, mut missing) = (0, Vec::new());
     each(&mut |c| {
         if total == MAX_POINTS {
             return;
         }
         total += 1;
-        let n = slots.of(c.track, of.len());
-        if n == of.len() {
-            let at =
-                TrackCues { track: c.track, len: 0, wide_at: 0, relative_at: 0, duration_at: 0 };
-            of.push(Slot {
-                at,
-                relative: false,
-                duration: Width::None,
-                filled: 0,
-                last: 0,
-                sorted: true,
-            });
-        }
-        let s = &mut of[n];
+        let Some(s) = slots.get(c.track) else {
+            return missing.push(c.track);
+        };
         s.at.len += 1;
         s.relative |= c.relative.is_some_and(|r| r < u64::from(NONE));
         s.duration = s.duration.max(match c.ticks {
@@ -301,14 +292,28 @@ fn build(tick: u64, each: Each<'_>) -> Cues {
             Some(_) => Width::Wide,
         });
     });
-    if of.is_empty() {
+    (total, missing)
+}
+
+/// The tables of the cues `each` passes, the same ones on each of its runs. The first run
+/// counts what each track takes, so the columns are allocated once at their size. It is run
+/// again when it finds track numbers from [`SMALL`] on, which few files have.
+// Cold path, once per Cues.
+#[allow(clippy::disallowed_methods)]
+fn build(tick: u64, each: Each<'_>) -> Cues {
+    let mut slots = Slots::new(Vec::new());
+    let (total, mut large) = count(&mut slots, each);
+    if total == 0 {
         return Cues::default();
     }
-    let mut order: Vec<u32> = (0..of.len() as u32).collect();
-    order.sort_unstable_by_key(|&n| of[n as usize].at.track);
+    if !large.is_empty() {
+        large.sort_unstable();
+        large.dedup();
+        slots = Slots::new(large);
+        count(&mut slots, each);
+    }
     let (mut wide_len, mut narrow_len) = (0u32, 0u32);
-    for &n in &order {
-        let s = &mut of[n as usize];
+    for s in &mut slots.of {
         let len = s.at.len;
         let mut column = |on: bool| match on {
             true => {
@@ -329,7 +334,7 @@ fn build(tick: u64, each: Each<'_>) -> Cues {
     let mut narrow = vec![NONE; narrow_len as usize].into_boxed_slice();
     let mut left = total;
     each(&mut |c| {
-        let Some(s) = slots.get(c.track).map(|n| &mut of[n]).filter(|_| left > 0) else {
+        let Some(s) = slots.get(c.track).filter(|_| left > 0) else {
             return;
         };
         left -= 1;
@@ -353,11 +358,11 @@ fn build(tick: u64, each: Each<'_>) -> Cues {
         }
     });
     let (mut by, mut wide_tmp, mut narrow_tmp) = (Vec::new(), Vec::new(), Vec::new());
-    for s in of.iter().filter(|s| !s.sorted) {
+    for s in slots.of.iter().filter(|s| !s.sorted) {
         let (at, len) = (s.at.wide_at as usize, s.at.len as usize);
         by.clear();
-        by.extend(0..s.at.len);
-        by.sort_by_key(|&i| wide[at + i as usize]);
+        by.extend(wide[at..at + len].iter().copied().zip(0..));
+        by.sort_unstable();
         let columns = if s.at.duration_at == WIDE { 3 } else { 2 };
         for column in 0..columns {
             permute(&mut wide[at + column * len..at + (column + 1) * len], &by, &mut wide_tmp);
@@ -369,29 +374,22 @@ fn build(tick: u64, each: Each<'_>) -> Cues {
             }
         }
     }
-    let tracks = order.iter().map(|&n| of[n as usize].at).collect();
+    let tracks = slots.of.iter().map(|s| s.at).filter(|t| t.len > 0).collect();
     Cues { tracks, wide, narrow, tick }
 }
 
-/// `column` in the order `by` names its entries.
-fn permute<T: Copy>(column: &mut [T], by: &[u32], tmp: &mut Vec<T>) {
+/// `column` in the order `by` names its entries, each a time and an index.
+fn permute<T: Copy>(column: &mut [T], by: &[(u64, u64)], tmp: &mut Vec<T>) {
     tmp.clear();
-    tmp.extend(by.iter().map(|&i| column[i as usize]));
+    tmp.extend(by.iter().map(|&(_, i)| column[i as usize]));
     column.copy_from_slice(tmp);
 }
 
 /// The children of the element body `data` up to the first cut short or malformed.
 fn children<'a>(data: &'a [u8], f: &mut dyn FnMut(&'a [u8], &'a [u8])) {
-    let mut at = 0usize;
-    while at < data.len() {
-        let Ok(h) = ebml::read_element_header(data, at) else {
-            break;
-        };
-        let end = match h.data_end() {
-            Ok(Some(e)) if e <= data.len() => e,
-            _ => break,
-        };
-        f(h.id, &data[h.data_start..end]);
+    let mut at = 0;
+    while let Some((h, body, end)) = next_child(data, at) {
+        f(h.id, body);
         at = end;
     }
 }
@@ -422,24 +420,18 @@ fn each_point(body: &[u8], segment_data_start: u64, scale: u64, f: &mut dyn FnMu
 /// A CueTrackPositions body, none without its track or Cluster or with a malformed child.
 fn position(data: &[u8], segment_data_start: u64, time_ns: u64) -> Option<Raw> {
     let (mut track, mut pos, mut ticks, mut relative) = (None, None, None, None);
-    let mut at = 0usize;
-    while at < data.len() {
-        let h = ebml::read_element_header(data, at).ok()?;
-        let end = h.data_end().ok()??;
-        if end > data.len() {
-            return None;
-        }
-        let value = read_uint(&data[h.data_start..end]);
-        if h.id == id::CUE_TRACK {
+    let mut at = 0;
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::UNSAID).ok()? {
+        let value = read_uint(body);
+        if id == id::CUE_TRACK {
             track = Some(value);
-        } else if h.id == id::CUE_CLUSTER_POSITION {
+        } else if id == id::CUE_CLUSTER_POSITION {
             pos = Some(value);
-        } else if h.id == id::CUE_DURATION {
+        } else if id == id::CUE_DURATION {
             ticks = Some(value);
-        } else if h.id == id::CUE_RELATIVE_POSITION {
+        } else if id == id::CUE_RELATIVE_POSITION {
             relative = Some(value);
         }
-        at = end;
     }
     let byte = segment_data_start.saturating_add(pos?);
     Some(Raw { time_ns, track: track?, byte, ticks, relative })
@@ -714,6 +706,35 @@ mod tests {
         assert_eq!(held, [0, 1, 255, 256, 257, 1 << 40, u64::MAX]);
         assert_eq!(cues.track(256).map(|v| v.len()), Some(2));
         assert!(cues.track(2).is_none() && cues.track(258).is_none());
+    }
+
+    /// Many cues on both sides of [`SMALL`], out of time order with runs of equal times, so each
+    /// track is sorted and equal times keep the order stated.
+    #[test]
+    fn tracks_around_the_table_limit_are_sorted_each() {
+        let limit = SMALL as u64;
+        let numbers = [limit + 1, limit - 1, u64::MAX, limit, 3, limit - 2, 1 << 33];
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let points: Vec<(u64, Vec<At>)> = (0..600)
+            .map(|n| {
+                let track = numbers[rng.below(numbers.len() as u64) as usize];
+                let ticks = (track % 2 == 0).then(|| rng.below(1 << 33));
+                (rng.below(12), vec![(track, n, Some(n * 3), ticks)])
+            })
+            .collect();
+        let cues = same(&cues_el(&points), 0, MS);
+        let mut ascending = numbers;
+        ascending.sort_unstable();
+        assert_eq!(cues.tracks().map(|v| v.track()).collect::<Vec<_>>(), ascending);
+        for v in cues.tracks() {
+            assert!(v.len() > 40, "enough for more than an insertion sort");
+            let stated = v.times().iter().zip(v.clusters());
+            assert!(stated.is_sorted(), "equal times in the order stated, by their Cluster");
+        }
+        // the only tracks are past the limit
+        let far: Vec<(u64, Vec<At>)> =
+            (0..9).map(|n| (n, vec![(limit + n % 2, n, None, None)])).collect();
+        assert_eq!(same(&cues_el(&far), 0, MS).tracks().count(), 2);
     }
 
     #[test]

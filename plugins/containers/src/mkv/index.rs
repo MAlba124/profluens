@@ -8,7 +8,7 @@ pub(crate) use profluens_core::pipeline::CAPTION_REACH;
 use profluens_core::pipeline::IndexEntry;
 
 use crate::mkv::codec::{family_for, is_audio_family, is_video_family, lead_of};
-use crate::mkv::cued::{IN_FLIGHT, Ref};
+use crate::mkv::cued::{IN_FLIGHT, Ref, in_order};
 use crate::mkv::cues::{Cues, TrackView};
 use crate::mkv::reader::Track;
 
@@ -75,9 +75,11 @@ pub(crate) fn cue_entries_of(
     linked: &dyn Fn(u64) -> bool,
     tick: u64,
 ) -> Vec<IndexEntry> {
-    let of = |track: u64| cues.track(track).into_iter().flat_map(points);
+    let of = |track: u64| -> Vec<(u64, u64)> {
+        cues.track(track).map(|v| points(v).collect()).unwrap_or_default()
+    };
     let mut keys: Vec<(u64, u64)> = match key {
-        Some(k) => of(k).collect(),
+        Some(k) => of(k),
         None => cues.iter().map(|c| (c.time_ns, c.byte)).collect(),
     };
     keys.dedup_by_key(|k| k.0);
@@ -88,7 +90,7 @@ pub(crate) fn cue_entries_of(
         .filter(on)
         .filter(|t| is_audio_family(family_for(&t.codec_id)))
         .filter(|t| !video || lead_of(t).pre_roll > SHORT_PRE_ROLL)
-        .map(|t| (of(t.track_number).collect(), audio_lead(t, tick)))
+        .map(|t| (of(t.track_number), audio_lead(t, tick)))
         .collect();
     let mut captions: Vec<(u64, u64, u64)> = spans
         .iter()
@@ -104,24 +106,20 @@ pub(crate) fn cue_entries_of(
     // A caption up at a key, or starting before the next key, restarts at the key below its
     // block. A remux writes a bitmap block by its decode time, ahead of the key of the time it
     // shows at, so the one up at a target past the key may lie before the key's Cluster. The
-    // keys are also held ascending by byte, and the captions are swept once in key time order.
+    // keys are also held ascending by byte, and the captions are swept once as the keys go up.
     // Both were a scan per key, minutes on a Cues of a few hundred thousand points.
     let mut by_byte: Vec<(u64, u64)> = keys.iter().map(|&(t, b)| (b, t)).collect();
     by_byte.sort_unstable();
-    let mut order: Vec<usize> = (0..keys.len()).collect();
-    order.sort_by_key(|&i| keys[i].0);
     let mut text: Vec<Option<(u64, u64)>> = vec![None; keys.len()];
     let mut up: BinaryHeap<Reverse<(u64, u64, u64)>> = BinaryHeap::new();
     let mut next = 0;
-    for (n, &i) in order.iter().enumerate() {
-        let time = keys[i].0;
-        let until = order.get(n + 1).map_or(u64::MAX, |&k| keys[k].0);
+    for (i, &(time, byte)) in keys.iter().enumerate() {
+        let until = keys.get(i + 1).map_or(u64::MAX, |key| key.0);
         while let Some(&(start, end, byte)) = captions.get(next).filter(|c| c.0 < until) {
             up.push(Reverse((byte, start, end)));
             next += 1;
         }
         let reach = time.saturating_sub(CAPTION_REACH);
-        let byte = keys[i].1;
         let below = |block: u64| {
             let n = by_byte.partition_point(|k| k.0 <= block);
             by_byte[..n].last().map(|&(b, t)| (t, b))
@@ -284,7 +282,7 @@ pub(crate) fn up_at(
             }
         }
     }
-    refs.sort_unstable_by_key(|r| (r.time_ns, r.cluster, r.relative));
+    let mut refs = in_order(&refs);
     refs.dedup_by_key(|r| (r.cluster, r.relative));
     refs.drain(..refs.len().saturating_sub(IN_FLIGHT));
     refs

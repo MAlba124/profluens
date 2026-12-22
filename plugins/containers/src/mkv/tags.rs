@@ -54,16 +54,9 @@ pub fn index_segment(prefix: &[u8]) -> Option<SegmentIndex> {
     let mut seek_heads = 0usize;
     let mut at = segment_data_start as usize;
     // `seek_heads` bounds how many are read.
-    while at < prefix.len() {
-        let Ok(h) = ebml::read_element_header(prefix, at) else {
-            break;
-        };
+    while let Some((h, body, end)) = next_child(prefix, at) {
         if h.id == id::CLUSTER {
             break; // frames begin; the front metadata is behind us
-        }
-        let Ok(Some(end)) = h.data_end() else { break };
-        if end > prefix.len() || end <= at {
-            break;
         }
         match h.id {
             i if i == id::INFO => index.info = Some(at as u64),
@@ -73,7 +66,7 @@ pub fn index_segment(prefix: &[u8]) -> Option<SegmentIndex> {
             i if i == id::CHAPTERS => index.chapters = Some(at as u64),
             i if i == id::SEEK_HEAD && seek_heads < 2 => {
                 seek_heads += 1;
-                index_seek_head(&prefix[h.data_start..end], segment_data_start, &mut index);
+                index_seek_head(body, segment_data_start, &mut index);
             }
             _ => {}
         }
@@ -83,17 +76,9 @@ pub fn index_segment(prefix: &[u8]) -> Option<SegmentIndex> {
 }
 
 fn index_seek_head(data: &[u8], segment_data_start: u64, index: &mut SegmentIndex) {
-    let mut at = 0usize;
-    while at < data.len() {
-        let Ok(h) = ebml::read_element_header(data, at) else {
-            return;
-        };
-        let Ok(Some(end)) = h.data_end() else { return };
-        if end > data.len() || end <= at {
-            return;
-        }
+    for_each_child(data, |h, seek| {
         if h.id == id::SEEK
-            && let Some((target, pos)) = seek_entry(&data[h.data_start..end])
+            && let Some((target, pos)) = seek_entry(seek)
         {
             let abs = segment_data_start.saturating_add(pos);
             match target {
@@ -105,27 +90,19 @@ fn index_seek_head(data: &[u8], segment_data_start: u64, index: &mut SegmentInde
                 _ => &mut 0,
             };
         }
-        at = end;
-    }
+    });
 }
 
 fn seek_entry(data: &[u8]) -> Option<(&[u8], u64)> {
-    let mut at = 0usize;
+    let mut at = 0;
     let mut target = None;
     let mut pos = None;
-    while at < data.len() {
-        let h = ebml::read_element_header(data, at).ok()?;
-        let end = h.data_end().ok()??;
-        if end > data.len() || end <= at {
-            return None;
-        }
-        let body = &data[h.data_start..end];
-        if h.id == id::SEEK_ID {
+    while let Some((id, body)) = ebml::child(data, &mut at, ebml::UNSAID).ok()? {
+        if id == id::SEEK_ID {
             target = Some(body);
-        } else if h.id == id::SEEK_POSITION {
+        } else if id == id::SEEK_POSITION {
             pos = Some(read_uint(body));
         }
-        at = end;
     }
     Some((target?, pos?))
 }

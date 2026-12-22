@@ -87,17 +87,19 @@ struct Entry {
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn parse(data: &[u8]) -> Result<(Coding, Vec<Step>), ReadError> {
+    // The highest order first, those of one order as stated.
     let mut entries: Vec<Entry> = Vec::new();
     for_each(data, "ContentEncodings", |h, body| {
         if h == id::CONTENT_ENCODING {
             if entries.len() == MAX_STEPS {
                 return Err(ReadError::Malformed("more ContentEncodings than the reader takes"));
             }
-            entries.push(entry(body)?);
+            let new = entry(body)?;
+            let at = entries.iter().position(|e| e.order < new.order).unwrap_or(entries.len());
+            entries.insert(at, new);
         }
         Ok(())
     })?;
-    entries.sort_by_key(|e| std::cmp::Reverse(e.order));
     let mut coding = Coding::default();
     let mut private = Vec::new();
     for e in entries {
@@ -167,16 +169,9 @@ fn for_each<'a>(
     mut f: impl FnMut(&[u8], &'a [u8]) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let mut at = 0;
-    while at < data.len() {
-        let h = ebml::read_child_header(data, at)?;
-        let end = h
-            .data_end()?
-            .ok_or(ReadError::Malformed("unknown-size child in a ContentEncodings master"))?;
-        if end > data.len() {
-            return Err(ReadError::Malformed(what));
-        }
-        f(h.id, &data[h.data_start..end])?;
-        at = end;
+    let unknown = "unknown-size child in a ContentEncodings master";
+    while let Some((id, body)) = ebml::child(data, &mut at, [unknown, what])? {
+        f(id, body)?;
     }
     Ok(())
 }
@@ -288,6 +283,29 @@ mod tests {
         assert_eq!(coding.frames, [Step::Zlib, Step::Strip(vec![0x0b, 0x77])]);
         assert_eq!(private, [Step::Zlib]);
         assert!(coding.transforms() && coding.refused.is_none());
+    }
+
+    /// Encodings of one order are undone as stated, and the last refused named is of the
+    /// highest order.
+    #[test]
+    fn entries_of_one_order_keep_the_order_stated() {
+        let strip = |order: u64, prefix: &[u8]| encoding(order, 2, 0, 3, prefix);
+        for (orders, want) in [
+            ([5, 5, 5, 5], *b"abcd"),
+            ([0, 1, 2, 3], *b"dcba"),
+            ([3, 2, 1, 0], *b"abcd"),
+            ([1, 2, 1, 2], *b"bdac"),
+            ([2, 1, 3, 2], *b"cadb"),
+        ] {
+            let entries: Vec<Vec<u8>> =
+                orders.iter().zip(b"abcd").map(|(&order, &name)| strip(order, &[name])).collect();
+            let (_, private) = parse(&body(&entries)).unwrap();
+            assert_eq!(private, want.map(|name| Step::Strip(vec![name])), "{orders:?}");
+        }
+        let five: Vec<Vec<u8>> = (0..5).map(|order| strip(order, b"x")).collect();
+        assert!(matches!(parse(&body(&five)), Err(ReadError::Malformed(_))));
+        let refused = [encoding(1, 1, 0, 1, &[]), encoding(2, 1, 0, 2, &[])];
+        assert_eq!(parse(&body(&refused)).unwrap().0.refused, Some(Refusal::Algo(2)));
     }
 
     #[test]

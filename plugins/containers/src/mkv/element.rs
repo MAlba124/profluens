@@ -56,7 +56,8 @@ use crate::mkv::extras::{Extras, MkvExtras, parse_attachments, parse_chapters};
 use crate::mkv::false_keys::{FalseCues, near};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::index::{
-    CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of, placed, up_at,
+    CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of,
+    placed, up_at,
 };
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::mux_multi::HeldPools;
@@ -773,6 +774,9 @@ struct PadTrack {
     last: Option<(u64, u16)>,
     /// The Cluster `last` was walked in.
     last_cluster: u64,
+    /// From the byte the walk of a caption track began at to the last Cluster it got to, without
+    /// a gap. None since a flush or a link.
+    walked: Option<(u64, u64)>,
     family: &'static str,
     codec_head: Vec<u8>,
     reframer: Reframer,
@@ -1225,6 +1229,8 @@ pub struct MkvDemux {
     /// The input was pushed, nothing is read aside.
     pushed: bool,
     walk_from: u64,
+    /// The Cluster of the last frame walked past.
+    cluster_at: u64,
     /// Frames that failed to reframe at the end, past the bus.
     lost: u64,
     /// The largest keyframe of a linked video track read on its own lately, decaying.
@@ -1472,6 +1478,7 @@ impl MkvDemux {
             up_off: false,
             pushed: false,
             walk_from: 0,
+            cluster_at: 0,
             lost: 0,
             key_bytes: 0,
             hold: Hold::Off,
@@ -2346,6 +2353,9 @@ impl MkvDemux {
             && let Some(mut frame) = self.pop_frame(pulled)
         {
             let number = frame.track_number;
+            if frame.cluster > self.cluster_at {
+                self.captions_to(frame.cluster, still_video);
+            }
             let of = |pt: &PadTrack| {
                 pt.linked && pt.track_number == number && (!still_video || pt.kind == Kind::Video)
             };
@@ -2906,7 +2916,8 @@ impl MkvDemux {
         (pull.win, pull.stash) = (None, None);
         pull.walk.restart(byte, byte != 0 && byte != self.seek.segment_data_start);
         self.seek.grown.jump(false);
-        (self.walk_from, self.rap_read) = (byte, None);
+        self.walk_at(byte);
+        self.rap_read = None;
         while let Some(frame) = self.front.pop_front() {
             Self::recycle(&mut self.reader, frame);
         }
@@ -3035,6 +3046,7 @@ impl MkvDemux {
         let tick = self.tick(ctx.pulls(Self::IN));
         for pt in &mut self.pad_tracks {
             (pt.started, pt.last, pt.gap, pt.read_to, pt.over) = (false, None, None, None, false);
+            pt.walked = None;
             pt.gate = match (pt.kind, point) {
                 (Kind::Video, _) => Gate::Keyframe { from: 0 },
                 (Kind::Audio, Some(point)) => {
@@ -3102,7 +3114,7 @@ impl MkvDemux {
         );
         pt.held.drain(..).chain(pt.cue.take()).for_each(|f| Self::recycle(&mut self.reader, f));
         (pt.pad, pt.linked, pt.started, pt.last, pt.gap) = (pad, on, false, None, None);
-        (pt.read_to, pt.over) = (None, false);
+        (pt.read_to, pt.over, pt.walked) = (None, false, None);
         let from = restart.and_then(|target| target.at.nanos());
         pt.gate = match (pt.kind, from) {
             (Kind::Video, _) => Gate::Keyframe { from: 0 },
@@ -3252,6 +3264,42 @@ impl MkvDemux {
         pads.map(|pt| pt.last_cluster).fold(byte, u64::min)
     }
 
+    /// Where a walk from `byte` starts for the caption tracks that start with it. No index says
+    /// where a caption up at the target is stored, so it goes back up to [`CAPTION_REACH`] of the
+    /// target, beside video at most [`CAPTION_BYTES`]. One walked from there to `byte` has put out
+    /// what lies between.
+    fn with_captions(&self, byte: u64) -> u64 {
+        let linked = |kind| self.pad_tracks.iter().filter(move |pt| pt.linked && pt.kind == kind);
+        let Some(index) = self.rated.as_ref() else {
+            return byte;
+        };
+        let reach = Timestamp(self.cued_from.saturating_sub(CAPTION_REACH));
+        let video = linked(Kind::Video).next().is_some();
+        let least = if video { byte.saturating_sub(CAPTION_BYTES) } else { 0 };
+        let back = index.resolve(reach).map_or(byte, |(back, _)| back);
+        let back = back.max(least).min(byte);
+        let read = |(from, to): (u64, u64)| from <= back && byte <= to;
+        let starts = |pt: &PadTrack| pt.last.is_none() && !pt.walked.is_some_and(read);
+        if linked(Kind::Other).any(starts) { back } else { byte }
+    }
+
+    /// The walk got to `cluster`, a `still` puts out none of the captions it passes.
+    fn captions_to(&mut self, cluster: u64, still: bool) {
+        self.cluster_at = cluster;
+        for pt in self.pad_tracks.iter_mut().filter(|pt| pt.kind == Kind::Other) {
+            pt.walked = pt.walked.filter(|_| !still).map(|(from, to)| (from, to.max(cluster)));
+        }
+    }
+
+    /// The walk goes on at `byte`, behind a gap where the captions were not read up to there.
+    fn walk_at(&mut self, byte: u64) {
+        (self.walk_from, self.cluster_at) = (byte, 0);
+        for pt in self.pad_tracks.iter_mut().filter(|pt| pt.kind == Kind::Other) {
+            let near = pt.walked.filter(|&(from, to)| from <= byte && byte <= to);
+            pt.walked = near.or(pt.linked.then_some((byte, byte)));
+        }
+    }
+
     fn restart_pull(&mut self, ctx: &Ctx, from: SeekTarget) {
         if let CuesRead::Asked { at, len, .. } = self.seek.read {
             self.seek.read = CuesRead::Want { at, len };
@@ -3261,12 +3309,13 @@ impl MkvDemux {
             c.restart(self.cued_from);
         }
         let (aimed, aim) = self.aimed(from);
-        let byte = self.not_past_the_video(aimed);
+        let kept = self.not_past_the_video(aimed);
         let uncued = self.seek.cues.is_empty() && self.seek.read == CuesRead::Done;
+        let byte = if uncued && !ctx.still() { self.with_captions(kept) } else { kept };
         let target = from.at.nanos().filter(|_| uncued && !ctx.still() && aim.is_some());
         let first = self.seek.parsed.first_cluster;
         self.sought = target.map(|target| Sought::new(target, self.seek.grown.back(), first));
-        self.walk_from = byte;
+        self.walk_at(byte);
         self.still_done = false;
         self.held_false_keys = [None; 8];
         self.up = if self.still_video(ctx) { None } else { self.up_from(from.to_byte.min(byte)) };
@@ -3281,10 +3330,27 @@ impl MkvDemux {
         (pull.win, pull.stash) = (None, None);
         pull.walk.restart(byte, resync);
         pull.walk.lead = lead;
+        if uncued && !ctx.still() {
+            // what an earlier restart aimed at says nothing of this one
+            for pt in &mut self.pad_tracks {
+                if let (Kind::Video, Gate::Keyframe { from }) = (pt.kind, &mut pt.gate) {
+                    *from = 0;
+                }
+            }
+        }
         if let Some(video_from) = self.video_from.take() {
             // the index may have learned a keyframe since the seek was planned
             let key = self.seek.grown.before(video_from).filter(|_| uncued);
             self.hold_video(key.map_or(video_from, |key| key.1), from.at);
+        }
+        if byte < kept {
+            // read for the captions, the pictures there are not
+            let at = aim.or(from.at.nanos()).unwrap_or(0);
+            for pt in &mut self.pad_tracks {
+                if let (Kind::Video, Gate::Keyframe { from }) = (pt.kind, &mut pt.gate) {
+                    *from = at;
+                }
+            }
         }
     }
 
@@ -4147,6 +4213,7 @@ impl Element for MkvDemux {
                 linked: false,
                 last: None,
                 last_cluster: 0,
+                walked: None,
                 gap: None,
                 family,
                 codec_head,

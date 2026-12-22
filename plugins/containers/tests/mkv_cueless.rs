@@ -567,6 +567,63 @@ impl Play {
     }
 }
 
+#[test]
+fn a_seek_sends_the_caption_up_at_its_target_and_starts_the_video_no_earlier() {
+    let captions = [(1_000, 13_000), (32_000, 13_000)];
+    for apart in [2, 10] {
+        let film = Film { secs: 60, key: &|s| s % apart == 0, captions: &captions, ..FILM };
+        let file = film.build();
+        for (to_ms, up) in [(7_300, 1_000), (13_000, 1_000), (44_000, 32_000)] {
+            let seek = |played: usize, streams: &[u32]| {
+                let mut play = Play::of(&file, streams);
+                play.until(|play| play.came(VIDEO, played));
+                play.seek(to_ms);
+                play.until(|_| false);
+                play
+            };
+            for played in [0, 50 * 25] {
+                let (with, without) =
+                    (seek(played, &[VIDEO, SOUND, TEXT]), seek(played, &[VIDEO, SOUND]));
+                let how = format!("{to_ms} behind {played} pictures, a key each {apart} s");
+                assert_eq!(with.taken(TEXT).first().map(|text| text.0), Some(up), "{how}");
+                let key = with.taken(VIDEO)[0];
+                assert!(key.1 && key.0 <= to_ms && key.0 + 12_000 > to_ms, "{key:?} {how}");
+                assert_eq!(with.taken(VIDEO), without.taken(VIDEO), "{how}");
+                sounds_from(&with.taken(SOUND), to_ms);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_seek_goes_back_for_a_caption_at_most_eight_mebibytes_beside_video_and_not_without_one() {
+    let film = Film {
+        secs: 60,
+        key: &|s| s % 2 == 0,
+        picture: &|_| 40 << 10,
+        captions: &[(21_000, 30_000), (39_000, 10_000)],
+        ..FILM
+    };
+    let file = film.build();
+    let key = clusters(&file)[40];
+    let first = |streams: &[u32]| {
+        let mut play = Play::of(&file, streams);
+        play.until(|play| play.came(VIDEO, 50 * 25));
+        play.seek(40_500);
+        play.until(|_| false);
+        let first = play.asked.lock().unwrap().iter().map(|ask| ask.0).min().unwrap();
+        (first, play.taken(TEXT))
+    };
+    let (with, texts) = first(&[VIDEO, SOUND, TEXT]);
+    assert!((key - (8 << 20)..key - (7 << 20)).contains(&with), "{} back", key - with);
+    assert_eq!(texts, [(39_000, true)], "the one nearer");
+    assert_eq!(first(&[VIDEO, SOUND]).0, key);
+    let mut play = Play::of(&file, &[SOUND, TEXT]);
+    play.seek(40_500);
+    play.until(|_| false);
+    assert_eq!(play.taken(TEXT), [(21_000, true), (39_000, true)], "no picture, no bound");
+}
+
 /// Its Cues say where the keyframe is once they are in, a key each 10 s is read past till then.
 #[test]
 fn a_seek_in_a_file_whose_cues_are_not_in_yet_goes_back_by_no_guess() {
@@ -723,6 +780,42 @@ fn a_frame_without_a_stamp_says_nothing_of_where_the_walk_is() {
     assert_eq!(video[0], (10_000, true));
 }
 
+#[test]
+fn a_key_far_before_its_target_is_not_left_out_for_a_caption() {
+    let film = Film { secs: 60, key: &|s| s % 30 == 0, captions: &[(56_000, 5_000)], ..FILM };
+    let mut play = Play::of(&film.build(), &[VIDEO, SOUND, TEXT]);
+    play.until(|play| play.came(VIDEO, 59 * 25));
+    play.seek(58_000);
+    play.until(|_| false);
+    assert_eq!((play.taken(VIDEO)[0], play.taken(TEXT)), ((30_000, true), vec![(56_000, true)]));
+}
+
+#[test]
+fn a_still_goes_back_for_no_caption_and_no_further_for_a_key() {
+    let film = Film { secs: 60, key: &|s| s % 10 == 0, captions: &[(20_000, 30_000)], ..FILM };
+    let file = film.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND, TEXT]);
+    let plan = play.pipeline.control().seek(Timestamp(37_300 * MS), SeekMode::Key);
+    assert!(matches!(plan, Ok(SeekPlan::Seek { .. })), "{plan:?}");
+    play.until(|play| play.came(VIDEO, 1) || !play.taken(VIDEO).is_empty());
+    assert_eq!(play.taken(VIDEO), [(40_000, true)]);
+    let lowest = play.asked.lock().unwrap().iter().map(|ask| ask.0).filter(|at| *at > 0).min();
+    assert!(lowest > Some(clusters(&file)[30]), "{lowest:?} asked");
+}
+
+#[test]
+fn a_sound_joined_beside_captions_leaves_no_hole_in_pictures_read_from_far_before() {
+    let film = Film { secs: 60, key: &|s| s % 30 == 0, ..FILM };
+    let file = film.build();
+    let mut play = Play::of(&file, &[VIDEO, TEXT]);
+    play.seek(58_000);
+    play.until(|play| play.came(VIDEO, 5));
+    play.join(SOUND, 58_000, (file.len() as u64 * 58 / 60, 58));
+    play.until(|_| false);
+    let video = play.taken(VIDEO);
+    assert_eq!((video[0], hole(&video, PICTURE_MS)), ((30_000, true), None));
+}
+
 /// A film with a Duration and no Cues, a Cluster of `span` s that each keyframe heads.
 fn long_film(secs: u64, span: u64) -> Vec<u8> {
     let mut writer = MatroskaWriter::new(vec![
@@ -778,6 +871,21 @@ fn a_seek_long_behind_the_last_picture_reads_the_sound_once() {
     assert!(read < 2 * tail, "{read} read of a tail of {tail}");
 }
 
+/// The sound is read from the start of the file, ahead of the only key before the target.
+#[test]
+fn a_sound_joined_during_a_seek_beside_captions_leaves_the_video_its_key() {
+    let file = Film { secs: 80, key: &|s| s % 25 == 0, ..FILM }.build();
+    for streams in [&[VIDEO][..], &[VIDEO, TEXT]] {
+        let mut play = Play::of(&file, streams);
+        play.seek(12_700);
+        play.until(|play| !play.asked.lock().unwrap().is_empty());
+        assert!(!play.came(VIDEO, 1));
+        play.join(SOUND, 12_700, (0, 0));
+        play.until(|_| false);
+        assert_eq!(play.taken(VIDEO)[0], (0, true), "{streams:?}");
+    }
+}
+
 impl Play {
     /// `stream` joins to present from `at_ms`, read from where the published index says.
     fn join_told(&mut self, stream: u32, at_ms: u64) {
@@ -806,6 +914,26 @@ fn a_sound_joined_right_behind_a_seek_by_estimate_leaves_the_video_its_key() {
     play.join_told(SOUND, 12_700);
     play.until(|_| false);
     assert_eq!(play.taken(VIDEO)[0], (0, true));
+}
+
+/// The sound lies 2 s ahead of the pictures and captions beside it.
+#[test]
+fn a_sound_switched_right_behind_a_seek_leaves_the_caption_up_at_its_target() {
+    let captions = [(27_900, 5_000)];
+    let picture = |_| 16 << 10;
+    let key = |s| s % 2 == 0;
+    let film =
+        Film { secs: 50, key: &key, picture: &picture, captions: &captions, ahead: 2, ..FILM };
+    let file = film.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND, TEXT]);
+    play.until(|play| play.came(VIDEO, 45 * 25));
+    play.seek(28_000);
+    play.until(|play| play.came(SOUND, 1));
+    assert!(!play.came(VIDEO, 1) && !play.came(TEXT, 1));
+    play.pipeline.remove(play.sinks[1], Leave::Cut).unwrap();
+    play.join_told(SOUND, 28_000);
+    play.until(|_| false);
+    assert_eq!(play.taken(TEXT), [(27_900, true)]);
 }
 
 /// The head says a second in a hundred more than there is.

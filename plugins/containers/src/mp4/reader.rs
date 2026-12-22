@@ -275,6 +275,8 @@ impl std::fmt::Debug for Sample {
 pub struct Track {
     pub track_id: u32,
     pub timescale: u32,
+    /// The length its `mdhd` or edits state, a video's at least to the end of its last picture on
+    /// the clock of [`Track::stamp_ns`]. 0 for unknown.
     pub duration_ns: u64,
     /// The first presented edit's `media_time` in media ticks (8.6.6). For audio of a family
     /// with priming this is the encoder's priming, for one without it is media the edit cuts. A
@@ -3231,6 +3233,12 @@ fn resolve_track(
         if spans.abs_diff(duration_ns) > ticks_to_ns(1, movie_scale) {
             duration_ns = spans;
         }
+    } else if kind == TrackKind::Video && duration_ns != 0 {
+        // the composition offsets and the empty edits show the pictures later than decoded
+        let late = edits.as_ref().and_then(|list| list.edits.last());
+        let late = late.map_or(0, |edit| edit.start.saturating_sub(edit.media));
+        let end = stbl.as_ref().and_then(crate::mp4::stbl::pictures_end).unwrap_or(0);
+        duration_ns = duration_ns.max(ticks_to_ns(end.saturating_add(late), mdhd.timescale));
     }
     let frame_decodes = frame_decodes(&entry, mdhd.timescale, frame_ticks);
     // the stamps less the delay run on the edits' timeline, the last one ends the audio

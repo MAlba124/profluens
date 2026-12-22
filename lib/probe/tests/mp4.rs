@@ -113,6 +113,20 @@ fn a_fragmented_movie_without_mehd_lasts_its_fragments() {
     }
 }
 
+/// Without an edit list the pictures are stamped by their composition offsets, 80 ms late with
+/// B-frames, and the video and the movie last to the end of the last.
+#[test]
+fn a_movie_without_an_edit_list_lasts_to_the_end_of_its_last_picture() {
+    let source = ["-f", "lavfi", "-i", "testsrc2=d=5:s=160x96:r=25", "-c:v", "libx264"];
+    let form = ["-bf", "2", "-use_editlist", "0"];
+    let Some(bytes) = ffmpeg("unedited.mp4", &[&source[..], &form].concat()) else { return };
+    for want in [profluens_probe::Want::ALL, profluens_probe::Want::TRACKS] {
+        let (opened, _) = open_with(&bytes, want, profluens_probe::Caps::default());
+        let opened = opened.unwrap();
+        assert_eq!((opened.tracks[0].duration_ns, opened.duration_ns), (5_080 * MS, 5_080 * MS));
+    }
+}
+
 /// A fragmented movie's index is complete where a `sidx` or an `mfra` lists its fragments,
 /// with neither it holds the first and states the stretch past it unread.
 #[test]

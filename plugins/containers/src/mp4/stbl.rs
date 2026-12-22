@@ -521,6 +521,45 @@ pub(crate) fn split_delay_of(stbl: &Stbl<'_>) -> Result<Option<i64>, Unstated> {
     Ok(Some(delay_of(edits, split.map_or(Lead::Nothing, |(_, at)| Lead::Split(at)))))
 }
 
+/// The samples from the end of a video track [`pictures_end`] looks at. A picture is shown after
+/// at most 16 decoded later, what the largest H.264 and H.265 picture buffers hold.
+const REORDERED: usize = 32;
+
+/// The media time the last shown picture of `stbl` ends at, off its last `stts` and `ctts` rows.
+/// None where the `stts` times other than every sample.
+pub(crate) fn pictures_end(stbl: &Stbl<'_>) -> Option<i64> {
+    let (rows, stated) = stts_rows(stbl.stts).ok()?;
+    if stated != stbl.count as u64 {
+        return None;
+    }
+    let decoded = rows.iter().map(count_and_value).try_fold(0u64, |sum, (count, delta)| {
+        sum.checked_add(u64::from(count).checked_mul(u64::from(delta))?)
+    });
+    let mut end = i64::try_from(decoded?).ok()?;
+    let offsets = stbl.ctts.and_then(|body| {
+        let count = u32::from_be_bytes(*body.get(4..)?.first_chunk()?) as usize;
+        body[8..].as_chunks::<8>().0.get(..count)
+    });
+    let offsets = from_last(offsets.unwrap_or(&[])).chain(std::iter::repeat(0));
+    let mut last = None;
+    for (delta, offset) in from_last(rows).zip(offsets).take(REORDERED) {
+        last = last.max(Some(end.saturating_add(i64::from(offset as i32))));
+        end -= i64::from(delta);
+    }
+    last
+}
+
+fn count_and_value(row: &[u8; 8]) -> (u32, u32) {
+    let word = |at: usize| u32::from_be_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
+    (word(0), word(4))
+}
+
+/// The value of each sample `rows` run over, the last sample's first.
+fn from_last(rows: &[[u8; 8]]) -> impl Iterator<Item = u32> + '_ {
+    let runs = rows.iter().rev().map(count_and_value);
+    runs.flat_map(|(count, value)| std::iter::repeat_n(value, count as usize))
+}
+
 #[cfg(test)]
 fn cut_delay_of(stbl: &Stbl<'_>) -> Option<i64> {
     split_delay_of(stbl).ok().flatten()

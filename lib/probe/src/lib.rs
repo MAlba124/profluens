@@ -83,7 +83,8 @@ pub struct Caps {
     /// [`Opened::head`] is then a `moov` rebuilt for describing, not one a demuxer starts from, a
     /// track's bitrate is known only where its entry or a constant sample size states it, and its
     /// frame duration is that of the first `stts` runs. The delay of audio without priming behind
-    /// an edit is 0, unknown, where its tables were not held.
+    /// an edit is 0, unknown, where its tables were not held, and a video without an edit list
+    /// lasts what its `mdhd` states, up to its first composition offsets short.
     pub sparse_moov: bool,
 }
 

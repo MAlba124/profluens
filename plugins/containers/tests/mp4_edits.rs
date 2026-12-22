@@ -286,3 +286,87 @@ fn the_edits_set_the_duration_and_what_is_not_followed_is_said() {
     );
     assert_eq!(past.samples().len(), 15, "nothing is dropped");
 }
+
+/// `file` with `change` made to the body of its first box `kind`.
+fn patched(mut file: Vec<u8>, kind: &[u8; 4], change: impl Fn(&mut [u8])) -> Vec<u8> {
+    let at = file.windows(4).position(|name| name == kind).expect("the box");
+    let size = u32::from_be_bytes(file[at - 4..at].try_into().unwrap()) as usize;
+    change(&mut file[at + 4..at - 4 + size]);
+    file
+}
+
+/// B-frames shown from their first picture two pictures in, 15 in all, without an edit list and
+/// with `moved` pictures added to the offset of each `ctts` row, version 1.
+fn unedited(moved: impl Fn(usize) -> i32) -> Vec<u8> {
+    patched(edited("bframes_h264.mp4", &[]), b"ctts", |body| {
+        body[0] = 1;
+        for (row, bytes) in body[8..].chunks_mut(8).enumerate() {
+            let offset = i32::from_be_bytes(bytes[4..].try_into().unwrap());
+            let offset = offset + moved(row) * PICTURE as i32;
+            bytes[4..].copy_from_slice(&offset.to_be_bytes());
+        }
+    })
+}
+
+/// The length the video of `file` states and where its last shown picture ends.
+fn lengths(file: &[u8]) -> (u64, u64) {
+    let reader = Mp4Reader::new(file).expect("the movie resolves");
+    let last = reader.samples().filter(|s| !s.hidden()).map(|s| s.pts()).max().unwrap();
+    (reader.tracks()[0].duration_ns, reader.ticks_to_ns(0, last + PICTURE))
+}
+
+#[test]
+fn a_video_without_an_edits_end_lasts_to_the_end_of_its_last_picture() {
+    let lead = 2 * PICTURE as i32;
+    let at_rate_2 = |file| patched(file, b"elst", |body| body[17..19].copy_from_slice(&[2, 0]));
+    for (name, file, end) in [
+        ("no edit list", unedited(|_| 0), 17),
+        ("the first picture alone at 0", unedited(|row| if row == 0 { -2 } else { 0 }), 17),
+        ("the last picture held back", unedited(|row| if row == 10 { 2 } else { 0 }), 18),
+        ("an edit at another rate", at_rate_2(edited("bframes_h264.mp4", &[(1000, lead)])), 17),
+        ("an edit open from 0", edited("bframes_h264.mp4", &[(0, 0)]), 17),
+        ("an open edit shown late", edited("bframes_h264.mp4", &[(1000, -1), (0, lead)]), 30),
+        (
+            "an open edit behind another and a pause",
+            edited("bframes_h264.mp4", &[(400, lead), (1000, -1), (0, lead + 6 * PICTURE as i32)]),
+            30,
+        ),
+    ] {
+        assert_eq!(lengths(&file), (stamp(end), stamp(end)), "{name}");
+    }
+}
+
+#[test]
+fn a_video_whose_pictures_end_before_its_stated_length_keeps_it() {
+    let lead = 2 * PICTURE as i32;
+    let edit = |entries: &[(u32, i32)]| edited("bframes_h264.mp4", entries);
+    let unstated = patched(unedited(|_| 0), b"mdhd", |body| body[16..20].fill(0));
+    let more = patched(unedited(|_| 0), b"stts", |body| body[11] = 16);
+    for (name, file, stated, end) in [
+        ("offsets below 0", unedited(|_| -2), stamp(16), stamp(15)),
+        ("an edit open from the first picture", edit(&[(0, lead)]), stamp(16), stamp(15)),
+        ("an edit from the first picture", edit(&[(1000, lead)]), stamp(15), stamp(15)),
+        ("an edit from 0", edit(&[(1000, 0)]), stamp(15), stamp(15)),
+        ("an edit shown late", edit(&[(200, -1), (1000, lead)]), stamp(18), stamp(18)),
+        ("no length stated", unstated, 0, stamp(17)),
+        ("more times than samples", more, stamp(16), stamp(17)),
+    ] {
+        assert_eq!(lengths(&file), (stated, end), "{name}");
+    }
+}
+
+#[test]
+fn a_sound_keeps_the_length_it_states() {
+    let file = edited("tiny_av.mp4", &[]);
+    let sound = file.windows(4).rposition(|name| name == b"mdhd").unwrap();
+    let file = [
+        &file[..sound],
+        &patched(file[sound - 4..].to_vec(), b"mdhd", |body| {
+            body[16..20].copy_from_slice(&24_000u32.to_be_bytes());
+        })[4..],
+    ]
+    .concat();
+    let reader = Mp4Reader::new(&file).expect("the movie resolves");
+    let lengths: Vec<_> = reader.tracks().iter().map(|track| track.duration_ns).collect();
+    assert_eq!(lengths, [stamp(15), 500_000_000]);
+}

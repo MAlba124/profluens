@@ -1596,6 +1596,9 @@ impl Element for OggDemux {
     }
 
     fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        if !self.published {
+            ctx.will_index();
+        }
         match self.head.take() {
             Some(head) => self.describe(ctx, &head),
             None => Ok(()),

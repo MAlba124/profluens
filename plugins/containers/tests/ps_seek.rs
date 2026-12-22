@@ -223,8 +223,9 @@ fn seek(
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let sink = p.add(RecSink { seen: Arc::clone(&seen) });
     p.link(demux.src(pad), sink.sink(SinkPad(0))).expect("demux to sink");
-    let mut run = p.step(Arc::clone(&shared)).expect("step");
     let control = p.control();
+    assert_eq!(control.seek_when_ready(Timestamp(to), mode), None, "no index read yet");
+    let mut run = p.step(Arc::clone(&shared)).expect("step");
     let mut at = None;
     for _ in 0..2_000_000 {
         if at.is_none() && seen.lock().expect("seen").len() >= 20 {

@@ -22,7 +22,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
-use profluens_core::pipeline::{Index, Pipeline, Serves};
+use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan, Serves};
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
 
@@ -262,4 +262,30 @@ fn a_seek_back_into_the_stretch_read_on_to_its_end_leaves_none_unread() {
     }
     let (index, _) = play.end();
     assert_eq!((times(&index), index.unread.len()), ((0..20).collect(), 0));
+}
+
+/// The index is out once the run has started, a seek ahead of that is asked again.
+#[test]
+fn a_seek_ahead_of_the_run_waits_for_the_index_it_starts_with() {
+    let file = film(20, 1);
+    let known = TsDemux::new(file.clone()).with_len(file.len() as u64).with_duration(20 * S);
+    for (demux, seekable) in [(known, true), (TsDemux::new(file.clone()), false)] {
+        let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+        let mut p = Pipeline::with(DebugSpec::default(), false, clock.clone());
+        let src = p.add(MemSrc { file: file.clone(), pull: false, pos: 0 });
+        let demux = p.add(demux);
+        p.link(src.src(SrcPad(0)), demux.sink(TsDemux::IN)).unwrap();
+        let pad = p.preroll().unwrap().srcs[0].pad;
+        let sink = p.add(RecSink(Seen::default()));
+        p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+        let control = p.control();
+        let ask = || control.seek_when_ready(Timestamp(15 * S), SeekMode::Accurate);
+        assert_eq!(ask(), None, "known {seekable}");
+        let run = p.step(clock).unwrap();
+        match ask() {
+            Some(Ok(SeekPlan::Seek { .. })) => assert!(seekable),
+            other => assert_eq!((other, seekable), (Some(Ok(SeekPlan::Unseekable)), false)),
+        }
+        drop(run);
+    }
 }

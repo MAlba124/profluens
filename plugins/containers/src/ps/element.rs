@@ -1128,6 +1128,7 @@ impl Element for PsDemux {
     fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         let head = scan_head(&self.head);
         self.head = Vec::new();
+        ctx.will_index();
         self.opening = head.opening;
         self.line = (head.key, head.line.clone(), head.rate);
         self.clock.origin = head.opening.map(|(_, least)| least);

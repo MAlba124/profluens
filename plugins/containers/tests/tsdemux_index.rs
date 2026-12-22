@@ -221,7 +221,7 @@ fn check(s: &Stream, index: &Index, seen: &Seen, stamped: bool) {
 }
 
 #[test]
-fn every_keyframe_read_is_an_entry_published_every_64() {
+fn every_keyframe_read_is_an_entry_published_at_the_start_and_every_64() {
     let Some(s) = stream() else { return };
     assert!(s.keys.len() >= 140, "{} keyframes", s.keys.len());
     let (seen, index) = run(s, Duration::ZERO, &[]);
@@ -233,7 +233,7 @@ fn every_keyframe_read_is_an_entry_published_every_64() {
     assert_eq!(got, s.keys, "every keyframe, in order");
     let mut lens: Vec<usize> = seen.published.iter().map(|i| i.entries.len()).collect();
     let every: Vec<usize> =
-        (1..=s.keys.len() / 64).map(|n| n * 64).filter(|n| *n < s.keys.len()).collect();
+        (0..=s.keys.len() / 64).map(|n| n * 64).filter(|n| *n < s.keys.len()).collect();
     if lens.last() == Some(&s.keys.len()) {
         lens.pop();
     }

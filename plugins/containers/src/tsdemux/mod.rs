@@ -1065,6 +1065,7 @@ impl Element for TsDemux {
             ));
         }
         self.head = Vec::new();
+        ctx.will_index();
         self.opening = found.opening;
         self.number = found.program;
         self.pcr_pid = found.pcr_pid;
@@ -1211,8 +1212,8 @@ impl Element for TsDemux {
         self.break_stream(None);
         if let Some(ns) = self.grown.duration {
             ctx.set_duration(ns);
-            Self::publish(ctx, &mut self.grown);
         }
+        Self::publish(ctx, &mut self.grown);
         Ok(())
     }
 

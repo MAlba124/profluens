@@ -30,7 +30,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
-use profluens_core::pipeline::{Index, Pipeline};
+use profluens_core::pipeline::{Index, Pipeline, SeekMode};
 use profluens_core::pull::Ask;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
@@ -450,6 +450,10 @@ fn demux(path: &Path, opts: Opts) -> Out {
         let rec = p.add(Rec { evs: Arc::clone(&evs), seen: Arc::clone(&seen) });
         p.link(pad, rec.sink(SinkPad(0))).expect("oggdemux ! rec");
         recs.push((name, evs));
+    }
+    if opts.streams && matches!(opts.demux, Demux::Len(_)) {
+        let control = p.control();
+        assert_eq!(control.seek_when_ready(Timestamp(0), SeekMode::Accurate), None, "{name}");
     }
     let taps = p.tap_handle();
     match opts.stepped {

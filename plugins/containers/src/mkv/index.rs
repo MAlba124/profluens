@@ -375,7 +375,12 @@ pub(crate) const SPACING_SEEN_MAX: u64 = 20_000_000_000;
 /// before any. Chosen, not measured.
 pub(crate) const BACK_MAX: u64 = 11_000_000_000;
 pub(crate) const BACK_UNKNOWN: u64 = 5_000_000_000;
-const REORDER: u64 = 1_000_000_000;
+pub(crate) const REORDER: u64 = 1_000_000_000;
+
+/// The furthest a seek to an estimated byte goes back of its target for a keyframe, about double
+/// the way each try. One further back costs a read of all between and is not started at, video then
+/// starts at the next. Four times 250 pictures at 25 a second, a common widest spacing.
+pub(crate) const BACK_FAR: u64 = 40_000_000_000;
 
 impl Grown {
     pub(crate) fn cluster(&mut self, byte: u64) {
@@ -450,6 +455,12 @@ impl Grown {
         }
     }
 
+    /// The byte and time of the last keyframe read at or before `ns`.
+    pub(crate) fn before(&self, ns: u64) -> Option<(u64, u64)> {
+        let after = self.entries.partition_point(|e| e.time_ns <= ns);
+        after.checked_sub(1).map(|n| (self.entries[n].byte, self.entries[n].time_ns))
+    }
+
     /// Whether `byte` is an entry's, a keyframe's Cluster rather than an estimate.
     pub(crate) fn keyed(&self, byte: u64) -> bool {
         self.entries.binary_search_by_key(&byte, |e| e.byte).is_ok()
@@ -488,6 +499,13 @@ impl Grown {
         (self.published, self.closed) = (self.entries.len(), false);
         (self.entries.clone(), self.unread.clone())
     }
+}
+
+/// The byte of `ns` by the bytes and times of two places around it.
+pub(crate) fn between(from: (u64, u64), to: (u64, u64), ns: u64) -> u64 {
+    let span = u128::from(to.1.saturating_sub(from.1).max(1));
+    let into = u128::from(ns.saturating_sub(from.1)).min(span);
+    from.0 + (into * u128::from(to.0.saturating_sub(from.0)) / span) as u64
 }
 
 #[cfg(test)]

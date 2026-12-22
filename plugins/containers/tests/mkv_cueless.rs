@@ -3,13 +3,15 @@
 // Test fixtures and a test rig, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::mkv::ebml::{self, id};
-use profluens_containers::mkv::{MatroskaWriter, MkvDemux, TrackConfig};
+use profluens_containers::mkv::{MatroskaWriter, MkvDemux, TrackConfig, parse_seek_head};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};
+use profluens_core::command::ALL;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -62,9 +64,23 @@ type Asked = Arc<Mutex<Vec<(u64, u32)>>>;
 
 struct MemSrc {
     file: Arc<[u8]>,
-    /// The offset of a read never served.
+    /// The offset of a read not served before `lets_go`.
     withheld: Option<u64>,
+    lets_go: Arc<AtomicBool>,
     asked: Asked,
+    /// How it hands its file out.
+    serves: Serving,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Serving {
+    Ranges,
+    /// All in one push, no range offered.
+    Pushed,
+    /// Each read comes back empty, as past the end.
+    Empty,
+    /// It ends without a push, no range offered.
+    Nothing,
 }
 
 impl Element for MemSrc {
@@ -73,18 +89,31 @@ impl Element for MemSrc {
     }
 
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        ctx.offer_ranges(OUT);
+        if matches!(self.serves, Serving::Ranges | Serving::Empty) {
+            ctx.offer_ranges(OUT);
+        }
         Ok(())
     }
 
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if self.serves == Serving::Nothing {
+            return Ok(Flow::Eos);
+        }
+        if self.serves == Serving::Pushed {
+            let mut buf = ctx.alloc_exact(self.file.len()).expect("a film within the exact cap");
+            buf.memory.as_mut_full()[..self.file.len()].copy_from_slice(&self.file);
+            buf.memory.set_len(self.file.len());
+            ctx.out(OUT).push(buf);
+            return Ok(Flow::Eos);
+        }
         while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(OUT) {
-            if self.withheld == Some(offset) {
+            if self.withheld == Some(offset) && !self.lets_go.load(Ordering::Relaxed) {
                 continue;
             }
             self.asked.lock().unwrap().push((offset, len));
             let from = offset.min(self.file.len() as u64) as usize;
-            let n = (len as usize).min(self.file.len() - from);
+            let whole = (len as usize).min(self.file.len() - from);
+            let n = if self.serves == Serving::Empty { 0 } else { whole };
             buf.memory.as_mut_full()[..n].copy_from_slice(&self.file[from..from + n]);
             buf.memory.set_len(n);
             ctx.serve(OUT, tag, buf);
@@ -101,11 +130,12 @@ struct Rec {
     flushes: usize,
     /// Since the last flush.
     frames: Frames,
+    ended: bool,
 }
 
 type Seen = Arc<Mutex<Rec>>;
 
-struct RecSink(Seen);
+struct RecSink(Seen, Arc<AtomicBool>);
 
 impl Element for RecSink {
     fn desc(&self) -> &'static ElementDesc {
@@ -113,7 +143,7 @@ impl Element for RecSink {
     }
 
     fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        while let Some(buf) = inputs.pop() {
+        while let Some(buf) = (!self.1.load(Ordering::Relaxed)).then(|| inputs.pop()).flatten() {
             if let (false, Some(pts)) = (buf.flags.contains(BufferFlags::HEADER), buf.pts.nanos()) {
                 let key = buf.flags.contains(BufferFlags::KEYFRAME);
                 self.0.lock().unwrap().frames.push((pts / MS, key));
@@ -127,7 +157,9 @@ impl Element for RecSink {
             let mut rec = self.0.lock().unwrap();
             rec.flushes += 1;
             rec.frames.clear();
+            rec.ended = false;
         }
+        self.0.lock().unwrap().ended |= matches!(event, Event::Eos);
         Ok(())
     }
 }
@@ -141,7 +173,13 @@ const TEXT: u32 = 2;
 
 /// Pictures each [`PICTURE_MS`], sound each [`SOUND_MS`] and captions, a Cluster each second.
 struct Film<'a> {
+    /// Its head says how long it is.
+    lasts: bool,
+    /// The second the first Cluster is of.
+    begins: u64,
     secs: u64,
+    /// The time in s a Cluster states for its second.
+    states: &'a dyn Fn(u64) -> u64,
     /// Each picture block is a lace of two, the second without a stamp.
     laced: bool,
     /// The seconds a keyframe heads.
@@ -150,10 +188,24 @@ struct Film<'a> {
     picture: &'a dyn Fn(u64) -> usize,
     /// `(start, duration)` in ms.
     captions: &'a [(u64, u64)],
+    /// Its Clusters say no size, as a browser leaves them.
+    open: bool,
+    /// The seconds each sound block lies ahead of the pictures beside it.
+    ahead: u64,
 }
 
-const FILM: Film<'static> =
-    Film { secs: 0, laced: false, key: &|_| true, picture: &|_| 2 << 10, captions: &[] };
+const FILM: Film<'static> = Film {
+    lasts: true,
+    begins: 0,
+    secs: 0,
+    states: &|s| s,
+    laced: false,
+    key: &|_| true,
+    picture: &|_| 2 << 10,
+    captions: &[],
+    open: false,
+    ahead: 0,
+};
 
 impl Film<'_> {
     fn build(&self) -> Vec<u8> {
@@ -162,10 +214,12 @@ impl Film<'_> {
             TrackConfig::audio(2, "A_AC3", Vec::new(), 48_000.0, 2, 0),
             TrackConfig::audio(3, "S_TEXT/UTF8", Vec::new(), 0.0, 0, 0),
         ]);
-        writer.set_duration_ns(self.secs * S);
+        if self.lasts {
+            writer.set_duration_ns(self.secs * S);
+        }
         let mut out = Vec::new();
         writer.write_header(&mut out).unwrap();
-        for sec in 0..self.secs {
+        for sec in self.begins..self.secs {
             // (ms into the Cluster, track, payload)
             let mut blocks: Vec<(u64, u8, Vec<u8>)> = Vec::new();
             let within = |ms: &u64| ms / 1_000 == sec;
@@ -181,14 +235,14 @@ impl Film<'_> {
             }
             let first = (sec * 1_000).next_multiple_of(SOUND_MS);
             for ms in (first..).step_by(SOUND_MS as usize).take_while(within) {
-                blocks.push((ms % 1_000, 2, vec![0x0B; 400]));
+                blocks.push((ms % 1_000 + self.ahead * 1_000, 2, vec![0x0B; 400]));
             }
             for (ms, _) in self.captions.iter().filter(|(ms, _)| within(ms)) {
                 blocks.push((ms % 1_000, 3, b"caption".to_vec()));
             }
             blocks.sort_by_key(|block| (block.0, block.1));
             let mut cluster = Vec::new();
-            ebml::write_uint(&mut cluster, id::TIMESTAMP, sec * 1_000);
+            ebml::write_uint(&mut cluster, id::TIMESTAMP, (self.states)(sec) * 1_000);
             for (at, track, data) in blocks {
                 let key = track != 1 || (at == 0 && (self.key)(sec));
                 let lace = if self.laced && track == 1 { 0x04 } else { 0 };
@@ -206,7 +260,13 @@ impl Film<'_> {
                 ebml::write_uint(&mut group, id::BLOCK_DURATION, duration);
                 ebml::write_binary(&mut cluster, id::BLOCK_GROUP, &group);
             }
-            ebml::write_binary(&mut out, id::CLUSTER, &cluster);
+            if self.open {
+                out.extend_from_slice(id::CLUSTER);
+                out.push(0xFF);
+                out.extend_from_slice(&cluster);
+            } else {
+                ebml::write_binary(&mut out, id::CLUSTER, &cluster);
+            }
         }
         sized(&out)
     }
@@ -238,6 +298,10 @@ struct Play {
     demux: ElementId,
     seen: [Seen; 3],
     asked: Asked,
+    /// The source serves what it withheld when asked again, as behind a seek.
+    lets_go: Arc<AtomicBool>,
+    /// The sinks take nothing.
+    stuck: Arc<AtomicBool>,
     seeks: usize,
     /// Of the streams linked from the start, in their order.
     sinks: Vec<ElementId>,
@@ -249,29 +313,52 @@ impl Play {
     }
 
     fn withholding(withheld: Option<u64>, file: &[u8], streams: &[u32]) -> Play {
+        Play::with(Serving::Ranges, withheld, file, streams, |demux| demux)
+    }
+
+    fn with(
+        serves: Serving,
+        withheld: Option<u64>,
+        file: &[u8],
+        streams: &[u32],
+        set: impl Fn(MkvDemux) -> MkvDemux,
+    ) -> Play {
         let clock = MockClock::starting_at(Timestamp::from_secs(1));
         let shared = Arc::new(clock.clone());
         let mut p = Pipeline::with(DebugSpec::default(), false, shared.clone());
         p.set_select_all(false);
         let (seen, asked) = (<[Seen; 3]>::default(), Asked::default());
-        let src = p.add(MemSrc { file: Arc::from(file), withheld, asked: Arc::clone(&asked) });
+        let (lets_go, stuck) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+        let src = p.add(MemSrc {
+            file: Arc::from(file),
+            withheld,
+            lets_go: Arc::clone(&lets_go),
+            asked: Arc::clone(&asked),
+            serves,
+        });
         let head = file[..clusters(file)[0] as usize].to_vec();
-        let demux = p.add(MkvDemux::new(head));
+        let demux = p.add(set(MkvDemux::new(head)));
         p.set_element_pool(src, 1 << 20, 8);
         p.set_element_pool_bytes(demux, 128 << 10, 32, POOL_BYTES);
         p.link(src.src(OUT), demux.sink(MkvDemux::IN)).unwrap();
         p.preroll().unwrap();
         let mut sinks = Vec::new();
         for &stream in streams {
-            sinks.push(Play::link(&mut p, demux, stream, &seen));
+            sinks.push(Play::link(&mut p, demux, stream, &seen, &stuck));
         }
         let run = p.step(shared).unwrap();
-        Play { pipeline: p, run, clock, src, demux, seen, asked, seeks: 0, sinks }
+        Play { pipeline: p, run, clock, src, demux, seen, asked, lets_go, stuck, seeks: 0, sinks }
     }
 
-    fn link(p: &mut Pipeline, demux: ElementId, stream: u32, seen: &[Seen; 3]) -> ElementId {
+    fn link(
+        p: &mut Pipeline,
+        demux: ElementId,
+        stream: u32,
+        seen: &[Seen; 3],
+        stuck: &Arc<AtomicBool>,
+    ) -> ElementId {
         let pad = p.select(demux, stream).unwrap();
-        let sink = p.add(RecSink(Arc::clone(&seen[stream as usize])));
+        let sink = p.add(RecSink(Arc::clone(&seen[stream as usize]), Arc::clone(stuck)));
         p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
         sink
     }
@@ -324,9 +411,15 @@ impl Play {
         self.seeks += 1;
     }
 
+    /// How often the reads went back by more than the pool holds, the walk starting over.
+    fn restarts(&self) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.windows(2).filter(|pair| pair[1].0 + POOL_BYTES < pair[0].0).count()
+    }
+
     /// `stream` joins to present from `at_ms`, read from the Cluster of `key_s`.
     fn join(&mut self, stream: u32, at_ms: u64, (byte, key_s): (u64, u64)) {
-        Play::link(&mut self.pipeline, self.demux, stream, &self.seen);
+        Play::link(&mut self.pipeline, self.demux, stream, &self.seen, &self.stuck);
         let key = Timestamp(key_s * S);
         let targets = [(self.src, byte, key), (self.demux, byte, key)];
         self.pipeline.commit_at(Timestamp(at_ms * MS), &targets).unwrap();
@@ -378,4 +471,358 @@ fn a_sound_switched_behind_the_end_of_the_video_reads_nothing_of_it_again() {
     play.until(|_| false);
     let first = play.asked.lock().unwrap().iter().map(|ask| ask.0).min();
     assert!(first >= Some(clusters(&file)[65]), "{first:?} asked, the sound starts at 80 s");
+}
+
+/// The pictures and the sound of a run that seeks to `to_ms` before it read anything.
+fn sought(file: &[u8], to_ms: u64) -> (Play, Frames, Frames) {
+    let mut play = Play::of(file, &[VIDEO, SOUND]);
+    play.seek(to_ms);
+    play.until(|_| false);
+    let (video, sound) = (play.taken(VIDEO), play.taken(SOUND));
+    (play, video, sound)
+}
+
+/// `sound` starts at `to_ms` and runs on without a hole.
+fn sounds_from(sound: &[(u64, bool)], to_ms: u64) {
+    let start = to_ms.saturating_sub(2 * SOUND_MS)..=to_ms;
+    assert!(start.contains(&sound[0].0), "{:?} for {to_ms}", sound[0]);
+    assert_eq!(hole(sound, SOUND_MS), None, "{to_ms}");
+}
+
+#[test]
+fn an_exact_seek_starts_at_the_last_key_before_its_target_however_far_apart_they_are() {
+    for apart in [6, 10, 12, 20, 30] {
+        let film = Film { secs: 100, key: &|s| s % apart == 0, ..FILM };
+        let file = film.build();
+        for to_ms in [2_000, 7_300, 15_300, 29_990, 47_000, 60_000, 66_600, 89_900, 99_990] {
+            let (_, video, sound) = sought(&file, to_ms);
+            let key = to_ms / 1_000 / apart * apart * 1_000;
+            assert_eq!(video[0], (key, true), "{to_ms} with a key each {apart} s");
+            assert_eq!(hole(&video, PICTURE_MS), None);
+            assert_eq!(video.last(), Some(&(99_960, false)));
+            sounds_from(&sound, to_ms);
+        }
+    }
+}
+
+#[test]
+fn a_seek_far_behind_its_key_reads_at_most_forty_seconds_back_for_one() {
+    let key = |s| s == 0 || s == 10 || s == 500;
+    let film = Film { secs: 600, key: &key, ..FILM };
+    let file = film.build();
+    let at = clusters(&file);
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    play.until(|play| play.came(VIDEO, 12 * 25));
+    play.seek(300_000);
+    play.until(|_| false);
+    let (video, sound) = (play.taken(VIDEO), play.taken(SOUND));
+    assert_eq!(video[0], (500_000, true), "the next one");
+    sounds_from(&sound, 300_000);
+    let asked = play.asked.lock().unwrap();
+    let before = asked.iter().filter(|ask| (1..at[300]).contains(&ask.0));
+    let (first, bytes) = before
+        .fold((u64::MAX, 0), |(first, bytes), ask| (first.min(ask.0), bytes + u64::from(ask.1)));
+    assert!(first > at[258], "{first} is behind {}", at[258]);
+    assert!(bytes < at[380] - at[300], "{bytes} read ahead of the target");
+}
+
+#[test]
+fn a_seek_whose_first_byte_lies_far_off_its_time_still_starts_before_its_target() {
+    let (heavy, light) = (6 << 10, 200);
+    for (first, then) in [(heavy, light), (light, heavy)] {
+        let picture = |s| if s < 60 { first } else { then };
+        let film = Film { secs: 120, key: &|s| s % 4 == 0, picture: &picture, ..FILM };
+        let file = film.build();
+        for to_ms in [10_100, 30_100, 55_100, 65_100, 90_100, 110_100] {
+            let (_, video, sound) = sought(&file, to_ms);
+            assert!(video[0].0 <= to_ms && video[0].1, "{:?} for {to_ms}", video[0]);
+            assert_eq!(hole(&video, PICTURE_MS), None);
+            sounds_from(&sound, to_ms);
+        }
+    }
+}
+
+#[test]
+fn a_seek_past_the_last_picture_starts_at_the_last_key() {
+    let picture = |s| if s < 100 { 2 << 10 } else { 0 };
+    let film = Film { secs: 120, key: &|s| s % 10 == 0, picture: &picture, ..FILM };
+    let (_, video, sound) = sought(&film.build(), 110_000);
+    assert_eq!((video[0], video.last()), ((90_000, true), Some(&(99_960, false))));
+    sounds_from(&sound, 110_000);
+}
+
+#[test]
+fn a_seek_starts_no_earlier_than_a_key_read_before_its_target() {
+    let film = Film { secs: 60, key: &|s| s % 10 == 0, ..FILM };
+    let mut play = Play::of(&film.build(), &[VIDEO, SOUND]);
+    play.until(|play| play.came(VIDEO, 12 * 25));
+    play.seek(17_300);
+    play.until(|_| false);
+    assert_eq!(play.taken(VIDEO)[0], (10_000, true));
+}
+
+impl Play {
+    fn first_asked(&self) -> u64 {
+        self.asked.lock().unwrap().iter().map(|ask| ask.0).min().unwrap()
+    }
+}
+
+/// Its Cues say where the keyframe is once they are in, a key each 10 s is read past till then.
+#[test]
+fn a_seek_in_a_file_whose_cues_are_not_in_yet_goes_back_by_no_guess() {
+    let mut writer = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240)]);
+    writer.enable_cues();
+    writer.set_duration_ns(60 * S);
+    let mut out = Vec::new();
+    writer.write_header(&mut out).unwrap();
+    for ms in (0..60_000).step_by(PICTURE_MS as usize) {
+        writer.write_frame(&mut out, 1, ms * MS, &[0x10; 2 << 10], ms % 10_000 == 0).unwrap();
+    }
+    writer.finalize(&mut out);
+    let file = sized(&out);
+    let head = parse_seek_head(&file).expect("a Segment");
+    let cues = head.segment_data_start + head.cues_pos.expect("Cues");
+    let mut play = Play::withholding(Some(cues), &file, &[VIDEO]);
+    play.until(|play| play.came(VIDEO, 1));
+    let (target, estimate) = (Timestamp(37_300 * MS), file.len() as u64 * 373 / 600);
+    play.pipeline.control().seek_bytes(target, &[(ALL, estimate, target)]).unwrap();
+    play.until(|_| false);
+    assert_eq!(play.taken(VIDEO)[0], (40_000, true));
+}
+
+#[test]
+fn a_seek_whose_first_try_lands_right_reads_on_to_the_end() {
+    let key = |s: u64| s == 99 || (s < 90 && s % 2 == 0);
+    let film = Film { secs: 100, key: &key, picture: &|_| 200, ..FILM };
+    // cut short, so its last read ends the walk with the key at 99 s not looked at yet
+    let mut file = film.build();
+    file.truncate(file.len() - 3);
+    for (to_ms, starts) in [(7_300, 4_000), (50_500, 46_000), (99_900, 99_000)] {
+        let (play, video, _) = sought(&file, to_ms);
+        assert_eq!((video[0], play.restarts()), ((starts, true), 0));
+        let at_key = |ask: &&(u64, u32)| ask.0 == clusters(&file)[99];
+        assert_eq!(play.asked.lock().unwrap().iter().filter(at_key).count(), 0, "{to_ms}");
+    }
+}
+
+#[test]
+fn a_seek_before_the_first_key_starts_at_it() {
+    let film = Film { secs: 60, key: &|s| s == 20, ..FILM };
+    let (play, video, sound) = sought(&film.build(), 15_300);
+    assert_eq!(video[0], (20_000, true));
+    sounds_from(&sound, 15_300);
+    assert_eq!(play.restarts(), 2, "to a place further back and to the first Cluster");
+}
+
+#[test]
+fn a_seek_before_the_first_key_of_a_film_that_begins_late_starts_at_it() {
+    let film = Film { begins: 100, secs: 160, key: &|s| s == 120, ..FILM };
+    let (play, video, sound) = sought(&film.build(), 115_300);
+    assert_eq!(video[0], (120_000, true));
+    sounds_from(&sound, 115_300);
+    assert!(play.restarts() <= 3, "{} restarts", play.restarts());
+}
+
+#[test]
+fn a_seek_in_a_film_that_begins_late_starts_at_the_key_before_it_in_few_tries() {
+    let film = Film { begins: 36_000, secs: 36_300, key: &|s| s % 10 == 0, ..FILM };
+    let file = film.build();
+    // back to the first Cluster, on from there and back once more for the key
+    for (to_ms, key, back) in
+        [(36_217_300, 36_210_000, 2), (36_012_300, 36_010_000, 1), (36_299_900, 36_290_000, 2)]
+    {
+        let (play, video, sound) = sought(&file, to_ms);
+        assert_eq!((video[0], play.restarts()), ((key, true), back), "{to_ms}");
+        assert_eq!(hole(&video, PICTURE_MS), None);
+        sounds_from(&sound, to_ms);
+    }
+}
+
+#[test]
+fn a_seek_past_the_bytes_of_a_file_cut_short_ends() {
+    let file = Film { secs: 100, ..FILM }.build();
+    let (play, video, _) = sought(&file[..file.len() / 2], 80_000);
+    assert_eq!((video.len(), play.restarts()), (0, 0));
+    assert!(play.seen[VIDEO as usize].lock().unwrap().ended);
+}
+
+#[test]
+fn a_seek_to_before_a_film_begins_reads_it_once_from_its_first_cluster() {
+    let film = Film { begins: 100, secs: 160, key: &|s| s % 10 == 0, ..FILM };
+    let file = film.build();
+    let (play, video, _) = sought(&file, 50_000);
+    assert_eq!(video[0], (100_000, true));
+    let first = clusters(&file)[0];
+    let reads = play.asked.lock().unwrap().iter().filter(|ask| ask.0 == first).count();
+    assert_eq!((reads, play.restarts()), (1, 1));
+}
+
+#[test]
+fn a_seek_ends_whatever_the_times_of_the_clusters() {
+    let same = |_| 150;
+    let again = |s| 100 + s % 50;
+    let back = |s| 400 - s;
+    let jumps = |s| if s < 100 { s } else { s + 300 };
+    let states: [&dyn Fn(u64) -> u64; 4] = [&same, &again, &back, &jumps];
+    for (n, states) in states.into_iter().enumerate() {
+        for every in [1_000, 10] {
+            let film = Film { secs: 200, states, key: &|s| s % every == every - 1, ..FILM };
+            let file = film.build();
+            for to_ms in [45_000, 110_000, 149_000, 190_000] {
+                let (play, video, _) = sought(&file, to_ms);
+                assert_eq!(video.first().map(|picture| picture.1), (every == 10).then_some(true));
+                assert!(play.restarts() <= 13, "{} for times {n} to {to_ms}", play.restarts());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_seek_that_lands_far_past_its_target_comes_nearer_each_try() {
+    let picture = |s| if s < 200 { 200 } else { 6 << 10 };
+    let film = Film { secs: 400, key: &|s| s % 4 == 0, picture: &picture, ..FILM };
+    let (_, video, sound) = sought(&film.build(), 190_000);
+    assert_eq!(video[0], (188_000, true), "no further back than it has to");
+    sounds_from(&sound, 190_000);
+}
+
+#[test]
+fn a_seek_that_lands_far_before_its_target_goes_back_from_there() {
+    let picture = |s| if s < 60 { 4 << 10 } else { 2 << 10 };
+    let key = |s| s == 60 || s == 110;
+    let film = Film { secs: 120, key: &key, picture: &picture, ..FILM };
+    let (_, video, sound) = sought(&film.build(), 90_100);
+    assert_eq!(video[0], (60_000, true));
+    sounds_from(&sound, 90_100);
+    // one landing more than 40 s before has read them all, the walk goes on
+    let picture = |s| if s < 60 { 6 << 10 } else { 200 };
+    let film = Film { secs: 120, key: &|s| s == 110, picture: &picture, ..FILM };
+    let (play, video, sound) = sought(&film.build(), 90_100);
+    assert_eq!((video[0], play.restarts()), ((110_000, true), 0));
+    sounds_from(&sound, 90_100);
+}
+
+/// The Cluster landed on holds sound alone, it would go out ahead of the first picture.
+#[test]
+fn a_seek_that_lands_past_its_target_puts_out_no_sound_from_there() {
+    let picture = |s| match s {
+        0..=19 => 200,
+        20..=35 => 0,
+        _ => 6 << 10,
+    };
+    let film = Film { secs: 120, key: &|s| s % 4 == 0, picture: &picture, ..FILM };
+    let (_, video, sound) = sought(&film.build(), 10_100);
+    assert!(video[0].0 <= 10_100 && video[0].1, "{:?}", video[0]);
+    sounds_from(&sound, 10_100);
+}
+
+#[test]
+fn a_frame_without_a_stamp_says_nothing_of_where_the_walk_is() {
+    let film = Film { laced: true, secs: 60, key: &|s| s % 10 == 0, ..FILM };
+    let (_, video, _) = sought(&film.build(), 17_300);
+    assert_eq!(video[0], (10_000, true));
+}
+
+/// A film with a Duration and no Cues, a Cluster of `span` s that each keyframe heads.
+fn long_film(secs: u64, span: u64) -> Vec<u8> {
+    let mut writer = MatroskaWriter::new(vec![
+        TrackConfig::vp8(1, 320, 240),
+        TrackConfig::audio(2, "A_AC3", Vec::new(), 48_000.0, 2, 0),
+    ]);
+    writer.set_duration_ns(secs * S);
+    let mut out = Vec::new();
+    writer.write_header(&mut out).unwrap();
+    for from in (0..secs).step_by(span as usize) {
+        let mut cluster = Vec::new();
+        ebml::write_uint(&mut cluster, id::TIMESTAMP, from * 1_000);
+        for at in (0..span * 1_000).step_by(PICTURE_MS as usize) {
+            for (track, len, key) in [(1u8, 300, at == 0), (2, 100, true)] {
+                let mut block =
+                    vec![0x80 | track, (at >> 8) as u8, at as u8, if key { 0x80 } else { 0 }];
+                block.resize(4 + len, 0x10);
+                ebml::write_binary(&mut cluster, id::SIMPLE_BLOCK, &block);
+            }
+        }
+        ebml::write_binary(&mut out, id::CLUSTER, &cluster);
+    }
+    sized(&out)
+}
+
+#[test]
+fn a_seek_into_the_last_cluster_of_a_long_film_starts_there() {
+    let file = long_film(3_600, 10);
+    let (_, video, _) = sought(&file, 3_598_000);
+    assert_eq!(video[0], (3_590_000, true));
+}
+
+/// The same with a Cluster each second, the last one heavier.
+#[test]
+fn a_seek_into_a_heavy_last_cluster_of_a_film_of_twenty_minutes_starts_there() {
+    let picture = |s| if s == 1_199 { 6 << 10 } else { 600 };
+    let film = Film { secs: 1_200, key: &|s| s % 10 == 0, picture: &picture, ..FILM };
+    let (_, video, _) = sought(&film.build(), 1_199_900);
+    assert_eq!(video[0], (1_190_000, true));
+}
+
+/// The pictures ended long before the target, their pad ends 60 s behind it.
+#[test]
+fn a_seek_long_behind_the_last_picture_reads_the_sound_once() {
+    let picture = |s| if s < 100 { 200 } else { 0 };
+    let film = Film { secs: 400, key: &|s| s % 10 == 0, picture: &picture, ..FILM };
+    let file = film.build();
+    let from = clusters(&file)[200];
+    let (play, _, _) = sought(&file, 200_000);
+    let asked = play.asked.lock().unwrap();
+    let read: u64 = asked.iter().filter(|ask| ask.0 >= from).map(|ask| u64::from(ask.1)).sum();
+    let tail = file.len() as u64 - from;
+    assert!(read < 2 * tail, "{read} read of a tail of {tail}");
+}
+
+impl Play {
+    /// `stream` joins to present from `at_ms`, read from where the published index says.
+    fn join_told(&mut self, stream: u32, at_ms: u64) {
+        let index = self.pipeline.index(self.demux).unwrap();
+        let (byte, key) = index.restart_for(stream, Timestamp(at_ms * MS)).unwrap();
+        Play::link(&mut self.pipeline, self.demux, stream, &self.seen, &self.stuck);
+        let targets = [(self.src, byte, key), (self.demux, byte, key)];
+        self.pipeline.commit_at(Timestamp(at_ms * MS), &targets).unwrap();
+    }
+}
+
+/// The seek is planned by estimate, the index learns the key past its target, then the sound
+/// joins where it says, before the demuxer took the seek.
+#[test]
+fn a_sound_joined_right_behind_a_seek_by_estimate_leaves_the_video_its_key() {
+    let file = Film { secs: 80, key: &|s| s % 25 == 0, ..FILM }.build();
+    let to = Timestamp(12_700 * MS);
+    let mut play = Play::of(&file, &[VIDEO]);
+    play.until(|play| play.came(VIDEO, 500));
+    let plan = play.pipeline.control().plan_from(Timestamp::NONE, to, SeekMode::Accurate);
+    let SeekPlan::Seek { to_byte, key, to_time } = plan else { panic!("{plan:?}") };
+    assert_eq!(key, to, "an estimate");
+    play.until(|play| play.pipeline.index(play.demux).unwrap().keyframe(to).is_some());
+    let targets = [(play.src, to_byte, key), (play.demux, to_byte, key)];
+    play.pipeline.control().seek_bytes(to_time, &targets).unwrap();
+    play.join_told(SOUND, 12_700);
+    play.until(|_| false);
+    assert_eq!(play.taken(VIDEO)[0], (0, true));
+}
+
+/// The head says a second in a hundred more than there is.
+#[test]
+fn a_seek_just_past_the_end_of_a_film_with_a_heavy_last_cluster_shows_its_last_key() {
+    let picture = |s| if s == 1_199 { 6 << 10 } else { 300 };
+    let film = Film { secs: 1_200, key: &|s| s % 5 == 0, picture: &picture, ..FILM };
+    let mut file = film.build();
+    let was = 1_200_000f64.to_be_bytes();
+    let at = file.windows(8).position(|window| window == was).expect("a Duration");
+    file[at..at + 8].copy_from_slice(&1_212_000f64.to_be_bytes());
+    let mut wrong = Vec::new();
+    for to_ms in [1_201_000, 1_204_000, 1_208_000, 1_210_000, 1_211_100] {
+        let (_, video, _) = sought(&file, to_ms);
+        wrong.extend(
+            (video.first() != Some(&(1_195_000, true))).then(|| (to_ms, video.first().copied())),
+        );
+    }
+    assert_eq!(wrong, []);
 }

@@ -413,7 +413,7 @@ fn a_seek_before_the_head_was_read_stamps_by_the_file_scale() {
         let want: Vec<_> = [4000, 4001, 4002, 6000, 6001, 6002].map(|t| Some(t * MS)).into();
         assert_eq!(ran.pts(), want, "{how}");
         // An estimated byte inside the Cluster before resyncs to the next.
-        let inside = Seek::Bytes { to_byte: at[2] as u64 - 20, at: Timestamp(3 * S) };
+        let inside = Seek::Bytes { to_byte: at[2] as u64 - 20, at: Timestamp(5 * S) };
         let ran = play(&f, pull, chunk, inside);
         assert!(!ran.failed, "{how}: the run failed");
         assert_eq!(ran.pts(), want, "{how}: from a byte inside a Cluster");

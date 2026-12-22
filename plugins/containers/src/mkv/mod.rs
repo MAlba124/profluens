@@ -43,6 +43,8 @@ pub mod reader;
 #[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]
 mod restate;
 #[cfg(feature = "mkv_demux")]
+mod sought;
+#[cfg(feature = "mkv_demux")]
 pub mod tags;
 #[cfg(feature = "mkv_demux")]
 pub mod walk;

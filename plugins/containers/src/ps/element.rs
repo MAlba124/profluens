@@ -743,7 +743,7 @@ fn log_duration(ctx: &Ctx, duration: Option<u64>, tail: usize) {
 fn publish(ctx: &Ctx, grown: &mut Grown, duration: Option<u64>) {
     let mut index = grown.index();
     index.duration = duration.map_or(Timestamp::NONE, Timestamp);
-    ctx.publish_index(index);
+    ctx.publish_index(index.led_from(0));
 }
 
 fn on_unit(emit: &mut Emit<'_>, tracks: &mut [Track], u: &Unit<'_>) {
@@ -1256,8 +1256,10 @@ impl PsDemux {
                 video == self.grown.video().filter(|_| hunts)
                     && time.is_some_and(|time| self.grown.near_key(from.to_byte, time, target))
             };
+            // One from the start of the file lands there.
+            let whole = rejoin.is_some_and(|rejoin| rejoin.most == 0);
             let hunt = target
-                .filter(|&target| ctx.pulls(Self::IN) && !near(target))
+                .filter(|&target| ctx.pulls(Self::IN) && !whole && !near(target))
                 .map(|target| Hunt::new(target, if hunts { BACK_UNKNOWN } else { REORDER }, video));
             self.bisect_for(hunt, from, rejoin.map_or(u64::MAX, |rejoin| rejoin.most));
             self.hunt = self.hunt.take().filter(|_| hunts);

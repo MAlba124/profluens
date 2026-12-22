@@ -474,8 +474,20 @@ fn a_transport_stream_plays_its_sound_from_a_seek_ahead_of_the_first_picture() {
     sounds_from_the_start(&Film { file, demux });
 }
 
+#[cfg(feature = "ps_demux")]
+#[test]
+fn a_program_stream_plays_its_sound_from_a_seek_ahead_of_the_first_picture() {
+    let args = ["-sn", "-c:v", "mpeg2video", "-c:a", "mp2", "-fps_mode", "passthrough"];
+    let Some(file) = made("film.vob", (2_000, 0), &args) else { return };
+    let demux = |file: &[u8]| {
+        let demux = profluens_containers::ps::PsDemux::new(file.to_vec());
+        Box::new(demux.with_duration(file.len() as u64, 6_000 * MS)) as _
+    };
+    sounds_from_the_start(&Film { file, demux });
+}
+
 /// Two seeks to the start, the first publishes the pictures read.
-#[cfg(any(feature = "flv_demux", feature = "ts_demux"))]
+#[cfg(any(feature = "flv_demux", feature = "ps_demux", feature = "ts_demux"))]
 fn sounds_from_the_start(film: &Film) {
     let opened = film.play(true, &[VIDEO, SOUND], &[Do::End]);
     assert_eq!(opened.seen[SOUND][0], 0);

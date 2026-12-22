@@ -1,6 +1,7 @@
 //! `keygate`, lets one keyframe a seek through to a decoder, sealed by an end of sequence so the
 //! decoder gives its picture at once instead of after the frames it reorders behind it, and
-//! holds the rest so nothing is decoded that the next seek flushes.
+//! holds the rest so nothing is decoded that the next seek flushes. In a length prefixed stream
+//! (avcC, hvcC) the end of sequence goes behind a length as its samples do.
 
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
@@ -72,8 +73,68 @@ impl Gate {
     }
 }
 
+/// Octets of a NAL's length where the record states none.
+const LENGTH_OCTETS: u8 = 4;
+
+/// How the stream delimits its NAL units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    AnnexB,
+    /// Behind a big endian length of `octets`, which octet `at` of the stream's configuration
+    /// record states. `record` until that came, the first buffer behind the announcement.
+    Lengths {
+        octets: u8,
+        at: usize,
+        record: bool,
+    },
+}
+
+impl Framing {
+    /// The framing once `family` is announced. A size already read holds until the record that
+    /// follows states its own.
+    fn turned(self, family: Option<&str>) -> Self {
+        let at = match family {
+            Some("h264/avcc") => 4,
+            Some("h265/hvcc") => 21,
+            _ => return Framing::AnnexB,
+        };
+        let octets = match self {
+            Framing::Lengths { octets, .. } => octets,
+            Framing::AnnexB => LENGTH_OCTETS,
+        };
+        Framing::Lengths { octets, at, record: true }
+    }
+
+    /// Reads the length's size off a configuration record. A first buffer that is no `head` and
+    /// does not open as a record is a sample.
+    fn look(&mut self, head: bool, data: &[u8]) {
+        let Framing::Lengths { octets, at, record } = self else { return };
+        if !(head || *record) {
+            return;
+        }
+        *record = false;
+        // configurationVersion, 0 opens a sample's length
+        if data.first() == Some(&1)
+            && let Some(stated) = data.get(*at)
+        {
+            *octets = (stated & 3) + 1;
+        }
+    }
+}
+
+/// The NAL unit behind the start code `unit` opens with.
+fn bare(unit: &[u8]) -> &[u8] {
+    let zeros = unit.iter().take_while(|byte| **byte == 0).count();
+    match unit.get(zeros) {
+        Some(1) if zeros >= 2 => &unit[zeros + 1..],
+        _ => unit,
+    }
+}
+
 pub struct KeyGate {
+    /// Behind its start code.
     eos: &'static [u8],
+    framing: Framing,
     tolerance_ns: u64,
     gate: Gate,
     /// The stamp the last seek presents from, ns.
@@ -84,20 +145,31 @@ impl KeyGate {
     pub const IN: SinkPad = SinkPad(0);
     pub const OUT: SrcPad = SrcPad(0);
 
-    /// A gate sealing each seek's keyframe with the end of sequence NAL `eos`, a keyframe more
-    /// than `tolerance_ns` before the seek's stamp dropped as early.
+    /// A gate sealing each seek's keyframe with the end of sequence NAL `eos` behind its start
+    /// code, a keyframe more than `tolerance_ns` before the seek's stamp dropped as early.
     pub fn new(eos: &'static [u8], tolerance_ns: u64) -> Self {
-        KeyGate { eos, tolerance_ns, gate: Gate::Through, point: None }
+        KeyGate { eos, framing: Framing::AnnexB, tolerance_ns, gate: Gate::Through, point: None }
     }
 
     /// `b` with the end of sequence after its last NAL, in place when its slot has room.
     fn sealed(&self, ctx: &mut Ctx, mut b: Buffer) -> Result<Buffer, Error> {
-        let (n, eos) = (b.memory.len(), self.eos);
-        let end = n + eos.len();
+        let nal = bare(self.eos);
+        let mut length = [0; 4];
+        let (lead, unit) = match self.framing {
+            Framing::AnnexB => (&length[..0], self.eos),
+            Framing::Lengths { octets, .. } => {
+                length = (nal.len() as u32).to_be_bytes();
+                (&length[4 - usize::from(octets)..], nal)
+            }
+        };
+        let (n, room) = (b.memory.len(), lead.len() + unit.len());
+        let end = n + room;
         if !b.memory.is_unique() || b.memory.capacity() < end {
-            b = ctx.copy_with_room(&b, eos.len()).ok_or_else(|| ctx.exact_refused(end))?;
+            b = ctx.copy_with_room(&b, room).ok_or_else(|| ctx.exact_refused(end))?;
         }
-        b.memory.as_mut_full()[n..end].copy_from_slice(eos);
+        let tail = &mut b.memory.as_mut_full()[n..end];
+        tail[..lead.len()].copy_from_slice(lead);
+        tail[lead.len()..].copy_from_slice(unit);
         b.memory.set_len(end);
         Ok(b)
     }
@@ -106,6 +178,12 @@ impl KeyGate {
 impl Element for KeyGate {
     fn desc(&self) -> &'static ElementDesc {
         &DESC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        let linked = ctx.negotiated_sink(Self::IN).and_then(|f| ctx.family_name(f.family));
+        self.framing = Framing::AnnexB.turned(linked);
+        Ok(())
     }
 
     fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
@@ -121,6 +199,7 @@ impl Element for KeyGate {
                 break;
             }
             let Some(b) = inputs.pop() else { break };
+            self.framing.look(head, b.memory.data());
             let out = match pass {
                 Pass::Forward => b,
                 Pass::Seal => self.sealed(ctx, b)?,
@@ -147,8 +226,11 @@ impl Element for KeyGate {
                     self.point = Some(point);
                 }
             }
-            // In-band events end here, so they go on in place. A FormatChange goes with the next
-            // buffer let through, in `process`.
+            // it goes on with the next buffer let through, in `process`
+            Event::FormatChange(f) => {
+                self.framing = self.framing.turned(ctx.family_name(f.family));
+            }
+            // In-band events end here, so they go on in place.
             Event::Gap { .. } | Event::Segment { .. } | Event::Tags(_) | Event::Patch { .. } => {
                 ctx.push_event(Self::OUT, event.clone());
             }
@@ -163,7 +245,7 @@ mod tests {
     use super::*;
     use profluens_core::batch::Batch;
     use profluens_core::bus::Bus;
-    use profluens_core::harness::{bare_ctx, set_seek_target};
+    use profluens_core::harness::{Harness, bare_ctx, set_seek_target};
     use profluens_core::id::FormatId;
     use profluens_core::memory::Pool;
 
@@ -258,5 +340,93 @@ mod tests {
         assert_eq!(b.pts, Timestamp(9_297_789_000_000));
         assert!(out.pop_front().is_none());
         assert_eq!(batch.len(), 1, "the frame behind it waits");
+    }
+
+    /// An avcC or hvcC up to its length size, of `octets`.
+    fn record(family: &str, octets: u8) -> Vec<u8> {
+        let at = if family == "h264/avcc" { 4 } else { 21 };
+        let mut record = vec![0; at + 2];
+        record[0] = 1;
+        record[at] = 0xfc | (octets - 1);
+        record
+    }
+
+    fn push(rig: &mut Harness, bytes: &[u8], flags: BufferFlags) {
+        let mut b = rig.alloc(bytes);
+        b.flags = flags;
+        b.pts = Timestamp(2_000_000_000);
+        rig.push(b).expect("a pass");
+    }
+
+    /// What a seek's keyframe `sample` comes out as.
+    // test data
+    #[allow(clippy::disallowed_methods)]
+    fn sealed_after_seek(rig: &mut Harness, sample: &[u8]) -> Vec<u8> {
+        rig.seek(0, Timestamp(2_000_000_000)).expect("a seek");
+        push(rig, sample, BufferFlags::KEYFRAME);
+        rig.pull(KeyGate::OUT).expect("the keyframe").memory.data().to_vec()
+    }
+
+    #[test]
+    fn a_length_prefixed_keyframe_is_sealed_behind_a_length_of_its_records_size() {
+        let avc_eos: &'static [u8] = &[0, 0, 1, 0x0a];
+        for (family, eos, nal) in
+            [("h264/avcc", avc_eos, &[0x0a][..]), ("h265/hvcc", &HEVC_EOS, &[0x48, 0x01])]
+        {
+            for octets in [1u8, 2, 3, 4] {
+                for flags in [BufferFlags::HEADER, BufferFlags::DELTA] {
+                    let mut rig = Harness::new(KeyGate::new(eos, TOL_NS));
+                    rig.fix_sink_format(KeyGate::IN, family, &[]);
+                    let record = record(family, octets);
+                    push(&mut rig, &record, flags);
+                    let out = rig.pull(KeyGate::OUT).expect("the record");
+                    assert_eq!(out.memory.data(), record, "the record goes on as it came");
+                    let mut sample = vec![0; usize::from(octets) - 1];
+                    sample.extend([2, 0x26, 0x01]);
+                    let mut want = sample.clone();
+                    want.extend(vec![0; usize::from(octets) - 1]);
+                    want.push(nal.len() as u8);
+                    want.extend(nal);
+                    for seek in 0..2 {
+                        let got = sealed_after_seek(&mut rig, &sample);
+                        assert_eq!(got, want, "{family} {octets} {flags:?} seek {seek}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A first buffer that is no record is a sample, of four octets a length.
+    #[test]
+    fn a_stream_without_a_record_goes_by_four_octets() {
+        let mut rig = Harness::new(KeyGate::new(&HEVC_EOS, TOL_NS));
+        rig.fix_sink_format(KeyGate::IN, "h265/hvcc", &[]);
+        let mut sample = vec![0, 0, 0, 22];
+        sample.extend([0x01; 22]);
+        let mut want = sample.clone();
+        want.extend([0, 0, 0, 2, 0x48, 0x01]);
+        assert_eq!(sealed_after_seek(&mut rig, &sample), want);
+    }
+
+    #[test]
+    // test data
+    #[allow(clippy::disallowed_methods)]
+    fn the_seal_follows_an_announcement_midstream() {
+        let mut rig = Harness::new(KeyGate::new(&HEVC_EOS, TOL_NS));
+        rig.fix_sink_format(KeyGate::IN, "h265/annexb", &[]);
+        let mut plain = AU.to_vec();
+        plain.extend(HEVC_EOS);
+        assert_eq!(sealed_after_seek(&mut rig, &AU), plain);
+        rig.seek(0, Timestamp(2_000_000_000)).expect("a seek");
+        rig.change_sink_format(KeyGate::IN, "h265/hvcc", &[]).expect("a change");
+        push(&mut rig, &record("h265/hvcc", 2), BufferFlags::HEADER);
+        rig.pull(KeyGate::OUT).expect("the record");
+        let (sample, want) = ([0, 2, 0x26, 0x01], [0, 2, 0x26, 0x01, 0, 2, 0x48, 0x01]);
+        assert_eq!(sealed_after_seek(&mut rig, &sample), want);
+        // the same family again, its size holds until a record comes
+        rig.change_sink_format(KeyGate::IN, "h265/hvcc", &[]).expect("a change");
+        assert_eq!(sealed_after_seek(&mut rig, &sample), want);
+        rig.change_sink_format(KeyGate::IN, "h265/annexb", &[]).expect("a change");
+        assert_eq!(sealed_after_seek(&mut rig, &AU), plain);
     }
 }

@@ -8,8 +8,12 @@ use crate::mpegts::sync::{self, PacketSize, framed_len, only, sync_offset};
 
 /// The bytes of a probe, a few hundred packets.
 pub const PROBE_LEN: u32 = 64 << 10;
+/// The most a probe grows to while it reads on past windows without a start.
+const PROBE_LEN_MAX: u32 = 1 << 20;
+/// How far a probe reads on for a start, past the largest picture expected.
+const READ_ON_MAX: u64 = 4 << 20;
 /// Probes a seek takes at most before landing on the best packet found.
-pub const PROBES_MAX: u32 = 48;
+pub const PROBES_MAX: u32 = 96;
 /// Sync bytes in a row that frame a probe, the demuxer's default.
 const CONFIRM: usize = crate::mpegts::SYNC_CONFIRM_DEFAULT as usize;
 
@@ -43,6 +47,16 @@ pub enum Step {
     Land(Option<Landing>),
 }
 
+/// A probe going on behind a window that held no start, a picture larger than it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadOn {
+    /// Where the first window began, the new upper bound when no start at or before the target
+    /// follows.
+    from: u64,
+    at: u64,
+    len: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bisect {
     base: Base,
@@ -56,6 +70,7 @@ pub struct Bisect {
     hi: u64,
     best: Option<Landing>,
     probes: u32,
+    read_on: Option<ReadOn>,
 }
 
 impl Bisect {
@@ -71,7 +86,8 @@ impl Bisect {
     ) -> Self {
         let (lo, hi) = (bounds.0.min(len), bounds.1.min(len));
         let hi = hi.max(lo);
-        Bisect { base, floor: lo, pid, size, target, len, lo, hi, best: None, probes: 0 }
+        let (best, probes, read_on) = (None, 0, None);
+        Bisect { base, floor: lo, pid, size, target, len, lo, hi, best, probes, read_on }
     }
 
     pub fn floor(&self) -> u64 {
@@ -87,21 +103,37 @@ impl Bisect {
             return Step::Land(self.best);
         }
         let probe = u64::from(PROBE_LEN);
-        // a packet starting just short of `hi` and the packets that confirm its sync
-        let over = (CONFIRM * framed_len(self.size)) as u64;
-        let (at, len) = match self.hi - self.lo <= probe {
-            true => (self.lo, self.hi - self.lo + over),
-            false => (self.lo + (self.hi - self.lo) / 2, probe),
+        let (at, len) = match self.read_on {
+            Some(on) => (on.at, u64::from(on.len).min(self.hi - on.at + self.over())),
+            None if self.hi - self.lo <= probe => {
+                (self.lo, (self.hi - self.lo + self.over()).min(probe))
+            }
+            None => (self.lo + (self.hi - self.lo) / 2, probe),
         };
-        match len.min(probe).min(self.len.saturating_sub(at)) {
+        match len.min(self.len.saturating_sub(at)) {
             0 => Step::Land(self.best),
             n => Step::Probe { at, len: n as u32 },
         }
     }
 
+    /// A packet starting just short of a bound and the packets that confirm its sync.
+    fn over(&self) -> u64 {
+        (CONFIRM * framed_len(self.size)) as u64
+    }
+
+    /// The window behind the one of `len` bytes at `at` that held no start, the packets that
+    /// confirm a sync read again. None at the upper bound or [`READ_ON_MAX`] behind `from`.
+    fn behind(&self, from: u64, at: u64, len: usize) -> Option<ReadOn> {
+        let next = (at + len as u64).saturating_sub(self.over());
+        let grown = (len as u32).saturating_mul(2).clamp(PROBE_LEN, PROBE_LEN_MAX);
+        let reads_on = next > at && next < self.hi && next - from < READ_ON_MAX;
+        reads_on.then_some(ReadOn { from, at: next, len: grown })
+    }
+
     /// The probe at byte `at` came back as `data`.
     pub fn served(&mut self, at: u64, data: &[u8]) {
         self.probes += 1;
+        let from = self.read_on.take().map_or(at, |on| on.from);
         let mut found = false;
         let mut starts = Starts::new(data, self.size, self.pid);
         while let Some((pos, raw)) = starts.next() {
@@ -114,15 +146,19 @@ impl Bisect {
             }
             let ticks = self.base.ticks(raw);
             if ticks > self.target {
-                self.hi = if found { start } else { at.max(self.lo) };
+                self.hi = if found { start } else { from.max(self.lo) };
                 return;
             }
             found = true;
             self.best = Some(Landing { at: start, ticks });
             self.lo = start + 1;
         }
-        if !found {
-            self.hi = self.hi.min(at.max(self.lo));
+        if found {
+            return;
+        }
+        self.read_on = self.behind(from, at, data.len());
+        if self.read_on.is_none() {
+            self.hi = self.hi.min(from.max(self.lo));
         }
     }
 }
@@ -260,6 +296,67 @@ mod tests {
             }
             assert_eq!(land(&f, base, size, -1, (0, f.len() as u64)).0, None, "ahead of the first");
         }
+    }
+
+    /// `units` PES packets a frame apart from 0, each a stamped packet and `rest` without a start.
+    fn large_units(
+        units: u64,
+        rest: impl Fn(u64) -> usize,
+        size: PacketSize,
+    ) -> (Vec<u8>, Vec<u64>) {
+        let (mut f, mut starts) = (Vec::new(), Vec::new());
+        let put = |f: &mut Vec<u8>, p: [u8; PACKET_LEN]| {
+            if size == PacketSize::M2ts192 {
+                f.extend_from_slice(&[0; 4]);
+            }
+            f.extend_from_slice(&p);
+        };
+        for n in 0..units {
+            starts.push(f.len() as u64);
+            put(&mut f, packet(PID, Some(n * 3600)));
+            (0..rest(n)).for_each(|_| put(&mut f, packet(PID, None)));
+        }
+        (f, starts)
+    }
+
+    #[test]
+    fn units_larger_than_a_probe_land_at_the_last_at_or_before_the_target() {
+        // some 100 KiB a unit and a 1 MiB one every 24th
+        let rest = |n: u64| if n.is_multiple_of(24) { 5_600 } else { 540 };
+        for size in [PacketSize::Ts188, PacketSize::M2ts192] {
+            let (f, starts) = large_units(400, rest, size);
+            let base = Base { origin: 0, slack: 90_000 };
+            let len = f.len() as u64;
+            for n in (0..400).step_by(7).chain([23, 24, 25, 399]) {
+                let target = n as i64 * 3600 + 1800;
+                let (l, probes) = land(&f, base, size, target, (0, len));
+                let want = Landing { at: starts[n], ticks: n as i64 * 3600 };
+                assert_eq!(l, Some(want), "{size:?} unit {n}");
+                assert!(probes < PROBES_MAX / 2, "{size:?} unit {n} {probes} probes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretch_without_a_unit_is_not_read_through() {
+        let size = PacketSize::Ts188;
+        // ten units, then 56 MB of nothing the stream starts in
+        let (f, starts) = large_units(10, |n| if n == 9 { 300_000 } else { 540 }, size);
+        let base = Base { origin: 0, slack: 90_000 };
+        let mut b = Bisect::new(base, PID, size, 90_000, (0, f.len() as u64), f.len() as u64);
+        let mut read = 0;
+        let l = loop {
+            match b.step() {
+                Step::Probe { at, len } => {
+                    read += len as usize;
+                    b.served(at, &f[at as usize..at as usize + len as usize]);
+                }
+                Step::Land(l) => break l,
+            }
+        };
+        assert_eq!(l, Some(Landing { at: starts[9], ticks: 9 * 3600 }));
+        assert!(b.probes() < PROBES_MAX, "{} probes", b.probes());
+        assert!(read < f.len() / 2, "{read} of {} bytes", f.len());
     }
 
     #[test]

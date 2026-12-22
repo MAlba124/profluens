@@ -184,6 +184,18 @@ fn parsed(file: &[u8]) -> Parsed {
 /// Plays `file` in the sweep's order. The video and audio streams play, the caption stream is
 /// switched on at `text_ms` with the restart the index names, then a seek to `seek_ms`.
 fn sweep(demux: MkvDemux, file: &[u8], text_ms: Option<u64>, seek_ms: u64) -> Ran {
+    sweep_ahead(demux, file, text_ms, 0, Some(seek_ms))
+}
+
+/// As [`sweep`], the caption stream presenting from `ahead` ms past the last picture out, no
+/// seek without one.
+fn sweep_ahead(
+    demux: MkvDemux,
+    file: &[u8],
+    text_ms: Option<u64>,
+    ahead: u64,
+    seek_ms: Option<u64>,
+) -> Ran {
     let clock = MockClock::new();
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut p = Pipeline::with(DebugSpec::parse("debug"), false, Arc::clone(&shared));
@@ -194,7 +206,8 @@ fn sweep(demux: MkvDemux, file: &[u8], text_ms: Option<u64>, seek_ms: u64) -> Ra
     let src = p.add(MemSrc { file: Arc::from(file), asked: Arc::clone(&asked) });
     let demux = p.add(demux);
     p.set_element_pool(src, 1 << 20, 8);
-    p.set_element_pool_bytes(demux, 128 << 10, 1024, 64 << 20);
+    let pool = if seek_ms.is_some() { (1024, 64 << 20) } else { (32, 512 << 10) };
+    p.set_element_pool_bytes(demux, 128 << 10, pool.0, pool.1);
     p.link(src.src(OUT), demux.sink(MkvDemux::IN)).unwrap();
     p.preroll().unwrap();
     let out: Log = Arc::default();
@@ -228,7 +241,7 @@ fn sweep(demux: MkvDemux, file: &[u8], text_ms: Option<u64>, seek_ms: u64) -> Ra
     };
     go(&mut run, Some(text_ms.unwrap_or(2_000)));
     if let Some(ms) = text_ms {
-        let at = Timestamp(ms * MS);
+        let at = Timestamp((ms + ahead) * MS);
         let restart = p.index(demux).and_then(|ix| ix.restart_for(2, at));
         link(&mut p, 2);
         let targets: Vec<_> =
@@ -237,7 +250,9 @@ fn sweep(demux: MkvDemux, file: &[u8], text_ms: Option<u64>, seek_ms: u64) -> Ra
         go(&mut run, Some(ms + 5_000));
     }
     asked.lock().unwrap().clear();
-    p.control().seek(Timestamp(seek_ms * MS), SeekMode::Accurate).unwrap();
+    if let Some(seek_ms) = seek_ms {
+        p.control().seek(Timestamp(seek_ms * MS), SeekMode::Accurate).unwrap();
+    }
     go(&mut run, None);
     let _ = run.finish();
     while let Some(m) = p.bus().try_recv() {
@@ -525,4 +540,20 @@ fn a_seek_by_estimate_in_a_file_cut_short_of_its_segment_reads_what_there_is() {
             .collect::<Vec<_>>()
     );
     assert!(*pictures.last().unwrap() > first + 10_000 * MS, "read on to the cut");
+}
+
+#[test]
+fn a_caption_joined_ahead_of_the_video_comes_once_in_a_film_with_cues() {
+    let file = Film { cues: true, ..Film::default() }.build();
+    for ahead in [0, 9_000] {
+        let ran = sweep_ahead(demuxer(&file), &file, Some(4_100), ahead, None);
+        let of = |n: usize| -> Vec<u64> {
+            let of = ran.seen.iter().filter(|(pad, _)| *pad == n);
+            of.filter_map(|(_, seen)| seen.stamp()).map(|pts| pts / MS).collect()
+        };
+        let video = of(0);
+        assert!(video.windows(2).all(|pair| pair[1] == pair[0] + 40), "a hole in the pictures");
+        let texts = of(2);
+        assert!(texts.is_sorted_by(|a, b| a < b), "{ahead} ms ahead {:?}", &texts[..8]);
+    }
 }

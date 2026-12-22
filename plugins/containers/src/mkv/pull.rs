@@ -190,6 +190,8 @@ pub(crate) struct Walk {
     pub(crate) cap: u32,
     pub(crate) most: u32,
     pub(crate) cluster_at: Option<u64>,
+    /// The Cluster the walk is in.
+    pub(crate) cluster: u64,
     cluster_end: Option<u64>,
     /// End of a sized Segment, past which no element of it runs.
     pub(crate) end: Option<u64>,
@@ -218,6 +220,7 @@ impl Walk {
             cap: most,
             most,
             cluster_at,
+            cluster: 0,
             cluster_end: None,
             end: None,
             damage: None,
@@ -306,6 +309,7 @@ impl Walk {
         }
         if id == id::CLUSTER {
             (self.cluster_base_tick, self.cluster_at) = (0, Some(self.pos));
+            self.cluster = self.pos;
             self.cluster_end = header.size.map(|size| data_start.saturating_add(size));
             return Step::Skip { to: data_start };
         }
@@ -521,6 +525,7 @@ impl Walk {
                 state,
                 t35,
                 discard_ns,
+                cluster: self.cluster,
             });
         };
         block_frames(body.data(), self.cluster_base_tick, self.scale, lace, &mut slice)
@@ -551,6 +556,8 @@ pub(crate) struct Planned {
     pub(crate) state: State,
     pub(crate) t35: Option<Memory>,
     pub(crate) discard_ns: u64,
+    /// The Cluster it lies in.
+    pub(crate) cluster: u64,
 }
 
 /// A window of the chain, asked in file order ahead of the walk.

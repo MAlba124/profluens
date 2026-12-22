@@ -769,6 +769,8 @@ struct PadTrack {
     pad: SrcPad,
     linked: bool,
     last: Option<(u64, u16)>,
+    /// The Cluster `last` was walked in.
+    last_cluster: u64,
     family: &'static str,
     codec_head: Vec<u8>,
     reframer: Reframer,
@@ -981,6 +983,8 @@ struct Out {
     bytes: Bytes,
     t35: Bytes,
     discard_ns: u64,
+    /// The Cluster it was walked in, 0 for one pushed or read by its cue.
+    cluster: u64,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -995,6 +999,7 @@ impl Out {
             bytes: Bytes::Owned(data),
             t35: Bytes::Owned(t35),
             discard_ns,
+            cluster: 0,
         }
     }
 
@@ -2291,6 +2296,7 @@ impl MkvDemux {
                 bytes,
                 t35,
                 discard_ns,
+                cluster: p.cluster,
             });
         }
     }
@@ -2313,6 +2319,7 @@ impl MkvDemux {
             bytes,
             t35: Bytes::Owned(empty()),
             discard_ns: 0,
+            cluster: 0,
         })
     }
 
@@ -2500,7 +2507,16 @@ impl MkvDemux {
     /// A Block that fails to reframe is dropped, since input is untrusted. Returns true when
     /// emitted.
     fn emit_frame(&mut self, ctx: &mut Ctx, idx: usize, frame: Out, how: Emit) -> bool {
-        let Out { track_number, pts_ns, duration_ns, keyframe, mut bytes, t35, discard_ns } = frame;
+        let Out {
+            track_number,
+            pts_ns,
+            duration_ns,
+            keyframe,
+            mut bytes,
+            t35,
+            discard_ns,
+            cluster,
+        } = frame;
         if !self.pad_tracks[idx].started {
             // ahead of the frame the pad starts with, which the answer frames
             self.pad_tracks[idx].stored = self.pad_tracks[idx].takes_stored(ctx);
@@ -2561,6 +2577,7 @@ impl MkvDemux {
                     last if pts_ns == PTS_NONE => last,
                     _ => Some((pts_ns, 1)),
                 };
+                pt.last_cluster = cluster;
                 // An untagged buffer reads as unknown, which a muxer takes for a keyframe.
                 let mut flags = if keyframe { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
                 if std::mem::take(&mut self.pad_tracks[idx].discont) {
@@ -3136,6 +3153,17 @@ impl MkvDemux {
         index.resolve(aim).map_or(byte, |(aimed, _)| aimed.min(byte))
     }
 
+    /// A restart for a track that joined may name a place past what the video that plays on has
+    /// read, behind a seek that reads up to its target. The walk then starts at the last picture
+    /// put out, past it the video went on behind a hole.
+    fn not_past_the_video(&self, byte: u64) -> u64 {
+        let resumes = |pt: &&PadTrack| {
+            !pt.over && pt.kind == Kind::Video && matches!(pt.gate, Gate::Resume { .. })
+        };
+        let pads = self.pad_tracks.iter().filter(resumes);
+        pads.map(|pt| pt.last_cluster).fold(byte, u64::min)
+    }
+
     fn restart_pull(&mut self, ctx: &Ctx, from: SeekTarget) {
         if let CuesRead::Asked { at, len, .. } = self.seek.read {
             self.seek.read = CuesRead::Want { at, len };
@@ -3144,11 +3172,11 @@ impl MkvDemux {
         if let Some(c) = self.cued.as_mut() {
             c.restart(self.cued_from);
         }
-        let byte = self.aimed(from);
+        let byte = self.not_past_the_video(self.aimed(from));
         self.walk_from = byte;
         self.still_done = false;
         self.held_false_keys = [None; 8];
-        self.up = if self.still_video(ctx) { None } else { self.up_from(from.to_byte) };
+        self.up = if self.still_video(ctx) { None } else { self.up_from(from.to_byte.min(byte)) };
         (self.read_to, self.restart_ns) = (0, from.at.nanos().unwrap_or(0));
         (self.rap_read, self.key_backs) = (None, 0);
         self.pad_tracks.iter_mut().for_each(|pt| pt.read_to = None);
@@ -3650,6 +3678,7 @@ impl MkvDemux {
                                 state: State::Refused,
                                 t35: None,
                                 discard_ns: 0,
+                                cluster: pull.walk.cluster,
                             });
                             pull.walk.pos = to;
                             continue;
@@ -3703,6 +3732,7 @@ impl MkvDemux {
                         state,
                         t35: None,
                         discard_ns: 0,
+                        cluster: pull.walk.cluster,
                     });
                     pull.walk.pos = to;
                     if still_video {
@@ -3999,6 +4029,7 @@ impl Element for MkvDemux {
                 pad: SrcPad(u32::MAX),
                 linked: false,
                 last: None,
+                last_cluster: 0,
                 gap: None,
                 family,
                 codec_head,

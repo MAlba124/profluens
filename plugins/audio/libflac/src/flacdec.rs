@@ -15,7 +15,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::pipeline::{Index, IndexEntry};
+use profluens_core::pipeline::Index;
 use profluens_core::time::Timestamp;
 
 use profluens_tags::flacmeta;
@@ -140,27 +140,13 @@ impl FlacDec {
         self
     }
 
-    fn publish(
-        &self,
-        ctx: &mut Ctx,
-        rate: u32,
-        total: u64,
-        entries: Vec<IndexEntry>,
-        complete: bool,
-        say: bool,
-    ) {
+    fn publish(&self, ctx: &mut Ctx, rate: u32, total: u64, index: Index, say: bool) {
         let ns = (total > 0).then(|| samples_ns(total, rate)).flatten();
         if let (true, Some(ns)) = (say, ns) {
             ctx.set_duration(ns);
         }
         let duration = ns.map_or(Timestamp::NONE, Timestamp);
-        ctx.publish_index(Index {
-            entries,
-            file_len: self.indexing.flatten(),
-            duration,
-            complete,
-            ..Index::default()
-        });
+        ctx.publish_index(Index { file_len: self.indexing.flatten(), duration, ..index });
     }
 
     // An empty Vec allocates nothing.
@@ -175,7 +161,7 @@ impl FlacDec {
         }
         if let Some(si) = flacmeta::stream_info(head) {
             log!(&*ctx, Level::Debug, "index_early", total = si.total_samples);
-            self.publish(ctx, si.sample_rate, si.total_samples, Vec::new(), false, true);
+            self.publish(ctx, si.sample_rate, si.total_samples, Index::default(), true);
             self.index = Indexed::Early;
         }
     }
@@ -195,12 +181,13 @@ impl FlacDec {
             table_entries(self.dec.seek_table(), start, info.sample_rate, self.indexing.flatten());
         log!(&*ctx, Level::Debug, "index_table", entries = entries.len(), early = early);
         if !entries.is_empty() {
-            self.publish(ctx, info.sample_rate, info.total_samples, entries, true, !early);
+            let index = Index { entries, complete: true, ..Index::default() };
+            self.publish(ctx, info.sample_rate, info.total_samples, index, !early);
             self.index = Indexed::Done;
             return;
         }
         if !early {
-            self.publish(ctx, info.sample_rate, info.total_samples, Vec::new(), false, true);
+            self.publish(ctx, info.sample_rate, info.total_samples, Index::default(), true);
         }
         self.index = Indexed::Grows(Grown::default());
     }
@@ -227,11 +214,11 @@ impl FlacDec {
         if !grown.unpublished() {
             return;
         }
-        grown.published = grown.entries.len();
+        let (entries, unread) = grown.publish();
         log!(&*ctx, Level::Trace, "index_grown", entries = grown.published);
-        let entries = grown.entries.clone();
+        let index = Index { entries, unread, ..Index::default() };
         let (rate, total) = self.dec.info().map_or((0, 0), |i| (i.sample_rate, i.total_samples));
-        self.publish(ctx, rate, total, entries, false, false);
+        self.publish(ctx, rate, total, index, false);
     }
 
     /// Emit the carry into pool buffers. Bounded, it returns `Ok(false)` when the pool is full.
@@ -512,6 +499,9 @@ impl Element for FlacDec {
             self.dec.seek_reset();
             self.dec.restart_at(to_byte);
             self.publish_grown(ctx);
+            if let Indexed::Grows(grown) = &mut self.index {
+                grown.jump(to_byte);
+            }
             self.pending.clear();
             self.pending_pos = 0;
             self.rebase = Rebase::Open;

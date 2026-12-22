@@ -194,6 +194,21 @@ fn behind_a_seek_the_frames_are_placed_from_its_byte() {
     assert!(index.entries.windows(2).all(|w| w[1].time_ns - w[0].time_ns >= 1_000_000_000));
 }
 
+/// The stretch a seek skipped has no keyframe to tell, a seek into it is estimated.
+#[test]
+fn the_stretch_a_seek_skipped_is_unread() {
+    let (file, frames) = stream(400, 0);
+    let len = file.len() as u64;
+    let seek = [(frames[300].1, Timestamp(ns(frames[300].0)))];
+    let dec = FlacDec::new().indexing(Some(len));
+    let index =
+        published("skipped.flac", &file, dec, Duration::from_millis(1), &seek).expect("published");
+    let landed = ns(frames[300].0);
+    assert!(index.entries.iter().any(|e| e.time_ns == landed), "{index:?}");
+    assert_eq!(index.unread, [landed]);
+    assert_eq!(index.keyframe(Timestamp(ns(frames[290].0))), None);
+}
+
 #[test]
 fn a_decoder_not_told_it_reads_a_file_publishes_nothing() {
     let (file, _) = stream(10, 5);

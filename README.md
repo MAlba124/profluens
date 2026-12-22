@@ -13,10 +13,6 @@ cargo nextest run --cargo-profile fasttest
 
 `profluens-libdav1d-sys` (behind `profluens-av1`) builds dav1d 1.5.4, `profluens-libav-sys` (behind `profluens-libav`) the FFmpeg 9.0.2 decoders it uses, `profluens-libflac-sys` (behind `profluens-libflac`) libFLAC and `profluens-libopus-sys` (behind `profluens-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
 
-## Releases
-
-Each profluens crate has its own version and is released when it changed. A few crates use `#[doc(hidden)]` items of a sibling in a normal build, such as `profluens-tags` with `profluens_probe::parts` and `profluens-text` with `profluens_subparse::pod`. Hidden items are outside semver, so these edges name the exact version (`version = "=0.2.0"` beside the `path`) and a release of the one named bumps and releases the other too.
-
 ## License
 
 The profluens code is MIT, see [LICENSE](LICENSE), apart from `profluens-subparse`, which is LGPL-2.1-or-later because its parsers are ports of the GStreamer subparse elements, see [plugins/subparse/LICENSE](plugins/subparse/LICENSE). Some crates build or carry third-party code under its own license:

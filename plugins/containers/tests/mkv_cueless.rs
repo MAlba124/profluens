@@ -672,6 +672,25 @@ fn a_seek_before_the_first_key_starts_at_it() {
 }
 
 #[test]
+fn a_seek_before_a_first_picture_that_was_read_goes_once_to_the_start_for_the_sound() {
+    let film = Film { secs: 120, picture: &|s| if s < 20 { 0 } else { 2 << 10 }, ..FILM };
+    let file = film.build();
+    for to_ms in [0, 15_300] {
+        let mut play = Play::of(&file, &[VIDEO, SOUND]);
+        play.until(|play| play.came(VIDEO, 70 * 25));
+        play.seek(110_000);
+        play.until(|play| play.came(VIDEO, 1));
+        play.seek(to_ms);
+        play.until(|_| false);
+        let (video, sound) = (play.taken(VIDEO), play.taken(SOUND));
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((20_000, true), None));
+        sounds_from(&sound, to_ms);
+        assert_eq!(play.asked.lock().unwrap()[0].0, clusters(&file)[0]);
+        assert_eq!(play.restarts(), 0, "{to_ms}");
+    }
+}
+
+#[test]
 fn a_seek_before_the_first_key_of_a_film_that_begins_late_starts_at_it() {
     let film = Film { begins: 100, secs: 160, key: &|s| s == 120, ..FILM };
     let (play, video, sound) = sought(&film.build(), 115_300);

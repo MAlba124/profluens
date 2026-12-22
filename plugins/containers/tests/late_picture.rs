@@ -1,11 +1,12 @@
 //! Seeks to ahead of the first picture of a film whose video starts behind its sound and text.
-#![cfg(feature = "mp4_demux")]
+#![cfg(all(feature = "mkv_demux", feature = "mp4_demux"))]
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)] // test fixtures and rig
 
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use profluens_containers::mkv::MkvDemux;
 use profluens_containers::mp4::Mp4Demux;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
@@ -332,6 +333,17 @@ fn fragmented() -> Option<Film> {
     Some(film)
 }
 
+fn mkv(late: (u64, u64), more: &[&str]) -> Option<Film> {
+    let file = made("film.mkv", late, &[&["-c:a", "ac3", "-c:s", "srt"], more].concat())?;
+    Some(Film {
+        file,
+        demux: |file| {
+            let cluster = file.windows(4).position(|id| id == [0x1F, 0x43, 0xB6, 0x75]);
+            Box::new(MkvDemux::new(file[..cluster.unwrap()].to_vec()))
+        },
+    })
+}
+
 /// The film plays from the start as without a seek, and from a second on the frames up there.
 fn plays_from_its_target(film: &Film, second: [Option<u64>; 3]) {
     let opened = film.opened();
@@ -363,18 +375,26 @@ fn an_mp4_in_fragments_plays_its_sound_and_text_from_a_seek_ahead_of_the_first_p
 }
 
 #[test]
+fn a_matroska_plays_its_sound_and_text_from_a_seek_ahead_of_the_first_picture() {
+    let Some(film) = mkv((2_000, 0), &[]) else { return };
+    plays_from_its_target(&film, [Some(2_000), Some(992), Some(0)]);
+}
+
+#[test]
 fn a_seek_to_the_start_of_a_film_whose_picture_comes_80_ms_late_loses_no_sound() {
-    let Some(film) = mp4((80, 0), &[]) else { return };
-    let opened = film.opened();
-    assert_eq!(opened.firsts(), [Some(80), Some(0), Some(0)]);
-    assert_eq!(film.sought(false, 0).seen, opened.seen);
+    for film in [mp4((80, 0), &[]), mkv((80, 0), &[])] {
+        let Some(film) = film else { return };
+        let opened = film.opened();
+        assert_eq!(opened.firsts(), [Some(80), Some(0), Some(0)]);
+        assert_eq!(film.sought(false, 0).seen, opened.seen);
+    }
 }
 
 #[test]
 fn a_seek_to_the_start_plays_whole_a_film_whose_sound_starts_late_too() {
     // the first packet of the aac is priming, up to 22 ms ahead
     for late in [(2_000, 1_000), (1_000, 2_000)] {
-        for (film, priming) in [(mp4(late, &[]), 22)] {
+        for (film, priming) in [(mp4(late, &[]), 22), (mkv(late, &[]), 0)] {
             let Some(film) = film else { return };
             let opened = film.opened();
             assert_eq!(opened.firsts(), [Some(late.0), Some(late.1 - priming), Some(0)]);
@@ -385,7 +405,7 @@ fn a_seek_to_the_start_plays_whole_a_film_whose_sound_starts_late_too() {
 
 #[test]
 fn a_seek_to_the_first_picture_reads_from_it_as_before() {
-    for (film, sound) in [(mp4((2_000, 0), &[]), 1_962)] {
+    for (film, sound) in [(mp4((2_000, 0), &[]), 1_962), (mkv((2_000, 0), &[]), 1_984)] {
         let Some(film) = film else { return };
         let ran = film.sought(false, 2_000);
         assert_eq!(ran.firsts(), [Some(2_000), Some(sound), Some(4_000)]);
@@ -395,7 +415,7 @@ fn a_seek_to_the_first_picture_reads_from_it_as_before() {
 
 #[test]
 fn a_seek_to_a_key_ahead_of_the_first_picture_lands_on_it() {
-    for (film, sound) in [(mp4((2_000, 0), &[]), 1_962)] {
+    for (film, sound) in [(mp4((2_000, 0), &[]), 1_962), (mkv((2_000, 0), &[]), 1_984)] {
         let Some(film) = film else { return };
         let to = |mode| [Do::Till(VIDEO, 40), Do::Seek(0, mode), Do::End];
         let snapped = film.play(false, &[VIDEO, SOUND], &to(SeekMode::Keyframe));
@@ -417,7 +437,8 @@ fn a_seek_minutes_ahead_of_the_first_picture_of_an_mp4_reads_only_the_sound_from
 
 #[test]
 fn a_track_that_joins_ahead_of_the_first_picture_starts_where_it_joins() {
-    let films = [(mp4((2_000, 0), &[]), 960, 1_000)];
+    // the walk of a Matroska from its start puts out the captions on the way
+    let films = [(mp4((2_000, 0), &[]), 960, 1_000), (mkv((2_000, 0), &[]), 992, 0)];
     for (film, sound, text) in films {
         let Some(film) = film else { return };
         let opened = film.opened();

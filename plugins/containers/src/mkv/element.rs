@@ -1782,6 +1782,7 @@ impl MkvDemux {
             unread,
             lead: Vec::new(),
         };
+        let index = index.led_from(self.seek.parsed.first_cluster);
         self.rated = Some(index.clone());
         ctx.publish_index(index);
     }

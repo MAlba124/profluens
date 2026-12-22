@@ -266,6 +266,9 @@ pub(crate) struct DownLink {
     pub(crate) mark: Option<(ElementId, SinkPad)>,
     pub(crate) slot: Arc<Slot>,
     pub(crate) seen: u64,
+    /// A restart reads again what this link was fed, so a full one holds back no other link
+    /// until media read behind the restart feeds it.
+    pub(crate) reread: bool,
 }
 
 // Field order is drop order. Rings drop before logs, elements last.
@@ -831,7 +834,7 @@ impl Group {
         }
         // A restart is work for the members, a full ring waits until the tail feeds it again.
         let rest = match self.restart {
-            Restart::Idle => self.staged_pad().or_else(|| self.resting()),
+            Restart::Idle => self.staged_rest().or_else(|| self.resting()),
             Restart::Handed | Restart::Reading => None,
         };
         if let Some(pad) = rest {
@@ -1173,6 +1176,11 @@ impl Group {
         }
     }
 
+    fn hand_restart(&mut self) {
+        self.restart = Restart::Handed;
+        self.downstream.iter_mut().for_each(|d| d.reread = true);
+    }
+
     fn splice_edits(
         &mut self,
         edits: Vec<(ElementId, PadEdit)>,
@@ -1207,8 +1215,9 @@ impl Group {
                     Some(_) => {}
                 },
                 PadEdit::Restart if fresh => {
-                    self.restart = Restart::Handed;
                     crate::log!(&*ctx, Level::Debug, "restart_handed", member = i as u64);
+                    self.hand_restart();
+                    let ctx = &mut self.ctxs[i];
                     ctx.aim(self.shared.control.target(id, self.seek_gen));
                     if self.phase != Phase::Running || self.head_done {
                         (self.head_done, self.phase) = (over, Phase::Running);
@@ -1374,6 +1383,7 @@ impl Group {
         for d in self.downstream.iter_mut() {
             d.level.restart(self.seek_gen);
             d.seen = UNSEEN;
+            d.reread = false;
             if let Some(mut stale) = d.staged.take() {
                 stale.retain_state();
                 let slot = self.ctxs[tail].output_on(d.pad);
@@ -1433,10 +1443,14 @@ impl Group {
         self.downstream.iter().find(|d| d.staged.is_some()).map(|d| d.pad)
     }
 
+    fn staged_rest(&self) -> Option<SrcPad> {
+        self.downstream.iter().find(|d| d.staged.is_some() && !d.reread).map(|d| d.pad)
+    }
+
     fn resting(&mut self) -> Option<SrcPad> {
         for j in 0..self.downstream.len() {
             let d = &self.downstream[j];
-            if !d.level.full() {
+            if d.reread || !d.level.full() {
                 continue;
             }
             match self.weave.full(j, &self.downstream) {
@@ -1900,16 +1914,19 @@ impl Group {
             // A codec head or a bare event is no media. A stamped row says the tail is back where
             // the ring filled, and so does any other row of a stream that carries no stamps.
             let newest = out.newest();
-            let media = self.restart == Restart::Reading
+            let d = &mut self.downstream[j];
+            let restarted = d.reread || self.restart != Restart::Idle;
+            let media = restarted
+                && self.restart != Restart::Handed
                 && (newest.is_some()
                     || out.rows().iter().any(|b| !b.flags.contains(BufferFlags::HEADER)));
-            let d = &mut self.downstream[j];
+            d.reread &= !media;
             let full = d.staged.is_some() || d.level.full();
             // A restart runs the tail on a full level, its output waits staged like one a full
             // ring refused, the level is a bound the ring does not keep.
             let sent = if d.staged.is_some() {
                 self.stage_behind(j, out)
-            } else if full && self.restart != Restart::Idle {
+            } else if full && restarted {
                 d.room.raise();
                 d.staged = Some(out);
                 Sent::Staged
@@ -1918,7 +1935,9 @@ impl Group {
             };
             // The tail fed media read behind the restart to a full ring, so the group rests on
             // it from the next pass.
-            let caught_up = media && (full || !matches!(sent, Sent::Pushed));
+            let caught_up = self.restart == Restart::Reading
+                && media
+                && (full || !matches!(sent, Sent::Pushed));
             if caught_up {
                 crate::log!(
                     &self.ctxs[tail],
@@ -3085,6 +3104,7 @@ mod tests {
                 mark: None,
                 slot,
                 seen: 0,
+                reread: false,
             });
             down.push((data_rx, shell_tx));
         }
@@ -4877,6 +4897,84 @@ mod tests {
         assert!(r.group.downstream[0].staged.is_none(), "the staged batch went in with room");
     }
 
+    fn reads_again(k: u64) -> (u32, Timestamp) {
+        (if k < 20 { 1 } else { 0 }, MS(500 * k))
+    }
+
+    fn restarted_behind_a_full_sibling(full_by_ring: bool) -> Rig {
+        let src = Probe { lay: Some(reads_again), emit: Some(40), ..probe(&SRC2) };
+        let (cap, held) = if full_by_ring { (4, 5) } else { (64, 3) };
+        let mut r = rig_sized(vec![src], &[], &[0, 1], 64, Leaky::Block, cap);
+        for d in &mut r.group.downstream {
+            d.base = MS(6_000);
+            d.level.set_limit(Limit::time(d.base));
+        }
+        r.group.weave.recount(&r.group.downstream);
+        for k in 0..held {
+            let ahead = timed(&r.pool, 10_000 + 300 * k, 1);
+            let sent = super::send(&mut r.group.downstream[0], ahead, r.group.ctxs[0].bus());
+            assert_eq!(matches!(sent, Sent::Staged), k == 4);
+        }
+        assert_eq!(r.group.pass().unwrap(), ring(0), "it rests on what it read ahead");
+        r.group.hand_restart();
+        r
+    }
+
+    #[test]
+    fn a_link_filled_by_a_restart_and_drained_is_fed_on_while_a_sibling_stays_full() {
+        for full_by_ring in [true, false] {
+            let mut r = restarted_behind_a_full_sibling(full_by_ring);
+            let (mut taken, mut rows) = (0, 0);
+            loop {
+                settle(&mut r);
+                match drain(&r, 1, &mut taken) {
+                    0 => break,
+                    took => rows += took,
+                }
+            }
+            assert_eq!(rows, 20, "by ring {full_by_ring}");
+            assert_eq!(settle(&mut r), ring(0), "back where the sibling filled");
+            let made = r.group.counters[0].snapshot().buffers_out;
+            assert_eq!(made, 21, "one row past what it holds");
+        }
+    }
+
+    #[test]
+    fn a_codec_head_to_a_full_sibling_does_not_rest_a_restart_on_it() {
+        let mut r = restarted_behind_a_full_sibling(true);
+        r.group.restart = Restart::Reading;
+        let mut config = buf(&r.pool);
+        config.flags = BufferFlags::HEADER;
+        r.group.ctxs[0].output_on(SrcPad(0)).push(config);
+        r.group.route(&mut false);
+        assert!(r.group.downstream[0].reread, "a codec head is no media");
+    }
+
+    #[test]
+    fn a_row_held_from_before_a_restart_leaves_a_full_sibling_out_of_the_rest() {
+        let mut r = restarted_behind_a_full_sibling(true);
+        let mut left = timed(&r.pool, 11_500, 1);
+        r.group.ctxs[0].output_on(SrcPad(0)).append(&mut left);
+        r.group.route(&mut false);
+        assert!(r.group.downstream[0].reread, "the head read nothing yet");
+    }
+
+    #[test]
+    fn a_flush_ends_what_a_restart_left_on_its_links() {
+        let mut r = restarted_behind_a_full_sibling(true);
+        r.group.flush().unwrap();
+        assert!(r.group.downstream.iter().all(|d| !d.reread), "nothing is read again");
+    }
+
+    #[test]
+    fn a_link_nobody_takes_from_stops_a_restart_while_a_sibling_stays_full() {
+        for (full_by_ring, made) in [(true, 5), (false, 14)] {
+            let mut r = restarted_behind_a_full_sibling(full_by_ring);
+            assert_eq!(settle(&mut r), ring(1));
+            assert_eq!(r.group.counters[0].snapshot().buffers_out, made, "ring {full_by_ring}");
+        }
+    }
+
     #[test]
     fn a_restart_behind_a_staged_batch_leaks_the_rows_a_leaky_ring_would_have() {
         let src = Probe { pts_step: MS(10), ..source(100) };
@@ -6549,6 +6647,7 @@ mod tests {
             mark: None,
             slot,
             seen: 0,
+            reread: false,
         };
         weave_link(&mut d);
         d

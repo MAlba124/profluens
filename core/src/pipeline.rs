@@ -3097,6 +3097,7 @@ impl Pipeline {
             mark,
             slot,
             seen: 0,
+            reread: false,
         };
         (
             down,

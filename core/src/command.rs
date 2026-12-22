@@ -1464,6 +1464,7 @@ mod tests {
             mark: None,
             slot: Arc::clone(&slot),
             seen: 0,
+            reread: false,
         };
         let from = Arc::new(Station::new());
         let far = UpLink::new(SinkPad(0), data_far, shells_far, from, room, level, slot);

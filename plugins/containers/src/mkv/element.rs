@@ -1748,7 +1748,7 @@ impl MkvDemux {
         entries
     }
 
-    // Cold path, at the head and every few dozen keyframes.
+    // Cold path, at the head and at growing steps of keyframes.
     #[allow(clippy::disallowed_methods)]
     fn publish(&mut self, ctx: &Ctx) {
         self.seek.due = false;
@@ -3444,9 +3444,6 @@ impl MkvDemux {
         if self.still_done {
             self.ask_cues(ctx);
             self.ask_side(ctx);
-            if self.seek.due {
-                self.publish(ctx);
-            }
             if !self.drain(ctx) {
                 if !self.exact_out && (self.unpark(ctx) || self.make_room(ctx)) {
                     let _ = self.drain(ctx);
@@ -3486,13 +3483,16 @@ impl MkvDemux {
             }
             self.settle_up(ctx);
             // a walk waiting on room only its ready frames free has no read out to run it again
-            if !self.walk_on(ctx)? || !self.pull.plan.ready() {
+            let walked = self.walk_on(ctx)?;
+            // ahead of the drain, which may wait for room as long as playback is paused. A seek
+            // waits for Cues still read, not for the keys
+            if self.seek.due && self.seek.read == CuesRead::Done {
+                self.publish(ctx);
+            }
+            if !walked || !self.pull.plan.ready() {
                 break;
             }
             left = self.pull.plan.items.len();
-        }
-        if self.seek.due {
-            self.publish(ctx);
         }
         if self.pull.stash.is_some() || self.pull.plan.asked_all {
             self.reserve_when_held(ctx);

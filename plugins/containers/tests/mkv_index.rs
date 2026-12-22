@@ -366,7 +366,9 @@ fn a_pushed_stream_grows_its_index_and_publishes_it_as_it_goes() {
     assert_eq!(index.entries, keys);
     assert!(!index.complete);
     let lengths = seen[0].lock().unwrap().lengths.clone();
-    let grown = lengths.windows(2).all(|w| w[1] == 200 || (w[1] >= w[0] + 64 && w[1] < w[0] + 72));
+    // a piece read holds a few keys, so one may come out late by those
+    let step = |from: usize| from.clamp(1, 64) + 16;
+    let grown = lengths.windows(2).all(|w| w[1] > w[0] && w[1] <= w[0] + step(w[0]));
     assert!(
         grown && lengths.len() > 2 && lengths.last() == Some(&200),
         "published as it grew, {lengths:?}"

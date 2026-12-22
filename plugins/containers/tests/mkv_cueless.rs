@@ -561,10 +561,55 @@ fn a_seek_starts_no_earlier_than_a_key_read_before_its_target() {
     assert_eq!(play.taken(VIDEO)[0], (10_000, true));
 }
 
+/// A recording never finished says no duration to estimate by.
+#[test]
+fn a_seek_back_in_a_film_of_unknown_length_starts_at_the_key_read_before_it() {
+    for (apart, to_ms, starts) in
+        [(1, 0, 0), (1, 1_300, 1_000), (10, 4_000, 0), (10, 17_300, 10_000)]
+    {
+        let film = Film { lasts: false, secs: 60, key: &|s| s % apart == 0, ..FILM };
+        let mut play = Play::of(&film.build(), &[VIDEO, SOUND]);
+        play.until(|play| play.came(VIDEO, 1 + to_ms as usize / 40));
+        play.seek(to_ms);
+        play.until(|_| false);
+        let video = play.taken(VIDEO);
+        assert_eq!(video[0], (starts, true), "{to_ms} with a key each {apart} s");
+        assert_eq!((hole(&video, PICTURE_MS), video.last()), (None, Some(&(59_960, false))));
+        sounds_from(&play.taken(SOUND), to_ms);
+    }
+}
+
+#[test]
+fn a_seek_ahead_in_a_film_of_unknown_length_reads_on_from_the_last_key_known() {
+    let film = Film { lasts: false, secs: 60, key: &|s| s % 10 == 0, ..FILM };
+    for to_ms in [47_300, 90_000] {
+        let mut play = Play::of(&film.build(), &[VIDEO, SOUND]);
+        play.until(|play| play.came(VIDEO, 12 * 25));
+        play.seek(to_ms);
+        play.until(|_| false);
+        let video = play.taken(VIDEO);
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((10_000, true), None));
+        assert_eq!(video.last(), Some(&(59_960, false)));
+    }
+}
+
 impl Play {
     fn first_asked(&self) -> u64 {
         self.asked.lock().unwrap().iter().map(|ask| ask.0).min().unwrap()
     }
+}
+
+#[test]
+fn a_seek_in_a_film_of_unknown_length_sends_the_caption_up_at_its_target() {
+    let captions = [(1_000, 13_000)];
+    let film = Film { lasts: false, secs: 60, key: &|s| s % 2 == 0, captions: &captions, ..FILM };
+    let mut play = Play::of(&film.build(), &[VIDEO, SOUND, TEXT]);
+    play.until(|play| play.came(VIDEO, 20 * 25));
+    play.seek(12_300);
+    play.until(|_| false);
+    assert_eq!(play.taken(TEXT), [(1_000, true)]);
+    let first = play.taken(VIDEO)[0];
+    assert!(first.1 && first.0 <= 12_300, "{first:?}");
 }
 
 #[test]
@@ -624,12 +669,18 @@ fn a_seek_goes_back_for_a_caption_at_most_eight_mebibytes_beside_video_and_not_w
     assert_eq!(play.taken(TEXT), [(21_000, true), (39_000, true)], "no picture, no bound");
 }
 
-/// Its Cues say where the keyframe is once they are in, a key each 10 s is read past till then.
-#[test]
-fn a_seek_in_a_file_whose_cues_are_not_in_yet_goes_back_by_no_guess() {
+/// A film of a minute with a key each 10 s and where its Cues lie.
+fn cued() -> (Vec<u8>, u64) {
+    cued_that(true)
+}
+
+/// Its head says how long it is when it `lasts`.
+fn cued_that(lasts: bool) -> (Vec<u8>, u64) {
     let mut writer = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240)]);
     writer.enable_cues();
-    writer.set_duration_ns(60 * S);
+    if lasts {
+        writer.set_duration_ns(60 * S);
+    }
     let mut out = Vec::new();
     writer.write_header(&mut out).unwrap();
     for ms in (0..60_000).step_by(PICTURE_MS as usize) {
@@ -638,13 +689,28 @@ fn a_seek_in_a_file_whose_cues_are_not_in_yet_goes_back_by_no_guess() {
     writer.finalize(&mut out);
     let file = sized(&out);
     let head = parse_seek_head(&file).expect("a Segment");
-    let cues = head.segment_data_start + head.cues_pos.expect("Cues");
+    (file, head.segment_data_start + head.cues_pos.expect("Cues"))
+}
+
+/// Its Cues say where the keyframe is once they are in, a key each 10 s is read past till then.
+#[test]
+fn a_seek_in_a_file_whose_cues_are_not_in_yet_goes_back_by_no_guess() {
+    let (file, cues) = cued();
     let mut play = Play::withholding(Some(cues), &file, &[VIDEO]);
     play.until(|play| play.came(VIDEO, 1));
     let (target, estimate) = (Timestamp(37_300 * MS), file.len() as u64 * 373 / 600);
     play.pipeline.control().seek_bytes(target, &[(ALL, estimate, target)]).unwrap();
     play.until(|_| false);
     assert_eq!(play.taken(VIDEO)[0], (40_000, true));
+}
+
+#[test]
+fn a_seek_asked_before_the_cues_are_in_waits_for_them_whatever_keys_were_read() {
+    let (file, cues) = cued();
+    let mut play = Play::withholding(Some(cues), &file, &[VIDEO]);
+    play.until(|play| play.came(VIDEO, 25 * 25));
+    let control = play.pipeline.control();
+    assert_eq!(control.seek_when_ready(Timestamp(47 * S), SeekMode::Accurate), None);
 }
 
 #[test]
@@ -933,6 +999,67 @@ fn a_sound_joined_right_behind_a_seek_by_estimate_leaves_the_video_its_key() {
     play.join_told(SOUND, 12_700);
     play.until(|_| false);
     assert_eq!(play.taken(VIDEO)[0], (0, true));
+}
+
+#[test]
+fn a_sound_switched_reads_nothing_back_for_captions_already_walked_past() {
+    let film = Film { secs: 60, key: &|s| s % 2 == 0, picture: &|_| 16 << 10, ..FILM };
+    let file = film.build();
+    let at = clusters(&file);
+    for streams in [&[VIDEO, SOUND][..], &[VIDEO, SOUND, TEXT]] {
+        let mut play = Play::of(&file, streams);
+        play.until(|play| play.came(VIDEO, 50 * 25));
+        play.asked.lock().unwrap().clear();
+        play.pipeline.remove(play.sinks[1], Leave::Cut).unwrap();
+        play.join_told(SOUND, 49_000);
+        play.until(|_| false);
+        let back = at[48].saturating_sub(play.first_asked()) >> 10;
+        assert!(back < 1 << 10, "{back} KiB read again beside {streams:?}");
+    }
+}
+
+/// A still walks to its keyframe alone, the captions before it are not read.
+#[test]
+fn a_sound_joined_behind_a_still_brings_the_caption_up_at_its_target() {
+    let film = Film { secs: 60, key: &|s| s % 10 == 0, captions: &[(30_000, 20_000)], ..FILM };
+    let file = film.build();
+    for at_ms in [40_000, 41_000] {
+        let mut play = Play::of(&file, &[VIDEO, TEXT]);
+        let to = Timestamp(at_ms * MS);
+        play.pipeline.control().seek(to, SeekMode::Key).unwrap();
+        play.until(|play| !play.taken(VIDEO).is_empty());
+        play.until(|_| false);
+        let still = play.taken(VIDEO);
+        assert_eq!((still.len(), play.taken(TEXT).len()), (1, 0), "{still:?}");
+        play.join_told(SOUND, at_ms);
+        play.until(|_| false);
+        assert!(play.taken(SOUND).len() > 100);
+        assert_eq!(play.taken(TEXT), [(30_000, true)], "at {at_ms}");
+    }
+}
+
+/// The walk jumps over a caption that was not read yet.
+#[test]
+fn a_track_joined_ahead_of_what_was_read_brings_the_caption_up_there() {
+    let film = Film { secs: 60, key: &|s| s % 2 == 0, captions: &[(12_000, 15_000)], ..FILM };
+    let file = film.build();
+    let mut wrong = Vec::new();
+    for joins in [VIDEO, SOUND] {
+        let mut play = Play::of(&file, &[SOUND, TEXT]);
+        play.until(|play| play.came(SOUND, 5 * 31));
+        if joins == SOUND {
+            play.pipeline.remove(play.sinks[0], Leave::Cut).unwrap();
+            play.seen[SOUND as usize].lock().unwrap().frames.clear();
+        }
+        play.join_told(joins, 20_000);
+        play.until(|_| false);
+        assert!(play.taken(joins).len() > 100);
+        let hole = hole(&play.taken(SOUND), SOUND_MS);
+        if hole.is_some() || play.taken(TEXT) != [(12_000, true)] {
+            wrong.push((joins, hole, play.taken(TEXT)));
+        }
+    }
+    assert_eq!(wrong, []);
 }
 
 /// The sound lies 2 s ahead of the pictures and captions beside it.

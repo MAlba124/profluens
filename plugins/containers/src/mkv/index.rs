@@ -365,6 +365,7 @@ pub(crate) struct Grown {
     spacing: u64,
 }
 
+/// The step between publications doubles up to this and is half of what is published past it.
 pub(crate) const GROWN_EVERY: usize = 64;
 
 /// Neighbouring keyframes further apart are taken for a stretch not read, not for the spacing.
@@ -426,9 +427,11 @@ impl Grown {
             self.unread.insert(n, pts_ns);
         }
         self.entries.insert(at, IndexEntry::key(pts_ns, byte));
-        // Every publish clones the whole index, so the step grows with it, or a long walk of tiny
-        // Clusters copies it quadratically.
-        self.entries.len() >= self.published + GROWN_EVERY.max(self.published / 2)
+        // The first at once, a file without a Duration seeks by the entries alone. Every publish
+        // clones the whole index, so the step grows with it, or a long walk of tiny Clusters
+        // copies it quadratically.
+        let step = self.published.clamp(1, GROWN_EVERY).max(self.published / 2);
+        self.entries.len() >= self.published + step
     }
 
     /// The keyframe at `time` is read as entry `at`. True when the read came on to it from the
@@ -1087,11 +1090,11 @@ mod tests {
         let mut g = Grown { key: Some(1), ..Grown::default() };
         g.cluster(100);
         assert!(!g.block(2, 0, true), "another track");
-        assert!(!g.block(1, 0, true));
+        assert!(g.block(1, 0, true));
         assert!(!g.block(1, 40, true), "the second keyframe of the Cluster");
         g.cluster(900);
         assert!(!g.block(1, 80, false), "no keyframe yet");
-        assert!(!g.block(1, 120, true));
+        assert!(g.block(1, 120, true));
         g.cluster(100);
         assert!(!g.block(1, 0, true));
         assert_eq!(g.entries, [IndexEntry::key(0, 100), IndexEntry::key(120, 900)]);
@@ -1105,27 +1108,19 @@ mod tests {
     }
 
     #[test]
-    fn a_grown_index_says_when_to_publish() {
+    fn a_grown_index_is_due_at_its_first_key_and_then_at_growing_steps() {
         let mut g = Grown { key: Some(1), ..Grown::default() };
-        let said: Vec<bool> = (0..130u64)
-            .map(|n| {
-                g.cluster(n * 10);
-                g.block(1, n, true)
-            })
-            .collect();
-        assert_eq!(
-            said.iter().filter(|s| **s).count(),
-            67,
-            "every one from the 64th on, until published"
-        );
-        g.published = g.entries.len();
-        assert!(!g.unpublished());
-        g.published = 100_000;
-        g.entries.extend((130..149_998u64).map(|n| IndexEntry::key(n, n * 10)));
-        g.cluster(1_500_000);
-        assert!(!g.block(1, 150_000, true), "a step of half the published, not 64");
-        g.cluster(1_500_010);
-        assert!(g.block(1, 150_001, true), "the step reached");
+        let (mut due, mut copied) = (Vec::new(), 0);
+        for n in 0..10_000u64 {
+            g.cluster(n * 10);
+            if g.block(1, n, true) {
+                due.push(n + 1);
+                copied += g.publish().0.len();
+            }
+        }
+        assert_eq!(due[..10], [1, 2, 4, 8, 16, 32, 64, 128, 192, 288]);
+        assert!(copied < 3 * 10_000, "{copied} entries copied");
+        assert!(!g.block(1, 10_000, false) && g.unpublished());
     }
 
     /// Reads the keyframe at `secs` heading its Cluster, at a thousand bytes a second.

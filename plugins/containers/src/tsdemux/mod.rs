@@ -684,7 +684,7 @@ impl TsDemux {
     }
 
     fn publish(ctx: &Ctx, grown: &mut Grown) {
-        ctx.publish_index(grown.index());
+        ctx.publish_index(grown.index().led_from(0));
     }
 
     #[allow(clippy::too_many_arguments)]

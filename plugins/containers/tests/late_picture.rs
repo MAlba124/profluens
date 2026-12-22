@@ -462,8 +462,20 @@ fn an_flv_plays_its_sound_from_a_seek_ahead_of_the_first_picture() {
     sounds_from_the_start(&Film { file, demux });
 }
 
+#[cfg(feature = "ts_demux")]
+#[test]
+fn a_transport_stream_plays_its_sound_from_a_seek_ahead_of_the_first_picture() {
+    let args = ["-sn", "-c:a", "mp2"];
+    let Some(file) = made("film.ts", (2_000, 0), &args) else { return };
+    let demux = |file: &[u8]| {
+        let demux = profluens_containers::tsdemux::TsDemux::new(file.to_vec());
+        Box::new(demux.with_len(file.len() as u64).with_duration(6_000 * MS)) as _
+    };
+    sounds_from_the_start(&Film { file, demux });
+}
+
 /// Two seeks to the start, the first publishes the pictures read.
-#[cfg(feature = "flv_demux")]
+#[cfg(any(feature = "flv_demux", feature = "ts_demux"))]
 fn sounds_from_the_start(film: &Film) {
     let opened = film.play(true, &[VIDEO, SOUND], &[Do::End]);
     assert_eq!(opened.seen[SOUND][0], 0);

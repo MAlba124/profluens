@@ -1013,6 +1013,125 @@ fn a_sound_joined_beside_captions_leaves_no_hole_in_pictures_read_from_far_befor
     assert_eq!((video[0], hole(&video, PICTURE_MS)), ((30_000, true), None));
 }
 
+#[test]
+fn a_seek_before_the_first_key_of_a_film_of_unknown_length_is_read_is_taken_from_it() {
+    let file = Film { key: &|s| s % 10 == 0, ..RECORDED }.build();
+    for held in [false, true] {
+        let set = |demux: MkvDemux| if held { demux.with_held_start() } else { demux };
+        let mut play = Play::with(Serving::Ranges, None, &file, &[VIDEO, SOUND], set);
+        play.seek(17_300);
+        play.until(|_| false);
+        let video = play.taken(VIDEO);
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((0, true), None), "held {held}");
+        assert_eq!(video.last(), Some(&(29_960, false)));
+        sounds_from(&play.taken(SOUND), 17_300);
+    }
+}
+
+/// Its head says no duration, so no seek is planned before a keyframe is read.
+const RECORDED: Film = Film { lasts: false, secs: 30, ..FILM };
+
+/// Runs until a seek to 5 s is taken or refused.
+fn answered(play: &mut Play) -> SeekPlan {
+    let control = play.pipeline.control();
+    loop {
+        if let Some(plan) = control.seek_when_ready(Timestamp(5 * S), SeekMode::Accurate) {
+            return plan.unwrap();
+        }
+        assert!(play.pass(), "never ready");
+    }
+}
+
+#[test]
+fn a_seek_waits_for_a_first_key_read_late() {
+    let file = Film { key: &|s| s == 1, picture: &|_| 100, ..RECORDED }.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    play.seek(5_000);
+    play.until(|_| false);
+    assert_eq!(play.taken(VIDEO)[0], (1_000, true));
+    sounds_from(&play.taken(SOUND), 5_000);
+}
+
+#[test]
+fn a_seek_in_a_film_of_unknown_length_that_has_no_key_is_refused_and_plays_on() {
+    let none = Film { key: &|_| false, ..RECORDED }.build();
+    let bare = Film { picture: &|_| 0, ..RECORDED }.build();
+    let head = none[..clusters(&none)[0] as usize].to_vec();
+    let cut = [&head[..], &[0x1F, 0x43, 0xB6, 0x75, 0x01]].concat();
+    let noise = [&cut[..], &[0x55; 40_000]].concat();
+    for file in [none, bare, cut, noise] {
+        for streams in [&[VIDEO, SOUND][..], &[VIDEO], &[TEXT], &[]] {
+            let mut play = Play::of(&file, streams);
+            assert_eq!(answered(&mut play), SeekPlan::Unseekable, "{streams:?}");
+            play.until(|_| false);
+        }
+    }
+}
+
+#[test]
+fn a_seek_is_refused_once_nothing_more_is_read_ahead_of_the_first_key() {
+    let file = Film { key: &|s| s == 25, ..RECORDED }.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    play.stuck.store(true, Ordering::Relaxed);
+    assert_eq!(answered(&mut play), SeekPlan::Unseekable);
+}
+
+#[test]
+fn a_sound_alone_of_unknown_length_is_sought_before_it_is_read() {
+    let mut play = Play::of(&RECORDED.build(), &[SOUND]);
+    play.seek(17_300);
+    play.until(|_| false);
+    sounds_from(&play.taken(SOUND), 17_300);
+}
+
+#[test]
+fn of_the_seeks_before_the_first_key_the_last_is_taken() {
+    let file = RECORDED.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    let control = play.pipeline.control();
+    for ms in [20_000, 9_300] {
+        assert_eq!(control.seek(Timestamp(ms * MS), SeekMode::Accurate), Ok(SeekPlan::Deferred));
+    }
+    play.until(|_| false);
+    assert_eq!((play.seen[0].lock().unwrap().flushes, control.pending()), (1, None));
+    sounds_from(&play.taken(SOUND), 9_300);
+}
+
+#[test]
+fn a_seek_by_bytes_ahead_of_the_first_key_leaves_none_waiting() {
+    let file = RECORDED.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    let control = play.pipeline.control();
+    assert_eq!(control.seek(Timestamp(9 * S), SeekMode::Accurate), Ok(SeekPlan::Deferred));
+    let (byte, at) = (clusters(&file)[4], Timestamp(4 * S));
+    control.seek_bytes(at, &[(ALL, byte, at)]).unwrap();
+    play.until(|_| false);
+    assert_eq!(control.pending(), None);
+}
+
+#[test]
+fn no_seek_waits_for_a_key_behind_a_source_that_has_nothing_more_or_pushes() {
+    let file = RECORDED.build();
+    for serves in [Serving::Empty, Serving::Nothing, Serving::Pushed] {
+        let mut play = Play::with(serves, None, &file, &[VIDEO, SOUND], |demux| demux);
+        let control = play.pipeline.control();
+        let plan = control.seek(Timestamp(5 * S), SeekMode::Accurate);
+        assert_eq!(plan, Ok(SeekPlan::Deferred), "{serves:?}");
+        play.until(|_| false);
+        assert_eq!(control.pending(), None, "{serves:?}");
+    }
+}
+
+#[test]
+fn a_held_start_with_cues_in_a_film_of_unknown_length_reads_nothing_but_them() {
+    let (file, cues) = cued_that(false);
+    let set = MkvDemux::with_held_start;
+    let mut play = Play::with(Serving::Ranges, None, &file, &[VIDEO], set);
+    play.until(|_| false);
+    let asked = play.asked.lock().unwrap().clone();
+    assert!(!asked.is_empty() && asked.iter().all(|ask| ask.0 >= cues), "{asked:?}");
+}
+
 /// A film with a Duration and no Cues, a Cluster of `span` s that each keyframe heads.
 fn long_film(secs: u64, span: u64) -> Vec<u8> {
     let mut writer = MatroskaWriter::new(vec![

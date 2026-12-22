@@ -1107,7 +1107,7 @@ impl Ctx {
     }
 
     /// Whether a range this element asked is not yet served, or served and not yet taken.
-    pub(crate) fn asks_out(&self) -> bool {
+    pub fn asks_out(&self) -> bool {
         self.pulling.is_on() && self.pulling.out > 0
     }
 

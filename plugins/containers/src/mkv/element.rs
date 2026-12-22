@@ -1134,6 +1134,8 @@ struct Seek {
     source_len: Option<u64>,
     duration: Timestamp,
     due: bool,
+    /// A seek waits for the first keyframe, without Cues and a Duration nothing else places it.
+    awaits_key: bool,
     /// The key track's cues judged false keyframes, left out of the index.
     false_cues: FalseCues,
     reserve: Option<u64>,
@@ -1466,6 +1468,7 @@ impl MkvDemux {
                 source_len: None,
                 duration: Timestamp::NONE,
                 due: false,
+                awaits_key: false,
                 false_cues: FalseCues::default(),
                 reserve: None,
                 hop: false,
@@ -1751,7 +1754,7 @@ impl MkvDemux {
     // Cold path, at the head and at growing steps of keyframes.
     #[allow(clippy::disallowed_methods)]
     fn publish(&mut self, ctx: &Ctx) {
-        self.seek.due = false;
+        (self.seek.due, self.seek.awaits_key) = (false, false);
         let (entries, unread, complete, key) = match self.seek.cues.is_empty() {
             false => (self.true_entries(ctx), Vec::new(), self.seek.whole, self.seek.of_cues.key),
             true => {
@@ -4290,7 +4293,8 @@ impl Element for MkvDemux {
             cues = cues,
         );
         self.publish(ctx);
-        if matches!(self.seek.read, CuesRead::Want { .. }) {
+        self.seek.awaits_key = !cues && !self.seek.duration.is_some();
+        if self.seek.awaits_key || matches!(self.seek.read, CuesRead::Want { .. }) {
             ctx.will_index();
         }
         Ok(())
@@ -4345,7 +4349,12 @@ impl Element for MkvDemux {
     }
 
     fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        self.demux(ctx, &mut inputs)
+        let flow = self.demux(ctx, &mut inputs);
+        // with no read out it may never come, at the end, behind an error or a sink that waits
+        if self.seek.awaits_key && !ctx.asks_out() {
+            self.publish(ctx);
+        }
+        flow
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
@@ -4364,7 +4373,7 @@ impl MkvDemux {
             // a seek to the start restarts at the same place, only the start itself is held
             let start = from.to_byte == 0 && from.at == Timestamp::ZERO;
             self.hold = match self.hold {
-                Hold::Armed if start => Hold::Holding,
+                Hold::Armed if start && !self.seek.awaits_key => Hold::Holding,
                 _ => Hold::Off,
             };
             self.cued_from =

@@ -102,7 +102,9 @@ fn frame(data: &[u8], kind: Video) {
 fn bisect(data: &[u8], knob: u8) {
     let base = Base { origin: i64::from(knob) * 9_000, slack: 900_000 };
     let target = i64::from(knob >> 5) * 450_000 - 90_000;
-    let mut b = Bisect::new(base, target, data.len() as u64);
+    let len = data.len() as u64;
+    let floor = len / 16 * u64::from(knob & 7);
+    let mut b = Bisect::new(base, target, (floor, len), len);
     for _ in 0..=PROBES_MAX {
         match b.step() {
             Step::Probe { at, len } => {
@@ -112,7 +114,7 @@ fn bisect(data: &[u8], knob: u8) {
             }
             Step::Land(l) => {
                 if let Some(l) = l {
-                    assert!(l.at < data.len() as u64 && l.ticks <= target);
+                    assert!(l.at >= floor && l.at < len && l.ticks <= target);
                 }
                 return;
             }

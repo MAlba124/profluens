@@ -104,6 +104,11 @@ impl Unwrapper {
     }
 }
 
+/// 90 kHz ticks in ns.
+pub fn ticks_ns(ticks: i64) -> i64 {
+    (i128::from(ticks) * 100_000 / 9).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 /// The value congruent to `raw` modulo [`TS_MODULUS`] at or past `floor`.
 pub fn congruent(floor: i64, raw: u64) -> i64 {
     let m = TS_MODULUS as i64;
@@ -115,8 +120,79 @@ pub fn congruent(floor: i64, raw: u64) -> i64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub byte: u64,
+    /// The last byte known to lie on the line before, a unit behind it may be on this one.
+    pub from: u64,
     pub ticks: i64,
     pub shift_ns: i64,
+}
+
+impl Span {
+    /// The stream time in ns it starts at.
+    fn start(&self) -> i64 {
+        ticks_ns(self.ticks).saturating_sub(self.shift_ns)
+    }
+
+    /// The stream time in ns of a raw stamp at or past its start, less the step a clock may take.
+    pub fn time(&self, raw: u64) -> i64 {
+        let floor = self.ticks.saturating_sub(DEFAULT_MAX_STEP as i64);
+        ticks_ns(congruent(floor, raw)).saturating_sub(self.shift_ns)
+    }
+
+    /// Whether a unit stamped `dts` lies within a step of its start.
+    fn near(&self, dts: u64) -> bool {
+        let step = DEFAULT_MAX_STEP as i64;
+        congruent(self.ticks.saturating_sub(step), dts) <= self.ticks.saturating_add(step)
+    }
+
+    /// `ns` of the stream in ticks since its first.
+    pub fn since(&self, ns: u64) -> i64 {
+        let ticks = (i128::from(ns) + i128::from(self.shift_ns)) * 9 / 100_000;
+        ticks.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64 - self.ticks
+    }
+}
+
+/// The clock at a unit placed, its byte, its unwrapped decode time, its time in the stream, the
+/// shift of its line and the stretch it was read in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub byte: u64,
+    pub ticks: i64,
+    pub ns: u64,
+    pub shift_ns: i64,
+    pub stretch: u32,
+}
+
+/// The units read again in file order, those dropped as a repeat too. Without them a track with
+/// long gaps steps as far as a clock that breaks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Heard {
+    last: Option<(u64, u64)>,
+    jump: Option<u64>,
+}
+
+impl Heard {
+    /// The unit at `byte` stamped `dts` was read. One handed out late says nothing.
+    pub fn on(&mut self, byte: u64, dts: u64) {
+        let Some((last, before)) = self.last else {
+            self.last = Some((byte, dts));
+            return;
+        };
+        if byte > last {
+            let step = congruent(-(DEFAULT_MAX_STEP as i64), dts.wrapping_sub(before) % TS_MODULUS);
+            self.jump = if step > DEFAULT_MAX_STEP as i64 { Some(byte) } else { self.jump };
+            self.last = Some((byte, dts));
+        }
+    }
+
+    /// Whether the clock broke behind the unit at `last`, the one that steps may come out later.
+    pub fn since(&self, last: u64) -> bool {
+        self.jump.is_some_and(|at| last < at)
+    }
+
+    /// Whether the clock broke behind the unit at `last` up to the one at `byte`.
+    pub fn broke(&self, last: u64, byte: u64) -> bool {
+        self.jump.is_some_and(|at| last < at && at <= byte)
+    }
 }
 
 /// Bounds what hostile input with a break in every packet keeps.
@@ -150,6 +226,49 @@ impl Spans {
         at.checked_sub(1).map(|n| self.spans[n])
     }
 
+    /// The last that starts at or before `ns` of the stream, and the byte the next one starts at.
+    pub fn around(&self, ns: u64) -> Option<(Span, Option<u64>)> {
+        let at = self.spans.iter().rposition(|s| s.start() <= ns as i64).unwrap_or(0);
+        Some((*self.spans.get(at)?, self.spans.get(at + 1).map(|next| next.byte)))
+    }
+
+    /// The one a unit at `byte` stamped `dts` is on. One that began just ahead of the first unit
+    /// placed on the next is on that one, where its time there fits its place in the file better.
+    pub fn line(&self, byte: u64, dts: u64) -> Option<Span> {
+        let at = self.spans.partition_point(|s| s.byte <= byte).checked_sub(1)?;
+        let span = self.spans[at];
+        let Some(next) = self.spans.get(at + 1).filter(|next| byte > next.from && next.near(dts))
+        else {
+            return Some(span);
+        };
+        let (from, to) = (i128::from(span.start()), i128::from(next.start()));
+        let (into, len) = (i128::from(byte - span.byte), i128::from(next.byte - span.byte));
+        let due = from + (to - from) * into / len;
+        let off = |s: &Span| (i128::from(s.time(dts)) - due).abs();
+        Some(if off(next) < off(&span) { *next } else { span })
+    }
+
+    /// The one a unit read again at `byte`, stamped `dts`, starts behind one at `last`, `None`
+    /// where it stays on its line. The read was at `upto` before. A time base was noted at the
+    /// first unit of the streams on then, one of another stream may come sooner. `jumped` when
+    /// the stamp is no step on.
+    pub fn again(
+        &self,
+        (byte, dts): (u64, u64),
+        last: Option<u64>,
+        upto: u64,
+        jumped: bool,
+    ) -> Option<Span> {
+        let Some(last) = last else { return self.line(byte, dts) };
+        let near = |s: &&Span| s.near(dts);
+        let from = self.spans.partition_point(|s| s.byte <= last);
+        let (behind, ahead) =
+            self.spans[from..].split_at(self.spans[from..].partition_point(|s| s.byte <= byte));
+        let started = behind.iter().rev().find(near);
+        let sooner = ahead.iter().take_while(|s| s.byte <= upto).filter(|_| jumped).find(near);
+        started.or(sooner).copied().or_else(|| self.at(byte).filter(|_| jumped))
+    }
+
     pub fn len(&self) -> usize {
         self.spans.len()
     }
@@ -170,7 +289,7 @@ mod tests {
     fn a_seek_takes_the_span_its_byte_is_in() {
         let mut s = Spans::default();
         assert_eq!(s.at(0), None);
-        let span = |byte, ticks| Span { byte, ticks, shift_ns: ticks * 2 };
+        let span = |byte, ticks| Span { byte, from: 0, ticks, shift_ns: ticks * 2 };
         s.note(span(1_000, 50));
         s.note(span(0, 10));
         s.note(span(500, 30));
@@ -187,6 +306,84 @@ mod tests {
         assert_eq!(s.len(), SPANS_MAX);
         s.clear();
         assert!(s.is_empty());
+    }
+
+    /// Pictures alone read past a clock that starts over at 1000 and again at 5000, each time
+    /// noted at the first picture, then read again with a sound whose unit comes sooner.
+    #[test]
+    fn a_unit_read_again_takes_the_base_noted_for_its_stretch() {
+        let mut s = Spans::default();
+        let hour: i64 = 3600 * 90_000;
+        let [first, second, third] = [(0, 0), (1_000, hour), (5_000, 0)]
+            .map(|(byte, ticks)| Span { byte, from: 0, ticks, shift_ns: byte as i64 });
+        [first, second, third].into_iter().for_each(|noted| s.note(noted));
+        let (late, over) = (60 * 90_000, hour as u64 + 9);
+        assert_eq!(s.again((400, late), None, 6_000, true), Some(first), "none before it");
+        assert_eq!(s.again((900, late + 9), Some(400), 6_000, false), None);
+        assert_eq!(s.again((950, 2 * over), Some(900), 6_000, true), Some(first), "none near");
+        assert_eq!(s.again((980, over), Some(900), 999, true), Some(first), "not read then");
+        assert_eq!(s.again((980, over), Some(900), 6_000, true), Some(second), "sooner");
+        assert_eq!(s.again((980, over), Some(900), 6_000, false), None, "a step on");
+        assert_eq!(s.again((1_200, over + 9), Some(980), 6_000, false), Some(second));
+        assert_eq!(s.again((1_400, over + 18), Some(1_200), 6_000, false), None);
+        assert_eq!(s.again((1_200, late), Some(980), 6_000, false), None, "still the old one");
+        s.note(Span { byte: 5_800, from: 0, ..third });
+        assert_eq!(s.again((5_600, 9), Some(4_900), 6_000, true), Some(third));
+        assert_eq!(s.again((5_900, 9), Some(4_900), 6_000, true).unwrap().byte, 5_800);
+    }
+
+    /// A second time base from byte 1000 and 100 s on, whose first unit placed is a sound.
+    #[test]
+    fn a_unit_just_ahead_of_a_break_is_on_the_line_its_time_fits_best() {
+        let sec: i64 = 90_000;
+        let first = Span { byte: 0, from: 0, ticks: sec, shift_ns: 1_000_000_000 };
+        for (ticks, shift_ns) in [(sec, -99_000_000_000), (900 * sec, 800_000_000_000)] {
+            let second = Span { byte: 1_000, from: 980, ticks, shift_ns };
+            let mut s = Spans::default();
+            assert_eq!(s.line(0, 0), None);
+            s.note(first);
+            assert_eq!(s.line(990, ticks as u64), Some(first), "the only one");
+            s.note(second);
+            assert_eq!(s.line(990, ticks as u64), Some(second), "a picture that began sooner");
+            assert_eq!(second.time(ticks as u64), 100_000_000_000);
+            assert_eq!(s.line(20, 3 * sec as u64), Some(first), "the same stamp at the start");
+            assert_eq!(s.line(990, 100 * sec as u64), Some(first), "the last of the first");
+            assert_eq!(s.line(1_000, 3 * sec as u64), Some(second));
+        }
+    }
+
+    #[test]
+    fn a_break_is_where_the_stamps_read_in_file_order_step_far() {
+        let sec = 90_000;
+        let mut heard = Heard::default();
+        for at in 0..100 {
+            heard.on(at * 10, (TS_MODULUS - 50 * sec + at * sec) % TS_MODULUS);
+        }
+        assert!(!heard.broke(0, 990), "on across the wrap");
+        heard.on(500, 0);
+        assert!(!heard.broke(0, 990), "handed out late");
+        heard.on(1_000, 20 * sec);
+        assert!(heard.broke(990, 1_000) && heard.broke(0, 1_200));
+        assert!(!heard.broke(1_000, 1_200) && !heard.broke(0, 990));
+        let mut heard = Heard::default();
+        heard.on(0, 5 * sec);
+        heard.on(10, 900 * sec);
+        assert!(heard.broke(0, 10), "far ahead");
+    }
+
+    #[test]
+    fn a_stream_time_is_on_the_last_line_that_starts_ahead_of_it() {
+        let mut s = Spans::default();
+        assert_eq!(s.around(0), None);
+        let first = Span { byte: 0, from: 0, ticks: 90_000, shift_ns: 1_000_000_000 };
+        let second = Span { byte: 1_000, from: 980, ticks: 90_000, shift_ns: -99_000_000_000 };
+        s.note(first);
+        assert_eq!(s.around(500_000_000_000), Some((first, None)));
+        s.note(second);
+        assert_eq!(s.around(0), Some((first, Some(1_000))));
+        assert_eq!(s.around(99_999_999_999), Some((first, Some(1_000))));
+        assert_eq!(s.around(100_000_000_000), Some((second, None)));
+        assert_eq!((first.since(5_000_000_000), second.since(105_000_000_000)), (450_000, 450_000));
     }
 
     #[test]

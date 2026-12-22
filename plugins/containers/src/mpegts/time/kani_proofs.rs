@@ -320,7 +320,7 @@ fn spans_at_and_clear_match_specification() {
             kani::assume(byte > prev_byte);
         }
         prev_byte = byte;
-        entries.push(Span { byte, ticks: idx as i64, shift_ns: (idx as i64) * 10 });
+        entries.push(Span { byte, from: 0, ticks: idx as i64, shift_ns: (idx as i64) * 10 });
         idx += 1;
     }
 
@@ -358,7 +358,7 @@ fn spans_note_preserves_sorted_order_and_replaces() {
     let count: usize = kani::any();
     kani::assume(count <= 3);
 
-    let mut initial = [Span { byte: 0, ticks: 0, shift_ns: 0 }; 3];
+    let mut initial = [Span { byte: 0, from: 0, ticks: 0, shift_ns: 0 }; 3];
     let mut entries = Vec::with_capacity(4);
     let mut idx = 0usize;
     while idx < count {
@@ -366,13 +366,13 @@ fn spans_note_preserves_sorted_order_and_replaces() {
         if idx > 0 {
             kani::assume(byte > initial[idx - 1].byte);
         }
-        let span = Span { byte, ticks: idx as i64, shift_ns: (idx as i64) * 10 };
+        let span = Span { byte, from: 0, ticks: idx as i64, shift_ns: (idx as i64) * 10 };
         initial[idx] = span;
         entries.push(span);
         idx += 1;
     }
 
-    let inserted = Span { byte: kani::any(), ticks: 99, shift_ns: 990 };
+    let inserted = Span { byte: kani::any(), from: 0, ticks: 99, shift_ns: 990 };
     let mut existed = false;
     let mut check = 0usize;
     while check < count {

@@ -24,4 +24,4 @@ pub use demux::{
 };
 pub use psi::{Codec, Encryption, Media, StreamInfo, language_str, media_of};
 pub use sync::{PacketSize, framed_len};
-pub use time::{Span, Spans, Step, Unwrapped, Unwrapper, congruent};
+pub use time::{Heard, Mark, Span, Spans, Step, Unwrapped, Unwrapper, congruent, ticks_ns};

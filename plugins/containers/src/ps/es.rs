@@ -111,6 +111,11 @@ impl Framer {
         }
     }
 
+    /// Whether the picture in progress is a keyframe.
+    pub fn holds_key(&self) -> bool {
+        self.pic && self.key
+    }
+
     pub fn kind(&self) -> Video {
         self.kind
     }

@@ -111,6 +111,11 @@ impl Grown {
         self.placed == Placed::File && self.key.is_some_and(|key| key.pid == pid)
     }
 
+    /// The key stream if it is a video.
+    pub fn video(&self) -> Option<u32> {
+        self.key.filter(|key| key.video).map(|key| key.stream)
+    }
+
     /// What was grown belongs to the old key and goes, the new one's keyframes read so far are
     /// not in it.
     pub fn rekey(&mut self, key: Option<Key>) {

@@ -40,6 +40,7 @@ pub enum Step {
 #[derive(Clone, Debug)]
 pub struct Bisect {
     base: Base,
+    floor: u64,
     target: i64,
     len: u64,
     lo: u64,
@@ -62,9 +63,16 @@ fn next_pack(data: &[u8], mut from: usize) -> Option<(usize, u64)> {
 }
 
 impl Bisect {
-    /// The landing for `target` ticks since the file's first in a file `len` bytes long.
-    pub fn new(base: Base, target: i64, len: u64) -> Bisect {
-        Bisect { base, target, len, lo: 0, hi: len, best: None, probes: 0 }
+    /// The landing for `target` ticks since the first of `base`, between bytes `lo` and `hi` of a
+    /// file `len` bytes long.
+    pub fn new(base: Base, target: i64, (lo, hi): (u64, u64), len: u64) -> Bisect {
+        let lo = lo.min(len);
+        let hi = hi.clamp(lo, len);
+        Bisect { base, floor: lo, target, len, lo, hi, best: None, probes: 0 }
+    }
+
+    pub fn floor(&self) -> u64 {
+        self.floor
     }
 
     pub fn step(&self) -> Step {
@@ -336,7 +344,7 @@ mod tests {
     }
 
     fn land(f: &[u8], base: Base, target: i64) -> (Option<Landing>, u32) {
-        let mut b = Bisect::new(base, target, f.len() as u64);
+        let mut b = Bisect::new(base, target, (0, f.len() as u64), f.len() as u64);
         loop {
             match b.step() {
                 Step::Probe { at, len } => {

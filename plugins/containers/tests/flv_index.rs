@@ -15,8 +15,10 @@ use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::clock::MockClock;
 use profluens_core::command::ALL;
 use profluens_core::harness::Harness;
+use profluens_core::id::ElementId;
 use profluens_core::log::DebugSpec;
-use profluens_core::pipeline::{Index, Pipeline};
+use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan};
+use profluens_core::sched::Stepped;
 use profluens_core::time::Timestamp;
 use profluens_sim::corrupt::harness::Shim;
 
@@ -92,9 +94,15 @@ fn without_keyframes_the_index_grows_from_what_is_read() {
     assert!(index.entries.windows(2).all(|w| w[1].time_ns - w[0].time_ns >= 1_000_000_000));
 }
 
-/// `data` pushed, seeked to each byte of `to` once 8 pictures more are out and played to the end,
-/// the index then.
-fn index_behind(data: &[u8], to: &[u64]) -> Index {
+struct Play {
+    pipeline: Pipeline,
+    run: Stepped,
+    demux: ElementId,
+    rec: Arc<Mutex<Recorded>>,
+}
+
+/// The video of `data`, pushed.
+fn play(data: &[u8]) -> Play {
     let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
     let mut p = Pipeline::with(DebugSpec::default(), false, clock.clone());
     p.set_pool(1 << 16, 16);
@@ -107,8 +115,25 @@ fn index_behind(data: &[u8], to: &[u64]) -> Index {
     let rec = Arc::new(Mutex::new(Recorded::default()));
     let sink = p.add(RecSink { rec: Arc::clone(&rec) });
     p.link(demux.src(pad), sink.sink(RecSink::IN)).expect("pad to sink");
+    let run = p.step(clock).expect("step");
+    Play { pipeline: p, run, demux, rec }
+}
+
+/// One pass of each group that is ready, false when none was.
+fn pass(run: &mut Stepped) -> bool {
+    run.service();
+    let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+    for group in &ready {
+        run.pass(*group).expect("pass");
+    }
+    !ready.is_empty()
+}
+
+/// `data` pushed, seeked to each byte of `to` once 8 pictures more are out and played to the end,
+/// the index then.
+fn index_behind(data: &[u8], to: &[u64]) -> Index {
+    let Play { pipeline: p, mut run, demux, rec } = play(data);
     let control = p.control();
-    let mut run = p.step(clock).expect("step");
     let (mut to, mut out) = (to.iter(), 0);
     loop {
         let units = rec.lock().unwrap().units.len();
@@ -118,13 +143,8 @@ fn index_behind(data: &[u8], to: &[u64]) -> Index {
             control.seek_bytes(Timestamp(0), &[(ALL, byte, Timestamp(0))]).expect("seek");
             out = units;
         }
-        run.service();
-        let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
-        if ready.is_empty() {
+        if !pass(&mut run) {
             break;
-        }
-        for group in ready {
-            run.pass(group).expect("pass");
         }
     }
     assert_eq!(to.len(), 0, "every seek was made");
@@ -163,6 +183,31 @@ fn the_stretch_a_seek_skipped_is_unread_until_it_is_read() {
         let index = index_behind(&data, &[last.byte, last.byte + 1, last.byte]);
         assert_eq!(index.unread, [last.time_ns], "{name}");
         assert_eq!(index.entries.last(), Some(&end), "{name}");
+    }
+}
+
+/// A capture never finished says neither its keyframes nor its duration.
+#[test]
+fn a_seek_back_in_a_film_of_unknown_length_starts_at_the_keyframe_read_before_it() {
+    let mut data = (0..3).fold(fixture("h264_mp3"), |data, n| twice(&data, 2100 << n));
+    let name = b"duration";
+    let at = data.windows(name.len()).position(|w| w == name).expect("onMetaData states one");
+    data[at..at + name.len()].copy_from_slice(b"untitled");
+    for (to_ms, starts_ms) in [(25, 25), (1_500, 1_025), (4_000, 3_125)] {
+        let mut film = play(&data);
+        let video = |film: &Play| -> Vec<Unit> { film.rec.lock().unwrap().frames() };
+        while !video(&film).last().is_some_and(|unit| unit.0 > Some((to_ms + 300) * MS)) {
+            assert!(pass(&mut film.run), "the run ends ahead of {to_ms} ms");
+        }
+        let (control, before) = (film.pipeline.control(), video(&film).len());
+        let plan = control.seek_when_ready(Timestamp(to_ms * MS), SeekMode::Accurate);
+        assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{plan:?} to {to_ms} ms");
+        while pass(&mut film.run) {}
+        let after = video(&film)
+            .into_iter()
+            .skip(before)
+            .find(|unit| unit.2 & BufferFlags::KEYFRAME.0 != 0);
+        assert_eq!(after.and_then(|unit| unit.0), Some(starts_ms * MS), "to {to_ms} ms");
     }
 }
 

@@ -584,6 +584,26 @@ fn a_seek_starts_at_a_keyframe_at_or_before_its_target_however_far_apart_they_ar
     }
 }
 
+/// An opener that found no duration leaves none to estimate by.
+#[test]
+fn a_seek_back_in_a_film_of_unknown_length_starts_at_a_keyframe_read_before_it() {
+    let file = grouped_film(300, 4);
+    for (pull, to_ms) in [false, true].into_iter().flat_map(|p| [0, 5_300, 13_000].map(|t| (p, t)))
+    {
+        let demux = TsDemux::new(file[..4096].to_vec()).with_len(file.len() as u64);
+        let mut play = Play::of(&file, demux, pull);
+        play.until(to_ms as usize / 200 + 5);
+        let plan = play.control.seek_when_ready(Timestamp(to_ms * 1_000_000), SeekMode::Accurate);
+        let case = format!("pulled {pull} to {to_ms} ms");
+        assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{plan:?}, {case}");
+        play.pass();
+        let (_, video) = play.end();
+        let pictures = unbroken(&video).unwrap_or_else(|| panic!("a hole, {case}, {video:?}"));
+        assert!(key(&video[0]) && *pictures.start() <= to_ms / 200, "{pictures:?}, {case}");
+        assert_eq!(*pictures.end(), 299, "{case}");
+    }
+}
+
 #[test]
 fn a_keyframe_that_is_the_last_picture_is_where_a_seek_to_it_starts() {
     let file = grouped_film(301, 15);

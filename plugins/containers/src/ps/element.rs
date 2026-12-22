@@ -522,6 +522,8 @@ struct Emit<'a> {
     measured: &'a mut rate::ByteRate,
     teller: &'a mut rate::Teller,
     duration: Option<u64>,
+    /// The tail is still read for the duration, a seek waits for it and not for the keyframes.
+    tail_out: bool,
     exact: bool,
     hunt: &'a mut Option<Hunt>,
 }
@@ -593,6 +595,7 @@ impl Emit<'_> {
             if (!video || au.key)
                 && self.grown.keys(lane.key)
                 && self.grown.keyframe(present, au.offset)
+                && !self.tail_out
             {
                 publish(self.ctx, self.grown, self.duration);
             }
@@ -915,6 +918,7 @@ impl PsDemux {
             measured,
             teller,
             duration,
+            tail_at,
             ending,
             hunt,
             ..
@@ -928,6 +932,7 @@ impl PsDemux {
             measured,
             teller,
             duration: *duration,
+            tail_out: matches!(tail_at, Tail::Want | Tail::Asked),
             exact: *ending,
             hunt,
         };

@@ -1,6 +1,7 @@
-//! Seek index grown from keyframes read. Entries ascend in time and bytes, it is published every
-//! [`GROWN_EVERY`] entries, at a flush and the end. Past its last entry the keyframe is unknown
-//! until it is `complete`, the end read with no stretch skipped since the start.
+//! Seek index grown from keyframes read. Entries ascend in time and bytes, it is published at the
+//! first, at growing steps up to [`GROWN_EVERY`], at a flush and the end. Past its last entry the
+//! keyframe is unknown until it is `complete`, the end read with no stretch skipped since the
+//! start.
 
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
@@ -127,7 +128,8 @@ impl Grown {
         }
     }
 
-    /// True when the index grew [`GROWN_EVERY`] entries past the last publication.
+    /// True when the index is due, at its first entry, at twice those published and every
+    /// [`GROWN_EVERY`].
     pub fn keyframe(&mut self, time_ns: u64, byte: u64) -> bool {
         let spacing = match self.key {
             Some(Key { video: false, .. }) => AUDIO_SPACING,
@@ -161,7 +163,8 @@ impl Grown {
         let before = at.checked_sub(1).and_then(|n| near(time_ns - self.entries[n].time_ns));
         let after = self.entries.get(at + 1).and_then(|e| near(e.time_ns - time_ns));
         self.spacing = self.spacing.max(before.unwrap_or(0)).max(after.unwrap_or(0));
-        self.entries.len() >= self.published + GROWN_EVERY
+        // the first at once, a file of unknown length seeks by the entries alone
+        self.entries.len() >= self.published + self.published.clamp(1, GROWN_EVERY)
     }
 
     /// How far ahead of its target a bisected seek lands first.
@@ -306,19 +309,15 @@ mod tests {
     }
 
     #[test]
-    fn the_index_is_due_every_64_entries() {
+    fn the_index_is_due_at_growing_steps_up_to_64() {
         let mut g = video();
-        let said: Vec<bool> = (0..130u64).map(|n| g.keyframe(n * S, n * 188)).collect();
-        assert_eq!(said.iter().position(|s| *s), Some(GROWN_EVERY - 1));
-        assert_eq!(
-            said.iter().filter(|s| **s).count(),
-            67,
-            "every one from the 64th on, until published"
-        );
+        let due = |n: &u64| g.keyframe(n * S, n * 188) && !g.index().entries.is_empty();
+        let due: Vec<u64> = (0..260u64).filter(due).map(|n| n + 1).collect();
+        assert_eq!(due, [1, 2, 4, 8, 16, 32, 64, 128, 192, 256]);
+        assert!(g.unpublished());
         let index = g.index();
-        assert_eq!((index.entries.len(), index.stream, index.grouped), (130, Some(0), true));
+        assert_eq!((index.entries.len(), index.stream, index.grouped), (260, Some(0), true));
         assert!(!g.unpublished());
-        assert!(!g.keyframe(130 * S, 130 * 188) && g.unpublished());
     }
 
     #[test]

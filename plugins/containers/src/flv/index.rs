@@ -1,5 +1,6 @@
 //! The seek index, from the `keyframes` object of `onMetaData` where the muxer wrote one, else
-//! grown from the keyframes read, published every [`GROWN_EVERY`] entries, at a flush and the end.
+//! grown from the keyframes read, published at the first, at growing steps up to [`GROWN_EVERY`],
+//! at a flush and the end.
 
 use profluens_core::pipeline::IndexEntry;
 
@@ -87,7 +88,8 @@ impl Grown {
         self.published = 0;
     }
 
-    /// True when the index grew [`GROWN_EVERY`] entries past the last publication.
+    /// True when the index is due, at its first entry, at twice those published and every
+    /// [`GROWN_EVERY`].
     pub fn keyframe(&mut self, time_ns: u64, byte: u64) -> bool {
         if self.lost {
             return false;
@@ -116,7 +118,8 @@ impl Grown {
         }
         self.unread.read(&self.entries, at, time_ns, byte);
         self.entries.insert(at, IndexEntry::key(time_ns, byte));
-        self.entries.len() >= self.published + GROWN_EVERY
+        // the first at once, a file of unknown length seeks by the entries alone
+        self.entries.len() >= self.published + self.published.clamp(1, GROWN_EVERY)
     }
 
     pub fn unpublished(&self) -> bool {
@@ -199,15 +202,20 @@ mod tests {
     }
 
     #[test]
-    fn audio_takes_one_a_second_and_the_index_is_due_every_64() {
+    fn audio_takes_one_a_second_and_the_index_is_due_at_growing_steps_up_to_64() {
         let mut g = Grown { audio: true, ..Grown::new() };
         for n in 0..300u64 {
             g.keyframe(n * 23 * S / 1000, n * 300);
         }
         assert!(g.entries.windows(2).all(|w| w[1].time_ns - w[0].time_ns >= AUDIO_SPACING));
         let mut g = Grown::new();
-        let due: Vec<bool> = (0..130u64).map(|n| g.keyframe(n * S, n * 188)).collect();
-        assert_eq!(due.iter().position(|d| *d), Some(GROWN_EVERY - 1));
+        let due = |n: &u64| {
+            let due = g.keyframe(n * S, n * 188);
+            g.published = if due { g.entries.len() } else { g.published };
+            due
+        };
+        let due: Vec<u64> = (0..260u64).filter(due).map(|n| n + 1).collect();
+        assert_eq!(due, [1, 2, 4, 8, 16, 32, 64, 128, 192, 256]);
         assert!(g.unpublished());
     }
 }

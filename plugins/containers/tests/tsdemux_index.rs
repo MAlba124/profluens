@@ -221,7 +221,7 @@ fn check(s: &Stream, index: &Index, seen: &Seen, stamped: bool) {
 }
 
 #[test]
-fn every_keyframe_read_is_an_entry_published_at_the_start_and_every_64() {
+fn every_keyframe_read_is_an_entry_published_at_growing_steps_up_to_64() {
     let Some(s) = stream() else { return };
     assert!(s.keys.len() >= 140, "{} keyframes", s.keys.len());
     let (seen, index) = run(s, Duration::ZERO, &[]);
@@ -232,12 +232,16 @@ fn every_keyframe_read_is_an_entry_published_at_the_start_and_every_64() {
     let got: Vec<Key> = index.entries.iter().map(|e| Key { byte: e.byte, ns: e.time_ns }).collect();
     assert_eq!(got, s.keys, "every keyframe, in order");
     let mut lens: Vec<usize> = seen.published.iter().map(|i| i.entries.len()).collect();
+    let steps = [0, 1, 2, 4, 8, 16, 32].into_iter();
     let every: Vec<usize> =
-        (0..=s.keys.len() / 64).map(|n| n * 64).filter(|n| *n < s.keys.len()).collect();
+        steps.chain((64..).step_by(64)).take_while(|n| *n < s.keys.len()).collect();
     if lens.last() == Some(&s.keys.len()) {
         lens.pop();
     }
-    assert_eq!(lens, every);
+    // the sink may miss one of the first few, a pass puts out pictures of several
+    let later = |lens: &[usize]| lens[lens.partition_point(|n| *n < 64)..].to_vec();
+    assert_eq!(later(&lens), later(&every));
+    assert!(lens.iter().all(|n| every.contains(n)), "{lens:?}");
     for published in &seen.published {
         assert_eq!(
             published.entries[..],
@@ -307,7 +311,7 @@ fn past_the_published_entries_the_keyframe_is_unknown_until_read() {
     let (tap, control) = (p.tap_handle(), p.control());
     let mut run = p.step(Arc::new(clock)).unwrap();
     let grown = loop {
-        if let Some(ix) = tap.index(demux).filter(|ix| !ix.entries.is_empty()) {
+        if let Some(ix) = tap.index(demux).filter(|ix| ix.entries.len() >= GROWN_EVERY) {
             break ix;
         }
         assert!(pass(&mut run), "the run ends before the index is published");

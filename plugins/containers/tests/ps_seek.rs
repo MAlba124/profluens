@@ -520,6 +520,41 @@ fn pictures(seen: &Seen) -> usize {
     seen.iter().rev().take_while(|unit| unit.1 != FLUSHED).count()
 }
 
+/// A clock set back below its start leaves no duration to estimate by.
+#[test]
+fn a_seek_back_in_a_film_of_unknown_length_starts_at_a_keyframe_read_before_it() {
+    let file = set_back_film(300, 4, 200, 1_000 * 90_000);
+    for to_ms in [0, 5_300, 13_000] {
+        let demux = PsDemux::new(file[..4096].to_vec()).with_len(Some(file.len() as u64));
+        let (mut play, [video]) = Play::with(&file, demux, None, [0], 16);
+        while pictures(&video) < to_ms as usize / 200 + 5 {
+            play.pass();
+        }
+        assert_eq!(play.pipeline.index(play.demux).unwrap().duration, Timestamp::NONE);
+        play.seek(Timestamp(to_ms * 1_000_000));
+        play.end();
+        let shown = pictures(&video);
+        let video = video.lock().unwrap();
+        let first = video[video.len() - shown];
+        let start = first.0.expect("stamped") / 200_000_000;
+        assert!(key(&first) && start <= to_ms / 200, "{first:?} to {to_ms} ms");
+        assert_eq!(shown as u64, 300 - start, "every picture on from there, to {to_ms} ms");
+    }
+}
+
+#[test]
+fn a_seek_asked_before_the_tail_is_in_waits_for_it_whatever_keyframes_were_read() {
+    let file = grouped_film(300, 4);
+    let len = file.len() as u64;
+    let demux = PsDemux::new(file[..4096].to_vec()).with_len(Some(len));
+    let (mut play, [video]) = Play::with(&file, demux, Some(len - TAIL_LEN as u64), [0], 16);
+    while pictures(&video) < 100 {
+        play.pass();
+    }
+    let control = play.pipeline.control();
+    assert_eq!(control.seek_when_ready(Timestamp(47_000_000_000), SeekMode::Accurate), None);
+}
+
 #[test]
 fn a_keyframe_that_is_the_last_picture_is_where_a_seek_to_it_starts() {
     let [video, sound] = sought(&grouped_film(301, 15), [0, 1], 60_000);

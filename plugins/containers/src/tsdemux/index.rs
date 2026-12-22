@@ -5,6 +5,8 @@
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
 
+#[cfg(feature = "ts_demux")]
+use crate::hunt::BACK_UNKNOWN;
 use crate::unread::Unread;
 
 pub const GROWN_EVERY: usize = 64;
@@ -21,10 +23,11 @@ pub const AUDIO_SPACING: u64 = 1_000_000_000;
 /// Neighbouring keyframes further apart are taken for a stretch not read, not for the spacing.
 pub const SPACING_SEEN_MAX: u64 = 20_000_000_000;
 
-/// How far ahead of its target a bisected seek lands, the keyframe spacing read and a second for
-/// the reorder of presentation behind decode, at most [`BACK_MAX`], [`BACK_UNKNOWN`] before any.
+/// How far ahead of its target a bisected seek lands first, the keyframe spacing read and a
+/// second for the reorder of presentation behind decode, at most [`BACK_MAX`], [`BACK_UNKNOWN`]
+/// before any.
+#[cfg(feature = "ts_demux")]
 pub const BACK_MAX: u64 = 11_000_000_000;
-pub const BACK_UNKNOWN: u64 = 5_000_000_000;
 #[cfg(feature = "ts_demux")]
 const REORDER: u64 = 1_000_000_000;
 
@@ -159,7 +162,7 @@ impl Grown {
         self.entries.len() >= self.published + GROWN_EVERY
     }
 
-    /// How far ahead of its target a bisected seek lands, so a keyframe comes at or before it.
+    /// How far ahead of its target a bisected seek lands first.
     #[cfg(feature = "ts_demux")]
     pub fn back(&self) -> u64 {
         match self.spacing {
@@ -169,12 +172,17 @@ impl Grown {
     }
 
     /// Whether a seek to `target_ns` planned from the entry at `byte` and `time_ns` starts at a
-    /// keyframe read no further back than the spacing, so it needs no bisection.
+    /// keyframe read no further back than the spacing or read on from to the target, so it needs
+    /// no bisection.
     #[cfg(feature = "ts_demux")]
     pub fn near_key(&self, byte: u64, time_ns: u64, target_ns: u64) -> bool {
         let at = self.entries.partition_point(|e| e.time_ns < time_ns);
+        let read_on = match self.entries.get(at + 1) {
+            Some(next) => target_ns < next.time_ns && !self.unread.before(next),
+            None => self.complete,
+        };
         self.entries.get(at).is_some_and(|e| (e.time_ns, e.byte) == (time_ns, byte))
-            && target_ns.saturating_sub(time_ns) <= self.back()
+            && (read_on || target_ns.saturating_sub(time_ns) <= self.back())
     }
 
     /// The bytes a landing `aim_ns` ahead of `target_ns` lies between by the entries, the last a
@@ -365,12 +373,16 @@ mod tests {
         for n in 0..10u64 {
             g.keyframe(n * S, n * 1000);
         }
+        g.jump(10_000, Some(899_000));
         g.keyframe(700 * S, 900_000);
         assert!(g.near_key(5000, 5 * S, 6 * S), "a second on");
         assert!(!g.near_key(5000, 5 * S, 9 * S), "past the spacing and a second");
         assert!(!g.near_key(4000, 5 * S, 5 * S), "not the entry's byte, an estimate");
         // the last entry before a stretch not read, the plan for 300 s floors to it
         assert!(!g.near_key(9000, 9 * S, 300 * S));
+        g.keyframe(740 * S, 990_000);
+        assert!(g.near_key(900_000, 700 * S, 739 * S), "read on to the next");
+        assert!(!g.near_key(990_000, 740 * S, 800 * S), "the next one is not known");
     }
 
     #[test]

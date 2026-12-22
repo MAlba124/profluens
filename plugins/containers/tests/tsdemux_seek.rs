@@ -6,6 +6,7 @@
 #[path = "common/mpegts/mod.rs"]
 mod common;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::Ts;
@@ -92,6 +93,7 @@ struct MemSrc {
     file: Vec<u8>,
     pull: bool,
     pos: usize,
+    read: Arc<AtomicU64>,
 }
 
 impl Element for MemSrc {
@@ -119,6 +121,7 @@ impl Element for MemSrc {
                 let n = (ask.len as usize).min(self.file.len() - from).min(buf.memory.capacity());
                 buf.memory.as_mut_full()[..n].copy_from_slice(&self.file[from..from + n]);
                 buf.memory.set_len(n);
+                self.read.fetch_add(n as u64, Ordering::Relaxed);
                 ctx.serve(SrcPad(0), ask.tag, buf);
             }
             return Ok(if ctx.asks_over(SrcPad(0)) { Flow::Eos } else { Flow::Ok });
@@ -181,24 +184,30 @@ struct Play {
     demux: ElementId,
     control: Arc<Control>,
     seen: Seen,
+    read: Arc<AtomicU64>,
 }
 
 impl Play {
     fn of(file: &[u8], demux: TsDemux, pull: bool) -> Play {
+        Play::with(file, demux, pull, 0)
+    }
+
+    fn with(file: &[u8], demux: TsDemux, pull: bool, stream: u32) -> Play {
         let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
         let mut p = Pipeline::with(DebugSpec::default(), false, clock.clone());
-        let src = p.add(MemSrc { file: file.to_vec(), pull, pos: 0 });
+        let read = Arc::default();
+        let src = p.add(MemSrc { file: file.to_vec(), pull, pos: 0, read: Arc::clone(&read) });
         let demux = p.add(demux);
         p.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
         p.link(src.src(SrcPad(0)), demux.sink(TsDemux::IN)).unwrap();
         p.set_select_all(false);
         p.preroll().unwrap();
-        let pad = p.select(demux, 0).unwrap();
+        let pad = p.select(demux, stream).unwrap();
         let seen = Seen::default();
         let sink = p.add(RecSink(Arc::clone(&seen)));
         p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
         let run = p.step(clock).unwrap();
-        Play { control: p.control(), pipeline: p, run, demux, seen }
+        Play { control: p.control(), pipeline: p, run, demux, seen, read }
     }
 
     /// One pass of each group that is ready, false when none was.
@@ -279,7 +288,7 @@ fn a_seek_ahead_of_the_run_waits_for_the_index_it_starts_with() {
     for (demux, seekable) in [(known, true), (TsDemux::new(file.clone()), false)] {
         let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
         let mut p = Pipeline::with(DebugSpec::default(), false, clock.clone());
-        let src = p.add(MemSrc { file: file.clone(), pull: false, pos: 0 });
+        let src = p.add(MemSrc { file: file.clone(), pull: false, pos: 0, read: Arc::default() });
         let demux = p.add(demux);
         p.link(src.src(SrcPad(0)), demux.sink(TsDemux::IN)).unwrap();
         let pad = p.preroll().unwrap().srcs[0].pad;
@@ -396,7 +405,7 @@ fn a_sink_that_names_no_field_is_told_the_rate_and_channels_of_aac() {
     }
     let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
     let mut p = Pipeline::with(DebugSpec::default(), false, clock);
-    let src = p.add(MemSrc { file: ts.out.clone(), pull: false, pos: 0 });
+    let src = p.add(MemSrc { file: ts.out.clone(), pull: false, pos: 0, read: Arc::default() });
     let demux = p.add(TsDemux::new(ts.out));
     p.link(src.src(SrcPad(0)), demux.sink(TsDemux::IN)).unwrap();
     let pad = p.preroll().unwrap().srcs[0].pad;
@@ -410,4 +419,115 @@ fn a_sink_that_names_no_field_is_told_the_rate_and_channels_of_aac() {
         }
     }
     assert_eq!(formats.lock().unwrap().last(), Some(&(Some(48_000), Some(2))));
+}
+
+const SOUND: u16 = 0x101;
+
+/// `count` pictures from 1 s on the file's clock, a keyframe every `group` seconds, and a sound
+/// beside them with a unit behind each picture.
+fn grouped_film(count: u64, group: u64) -> Vec<u8> {
+    film_of(count, group, true)
+}
+
+/// The keyframes without stamps where not `stamped`.
+fn film_of(count: u64, group: u64, stamped: bool) -> Vec<u8> {
+    let rows = [(0x02, VIDEO, &[][..]), (0x03, SOUND, &[][..])];
+    let mut ts = Ts::new();
+    ts.section(0, &common::pat_section(1, 0, &[(1, 0x1000)]));
+    ts.section(0x1000, &common::pmt_section(1, 0, VIDEO, &[], &rows));
+    for at in 0..count {
+        let first = at % (group * PICTURES_PER_S) == 0;
+        let coding = if first { 0x0F } else { 0x17 };
+        let mut picture = vec![0, 0, 1, 0, 0, coding, 0xFF];
+        picture.resize(900, 0x5A);
+        let stamp = Some(90_000 + at * 90_000 / PICTURES_PER_S);
+        let shown = stamp.filter(|_| stamped || !first);
+        ts.pes(VIDEO, 0, &common::pes_bytes(0xE0, shown, None, &picture, false));
+        ts.pes(SOUND, 0, &common::pes_bytes(0xC0, stamp, None, &[0x5A; 100], false));
+    }
+    ts.out
+}
+
+/// The pictures and the sounds of a run of `file` sought ahead of its first read, and the bytes
+/// read for them.
+fn sought(file: &[u8], to: Timestamp) -> ([Vec<(Option<u64>, u32)>; 2], u64) {
+    let demux = TsDemux::new(file[..4096].to_vec()).with_len(file.len() as u64);
+    let mut play = Play::of(file, demux.with_duration(60 * S), true);
+    let pad = play.pipeline.select(play.demux, 1).unwrap();
+    let sound = Seen::default();
+    let sink = play.pipeline.add(RecSink(Arc::clone(&sound)));
+    play.pipeline.link(play.demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+    play.pipeline.commit().unwrap();
+    play.pass();
+    let plan = play.control.seek_when_ready(to, SeekMode::Accurate);
+    assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{plan:?}");
+    let read = Arc::clone(&play.read);
+    let (_, video) = play.end();
+    let sound = sound.lock().unwrap().clone();
+    ([video, sound], read.load(Ordering::Relaxed))
+}
+
+/// The stamps in steps of a picture, `None` where one is missing, twice or out of order.
+fn unbroken(units: &[(Option<u64>, u32)]) -> Option<std::ops::RangeInclusive<u64>> {
+    let steps: Option<Vec<u64>> = units.iter().map(|u| Some(u.0? * PICTURES_PER_S / S)).collect();
+    let steps = steps?;
+    let whole = steps.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    whole.then_some(*steps.first()?..=*steps.last()?)
+}
+
+#[test]
+fn a_seek_starts_at_a_keyframe_at_or_before_its_target_however_far_apart_they_are() {
+    for group in [1, 4, 8, 15, 30] {
+        let file = grouped_film(300, group);
+        for to_ms in [0, 200, 3_900, 4_900, 7_800, 14_800, 29_800, 30_000, 45_100, 59_000, 59_900] {
+            let ([video, sound], _) = sought(&file, Timestamp(to_ms * 1_000_000));
+            let case = format!("{group} s apart to {to_ms} ms");
+            let floor = to_ms / 1000 / group * group * PICTURES_PER_S;
+            let pictures = unbroken(&video).unwrap_or_else(|| panic!("a hole, {case}, {video:?}"));
+            assert!(key(&video[0]) && *pictures.start() <= floor, "{pictures:?}, {case}");
+            assert_eq!(*pictures.end(), 299, "{case}");
+            let sounds = unbroken(&sound).unwrap_or_else(|| panic!("a hole, {case}, {sound:?}"));
+            assert!(*sounds.start() <= to_ms / 200 && *sounds.end() == 299, "{sounds:?}, {case}");
+        }
+    }
+}
+
+#[test]
+fn a_keyframe_that_is_the_last_picture_is_where_a_seek_to_it_starts() {
+    let file = grouped_film(301, 15);
+    let ([video, sound], _) = sought(&file, Timestamp(60 * S));
+    assert_eq!(video.len(), 1);
+    assert_eq!((video[0].0, key(&video[0])), (Some(60 * S), true));
+    assert_eq!(sound.last().unwrap().0, Some(60 * S));
+}
+
+#[test]
+fn a_seek_starts_at_a_keyframe_without_a_stamp_once() {
+    let file = film_of(300, 4, false);
+    let ([video, _], _) = sought(&file, Timestamp(30 * S));
+    assert!(key(&video[0]));
+    let stamps: Vec<u64> = video.iter().filter_map(|unit| unit.0).collect();
+    assert_eq!(stamps[0], 28 * S + S / PICTURES_PER_S);
+    assert!(stamps.is_sorted() && stamps.last() == Some(&(299 * S / PICTURES_PER_S)));
+}
+
+#[test]
+fn a_seek_in_sound_alone_reads_on_from_its_landing_to_the_end_once() {
+    let file = grouped_film(300, 1);
+    let demux = TsDemux::new(file[..4096].to_vec()).with_len(file.len() as u64);
+    let mut play = Play::with(&file, demux.with_duration(60 * S), true, 1);
+    play.pass();
+    let plan = play.control.seek_when_ready(Timestamp(59 * S + S / 2), SeekMode::Accurate);
+    assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{plan:?}");
+    let (_, sound) = play.end();
+    assert_eq!(unbroken(&sound), Some(272..=299));
+}
+
+#[test]
+fn a_film_with_no_keyframe_ahead_of_the_target_is_not_read_back_to_its_start() {
+    let file = grouped_film(1200 * PICTURES_PER_S, 1200);
+    let ([video, sound], read) = sought(&file, Timestamp(1100 * S));
+    assert_eq!(video, []);
+    assert_eq!(unbroken(&sound), Some(1095 * PICTURES_PER_S..=1200 * PICTURES_PER_S - 1));
+    assert!(read < file.len() as u64 / 2, "{read} of {} bytes", file.len());
 }

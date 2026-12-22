@@ -6,6 +6,8 @@
 
 #[path = "common/ps/mod.rs"]
 mod common;
+#[path = "common/mpegts/mod.rs"]
+mod ts;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -312,6 +314,114 @@ fn a_pulled_seek_ahead_of_the_first_read_bisects_too() {
     let lead = land(0)[0];
     assert!(key(&lead) && lead.0.is_some_and(|ns| ns <= 12_000_000_000), "{lead:?}");
     assert_eq!(land(0), land(20));
+}
+
+/// The MPEG-2 pack header of clock `scr`, 90 kHz.
+fn pack(scr: u64) -> [u8; 14] {
+    let (high, mid, low) = (scr >> 30 & 7, scr >> 15 & 0x7FFF, scr & 0x7FFF);
+    let bits = 1 << 46 | high << 43 | 1 << 42 | mid << 27 | 1 << 26 | low << 11 | 1 << 10 | 1;
+    let mut pack = [0, 0, 1, 0xBA, 0, 0, 0, 0, 0, 0, 0x01, 0x89, 0xC3, 0xF8];
+    pack[4..10].copy_from_slice(&u64::to_be_bytes(bits)[2..]);
+    pack
+}
+
+/// `count` pictures from 1 s on the file's clock, five a second and a keyframe every `group`
+/// seconds, a unit of sound behind each.
+fn grouped_film(count: u64, group: u64) -> Arc<[u8]> {
+    let mut file = Vec::new();
+    for at in 0..count {
+        let mut picture = Vec::new();
+        let coding = match at % (group * 5) {
+            0 => {
+                let sequence = [0, 0, 1, 0xB3, 0x06, 0x00, 0x60, 0x13, 0xFF, 0xFF, 0xE0, 0x18];
+                picture.extend_from_slice(&sequence);
+                picture.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x8A, 0, 1, 0, 0]);
+                0x0F
+            }
+            _ => 0x17,
+        };
+        picture.extend_from_slice(&[0, 0, 1, 0, 0, coding, 0xFF]);
+        picture.resize(900, 0x5A);
+        let stamp = 90_000 + at * 18_000;
+        file.extend_from_slice(&pack(stamp - 45_000));
+        file.extend_from_slice(&ts::pes_bytes(0xE0, Some(stamp), None, &picture, true));
+        file.extend_from_slice(&ts::pes_bytes(0xC0, Some(stamp), None, &[0x5A; 100], true));
+    }
+    Arc::from(file)
+}
+
+/// The steps of a fifth of a second the stamps since the flush are, without a hole, and whether
+/// the first is a keyframe.
+fn unbroken(seen: &Seen, case: &str) -> (bool, std::ops::RangeInclusive<u64>) {
+    let seen = seen.lock().unwrap();
+    let from = seen.iter().rposition(|u| u.1 == FLUSHED).expect("flushed") + 1;
+    let units = &seen[from..];
+    let steps: Vec<u64> = units.iter().map(|u| u.0.expect("stamped") / 200_000_000).collect();
+    let whole = steps.windows(2).all(|pair| pair[1] == pair[0] + 1);
+    assert!(whole && !steps.is_empty(), "{case}, {steps:?}");
+    (key(&units[0]), steps[0]..=steps[steps.len() - 1])
+}
+
+/// What the picked streams of `file` hand on in a run sought ahead of its first read.
+fn sought<const PICKED: usize>(
+    file: &Arc<[u8]>,
+    streams: [u32; PICKED],
+    to_ms: u64,
+) -> [Seen; PICKED] {
+    let shared: Arc<dyn Clock> = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+    let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let src = p.add(MemSrc { file: Arc::clone(file), pull: true, pos: 0 });
+    let known = PsDemux::new(file[..4096].to_vec());
+    let demux = p.add(known.with_duration(file.len() as u64, 60_000_000_000));
+    p.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
+    p.link(src.src(SrcPad(0)), demux.sink(PsDemux::IN)).expect("src to demux");
+    p.set_select_all(false);
+    p.preroll().expect("preroll");
+    let seen = streams.map(|stream| {
+        let seen = Seen::default();
+        let pad = p.select(demux, stream).expect("select");
+        let sink = p.add(RecSink { seen: Arc::clone(&seen) });
+        p.link(demux.src(pad), sink.sink(SinkPad(0))).expect("demux to sink");
+        seen
+    });
+    let mut run = p.step(shared).expect("step");
+    let to = Timestamp(to_ms * 1_000_000);
+    let plan = p.control().seek_when_ready(to, SeekMode::Accurate);
+    assert!(matches!(plan, Some(Ok(_))), "{plan:?}, {to_ms}");
+    assert!(step_through(&mut run), "the run ends, {to_ms}");
+    let _ = run.finish();
+    seen
+}
+
+#[test]
+fn a_seek_starts_at_a_keyframe_at_or_before_its_target_however_far_apart_they_are() {
+    for group in [1, 4, 8, 15, 30] {
+        let file = grouped_film(300, group);
+        for to_ms in [0, 200, 3_900, 4_900, 7_800, 14_800, 29_800, 30_000, 45_100, 59_000, 59_900] {
+            let case = format!("{group} s apart to {to_ms} ms");
+            let [video, sound] = sought(&file, [0, 1], to_ms);
+            let (key, pictures) = unbroken(&video, &case);
+            let floor = to_ms / 1000 / group * group * 5;
+            assert!(key && *pictures.start() <= floor, "{pictures:?}, {case}");
+            assert_eq!(*pictures.end(), 299, "{case}");
+            let (_, sounds) = unbroken(&sound, &case);
+            assert!(*sounds.start() <= to_ms / 200 && *sounds.end() == 299, "{sounds:?}, {case}");
+        }
+    }
+}
+
+#[test]
+fn a_keyframe_that_is_the_last_picture_is_where_a_seek_to_it_starts() {
+    let [video, sound] = sought(&grouped_film(301, 15), [0, 1], 60_000);
+    assert_eq!(unbroken(&video, "video"), (true, 300..=300));
+    assert_eq!(*unbroken(&sound, "sound").1.end(), 300);
+}
+
+#[test]
+fn a_seek_in_sound_alone_reads_on_from_its_landing_to_the_end_once() {
+    let [sound] = sought(&grouped_film(300, 1), [1], 59_500);
+    let (_, sounds) = unbroken(&sound, "sound");
+    assert!((270..=297).contains(sounds.start()) && *sounds.end() == 299, "{sounds:?}");
 }
 
 /// The keyframe at `ns` a seek landed on, where the stretch before it was not read.

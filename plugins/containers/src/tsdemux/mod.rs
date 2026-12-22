@@ -18,6 +18,8 @@ use std::fmt;
 use std::sync::Arc;
 
 #[cfg(feature = "ts_demux")]
+use crate::hunt::Hunt;
+#[cfg(feature = "ts_demux")]
 use crate::mpegts::{
     Codec, Config, ConfigError, Demux, Encryption, Limits, PesUnit, Span, Spans, Step, StreamInfo,
     Unwrapper, congruent,
@@ -309,6 +311,18 @@ struct Clock {
 
 #[cfg(feature = "ts_demux")]
 impl Clock {
+    fn base(&self) -> Option<Base> {
+        self.origin.map(|origin| Base { origin, slack: ORIGIN_SLACK })
+    }
+
+    /// `(decode, presentation)` in ns since the file's first stamp, the file taken as one time
+    /// base as a bisection takes it.
+    fn since_first(&self, unit: &PesUnit<'_>) -> Option<(i64, i64)> {
+        let (base, pts) = (self.base()?, unit.pts?);
+        let ns = |raw: u64| ticks_ns(base.ticks(raw));
+        Some((ns(unit.dts.unwrap_or(pts)), ns(pts)))
+    }
+
     /// `(decode, presentation)` in stream time ns, `None` for a unit without timestamps. `file`
     /// when the unit's offset is a file byte.
     fn place(
@@ -403,6 +417,8 @@ pub struct TsDemux {
     /// A pulled seek bisecting for its landing, and the probe out.
     bisect: Option<(Bisect, SeekTarget)>,
     probe: Option<u64>,
+    /// From a bisected seek until the keyframe it starts at came.
+    hunt: Option<Hunt>,
     /// The pull reset ahead is a restart for one track, read from its byte without a bisection.
     rejoined: bool,
 }
@@ -448,6 +464,7 @@ impl TsDemux {
             paired: false,
             bisect: None,
             probe: None,
+            hunt: None,
             rejoined: false,
         }
     }
@@ -614,8 +631,13 @@ impl TsDemux {
         (measured, teller): (&mut rate::ByteRate, &mut rate::Teller),
         heads: Option<&AacHeads>,
         exact: bool,
+        hunt: &mut Option<Hunt>,
         unit: &PesUnit<'_>,
     ) {
+        // Read again behind the landing further back.
+        if hunt.as_ref().is_some_and(Hunt::missed) {
+            return;
+        }
         let Some(track) = tracks.iter_mut().find(|track| track.pid == unit.pid) else { return };
         let Some(pad) = track.pad else { return };
         let mut bits = unit.flags;
@@ -664,6 +686,13 @@ impl TsDemux {
                 }
             };
             entry = keys && key;
+            if let Some(h) = hunt.as_mut().filter(|_| keys)
+                && clock
+                    .since_first(unit)
+                    .map_or(key, |(decode, present)| h.see(unit.offset, decode, present, key))
+            {
+                *hunt = None;
+            }
             if track.need_key {
                 if !key {
                     log!(&*ctx, Level::Trace, "unit_before_key", pid = unit.pid, at = unit.offset);
@@ -680,6 +709,9 @@ impl TsDemux {
             && grown.keyframe(present, unit.offset)
         {
             Self::publish(ctx, grown);
+        }
+        if hunt.as_ref().is_some_and(Hunt::missed) {
+            return;
         }
         // Measured at the key unit's byte, so neither feeding ahead nor other streams move it.
         if let Some((_, present)) =
@@ -845,6 +877,7 @@ impl TsDemux {
             number,
             pcr_pid,
             moved,
+            hunt,
             ..
         } = self;
         let heads = heads.as_deref();
@@ -865,6 +898,7 @@ impl TsDemux {
                     (measured, teller),
                     heads,
                     exact,
+                    hunt,
                     &unit,
                 ),
                 // Another program's PCR is another time base (2.4.4.9), it moves nothing played.
@@ -945,20 +979,27 @@ impl TsDemux {
             }
         };
         self.park.rows.retain(|row| !gone(row));
+        self.read_again(at);
+        self.input.restart(target.to_byte);
+        (self.bisect, self.probe, self.hunt, self.rejoined) = (None, None, None, pulls);
+        if let Some(demux) = self.demux.as_mut()
+            && self.grown.placed != Placed::Segments
+        {
+            self.grown.jump(demux.position(), Some(target.to_byte));
+            demux.set_position(target.to_byte);
+        }
+    }
+
+    /// Reading goes back for track `at`, the others drop what they read again.
+    fn read_again(&mut self, at: usize) {
         for (n, track) in self.tracks.iter_mut().enumerate() {
             let on = track.pad.is_some();
             track.resume = track.read.or(track.resume).filter(|_| on && n != at);
             (track.read, track.quiet) = (None, on || n == at);
         }
         self.feeding = None;
-        self.input.restart(target.to_byte);
-        (self.bisect, self.probe, self.rejoined) = (None, None, pulls);
         if let Some(demux) = self.demux.as_mut() {
             demux.discontinuity();
-            if self.grown.placed != Placed::Segments {
-                self.grown.jump(demux.position(), Some(target.to_byte));
-                demux.set_position(target.to_byte);
-            }
         }
         // Same time base, so the track read again is not behind itself.
         (self.clock.sought, self.clock.broke) = (true, false);
@@ -1237,7 +1278,8 @@ impl Element for TsDemux {
         (self.clock.sought, self.clock.last_ns, self.clock.broke, self.clock.marked) =
             (false, 0, false, false);
         (self.feeding, self.ending, self.anomalies) = (None, false, 0);
-        (self.paired, self.bisect, self.probe, self.rejoined) = (false, None, None, false);
+        (self.paired, self.rejoined) = (false, false);
+        (self.bisect, self.probe, self.hunt) = (None, None, None);
         self.input.restart(0);
         ctx.want_ranges(Self::IN);
         self.park.rows.clear();
@@ -1265,7 +1307,8 @@ impl Element for TsDemux {
     }
 
     fn stop(&mut self, _ctx: &mut Ctx) {
-        (self.demux, self.feeding, self.bisect, self.probe) = (None, None, None, None);
+        (self.demux, self.feeding) = (None, None);
+        (self.bisect, self.probe, self.hunt) = (None, None, None);
         self.park.rows.clear();
         self.park.bytes.clear();
     }
@@ -1345,6 +1388,9 @@ impl TsDemux {
         self.ask_probe(ctx);
         let mut held = false;
         loop {
+            if self.hunt.as_ref().is_some_and(Hunt::missed) {
+                self.hunt_on(ctx);
+            }
             if !self.unpark(ctx) {
                 held = true;
                 break;
@@ -1370,13 +1416,20 @@ impl TsDemux {
                     self.ask_probe(ctx);
                 }
                 Some(Fed::Aside { .. }) => {}
+                None if self.hunt.is_some() && self.bisect.is_none() && self.input.ended() => {
+                    self.feed(ctx, &[], true);
+                    self.hunt.iter_mut().for_each(Hunt::end);
+                }
                 None => break,
             }
         }
         match (held, self.bisect.is_some()) {
             (_, true) => {}
             (true, false) => ctx.hold_end(),
-            (false, false) => self.input.ask(ctx, Self::IN),
+            (false, false) => {
+                self.input.hold_end(self.hunt.is_some());
+                self.input.ask(ctx, Self::IN)
+            }
         }
         Flow::Ok
     }
@@ -1386,30 +1439,48 @@ impl TsDemux {
         if let Some(demux) = self.demux.as_mut() {
             demux.set_position(from.to_byte);
         }
-        (self.bisect, self.probe) = (None, None);
+        (self.bisect, self.probe, self.hunt) = (None, None, None);
         let rejoined = std::mem::take(&mut self.rejoined);
         if std::mem::replace(&mut self.paired, true) && !rejoined {
-            self.bisect = self.bisector(ctx, from).map(|b| (b, from));
+            self.bisect_for(self.hunter(ctx, from), from);
             let bisect = self.bisect.is_some();
             log!(&*ctx, Level::Debug, "seek", target = from.at, at = from.to_byte, bisect = bisect);
         }
     }
 
-    /// A bisection for a seek the index places by estimate, or on a keyframe further back than
-    /// the spacing, where the stretch to the target was not read. None where the plan stands.
-    fn bisector(&self, ctx: &Ctx, from: SeekTarget) -> Option<Bisect> {
+    /// A hunt for a seek the index places by estimate, or on a keyframe further back than the
+    /// spacing, where the stretch to the target was not read. None where the plan stands.
+    fn hunter(&self, ctx: &Ctx, from: SeekTarget) -> Option<Hunt> {
+        let target = ctx.presentation_point().unwrap_or(from.at).nanos()?;
+        let near = self.grown.near_key(from.to_byte, from.at.nanos()?, target);
+        (!near && ctx.pulls(Self::IN)).then(|| Hunt::new(target, self.grown.back()))
+    }
+
+    /// Bisects for where the hunt aims, without a bisection there is none.
+    fn bisect_for(&mut self, hunt: Option<Hunt>, from: SeekTarget) {
+        self.bisect = hunt.as_ref().and_then(|hunt| self.bisector(hunt)).map(|b| (b, from));
+        self.hunt = hunt.filter(|_| self.bisect.is_some());
+    }
+
+    fn bisector(&self, hunt: &Hunt) -> Option<Bisect> {
         let len = self.grown.file_len.filter(|len| *len > 0)?;
         let key = self.grown.key.filter(|_| self.grown.placed == Placed::File)?;
         let size = self.demux.as_ref()?.packet_size()?;
-        let origin = self.clock.origin?;
-        let target = ctx.presentation_point().unwrap_or(from.at).nanos()?;
-        if self.grown.near_key(from.to_byte, from.at.nanos()?, target) {
-            return None;
-        }
-        let aim = target.saturating_sub(self.grown.back());
-        let bounds = self.grown.bracket(aim, target, len);
-        let base = Base { origin, slack: ORIGIN_SLACK };
-        Some(Bisect::new(base, key.pid, size, ns_ticks(aim), bounds, len))
+        let bounds = self.grown.bracket(hunt.aim(), hunt.target(), len);
+        let (base, aim) = (self.clock.base()?, ns_ticks(hunt.aim()));
+        Some(Bisect::new(base, key.pid, size, aim, bounds, len))
+    }
+
+    /// The hunt missed. It lands further back, else the read goes on for the next keyframe.
+    fn hunt_on(&mut self, ctx: &Ctx) {
+        let (Some(mut hunt), Some(key)) = (self.hunt.take(), self.grown.key) else { return };
+        let (from, further) = (hunt.landing(), hunt.further());
+        log!(ctx, Level::Debug, "seek_missed", target = from.at, further = further);
+        let at = self.tracks.iter().position(|t| t.pid == key.pid);
+        let Some(at) = at.filter(|_| further) else { return };
+        self.read_again(at);
+        self.tracks[at].need_key = true;
+        self.bisect_for(Some(hunt), from);
     }
 
     fn ask_probe(&mut self, ctx: &mut Ctx) {
@@ -1452,6 +1523,8 @@ impl TsDemux {
 
     fn land(&mut self, at: u64) {
         self.bisect = None;
+        let video = self.grown.key.is_some_and(|key| key.video);
+        self.hunt = self.hunt.take().and_then(|mut hunt| (hunt.land(at) && video).then_some(hunt));
         self.input.restart(at);
         self.grown.jump(0, Some(at));
         if let Some(demux) = self.demux.as_mut() {

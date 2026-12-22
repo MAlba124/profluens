@@ -779,6 +779,8 @@ enum Restart {
     WhileOut,
     /// A seek once two windows wait early behind a late one.
     WhileEarly,
+    /// The consumer goes back by itself with windows out, once this byte was handed.
+    Itself(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -936,6 +938,9 @@ struct Cutter {
     parse: bool,
     hand: Option<(Buffer, usize)>,
     next: u64,
+    /// Where it goes back by itself a pass later, the end held until then.
+    back: Option<u64>,
+    rested: bool,
     tally: Arc<Tally>,
 }
 
@@ -1007,6 +1012,16 @@ impl Element for Cutter {
             if let Cut::Yield = self.cut(ctx, &mut cuts) {
                 ctx.hold_end();
                 break;
+            }
+            if self.back.is_some_and(|at| self.next >= at) {
+                if !std::mem::replace(&mut self.rested, true) {
+                    ctx.wake_within(Duration::ZERO);
+                    return Ok(Flow::Ok);
+                }
+                (self.back, self.next) = (None, SEEK_TO);
+                self.feed.restart(SEEK_TO);
+                self.feed.hold_end(false);
+                self.tally.bytes.lock().unwrap().clear();
             }
             match self.feed.take(ctx, IN, &mut inputs) {
                 Some(Fed::Window { at, buf }) => {
@@ -1095,11 +1110,18 @@ fn run_case(case: Case) -> Ran {
     });
     let mut feed = Feed::new(SLOT, case.depth);
     feed.set_end(case.told_end.then_some(FILE_LEN as u64));
+    let back = match case.restart {
+        Restart::Itself(at) => Some(at),
+        _ => None,
+    };
+    feed.hold_end(back.is_some());
     let cutter = pipeline.add(Cutter {
         feed,
         parse: case.parse,
         hand: None,
         next: 0,
+        back,
+        rested: false,
         tally: Arc::clone(&tally),
     });
     let taker = pipeline.add(Taker { tally: Arc::clone(&tally) });
@@ -1112,7 +1134,7 @@ fn run_case(case: Case) -> Ran {
     let (mut passes, mut sought) = (0, false);
     while passes < MAX_PASSES {
         let due = match case.restart {
-            Restart::Never => false,
+            Restart::Never | Restart::Itself(_) => false,
             Restart::WhileOut => count(&tally.pos) >= 2 * u64::from(SLOT),
             Restart::WhileEarly => count(&tally.early) >= 2,
         };
@@ -1146,7 +1168,8 @@ fn check(case: Case) -> (Ran, Vec<String>) {
     }
     let data = ramp(FILE_LEN);
     let tally = &ran.tally;
-    let from = if ran.sought { SEEK_TO as usize } else { 0 };
+    let itself = matches!(case.restart, Restart::Itself(_));
+    let from = if ran.sought || itself { SEEK_TO as usize } else { 0 };
     let upto = case.short.map_or(FILE_LEN, |(at, got)| at as usize + got as usize);
     let bytes = tally.bytes.lock().unwrap().clone();
     if count(&tally.misplaced) > 0 {
@@ -1157,7 +1180,8 @@ fn check(case: Case) -> (Ran, Vec<String>) {
     }
     let bound = u64::from(case.depth.min(case.slots - 1));
     let worst = count(&tally.worst);
-    if worst > bound {
+    // The windows dropped are out until they come.
+    if worst > bound && !itself {
         broke.push(format!("{worst} windows of the pool for a bound of {bound}"));
     }
     if ran.ended && count(&tally.ended) != 1 {
@@ -1256,6 +1280,16 @@ fn a_restart_drops_the_windows_out_and_held_early() {
             Case { restart: Restart::WhileOut, ..case },
             Case { restart: Restart::WhileEarly, ..case },
         ]
+    });
+    let _ = sweep(cases.into_iter());
+}
+
+#[test]
+fn a_consumer_goes_back_by_itself_with_windows_out_and_from_the_end() {
+    let cases = each(&[false], |slots, depth, order, parse| {
+        let case = Case { slots, depth, order, parse, ..WHOLE };
+        let back = |at: u64| Case { restart: Restart::Itself(at), ..case };
+        vec![back(4 * u64::from(SLOT)), back(8 * u64::from(SLOT)), back(FILE_LEN as u64)]
     });
     let _ = sweep(cases.into_iter());
 }

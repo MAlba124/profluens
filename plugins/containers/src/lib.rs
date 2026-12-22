@@ -25,6 +25,8 @@ pub mod avi;
 pub mod bare;
 #[cfg(feature = "flv_demux")]
 pub mod flv;
+#[cfg(any(feature = "ps_demux", feature = "ts_demux"))]
+mod hunt;
 #[cfg(any(
     feature = "mkv_demux",
     feature = "mkv_mux",

@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::hunt::{BACK_UNKNOWN, Hunt};
 use crate::mpegts::pes::PH_SCRAMBLED;
 use crate::mpegts::{Span, Spans, Step as Stepped, Unwrapper, congruent};
 use crate::tsdemux::index::{Grown, Key, Placed};
@@ -118,9 +119,6 @@ const TAIL_TAG: u32 = 1;
 const PROBE_TAG: u32 = 2;
 /// Slack below a file's first stamp for a stamp behind a seek, streams start within 1 s.
 const ORIGIN_SLACK: i64 = 10 * 90_000;
-/// How far ahead of a target a bisection lands, the mux delay (H.222.0 2.7.9) and a few GOPs, as
-/// FFmpeg's muxer stamps some keys only, 2.4 s apart in a 0.5 s GOP.
-const SEEK_BACK: i64 = 5 * 90_000;
 const AU_RESERVE: usize = 256 << 10;
 /// Past this a video unit is dropped, a 4:2:2 HD I-picture is well below.
 const AU_MAX: usize = 8 << 20;
@@ -389,6 +387,18 @@ struct Clock {
 }
 
 impl Clock {
+    fn base(&self) -> Option<Base> {
+        self.origin.map(|origin| Base { origin, slack: ORIGIN_SLACK })
+    }
+
+    /// `(decode, presentation)` in ns since the file's first stamp, the file taken as one time
+    /// base as a bisection takes it.
+    fn since_first(&self, stamp: Stamp) -> Option<(i64, i64)> {
+        let base = self.base()?;
+        let ns = |raw: u64| ticks_ns(base.ticks(raw));
+        Some((ns(stamp.dts.unwrap_or(stamp.pts)), ns(stamp.pts)))
+    }
+
     /// `(decode, presentation)` in stream time ns. `at` is the unit's file byte, `None` when its
     /// offset is none.
     fn place(&mut self, stamp: Stamp, last_dts: &mut (u32, i64), at: Option<u64>) -> (u64, u64) {
@@ -400,10 +410,9 @@ impl Clock {
                     self.shift = span.shift_ns;
                 }
                 None => {
-                    if let Some(origin) = self.origin {
-                        let base = Base { origin, slack: ORIGIN_SLACK };
-                        self.unwrap.prime(origin + base.ticks(dts));
-                        self.shift = ticks_ns(origin);
+                    if let Some(base) = self.base() {
+                        self.unwrap.prime(base.origin + base.ticks(dts));
+                        self.shift = ticks_ns(base.origin);
                     }
                 }
             }
@@ -453,9 +462,14 @@ struct Emit<'a> {
     teller: &'a mut rate::Teller,
     duration: Option<u64>,
     exact: bool,
+    hunt: &'a mut Option<Hunt>,
 }
 
 impl Emit<'_> {
+    fn missed(&self) -> bool {
+        self.hunt.as_ref().is_some_and(Hunt::missed)
+    }
+
     /// With something parked already everything parks behind it, so the order holds.
     fn put(&mut self, pad: SrcPad, pts: Option<u64>, flags: BufferFlags, bytes: &[u8]) {
         if bytes.is_empty() {
@@ -484,6 +498,15 @@ impl Emit<'_> {
     fn counted_unit(&mut self, lane: &mut Lane, au: Au<'_>, count: Option<(&mut Count, u64, u32)>) {
         let Some(pad) = lane.pad else { return };
         let video = lane.kind == StreamKind::Video;
+        if let Some(hunt) = self.hunt.as_mut().filter(|_| video && self.grown.keys(lane.key))
+            && let Some((decode, present)) = au.stamp.and_then(|s| self.clock.since_first(s))
+            && hunt.see(au.offset, decode, present, au.key)
+        {
+            *self.hunt = None;
+        }
+        if self.missed() {
+            return;
+        }
         // A start needs its time, and a muxer may stamp a key's neighbour and not the key.
         if video && lane.need_key && !(au.key && au.stamp.is_some()) {
             return;
@@ -626,6 +649,10 @@ fn on_unit(emit: &mut Emit<'_>, tracks: &mut [Track], u: &Unit<'_>) {
     else {
         return;
     };
+    // Read again behind the landing further back.
+    if emit.missed() {
+        return;
+    }
     // Read again behind a restart for another track, it went in the first time.
     let lane = &mut track.lane;
     if lane.resume.is_some_and(|last| u.offset <= last) {
@@ -704,6 +731,8 @@ pub struct PsDemux {
     paired: bool,
     bisect: Option<(Bisect, SeekTarget)>,
     probe: Option<u64>,
+    /// From a bisected seek until the keyframe it starts at came.
+    hunt: Option<Hunt>,
     tail_at: Tail,
     /// The pull reset ahead is a restart for one track, read from its byte without a bisection.
     rejoined: bool,
@@ -748,6 +777,7 @@ impl PsDemux {
             paired: false,
             bisect: None,
             probe: None,
+            hunt: None,
             tail_at: Tail::Absent,
             rejoined: false,
         }
@@ -787,10 +817,6 @@ impl PsDemux {
         Some(ticks_ns(ticks).max(0) as u64)
     }
 
-    fn base(&self) -> Option<Base> {
-        self.clock.origin.map(|origin| Base { origin, slack: ORIGIN_SLACK })
-    }
-
     fn failed(ctx: &Ctx, error: PsError) -> Error {
         Error::element_failed(ctx.element(), error)
     }
@@ -808,6 +834,7 @@ impl PsDemux {
             teller,
             duration,
             ending,
+            hunt,
             ..
         } = self;
         let mut emit = Emit {
@@ -820,6 +847,7 @@ impl PsDemux {
             teller,
             duration: *duration,
             exact: *ending,
+            hunt,
         };
         let mut sink = |event: demux::Event<'_>| match event {
             demux::Event::Unit(u) => on_unit(&mut emit, tracks, &u),
@@ -906,17 +934,22 @@ impl PsDemux {
                 of != pad && Some(of) != old
             }
         });
+        self.read_again(at);
+        self.feed.restart(target.to_byte);
+        self.demux.set_position(target.to_byte);
+        self.grown.unread.jump(Some(target.to_byte));
+        (self.bisect, self.probe, self.hunt) = (None, None, None);
+        self.rejoined = ctx.pulls(Self::IN);
+    }
+
+    /// Reading goes back for track `at`, the others drop what they read again.
+    fn read_again(&mut self, at: usize) {
         for (n, track) in self.tracks.iter_mut().enumerate() {
             let lane = &mut track.lane;
             lane.resume = lane.read.or(lane.resume).filter(|_| lane.pad.is_some() && n != at);
             lane.read = None;
         }
         self.feeding = None;
-        self.feed.restart(target.to_byte);
-        self.demux.set_position(target.to_byte);
-        self.grown.unread.jump(Some(target.to_byte));
-        (self.bisect, self.probe) = (None, None);
-        self.rejoined = ctx.pulls(Self::IN);
         // The packs and stamps read again go back, which is no break, and the track read again
         // is not behind itself. The line stays, a jump the other tracks made is kept.
         self.clock.scr.reset();
@@ -973,12 +1006,32 @@ impl PsDemux {
         }
     }
 
-    fn bisector(&self, ctx: &Ctx, from: SeekTarget) -> Option<Bisect> {
-        let len = self.len.filter(|len| *len > 0 && ctx.pulls(Self::IN))?;
-        let base = self.base()?;
-        let target = ctx.presentation_point().unwrap_or(from.at).nanos()?;
-        let ticks = (i128::from(target) * 9 / 100_000) as i64;
-        Some(Bisect::new(base, ticks - SEEK_BACK, len))
+    /// Bisects for where the hunt aims, without a bisection there is none.
+    fn bisect_for(&mut self, hunt: Option<Hunt>, from: SeekTarget) {
+        self.bisect = hunt.as_ref().and_then(|hunt| self.bisector(hunt)).map(|b| (b, from));
+        self.hunt = hunt.filter(|_| self.bisect.is_some());
+    }
+
+    fn bisector(&self, hunt: &Hunt) -> Option<Bisect> {
+        let len = self.len.filter(|len| *len > 0)?;
+        // The first units lie in packs clocked ahead of their stamps.
+        let aim = match hunt.aim() {
+            0 => i64::MIN,
+            ns => (i128::from(ns) * 9 / 100_000) as i64,
+        };
+        Some(Bisect::new(self.clock.base()?, aim, len))
+    }
+
+    /// The hunt missed. It lands further back, else the read goes on for the next keyframe.
+    fn hunt_on(&mut self, ctx: &Ctx) {
+        let (Some(mut hunt), Some(key)) = (self.hunt.take(), self.grown.key) else { return };
+        let (from, further) = (hunt.landing(), hunt.further());
+        log!(ctx, Level::Debug, "seek_missed", target = from.at, further = further);
+        let at = self.tracks.iter().position(|t| t.lane.key == key.pid);
+        let Some(at) = at.filter(|_| further) else { return };
+        self.read_again(at);
+        self.tracks[at].restart();
+        self.bisect_for(Some(hunt), from);
     }
 
     fn ask_probe(&mut self, ctx: &mut Ctx) {
@@ -1009,6 +1062,8 @@ impl PsDemux {
     fn land(&mut self, landing: Option<Landing>, from: SeekTarget) {
         self.bisect = None;
         let at = landing.map_or(from.to_byte, |l| l.at);
+        let video = self.grown.key.is_some_and(|key| key.video);
+        self.hunt = self.hunt.take().and_then(|mut hunt| (hunt.land(at) && video).then_some(hunt));
         self.feed.restart(at);
         self.demux.set_position(at);
         self.grown.placed = Placed::File;
@@ -1018,12 +1073,16 @@ impl PsDemux {
     fn restart_pull(&mut self, ctx: &mut Ctx, from: SeekTarget) {
         self.feed.restart(from.to_byte);
         self.demux.set_position(from.to_byte);
-        (self.bisect, self.probe) = (None, None);
+        (self.bisect, self.probe, self.hunt) = (None, None, None);
         // The first pairing reads from the start, one behind a seek or later is a seek or a
         // restart.
         let rejoined = std::mem::take(&mut self.rejoined);
         if std::mem::replace(&mut self.paired, true) && !rejoined {
-            self.bisect = self.bisector(ctx, from).map(|b| (b, from));
+            // The mux delay (H.222.0 2.7.9) and a few GOPs, as FFmpeg's muxer stamps some keys
+            // only, 2.4 s apart in a 0.5 s GOP.
+            let target = ctx.presentation_point().unwrap_or(from.at).nanos();
+            let target = target.filter(|_| ctx.pulls(Self::IN));
+            self.bisect_for(target.map(|target| Hunt::new(target, BACK_UNKNOWN)), from);
             let bisect = self.bisect.is_some();
             log!(&*ctx, Level::Debug, "seek", target = from.at, at = from.to_byte, bisect = bisect);
         }
@@ -1054,6 +1113,9 @@ impl PsDemux {
         self.ask_probe(ctx);
         let mut held = false;
         loop {
+            if self.hunt.as_ref().is_some_and(Hunt::missed) {
+                self.hunt_on(ctx);
+            }
             if !self.unpark(ctx) {
                 held = true;
                 break;
@@ -1073,13 +1135,20 @@ impl PsDemux {
                     self.tail_in(ctx, buf.memory.data())
                 }
                 Some(Fed::Aside { .. }) => {}
+                None if self.hunt.is_some() && self.bisect.is_none() && self.feed.ended() => {
+                    self.read(ctx, &[], true);
+                    self.hunt.iter_mut().for_each(Hunt::end);
+                }
                 None => break,
             }
         }
         match (held, self.bisect.is_some()) {
             (_, true) => {}
             (true, false) => ctx.hold_end(),
-            (false, false) => self.feed.ask(ctx, Self::IN),
+            (false, false) => {
+                self.feed.hold_end(self.hunt.is_some());
+                self.feed.ask(ctx, Self::IN)
+            }
         }
         Flow::Ok
     }
@@ -1235,8 +1304,8 @@ impl Element for PsDemux {
             (clock.shift, clock.anchor) = (ticks_ns(least), None);
             clock.spans.note(Span { byte: 0, ticks: least, shift_ns: ticks_ns(least) });
         }
-        (self.feeding, self.ending, self.paired, self.bisect, self.probe) =
-            (None, false, false, None, None);
+        (self.feeding, self.ending, self.paired) = (None, false, false);
+        (self.bisect, self.probe, self.hunt) = (None, None, None);
         self.drops = Drops::default();
         self.park.clear();
         self.feed.restart(0);
@@ -1297,7 +1366,7 @@ impl Element for PsDemux {
     }
 
     fn stop(&mut self, _ctx: &mut Ctx) {
-        (self.feeding, self.bisect, self.probe) = (None, None, None);
+        (self.feeding, self.bisect, self.probe, self.hunt) = (None, None, None, None);
         self.park.clear();
     }
 }

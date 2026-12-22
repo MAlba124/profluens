@@ -98,6 +98,9 @@ impl Port {
 }
 
 const ASIDE: u64 = 1 << 63;
+/// A window's tag is its offset below the count of restarts it was asked behind.
+const OFFSET: u64 = (1 << 56) - 1;
+const RESTART: u64 = OFFSET + 1;
 
 pub enum Fed {
     /// The window at `at`, in file order, short only at the end of the file.
@@ -117,6 +120,9 @@ pub struct Feed {
     early: VecDeque<(u64, Buffer)>,
     asks: VecDeque<(u64, u32)>,
     over: bool,
+    /// The end is not told to the source once the last window is asked.
+    held: bool,
+    restarts: u64,
 }
 
 impl Feed {
@@ -136,10 +142,14 @@ impl Feed {
             early,
             asks,
             over: false,
+            held: false,
+            restarts: 0,
         }
     }
 
+    /// The windows still out are dropped as they come.
     pub fn restart(&mut self, at: u64) {
+        self.restarts = (self.restarts + RESTART) & !(ASIDE | OFFSET);
         (self.asked, self.next, self.out, self.over) = (at, at, 0, false);
         self.early.clear();
         self.asks.clear();
@@ -153,6 +163,11 @@ impl Feed {
     /// The file ends at `len`, so nothing past it is asked.
     pub fn set_end(&mut self, len: Option<u64>) {
         self.end = len;
+    }
+
+    /// While `hold`, a consumer that may go back leaves the source open at the end.
+    pub fn hold_end(&mut self, hold: bool) {
+        self.held = hold;
     }
 
     pub fn pos(&self) -> u64 {
@@ -197,13 +212,16 @@ impl Feed {
             };
             let room = self.end.map_or(u64::MAX, |end| end - self.asked);
             let len = (self.window as u64).min(buf.memory.capacity() as u64).min(room) as u32;
-            if ctx.ask(pad, Ask { offset: self.asked, len, tag: self.asked, buf }).is_err() {
+            if ctx
+                .ask(pad, Ask { offset: self.asked, len, tag: self.restarts | self.asked, buf })
+                .is_err()
+            {
                 return;
             }
             self.asks.push_back((self.asked, len));
             (self.asked, self.out) = (self.asked + len as u64, self.out + 1);
         }
-        if !self.over && self.end.is_some_and(|end| self.asked >= end) {
+        if !self.over && !self.held && self.end.is_some_and(|end| self.asked >= end) {
             self.over = true;
             ctx.end_asks(pad);
         }
@@ -232,6 +250,10 @@ impl Feed {
             if tag & ASIDE != 0 {
                 return Some(Fed::Aside { tag: tag as u32, buf });
             }
+            if tag & !OFFSET != self.restarts {
+                continue;
+            }
+            let tag = tag & OFFSET;
             self.out = self.out.saturating_sub(1);
             if tag == self.next {
                 return Some(self.hand(tag, buf));

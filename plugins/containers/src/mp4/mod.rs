@@ -23,6 +23,8 @@ mod flat;
 pub mod frag;
 #[cfg(feature = "mp4_demux")]
 pub mod ilst;
+#[cfg(feature = "mp4_demux")]
+mod look;
 #[cfg(feature = "mp4_mux")]
 pub mod mux;
 #[cfg(feature = "mp4_demux")]

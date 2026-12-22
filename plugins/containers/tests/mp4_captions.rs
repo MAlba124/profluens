@@ -3,6 +3,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use profluens_containers::mp4::reader::MAX_CAPTIONS;
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
@@ -56,12 +57,13 @@ const OUT: SrcPad = SrcPad(0);
 
 type Asked = Arc<Mutex<Vec<(u64, u32)>>>;
 
-/// Serves every range asked from memory and keeps what was asked, or pushes the file from
-/// byte `pushed` on.
+/// Serves every range asked from memory and keeps what was asked, or pushes the file, from byte
+/// `at` on, where it offers no ranges or none are wanted.
 struct MemSrc {
     file: Arc<[u8]>,
     asked: Asked,
-    pushed: Option<usize>,
+    offer: bool,
+    at: usize,
 }
 
 impl Element for MemSrc {
@@ -70,23 +72,23 @@ impl Element for MemSrc {
     }
 
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        if self.pushed.is_none() {
+        if self.offer {
             ctx.offer_ranges(OUT);
         }
         Ok(())
     }
 
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
-        if let Some(at) = self.pushed.as_mut() {
-            if *at >= self.file.len() {
+        if !ctx.pulled(OUT) {
+            if self.at >= self.file.len() {
                 return Ok(Flow::Eos);
             }
             let Some(mut buf) = ctx.try_alloc() else { return Ok(Flow::Ok) };
-            let n = buf.memory.capacity().min(self.file.len() - *at);
-            buf.memory.as_mut_full()[..n].copy_from_slice(&self.file[*at..*at + n]);
+            let n = buf.memory.capacity().min(self.file.len() - self.at);
+            buf.memory.as_mut_full()[..n].copy_from_slice(&self.file[self.at..self.at + n]);
             buf.memory.set_len(n);
             ctx.out(OUT).push(buf);
-            *at += n;
+            self.at += n;
             return Ok(Flow::Ok);
         }
         while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(OUT) {
@@ -98,6 +100,13 @@ impl Element for MemSrc {
             ctx.serve(OUT, tag, buf);
         }
         Ok(if ctx.asks_over(OUT) { Flow::Eos } else { Flow::Ok })
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if let (Event::FlushStart, Some(target)) = (event, ctx.seek_target()) {
+            self.at = target.to_byte as usize;
+        }
+        Ok(())
     }
 }
 
@@ -297,32 +306,74 @@ fn play(file: &[u8], text_ms: Option<u64>, seek_ms: Option<u64>) -> Ran {
 }
 
 fn run(file: &[u8], pushed: bool, text_ms: Option<u64>, seek_ms: Option<u64>) -> Ran {
+    run_to(
+        file,
+        Mp4Demux::new(file.to_vec()),
+        pushed,
+        text_ms,
+        seek_ms.map(|ms| (ms, SeekMode::Accurate)),
+    )
+}
+
+/// What a run does next, once it did the one before.
+#[derive(Clone, Copy)]
+enum Do {
+    /// Plays until a picture of so many ms, or the end, went out.
+    Till(Option<u64>),
+    /// Plays until so many ranges were asked since the last seek or switch.
+    Asked(usize),
+    /// Switches caption stream `n` on at so many ms with the restart the index names.
+    On(u32, u64),
+    /// Switches it off, by the next switch on.
+    Off(u32),
+    Seek(u64, SeekMode),
+}
+
+fn run_to(
+    file: &[u8],
+    demux: Mp4Demux,
+    pushed: bool,
+    text_ms: Option<u64>,
+    seek_to: Option<(u64, SeekMode)>,
+) -> Ran {
+    let mut steps = vec![Do::Till(Some(text_ms.unwrap_or(2_000)))];
+    if let Some(ms) = text_ms {
+        steps.push(Do::On(1, ms));
+        steps.extend(seek_to.map(|_| Do::Till(Some(ms + 2_000))));
+    }
+    steps.extend(seek_to.map(|(ms, mode)| Do::Seek(ms, mode)));
+    steps.push(Do::Till(None));
+    script(file, demux, pushed, &steps)
+}
+
+fn script(file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[Do]) -> Ran {
+    // a few pictures, so the read stays near what plays
+    script_in(64 << 10, file, demux, pushed, steps)
+}
+
+fn script_in(budget: u64, file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[Do]) -> Ran {
     let clock = MockClock::new();
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
     p.set_select_all(false);
     let asked: Asked = Arc::default();
-    let pushed = pushed.then_some(0);
-    let src = p.add(MemSrc { file: Arc::from(file), asked: Arc::clone(&asked), pushed });
-    let demux = p.add(Mp4Demux::new(file.to_vec()));
-    // a few pictures, so the read stays near what plays
-    p.set_element_pool_bytes(demux, 16 << 10, 64, 64 << 10);
+    let src =
+        p.add(MemSrc { file: Arc::from(file), asked: Arc::clone(&asked), offer: !pushed, at: 0 });
+    let demux = p.add(demux);
+    p.set_element_pool_bytes(demux, 16 << 10, 64, budget);
     p.link(src.src(OUT), demux.sink(Mp4Demux::IN)).unwrap();
     p.preroll().unwrap();
     let out: Log = Arc::default();
     let link = |p: &mut Pipeline, n: u32| {
         let pad = p.select(demux, n).unwrap();
         let sink = p.add(RecSink { pad: n as usize, out: Arc::clone(&out) });
-        p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+        p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap()
     };
-    link(&mut p, 0);
+    let mut links = [(0, link(&mut p, 0))].to_vec();
     let mut run: Stepped = p.step(Arc::clone(&shared)).unwrap();
-    let go = |run: &mut Stepped, until: Option<u64>| {
-        let past = |seen: &[(usize, Seen)], ms: u64| {
-            seen.iter().any(|(n, s)| *n == 0 && s.stamp().is_some_and(|t| t >= ms * MS))
-        };
+    let go = |run: &mut Stepped, over: &dyn Fn() -> bool| {
         for _ in 0..1_000_000u64 {
-            if until.is_some_and(|ms| past(&out.lock().unwrap(), ms)) {
+            if over() {
                 return;
             }
             run.service();
@@ -337,25 +388,34 @@ fn run(file: &[u8], pushed: bool, text_ms: Option<u64>, seek_ms: Option<u64>) ->
         }
         panic!("the run did not end");
     };
-    go(&mut run, Some(text_ms.unwrap_or(2_000)));
+    let past = |ms: u64| {
+        let seen = out.lock().unwrap();
+        seen.iter().any(|(n, s)| *n == 0 && s.stamp().is_some_and(|t| t >= ms * MS))
+    };
     let mut restart = None;
-    if let Some(ms) = text_ms {
-        let at = Timestamp(ms * MS);
-        restart = p.index(demux).and_then(|ix| ix.restart_for(1, at));
-        asked.lock().unwrap().clear();
-        link(&mut p, 1);
-        let targets: Vec<_> =
-            restart.into_iter().flat_map(|(b, t)| [(src, b, t), (demux, b, t)]).collect();
-        p.commit_at(at, &targets).unwrap();
-        if seek_ms.is_some() {
-            go(&mut run, Some(ms + 2_000));
+    for step in steps {
+        match *step {
+            Do::Till(until) => go(&mut run, &|| until.is_some_and(past)),
+            Do::Asked(count) => go(&mut run, &|| asked.lock().unwrap().len() >= count),
+            Do::On(n, ms) => {
+                let at = Timestamp(ms * MS);
+                restart = p.index(demux).and_then(|ix| ix.restart_for(n, at));
+                asked.lock().unwrap().clear();
+                links.push((n, link(&mut p, n)));
+                let targets: Vec<_> =
+                    restart.into_iter().flat_map(|(b, t)| [(src, b, t), (demux, b, t)]).collect();
+                p.commit_at(at, &targets).unwrap();
+            }
+            Do::Off(n) => {
+                let at = links.iter().position(|(on, _)| *on == n).expect("a link");
+                p.unlink(links.remove(at).1).unwrap();
+            }
+            Do::Seek(ms, mode) => {
+                asked.lock().unwrap().clear();
+                p.control().seek(Timestamp(ms * MS), mode).unwrap();
+            }
         }
     }
-    if let Some(ms) = seek_ms {
-        asked.lock().unwrap().clear();
-        p.control().seek(Timestamp(ms * MS), SeekMode::Accurate).unwrap();
-    }
-    go(&mut run, None);
     let captions = p.index(demux).map_or(0, |ix| ix.captions.len());
     let uncued = p.index(demux).map(|ix| ix.uncued.clone()).unwrap_or_default();
     let _ = run.finish();
@@ -451,6 +511,540 @@ fn a_pushed_run_keeps_the_captions_in_its_index_and_a_pulled_one_names_none() {
     assert_eq!(play(&file, None, None).captions, 0);
 }
 
+/// The bytes of a picture of [`fragmented`], wider than a head is read.
+const WIDE: usize = 40 << 10;
+/// What the head of a fragment is read with first.
+const HEAD: u32 = 32 << 10;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Listed {
+    /// A `sidx` behind the `moov` names every fragment.
+    #[default]
+    Sidx,
+    /// An `mfra` at the end names each `n`th fragment.
+    Mfra(usize),
+    /// Nothing names one, only the walk finds them.
+    Nowhere,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Shape<'a> {
+    /// The seconds a fragment lasts.
+    every: u32,
+    /// The cues, start, length and words. None leaves the track out.
+    text: Option<&'a [(u32, u32, &'a str)]>,
+    listed: Listed,
+    /// How many seconds before its start a cue is stored.
+    ahead: u32,
+    /// The text tracks, with the same cues.
+    texts: u32,
+    /// Bytes each `moof` is filled up with, and those that part it from its `mdat`.
+    pad: usize,
+    parted: usize,
+    /// The fragments state no decode time.
+    timeless: bool,
+    /// The `moov` holds the samples of the first `every` seconds, no `moof` does.
+    hybrid: bool,
+}
+
+struct Fragmented {
+    file: Vec<u8>,
+    mfra: Vec<u8>,
+    /// Where each fragment starts.
+    at: Vec<u64>,
+}
+
+/// One `vp09` keyframe a second beside a `tx3g` track in fragments of `every` seconds. A text
+/// sample lies behind the pictures of the fragment it starts in.
+fn fragmented(every: u32, text: Option<&[(u32, u32, &str)]>, listed: Listed) -> Fragmented {
+    shaped(&Shape { every, text, listed, texts: 1, ..Shape::default() })
+}
+
+fn shaped(shape: &Shape<'_>) -> Fragmented {
+    let &Shape { every, text, listed, ahead, texts, pad, parted, timeless, hybrid } = shape;
+    let texts = if text.is_some() { 2..2 + texts } else { 2..2 };
+    let mut vp09 = vec![0u8; 78];
+    vp09[7] = 1;
+    vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
+    let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    entry.extend([0u8; 30]);
+    let stbl = |entry: &[u8], rows: &[(u32, u32)], at: u32| {
+        let count = rows.len() as u32;
+        let chunks = u32::from(count > 0);
+        let times: Vec<u32> = rows.iter().flat_map(|(ticks, _)| [1, *ticks]).collect();
+        let sizes: Vec<u32> = rows.iter().map(|(_, size)| *size).collect();
+        [
+            full(b"stsd", &[&be32(&[1])[..], entry].concat()),
+            full(b"stts", &[be32(&[count]), be32(&times)].concat()),
+            full(b"stsz", &[be32(&[0, count]), be32(&sizes)].concat()),
+            full(b"stsc", &be32(&[chunks, 1, count, 1][..1 + 3 * chunks as usize])),
+            full(b"stco", &be32(&[chunks, at][..1 + chunks as usize])),
+        ]
+        .concat()
+    };
+    let head = |pictures: &[(u32, u32)], cues: &[(u32, u32)], at: u32| {
+        let mut mvhd = vec![0u8; 8];
+        mvhd.extend(be32(&[1000, PICTURES * 1000]));
+        mvhd.extend([0u8; 80]);
+        let mut moov = full(b"mvhd", &mvhd);
+        let ms = PICTURES * 1000;
+        let video = stbl(&boxed(b"vp09", &vp09), pictures, at);
+        moov.extend(trak_of(1, None, [64, 48], ms, &video));
+        let mut mvex = full(b"trex", &be32(&[1, 1, 0, 0, 0]));
+        for id in texts.clone() {
+            let before = pictures.iter().chain(cues.iter().filter(|_| id == 3));
+            let behind = at + before.map(|row| row.1).sum::<u32>();
+            let tx3g = stbl(&boxed(b"tx3g", &entry), cues, behind);
+            moov.extend(trak_of(id, Some(b"text"), [0, 0], ms, &tx3g));
+            mvex.extend(full(b"trex", &be32(&[id, 1, 0, 0, 0])));
+        }
+        moov.extend(boxed(b"mvex", &mvex));
+        [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"moov", &moov)].concat()
+    };
+
+    let traf = |id: u32, at: u32, data: u32, rows: &[(u32, u32)]| {
+        let mut trun = [&[0, 0, 0x03, 0x01][..], &be32(&[rows.len() as u32, data])].concat();
+        rows.iter().for_each(|(ticks, size)| trun.extend(be32(&[*ticks, *size])));
+        let tfhd = boxed(b"tfhd", &[&[0, 2, 0, 0][..], &be32(&[id])].concat());
+        let tfdt = full(b"tfdt", &be32(&[at * 1000]));
+        let tfdt = if timeless { Vec::new() } else { tfdt };
+        boxed(b"traf", &[tfhd, tfdt, boxed(b"trun", &trun)].concat())
+    };
+    let mut file = head(&[], &[], 0);
+    let fragments: Vec<Vec<u8>> = (0..PICTURES)
+        .step_by(every as usize)
+        .map(|from| {
+            let stored = |at: u32| at.saturating_sub(ahead);
+            let own = |cue: &&(u32, u32, &str)| (from..from + every).contains(&stored(cue.0));
+            let cues: Vec<_> = text.unwrap_or_default().iter().filter(own).collect();
+            let pictures = vec![(1000, WIDE as u32); every as usize];
+            let words: Vec<Vec<u8>> = cues.iter().map(|cue| tx3g(cue.2)).collect();
+            let rows: Vec<(u32, u32)> =
+                cues.iter().zip(&words).map(|(cue, w)| (cue.1 * 1000, w.len() as u32)).collect();
+            let data =
+                [vec![b'V'; WIDE * every as usize], words.concat().repeat(texts.len())].concat();
+            if hybrid && from == 0 {
+                let at = head(&pictures, &rows, 0).len() as u32 + 8;
+                file = head(&pictures, &rows, at);
+                return boxed(b"mdat", &data);
+            }
+            let moof = |head: u32| {
+                let mut body = traf(1, from, head, &pictures);
+                let mut at = head + every * WIDE as u32;
+                for (id, first) in texts.clone().filter_map(|id| Some((id, cues.first()?))) {
+                    body.extend(traf(id, first.0, at, &rows));
+                    at += rows.iter().map(|row| row.1).sum::<u32>();
+                }
+                body.extend(boxed(b"free", &vec![0; pad]));
+                boxed(b"moof", &body)
+            };
+            let part = if parted > 0 { boxed(b"free", &vec![0; parted]) } else { Vec::new() };
+            let moof = moof((moof(0).len() + part.len()) as u32 + 8);
+            [moof, part, boxed(b"mdat", &data)].concat()
+        })
+        .collect();
+
+    if listed == Listed::Sidx {
+        let mut sidx = be32(&[1, 1000, 0, 0, fragments.len() as u32]);
+        for fragment in &fragments {
+            sidx.extend(be32(&[fragment.len() as u32, every * 1000, 0x9000_0000]));
+        }
+        file.extend(full(b"sidx", &sidx));
+    }
+    let mut at = Vec::new();
+    for fragment in &fragments {
+        at.push(file.len() as u64);
+        file.extend(fragment);
+    }
+    let mut mfra = Vec::new();
+    if let Listed::Mfra(nth) = listed {
+        let rows: Vec<(u32, u32)> = at
+            .iter()
+            .zip(0..)
+            .skip(hybrid.into())
+            .step_by(nth)
+            .map(|(at, n)| (n * every * 1000, *at as u32))
+            .collect();
+        let mut tfra = be32(&[1, 0, rows.len() as u32]);
+        for (time, moof) in rows {
+            tfra.extend(be32(&[time, moof]));
+            tfra.extend([1, 1, 1]);
+        }
+        let tfra = full(b"tfra", &tfra);
+        let mfro = full(b"mfro", &be32(&[tfra.len() as u32 + 24]));
+        mfra = boxed(b"mfra", &[tfra, mfro].concat());
+        file.extend(&mfra);
+    }
+    Fragmented { file, mfra, at }
+}
+
+impl Fragmented {
+    /// Plays it, the text on from 5 s where `text`, then seeks.
+    fn seek(&self, text: bool, seek_ms: u64, mode: SeekMode) -> Ran {
+        let demux = Mp4Demux::resolved(self.reader());
+        run_to(&self.file, demux, false, text.then_some(5_000), Some((seek_ms, mode)))
+    }
+
+    fn reader(&self) -> Mp4Reader {
+        Mp4Reader::indexed(&self.file, &self.mfra).expect("resolves")
+    }
+
+    /// The reads of the heads of the fragments that start at `seconds`, `every` long.
+    fn heads(&self, every: u32, seconds: &[u32]) -> Vec<(u64, u32)> {
+        seconds.iter().map(|at| (self.at[(at / every) as usize], HEAD)).collect()
+    }
+}
+
+/// The captions of [`CAPTIONS`] with an empty sample in each gap.
+const WORDS: [(u32, u32, &str); 7] = [
+    (0, 2, ""),
+    (2, 3, "one"),
+    (5, 25, ""),
+    (30, 15, "two"),
+    (45, 5, ""),
+    (50, 4, "three"),
+    (54, 6, ""),
+];
+
+/// The caption up at the target lies five fragments before the one the seek starts at. Their
+/// heads are read from the nearest back to its own, then it alone, and no picture.
+#[test]
+fn a_seek_in_a_fragmented_movie_reads_the_caption_up_from_an_earlier_fragment() {
+    for listed in [Listed::Sidx, Listed::Mfra(1)] {
+        let film = fragmented(2, Some(&WORDS), listed);
+        let ran = film.seek(true, 40_500, SeekMode::Accurate);
+        let key = film.at[20];
+        let mut want = film.heads(2, &[38, 36, 34, 32, 30]);
+        want.push((film.at[16] - 5, 5));
+        assert_eq!(ran.asked_below(key), want, "{listed:?}");
+        assert_eq!(ran.after_flush(0).first(), Some(&(40 * S)), "{listed:?}");
+        let text = ran.after_flush(1);
+        assert_eq!(text, [30 * S, 50 * S], "{listed:?}, the one up and the one behind it");
+    }
+}
+
+/// An empty sample is the last before the target, so nothing is on screen and no caption
+/// before it is looked for.
+#[test]
+fn a_seek_into_a_gap_between_captions_reads_one_head_and_shows_none() {
+    let film = fragmented(2, Some(&WORDS), Listed::Sidx);
+    let ran = film.seek(true, 47_000, SeekMode::Accurate);
+    assert_eq!(ran.asked_below(film.at[23]), film.heads(2, &[44]));
+    assert_eq!(ran.after_flush(1), [50 * S]);
+}
+
+/// Nothing is read before the key for a text track that is off, nor for the still of a Key seek.
+#[test]
+fn a_seek_with_the_text_off_or_to_a_still_looks_for_no_caption() {
+    let film = fragmented(2, Some(&WORDS), Listed::Sidx);
+    let off = film.seek(false, 40_500, SeekMode::Accurate);
+    assert_eq!(off.after_flush(0).first(), Some(&(40 * S)));
+    assert_eq!(off.asked_below(film.at[20]), []);
+    let still = film.seek(true, 40_500, SeekMode::Key);
+    assert_eq!(still.after_flush(0), [40 * S]);
+    assert_eq!(still.asked_below(film.at[20]), []);
+}
+
+/// A movie without a text track is pushed as before, no range is asked.
+#[test]
+fn a_fragmented_movie_without_a_text_track_is_read_as_its_source_pushes_it() {
+    let film = fragmented(2, None, Listed::Sidx);
+    let ran = run_to(&film.file, Mp4Demux::resolved(film.reader()), false, None, None);
+    assert_eq!(ran.after_flush(0).len(), PICTURES as usize);
+    assert_eq!(ran.asked, []);
+}
+
+/// A text track switched on restarts at the key of the position. The heads before it are read
+/// for its caption up, and every picture goes out once.
+#[test]
+fn a_text_track_of_a_fragmented_movie_switched_on_reads_its_caption_up() {
+    let film = fragmented(2, Some(&WORDS), Listed::Sidx);
+    let ran = run_to(&film.file, Mp4Demux::resolved(film.reader()), false, Some(40_500), None);
+    assert_eq!(ran.restart, Some((film.at[20], Timestamp(40 * S))));
+    let mut want = film.heads(2, &[38, 36, 34, 32, 30]);
+    want.push((film.at[16] - 5, 5));
+    assert_eq!(ran.asked_below(film.at[20]), want);
+    assert_eq!(ran.after_flush(1), [30 * S, 50 * S]);
+    let pictures: Vec<u64> = (0..u64::from(PICTURES)).map(|n| n * S).collect();
+    assert_eq!(ran.after_flush(0), pictures);
+}
+
+/// A caption up for longer than the reach is not shown until the next, and the look for it ends
+/// at the reach, or at sixteen heads where the fragments are short.
+#[test]
+fn a_look_for_a_caption_older_than_the_bound_ends_at_the_bound() {
+    let long = [(0, 10, ""), (10, 45, "long"), (55, 5, "next")];
+    let film = fragmented(2, Some(&long), Listed::Sidx);
+    let ran = film.seek(true, 50_500, SeekMode::Accurate);
+    let reach = [48, 46, 44, 42, 40, 38, 36, 34, 32, 30];
+    assert_eq!(ran.asked_below(film.at[25]), film.heads(2, &reach));
+    assert_eq!(ran.after_flush(1), [55 * S]);
+
+    let film = fragmented(1, Some(&long), Listed::Sidx);
+    let ran = film.seek(true, 30_500, SeekMode::Accurate);
+    let sixteen: Vec<u32> = (14..30).rev().collect();
+    assert_eq!(ran.asked_below(film.at[30]), film.heads(1, &sixteen));
+    assert_eq!(ran.after_flush(1), [55 * S]);
+}
+
+/// The `mfra` names every fifth fragment. Those between are stepped to by the sizes of the
+/// boxes, the caption in one of them is found.
+#[test]
+fn a_caption_in_a_fragment_no_index_names_is_found_from_the_one_named_before_it() {
+    let film = fragmented(2, Some(&WORDS), Listed::Mfra(5));
+    let ran = film.seek(true, 40_500, SeekMode::Accurate);
+    let mut want = film.heads(2, &[30, 32, 34, 36, 38]);
+    want.push((film.at[16] - 5, 5));
+    assert_eq!(ran.asked_below(film.at[20]), want);
+    assert_eq!(ran.after_flush(1), [30 * S, 50 * S]);
+}
+
+/// A caption that ended before the target is not shown, with no empty sample behind it either.
+#[test]
+fn a_caption_that_ended_before_the_target_is_neither_read_nor_shown() {
+    let cues = [(10, 25, "before"), (34, 4, "ended"), (50, 4, "next")];
+    let film = fragmented(2, Some(&cues), Listed::Sidx);
+    let ran = film.seek(true, 40_500, SeekMode::Accurate);
+    assert_eq!(ran.asked_below(film.at[20]), film.heads(2, &[38, 36, 34]));
+    assert_eq!(ran.after_flush(1), [50 * S]);
+}
+
+/// A caption behind the target whose fragment lies before the key would not come in the walk.
+#[test]
+fn a_caption_stored_ahead_of_the_key_and_shown_behind_the_target_goes_out() {
+    let cues = [(30, 11, "up"), (41, 9, "ahead"), (50, 4, "next")];
+    let film = shaped(&Shape {
+        every: 2,
+        text: Some(&cues),
+        listed: Listed::Sidx,
+        texts: 1,
+        ahead: 2,
+        ..Shape::default()
+    });
+    let ran = film.seek(true, 40_500, SeekMode::Accurate);
+    assert_eq!(ran.after_flush(1), [30 * S, 41 * S, 50 * S]);
+}
+
+/// A head wider than the first read is read once more, whole. One wider than the pool or
+/// than 1 MiB ends the look, the seek goes on without the caption.
+#[test]
+fn a_head_wider_than_the_first_read_is_read_again_whole() {
+    let cues = [(38, 10, "up"), (50, 4, "next")];
+    let film = |pad| {
+        shaped(&Shape {
+            every: 2,
+            text: Some(&cues),
+            listed: Listed::Sidx,
+            texts: 1,
+            pad,
+            ..Shape::default()
+        })
+    };
+    let wide = film(40_000);
+    let ran = wide.seek(true, 40_500, SeekMode::Accurate);
+    let (key, moof) = (wide.at[20], wide.at[19]);
+    let head = u32::from_be_bytes(wide.file[moof as usize..][..4].try_into().unwrap());
+    assert_eq!(ran.asked_below(key), [(moof, HEAD), (moof, head + 16), (key - 4, 4)]);
+    assert_eq!(ran.after_flush(1), [38 * S, 50 * S]);
+
+    for (budget, pad) in [(64 << 10, 100_000), (4 << 20, 1 << 20)] {
+        let wider = film(pad);
+        let steps = [
+            Do::Till(Some(5_000)),
+            Do::On(1, 5_000),
+            Do::Till(Some(7_000)),
+            Do::Seek(40_500, SeekMode::Accurate),
+            Do::Till(None),
+        ];
+        let demux = Mp4Demux::resolved(wider.reader());
+        let ran = script_in(budget, &wider.file, demux, false, &steps);
+        assert_eq!(ran.asked_below(wider.at[20]), wider.heads(2, &[38]));
+        assert_eq!(ran.after_flush(1), [50 * S]);
+    }
+}
+
+/// The `moov` holds the samples before the first fragment, the caption up is one of them.
+#[test]
+fn a_caption_the_moov_holds_is_found_behind_the_first_fragment() {
+    let cues = [(0, 1, ""), (1, 11, "moov"), (12, 4, "next")];
+    let film = shaped(&Shape {
+        every: 4,
+        text: Some(&cues),
+        listed: Listed::Mfra(1),
+        texts: 1,
+        hybrid: true,
+        ..Shape::default()
+    });
+    let ran = film.seek(true, 9_500, SeekMode::Accurate);
+    let mut want = film.heads(4, &[4]);
+    want.push((film.at[1] - 6, 6));
+    assert_eq!(ran.asked_below(film.at[2]), want);
+    assert_eq!(ran.after_flush(1), [S, 12 * S]);
+}
+
+/// The `moov` holds the caption up and the key both, so the walk from there on gives those behind
+/// it and nothing is read twice.
+#[test]
+fn a_seek_into_the_samples_the_moov_holds_puts_no_caption_out_twice() {
+    let cues = [(0, 1, ""), (1, 2, "up"), (3, 9, "behind"), (12, 4, "next")];
+    let film = shaped(&Shape {
+        every: 6,
+        text: Some(&cues),
+        listed: Listed::Mfra(1),
+        texts: 1,
+        hybrid: true,
+        ..Shape::default()
+    });
+    let ran = film.seek(true, 2_500, SeekMode::Accurate);
+    assert_eq!(ran.after_flush(1), [S, 3 * S, 12 * S]);
+    let demux = Mp4Demux::resolved(film.reader());
+    let pushed = run_to(&film.file, demux, true, None, None);
+    assert_eq!((pushed.captions, ran.captions), (3, 0), "only a pushed run goes back for them");
+}
+
+/// Nothing lists a fragment. Those walked while it played are looked through for a seek back.
+#[test]
+fn a_seek_back_in_a_movie_without_an_index_looks_through_the_fragments_walked() {
+    let long = [(0, 8, ""), (8, 26, "long"), (34, 10, "two"), (44, 10, "next")];
+    let film = fragmented(2, Some(&long), Listed::Nowhere);
+    let back = |ms| {
+        let demux = Mp4Demux::resolved(film.reader());
+        run_to(&film.file, demux, false, Some(50_000), Some((ms, SeekMode::Accurate)))
+    };
+    let ran = back(40_500);
+    let mut want = film.heads(2, &[38, 36, 34]);
+    want.push((film.at[18] - 5, 5));
+    assert_eq!(ran.asked_below(film.at[20]), want);
+    assert_eq!(ran.after_flush(1), [34 * S, 44 * S]);
+    let ran = back(32_500);
+    let reach = [30, 28, 26, 24, 22, 20, 18, 16, 14, 12];
+    assert_eq!(ran.asked_below(film.at[16]), film.heads(2, &reach), "older than the reach");
+    assert_eq!(ran.after_flush(1), [34 * S, 44 * S]);
+}
+
+/// A head read without its data, or that states no time, says nothing for sure. The look ends
+/// there and shows no caption from further back.
+#[test]
+fn a_head_that_does_not_say_what_is_up_ends_the_look() {
+    let cues = [(4, 4, "stale"), (8, 12, "up"), (20, 6, "next")];
+    let shape = Shape { every: 2, text: Some(&cues), texts: 1, ..Shape::default() };
+    let parted = shaped(&Shape { parted: 40_000, ..shape });
+    let ran = parted.seek(true, 10_500, SeekMode::Accurate);
+    assert_eq!(ran.asked_below(parted.at[5]), parted.heads(2, &[8]));
+    let timeless = shaped(&Shape { timeless: true, ..shape });
+    let ran = timeless.seek(true, 10_500, SeekMode::Accurate);
+    assert_eq!(ran.asked_below(timeless.at[5]), timeless.heads(2, &[8]));
+    assert_eq!(ran.after_flush(1), [0], "the one behind the key, as it is stamped without a time");
+}
+
+/// A small box between a head and its data does not part them.
+#[test]
+fn a_box_between_a_head_and_its_data_is_stepped_over() {
+    let shape = Shape { every: 2, text: Some(&WORDS), texts: 1, parted: 100, ..Shape::default() };
+    let ran = shaped(&shape).seek(true, 40_500, SeekMode::Accurate);
+    assert_eq!(ran.after_flush(1), [30 * S, 50 * S]);
+}
+
+/// The caption up is wider than the pool, the seek goes on without it.
+#[test]
+fn a_caption_wider_than_the_pool_is_left_out() {
+    let wide = "x".repeat(65_535);
+    let cues = [(38, 10, wide.as_str()), (50, 4, "next")];
+    let film = fragmented(2, Some(&cues), Listed::Sidx);
+    let ran = film.seek(true, 40_500, SeekMode::Accurate);
+    assert_eq!(ran.asked_below(film.at[20]), film.heads(2, &[38]));
+    assert_eq!(ran.after_flush(1), [50 * S]);
+}
+
+/// A cue lasts past the next one, two fragments in one stretch of the index. The later one is up.
+#[test]
+fn a_later_sample_takes_the_place_of_one_that_lasts_past_it() {
+    let cues = [(32, 20, "long"), (36, 14, ""), (50, 4, "next")];
+    let film = fragmented(2, Some(&cues), Listed::Mfra(5));
+    let ran = film.seek(true, 40_500, SeekMode::Accurate);
+    assert_eq!(ran.after_flush(1), [50 * S]);
+}
+
+/// The caption that spans the target starts 27 s before it, in a fragment within the reach.
+#[test]
+fn a_caption_that_started_before_the_reach_is_not_shown() {
+    let cues = [(12, 38, "old"), (50, 4, "next")];
+    let film = fragmented(10, Some(&cues), Listed::Sidx);
+    let ran = film.seek(true, 39_500, SeekMode::Accurate);
+    assert_eq!(ran.asked_below(film.at[3]), film.heads(10, &[20, 10]));
+    assert_eq!(ran.after_flush(1), [50 * S]);
+}
+
+/// A text track stored far ahead of its pictures, a look puts out the first sixteen.
+#[test]
+fn a_look_puts_out_the_first_captions_of_a_track_stored_ahead() {
+    let cues: Vec<(u32, u32, &str)> = (0..PICTURES).map(|at| (at, 1, "cue")).collect();
+    let shape = Shape { every: 2, text: Some(&cues), texts: 1, ahead: 20, ..Shape::default() };
+    let ran = shaped(&shape).seek(true, 30_500, SeekMode::Accurate);
+    let want: Vec<u64> = (30..46).chain(50..60).map(|at| at * S).collect();
+    assert_eq!(ran.after_flush(1), want);
+}
+
+/// A seek that comes while a look is out ends it, the second seek gets its own.
+#[test]
+fn a_seek_on_top_of_a_look_starts_over() {
+    let film = fragmented(2, Some(&WORDS), Listed::Sidx);
+    let steps = [
+        Do::Till(Some(5_000)),
+        Do::On(1, 5_000),
+        Do::Till(Some(7_000)),
+        Do::Seek(40_500, SeekMode::Accurate),
+        Do::Asked(2),
+        Do::Seek(52_500, SeekMode::Accurate),
+        Do::Till(None),
+    ];
+    let ran = script(&film.file, Mp4Demux::resolved(film.reader()), false, &steps);
+    let mut want = film.heads(2, &[50]);
+    want.push((film.at[26] - 7, 7));
+    assert_eq!(ran.asked_below(film.at[26]), want);
+    assert_eq!(ran.after_flush(1), [50 * S]);
+}
+
+/// The second text track is switched on while the first shows a caption, which goes out once.
+/// Switched to while the look of the first is out, the second gets its own, as does the first
+/// switched off and on.
+#[test]
+fn a_track_switched_on_beside_another_looks_for_its_own_caption_alone() {
+    let shape = Shape { every: 2, text: Some(&WORDS), texts: 2, ..Shape::default() };
+    let film = shaped(&shape);
+    let play = |steps: &[Do]| script(&film.file, Mp4Demux::resolved(film.reader()), false, steps);
+    let both = play(&[
+        Do::Till(Some(5_000)),
+        Do::On(1, 5_000),
+        Do::Till(Some(40_500)),
+        Do::On(2, 40_500),
+        Do::Till(None),
+    ]);
+    assert_eq!(both.after_flush(1), [2 * S, 30 * S, 50 * S]);
+    assert_eq!(both.after_flush(2), [30 * S, 50 * S]);
+
+    let mut want = film.heads(2, &[38, 36, 34, 32, 30]);
+    want.push((film.at[16] - 5, 5));
+    // at each read of the look, the last is its caption
+    for (asked, track) in (1..=6).flat_map(|asked| [(asked, 1), (asked, 2)]) {
+        let switched = play(&[
+            Do::Till(Some(5_000)),
+            Do::On(1, 5_000),
+            Do::Till(Some(7_000)),
+            Do::Seek(40_500, SeekMode::Accurate),
+            Do::Asked(asked),
+            Do::Off(1),
+            Do::On(track, 40_500),
+            Do::Till(None),
+        ]);
+        let mut want = want.clone();
+        want[5].0 -= if track == 1 { 5 } else { 0 };
+        assert_eq!(switched.asked_below(film.at[20]), want, "{asked} asked, on {track}");
+        assert_eq!(switched.after_flush(track as usize), [30 * S, 50 * S]);
+        assert_eq!(switched.after_flush(3 - track as usize), []);
+    }
+}
+
 /// A `trak` of `stbl`, `handler` stated where given, `ms` long.
 fn trak_of(id: u32, handler: Option<&[u8; 4]>, dims: [u32; 2], ms: u32, stbl: &[u8]) -> Vec<u8> {
     let mut mdhd = vec![0u8; 8];
@@ -541,4 +1135,170 @@ fn captions_of_empty_text_samples_are_held_to_a_count() {
     assert_eq!((pushed.captions, pushed.uncued), (0, vec![1]), "the text stream goes uncued");
     let pulled = play(&over, None, None);
     assert_eq!((pulled.captions, pulled.uncued), (0, vec![]), "a pulled run reads it aside");
+}
+
+fn seek_with_text_on() -> [Do; 5] {
+    [
+        Do::Till(Some(5_000)),
+        Do::On(1, 5_000),
+        Do::Till(Some(7_000)),
+        Do::Seek(40_500, SeekMode::Accurate),
+        Do::Till(None),
+    ]
+}
+
+/// The caption up fits the pool's bytes and no buffer class of it. The seek goes on without it.
+#[test]
+fn a_caption_no_pooled_buffer_serves_does_not_hang_the_seek() {
+    for (budget, len) in [(64 << 20, 15 << 20), (64 << 20, 17 << 20)] {
+        let wide = "x".repeat(len);
+        let film = fragmented(2, Some(&[(38, 10, &wide), (50, 4, "next")]), Listed::Sidx);
+        let demux = Mp4Demux::resolved(film.reader());
+        let ran = script_in(budget, &film.file, demux, false, &seek_with_text_on());
+        let (pictures, text) = (ran.after_flush(0).len(), ran.after_flush(1));
+        assert_eq!(
+            (pictures, text.last()),
+            (20, Some(&(50 * S))),
+            "budget {budget}, caption {len}"
+        );
+    }
+}
+
+/// A head of two runs of the text track costs the look about the same whichever is stored first.
+#[test]
+fn a_hostile_head_is_looked_through_in_a_time_that_grows_with_its_samples() {
+    let count = 60_000u32;
+    let [ordered, hostile] = [[30_000, 41_000], [41_000, 30_000]].map(|[first, second]| {
+        let film = fragmented(2, Some(&WORDS), Listed::Nowhere);
+        let traf = |at: u32, data: u32| {
+            let tfhd = boxed(b"tfhd", &[&[0, 2, 0, 0x18][..], &be32(&[2, 0, 3])].concat());
+            let trun = boxed(b"trun", &[&[0, 0, 0, 1][..], &be32(&[count, data])].concat());
+            boxed(b"traf", &[tfhd, full(b"tfdt", &be32(&[at])), trun].concat())
+        };
+        let moof = |head: u32| {
+            boxed(b"moof", &[traf(first, head), traf(second, head + 3 * count)].concat())
+        };
+        let moof = moof(moof(0).len() as u32 + 8);
+        let hostile = [moof, boxed(b"mdat", &vec![0; 6 * count as usize])].concat();
+        let key = film.at[20] as usize;
+        let file = [&film.file[..key], &hostile, &film.file[key..]].concat();
+        let mut rows = be32(&[1, 0, film.at.len() as u32]);
+        for (n, at) in film.at.iter().enumerate() {
+            let past = if n >= 20 { hostile.len() as u32 } else { 0 };
+            rows.extend(be32(&[n as u32 * 2_000, *at as u32 + past]));
+            rows.extend([1, 1, 1]);
+        }
+        let tfra = full(b"tfra", &rows);
+        let mfro = full(b"mfro", &be32(&[tfra.len() as u32 + 24]));
+        let mfra = boxed(b"mfra", &[tfra, mfro].concat());
+        let reader = Mp4Reader::indexed(&file, &mfra).expect("resolves");
+        let from = std::time::Instant::now();
+        let ran = script(&file, Mp4Demux::resolved(reader), false, &seek_with_text_on());
+        assert_eq!(ran.after_flush(0).len(), 20);
+        from.elapsed()
+    });
+    // The square of the samples takes ten seconds and more.
+    let most = 10 * ordered + Duration::from_secs(1);
+    assert!(hostile < most, "{hostile:?} against {ordered:?}");
+}
+
+static TWO: [PadDesc; 2] =
+    [PadDesc { name: "video", offers: &ANY }, PadDesc { name: "text", offers: &ANY }];
+static JOINED: ElementDesc = desc("joined", &TWO, &[]);
+
+/// Holds each caption until a picture at or past it came, as a muxer or an overlay does.
+struct Joined {
+    cues: Vec<profluens_core::buffer::Buffer>,
+    out: Log,
+}
+
+impl Element for Joined {
+    fn desc(&self) -> &'static ElementDesc {
+        &JOINED
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(cue) = ctx.pop_input_on(SinkPad(1)) {
+            if cue.pts.is_some() {
+                self.cues.push(cue);
+            }
+        }
+        while let Some(picture) = ctx.pop_input_on(SinkPad(0)) {
+            let Some(pts) = picture.pts.nanos() else { continue };
+            let mut out = self.out.lock().unwrap();
+            for cue in self.cues.extract_if(.., |cue| cue.pts.nanos().unwrap() <= pts) {
+                out.push((1, Seen::Frame(cue.pts.nanos().unwrap())));
+            }
+            out.push((0, Seen::Frame(pts)));
+        }
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            self.cues.clear();
+            self.out.lock().unwrap().extend([(0, Seen::Flush), (1, Seen::Flush)]);
+        }
+        Ok(())
+    }
+}
+
+/// Seeks to `seek_ms` behind the first picture, both tracks into a [`Joined`] beside a demuxer
+/// pool of `slots`. The pictures and captions behind the seek.
+fn joined(film: &Fragmented, slots: u32, pushed: bool, seek_ms: u64) -> (usize, usize) {
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let asked: Asked = Arc::default();
+    let src = p.add(MemSrc { file: Arc::from(&film.file[..]), asked, offer: !pushed, at: 0 });
+    let demux = p.add(Mp4Demux::resolved(film.reader()));
+    p.set_element_pool_bytes(demux, 64 << 10, slots, 32 << 20);
+    p.link(src.src(OUT), demux.sink(Mp4Demux::IN)).unwrap();
+    let pads = p.preroll().unwrap().srcs;
+    let out: Log = Arc::default();
+    let sink = p.add(Joined { cues: Vec::new(), out: Arc::clone(&out) });
+    for (at, pad) in pads.iter().enumerate() {
+        p.link(pad.element.src(pad.pad), sink.sink(SinkPad(at as u32))).unwrap();
+    }
+    let control = p.control();
+    let mut run: Stepped = p.step(Arc::clone(&shared)).unwrap();
+    let mut seek = Some(seek_ms);
+    for _ in 0..1_000_000u64 {
+        if !out.lock().unwrap().is_empty()
+            && let Some(ms) = seek.take()
+        {
+            control.seek(Timestamp(ms * MS), SeekMode::Accurate).unwrap();
+        }
+        run.service();
+        let Some(g) = (0..run.groups()).find(|g| run.ready(*g)) else {
+            let Some(to) = run.next_deadline() else { break };
+            clock.advance(Timestamp(to.0.saturating_sub(clock.now().0).max(1)));
+            continue;
+        };
+        run.pass(g).expect("a pass");
+    }
+    let seen = out.lock().unwrap();
+    let from = seen.iter().rposition(|(_, s)| *s == Seen::Flush).map_or(0, |at| at + 1);
+    let of = |pad: usize| seen[from..].iter().filter(|(at, _)| *at == pad).count();
+    (of(0), of(1))
+}
+
+/// The looks put out the captions stored ahead, the consumer holds them until their pictures. On
+/// 12 slots a pushed run plays to the end.
+#[test]
+fn a_look_that_finds_no_slot_does_not_hang_the_seek() {
+    let cues: Vec<(u32, u32, &str)> = (0..PICTURES).map(|at| (at, 1, "cue")).collect();
+    let shape = Shape { every: 2, text: Some(&cues), texts: 1, ahead: 20, ..Shape::default() };
+    let film = shaped(&shape);
+    assert_eq!(joined(&film, 12, true, 30_500).0, 30, "pushed");
+    assert_eq!(joined(&film, 12, false, 30_500).0, 30, "pulled");
+}
+
+/// The heads are some 200 bytes, the pool serves no buffer of 32 KiB.
+#[test]
+fn a_look_on_a_pool_smaller_than_its_first_read_finds_the_caption() {
+    let film = fragmented(2, Some(&WORDS), Listed::Sidx);
+    let demux = Mp4Demux::resolved(film.reader());
+    let ran = script_in(24 << 10, &film.file, demux, false, &seek_with_text_on());
+    assert_eq!(ran.after_flush(1), [30 * S, 50 * S]);
 }

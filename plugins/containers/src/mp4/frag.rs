@@ -1040,7 +1040,7 @@ impl TailAt {
 
 /// The type, header length and size of the atom `b` starts with, `left` the bytes to the end of
 /// the file. None where the header is cut or does not hold together.
-fn box_head(b: &[u8], left: u64) -> Option<(boxes::FourCc, u64, u64)> {
+pub(crate) fn box_head(b: &[u8], left: u64) -> Option<(boxes::FourCc, u64, u64)> {
     let h = b.get(..8)?;
     let kind = [h[4], h[5], h[6], h[7]];
     let (header, size) = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {

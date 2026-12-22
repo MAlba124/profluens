@@ -15,13 +15,14 @@ use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::{EXACT_MAX, Memory};
-use profluens_core::pull::Ask;
+use profluens_core::pull::{Ask, Fed, Feed};
 use profluens_core::rate;
 use profluens_core::time::Timestamp;
 use profluens_video::color::{COLOR_OFFER_FIELDS, StreamColor};
 
 use crate::mp4::boxes::FourCc;
 use crate::mp4::codec::{self, Reframer};
+use crate::mp4::look::Look;
 use crate::mp4::pull::{GAP, Plan, RUN, SMALL, State};
 use crate::mp4::reader::{
     IndexDrop, Keyed, Limits, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload,
@@ -348,6 +349,10 @@ fn grow(ctx: &mut Ctx) -> Option<u32> {
     (ctx.behind() && ctx.grow_slot_cap(more)).then_some(more)
 }
 
+/// The most slots beside those of the start for windows the samples put out keep, as many as a
+/// pushed run has in its source's pool.
+const VIEW_SLOTS: u32 = 64;
+
 pub struct Mp4Demux {
     head: Vec<u8>,
     limits: Limits,
@@ -363,6 +368,12 @@ pub struct Mp4Demux {
     epoch: u32,
     plan: Plan,
     ask_caps: AskCaps,
+    /// The windows of a fragmented movie with a caption track, read in file order. A movie
+    /// without one is pushed, nothing is read aside for it.
+    feed: Option<Feed>,
+    /// The looks back the windows wait for, see [`Look`], and whether a read of the first is out.
+    looks: Vec<Look>,
+    looking: bool,
     rated: Option<profluens_core::pipeline::Index>,
     /// The input was pushed. A caption track that joins is then not read from before the
     /// restart, the index names its captions so the restart goes back for them.
@@ -421,6 +432,12 @@ const READS_PER_COPY: u64 = 4;
 /// what a pulled run's entries reach.
 const PUBLISH_AT_ONCE: u64 = 2 * crate::mp4::reader::MAX_INDEX_ENTRIES as u64;
 
+/// The bytes of a window of a fragmented movie, a slot of the pool where that is smaller, the
+/// most out at once and the part of the pool's bytes they take at most.
+const WINDOW: u32 = 256 << 10;
+const WINDOW_DEPTH: u64 = 4;
+const WINDOWS_PART: u64 = 4;
+
 fn within(n: u64) -> u32 {
     (n - n / 5).min(u64::from(u32::MAX)) as u32
 }
@@ -473,6 +490,9 @@ impl Mp4Demux {
             epoch: 0,
             plan: Plan::default(),
             ask_caps: AskCaps::default(),
+            feed: None,
+            looks: Vec::new(),
+            looking: false,
             rated: None,
             pushed: false,
             teller: rate::Teller::default(),
@@ -853,7 +873,7 @@ impl Mp4Demux {
         if self.still_done {
             return true;
         }
-        let pulled = ctx.pulls(Self::IN);
+        let pulled = self.planned(ctx);
         let still_video = self.still_video(ctx);
         while let Some((s, own)) = self.next_sample(ctx, pulled, pulled) {
             let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
@@ -1070,7 +1090,7 @@ impl Mp4Demux {
             return;
         }
         // nothing more is read at the end, a landing cannot go back
-        let pulled = ctx.pulls(Self::IN);
+        let pulled = self.planned(ctx);
         let still_video = self.still_video(ctx);
         while let Some((s, own)) = self.next_sample(ctx, pulled, false) {
             let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
@@ -1182,19 +1202,27 @@ impl Mp4Demux {
         }
     }
 
-    /// A sample that waits for a slot while the demuxer holds some itself, ranges read past it or
-    /// samples parked behind it, grows the pool by those, to the slots of the start beside them.
-    /// What it holds never takes the slots the samples put out need, so a consumer that holds
-    /// what it took until its other pad is fed, as a muxer does, gets them as from a pushed run.
-    /// Whether the pool grew.
+    /// A sample that waits for a slot while the demuxer holds some itself, ranges or windows read
+    /// past it or samples parked behind it, grows the pool by those, to the slots of the start
+    /// beside them. What it holds never takes the slots the samples put out need, so a consumer
+    /// that holds what it took until its other pad is fed, as a muxer does, gets them as from a
+    /// pushed run. Samples of windows put out as views keep those too, by [`VIEW_SLOTS`]. Whether
+    /// the pool grew.
     fn make_room(&self, ctx: &mut Ctx) -> bool {
-        let stats = ctx.pool_stats();
         let slice = |carry: &&Carry| matches!(carry.payload, CarryPayload::Slice(_));
         let parked = self.pending.iter().filter(slice);
-        let own = self.plan.ranges.saturating_add(parked.count() as u32);
-        let want = self.ask_caps.slots.saturating_add(own);
-        let out_of_slots = stats.outstanding >= stats.max_slots;
-        let grew = out_of_slots && own > 0 && ctx.grow_slot_cap(want);
+        let windows = self.feed.as_ref().map_or(0, |feed| {
+            let kept = self.reader.as_ref().map_or(0, |reader| reader.retained());
+            feed.held() + kept + u32::from(self.looking)
+        });
+        let own = self.plan.ranges.saturating_add(windows + parked.count() as u32);
+        let stats = ctx.pool_stats();
+        let (slots, now) = (self.ask_caps.slots, stats.max_slots as u32);
+        let mut want = slots.saturating_add(own);
+        if self.feed.is_some() && want <= now {
+            want = now.saturating_add(1).min(slots.saturating_add(VIEW_SLOTS));
+        }
+        let grew = want > slots && stats.outstanding >= stats.max_slots && ctx.grow_slot_cap(want);
         if grew {
             log!(&*ctx, Level::Debug, "pool_room", slots = want, held = own);
         }
@@ -1229,6 +1257,102 @@ impl Mp4Demux {
             if !self.plan.front_ready() {
                 return Ok(Flow::Ok);
             }
+        }
+    }
+
+    /// Whether the samples are read by the tables, each asked where it lies.
+    fn planned(&self, ctx: &Ctx) -> bool {
+        ctx.pulls(Self::IN) && self.feed.is_none()
+    }
+
+    /// Whether a fragmented movie is read in windows, with looks back.
+    fn windowed(&self, ctx: &Ctx) -> bool {
+        ctx.pulls(Self::IN) && self.feed.is_some()
+    }
+
+    /// Reads a fragmented movie in windows, behind the captions its looks back find.
+    fn pull_windows(&mut self, ctx: &mut Ctx, inputs: &mut Inputs<'_>) -> Flow {
+        if self.still_video(ctx) {
+            self.looks.clear();
+        }
+        loop {
+            if !self.drain(ctx) {
+                if !self.exact_out && self.make_room(ctx) {
+                    continue;
+                }
+                ctx.hold_end();
+                return Flow::Ok;
+            }
+            if self.still_done {
+                return Flow::Ok;
+            }
+            let looks = self.look(ctx);
+            let Some(feed) = self.feed.as_mut() else { return Flow::Ok };
+            match feed.take(ctx, Self::IN, inputs) {
+                Some(Fed::Window { buf, .. }) => {
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.push(buf.memory);
+                    }
+                }
+                Some(Fed::Aside { buf, .. }) => {
+                    if !self.looked(ctx, buf.memory) {
+                        if !self.exact_out {
+                            continue;
+                        }
+                        ctx.hold_end();
+                        return Flow::Ok;
+                    }
+                }
+                None => {
+                    if !looks {
+                        feed.ask(ctx, Self::IN);
+                    }
+                    // the samples put out keep their windows and nothing is on its way
+                    let stuck = match looks {
+                        true => !self.looking,
+                        false => feed.held() == 0 && !feed.ended(),
+                    };
+                    if stuck && self.make_room(ctx) {
+                        continue;
+                    }
+                    return Flow::Ok;
+                }
+            }
+        }
+    }
+
+    /// Asks the next read of the looks back, one at a time. False once they are over.
+    fn look(&mut self, ctx: &mut Ctx) -> bool {
+        let (Some(reader), Some(feed)) = (self.reader.as_ref(), self.feed.as_mut()) else {
+            return false;
+        };
+        while let Some(look) = self.looks.first_mut().filter(|_| !self.looking) {
+            let Some((at, len)) = reader.look_wants(look) else {
+                self.looks.remove(0);
+                continue;
+            };
+            if !ctx.serves_sized(len as usize) {
+                look.refused();
+                continue;
+            }
+            if !feed.aside(ctx, Self::IN, at, len, 0) {
+                break;
+            }
+            log!(&*ctx, Level::Debug, "look_back", at = at, bytes = len);
+            self.looking = true;
+        }
+        !self.looks.is_empty()
+    }
+
+    /// The bytes of a look back are in, the caption they are goes out. False once the pass ends.
+    fn looked(&mut self, ctx: &mut Ctx, mem: Memory) -> bool {
+        self.looking = false;
+        let (Some(reader), Some(look)) = (self.reader.as_ref(), self.looks.first_mut()) else {
+            return true;
+        };
+        match look.served(&reader.tables(), mem) {
+            Some(caption) => self.put_sample(ctx, caption, Own::Shared, Emit::Bounded).0,
+            None => true,
         }
     }
 
@@ -1303,9 +1427,12 @@ impl Mp4Demux {
     }
 
     fn restart(&mut self, ctx: &Ctx, target: Option<SeekTarget>) -> Result<(), Error> {
+        let windowed = self.windowed(ctx);
         let Some(reader) = self.reader.as_mut() else {
             return Err(Error::element_failed(ctx.element(), Mp4Error::NotPrerolled));
         };
+        let looks = &mut self.looks;
+        looks.clear();
         match target {
             None => reader.reset_stream(),
             Some(target) => {
@@ -1314,6 +1441,9 @@ impl Mp4Demux {
                 let r = reader.seek_stream(target.to_byte, point, video_from);
                 let (at, from) = (target.to_byte, r.to_byte);
                 log!(ctx, Level::Debug, "seek", target = target.at, at = at, from = from);
+                if windowed {
+                    looks.extend(reader.looks(point.unwrap_or(video_from), target.to_byte));
+                }
             }
         }
         for pt in &mut self.pad_tracks {
@@ -1405,7 +1535,7 @@ impl Mp4Demux {
             return;
         };
         let on: Vec<bool> = (0..self.pad_tracks.len()).map(|i| reader.is_on(i)).collect();
-        let aside = !self.pushed && !reader.is_fragmented();
+        let aside = !self.pushed;
         let index = reader.seek_index(&|i| on.get(i).is_some_and(|on| *on), !aside);
         let was_uncued = self.rated.as_ref().is_some_and(|rated| !rated.uncued.is_empty());
         let index = self.indexed(index, aside);
@@ -1425,6 +1555,8 @@ impl Mp4Demux {
             return;
         };
         self.unplan_all();
+        self.looks.iter_mut().filter(|look| look.track == idx).for_each(Look::end);
+        let windowed = self.windowed(ctx);
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
@@ -1432,9 +1564,13 @@ impl Mp4Demux {
             Some(target) => {
                 let old = self.pad_tracks[idx].pad;
                 self.pending.retain(|c| c.pad != pad && c.pad != old);
-                reader.rejoin(idx, target.to_byte, target.at.nanos().unwrap_or(0));
-                if ctx.pulls(Self::IN) {
-                    reader.rejoin_up(idx, target.at.nanos().unwrap_or(0));
+                let point = target.at.nanos().unwrap_or(0);
+                reader.rejoin(idx, target.to_byte, point);
+                if windowed {
+                    let looks = reader.looks(point, target.to_byte);
+                    self.looks.extend(looks.filter(|look| look.track == idx));
+                } else if ctx.pulls(Self::IN) {
+                    reader.rejoin_up(idx, point);
                 }
             }
             None => reader.select(idx, on),
@@ -1621,7 +1757,9 @@ impl Element for Mp4Demux {
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         self.out_fmt = ctx.out_format();
         self.dropped = 0;
-        if self.reader.as_ref().is_some_and(|r| !r.is_fragmented()) {
+        let fragmented = self.reader.as_ref().is_some_and(|r| r.is_fragmented());
+        let captions = self.reader.as_ref().is_some_and(|r| r.tables().has_captions());
+        if self.reader.is_some() && (!fragmented || captions) {
             ctx.want_ranges(Self::IN);
             let stats = ctx.pool_stats();
             let most = |n: u64| n - n / 4;
@@ -1630,6 +1768,10 @@ impl Element for Mp4Demux {
             let small = if self.passthrough { SMALL } else { SMALL.min(beside) };
             let (ranges, slots) = (most(stats.max_slots).max(1) as u32, stats.max_slots as u32);
             self.ask_caps = AskCaps { bytes, ranges, small, slots };
+            self.feed = fragmented.then(|| {
+                let fit = bytes / WINDOWS_PART / stats.slot_size.max(1);
+                Feed::new(WINDOW, fit.min(u64::from(slots / 4)).min(WINDOW_DEPTH) as u32)
+            });
         }
         for (i, pt) in self.pad_tracks.iter_mut().enumerate() {
             let pad = ctx.stream_pad(pt.stream);
@@ -1652,8 +1794,11 @@ impl Element for Mp4Demux {
                 _ => Hold::Off,
             };
             self.unplan_all();
+            self.looking = false;
             if !ctx.pulls(Self::IN) {
                 self.restart(ctx, ctx.seek_target())?;
+            } else if let Some(feed) = &mut self.feed {
+                feed.restart(from.to_byte);
             }
         }
         if !ctx.pulls(Self::IN) && self.hold == Hold::Armed {
@@ -1667,7 +1812,10 @@ impl Element for Mp4Demux {
             reader.pace(ctx.pulls(Self::IN));
         }
         if ctx.pulls(Self::IN) {
-            let flow = self.pull(ctx, &mut inputs);
+            let flow = match self.windowed(ctx) {
+                true => Ok(self.pull_windows(ctx, &mut inputs)),
+                false => self.pull(ctx, &mut inputs),
+            };
             self.check(ctx)?;
             self.publish_walked(ctx, false);
             self.keys_found(ctx);
@@ -1679,7 +1827,8 @@ impl Element for Mp4Demux {
         }
         if !self.pushed {
             self.pushed = true;
-            if self.reader.as_ref().is_some_and(|r| !r.is_fragmented()) {
+            if self.reader.as_ref().is_some_and(|r| !r.is_fragmented() || r.tables().has_captions())
+            {
                 self.republish(ctx);
             }
         }

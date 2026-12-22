@@ -159,6 +159,11 @@ impl Feed {
         self.next
     }
 
+    /// The windows out and those served early, each a slot of the consumer's pool.
+    pub fn held(&self) -> u32 {
+        self.out + self.early.len() as u32
+    }
+
     pub fn ended(&self) -> bool {
         self.end.is_some_and(|end| self.next >= end)
     }
@@ -168,7 +173,7 @@ impl Feed {
     /// last slot is left to the consumer for what it puts out, whatever the depth.
     pub fn ask(&mut self, ctx: &mut Ctx, pad: SinkPad) {
         let most = self.depth.min(ctx.pool_slots().saturating_sub(1).max(1));
-        while self.out + (self.early.len() as u32) < most
+        while self.held() < most
             && self.end.is_none_or(|end| self.asked < end)
             && ctx.asks_left(pad) > 0
         {

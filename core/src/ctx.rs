@@ -912,6 +912,12 @@ impl Ctx {
         self.pool.stats()
     }
 
+    /// Whether [`try_alloc_sized`](Self::try_alloc_sized) of `n` bytes is served once enough is
+    /// back.
+    pub fn serves_sized(&self, n: usize) -> bool {
+        self.pool.serves_sized(n)
+    }
+
     /// Keeps `count` buffers of the class serving `size` mapped for the run.
     pub fn reserve_sized(
         &self,

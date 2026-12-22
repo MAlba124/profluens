@@ -18,6 +18,7 @@ use crate::mp4::boxes::{self, BoxError, BoxHeader};
 use crate::mp4::codec::{self, Reframer, SampleEntry};
 use crate::mp4::edit::{self, EditList, EditRefusal};
 use crate::mp4::frag::{self, FragmentRef, MAX_FRAGMENT_HEAD, Trex};
+use crate::mp4::look::Look;
 pub use crate::mp4::stbl::SampleId;
 use crate::mp4::stbl::{Cursor, Keys, Seeker, TrackIter, TrackTable};
 use stein_arena::ArenaError;
@@ -872,6 +873,28 @@ impl Tables {
 
     pub fn is_fragmented(&self) -> bool {
         self.frag.is_some()
+    }
+
+    /// Whether a caption track is among the tracks.
+    pub(crate) fn has_captions(&self) -> bool {
+        (0..self.tracks.len()).any(|track| self.caption(track, &|_| true))
+    }
+
+    /// The samples of the `moof` body `moof` and the ticks each lasts, None where it does not
+    /// hold together or states no decode time.
+    // Cold path, a few times per seek.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn expanded(&self, moof: &[u8], place: frag::Place) -> Option<Vec<(Sample, u32)>> {
+        let movie = frag::Movie { tracks: &self.tracks, trex: &self.frag.as_ref()?.trex };
+        let (mut dts, mut rows) = (vec![0; self.tracks.len()], Vec::new());
+        let read = frag::expand(moof, &movie, place, &mut dts, &mut rows).ok()?;
+        read.independent.then_some(rows)
+    }
+
+    /// Track `track`'s samples the tables hold and the ticks each lasts, 0 where unknown.
+    pub(crate) fn lasting(&self, track: usize) -> impl Iterator<Item = (Sample, i64)> + '_ {
+        let table = self.table(track);
+        self.of_track(track).map(|(id, s)| (s, table.lasts(id.number()).unwrap_or(0)))
     }
 
     /// The ticks text sample `id` is up, to its track's next sample. None for another kind
@@ -1735,6 +1758,17 @@ impl Mp4Reader {
         self.walk.is_some()
     }
 
+    /// The next read of `look`, None once it is over.
+    pub(crate) fn look_wants(&self, look: &mut Look) -> Option<(u64, u32)> {
+        look.want(&self.tables, self.walk.as_ref().map_or(&[], |walk| &walk.walked))
+    }
+
+    /// The looks back a seek to `point` from byte `until` takes, one a caption track that is on.
+    pub(crate) fn looks(&self, point: u64, until: u64) -> impl Iterator<Item = Look> + '_ {
+        let on = |track: &usize| self.tables.caption(*track, &|track| self.is_on(track));
+        (0..self.tables.tracks.len()).filter(on).map(move |track| Look::new(track, point, until))
+    }
+
     /// Whether the tables list a fragment, and the first byte past the `moov` one may take.
     fn listed(&self) -> (bool, u64) {
         self.tables
@@ -1823,6 +1857,11 @@ impl Mp4Reader {
         } else {
             self.push_bytes(chunk.data());
         }
+    }
+
+    /// The chunks kept whole, each a slot of the pool it came from.
+    pub(crate) fn retained(&self) -> u32 {
+        self.chunks.iter().filter(|chunk| matches!(chunk, Chunk::Retained(_))).count() as u32
     }
 
     // Cold path, small dribbles and tests only.

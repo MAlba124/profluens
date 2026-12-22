@@ -249,7 +249,7 @@ impl Element for Src {
     }
 
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
-        let Some(asks) = &self.asks else {
+        let Some(asks) = self.asks.as_ref().filter(|_| ctx.pulled(SrcPad(0))) else {
             if self.at >= self.data.len() {
                 return Ok(Flow::Eos);
             }
@@ -425,6 +425,8 @@ enum Shape {
     Player,
     /// `mp4mux` into a [`Collect`].
     Remux,
+    /// `mkvmux` into a [`Collect`].
+    RemuxMkv,
 }
 
 #[derive(Default)]
@@ -472,8 +474,8 @@ fn play_on(
         pipeline.set_element_pool_bytes(demux, slot, slots, bytes);
     }
     pipeline.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).expect("src -> demux");
-    let added = pipeline.preroll().expect("preroll").srcs;
-    assert_eq!(added.len(), 2);
+    let mut added = pipeline.preroll().expect("preroll").srcs;
+    added.truncate(2);
     let took = Arc::new(Mutex::new(Took::default()));
     let firsts: Vec<Arc<Mutex<Option<Timestamp>>>> = added.iter().map(|_| Arc::default()).collect();
     let written = Arc::new(Mutex::new(Vec::new()));
@@ -494,6 +496,17 @@ fn play_on(
                     .link(pad.element.src(pad.pad), sink.sink(SinkPad(0)))
                     .expect("pad -> sink");
             }
+        }
+        Shape::RemuxMkv => {
+            let mux = pipeline.add(profluens_containers::mkv::MkvMuxN::new());
+            for (index, pad) in added.iter().enumerate() {
+                let to = mux.sink(profluens_containers::mkv::MkvMuxN::INS[index]);
+                pipeline.link(pad.element.src(pad.pad), to).expect("pad -> mux");
+            }
+            let sink = pipeline.add(Collect(Arc::clone(&written)));
+            pipeline
+                .link(mux.src(profluens_containers::mkv::MkvMuxN::OUT), sink.sink(SinkPad(0)))
+                .expect("mux -> sink");
         }
         Shape::Remux => {
             let mux = pipeline.add(profluens_containers::mp4::Mp4Mux::tracks(
@@ -894,4 +907,179 @@ fn a_track_moved_with_a_restart_ends_the_still_of_a_key_seek() {
     };
     assert!(video[..] == whole.pads[0][from(0, video.first())..], "every picture from the key on");
     assert!(after[..] == whole.pads[1][from(1, after.first())..], "the audio to its end");
+}
+
+/// [`movie`] in fragments of a second, the pictures then the audio, with a text track that is off.
+fn fragmented_with_text(seconds: i64, pics: i64, picture: u32) -> Vec<u8> {
+    fragmented_in_order(seconds, pics, picture, 100, [0, 1])
+}
+
+/// [`fragmented_with_text`] with the tracks of a fragment stored in `order`.
+fn fragmented_in_order(
+    seconds: i64,
+    pics: i64,
+    picture: u32,
+    sound: u32,
+    order: [usize; 2],
+) -> Vec<u8> {
+    let text = writer::video_head(3, Entry::Tx3g, 0, 0);
+    let heads = [
+        writer::video_head(1, Entry::Avc(AVCC.to_vec()), 128, 96),
+        writer::audio_head(2, Entry::Aac(vec![0x11, 0x90]), RATE as u32, 2),
+        writer::TrackHead { handler: writer::Handler::Text, timescale: 1000, ..text },
+    ];
+    let mut file = Vec::new();
+    writer::ftyp(&mut file, true);
+    let tracks: Vec<TrackMoov<'_>> = heads
+        .iter()
+        .map(|head| TrackMoov {
+            head,
+            edit: Default::default(),
+            table: None,
+            dts: &[],
+            media_duration: 0,
+        })
+        .collect();
+    writer::moov(&mut file, &tracks, true);
+    for second in 0..seconds * FPS / pics {
+        let part = |track: usize| match track {
+            0 => second * pics..(second + 1) * pics,
+            _ => {
+                second * pics * RATE / FPS / AUDIO_TICKS
+                    ..(second + 1) * pics * RATE / FPS / AUDIO_TICKS
+            }
+        };
+        let mut data = Vec::new();
+        let (mut sizes, mut syncs, mut hints) = (vec![], vec![], vec![]);
+        for track in order {
+            let (mut size_of, mut sync_of, mut hint_of) = (vec![], vec![], vec![]);
+            for number in part(track) {
+                let key = number % pics == 0;
+                let size = if track == 0 { picture + (number % 7) as u32 } else { sound };
+                let from = data.len();
+                data.extend((0..size).map(|at| 1 + ((number as u32 * 7 + at) % 255) as u8));
+                if track == 0 {
+                    data[from..from + 4].copy_from_slice(&(size - 4).to_be_bytes());
+                    data[from + 4] = if key { 0x65 } else { 0x41 };
+                }
+                size_of.push(size);
+                sync_of.push(track != 0 || key);
+                hint_of.push(if track == 0 { FRAME_TICKS } else { AUDIO_TICKS } as u32);
+            }
+            sizes.push(size_of);
+            syncs.push(sync_of);
+            hints.push(hint_of);
+        }
+        let zeros = vec![0i64; 400];
+        let runs: Vec<writer::Run<'_>> = (0..2)
+            .map(|at| (at, order[at]))
+            .map(|(at, track)| writer::Run {
+                track: track as u32 + 1,
+                base_dts: (part(track).start * if track == 0 { FRAME_TICKS } else { AUDIO_TICKS })
+                    as u64,
+                sizes: &sizes[at],
+                durations: &hints[at],
+                cts: &zeros[..sizes[at].len()],
+                sync: &syncs[at],
+            })
+            .collect();
+        writer::moof(&mut file, second as u32 + 1, &runs);
+        file.extend(data);
+    }
+    file
+}
+
+/// A fragmented movie with a text track, off, ends through `mp4mux` on a pool of few slots and
+/// through a holder of every buffer on the default one, as it does pushed.
+#[test]
+fn a_small_pool_feeds_a_consumer_of_a_fragmented_movie_with_text() {
+    let small = |slots: u32| Some((128 << 10, slots, u64::from(slots) << 17));
+    let seconds = Arc::new(fragmented_with_text(60, FPS, 300));
+    let longer = Arc::new(fragmented_with_text(60, 60, 300));
+    let wide = Arc::new(fragmented_with_text(24, FPS, 20_000));
+    let mut stalled = Vec::new();
+    for (what, file, shape, pool) in [
+        ("mp4mux on 1 slot", &seconds, Shape::Remux, small(1)),
+        ("mp4mux on 2 slots", &seconds, Shape::Remux, small(2)),
+        ("mkvmux on 1 slot", &seconds, Shape::RemuxMkv, small(1)),
+        ("mkvmux on 2 slots", &seconds, Shape::RemuxMkv, small(2)),
+        (
+            "mkvmux on 16 slots of 1 MiB, 20 KB pictures",
+            &wide,
+            Shape::RemuxMkv,
+            Some((64 << 10, 16, 1 << 20)),
+        ),
+        ("mkvmux on 4 slots", &seconds, Shape::RemuxMkv, small(4)),
+        ("mkvmux on the default, 60 pictures", &longer, Shape::RemuxMkv, None),
+        ("mp4mux on the default, 60 pictures", &longer, Shape::Remux, None),
+        ("a holder on the default, 60 pictures", &longer, Shape::Holding, None),
+    ] {
+        let pushed = play_on(file, (shape, false, None), pool).ended;
+        assert!(pushed, "{what} pushed");
+        if !play_on(file, (shape, true, None), pool).ended {
+            stalled.push(what);
+        }
+    }
+    assert!(stalled.is_empty(), "stalled where the source offers ranges, {stalled:#?}");
+}
+
+/// The consumer holds samples that are views of the demuxer's windows, each keeps a slot. A pushed
+/// run keeps those in the source's pool and ends.
+#[test]
+fn views_of_windows_held_by_the_consumer_do_not_dry_the_pool() {
+    let wide = Arc::new(fragmented_in_order(12, 50, 9_000, 100, [0, 1]));
+    let ahead = Arc::new(fragmented_in_order(12, 25, 3_000, 100, [1, 0]));
+    let mut stalled = Vec::new();
+    for (what, file, shape, slot, slots) in [
+        ("mkvmux on 32 slots of 16 KiB", &wide, Shape::RemuxMkv, 16 << 10, 32),
+        ("mkvmux on 8 slots of 64 KiB", &wide, Shape::RemuxMkv, 64 << 10, 8),
+        ("a holder on 3 slots of 64 KiB, audio first", &ahead, Shape::Holding, 64 << 10, 3),
+    ] {
+        let pool = Some((slot, slots, 32 << 20));
+        assert!(play_on(file, (shape, false, None), pool).ended, "{what} pushed");
+        if !play_on(file, (shape, true, None), pool).ended {
+            stalled.push(what);
+        }
+    }
+    assert!(stalled.is_empty(), "stalled where the source offers ranges, {stalled:#?}");
+}
+
+/// Pictures of more than a slot, on a pool whose bytes run out before its slots do.
+#[test]
+fn a_pool_grown_for_its_windows_still_looks_short_to_a_muxer() {
+    let film = Arc::new(fragmented_in_order(12, 25, 20_000, 300, [0, 1]));
+    let pool = Some((16 << 10, 4, 64 << 10));
+    assert!(play_on(&film, (Shape::Remux, false, None), pool).ended, "pushed");
+    assert!(play_on(&film, (Shape::Remux, true, None), pool).ended, "pulled");
+}
+
+/// The default pool has bytes enough for these pictures, the muxer writes the same file as beside
+/// one of eight times the bytes.
+#[test]
+fn a_muxer_beside_the_default_pool_writes_no_earlier_than_beside_a_wide_one() {
+    let film = Arc::new(fragmented_in_order(6, 25, 200_000, 300, [0, 1]));
+    for pulled in [false, true] {
+        let written = |pool| play_on(&film, (Shape::RemuxMkv, pulled, None), pool).written;
+        let same = written(None) == written(Some((128 << 10, 64, 64 << 20)));
+        assert!(same, "pulled {pulled}");
+    }
+}
+
+/// More than a quarter of the pool's bytes is free and the next picture does not fit it. The sound
+/// is stored first, so the muxer has its header.
+#[test]
+fn a_pool_with_no_bytes_for_the_next_picture_looks_short_to_a_muxer() {
+    let mut stalled = Vec::new();
+    for (picture, slots) in [(38_000, 7), (50_000, 10), (60_000, 11), (70_000, 14)] {
+        let film = Arc::new(fragmented_in_order(6, 25, picture, 300, [1, 0]));
+        let pool = Some((16 << 10, slots, u64::from(slots) << 14));
+        for (what, shape) in [("mp4mux", Shape::Remux), ("mkvmux", Shape::RemuxMkv)] {
+            for pulled in [false, true] {
+                if !play_on(&film, (shape, pulled, None), pool).ended {
+                    stalled.push((what, picture, slots, pulled));
+                }
+            }
+        }
+    }
+    assert!(stalled.is_empty(), "{stalled:#?}");
 }

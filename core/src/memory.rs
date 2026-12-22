@@ -1438,6 +1438,11 @@ impl Pool {
         self.take_class(class, size, budget).map_err(SizedError::Refused)
     }
 
+    /// Whether a class within the byte budget holds `n` bytes, else none is ever served.
+    pub fn serves_sized(&self, n: usize) -> bool {
+        self.sized_class(n).is_ok()
+    }
+
     fn sized_class(&self, n: usize) -> Result<(usize, usize), TooLarge> {
         let budget = self.inner.bytes_budget;
         let within = |&(_, size): &(usize, usize)| size as u64 <= budget;
@@ -1610,6 +1615,13 @@ impl Pool {
         self.inner.reclaim(&mut regions);
         let cap = if regions.retired { 0 } else { self.max_slots() as u64 };
         (regions.counts.buffers_out(), cap)
+    }
+
+    /// The bytes the sized buffers out take of the budget, and the budget.
+    fn sized_in_use(&self) -> (u64, u64) {
+        let mut regions = self.inner.lock();
+        self.inner.reclaim(&mut regions);
+        (regions.counts.bytes_out, self.inner.bytes_budget)
     }
 
     pub fn stats(&self) -> PoolStats {
@@ -1966,6 +1978,12 @@ impl Memory {
     pub fn pool_in_use(&self) -> Option<(u64, u64)> {
         let inner = self.region()?.pool.upgrade()?;
         Some(Pool { inner }.in_use())
+    }
+
+    /// As [`pool_in_use`](Self::pool_in_use), the bytes of the sized buffers out and the budget.
+    pub fn pool_bytes_in_use(&self) -> Option<(u64, u64)> {
+        let inner = self.region()?.pool.upgrade()?;
+        Some(Pool { inner }.sized_in_use())
     }
 
     /// Whether this is the one view of its slot, so writing to it copies nothing.
@@ -2685,6 +2703,10 @@ mod tests {
         assert_eq!(first.pool_in_use(), Some(pool.in_use()));
         let loose = exact(16).expect("an exact buffer");
         assert_eq!(loose.pool_in_use(), None, "a buffer of no pool");
+        assert_eq!(first.pool_bytes_in_use(), Some((0, 256)), "slots take none of the budget");
+        let sized = pool.try_acquire_sized(100).unwrap().expect("within the budget");
+        assert_eq!(first.pool_bytes_in_use(), Some((128, 256)), "a class of 128");
+        drop(sized);
         drop(pool);
         assert_eq!(first.pool_in_use(), None, "the pool is gone");
     }
@@ -2960,6 +2982,7 @@ mod tests {
         assert_eq!(refused, Err(ReserveError::TooLarge(TooLarge { n: 2 << 20, max: 1 << 20 })));
         let wide = Pool::with_config(PoolConfig { bytes: u64::MAX, ..PoolConfig::heap(64, 24) });
         assert!(matches!(wide.reserve_sized(SIZED_TOP + 1, 1), Err(ReserveError::TooLarge(_))));
+        assert!(wide.serves_sized(SIZED_TOP) && !wide.serves_sized(SIZED_TOP + 1));
         assert_eq!(
             pool.stats().slot_allocations + wide.stats().slot_allocations,
             0,

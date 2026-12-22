@@ -48,41 +48,69 @@ pub const fn short_free(cap: u64) -> u64 {
     if cap / 4 > 1 { cap / 4 } else { 1 }
 }
 
-/// Distinct pools a mux tells apart in one pass, a pool past them is not looked at.
-const POOLS_MAX: usize = MAX_TRACKS + 1;
+/// Distinct pools a mux tells apart in one pass, a track's upstream each, its own and a spill
+/// pool. A pool past them is not looked at.
+const POOLS_MAX: usize = MAX_TRACKS + 2;
 
-/// The pools a mux holds slots of this pass, how many of each and one buffer to read it by.
+/// What a mux holds of one pool, `memory` one of the buffers to read it by.
+#[derive(Clone, Copy)]
+struct HeldPool<'a> {
+    id: PoolId,
+    count: u64,
+    bytes: u64,
+    widest: u64,
+    memory: &'a Memory,
+}
+
+impl HeldPool<'_> {
+    /// Whether the pool has at most [`short_free`] slots free while the mux holds half of them or
+    /// more, or no bytes for one more buffer as wide as the widest while it holds a third of those.
+    fn short(&self) -> bool {
+        let slots = |(out, cap): (u64, u64)| {
+            self.count >= cap / 2 && cap.saturating_sub(out) <= short_free(cap)
+        };
+        // a size class is at most a quarter past the bytes asked for
+        let next = self.widest + self.widest / 4;
+        let sized = |(out, budget): (u64, u64)| {
+            self.bytes >= budget / 3 && budget.saturating_sub(out) < next
+        };
+        self.memory.pool_in_use().is_some_and(slots)
+            || self.memory.pool_bytes_in_use().is_some_and(sized)
+    }
+}
+
+/// The pools a mux holds buffers of this pass.
 #[derive(Default)]
 pub(crate) struct HeldPools<'a> {
-    pools: [Option<(PoolId, usize, &'a Memory)>; POOLS_MAX],
+    pools: [Option<HeldPool<'a>>; POOLS_MAX],
 }
 
 impl<'a> HeldPools<'a> {
-    /// Counts a held slot of the pool `memory` came from.
+    /// Counts a held buffer of the pool `memory` came from.
     pub(crate) fn add(&mut self, memory: &'a Memory) {
-        let Some(pool) = memory.pool_id() else { return };
+        let Some(id) = memory.pool_id() else { return };
+        let len = memory.len() as u64;
         for entry in &mut self.pools {
             match entry {
-                Some((id, held, _)) if *id == pool => *held += 1,
+                Some(pool) if pool.id == id => {
+                    (pool.count, pool.bytes) = (pool.count + 1, pool.bytes + len);
+                    pool.widest = pool.widest.max(len);
+                }
                 Some(_) => continue,
-                None => *entry = Some((pool, 1, memory)),
+                None => *entry = Some(HeldPool { id, count: 1, bytes: len, widest: len, memory }),
             }
             return;
         }
     }
 
-    /// Whether a held pool has at most [`short_free`] slots free while the mux holds half of it
-    /// or more, read live once per pool. What is held keeps its slots, and the element that
-    /// fills the pool may keep slots the mux never sees, so the mux lets go while some are still
-    /// free. Slots out elsewhere, a sink's writes or a tee's other branch, come back alone. At
-    /// the default 64 slots a pushed demuxer's second of AAC makes the pool short near 32 held,
-    /// where the 48 bound waited on, so that file is written earlier with the same frames.
+    /// Whether a held pool runs short, read live once per pool. What is held keeps its
+    /// slots, and the element that fills the pool may keep slots the mux never sees, so the mux
+    /// lets go while some are still free. Slots out elsewhere, a sink's writes or a tee's other
+    /// branch, come back alone. At the default 64 slots a pushed demuxer's second of AAC makes the
+    /// pool short near 32 held, where the 48 bound waited on, so that file is written earlier with
+    /// the same frames.
     pub(crate) fn short(&self) -> bool {
-        self.pools.iter().flatten().any(|(_, held, memory)| {
-            memory.pool_in_use().is_some_and(|(out, cap)| {
-                *held as u64 >= cap / 2 && cap.saturating_sub(out) <= short_free(cap)
-            })
-        })
+        self.pools.iter().flatten().any(HeldPool::short)
     }
 }
 

@@ -15,6 +15,7 @@ const ALLOCATOR_API_FLAG: &str = "-Z crate-attr=feature(allocator_api)";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Suite {
     All,
+    Core,
     Bits,
     Ebml,
     Boxes,
@@ -25,6 +26,7 @@ impl Suite {
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "all" => Some(Self::All),
+            "core" => Some(Self::Core),
             "bits" => Some(Self::Bits),
             "ebml" => Some(Self::Ebml),
             "boxes" => Some(Self::Boxes),
@@ -38,6 +40,8 @@ struct Target {
     label: &'static str,
     args: &'static [&'static str],
 }
+
+const CORE_TARGET: Target = Target { label: "core", args: &["kani", "-p", "profluens-core"] };
 
 const BITS_TARGET: Target =
     Target { label: "bits", args: &["kani", "-p", "profluens-codec-parsers"] };
@@ -84,7 +88,8 @@ pub fn run(root: &Path, suite: Suite) -> Result<(), Error> {
     let rustflags = rustflags_with_allocator_api(std::env::var("RUSTFLAGS").ok().as_deref());
 
     let targets: &[&Target] = match suite {
-        Suite::All => &[&BITS_TARGET, &EBML_TARGET, &BOXES_TARGET, &BITSTREAM_TARGET],
+        Suite::All => &[&CORE_TARGET, &BITS_TARGET, &EBML_TARGET, &BOXES_TARGET, &BITSTREAM_TARGET],
+        Suite::Core => &[&CORE_TARGET],
         Suite::Bits => &[&BITS_TARGET],
         Suite::Ebml => &[&EBML_TARGET],
         Suite::Boxes => &[&BOXES_TARGET],
@@ -177,6 +182,7 @@ mod tests {
     #[test]
     fn suite_names_parse_cleanly() {
         assert_eq!(Suite::parse("all"), Some(Suite::All));
+        assert_eq!(Suite::parse("core"), Some(Suite::Core));
         assert_eq!(Suite::parse("bits"), Some(Suite::Bits));
         assert_eq!(Suite::parse("ebml"), Some(Suite::Ebml));
         assert_eq!(Suite::parse("boxes"), Some(Suite::Boxes));

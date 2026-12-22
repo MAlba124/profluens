@@ -13,15 +13,19 @@ impl Timestamp {
     }
 
     pub const fn from_micros(us: u64) -> Self {
-        Self(us.saturating_mul(1_000))
+        Self::from_scaled(us, 1_000)
     }
 
     pub const fn from_millis(ms: u64) -> Self {
-        Self(ms.saturating_mul(1_000_000))
+        Self::from_scaled(ms, 1_000_000)
     }
 
     pub const fn from_secs(s: u64) -> Self {
-        Self(s.saturating_mul(1_000_000_000))
+        Self::from_scaled(s, 1_000_000_000)
+    }
+
+    const fn from_scaled(value: u64, scale: u64) -> Self {
+        if value > Self::MAX.0 / scale { Self::MAX } else { Self(value * scale) }
     }
 
     pub const fn is_none(self) -> bool {
@@ -130,7 +134,10 @@ impl Rate {
         let (n, d) = (num.unsigned_abs(), den.unsigned_abs());
         let (mut a, mut b) = (n, d);
         for _ in 0..96 {
-            (a, b) = if b == 0 { (a, b) } else { (b, a % b) };
+            if b == 0 {
+                break;
+            }
+            (a, b) = (b, a % b);
         }
         let (n, d) = (n / a.max(1), d / a.max(1));
         match (u16::try_from(n), u16::try_from(d)) {
@@ -162,6 +169,9 @@ impl Rate {
         Rate { num: if num == 0 { 1 } else { num }, den: if den == 0 { 1 } else { den } }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests {
@@ -199,6 +209,12 @@ mod tests {
         assert_eq!(Timestamp::from_micros(1).0, 1_000);
         assert_eq!(Timestamp::from_millis(1).0, 1_000_000);
         assert_eq!(Timestamp::from_secs(1).0, 1_000_000_000);
+        assert_eq!(Timestamp::from_micros(u64::MAX), Timestamp::MAX);
+        assert_eq!(Timestamp::from_millis(u64::MAX), Timestamp::MAX);
+        assert_eq!(Timestamp::from_secs(u64::MAX), Timestamp::MAX);
+        assert!(Timestamp::from_micros(u64::MAX / 1_000 + 1).is_some());
+        assert!(Timestamp::from_millis(u64::MAX / 1_000_000 + 1).is_some());
+        assert!(Timestamp::from_secs(u64::MAX / 1_000_000_000 + 1).is_some());
     }
 
     #[test]

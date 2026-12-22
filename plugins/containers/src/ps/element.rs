@@ -1019,7 +1019,8 @@ impl PsDemux {
         self.feed.restart(from.to_byte);
         self.demux.set_position(from.to_byte);
         (self.bisect, self.probe) = (None, None);
-        // The first pairing reads from the start, any later one is a seek or a restart.
+        // The first pairing reads from the start, one behind a seek or later is a seek or a
+        // restart.
         let rejoined = std::mem::take(&mut self.rejoined);
         if std::mem::replace(&mut self.paired, true) && !rejoined {
             self.bisect = self.bisector(ctx, from).map(|b| (b, from));
@@ -1285,6 +1286,7 @@ impl Element for PsDemux {
                 self.grown.placed = if target.is_some() { Placed::File } else { Placed::Lost };
                 self.grown.unread.jump(target.map(|t| t.to_byte));
                 if let Some(target) = target {
+                    self.paired = true;
                     self.demux.set_position(target.to_byte);
                 }
             }

@@ -202,11 +202,11 @@ impl Element for RecSink {
 /// A row standing for the flush, no flag a buffer carries.
 const FLUSHED: u32 = 1 << 31;
 
-/// The video units before and after a seek to `to` once 20 are out.
+/// The video units before and after a seek to `to` once `out` are out.
 fn seek(
     film: &Film,
     demux: PsDemux,
-    pull: bool,
+    (pull, out): (bool, usize),
     to: u64,
     mode: SeekMode,
 ) -> (usize, Units, Arc<Index>) {
@@ -228,7 +228,7 @@ fn seek(
     let mut run = p.step(Arc::clone(&shared)).expect("step");
     let mut at = None;
     for _ in 0..2_000_000 {
-        if at.is_none() && seen.lock().expect("seen").len() >= 20 {
+        if at.is_none() && seen.lock().expect("seen").len() >= out {
             at = Some(seen.lock().expect("seen").len());
             control.seek(Timestamp(to), mode).expect("seekable");
         }
@@ -265,7 +265,7 @@ fn a_pulled_seek_bisects_to_the_keyframe_before_the_target() {
         let (at, seen, index) = seek(
             f,
             PsDemux::new(f.bytes[..256 << 10].to_vec()).with_len(Some(len)),
-            true,
+            (true, 20),
             to,
             SeekMode::Keyframe,
         );
@@ -287,7 +287,7 @@ fn a_pushed_seek_starts_at_a_keyframe_near_the_estimate() {
     let len = f.bytes.len() as u64;
     let tail = f.bytes[f.bytes.len() - TAIL_LEN..].to_vec();
     let demux = PsDemux::new(f.bytes[..256 << 10].to_vec()).with_extent(len, tail);
-    let (at, seen, index) = seek(f, demux, false, 10_000_000_000, SeekMode::Keyframe);
+    let (at, seen, index) = seek(f, demux, (false, 20), 10_000_000_000, SeekMode::Keyframe);
     let lead = *seen.get(at).expect("units after the seek");
     assert!(key(&lead), "the first unit is a key");
     let ns = lead.0.expect("stamped");
@@ -296,6 +296,22 @@ fn a_pushed_seek_starts_at_a_keyframe_near_the_estimate() {
     assert!(f.end > 19_000_000_000);
     assert_eq!(index.unread, unread_before(&index, ns));
     assert_eq!(index.keyframe(Timestamp(ns - 1_000_000_000)), None, "in the stretch skipped");
+}
+
+/// A run made again for a seek reads nothing ahead of it.
+#[test]
+fn a_pulled_seek_ahead_of_the_first_read_bisects_too() {
+    let Some(f) = film() else { return };
+    let len = f.bytes.len() as u64;
+    let land = |out: usize| {
+        let tail = f.bytes[f.bytes.len() - TAIL_LEN..].to_vec();
+        let demux = PsDemux::new(f.bytes[..256 << 10].to_vec()).with_extent(len, tail);
+        let (at, seen, _) = seek(f, demux, (true, out), 12_000_000_000, SeekMode::Accurate);
+        seen[at..].to_vec()
+    };
+    let lead = land(0)[0];
+    assert!(key(&lead) && lead.0.is_some_and(|ns| ns <= 12_000_000_000), "{lead:?}");
+    assert_eq!(land(0), land(20));
 }
 
 /// The keyframe at `ns` a seek landed on, where the stretch before it was not read.

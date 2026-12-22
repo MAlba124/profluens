@@ -3261,6 +3261,17 @@ impl MkvDemux {
         }
     }
 
+    /// Where a seek planned on `from` starts, the last keyframe read before its target. The one it
+    /// names is the last published, which may lie minutes before. A restart for a track that
+    /// joins starts where it was planned, it may go back for more than a keyframe.
+    fn last_read(&self, from: SeekTarget) -> SeekTarget {
+        let seeks = self.seek.cues.is_empty() && self.video_from.map(Timestamp) == Some(from.at);
+        match self.seek.grown.before(self.cued_from).filter(|key| seeks && key.0 > from.to_byte) {
+            Some((to_byte, time)) => SeekTarget { to_byte, at: Timestamp(time) },
+            None => from,
+        }
+    }
+
     /// A restart for a track that joined may name a place past what the video that plays on has
     /// read, behind a seek that reads up to its target. The walk then starts at the last picture
     /// put out, past it the video went on behind a hole.
@@ -3316,6 +3327,7 @@ impl MkvDemux {
         if let Some(c) = self.cued.as_mut() {
             c.restart(self.cued_from);
         }
+        let from = self.last_read(from);
         let (aimed, aim) = self.aimed(from);
         let kept = self.not_past_the_video(aimed);
         let uncued = self.seek.cues.is_empty() && self.seek.read == CuesRead::Done;

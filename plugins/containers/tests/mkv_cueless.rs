@@ -580,15 +580,15 @@ fn a_seek_back_in_a_film_of_unknown_length_starts_at_the_key_read_before_it() {
 }
 
 #[test]
-fn a_seek_ahead_in_a_film_of_unknown_length_reads_on_from_the_last_key_known() {
+fn a_seek_ahead_in_a_film_of_unknown_length_starts_at_the_last_key_before_its_target() {
     let film = Film { lasts: false, secs: 60, key: &|s| s % 10 == 0, ..FILM };
-    for to_ms in [47_300, 90_000] {
+    for (to_ms, key_ms) in [(47_300, 40_000), (90_000, 50_000)] {
         let mut play = Play::of(&film.build(), &[VIDEO, SOUND]);
         play.until(|play| play.came(VIDEO, 12 * 25));
         play.seek(to_ms);
         play.until(|_| false);
         let video = play.taken(VIDEO);
-        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((10_000, true), None));
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((key_ms, true), None));
         assert_eq!(video.last(), Some(&(59_960, false)));
     }
 }
@@ -1013,21 +1013,6 @@ fn a_sound_joined_beside_captions_leaves_no_hole_in_pictures_read_from_far_befor
     assert_eq!((video[0], hole(&video, PICTURE_MS)), ((30_000, true), None));
 }
 
-#[test]
-fn a_seek_before_the_first_key_of_a_film_of_unknown_length_is_read_is_taken_from_it() {
-    let file = Film { key: &|s| s % 10 == 0, ..RECORDED }.build();
-    for held in [false, true] {
-        let set = |demux: MkvDemux| if held { demux.with_held_start() } else { demux };
-        let mut play = Play::with(Serving::Ranges, None, &file, &[VIDEO, SOUND], set);
-        play.seek(17_300);
-        play.until(|_| false);
-        let video = play.taken(VIDEO);
-        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((0, true), None), "held {held}");
-        assert_eq!(video.last(), Some(&(29_960, false)));
-        sounds_from(&play.taken(SOUND), 17_300);
-    }
-}
-
 /// Its head says no duration, so no seek is planned before a keyframe is read.
 const RECORDED: Film = Film { lasts: false, secs: 30, ..FILM };
 
@@ -1039,6 +1024,21 @@ fn answered(play: &mut Play) -> SeekPlan {
             return plan.unwrap();
         }
         assert!(play.pass(), "never ready");
+    }
+}
+
+#[test]
+fn a_seek_before_the_first_key_of_a_film_of_unknown_length_is_read_waits_for_it() {
+    let file = Film { key: &|s| s % 10 == 0, ..RECORDED }.build();
+    for held in [false, true] {
+        let set = |demux: MkvDemux| if held { demux.with_held_start() } else { demux };
+        let mut play = Play::with(Serving::Ranges, None, &file, &[VIDEO, SOUND], set);
+        play.seek(17_300);
+        play.until(|_| false);
+        let video = play.taken(VIDEO);
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((10_000, true), None), "held {held}");
+        assert_eq!(video.last(), Some(&(29_960, false)));
+        sounds_from(&play.taken(SOUND), 17_300);
     }
 }
 
@@ -1130,6 +1130,244 @@ fn a_held_start_with_cues_in_a_film_of_unknown_length_reads_nothing_but_them() {
     play.until(|_| false);
     let asked = play.asked.lock().unwrap().clone();
     assert!(!asked.is_empty() && asked.iter().all(|ask| ask.0 >= cues), "{asked:?}");
+}
+
+/// 400 s with a keyframe each 10 s, of small pictures.
+const LONG: Film =
+    Film { lasts: false, secs: 400, key: &|s| s % 10 == 0, picture: &|_| 100, ..FILM };
+
+/// `play` sought to `to_ms` runs to its end and puts out nothing ahead of the keyframe at `key_ms`.
+fn starts_at(play: &mut Play, to_ms: u64, key_ms: u64, what: &str) {
+    play.until(|_| false);
+    let (video, sound) = (play.taken(VIDEO), play.taken(SOUND));
+    assert_eq!(video[0], (key_ms, true), "{what}, {to_ms}");
+    assert_eq!((hole(&video, PICTURE_MS), video.last()), (None, Some(&(399_960, false))));
+    sounds_from(&sound, to_ms);
+}
+
+#[test]
+fn a_seek_past_the_keys_known_sends_nothing_ahead_of_the_last_key_before_its_target() {
+    for (what, film) in [("sized", LONG), ("open", Film { open: true, ..LONG })] {
+        let file = film.build();
+        for (to_ms, key_ms) in [(397_000, 390_000), (390_016, 390_000), (389_990, 380_000)] {
+            for played in [0, 60 * 25] {
+                let mut play = Play::of(&file, &[VIDEO, SOUND]);
+                play.until(|play| play.came(VIDEO, played));
+                play.seek(to_ms);
+                starts_at(&mut play, to_ms, key_ms, what);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_seek_past_the_keys_known_reads_the_film_once_and_its_last_group_again() {
+    let file = Film { picture: &|_| 2 << 10, ..LONG }.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    play.seek(397_000);
+    play.until(|play| play.came(VIDEO, 1));
+    let read: u64 = play.asked.lock().unwrap().iter().map(|ask| u64::from(ask.1)).sum();
+    let group = file.len() as u64 - clusters(&file)[390];
+    assert!(read < file.len() as u64 + group + 4 * POOL_BYTES, "{read} of {}", file.len());
+}
+
+#[test]
+fn a_keyframe_seek_past_the_keys_known_starts_at_the_last_and_a_still_shows_the_next() {
+    let file = LONG.build();
+    for (mode, to_ms, first) in [
+        (SeekMode::Keyframe, 377_000, 370_000),
+        (SeekMode::Preview, 377_000, 370_000),
+        (SeekMode::Key, 377_000, 380_000),
+        (SeekMode::Key, 397_000, 390_000),
+    ] {
+        let mut play = Play::of(&file, &[VIDEO, SOUND]);
+        let control = play.pipeline.control();
+        assert_eq!(control.seek(Timestamp(to_ms * MS), mode), Ok(SeekPlan::Deferred));
+        play.until(|_| false);
+        let video = play.taken(VIDEO);
+        assert_eq!(video[0], (first, true), "{mode:?}");
+        assert_eq!(video.len() == 1, mode == SeekMode::Key, "{mode:?}");
+        if first == 380_000 {
+            let asked = play.asked.lock().unwrap();
+            let back = asked.windows(2).filter(|pair| pair[1].0 < pair[0].0).count();
+            assert_eq!(back, 1, "a still reads on behind the flush to its keyframe");
+        }
+    }
+}
+
+#[test]
+fn a_seek_past_the_end_of_a_film_of_unknown_length_starts_at_its_last_key() {
+    let file = LONG.build();
+    let cut = file[..clusters(&file)[355] as usize + 1_000].to_vec();
+    for (file, key_ms) in [(file, 390_000), (cut, 350_000)] {
+        let mut play = Play::of(&file, &[VIDEO, SOUND]);
+        play.seek(500_000);
+        play.until(|_| false);
+        let video = play.taken(VIDEO);
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((key_ms, true), None));
+        assert!(play.seen.iter().take(2).all(|seen| seen.lock().unwrap().ended));
+    }
+}
+
+#[test]
+fn a_seek_past_the_only_key_starts_at_it() {
+    let mut play = Play::of(&Film { key: &|s| s == 0, ..LONG }.build(), &[VIDEO, SOUND]);
+    play.seek(397_000);
+    starts_at(&mut play, 397_000, 0, "one key");
+}
+
+#[test]
+fn a_seek_past_the_keys_known_goes_back_for_the_caption_up_at_its_target() {
+    let captions = [(100_000, 1_000), (385_000, 14_000)];
+    let file = Film { captions: &captions, ..LONG }.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND, TEXT]);
+    play.seek(397_000);
+    starts_at(&mut play, 397_000, 390_000, "captions");
+    assert_eq!(play.taken(TEXT).iter().map(|caption| caption.0).collect::<Vec<_>>(), [385_000]);
+    let asked = play.asked.lock().unwrap();
+    let back = asked.windows(2).rfind(|pair| pair[1].0 < pair[0].0).unwrap()[1].0;
+    assert!(back >= clusters(&file)[330], "{back}, further back than a caption is looked for");
+}
+
+#[test]
+fn a_seek_past_the_keys_known_and_a_damaged_stretch_starts_at_the_last_key_before_its_target() {
+    let mut file = LONG.build();
+    let at = clusters(&file);
+    file[at[200] as usize..at[212] as usize].fill(0x55);
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    play.seek(397_000);
+    starts_at(&mut play, 397_000, 390_000, "damaged");
+}
+
+/// Runs a seek to 397 s until its walk has read up to `byte`, with nothing put out.
+fn walking(play: &mut Play, byte: u64) {
+    play.seek(397_000);
+    let counted = |play: &Play| play.pipeline.tap_handle().snapshot(play.demux).unwrap();
+    let before = counted(play);
+    play.until(|play| play.asked.lock().unwrap().iter().any(|ask| ask.0 > byte));
+    let read = counted(play).buffers_in - before.buffers_in;
+    assert!(read > 20, "{read} reads counted, the only sign of a walk that goes on");
+    let out = [VIDEO, SOUND].map(|stream| play.came(stream, 1));
+    assert_eq!(out, [false, false], "put out during the walk");
+}
+
+#[test]
+fn a_newer_seek_ends_the_walk_of_the_last() {
+    let file = LONG.build();
+    for (to_ms, key_ms) in [(5_000, 0), (123_000, 120_000), (395_000, 390_000)] {
+        let mut play = Play::of(&file, &[VIDEO, SOUND]);
+        walking(&mut play, clusters(&file)[200]);
+        play.seek(to_ms);
+        starts_at(&mut play, to_ms, key_ms, "newer");
+    }
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    let within = clusters(&file)[50];
+    play.seek(123_000);
+    play.until(|play| play.asked.lock().unwrap().iter().any(|ask| ask.0 > within));
+    play.seek(397_000);
+    starts_at(&mut play, 397_000, 390_000, "further on");
+}
+
+#[test]
+fn a_stop_ends_the_walk_of_a_seek() {
+    let file = LONG.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    walking(&mut play, clusters(&file)[200]);
+    play.pipeline.control().stop();
+    play.until(|_| false);
+    assert!(!play.came(VIDEO, 1));
+}
+
+#[test]
+fn a_track_that_joins_during_the_walk_of_a_seek_starts_with_the_others() {
+    let file = LONG.build();
+    for walked in [true, false] {
+        let mut play = Play::of(&file, &[VIDEO]);
+        if walked {
+            walking(&mut play, clusters(&file)[200]);
+        } else {
+            play.seek(397_000);
+        }
+        play.join(SOUND, 397_000, (clusters(&file)[0], 0));
+        play.until(|_| false);
+        let (video, sound) = (play.taken(VIDEO), play.taken(SOUND));
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((390_000, true), None), "{walked}");
+        assert!((389_900..=397_000).contains(&sound[0].0), "{:?}, {walked}", sound[0]);
+        assert_eq!(hole(&sound, SOUND_MS), None);
+    }
+}
+
+#[test]
+fn the_video_leaving_during_the_walk_of_a_seek_leaves_the_sound_at_its_target() {
+    let file = LONG.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    walking(&mut play, clusters(&file)[200]);
+    play.pipeline.remove(play.sinks[0], Leave::Cut).unwrap();
+    play.until(|_| false);
+    sounds_from(&play.taken(SOUND), 397_000);
+}
+
+#[test]
+fn a_seek_past_the_keys_known_of_a_film_with_a_duration_or_no_video_reads_no_more_than_before() {
+    let file = LONG.build();
+    let mut play = Play::of(&file, &[SOUND]);
+    play.seek(397_000);
+    play.until(|_| false);
+    sounds_from(&play.taken(SOUND), 397_000);
+    assert_eq!(play.restarts(), 0, "sound alone");
+    let file = Film { lasts: true, ..LONG }.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    play.seek(397_000);
+    play.until(|play| play.came(VIDEO, 1));
+    let read: u64 = play.asked.lock().unwrap().iter().map(|ask| u64::from(ask.1)).sum();
+    assert!(read < file.len() as u64 / 4, "{read} of {}", file.len());
+}
+
+#[test]
+fn a_track_joined_past_the_target_of_a_seek_leaves_its_pictures_whole() {
+    let file = LONG.build();
+    let at = clusters(&file);
+    let mut play = Play::of(&file, &[VIDEO]);
+    play.seek(383_000);
+    play.until(|play| play.asked.lock().unwrap().iter().any(|ask| ask.0 > at[200]));
+    play.join(SOUND, 397_000, (at[0], 0));
+    play.until(|_| false);
+    assert_eq!(play.taken(VIDEO)[0], (380_000, true));
+}
+
+#[test]
+fn the_walk_of_a_seek_ends_by_the_pictures_not_by_sound_ahead_or_a_block_without_a_stamp() {
+    for (what, film) in
+        [("ahead", Film { ahead: 15, ..LONG }), ("laced", Film { laced: true, ..LONG })]
+    {
+        let mut play = Play::of(&film.build(), &[VIDEO, SOUND]);
+        play.seek(397_000);
+        play.until(|_| false);
+        assert_eq!(play.taken(VIDEO)[0], (390_000, true), "{what}");
+    }
+}
+
+#[test]
+fn the_walk_of_a_seek_through_large_pictures_ends_at_its_target() {
+    let file = Film { secs: 40, picture: &|_| 40 << 10, ..LONG }.build();
+    let mut play = Play::of(&file, &[VIDEO, SOUND]);
+    play.seek(17_300);
+    play.until(|play| play.came(VIDEO, 1));
+    assert_eq!(play.taken(VIDEO)[0], (10_000, true));
+    let last = play.asked.lock().unwrap().iter().map(|ask| ask.0).max().unwrap();
+    assert!(last < clusters(&file)[20], "{last} read");
+}
+
+#[test]
+fn a_seek_by_bytes_while_the_cues_are_read_puts_out_what_it_reads() {
+    let (file, cues) = cued_that(false);
+    let mut play = Play::withholding(Some(cues), &file, &[VIDEO]);
+    play.until(|play| play.came(VIDEO, 25));
+    let (byte, at) = (clusters(&file)[0], Timestamp(45 * S));
+    play.pipeline.control().seek_bytes(at, &[(ALL, byte, at)]).unwrap();
+    play.seeks += 1;
+    play.until(|_| false);
+    assert_eq!(play.taken(VIDEO)[0], (0, true));
 }
 
 /// A film with a Duration and no Cues, a Cluster of `span` s that each keyframe heads.
@@ -1313,6 +1551,25 @@ fn a_sound_switched_right_behind_a_seek_leaves_the_caption_up_at_its_target() {
     assert_eq!(play.taken(TEXT), [(27_900, true)]);
 }
 
+/// The keys known end at 40 s, the still at 120 s was not found yet.
+#[test]
+fn a_sound_joined_during_a_still_seek_past_the_keys_known_starts_the_video_near_its_target() {
+    let film = Film { lasts: false, secs: 130, ..FILM };
+    let file = film.build();
+    let mut play = Play::of(&file, &[VIDEO, TEXT]);
+    play.until(|play| play.came(VIDEO, 40 * 25));
+    play.pipeline.control().seek(Timestamp(119_900 * MS), SeekMode::Key).unwrap();
+    play.seeks += 1;
+    play.asked.lock().unwrap().clear();
+    let within = clusters(&file)[80];
+    play.until(|play| play.asked.lock().unwrap().iter().any(|ask| ask.0 > within));
+    assert!(!play.came(VIDEO, 1));
+    play.join_told(SOUND, 120_300);
+    play.until(|_| false);
+    let video = play.taken(VIDEO);
+    assert!((110_000..=120_300).contains(&video[0].0), "{:?}, {} pictures", video[0], video.len());
+}
+
 /// The head says a second in a hundred more than there is.
 #[test]
 fn a_seek_just_past_the_end_of_a_film_with_a_heavy_last_cluster_shows_its_last_key() {
@@ -1330,4 +1587,28 @@ fn a_seek_just_past_the_end_of_a_film_with_a_heavy_last_cluster_shows_its_last_k
         );
     }
     assert_eq!(wrong, []);
+}
+
+/// The caption track sends the walk back of the last key known, which holds the video to it.
+#[test]
+fn a_seek_past_the_keys_known_beside_captions_walks_to_its_target_once() {
+    let film = Film { lasts: false, secs: 60, key: &|s| s % 10 == 0, ..FILM };
+    let file = film.build();
+    for streams in [&[VIDEO][..], &[VIDEO, TEXT]] {
+        let mut play = Play::of(&file, streams);
+        play.until(|play| play.came(VIDEO, 45 * 25));
+        play.seek(47_500);
+        for _ in 0..20_000 {
+            if play.came(VIDEO, 1) || !play.pass() {
+                break;
+            }
+        }
+        let read: u64 = play.asked.lock().unwrap().iter().map(|ask| u64::from(ask.1)).sum();
+        let times = read / file.len() as u64;
+        assert_eq!(
+            play.taken(VIDEO).first(),
+            Some(&(40_000, true)),
+            "{streams:?}, the film read {times} times"
+        );
+    }
 }

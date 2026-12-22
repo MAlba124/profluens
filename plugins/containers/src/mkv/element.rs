@@ -1258,6 +1258,9 @@ pub struct MkvDemux {
     /// False-key timestamps seen during a still seek, marked once a fallback RAP emits.
     held_false_keys: [Option<u64>; 8],
     sought: Option<Sought>,
+    /// The target of a seek past the keyframes known. The walk puts nothing out until it is past
+    /// it, then starts over at the last keyframe before it.
+    reach: Option<u64>,
 }
 
 /// A pulled start that a seek follows reads nothing until that seek but the Cues it was not given,
@@ -1495,6 +1498,7 @@ impl MkvDemux {
             still_done: false,
             held_false_keys: [None; 8],
             sought: None,
+            reach: None,
         }
     }
 
@@ -3275,6 +3279,35 @@ impl MkvDemux {
         }
     }
 
+    /// How far a walk behind a flush reads before anything goes out. Without a Duration a target
+    /// past the keyframes known is placed by the last of them, which may lie an hour before. A
+    /// track that joins meanwhile leaves the walk as it is.
+    fn reaches(&self, ctx: &Ctx) -> Option<u64> {
+        let (seek, target) = (&self.seek, self.cued_from);
+        let placed = seek.duration.is_some() || !seek.cues.is_empty();
+        // a still a track joined ahead of leaves its video waiting too
+        let mut linked = self.pad_tracks.iter().filter(|pt| pt.linked);
+        let waits = linked.clone().any(|pt| matches!(pt.gate, Gate::Keyframe { from: 1.. }))
+            && linked.all(|pt| pt.last.is_none());
+        let flushed = self.video_from.is_some() || self.reach.is_some() || waits;
+        let walks = flushed && !placed && seek.read == CuesRead::Done && !ctx.still();
+        let past = seek.grown.entries.last().is_some_and(|last| last.time_ns <= target);
+        let shown = |pt: &PadTrack| {
+            pt.linked && pt.kind == Kind::Video && seek.grown.key == Some(pt.track_number)
+        };
+        (walks && past && self.pad_tracks.iter().any(shown)).then_some(target)
+    }
+
+    /// The walk is past the target or at the end, the run starts at the last keyframe before it.
+    fn reached(&mut self, ctx: &Ctx) {
+        let key = self.reach.take().and_then(|target| self.seek.grown.before(target));
+        self.publish(ctx);
+        if let Some((to_byte, time)) = key {
+            log!(ctx, Level::Debug, "reached", at = to_byte, pts = time, target = self.cued_from);
+            self.restart_pull(ctx, SeekTarget { to_byte, at: Timestamp(time) });
+        }
+    }
+
     /// A restart for a track that joined may name a place past what the video that plays on has
     /// read, behind a seek that reads up to its target. The walk then starts at the last picture
     /// put out, past it the video went on behind a hole.
@@ -3721,7 +3754,11 @@ impl MkvDemux {
             if matches!(step, Step::Block { .. } | Step::Frame { .. }) && self.landed(ctx) {
                 continue;
             }
-            let (pull, seek) = (&mut self.pull, &mut self.seek);
+            let (pull, seek, reach) = (&mut self.pull, &mut self.seek, self.reach);
+            let key = seek.grown.key;
+            let past = |track: u64, pts: u64| {
+                key == Some(track) && pts != PTS_NONE && reach.is_some_and(|reach| pts > reach)
+            };
             match step {
                 Step::Skip { to } => pull.walk.pos = to,
                 Step::Block { from, to, next, keyframe, duration_ns, additions, discard_ns } => {
@@ -3731,12 +3768,15 @@ impl MkvDemux {
                     let items = &mut pull.plan.items;
                     let (pads, tracks) = (&self.pad_tracks, &seek.parsed.tracks);
                     let (grown, due) = (&mut seek.grown, &mut seek.due);
+                    let mut passed = false;
                     let mut put = |mut p: Planned| {
                         let stamped = p.pts_ns != PTS_NONE;
                         let grows = grow && stamped && grown.key == Some(p.track);
                         *due |=
                             grows && grown.block(p.track, p.pts_ns, walked_key(pads, tracks, &p));
-                        if still.is_some() && !want_frame(pads, p.track, p.keyframe, still) {
+                        passed |= past(p.track, p.pts_ns);
+                        let still_wants = || want_frame(pads, p.track, p.keyframe, still);
+                        if reach.is_some() || still.is_some() && !still_wants() {
                             return;
                         }
                         p.tag = tag;
@@ -3756,10 +3796,15 @@ impl MkvDemux {
                         (pull.walk.damage, pull.walk.damage_at) = (Some(cause), pull.walk.pos);
                     }
                     pull.walk.pos = next;
+                    if passed {
+                        self.reached(ctx);
+                        continue;
+                    }
                     if still.is_some() && !pull.plan.items.is_empty() {
                         return Ok(true);
                     }
                 }
+                Step::End if reach.is_some() => self.reached(ctx),
                 // the frames read may still find the keyframe sought, the end finds none
                 Step::End if self.sought.is_some() => {
                     if !pull.plan.items.is_empty() {
@@ -3789,7 +3834,7 @@ impl MkvDemux {
                     if !pull.plan.items.is_empty() {
                         return Ok(true);
                     }
-                    let known = seek.grown.before(self.restart_ns);
+                    let known = seek.grown.before(self.cued_from);
                     self.step_back(known.map_or(self.walk_from, |key| key.0), 0);
                 }
                 // the chain past the end holds nothing, a block of the captions up may still
@@ -3826,13 +3871,16 @@ impl MkvDemux {
                     return Ok(false);
                 }
                 Step::Frame { track, pts_ns, keyframe, to, .. }
-                    if !want_frame(&self.pad_tracks, track, keyframe, still) =>
+                    if reach.is_some() || !want_frame(&self.pad_tracks, track, keyframe, still) =>
                 {
                     // a frame no pad takes is walked past unread, its stamp still grows the index
                     pull.win = None;
                     pull.plan.leave_window();
                     seek.due |= grow && seek.grown.block(track, pts_ns, keyframe);
                     pull.walk.pos = to;
+                    if past(track, pts_ns) {
+                        self.reached(ctx);
+                    }
                 }
                 Step::Frame { offset, len, track, pts_ns, keyframe, to } => {
                     let span = match pull.win.as_ref() {
@@ -4337,7 +4385,7 @@ impl Element for MkvDemux {
         self.pull.walk.set_cap((stats.bytes_budget / 4).clamp(256, u32::MAX as u64) as u32);
         (self.cued, self.cued_off, self.cued_from, self.walk_from) = (None, false, 0, 0);
         self.up = None;
-        (self.read_to, self.restart_ns, self.false_key) = (0, 0, None);
+        (self.read_to, self.restart_ns, self.false_key, self.reach) = (0, 0, None, None);
         (self.rap_read, self.key_backs) = (None, 0);
         self.lost = 0;
         self.still_done = false;
@@ -4388,6 +4436,8 @@ impl MkvDemux {
                 scan = scan,
                 held = self.hold == Hold::Holding
             );
+            // once a restart, the walk that starts at the key it found reaches for none
+            self.reach = self.reaches(ctx);
             self.restart_pull(ctx, from);
         }
         if ctx.pulls(Self::IN) {

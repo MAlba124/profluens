@@ -273,6 +273,8 @@ struct Lane {
     lpcm: Option<Lpcm>,
     /// Last decode time in ticks, and the stretch it was read in.
     last_dts: (u32, i64),
+    /// The clock when its last unit was handed out, where the next picture begins.
+    began: Option<Mark>,
     /// The last unit taken in, and behind a restart for another track the one units read again
     /// are dropped up to.
     read: Option<Taken>,
@@ -333,7 +335,7 @@ impl Track {
     fn restart(&mut self) {
         let lane = &mut self.lane;
         (lane.started, lane.need_key, lane.broke) = (false, lane.kind == StreamKind::Video, false);
-        (lane.read, lane.resume) = (None, None);
+        (lane.read, lane.resume, lane.began) = (None, None, None);
         if let Some(f) = &mut self.framer {
             f.reset();
         }
@@ -380,8 +382,10 @@ struct Clock {
     last_ns: u64,
     stretch: u32,
     broke: bool,
-    /// The last unit placed at a file byte.
+    /// The last unit placed at a file byte, those handed out late aside, and the first of its
+    /// line.
     placed: Option<Mark>,
+    first: Option<Mark>,
     /// The furthest one ahead of a restart, up to there the time bases are the ones noted.
     passed: Option<Mark>,
     /// The units read again since.
@@ -401,6 +405,33 @@ impl Clock {
         let dts = stamp.dts.unwrap_or(stamp.pts);
         let span = self.spans.line(byte, dts)?;
         Some((span.time(dts), span.time(stamp.pts)))
+    }
+
+    /// Where a unit begins that comes next, unknown until the first behind a break is placed.
+    fn mark(&self) -> Option<Mark> {
+        let over = |mark: &Mark| self.heard.broke(mark.byte, u64::MAX);
+        self.placed.filter(|mark| !self.broke && !self.back && !over(mark))
+    }
+
+    /// The place of a unit handed out behind later ones, on the line it `began` on or else the one
+    /// the clock is on. It moves no clock.
+    fn place_held(
+        &mut self,
+        stamp: Stamp,
+        last_dts: &mut (u32, i64),
+        began: Option<Mark>,
+        at: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let now = self.placed.filter(|now| at.is_some_and(|at| at < now.byte))?;
+        let stamps = (stamp.dts.unwrap_or(stamp.pts), stamp.pts);
+        let (shift, (decode, present)) = [began, self.first]
+            .into_iter()
+            .flatten()
+            .find_map(|from| Some((from.shift_ns, from.held(now, stamps, last_dts)?)))?;
+        let stream = |ticks| ticks_ns(ticks).saturating_sub(shift).max(0) as u64;
+        let (decode, present) = (stream(decode), stream(present));
+        self.last_ns = self.last_ns.max(present);
+        Some((decode, present))
     }
 
     /// `(decode, presentation)` in stream time ns. `at` is the unit's file byte, `None` when its
@@ -451,13 +482,15 @@ impl Clock {
         let (decode, present) = (stream(decode), stream(present));
         self.last_ns = self.last_ns.max(present);
         if let Some(byte) = at {
-            self.placed = Some(Mark {
+            let mark = Mark {
                 byte,
                 ticks: placed.ticks,
                 ns: self.last_ns,
                 shift_ns: self.shift,
                 stretch: self.stretch,
-            });
+            };
+            self.placed = Some(mark);
+            self.first = self.first.filter(|first| first.shift_ns == mark.shift_ns).or(Some(mark));
         }
         (decode, present)
     }
@@ -499,7 +532,7 @@ impl Clock {
         self.passed = self.placed.filter(ahead).or(self.passed);
         self.scr.reset();
         self.heard = Heard::default();
-        (self.back, self.broke, self.seam) = (true, false, None);
+        (self.first, self.back, self.broke, self.seam) = (None, true, false, None);
         self.stretch = self.stretch.wrapping_add(1).max(1);
     }
 }
@@ -576,7 +609,11 @@ impl Emit<'_> {
             return;
         }
         let at = (self.grown.placed == Placed::File).then_some(au.offset);
-        let mut stamps = au.stamp.map(|s| self.clock.place(s, &mut lane.last_dts, at));
+        let mut stamps = au.stamp.map(|stamp| {
+            let held = self.clock.place_held(stamp, &mut lane.last_dts, lane.began, at);
+            held.unwrap_or_else(|| self.clock.place(stamp, &mut lane.last_dts, at))
+        });
+        lane.began = self.clock.mark();
         if let Some((count, frames, rate)) = count {
             stamps = count.stamp(stamps.map(|s| s.1), frames, rate).map(|ns| (ns, ns));
         }
@@ -714,6 +751,8 @@ fn on_unit(emit: &mut Emit<'_>, tracks: &mut [Track], u: &Unit<'_>) {
     if let Some(dts) = u.dts.or(u.pts).filter(|_| linked && emit.clock.passed.is_some()) {
         emit.clock.heard.on(u.offset, dts);
     }
+    let mark = emit.clock.mark();
+    tracks.iter_mut().for_each(|track| track.lane.began = track.lane.began.or(mark));
     let Some(track) = tracks.iter_mut().find(|t| t.lane.key == u.key && t.lane.pad.is_some())
     else {
         return;
@@ -768,6 +807,7 @@ fn on_break(emit: &mut Emit<'_>, tracks: &mut [Track], at: u64) {
             (p.held, p.count) = (0, Count::default());
         }
         (lane.need_key, lane.broke) = (lane.kind == StreamKind::Video, true);
+        lane.began = None;
     }
     if emit.clock.passed.is_none_or(|passed| at > passed.byte) {
         (emit.clock.broke, emit.clock.seam) = (true, Some(at));
@@ -842,6 +882,7 @@ impl PsDemux {
                 stretch: 1,
                 broke: false,
                 placed: None,
+                first: None,
                 passed: None,
                 heard: Heard::default(),
                 seam: None,
@@ -1391,6 +1432,7 @@ impl Element for PsDemux {
                     broke: false,
                     lpcm: None,
                     last_dts: (0, 0),
+                    began: None,
                     read: None,
                     resume: None,
                 },
@@ -1540,6 +1582,7 @@ mod tests {
             stretch: 1,
             broke: false,
             placed: None,
+            first: None,
             passed: None,
             heard: Heard::default(),
             seam: None,
@@ -1580,6 +1623,7 @@ mod tests {
             stretch: 1,
             broke: false,
             placed: None,
+            first: None,
             passed: None,
             heard: Heard::default(),
             seam: None,

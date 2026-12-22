@@ -162,6 +162,29 @@ pub struct Mark {
     pub stretch: u32,
 }
 
+impl Mark {
+    /// The decode and presentation ticks of a unit that began behind this mark and is handed out
+    /// when the clock stands at `now`. `None` where the clock did not come by it in between, or
+    /// its track was past it already, `last` its decode time before and the stretch of that.
+    pub fn held(
+        &self,
+        now: Mark,
+        (dts, pts): (u64, u64),
+        last: &mut (u32, i64),
+    ) -> Option<(i64, i64)> {
+        let step = DEFAULT_MAX_STEP as i64;
+        let until = if now.shift_ns == self.shift_ns { now.ticks } else { self.ticks };
+        let ticks = congruent(self.ticks.saturating_sub(step), dts);
+        if ticks > until.saturating_add(step) || (last.0 == self.stretch && ticks < last.1) {
+            return None;
+        }
+        *last = (self.stretch, ticks);
+        let mut own = Unwrapper::for_timestamps();
+        own.prime(ticks);
+        Some((ticks, own.unwrap(pts).ticks))
+    }
+}
+
 /// The units read again in file order, those dropped as a repeat too. Without them a track with
 /// long gaps steps as far as a clock that breaks.
 #[derive(Clone, Copy, Debug, Default)]

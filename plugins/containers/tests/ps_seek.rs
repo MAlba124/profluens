@@ -964,6 +964,90 @@ fn slides(
     Arc::from(file)
 }
 
+fn seconds(seen: &Seen) -> Vec<f64> {
+    seen.lock().unwrap().iter().filter_map(|unit| Some(unit.0? as f64 / 1e9)).collect()
+}
+
+/// The last picture is handed out at the end of the file.
+#[test]
+fn a_picture_keeps_its_time_however_long_the_sound_goes_on_behind_it() {
+    let films: [(&[u64], u64, &[f64]); 4] = [
+        (&[0], 45, &[0.0]),
+        (&[0, 1, 2, 3], 12, &[0.0, 1.0, 2.0, 3.0]),
+        (&[0, 1, 2, 3], 14, &[0.0, 1.0, 2.0, 3.0]),
+        (&[0, 12, 24, 36], 48, &[0.0, 12.0, 24.0, 36.0]),
+    ];
+    for (shown, heard, at) in films {
+        let (play, [video, sound]) = Play::of(&slides((shown, 0), heard, None, true), [0, 1], 16);
+        play.end();
+        assert_eq!(seconds(&video), at, "{shown:?} beside {heard} s");
+        assert_eq!(unbroken(&sound, "sound").1, 0..=heard * 5);
+    }
+    let [video] = sought(&slides((&[0, 1, 2, 3], 0), 14, None, true), [0], 13_000);
+    assert_eq!(seconds(&video), [0.0, 1.0, 2.0, 3.0], "sought to 13 s");
+}
+
+/// The seconds pictures are stored at, the sound's end, the clock's jump and where they are played.
+type Broken<'a> = (&'a [u64], u64, (u64, u64), &'a [f64]);
+
+/// A picture still held where the clock jumps was stored ahead of that.
+#[test]
+fn a_picture_held_across_a_clock_break_stays_on_the_clock_it_was_stored_by() {
+    let slow: &[u64] = &[0, 12, 24, 36];
+    let quick: &[u64] = &[0, 1, 2, 3, 4, 5, 6];
+    let films: [Broken<'_>; 6] = [
+        (&[0], 45, (20, 0), &[0.0]),
+        (slow, 48, (18, 0), &[0.0, 12.0, 23.8, 35.8]),
+        (slow, 48, (12, 0), &[0.0, 11.8, 23.8, 35.8]),
+        (quick, 7, (3, 90), &[0.0, 1.0, 2.0, 2.8, 3.8, 4.8, 5.8]),
+        (quick, 7, (3, 0), &[0.0, 1.0, 2.0, 2.8, 3.8, 4.8, 5.8]),
+        (quick, 7, (6, 4), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.8]),
+    ];
+    for ((shown, heard, jump, at), packed) in films.iter().flat_map(|f| [(f, false), (f, true)]) {
+        let film = slides((shown, 0), *heard, Some(*jump), packed);
+        let (play, [video, sound]) = Play::of(&film, [0, 1], 16);
+        play.end();
+        assert_eq!(seconds(&video), *at, "{shown:?} with {jump:?}, packed {packed}");
+        let sound = seconds(&sound);
+        assert!(sound.is_sorted(), "{sound:?} with {jump:?}, packed {packed}");
+        assert_eq!(sound.last(), Some(&(*heard as f64 - 0.2)), "{jump:?}, packed {packed}");
+    }
+}
+
+/// The clock steps back 1 s, which the pack alone says of the picture.
+#[test]
+fn a_first_picture_behind_a_pack_that_steps_back_goes_on_from_the_sound() {
+    let (play, [video, _]) = Play::of(&slides((&[2], 0), 7, Some((2, 1)), true), [0, 1], 16);
+    play.end();
+    assert_eq!(seconds(&video), [1.8]);
+}
+
+#[test]
+fn sound_behind_a_clock_break_goes_on_from_the_picture_shown_last() {
+    let film = slides((&[0, 1, 2, 3, 4, 5], 1), 6, Some((3, 90)), false);
+    let (play, [video, sound]) = Play::of(&film, [0, 1], 16);
+    play.end();
+    assert_eq!(seconds(&video), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(seconds(&sound)[14..17], [2.8, 3.0, 3.2]);
+}
+
+#[test]
+fn a_seek_back_from_far_on_leaves_a_picture_its_time() {
+    let film = slides((&[0, 12, 24, 36, 48, 60], 0), 72, None, true);
+    let (mut play, [video, sound]) = Play::of(&film, [0, 1], 2);
+    play.seek(Timestamp(55_000_000_000));
+    while sound.lock().unwrap().len() < 10 {
+        play.pass();
+    }
+    play.seek(Timestamp(14_000_000_000));
+    play.end();
+    let seen = video.lock().unwrap();
+    let from = seen.iter().rposition(|unit| unit.1 == FLUSHED).expect("a flush") + 1;
+    let stamps: Vec<u64> =
+        seen[from..].iter().map(|unit| unit.0.unwrap() / 1_000_000_000).collect();
+    assert_eq!(stamps, [12, 24, 36, 48, 60]);
+}
+
 /// The video leaves between the landing of its seek and the keyframe.
 #[test]
 fn a_video_that_leaves_ahead_of_its_keyframe_leaves_the_sound_to_play_once() {
@@ -981,6 +1065,30 @@ fn a_video_that_leaves_ahead_of_its_keyframe_leaves_the_sound_to_play_once() {
         play.end();
         unbroken(&sound, &format!("{passes} passes"));
     }
+}
+
+/// No still up to 40 s ahead of the target, so the video goes on at the next one.
+#[test]
+fn a_seek_far_behind_a_still_goes_on_at_the_next_one_without_a_hole_in_the_sound() {
+    let mut film = grouped_film(1001, 1).to_vec();
+    let (mut at, mut count) = (0, 0);
+    while at < film.len() {
+        if count % 300 != 0 {
+            film[at + 14 + 3] = 0xBE;
+        }
+        let next = film[at + 14..].windows(4).position(|code| code == [0, 0, 1, 0xBA]);
+        at = next.map_or(film.len(), |next| at + 14 + next);
+        count += 1;
+    }
+    let [video, sound] = sought(&Arc::from(film), [0, 1], 50_000);
+    let seen = video.lock().unwrap();
+    let from = seen.iter().rposition(|unit| unit.1 == FLUSHED).map_or(0, |at| at + 1);
+    let shown: Vec<u64> = seen[from..].iter().map(|u| u.0.unwrap() / 1_000_000_000).collect();
+    let heard = sound.lock().unwrap();
+    let from = heard.iter().rposition(|unit| unit.1 == FLUSHED).map_or(0, |at| at + 1);
+    let steps: Vec<u64> = heard[from..].iter().map(|u| u.0.unwrap() / 200_000_000).collect();
+    let holes: Vec<_> = steps.windows(2).filter(|pair| pair[1] != pair[0] + 1).collect();
+    assert_eq!((shown, holes.len()), (vec![60, 120, 180], 0), "{holes:?}, from {}", steps[0]);
 }
 
 /// A second seek while the first still looks for its keyframe, a sound joined right behind it.
@@ -1363,6 +1471,119 @@ fn a_video_that_joins_behind_its_last_picture_leaves_the_sound_to_play_once() {
     assert!(wrong.is_empty(), "group, joined at, slots, sounds, last: {wrong:?}");
 }
 
+/// A still every `apart` seconds up to `secs` beside two sounds, `len` bytes of padding ahead of
+/// each fifth of a second.
+fn stills_film(secs: u64, apart: u64, len: usize) -> Arc<[u8]> {
+    let mut file = Vec::new();
+    for at in 0..secs * 5 {
+        let stamp = 90_000 + at * 18_000;
+        file.extend_from_slice(&pack(stamp - 45_000));
+        if at % (apart * 5) == 0 {
+            let mut picture = vec![0, 0, 1, 0xB3, 0x06, 0x00, 0x60, 0x13, 0xFF, 0xFF, 0xE0, 0x18];
+            picture.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x8A, 0, 1, 0, 0]);
+            picture.extend_from_slice(&[0, 0, 1, 0, 0, 0x0F, 0xFF]);
+            picture.resize(900, 0x5A);
+            file.extend_from_slice(&ts::pes_bytes(0xE0, Some(stamp), None, &picture, true));
+        }
+        for sound in [0xC0, 0xC1] {
+            file.extend_from_slice(&ts::pes_bytes(sound, Some(stamp), None, &[0x5A; 100], true));
+        }
+        if len > 0 {
+            file.extend_from_slice(&[0, 0, 1, 0xBE, (len >> 8) as u8, len as u8]);
+            file.resize(file.len() + len, 0xFF);
+        }
+    }
+    Arc::from(file)
+}
+
+/// The first still waits for the next one to go out. A second sound joins meanwhile.
+#[test]
+fn a_sound_that_joins_leaves_the_first_still_on_its_way() {
+    let mut wrong = Vec::new();
+    // Pulled, the last one lies 12 MB behind the reader where the sound joins.
+    for (pull, len, apart) in
+        [(false, 1_000, 20), (false, 20_000, 20), (true, 1_000, 20), (true, 40_000, 80)]
+    {
+        let secs = apart * 3 / 2;
+        let file = stills_film(secs, apart, len);
+        let shared: Arc<dyn Clock> = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+        let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+        let served = Arc::new(AtomicU64::new(0));
+        let from = (Arc::clone(&file), Arc::clone(&served));
+        let src = p.add(MemSrc { file: from.0, pull, pos: 0, withheld: None, served: from.1 });
+        let demux = PsDemux::new(file[..65_536].to_vec());
+        let demux = p.add(demux.with_duration(file.len() as u64, secs * 1_000_000_000));
+        p.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
+        p.link(src.src(SrcPad(0)), demux.sink(PsDemux::IN)).expect("src to demux");
+        p.set_select_all(false);
+        p.preroll().expect("preroll");
+        let [video, sound] = [0, 1].map(|stream| sink(&mut p, demux, stream).0);
+        let run = p.step(shared).expect("step");
+        let mut play = Play { pipeline: p, run, src, demux, joined: None, served };
+        while sound.lock().unwrap().len() < apart as usize * 15 / 4 {
+            play.pass();
+        }
+        let at = Timestamp(sound.lock().unwrap().last().unwrap().0.unwrap());
+        let index = play.pipeline.index(play.demux).expect("an index");
+        let planned = index.resolve(at).expect("a restart");
+        play.join(2, at, planned);
+        play.end();
+        let (video, sound) = (since(&video), since(&sound));
+        assert_eq!((sound.len(), holes(&sound)), (secs as usize * 5, vec![]), "the sound");
+        if video != [0.0, apart as f64] {
+            wrong.push((pull, len, at.0 as f64 / 1e9, planned, video));
+        }
+    }
+    assert!(wrong.is_empty(), "pulled, padding, joined at, planned on, stills {wrong:?}");
+}
+
+/// Stills 12 s apart, the clock jumps at 18 s and only the stamps say so. A sound joined ahead of
+/// that reads over it again, then a seek goes back ahead of it.
+#[test]
+fn a_still_held_over_a_clock_break_keeps_its_time_behind_a_join_over_it() {
+    let mut wrong = Vec::new();
+    for (jump, len) in [((18, 90), 2_000), ((18, 0), 2_000)] {
+        let file =
+            padded(&slides((&[0, 12, 24, 36, 48, 60, 72, 84], 0), 96, Some(jump), true), len);
+        // The packs keep the clock of the first, the stamps alone jump.
+        let mut file = file.to_vec();
+        let packs: Vec<usize> = file
+            .windows(4)
+            .enumerate()
+            .filter(|(_, code)| *code == [0, 0, 1, 0xBA])
+            .map(|(at, _)| at)
+            .collect();
+        for (count, at) in (0u64..).zip(packs) {
+            file[at..at + 14].copy_from_slice(&pack(45_000 + count * 18_000));
+        }
+        let file: Arc<[u8]> = Arc::from(file);
+        for passes in (0..200).step_by(10) {
+            let demux = PsDemux::new(file[..65_536].to_vec());
+            let demux = demux.with_duration(file.len() as u64, 96_000_000_000);
+            let (mut play, [sound]) = Play::with(&file, demux, None, [1], 2);
+            while sound.lock().unwrap().len() < 200 {
+                play.pass();
+            }
+            let at = Timestamp(14_000_000_000);
+            let index = play.pipeline.index(play.demux).expect("an index");
+            let video = play.join(0, at, index.resolve(at).expect("a restart"));
+            (0..passes).for_each(|_| play.pass());
+            while play.pipeline.changing() {
+                play.pass();
+            }
+            let to = Timestamp(13_000_000_000);
+            let plan = play.pipeline.control().seek_when_ready(to, SeekMode::Accurate);
+            let Some(Ok(_)) = plan else { break };
+            play.end();
+            let first = since(&video)[0];
+            if first != 12.0 {
+                wrong.push((jump, passes, first));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "jump, passes, where the still of 12 s is shown {wrong:?}");
+}
+
 /// The clock starts over at 12 s. The pictures are past that when two sounds join one behind the
 /// other in the first part, the second while the first is read again there.
 #[test]
@@ -1444,4 +1665,53 @@ fn a_video_that_plays_goes_on_when_another_left_ahead_of_its_restart() {
         }
     }
     assert!(wrong.is_empty(), "group, passes, pictures of 300, holes {wrong:?}");
+}
+
+/// Pictures up to 26 s and stills behind them, beside a sound, 12 s from 40 s on the clock and
+/// 60 s from 1 s on. The sound is at 30 s when the video joins at 25 s and reads on over the break
+/// to the next still.
+#[test]
+fn a_still_ahead_of_where_the_reader_went_back_keeps_its_time_and_the_sound_too() {
+    let mut wrong = Vec::new();
+    for stills in [&[0u64, 50, 200][..], &[0, 50, 200, 240, 300]] {
+        let mut file = Vec::new();
+        for id in 0..360u64 {
+            let stamp =
+                if id < 60 { 40 * 90_000 + id * 18_000 } else { 90_000 + (id - 60) * 18_000 };
+            file.extend_from_slice(&pack(stamp - 45_000));
+            if stills.contains(&id) {
+                let mut picture =
+                    vec![0, 0, 1, 0xB3, 0x06, 0x00, 0x60, 0x13, 0xFF, 0xFF, 0xE0, 0x18];
+                picture.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x8A, 0, 1, 0, 0]);
+                picture.extend_from_slice(&[0, 0, 1, 0, 0, 0x0F, 0xFF]);
+                picture.resize(900, 0x5A);
+                file.extend_from_slice(&ts::pes_bytes(0xE0, Some(stamp), None, &picture, true));
+            }
+            if (51..130).contains(&id) {
+                let mut picture = vec![0, 0, 1, 0, 0, 0x17, 0xFF];
+                picture.resize(900, 0x5A);
+                file.extend_from_slice(&ts::pes_bytes(0xE0, Some(stamp), None, &picture, true));
+            }
+            file.extend_from_slice(&ts::pes_bytes(0xC0, Some(stamp), None, &[0x5A; 100], true));
+            file.extend_from_slice(&ts::pes_bytes(0xBE, None, None, &[0xFF; 12_000], true));
+        }
+        let file: Arc<[u8]> = Arc::from(file);
+        let demux = PsDemux::new(file[..65_536].to_vec());
+        let demux = demux.with_duration(file.len() as u64, 72_000_000_000);
+        let (mut play, [sound]) = Play::with(&file, demux, None, [1], 2);
+        while sound.lock().unwrap().len() < 150 {
+            play.pass();
+        }
+        let at = Timestamp(25_000_000_000);
+        let index = play.pipeline.index(play.demux).expect("an index");
+        let video = play.join(0, at, index.resolve(at).expect("a restart"));
+        play.end();
+        let (video, sound) = (since(&video), since(&sound));
+        // The break doubles a stamp.
+        let due: Vec<f64> = stills[2..].iter().map(|id| (id - 1) as f64 / 5.0).collect();
+        if !video.ends_with(&due) || !holes(&sound).is_empty() || sound.last() != Some(&71.6) {
+            wrong.push((due, video, holes(&sound), sound.last().copied()));
+        }
+    }
+    assert!(wrong.is_empty(), "stills due, shown, holes of the sound, its end {wrong:?}");
 }

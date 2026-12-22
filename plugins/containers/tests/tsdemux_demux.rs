@@ -1323,3 +1323,28 @@ fn a_lost_key_unit_holds_video_to_the_next_key_and_marks_it() {
         assert_eq!(lossy_audio, audio, "{lost:?}");
     }
 }
+
+/// Two segments, each a picture at its start and 14 s of sound, the second on a clock that starts
+/// near where the first ends. The picture is handed out at the end of its segment.
+#[test]
+fn the_picture_of_a_segment_keeps_its_time_however_long_the_sound_goes_on_behind_it() {
+    let segment = |starts: u64| {
+        let mut segment = lossy_gops(None)[..2 * 188].to_vec();
+        let (mut video_counter, mut audio_counter) = (0u8, 0u8);
+        let picture = pes_with_pts(0xE0, starts, &[0, 0, 0, 1, 0x65, 0xAB], false);
+        pes_packets(&mut segment, 0x100, &mut video_counter, &picture);
+        for at in 0..=28 {
+            let sound = pes_with_pts(0xC0, starts + at * 45_000, &[at as u8; 100], true);
+            pes_packets(&mut segment, 0x101, &mut audio_counter, &sound);
+        }
+        segment
+    };
+    let (first, second) = (segment(10 * 90_000), segment(20 * 90_000));
+    let at = |stream_ns| Some(Mark { reset: true, stream_ns: Some(stream_ns) });
+    let segments = vec![(at(4 * SECOND), first.clone()), (at(30 * SECOND), second)];
+    let out = run(PieceSrc { segments, chunk: 3000, at: (0, 0) }, &first, None);
+    let stamps = |of: usize| out[of].2.units.iter().filter_map(|unit| unit.0).collect::<Vec<_>>();
+    assert_eq!(stamps(0), [4 * SECOND, 30 * SECOND]);
+    let sounds = |from: u64| (0..=28).map(move |at| from * SECOND + at * SECOND / 2);
+    assert_eq!(stamps(1), sounds(4).chain(sounds(30)).collect::<Vec<_>>());
+}

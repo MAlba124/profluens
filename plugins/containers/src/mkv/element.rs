@@ -2958,7 +2958,8 @@ impl MkvDemux {
         else {
             return;
         };
-        if self.pad_tracks[idx].kind == Kind::Video {
+        // a restart ends the still of a Key seek, whichever track it brings
+        if self.pad_tracks[idx].kind == Kind::Video || !ctx.still() {
             self.still_done = false;
             self.held_false_keys = [None; 8];
         }

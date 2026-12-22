@@ -1440,7 +1440,8 @@ impl Mp4Demux {
             None => reader.select(idx, on),
         }
         let is_video = self.pad_tracks[idx].video;
-        if is_video {
+        // a restart ends the still of a Key seek, whichever track it brings
+        if is_video || !ctx.still() {
             self.still_done = false;
         }
         let pt = &mut self.pad_tracks[idx];

@@ -815,9 +815,10 @@ fn a_paced_walk_keeps_the_tracks_within_its_bound() {
 }
 
 /// What a far-apart file pulled into a [`Rec`] a pad puts out when its audio moves to another
-/// sink with the restart the index names for `at_ns`, once a thousand pictures were taken. The
-/// pictures, the audio before the move and after it, and whether the run ended.
-fn moved(file: &Arc<Vec<u8>>, at_ns: u64) -> ([Vec<Out>; 3], bool) {
+/// sink with the restart the index names for `at_ns`, once a thousand pictures were taken or
+/// with `still` once a Key seek there showed its picture. The pictures, the audio before the move
+/// and after it, and whether the run ended.
+fn moved(file: &Arc<Vec<u8>>, at_ns: u64, still: bool) -> ([Vec<Out>; 3], bool) {
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
@@ -836,7 +837,13 @@ fn moved(file: &Arc<Vec<u8>>, at_ns: u64) -> ([Vec<Out>; 3], bool) {
         sinks.push((pad, sink));
     }
     let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
-    assert!(!drive(&mut run, &clock, || outs[0].lock().unwrap().len() >= 1_000), "moved early");
+    if still {
+        run.control().seek(Timestamp(at_ns), SeekMode::Key).expect("a key seek");
+        let taken = || outs[0].lock().unwrap().iter().filter(|out| out.0 == Some(at_ns)).count();
+        assert!(!drive(&mut run, &clock, || taken() == 1), "the still ends nothing");
+    } else {
+        assert!(!drive(&mut run, &clock, || outs[0].lock().unwrap().len() >= 1_000), "moved early");
+    }
     let index = pipeline.index(demux).expect("an index");
     let (byte, at) = index.restart_for(1, Timestamp(at_ns)).expect("a restart");
     let (pad, old) = sinks[1];
@@ -856,7 +863,7 @@ fn a_track_moved_with_a_restart_in_a_far_apart_file_restarts_alone() {
     let file = Arc::new(movie(120, Layout::Apart));
     let whole = play(&file, Shape::Holding, false, None).took;
     let at_ns = 30_000_000_000;
-    let ([video, before, after], ended) = moved(&file, at_ns);
+    let ([video, before, after], ended) = moved(&file, at_ns, false);
     assert!(ended, "took {} pictures, {} audio frames after", video.len(), after.len());
     assert!(
         video == whole.pads[0],
@@ -870,4 +877,21 @@ fn a_track_moved_with_a_restart_in_a_far_apart_file_restarts_alone() {
     assert!(after[..] == whole.pads[1][from..], "the moved audio from its restart to the end");
     let first = whole.pads[1][from].0.unwrap_or(0);
     assert!(first <= at_ns && first + 1_000_000_000 > at_ns, "the restart at {first} ns");
+}
+
+/// Audio that moves to another sink with a restart after a Key seek plays from there, and the
+/// pictures go on behind the one the seek showed. No seek follows that would end the still.
+#[test]
+fn a_track_moved_with_a_restart_ends_the_still_of_a_key_seek() {
+    let file = Arc::new(movie(60, Layout::Interleaved));
+    let whole = play(&file, Shape::Holding, false, None).took;
+    let at_ns = 30_000_000_000;
+    let ([video, before, after], ended) = moved(&file, at_ns, true);
+    assert!(ended, "took {} pictures, {} audio frames after", video.len(), after.len());
+    assert_eq!(before, [], "a still has no audio");
+    let from = |pad: usize, first: Option<&Out>| {
+        whole.pads[pad].iter().position(|out| Some(out) == first).expect("one of the file's")
+    };
+    assert!(video[..] == whole.pads[0][from(0, video.first())..], "every picture from the key on");
+    assert!(after[..] == whole.pads[1][from(1, after.first())..], "the audio to its end");
 }

@@ -18,6 +18,10 @@ pub struct Batch {
     pub(crate) pushed_at: Option<u64>,
     /// End of stream in band, so the producer stays alive to serve a later seek.
     pub eos: bool,
+    /// Its producer plays on, so a still its seek asked for is over, see [`Ctx::still`].
+    ///
+    /// [`Ctx::still`]: crate::ctx::Ctx::still
+    pub(crate) plays: bool,
 }
 
 impl Batch {
@@ -34,6 +38,7 @@ impl Batch {
             seek_gen: 0,
             pushed_at: None,
             eos: false,
+            plays: false,
         }
     }
 
@@ -84,6 +89,7 @@ impl Batch {
         self.pushed_at = None;
         // A recycled shell must not end the next stream.
         self.eos = false;
+        self.plays = false;
     }
 
     pub(crate) fn retain_state(&mut self) {
@@ -682,6 +688,14 @@ mod tests {
         assert_eq!(drain_due(&mut b), "f4 ", "due at once, not three rows later");
         b.retain_state();
         assert!(b.is_inert(), "nothing to keep is an empty batch");
+    }
+
+    #[test]
+    fn a_cleared_batch_ends_no_stream_and_no_still() {
+        let mut batch = Batch::new(FormatId(0));
+        (batch.eos, batch.plays) = (true, true);
+        batch.clear();
+        assert_eq!((batch.eos, batch.plays), (false, false));
     }
 
     #[test]

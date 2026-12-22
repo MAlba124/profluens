@@ -1179,6 +1179,11 @@ impl Group {
     fn hand_restart(&mut self) {
         self.restart = Restart::Handed;
         self.downstream.iter_mut().for_each(|d| d.reread = true);
+        self.end_still();
+    }
+
+    fn end_still(&mut self) {
+        self.ctxs.iter_mut().for_each(|c| c.set_still(false));
     }
 
     fn splice_edits(
@@ -1628,6 +1633,9 @@ impl Group {
             let _ = self.upstream[link].shells.try_push(batch);
             return Ok(false);
         }
+        if batch.plays && self.ctxs[0].still() {
+            self.end_still();
+        }
         let up = &mut self.upstream[link];
         if end.is_some() {
             up.end = end;
@@ -1906,7 +1914,7 @@ impl Group {
                 true => self.ctxs[tail].share_output(pad),
                 false => self.ctxs[tail].take_output(pad),
             };
-            out.seek_gen = self.seek_gen;
+            (out.seek_gen, out.plays) = (self.seek_gen, !self.ctxs[tail].still());
             if self.shared.tracing.load(Ordering::Relaxed) {
                 out.pushed_at = Some(self.shared.trace_ns());
             }
@@ -1972,7 +1980,7 @@ impl Group {
     fn stage_behind(&mut self, j: usize, mut out: Batch) -> Sent {
         let tail = self.elements.len() - 1;
         let d = &mut self.downstream[j];
-        let (rows, eos) = (out.len() as u64, out.eos);
+        let (rows, eos, plays) = (out.len() as u64, out.eos, out.plays);
         let leaks = d.leaky == Leaky::DropNewest && rows > 0;
         if leaks {
             out.retain_state();
@@ -1980,6 +1988,7 @@ impl Group {
         if let Some(staged) = d.staged.as_mut() {
             staged.append(&mut out);
             staged.eos |= eos;
+            staged.plays |= plays;
         }
         if leaks {
             return Sent::Dropped { rows, shell: Some(out) };
@@ -4964,6 +4973,16 @@ mod tests {
         let mut r = restarted_behind_a_full_sibling(true);
         r.group.flush().unwrap();
         assert!(r.group.downstream.iter().all(|d| !d.reread), "nothing is read again");
+    }
+
+    #[test]
+    fn a_batch_staged_before_a_restart_ended_the_still_tells_of_it_with_what_queues_behind() {
+        let mut r = restarted_behind_a_full_sibling(true);
+        assert!(r.group.downstream[0].staged.as_ref().is_some_and(|staged| !staged.plays));
+        r.group.ctxs[0].output_on(SrcPad(0)).append(&mut timed(&r.pool, 11_500, 1));
+        r.group.route(&mut false);
+        let staged = r.group.downstream[0].staged.as_ref().expect("the ring is still full");
+        assert_eq!((staged.len(), staged.plays), (2, true));
     }
 
     #[test]

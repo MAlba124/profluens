@@ -12,6 +12,7 @@ use common::Ts;
 use profluens_containers::tsdemux::TsDemux;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
+use profluens_core::bus::BusMessage;
 use profluens_core::clock::MockClock;
 use profluens_core::command::{ALL, Control};
 use profluens_core::ctx::{Ctx, SeekTarget};
@@ -20,7 +21,7 @@ use profluens_core::element::{
 };
 use profluens_core::error::Error;
 use profluens_core::event::Event;
-use profluens_core::format::OfferDesc;
+use profluens_core::format::{OfferDesc, Value};
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
 use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan, Serves};
@@ -146,6 +147,7 @@ impl Element for MemSrc {
 /// The stamps and flags since the last flush.
 type Seen = Arc<Mutex<Vec<(Option<u64>, u32)>>>;
 
+/// Takes any format and names no field of one.
 struct RecSink(Seen);
 
 impl Element for RecSink {
@@ -350,4 +352,62 @@ fn a_seek_ahead_of_the_map_of_its_program_takes_it_from_the_head() {
         let lead = seen.first().unwrap_or_else(|| panic!("nothing behind {passes} passes"));
         assert!(key(lead) && (9 * S..=11 * S).contains(&lead.0.unwrap()), "{lead:?}");
     }
+}
+
+type RateChannels = (Option<i64>, Option<i64>);
+
+/// Keeps the rate and channels of each format it is told.
+struct Formats(Arc<Mutex<Vec<RateChannels>>>);
+
+impl Element for Formats {
+    fn desc(&self) -> &'static ElementDesc {
+        &SINK
+    }
+
+    fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while inputs.pop().is_some() {}
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if let Event::FormatChange(format) = event {
+            let int = |name: &str| match ctx.field_id(name).and_then(|id| format.get(id)) {
+                Some(Value::Int(v)) => Some(v),
+                _ => None,
+            };
+            self.0.lock().unwrap().push((int("rate"), int("channels")));
+        }
+        Ok(())
+    }
+}
+
+/// The names of an ADTS format are the demuxer's own to offer, a sink of any format has none.
+#[test]
+fn a_sink_that_names_no_field_is_told_the_rate_and_channels_of_aac() {
+    let mut ts = Ts::new();
+    ts.section(0, &common::pat_section(1, 0, &[(1, 0x1000)]));
+    ts.section(0x1000, &common::pmt_section(1, 0, 0x101, &[], &[(0x0F, 0x101, &[])]));
+    // AAC LC at 48 kHz in stereo, 100 bytes a frame.
+    let mut frame = [0x5A; 100];
+    frame[..7].copy_from_slice(&[0xFF, 0xF1, 0x4C, 0x80, 0x0C, 0x9F, 0xFC]);
+    for at in 0..50 {
+        let stamp = Some(90_000 + at * 1_920);
+        ts.pes(0x101, 0, &common::pes_bytes(0xC0, stamp, None, &frame, true));
+    }
+    let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+    let mut p = Pipeline::with(DebugSpec::default(), false, clock);
+    let src = p.add(MemSrc { file: ts.out.clone(), pull: false, pos: 0 });
+    let demux = p.add(TsDemux::new(ts.out));
+    p.link(src.src(SrcPad(0)), demux.sink(TsDemux::IN)).unwrap();
+    let pad = p.preroll().unwrap().srcs[0].pad;
+    let formats = Arc::default();
+    let sink = p.add(Formats(Arc::clone(&formats)));
+    p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+    p.run().unwrap();
+    while let Some(message) = p.bus().try_recv() {
+        if let BusMessage::Warning { error, .. } = message {
+            panic!("{error}");
+        }
+    }
+    assert_eq!(formats.lock().unwrap().last(), Some(&(Some(48_000), Some(2))));
 }

@@ -110,9 +110,17 @@ static VIDEO_FIELDS: [FieldDesc; 1] = [FieldDesc {
     preferred: None,
 }];
 
-/// Video families again with the record's field, after the bare ones so a link fixes none.
+/// What an ADTS stream's announcement names.
 #[cfg(feature = "ts_demux")]
-static SRC_OFFERS: [OfferDesc; 13] = [
+static ADTS_FIELDS: [FieldDesc; 2] = [
+    FieldDesc { field: "rate", allowed: ConstraintDesc::Any, preferred: None },
+    FieldDesc { field: "channels", allowed: ConstraintDesc::Any, preferred: None },
+];
+
+/// Video families and AAC again with the fields announced, after the bare ones so a link fixes
+/// none.
+#[cfg(feature = "ts_demux")]
+static SRC_OFFERS: [OfferDesc; 14] = [
     OfferDesc::any("bytes"),
     OfferDesc::any("h264/annexb"),
     OfferDesc::any("h265/annexb"),
@@ -122,6 +130,7 @@ static SRC_OFFERS: [OfferDesc; 13] = [
     OfferDesc::any("mpeg2"),
     OfferDesc::any("mpeg4/asp"),
     OfferDesc::any("aac"),
+    OfferDesc { family: "aac", fields: &ADTS_FIELDS },
     OfferDesc::any("ac3"),
     OfferDesc::any("eac3"),
     OfferDesc::any("mp3"),

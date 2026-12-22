@@ -451,3 +451,26 @@ fn a_track_that_joins_ahead_of_the_first_picture_starts_where_it_joins() {
         }
     }
 }
+
+#[cfg(feature = "flv_demux")]
+#[test]
+fn an_flv_plays_its_sound_from_a_seek_ahead_of_the_first_picture() {
+    let args = ["-sn", "-c:a", "aac", "-flvflags", "add_keyframe_index"];
+    let Some(file) = made("film.flv", (2_000, 0), &args) else { return };
+    let demux =
+        |file: &[u8]| Box::new(profluens_containers::flv::FlvDemux::new(file.to_vec())) as _;
+    sounds_from_the_start(&Film { file, demux });
+}
+
+/// Two seeks to the start, the first publishes the pictures read.
+#[cfg(feature = "flv_demux")]
+fn sounds_from_the_start(film: &Film) {
+    let opened = film.play(true, &[VIDEO, SOUND], &[Do::End]);
+    assert_eq!(opened.seen[SOUND][0], 0);
+    let start = Do::Seek(0, SeekMode::Accurate);
+    let steps = [Do::Till(VIDEO, 40), start, Do::Till(VIDEO, 40), start, Do::End];
+    for pushed in [false, true] {
+        let ran = film.play(pushed, &[VIDEO, SOUND], &steps);
+        assert_eq!(ran.seen, opened.seen, "pushed {pushed}");
+    }
+}

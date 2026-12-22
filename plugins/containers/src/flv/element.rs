@@ -501,7 +501,7 @@ impl Live {
                 Index { entries, file_len, duration, stream, grouped, unread, ..Index::default() }
             }
         };
-        ctx.publish_index(index);
+        ctx.publish_index(index.led_from(0));
     }
 
     /// Entries grown or added past the keyframes listed that have not gone out.

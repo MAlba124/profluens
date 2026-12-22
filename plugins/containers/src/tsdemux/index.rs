@@ -5,7 +5,6 @@
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
 
-#[cfg(feature = "ts_demux")]
 use crate::hunt::BACK_UNKNOWN;
 use crate::unread::Unread;
 
@@ -26,10 +25,8 @@ pub const SPACING_SEEN_MAX: u64 = 20_000_000_000;
 /// How far ahead of its target a bisected seek lands first, the keyframe spacing read and a
 /// second for the reorder of presentation behind decode, at most [`BACK_MAX`], [`BACK_UNKNOWN`]
 /// before any.
-#[cfg(feature = "ts_demux")]
 pub const BACK_MAX: u64 = 11_000_000_000;
-#[cfg(feature = "ts_demux")]
-const REORDER: u64 = 1_000_000_000;
+pub const REORDER: u64 = 1_000_000_000;
 
 /// Whether the counted bytes are file bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +160,6 @@ impl Grown {
     }
 
     /// How far ahead of its target a bisected seek lands first.
-    #[cfg(feature = "ts_demux")]
     pub fn back(&self) -> u64 {
         match self.spacing {
             0 => BACK_UNKNOWN,
@@ -174,7 +170,6 @@ impl Grown {
     /// Whether a seek to `target_ns` planned from the entry at `byte` and `time_ns` starts at a
     /// keyframe read no further back than the spacing or read on from to the target, so it needs
     /// no bisection.
-    #[cfg(feature = "ts_demux")]
     pub fn near_key(&self, byte: u64, time_ns: u64, target_ns: u64) -> bool {
         let at = self.entries.partition_point(|e| e.time_ns < time_ns);
         let read_on = match self.entries.get(at + 1) {
@@ -182,6 +177,7 @@ impl Grown {
             None => self.complete,
         };
         self.entries.get(at).is_some_and(|e| (e.time_ns, e.byte) == (time_ns, byte))
+            && time_ns <= target_ns
             && (read_on || target_ns.saturating_sub(time_ns) <= self.back())
     }
 

@@ -10,10 +10,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::hunt::{BACK_UNKNOWN, Hunt};
+use crate::hunt::{BACK_UNKNOWN, Hunt, Rejoin};
 use crate::mpegts::pes::PH_SCRAMBLED;
 use crate::mpegts::{Span, Spans, Step as Stepped, Unwrapper, congruent};
-use crate::tsdemux::index::{Grown, Key, Placed};
+use crate::tsdemux::index::{Grown, Key, Placed, REORDER};
 use profluens_audio::{FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
@@ -734,8 +734,11 @@ pub struct PsDemux {
     /// From a bisected seek until the keyframe it starts at came.
     hunt: Option<Hunt>,
     tail_at: Tail,
-    /// The pull reset ahead is a restart for one track, read from its byte without a bisection.
-    rejoined: bool,
+    rejoined: Option<Rejoin>,
+    /// A flush came for a seek and the pull did not start over for it yet.
+    seeking: bool,
+    /// The byte the reader started at last.
+    began: u64,
 }
 
 impl PsDemux {
@@ -779,7 +782,9 @@ impl PsDemux {
             probe: None,
             hunt: None,
             tail_at: Tail::Absent,
-            rejoined: false,
+            rejoined: None,
+            seeking: false,
+            began: 0,
         }
     }
 
@@ -934,12 +939,28 @@ impl PsDemux {
                 of != pad && Some(of) != old
             }
         });
+        self.rejoined = self.rejoin_for(ctx, at, target);
+        self.began = target.to_byte;
         self.read_again(at);
-        self.feed.restart(target.to_byte);
-        self.demux.set_position(target.to_byte);
-        self.grown.unread.jump(Some(target.to_byte));
+        self.feed.restart(self.began);
+        self.demux.set_position(self.began);
+        self.grown.unread.jump(Some(self.began));
         (self.bisect, self.probe, self.hunt) = (None, None, None);
-        self.rejoined = ctx.pulls(Self::IN);
+    }
+
+    /// How a pulled restart at `target` for track `at` goes.
+    fn rejoin_for(&self, ctx: &Ctx, at: usize, target: SeekTarget) -> Option<Rejoin> {
+        let video = self.tracks[at].lane.kind == StreamKind::Video;
+        let sought = self.seeking.then(|| ctx.presentation_point().unwrap_or(target.at));
+        let mut rejoin = Rejoin::new(target, video, self.rejoined, self.hunt.as_ref(), sought)
+            .filter(|_| ctx.pulls(Self::IN))?;
+        for (n, Track { lane, .. }) in self.tracks.iter().enumerate() {
+            if n != at && lane.pad.is_some() {
+                let last = lane.read.or(lane.resume).unwrap_or(self.began);
+                rejoin.hold(lane.kind, last, self.demux.position());
+            }
+        }
+        Some(rejoin)
     }
 
     /// Reading goes back for track `at`, the others drop what they read again.
@@ -1044,7 +1065,7 @@ impl PsDemux {
             // A pool that cannot hold the probe never will, so the seek lands as planned.
             Step::Probe { len, .. } if u64::from(len) > ctx.pool_stats().bytes_budget => {
                 log!(&*ctx, Level::Warn, "seek_probe_unread", bytes = len, at = from.to_byte);
-                self.land(None, from)
+                self.land(from.to_byte)
             }
             Step::Probe { at, len } => match self.feed.aside(ctx, Self::IN, at, len, PROBE_TAG) {
                 true => self.probe = Some(at),
@@ -1054,14 +1075,15 @@ impl PsDemux {
             Step::Land(landing) => {
                 let landing = landing.unwrap_or(Landing { at: 0, ticks: 0 });
                 log!(&*ctx, Level::Debug, "seek_landed", at = landing.at, ticks = landing.ticks);
-                self.land(Some(landing), from)
+                self.land(landing.at)
             }
         }
     }
 
-    fn land(&mut self, landing: Option<Landing>, from: SeekTarget) {
-        self.bisect = None;
-        let at = landing.map_or(from.to_byte, |l| l.at);
+    /// The reader starts at `at`, or where a track that joined needs it to.
+    fn land(&mut self, at: u64) {
+        let at = self.rejoined.take().map_or(at, |rejoin| rejoin.most.min(at));
+        (self.bisect, self.began) = (None, at);
         let video = self.grown.key.is_some_and(|key| key.video);
         self.hunt = self.hunt.take().and_then(|mut hunt| (hunt.land(at) && video).then_some(hunt));
         self.feed.restart(at);
@@ -1071,20 +1093,30 @@ impl PsDemux {
     }
 
     fn restart_pull(&mut self, ctx: &mut Ctx, from: SeekTarget) {
-        self.feed.restart(from.to_byte);
-        self.demux.set_position(from.to_byte);
-        (self.bisect, self.probe, self.hunt) = (None, None, None);
+        (self.bisect, self.probe, self.hunt, self.seeking) = (None, None, None, false);
+        let rejoin = self.rejoined.filter(|_| ctx.pulls(Self::IN));
         // The first pairing reads from the start, one behind a seek or later is a seek or a
         // restart.
-        let rejoined = std::mem::take(&mut self.rejoined);
-        if std::mem::replace(&mut self.paired, true) && !rejoined {
+        if std::mem::replace(&mut self.paired, true) || rejoin.is_some() {
             // The mux delay (H.222.0 2.7.9) and a few GOPs, as FFmpeg's muxer stamps some keys
             // only, 2.4 s apart in a 0.5 s GOP.
-            let target = ctx.presentation_point().unwrap_or(from.at).nanos();
-            let target = target.filter(|_| ctx.pulls(Self::IN));
-            self.bisect_for(target.map(|target| Hunt::new(target, BACK_UNKNOWN)), from);
+            let point = ctx.presentation_point().unwrap_or(from.at).nanos();
+            let target = rejoin.map(|rejoin| rejoin.target).or(point);
+            let hunts = rejoin.is_none_or(|rejoin| rejoin.hunts);
+            let near = |target| {
+                let time = from.at.nanos().filter(|_| rejoin.is_some());
+                time.is_some_and(|time| self.grown.near_key(from.to_byte, time, target))
+            };
+            let hunt = target
+                .filter(|&target| ctx.pulls(Self::IN) && !near(target))
+                .map(|target| Hunt::new(target, if hunts { BACK_UNKNOWN } else { REORDER }));
+            self.bisect_for(hunt, from);
+            self.hunt = self.hunt.take().filter(|_| hunts);
             let bisect = self.bisect.is_some();
             log!(&*ctx, Level::Debug, "seek", target = from.at, at = from.to_byte, bisect = bisect);
+        }
+        if self.bisect.is_none() {
+            self.land(from.to_byte);
         }
         let wanted = self.len.is_some_and(|len| len > 0) && self.duration.is_none();
         self.tail_at = match self.tail_at {
@@ -1305,6 +1337,7 @@ impl Element for PsDemux {
             clock.spans.note(Span { byte: 0, ticks: least, shift_ns: ticks_ns(least) });
         }
         (self.feeding, self.ending, self.paired) = (None, false, false);
+        (self.rejoined, self.seeking, self.began) = (None, false, 0);
         (self.bisect, self.probe, self.hunt) = (None, None, None);
         self.drops = Drops::default();
         self.park.clear();
@@ -1347,15 +1380,16 @@ impl Element for PsDemux {
                 if self.grown.unpublished() {
                     self.publish(ctx);
                 }
-                self.rejoined = false;
+                self.rejoined = None;
                 self.restart_streams();
                 let target = ctx.seek_target();
                 let at = target.map_or(0, |t| t.to_byte);
                 log!(&*ctx, Level::Debug, "flush", seek = target.is_some(), at = at);
                 self.grown.placed = if target.is_some() { Placed::File } else { Placed::Lost };
                 self.grown.unread.jump(target.map(|t| t.to_byte));
+                self.seeking = target.is_some();
                 if let Some(target) = target {
-                    self.paired = true;
+                    (self.paired, self.began) = (true, target.to_byte);
                     self.demux.set_position(target.to_byte);
                 }
             }

@@ -25,9 +25,9 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
-use profluens_core::id::{SinkPad, SrcPad};
+use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
-use profluens_core::pipeline::{Index, Pipeline, SeekMode, Serves};
+use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan, Serves};
 use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
 
@@ -326,7 +326,7 @@ fn pack(scr: u64) -> [u8; 14] {
 }
 
 /// `count` pictures from 1 s on the file's clock, five a second and a keyframe every `group`
-/// seconds, a unit of sound behind each.
+/// seconds, a unit of each of two sounds behind it.
 fn grouped_film(count: u64, group: u64) -> Arc<[u8]> {
     let mut file = Vec::new();
     for at in 0..count {
@@ -346,6 +346,7 @@ fn grouped_film(count: u64, group: u64) -> Arc<[u8]> {
         file.extend_from_slice(&pack(stamp - 45_000));
         file.extend_from_slice(&ts::pes_bytes(0xE0, Some(stamp), None, &picture, true));
         file.extend_from_slice(&ts::pes_bytes(0xC0, Some(stamp), None, &[0x5A; 100], true));
+        file.extend_from_slice(&ts::pes_bytes(0xC1, Some(stamp), None, &[0x5A; 100], true));
     }
     Arc::from(file)
 }
@@ -354,12 +355,82 @@ fn grouped_film(count: u64, group: u64) -> Arc<[u8]> {
 /// the first is a keyframe.
 fn unbroken(seen: &Seen, case: &str) -> (bool, std::ops::RangeInclusive<u64>) {
     let seen = seen.lock().unwrap();
-    let from = seen.iter().rposition(|u| u.1 == FLUSHED).expect("flushed") + 1;
+    let from = seen.iter().rposition(|u| u.1 == FLUSHED).map_or(0, |at| at + 1);
     let units = &seen[from..];
     let steps: Vec<u64> = units.iter().map(|u| u.0.expect("stamped") / 200_000_000).collect();
     let whole = steps.windows(2).all(|pair| pair[1] == pair[0] + 1);
     assert!(whole && !steps.is_empty(), "{case}, {steps:?}");
     (key(&units[0]), steps[0]..=steps[steps.len() - 1])
+}
+
+/// A pulled run in steps of a film of known length.
+struct Play {
+    pipeline: Pipeline,
+    run: profluens_core::sched::Stepped,
+    src: ElementId,
+    demux: ElementId,
+}
+
+impl Play {
+    /// `streams` of `file` through a pool of `slots`, and what each hands on.
+    fn of<const PICKED: usize>(
+        file: &Arc<[u8]>,
+        streams: [u32; PICKED],
+        slots: u32,
+    ) -> (Play, [Seen; PICKED]) {
+        let shared: Arc<dyn Clock> = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+        let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+        let src = p.add(MemSrc { file: Arc::clone(file), pull: true, pos: 0 });
+        let known = PsDemux::new(file[..4096].to_vec());
+        let demux = p.add(known.with_duration(file.len() as u64, 60_000_000_000));
+        p.set_element_pool_bytes(demux, 64 << 10, slots, 4 << 20);
+        p.link(src.src(SrcPad(0)), demux.sink(PsDemux::IN)).expect("src to demux");
+        p.set_select_all(false);
+        p.preroll().expect("preroll");
+        let seen = streams.map(|stream| sink(&mut p, demux, stream));
+        let run = p.step(shared).expect("step");
+        (Play { pipeline: p, run, src, demux }, seen)
+    }
+
+    /// The byte and the time the seek is planned on.
+    fn seek(&mut self, to: Timestamp) -> (u64, Timestamp) {
+        let plan = self.pipeline.control().seek_when_ready(to, SeekMode::Accurate);
+        let Some(Ok(SeekPlan::Seek { to_byte, key, .. })) = plan else { panic!("{plan:?}") };
+        (to_byte, key)
+    }
+
+    /// Links `stream` with a restart at byte `planned.0`, that of `planned.1`, once the change
+    /// before is through.
+    fn join(&mut self, stream: u32, at: Timestamp, planned: (u64, Timestamp)) -> Seen {
+        let seen = sink(&mut self.pipeline, self.demux, stream);
+        let (byte, time) = planned;
+        while self.pipeline.changing() {
+            self.pass();
+        }
+        let targets = [(self.src, byte, time), (self.demux, byte, time)];
+        self.pipeline.commit_at(at, &targets).expect("commit");
+        seen
+    }
+
+    fn pass(&mut self) {
+        self.run.service();
+        if let Some(group) = (0..self.run.groups()).find(|group| self.run.ready(*group)) {
+            self.run.pass(group).expect("pass");
+        }
+    }
+
+    fn end(mut self) {
+        assert!(step_through(&mut self.run), "the run ends");
+        let _ = self.run.finish();
+    }
+}
+
+fn sink(p: &mut Pipeline, demux: ElementId, stream: u32) -> Seen {
+    let seen = Seen::default();
+    let pad = p.select(demux, stream).expect("select");
+    let sink = p.add(RecSink { seen: Arc::clone(&seen) });
+    p.link(demux.src(pad), sink.sink(SinkPad(0))).expect("demux to sink");
+    seen
 }
 
 /// What the picked streams of `file` hand on in a run sought ahead of its first read.
@@ -368,28 +439,9 @@ fn sought<const PICKED: usize>(
     streams: [u32; PICKED],
     to_ms: u64,
 ) -> [Seen; PICKED] {
-    let shared: Arc<dyn Clock> = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
-    let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
-    let src = p.add(MemSrc { file: Arc::clone(file), pull: true, pos: 0 });
-    let known = PsDemux::new(file[..4096].to_vec());
-    let demux = p.add(known.with_duration(file.len() as u64, 60_000_000_000));
-    p.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
-    p.link(src.src(SrcPad(0)), demux.sink(PsDemux::IN)).expect("src to demux");
-    p.set_select_all(false);
-    p.preroll().expect("preroll");
-    let seen = streams.map(|stream| {
-        let seen = Seen::default();
-        let pad = p.select(demux, stream).expect("select");
-        let sink = p.add(RecSink { seen: Arc::clone(&seen) });
-        p.link(demux.src(pad), sink.sink(SinkPad(0))).expect("demux to sink");
-        seen
-    });
-    let mut run = p.step(shared).expect("step");
-    let to = Timestamp(to_ms * 1_000_000);
-    let plan = p.control().seek_when_ready(to, SeekMode::Accurate);
-    assert!(matches!(plan, Some(Ok(_))), "{plan:?}, {to_ms}");
-    assert!(step_through(&mut run), "the run ends, {to_ms}");
-    let _ = run.finish();
+    let (mut play, seen) = Play::of(file, streams, 16);
+    play.seek(Timestamp(to_ms * 1_000_000));
+    play.end();
     seen
 }
 
@@ -422,6 +474,157 @@ fn a_seek_in_sound_alone_reads_on_from_its_landing_to_the_end_once() {
     let [sound] = sought(&grouped_film(300, 1), [1], 59_500);
     let (_, sounds) = unbroken(&sound, "sound");
     assert!((270..=297).contains(sounds.start()) && *sounds.end() == 299, "{sounds:?}");
+}
+
+#[test]
+fn a_track_joined_behind_a_seek_leaves_it_its_keyframe_and_no_hole_in_the_pictures() {
+    for (group, to_ms) in [(1, 40_500), (15, 44_800), (30, 59_800)] {
+        let file = grouped_film(300, group);
+        let to = Timestamp(to_ms * 1_000_000);
+        for passes in 0.. {
+            let (mut play, [video]) = Play::of(&file, [0], 2);
+            let planned = play.seek(to);
+            (0..passes).for_each(|_| play.pass());
+            if video.lock().unwrap().last().is_some_and(|unit| unit.0 == Some(59_800_000_000)) {
+                assert!(passes > 20, "{passes} passes, {group} s apart");
+                break;
+            }
+            let sound = play.join(1, to, planned);
+            play.end();
+            let case = format!("{group} s apart, joined behind {passes} passes");
+            let floor = to_ms / 1000 / group * group * 5;
+            let (key, pictures) = unbroken(&video, &case);
+            assert!(key && *pictures.start() <= floor, "{pictures:?}, {case}");
+            let (_, sounds) = unbroken(&sound, &case);
+            assert!(*sounds.start() <= to_ms / 200, "{sounds:?}, {case}");
+            assert_eq!((*pictures.end(), *sounds.end()), (299, 299), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_video_that_joins_a_sound_starts_at_the_keyframe_before_the_position() {
+    for (group, at_ms) in [(1, 12_600), (8, 23_800), (15, 59_800)] {
+        let file = grouped_film(300, group);
+        let (mut play, [sound]) = Play::of(&file, [1], 2);
+        while sound.lock().unwrap().len() < at_ms as usize / 200 {
+            play.pass();
+        }
+        let at = Timestamp(at_ms * 1_000_000);
+        let index = play.pipeline.index(play.demux).expect("an index");
+        let video = play.join(0, at, index.resolve(at).expect("a restart"));
+        play.end();
+        let case = format!("{group} s apart at {at_ms} ms");
+        assert_eq!(unbroken(&sound, &case).1, 0..=299, "{case}");
+        let (key, pictures) = unbroken(&video, &case);
+        let floor = at_ms / 1000 / group * group * 5;
+        assert!(key && *pictures.start() <= floor, "{pictures:?}, {case}");
+        assert_eq!(*pictures.end(), 299, "{case}");
+    }
+}
+
+/// The byte and the time of the keyframe at `secs` in the index of a whole run of `file`.
+fn entry(file: &Arc<[u8]>, secs: u64) -> (u64, Timestamp) {
+    let index = whole(file).2;
+    let entry = index.keyframe(Timestamp(secs * 1_000_000_000)).expect("a keyframe");
+    (entry.byte, Timestamp(entry.time_ns))
+}
+
+#[test]
+fn two_tracks_joined_in_a_row_each_start_where_they_were_planned() {
+    let file = grouped_film(300, 1);
+    // An estimate may lie behind what it is for.
+    let plan = |secs: u64, late: u64| match entry(&file, secs) {
+        (byte, _) if late > 0 => (byte + late, Timestamp(secs * 1_000_000_000 + 1)),
+        known => known,
+    };
+    let cases = [(3, 9, [0, 0]), (9, 3, [0, 0]), (3, 9, [30_000; 2]), (9, 3, [30_000; 2])];
+    for (first, second, late) in cases.into_iter().chain([(3, 9, [30_000, 0])]) {
+        for passes in 0..12 {
+            let (mut play, [video]) = Play::of(&file, [0], 2);
+            while video.lock().unwrap().len() < 60 {
+                play.pass();
+            }
+            let one = play.join(1, Timestamp(first * 1_000_000_000), plan(first, late[0]));
+            (0..passes).for_each(|_| play.pass());
+            let two = play.join(2, Timestamp(second * 1_000_000_000), plan(second, late[1]));
+            play.end();
+            let case = format!("{first} s, {passes} passes later {second} s, {late:?} late");
+            assert_eq!(unbroken(&video, &case).1, 0..=299, "{case}");
+            for (seen, planned) in [(one, first), (two, second)] {
+                let (_, sounds) = unbroken(&seen, &case);
+                assert!(
+                    *sounds.start() <= planned * 5 && *sounds.end() == 299,
+                    "{sounds:?}, {case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_track_joined_ahead_of_a_seeks_first_unit_starts_no_later_than_the_seek() {
+    let file = grouped_film(300, 1);
+    for passes in 0..6 {
+        let (mut play, [video]) = Play::of(&file, [0], 2);
+        while video.lock().unwrap().len() < 100 {
+            play.pass();
+        }
+        play.seek(Timestamp(8_000_000_000));
+        (0..passes).for_each(|_| play.pass());
+        let sound = play.join(1, Timestamp(12_000_000_000), entry(&file, 12));
+        play.end();
+        let case = format!("{passes} passes");
+        let (key, pictures) = unbroken(&video, &case);
+        assert!(key && *pictures.start() <= 40 && *pictures.end() == 299, "{pictures:?}, {case}");
+        let (_, sounds) = unbroken(&sound, &case);
+        assert!(*sounds.start() <= 60 && *sounds.end() == 299, "{sounds:?}, {case}");
+    }
+}
+
+#[test]
+fn two_tracks_joined_behind_a_seek_leave_it_its_keyframe() {
+    let file = grouped_film(300, 15);
+    let to = Timestamp(44_500_000_000);
+    for passes in 0..40 {
+        let (mut play, [video]) = Play::of(&file, [0], 2);
+        let planned = play.seek(to);
+        let sounds = [1, 2].map(|stream| {
+            let seen = play.join(stream, to, planned);
+            (0..passes).for_each(|_| play.pass());
+            seen
+        });
+        play.end();
+        let case = format!("{passes} passes");
+        assert_eq!(unbroken(&video, &case), (true, 150..=299), "{case}");
+        for seen in sounds {
+            let (_, sounds) = unbroken(&seen, &case);
+            assert!(*sounds.start() <= 222 && *sounds.end() == 299, "{sounds:?}, {case}");
+        }
+    }
+}
+
+#[test]
+fn a_seek_right_behind_a_joined_track_starts_at_its_own_keyframe() {
+    let file = grouped_film(300, 8);
+    for passes in 0..6 {
+        let (mut play, [video]) = Play::of(&file, [0], 2);
+        while video.lock().unwrap().len() < 20 {
+            play.pass();
+        }
+        let sound = play.join(1, Timestamp(3_000_000_000), (0, Timestamp::ZERO));
+        (0..passes).for_each(|_| play.pass());
+        while play.pipeline.changing() {
+            play.pass();
+        }
+        play.seek(Timestamp(47_000_000_000));
+        play.end();
+        let case = format!("{passes} passes");
+        let (key, pictures) = unbroken(&video, &case);
+        assert!(key && (100..=200).contains(pictures.start()), "{pictures:?}, {case}");
+        let (_, sounds) = unbroken(&sound, &case);
+        assert!((100..=235).contains(sounds.start()), "{sounds:?}, {case}");
+    }
 }
 
 /// The keyframe at `ns` a seek landed on, where the stretch before it was not read.

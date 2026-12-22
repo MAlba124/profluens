@@ -597,8 +597,9 @@ impl OpenAt {
             } else {
                 self.chapters = Chapters::Moov(moov_span.clone());
             }
-            let track =
-                head.get(moov_span).and_then(profluens_containers::mp4::chapters::chapter_track);
+            // the titles are samples spread over the mdat, up to a read each
+            let track = (head.get(moov_span).filter(|_| self.want.chapters))
+                .and_then(profluens_containers::mp4::chapters::chapter_track);
             if let Some(track) = track.filter(|track| !track.samples.is_empty()) {
                 self.stage = Stage::Chapters(Box::new(TextAt::new(track)));
                 return Ok(None);

@@ -310,6 +310,39 @@ fn chapters_of_every_container_are_one_form() {
     }
 }
 
+/// [`Want::meta`] alone keeps the tags and reads no title of an MP4's chapter track.
+#[test]
+fn want_meta_without_chapters_reads_no_chapter_track() {
+    use profluens_tags::item::chapters;
+    let tags_only = Want { chapters: false, ..Want::ALL };
+    for name in ["chapters.mp4", "chapters.mov"] {
+        let rel = format!("fixtures/out/{name}");
+        if !path(&rel).exists() {
+            eprintln!("{name} not generated, skipped");
+            continue;
+        }
+        let b = std::fs::read(path(&rel)).unwrap();
+        let open = |want: Want| {
+            let mut log = Vec::new();
+            // a window the chapters, spread over the mdat, lie past
+            let caps = Caps { window: 1024, ..Caps::default() };
+            let mut machine = OpenAt::new(b.len() as u64, want, caps);
+            (drive_slice_log(&mut machine, &b, &mut log).unwrap(), log.len())
+        };
+        let ((all, all_reads), (o, reads)) = (open(Want::ALL), open(tags_only));
+        assert_eq!(profluens_tags::of(&o), profluens_tags::of(&all), "{name}");
+        assert_eq!((&o.tracks, o.duration_ns), (&all.tracks, all.duration_ns), "{name}");
+        assert!(!chapters(&all).is_empty(), "{name}");
+        assert!(!all.chapter_track().samples.is_empty(), "{name}");
+        assert!(o.chapter_track().samples.is_empty(), "{name}");
+        // the titles of the mov lie in the window read either way
+        let fewer = usize::from(name == "chapters.mp4");
+        assert_eq!(all_reads - reads, fewer, "{name}");
+        // the chpl of an MP4 is in the moov the tags are read from
+        assert_eq!(chapters(&o).is_empty(), name != "chapters.mp4", "{name}");
+    }
+}
+
 /// Want::PLAYBACK exposes chapters without ordinary tags or cover art, including Matroska
 /// chapters whose titles live in chapter-targeted Tags.
 #[test]

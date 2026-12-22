@@ -36,7 +36,8 @@ pub struct Want {
     /// or fold none.
     pub index: bool,
     /// The tags, pictures and chapters, for `profluens_tags::of` and
-    /// `profluens_tags::item::chapters`.
+    /// `profluens_tags::item::chapters`. An MP4's QuickTime chapter track, up to a read a title,
+    /// only with [`Want::chapters`] too.
     pub meta: bool,
     /// Chapters alone when [`Want::meta`] is false. Matroska reads Chapters (and Tags when
     /// Chapters exist, for UID-targeted chapter titles) without Attachments, MP4 reads any
@@ -356,8 +357,8 @@ pub struct Opened {
     pub(crate) meta: Meta,
     /// Chapter-only bytes when [`Want::chapters`] was set without [`Want::meta`].
     pub(crate) chapters: Chapters,
-    /// An MP4's QuickTime chapter track with its samples read, when [`Want::meta`] or
-    /// [`Want::chapters`] asks for it, else empty.
+    /// An MP4's QuickTime chapter track with its samples read, when [`Want::chapters`] asks for
+    /// it, else empty.
     pub(crate) chapter_track: profluens_containers::mp4::chapters::ChapterTrack,
     pub skipped: Vec<Skipped>,
 }

@@ -628,6 +628,20 @@ fn a_seek_starts_at_the_last_key_read_before_its_target_though_it_is_not_publish
     }
 }
 
+/// The bytes are at the front, so the one estimated for the target lies ahead of its keyframe.
+#[test]
+fn a_seek_whose_byte_is_estimated_ahead_of_the_last_key_read_starts_at_that_key() {
+    let picture = |s| if s < 30 { 6 << 10 } else { 200 };
+    let film = Film { secs: 60, key: &|s| s % 10 == 0, picture: &picture, ..FILM };
+    let mut play = Play::of(&film.build(), &[VIDEO, SOUND]);
+    play.until(|play| play.came(VIDEO, 26 * 25));
+    play.seek(23_000);
+    play.until(|_| false);
+    let video = play.taken(VIDEO);
+    assert_eq!((video[0], hole(&video, PICTURE_MS)), ((20_000, true), None));
+    sounds_from(&play.taken(SOUND), 23_000);
+}
+
 #[test]
 fn a_key_seek_starts_at_the_last_key_read_before_its_target_and_shows_the_first_from_it_on() {
     let (mut play, clusters) = lagging(&LAGS, &[VIDEO]);

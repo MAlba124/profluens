@@ -3272,8 +3272,10 @@ impl MkvDemux {
     /// names is the last published, which may lie minutes before. A restart for a track that
     /// joins starts where it was planned, it may go back for more than a keyframe.
     fn last_read(&self, from: SeekTarget) -> SeekTarget {
-        let seeks = self.seek.cues.is_empty() && self.video_from.map(Timestamp) == Some(from.at);
-        match self.seek.grown.before(self.cued_from).filter(|key| seeks && key.0 > from.to_byte) {
+        let grown = &self.seek.grown;
+        let keyed = self.seek.cues.is_empty() && grown.keyed(from.to_byte);
+        let seeks = keyed && self.video_from.map(Timestamp) == Some(from.at);
+        match grown.before(self.cued_from).filter(|key| seeks && key.0 > from.to_byte) {
             Some((to_byte, time)) => SeekTarget { to_byte, at: Timestamp(time) },
             None => from,
         }

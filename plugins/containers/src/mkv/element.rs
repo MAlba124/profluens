@@ -1244,8 +1244,9 @@ pub struct MkvDemux {
     held_false_keys: [Option<u64>; 8],
 }
 
-/// A pulled start that a seek follows reads nothing until that seek, the bytes at the head of
-/// the file would only be thrown away and hold the disk from the seek's.
+/// A pulled start that a seek follows reads nothing until that seek but the Cues it was not given,
+/// the seek waits for them. The bytes at the head of the file would only be thrown away and hold
+/// the disk from the seek's.
 #[cfg(feature = "mkv_demux")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hold {
@@ -1613,8 +1614,8 @@ impl MkvDemux {
 
     /// The Cues read already, every track's, so the demuxer reads none. `at` is where they lie in
     /// the file, the end of the Clusters the pool is sized for, as when it reads them itself.
-    /// A pulled run asks nothing from the start until its first seek, for a run started only
-    /// to seek. One whose first restart is already a seek's goes as any.
+    /// A pulled run asks nothing but its Cues from the start until its first seek, for a run
+    /// started only to seek. One whose first restart is already a seek's goes as any.
     pub fn with_held_start(mut self) -> Self {
         self.hold = Hold::Armed;
         self
@@ -3237,6 +3238,10 @@ impl MkvDemux {
                 });
             }
         }
+        if self.hold == Hold::Holding {
+            self.ask_cues(ctx);
+            return Ok(Flow::Ok);
+        }
         if self.still_done {
             self.ask_cues(ctx);
             self.ask_side(ctx);
@@ -4105,6 +4110,7 @@ impl Element for MkvDemux {
 impl MkvDemux {
     fn demux(&mut self, ctx: &mut Ctx, inputs: &mut Inputs<'_>) -> Result<Flow, Error> {
         if let Some(from) = ctx.pull_reset(Self::IN) {
+            // a seek to the start restarts at the same place, only the start itself is held
             let start = from.to_byte == 0 && from.at == Timestamp::ZERO;
             self.hold = match self.hold {
                 Hold::Armed if start => Hold::Holding,
@@ -4123,9 +4129,6 @@ impl MkvDemux {
                 held = self.hold == Hold::Holding
             );
             self.restart_pull(ctx, from);
-        }
-        if self.hold == Hold::Holding && ctx.pulls(Self::IN) {
-            return Ok(Flow::Ok);
         }
         if ctx.pulls(Self::IN) {
             return self.pull(ctx, inputs);
@@ -4206,6 +4209,7 @@ impl MkvDemux {
                 let at = target.map_or(0, |t| t.to_byte);
                 log!(&*ctx, Level::Debug, "flush", seek = target.is_some(), at = at);
                 self.still_done = false;
+                self.hold = Hold::Off;
                 self.held_false_keys = [None; 8];
                 self.teller.restart();
                 self.measured.clear();

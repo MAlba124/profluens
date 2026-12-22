@@ -19,7 +19,7 @@ use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
-use profluens_core::pipeline::{Index, IndexEntry, Pipeline, Reach, SeekMode, SeekPlan};
+use profluens_core::pipeline::{Index, IndexEntry, Pipeline, Reach, SeekMode, SeekPlan, Serves};
 use profluens_core::pull::Ask;
 use profluens_core::time::Timestamp;
 use profluens_core_elements::io::FileSrc;
@@ -215,6 +215,7 @@ impl Element for MemSrc {
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         if self.pull.is_some() {
             ctx.offer_ranges(Self::OUT);
+            ctx.publish_serves(Serves::FILE);
         }
         Ok(())
     }
@@ -648,6 +649,48 @@ fn a_held_start_reads_nothing_until_its_seek() {
         assert_eq!(first.0, to_byte, "read from the seek's Cluster");
         let rows = seen[0].lock().unwrap().rows.clone();
         assert_eq!(rows.iter().flatten().next(), Some(&target), "the seek's keyframe first");
+        control.stop();
+        run.join().expect("the run thread").expect("the run ends");
+    }
+}
+
+/// A held start reads the Cues it was not given, the seek it waits for is planned on them. Cues
+/// that are not where the SeekHead puts them leave the seek to go by the bytes.
+#[test]
+fn a_held_start_reads_the_cues_its_seek_waits_for() {
+    let whole = film(4_000, 1_000, true, true);
+    let cues = cues_at(&whole) as usize;
+    let mut zeroed = whole.clone();
+    zeroed[cues..].fill(0);
+    let cut = whole[..cues].to_vec();
+    for (name, file, complete) in
+        [("whole", &whole, true), ("cut", &cut, false), ("zeroed", &zeroed, false)]
+    {
+        let asks = Arc::new(Mutex::new(Vec::new()));
+        let pulled = Pulled {
+            held_at: u64::MAX,
+            held: Vec::new(),
+            release: Arc::new(AtomicBool::new(true)),
+            end: Arc::new(AtomicBool::new(false)),
+            served: None,
+            asks: Some(Arc::clone(&asks)),
+        };
+        let mut p = profluens_reactor::pipeline();
+        let src = p.add(MemSrc { data: file.clone(), chunk: 0, pos: 0, pull: Some(pulled) });
+        let demux = MkvDemux::new(header(file)).with_len(file.len() as u64).with_held_start();
+        let (demux, seen) = build(&mut p, src, demux, &|_| true);
+        let (control, tap) = (p.control(), p.tap_handle());
+        let run = std::thread::spawn(move || p.run());
+        let mut plan = None;
+        until("the seek is taken", || {
+            plan = control.seek_when_ready(Timestamp(2_000 * MS), SeekMode::Accurate);
+            plan.is_some()
+        });
+        assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{name} {plan:?}");
+        assert_eq!(tap.index(demux).expect("published").complete, complete, "{name}");
+        let first = asks.lock().unwrap().first().copied().expect("an ask");
+        assert_eq!(first.0, cues as u64, "{name}, the Cues are read ahead of the seek");
+        until("a picture", || seen[0].lock().unwrap().rows.iter().any(Option::is_some));
         control.stop();
         run.join().expect("the run thread").expect("the run ends");
     }

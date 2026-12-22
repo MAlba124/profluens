@@ -98,6 +98,11 @@ pub const MAX_TRAKS: usize = 2 * MAX_TRACKS;
 /// An audio track has a sync sample every packet, so its index is thinned to this.
 pub const MAX_INDEX_ENTRIES: usize = 8_192;
 
+/// The places the index names ahead of its first entry are this far apart, further where they
+/// would be more than [`MAX_LEAD`].
+const LEAD_STEP_NS: u64 = 1_000_000_000;
+const MAX_LEAD: u64 = 256;
+
 /// The most captions an index names across its text tracks, 8 MiB of them. An empty sample
 /// costs the file no octet, so the file length does not bound them.
 pub const MAX_CAPTIONS: usize = 1 << 18;
@@ -1131,7 +1136,7 @@ impl Tables {
                 uncued,
                 ..Index::default()
             };
-            return (index, 0);
+            return (index.led_from(frag.start), 0);
         }
         let keys = || {
             let true_key = |(id, _): &(SampleId, Sample)| !false_key(false_keys, *id);
@@ -1161,11 +1166,17 @@ impl Tables {
         let every = listed.map(|_| Keys::new(self.table(track), track, 0).step_by(stride));
         let thinned = listed.is_none().then(|| keys().step_by(stride));
         let mut seen = 0usize;
+        let mut lead = Vec::new();
         for (_, s) in every.into_iter().flatten().chain(thinned.into_iter().flatten()) {
             seen += 1;
             index_steps(1);
             let time_ns = self.tracks[track].stamp_ns(s.pts());
             if ascends(&entries, time_ns, s.offset()) {
+                if entries.is_empty() {
+                    let step = LEAD_STEP_NS.max(time_ns.div_ceil(MAX_LEAD));
+                    let ahead = (0..time_ns).step_by(step as usize);
+                    lead = ahead.map(|at| (at, sweep.restart(at, on).to_byte)).collect();
+                }
                 let r = sweep.restart(time_ns, on);
                 entries.push(IndexEntry {
                     time_ns,
@@ -1185,6 +1196,7 @@ impl Tables {
             grouped,
             captions,
             uncued,
+            lead,
             ..Index::default()
         };
         (index, count)

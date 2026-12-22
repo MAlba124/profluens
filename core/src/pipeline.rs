@@ -320,6 +320,9 @@ pub struct Index {
     /// or for the first back to the start. While not `complete` the keyframe there is unknown and
     /// a target there estimated.
     pub unread: Vec<u64>,
+    /// Where the streams the entries are not of restart for a target ahead of the first entry,
+    /// `(time, byte)` ascending from the start of the media at 0. Empty when nothing lies there.
+    pub lead: Vec<(u64, u64)>,
 }
 
 impl Default for Index {
@@ -336,6 +339,7 @@ impl Default for Index {
             captions: Vec::new(),
             uncued: Vec::new(),
             unread: Vec::new(),
+            lead: Vec::new(),
         }
     }
 }
@@ -348,6 +352,17 @@ struct Around<'a> {
 }
 
 impl Index {
+    /// With the other streams read from `start`, where the media starts, for a target ahead of a
+    /// first entry later than 0.
+    // Cold path, once per publication.
+    #[allow(clippy::disallowed_methods)]
+    pub fn led_from(mut self, start: u64) -> Self {
+        if self.entries.first().is_some_and(|first| first.time_ns > 0) {
+            self.lead = vec![(0, start)];
+        }
+        self
+    }
+
     fn floor(&self, ns: u64) -> Option<&IndexEntry> {
         let n = self.entries.partition_point(|e| e.time_ns <= ns);
         n.checked_sub(1).map(|n| &self.entries[n])
@@ -381,6 +396,14 @@ impl Index {
         self.around(ns).unknown
     }
 
+    /// The last of `lead` at or before `ns`, `None` from the first entry on and where what lies
+    /// before it was not read.
+    fn ahead(&self, ns: u64) -> Option<(u64, u64)> {
+        let before = self.entries.first().is_some_and(|first| ns < first.time_ns);
+        let last = self.lead.partition_point(|at| at.0 <= ns).checked_sub(1)?;
+        self.lead.get(last).copied().filter(|_| before && !self.unknown(ns))
+    }
+
     /// The keyframe at or before `target`, `None` before the first entry and where it is unknown.
     pub fn keyframe(&self, target: Timestamp) -> Option<&IndexEntry> {
         let around = self.around(target.nanos()?);
@@ -411,12 +434,19 @@ impl Index {
 
     /// Where the source restarts to link stream `stream` at `at`, the entry at or before `at`, or
     /// for a caption stream the one below the block of a caption of the stream up at `at` or
-    /// stored between that entry and the next. Where [`Self::keyframe`] is unknown it is resolved
-    /// as a seek there. None without an entry.
+    /// stored between that entry and the next. Ahead of the first entry any stream but the one of
+    /// the entries restarts by `lead`. Where [`Self::keyframe`] is unknown it is resolved as a
+    /// seek there. None without an entry.
     pub fn restart_for(&self, stream: u32, at: Timestamp) -> Option<(u64, Timestamp)> {
         let ns = at.nanos()?;
         if self.unknown(ns) {
             return self.resolve(at);
+        }
+        if let Some((_, byte)) = self.ahead(ns).filter(|_| self.stream != Some(stream)) {
+            // the lead may be built without a caption stream that is not linked yet
+            let up = |c: &Caption| c.stream == stream && c.end_ns > ns && c.byte < byte;
+            let behind = self.captions.iter().any(up) || self.uncued.contains(&stream);
+            return Some((if behind { self.lead[0].1 } else { byte }, at));
         }
         let k = self.entries.partition_point(|e| e.time_ns <= ns).saturating_sub(1);
         let key = self.entries.get(k)?;
@@ -440,11 +470,15 @@ impl Index {
         Some((earliest.1, Timestamp(earliest.0)))
     }
 
-    /// Where the source restarts for `plan`, `None` for a plan that restarts nothing.
+    /// Where the source restarts for `plan`, `None` for a plan that restarts nothing. One that
+    /// presents from ahead of the first entry restarts by `lead`.
     pub fn restart(&self, plan: SeekPlan) -> Option<(u64, Timestamp)> {
-        let SeekPlan::Seek { to_byte, key, .. } = plan else {
+        let SeekPlan::Seek { to_byte, key, to_time } = plan else {
             return None;
         };
+        if let Some((time, byte)) = to_time.nanos().and_then(|ns| self.ahead(ns)) {
+            return Some((byte, Timestamp(time)));
+        }
         let entry = key
             .nanos()
             .and_then(|ns| self.floor(ns))

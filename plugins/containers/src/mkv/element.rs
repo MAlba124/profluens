@@ -1780,6 +1780,7 @@ impl MkvDemux {
             captions,
             uncued,
             unread,
+            lead: Vec::new(),
         };
         self.rated = Some(index.clone());
         ctx.publish_index(index);

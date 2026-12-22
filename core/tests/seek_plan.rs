@@ -418,6 +418,60 @@ fn a_seek_restarts_the_source_where_its_keyframe_entry_says() {
     assert_eq!(index.restart(SeekPlan::Unseekable), None);
 }
 
+/// Pictures from 10 s on beside a sound stored from byte 100, a sound frame a second.
+fn late_pictures() -> Index {
+    let entries = [(MS(10_000).0, 9_000), (MS(20_000).0, 18_000)];
+    let lead = (0..10).map(|sec| (MS(sec * 1_000).0, 100 + sec * 800)).collect();
+    Index { stream: Some(0), lead, ..whole(&entries, 40_000) }
+}
+
+/// Ahead of the first entry the video still starts at it, the source where the sound at the
+/// target is stored.
+#[test]
+fn a_target_ahead_of_the_first_entry_restarts_the_source_by_the_lead() {
+    let index = late_pictures();
+    let restart = |to, mode| {
+        let plan = index.plan(MS(to), mode, MS(30_000), None, Reach::Group);
+        (plan, index.restart(plan))
+    };
+    assert_eq!(restart(0, ACCURATE), (seek(9_000, 10_000, 0), Some((100, MS(0)))));
+    assert_eq!(restart(4_300, ACCURATE), (seek(9_000, 10_000, 4_300), Some((3_300, MS(4_000)))));
+    let at_first = (seek(9_000, 10_000, 10_000), Some((9_000, MS(10_000))));
+    assert_eq!(restart(10_000, ACCURATE), at_first);
+    assert_eq!(restart(4_300, SeekMode::Keyframe), at_first, "a snap lands on the picture");
+}
+
+#[test]
+fn a_stream_linked_ahead_of_the_first_entry_restarts_by_the_lead_unless_the_entries_are_its_own() {
+    let mut index = late_pictures();
+    assert_eq!(index.restart_for(1, MS(4_300)), Some((3_300, MS(4_300))));
+    assert_eq!(index.restart_for(0, MS(4_300)), Some((9_000, MS(10_000))));
+    assert_eq!(index.restart_for(1, MS(10_000)), Some((9_000, MS(10_000))));
+    index.captions =
+        vec![Caption { stream: 2, time_ns: MS(3_000).0, end_ns: MS(5_000).0, byte: 9 }];
+    assert_eq!(index.restart_for(2, MS(4_300)), Some((100, MS(4_300))), "its caption lies before");
+    assert_eq!(index.restart_for(2, MS(5_000)), Some((4_100, MS(5_000))), "it ended");
+    index.uncued = vec![3];
+    assert_eq!(index.restart_for(3, MS(4_300)), Some((100, MS(4_300))), "one may be up");
+}
+
+/// The start of a file last read far behind it is not gone back to for a target the estimate
+/// places past the first entry.
+#[test]
+fn a_target_in_a_stretch_not_read_ahead_of_the_first_entry_restarts_by_no_lead() {
+    let index = Index { complete: false, unread: vec![MS(10_000).0], ..late_pictures() };
+    let plan = index.plan(MS(9_500), ACCURATE, MS(30_000), None, Reach::Group);
+    assert_eq!(plan, seek(9_000, 10_000, 9_500));
+    assert_eq!(index.restart(plan), Some((9_000, MS(10_000))));
+}
+
+#[test]
+fn an_index_is_led_from_the_start_only_where_its_first_entry_comes_later() {
+    assert_eq!(whole(&[(MS(80).0, 900)], 40_000).led_from(300).lead, [(0, 300)]);
+    assert_eq!(whole(&[(0, 900)], 40_000).led_from(300).lead, []);
+    assert_eq!(Index::default().led_from(300).lead, []);
+}
+
 mod published {
     use std::sync::Arc;
 

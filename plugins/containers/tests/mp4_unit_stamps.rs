@@ -233,16 +233,21 @@ fn a_decode_time_the_edit_puts_below_0_is_none_and_the_rest_are_stated() {
 /// them `last` long in place of the tables' last.
 fn audio_movie(entry: Entry, frames: u32, frame: u32, last: u32, fragment: u32) -> Vec<u8> {
     let edit = Edit { empty: 0, media_time: 2112, duration: 0 };
-    edited_movie(entry, edit, (frames, fragment), (frame, last))
+    edited_movie(entry, 48_000, edit, (frames, fragment), (frame, last))
 }
 
 fn edited_movie(
     entry: Entry,
+    rate: u32,
     edit: Edit,
     (frames, fragment): (u32, u32),
     (frame, last): (u32, u32),
 ) -> Vec<u8> {
-    let head = writer::audio_head(1, entry, 48_000, 2);
+    let text = entry == Entry::Tx3g;
+    let mut head = writer::audio_head(1, entry, rate, 2);
+    if text {
+        head.handler = writer::Handler::Text;
+    }
     let tail = |n: u32, count: u32| if n + 1 == count { last } else { frame };
     let hint = |n: u32| if fragment == 0 { tail(n, frames) } else { frame };
     let build = |offset: u64| {
@@ -262,8 +267,10 @@ fn edited_movie(
     };
     let head_len = build(0).len() as u64;
     let mut file = build(head_len + 8);
-    file.extend_from_slice(&(8 + frames * 8).to_be_bytes());
-    file.extend_from_slice(b"mdat");
+    if frames != 0 {
+        file.extend_from_slice(&(8 + frames * 8).to_be_bytes());
+        file.extend_from_slice(b"mdat");
+    }
     for n in 0..frames {
         file.extend_from_slice(&[n as u8; 8]);
     }
@@ -284,6 +291,15 @@ fn edited_movie(
 
 fn aac() -> Entry {
     Entry::Aac(vec![0x11, 0x90])
+}
+
+/// An [`audio_movie`] of MPEG audio at `rate`, its entry made `kind`.
+fn as_entry(kind: &[u8; 4], rate: u32, split: (u32, u32), (frame, last): (u32, u32)) -> Vec<u8> {
+    let edit = Edit { empty: 0, media_time: 0, duration: 0 };
+    let mut file = edited_movie(Entry::Mp3, rate, edit, split, (frame, last));
+    let entry = file.windows(4).position(|w| w == b"mp4a").unwrap();
+    file[entry..entry + 4].copy_from_slice(kind);
+    file
 }
 
 fn durations(units: &[Unit]) -> Vec<Option<u64>> {
@@ -366,7 +382,7 @@ fn shown(file: &[u8]) -> Vec<(i64, bool)> {
 fn audio_priming_behind_an_empty_edit_is_hidden_up_to_the_frame_the_edit_splits() {
     let late = |media_time| Edit { empty: 500, media_time, duration: 0 };
     for split in [(4, 0), (3, 1), (0, 4)] {
-        let of = |edit| shown(&edited_movie(aac(), edit, split, (1024, 1024)));
+        let of = |edit| shown(&edited_movie(aac(), 48_000, edit, split, (1024, 1024)));
         assert_eq!(
             of(late(1024)),
             [(22_976, true), (24_000, false), (25_024, false), (26_048, false)],
@@ -391,6 +407,19 @@ fn audio_priming_behind_an_empty_edit_is_hidden_up_to_the_frame_the_edit_splits(
     }
 }
 
+/// The last cue of a fragment lasts to the fragment's end of its track, behind the empty edit
+/// as the cue is.
+#[test]
+fn the_last_cue_of_a_fragment_behind_an_empty_edit_lasts_what_its_row_states() {
+    let late = Edit { empty: 500, media_time: 0, duration: 0 };
+    let file = edited_movie(Entry::Tx3g, 1000, late, (0, 3), (200, 100));
+    let mut reader = Mp4Reader::new(&file).expect("resolves");
+    reader.push_bytes(&file);
+    let cues: Vec<_> =
+        std::iter::from_fn(|| reader.next_sample()).map(|s| (s.pts, s.span)).collect();
+    assert_eq!(cues, [(500, Some(200)), (700, Some(200)), (900, Some(100))]);
+}
+
 /// Six frames in the tables of a fragmented `moov`, six more in a `moof`, the last 448 ticks.
 #[test]
 fn a_fragmented_moovs_aac_frames_and_its_fragments_last_their_whole_frame() {
@@ -398,6 +427,59 @@ fn a_fragmented_moovs_aac_frames_and_its_fragments_last_their_whole_frame() {
     let audio = &every_pad(&file, false)[0];
     assert_eq!(durations(audio), [Some(AAC_FRAME_NS); 12]);
     assert!(audio.iter().all(|u| u.dts == u.pts));
+}
+
+/// The last frame's delta shortened to the real end as ffmpeg writes it. The entry names no
+/// layer and no block count, the delta most frames take tells an MPEG-2 Layer II frame of 1152
+/// samples from a Layer III one and an E-AC-3 frame of fewer than 6 blocks.
+#[test]
+fn a_shortened_last_frame_of_a_fixed_length_lasts_its_whole_frame() {
+    for (name, kind, rate, frame, frame_ns) in [
+        ("AC-3", b"ac-3", 48_000, 1536, 32_000_000),
+        ("E-AC-3", b"ec-3", 48_000, 1536, 32_000_000),
+        ("E-AC-3 of 1 block", b"ec-3", 48_000, 256, 5_333_333),
+        ("E-AC-3 of 2 blocks", b"ec-3", 48_000, 512, 10_666_666),
+        ("E-AC-3 of 3 blocks", b"ec-3", 48_000, 768, 16_000_000),
+        ("MP3", b"mp4a", 48_000, 1152, 24_000_000),
+        ("MP3 at 32 kHz", b"mp4a", 32_000, 1152, 36_000_000),
+        ("MP3 at 24 kHz", b"mp4a", 24_000, 576, 24_000_000),
+        ("Layer II at 24 kHz", b"mp4a", 24_000, 1152, 48_000_000),
+        ("Layer I", b"mp4a", 48_000, 384, 8_000_000),
+    ] {
+        for (frames, fragment) in [(6, 0), (3, 3), (0, 6)] {
+            let file = as_entry(kind, rate, (frames, fragment), (frame, 100));
+            let units = &every_pad(&file, false)[0];
+            assert_eq!(durations(units), [Some(frame_ns); 6], "{name} {frames}+{fragment}");
+        }
+    }
+    // an init segment alone tells no length, each frame lasts what its row states
+    let whole = as_entry(b"ec-3", 48_000, (0, 6), (256, 100));
+    let init = whole.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    let mut reader = Mp4Reader::new(&whole[..init]).expect("resolves");
+    reader.push_bytes(&whole);
+    let spans: Vec<_> = std::iter::from_fn(|| reader.next_sample()).map(|s| s.span).collect();
+    assert_eq!(spans, [Some(256), Some(256), Some(256), Some(256), Some(256), Some(100)]);
+    // a lone shortened frame tells no length, the format's usual one is taken
+    let lone = as_entry(b"ec-3", 48_000, (1, 0), (1536, 100));
+    assert_eq!(durations(&every_pad(&lone, false)[0]), [Some(32_000_000)]);
+    let lone = as_entry(b"mp4a", 32_000, (1, 0), (1152, 100));
+    assert_eq!(durations(&every_pad(&lone, false)[0]), [Some(36_000_000)]);
+    let lone = as_entry(b"mp4a", 24_000, (1, 0), (576, 100));
+    assert_eq!(durations(&every_pad(&lone, false)[0]), [Some(24_000_000)]);
+}
+
+#[test]
+fn a_sample_of_several_audio_frames_lasts_what_the_tables_give_it() {
+    for (name, kind, rate, frames, sample_ns) in [
+        ("two E-AC-3 frames", b"ec-3", 48_000, 3072, 64_000_000),
+        ("two MP3 frames", b"mp4a", 48_000, 2304, 48_000_000),
+        ("three MP3 frames at 24 kHz", b"mp4a", 24_000, 1728, 72_000_000),
+    ] {
+        for split in [(3, 0), (0, 3)] {
+            let file = as_entry(kind, rate, split, (frames, frames));
+            assert_eq!(durations(&every_pad(&file, false)[0]), [Some(sample_ns); 3], "{name}");
+        }
+    }
 }
 
 /// Opus frames vary, the timing tables give each its ticks, the last's as stated.

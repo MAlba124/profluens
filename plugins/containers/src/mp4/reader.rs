@@ -285,7 +285,8 @@ pub struct Track {
     /// The delay of audio without priming, what the first edit cuts of the sample it splits,
     /// else the whole media time where no edit was followed on the tables, 0 for unknown.
     pub(crate) cut_delay: i64,
-    /// The ticks every frame decodes to where the codec fixes it, AAC and AC-3, else 0.
+    /// The ticks every frame decodes to where the codec fixes it, AAC, AC-3, E-AC-3 and MPEG
+    /// audio, else 0.
     pub(crate) frame_decodes: u32,
     /// Where an audio track's real audio ends in ns on the clock of [`Track::stamp_ns`] less
     /// [`Track::delay_ticks`], the end of its last edit, else what an iTunSMPB item states for
@@ -2818,6 +2819,7 @@ fn fragment_rates(head: &[u8], mut at: usize, tracks: &mut [Track], trex: &[Trex
                 0 => x.duration,
                 most => most,
             };
+            track.frame_decodes = frame_decodes(&track.entry, track.timescale, track.frame_ticks);
         }
     }
 }
@@ -3148,7 +3150,7 @@ fn resolve_track(
             duration_ns = spans;
         }
     }
-    let frame_decodes = frame_decodes(&entry, mdhd.timescale);
+    let frame_decodes = frame_decodes(&entry, mdhd.timescale, frame_ticks);
     // the stamps less the delay run on the edits' timeline, the last one ends the audio
     let audio_end_ns = match edits.as_ref() {
         Some(list) if kind == TrackKind::Audio && list.refused.is_none() && movie_scale != 0 => {
@@ -3206,25 +3208,41 @@ fn gapless_end(tracks: &mut [Track], priming: u64, samples: u64) {
 }
 
 /// The ticks at `timescale` every frame of `entry` decodes to where its codec fixes the frame,
-/// 1024 or 960 samples of an AAC core (ISO/IEC 14496-3 4.5.1.1) and 1536 of AC-3 (ATSC A/52
-/// 5.4), 0 for any other or where the ticks are not whole.
-fn frame_decodes(entry: &SampleEntry, timescale: u32) -> u32 {
-    let (samples, rate): (u32, u32) = match entry.family {
+/// 0 for any other or where the ticks are not whole. An AAC core holds 1024 or 960 samples
+/// (ISO/IEC 14496-3 4.5.1.1), AC-3 1536 (ATSC A/52 5.4), E-AC-3 1, 2, 3 or 6 blocks of 256
+/// (annex E) and MPEG audio 1152, 576 or 384 by its layer and rate. `usual`, the delta most
+/// samples take, picks among those the entry does not tell apart, the first for one that is
+/// none of them. 0 for unknown leaves them untold, as one past the first does, samples of
+/// several frames.
+fn frame_decodes(entry: &SampleEntry, timescale: u32, usual: u32) -> u32 {
+    let (samples, rate): (&[u32], u32) = match entry.family {
         "aac" => match profluens_codec_parsers::asc::parse(&entry.config_record) {
             Some(asc) if matches!(asc.object, 1..=4) => {
-                (if asc.short_frame { 960 } else { 1024 }, asc.rate)
+                (if asc.short_frame { &[960] } else { &[1024] }, asc.rate)
             }
             _ => return 0,
         },
-        "ac3" => (1536, entry.sample_rate),
+        "ac3" => (&[1536], entry.sample_rate),
+        "eac3" => (&[1536, 768, 512, 256], entry.sample_rate),
+        "mp3" if entry.sample_rate < 32_000 => (&[576, 1152, 384], entry.sample_rate),
+        "mp3" => (&[1152, 384], entry.sample_rate),
         _ => return 0,
     };
-    let ticks = u64::from(samples) * u64::from(timescale);
-    match u64::from(rate) {
-        0 => 0,
-        rate if ticks.is_multiple_of(rate) => u32::try_from(ticks / rate).unwrap_or(0),
-        _ => 0,
+    let ticks = |samples: u32| {
+        let ticks = u64::from(samples) * u64::from(timescale);
+        match u64::from(rate) {
+            0 => 0,
+            rate if ticks.is_multiple_of(rate) => u32::try_from(ticks / rate).unwrap_or(0),
+            _ => 0,
+        }
+    };
+    if usual == 0 && samples.len() > 1 {
+        return 0;
     }
+    let stated = samples.iter().map(|&samples| ticks(samples)).find(|&ticks| ticks == usual);
+    let first = ticks(samples[0]);
+    let several = samples.len() > 1 && usual > first;
+    stated.unwrap_or(if several { 0 } else { first })
 }
 
 /// Summary of an `stsz` or `stz2` box collected in a single scan.

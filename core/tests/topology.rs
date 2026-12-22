@@ -88,6 +88,8 @@ enum What {
     Stop,
     Eos,
     Flush,
+    /// Where a flush sent a source.
+    Sent(u64),
     Paused,
     Row(u32, u64),
     Dropped(u32, u64),
@@ -340,6 +342,7 @@ impl Element for Node {
                 self.note(ctx, What::Flush);
                 if self.role == Role::Source {
                     self.next = ctx.seek_target().map_or(0, |t| t.to_byte);
+                    self.note(ctx, What::Sent(self.next));
                 }
                 if self.role == Role::Demux {
                     (self.high, self.catching) = (0, None);
@@ -1174,6 +1177,31 @@ fn a_switch_restarts_the_new_stream_at_its_target_and_the_others_play_on() {
         assert_eq!(r.count(demux, What::Flush), 0, "seed {seed}: the demuxer was not flushed");
         assert!(r.of(demux).contains(&What::SrcLinked(new.0, true, Some(position))), "seed {seed}");
         assert_eq!(r.count(vsink, What::Flush), 0, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_stream_switched_on_right_behind_a_seek_leaves_the_seek_its_target() {
+    for seed in scaled(40) {
+        let (mut r, src, demux) = demuxed();
+        r.p.preroll().expect("preroll");
+        let video = r.p.select(demux, 0).expect("select");
+        let vsink = r.add(&SINK, Role::Sink);
+        r.link(demux.src(video), vsink.sink(IN));
+        let (mut run, mut rng) = (r.step(), Rng(seed));
+        assert!(!r.run(&mut run, &mut rng, Some(90)));
+        let to = |row: u64| [src, demux].map(|el| (el, row, Timestamp(row * STEP.0)));
+        let at = Timestamp(200 * STEP.0);
+        r.p.control().seek_bytes(at, &to(200)).expect("seek");
+        let new = r.p.select(demux, 2).expect("select");
+        let bsink = r.add(&SINK, Role::Sink);
+        r.link(demux.src(new), bsink.sink(IN));
+        r.p.commit_at(at, &to(150)).expect("commit");
+        assert!(r.run(&mut run, &mut rng, None), "seed {seed}: the run ends");
+        run.finish().expect("finish");
+        let sent = |w: &What| if let What::Sent(row) = w { Some(*row) } else { None };
+        let sent: Vec<u64> = r.of(src).iter().filter_map(sent).collect();
+        assert_eq!(sent, [200, 150], "seed {seed}");
     }
 }
 
@@ -2816,5 +2844,29 @@ fn a_change_failed_before_its_attach_is_posted_lets_the_run_finish() {
         assert_eq!(bus(&rig.p).iter().filter(|message| failed(message)).count(), 1, "seed {seed}");
         run.finish().expect("finish");
         assert_eq!(rig.rows(sink).len(), 400, "seed {seed}: the stream that played is whole");
+    }
+}
+
+#[test]
+fn a_source_added_ahead_of_one_commit_and_linked_in_the_next_starts_at_its_target() {
+    for early in [false, true] {
+        let (mut r, src, _) = fan_out();
+        let (mut run, mut rng) = (r.step(), Rng(1));
+        assert!(!r.run(&mut run, &mut rng, Some(60)));
+        let waiting = early.then(|| r.add(&SRC, Role::Source));
+        let branch = r.add(&SINK, Role::Sink);
+        r.link(src.src(OUT_B), branch.sink(IN));
+        r.p.commit().expect("first commit");
+        assert!(!r.run(&mut run, &mut rng, Some(60)));
+        let second = waiting.unwrap_or_else(|| r.add(&SRC, Role::Source));
+        let sink = r.add(&SINK, Role::Sink);
+        r.link(second.src(OUT), sink.sink(IN));
+        let at = Timestamp(100 * STEP.0);
+        r.p.commit_at(at, &[(second, 100, at)]).expect("second commit");
+        assert!(r.run(&mut run, &mut rng, None));
+        run.finish().expect("finish");
+        let sent: Vec<What> =
+            r.of(second).into_iter().filter(|what| matches!(what, What::Sent(_))).collect();
+        assert_eq!(sent, [What::Sent(100)], "early {early}");
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::bus::{BusMessage, BusSender};
 use crate::command::{Command, CommandError, Control, Cursor};
-use crate::ctx::{PadOffers, PeerMenu};
+use crate::ctx::{PadOffers, PeerMenu, SeekTarget};
 use crate::error::{Error, TopologyError};
 use crate::feedback::Upstream;
 use crate::format::FixedFormat;
@@ -68,7 +68,8 @@ pub(crate) enum PadEdit {
     SinkFormat(SinkPad, FixedFormat),
     SinkOffers(PadOffers),
     Latency(Timestamp),
-    Restart,
+    /// The target rides along, a seek still unapplied keeps its own.
+    Restart(SeekTarget),
 }
 
 pub(crate) struct Join {

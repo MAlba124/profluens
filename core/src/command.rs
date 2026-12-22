@@ -1071,7 +1071,8 @@ impl Control {
 
     // Once per change.
     #[allow(clippy::disallowed_methods)]
-    /// A change joins the run, `gone` says which elements left.
+    /// A change joins the run, `targets` are of elements that join with it and `gone` says which
+    /// left.
     pub(crate) fn join(
         &self,
         stations: &[Arc<Station>],
@@ -1093,7 +1094,7 @@ impl Control {
         for element in sources {
             slot(&mut w.targets, element.0).0 = FOR_EVERY_SEEK;
         }
-        for (element, to_byte, at) in targets.iter().filter(|(el, ..)| (el.0 as usize) < known) {
+        for (element, to_byte, at) in targets {
             *slot(&mut w.targets, element.0) =
                 (seek_gen, SeekTarget { to_byte: *to_byte, at: *at });
         }

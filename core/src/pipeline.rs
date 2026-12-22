@@ -12,7 +12,7 @@ use crate::counters::{
     CHUNK, Chunks, CounterSnapshot, ElementCounters, LatencyReport, Roster, Row, TapHandle, View,
 };
 use crate::couple::{Coupling, Rule};
-use crate::ctx::{AddedPad as DynPad, Ctx, PadFormats, PadOffers, PeerMenu, Stream};
+use crate::ctx::{AddedPad as DynPad, Ctx, PadFormats, PadOffers, PeerMenu, SeekTarget, Stream};
 use crate::element::{Element, ElementDesc, InputPolicy, PadDesc, SchedHint};
 use crate::error::{
     EmptyIntersection, Error, FilterRejected, GraphError, LinkEnd, LinkError, Narrowing,
@@ -3544,10 +3544,14 @@ impl Pipeline {
             wait.clear();
         }
         for (g, (ids, _)) in groups.iter().enumerate() {
-            for el in ids.iter().filter(|el| targets.iter().any(|(t, ..)| t == *el)) {
+            for el in ids {
+                let Some((_, to_byte, at)) = targets.iter().find(|(t, ..)| t == el) else {
+                    continue;
+                };
+                let target = SeekTarget { to_byte: *to_byte, at: *at };
                 let early = attach.iter().any(|p| p.head == head(g));
                 let step = if early { &mut attach } else { &mut splice };
-                part(step, head(g)).edits.push((*el, PadEdit::Restart));
+                part(step, head(g)).edits.push((*el, PadEdit::Restart(target)));
             }
         }
         for (link, e) in &cuts {
@@ -3588,8 +3592,11 @@ impl Pipeline {
         let sources: Vec<ElementId> = added.iter().filter(makes).copied().collect();
         let gone = |el: u32| self.slots.get(el).is_none();
         let sinks = (self.sinks(), n);
+        // One that runs may have a seek to apply yet, its restart comes with the splice.
+        let joined = targets.iter().filter(|(el, ..)| added.contains(el));
+        let joined: Vec<Target> = joined.copied().collect();
         let (cursors, seek_gen, paused, rate, position) =
-            self.control.join(&stations, &terminal, sinks, targets, &sources, gone);
+            self.control.join(&stations, &terminal, sinks, &joined, &sources, gone);
         attach.iter_mut().chain(splice.iter_mut()).for_each(|p| p.seek_gen = seek_gen);
         let to_time = if to_time.is_some() { to_time } else { position };
         let joining = Joining::new();

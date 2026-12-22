@@ -1219,11 +1219,11 @@ impl Group {
                     }
                     Some(_) => {}
                 },
-                PadEdit::Restart if fresh => {
+                PadEdit::Restart(target) if fresh => {
                     crate::log!(&*ctx, Level::Debug, "restart_handed", member = i as u64);
                     self.hand_restart();
                     let ctx = &mut self.ctxs[i];
-                    ctx.aim(self.shared.control.target(id, self.seek_gen));
+                    ctx.aim(Some(target));
                     if self.phase != Phase::Running || self.head_done {
                         (self.head_done, self.phase) = (over, Phase::Running);
                         self.cursor.end(PLAYING);
@@ -1242,7 +1242,7 @@ impl Group {
                         self.reset_pull(i);
                     }
                 }
-                PadEdit::Restart => {}
+                PadEdit::Restart(_) => {}
             }
         }
         Ok(restart)

@@ -587,11 +587,25 @@ impl Dpb {
     }
 
     fn waits(&self, slot: Slot) -> bool {
-        self.waiting[..self.n_waiting as usize].iter().any(|w| w.slot == slot)
+        let mut idx = 0usize;
+        while idx < self.n_waiting as usize {
+            if self.waiting[idx].slot == slot {
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     fn is_ref(&self, slot: Slot) -> bool {
-        self.refs().iter().any(|r| r.slot == slot)
+        let mut idx = 0usize;
+        while idx < self.n_refs as usize {
+            if self.refs[idx].slot == slot {
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// Removes the pictures `keep` refuses, in DPB order so frame stores keep theirs.
@@ -603,7 +617,12 @@ impl Dpb {
                 continue;
             }
             let slot = self.refs[i].slot;
-            self.refs.copy_within(i + 1..self.n_refs as usize, i);
+            let last = self.n_refs as usize - 1;
+            let mut idx = i;
+            while idx < last {
+                self.refs[idx] = self.refs[idx + 1];
+                idx += 1;
+            }
             self.n_refs -= 1;
             if !self.waits(slot) {
                 ev.push(Event::Release(slot));
@@ -652,7 +671,12 @@ impl Dpb {
             }
         }
         let slot = self.waiting[at].slot;
-        self.waiting.copy_within(at + 1..n, at);
+        let last = n - 1;
+        let mut idx = at;
+        while idx < last {
+            self.waiting[idx] = self.waiting[idx + 1];
+            idx += 1;
+        }
         self.n_waiting -= 1;
         ev.push(Event::Output(slot));
         if !self.is_ref(slot) {
@@ -695,6 +719,9 @@ fn build_list(
         *d = temp[idx.min(len - 1)];
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests;

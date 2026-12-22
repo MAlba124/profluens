@@ -292,7 +292,7 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    const EMPTY: FrameHeader = FrameHeader {
+    pub(crate) const EMPTY: FrameHeader = FrameHeader {
         show_existing_frame: false,
         frame_to_show_map_idx: 0,
         frame_type: FrameType::Key,

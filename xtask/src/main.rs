@@ -5,6 +5,7 @@
 mod av1;
 mod error;
 mod fixtures;
+mod kani;
 mod layout;
 mod libav;
 mod play_guards;
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use error::Error;
+use kani::Suite as KaniSuite;
 use layout::Layout;
 
 const USAGE: &str = "usage: cargo xtask <command> [args]
@@ -38,6 +40,8 @@ commands:
                             regenerate a struct layout .rs file from its C generator
   libav-config <target>     sys/libav-sys/config/<target> from the FFmpeg submodule
   play-guards               verify lib/play clippy.toml superset and Pipeline wrapper rules
+  kani [all|bits|ebml|boxes|bitstream]
+                            run Kani proof suites (KANI_JOBS overrides default 2)
   help                      this text
 ";
 
@@ -55,6 +59,7 @@ enum Cmd {
     Layout(Layout),
     LibavConfig(String),
     PlayGuards,
+    Kani(KaniSuite),
 }
 
 fn usage(msg: &str) -> Error {
@@ -102,6 +107,16 @@ fn parse(args: &[OsString]) -> Result<Cmd, Error> {
             target.into_string().map(Cmd::LibavConfig).map_err(|_| usage("the target is not UTF-8"))
         }
         "play-guards" => none(cmd, rest, Cmd::PlayGuards),
+        "kani" => match rest {
+            [] => Ok(Cmd::Kani(KaniSuite::All)),
+            [which] => {
+                let name = which.to_string_lossy();
+                KaniSuite::parse(&name)
+                    .map(Cmd::Kani)
+                    .ok_or_else(|| usage(&format!("unknown kani suite {name}")))
+            }
+            _ => Err(usage(&format!("kani takes at most one argument, got {}", rest.len()))),
+        },
         _ => Err(usage(&format!("unknown command {cmd}"))),
     }
 }
@@ -124,6 +139,7 @@ fn run(cmd: Cmd) -> Result<(), Error> {
         Cmd::Layout(which) => layout::generate(&root, which),
         Cmd::LibavConfig(target) => libav::config(&root, &target),
         Cmd::PlayGuards => play_guards::check(&root),
+        Cmd::Kani(suite) => kani::run(&root, suite),
     }
 }
 
@@ -172,6 +188,14 @@ mod tests {
             parse(&args(&["libav-config", "x86_64-unknown-linux-gnu"])).ok(),
             Some(Cmd::LibavConfig("x86_64-unknown-linux-gnu".into()))
         );
+        assert_eq!(parse(&args(&["kani"])).ok(), Some(Cmd::Kani(KaniSuite::All)));
+        assert_eq!(parse(&args(&["kani", "bits"])).ok(), Some(Cmd::Kani(KaniSuite::Bits)));
+        assert_eq!(parse(&args(&["kani", "ebml"])).ok(), Some(Cmd::Kani(KaniSuite::Ebml)));
+        assert_eq!(parse(&args(&["kani", "boxes"])).ok(), Some(Cmd::Kani(KaniSuite::Boxes)));
+        assert_eq!(
+            parse(&args(&["kani", "bitstream"])).ok(),
+            Some(Cmd::Kani(KaniSuite::Bitstream))
+        );
     }
 
     #[test]
@@ -181,6 +205,8 @@ mod tests {
         assert!(is_usage(&["seeds", "a", "b"]));
         assert!(is_usage(&["fixtures", "x"]));
         assert!(is_usage(&["layout", "nope"]));
+        assert!(is_usage(&["kani", "nope"]));
+        assert!(is_usage(&["kani", "bits", "ebml"]));
         assert!(is_usage(&["frobnicate"]));
     }
 }

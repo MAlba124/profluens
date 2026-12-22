@@ -559,6 +559,9 @@ impl<'a> Cursor<'a> {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -181,7 +181,18 @@ struct Waiting {
 
 /// The waiting picture a bump puts out next, the smallest (gop, POC).
 fn smallest(waiting: &[Waiting]) -> Option<usize> {
-    waiting.iter().enumerate().min_by_key(|(_, w)| (w.gop, w.poc)).map(|(i, _)| i)
+    if waiting.is_empty() {
+        return None;
+    }
+    let mut best = 0usize;
+    let mut idx = 1usize;
+    while idx < waiting.len() {
+        if (waiting[idx].gop, waiting[idx].poc) < (waiting[best].gop, waiting[best].poc) {
+            best = idx;
+        }
+        idx += 1;
+    }
+    Some(best)
 }
 
 /// The picture the reorder rule lets go once the next picture's (gop, POC) is known, before
@@ -716,13 +727,19 @@ impl Dpb {
         ev: &mut Events,
     ) -> bool {
         let max = self.max_frame_num;
-        let Some(at) = self.refs[..upto]
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.short_term())
-            .min_by_key(|(_, r)| wrap(r.frame_num, cur, max))
-            .map(|(i, _)| i)
-        else {
+        let mut best: Option<(usize, i32)> = None;
+        let mut idx = 0usize;
+        while idx < upto {
+            let entry = &self.refs[idx];
+            if entry.short_term() {
+                let key = wrap(entry.frame_num, cur, max);
+                if best.is_none_or(|(_, best_key)| key < best_key) {
+                    best = Some((idx, key));
+                }
+            }
+            idx += 1;
+        }
+        let Some((at, _)) = best else {
             return false;
         };
         self.remove_ref(at, borrowed, ev);
@@ -730,18 +747,37 @@ impl Dpb {
     }
 
     fn waits(&self, slot: Slot) -> bool {
-        self.waiting().iter().any(|w| w.slot == slot)
+        let mut idx = 0usize;
+        while idx < self.n_waiting as usize {
+            if self.waiting[idx].slot == slot {
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     fn is_ref(&self, slot: Slot) -> bool {
-        self.refs().iter().any(|r| r.slot == slot)
+        let mut idx = 0usize;
+        while idx < self.n_refs as usize {
+            if self.refs[idx].slot == slot {
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// Removes reference `at` in DPB order, releasing its slot unless a filler shares or is
     /// about to take it (`borrowed`) or it waits for output.
     fn remove_ref(&mut self, at: usize, borrowed: Option<Slot>, ev: &mut Events) {
         let slot = self.refs[at].slot;
-        self.refs.copy_within(at + 1..self.n_refs as usize, at);
+        let last = self.n_refs as usize - 1;
+        let mut idx = at;
+        while idx < last {
+            self.refs[idx] = self.refs[idx + 1];
+            idx += 1;
+        }
         self.n_refs -= 1;
         if !self.waits(slot) && !self.is_ref(slot) && borrowed != Some(slot) {
             ev.push(Event::Release(slot));
@@ -773,7 +809,12 @@ impl Dpb {
 
     fn put_out(&mut self, at: usize, ev: &mut Events) {
         let slot = self.waiting[at].slot;
-        self.waiting.copy_within(at + 1..self.n_waiting as usize, at);
+        let last = self.n_waiting as usize - 1;
+        let mut idx = at;
+        while idx < last {
+            self.waiting[idx] = self.waiting[idx + 1];
+            idx += 1;
+        }
         self.n_waiting -= 1;
         ev.push(Event::Output(slot));
         if !self.is_ref(slot) {
@@ -797,6 +838,9 @@ impl Default for Dpb {
         Self::new()
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests;

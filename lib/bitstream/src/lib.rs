@@ -104,6 +104,9 @@ impl fmt::Display for DpbError {
 
 impl std::error::Error for DpbError {}
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

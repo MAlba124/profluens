@@ -238,19 +238,39 @@ impl Dpb {
     }
 
     fn holds(&self, slot: Slot) -> bool {
-        self.slots.iter().flatten().any(|r| r.slot == slot)
+        let mut idx = 0usize;
+        while idx < NUM_SLOTS {
+            if let Some(entry) = self.slots[idx]
+                && entry.slot == slot
+            {
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// Releases each frame of `old` once, unless a slot still holds it.
     fn release_unheld(&self, old: &[Option<Ref>; NUM_SLOTS], ev: &mut Events) {
-        for (i, o) in old.iter().enumerate() {
-            let Some(o) = o else {
-                continue;
-            };
-            let seen = old[..i].iter().flatten().any(|p| p.slot == o.slot);
-            if !seen && !self.holds(o.slot) {
-                ev.push(Event::Release(o.slot));
+        let mut idx = 0usize;
+        while idx < NUM_SLOTS {
+            if let Some(entry) = old[idx] {
+                let mut seen = false;
+                let mut prev = 0usize;
+                while prev < idx {
+                    if let Some(earlier) = old[prev]
+                        && earlier.slot == entry.slot
+                    {
+                        seen = true;
+                        break;
+                    }
+                    prev += 1;
+                }
+                if !seen && !self.holds(entry.slot) {
+                    ev.push(Event::Release(entry.slot));
+                }
             }
+            idx += 1;
         }
     }
 }
@@ -260,6 +280,9 @@ impl Default for Dpb {
         Self::new()
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 mod tests;

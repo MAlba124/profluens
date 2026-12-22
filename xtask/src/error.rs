@@ -14,6 +14,7 @@ pub enum Error {
     Missing(String),
     Parse(String),
     Guard(GuardError),
+    UnreachedCover(String),
     Failed(usize),
 }
 
@@ -33,6 +34,9 @@ impl fmt::Display for Error {
             Error::Missing(msg) => write!(formatter, "{msg}"),
             Error::Parse(msg) => write!(formatter, "unexpected tool output, {msg}"),
             Error::Guard(guard_error) => write!(formatter, "{guard_error}"),
+            Error::UnreachedCover(suite) => {
+                write!(formatter, "kani {suite} passed without reaching every cover property")
+            }
             Error::Failed(count) => write!(formatter, "{count} fixtures failed"),
         }
     }

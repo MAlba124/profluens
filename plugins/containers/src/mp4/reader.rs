@@ -330,6 +330,13 @@ impl Track {
         ticks_to_ns(pts.saturating_add(self.delay_ticks()), self.timescale)
     }
 
+    /// The stamp of the sample a `sidx` or a `tfra` lists at `ticks`, a presentation time the
+    /// edit list is already applied to (8.8.10, 8.16.3). A fragment's samples have no empty
+    /// edit ahead of them.
+    pub(crate) fn listed_ns(&self, ticks: i64) -> u64 {
+        self.stamp_ns(ticks.saturating_sub(self.lead))
+    }
+
     pub fn is_text(&self) -> bool {
         self.entry.family.starts_with("subtitle/")
     }
@@ -907,13 +914,19 @@ impl Tables {
     #[allow(clippy::disallowed_methods)]
     pub fn sidx_chain(&mut self, tail: &frag::Tail, len: u64) {
         let Tables { tracks, frag: Some(frag), .. } = self else { return };
+        let lead = lead_of(tracks).map(|lead| tracks[lead].track_id);
         let mut at = 0usize;
-        let mut refs = 0usize;
+        let (mut refs, mut led_refs) = (0usize, 0usize);
         while let Ok(header) = boxes::read_box_header(&tail.sidx, at) {
             at = header.end;
-            let sidx = frag::parse_sidx(header.body(&tail.sidx));
-            refs += sidx.map_or(0, |sidx| sidx.refs.iter().filter(|entry| !entry.index).count());
+            let Ok(sidx) = frag::parse_sidx(header.body(&tail.sidx)) else { continue };
+            let count = sidx.refs.iter().filter(|entry| !entry.index).count();
+            refs += count;
+            led_refs += if Some(sidx.reference_id) == lead { count } else { 0 };
         }
+        // another track's `sidx` states when that track shows, not the lead's key
+        let led = led_refs > 0;
+        refs = if led { led_refs } else { refs };
         let stride = refs.div_ceil(MAX_INDEX_ENTRIES).max(1);
         let (mut at, mut walked, mut taken) = (0usize, 0u64, 0usize);
         let mut past = 0;
@@ -924,7 +937,9 @@ impl Tables {
             let index = tracks.iter().position(|t| t.track_id == sidx.reference_id);
             past = past.max(frag::sidx_past(&sidx, end));
             let from = frag.fragments.len();
-            frag::sidx_fragments(&sidx, end, index.map(|i| &tracks[i]), &mut frag.fragments);
+            if !led || Some(sidx.reference_id) == lead {
+                frag::sidx_fragments(&sidx, end, index.map(|i| &tracks[i]), &mut frag.fragments);
+            }
             let mut kept = from;
             for pushed in from..frag.fragments.len() {
                 if taken.is_multiple_of(stride) {
@@ -934,7 +949,7 @@ impl Tables {
                 taken += 1;
             }
             frag.fragments.truncate(kept);
-            let ns = frag::sidx_ns(&sidx, index.map(|i| &tracks[i]), frag::sidx_end(&sidx));
+            let ns = frag::sidx_end_ns(&sidx, index.map(|i| &tracks[i]));
             walked = walked.max(ns);
             if let (None, Some(i)) = (tail.capped_at, index) {
                 tracks[i].duration_ns = tracks[i].duration_ns.max(ns);
@@ -963,8 +978,7 @@ impl Tables {
     /// The track the seek index takes its entries from, the first video track else the first
     /// audio track.
     fn lead(&self) -> Option<usize> {
-        let of = |kind| self.tracks.iter().position(|track| track.kind() == kind);
-        of(TrackKind::Video).or(of(TrackKind::Audio))
+        lead_of(&self.tracks)
     }
 
     /// Takes video sync sample `key`, found no random access point, out of `index`, an
@@ -2722,7 +2736,14 @@ fn rap_of(track: &Track) -> Option<(NalSyntax, u8)> {
     Some((syntax, rap::length_size(syntax, &track.entry.config_record)))
 }
 
-/// The fragments the `sidx` atoms behind the `moov` index, and the end of the last.
+/// The first video track, else the first audio track.
+fn lead_of(tracks: &[Track]) -> Option<usize> {
+    let of = |kind| tracks.iter().position(|track| track.kind() == kind);
+    of(TrackKind::Video).or(of(TrackKind::Audio))
+}
+
+/// The fragments the `sidx` atoms behind the `moov` index, and the end of the last. Those of
+/// the lead track where it has one, another's states when that track shows.
 fn index_head(
     head: &[u8],
     mut at: usize,
@@ -2730,6 +2751,8 @@ fn index_head(
     out: &mut Vec<FragmentRef>,
 ) -> (u64, u64) {
     let (mut end_ns, mut past) = (0u64, 0u64);
+    let lead = lead_of(tracks).map(|lead| tracks[lead].track_id);
+    let led = lead.filter(|lead| frag::sidx_tracks(head).contains(lead));
     while let Ok(h) = boxes::read_box_header(head, at) {
         if h.kind == boxes::boxtype::MOOF || h.kind == boxes::boxtype::MDAT {
             break;
@@ -2738,9 +2761,11 @@ fn index_head(
             (h.kind == boxes::boxtype::SIDX).then(|| frag::parse_sidx(h.body(head)).ok()).flatten()
         {
             let track = tracks.iter().find(|t| t.track_id == sidx.reference_id);
-            frag::sidx_fragments(&sidx, h.end as u64, track, out);
+            if led.is_none_or(|lead| lead == sidx.reference_id) {
+                frag::sidx_fragments(&sidx, h.end as u64, track, out);
+            }
             past = past.max(frag::sidx_past(&sidx, h.end as u64));
-            end_ns = end_ns.max(frag::sidx_ns(&sidx, track, frag::sidx_end(&sidx)));
+            end_ns = end_ns.max(frag::sidx_end_ns(&sidx, track));
         }
         at = h.end;
     }
@@ -2799,8 +2824,7 @@ fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>) {
         return;
     }
     let body = h.body(mfra);
-    let of = tracks.iter().position(|t| t.kind() == TrackKind::Video).unwrap_or(0);
-    let Some(track) = tracks.get(of) else { return };
+    let Some(track) = tracks.get(lead_of(tracks).unwrap_or(0)) else { return };
     let _ = boxes::for_each_child(body, |child| {
         if child.kind != boxes::boxtype::TFRA {
             return Ok(());
@@ -2808,8 +2832,8 @@ fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>) {
         let (id, rows) = frag::parse_tfra(child.body(body))?;
         if id == track.track_id {
             out.extend(rows.iter().map(|(time, offset)| {
-                let pts = ((*time).min(i64::MAX as u64) as i64).saturating_sub(track.media_time);
-                FragmentRef { time_ns: track.stamp_ns(pts), offset: *offset }
+                let time = (*time).min(i64::MAX as u64) as i64;
+                FragmentRef { time_ns: track.listed_ns(time), offset: *offset }
             }));
         }
         Ok(())

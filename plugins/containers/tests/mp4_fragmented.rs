@@ -917,6 +917,55 @@ fn head_of(file: &[u8]) -> &[u8] {
     &file[..at]
 }
 
+/// The stamps the first track's sync pictures have, one a fragment.
+fn key_stamps(file: &[u8]) -> Vec<u64> {
+    let walked = read_all(file, 4096);
+    walked.iter().filter(|s| s.track == 0 && s.sync).map(|s| s.pts_ns).collect()
+}
+
+/// Three groups of a second with B pictures, the first shown two frames past its decode time,
+/// which the edit's media time of 1024 takes off. A `sidx` or `tfra` time is past the edit. The
+/// audio beside it starts a fragment a little before the key picture is shown.
+#[test]
+fn an_indexed_fragment_is_listed_when_its_key_picture_is_shown() {
+    let inputs = ["-f", "lavfi", "-i", "testsrc2=d=3:s=160x96:r=25", "-f", "lavfi", "-i"];
+    let coded = ["sine=d=3:r=48000", "-c:v", "libx264", "-g", "25", "-bf", "2", "-movflags"];
+    let common = "frag_keyframe+default_base_moof+delay_moov";
+    for (name, index) in [
+        ("key_mfra.mp4", ""),
+        ("key_global.mp4", "+global_sidx+skip_trailer"),
+        ("key_chain.mp4", "+dash+skip_trailer"),
+    ] {
+        let flags = format!("{common}{index}");
+        let args = [&inputs[..], &coded[..], &[&flags[..]][..]].concat();
+        let Some(file) = ffmpeg(name, &args) else { return };
+        assert_eq!(first_edit(&file), (0, 1024), "{name}");
+        let len = file.len() as u64;
+        let mut at = frag::TailAt::new(len, frag::sidx_chain(head_of(&file)));
+        let tail = profluens_core::fetch::drive_slice(&mut at, &file).unwrap();
+        let limits = profluens_containers::mp4::Limits::default();
+        let mut tables =
+            profluens_containers::mp4::Tables::resolve(head_of(&file), &tail.mfra, limits).unwrap();
+        tables.sidx_chain(&tail, len);
+        let listed: Vec<u64> = tables.fragments().iter().map(|f| f.time_ns).collect();
+        assert_eq!(listed, key_stamps(&file), "{name}");
+        assert_eq!(listed, [0, SECOND, 2 * SECOND], "{name}");
+        let restart = tables.restart(SECOND * 3 / 2, SECOND, &|_| true);
+        assert_eq!(restart.at_ns, SECOND, "{name}");
+    }
+}
+
+#[test]
+fn a_late_tracks_fragments_are_listed_when_their_key_pictures_are_shown() {
+    for (name, flags) in [("late_mfra.mp4", ""), ("late_sidx.mp4", "+global_sidx+skip_trailer")] {
+        let Some(file) = late_fragments(name, flags) else { return };
+        let mfra = file.len() - frag::mfra_size(&file).unwrap_or(0) as usize;
+        let reader = Mp4Reader::indexed(&file, &file[mfra..]).expect("resolves");
+        let listed: Vec<u64> = reader.tables().fragments().iter().map(|f| f.time_ns).collect();
+        assert_eq!(listed, key_stamps(&file), "{name}");
+    }
+}
+
 #[test]
 fn an_empty_edit_is_no_length_and_the_last_fragment_ends_the_movie() {
     let Some(file) = late_fragments("dash.mp4", "+dash") else { return };

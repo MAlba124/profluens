@@ -136,9 +136,10 @@ library is a dependency of any kind.
   `Tables::sidx_chain`) up to `frag::MAX_SIDX_READS` reads, past which the length reached
   is scaled by bytes. An empty edit states no length.
 - **Seeking.** `Tables::fragments` is the index, from a `sidx` in the head and the chain
-  behind it or from the `mfra` handed to `Mp4Reader::indexed`. `Tables::restart` names the `moof` of the last
-  indexed fragment at or before what any track needs, and with no index the first
-  fragment, so a file with neither is sought by reading it from its first fragment to
+  behind it or from the `mfra` handed to `Mp4Reader::indexed`. Their times are presentation
+  times with the edit list applied (§8.8.10, §8.16.3), so its media time is not taken
+  off again. `Tables::restart` names the `moof` of the last indexed fragment at or before
+  what any track needs, and with no index the first fragment, so a file with neither is sought by reading it from its first fragment to
   the target, all of it through the source and none of it through a decoder. Behind
   the restart each track is let through by its stamps. Video passes from the last
   sync sample at or before the point and audio from its pre-roll ahead of it, both

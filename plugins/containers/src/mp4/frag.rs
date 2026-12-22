@@ -240,15 +240,18 @@ pub fn sidx_fragments(sidx: &Sidx, anchor: u64, track: Option<&Track>, out: &mut
     }
 }
 
-/// `ticks` of a `sidx` in ns, on the timeline of `track` where it is the stream the index times
-/// in its own timescale, its edit's media time taken off as a fragment's samples have it.
-pub(crate) fn sidx_ns(sidx: &Sidx, track: Option<&Track>, ticks: u64) -> u64 {
+/// `ticks` of a `sidx` in ns, stamped as the samples of `track` are where it is the stream the
+/// index times in its own timescale.
+fn sidx_ns(sidx: &Sidx, track: Option<&Track>, ticks: u64) -> u64 {
     let t = ticks.min(i64::MAX as u64) as i64;
-    let named = |tr: &&Track| tr.track_id == sidx.reference_id && tr.timescale == sidx.timescale;
-    match track.filter(named) {
-        Some(tr) => tr.stamp_ns(t.saturating_sub(tr.media_time)),
+    match track.filter(|tr| times(sidx, tr)) {
+        Some(tr) => tr.listed_ns(t),
         None => ticks_to_ns(t, sidx.timescale),
     }
+}
+
+fn times(sidx: &Sidx, track: &Track) -> bool {
+    track.track_id == sidx.reference_id && track.timescale == sidx.timescale
 }
 
 /// The byte past what a `sidx` anchored at `anchor` indexes.
@@ -258,8 +261,15 @@ pub(crate) fn sidx_past(sidx: &Sidx, anchor: u64) -> u64 {
 }
 
 /// The end of a `sidx`'s last reference in its ticks.
-pub(crate) fn sidx_end(sidx: &Sidx) -> u64 {
+fn sidx_end(sidx: &Sidx) -> u64 {
     sidx.refs.iter().fold(sidx.earliest, |t, r| t.saturating_add(u64::from(r.duration)))
+}
+
+/// The length [`sidx_end`] states in ns, audio's without its priming.
+pub(crate) fn sidx_end_ns(sidx: &Sidx, track: Option<&Track>) -> u64 {
+    let lead = track.filter(|tr| times(sidx, tr)).map_or(0, |tr| tr.lead);
+    let end = sidx_end(sidx).min(i64::MAX as u64) as i64;
+    ticks_to_ns(end.saturating_sub(lead), sidx.timescale)
 }
 
 /// Outside semver, for the tests.

@@ -360,7 +360,7 @@ impl Clock {
 /// One sink pad, one src pad per elementary stream.
 #[cfg(feature = "ts_demux")]
 pub struct TsDemux {
-    /// Read at preroll for the program map.
+    /// Read at preroll for the program map and kept up to it, for a seek ahead of the first read.
     head: Vec<u8>,
     /// The program to play. `None` is the first one mapped.
     program: Option<u16>,
@@ -388,7 +388,8 @@ pub struct TsDemux {
     anomalies: u64,
     /// The windows of a pulled input.
     input: Feed,
-    /// The first pull reset of a run reads from the start, any later one is a seek or a restart.
+    /// The first pull reset of a run reads from the start, one behind a seek or any later one is
+    /// a seek or a restart.
     paired: bool,
     /// A pulled seek bisecting for its landing, and the probe out.
     bisect: Option<(Bisect, SeekTarget)>,
@@ -997,6 +998,8 @@ fn pages_of(info: &StreamInfo) -> Option<Pages> {
 #[derive(Default)]
 struct Found {
     mapped: bool,
+    /// How much of the head was read for the map.
+    mapped_by: usize,
     streams: Vec<StreamInfo>,
     seen: Vec<(u16, i64)>,
     clock: Option<Unwrapper>,
@@ -1018,12 +1021,14 @@ impl Element for TsDemux {
         let config = Config { limits: self.limits, select_all: true };
         let mut probe = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
         let mut found = Found::default();
+        let fed = std::cell::Cell::new(0);
         let want = self.program;
         let mut sink = |event: crate::mpegts::Event<'_>| match event {
             crate::mpegts::Event::Pmt { program, streams } if !found.mapped => {
                 if want.is_none_or(|number| number == program.number) {
                     (found.mapped, found.program) = (true, program.number);
                     found.pcr_pid = program.pcr_pid;
+                    found.mapped_by = fed.get();
                     found.streams = streams.to_vec();
                 }
             }
@@ -1053,7 +1058,10 @@ impl Element for TsDemux {
             }
             _ => {}
         };
-        probe.push(&self.head, &mut sink);
+        for piece in self.head.chunks(PIECE) {
+            fed.set(fed.get() + piece.len());
+            probe.push(piece, &mut sink);
+        }
         probe.flush(&mut sink);
         if !found.mapped {
             return Err(Self::failed(
@@ -1064,7 +1072,8 @@ impl Element for TsDemux {
                 },
             ));
         }
-        self.head = Vec::new();
+        self.head.truncate(found.mapped_by);
+        self.head.shrink_to_fit();
         ctx.will_index();
         self.opening = found.opening;
         self.number = found.program;
@@ -1407,6 +1416,15 @@ impl TsDemux {
         }
     }
 
+    /// The packet size and the program map from the head, where the run has not read them.
+    fn learn(&mut self) {
+        let Some(demux) = self.demux.as_mut() else { return };
+        if !demux.programs().iter().any(|p| p.mapped && p.number == self.number) {
+            demux.push(&self.head, &mut |_| {});
+            demux.flush(&mut |_| {});
+        }
+    }
+
     fn land(&mut self, at: u64) {
         self.bisect = None;
         self.input.restart(at);
@@ -1444,8 +1462,12 @@ impl TsDemux {
                     self.grown.placed = if target.is_some() { Placed::File } else { Placed::Lost };
                     let from = self.demux.as_ref().map_or(0, Demux::position);
                     self.grown.jump(from, target.map(|t| t.to_byte));
-                    if let (Some(demux), Some(target)) = (self.demux.as_mut(), target) {
-                        demux.set_position(target.to_byte);
+                    if let Some(target) = target {
+                        self.learn();
+                        self.paired = true;
+                        if let Some(demux) = self.demux.as_mut() {
+                            demux.set_position(target.to_byte);
+                        }
                     }
                 }
                 (self.feeding, self.ending) = (None, false);

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use common::Ts;
 use profluens_containers::tsdemux::TsDemux;
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::MockClock;
 use profluens_core::command::{ALL, Control};
 use profluens_core::ctx::{Ctx, SeekTarget};
@@ -167,6 +168,10 @@ impl Element for RecSink {
     }
 }
 
+fn key(unit: &(Option<u64>, u32)) -> bool {
+    unit.1 & BufferFlags::KEYFRAME.0 != 0
+}
+
 /// A run of `file`, its video into a sink that keeps what came since the last flush.
 struct Play {
     pipeline: Pipeline,
@@ -287,5 +292,62 @@ fn a_seek_ahead_of_the_run_waits_for_the_index_it_starts_with() {
             other => assert_eq!((other, seekable), (Some(Ok(SeekPlan::Unseekable)), false)),
         }
         drop(run);
+    }
+}
+
+/// A run made again for a seek reads nothing ahead of it, and the tables are at the head of the
+/// file alone. The passes made first leave the demuxer unread, asked for windows, or read.
+#[test]
+fn a_seek_ahead_of_the_first_read_lands_on_its_keyframe() {
+    for (secs, to_ms) in [(60, 40_500), (3, 500), (3, 1_100)] {
+        let file = film(secs, secs);
+        for (pull, passes) in [(true, 0), (true, 1), (true, 2), (false, 0), (false, 1)] {
+            let demux = TsDemux::new(file.clone()).with_len(file.len() as u64);
+            let mut play = Play::of(&file, demux.with_duration(secs * S), pull);
+            for _ in 0..passes {
+                play.pass();
+            }
+            let to = Timestamp(to_ms * 1_000_000);
+            let plan = play.control.seek_when_ready(to, SeekMode::Accurate);
+            assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{plan:?}");
+            let (_, seen) = play.end();
+
+            let floor = to_ms / 1000 * S;
+            let case = format!("{secs} s to {to_ms} ms, pulled {pull}, behind {passes} passes");
+            let lead = *seen.first().unwrap_or_else(|| panic!("nothing, {case}"));
+            assert!(key(&lead), "{case}");
+            // A pulled one ahead of it by the longest group it looks back for, a pushed one near.
+            let lands = if pull { floor.saturating_sub(4 * S)..=floor } else { floor..=floor + S };
+            assert!(lands.contains(&lead.0.unwrap()), "{lead:?}, {case}");
+            assert_eq!(seen.last().unwrap().0, Some(secs * S - S / PICTURES_PER_S), "{case}");
+        }
+    }
+}
+
+/// The table, the other program's map and the program's own each a buffer apart, a seek behind
+/// any of them.
+#[test]
+fn a_seek_ahead_of_the_map_of_its_program_takes_it_from_the_head() {
+    let mut null = [0xFF; 188];
+    null[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+    let mut ts = Ts::new();
+    ts.section(0, &common::pat_section(1, 0, &[(2, 0x1001), (1, 0x1000)]));
+    ts.out.extend_from_slice(&null.repeat(40));
+    ts.section(0x1001, &common::pmt_section(2, 0, 0x200, &[], &[(0x02, 0x200, &[])]));
+    ts.out.extend_from_slice(&null.repeat(40));
+    ts.section(0x1000, &common::pmt_section(1, 0, VIDEO, &[], &[(0x02, VIDEO, &[])]));
+    let mut file = ts.out;
+    file.extend_from_slice(&film(20, 20)[2 * 188..]);
+    for passes in 0..8 {
+        let demux = TsDemux::new(file.clone()).with_len(file.len() as u64).program(1);
+        let mut play = Play::of(&file, demux.with_duration(20 * S), false);
+        for _ in 0..passes {
+            play.pass();
+        }
+        let plan = play.control.seek_when_ready(Timestamp(10 * S), SeekMode::Accurate);
+        assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{plan:?}");
+        let (_, seen) = play.end();
+        let lead = seen.first().unwrap_or_else(|| panic!("nothing behind {passes} passes"));
+        assert!(key(lead) && (9 * S..=11 * S).contains(&lead.0.unwrap()), "{lead:?}");
     }
 }

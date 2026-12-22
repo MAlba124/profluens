@@ -260,7 +260,7 @@ pub struct Track {
     pub duration_ns: u64,
     /// The first presented edit's `media_time` in media ticks (8.6.6). For audio of a family
     /// with priming this is the encoder's priming, for one without it is media the edit cuts. A
-    /// fragment's samples have it taken off.
+    /// fragment's samples have it taken off and the empty edits ahead of the edit added.
     pub media_time: i64,
     pub edit_refused: Option<EditRefusal>,
     pub entry: SampleEntry,
@@ -330,11 +330,10 @@ impl Track {
         ticks_to_ns(pts.saturating_add(self.delay_ticks()), self.timescale)
     }
 
-    /// The stamp of the sample a `sidx` or a `tfra` lists at `ticks`, a presentation time the
-    /// edit list is already applied to (8.8.10, 8.16.3). A fragment's samples have no empty
-    /// edit ahead of them.
-    pub(crate) fn listed_ns(&self, ticks: i64) -> u64 {
-        self.stamp_ns(ticks.saturating_sub(self.lead))
+    /// The ticks a fragment's sample shows ahead of its media time, the first edit's media time
+    /// less the empty edits before it.
+    pub(crate) fn ahead(&self) -> i64 {
+        self.media_time.saturating_sub(self.lead)
     }
 
     pub fn is_text(&self) -> bool {
@@ -901,7 +900,7 @@ impl Tables {
         }
         for (track, end) in self.tracks.iter_mut().zip(ends) {
             let Some(end) = end else { continue };
-            let ns = track.stamp_ns(end.saturating_sub(track.media_time));
+            let ns = track.stamp_ns(end.saturating_sub(track.ahead()));
             track.duration_ns = track.duration_ns.max(ns);
             frag.duration_ns = frag.duration_ns.max(ns);
         }
@@ -949,7 +948,7 @@ impl Tables {
                 taken += 1;
             }
             frag.fragments.truncate(kept);
-            let ns = frag::sidx_end_ns(&sidx, index.map(|i| &tracks[i]));
+            let ns = frag::sidx_end_ns(&sidx);
             walked = walked.max(ns);
             if let (None, Some(i)) = (tail.capped_at, index) {
                 tracks[i].duration_ns = tracks[i].duration_ns.max(ns);
@@ -1734,6 +1733,7 @@ impl Mp4Reader {
     #[doc(hidden)]
     pub fn mark(&mut self, reset: bool, stream_ns: Option<u64>, media_ns: Option<u64>) {
         let end = self.stream_base + self.buffered;
+        let late = late_ns(&self.tables.tracks);
         let Some(walk) = self.walk.as_mut() else {
             return;
         };
@@ -1754,7 +1754,8 @@ impl Mp4Reader {
             let to = i64::try_from(stream).unwrap_or(i64::MAX);
             match media_ns {
                 Some(media) => {
-                    walk.shift = i64::try_from(media).unwrap_or(i64::MAX).saturating_sub(to);
+                    let media = i64::try_from(media).unwrap_or(i64::MAX);
+                    walk.shift = media.saturating_sub(to).saturating_add(late);
                     walk.anchor = None;
                 }
                 None => walk.anchor = Some(stream),
@@ -2150,7 +2151,8 @@ impl Mp4Reader {
                                 let end = walk
                                     .next_dts
                                     .get(s.track())
-                                    .map(|n| (*n).min(i64::MAX as u64) as i64 - track.media_time);
+                                    .map(|n| (*n).min(i64::MAX as u64) as i64)
+                                    .map(|end| end.saturating_sub(track.ahead()));
                                 sample.span = match track.kind() {
                                     _ if track.is_text() => {
                                         span_in(&walk.run, walk.next).or(end.map(|e| e - s.pts()))
@@ -2297,7 +2299,9 @@ impl Mp4Reader {
                     i64::try_from(first).unwrap_or(i64::MAX),
                     i64::try_from(stream).unwrap_or(i64::MAX),
                 );
-                (walk.shift, walk.anchor) = (first.saturating_sub(stream), None);
+                let late = late_ns(&tables.tracks);
+                (walk.shift, walk.anchor) =
+                    (first.saturating_sub(stream).saturating_add(late), None);
             }
             walk.gate(&tables.rules);
         } else {
@@ -2419,7 +2423,7 @@ impl Mp4Reader {
         let same = old.iter().zip(&movie.tracks).all(|(a, b)| {
             a.track_id == b.track_id
                 && a.timescale == b.timescale
-                && a.media_time == b.media_time
+                && (a.media_time, a.lead) == (b.media_time, b.lead)
                 && a.entry.kind == b.entry.kind
                 && a.entry.config_record == b.entry.config_record
                 && a.entry.codec_head == b.entry.codec_head
@@ -2431,6 +2435,10 @@ impl Mp4Reader {
         walk.next_dts.iter_mut().for_each(|next| *next = 0);
         if same {
             return;
+        }
+        if walk.marked {
+            let later = late_ns(&movie.tracks).saturating_sub(late_ns(old));
+            walk.shift = walk.shift.saturating_add(later);
         }
         walk.epoch = walk.epoch.wrapping_add(1);
         walk.walked.clear();
@@ -2736,6 +2744,14 @@ fn rap_of(track: &Track) -> Option<(NalSyntax, u8)> {
     Some((syntax, rap::length_size(syntax, &track.entry.config_record)))
 }
 
+/// How late in ns the empty edits show the video and audio track that is the least so. A segment
+/// lands where its source says without it.
+fn late_ns(tracks: &[Track]) -> i64 {
+    let shown = tracks.iter().filter(|track| track.kind() != TrackKind::Other);
+    let late = shown.map(|track| ticks_to_ns(track.lead, track.timescale)).min();
+    i64::try_from(late.unwrap_or(0)).unwrap_or(i64::MAX)
+}
+
 /// The first video track, else the first audio track.
 fn lead_of(tracks: &[Track]) -> Option<usize> {
     let of = |kind| tracks.iter().position(|track| track.kind() == kind);
@@ -2765,7 +2781,7 @@ fn index_head(
                 frag::sidx_fragments(&sidx, h.end as u64, track, out);
             }
             past = past.max(frag::sidx_past(&sidx, h.end as u64));
-            end_ns = end_ns.max(frag::sidx_end_ns(&sidx, track));
+            end_ns = end_ns.max(frag::sidx_end_ns(&sidx));
         }
         at = h.end;
     }
@@ -2833,7 +2849,7 @@ fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>) {
         if id == track.track_id {
             out.extend(rows.iter().map(|(time, offset)| {
                 let time = (*time).min(i64::MAX as u64) as i64;
-                FragmentRef { time_ns: track.listed_ns(time), offset: *offset }
+                FragmentRef { time_ns: track.stamp_ns(time), offset: *offset }
             }));
         }
         Ok(())

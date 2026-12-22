@@ -80,7 +80,7 @@ fn late_fragments(name: &str, flags: &str) -> Option<Vec<u8>> {
     )
 }
 
-/// A fragmented movie lasts to the end of its last fragment, not its empty edit, whether a
+/// A fragmented movie lasts to the end of its last fragment behind its empty edit, whether a
 /// `sidx` leads each fragment, one indexes them all or none does, with or without an `mfra`
 /// where a `sidx` leads each, its frame rate is its rows'.
 #[test]
@@ -95,17 +95,18 @@ fn a_fragmented_movie_without_mehd_lasts_its_fragments() {
     for (name, flags) in forms {
         let Some(b) = late_fragments(name, flags) else { return };
         let o = open(&b);
-        // within a frame
-        assert!(o.duration_ns.abs_diff(6 * SECOND) < 40 * MS, "{name} {}", o.duration_ns);
+        assert_eq!(o.duration_ns, 6 * SECOND + 80 * MS, "{name}");
         let video = o.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap();
         assert_eq!(video.frame_ns, 40 * MS, "{name}");
-        assert!(o.tracks.iter().all(|t| t.duration_ns.abs_diff(6 * SECOND) < 40 * MS), "{name}");
+        assert_eq!(video.duration_ns, 6 * SECOND + 80 * MS, "{name}");
+        let audio = o.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap();
+        assert!(audio.duration_ns.abs_diff(6 * SECOND) < 40 * MS, "{name} within two frames");
         let profluens_probe::parts::Index::Mp4(tables) = o.index().parts() else {
             panic!("{name} {:?}", o.index())
         };
         let index = tables.seek_index(&|_| false);
         let last = index.entries.last().map(|e| e.time_ns);
-        assert_eq!((index.entries.len(), last), (6, Some(5 * SECOND)), "{name}");
+        assert_eq!((index.entries.len(), last), (6, Some(5 * SECOND + 80 * MS)), "{name}");
         let (tracks, _) =
             open_with(&b, profluens_probe::Want::TRACKS, profluens_probe::Caps::default());
         assert_eq!(tracks.unwrap().duration_ns, o.duration_ns, "{name} described alone");
@@ -132,7 +133,7 @@ fn a_fragmented_movie_index_is_complete_only_with_its_fragments_listed() {
         };
         let index = tables.seek_index(&|_| false);
         let times: Vec<u64> = index.entries.iter().map(|entry| entry.time_ns).collect();
-        let every: Vec<u64> = (0..6).map(|second| second * SECOND).collect();
+        let every: Vec<u64> = (0..6).map(|second| second * SECOND + 80 * MS).collect();
         match listed {
             true => assert_eq!((index.complete, times), (true, every), "{name}"),
             false => assert_eq!((index.complete, times), (false, vec![0]), "{name}"),

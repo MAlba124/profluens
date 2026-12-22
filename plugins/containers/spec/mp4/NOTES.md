@@ -112,13 +112,16 @@ library is a dependency of any kind.
   before it ended (§8.8.8).
 - **Times.** A sample's decode time is its `tfdt` plus the durations before it, and with
   no `tfdt` the track goes on where its last fragment ended. Of the edit list only the
-  first edit's media time comes off, the one edit a fragmented movie writes. A sync sample is one whose
-  flags leave `sample_is_non_sync_sample` clear (§8.8.3.1).
+  first edit's media time comes off and the empty edits ahead of it are added, all a
+  fragmented movie writes. A sync sample is one whose flags leave
+  `sample_is_non_sync_sample` clear (§8.8.3.1).
 - **One timeline across segments.** A source of segments flags the first buffer of each
   (`BufferFlags::SEGMENT`). With a `pts` the segment starts a stretch of the timeline at
   that stream time, and its `dts`, when set, is the media time that lands there. With no
-  `dts` the earliest decode time of the first fragment behind the mark lands there. A
-  segment flagged with no `pts` goes on in the stretch it is in.
+  `dts` the earliest decode time of the first fragment behind the mark lands there. The
+  empty edits that all its video and audio tracks have in common do not move it, a track
+  later than the others stays later. A segment flagged with no `pts` goes on in the stretch
+  it is in, also behind an init segment with another empty edit.
 - **An init segment in the stream** (a `moov` behind the first) replaces the tracks when
   it describes as many, of the same kinds, and the pads send their codec head and their
   format again. One that repeats the last changes nothing. Any other is

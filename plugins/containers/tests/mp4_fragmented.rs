@@ -963,6 +963,8 @@ fn a_late_tracks_fragments_are_listed_when_their_key_pictures_are_shown() {
         let reader = Mp4Reader::indexed(&file, &file[mfra..]).expect("resolves");
         let listed: Vec<u64> = reader.tables().fragments().iter().map(|f| f.time_ns).collect();
         assert_eq!(listed, key_stamps(&file), "{name}");
+        let shown: Vec<u64> = (0..6).map(|n| n * SECOND + 80_000_000).collect();
+        assert_eq!(listed, shown, "{name}, 80 ms late");
     }
 }
 
@@ -1053,9 +1055,10 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
     tables.sidx_chain(&tail, len);
     let video = &tables.tracks()[0];
     assert_eq!((video.frame_ticks, video.timescale), (512, 12_800), "25 fps from the trun rows");
-    // 150 pictures stamped from 0, the fragments' samples have the media time taken off
+    // 150 pictures stamped from 80 ms
     let ends: Vec<u64> = tables.tracks().iter().map(|t| t.duration_ns).collect();
-    assert!(ends.iter().all(|e| e.abs_diff(6 * SECOND) < SECOND / 25), "{ends:?}");
+    assert_eq!(ends[0], 6 * SECOND + 80_000_000);
+    assert!(ends[1].abs_diff(6 * SECOND) < SECOND / 25, "{ends:?}");
     let index = tables.seek_index(&|_| false);
     let times: Vec<u64> = index.entries.iter().map(|e| e.time_ns / (SECOND / 10)).collect();
     assert_eq!(times, [0, 10, 20, 30, 40, 50], "a fragment a second");
@@ -1077,9 +1080,9 @@ fn a_fragmented_file_without_an_mfra_lasts_its_sidx_chain() {
     .unwrap();
     tables.sidx_chain(&capped, len);
     assert!(tables.tracks().iter().all(|t| t.duration_ns == 0), "the tracks' are left");
-    let three = 3 * SECOND as u128;
-    let scaled = (three * u128::from(len) / cut as u128) as u64;
-    assert!(tables.fragmented_duration_ns().abs_diff(scaled) < SECOND / 25);
+    let reached = 3 * u128::from(SECOND) + 80_000_000;
+    let scaled = (reached * u128::from(len) / cut as u128) as u64;
+    assert_eq!(tables.fragmented_duration_ns(), scaled);
 }
 
 /// An `mfra` of 2^16 rows and a `sidx` chain of 2^17 references index no more fragments than

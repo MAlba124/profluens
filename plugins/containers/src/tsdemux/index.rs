@@ -5,6 +5,8 @@
 use profluens_core::pipeline::{Index, IndexEntry};
 use profluens_core::time::Timestamp;
 
+use crate::unread::Unread;
+
 pub const GROWN_EVERY: usize = 64;
 
 /// Some 72 hours at one a second.
@@ -46,6 +48,7 @@ pub(crate) struct Grown {
     pub key: Option<Key>,
     pub placed: Placed,
     pub entries: Vec<IndexEntry>,
+    pub unread: Unread,
     pub published: usize,
     pub file_len: Option<u64>,
     /// What the opener of the file found it lasts, for the estimate past the last entry.
@@ -67,6 +70,7 @@ impl Grown {
             key: None,
             placed: Placed::File,
             entries: Vec::with_capacity(RESERVE),
+            unread: Unread::new(),
             published: 0,
             file_len: None,
             duration: None,
@@ -82,6 +86,7 @@ impl Grown {
     #[cfg(feature = "ts_demux")]
     pub fn open(&mut self) {
         (self.gapless, self.reached) = (true, 0);
+        self.unread.jump(Some(0));
     }
 
     /// Reading goes on at `to` from `at`, `to` being `None` for no file byte. Ahead of what was
@@ -90,6 +95,7 @@ impl Grown {
     pub fn jump(&mut self, at: u64, to: Option<u64>) {
         self.reached = self.reached.max(at);
         self.gapless &= to.is_some_and(|to| to <= self.reached);
+        self.unread.jump(to);
     }
 
     /// At the end of the input, true when the index is due again.
@@ -112,6 +118,7 @@ impl Grown {
             (self.key, self.published) = (key, 0);
             (self.gapless, self.complete, self.spacing) = (false, false, 0);
             self.entries.clear();
+            self.unread.clear();
         }
     }
 
@@ -122,20 +129,28 @@ impl Grown {
             _ => 0,
         };
         let at = self.entries.partition_point(|e| e.time_ns < time_ns);
-        // Near one known, read again behind a seek, or out of order with the bytes.
-        let next = self
-            .entries
-            .get(at)
-            .is_some_and(|e| e.time_ns - time_ns < spacing.max(1) || e.byte <= byte);
+        let next = self.entries.get(at);
+        if next.is_some_and(|e| (e.time_ns, e.byte) == (time_ns, byte)) {
+            self.unread.read(&self.entries, at, time_ns, byte);
+            return false;
+        }
         let prev = at.checked_sub(1).map(|n| &self.entries[n]);
-        let prev = prev.is_some_and(|e| time_ns - e.time_ns < spacing || e.byte >= byte);
-        if next || prev {
+        // Out of order with the bytes, a keyframe left out.
+        if next.is_some_and(|e| e.byte <= byte) || prev.is_some_and(|e| e.byte >= byte) {
+            self.unread.jump(None);
+            return false;
+        }
+        let near = next.is_some_and(|e| e.time_ns - time_ns < spacing.max(1))
+            || prev.is_some_and(|e| time_ns - e.time_ns < spacing);
+        if near {
             return false;
         }
         if self.entries.len() >= MAX_GROWN {
             self.gapless = false;
+            self.unread.jump(None);
             return false;
         }
+        self.unread.read(&self.entries, at, time_ns, byte);
         self.entries.insert(at, IndexEntry::key(time_ns, byte));
         let near = |gap: u64| (gap <= SPACING_SEEN_MAX).then_some(gap);
         let before = at.checked_sub(1).and_then(|n| near(time_ns - self.entries[n].time_ns));
@@ -174,7 +189,8 @@ impl Grown {
     }
 
     pub fn unpublished(&self) -> bool {
-        self.placed != Placed::Segments && self.entries.len() != self.published
+        let grew = self.entries.len() != self.published || self.unread.closed();
+        self.placed != Placed::Segments && grew
     }
 
     /// Counts as published.
@@ -188,6 +204,7 @@ impl Grown {
             complete: self.complete,
             stream: self.key.map(|key| key.stream),
             grouped: self.key.is_some_and(|key| key.video),
+            unread: self.unread.publish(),
             ..Index::default()
         }
     }
@@ -236,6 +253,33 @@ mod tests {
             g.entries[1],
             IndexEntry { time_ns: 2 * S, byte: 9_400, restart: 9_400, restart_ns: 2 * S }
         );
+    }
+
+    #[test]
+    fn a_stretch_skipped_or_over_a_keyframe_left_out_is_unread() {
+        let mut g = video();
+        g.open();
+        g.keyframe(0, 0);
+        g.keyframe(2 * S, 10_000);
+        g.jump(12_000, Some(39_000));
+        g.keyframe(8 * S, 40_000);
+        assert_eq!(g.index().unread, [8 * S]);
+        let within = Timestamp(5 * S);
+        assert_eq!(g.index().keyframe(within), None);
+        g.published = g.entries.len();
+        g.jump(42_000, Some(9_500));
+        g.keyframe(2 * S, 10_000);
+        g.keyframe(8 * S, 40_000);
+        assert!(g.unpublished());
+        assert_eq!(g.index().unread, []);
+        assert!(!g.unpublished());
+        assert_eq!(g.index().keyframe(within).map(|e| e.time_ns), Some(2 * S));
+        g.keyframe(10 * S, 39_000);
+        g.keyframe(12 * S, 60_000);
+        assert_eq!(g.index().unread, [12 * S]);
+        g.rekey(Some(Key { pid: 257, stream: 1, video: true }));
+        g.keyframe(14 * S, 70_000);
+        assert_eq!(g.index().unread, [14 * S], "of the new key alone");
     }
 
     #[test]

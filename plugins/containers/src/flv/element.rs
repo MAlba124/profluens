@@ -28,6 +28,7 @@ use crate::flv::amf;
 use crate::flv::codec::{self, Audio, Packet, Video};
 use crate::flv::index::{self, Grown};
 use crate::flv::tag::{self, ENHANCED, Expect, Reader, Tag};
+use crate::unread::Unread;
 
 /// `Refused` names a codec nothing here decodes as the spec names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +205,8 @@ struct Live {
     /// the end of the file, and how many of them went out.
     keyframes: Option<Index>,
     listed_out: usize,
+    /// The stretches jumped over past the end of `keyframes`.
+    unlisted: Unread,
     grown: Grown,
     key: Option<usize>,
     reframed: Vec<u8>,
@@ -244,6 +247,7 @@ impl FlvDemux {
                 duration: Timestamp::NONE,
                 keyframes: None,
                 listed_out: 0,
+                unlisted: Unread::new(),
                 grown: Grown::new(),
                 key: None,
                 reframed: Vec::new(),
@@ -483,16 +487,18 @@ impl Live {
     fn publish(&mut self, ctx: &Ctx) {
         let stream = self.key.map(|k| self.tracks[k].stream);
         let grouped = self.tracks.iter().any(|t| t.kind == StreamKind::Video);
-        let index = match &self.keyframes {
+        let index = match &mut self.keyframes {
             Some(index) => {
                 self.listed_out = index.entries.len();
+                index.unread = self.unlisted.publish();
                 index.clone()
             }
             None => {
                 self.grown.published = self.grown.entries.len();
                 let entries = self.grown.entries.clone();
+                let unread = self.grown.unread.publish();
                 let (file_len, duration) = (self.file_len, self.duration);
-                Index { entries, file_len, duration, stream, grouped, ..Index::default() }
+                Index { entries, file_len, duration, stream, grouped, unread, ..Index::default() }
             }
         };
         ctx.publish_index(index);
@@ -501,7 +507,7 @@ impl Live {
     /// Entries grown or added past the keyframes listed that have not gone out.
     fn unpublished(&self) -> bool {
         match &self.keyframes {
-            Some(index) => index.entries.len() != self.listed_out,
+            Some(index) => index.entries.len() != self.listed_out || self.unlisted.closed(),
             None => self.grown.unpublished(),
         }
     }
@@ -515,13 +521,21 @@ impl Live {
         let video = self.tracks[n].kind == StreamKind::Video;
         let due = match self.keyframes.as_mut() {
             None => key && self.grown.keyframe(pts, pos),
-            // past the end of a list that stops short
+            // past the end of a list that stops short or in a stretch jumped over there
             Some(index) if key && video && !index.complete => {
-                let past = index.entries.last().is_none_or(|l| l.time_ns < dts && l.byte < pos);
-                if past && index.entries.len() < index::MAX_KEYS {
-                    index.entries.push(IndexEntry::key(dts, pos));
+                let entries = &mut index.entries;
+                let at = entries.partition_point(|e| e.time_ns < dts);
+                let known = entries.get(at).is_some_and(|e| (e.time_ns, e.byte) == (dts, pos));
+                let past = at.checked_sub(1).is_none_or(|n| entries[n].byte < pos)
+                    && entries.get(at).is_none_or(|e| pos < e.byte && self.unlisted.before(e))
+                    && entries.len() < index::MAX_KEYS;
+                if known || past {
+                    self.unlisted.read(entries, at, dts, pos);
                 }
-                index.entries.len() >= self.listed_out + index::GROWN_EVERY
+                if past {
+                    entries.insert(at, IndexEntry::key(dts, pos));
+                }
+                entries.len() >= self.listed_out + index::GROWN_EVERY
             }
             Some(_) => false,
         };
@@ -688,12 +702,18 @@ impl Live {
         }
     }
 
+    /// Reading goes on at `to`, `None` for somewhere unknown.
+    fn jump(&mut self, to: Option<u64>) {
+        self.grown.lost = to.is_none();
+        self.grown.unread.jump(to);
+        self.unlisted.jump(to);
+    }
+
     fn rekey(&mut self) {
         let key = key_of(&self.tracks);
         if key != self.key {
             self.key = key;
-            self.grown.entries.clear();
-            self.grown.published = 0;
+            self.grown.clear();
             self.grown.audio = key.is_some_and(|k| self.tracks[k].kind == StreamKind::Audio);
         }
     }
@@ -938,8 +958,8 @@ impl Element for FlvDemux {
         live.reset_tracks();
         live.key = None;
         live.rekey();
-        (live.grown.lost, live.exact, live.dropped, live.bad, live.strays) =
-            (false, false, 0, 0, 0);
+        live.jump(Some(0));
+        (live.exact, live.dropped, live.bad, live.strays) = (false, 0, 0, 0);
         live.park.rows.clear();
         live.park.bytes.clear();
         live.measured.clear();
@@ -999,7 +1019,7 @@ impl FlvDemux {
     /// Input from somewhere unknown, read on from the next tag found.
     fn lose_place(&mut self) {
         self.reader.resync();
-        self.live.grown.lost = true;
+        self.live.jump(None);
         self.live.reset_tracks();
     }
 
@@ -1037,6 +1057,7 @@ impl FlvDemux {
         }
         self.feeding = None;
         self.reader.restart(target.to_byte);
+        self.live.jump(Some(target.to_byte));
     }
 
     fn on_event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
@@ -1080,7 +1101,7 @@ impl FlvDemux {
                 match target {
                     Some(target) => {
                         self.reader.restart(target.to_byte);
-                        self.live.grown.lost = false;
+                        self.live.jump(Some(target.to_byte));
                     }
                     None => self.lose_place(),
                 }

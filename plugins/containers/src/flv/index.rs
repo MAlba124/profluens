@@ -5,6 +5,7 @@ use profluens_core::pipeline::IndexEntry;
 
 use crate::flv::amf::{self, Meta};
 use crate::flv::tag::FILE_HEADER;
+use crate::unread::Unread;
 
 pub const GROWN_EVERY: usize = 64;
 
@@ -53,6 +54,7 @@ pub fn from_meta(
 
 pub struct Grown {
     pub entries: Vec<IndexEntry>,
+    pub(crate) unread: Unread,
     pub published: usize,
     pub audio: bool,
     /// Bytes are counted from somewhere unknown, nothing grows until the next seek.
@@ -69,32 +71,56 @@ impl Grown {
     // Once per element, the one reservation.
     #[allow(clippy::disallowed_methods)]
     pub fn new() -> Grown {
-        Grown { entries: Vec::with_capacity(RESERVE), published: 0, audio: false, lost: false }
+        Grown {
+            entries: Vec::with_capacity(RESERVE),
+            unread: Unread::new(),
+            published: 0,
+            audio: false,
+            lost: false,
+        }
+    }
+
+    /// The entries were of another stream.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.unread.clear();
+        self.published = 0;
     }
 
     /// True when the index grew [`GROWN_EVERY`] entries past the last publication.
     pub fn keyframe(&mut self, time_ns: u64, byte: u64) -> bool {
-        if self.lost || self.entries.len() >= MAX_KEYS {
+        if self.lost {
             return false;
         }
         let spacing = if self.audio { AUDIO_SPACING } else { 0 };
         let at = self.entries.partition_point(|e| e.time_ns < time_ns);
-        // Near one known, read again behind a seek, or out of order with the bytes.
-        let next = self
-            .entries
-            .get(at)
-            .is_some_and(|e| e.time_ns - time_ns < spacing.max(1) || e.byte <= byte);
-        let prev = at.checked_sub(1).map(|n| &self.entries[n]);
-        let prev = prev.is_some_and(|e| time_ns - e.time_ns < spacing || e.byte >= byte);
-        if next || prev {
+        let next = self.entries.get(at);
+        if next.is_some_and(|e| (e.time_ns, e.byte) == (time_ns, byte)) {
+            self.unread.read(&self.entries, at, time_ns, byte);
             return false;
         }
+        let prev = at.checked_sub(1).map(|n| &self.entries[n]);
+        // Out of order with the bytes, a keyframe left out.
+        if next.is_some_and(|e| e.byte <= byte) || prev.is_some_and(|e| e.byte >= byte) {
+            self.unread.jump(None);
+            return false;
+        }
+        let near = next.is_some_and(|e| e.time_ns - time_ns < spacing.max(1))
+            || prev.is_some_and(|e| time_ns - e.time_ns < spacing);
+        if near {
+            return false;
+        }
+        if self.entries.len() >= MAX_KEYS {
+            self.unread.jump(None);
+            return false;
+        }
+        self.unread.read(&self.entries, at, time_ns, byte);
         self.entries.insert(at, IndexEntry::key(time_ns, byte));
         self.entries.len() >= self.published + GROWN_EVERY
     }
 
     pub fn unpublished(&self) -> bool {
-        self.entries.len() != self.published
+        self.entries.len() != self.published || self.unread.closed()
     }
 }
 
@@ -148,6 +174,28 @@ mod tests {
         assert_eq!(t, [0, 2 * S, 4 * S]);
         g.lost = true;
         assert!(!g.keyframe(8 * S, 40_000) && g.entries.len() == 3);
+    }
+
+    #[test]
+    fn a_stretch_skipped_or_over_a_keyframe_left_out_is_unread() {
+        let mut g = Grown::new();
+        g.keyframe(0, 100);
+        g.unread.jump(Some(39_000));
+        g.keyframe(8 * S, 40_000);
+        g.published = g.entries.len();
+        assert_eq!(g.unread.publish(), [8 * S]);
+        g.unread.jump(Some(0));
+        g.keyframe(0, 100);
+        g.keyframe(8 * S, 40_000);
+        assert!(g.unpublished());
+        assert_eq!(g.unread.publish(), []);
+        assert!(!g.unpublished());
+        g.keyframe(10 * S, 39_000);
+        g.keyframe(12 * S, 60_000);
+        assert_eq!(g.unread.publish(), [12 * S]);
+        g.clear();
+        g.keyframe(14 * S, 70_000);
+        assert_eq!((g.unread.publish(), g.entries.len()), (vec![14 * S], 1));
     }
 
     #[test]

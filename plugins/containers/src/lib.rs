@@ -44,3 +44,5 @@ pub mod ogg;
 pub mod ps;
 #[cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 pub mod tsdemux;
+#[cfg(any(feature = "flv_demux", feature = "ps_demux", feature = "ts_demux"))]
+mod unread;

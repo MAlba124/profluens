@@ -914,6 +914,7 @@ impl PsDemux {
         self.feeding = None;
         self.feed.restart(target.to_byte);
         self.demux.set_position(target.to_byte);
+        self.grown.unread.jump(Some(target.to_byte));
         (self.bisect, self.probe) = (None, None);
         self.rejoined = ctx.pulls(Self::IN);
         // The packs and stamps read again go back, which is no break, and the track read again
@@ -1011,6 +1012,7 @@ impl PsDemux {
         self.feed.restart(at);
         self.demux.set_position(at);
         self.grown.placed = Placed::File;
+        self.grown.unread.jump(Some(at));
     }
 
     fn restart_pull(&mut self, ctx: &mut Ctx, from: SeekTarget) {
@@ -1218,6 +1220,7 @@ impl Element for PsDemux {
         self.demux = Demux::new();
         self.grown.placed = Placed::File;
         self.grown.rekey(key_of(&self.tracks));
+        self.grown.unread.jump(Some(0));
         let clock = &mut self.clock;
         clock.unwrap.reset();
         clock.scr.reset();
@@ -1279,6 +1282,7 @@ impl Element for PsDemux {
                 let at = target.map_or(0, |t| t.to_byte);
                 log!(&*ctx, Level::Debug, "flush", seek = target.is_some(), at = at);
                 self.grown.placed = if target.is_some() { Placed::File } else { Placed::Lost };
+                self.grown.unread.jump(target.map(|t| t.to_byte));
                 if let Some(target) = target {
                     self.demux.set_position(target.to_byte);
                 }

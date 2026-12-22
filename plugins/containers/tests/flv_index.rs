@@ -7,10 +7,16 @@
 #[path = "common/flv/mod.rs"]
 mod common;
 
-use common::{MS, Packet, fixture, of, packets, run};
+use std::sync::{Arc, Mutex};
+
+use common::{MS, Packet, PieceSrc, RecSink, Recorded, fixture, of, packets, run};
 use profluens_containers::flv::FlvDemux;
 use profluens_core::buffer::{Buffer, BufferFlags};
+use profluens_core::clock::MockClock;
+use profluens_core::command::ALL;
 use profluens_core::harness::Harness;
+use profluens_core::log::DebugSpec;
+use profluens_core::pipeline::{Index, Pipeline};
 use profluens_core::time::Timestamp;
 use profluens_sim::corrupt::harness::Shim;
 
@@ -84,6 +90,80 @@ fn without_keyframes_the_index_grows_from_what_is_read() {
     let index = out.index.expect("published");
     assert!(!index.grouped && !index.entries.is_empty());
     assert!(index.entries.windows(2).all(|w| w[1].time_ns - w[0].time_ns >= 1_000_000_000));
+}
+
+/// `data` pushed, seeked to each byte of `to` once 8 pictures more are out and played to the end,
+/// the index then.
+fn index_behind(data: &[u8], to: &[u64]) -> Index {
+    let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+    let mut p = Pipeline::with(DebugSpec::default(), false, clock.clone());
+    p.set_pool(1 << 16, 16);
+    let src = p.add(PieceSrc { data: data.to_vec(), chunk: 4096, at: 0 });
+    let demux = p.add(FlvDemux::new(data.to_vec()).with_len(data.len() as u64));
+    p.link(src.src(PieceSrc::OUT), demux.sink(FlvDemux::IN)).expect("src to demux");
+    p.set_select_all(false);
+    p.preroll().expect("preroll");
+    let pad = p.select(demux, 0).expect("the video");
+    let rec = Arc::new(Mutex::new(Recorded::default()));
+    let sink = p.add(RecSink { rec: Arc::clone(&rec) });
+    p.link(demux.src(pad), sink.sink(RecSink::IN)).expect("pad to sink");
+    let control = p.control();
+    let mut run = p.step(clock).expect("step");
+    let (mut to, mut out) = (to.iter(), 0);
+    loop {
+        let units = rec.lock().unwrap().units.len();
+        if units >= out + 8
+            && let Some(&byte) = to.next()
+        {
+            control.seek_bytes(Timestamp(0), &[(ALL, byte, Timestamp(0))]).expect("seek");
+            out = units;
+        }
+        run.service();
+        let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+        if ready.is_empty() {
+            break;
+        }
+        for group in ready {
+            run.pass(group).expect("pass");
+        }
+    }
+    assert_eq!(to.len(), 0, "every seek was made");
+    run.finish().expect("finish");
+    Index::clone(&p.index(demux).expect("published"))
+}
+
+/// A seek leaves the stretch it skipped unread, in a grown index and past the end of a list,
+/// until a later one reads it.
+#[test]
+fn the_stretch_a_seek_skipped_is_unread_until_it_is_read() {
+    let copies = |name: &str, ms: u32| (0..3).fold(fixture(name), |data, n| twice(&data, ms << n));
+    for (name, ms) in [("h264_mp3", 2100), ("h264_aac", 4133)] {
+        let data = copies(name, ms);
+        let whole = index_behind(&data, &[]);
+        assert_eq!(whole.unread, [], "{name}");
+        let len = data.len() as u64;
+        let (far, near) = (len * 3 / 4, len * 3 / 8);
+
+        let index = index_behind(&data, &[far]);
+        let landed = index.entries.partition_point(|e| e.byte < far);
+        let (before, first) = (index.entries[landed - 1], index.entries[landed]);
+        assert!(first.time_ns - before.time_ns > 5_000 * MS, "{name} {before:?} {first:?}");
+        assert_eq!(index.unread, [first.time_ns], "{name}");
+        assert!(!index.complete, "{name}");
+        assert_eq!(index.keyframe(Timestamp(first.time_ns - 2_000 * MS)), None, "{name}");
+
+        let index = index_behind(&data, &[far, near]);
+        let first = whole.entries[whole.entries.partition_point(|e| e.byte < near)];
+        assert_eq!(index.unread, [first.time_ns], "{name}");
+        let read = |index: &Index| index.entries.iter().filter(|e| e.byte >= near).count();
+        assert_eq!(read(&index), read(&whole), "{name}");
+
+        // The last stretch skipped by a byte and read again has no keyframe to add.
+        let [.., last, end] = whole.entries[..] else { panic!("{name}") };
+        let index = index_behind(&data, &[last.byte, last.byte + 1, last.byte]);
+        assert_eq!(index.unread, [last.time_ns], "{name}");
+        assert_eq!(index.entries.last(), Some(&end), "{name}");
+    }
 }
 
 type Unit = (Option<u64>, usize, u32);

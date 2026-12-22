@@ -209,7 +209,7 @@ fn seek(
     pull: bool,
     to: u64,
     mode: SeekMode,
-) -> (usize, Vec<(Option<u64>, u32)>) {
+) -> (usize, Units, Arc<Index>) {
     let clock = MockClock::new();
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
@@ -249,7 +249,7 @@ fn seek(
     let seen = seen.lock().expect("seen").clone();
     at.expect("seeked");
     let flushed = seen.iter().rposition(|u| u.1 == FLUSHED).expect("flushed");
-    (flushed + 1, seen)
+    (flushed + 1, seen, p.index(demux).expect("published"))
 }
 
 fn key(u: &(Option<u64>, u32)) -> bool {
@@ -261,7 +261,7 @@ fn a_pulled_seek_bisects_to_the_keyframe_before_the_target() {
     let Some(f) = film() else { return };
     let len = f.bytes.len() as u64;
     for to in [12_000_000_000u64, 3_100_000_000, 17_500_000_000] {
-        let (at, seen) = seek(
+        let (at, seen, index) = seek(
             f,
             PsDemux::new(f.bytes[..256 << 10].to_vec()).with_len(Some(len)),
             true,
@@ -276,6 +276,7 @@ fn a_pulled_seek_bisects_to_the_keyframe_before_the_target() {
         assert!(ns <= to && ns + 6_000_000_000 > to, "{to}: landed at {ns}");
         let frames = (f.end - ns) / 40_000_000 + 13;
         assert!(after.len() as u64 <= frames, "{to}: read on from the landing only");
+        assert_eq!(index.unread, unread_before(&index, ns), "{to}");
     }
 }
 
@@ -285,13 +286,22 @@ fn a_pushed_seek_starts_at_a_keyframe_near_the_estimate() {
     let len = f.bytes.len() as u64;
     let tail = f.bytes[f.bytes.len() - TAIL_LEN..].to_vec();
     let demux = PsDemux::new(f.bytes[..256 << 10].to_vec()).with_extent(len, tail);
-    let (at, seen) = seek(f, demux, false, 10_000_000_000, SeekMode::Keyframe);
+    let (at, seen, index) = seek(f, demux, false, 10_000_000_000, SeekMode::Keyframe);
     let lead = *seen.get(at).expect("units after the seek");
     assert!(key(&lead), "the first unit is a key");
     let ns = lead.0.expect("stamped");
     assert!(f.keys.contains(&ns), "{ns} is a keyframe of the file");
     assert!(ns.abs_diff(10_000_000_000) < 4_000_000_000, "landed at {ns}");
     assert!(f.end > 19_000_000_000);
+    assert_eq!(index.unread, unread_before(&index, ns));
+    assert_eq!(index.keyframe(Timestamp(ns - 1_000_000_000)), None, "in the stretch skipped");
+}
+
+/// The keyframe at `ns` a seek landed on, where the stretch before it was not read.
+fn unread_before(index: &Index, ns: u64) -> Vec<u64> {
+    let at = index.entries.partition_point(|e| e.time_ns < ns);
+    let skipped = at > 0 && ns - index.entries[at - 1].time_ns > 1_000_000_000;
+    if skipped { vec![ns] } else { Vec::new() }
 }
 
 /// Keeps every buffer it takes past the first `skip` until it is taken out, a sink whose link

@@ -2659,9 +2659,10 @@ pub(crate) fn fold_tables(
     let mut unpresented = Vec::new();
     let mut room = Room::of(limits.file_len);
     // The track of the fewest samples first, the order the room is charged in.
-    let mut order: Vec<usize> = (0..stbls.len()).collect();
-    order.sort_by_key(|&i| stbls[i].as_ref().map_or(0, |s| s.count));
-    for track_index in order {
+    let count_of = |stbl: &Option<Stbl<'_>>| stbl.as_ref().map_or(0, |s| s.count);
+    let mut order: Vec<(usize, usize)> = stbls.iter().map(count_of).zip(0..).collect();
+    order.sort_unstable();
+    for (_, track_index) in order {
         let Some(s) = &stbls[track_index] else { continue };
         let (table, presented) = TrackTable::fold(track_index as u16, s, &mut room)?;
         if !presented {

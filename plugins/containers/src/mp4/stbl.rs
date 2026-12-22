@@ -773,95 +773,49 @@ fn parse_sync_table(body: &[u8]) -> Result<Box<[u32]>, BoxError> {
     Ok(out.into_boxed_slice())
 }
 
-trait OffsetSlice {
-    type Iter<'a>: Iterator<Item = u64>
-    where
-        Self: 'a;
-
-    fn get_offset(&self, index: usize) -> u64;
-    fn iter_range(&self, start: usize, len: usize) -> Self::Iter<'_>;
-}
-
-impl OffsetSlice for [u32] {
-    type Iter<'a> = std::iter::Map<std::slice::Iter<'a, u32>, fn(&u32) -> u64>;
-
-    #[inline(always)]
-    fn get_offset(&self, index: usize) -> u64 {
-        u64::from(self[index])
-    }
-
-    #[inline(always)]
-    fn iter_range(&self, start: usize, len: usize) -> Self::Iter<'_> {
-        self[start..start + len].iter().map(|&val| u64::from(val))
+/// The starts of the chunks from `first` on.
+fn chunk_starts(offsets: &Offsets, first: usize, out: &mut [u64]) {
+    match offsets {
+        Offsets::Narrow(table) => {
+            for (slot, &start) in out.iter_mut().zip(&table[first..]) {
+                *slot = u64::from(start);
+            }
+        }
+        Offsets::Wide(table) => out.copy_from_slice(&table[first..first + out.len()]),
     }
 }
 
-impl OffsetSlice for [u64] {
-    type Iter<'a> = std::iter::Copied<std::slice::Iter<'a, u64>>;
-
-    #[inline(always)]
-    fn get_offset(&self, index: usize) -> u64 {
-        self[index]
-    }
-
-    #[inline(always)]
-    fn iter_range(&self, start: usize, len: usize) -> Self::Iter<'_> {
-        self[start..start + len].iter().copied()
+/// The bytes of chunks of `per` samples each, the first of them sample `first`.
+fn chunk_bytes(sizes: &Sizes, first: usize, per: usize, out: &mut [u64]) {
+    match sizes {
+        Sizes::Constant(size) => out.fill((per as u64).saturating_mul(u64::from(*size))),
+        Sizes::Narrow(table) => sum_each(&table[first..first + out.len() * per], per, out),
+        Sizes::Wide(table) => sum_each(&table[first..first + out.len() * per], per, out),
     }
 }
 
-trait SizeSlice {
-    type Iter<'a>: Iterator<Item = u64>
-    where
-        Self: 'a;
-
-    fn iter_range(&self, start: usize, len: usize) -> Self::Iter<'_>;
-    fn sum_sizes(&self, start: usize, len: usize) -> u64;
-}
-
-impl SizeSlice for [u16] {
-    type Iter<'a> = std::iter::Map<std::slice::Iter<'a, u16>, fn(&u16) -> u64>;
-
-    #[inline(always)]
-    fn iter_range(&self, start: usize, len: usize) -> Self::Iter<'_> {
-        self[start..start + len].iter().map(|&val| u64::from(val))
-    }
-
-    #[inline(always)]
-    fn sum_sizes(&self, start: usize, len: usize) -> u64 {
-        self[start..start + len].iter().map(|&val| u64::from(val)).sum()
+fn sum_each<T: Copy + Into<u64>>(sizes: &[T], per: usize, out: &mut [u64]) {
+    match per {
+        1 => {
+            for (slot, &size) in out.iter_mut().zip(sizes) {
+                *slot = size.into();
+            }
+        }
+        2 => {
+            for (slot, pair) in out.iter_mut().zip(sizes.as_chunks::<2>().0) {
+                *slot = pair[0].into() + pair[1].into();
+            }
+        }
+        _ => {
+            for (slot, chunk) in out.iter_mut().zip(sizes.chunks_exact(per)) {
+                *slot = chunk.iter().map(|&size| size.into()).sum();
+            }
+        }
     }
 }
 
-impl SizeSlice for [u32] {
-    type Iter<'a> = std::iter::Map<std::slice::Iter<'a, u32>, fn(&u32) -> u64>;
-
-    #[inline(always)]
-    fn iter_range(&self, start: usize, len: usize) -> Self::Iter<'_> {
-        self[start..start + len].iter().map(|&val| u64::from(val))
-    }
-
-    #[inline(always)]
-    fn sum_sizes(&self, start: usize, len: usize) -> u64 {
-        self[start..start + len].iter().map(|&val| u64::from(val)).sum()
-    }
-}
-
-struct ConstSize(u32);
-
-impl SizeSlice for ConstSize {
-    type Iter<'a> = std::iter::RepeatN<u64>;
-
-    #[inline(always)]
-    fn iter_range(&self, _start: usize, len: usize) -> Self::Iter<'_> {
-        std::iter::repeat_n(u64::from(self.0), len)
-    }
-
-    #[inline(always)]
-    fn sum_sizes(&self, _start: usize, len: usize) -> u64 {
-        (len as u64).saturating_mul(u64::from(self.0))
-    }
-}
+/// Chunks read at once.
+const CHUNK_BATCH: usize = 256;
 
 struct ChunkCheck<'a> {
     track: u16,
@@ -875,96 +829,39 @@ struct ChunkCheck<'a> {
     stats: SizeStats,
 }
 
-fn validate_chunks_typed<O: OffsetSlice + ?Sized, S: SizeSlice + ?Sized>(
-    runs: &[ChunkRun],
-    chunk_count: u32,
-    offsets: &O,
-    sizes: &S,
-    limit: u64,
-) -> Option<(u32, bool)> {
-    let mut prev_offset = 0u64;
-    let mut ascends_all = true;
-    let mut ascends_live = true;
-    let mut live = 0u32;
-    for (run_idx, run) in runs.iter().enumerate() {
-        let end = runs.get(run_idx + 1).map_or(chunk_count, |next| next.first_chunk);
-        let first_chunk = run.first_chunk as usize;
-        let end_chunk = end as usize;
-        let chunk_span = end_chunk - first_chunk;
-        if run.per_chunk == 0 {
-            for offset in offsets.iter_range(first_chunk, chunk_span) {
-                ascends_all &= offset >= prev_offset;
-                prev_offset = offset;
+fn validate_chunks_fast(check: &ChunkCheck<'_>, limit: u64) -> Option<(u32, bool)> {
+    let chunk_count = check.chunks.len() as u32;
+    let (mut starts, mut bytes) = ([0u64; CHUNK_BATCH], [0u64; CHUNK_BATCH]);
+    let (mut prev, mut ascends_all, mut ascends_live, mut live) = (0u64, true, true, 0u32);
+    for (run_idx, run) in check.runs.iter().enumerate() {
+        let end = check.runs.get(run_idx + 1).map_or(chunk_count, |next| next.first_chunk);
+        let per = run.per_chunk as usize;
+        let (mut chunk, mut entry) = (run.first_chunk as usize, run.first_entry as usize);
+        while chunk < end as usize {
+            let count = (end as usize - chunk).min(CHUNK_BATCH);
+            let starts = &mut starts[..count];
+            chunk_starts(check.chunks, chunk, starts);
+            for &start in &*starts {
+                ascends_all &= start >= prev;
+                prev = start;
             }
-            continue;
+            if per > 0 {
+                let bytes = &mut bytes[..count];
+                chunk_bytes(check.sizes, entry, per, bytes);
+                let ends =
+                    starts.iter().zip(&*bytes).map(|(&start, &len)| start.saturating_add(len));
+                if ends.fold(false, |past, end| past | (end > limit)) {
+                    return None;
+                }
+            }
+            chunk += count;
+            entry += count * per;
         }
-        let mut entry = run.first_entry as usize;
-        match run.per_chunk {
-            1 => {
-                for (offset, bytes) in offsets
-                    .iter_range(first_chunk, chunk_span)
-                    .zip(sizes.iter_range(entry, chunk_span))
-                {
-                    if offset.saturating_add(bytes) > limit {
-                        return None;
-                    }
-                    ascends_all &= offset >= prev_offset;
-                    prev_offset = offset;
-                }
-            }
-            2 => {
-                let mut sz_iter = sizes.iter_range(entry, chunk_span * 2);
-                for offset in offsets.iter_range(first_chunk, chunk_span) {
-                    let chunk_bytes = sz_iter.next().unwrap_or(0) + sz_iter.next().unwrap_or(0);
-                    if offset.saturating_add(chunk_bytes) > limit {
-                        return None;
-                    }
-                    ascends_all &= offset >= prev_offset;
-                    prev_offset = offset;
-                }
-            }
-            per_chunk => {
-                let per_usize = per_chunk as usize;
-                for offset in offsets.iter_range(first_chunk, chunk_span) {
-                    if offset.saturating_add(sizes.sum_sizes(entry, per_usize)) > limit {
-                        return None;
-                    }
-                    ascends_all &= offset >= prev_offset;
-                    prev_offset = offset;
-                    entry += per_usize;
-                }
-            }
-        }
-        if chunk_span > 0 {
-            live = end;
-            ascends_live = ascends_all;
+        if per > 0 && end > run.first_chunk {
+            (live, ascends_live) = (end, ascends_all);
         }
     }
     Some((live, ascends_live))
-}
-
-fn validate_chunks_fast(check: &ChunkCheck<'_>, limit: u64) -> Option<(u32, bool)> {
-    let chunk_count = check.chunks.len() as u32;
-    match (check.chunks, check.sizes) {
-        (Offsets::Narrow(off), Sizes::Narrow(sz)) => {
-            validate_chunks_typed(check.runs, chunk_count, &**off, &**sz, limit)
-        }
-        (Offsets::Narrow(off), Sizes::Wide(sz)) => {
-            validate_chunks_typed(check.runs, chunk_count, &**off, &**sz, limit)
-        }
-        (Offsets::Narrow(off), Sizes::Constant(sz)) => {
-            validate_chunks_typed(check.runs, chunk_count, &**off, &ConstSize(*sz), limit)
-        }
-        (Offsets::Wide(off), Sizes::Narrow(sz)) => {
-            validate_chunks_typed(check.runs, chunk_count, &**off, &**sz, limit)
-        }
-        (Offsets::Wide(off), Sizes::Wide(sz)) => {
-            validate_chunks_typed(check.runs, chunk_count, &**off, &**sz, limit)
-        }
-        (Offsets::Wide(off), Sizes::Constant(sz)) => {
-            validate_chunks_typed(check.runs, chunk_count, &**off, &ConstSize(*sz), limit)
-        }
-    }
 }
 
 struct ValidatedChunks {
@@ -1155,9 +1052,10 @@ impl TrackTable {
             // only the chunks with a sample inside the file
             let mut hint = 0;
             let holds = |c: &u32| table.chunk(*c, &mut hint).is_some_and(|at| at.count > 0);
-            let mut by: Vec<u32> = (0..live).filter(holds).collect();
-            by.sort_by_key(|&c| chunks_ref.get(c));
-            table.by_offset = Some(by.into_boxed_slice());
+            let mut by: Vec<(u64, u32)> =
+                (0..live).filter(holds).map(|chunk| (chunks_ref.get(chunk), chunk)).collect();
+            by.sort_unstable();
+            table.by_offset = Some(by.into_iter().map(|(_, chunk)| chunk).collect());
         }
         Ok((table, presented))
     }
@@ -2020,7 +1918,7 @@ impl<'a> Extents<'a> {
     }
 }
 
-const DISJOINT_BATCH: usize = 256;
+const DISJOINT_BATCH: usize = CHUNK_BATCH;
 const DISJOINT_MASK: usize = DISJOINT_BATCH - 1;
 
 struct ChunkBatcher<'a> {
@@ -2045,95 +1943,42 @@ impl<'a> ChunkBatcher<'a> {
     }
 
     fn fill(&mut self, out: &mut [(u64, u64); DISJOINT_BATCH]) -> usize {
-        match (&self.table.chunks, &self.table.sizes) {
-            (Offsets::Narrow(off), Sizes::Narrow(sz)) => fill_batch_typed(self, &**off, &**sz, out),
-            (Offsets::Narrow(off), Sizes::Wide(sz)) => fill_batch_typed(self, &**off, &**sz, out),
-            (Offsets::Narrow(off), Sizes::Constant(sz)) => {
-                fill_batch_typed(self, &**off, &ConstSize(*sz), out)
+        let TrackTable { runs, live, chunks, sizes, .. } = self.table;
+        let (mut starts, mut bytes) = ([0u64; CHUNK_BATCH], [0u64; CHUNK_BATCH]);
+        let mut filled = 0usize;
+        while filled < DISJOINT_BATCH && self.chunk < *live && self.entry < self.to {
+            while runs.get(self.run_idx + 1).is_some_and(|next| next.first_chunk <= self.chunk) {
+                self.run_idx += 1;
+                self.entry = runs[self.run_idx].first_entry;
             }
-            (Offsets::Wide(off), Sizes::Narrow(sz)) => fill_batch_typed(self, &**off, &**sz, out),
-            (Offsets::Wide(off), Sizes::Wide(sz)) => fill_batch_typed(self, &**off, &**sz, out),
-            (Offsets::Wide(off), Sizes::Constant(sz)) => {
-                fill_batch_typed(self, &**off, &ConstSize(*sz), out)
+            let run = runs[self.run_idx];
+            let run_end = runs.get(self.run_idx + 1).map_or(*live, |next| next.first_chunk);
+            if run.per_chunk == 0 {
+                self.chunk = run_end;
+                continue;
             }
+            let per = run.per_chunk as usize;
+            let left = (self.to - self.entry) as usize;
+            let room = (DISJOINT_BATCH - filled).min((run_end - self.chunk) as usize);
+            // the last chunk may end past `to`
+            let (count, each) = match left / per {
+                0 => (1, left),
+                whole => (whole.min(room), per),
+            };
+            let (starts, bytes) = (&mut starts[..count], &mut bytes[..count]);
+            chunk_starts(chunks, self.chunk as usize, starts);
+            chunk_bytes(sizes, self.entry as usize, each, bytes);
+            for (slot, (&start, &len)) in
+                out[filled..filled + count].iter_mut().zip(starts.iter().zip(&*bytes))
+            {
+                *slot = (start, start.saturating_add(len));
+            }
+            filled += count;
+            self.chunk += count as u32;
+            self.entry += (count * each) as u32;
         }
+        filled
     }
-}
-
-fn fill_batch_typed<O: OffsetSlice + ?Sized, S: SizeSlice + ?Sized>(
-    state: &mut ChunkBatcher<'_>,
-    offsets: &O,
-    sizes: &S,
-    out: &mut [(u64, u64); DISJOINT_BATCH],
-) -> usize {
-    let runs = &state.table.runs;
-    let live = state.table.live;
-    let to = state.to;
-    let mut filled = 0usize;
-    while filled < DISJOINT_BATCH && state.chunk < live && state.entry < to {
-        while state.run_idx + 1 < runs.len() && runs[state.run_idx + 1].first_chunk <= state.chunk {
-            state.run_idx += 1;
-            state.entry = runs[state.run_idx].first_entry;
-        }
-        let run = runs[state.run_idx];
-        let run_end = runs.get(state.run_idx + 1).map_or(live, |next| next.first_chunk);
-        if run.per_chunk == 0 {
-            state.chunk = run_end;
-            continue;
-        }
-        let per = run.per_chunk as usize;
-        let avail_chunks = (run_end - state.chunk) as usize;
-        let avail_samples = (to - state.entry) as usize;
-        let full_chunks = (DISJOINT_BATCH - filled).min(avail_chunks).min(avail_samples / per);
-        let chunk_base = state.chunk as usize;
-        let mut sample_at = state.entry as usize;
-        if full_chunks > 0 {
-            let dst = &mut out[filled..filled + full_chunks];
-            match run.per_chunk {
-                1 => {
-                    for ((slot, start), bytes) in dst
-                        .iter_mut()
-                        .zip(offsets.iter_range(chunk_base, full_chunks))
-                        .zip(sizes.iter_range(sample_at, full_chunks))
-                    {
-                        *slot = (start, start.saturating_add(bytes));
-                    }
-                    sample_at += full_chunks;
-                }
-                2 => {
-                    let mut sz_iter = sizes.iter_range(sample_at, full_chunks * 2);
-                    for (slot, start) in
-                        dst.iter_mut().zip(offsets.iter_range(chunk_base, full_chunks))
-                    {
-                        let bytes = sz_iter.next().unwrap_or(0) + sz_iter.next().unwrap_or(0);
-                        *slot = (start, start.saturating_add(bytes));
-                    }
-                    sample_at += full_chunks * 2;
-                }
-                _ => {
-                    for (slot, start) in
-                        dst.iter_mut().zip(offsets.iter_range(chunk_base, full_chunks))
-                    {
-                        let bytes = sizes.sum_sizes(sample_at, per);
-                        *slot = (start, start.saturating_add(bytes));
-                        sample_at += per;
-                    }
-                }
-            }
-            filled += full_chunks;
-            state.chunk += full_chunks as u32;
-            state.entry = sample_at as u32;
-        } else {
-            let start = offsets.get_offset(chunk_base);
-            let bytes = sizes.sum_sizes(sample_at, avail_samples);
-            out[filled] = (start, start.saturating_add(bytes));
-            filled += 1;
-            state.chunk += 1;
-            state.entry = to;
-            break;
-        }
-    }
-    filled
 }
 
 fn drain_tail(
@@ -3898,5 +3743,82 @@ mod tests {
         let (tables_middle, _, _) =
             fold_tables(&[Some(middle_empty.stbl())], Limits::default()).unwrap();
         assert!(tables_middle[0].by_offset.is_some());
+    }
+
+    #[test]
+    fn chunk_batches_read_every_width_as_one_by_one() {
+        let count = CHUNK_BATCH + 3;
+        let small: Vec<u32> = (0..count as u32 * 5 + 7).map(|n| n * 7919 % 60_000).collect();
+        let narrow: Box<[u16]> = small.iter().map(|&size| size as u16).collect();
+        let wide: Box<[u32]> = small.iter().map(|&size| size + (1 << 20)).collect();
+        for sizes in [Sizes::Constant(1 << 20), Sizes::Narrow(narrow), Sizes::Wide(wide)] {
+            for per in [1, 2, 3, 5] {
+                let mut got = vec![0; count];
+                chunk_bytes(&sizes, 7, per, &mut got);
+                let want: Vec<u64> =
+                    (0..count).map(|chunk| sizes.sum_range(7 + chunk * per, per)).collect();
+                assert_eq!(got, want, "{per} a chunk");
+            }
+        }
+        let starts: Vec<u32> = (0..count as u32 + 2).map(|n| u32::MAX - n).collect();
+        let far: Box<[u64]> = starts.iter().map(|&start| u64::from(start) << 8).collect();
+        for offsets in [Offsets::Narrow(starts.into_boxed_slice()), Offsets::Wide(far)] {
+            let mut got = vec![0; count];
+            chunk_starts(&offsets, 2, &mut got);
+            let want: Vec<u64> = (2..count as u32 + 2).map(|chunk| offsets.get(chunk)).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn a_batch_ends_inside_a_chunk_where_the_samples_do() {
+        // chunks of three, then of five past the first batch
+        let (threes, fives) = (CHUNK_BATCH as u32 + 9, 40u32);
+        let samples = threes * 3 + fives * 5;
+        let offsets: Vec<u32> = (0..threes + fives).map(|chunk| 64 + chunk * 1000).collect();
+        let sizes: Vec<u32> = (0..samples).map(|n| 1 + n % 90).collect();
+        let boxes = make_track_boxes(
+            TrackKind::Audio,
+            &offsets,
+            &sizes,
+            &[(1, 3), (threes + 1, 5)],
+            &[(samples, 100)],
+            None,
+            None,
+        );
+        let (tables, _, _) = fold_tables(&[Some(boxes.stbl())], Limits::default()).unwrap();
+        for to in [1, 3, 4, CHUNK_BATCH as u32 * 3, threes * 3 + 2, samples - 1, samples] {
+            let mut want = Vec::new();
+            let mut extents = Extents::new(&tables[0], 0, to);
+            while let Some(extent) = extents.next_extent() {
+                want.push(extent);
+                extents.read();
+            }
+            let mut batcher = ChunkBatcher::new(&tables[0], to);
+            let mut batch = [(0, 0); DISJOINT_BATCH];
+            let mut got = Vec::new();
+            loop {
+                match batcher.fill(&mut batch) {
+                    0 => break,
+                    filled => got.extend_from_slice(&batch[..filled]),
+                }
+            }
+            assert_eq!(got, want, "to sample {to}");
+        }
+    }
+
+    #[test]
+    fn chunks_at_one_offset_keep_their_order() {
+        let boxes = make_track_boxes(
+            TrackKind::Audio,
+            &[300, 100, 100],
+            &[10, 0, 10],
+            &[(1, 1)],
+            &[(3, 100)],
+            None,
+            None,
+        );
+        let (tables, _, _) = fold_tables(&[Some(boxes.stbl())], Limits::default()).unwrap();
+        assert_eq!(tables[0].by_offset.as_deref(), Some(&[1, 2, 0][..]));
     }
 }

@@ -38,6 +38,18 @@ pub enum Mp4Error {
     EditList { track: u32, refused: EditRefusal },
 }
 
+/// A track of the movie left out for what its boxes state, the rest play.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TrackSkipped(pub Mp4Error);
+
+impl std::fmt::Display for TrackSkipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}, its track is left out", self.0)
+    }
+}
+
+impl std::error::Error for TrackSkipped {}
+
 /// The most samples one file may describe, about 24 h of 60 fps video and two AAC tracks.
 /// Run-length tables let a tiny head declare billions. The tables are held as stated and cost
 /// what their boxes do, the limit bounds the walk of every sample an open checks them by, so
@@ -418,6 +430,8 @@ pub struct Tables {
     frag: Option<FragTables>,
     /// Tracks left out for a missing sample table or a `track_ID` an earlier track took.
     skipped: u32,
+    /// What the first `trak` that does not resolve states.
+    broken: Option<Mp4Error>,
     /// `trak` boxes past [`MAX_TRAKS`] were not looked at.
     unread: bool,
 }
@@ -649,9 +663,9 @@ impl Tables {
             };
             FragTables { trex, fragments, start, duration_ns, whole }
         });
-        let (skipped, unread) = (movie.skipped, movie.unread);
+        let (skipped, broken, unread) = (movie.skipped, movie.broken, movie.unread);
         let (stbl, count) = (movie.stbl, movie.count);
-        Ok(Tables { tracks: movie.tracks, stbl, count, rules, frag, skipped, unread })
+        Ok(Tables { tracks: movie.tracks, stbl, count, rules, frag, skipped, broken, unread })
     }
 
     /// The tracks of a head through `moov` with no sample folded, for a caller that only
@@ -673,6 +687,11 @@ impl Tables {
     /// or for a `track_ID` an earlier track took.
     pub fn skipped_tracks(&self) -> u32 {
         self.skipped
+    }
+
+    /// The first track left out for what its boxes state, one that only lacks a table is not one.
+    pub fn track_skipped(&self) -> Option<TrackSkipped> {
+        self.broken.clone().map(TrackSkipped)
     }
 
     /// Whether the `moov` holds more `trak` boxes than were looked at, see [`MAX_TRAKS`].
@@ -2463,6 +2482,7 @@ impl Mp4Reader {
             rules,
             frag: Some(frag),
             skipped: movie.skipped,
+            broken: movie.broken,
             unread: movie.unread,
         });
     }
@@ -2534,6 +2554,7 @@ struct Movie {
     trex: Option<Vec<Trex>>,
     duration_ns: u64,
     skipped: u32,
+    broken: Option<Mp4Error>,
     unread: bool,
 }
 
@@ -2542,6 +2563,7 @@ struct Traks<'a> {
     tracks: Vec<Track>,
     stbls: Vec<Option<Stbl<'a>>>,
     skipped: u32,
+    broken: Option<Mp4Error>,
     /// `trak` boxes past [`MAX_TRAKS`] were not looked at.
     unread: bool,
     /// A fragmented movie carries `mvex` in `moov` (8.8.1).
@@ -2609,7 +2631,7 @@ fn resolve_traks(moov_body: &[u8], collect_stats: bool) -> Result<Traks<'_>, Mp4
     if tracks.is_empty() {
         return Err(first_error.unwrap_or(Mp4Error::Missing("no resolvable track in moov")));
     }
-    Ok(Traks { tracks, stbls, skipped, unread, mvex, movie_scale })
+    Ok(Traks { tracks, stbls, skipped, broken: first_error, unread, mvex, movie_scale })
 }
 
 /// The samples of a head as the flat index held them, see [`crate::mp4::flat`].
@@ -2670,7 +2692,7 @@ pub(crate) fn fold_tables(
 // Cold path, once per movie and per init segment.
 #[allow(clippy::disallowed_methods)]
 fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Error> {
-    let Traks { mut tracks, stbls, skipped, unread, mvex, movie_scale } =
+    let Traks { mut tracks, stbls, skipped, broken, unread, mvex, movie_scale } =
         resolve_traks(moov_body, limits.is_some())?;
     if let Some((priming, samples)) = crate::mp4::ilst::itunsmpb(moov_body) {
         gapless_end(&mut tracks, priming, samples);
@@ -2699,7 +2721,16 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
     }
 
     let Some(mvex) = mvex else {
-        return Ok(Movie { tracks, stbl, count, trex: None, duration_ns: 0, skipped, unread });
+        return Ok(Movie {
+            tracks,
+            stbl,
+            count,
+            trex: None,
+            duration_ns: 0,
+            skipped,
+            broken,
+            unread,
+        });
     };
     let mvex_body = mvex.body(moov_body);
     let mut trex: Vec<Trex> =
@@ -2724,7 +2755,7 @@ fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Er
     for track in tracks.iter_mut().filter(|track| track.duration_ns == 0) {
         track.duration_ns = duration_ns;
     }
-    Ok(Movie { tracks, stbl, count, trex: Some(trex), duration_ns, skipped, unread })
+    Ok(Movie { tracks, stbl, count, trex: Some(trex), duration_ns, skipped, broken, unread })
 }
 
 // Cold path, once per movie.

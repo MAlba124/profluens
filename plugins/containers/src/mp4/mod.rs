@@ -47,7 +47,7 @@ pub use reader::Keyed;
 #[cfg(feature = "mp4_demux")]
 pub use reader::{
     Limits, Mp4Error, Mp4Reader, ResolvedSample, Restart, Sample, SampleId, SamplePayload, Samples,
-    Tables, Track, TrackKind,
+    Tables, Track, TrackKind, TrackSkipped,
 };
 
 use profluens_registry::{Elements, Registry};

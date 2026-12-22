@@ -2,11 +2,13 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
+use std::error::Error as _;
 use std::sync::{Arc, Mutex};
 
-use profluens_containers::mp4::Mp4Demux;
+use profluens_containers::mp4::{Mp4Demux, TrackSkipped};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
+use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -430,4 +432,39 @@ fn replacement_init_with_empty_or_truncated_avcc_falls_back_to_annex_b() {
         assert_eq!(bufs[1], sample_two, "{label} init1 stored 2-byte sample");
         assert_eq!(bufs[2], expected_annexb, "{label} init2 reframed Annex B sample");
     }
+}
+
+/// The pads and the warnings an open of `file` leaves.
+fn opened(file: Vec<u8>) -> (usize, Vec<String>) {
+    let mut pipeline = Pipeline::new();
+    let demux = pipeline.add(Mp4Demux::new(head_through_moov(&file)));
+    let src = pipeline.add(ByteSrc { data: file, chunk: 4096, pos: 0 });
+    pipeline.link(src.src(ByteSrc::OUT), demux.sink(Mp4Demux::IN)).expect("bytesrc -> demux");
+    let pads = pipeline.preroll().expect("preroll").srcs.len();
+    let mut warnings = Vec::new();
+    while let Some(message) = pipeline.bus().try_recv() {
+        if let BusMessage::Warning { error, .. } = message {
+            let skipped = error.source().and_then(|cause| cause.downcast_ref::<TrackSkipped>());
+            warnings.push(skipped.expect("a skipped track").to_string());
+        }
+    }
+    (pads, warnings)
+}
+
+/// One warning for the first of them. A track that lacks a table is a chapter or a metadata one
+/// as a rule and is not told.
+#[test]
+fn a_track_left_out_for_a_broken_table_is_told_on_the_bus() {
+    let file = fixture_bytes("tiny_av.mp4");
+    assert_eq!(opened(file.clone()), (2, vec![]));
+    let stsd = file.windows(4).enumerate().filter(|(_, kind)| kind == b"stsd").nth(1).unwrap().0;
+    let mut broken = file.clone();
+    broken[stsd + 8..stsd + 12].copy_from_slice(&0u32.to_be_bytes());
+    let told =
+        "mp4demux: malformed box, malformed, stsd with no sample entries, its track is left out";
+    assert_eq!(opened(broken), (1, vec![told.to_string()]));
+    let stsz = file.windows(4).enumerate().filter(|(_, kind)| kind == b"stsz").nth(1).unwrap().0;
+    let mut lacking = file;
+    lacking[stsz..stsz + 4].copy_from_slice(b"free");
+    assert_eq!(opened(lacking), (1, vec![]));
 }

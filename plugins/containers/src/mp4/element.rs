@@ -1588,6 +1588,11 @@ impl Element for Mp4Demux {
             let (count, unread) = (tables.skipped_tracks(), tables.traks_unread());
             log!(&*ctx, Level::Warn, "tracks_skipped", count = count, unread = unread);
         }
+        if let Some(skipped) = tables.track_skipped() {
+            let element = ctx.element();
+            let error = Error::element_failed(element, skipped);
+            ctx.post(BusMessage::Warning { element, error });
+        }
         // No pad is linked at the open, the start publishes again for the caption tracks that are
         let aside = !reader.is_fragmented();
         let index = self.indexed(reader.seek_index(&|_| false, !aside), aside);

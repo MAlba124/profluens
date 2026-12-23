@@ -1202,6 +1202,16 @@ fn a_hostile_head_is_looked_through_in_a_time_that_grows_with_its_samples() {
     assert!(hostile < most, "{hostile:?} against {ordered:?}");
 }
 
+/// A text track stored ahead of every picture, switched on while a pushed video plays, still
+/// shows the caption up and the one behind it, as a seek there does.
+#[test]
+fn a_pushed_text_track_stored_ahead_of_every_picture_shows_its_captions_when_switched_on() {
+    let file = film(true);
+    let ran = run(&file, true, Some(40_500), None);
+    let shown = ran.after_flush(1);
+    assert!(shown.ends_with(&[30 * S, 50 * S]), "{shown:?}, restart {:?}", ran.restart);
+}
+
 static TWO: [PadDesc; 2] =
     [PadDesc { name: "video", offers: &ANY }, PadDesc { name: "text", offers: &ANY }];
 static JOINED: ElementDesc = desc("joined", &TWO, &[]);

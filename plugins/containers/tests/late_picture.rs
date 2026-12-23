@@ -515,3 +515,133 @@ fn sounds_from_the_start(film: &Film) {
         assert_eq!(ran.seen, opened.seen, "pushed {pushed}");
     }
 }
+
+/// A film ffmpeg stored in chunks of a second, `join` switched on behind a seek while `base` plays.
+/// The runs that lose units, `(pushed, ms, of base, of join)`.
+fn holes_of_chunked(base: usize, join: usize) -> Vec<(bool, u64, usize, usize)> {
+    let mut bad = Vec::new();
+    let Some(film) = mp4((0, 0), &["-g", "13", "-chunk_duration", "1000000"]) else { return bad };
+    for (pushed, ms) in [(false, 1_100), (false, 2_100), (true, 1_100), (true, 2_100)] {
+        let away = [Do::Till(base, 40), Do::Seek(ms, SeekMode::Accurate)];
+        let alone = film.play(pushed, &[base], &[&away[..], &[Do::End]].concat());
+        let both = film.play(pushed, &[base, join], &[&away[..], &[Do::End]].concat());
+        let ran = film.play(pushed, &[base], &[&away[..], &[Do::On(join, ms), Do::End]].concat());
+        let lost = |stream: usize, due: &[u64], from: u64| {
+            due.iter().filter(|at| **at >= from && !ran.seen[stream].contains(at)).count()
+        };
+        let lost = (lost(base, &alone.seen[base], 0), lost(join, &both.seen[join], ms));
+        if lost != (0, 0) {
+            bad.push((pushed, ms, lost.0, lost.1));
+        }
+    }
+    bad
+}
+
+#[test]
+fn sound_that_joins_a_chunked_mp4_starts_where_it_joins() {
+    assert_eq!(holes_of_chunked(VIDEO, SOUND), [], "pushed, ms, pictures lost, sound lost");
+}
+
+#[test]
+fn pictures_that_join_a_chunked_mp4_leave_its_sound_no_hole() {
+    assert_eq!(holes_of_chunked(SOUND, VIDEO), [], "pushed, ms, sound lost, pictures lost");
+}
+
+/// Text that joins a pushed mp4 with all sound stored ahead of the pictures and a caption up from
+/// the GOP before. The sound that plays loses nothing, as beside a joining video.
+#[cfg(feature = "mp4_mux")]
+#[test]
+fn text_that_joins_an_mp4_with_its_sound_stored_ahead_leaves_the_sound_no_hole() {
+    let film = Film { file: sound_ahead(20), demux: |file| Box::new(Mp4Demux::new(file.to_vec())) };
+    let away = [Do::Till(SOUND, 40), Do::Seek(12_500, SeekMode::Accurate)];
+    for base in [&[SOUND][..], &[VIDEO, SOUND]] {
+        let alone = film.play(true, base, &[&away[..], &[Do::End]].concat());
+        for join in [VIDEO, TEXT].into_iter().filter(|join| !base.contains(join)) {
+            let steps = [&away[..], &[Do::On(join, 12_500), Do::End]].concat();
+            let ran = film.play(true, base, &steps);
+            let due = alone.seen[SOUND].iter();
+            let lost = due.filter(|at| !ran.seen[SOUND].contains(at)).count();
+            assert_eq!(lost, 0, "{base:?} with {join}, of {}", alone.seen[SOUND].len());
+        }
+    }
+}
+
+/// Every AAC frame, then a second of pictures and the caption that starts in it in turn. A key
+/// each 2 s, a caption of 5 s each 5 s.
+#[cfg(feature = "mp4_mux")]
+fn sound_ahead(seconds: i64) -> Vec<u8> {
+    use profluens_containers::mp4::writer::{self, Entry, Table, TrackMoov};
+    const AVCC: [u8; 39] = [
+        0x01, 0x42, 0xC0, 0x0A, 0xFF, 0xE1, 0x00, 0x17, 0x67, 0x42, 0xC0, 0x0A, 0xD9, 0x02, 0x0D,
+        0xB0, 0x11, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x1E, 0x0F, 0x12, 0x26,
+        0x48, 0x01, 0x00, 0x05, 0x68, 0xCB, 0x83, 0xCB, 0x20,
+    ];
+    let text = writer::video_head(3, Entry::Tx3g, 0, 0);
+    let heads = [
+        writer::video_head(1, Entry::Avc(AVCC.to_vec()), 128, 96),
+        writer::audio_head(2, Entry::Aac(vec![0x11, 0x90]), 48_000, 2),
+        writer::TrackHead { handler: writer::Handler::Text, timescale: 1000, ..text },
+    ];
+    let mut tables = [1, 2, 3].map(|track| Table::new(track).unwrap());
+    let mut file = Vec::new();
+    writer::ftyp(&mut file, false);
+    let patch = writer::mdat_head(&mut file);
+    let mut order: Vec<(usize, i64)> = (0..seconds * 48_000 / 1024).map(|n| (SOUND, n)).collect();
+    for second in 0..seconds {
+        order.extend((second * 25..(second + 1) * 25).map(|n| (VIDEO, n)));
+        order.extend((second % 5 == 0).then_some((TEXT, second / 5)));
+    }
+    for (track, n) in order {
+        let (size, pts, hint, sync) = match track {
+            VIDEO => (300, n * 3_600, 3_600, n % 50 == 0),
+            SOUND => (100, n * 1024, 1024, true),
+            _ => (7, n * 5_000, 5_000, true),
+        };
+        let row = writer::Sample { size, pts, hint, sync };
+        tables[track].push(track as u32 + 1, row, Some(file.len() as u64)).unwrap();
+        let from = file.len();
+        file.resize(from + size as usize, 0x21);
+        match track {
+            VIDEO => {
+                file[from..from + 4].copy_from_slice(&(size - 4).to_be_bytes());
+                file[from + 4] = if sync { 0x65 } else { 0x41 };
+            }
+            TEXT => file[from..from + 2].copy_from_slice(&5u16.to_be_bytes()),
+            _ => {}
+        }
+    }
+    let len = file.len() as u64 - (patch as u64 - 8);
+    file[patch..patch + 8].copy_from_slice(&len.to_be_bytes());
+    let mut dts: Vec<Vec<i64>> = tables.iter().map(|table| vec![0; table.len()]).collect();
+    let mut edits = Vec::new();
+    for ((head, table), dts) in heads.iter().zip(&tables).zip(dts.iter_mut()) {
+        let (pts, hints) = (&table.pts, &table.hints);
+        writer::decode_times(head.handler, head.timescale, pts, hints, None, None, dts);
+        edits.push(writer::progressive_edit(head, table, dts, 0, 0));
+    }
+    let tracks: Vec<TrackMoov<'_>> = (0..3)
+        .map(|track| TrackMoov {
+            head: &heads[track],
+            edit: edits[track].0,
+            table: Some(&tables[track]),
+            dts: &dts[track],
+            media_duration: edits[track].1,
+        })
+        .collect();
+    writer::moov(&mut file, &tracks, false);
+    file
+}
+
+/// A pushed mp4 in fragments of a GOP, its index still growing. A video joins where the last
+/// entry is the one before it, the caption that plays from the fragment before still shows.
+#[test]
+fn a_video_that_joins_a_pushed_mp4_in_fragments_leaves_the_text_its_caption() {
+    let args = ["-g", "13", "-movflags", "frag_keyframe+empty_moov"];
+    let Some(film) = mp4((0, 0), &args) else { return };
+    let away = [Do::Till(SOUND, 60), Do::Seek(1_100, SeekMode::Accurate)];
+    let base = [SOUND, TEXT];
+    let alone = film.play(true, &base, &[&away[..], &[Do::End]].concat());
+    let ran = film.play(true, &base, &[&away[..], &[Do::On(VIDEO, 1_100), Do::End]].concat());
+    assert_eq!(ran.seen[TEXT], alone.seen[TEXT]);
+    assert_eq!(ran.seen[SOUND], alone.seen[SOUND]);
+}

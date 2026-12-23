@@ -164,7 +164,9 @@ fn moved(push: bool, restart: bool) -> Moved {
         let key = keys.iter().rev().find(|k| k.0 <= position).map(|k| (k.1, Timestamp(k.0)));
         let index = p.index(demux).expect("the index");
         let at = if push { key } else { index.restart_for(0, to) };
-        assert_eq!(at, key, "the published keyframe");
+        let ((from, time), (byte, shown)) = (at.expect("a restart"), key.expect("a keyframe"));
+        assert_eq!(time, shown, "the published keyframe");
+        assert!(from <= byte && byte - from < 4096, "{from}, the sound stored ahead of {byte}");
         p.remove(old, Leave::Cut).expect("remove");
         let sink = p.add(Rec { rows, pace });
         p.link(demux.src(pad), sink.sink(SinkPad(0))).expect("pad ! new sink");

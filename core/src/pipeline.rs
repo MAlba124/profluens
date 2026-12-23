@@ -441,7 +441,8 @@ impl Index {
     pub fn restart_for(&self, stream: u32, at: Timestamp) -> Option<(u64, Timestamp)> {
         let ns = at.nanos()?;
         if self.unknown(ns) {
-            return self.resolve(at);
+            let (byte, key) = self.resolve(at)?;
+            return Some((self.entry_at(byte, key).map_or(byte, |e| e.restart), key));
         }
         if let Some((_, byte)) = self.ahead(ns) {
             // the lead may be built without a caption stream that is not linked yet
@@ -453,22 +454,28 @@ impl Index {
         let key = self.entries.get(k)?;
         let until = self.entries.get(k + 1).map_or(u64::MAX, |e| e.time_ns);
         let reach = ns.saturating_sub(CAPTION_REACH);
-        let mut earliest = (key.time_ns, key.byte);
+        let (mut time, mut byte) = (key.time_ns, key.restart);
         let up = |c: &&Caption| {
             c.stream == stream && c.time_ns >= reach && c.time_ns < until && c.end_ns > ns
         };
         if let Some(lowest) = self.captions.iter().filter(up).map(|c| c.byte).min() {
             let below = self.entries.iter().filter(|e| e.byte <= lowest).max_by_key(|e| e.byte);
             if let Some(e) = below.or(self.entries.first()) {
-                earliest = earliest.min((e.time_ns, e.byte));
+                // the first entry may lie behind the caption
+                (time, byte) = (time.min(e.time_ns), byte.min(e.restart).min(lowest));
             }
         }
         if self.uncued.contains(&stream)
             && let Some(e) = self.floor(reach)
         {
-            earliest = earliest.min((e.time_ns, e.byte));
+            (time, byte) = (time.min(e.time_ns), byte.min(e.restart));
         }
-        Some((earliest.1, Timestamp(earliest.0)))
+        Some((byte, Timestamp(time)))
+    }
+
+    /// The entry a place [`Self::resolve`] gave names, `None` for an estimate.
+    fn entry_at(&self, byte: u64, key: Timestamp) -> Option<&IndexEntry> {
+        self.floor(key.nanos()?).filter(|e| (e.time_ns, e.byte) == (key.0, byte))
     }
 
     /// Where the source restarts for `plan`, `None` for a plan that restarts nothing. One that
@@ -480,10 +487,7 @@ impl Index {
         if let Some((time, byte)) = to_time.nanos().and_then(|ns| self.ahead(ns)) {
             return Some((byte, Timestamp(time)));
         }
-        let entry = key
-            .nanos()
-            .and_then(|ns| self.floor(ns))
-            .filter(|e| (e.time_ns, e.byte) == (key.0, to_byte));
+        let entry = self.entry_at(to_byte, key);
         Some(entry.map_or((to_byte, key), |e| (e.restart, Timestamp(e.restart_ns))))
     }
 

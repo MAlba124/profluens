@@ -1,10 +1,12 @@
 //! Every `unsafe` of the crate lives here.
 #![allow(unsafe_code)]
 
+use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::ptr::NonNull;
 
 use profluens_core::buffer::Buffer;
 use stein_io::queue::{Group, Mem, Queue, RingPage};
@@ -273,13 +275,47 @@ pub(crate) fn block(room: &mut [u8], at: usize, len: usize) -> Mem {
     unsafe { Mem::raw(part.as_mut_ptr(), part.len()) }
 }
 
+/// The entries of a buffer group, aligned to the OS page size the queue asks for, which is above
+/// [`RingPage`]'s own on a kernel of 16 or 64 KiB pages.
+pub(crate) struct GroupPage {
+    at: NonNull<RingPage>,
+    layout: Layout,
+}
+
+// SAFETY: it owns its allocation alone, as a box does.
+unsafe impl Send for GroupPage {}
+
+impl GroupPage {
+    pub(crate) fn new() -> GroupPage {
+        let layout = Layout::new::<RingPage>();
+        // an OS page size that is no alignment leaves the 4 KiB the queue falls back to
+        let layout = layout.align_to(profluens_memory::mmap::page_size()).unwrap_or(layout);
+        // SAFETY: the layout is a `RingPage`'s, never of size 0.
+        let at = NonNull::new(unsafe { alloc_zeroed(layout) }.cast());
+        GroupPage { at: at.unwrap_or_else(|| handle_alloc_error(layout)), layout }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        // SAFETY: allocated in `new` and owned alone, no group holds it here.
+        unsafe { self.at.write_bytes(0, 1) }
+    }
+}
+
+impl Drop for GroupPage {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new` with this layout.
+        unsafe { dealloc(self.at.as_ptr().cast(), self.layout) }
+    }
+}
+
 pub(crate) fn add_group(
     q: &mut Queue,
-    page: &mut RingPage,
+    page: &mut GroupPage,
     entries: u16,
 ) -> Result<Group, stein_io::IoError> {
-    // SAFETY: the page is boxed, zeroed, kept past the queue's drop and untouched until removal.
-    unsafe { q.add_group(page.0.as_mut_ptr().cast(), entries) }
+    // SAFETY: the page is on the heap, zeroed, kept past the queue's drop and untouched until
+    // removal.
+    unsafe { q.add_group(page.at.as_ptr().cast(), entries) }
 }
 
 pub(crate) fn set_sockopt(fd: RawFd, level: i32, name: i32, value: i32) {

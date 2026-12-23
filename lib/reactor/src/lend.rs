@@ -3,7 +3,7 @@
 
 use profluens_core::io::{COALESCE_ROOM, Handle, IoError, IoResult, LEND_HEAD, Op, Submission};
 use rustix::io::Errno;
-use stein_io::queue::{self, ADDR_LEN, Cqe, Fd, Group, RingPage};
+use stein_io::queue::{self, ADDR_LEN, Cqe, Fd, Group};
 
 use crate::ops::Started;
 use crate::{Kind, NONE, OsReactor, State, errno, sys};
@@ -19,7 +19,7 @@ const UDP_SEGMENT: i32 = 103;
 const UDP_GRO: i32 = 104;
 
 pub(crate) struct Lent {
-    page: Box<RingPage>,
+    page: sys::GroupPage,
     bids: Box<[u32; LENT]>,
     free: Vec<u16>,
     held: u16,
@@ -35,7 +35,7 @@ impl Lent {
     #[allow(clippy::disallowed_methods)]
     fn new() -> Box<Lent> {
         Box::new(Lent {
-            page: Box::new(RingPage::ZERO),
+            page: sys::GroupPage::new(),
             bids: Box::new([NONE; LENT]),
             free: (0..LENT as u16).rev().collect(),
             held: 0,
@@ -115,7 +115,7 @@ impl OsReactor {
         let group = match lent.group {
             Some(group) => group,
             None => {
-                lent.page.0.fill(0);
+                lent.page.clear();
                 let group = match sys::add_group(&mut self.q, &mut lent.page, LENT as u16) {
                     Ok(group) => group,
                     Err(_) => return Started::Done(IoResult::Err(IoError::Full)),

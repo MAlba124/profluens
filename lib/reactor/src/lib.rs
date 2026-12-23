@@ -792,8 +792,12 @@ impl OsReactor {
     fn submit_ring(&mut self) {
         let started = (!self.nowait_devs.is_empty()).then(Instant::now);
         self.enters.submits += 1;
-        // A refused enter (EAGAIN, EBUSY are Ok) leaves entries in the SQ, so they stay owed.
-        let _ = self.q.submit();
+        // A refused enter leaves entries in the SQ, so they stay owed whatever the error.
+        // Off the ring a submit looks at no descriptor, only a tick does.
+        let _ = match self.q.backend() {
+            Backend::Uring => self.q.submit(),
+            _ => self.q.tick(Some(Duration::ZERO)),
+        };
         self.queued = self.q.unsubmitted();
         if let Some(started) = started {
             let elapsed = started.elapsed();

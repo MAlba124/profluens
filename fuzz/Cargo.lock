@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-containers"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-probe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-tags"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-containers",
  "profluens-core",
@@ -355,8 +355,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "stein-arena"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88e4a3561a6b77b57e781fc94a3b09a8e8f8aa37cf09b299b0299621f12953ce"
+source = "git+https://github.com/MAlba124/steinlibs?rev=a17619f8068e832af11a969b929116de3cda3eb5#a17619f8068e832af11a969b929116de3cda3eb5"
 dependencies = [
  "rustix",
 ]
@@ -364,12 +363,12 @@ dependencies = [
 [[package]]
 name = "stein-io"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34ab90071dffb73dd18f0bf1f6b5c02d75dd5442a512c8ec06e50af1bac69dc3"
+source = "git+https://github.com/MAlba124/steinlibs?rev=a17619f8068e832af11a969b929116de3cda3eb5#a17619f8068e832af11a969b929116de3cda3eb5"
 dependencies = [
  "io-uring",
  "libc",
  "rustix",
+ "stein-arena",
 ]
 
 [[package]]

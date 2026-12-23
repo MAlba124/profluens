@@ -136,12 +136,11 @@ unsafe impl Allocator for &Arena {
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
         if let Some(b) = self.bump.get() {
-            let end = ptr.as_ptr().wrapping_add(old.size());
             if old.size() > 0
                 && new.align() <= old.align()
-                && b.grow_last(end, new.size() - old.size())
+                && let Some(grown) = b.grow_last(ptr.as_ptr(), old.size(), new.size() - old.size())
             {
-                return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+                return Ok(NonNull::slice_from_raw_parts(grown, new.size()));
             }
         }
         let fresh = self.allocate(new)?;

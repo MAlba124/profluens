@@ -117,9 +117,9 @@ fn stream(format: Format, text: &str, ctx: &ParseContext, cut: u8) -> Result<Vec
         }
         let last = end == text.len();
         if !last && rng.below(8) == 0 {
-            feed(&mut *parser, &mut buf, &mut cues, "", ctx, false)?;
+            feed_text(&mut *parser, &mut buf, &mut cues, "", ctx, false)?;
         }
-        feed(&mut *parser, &mut buf, &mut cues, &text[at..end], ctx, last)?;
+        feed_text(&mut *parser, &mut buf, &mut cues, &text[at..end], ctx, last)?;
         at = end;
         if last {
             return Ok(cues);
@@ -127,7 +127,7 @@ fn stream(format: Format, text: &str, ctx: &ParseContext, cut: u8) -> Result<Vec
     }
 }
 
-fn feed(
+fn feed_text(
     parser: &mut (dyn SubtitleFormat + Send),
     buf: &mut String,
     cues: &mut Vec<Cue>,

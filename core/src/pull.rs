@@ -180,7 +180,12 @@ impl Feed {
     }
 
     pub fn ended(&self) -> bool {
-        self.end.is_some_and(|end| self.next >= end)
+        self.next >= self.last()
+    }
+
+    /// Where asking ends. A tag has no room for an offset past [`OFFSET`] and no file gets there.
+    fn last(&self) -> u64 {
+        self.end.map_or(OFFSET, |end| end.min(OFFSET))
     }
 
     /// Asks windows while the pad has credits, the pool a slot and fewer than the depth are out or
@@ -220,12 +225,12 @@ impl Feed {
     }
 
     fn wants(&self, most: u32) -> bool {
-        self.held() < most && self.end.is_none_or(|end| self.asked < end)
+        self.held() < most && self.asked < self.last()
     }
 
     /// The tag and length of the next window into a buffer of `capacity`.
     fn next_ask(&self, capacity: usize) -> (u64, u32) {
-        let room = self.end.map_or(u64::MAX, |end| end - self.asked);
+        let room = self.last() - self.asked;
         let len = (self.window as u64).min(capacity as u64).min(room) as u32;
         (self.restarts | self.asked, len)
     }
@@ -237,7 +242,7 @@ impl Feed {
 
     /// Whether every window was asked and the source is still to be told.
     fn spent(&self) -> bool {
-        !self.over && !self.held && self.end.is_some_and(|end| self.asked >= end)
+        !self.over && !self.held && self.asked >= self.last()
     }
 
     /// Asks `len` bytes at `offset` beside the windows, handed back as [`Fed::Aside`]. False to

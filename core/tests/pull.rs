@@ -621,6 +621,16 @@ fn a_feed_starts_over_where_a_seek_restarts_the_pull() {
     }
 }
 
+/// A broken index may name any byte. Nothing lies there, so the run ends as it does for a seek
+/// past the end of the file.
+#[test]
+fn a_feed_sought_to_any_byte_past_the_file_ends() {
+    for to in [1 << 40, (1 << 56) - 1, 1 << 56, 3 << 56, 1 << 63, u64::MAX] {
+        let (_, bytes, _) = run_feed(1, 700, Some((2, to)));
+        assert!(bytes.is_empty(), "nothing at byte {to}");
+    }
+}
+
 /// A source that keeps back the first range it holds while any other is held or newly asked, a
 /// read stuck behind a slow disk while the ones after it land.
 struct LaggingSrc {

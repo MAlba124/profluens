@@ -76,7 +76,7 @@ impl Asked {
 fn any_feed<const EARLY: usize>() -> (Feed, Asked) {
     let mut feed = Feed::new(kani::any(), WINDOWS as u32);
     let start: u64 = kani::any();
-    // Past 2^56 the tag has no room for the offset. A seek there is a bug of its own.
+    // Past it nothing is asked, see `a_restart_at_any_byte_reaches_the_end`.
     kani::assume(start <= OFFSET);
     (feed.next, feed.asked, feed.restarts) = (start, start, any_restarts());
     (feed.held, feed.end) = (kani::any(), kani::any());
@@ -361,6 +361,8 @@ fn ask_one<const EARLY: usize>() -> bool {
     kani::assume(capacity > 0 && asked.count < WINDOWS);
     feed.set_window(kani::any());
     let (from, held) = (feed.asked, asked.count as u32);
+    // No file reaches the last byte a tag holds, so asking ends there in any case.
+    let end = feed.end.unwrap_or(OFFSET).min(OFFSET);
 
     if feed.wants(most) {
         let (tag, len) = feed.next_ask(capacity);
@@ -372,15 +374,15 @@ fn ask_one<const EARLY: usize>() -> bool {
         assert!(feed.asked == from + u64::from(len), "a gap between two windows");
         assert!(feed.asks.back() == Some(&(from, len)));
         assert!(feed.held() == held + 1 && held < most);
-        assert!(feed.end.is_none_or(|end| feed.asked <= end), "asked past the end");
+        assert!(feed.asked <= end, "asked past the end");
         kani::cover!(feed.end == Some(feed.asked) && len < feed.window, "the last is cut");
         kani::cover!(len as usize == capacity && len < feed.window, "a window of a small slot");
         kani::cover!(feed.end.is_none(), "a file of no length known");
     } else {
-        assert!(held >= most || feed.end.is_some_and(|end| from >= end));
+        assert!(held >= most || from >= end);
     }
     // Asked to the end, the source is told once, or not while the consumer may go back.
-    let all = feed.end.is_some_and(|end| feed.asked >= end);
+    let all = feed.asked >= end;
     assert!(feed.spent() == (all && !feed.held));
     assert!(!all || !feed.wants(u32::MAX), "asked again at the end");
     feed.over |= feed.spent();
@@ -410,4 +412,32 @@ fn an_ask_goes_on_where_the_last_ended_and_never_past_the_end() {
 #[kani::stub(<Memory as std::ops::Drop>::drop, drop_nothing)]
 fn an_ask_counts_the_windows_that_wait_as_held() {
     ask_one::<2>();
+}
+
+/// A seek takes its byte from a file's index, which may name any. Nothing lies there, so the
+/// first window comes back empty and has to reach the consumer, or the run never ends.
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Memory::capacity, roomy)]
+#[kani::stub(std::collections::VecDeque::remove, remove_in_steps)]
+#[kani::stub(<Memory as std::ops::Drop>::drop, drop_nothing)]
+fn a_restart_at_any_byte_reaches_the_end() {
+    let mut feed = Feed::new(kani::any(), 1);
+    let (at, capacity): (u64, usize) = (kani::any(), kani::any());
+    kani::assume(capacity > 0);
+    feed.restart(at);
+
+    if feed.wants(1) {
+        let (tag, len) = feed.next_ask(capacity);
+        feed.sent(len);
+        let mut served = Some((tag, bytes_at(at, 0)));
+        let fed = feed.take_from(|| served.take());
+        assert!(matches!(&fed, Some(Fed::Window { at: from, .. }) if *from == at));
+        std::mem::forget((fed, served));
+    }
+    assert!(feed.ended() && feed.held() == 0 && feed.spent());
+
+    kani::cover!(at < OFFSET, "a byte a tag holds");
+    kani::cover!(at > OFFSET, "a byte past what a tag holds");
+    std::mem::forget(feed);
 }

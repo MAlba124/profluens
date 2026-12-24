@@ -223,6 +223,12 @@ fn a_loss_an_overlap_and_a_wrong_stamp_leave_the_sound_where_the_stamps_say() {
     pause::check_stamps(&new, Some(&head), &stamped_packets(100));
 }
 
+#[test]
+fn a_packet_that_is_not_to_be_heard_is_decoded_and_left_out() {
+    let head = opus_head(2, PRE_SKIP as u16);
+    pause::check_unheard(&new, Some(&head), &stamped_packets(100));
+}
+
 /// A packet that does not decode has its length counted, so the sound behind it stays in place
 /// where no stamp says so.
 #[test]

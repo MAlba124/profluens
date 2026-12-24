@@ -103,6 +103,8 @@ pub struct Frame {
     /// `DiscardPadding` in ns on a Block's last frame, the silence to drop at its end (RFC 9559
     /// section 5.1.3.5.7). Zero for none or for padding at the start.
     pub discard_ns: u64,
+    /// Its time lies before zero, where its stamp stays.
+    pub early: bool,
 }
 
 /// A queued frame. A coded one is undone as it leaves, so a push of zlib frames holds their
@@ -1180,10 +1182,10 @@ fn decode_block(
     q: &mut Queue<'_>,
 ) -> Result<(), ReadError> {
     let Queue { out, queued, free, lace, tracks } = q;
-    block_frames(data, cluster_base_tick, scale, lace, &mut |track, pts_ns, k, n, r| {
+    block_frames(data, cluster_base_tick, scale, lace, &mut |track, at, k, n, r| {
         let t = tracks.iter().find(|t| t.track_number == track);
-        let (pts_ns, duration_ns) =
-            lace_stamp(pts_ns, k, n, duration_ns, t.and_then(|t| t.default_duration_ns));
+        let (pts_ns, early, duration_ns) =
+            lace_stamp(at, k, n, duration_ns, t.and_then(|t| t.default_duration_ns));
         let t35 = match (k, t) {
             (0, Some(t)) if !additions.is_empty() => {
                 block_addition(additions, t.t35_add_id).map(|r| &additions[r])
@@ -1192,7 +1194,7 @@ fn decode_block(
         };
         let coded = t.is_some_and(|t| t.coding.transforms());
         let discard_ns = if k + 1 == n { discard_ns } else { 0 };
-        let stamp = Stamp { pts_ns, duration_ns, keyframe, discard_ns };
+        let stamp = Stamp { pts_ns, early, duration_ns, keyframe, discard_ns };
         **queued += r.len();
         push_frame(out, free, track, stamp, &data[r], t35, coded);
     })
@@ -1215,21 +1217,26 @@ fn pooled(free: &mut FreePool, data: Option<&[u8]>) -> Vec<u8> {
 }
 
 #[cfg(feature = "mkv_demux")]
+/// The stamp of frame `k` of `n` of a Block at `at`, and whether its time lies before zero.
 pub(crate) fn lace_stamp(
-    pts_ns: u64,
+    (pts_ns, before): (u64, u64),
     k: usize,
     n: usize,
     block_ns: Option<u64>,
     default_ns: Option<u64>,
-) -> (u64, Option<u64>) {
+) -> (u64, bool, Option<u64>) {
+    let early = before > 0;
     if n == 1 {
-        return (pts_ns, block_ns.or(default_ns));
+        return (pts_ns, early, block_ns.or(default_ns));
     }
     match default_ns {
-        Some(d) => (pts_ns.saturating_add(d.saturating_mul(k as u64)).min(PTS_NONE - 1), Some(d)),
+        Some(d) => {
+            let at = pts_ns.saturating_add(d.saturating_mul(k as u64)).min(PTS_NONE - 1);
+            (at.saturating_sub(before), at < before, Some(d))
+        }
         // Past the first a laced frame's time is undetermined, and BlockDuration spans the
         // whole Block (RFC 9559 sections 10.3.5 and 5.1.3.5.3).
-        None => (if k == 0 { pts_ns } else { PTS_NONE }, block_ns.map(|b| b / n as u64)),
+        None => (if k == 0 { pts_ns } else { PTS_NONE }, early, block_ns.map(|b| b / n as u64)),
     }
 }
 
@@ -1239,17 +1246,17 @@ pub(crate) fn block_frames(
     cluster_base_tick: i64,
     scale: u64,
     lace_buf: &mut Vec<usize>,
-    frame: &mut dyn FnMut(u64, u64, usize, usize, std::ops::Range<usize>),
+    frame: &mut dyn FnMut(u64, (u64, u64), usize, usize, std::ops::Range<usize>),
 ) -> Result<(), ReadError> {
     let (track, rel_ts, flags, frames_start) = parse_block_header(data)?;
-    let pts_ns = block_pts_ns(cluster_base_tick, rel_ts, scale);
+    let at = block_pts_ns(cluster_base_tick, rel_ts, scale);
     let lacing = (flags >> 1) & 0x03; // bits 0x06 are LACING (section 10.1)
     let payload =
         data.get(frames_start..).ok_or(ReadError::Malformed("block payload truncated"))?;
     lace_buf.clear();
     let header = match lacing {
         0b00 => {
-            frame(track, pts_ns, 0, 1, frames_start..data.len());
+            frame(track, at, 0, 1, frames_start..data.len());
             return Ok(());
         }
         0b01 => xiph_lace_sizes(payload, lace_buf)?,
@@ -1268,10 +1275,10 @@ pub(crate) fn block_frames(
     }
     let (mut off, n) = (header, lace_buf.len() + 1);
     for (k, &sz) in lace_buf.iter().enumerate() {
-        frame(track, pts_ns, k, n, frames_start + off..frames_start + off + sz);
+        frame(track, at, k, n, frames_start + off..frames_start + off + sz);
         off += sz;
     }
-    frame(track, pts_ns, n - 1, n, frames_start + off..data.len());
+    frame(track, at, n - 1, n, frames_start + off..data.len());
     Ok(())
 }
 
@@ -1291,9 +1298,11 @@ pub(crate) fn parse_block_header(data: &[u8]) -> Result<(u64, i16, u8, usize), R
 }
 
 #[cfg(feature = "mkv_demux")]
-pub(crate) fn block_pts_ns(cluster_base_tick: i64, rel_ts: i16, scale: u64) -> u64 {
-    let abs_tick = cluster_base_tick.saturating_add(rel_ts as i64).max(0) as u64;
-    abs_tick.saturating_mul(scale).min(PTS_NONE - 1)
+/// A Block's time and how far it lies before zero, one of the two is zero.
+pub(crate) fn block_pts_ns(cluster_base_tick: i64, rel_ts: i16, scale: u64) -> (u64, u64) {
+    let tick = cluster_base_tick.saturating_add(rel_ts as i64);
+    let ns = tick.unsigned_abs().saturating_mul(scale).min(PTS_NONE - 1);
+    if tick < 0 { (0, ns) } else { (ns, 0) }
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -1350,7 +1359,7 @@ pub(crate) fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<Cue
     }
     Ok(CuedBlock {
         track,
-        pts_ns: block_pts_ns(cluster_tick, rel, scale),
+        pts_ns: block_pts_ns(cluster_tick, rel, scale).0,
         duration_ns,
         keyframe: keyframe.unwrap_or(flags & 0x80 != 0),
         payload: body.0 + start..body.1,
@@ -1362,6 +1371,7 @@ pub(crate) fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<Cue
 #[cfg(feature = "mkv_demux")]
 struct Stamp {
     pts_ns: u64,
+    early: bool,
     duration_ns: Option<u64>,
     keyframe: bool,
     discard_ns: u64,
@@ -1372,7 +1382,7 @@ fn push_frame(
     out: &mut VecDeque<Queued>,
     free: &mut FreePool,
     track: u64,
-    Stamp { pts_ns, duration_ns, keyframe, discard_ns }: Stamp,
+    Stamp { pts_ns, early, duration_ns, keyframe, discard_ns }: Stamp,
     data: &[u8],
     t35: Option<&[u8]>,
     coded: bool,
@@ -1383,8 +1393,9 @@ fn push_frame(
     buf.clear();
     buf.extend_from_slice(data);
     let t35 = pooled(free, t35);
+    let track_number = track;
     let frame =
-        Frame { track_number: track, pts_ns, duration_ns, keyframe, data: buf, t35, discard_ns };
+        Frame { track_number, pts_ns, duration_ns, keyframe, data: buf, t35, discard_ns, early };
     out.push_back(Queued { frame, coded });
 }
 

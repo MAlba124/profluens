@@ -792,6 +792,8 @@ struct PadTrack {
     kind: Kind,
     /// Its packets are timed by their TOC, so a DiscardPadding reaches the decoder.
     opus: bool,
+    /// No decoder comes behind it that leaves out what is not to be heard.
+    pcm: bool,
     /// An AVC or HEVC track whose record does not parse, its blocks' framing as told so far.
     unstated: Option<Unstated>,
     /// `S_TEXT/WEBVTT`, its cues go in `D_WEBVTT` block form with their settings and identifier.
@@ -986,6 +988,8 @@ enum Bytes {
 struct Out {
     track_number: u64,
     pts_ns: u64,
+    /// Its time lies before zero.
+    early: bool,
     duration_ns: Option<u64>,
     keyframe: bool,
     bytes: Bytes,
@@ -998,10 +1002,12 @@ struct Out {
 #[cfg(feature = "mkv_demux")]
 impl Out {
     fn owned(frame: Frame) -> Out {
-        let Frame { track_number, pts_ns, duration_ns, keyframe, data, t35, discard_ns } = frame;
+        let Frame { track_number, pts_ns, duration_ns, keyframe, data, t35, discard_ns, early } =
+            frame;
         Out {
             track_number,
             pts_ns,
+            early,
             duration_ns,
             keyframe,
             bytes: Bytes::Owned(data),
@@ -2329,8 +2335,8 @@ impl MkvDemux {
                 State::Waiting { .. } | State::Dropped => continue,
             };
             let t35 = p.t35.map_or(Bytes::Owned(empty()), |v| Bytes::View(v, false));
-            let (track_number, pts_ns, duration_ns, keyframe, discard_ns) =
-                (p.track, p.pts_ns, p.duration_ns, p.keyframe, p.discard_ns);
+            let (track_number, pts_ns, duration_ns, keyframe, discard_ns, early) =
+                (p.track, p.pts_ns, p.duration_ns, p.keyframe, p.discard_ns, p.early);
             let coded = self.seek.parsed.tracks.iter().find(|t| t.track_number == track_number);
             let bytes = match coded.map(|t| &t.coding).filter(|c| c.transforms()) {
                 None => Bytes::View(view, whole),
@@ -2346,6 +2352,7 @@ impl MkvDemux {
             return Some(Out {
                 track_number,
                 pts_ns,
+                early,
                 duration_ns,
                 keyframe,
                 bytes,
@@ -2380,6 +2387,7 @@ impl MkvDemux {
         Some(Out {
             track_number: f.track,
             pts_ns: f.pts_ns,
+            early: false,
             duration_ns: f.duration_ns,
             keyframe: true,
             bytes,
@@ -2588,6 +2596,7 @@ impl MkvDemux {
         let Out {
             track_number,
             pts_ns,
+            early,
             duration_ns,
             keyframe,
             mut bytes,
@@ -2595,6 +2604,12 @@ impl MkvDemux {
             discard_ns,
             cluster,
         } = frame;
+        // A picture stands on past zero, of the sound what is before it is not heard.
+        let early = early && self.pad_tracks[idx].kind == Kind::Audio;
+        if early && self.pad_tracks[idx].pcm {
+            self.drop_unframed(bytes, t35);
+            return false;
+        }
         if !self.pad_tracks[idx].started {
             // ahead of the frame the pad starts with, which the answer frames
             self.pad_tracks[idx].stored = self.pad_tracks[idx].takes_stored(ctx);
@@ -2660,6 +2675,9 @@ impl MkvDemux {
                 let mut flags = if keyframe { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
                 if std::mem::take(&mut self.pad_tracks[idx].discont) {
                     flags |= BufferFlags::DISCONT;
+                }
+                if early {
+                    flags |= BufferFlags::DECODE_ONLY;
                 }
                 let pad = self.pad_tracks[idx].pad;
                 let stamp = Stamp { pad, pts_ns, duration_ns, flags };
@@ -3976,7 +3994,7 @@ impl MkvDemux {
                         self.reached(ctx);
                     }
                 }
-                Step::Frame { offset, len, track, pts_ns, keyframe, to } => {
+                Step::Frame { offset, len, track, pts_ns, early, keyframe, to } => {
                     let span = match pull.win.as_ref() {
                         Some(win) => pull.plan.span(win, to),
                         None => Span::Rest { offset, len },
@@ -4034,6 +4052,7 @@ impl MkvDemux {
                             pull.plan.items.push_back(Planned {
                                 track,
                                 pts_ns,
+                                early,
                                 duration_ns: None,
                                 keyframe,
                                 tag,
@@ -4088,6 +4107,7 @@ impl MkvDemux {
                     pull.plan.items.push_back(Planned {
                         track,
                         pts_ns,
+                        early,
                         duration_ns,
                         keyframe,
                         tag,
@@ -4404,6 +4424,7 @@ impl Element for MkvDemux {
                 started: false,
                 kind,
                 opus: family == "opus",
+                pcm: matches!(family, "audio/raw" | "pcm"),
                 unstated,
                 webvtt: track.codec_id == "S_TEXT/WEBVTT",
                 pre_roll_ns: codec::lead_of(track).pre_roll,

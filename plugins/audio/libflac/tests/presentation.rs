@@ -215,3 +215,9 @@ fn a_loss_an_overlap_and_a_wrong_stamp_leave_the_sound_where_the_stamps_say() {
     let (head, stamped) = stamped_frames();
     pause::check_stamps(&new, Some(&head), &stamped);
 }
+
+#[test]
+fn a_packet_that_is_not_to_be_heard_is_left_out() {
+    let (head, stamped) = stamped_frames();
+    pause::check_unheard(&new, Some(&head), &stamped);
+}

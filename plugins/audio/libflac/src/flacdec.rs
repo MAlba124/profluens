@@ -4,6 +4,7 @@
 use profluens_audio::bytes_in::ByteIn;
 use profluens_audio::{DELAY_FIELDS, Follow, Place, Rebase, declared_delay, delay_frames};
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -436,6 +437,8 @@ impl FlacDec {
                     }
                 }
                 Ok(None) => match self.input.next(ctx, inputs) {
+                    // A frame needs none before it (RFC 9639 section 9).
+                    Some(buf) if buf.flags.contains(BufferFlags::DECODE_ONLY) => continue,
                     Some(buf) => {
                         let mut data = buf.memory.data();
                         match self.framing {

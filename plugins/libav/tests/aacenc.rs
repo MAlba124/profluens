@@ -273,8 +273,8 @@ fn unstamped_and_stamped_from_zero_put_out_the_same_stream() {
     assert_eq!(run(false), stamped);
 }
 
-#[test]
-fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
+/// A config and its packets stamped.
+fn stamped_packets() -> (Vec<Buffer>, Vec<(Vec<u8>, Timestamp)>) {
     let mut encoding = encoder(LibavAacEnc::new());
     let mut packets = Vec::new();
     feed(&mut encoding, 0, RATE as usize, 4096, &mut packets);
@@ -283,6 +283,12 @@ fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
         packets.into_iter().partition(|packet| packet.memory.data().len() < 8);
     let stamped: Vec<(Vec<u8>, Timestamp)> =
         packets.iter().map(|packet| (packet.memory.data().to_vec(), packet.pts)).collect();
+    (head, stamped)
+}
+
+#[test]
+fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
+    let (head, stamped) = stamped_packets();
     for pause_ms in [300, 16_000] {
         let mut decoding = Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
         pause::check(
@@ -295,4 +301,11 @@ fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
     }
     let new = || Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
     pause::check_stamps(&new, head.first().map(|packet| packet.memory.data()), &stamped);
+}
+
+#[test]
+fn a_packet_that_is_not_to_be_heard_is_decoded_and_left_out() {
+    let (head, stamped) = stamped_packets();
+    let new = || Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
+    pause::check_unheard(&new, head.first().map(|packet| packet.memory.data()), &stamped);
 }

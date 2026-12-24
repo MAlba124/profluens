@@ -125,6 +125,7 @@ struct Rec {
     pts: Option<u64>,
     dur: Option<u64>,
     key: bool,
+    unheard: bool,
     first: u8,
     head: Vec<u8>,
 }
@@ -147,6 +148,7 @@ impl Element for RecSink {
                 pts: buf.pts.nanos(),
                 dur: buf.duration.nanos(),
                 key: buf.flags.contains(BufferFlags::KEYFRAME),
+                unheard: buf.flags.contains(BufferFlags::DECODE_ONLY),
                 first: buf.memory.data().first().copied().unwrap_or(0),
                 head: buf.memory.data()[..buf.memory.len().min(4)].to_vec(),
             });
@@ -723,4 +725,55 @@ fn a_pulled_walk_takes_a_size_past_the_segment_for_damage() {
     assert!(!ran.failed);
     assert_eq!(clusters_seen(&ran), [0, 2, 3], "the walk resyncs at the next Cluster");
     assert!(ran.warnings.iter().any(|w| w.contains("past its Segment")), "{:?}", ran.warnings);
+}
+
+fn audio_track(codec: &str) -> Vec<u8> {
+    let sound = [uint(id::CHANNELS, 2), uint(id::BIT_DEPTH, 16)];
+    let kids = [
+        uint(id::TRACK_NUMBER, 1),
+        uint(id::TRACK_TYPE, 2),
+        text(id::CODEC_ID, codec),
+        uint(id::DEFAULT_DURATION, 20_000_000),
+        master(id::AUDIO, &sound),
+    ];
+    master(id::TRACK_ENTRY, &kids)
+}
+
+/// A Block may lie before zero, by its time against that of its Cluster (RFC 9559 section 11.2).
+#[test]
+fn sound_before_zero_is_handed_out_as_not_to_be_heard() {
+    let marked = |ran: &Ran| ran.frames.iter().map(|f| (f.first, f.unheard)).collect::<Vec<_>>();
+    let ms = |at: u64| Some(at * 1_000_000);
+    for pull in [false, true] {
+        let blocks: Vec<Vec<u8>> =
+            (0..5u8).map(|n| simple_block(1, i16::from(n) * 20 - 50, 0x80, &[n; 8])).collect();
+        let play = |track, blocks: &[Vec<u8>]| {
+            let ran = play(
+                &file(1_000_000, None, &[track], &[cluster(0, blocks)]),
+                pull,
+                4096,
+                Seek::None,
+            );
+            assert!(!ran.failed, "{:?}", ran.warnings);
+            ran
+        };
+        let ran = play(audio_track("A_AC3"), &blocks);
+        let want = [(0, true), (1, true), (2, true), (3, false), (4, false)];
+        assert_eq!(marked(&ran), want, "pulled {pull}");
+        assert_eq!(ran.pts(), [ms(0), ms(0), ms(0), ms(10), ms(30)], "pulled {pull}");
+
+        let ran = play(audio_track("A_PCM/INT/LIT"), &blocks);
+        assert_eq!(marked(&ran), [(3, false), (4, false)], "no decoder leaves it out, {pull}");
+
+        // the last picture stands on at zero
+        let ran = play(vp8_track(), &blocks);
+        assert!(ran.frames.iter().all(|f| !f.unheard), "pulled {pull}");
+
+        // fixed lacing, five frames of 20 ms from 50 ms before zero
+        let mut laced = vec![4];
+        (0..5u8).for_each(|n| laced.extend([n; 8]));
+        let ran = play(audio_track("A_AC3"), &[simple_block(1, -50, 0x84, &laced)]);
+        assert_eq!(marked(&ran), want, "laced, pulled {pull}");
+        assert_eq!(ran.pts(), [ms(0), ms(0), ms(0), ms(10), ms(30)], "laced, pulled {pull}");
+    }
 }

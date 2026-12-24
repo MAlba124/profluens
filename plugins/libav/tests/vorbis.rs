@@ -347,9 +347,11 @@ fn hostile_and_truncated_headers_never_panic() {
     assert!(out > 0, "the good packets still decode");
 }
 
-#[test]
-fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
-    let Some((ogg, _)) = fixture() else { return };
+/// All packets, and those of sound stamped.
+type Stamped = (Vec<(Vec<u8>, u64)>, Vec<(Vec<u8>, Timestamp)>);
+
+fn stamped_packets() -> Option<Stamped> {
+    let (ogg, _) = fixture()?;
     let all = packets(&ogg);
     // A packet is stamped where the sound before it ends, as the demuxers do.
     let mut harness = Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
@@ -363,10 +365,23 @@ fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
             (data.clone(), pts)
         })
         .collect();
+    Some((all, stamped))
+}
+
+#[test]
+fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
+    let Some((all, stamped)) = stamped_packets() else { return };
     for pause_ms in [300, 16_000] {
         let mut harness = Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
         pause::check(&mut harness, Some(&laced(&all)), &stamped, pause_ms, 30);
     }
     let new = || Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
     pause::check_stamps(&new, Some(&laced(&all)), &stamped);
+}
+
+#[test]
+fn a_packet_that_is_not_to_be_heard_is_decoded_and_left_out() {
+    let Some((all, stamped)) = stamped_packets() else { return };
+    let new = || Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
+    pause::check_unheard(&new, Some(&laced(&all)), &stamped);
 }

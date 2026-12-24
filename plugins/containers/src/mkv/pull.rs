@@ -190,6 +190,7 @@ pub(crate) enum Step {
         len: u32,
         track: u64,
         pts_ns: u64,
+        early: bool,
         keyframe: bool,
         to: u64,
     },
@@ -486,9 +487,9 @@ impl Walk {
         {
             let offset = win.base + (ds + frames_start) as u64;
             let len = elem_end.saturating_sub(offset).min(u32::MAX as u64) as u32;
-            let (pts_ns, keyframe) =
-                (block_pts_ns(self.cluster_base_tick, rel_ts, self.scale), flags & 0x80 != 0);
-            return Step::Frame { offset, len, track, pts_ns, keyframe, to: elem_end };
+            let (pts_ns, before) = block_pts_ns(self.cluster_base_tick, rel_ts, self.scale);
+            let (keyframe, early) = (flags & 0x80 != 0, before > 0);
+            return Step::Frame { offset, len, track, pts_ns, early, keyframe, to: elem_end };
         }
         self.ask(self.pos, Some(elem_end), elem_end - self.pos)
     }
@@ -541,10 +542,10 @@ impl Walk {
         let keyframe = keyframe.unwrap_or(flags & 0x80 != 0);
         let adds =
             additions.and_then(|(a, b)| win.mem.slice((a - win.base) as usize, (b - a) as usize));
-        let mut slice = |track, pts_ns, k, n, r: std::ops::Range<usize>| {
+        let mut slice = |track, at, k, n, r: std::ops::Range<usize>| {
             let t = tracks.iter().find(|t| t.track_number == track);
-            let (pts_ns, duration_ns) =
-                lace_stamp(pts_ns, k, n, duration_ns, t.and_then(|t| t.default_duration_ns));
+            let (pts_ns, early, duration_ns) =
+                lace_stamp(at, k, n, duration_ns, t.and_then(|t| t.default_duration_ns));
             let view = body.slice(r.start, r.end - r.start);
             let state = view.map_or(State::Dropped, |v| State::Ready(v, false));
             let t35 = match (k, t, &adds) {
@@ -558,6 +559,7 @@ impl Walk {
             frame(Planned {
                 track,
                 pts_ns,
+                early,
                 duration_ns,
                 keyframe,
                 tag,
@@ -589,6 +591,7 @@ pub(crate) enum State {
 pub(crate) struct Planned {
     pub(crate) track: u64,
     pub(crate) pts_ns: u64,
+    pub(crate) early: bool,
     pub(crate) duration_ns: Option<u64>,
     pub(crate) keyframe: bool,
     pub(crate) tag: u64,

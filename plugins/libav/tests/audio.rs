@@ -4,6 +4,8 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "../../../lib/audio/tests/support/pause.rs"]
+mod pause;
 mod support;
 
 use profluens_core::buffer::BufferFlags;
@@ -956,6 +958,37 @@ fn one_wrong_stamp_and_jitter_leave_ac3_as_it_is() {
     // Past half a frame, both ways.
     let jitter = played(&|index| [0, 17, -4, 9, -17, 3, 18, -9][index % 8]);
     assert!(sound(&jitter) == sound(&plain), "jitter");
+}
+
+/// Frames that go through the parser, a packet each.
+#[test]
+fn a_parsed_frame_that_is_not_to_be_heard_is_decoded_and_left_out() {
+    let bytes = include_bytes!("fixtures/st96k_20.ac3");
+    let stamped: Vec<(Vec<u8>, Timestamp)> = bytes
+        .chunks(384)
+        .enumerate()
+        .map(|(index, frame)| (frame.to_vec(), Timestamp::from_millis(index as u64 * 32)))
+        .collect();
+    let new = || Harness::with_slot_size(LibavAudioDec::ac3(), SLOT);
+    pause::check_unheard_ahead(&new, None, &stamped);
+
+    // a short hole between parsed frames is filled with silence
+    let mut h = new();
+    let mut pcm = Vec::new();
+    for (index, (frame, pts)) in stamped.iter().enumerate() {
+        let mut buf = h.alloc(frame);
+        buf.pts = *pts;
+        if (8..12).contains(&index) {
+            buf.flags = BufferFlags::DECODE_ONLY;
+        }
+        h.push(buf).expect("push");
+        h.drain_outputs().iter().for_each(|b| pcm.extend_from_slice(b.memory.data()));
+    }
+    h.eos().expect("eos").iter().for_each(|b| pcm.extend_from_slice(b.memory.data()));
+    let frame = pcm.len() / stamped.len();
+    let silent = |index: usize| pcm[index * frame..(index + 1) * frame].iter().all(|b| *b == 0);
+    let got: Vec<usize> = (0..stamped.len()).filter(|index| silent(*index)).collect();
+    assert_eq!(got, [8, 9, 10, 11]);
 }
 
 /// The packets of a program stream begin inside a frame and state the time of the next one.

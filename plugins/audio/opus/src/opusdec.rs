@@ -5,6 +5,7 @@ use profluens_audio::{
     default_layout, delay_frames, link_samples, place,
 };
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
 use profluens_core::couple::Coupling;
 use profluens_core::ctx::Ctx;
@@ -356,7 +357,8 @@ impl OpusDec {
         self.settle(ctx, Timestamp::NONE)
     }
 
-    fn decode_audio(&mut self, ctx: &mut Ctx, packet: &[u8]) -> Result<(), Error> {
+    /// One not to be heard is decoded for the state and takes no place in the count.
+    fn decode_audio(&mut self, ctx: &mut Ctx, packet: &[u8], unheard: bool) -> Result<(), Error> {
         let decoded = self.dec.decode_into(packet, &mut self.pending).and_then(|ch| {
             let ch = usize::from(ch).max(1);
             // PCM of another width than announced would be read as other frames.
@@ -386,7 +388,7 @@ impl OpusDec {
                 self.pending.clear();
                 self.pending_pos = 0;
                 self.rebase.dropped();
-                if self.rebase == Rebase::Counting {
+                if self.rebase == Rebase::Counting && !unheard {
                     // Its own length is not to be trusted, a stamp says better.
                     self.at.shift(self.frame_len as i64, self.rate);
                 }
@@ -397,6 +399,14 @@ impl OpusDec {
         self.decoded += 1;
         self.announce(ctx, channels);
         self.frame_len = self.pending.len() / channels;
+        if unheard {
+            if self.rebase != Rebase::Counting {
+                // the pre-skip goes by with it
+                self.at.lead = self.at.lead.saturating_sub(self.frame_len as u64);
+            }
+            self.pending.clear();
+            return Ok(());
+        }
         if let Some(order) = &self.order {
             match &mut self.pending {
                 Pcm::S16(v) => reorder(v, self.channels, order),
@@ -502,9 +512,15 @@ impl Element for OpusDec {
             if data.len() >= 8 && &data[..8] == b"OpusTags" {
                 continue; // RFC 7845 section 5.2 comment header
             }
-            self.rebase.input(buf.pts);
-            self.settle(ctx, buf.pts)?;
-            self.decode_audio(ctx, data)?;
+            let unheard = buf.flags.contains(BufferFlags::DECODE_ONLY);
+            if unheard {
+                self.release(ctx)?;
+                self.emit_pending(ctx, false)?;
+            } else {
+                self.rebase.input(buf.pts);
+                self.settle(ctx, buf.pts)?;
+            }
+            self.decode_audio(ctx, data, unheard)?;
             self.cut_to(ctx, buf.duration);
             if !self.waits && !self.emit_pending(ctx, true)? {
                 return Ok(Flow::Ok); // pool filled mid-packet, carry the rest, yield

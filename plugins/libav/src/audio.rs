@@ -281,6 +281,8 @@ pub struct LibavAudioDec {
     frame_end: u64,
     /// The stamp of the last buffer that began inside a frame, for the next one.
     next_stamp: Timestamp,
+    /// The bytes of the last buffers whose frames are decoded and not heard.
+    unheard: std::ops::Range<u64>,
     /// Times the count moved to an input stamp.
     resyncs: u64,
     follow: Follow,
@@ -339,6 +341,7 @@ impl LibavAudioDec {
             stamps: std::collections::VecDeque::with_capacity(STAMPS),
             frame_end: 0,
             next_stamp: Timestamp::NONE,
+            unheard: 0..0,
             resyncs: 0,
             follow: Follow::default(),
             waits: false,
@@ -471,7 +474,7 @@ impl LibavAudioDec {
         self.rebase = Rebase::Open;
         self.stamps.clear();
         (self.frame_end, self.resyncs) = (0, 0);
-        self.next_stamp = Timestamp::NONE;
+        (self.next_stamp, self.unheard) = (Timestamp::NONE, 0..0);
         self.follow = Follow::default();
         self.waits = false;
         self.pending.clear();
@@ -797,12 +800,15 @@ impl LibavAudioDec {
             self.drop_front(parsed.used);
             match parsed.sent {
                 Some((sent, _)) => {
+                    let unheard = self.unheard.contains(&self.frame_end);
                     let (due, inside) = self.frame_stamp(self.base);
                     // The frames behind the first of a buffer carry no stamp.
-                    if due.is_some() || self.ready() > (self.rate / 2) as usize {
+                    if unheard {
+                        self.clear_way(ctx);
+                    } else if due.is_some() || self.ready() > (self.rate / 2) as usize {
                         self.settle(ctx, due, inside);
                     }
-                    self.after_send(ctx, sent);
+                    self.after_send(ctx, sent, unheard);
                     return true;
                 }
                 None if parsed.used == 0 => return false,
@@ -901,16 +907,26 @@ impl LibavAudioDec {
         self.pending[self.pending_pos..self.pending_pos + fill].fill(silence);
     }
 
-    fn decode_unit(&mut self, ctx: &mut Ctx, data: &[u8], pts: Timestamp) {
-        self.settle(ctx, pts, false);
+    /// One not to be heard is decoded for the state and takes no place in the count.
+    fn decode_unit(&mut self, ctx: &mut Ctx, data: &[u8], pts: Timestamp, unheard: bool) {
+        match unheard {
+            true => self.clear_way(ctx),
+            false => self.settle(ctx, pts, false),
+        }
         let Some(decoder) = &mut self.decoder else {
             return;
         };
         let sent = decoder.send(data, lav::NONE, lav::NONE, 0, &mut |_| None);
-        self.after_send(ctx, sent);
+        self.after_send(ctx, sent, unheard);
     }
 
-    fn after_send(&mut self, ctx: &mut Ctx, sent: Result<lav::Sent, LavError>) {
+    /// Puts out what is pending ahead of a packet whose sound is thrown away.
+    fn clear_way(&mut self, ctx: &mut Ctx) {
+        self.release(ctx);
+        self.emit_pending(ctx, false);
+    }
+
+    fn after_send(&mut self, ctx: &mut Ctx, sent: Result<lav::Sent, LavError>, unheard: bool) {
         let index = self.packets;
         self.packets += 1;
         let before = self.pending.len();
@@ -941,6 +957,11 @@ impl LibavAudioDec {
                     self.pending.resize(before + self.frame_len * self.stride(), silence);
                 }
             }
+        }
+        if unheard {
+            self.pending.truncate(before);
+            // a stamp waiting is that of a packet behind it
+            self.primed = true;
         }
     }
 
@@ -1186,9 +1207,13 @@ impl LibavAudioDec {
             if let Some(decoder) = &mut self.decoder {
                 match decoder.parse_send(&self.buf, lav::NONE, &mut |_| None) {
                     Ok(lav::Parsed { sent: Some((sent, _)), .. }) => {
+                        let unheard = self.unheard.contains(&self.frame_end);
                         let (due, inside) = self.frame_stamp(self.base + self.buf.len() as u64);
-                        self.settle(ctx, due, inside);
-                        self.after_send(ctx, sent);
+                        match unheard {
+                            true => self.clear_way(ctx),
+                            false => self.settle(ctx, due, inside),
+                        }
+                        self.after_send(ctx, sent, unheard);
                         self.release(ctx);
                         self.place(ctx);
                         self.emit_pending(ctx, false);
@@ -1254,7 +1279,8 @@ impl LibavAudioDec {
             };
             let data = inbuf.memory.data();
             let head = inbuf.flags.contains(BufferFlags::HEADER);
-            if !head && !self.framing.in_band_heads() {
+            let unheard = inbuf.flags.contains(BufferFlags::DECODE_ONLY);
+            if !head && !unheard && !self.framing.in_band_heads() {
                 self.rebase.input(inbuf.pts);
             }
             self.scan(ctx, data);
@@ -1262,7 +1288,14 @@ impl LibavAudioDec {
                 Framing::Parse => {
                     if self.ensure_parser(ctx) {
                         let held = self.buf.len();
-                        if inbuf.pts.is_some() {
+                        if unheard {
+                            let at = self.base + held as u64;
+                            let from = match self.unheard.end == at {
+                                true => self.unheard.start,
+                                false => at,
+                            };
+                            self.unheard = from..at + data.len() as u64;
+                        } else if inbuf.pts.is_some() {
                             if self.stamps.len() == STAMPS {
                                 self.stamps.pop_front();
                             }
@@ -1289,7 +1322,7 @@ impl LibavAudioDec {
                         self.reconfigure(ctx, data);
                         continue;
                     }
-                    self.decode_unit(ctx, data, inbuf.pts);
+                    self.decode_unit(ctx, data, inbuf.pts, unheard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1306,7 +1339,7 @@ impl LibavAudioDec {
                         self.open_alac(ctx, data)?;
                         continue;
                     }
-                    self.decode_unit(ctx, data, inbuf.pts);
+                    self.decode_unit(ctx, data, inbuf.pts, unheard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1316,8 +1349,10 @@ impl LibavAudioDec {
                     if !self.vorbis_audio(ctx, data) {
                         continue;
                     }
-                    self.rebase.input(inbuf.pts);
-                    self.decode_unit(ctx, data, inbuf.pts);
+                    if !unheard {
+                        self.rebase.input(inbuf.pts);
+                    }
+                    self.decode_unit(ctx, data, inbuf.pts, unheard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1327,8 +1362,10 @@ impl LibavAudioDec {
                     if !self.speex_audio(ctx, data) {
                         continue;
                     }
-                    self.rebase.input(inbuf.pts);
-                    self.decode_unit(ctx, data, inbuf.pts);
+                    if !unheard {
+                        self.rebase.input(inbuf.pts);
+                    }
+                    self.decode_unit(ctx, data, inbuf.pts, unheard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1393,6 +1430,7 @@ impl Element for LibavAudioDec {
                 self.base = ctx.seek_target().map_or(0, |t| t.to_byte);
                 self.stamps.clear();
                 self.frame_end = self.base;
+                (self.next_stamp, self.unheard) = (Timestamp::NONE, 0..0);
                 self.coded = None;
                 if let Some(clock) = &mut self.clock {
                     clock.restart();

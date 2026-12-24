@@ -1,5 +1,6 @@
 //! A decoder that counts samples against pauses, overlaps, losses and wrong stamps in its packets.
 
+use profluens_core::buffer::BufferFlags;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
@@ -48,15 +49,36 @@ struct Played {
     bytes: Vec<u8>,
 }
 
+impl Played {
+    /// The bytes `ns` of the first run take.
+    fn bytes_in(&self, ns: u64) -> usize {
+        let (start, end) = self.runs[0];
+        (u128::from(ns) * self.bytes.len() as u128 / u128::from(end - start)) as usize
+    }
+}
+
 fn play(harness: &mut Harness, head: Option<&[u8]>, packets: &[(&[u8], u64)]) -> Played {
+    play_without(harness, head, packets, 0..0)
+}
+
+/// Those in `unheard` are flagged to be decoded and not presented.
+fn play_without(
+    harness: &mut Harness,
+    head: Option<&[u8]>,
+    packets: &[(&[u8], u64)],
+    unheard: std::ops::Range<usize>,
+) -> Played {
     if let Some(head) = head {
         let head = harness.alloc(head);
         harness.push(head).expect("push");
     }
     let mut out = Vec::new();
-    for (data, pts) in packets {
+    for (index, (data, pts)) in packets.iter().enumerate() {
         let mut buf = harness.alloc(data);
         buf.pts = Timestamp(*pts);
+        if unheard.contains(&index) {
+            buf.flags = BufferFlags::DECODE_ONLY;
+        }
         harness.push(buf).expect("push");
         out.extend(harness.drain_outputs());
     }
@@ -82,8 +104,7 @@ pub fn check_stamps(
     packets: &[(Vec<u8>, Timestamp)],
 ) {
     let middle = packets.len() / 2;
-    let stamped: Vec<(&[u8], u64)> =
-        packets.iter().map(|(data, pts)| (&data[..], (pts.0 + MS / 2) / MS * MS)).collect();
+    let stamped = rounded(packets);
     let plain = play(&mut new(), head, &stamped);
     let [(_, ends)] = plain.runs[..] else { panic!("plain packets run on, {:?}", plain.runs) };
 
@@ -116,4 +137,56 @@ pub fn check_stamps(
         let cut = (all - kept) * (plain.runs[0].1 - plain.runs[0].0) / all;
         assert!(cut.abs_diff(over_ms * MS) <= 3 * MS, "{over_ms} ms over, {cut} ns cut");
     }
+}
+
+/// Leaves out some packets in the middle, then those at the front. What is heard is the sound of
+/// the whole stream less theirs, at its time.
+#[allow(dead_code)] // not every test file that takes `check` takes this
+pub fn check_unheard(
+    new: &dyn Fn() -> Harness,
+    head: Option<&[u8]>,
+    packets: &[(Vec<u8>, Timestamp)],
+) {
+    let some = packets.len() / 2..packets.len() / 2 + 7;
+    let stamped = rounded(packets);
+    let plain = play(&mut new(), head, &stamped);
+    let got = play_without(&mut new(), head, &stamped, some.clone());
+    let (starts, ends) = plain.runs[0];
+    let hole = packets[some.end].1.0 - packets[some.start].1.0;
+    let [(first, gone), (back, end)] = got.runs[..] else {
+        panic!("one hole in the middle, {:?}", got.runs)
+    };
+    assert_eq!((first, end.abs_diff(ends) <= 3 * MS), (starts, true), "{:?}", got.runs);
+    assert!((back - gone).abs_diff(hole) <= 3 * MS, "{gone} to {back}, not {hole}");
+    let front = plain.bytes_in(gone - starts - 3 * MS);
+    assert!(got.bytes[..front] == plain.bytes[..front], "ahead of the hole");
+    let behind = plain.bytes.len() - plain.bytes_in(end - back - 3 * MS);
+    assert!(got.bytes.ends_with(&plain.bytes[behind..]), "behind the hole");
+    check_unheard_ahead(new, head, packets);
+}
+
+/// Leaves out the first half, its stamps cut to zero as those before zero in Matroska.
+#[allow(dead_code)] // not every test file that takes `check` takes this
+pub fn check_unheard_ahead(
+    new: &dyn Fn() -> Harness,
+    head: Option<&[u8]>,
+    packets: &[(Vec<u8>, Timestamp)],
+) {
+    let middle = packets.len() / 2;
+    let mut stamped = rounded(packets);
+    let plain = play(&mut new(), head, &stamped);
+    let [(_, ends)] = plain.runs[..] else { panic!("plain packets run on, {:?}", plain.runs) };
+    stamped[..middle].iter_mut().for_each(|(_, pts)| *pts = 0);
+    let got = play_without(&mut new(), head, &stamped, 0..middle);
+    let [(start, end)] = got.runs[..] else { panic!("no hole in the front, {:?}", got.runs) };
+    let due = packets[middle].1.0;
+    assert!(start.abs_diff(due) <= 30 * MS, "starts at {start}, not {due}");
+    assert!(end.abs_diff(ends) <= 3 * MS, "ends at {end}, not {ends}");
+    let (len, want) = (got.bytes.len(), plain.bytes_in(end - start));
+    assert!(want.abs_diff(len) <= plain.bytes_in(MS), "{start} to {end}, {len} bytes");
+    assert!(plain.bytes.ends_with(&got.bytes), "the same sound");
+}
+
+fn rounded(packets: &[(Vec<u8>, Timestamp)]) -> Vec<(&[u8], u64)> {
+    packets.iter().map(|(data, pts)| (&data[..], (pts.0 + MS / 2) / MS * MS)).collect()
 }

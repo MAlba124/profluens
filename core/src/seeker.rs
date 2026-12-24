@@ -256,6 +256,14 @@ fn join(to: Timestamp, s: &mut Scratch) -> SeekPlan {
         s.targets.clear();
         return SeekPlan::Unseekable;
     };
+    // A demuxer counts bytes from the one it is told, another path may take its source back.
+    for &(r, _, plan, _) in &s.seeks {
+        let from = s.targets.iter().find(|t| t.0 == r.source).map(|t| t.1);
+        let publisher = r.publisher.filter(|p| *p != r.source);
+        if let (Some(byte), Some(publisher), SeekPlan::Seek { key, .. }) = (from, publisher, plan) {
+            aim(&mut s.targets, (publisher, byte, key));
+        }
+    }
     // One source restarting at its keyframe is told through the slot of every element.
     if let (true, true, SeekPlan::Seek { to_byte, key, .. }) = (aligned, single, plan) {
         s.targets.clear();
@@ -609,6 +617,29 @@ mod tests {
         let (plan, targets) = planned(&p, MS(1_000), MS(4_500));
         assert_eq!(plan, seek(3_000, 4_000, 4_500));
         assert_eq!(targets, [(source, 2_000, MS(2_000)), (demux, 2_000, MS(4_000))]);
+    }
+
+    /// Demuxers count the bytes they get from the byte they are told, the buffers carry none.
+    #[test]
+    fn two_demuxers_of_one_file_are_told_the_byte_the_file_restarts_at() {
+        let mut p = Pipeline::new();
+        let (source, tee) = (p.add(El(&FILE)), p.add(El(&DEMUX)));
+        link(&mut p, (source, 0), (tee, 0));
+        let [early, late] = [0, 1].map(|pad| {
+            let (demux, sink) = (p.add(El(&DEMUX)), p.add(El(&SINK)));
+            link(&mut p, (tee, pad), (demux, 0));
+            link(&mut p, (demux, 0), (sink, 0));
+            demux
+        });
+        let mut index = gops(true);
+        (index.entries[2].restart, index.entries[2].restart_ns) = (2_000, 2_000_000_000);
+        p.publish_index(early, index);
+        p.publish_index(late, gops(true));
+        let (plan, targets) = planned(&p, MS(1_000), MS(4_500));
+        assert_eq!(plan, seek(3_000, 4_000, 4_500));
+        let byte = |el| targets.iter().find(|t| t.0 == el).map(|t| t.1);
+        assert_eq!((byte(source), byte(early)), (Some(2_000), Some(2_000)));
+        assert_eq!(byte(late), byte(source), "it gets the bytes from there on too");
     }
 
     /// A key seek shows the one picture, so the restart a track's lead or caption put ahead

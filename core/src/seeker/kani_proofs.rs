@@ -142,6 +142,29 @@ fn seek_join_of_one_path_tells_it_alone() {
     kani::cover!(!all && apart && (byte, at) == (to_byte, key), "another source is not told");
 }
 
+/// A demuxer counts the bytes it gets from the byte it is told, so that is the byte its source
+/// restarts at.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(std::vec::Vec::push, push_in_place)]
+fn seek_join_tells_a_demuxer_the_byte_its_source_restarts_at() {
+    let to = any_time();
+    let steps = two_paths(to, kani::any());
+    let mut scratch = scratch(Vec::from([steps[0].0, steps[1].0]), Vec::from(steps));
+
+    kani::assume(join(to, &mut scratch) != SeekPlan::Unseekable);
+    // a demuxer reads one source
+    kani::assume(steps[0].0.publisher != steps[1].0.publisher);
+    for (route, ..) in steps {
+        let source = told(&scratch.targets, route.source).0.map(|(byte, _)| byte);
+        let demuxer = route.publisher.and_then(|publisher| told(&scratch.targets, publisher).0);
+        assert!(source == demuxer.map(|(byte, _)| byte));
+    }
+
+    kani::cover!(steps[0].0.source == steps[1].0.source, "one file, two demuxers");
+    kani::cover!(steps[0].0.source != steps[1].0.source, "two files");
+}
+
 const EDGES: usize = 3;
 
 fn any_view() -> View {

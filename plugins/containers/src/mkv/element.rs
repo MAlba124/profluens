@@ -1269,7 +1269,8 @@ pub struct MkvDemux {
     /// The cues walked back past false keyframes since the last seek, see [`MAX_KEY_BACKS`].
     key_backs: usize,
     /// The newest stamp read of any linked picture or sound track since the last restart, and
-    /// the restart's time, where a track with nothing read yet is taken to stand.
+    /// the restart's time or the first stamp read when later, where a track with nothing read
+    /// yet is taken to stand.
     read_to: u64,
     restart_ns: u64,
     /// The most a frame past the pool's sized budget takes in an exact buffer.
@@ -2424,6 +2425,10 @@ impl MkvDemux {
             }
             if frame.pts_ns != PTS_NONE && pt.kind != Kind::Other {
                 pt.read_to = pt.read_to.max(Some(frame.pts_ns));
+                if self.read_to == 0 {
+                    // a clock that starts late is no silence
+                    self.restart_ns = self.restart_ns.max(frame.pts_ns);
+                }
                 if frame.pts_ns > self.read_to {
                     self.read_to = frame.pts_ns;
                     let (at, from, tails) = (self.read_to, self.restart_ns, &self.seek.tails[..]);

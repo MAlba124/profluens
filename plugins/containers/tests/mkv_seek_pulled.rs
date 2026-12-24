@@ -650,6 +650,46 @@ fn a_seek_back_after_a_track_ended_plays_it_again() {
     assert!(ran.after_flush(1).last().is_some_and(|f| f.0 >= 119 * S));
 }
 
+/// 4 s of pictures each 40 ms and Opus packets each 20 ms, the clock at `from_ms` on the first,
+/// the sound's blocks `lead_ms` ahead of the pictures'.
+fn clock_from(from_ms: u64, lead_ms: u64, cued: bool) -> Vec<u8> {
+    const OPUS_HEAD: &[u8; 19] = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+    let opus = TrackConfig::audio(2, "A_OPUS", OPUS_HEAD.to_vec(), 48_000.0, 2, 0);
+    let mut w = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240), opus]);
+    if cued {
+        w.enable_cues();
+    }
+    let mut out = Vec::new();
+    w.write_header(&mut out).unwrap();
+    for ms in (0..4_000 + lead_ms).step_by(20) {
+        if ms < 4_000 {
+            w.write_frame(&mut out, 2, (from_ms + ms) * MS, &[0xFC, (ms / 20) as u8], true)
+                .unwrap();
+        }
+        if let Some(ms) = ms.checked_sub(lead_ms).filter(|ms| ms % 40 == 0) {
+            let picture = [0x5A; 64];
+            w.write_frame(&mut out, 1, (from_ms + ms) * MS, &picture, ms % 2_000 == 0).unwrap();
+        }
+    }
+    w.finalize(&mut out);
+    out
+}
+
+/// A recording that keeps a running clock, or a later part of a split film.
+#[test]
+fn a_clock_that_starts_late_ends_no_track() {
+    for from_ms in [0, 29_000, 31_000, 61_000, 36_000_000] {
+        for (lead_ms, cued) in [(0, true), (0, false), (200, true), (200, false)] {
+            let file = clock_from(from_ms, lead_ms, cued);
+            let ran = play(&file, &|_| true, None, &|_| false);
+            let frames = [0, 1].map(|pad| ran.after_flush(pad).len());
+            let sound = ran.after_flush(1).last().map(|f| f.0);
+            assert_eq!(frames, [100, 200], "from {from_ms} ms, lead {lead_ms}, cued {cued}");
+            assert_eq!(sound, Some((from_ms + 3_980) * MS));
+        }
+    }
+}
+
 /// 10 s of 32 KiB pictures, a keyframe each 2 s, beside 20 ms Opus packets, so a group is far
 /// over what a long pre-roll may step back.
 fn wide_groups() -> Vec<u8> {

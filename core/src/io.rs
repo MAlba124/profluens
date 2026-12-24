@@ -546,6 +546,9 @@ impl Reactor for NoBackend {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod tests {

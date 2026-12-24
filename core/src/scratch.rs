@@ -152,6 +152,9 @@ unsafe impl Allocator for &Arena {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

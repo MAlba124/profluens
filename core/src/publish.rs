@@ -167,6 +167,9 @@ unsafe fn peek<T, R>(cell: &UnsafeCell<T>, read: impl FnOnce(&T) -> R) -> R {
     cell.with(|p| read(&*p))
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(all(test, not(loom)))]
 // Test staging and threads.
 #[allow(clippy::disallowed_methods)]

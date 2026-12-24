@@ -343,6 +343,38 @@ fn slot(targets: &mut Vec<(u32, (u64, SeekTarget))>, el: u32) -> &mut (u64, Seek
     &mut targets[at].1
 }
 
+/// Note where the seek of `seek_gen` sends each element it names in its own slot or in `all`.
+fn aim(
+    own: &mut Vec<(u32, (u64, SeekTarget))>,
+    all: &mut (u64, SeekTarget),
+    seek_gen: u64,
+    targets: &[Target],
+) {
+    for (element, to_byte, at) in targets {
+        let target = (seek_gen, SeekTarget { to_byte: *to_byte, at: *at });
+        match *element == ALL {
+            true => {
+                *all = target;
+                // A source pinned at its join yields to a seek aimed at every source.
+                own.iter_mut().filter(|t| t.1.0 == FOR_EVERY_SEEK).for_each(|t| t.1.0 = 0);
+            }
+            false => *slot(own, element.0) = target,
+        }
+    }
+}
+
+/// Where a seek of `seek_gen` or later sends element `el`, by its own slot before `all`.
+fn aimed(
+    own: &[(u32, (u64, SeekTarget))],
+    all: (u64, SeekTarget),
+    el: Option<u32>,
+    seek_gen: u64,
+) -> Option<SeekTarget> {
+    let own = |el: u32| own.binary_search_by_key(&el, |t| t.0).map_or((0, START), |k| own[k].1);
+    let found = el.map(own).into_iter().chain([all]).find(|(of, _)| *of >= seek_gen);
+    found.map(|(_, target)| target)
+}
+
 /// The target element for every element without a target of its own.
 pub const ALL: ElementId = ElementId(u32::MAX);
 
@@ -848,31 +880,16 @@ impl Control {
             return Err(CommandError::Full);
         }
         let seek_gen = self.seek_gen() + 1;
-        for (element, to_byte, at) in targets {
-            let target = (seek_gen, SeekTarget { to_byte: *to_byte, at: *at });
-            match *element == ALL {
-                true => {
-                    w.all = target;
-                    // A source pinned at its join yields to a seek aimed at every source.
-                    w.targets
-                        .iter_mut()
-                        .filter(|t| t.1.0 == FOR_EVERY_SEEK)
-                        .for_each(|t| t.1.0 = 0);
-                }
-                false => *slot(&mut w.targets, element.0) = target,
-            }
-        }
+        let Writer { targets: own, all, .. } = &mut *w;
+        aim(own, all, seek_gen, targets);
         w.mode_next = mode;
         Ok(self.commit(&mut w, cmd))
     }
 
     pub(crate) fn target(&self, element: ElementId, seek_gen: u64) -> Option<SeekTarget> {
         let w = relock(&self.writer);
-        let own = |el: u32| {
-            w.targets.binary_search_by_key(&el, |t| t.0).map_or((0, START), |k| w.targets[k].1)
-        };
-        let own = (element != ALL && (element.0 as usize) < w.known).then(|| own(element.0));
-        own.into_iter().chain([w.all]).find(|(of, _)| *of >= seek_gen).map(|(_, target)| target)
+        let own = element != ALL && (element.0 as usize) < w.known;
+        aimed(&w.targets, w.all, own.then_some(element.0), seek_gen)
     }
 
     /// Whether every live group has applied command `seq`.
@@ -1246,6 +1263,9 @@ impl Control {
         total
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(all(test, not(loom)))]
 #[allow(clippy::disallowed_methods)]

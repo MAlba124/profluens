@@ -30,7 +30,8 @@ const SAMPLE_BYTES: usize = 4;
 const FRAME_BYTES: usize = CHANNELS * SAMPLE_BYTES;
 const NS_PER_SEC: u128 = 1_000_000_000;
 const GAP_TOLERANCE_NS: u64 = 10_000_000;
-const MAX_GAP_FILL_NS: u64 = 1_000_000_000;
+/// The longest pause played as silence, a jump past it is taken for broken timestamps.
+const MAX_GAP_FILL_NS: u64 = 600_000_000_000;
 const MAX_OVERLAP_SKIP_NS: u64 = 500_000_000;
 const MIN_WAKE_MS: u64 = 1;
 const MAX_WAKE_MS: u64 = 10;
@@ -641,12 +642,13 @@ impl PipeWireSink {
             self.offset_applied = true;
         }
 
-        if let Some(expected) = self.expected_pts
+        // Behind a seek the sound is due at the presentation point, which may lie in a pause.
+        if let Some(expected) = self.expected_pts.or(pres_point)
             && trim.pts.is_some()
         {
             if trim.pts.0 > expected.0.saturating_add(GAP_TOLERANCE_NS) {
                 let gap_ns = trim.pts.0 - expected.0;
-                // Cap silence gap fill and re-anchor larger forward jumps (D-N9).
+                // Re-anchor past the cap (D-N9).
                 if gap_ns <= MAX_GAP_FILL_NS {
                     self.pending_silence_frames =
                         self.pending_silence_frames.saturating_add(ns_to_frames(gap_ns, rate));
@@ -1327,30 +1329,80 @@ mod tests {
         assert!((out[100 * CHANNELS] - 0.6).abs() < 1e-4);
     }
 
+    fn tone_at(harness: &mut Harness, value: f32, pts: Timestamp) {
+        let mut buf = harness.alloc(&encode_frames(&[[value, value]; 480]));
+        buf.pts = pts;
+        buf.duration = Timestamp::from_millis(10);
+        harness.push(buf).unwrap();
+    }
+
+    /// The silent frames rendered ahead of `value`, the sink stepped as the ring drains.
+    fn silence_before(harness: &mut Harness, renderer: &mut Renderer, value: f32) -> usize {
+        let mut out = vec![0.0f32; 480 * CHANNELS];
+        let mut silent = 0;
+        for _ in 0..200_000 {
+            let frames = renderer.render(&mut out);
+            for frame in out[..frames * CHANNELS].chunks(CHANNELS) {
+                if (frame[0] - value).abs() < 1e-4 {
+                    return silent;
+                }
+                assert!(frame[0].abs() < 1e-6, "{} after {silent} silent frames", frame[0]);
+                silent += 1;
+            }
+            harness.crank().unwrap();
+        }
+        silent
+    }
+
     #[test]
-    fn large_forward_pts_jump_reanchors_without_inserting_silence() {
+    fn a_pause_in_the_sound_is_played_as_silence_of_its_length() {
+        for (pause, frames) in [(3u64, 144_000usize), (20, 960_000)] {
+            let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+            let mut harness = Harness::new(sink);
+            fix_stereo_f32(&mut harness, 48_000);
+            tone_at(&mut harness, 0.3, Timestamp::ZERO);
+            let mut out = vec![0.0f32; 480 * CHANNELS];
+            assert_eq!(renderer.render(&mut out), 480);
+
+            tone_at(&mut harness, 0.9, Timestamp::from_millis(10 + pause * 1_000));
+            assert_eq!(silence_before(&mut harness, &mut renderer, 0.9), frames, "{pause} s");
+        }
+    }
+
+    #[test]
+    fn a_seek_into_a_pause_plays_the_rest_of_it_as_silence() {
         let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
         let mut harness = Harness::new(sink);
         fix_stereo_f32(&mut harness, 48_000);
+        tone_at(&mut harness, 0.3, Timestamp::ZERO);
+        harness.seek(0, Timestamp::from_secs(5)).unwrap();
+        tone_at(&mut harness, 0.9, Timestamp::from_secs(9));
+        assert_eq!(silence_before(&mut harness, &mut renderer, 0.9), 4 * 48_000);
+    }
 
-        let bytes_a = encode_frames(&[[0.3, 0.3]; 480]);
-        let mut buf_a = harness.alloc(&bytes_a);
-        buf_a.pts = Timestamp::ZERO;
-        buf_a.duration = Timestamp::from_millis(10);
-        harness.push(buf_a).unwrap();
-        let mut out_a = vec![0.0f32; 480 * CHANNELS];
-        assert_eq!(renderer.render(&mut out_a), 480);
+    #[test]
+    fn a_seek_during_a_pause_leaves_none_of_its_silence() {
+        let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+        let mut harness = Harness::new(sink);
+        fix_stereo_f32(&mut harness, 48_000);
+        tone_at(&mut harness, 0.3, Timestamp::ZERO);
+        tone_at(&mut harness, 0.9, Timestamp::from_secs(20));
+        harness.seek(0, Timestamp::from_secs(30)).unwrap();
+        tone_at(&mut harness, 0.6, Timestamp::from_secs(30));
+        assert_eq!(silence_before(&mut harness, &mut renderer, 0.6), 0);
+    }
 
-        // 3s forward discontinuity (> 1s) must re-anchor rather than inserting silence (D-N9).
-        let bytes_b = encode_frames(&[[0.9, 0.9]; 480]);
-        let mut buf_b = harness.alloc(&bytes_b);
-        buf_b.pts = Timestamp::from_secs(3);
-        buf_b.duration = Timestamp::from_millis(10);
-        harness.push(buf_b).unwrap();
-
-        let mut out_b = vec![0.0f32; 480 * CHANNELS];
-        assert_eq!(renderer.render(&mut out_b), 480);
-        assert!((out_b[0] - 0.9).abs() < 1e-4);
+    #[test]
+    fn a_forward_jump_past_any_pause_reanchors_without_silence() {
+        let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+        let mut harness = Harness::new(sink);
+        fix_stereo_f32(&mut harness, 48_000);
+        tone_at(&mut harness, 0.3, Timestamp::ZERO);
+        let mut out = vec![0.0f32; 480 * CHANNELS];
+        assert_eq!(renderer.render(&mut out), 480);
+        tone_at(&mut harness, 0.9, Timestamp::from_secs(601));
+        assert_eq!(renderer.render(&mut out), 480);
+        assert!((out[0] - 0.9).abs() < 1e-4);
     }
 
     #[test]

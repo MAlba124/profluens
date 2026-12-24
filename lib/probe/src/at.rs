@@ -747,6 +747,7 @@ impl OpenAt {
             }
             false => &self.tail[..],
         };
+        self.start = scan.begins_ns();
         let (duration, comment) = scan.finish(tail, self.len, &mut self.desc)?;
         self.duration = duration;
         if let Some(comment_span) = comment {

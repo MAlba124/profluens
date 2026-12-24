@@ -127,6 +127,11 @@ impl VorbisBlocks {
         Some(VorbisBlocks { mode_bits, longs, ..self })
     }
 
+    /// The most samples a packet gives.
+    pub fn packet_max(&self) -> u32 {
+        self.long / 2
+    }
+
     /// The block size of an audio packet (section 4.3.1), `None` for what is no audio.
     pub fn block(&self, packet: &[u8]) -> Option<u32> {
         let first = *packet.first()?;

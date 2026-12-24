@@ -126,6 +126,24 @@ fn a_film_starts_no_later_than_the_first_unit_its_demuxer_sends() {
 }
 
 #[test]
+fn an_ogg_film_starts_within_a_packet_or_so_of_its_first_unit() {
+    let theora = ["-c:v", "libtheora", "-c:a"];
+    for (picture, sound) in [("0", "0"), ("5", "5"), ("5", "7"), ("6.5", "5"), ("7200", "7200")] {
+        for codec in ["libvorbis", "libopus", "flac"] {
+            let name = format!("{picture}_{sound}_{codec}.ogg");
+            let codecs = [&theora[..], &[codec]].concat();
+            let Some(bytes) = film(&name, picture, sound, &codecs) else { return };
+            let opened = open_with(&bytes, Want::PLAYBACK, Caps::default()).0.unwrap();
+            let (first, start) = (sent(&name, &bytes, &opened), opened.start_ns);
+            assert!(start <= first, "{name} starts at {start}, a unit is stamped {first}");
+            assert!(first - start <= 250 * MS, "{name} starts at {start}, not near {first}");
+        }
+    }
+    let song = open(&opus_file(7, 50, 312, 5 * 48_000));
+    assert_eq!(song.start_ns, 5_000 * MS - 6_500_000, "less the pre-skip");
+}
+
+#[test]
 fn a_container_that_does_not_say_where_it_starts_starts_at_0() {
     for rel in [
         "plugins/containers/tests/fixtures/mpegts/h264_aac.ts",

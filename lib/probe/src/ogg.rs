@@ -1,8 +1,10 @@
 use std::ops::Range;
 
 use profluens_containers::ogg::{
-    CAPTURE_PATTERN, GRANULE_NONE, Mapping, OggReader, PageError, PageHeader, parse_comment_body,
-    parse_opus_head, parse_speex_head, parse_theora_ident, parse_vorbis_ident, stream_duration_ns,
+    CAPTURE_PATTERN, GRANULE_NONE, GranuleClock, Mapping, OggReader, PageError, PageHeader,
+    VorbisBlocks, flac_frame_samples, granule_clock, opus_packet_samples, parse_comment_body,
+    parse_opus_head, parse_speex_head, parse_theora_ident, parse_vorbis_ident,
+    speex_packet_samples, stream_duration_ns,
 };
 use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
@@ -36,9 +38,43 @@ struct Stream {
     title: Span,
     /// The Vorbis comment body, kept for the tags.
     comment: Option<Span>,
+    /// The most the data packets of its first page last in ticks of its granules.
+    lasts: u64,
+    /// What it plays starts here or later by that page's granule, `None` while it is not read.
+    begins: Option<u64>,
     /// Its last page in the tail that ends a packet, empty when none.
     last: Range<usize>,
     eos: bool,
+}
+
+impl Stream {
+    /// Takes a data packet, the last that ends on a page of `granule` or one ahead of it.
+    fn begin(&mut self, ident: &[u8], data: &[u8], granule: Option<u64>) {
+        if self.begins.is_some() {
+            return;
+        }
+        let most = match self.mapping {
+            Mapping::Opus => opus_packet_samples(data),
+            Mapping::Flac => flac_frame_samples(data),
+            Mapping::Speex => speex_packet_samples(ident),
+            Mapping::Vorbis => VorbisBlocks::of_ident(ident).map(|blocks| blocks.packet_max()),
+            Mapping::Theora => Some(1),
+            Mapping::Skeleton | Mapping::Unknown => None,
+        };
+        self.lasts = self.lasts.saturating_add(most.map_or(u64::MAX, u64::from));
+        let Some((granule, clock)) = granule.zip(granule_clock(ident)) else { return };
+        let ends = clock.ns(granule).unwrap_or(0);
+        let span = match clock {
+            // its granule is no plain count
+            GranuleClock::Theora(id) => {
+                self.lasts.saturating_mul(1_000_000_000 * u64::from(id.fps_den))
+                    / u64::from(id.fps_num)
+            }
+            GranuleClock::Opus { .. } => clock.stamp(self.lasts).unwrap_or(u64::MAX),
+            GranuleClock::Rate(_) => clock.ns(self.lasts).unwrap_or(u64::MAX),
+        };
+        self.begins = Some(ends.saturating_sub(span));
+    }
 }
 
 /// The LANGUAGE and TITLE comments into the arena.
@@ -175,6 +211,8 @@ impl Scan {
                     language: empty,
                     title: empty,
                     comment: None,
+                    lasts: 0,
+                    begins: None,
                     last: 0..0,
                     eos: false,
                 });
@@ -185,6 +223,10 @@ impl Scan {
                 s.packets += 1;
                 // a data packet, a bos page after it starts a chained link
                 self.grouped &= s.packets <= s.headers;
+                if s.packets > s.headers {
+                    let ends = (p.last && p.granule != GRANULE_NONE).then_some(p.granule);
+                    s.begin(d.arena.get(s.ident.range()).unwrap_or_default(), &p.data, ends);
+                }
                 if xiph(s.mapping) && (2..=3).contains(&s.packets) {
                     s.rest[s.packets as usize - 2] = d.put(&p.data);
                 }
@@ -219,6 +261,13 @@ impl Scan {
     /// all three.
     pub fn wants_heads(&self) -> bool {
         !self.chained && self.streams.iter().any(|s| xiph(s.mapping) && s.packets < 3)
+    }
+
+    /// When the first sound or picture is shown at the soonest, 0 where a stream's first page is
+    /// not read.
+    pub fn begins_ns(&self) -> u64 {
+        let shown = |s: &&Stream| !matches!(s.mapping, Mapping::Skeleton | Mapping::Unknown);
+        self.streams.iter().filter(shown).map(|s| s.begins.unwrap_or(0)).min().unwrap_or(0)
     }
 
     /// The tracks, the longest stream's duration by the last granule in `tail`, the file's last

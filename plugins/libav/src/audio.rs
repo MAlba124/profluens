@@ -279,6 +279,8 @@ pub struct LibavAudioDec {
     stamps: std::collections::VecDeque<(u64, Timestamp)>,
     /// Byte offset past the last parsed frame, where the next one starts.
     frame_end: u64,
+    /// The stamp of the last buffer that began inside a frame, for the next one.
+    next_stamp: Timestamp,
     /// Times the count moved to an input stamp.
     resyncs: u64,
     follow: Follow,
@@ -336,6 +338,7 @@ impl LibavAudioDec {
             rebase: Rebase::Open,
             stamps: std::collections::VecDeque::with_capacity(STAMPS),
             frame_end: 0,
+            next_stamp: Timestamp::NONE,
             resyncs: 0,
             follow: Follow::default(),
             waits: false,
@@ -468,6 +471,7 @@ impl LibavAudioDec {
         self.rebase = Rebase::Open;
         self.stamps.clear();
         (self.frame_end, self.resyncs) = (0, 0);
+        self.next_stamp = Timestamp::NONE;
         self.follow = Follow::default();
         self.waits = false;
         self.pending.clear();
@@ -793,10 +797,10 @@ impl LibavAudioDec {
             self.drop_front(parsed.used);
             match parsed.sent {
                 Some((sent, _)) => {
-                    let due = self.frame_stamp(self.base);
+                    let (due, inside) = self.frame_stamp(self.base);
                     // The frames behind the first of a buffer carry no stamp.
                     if due.is_some() || self.ready() > (self.rate / 2) as usize {
-                        self.settle(ctx, due);
+                        self.settle(ctx, due, inside);
                     }
                     self.after_send(ctx, sent);
                     return true;
@@ -807,18 +811,19 @@ impl LibavAudioDec {
         }
     }
 
-    /// The stamp of the frame parsed out up to byte `end`, that of an input buffer which began at
-    /// the frame's first byte. A buffer that began inside a frame stamps the next one in a
-    /// transport stream, so it is not taken.
-    fn frame_stamp(&mut self, end: u64) -> Timestamp {
+    /// The stamp of the frame parsed out up to byte `end`, that of the input buffer it is the
+    /// first to begin in, a PES states the time of that one (H.222.0 2.4.3.7). `true` where the
+    /// buffer began inside the frame before, a container that cuts by size may mean its first byte.
+    fn frame_stamp(&mut self, end: u64) -> (Timestamp, bool) {
         let start = std::mem::replace(&mut self.frame_end, end);
-        let mut due = Timestamp::NONE;
+        let mut due = (std::mem::replace(&mut self.next_stamp, Timestamp::NONE), true);
         while let Some(&(at, pts)) = self.stamps.front()
             && at < end
         {
             self.stamps.pop_front();
-            if at == start {
-                due = pts;
+            match at == start {
+                true => due = (pts, false),
+                false => self.next_stamp = pts,
             }
         }
         due
@@ -829,8 +834,10 @@ impl LibavAudioDec {
         (self.pending.len() - self.pending_pos) / self.stride()
     }
 
-    /// Moves the count to the stamp `due` of the packet decoded next where the two part.
-    fn settle(&mut self, ctx: &mut Ctx, due: Timestamp) {
+    /// Moves the count to the stamp `due` of the packet decoded next where the two part. One of a
+    /// buffer that began `inside` the packet before may be off by less than that one is long, so
+    /// it counts from there on.
+    fn settle(&mut self, ctx: &mut Ctx, due: Timestamp, inside: bool) {
         // Without a stamp there is only a held packet to let go.
         if due.is_none() && !self.waits {
             return;
@@ -848,6 +855,10 @@ impl LibavAudioDec {
             self.rate,
         );
         let apart = self.at.parting(due, self.rate, delay, self.ready());
+        let within = self.frame_len - self.frame_len / 16;
+        if inside && !self.waits && apart.unsigned_abs() < within as u64 {
+            return;
+        }
         let to = self.follow.stamp(due, apart, self.rate);
         let waited = std::mem::replace(&mut self.waits, to.hold);
         if to.by == 0 && !to.hold {
@@ -891,7 +902,7 @@ impl LibavAudioDec {
     }
 
     fn decode_unit(&mut self, ctx: &mut Ctx, data: &[u8], pts: Timestamp) {
-        self.settle(ctx, pts);
+        self.settle(ctx, pts, false);
         let Some(decoder) = &mut self.decoder else {
             return;
         };
@@ -1175,8 +1186,8 @@ impl LibavAudioDec {
             if let Some(decoder) = &mut self.decoder {
                 match decoder.parse_send(&self.buf, lav::NONE, &mut |_| None) {
                     Ok(lav::Parsed { sent: Some((sent, _)), .. }) => {
-                        let due = self.frame_stamp(self.base + self.buf.len() as u64);
-                        self.settle(ctx, due);
+                        let (due, inside) = self.frame_stamp(self.base + self.buf.len() as u64);
+                        self.settle(ctx, due, inside);
                         self.after_send(ctx, sent);
                         self.release(ctx);
                         self.place(ctx);

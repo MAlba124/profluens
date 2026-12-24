@@ -958,6 +958,33 @@ fn one_wrong_stamp_and_jitter_leave_ac3_as_it_is() {
     assert!(sound(&jitter) == sound(&plain), "jitter");
 }
 
+/// The packets of a program stream begin inside a frame and state the time of the next one.
+#[test]
+fn a_pause_in_ac3_cut_by_size_is_followed_by_the_stamps_of_the_frames_that_begin() {
+    let bytes = include_bytes!("fixtures/st96k_20.ac3");
+    for hole_ms in [0, 3_000] {
+        let mut h = Harness::with_slot_size(LibavAudioDec::ac3(), SLOT);
+        let mut out = Vec::new();
+        // 384 bytes a frame of 32 ms, the pause ahead of the frame of number 10
+        for (index, piece) in bytes.chunks(700).enumerate() {
+            let begins = (index * 700).div_ceil(384) as u64;
+            let mut b = h.alloc(piece);
+            b.pts = Timestamp::from_millis(begins * 32 + if begins >= 10 { hole_ms } else { 0 });
+            h.push(b).expect("push");
+            out.extend(h.drain_outputs());
+        }
+        out.extend(h.eos().expect("eos"));
+        let frames = bytes.len().div_ceil(384) as u64;
+        let last = out.last().expect("sound");
+        let end = last.pts.0 + last.duration.0;
+        let want = Timestamp::from_millis(frames * 32 + hole_ms).0;
+        assert!(end.abs_diff(want) <= 1_000_000, "{hole_ms} ms, ends at {end} and not {want}");
+        let hole = out.windows(2).map(|b| b[1].pts.0.saturating_sub(b[0].pts.0 + b[0].duration.0));
+        let hole = hole.max().expect("two buffers");
+        assert!(hole.abs_diff(hole_ms * 1_000_000) <= 1_000_000, "a hole of {hole}");
+    }
+}
+
 /// A buffer ahead of the decoder sends a change of format on at once and keeps the config in its
 /// place, so packets of the old config come between the two.
 #[test]

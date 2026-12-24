@@ -378,6 +378,9 @@ impl<'a> Inputs<'a> {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

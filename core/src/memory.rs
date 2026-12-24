@@ -2052,6 +2052,12 @@ impl Memory {
     /// A view of no slot, what a take the heap refused puts out.
     pub(crate) const EMPTY: Memory = Memory { region: None, slot: 0, offset: 0, len: 0, side: 0 };
 
+    /// A view of no slot that states a length, for proofs of what only counts the bytes.
+    #[cfg(kani)]
+    pub(crate) const fn stating(len: u32) -> Memory {
+        Memory { region: None, slot: 0, offset: 0, len, side: 0 }
+    }
+
     #[inline]
     fn region(&self) -> Option<&Region> {
         // SAFETY: this view's count on its slot keeps the region mapped.

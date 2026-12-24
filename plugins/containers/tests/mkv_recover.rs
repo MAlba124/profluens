@@ -382,6 +382,29 @@ fn an_element_no_one_knows_in_a_sized_cluster_costs_nothing() {
     }
 }
 
+/// A seek scans for the Cluster it starts at, whatever small element is ahead of the Timestamp.
+#[test]
+fn a_seek_finds_a_cluster_whose_timestamp_comes_second() {
+    for ahead in [id::VOID, &[0x58, 0x54], &[0xCF]] {
+        let clusters: Vec<Vec<u8>> = (0..4u8)
+            .map(|index| {
+                let picture = simple_block(1, 0, 0x80, &[index; 40]);
+                let timestamp = uint(id::TIMESTAMP, u64::from(index) * 1000);
+                master(id::CLUSTER, &[binary(ahead, &[0; 12]), timestamp, picture])
+            })
+            .collect();
+        let f = file(MS, Some(4000.0), &[vp8_track()], &clusters);
+        let to_byte = cluster_offsets(&f)[2] as u64;
+        for (pull, chunk) in MODES {
+            let seek = Seek::Bytes { to_byte, at: Timestamp(2 * S) };
+            let ran = play(&f, pull, chunk, seek);
+            let shown = ran.pts();
+            assert!(shown.contains(&Some(2 * S)), "{ahead:02X?}, {pull} {chunk}, {shown:?}");
+            assert_eq!(shown.last(), Some(&Some(3 * S)), "{ahead:02X?}, {pull} {chunk}");
+        }
+    }
+}
+
 #[test]
 fn trailing_zeros_end_the_stream_like_its_end() {
     let mut f = vp8_file(MS, 1000, 4);

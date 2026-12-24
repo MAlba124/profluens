@@ -1465,20 +1465,23 @@ fn fixed_lace_sizes(payload: &[u8], sizes: &mut Vec<usize>) -> Result<usize, Rea
     Ok(1)
 }
 
-/// Whether the Cluster header at `at` leads with its Timestamp, which comes first or after a
-/// CRC-32, Position or PrevSize (RFC 9559 section 5.1.3.1). A Cluster ID found by a scan is
+/// How far into a Cluster its Timestamp is looked for, header included. With the Timestamp's own
+/// header it lies in the smallest window a pulled walk asks.
+#[cfg(feature = "mkv_demux")]
+const LED_WITHIN: usize = 240;
+
+/// Whether the Cluster header at `at` leads with its Timestamp, which should come first (RFC 9559
+/// section 5.1.3.1). A CRC-32 or a Void may be ahead of it, or an element not known, each skipped
+/// when it ends within the Cluster (section 7). A block may not. A Cluster ID found by a scan is
 /// otherwise taken for four octets of a payload. `None` while the octets run out.
 #[cfg(feature = "mkv_demux")]
 pub(crate) fn cluster_led(data: &[u8], at: usize) -> Option<bool> {
-    const CRC_32: &[u8] = &[0xBF];
-    const POSITION: &[u8] = &[0xA7];
-    const PREV_SIZE: &[u8] = &[0xAB];
-    let mut child = match ebml::read_element_header(data, at) {
-        Ok(h) => h.data_start,
+    let (mut child, end) = match ebml::read_element_header(data, at) {
+        Ok(h) => (h.data_start, h.size.map(|size| size.saturating_add(h.data_start as u64))),
         Err(ReadError::Incomplete) => return None,
         Err(_) => return Some(false),
     };
-    for _ in 0..4 {
+    while child - at <= LED_WITHIN {
         let h = match ebml::read_element_header(data, child) {
             Ok(h) => h,
             Err(ReadError::Incomplete) => return None,
@@ -1487,12 +1490,12 @@ pub(crate) fn cluster_led(data: &[u8], at: usize) -> Option<bool> {
         if h.id == id::TIMESTAMP {
             return Some(h.size.is_some_and(|size| size <= 8));
         }
-        let small = h.size.filter(|size| *size <= 8);
-        match small {
-            Some(size) if h.id == CRC_32 || h.id == POSITION || h.id == PREV_SIZE => {
-                child = h.data_start + size as usize;
-            }
-            _ => return Some(false),
+        let block = h.id == id::SIMPLE_BLOCK || h.id == id::BLOCK_GROUP;
+        let small = h.size.filter(|size| !block && *size <= LED_WITHIN as u64);
+        let next = small.map(|size| h.data_start + size as usize);
+        match next.filter(|next| end.is_none_or(|end| *next as u64 <= end)) {
+            Some(next) => child = next,
+            None => return Some(false),
         }
     }
     Some(false)
@@ -2774,6 +2777,19 @@ mod tests {
         );
         let led = [0x1F, 0x43, 0xB6, 0x75, 0x89, 0xBF, 0x84, 1, 2, 3, 4, 0xE7, 0x81, 0];
         assert_eq!(cluster_led(&led, 0), Some(true), "a CRC-32 may come first");
+        let lead = |children: &[&[u8]]| {
+            let body = children.concat();
+            let head = [&[0x1F, 0x43, 0xB6, 0x75, 0x40, body.len() as u8][..], &body].concat();
+            cluster_led(&head, 0)
+        };
+        let filled = |id: &[u8], len: usize| [id, &[0x40, len as u8], &vec![0; len]].concat();
+        const TIMESTAMP: &[u8] = &[0xE7, 0x81, 0];
+        for ahead in [&[0xEC][..], &[0x58, 0x54], &[0xCF], &[0x1F, 0x4D, 0xBB, 0x01]] {
+            assert_eq!(lead(&[&filled(ahead, 100), TIMESTAMP]), Some(true), "{ahead:02X?}");
+            assert_eq!(lead(&[&filled(ahead, 239), TIMESTAMP]), Some(false), "too far in");
+            assert_eq!(lead(&[&filled(ahead, 100)[..50]]), Some(false), "past its Cluster");
+        }
+        assert_eq!(lead(&[&filled(&[0xA3], 9), TIMESTAMP]), Some(false), "a block ahead");
     }
 
     #[test]

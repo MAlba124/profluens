@@ -160,6 +160,11 @@ library is a dependency of any kind.
   one comes before it. An H.264 or H.265 picture the flags leave out counts as one by its
   NAL types. At most 64 MiB are held. A larger group goes out from its key where the
   index names it as the last before the point, else video starts at the next key.
+- **Lists that name fragments without a key.** ffmpeg names every fragment it cuts by time
+  as one that starts with an access point. One read that holds no sync sample by the time
+  listed leaves the index, and a restart at one not read goes back twice the longest stretch
+  without a key seen, 12 s at least. The last fragment says it at open where the `mfra` named
+  it, else the first ones read do.
 - **Restarts without a `tfdt`.** A restart at a fragment that states no decode time takes it
   from the walk that came by it from the start, else from the track's own list. The first
   fragment says which time a `tfra` states, when its key is shown (§8.8.10) or decoded, with

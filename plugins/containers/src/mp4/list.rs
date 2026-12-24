@@ -191,6 +191,23 @@ impl Rows {
     }
 }
 
+impl Brief {
+    /// Whether the fragment, listed at `listed_ns`, holds no key by then. Not where that lies
+    /// outside of it, another is meant.
+    pub(crate) fn lacks_key(&self, track: &Track, listed_ns: u64) -> bool {
+        let ns = |ticks: i64| ticks_to_ns(ticks.saturating_sub(track.ahead()), track.timescale);
+        let (Some(least), Some(end)) = (self.least, self.end) else { return false };
+        let until = listed_ns.saturating_add(LIST_TICK);
+        self.timed
+            && (ns(least)..ns(end)).contains(&until)
+            && self.key != self.first
+            && self.key.is_none_or(|key| ns(key.0) > until)
+    }
+}
+
+/// A list may state a time in ticks of its own, so much in ns past it is the same.
+pub(crate) const LIST_TICK: u64 = 1_000_000;
+
 /// The most rows held a track, eight sources of an index's entries.
 const MAX_ROWS: usize = 8 * MAX_INDEX_ENTRIES;
 
@@ -212,6 +229,12 @@ pub(crate) struct Found {
     /// The most ns the sound stored from a fragment on starts behind its pictures, so much of it
     /// lies before the fragment. In whole [`SKEW_STEP`]s.
     skew: u64,
+    /// A place listed holds no key at the time stated, so one not read may hold none.
+    keyless: bool,
+    /// The places listed that were read, ascending, and whether each holds its key.
+    judged: Vec<(FragmentRef, bool)>,
+    /// The longest stretch from a key over places without one, in ns.
+    stretch: u64,
     /// One of these was found since the index was built last, which knew so many `clocks`.
     pub(crate) fresh: bool,
     told: usize,
@@ -267,16 +290,71 @@ impl Found {
         }
     }
 
+    /// A place listed that is not said where holds no key at the time stated.
+    pub(crate) fn keyless(&mut self) {
+        (self.keyless, self.fresh) = (true, self.fresh || !self.keyless);
+    }
+
+    /// The walk read the place `listed`, which holds a key at the time stated where `holds`.
+    // At most once per place listed.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn judge(&mut self, listed: FragmentRef, holds: bool) {
+        let at = self.judged.partition_point(|(place, _)| place.offset < listed.offset);
+        let known = self.judged.get(at).is_some_and(|(place, _)| place.offset == listed.offset);
+        if known || self.judged.len() >= MAX_INDEX_ENTRIES {
+            return;
+        }
+        self.judged.insert(at, (listed, holds));
+        if !holds {
+            let key = self.judged[..at].iter().rev().find(|(_, holds)| *holds);
+            let from = key.map_or(0, |(key, _)| key.time_ns);
+            self.stretch = self.stretch.max(listed.time_ns.saturating_sub(from));
+            self.keyless();
+        }
+    }
+
+    /// For each of `points` the last at or before it that was not read to hold no key, and
+    /// whether that one was read. None where all are taken to hold one.
+    // Cold path, once per index.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn keys(&self, points: &[FragmentRef]) -> Option<Vec<Option<(FragmentRef, bool)>>> {
+        if !self.keyless {
+            return None;
+        }
+        let mut last = None;
+        let mut judged = self.judged.iter().peekable();
+        let keys = points.iter().map(|point| {
+            while judged.next_if(|(place, _)| place.offset < point.offset).is_some() {}
+            match judged.peek().filter(|(place, _)| place.offset == point.offset) {
+                Some((_, false)) => {}
+                read => last = Some((*point, read.is_some())),
+            }
+            last
+        });
+        Some(keys.collect())
+    }
+
+    /// How far before a place not read its key may lie in ns.
+    pub(crate) fn key_back(&self) -> u64 {
+        self.stretch.saturating_mul(2).max(KEY_BACK)
+    }
+
     /// Whether the index is to be built again, for the clocks once as many are new as pay for it
     /// unless `now`.
     pub(crate) fn due(&self, now: bool) -> bool {
-        let new = self.clocks.at.len() - self.told;
-        self.fresh || (self.untimed && new > 0 && (now || new >= self.told / 2))
+        let new = self.read() - self.told;
+        self.fresh || (new > 0 && (now || new >= self.told / 2))
     }
 
     /// An index is built that knows all of this.
     pub(crate) fn told(&mut self) {
-        (self.fresh, self.told) = (false, self.clocks.at.len());
+        (self.fresh, self.told) = (false, self.read());
+    }
+
+    /// How many fragments read an index is built by.
+    fn read(&self) -> usize {
+        let clocks = if self.untimed { self.clocks.at.len() } else { 0 };
+        clocks + if self.keyless { self.judged.len() } else { 0 }
     }
 
     pub(crate) fn skew(&self) -> u64 {
@@ -302,6 +380,9 @@ fn packet_ns(track: &Track) -> u64 {
 
 /// The skew is noted in steps, so an index is not built again for each packet more of it.
 const SKEW_STEP: u64 = 100_000_000;
+/// The least ns a restart goes back for a key where the list names places without one, past the
+/// 250 pictures an encoder's groups last by default.
+const KEY_BACK: u64 = 12_000_000_000;
 /// The most skew a restart goes back for.
 const SKEW_MAX: u64 = 30_000_000_000;
 
@@ -340,6 +421,9 @@ pub(crate) struct Places<'a> {
     pub(crate) points: &'a [FragmentRef],
     pub(crate) fragments: &'a [FragmentRef],
     pub(crate) walked: &'a [FragmentRef],
+    /// See [`Found::keys`] and [`Found::key_back`].
+    pub(crate) keys: Option<Vec<Option<(FragmentRef, bool)>>>,
+    pub(crate) key_back: u64,
     /// What the lists say of each sound track, none for one they leave out.
     pub(crate) sounds: Vec<Option<(&'a Rows, &'a Track)>>,
     /// See [`Found::skew`].
@@ -436,8 +520,30 @@ impl Places<'_> {
 
     /// Where pictures from the key at or before `video_from` on are read from.
     pub(crate) fn key(&self, video_from: u64) -> u64 {
-        let key = floor(self.walked, video_from).or_else(|| floor(self.points, video_from));
+        let key = floor(self.walked, video_from).or_else(|| self.listed(video_from));
         key.map_or(self.start, |key| self.known(key.offset))
+    }
+
+    /// The last place listed at or before `video_from` with a key by then.
+    fn listed(&self, video_from: u64) -> Option<FragmentRef> {
+        let Some(keys) = &self.keys else { return floor(self.points, video_from) };
+        let near = |time| {
+            let past = self.points.partition_point(|point| point.time_ns <= time);
+            past.checked_sub(1).and_then(|last| keys[last])
+        };
+        let (key, read) = near(video_from)?;
+        match read {
+            true => Some(key),
+            false => near(key.time_ns.checked_sub(self.key_back)?).map(|(key, _)| key),
+        }
+    }
+
+    /// Whether the place listed at `at` was read and holds no key.
+    pub(crate) fn is_false(&self, at: u64) -> bool {
+        let n = self.points.partition_point(|point| point.offset < at);
+        let last = self.keys.as_ref().and_then(|keys| keys.get(n));
+        self.points.get(n).is_some_and(|point| point.offset == at)
+            && last.is_some_and(|last| last.is_none_or(|(key, _)| key.offset != at))
     }
 
     /// Where the sound from `bound` on lies, by the list of its track, else by the pictures stored

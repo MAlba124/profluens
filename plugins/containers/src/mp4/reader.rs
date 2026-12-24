@@ -1072,6 +1072,10 @@ impl Tables {
         }
         if let Some(lead) = lead_of(&self.tracks) {
             frag.known.skew_in(&briefs, &self.tracks, lead, true);
+            let last = frag.points().last().copied();
+            if last.is_some_and(|last| briefs[lead].lacks_key(&self.tracks[lead], last.time_ns)) {
+                frag.known.keyless();
+            }
         }
         for (track, brief) in self.tracks.iter_mut().zip(briefs) {
             frag.known.untimed |= brief.held && !brief.timed;
@@ -1252,7 +1256,8 @@ impl Tables {
                 .then_some(FragmentRef { time_ns: 0, offset: frag.start });
             let listed = points.iter().chain(walked).copied();
             for f in first.into_iter().chain(listed) {
-                if ascends(&entries, f.time_ns, f.offset) {
+                let holds = entries.is_empty() || !places.is_false(f.offset);
+                if holds && ascends(&entries, f.time_ns, f.offset) {
                     let r = places.restart(f.time_ns, f.time_ns, lead_ns);
                     entries.push(IndexEntry {
                         time_ns: f.time_ns,
@@ -1513,6 +1518,8 @@ impl FragTables {
             points: self.points(),
             fragments: &self.fragments,
             walked,
+            keys: found.keys(self.points()),
+            key_back: found.key_back(),
             sounds: list::sounds(&self.rows, tracks),
             skew: found.skew(),
             start: self.start,
@@ -2655,6 +2662,7 @@ impl Mp4Reader {
             walk.head.clear();
             let timed = walk.timed(moof, independent, tables);
             walk.skew(tables);
+            walk.judge(moof, tables, tables_frag.points());
             if walk.reach != Reach::Off {
                 let lead = tables.lead();
                 let key = walk
@@ -3516,6 +3524,19 @@ impl Walk {
             (self.found.untimed, self.found.fresh) = (true, true);
         }
         self.clocked(at)
+    }
+
+    /// Notes whether the fragment at `at` in hand holds a key at the time `points` list it at.
+    fn judge(&mut self, at: u64, tables: &Tables, points: &[FragmentRef]) {
+        let place = points.partition_point(|point| point.offset < at);
+        let Some(listed) = points.get(place).filter(|point| point.offset == at) else { return };
+        let Some(lead) = tables.lead() else { return };
+        let mut own = self.run.iter().map(|(sample, _)| sample).filter(|s| s.track() == lead);
+        let Some(first) = own.next() else { return };
+        let until = listed.time_ns.saturating_add(list::LIST_TICK);
+        let shown = |sample: &Sample| tables.tracks[lead].stamp_ns(sample.pts()) <= until;
+        let holds = first.sync() || own.any(|sample| sample.sync() && shown(sample));
+        self.found.judge(*listed, holds);
     }
 
     /// Notes how far behind its pictures the sound stored from the fragment in hand on starts.

@@ -67,6 +67,10 @@ enum Listed {
     SidxWrong,
     /// An `mfra` with a table a track, the pictures' of those with a key.
     Mfra,
+    /// A `sidx` or an `mfra` that names every fragment with pictures as one that starts with a
+    /// key.
+    SidxAll,
+    MfraAll,
 }
 
 #[derive(Clone)]
@@ -202,7 +206,7 @@ impl Film {
         for (fragment, cut) in fragments.iter().zip(cuts) {
             let key = self.keys.iter().find(|key| cut.pictures.contains(key));
             let sap = match (key.map(|key| key - cut.pictures.start), self.listed) {
-                (Some(0), _) => 0x9000_0000,
+                (Some(0), _) | (_, Listed::SidxAll) => 0x9000_0000,
                 (Some(into), Listed::SidxDeltas) => 0x1000_0000 + into * PICTURE,
                 (Some(_), Listed::SidxWrong) => 0x1000_0000,
                 _ => 0,
@@ -219,7 +223,7 @@ impl Film {
         let mut at = Vec::new();
         for cuts in self.cuts.chunks(self.segment) {
             let fragments: Vec<Vec<u8>> = cuts.iter().map(|cut| self.fragment(cut)).collect();
-            if matches!(self.listed, Listed::Sidx | Listed::SidxDeltas | Listed::SidxWrong) {
+            if !matches!(self.listed, Listed::Nowhere | Listed::Mfra | Listed::MfraAll) {
                 file.extend(self.sidx(cuts, &fragments));
             }
             for fragment in &fragments {
@@ -227,7 +231,7 @@ impl Film {
                 file.extend(fragment);
             }
         }
-        if self.listed == Listed::Mfra {
+        if matches!(self.listed, Listed::Mfra | Listed::MfraAll) {
             let tfra = |id: u32, rows: Vec<[u32; 2]>| {
                 let mut tfra = be32(&[id, 0, rows.len() as u32]);
                 rows.iter().for_each(|row| tfra.extend([&be32(row)[..], &[1, 1, 1]].concat()));
@@ -235,8 +239,14 @@ impl Film {
             };
             let cuts = || self.cuts.iter().zip(&at);
             let shown = cuts().filter_map(|(cut, at)| {
-                let key = self.keys.iter().find(|key| cut.pictures.contains(key))?;
-                Some([key * PICTURE, *at])
+                let mut keys = self.keys.iter().copied();
+                let key = match self.listed {
+                    Listed::MfraAll => {
+                        Some(cut.pictures.start).filter(|_| !cut.pictures.is_empty())
+                    }
+                    _ => keys.find(|key| cut.pictures.contains(key)),
+                };
+                Some([key? * PICTURE, *at])
             });
             let heard = cuts().filter(|(cut, _)| !cut.packets.is_empty());
             let mut tables = tfra(1, shown.collect());
@@ -658,5 +668,25 @@ fn a_seek_reaches_sound_in_a_fragment_ahead_of_its_pictures() {
         };
         film.cuts = film.cuts.drain(..).flat_map(apart).collect();
         film.made().assert_seeks(&[0, 700, 1_950, 2_000, 2_100, 3_950, 4_050, 5_200]);
+    }
+}
+
+/// Every fragment is listed as if it started with a key, as ffmpeg writes those it cuts by time.
+/// The last fragment read at open tells for an `mfra`, the first fragments read for a `sidx`.
+#[test]
+fn a_seek_past_fragments_listed_without_a_key_starts_at_the_key_before() {
+    for keys in [vec![0, 20, 40], vec![0, 23, 48]] {
+        for listed in [Listed::MfraAll, Listed::SidxAll] {
+            let film = Film { keys: keys.clone(), ..Film::even(60, 20, 5, listed) }.made();
+            for ms in [700, 1_950, 2_100, 2_450, 3_950, 4_050, 4_900, 5_950] {
+                for (first, pulled) in [(12, false), (45, false)] {
+                    let Some(out) = film.play(pulled, first, ms) else { continue };
+                    assert_eq!(out, film.due(ms), "{listed:?} {keys:?} to {ms} ms from {first}");
+                }
+            }
+            if listed == Listed::MfraAll {
+                film.assert_seeks(&[2_100, 2_450, 3_950, 4_050, 4_900, 5_950]);
+            }
+        }
     }
 }

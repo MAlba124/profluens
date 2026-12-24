@@ -521,6 +521,8 @@ pub enum OpenError {
     Unsupported(Kind),
     /// No track in the head, or a program stream with neither audio nor video.
     NoStreams,
+    /// A Matroska head without Tracks, and none where its SeekHead puts them.
+    NoTracks,
     TooLarge,
     Malformed {
         at: u64,
@@ -550,6 +552,9 @@ impl fmt::Display for OpenError {
             OpenError::Unknown(e) => e.fmt(f),
             OpenError::Unsupported(k) => write!(f, "{} files are not opened here", k.label()),
             OpenError::NoStreams => f.write_str("no tracks"),
+            OpenError::NoTracks => f.write_str(
+                "no Tracks before the first Cluster nor whole where a SeekHead before it puts them",
+            ),
             OpenError::TooLarge => f.write_str("too large"),
             OpenError::Malformed { at } => write!(f, "malformed at byte {at}"),
             OpenError::MkvHead(e) => e.fmt(f),

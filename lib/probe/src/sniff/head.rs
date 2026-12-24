@@ -12,6 +12,7 @@ use std::io;
 #[cfg(test)]
 use std::io::{Read, Seek, SeekFrom};
 
+use profluens_containers::mkv::tags::index_segment;
 use profluens_core::fetch::{Fetch, Need, Step};
 #[cfg(test)]
 use profluens_core::fetch::{FileError, drive_file};
@@ -20,6 +21,7 @@ use profluens_core::fetch::{FileError, drive_file};
 const EBML: u32 = 0x1A45_DFA3;
 const SEGMENT: u32 = 0x1853_8067;
 const CLUSTER: u32 = 0x1F43_B675;
+const INFO: u32 = 0x1549_A966;
 const TRACKS: u32 = 0x1654_AE6B;
 const ATTACHMENTS: u32 = 0x1941_A469;
 const TAGS: u32 = 0x1254_C367;
@@ -156,6 +158,10 @@ pub struct MkvHead {
     /// The bytes before the first Cluster. Short of it at Attachments or an element past the
     /// cap that follow Tracks, attached fonts are read through the SeekHead by what wants them.
     pub head: Vec<u8>,
+    /// The Info and the Tracks `head` lacks, whole one after the other, read where its SeekHead
+    /// puts them. Such a file is laid out by RFC 9559 section 6.1, an edit that outgrew the head
+    /// leaves it. Empty as a rule.
+    pub behind: Vec<u8>,
     pub first_cluster: u64,
     /// Where the walk passed the Attachments, for a head cut before them whose SeekHead names
     /// none.
@@ -211,8 +217,15 @@ enum MkvState {
         at: u64,
     },
     /// The head, the bytes before the first Cluster or the cut.
-    Head {
-        first_cluster: u64,
+    Head,
+    /// The head at `at` of an element `id` behind the Clusters.
+    Behind {
+        at: u64,
+        id: u32,
+    },
+    /// That element whole, from `from` on in `behind`.
+    BehindBody {
+        from: usize,
     },
 }
 
@@ -221,10 +234,13 @@ enum MkvState {
 /// `max` end the head before them and the walk goes on past for the first Cluster. An element
 /// past `max` before Tracks is refused. A
 /// walk that breaks past such a cut takes the cut as the first Cluster, the demuxer finds the real
-/// one by its id.
+/// one by its id. Info or Tracks the head lacks are read last, by its SeekHead. One that is not
+/// there, is cut by the file's end or passes `max` with the head is left out.
 #[derive(Debug)]
 pub struct MkvHeadAt {
     max: u64,
+    /// The file's length, `u64::MAX` when not known.
+    len: u64,
     state: MkvState,
     hd: [u8; EL_HEAD],
     head: Vec<u8>,
@@ -234,6 +250,10 @@ pub struct MkvHeadAt {
     head_from: usize,
     got: usize,
     tracks: bool,
+    first_cluster: u64,
+    behind: Vec<u8>,
+    /// Where the Info and the Tracks still to read behind the Clusters start.
+    named: [Option<(u64, u32)>; 2],
     cut: Option<u64>,
     attachments: Option<u64>,
     tags: Option<u64>,
@@ -252,6 +272,7 @@ impl MkvHeadAt {
     pub fn with_window(max: u64, window: Vec<u8>) -> Self {
         MkvHeadAt {
             max,
+            len: u64::MAX,
             state: MkvState::Start,
             hd: [0; EL_HEAD],
             head: Vec::new(),
@@ -259,12 +280,21 @@ impl MkvHeadAt {
             head_from: 0,
             got: 0,
             tracks: false,
+            first_cluster: 0,
+            behind: Vec::new(),
+            named: [None; 2],
             cut: None,
             attachments: None,
             tags: None,
             chapters: None,
             tops: 0,
         }
+    }
+
+    /// Reads nothing a SeekHead puts past `len`, the file's length.
+    pub fn with_len(mut self, len: u64) -> Self {
+        self.len = len;
+        self
     }
 
     /// The id, the size and where the data starts of the element whose head was read at `at`.
@@ -314,23 +344,58 @@ impl MkvHeadAt {
             return Err(MkvHeadError::TooLarge { at: 0, max });
         }
         let len = usize::try_from(end).map_err(|_| MkvHeadError::TooLarge { at: 0, max })?;
-        self.state = MkvState::Head { first_cluster };
-        if self.window.len() >= len {
-            let mut head = std::mem::take(&mut self.window);
-            head.truncate(len);
-            self.state = MkvState::Start;
-            let (attachments, tags, chapters) = (self.attachments, self.tags, self.chapters);
-            return Ok(Step::Done(MkvHead { head, first_cluster, attachments, tags, chapters }));
-        }
+        self.first_cluster = first_cluster;
         self.head = std::mem::take(&mut self.window);
+        if self.head.len() >= len {
+            self.head.truncate(len);
+            return Ok(self.headed());
+        }
+        self.state = MkvState::Head;
         self.head_from = self.head.len();
         self.head.resize(len, 0);
         Ok(Step::Need(Need { at: self.head_from as u64, len: len - self.head_from }))
     }
 
+    /// The head is read, the Info and the Tracks past its end follow.
+    fn headed(&mut self) -> Step<MkvHead> {
+        let index = index_segment(&self.head).unwrap_or_default();
+        let (from, len) = (self.head.len() as u64, self.len);
+        let past =
+            |at: Option<u64>, id| at.filter(|at| (from..len).contains(at)).map(|at| (at, id));
+        self.named = [past(index.info, INFO), past(index.tracks, TRACKS)];
+        self.next_behind()
+    }
+
+    /// The next element behind the Clusters by its head, or what was read.
+    fn next_behind(&mut self) -> Step<MkvHead> {
+        if let Some((at, id)) = self.named.iter_mut().find_map(Option::take) {
+            return self.ask(MkvState::Behind { at, id }, at);
+        }
+        (self.state, self.head_from) = (MkvState::Start, 0);
+        Step::Done(MkvHead {
+            head: std::mem::take(&mut self.head),
+            behind: std::mem::take(&mut self.behind),
+            first_cluster: self.first_cluster,
+            attachments: self.attachments,
+            tags: self.tags,
+            chapters: self.chapters,
+        })
+    }
+
+    /// The length of the element `id` whose head was read at `at`, None for another element and
+    /// for one past the file or the cap.
+    fn behind_len(&self, at: u64, id: u32) -> Option<usize> {
+        let (got, size, data) = self.element(at).ok()?;
+        let end = data.checked_add(size.filter(|_| got == id)?)?;
+        let held = (self.head.len() + self.behind.len()) as u64;
+        let fits = end <= self.len && held.checked_add(end - at)? <= self.max;
+        usize::try_from(end - at).ok().filter(|_| fits)
+    }
+
     fn step(&mut self) -> Result<Step<MkvHead>, MkvHeadError> {
         match self.state {
             MkvState::Start => {
+                self.behind.clear();
                 (self.tracks, self.cut, self.tops) = (false, None, 0);
                 (self.attachments, self.tags, self.chapters) = (None, None, None);
                 Ok(self.ask(MkvState::Ebml, 0))
@@ -382,14 +447,24 @@ impl MkvHeadAt {
                 self.tracks |= id == TRACKS;
                 self.top(end)
             }
-            MkvState::Head { first_cluster } => {
+            MkvState::Head => {
                 if self.head_from + self.got != self.head.len() {
                     return Err(MkvHeadError::Malformed { at: (self.head_from + self.got) as u64 });
                 }
-                (self.state, self.head_from) = (MkvState::Start, 0);
-                let (attachments, tags, chapters) = (self.attachments, self.tags, self.chapters);
-                let head = std::mem::take(&mut self.head);
-                Ok(Step::Done(MkvHead { head, first_cluster, attachments, tags, chapters }))
+                Ok(self.headed())
+            }
+            MkvState::Behind { at, id } => {
+                let Some(len) = self.behind_len(at, id) else { return Ok(self.next_behind()) };
+                let from = self.behind.len();
+                self.behind.resize(from + len, 0);
+                self.state = MkvState::BehindBody { from };
+                Ok(Step::Need(Need { at, len }))
+            }
+            MkvState::BehindBody { from } => {
+                if from + self.got != self.behind.len() {
+                    self.behind.truncate(from);
+                }
+                Ok(self.next_behind())
             }
         }
     }
@@ -413,7 +488,8 @@ impl Fetch for MkvHeadAt {
 
     fn buf(&mut self) -> &mut [u8] {
         match self.state {
-            MkvState::Head { .. } => &mut self.head[self.head_from..],
+            MkvState::Head => &mut self.head[self.head_from..],
+            MkvState::BehindBody { from } => &mut self.behind[from..],
             _ => &mut self.hd,
         }
     }

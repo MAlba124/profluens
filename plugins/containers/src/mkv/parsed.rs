@@ -36,21 +36,28 @@ pub struct Parsed {
 
 impl Parsed {
     /// The head before the first Cluster, or one cut short of it after Tracks.
+    pub fn of(head: &[u8]) -> Result<Parsed, DemuxError> {
+        Parsed::of_parts(head, &[])
+    }
+
+    /// [`Parsed::of`] with the Info and the Tracks a head lacks in `behind`, whole elements read
+    /// where its SeekHead puts them behind the Clusters (RFC 9559 section 6.1).
     // Cold path, once per open.
     #[allow(clippy::disallowed_methods)]
-    pub fn of(head: &[u8]) -> Result<Parsed, DemuxError> {
+    pub fn of_parts(head: &[u8], behind: &[u8]) -> Result<Parsed, DemuxError> {
         let mut r = MatroskaReader::new();
-        for piece in head.chunks(PIECE) {
+        for piece in head.chunks(PIECE).chain(behind.chunks(PIECE)) {
             r.push(piece).map_err(DemuxError::Header)?;
         }
         if !r.tracks_ready() {
             return Err(DemuxError::TracksIncomplete);
         }
+        let tick = r.timestamp_scale();
         Ok(Parsed {
             tracks: r.tracks().to_vec(),
-            tick: r.timestamp_scale(),
+            tick,
             duration_ns: r.duration_ns(),
-            seek_head: parse_seek_head(head),
+            seek_head: parse_seek_head(head).map(|sh| SeekHeadInfo { timestamp_scale: tick, ..sh }),
             index: index_segment(head),
             segment_end: crate::mkv::index::segment_end(head),
             first_cluster: head.len() as u64,

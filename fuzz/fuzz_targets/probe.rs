@@ -123,13 +123,16 @@ fn mkv(file: &[u8], cut: usize) {
         assert!(whole.starts_with(&h), "a cut file found another head");
     }
     let mut log = Vec::new();
-    let mut m = MkvHeadAt::new(1 << 20);
+    let mut m = MkvHeadAt::new(1 << 20).with_len(file.len() as u64);
     let read = drive(&mut m, file, Reads::Exact, &mut log);
+    let mut behind = 0;
     if let Ok(h) = &read {
         assert!(file.starts_with(&h.head), "a read head that is not the file's start");
+        behind = h.behind.len();
     }
+    let past = |n: &Need| n.len > 12.max(behind) && n.at != 0;
+    assert!(!log.iter().any(past), "a read past the heads {log:?}");
     assert_eq!(read, drive(&mut m, file, Reads::Exact, &mut log), "a head read twice differs");
-    assert!(log.iter().all(|n| n.len <= 12 || n.at == 0), "a read past the heads {log:?}");
 }
 
 fn avi(file: &[u8], cut: usize) {

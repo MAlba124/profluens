@@ -316,11 +316,12 @@ impl OpenAt {
             Kind::Mkv => match mkv::head_in(&self.window, self.caps.max_head) {
                 Some((n, first_cluster, passed)) => {
                     let head = Arc::from(&self.window[..n]);
-                    self.mkv_described(head, first_cluster, passed)
+                    self.mkv_described(head, &[], first_cluster, passed)
                 }
                 None => {
                     // kept past the head, which ends before Attachments the meta walk reads
-                    let m = MkvHeadAt::with_window(self.caps.max_head, self.window.clone());
+                    let m = MkvHeadAt::with_window(self.caps.max_head, self.window.clone())
+                        .with_len(self.len);
                     self.stage = Stage::MkvHead(m);
                     Ok(None)
                 }
@@ -414,7 +415,7 @@ impl OpenAt {
 
     fn mkv_head(&mut self, h: MkvHead) -> Result<Option<Need>, OpenError> {
         let passed = mkv::Passed { tags: h.tags, attachments: h.attachments, chapters: h.chapters };
-        self.mkv_described(Arc::from(h.head), h.first_cluster, passed)
+        self.mkv_described(Arc::from(h.head), &h.behind, h.first_cluster, passed)
     }
 
     /// The tracks of `head`, then one read of the Cues and Tags near the end when nothing holds
@@ -422,10 +423,12 @@ impl OpenAt {
     fn mkv_described(
         &mut self,
         head: Arc<[u8]>,
+        behind: &[u8],
         first_cluster: u64,
         walked: mkv::Passed,
     ) -> Result<Option<Need>, OpenError> {
-        let mut parsed = profluens_containers::mkv::Parsed { first_cluster, ..mkv::parse(&head)? };
+        let mut parsed = mkv::parse(&head, behind)?;
+        parsed.first_cluster = first_cluster;
         if let Some(ix) = parsed.index.as_mut() {
             ix.tags = ix.tags.or(walked.tags);
             ix.attachments = ix.attachments.or(walked.attachments);
@@ -477,7 +480,7 @@ impl OpenAt {
                 self.mkv_cued(cues, at)
             }
             None => {
-                self.stage = Stage::Cues(CuesAt::new(&self.head, max));
+                self.stage = Stage::Cues(CuesAt::of(parsed, max));
                 Ok(None)
             }
         }
@@ -894,6 +897,7 @@ impl OpenAt {
     fn serve(&mut self, need: Need) -> bool {
         let OpenAt { stage, window, head, head_prefix, tail, tail_at, len, .. } = self;
         let buf = match stage {
+            Stage::MkvHead(m) => m.buf(),
             Stage::Cues(m) => m.buf(),
             Stage::Meta(m) => m.buf(),
             Stage::Chapters(m) => m.buf(),
@@ -917,6 +921,7 @@ impl OpenAt {
         let n = range.len();
         buf[..n].copy_from_slice(&src[range]);
         match stage {
+            Stage::MkvHead(m) => m.filled(n),
             Stage::Cues(m) => m.filled(n),
             Stage::Meta(m) => m.filled(n),
             Stage::Chapters(m) => m.filled(n),

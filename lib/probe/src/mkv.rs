@@ -25,7 +25,8 @@ pub(crate) struct Passed {
 
 /// The head [`crate::sniff::head::MkvHeadAt`] reads when `window` holds every element before the
 /// first Cluster, no more than `max` long. Its length, the first Cluster and what the walk passed,
-/// the head ending before the Attachments once Tracks is read.
+/// the head ending before the Attachments once Tracks is read. None for one without Info or
+/// Tracks, the machine looks for them behind the Clusters.
 pub(crate) fn head_in(window: &[u8], max: u64) -> Option<(usize, u64, Passed)> {
     let ebml = read_element_header(window, 0).ok()?;
     if ebml.id != id::EBML {
@@ -38,11 +39,12 @@ pub(crate) fn head_in(window: &[u8], max: u64) -> Option<(usize, u64, Passed)> {
     }
     let mut at = seg.data_start;
     let (mut tracks, mut cut, mut passed) = (false, None, Passed::default());
+    let mut info = false;
     for _ in 0..MAX_TOP {
         let h = read_element_header(window, at).ok()?;
         if h.id == id::CLUSTER {
             let len = cut.unwrap_or(at);
-            return (len as u64 <= max).then_some((len, at as u64, passed));
+            return (info && tracks && len as u64 <= max).then_some((len, at as u64, passed));
         }
         if h.id == id::ATTACHMENTS {
             passed.attachments = passed.attachments.or(Some(at as u64));
@@ -55,6 +57,7 @@ pub(crate) fn head_in(window: &[u8], max: u64) -> Option<(usize, u64, Passed)> {
             passed.chapters = passed.chapters.or(Some(at as u64));
         }
         tracks |= h.id == id::TRACKS;
+        info |= h.id == id::INFO && cut.is_none();
         let end = h.data_end().ok()??;
         if end > window.len() || end <= at {
             return None;
@@ -353,10 +356,10 @@ fn added(additions: &[u8], p: &Parsed, tracks: &[TrackDesc], left: u64) -> u64 {
     out
 }
 
-/// The head parsed once for every run's demuxer.
-pub(crate) fn parse(head: &[u8]) -> Result<Parsed, OpenError> {
-    Parsed::of(head).map_err(|e| match e {
-        DemuxError::TracksIncomplete => OpenError::NoStreams,
+/// The head and what lies `behind` the Clusters parsed once for every run's demuxer.
+pub(crate) fn parse(head: &[u8], behind: &[u8]) -> Result<Parsed, OpenError> {
+    Parsed::of_parts(head, behind).map_err(|e| match e {
+        DemuxError::TracksIncomplete => OpenError::NoTracks,
         _ => OpenError::Malformed { at: 0 },
     })
 }

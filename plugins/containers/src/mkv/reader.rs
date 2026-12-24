@@ -1706,7 +1706,15 @@ pub struct CuesAt {
 #[allow(clippy::disallowed_methods)]
 impl CuesAt {
     pub fn new(header: &[u8], max: u64) -> Self {
-        let sh = parse_seek_head(header);
+        CuesAt::by(parse_seek_head(header), max)
+    }
+
+    /// [`CuesAt::new`] over a head parsed already.
+    pub fn of(parsed: &crate::mkv::Parsed, max: u64) -> Self {
+        CuesAt::by(parsed.seek_head, max)
+    }
+
+    fn by(sh: Option<SeekHeadInfo>, max: u64) -> Self {
         let at = sh.as_ref().and_then(|sh| sh.cues_pos?.checked_add(sh.segment_data_start));
         CuesAt {
             at,

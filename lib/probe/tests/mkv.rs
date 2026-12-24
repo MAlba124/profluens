@@ -800,3 +800,149 @@ fn an_mkv_open_keeps_attached_pictures_within_max_picture_total() {
     assert_eq!(meta.pictures.len(), 4);
     assert!(meta.pictures.iter().all(|picture| picture.data.len() == size));
 }
+
+const INFO_ID: [u8; 4] = [0x15, 0x49, 0xA9, 0x66];
+const TRACKS_ID: [u8; 4] = [0x16, 0x54, 0xAE, 0x6B];
+
+/// The id a SeekHead names it by, how far off it says it lies, and its bytes.
+type Part = (Option<[u8; 4]>, i64, Vec<u8>);
+
+/// `parts` in a Segment behind a SeekHead that names those with an id, each moved by its shift.
+/// The file and where each part starts.
+fn laid(parts: &[Part]) -> (Vec<u8>, Vec<usize>) {
+    let mut file = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska"));
+    file.extend(SEGMENT_UNKNOWN);
+    let segment = file.len();
+    let seek = |id: &[u8], pos: u64| {
+        el(&[0x4D, 0xBB], &[el(&[0x53, 0xAB], id), uel(&[0x53, 0xAC], pos)].concat())
+    };
+    let head = |at: &[usize]| {
+        let named = parts.iter().zip(at).filter_map(|((id, shift, _), &at)| {
+            Some(seek(&(*id)?, (at - segment).saturating_add_signed(*shift as isize) as u64))
+        });
+        el(&[0x11, 0x4D, 0x9B, 0x74], &named.collect::<Vec<_>>().concat())
+    };
+    let mut at = Vec::new();
+    let mut end = segment + head(&vec![segment; parts.len()]).len();
+    for (_, _, part) in parts {
+        at.push(end);
+        end += part.len();
+    }
+    file.extend(head(&at));
+    parts.iter().for_each(|(_, _, part)| file.extend(part));
+    (file, at)
+}
+
+/// An Info of 0.5 ms ticks and 6000 of them, a Tracks of one VP8 track, a Cluster at tick 0 and
+/// one at tick 2000, to lay out as a test wants them.
+fn vp8_parts() -> (Vec<u8>, Vec<u8>, [Vec<u8>; 2]) {
+    let ticks = el(&[0x44, 0x89], &6000f64.to_be_bytes());
+    let info = el(&INFO_ID, &[uel(&[0x2A, 0xD7, 0xB1], 500_000), ticks].concat());
+    let video = el(&[0xE0], &[uel(&[0xB0], 16), uel(&[0xBA], 16)].concat());
+    let codec = el(&[0x86], b"V_VP8");
+    let entry = [uel(&[0xD7], 1), uel(&[0x73, 0xC5], 1), uel(&[0x83], 1), codec, video].concat();
+    let tracks = el(&TRACKS_ID, &el(&[0xAE], &entry));
+    let key = [0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A, 0x10, 0x00, 0x10, 0x00, 0, 0, 0, 0];
+    let cluster = |tick: u64, pad: usize| {
+        let frame = [&key[..], &vec![0; pad]].concat();
+        let body = [uel(&[0xE7], tick), el(&[0xA3], &block(1, 0, 0x80, &frame))].concat();
+        el(&[0x1F, 0x43, 0xB6, 0x75], &body)
+    };
+    (info, tracks, [cluster(0, 1000), cluster(2000, 1000)])
+}
+
+/// RFC 9559 section 6.1, Info and Tracks may lie behind the Clusters where a SeekHead ahead of
+/// them names both, as an edit that outgrows the head leaves them.
+#[test]
+fn info_and_tracks_behind_the_clusters_are_read_where_the_seek_head_puts_them() {
+    let (info, tracks, [first, second]) = vp8_parts();
+    let (info_part, tracks_part) = ((Some(INFO_ID), 0, info), (Some(TRACKS_ID), 0, tracks));
+    let (first, second) = ((None, 0, first), (None, 0, second));
+    let want = open(&laid(&[info_part.clone(), tracks_part.clone(), first.clone()]).0);
+    assert_eq!((want.tracks.len(), want.duration_ns), (1, 3_000 * MS));
+    let layouts = [
+        (1, vec![info_part.clone(), first.clone(), second.clone(), tracks_part.clone()]),
+        (1, vec![tracks_part.clone(), first.clone(), second.clone(), info_part.clone()]),
+        (0, vec![first.clone(), second.clone(), info_part.clone(), tracks_part.clone()]),
+        (0, vec![first.clone(), tracks_part.clone(), info_part.clone(), second.clone()]),
+    ];
+    for (cluster, parts) in &layouts {
+        let (file, at) = laid(parts);
+        // the window holding all of it, a part of the head alone and the head with a Cluster
+        for window in [256 << 10, 64, at[*cluster] + 40] {
+            let caps = Caps { window, ..Caps::default() };
+            let (o, log) = open_with(&file, Want::ALL, caps);
+            let o = o.unwrap();
+            assert_eq!((&o.tracks, o.duration_ns), (&want.tracks, want.duration_ns), "{window}");
+            assert_eq!(&o.head[..], &file[..at[*cluster]], "the head is the file's own start");
+            let Index::Mkv(p) = o.index().parts() else { panic!("{:?}", o.index()) };
+            assert_eq!((p.tick, p.first_cluster), (500_000, at[*cluster] as u64));
+            assert!(window < file.len() || log.len() == 1, "all of it in the window, {log:?}");
+        }
+    }
+}
+
+/// Cues are timed by a TimestampScale read behind the Clusters, held in the window or not.
+#[test]
+fn cues_take_the_scale_of_an_info_behind_the_clusters() {
+    let (info, tracks, [first, second]) = vp8_parts();
+    let point = |tick: u64, pos: usize| {
+        let place = el(&[0xB7], &[uel(&[0xF7], 1), uel(&[0xF1], pos as u64)].concat());
+        el(&[0xBB], &[uel(&[0xB3], tick), place].concat())
+    };
+    let index = |at: [usize; 2]| el(&CUES_ID, &[point(0, at[0]), point(2000, at[1])].concat());
+    let parts = |at: [usize; 2]| {
+        let front = (Some(TRACKS_ID), 0, tracks.clone());
+        let clusters = [(None, 0, first.clone()), (None, 0, second.clone())];
+        let back = [(Some(INFO_ID), 0, info.clone()), (Some(CUES_ID), 0, index(at))];
+        [vec![front], clusters.to_vec(), back.to_vec()].concat()
+    };
+    let (_, at) = laid(&parts([0, 0]));
+    let segment = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska")).len() + SEGMENT_UNKNOWN.len();
+    let (file, _) = laid(&parts([at[1] - segment, at[2] - segment]));
+    let want = vec![(0, at[1] as u64), (1_000 * MS, at[2] as u64)];
+    for (window, max_tail) in [(256 << 10, 1 << 20), (64, 1 << 20), (64, 0)] {
+        let caps = Caps { window, max_tail, ..Caps::default() };
+        let o = open_with(&file, Want::ALL, caps).0.unwrap();
+        assert_eq!(cues(&o).1, want, "a window of {window}, a tail of {max_tail}");
+    }
+}
+
+/// A SeekHead that puts Tracks where something else is, past the end or past the cap leaves the
+/// file without them, one that does so for Info leaves the defaults.
+#[test]
+fn a_seek_head_that_misses_tracks_or_info_is_no_place_for_them() {
+    let (info, tracks, [first, second]) = vp8_parts();
+    let clusters = [(None, 0, first), (None, 0, second)];
+    let past_end = i64::MAX - (1 << 32);
+    for shift in [1, -900, 4096, past_end] {
+        for window in [256 << 10, 64] {
+            let caps = Caps { window, ..Caps::default() };
+            let front = [(Some(INFO_ID), 0, info.clone())];
+            let back = [(Some(TRACKS_ID), shift, tracks.clone())];
+            let (file, _) = laid(&[&front[..], &clusters, &back].concat());
+            let (o, log) = open_with(&file, Want::ALL, caps);
+            assert_eq!(o.err(), Some(OpenError::NoTracks), "Tracks off by {shift}");
+            assert!(log.iter().all(|n| n.at + n.len as u64 <= file.len() as u64 + 12), "{log:?}");
+            let front = [(Some(TRACKS_ID), 0, tracks.clone())];
+            let back = [(Some(INFO_ID), shift, info.clone())];
+            let (file, _) = laid(&[&front[..], &clusters, &back].concat());
+            let o = open_with(&file, Want::ALL, caps).0.unwrap();
+            let Index::Mkv(p) = o.index().parts() else { panic!("{:?}", o.index()) };
+            assert_eq!((p.tick, o.duration_ns), (1_000_000, 0), "Info off by {shift}");
+        }
+    }
+    // cut in Tracks, and Tracks stating more than the file holds
+    let front = [(Some(INFO_ID), 0, info)];
+    let (file, at) = laid(&[&front[..], &clusters, &[(Some(TRACKS_ID), 0, tracks)]].concat());
+    let cut = &file[..file.len() - 4];
+    assert_eq!(open_with(cut, Want::ALL, Caps::default()).0.err(), Some(OpenError::NoTracks));
+    let mut huge = file.clone();
+    huge[at[3] + 7] = 0x03;
+    let (o, log) = open_with(&huge, Want::ALL, Caps { window: 64, ..Caps::default() });
+    assert_eq!(o.err(), Some(OpenError::NoTracks));
+    assert!(log.iter().all(|n| n.len <= file.len()), "{log:?}");
+    let head = at[1] as u64;
+    let (o, _) = open_with(&file, Want::ALL, Caps { max_head: head + 8, ..Caps::default() });
+    assert_eq!(o.err(), Some(OpenError::NoTracks), "past the cap with the head");
+}

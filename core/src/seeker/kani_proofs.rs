@@ -165,6 +165,35 @@ fn seek_join_tells_a_demuxer_the_byte_its_source_restarts_at() {
     kani::cover!(steps[0].0.source != steps[1].0.source, "two files");
 }
 
+/// No source starts later than presentation, a file beside a stream of segments, or what lies
+/// between would be lost. The segments start right there.
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(std::vec::Vec::push, push_in_place)]
+fn seek_join_starts_no_source_after_presentation() {
+    let (to, keyframe) = (any_time(), kani::any());
+    let step = any_step(to, keyframe);
+    // a keyframe seek ahead of a first keyframe is presented from that one
+    kani::assume(matches!(step.2, SeekPlan::Seek { key, .. } if key <= to));
+    let source = any_element();
+    kani::assume(source != step.0.source && Some(source) != step.0.publisher);
+    let serves = Some(Serves { by: Addressed::Time, remote: true });
+    let segments = Route { source, serves, publisher: None };
+    let mut scratch = scratch(Vec::from([step.0, segments]), Vec::from([step]));
+    scratch.timed = Vec::from([source]);
+
+    let SeekPlan::Seek { to_time, .. } = join(to, &mut scratch) else {
+        return;
+    };
+    for (.., at) in &scratch.targets {
+        assert!(*at <= to_time);
+    }
+    assert!(told(&scratch.targets, source) == (Some((0, to_time)), 1));
+
+    kani::cover!(keyframe, "to a keyframe");
+    kani::cover!(!keyframe, "to the target");
+}
+
 const EDGES: usize = 3;
 
 fn any_view() -> View {

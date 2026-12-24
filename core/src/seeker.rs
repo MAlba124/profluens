@@ -251,7 +251,6 @@ fn join(to: Timestamp, s: &mut Scratch) -> SeekPlan {
             decided = Some(plan);
         }
     }
-    s.timed.iter().for_each(|&source| aim(&mut s.targets, (source, 0, to)));
     let Some(plan) = decided else {
         s.targets.clear();
         return SeekPlan::Unseekable;
@@ -264,6 +263,9 @@ fn join(to: Timestamp, s: &mut Scratch) -> SeekPlan {
             aim(&mut s.targets, (publisher, byte, key));
         }
     }
+    // A keyframe seek presents from ahead of `to`.
+    let start = if let SeekPlan::Seek { to_time, .. } = plan { to_time.min(to) } else { to };
+    s.timed.iter().for_each(|&source| aim(&mut s.targets, (source, 0, start)));
     // One source restarting at its keyframe is told through the slot of every element.
     if let (true, true, SeekPlan::Seek { to_byte, key, .. }) = (aligned, single, plan) {
         s.targets.clear();
@@ -640,6 +642,20 @@ mod tests {
         let byte = |el| targets.iter().find(|t| t.0 == el).map(|t| t.1);
         assert_eq!((byte(source), byte(early)), (Some(2_000), Some(2_000)));
         assert_eq!(byte(late), byte(source), "it gets the bytes from there on too");
+    }
+
+    #[test]
+    fn a_keyframe_seek_tells_a_source_by_time_where_presentation_starts() {
+        let mut p = Pipeline::new();
+        let [_, demux, _] = chain(&mut p, &FILE);
+        let [segments, _, _] = chain(&mut p, &NET);
+        p.publish_index(demux, gops(true));
+        serve(&p, segments, Addressed::Time, true);
+        let mut s = super::Scratch::default();
+        let plan = p.control().planned(&mut s, MS(1_000), MS(5_500), SeekMode::Keyframe);
+        assert_eq!(plan, seek(3_000, 4_000, 4_000));
+        let told = s.targets.iter().find(|t| t.0 == segments).map(|t| t.2);
+        assert_eq!(told, Some(MS(4_000)), "from 4 s to 5.5 s it would play nothing");
     }
 
     /// A key seek shows the one picture, so the restart a track's lead or caption put ahead

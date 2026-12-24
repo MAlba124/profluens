@@ -287,6 +287,8 @@ pub struct OsReactor {
     blocks: Vec<Option<Box<[u8]>>>,
     free_blocks: Vec<u32>,
     done: Vec<(ElementId, Completion)>,
+    /// Filled by each harvest, kept so an empty one writes nothing.
+    scratch: Box<[Cqe]>,
     waker: Option<Waker>,
     queued: bool,
     nowait_devs: punt::PendingNowaitDevs,
@@ -413,6 +415,7 @@ impl OsReactor {
             blocks: Vec::with_capacity(16),
             free_blocks: Vec::with_capacity(16),
             done: Vec::with_capacity(TABLE),
+            scratch: Box::new([Cqe::EMPTY; REAP]),
             waker: None,
             queued: false,
             nowait_devs: punt::PendingNowaitDevs::default(),
@@ -759,16 +762,17 @@ impl OsReactor {
     }
 
     fn harvest(&mut self) {
-        let mut got = [Cqe::EMPTY; REAP];
+        let mut got = std::mem::take(&mut self.scratch);
         loop {
             let n = self.q.reap(&mut got);
             for c in &got[..n] {
                 self.landed(*c);
             }
             if n < REAP {
-                return;
+                break;
             }
         }
+        self.scratch = got;
     }
 
     /// What only an enter moves, and whether a push since the last enter is in it.

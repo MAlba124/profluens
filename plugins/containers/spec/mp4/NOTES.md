@@ -160,6 +160,10 @@ library is a dependency of any kind.
   one comes before it. An H.264 or H.265 picture the flags leave out counts as one by its
   NAL types. At most 64 MiB are held. A larger group goes out from its key where the
   index names it as the last before the point, else video starts at the next key.
+- **The times of a `tfra`** are those shown, by §8.8.10. GStreamer and Bento4 write the
+  decode time, others count from the first sample or leave the edit list out. The first
+  fragment, read with the head, says how far they are from its key as shown, and all are
+  moved by that.
 - **Lists that name fragments without a key.** ffmpeg names every fragment it cuts by time
   as one that starts with an access point. One read that holds no sync sample by the time
   listed leaves the index, and a restart at one not read goes back twice the longest stretch

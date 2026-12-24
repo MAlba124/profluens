@@ -683,6 +683,13 @@ impl Tables {
                 index_head(head, moov.end, &movie.tracks, &mut fragments, (&mut led, &mut rows));
             let listed = fragments.len();
             index_mfra(mfra, &movie.tracks, &mut fragments, &mut rows);
+            let lead = lead_of(&movie.tracks);
+            let shift = first_moof.as_ref().zip(lead).and_then(|((at, briefs), lead)| {
+                rows[lead].shift(*at, &movie.tracks[lead], &briefs[lead])
+            });
+            for row in &mut fragments[listed..] {
+                row.time_ns = row.time_ns.saturating_add_signed(shift.unwrap_or(0));
+            }
             let mut points = list::points(&led, None, &movie.tracks);
             if let Some(points) = &mut points {
                 let (sidx, mfra) = fragments.split_at(listed);
@@ -710,7 +717,7 @@ impl Tables {
                 for ((rows, track), brief) in rows.iter_mut().zip(&movie.tracks).zip(briefs) {
                     rows.weigh(*at, track, brief);
                 }
-                if let Some(lead) = lead_of(&movie.tracks) {
+                if let Some(lead) = lead {
                     known.skew_in(briefs, &movie.tracks, lead, false);
                 }
             }
@@ -1249,8 +1256,8 @@ impl Tables {
             entries.last().is_none_or(|last| time_ns > last.time_ns && byte >= last.byte)
         };
         if let Some(frag) = &self.frag {
-            let points = frag.points();
             let places = frag.places(&self.tracks, walked, found.unwrap_or(&frag.known));
+            let points = places.points;
             let lead_ns = sound_lead(&self.rules);
             let first = ((points.is_empty() && walked.is_empty()) || self.count > 0)
                 .then_some(FragmentRef { time_ns: 0, offset: frag.start });
@@ -1517,8 +1524,8 @@ impl FragTables {
         Places {
             points: self.points(),
             fragments: &self.fragments,
-            walked,
             keys: found.keys(self.points()),
+            walked,
             key_back: found.key_back(),
             sounds: list::sounds(&self.rows, tracks),
             skew: found.skew(),

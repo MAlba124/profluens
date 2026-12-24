@@ -85,6 +85,8 @@ struct Film {
     size: usize,
     /// How many fragments a `sidx` names, each stretch has its own ahead of it.
     segment: usize,
+    /// When the first picture is decoded and shown in ms. An `mfra` counts from there.
+    start: u32,
 }
 
 struct Made {
@@ -138,7 +140,19 @@ impl Film {
             text: false,
             size: 4 * SIZE,
             segment: usize::MAX,
+            start: 0,
         }
+    }
+
+    /// The sound of each cut in a fragment of its own ahead of the pictures.
+    fn parted(mut self) -> Film {
+        let apart = |cut: Cut| {
+            let Cut { pictures, packets, timed } = cut;
+            let first = pictures.start;
+            [Cut { pictures: first..first, packets, timed }, Cut { pictures, packets: 0..0, timed }]
+        };
+        self.cuts = self.cuts.drain(..).flat_map(apart).collect();
+        self
     }
 
     fn head(&self) -> Vec<u8> {
@@ -190,8 +204,9 @@ impl Film {
         let heard = vec![0x0200_0000; packets.len()];
         let moof = |data: u32| {
             let sound = data + (shown.len() * self.size) as u32;
-            let mut body = traf(1, pictures.start * PICTURE, data, &shown);
-            body.extend(traf(2, packets.start * PACKET, sound, &heard));
+            let mut body = traf(1, self.start + pictures.start * PICTURE, data, &shown);
+            let at = self.start * 48 + packets.start * PACKET;
+            body.extend(traf(2, at, sound, &heard));
             boxed(b"moof", &body)
         };
         let moof = moof(moof(0).len() as u32 + 8);
@@ -201,7 +216,7 @@ impl Film {
     }
 
     fn sidx(&self, cuts: &[Cut], fragments: &[Vec<u8>]) -> Vec<u8> {
-        let from = cuts[0].pictures.start * PICTURE;
+        let from = self.start + cuts[0].pictures.start * PICTURE;
         let mut sidx = be32(&[1, 1000, from, 0, fragments.len() as u32]);
         for (fragment, cut) in fragments.iter().zip(cuts) {
             let key = self.keys.iter().find(|key| cut.pictures.contains(key));
@@ -291,10 +306,15 @@ impl Made {
             self.film.cuts.iter().map(|cut| cut.pictures.end).max().unwrap(),
             self.film.cuts.iter().map(|cut| cut.packets.end).max().unwrap(),
         );
+        let (start, ms) = (self.film.start, ms - self.film.start);
+        let on = |(n, at): (u32, u64)| (n, at + u64::from(start) * MS);
         let key = self.film.keys.iter().rev().find(|key| **key * PICTURE <= ms).unwrap();
         // the one packet ahead that AAC warms up on
         let heard = (ms * 48).saturating_sub(PACKET) / PACKET;
-        [(*key..pictures).map(picture).collect(), (heard..packets).map(packet).collect()]
+        [
+            (*key..pictures).map(picture).map(on).collect(),
+            (heard..packets).map(packet).map(on).collect(),
+        ]
     }
 
     /// What a reader the seek restarts puts out, fed `chunk` bytes a time.
@@ -660,14 +680,10 @@ fn a_seek_reaches_sound_stored_with_earlier_pictures() {
 #[test]
 fn a_seek_reaches_sound_in_a_fragment_ahead_of_its_pictures() {
     for listed in [Listed::Nowhere, Listed::Mfra] {
-        let mut film = Film::even(60, 10, 10, listed);
-        let apart = |cut: Cut| {
-            let Cut { pictures, packets, timed } = cut;
-            let first = pictures.start;
-            [Cut { pictures: first..first, packets, timed }, Cut { pictures, packets: 0..0, timed }]
-        };
-        film.cuts = film.cuts.drain(..).flat_map(apart).collect();
-        film.made().assert_seeks(&[0, 700, 1_950, 2_000, 2_100, 3_950, 4_050, 5_200]);
+        Film::even(60, 10, 10, listed)
+            .parted()
+            .made()
+            .assert_seeks(&[0, 700, 1_950, 2_000, 2_100, 3_950, 4_050, 5_200]);
     }
 }
 
@@ -689,4 +705,12 @@ fn a_seek_past_fragments_listed_without_a_key_starts_at_the_key_before() {
             }
         }
     }
+}
+
+/// The `mfra` counts from the first picture, which the fragments show at 3 s. The first fragment
+/// tells.
+#[test]
+fn a_seek_by_a_list_of_other_times_lands_by_those_of_the_fragments() {
+    let film = Film { start: 3_000, ..Film::even(60, 20, 10, Listed::Mfra) }.made();
+    film.assert_seeks(&[3_000, 3_700, 5_100, 6_950, 7_050]);
 }

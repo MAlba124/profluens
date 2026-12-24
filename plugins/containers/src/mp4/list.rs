@@ -120,6 +120,8 @@ pub(crate) struct Rows {
     stated: Stated,
     /// How far ahead of the samples on the edit list's timeline the ticks are.
     bias: i64,
+    /// The first fragment told both.
+    weighed: bool,
     at: Vec<(u64, i64)>,
 }
 
@@ -152,6 +154,10 @@ impl Rows {
         }
     }
 
+    pub(crate) fn is_tfra(&self) -> bool {
+        self.stated != Stated::Earliest
+    }
+
     /// When the samples of `row` are shown, by the edit list.
     fn shown(&self, row: &(u64, i64), timescale: u32) -> u64 {
         ticks_to_ns(row.1.saturating_sub(self.bias), timescale)
@@ -174,6 +180,15 @@ impl Rows {
         }
     }
 
+    /// The ns the key the fragment at `at` starts with is shown past its time in a `tfra`.
+    pub(crate) fn shift(&self, at: u64, track: &Track, brief: &Brief) -> Option<i64> {
+        let key = brief.key.filter(|_| self.is_tfra() && brief.key == brief.first)?;
+        let shown = i128::from(track.stamp_ns(key.0.saturating_sub(track.ahead())));
+        let shift = shown - i128::from(track.stamp_ns(self.row(at)?));
+        let shift = shift.clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+        Some(if shift.unsigned_abs() > LIST_TICK { shift } else { 0 })
+    }
+
     /// The first fragment, at `at`, says with what it states of `track` which time its list means.
     pub(crate) fn weigh(&mut self, at: u64, track: &Track, brief: &Brief) {
         let (Some(row), Some(key)) = (self.row(at), brief.key.or(brief.first)) else { return };
@@ -181,6 +196,7 @@ impl Rows {
             return;
         }
         // a tfra may leave the edit list out
+        self.weighed = true;
         let shown = key.0.saturating_sub(track.ahead());
         let decoded = key.1.saturating_sub(track.ahead());
         (self.stated, self.bias) = match row {
@@ -483,8 +499,8 @@ pub(crate) fn timed(
     (Some(timed), back)
 }
 
-/// The lists of the sound tracks of `tracks`, none for one that names no fragment or not in the
-/// order they are shown.
+/// The lists of the sound tracks of `tracks`, none for one that names no fragment, not in the
+/// order they are shown, or by times nothing was read to check.
 // Cold path, once per index.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn sounds<'a>(
@@ -494,7 +510,9 @@ pub(crate) fn sounds<'a>(
     let own = tracks.iter().enumerate().filter(|(_, track)| track.kind() == TrackKind::Audio);
     own.map(|(n, track)| {
         let rows = rows.get(n).filter(|rows| rows.at.len() > 1)?;
-        rows.at.is_sorted_by_key(|row| row.1).then_some((rows, track))
+        // the times of a tfra may be others than the fragments'
+        let known = rows.weighed || !rows.is_tfra();
+        (known && rows.at.is_sorted_by_key(|row| row.1)).then_some((rows, track))
     })
     .collect()
 }
@@ -549,7 +567,7 @@ impl Places<'_> {
     /// Where the sound from `bound` on lies, by the list of its track, else by the pictures stored
     /// with it.
     fn sound(&self, rows: Option<(&Rows, &Track)>, bound: u64) -> u64 {
-        let near = |list| floor(list, bound.checked_sub(self.skew)?);
+        let near = |list: &[FragmentRef]| floor(list, bound.checked_sub(self.skew)?);
         let walked = near(self.walked);
         let place = match rows {
             Some((rows, track)) if walked.is_none() => {

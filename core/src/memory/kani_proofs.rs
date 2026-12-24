@@ -3,9 +3,6 @@ use super::*;
 /// The slots a region keeps at most, so [`PUSHED`] and [`PUSHED_COUNTED`] hold in 15 bits.
 const PUSHED_MAX: u64 = (1 << 15) - 1;
 
-// Only `n` past this overflows in `small_class`, and no slice or 32 bit file length gets there.
-const REQUEST_MAX: usize = isize::MAX as usize;
-
 unsafe fn map_nowhere(_: *mut (), _: usize, _: usize, _: &CStr) -> *mut u8 {
     std::ptr::null_mut()
 }
@@ -50,7 +47,6 @@ fn view_of(region: &Region, slot: u32) -> Memory {
 #[kani::proof]
 fn a_class_holds_its_request_and_the_class_below_does_not() {
     let request: usize = kani::any();
-    kani::assume(request <= REQUEST_MAX);
 
     match small_class(request) {
         Some((class, size)) => {
@@ -75,7 +71,6 @@ fn a_class_holds_its_request_and_the_class_below_does_not() {
 fn a_size_is_refused_only_past_what_the_refusal_names() {
     let request: usize = kani::any();
     let budget: u64 = kani::any();
-    kani::assume(request <= REQUEST_MAX);
 
     let outcome = class_within(request, budget);
     match outcome {
@@ -106,7 +101,7 @@ fn the_largest_size_a_refusal_names_is_served() {
         assert!(refused.max == 0 && served.is_err());
     }
     let more: usize = kani::any();
-    kani::assume(more > refused.max && more <= REQUEST_MAX);
+    kani::assume(more > refused.max);
     assert!(class_within(more, budget).is_err(), "nothing larger is served");
 
     kani::cover!(more as u64 <= budget, "a size in the budget whose class is not");

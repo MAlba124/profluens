@@ -83,7 +83,7 @@ fn small_class(n: usize) -> Option<(usize, usize)> {
     let step = 1 << (e - 2);
     let k = (n - (1 << e)).div_ceil(step);
     let class = 2 + (e as usize - 8) * 4 + k;
-    (class < SMALL_CLASSES).then_some((class, (1 << e) + k * step))
+    (class < SMALL_CLASSES).then(|| (class, (1 << e) + k * step))
 }
 
 /// The class of `n` within `budget`, else the largest size that is served.
@@ -3542,6 +3542,15 @@ mod tests {
             }
         }
         assert_eq!(small_class(SIZED_TOP + 1), None);
+    }
+
+    #[test]
+    fn a_size_past_every_class_is_refused_up_to_the_largest_usize() {
+        let pool = Pool::bounded(64, 4);
+        for n in [SIZED_TOP + 1, isize::MAX as usize, (7 << 61) + 1, usize::MAX] {
+            assert!(!pool.serves_sized(n), "{n}");
+            assert!(pool.try_acquire_sized(n).is_err(), "{n}");
+        }
     }
 
     #[test]

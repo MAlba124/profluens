@@ -1958,6 +1958,140 @@ mod tests {
         }
     }
 
+    /// Every kind of domain over the values 0 to 2, a set in place of a range.
+    const SMALL: [&[i64]; 8] = [&[], &[0], &[1], &[2], &[0, 1], &[2, 0], &[1, 2], &[2, 1, 0]];
+
+    /// `doms` as field, index into `SMALL` and preference, in a solver holding nothing else.
+    fn small(s: &mut Solver, doms: &[(u32, usize, u32)]) {
+        s.vals.clear();
+        s.doms.clear();
+        s.alts.clear();
+        for &(field, k, pref) in doms {
+            let c = if k == 0 { DomC::Any } else { set(s, SMALL[k]) };
+            s.doms.push(Dom { field: FieldId(field), c, pref, from: NONE });
+        }
+    }
+
+    fn small_alt(family: u32, wild: bool, at: u32, n: u32) -> Alt {
+        Alt { family: FormatId(family), wild, at, n, pa: NONE, pb: NONE }
+    }
+
+    /// Whether `alt` admits `family` with a value for each of its fields.
+    fn holds(s: &Solver, alt: Alt, family: u32, vals: [i64; 3]) -> bool {
+        let doms = &s.doms[alt.at as usize..(alt.at + alt.n) as usize];
+        (alt.wild || alt.family.0 == family)
+            && doms.iter().all(|d| s.accepts(d.c, i(vals[d.field.0 as usize])))
+    }
+
+    fn any_holds(s: &Solver, l: List, family: u32, vals: [i64; 3]) -> bool {
+        (l.at..l.at + l.n).any(|k| holds(s, s.alts[k as usize], family, vals))
+    }
+
+    fn formats() -> impl Iterator<Item = [i64; 3]> {
+        (0..27).map(|k| [k % 3, k / 3 % 3, k / 9])
+    }
+
+    #[test]
+    fn every_two_small_offers_meet_to_exactly_the_formats_both_admit() {
+        let mut s = Solver::default();
+        let mut shared = [0; 3];
+        for fields in [[0, 1, 0, 1], [0, 1, 1, 0], [0, 1, 1, 2]] {
+            for code in 0..1usize << 16 {
+                let k = |n: usize| code >> (3 * n) & 7;
+                let pref = |n: usize| if code >> (12 + n) & 1 == 1 { n as u32 } else { NONE };
+                let doms = [0, 1, 2, 3].map(|n| (fields[n], k(n), pref(n)));
+                small(&mut s, &doms);
+                let (a, b) = (small_alt(1, false, 0, 2), small_alt(1, false, 2, 2));
+                let met = s.meet_alt(a, b, Why::default()).ok();
+                for vals in formats() {
+                    let both = holds(&s, a, 1, vals) && holds(&s, b, 1, vals);
+                    let held = met.is_some_and(|x| holds(&s, x, 1, vals));
+                    assert_eq!(held, both, "{doms:?} at {vals:?}");
+                }
+                let Some(met) = met else { continue };
+                shared[(met.at / 2) as usize] += 1;
+                for f in 0..3 {
+                    let pref = |x| s.dom(x, FieldId(f)).map_or(NONE, |d| d.pref);
+                    let first = if pref(a) != NONE { pref(a) } else { pref(b) };
+                    assert_eq!(pref(met), first, "{doms:?} field {f}");
+                }
+            }
+        }
+        assert!(shared.iter().all(|n| *n > 1_000), "{shared:?} of a, of b and new");
+    }
+
+    #[test]
+    fn every_small_offer_meets_its_family_and_a_wildcard_any() {
+        let mut s = Solver::default();
+        for code in 0..1usize << 13 {
+            let bit = |n: usize| code >> n & 1 == 1;
+            small(&mut s, &[(0, code & 7, NONE), (1, code >> 3 & 7, NONE)]);
+            let len = |wild: bool, bare: bool| !(wild && bare) as u32;
+            let a = small_alt(bit(6) as u32, bit(7), 0, len(bit(7), bit(8)));
+            let b = small_alt(bit(9) as u32, bit(10), 1, len(bit(10), bit(11)));
+            let met = s.meet_alt(a, b, Why::default()).ok();
+            for vals in formats() {
+                let family = bit(12) as u32;
+                let both = holds(&s, a, family, vals) && holds(&s, b, family, vals);
+                assert_eq!(met.is_some_and(|x| holds(&s, x, family, vals)), both, "{code:b}");
+            }
+            assert!(met.is_none_or(|x| x.wild == (a.wild && b.wild)));
+        }
+    }
+
+    #[test]
+    fn every_two_small_rules_narrow_an_offer_and_leave_the_table_it_shares() {
+        let mut s = Solver::default();
+        for code in 0..1usize << 14 {
+            let k = |n: usize| code >> (3 * n) & 7;
+            let on = |n: usize| (code >> (12 + n) & 1) as u32;
+            small(
+                &mut s,
+                &[(0, k(0), NONE), (1, k(1), NONE), (on(0), k(2), NONE), (on(1), k(3), NONE)],
+            );
+            let by = [s.doms[2], s.doms[3]];
+            let own = [small_alt(1, false, 0, 2), small_alt(2, false, 0, 1)];
+            s.alts.extend_from_slice(&own);
+            let had: Vec<bool> =
+                formats().flat_map(|v| own.map(|x| holds(&s, x, x.family.0, v))).collect();
+            s.bys.extend(by.map(|d| (d, Why::default())));
+            let list = s.narrow_doms(List { at: 0, n: 2 });
+            for (vals, had) in formats().zip(had.chunks(2)) {
+                for (x, had) in own.iter().zip(had) {
+                    let ruled = by
+                        .iter()
+                        .all(|d| d.field.0 >= x.n || s.accepts(d.c, i(vals[d.field.0 as usize])));
+                    assert_eq!(any_holds(&s, list, x.family.0, vals), *had && ruled, "{code:o}");
+                    assert_eq!(holds(&s, *x, x.family.0, vals), *had, "{code:o} left as it was");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_small_through_rule_asks_for_exactly_the_formats_it_hands_on() {
+        let mut s = Solver::default();
+        for code in 0..1usize << 12 {
+            let family = |n: usize| (code >> (9 + n) & 1) as u32;
+            let k = |n: usize| (0, code >> (3 * n) & 7, NONE);
+            for (announced, v) in (0..6).map(|n| (n / 3, i64::from(n % 3))) {
+                small(&mut s, &[k(0), k(1), k(2)]);
+                for n in 0..3 {
+                    s.alts.push(small_alt(family(n), false, n as u32, 1));
+                }
+                let (own, out) = (List { at: 0, n: 1 }, List { at: 1, n: 2 });
+                let asked = s.through_back(own, out, Why::default());
+                let mut f = FixedFormat::new(FormatId(announced));
+                f.push_new(FieldId(0), i(v));
+                let pin = s.pinned(&f);
+                let on = s.through_fwd(pin, out, Why::default());
+                let taken = any_holds(&s, own, announced, [v; 3]);
+                let back = any_holds(&s, asked, announced, [v; 3]);
+                assert_eq!(back, taken && on.n > 0, "{code:o} family {announced} at {v}");
+            }
+        }
+    }
+
     struct Live {
         s: Solver,
         names: [Interner; 3],
@@ -2333,3 +2467,6 @@ mod tests {
         }))
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

@@ -662,6 +662,17 @@ mod tests {
     }
 
     #[test]
+    fn every_small_range_takes_exactly_its_low_end_and_whole_steps_up_to_the_high_end() {
+        for code in 0..12 * 12 * 9 * 16 {
+            let (min, max) = (code % 12 - 6, code / 12 % 12 - 6);
+            let (step, value) = (code / 144 % 9 - 2, code / 1296 - 8);
+            let range = Constraint::Range { min: vi(min), max: vi(max), step: vi(step) };
+            let mut held = (min..=max).step_by(step.max(1) as usize);
+            assert_eq!(range.accepts(vi(value)), held.any(|v| v == value), "{range:?} at {value}");
+        }
+    }
+
+    #[test]
     fn a_range_wider_than_i64_still_holds_its_step() {
         let (lo, hi) = (vi(i64::MIN), vi(i64::MAX));
         let thirds = Constraint::Range { min: lo, max: hi, step: vi(3) };
@@ -1455,3 +1466,6 @@ mod tests {
         assert!(!OfferDesc::is_probed(&[OfferDesc::wildcard(), OfferDesc::any("bytes")]));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

@@ -7,6 +7,7 @@ use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
 
 use crate::mp4::boxes::{self, FourCc, boxtype};
+use crate::mp4::codec::parse_stsd_at;
 
 const UDTA: FourCc = boxes::fourcc(b"udta");
 const META: FourCc = boxes::fourcc(b"meta");
@@ -463,15 +464,15 @@ pub fn props_from_moov(moov: &[u8]) -> Mp4Props {
     });
 
     if let Some((trak, mdia)) = soun {
-        let media_ns = boxes::find_child(mdia, boxtype::MDHD)
+        let mdhd = boxes::find_child(mdia, boxtype::MDHD)
             .ok()
             .flatten()
-            .and_then(|h| boxes::parse_mdhd(h.body(mdia)).ok())
-            .and_then(|m| ticks_to_ns(m.duration, m.timescale));
+            .and_then(|h| boxes::parse_mdhd(h.body(mdia)).ok());
+        let media_ns = mdhd.and_then(|m| ticks_to_ns(m.duration, m.timescale));
         let edit_ns = mvhd.and_then(|m| edit_duration_ns(trak, m.timescale));
         props.duration_ns = pick_track_duration(media_ns, edit_ns, tick_ns);
 
-        if let Some((rate, channels)) = audio_format(mdia) {
+        if let Some((rate, channels)) = audio_format(mdia, mdhd.map_or(0, |m| m.timescale)) {
             props.sample_rate = (rate != 0).then_some(rate);
             props.channels = (channels != 0).then_some(channels);
         }
@@ -563,15 +564,23 @@ fn handler_type(mdia: &[u8]) -> Option<FourCc> {
     Some([b[0], b[1], b[2], b[3]])
 }
 
-/// A version 2 QuickTime sound description stores the rate as `f64` at octet 32 and the
+/// The rate and channels the demuxer reads of the sample entry, else those of its fields. A
+/// version 2 QuickTime sound description stores the rate as `f64` at octet 32 and the
 /// channels as u32 at octet 40 (8.5.2, 12.2.3).
-fn audio_format(mdia: &[u8]) -> Option<(u32, u32)> {
+fn audio_format(mdia: &[u8], timescale: u32) -> Option<(u32, u32)> {
     let minf = boxes::find_child(mdia, boxtype::MINF).ok()??;
     let minf = minf.body(mdia);
     let stbl = boxes::find_child(minf, boxtype::STBL).ok()??;
     let stbl = stbl.body(minf);
     let stsd = boxes::find_child(stbl, boxtype::STSD).ok()??;
-    let entries = stsd.body(stbl).get(8..)?;
+    let stsd = stsd.body(stbl);
+    if let Ok(entry) = parse_stsd_at(stsd, timescale)
+        && entry.sample_rate != 0
+        && entry.channels != 0
+    {
+        return Some((entry.sample_rate, entry.channels));
+    }
+    let entries = stsd.get(8..)?;
     let entry = boxes::read_box_header(entries, 0).ok()?;
     let e = entry.body(entries);
 
@@ -1133,6 +1142,37 @@ mod tests {
         );
         let p = props_from_moov(&moov);
         assert_eq!((p.sample_rate, p.channels), (Some(192_000), Some(8)));
+    }
+
+    /// The entry's 16.16 rate holds none past 65535, the `srat`, the AAC config or the timescale
+    /// states it, as for the demuxer.
+    #[test]
+    fn props_state_a_rate_past_the_16_16_field() {
+        let entry = |kind: &[u8; 4], rate: u32, children: &[u8]| {
+            let mut fixed = vec![0u8; 28];
+            fixed[16..18].copy_from_slice(&2u16.to_be_bytes());
+            fixed[18..20].copy_from_slice(&16u16.to_be_bytes());
+            fixed[24..28].copy_from_slice(&(rate << 16).to_be_bytes());
+            fixed.extend_from_slice(children);
+            bx(kind, &fixed)
+        };
+        let of = |entry: &[u8]| {
+            let mdhd = mdhd_body(0, 96_000, 96_000);
+            let props =
+                props_from_moov(&moov_with_track(None, b"soun", &mdhd, Some(audio_minf(entry))));
+            (props.sample_rate, props.channels)
+        };
+        let cut = 96_000 & 0xFFFF;
+        let srat = full_bx(b"srat", &96_000u32.to_be_bytes());
+        assert_eq!(of(&entry(b"ipcm", 48_000, &srat)), (Some(96_000), Some(2)));
+        assert_eq!(of(&entry(b"sowt", cut, &[])), (Some(96_000), Some(2)));
+        assert_eq!(of(&entry(b"sowt", 0, &[])), (Some(96_000), Some(2)));
+        // LC, 96 kHz, stereo
+        let esds =
+            [&[3, 22, 0, 1, 0, 4, 17, 0x40, 0x15][..], &[0u8; 11], &[5, 2, 0x10, 0x10]].concat();
+        assert_eq!(of(&entry(b"mp4a", cut, &full_bx(b"esds", &esds))), (Some(96_000), Some(2)));
+        // an entry the demuxer reads no rate of keeps its field's
+        assert_eq!(of(&entry(b"ulaw", 8_000, &[])), (Some(8_000), Some(2)));
     }
 
     #[test]

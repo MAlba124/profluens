@@ -157,6 +157,15 @@ library is a dependency of any kind.
   one comes before it. An H.264 or H.265 picture the flags leave out counts as one by its
   NAL types. At most 64 MiB are held. A larger group goes out from its key where the
   index names it as the last before the point, else video starts at the next key.
+- **Restarts without a `tfdt`.** A restart at a fragment that states no decode time takes it
+  from the walk that came by it from the start, else from the track's own list. The first
+  fragment says which time a `tfra` states, when its key is shown (§8.8.10) or decoded, with
+  the edit list or without. A fragment is a place to restart where every track with samples
+  is timed so, or where a chained `sidx` starts a segment. Where a list covers not every track
+  and no listed fragment past the first was read, a restart goes back to such a place up to
+  16 MiB, as MP4Box states the `tfdt` of a segment's first fragment alone. Past that the
+  fragment is taken to state its own, and a track that does not starts on its packets' grid
+  near the track that is timed.
 - **Not read.** A `sidx` that refers to another `sidx` is stepped over. `saio`/`saiz`
   and `senc` (encrypted samples), `sbgp`/`sgpd` in a fragment, and more than one sample
   description per track.

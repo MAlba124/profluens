@@ -17,8 +17,8 @@ use crate::mkv::ReframeError;
 use crate::mp4::boxes::{self, BoxError, BoxHeader};
 use crate::mp4::codec::{self, Reframer, SampleEntry};
 use crate::mp4::edit::{self, EditList, EditRefusal};
-use crate::mp4::frag::{self, FragmentRef, MAX_FRAGMENT_HEAD, Sidx, Trex};
-use crate::mp4::list;
+use crate::mp4::frag::{self, Brief, FragmentRef, MAX_FRAGMENT_HEAD, Sidx, Trex};
+use crate::mp4::list::{self, Found, Places, Rows};
 use crate::mp4::look::Look;
 pub use crate::mp4::stbl::SampleId;
 use crate::mp4::stbl::{Cursor, Keys, Seeker, TrackIter, TrackTable};
@@ -465,6 +465,11 @@ struct FragTables {
     points: Option<Vec<FragmentRef>>,
     /// The `sidx` atoms of the head that list the pictures, each with its anchor.
     led: Vec<(Sidx, u64)>,
+    /// What the lists state of each track, and the first fragment of each `sidx`.
+    rows: Vec<Rows>,
+    anchors: Vec<u64>,
+    /// What the first fragment and the last say of the others.
+    known: Found,
     start: u64,
     duration_ns: u64,
     /// A `sidx` or an `mfra` listed every fragment, else those past the last listed are unknown.
@@ -666,17 +671,18 @@ impl Tables {
     pub fn resolve(head: &[u8], mfra: &[u8], limits: Limits) -> Result<Tables, Mp4Error> {
         let moov = find_moov(head)?.ok_or(Mp4Error::Missing("moov"))?;
         let mut movie = resolve_moov(moov.body(head), Some(limits))?;
-        if let Some(trex) = &movie.trex {
-            fragment_rates(head, moov.end, &mut movie.tracks, trex);
-        }
+        let trex = movie.trex.as_deref();
+        let first_moof =
+            trex.and_then(|trex| fragment_rates(head, moov.end, &mut movie.tracks, trex));
         let rules = rules_of(&movie.tracks);
         let frag = movie.trex.map(|trex| {
             let mut fragments = Vec::new();
             let mut led = Vec::new();
+            let mut rows: Vec<Rows> = movie.tracks.iter().map(|_| Rows::default()).collect();
             let (indexed_to, past) =
-                index_head(head, moov.end, &movie.tracks, &mut fragments, &mut led);
+                index_head(head, moov.end, &movie.tracks, &mut fragments, (&mut led, &mut rows));
             let listed = fragments.len();
-            index_mfra(mfra, &movie.tracks, &mut fragments);
+            index_mfra(mfra, &movie.tracks, &mut fragments, &mut rows);
             let mut points = list::points(&led, None, &movie.tracks);
             if let Some(points) = &mut points {
                 let (sidx, mfra) = fragments.split_at(listed);
@@ -698,7 +704,25 @@ impl Tables {
                 Some(offset) if offset < moov.body_start as u64 => 0,
                 _ => moov.end as u64,
             };
-            FragTables { trex, fragments, points, led, start, duration_ns, whole }
+            let mut known = Found::default();
+            if let Some((at, briefs)) = &first_moof {
+                known.untimed = briefs.iter().any(|brief| brief.held && !brief.timed);
+                for ((rows, track), brief) in rows.iter_mut().zip(&movie.tracks).zip(briefs) {
+                    rows.weigh(*at, track, brief);
+                }
+            }
+            FragTables {
+                trex,
+                fragments,
+                points,
+                led,
+                rows,
+                anchors: Vec::new(),
+                known,
+                start,
+                duration_ns,
+                whole,
+            }
         });
         let (skipped, broken, unread) = (movie.skipped, movie.broken, movie.unread);
         let (stbl, count) = (movie.stbl, movie.count);
@@ -845,7 +869,8 @@ impl Tables {
     /// first any track needs.
     pub fn restart(&self, point: u64, video_from: u64, on: &dyn Fn(usize) -> bool) -> Restart {
         if let Some(frag) = &self.frag {
-            return frag.restart(point, video_from, &self.rules, &[]);
+            let places = frag.places(&self.tracks, &[], &frag.known);
+            return places.restart(point, video_from, sound_lead(&self.rules));
         }
         let mut gates = [0u64; MAX_TRACKS];
         self.gates(Some(point), video_from, 0, on, &[], &mut gates)
@@ -917,14 +942,20 @@ impl Tables {
     }
 
     /// The samples of the `moof` body `moof` and the ticks each lasts, None where it does not
-    /// hold together or states no decode time.
+    /// hold together or states no decode time and `known` has none for it.
     // Cold path, a few times per seek.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn expanded(&self, moof: &[u8], place: frag::Place) -> Option<Vec<(Sample, u32)>> {
+    pub(crate) fn expanded(
+        &self,
+        moof: &[u8],
+        place: frag::Place,
+        known: Option<&[u64]>,
+    ) -> Option<Vec<(Sample, u32)>> {
         let movie = frag::Movie { tracks: &self.tracks, trex: &self.frag.as_ref()?.trex };
-        let (mut dts, mut rows) = (vec![0; self.tracks.len()], Vec::new());
+        let (mut dts, mut rows) =
+            (known.map_or_else(|| vec![0; self.tracks.len()], <[u64]>::to_vec), Vec::new());
         let read = frag::expand(moof, &movie, place, &mut dts, &mut rows).ok()?;
-        read.independent.then_some(rows)
+        (read.independent || known.is_some()).then_some(rows)
     }
 
     /// Track `track`'s samples the tables hold and the ticks each lasts, 0 where unknown.
@@ -979,7 +1010,7 @@ impl Tables {
             .frag
             .as_ref()
             .and_then(|_| first(boxes::boxtype::MOOF))
-            .and_then(|h| self.expanded(h.body(head), place))
+            .and_then(|h| self.expanded(h.body(head), place, None))
             .unwrap_or_default();
         let mut least = None::<u64>;
         for (i, track) in self.tracks.iter().enumerate().filter(|(_, t)| shown(t)) {
@@ -1028,14 +1059,16 @@ impl Tables {
         else {
             return;
         };
-        let mut ends = vec![None; self.tracks.len()];
+        let mut briefs = vec![Brief::default(); self.tracks.len()];
         let mut deltas = vec![Tally::NEW; self.tracks.len()];
         let movie = frag::Movie { tracks: &self.tracks, trex: &frag.trex };
-        if frag::summarize(h.body(moof), &movie, &mut ends, &mut deltas).is_err() {
+        if frag::summarize(h.body(moof), &movie, &mut briefs, &mut deltas).is_err() {
             return;
         }
-        for (track, end) in self.tracks.iter_mut().zip(ends) {
-            let Some(end) = end else { continue };
+        for (track, brief) in self.tracks.iter_mut().zip(briefs) {
+            frag.known.untimed |= brief.held && !brief.timed;
+            frag.known.sure |= brief.held && brief.timed;
+            let Some(end) = brief.end.filter(|_| brief.timed) else { continue };
             let ns = track.stamp_ns(end.saturating_sub(track.ahead()));
             track.duration_ns = track.duration_ns.max(ns);
             frag.duration_ns = frag.duration_ns.max(ns);
@@ -1091,6 +1124,13 @@ impl Tables {
             }
         }
         in_order(&mut frag.fragments);
+        for (sidx, end) in list::chain(tail) {
+            if let Some(own) = tracks.iter().position(|t| t.track_id == sidx.reference_id) {
+                frag.rows[own].of_sidx(&sidx, end, tracks[own].timescale);
+                frag.anchors.push(end.saturating_add(sidx.first_offset));
+            }
+        }
+        frag.anchors.truncate(MAX_INDEX_ENTRIES);
         if let Some(points) = list::points(&frag.led, Some(tail), tracks) {
             frag.points = Some(points);
         }
@@ -1108,7 +1148,7 @@ impl Tables {
     /// per indexed fragment. An entry restarts ahead for audio pre-roll and for the sample up
     /// on a caption track `on`, else its next within [`NEXT_CAPTION_BYTES`].
     pub fn seek_index(&self, on: &dyn Fn(usize) -> bool) -> Index {
-        self.index_without(on, &[], true, &[]).0
+        self.index_without(on, &[], true, &[], None).0
     }
 
     /// The track the seek index takes its entries from, the first video track else the first
@@ -1177,6 +1217,7 @@ impl Tables {
         false_keys: &[SampleId],
         captions: bool,
         walked: &[FragmentRef],
+        found: Option<&Found>,
     ) -> (Index, usize) {
         let longest = self.tracks.iter().map(|t| t.duration_ns).max().unwrap_or(0);
         let ns = match (longest, &self.frag) {
@@ -1197,15 +1238,17 @@ impl Tables {
         };
         if let Some(frag) = &self.frag {
             let points = frag.points();
+            let places = frag.places(&self.tracks, walked, found.unwrap_or(&frag.known));
+            let lead_ns = sound_lead(&self.rules);
             let first = ((points.is_empty() && walked.is_empty()) || self.count > 0)
                 .then_some(FragmentRef { time_ns: 0, offset: frag.start });
             let listed = points.iter().chain(walked).copied();
             for f in first.into_iter().chain(listed) {
                 if ascends(&entries, f.time_ns, f.offset) {
-                    let r = frag.restart(f.time_ns, f.time_ns, &self.rules, walked);
+                    let r = places.restart(f.time_ns, f.time_ns, lead_ns);
                     entries.push(IndexEntry {
                         time_ns: f.time_ns,
-                        byte: f.offset,
+                        byte: places.key(f.time_ns),
                         restart: r.to_byte,
                         restart_ns: r.at_ns,
                     });
@@ -1326,7 +1369,8 @@ impl Tables {
 
     pub fn track_restart(&self, track: usize, point: u64, on: &dyn Fn(usize) -> bool) -> Restart {
         if let Some(frag) = &self.frag {
-            return frag.restart(point, point, &self.rules, &[]);
+            let places = frag.places(&self.tracks, &[], &frag.known);
+            return places.restart(point, point, sound_lead(&self.rules));
         }
         let mut gates = [0u64; MAX_TRACKS];
         self.gates(Some(point), point, 0, on, &[], &mut gates);
@@ -1448,26 +1492,30 @@ impl FragTables {
         self.points.as_deref().unwrap_or(&self.fragments)
     }
 
-    /// `walked` are the fragments read on past the last listed, see [`Walk::walked`].
-    fn restart(
-        &self,
-        point: u64,
-        video_from: u64,
-        rules: &[Rule],
-        walked: &[FragmentRef],
-    ) -> Restart {
-        let audio = rules.iter().filter(|rule| rule.kind == TrackKind::Audio);
-        let lead = audio.map(|rule| rule.pre_roll_ns).max().unwrap_or(0);
-        let bound = point.saturating_sub(lead).min(video_from);
-        let behind = |list: &[FragmentRef]| {
-            let at = list.partition_point(|fragment| fragment.time_ns <= bound).checked_sub(1)?;
-            list.get(at).copied()
-        };
-        match behind(walked).or_else(|| behind(self.points())) {
-            Some(fragment) => Restart { to_byte: fragment.offset, at_ns: fragment.time_ns },
-            None => Restart { to_byte: self.start, at_ns: 0 },
+    /// Where it may restart, `walked` the fragments read on past the last listed, see
+    /// [`Walk::walked`], and `found` what reading them showed.
+    fn places<'a>(
+        &'a self,
+        tracks: &[Track],
+        walked: &'a [FragmentRef],
+        found: &Found,
+    ) -> Places<'a> {
+        let (timed, back) = list::timed(&self.rows, tracks, &self.anchors, found);
+        Places {
+            points: self.points(),
+            fragments: &self.fragments,
+            walked,
+            start: self.start,
+            timed,
+            back,
         }
     }
+}
+
+/// The longest pre-roll of a sound track.
+fn sound_lead(rules: &[Rule]) -> u64 {
+    let audio = rules.iter().filter(|rule| rule.kind == TrackKind::Audio);
+    audio.map(|rule| rule.pre_roll_ns).max().unwrap_or(0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1499,6 +1547,14 @@ struct Walk {
     run: Vec<(Sample, u32)>,
     next: usize,
     next_dts: Vec<u64>,
+    /// The tracks whose `next_dts` is not known since a restart, and whether one was guessed.
+    unknown: Vec<bool>,
+    guessed: bool,
+    /// Where the first track timed since a restart starts, in ns.
+    landed: Option<u64>,
+    /// Decode times as the fragment in hand came.
+    before: Vec<u64>,
+    found: Found,
     gates: Vec<Gate>,
     /// Nanoseconds taken off every stamp, so a segment's media time lands on the stream time
     /// its source named.
@@ -1647,6 +1703,7 @@ impl Mp4Reader {
     pub fn shared(tables: Arc<Tables>) -> Self {
         let walk = tables.frag.as_ref().map(|frag| Walk {
             reach: if frag.whole { Reach::Off } else { Reach::Behind },
+            found: frag.known.clone(),
             ..Walk::new(tables.tracks.len())
         });
         let cursor = Cursor::new(&tables.stbl);
@@ -1796,6 +1853,9 @@ impl Mp4Reader {
                 }
             }
             walk.restart(to_byte);
+            if self.tables.frag.as_ref().is_some_and(|frag| to_byte > frag.start) {
+                walk.behind_start();
+            }
             (walk.freed, walk.holds) = (freed, holds);
             for gate in walk.gates.iter_mut().filter(|gate| **gate == Gate::Open) {
                 *gate = Gate::Past { byte: resume };
@@ -1872,6 +1932,9 @@ impl Mp4Reader {
         let (listed, start) = self.listed();
         if let Some(walk) = self.walk.as_mut() {
             walk.restart(to_byte);
+            if to_byte > start {
+                walk.behind_start();
+            }
             walk.rejoin(to_byte, listed, start);
             for ((gate, rule), off) in walk.gates.iter_mut().zip(&self.tables.rules).zip(self.off) {
                 *gate = match (rule.kind, point, off) {
@@ -1907,6 +1970,11 @@ impl Mp4Reader {
         look.want(&self.tables, self.walk.as_ref().map_or(&[], |walk| &walk.walked))
     }
 
+    /// The bytes `look` wanted, the caption they are. See [`Look::served`].
+    pub(crate) fn look_served(&self, look: &mut Look, mem: Memory) -> Option<ResolvedSample> {
+        look.served(&self.tables, self.walk.as_ref().map(|walk| &walk.found), mem)
+    }
+
     /// The looks back a seek to `point` from byte `until` takes, one a caption track that is on.
     pub(crate) fn looks(&self, point: u64, until: u64) -> impl Iterator<Item = Look> + '_ {
         let on = |track: &usize| self.tables.caption(*track, &|track| self.is_on(track));
@@ -1939,7 +2007,7 @@ impl Mp4Reader {
         let Some(walk) = &self.walk else { return false };
         let fresh = walk.walked.len().saturating_sub(walk.published);
         let held = self.tables.fragments().len() + walk.published;
-        fresh > 0 && (now || fresh >= held / 2)
+        walk.found.due(now) || (fresh > 0 && (now || fresh >= held / 2))
     }
 
     /// The next buffer starts a media segment. A walk not at a box boundary, or told to
@@ -2176,11 +2244,13 @@ impl Mp4Reader {
     /// The seek index of the tables without the false keys found so far, naming the captions
     /// of the text tracks where `captions`. The false keys found are in it.
     pub(crate) fn seek_index(&mut self, on: &dyn Fn(usize) -> bool, captions: bool) -> Index {
-        let walked = self.walk.as_mut().map_or(&[][..], |walk| {
+        let (walked, found) = self.walk.as_mut().map_or((&[][..], None), |walk| {
             walk.published = walk.walked.len();
-            &walk.walked
+            walk.found.told();
+            (&walk.walked, Some(&walk.found))
         });
-        let (index, keys) = self.tables.index_without(on, &self.false_keys, captions, walked);
+        let (index, keys) =
+            self.tables.index_without(on, &self.false_keys, captions, walked, found);
         self.found.clear();
         let entries = index.entries.len() as u64;
         self.built = Built { keys: keys as u64, entries, ..Built::default() };
@@ -2555,18 +2625,27 @@ impl Mp4Reader {
             walk.next = 0;
             let movie = frag::Movie { tracks: &tables.tracks, trex: &tables_frag.trex };
             let place = frag::Place { moof, mdat: (body, end) };
-            let (first, independent) =
-                match frag::expand(&walk.head, &movie, place, &mut walk.next_dts, &mut walk.run) {
-                    Ok(run) => (run.first, run.independent),
-                    Err(e) => {
-                        walk.error.get_or_insert(e);
-                        (None, false)
-                    }
-                };
+            walk.before.clone_from(&walk.next_dts);
+            let mut read =
+                frag::expand(&walk.head, &movie, place, &mut walk.next_dts, &mut walk.run);
+            if matches!(&read, Ok(run) if !run.independent)
+                && walk.decode_times(moof, tables, &tables_frag.rows)
+            {
+                walk.run.clear();
+                walk.next_dts.clone_from(&walk.before);
+                read = frag::expand(&walk.head, &movie, place, &mut walk.next_dts, &mut walk.run);
+            }
+            let (first, independent) = match read {
+                Ok(run) => (run.first, run.independent),
+                Err(e) => {
+                    walk.error.get_or_insert(e);
+                    (None, false)
+                }
+            };
             walk.head.clear();
+            let timed = walk.timed(moof, independent, tables);
             if walk.reach != Reach::Off {
                 let lead = tables.lead();
-                // A restart clears next_dts, so an inherited decode time cannot anchor a seek.
                 let key = walk
                     .run
                     .iter()
@@ -2575,7 +2654,9 @@ impl Mp4Reader {
                 let key_ns = key.and_then(|sample| {
                     Some(tables.tracks.get(sample.track())?.stamp_ns(sample.pts()))
                 });
-                if !independent && key_ns.is_some() {
+                // a restart there has to know the decode times the fragment leaves out
+                let timed = timed || key_ns.is_none() || walk.clocked(moof);
+                if !timed {
                     walk.reach = Reach::Behind;
                 } else {
                     walk.reached(moof, key_ns, &tables_frag.fragments);
@@ -2738,8 +2819,18 @@ impl Mp4Reader {
         let rules = rules_of(&movie.tracks);
         let start = self.tables.frag.as_ref().map_or(0, |f| f.start);
         let duration_ns = movie.duration_ns;
-        let (fragments, points, led) = (Vec::new(), None, Vec::new());
-        let frag = FragTables { trex, fragments, points, led, start, duration_ns, whole: true };
+        let frag = FragTables {
+            trex,
+            fragments: Vec::new(),
+            points: None,
+            led: Vec::new(),
+            rows: Vec::new(),
+            anchors: Vec::new(),
+            known: Found::default(),
+            start,
+            duration_ns,
+            whole: true,
+        };
         let stbl: Vec<TrackTable> = movie.tracks.iter().map(|_| TrackTable::default()).collect();
         self.cursor = Cursor::new(&stbl);
         self.tables = Arc::new(Tables {
@@ -3101,7 +3192,7 @@ fn index_head(
     mut at: usize,
     tracks: &[Track],
     out: &mut Vec<FragmentRef>,
-    pictures: &mut Vec<(Sidx, u64)>,
+    (pictures, rows): (&mut Vec<(Sidx, u64)>, &mut [Rows]),
 ) -> (u64, u64) {
     let (mut end_ns, mut past) = (0u64, 0u64);
     let lead = lead_of(tracks).map(|lead| tracks[lead].track_id);
@@ -3113,7 +3204,11 @@ fn index_head(
         if let Some(sidx) =
             (h.kind == boxes::boxtype::SIDX).then(|| frag::parse_sidx(h.body(head)).ok()).flatten()
         {
-            let track = tracks.iter().find(|t| t.track_id == sidx.reference_id);
+            let own = tracks.iter().position(|t| t.track_id == sidx.reference_id);
+            let track = own.map(|own| &tracks[own]);
+            if let Some(own) = own {
+                rows[own].of_sidx(&sidx, h.end as u64, tracks[own].timescale);
+            }
             if led.is_none_or(|lead| lead == sidx.reference_id) {
                 frag::sidx_fragments(&sidx, h.end as u64, track, out);
             }
@@ -3130,19 +3225,26 @@ fn index_head(
 }
 
 /// A fragmented track's frame delta, its `stts`'s, else the one most rows of the first `moof`
-/// behind the `moov` take, else its `trex` default.
+/// behind the `moov` take, else its `trex` default. Where that `moof` lies and what it states.
 // Cold path, once per movie.
 #[allow(clippy::disallowed_methods)]
-fn fragment_rates(head: &[u8], mut at: usize, tracks: &mut [Track], trex: &[Trex]) {
+fn fragment_rates(
+    head: &[u8],
+    mut at: usize,
+    tracks: &mut [Track],
+    trex: &[Trex],
+) -> Option<(u64, Vec<Brief>)> {
     let mut deltas = vec![Tally::NEW; tracks.len()];
+    let mut first = None;
     while let Ok(h) = boxes::read_box_header(head, at) {
         if h.kind == boxes::boxtype::MDAT {
             break;
         }
         if h.kind == boxes::boxtype::MOOF {
-            let mut ends = vec![None; tracks.len()];
+            let mut briefs = vec![Brief::default(); tracks.len()];
             let movie = frag::Movie { tracks, trex };
-            let _ = frag::summarize(h.body(head), &movie, &mut ends, &mut deltas);
+            let read = frag::summarize(h.body(head), &movie, &mut briefs, &mut deltas);
+            first = read.is_ok().then_some((at as u64, briefs));
             break;
         }
         at = h.end;
@@ -3156,6 +3258,7 @@ fn fragment_rates(head: &[u8], mut at: usize, tracks: &mut [Track], trex: &[Trex
             track.frame_decodes = frame_decodes(&track.entry, track.timescale, track.frame_ticks);
         }
     }
+    first
 }
 
 /// `fragments` ascending, one a byte, thinned.
@@ -3181,7 +3284,7 @@ fn thin(fragments: &mut Vec<FragmentRef>) {
     }
 }
 
-fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>) {
+fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>, listed: &mut [Rows]) {
     let Ok(h) = boxes::read_box_header(mfra, 0) else {
         return;
     };
@@ -3195,6 +3298,9 @@ fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>) {
             return Ok(());
         }
         let (id, rows) = frag::parse_tfra(child.body(body))?;
+        if let Some(own) = tracks.iter().position(|track| track.track_id == id) {
+            listed[own].of_tfra(&rows);
+        }
         if id == track.track_id {
             out.extend(rows.iter().map(|(time, offset)| {
                 let time = (*time).min(i64::MAX as u64) as i64;
@@ -3225,6 +3331,11 @@ impl Walk {
             run: Vec::new(),
             next: 0,
             next_dts: vec![0; tracks],
+            unknown: vec![false; tracks],
+            guessed: false,
+            landed: None,
+            before: vec![0; tracks],
+            found: Found::default(),
             gates: vec![Gate::Open; tracks],
             shift: 0,
             anchor: None,
@@ -3292,8 +3403,16 @@ impl Walk {
         (self.step, self.at, self.moof, self.next) = (Step::Box, at, None, 0);
         self.head.clear();
         self.run.clear();
-        self.next_dts.iter_mut().for_each(|next| *next = 0);
+        self.next_dts.fill(0);
+        self.unknown.fill(false);
+        (self.guessed, self.landed) = (false, None);
         self.unhold();
+    }
+
+    /// Restarted behind the first fragment, no track's decode time is known.
+    fn behind_start(&mut self) {
+        self.next_dts.fill(list::UNKNOWN);
+        self.unknown.fill(true);
     }
 
     fn lose(&mut self, error: Mp4Error) {
@@ -3312,6 +3431,86 @@ impl Walk {
             let edge = !listed && self.walked.is_empty() && at <= start;
             self.reach = if edge { Reach::Edge } else { Reach::Behind };
         }
+    }
+
+    /// Finds the decode times of the tracks the fragment at `at` in hand leaves out and that are
+    /// not known since a restart. Whether one was, the samples are read again then.
+    fn decode_times(&mut self, at: u64, tables: &Tables, rows: &[Rows]) -> bool {
+        if !self.unknown.contains(&true) {
+            return false;
+        }
+        let Self { head, unknown, before, run, found, guessed, landed, .. } = self;
+        let mut lacks = [false; MAX_TRACKS];
+        frag::untimed(head, &tables.tracks, |track| lacks[track] = unknown[track]);
+        let mut any = lacks.contains(&true);
+        for track in 0..unknown.len() {
+            // the walk knew it of a track without samples here too
+            if unknown[track]
+                && !lacks[track]
+                && let Some(dts) = found.clock(at, track, tables.tracks.len())
+            {
+                (before[track], unknown[track], any) = (dts, false, true);
+            }
+            if !lacks[track] {
+                continue;
+            }
+            let lists = (rows, tables.tracks.as_slice());
+            let Some(dts) = list::decode_time(track, at, run, lists, found) else { continue };
+            (before[track], lacks[track]) = (dts, false);
+            landed.get_or_insert(ticks_to_ns(
+                dts.min(i64::MAX as u64) as i64,
+                tables.tracks[track].timescale,
+            ));
+        }
+        for track in (0..unknown.len()).filter(|track| lacks[*track]) {
+            let own = run.iter().find(|(sample, _)| sample.track() == track);
+            let (scale, lasts) = (tables.tracks[track].timescale, own.map_or(1, |row| row.1));
+            before[track] = list::decode_near(landed.unwrap_or(0), scale, lasts);
+            *guessed = true;
+        }
+        any
+    }
+
+    /// The samples of the fragment at `at` are read, its tracks' decode times are known from here
+    /// on. Whether a restart there knows them, noted where the fragment is one of `listed` in a
+    /// file that leaves some out.
+    fn timed(&mut self, at: u64, independent: bool, tables: &Tables) -> bool {
+        let listed = tables.fragments();
+        if self.unknown.contains(&true) {
+            if let (None, Some((sample, _))) = (self.landed, self.run.first()) {
+                let track = &tables.tracks[sample.track()];
+                let dts = sample.dts().saturating_add(track.ahead());
+                self.landed = Some(ticks_to_ns(dts, track.timescale));
+            }
+            for (sample, _) in &self.run {
+                self.unknown[sample.track()] = false;
+            }
+        }
+        let is_listed = |list: &[FragmentRef]| {
+            let place = list.partition_point(|fragment| fragment.offset < at);
+            list.get(place).is_some_and(|fragment| fragment.offset == at)
+        };
+        if self.marked || (independent && !self.found.untimed && self.found.sure) {
+            return independent;
+        }
+        if !is_listed(listed) {
+            return independent;
+        }
+        if independent && !self.found.untimed {
+            let past_first = listed.first().is_some_and(|first| first.offset < at);
+            (self.found.sure, self.found.fresh) = (past_first, self.found.fresh || past_first);
+            return true;
+        }
+        if !self.found.untimed {
+            (self.found.untimed, self.found.fresh) = (true, true);
+        }
+        self.clocked(at)
+    }
+
+    /// Notes the decode times at the fragment at `at`, none where one is not known.
+    fn clocked(&mut self, at: u64) -> bool {
+        let sure = !self.guessed && !self.unknown.contains(&true);
+        sure && self.found.clocked(at, &self.before)
     }
 
     /// The `moof` at byte `moof` was read, its lead track's first sync sample shows at `key_ns`.
@@ -4596,15 +4795,25 @@ mod tests {
         assert_eq!(reader.seek_index(&on, false).entries, listed.entries, "from the start");
     }
 
+    /// The walk from the start knows the decode times its fragments leave out, one behind a
+    /// restart in the middle does not.
     #[test]
-    fn a_fragment_without_a_decode_base_cannot_restart_the_walk() {
+    fn a_fragment_without_a_decode_time_restarts_a_walk_that_came_by_it_from_the_start() {
         let mut file = frag_av();
+        let on = |_: usize| true;
+        let mut timed = Mp4Reader::new(&file).unwrap();
+        walk_all(&mut timed, &file);
+        let second = timed.seek_index(&on, false).entries[1];
         while let Some(at) = file.windows(4).position(|w| w == b"tfdt") {
             file[at..at + 4].copy_from_slice(b"free");
         }
         let mut reader = Mp4Reader::new(&file).unwrap();
-        let first = reader.seek_index(&|_| true, false);
+        let first = reader.seek_index(&on, false);
+        reader.seek_stream(second.byte, Some(second.time_ns), second.time_ns);
+        walk_all(&mut reader, &file[second.byte as usize..]);
+        assert_eq!(reader.seek_index(&on, false), first, "behind a gap");
+        reader.reset_stream();
         walk_all(&mut reader, &file);
-        assert_eq!(reader.seek_index(&|_| true, false), first);
+        assert_eq!(reader.seek_index(&on, false), timed.seek_index(&on, false));
     }
 }

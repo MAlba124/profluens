@@ -7,6 +7,7 @@ use profluens_core::memory::Memory;
 
 use crate::mp4::boxes::{FourCc, boxtype};
 use crate::mp4::frag::{self, FragmentRef, box_head};
+use crate::mp4::list;
 use crate::mp4::reader::{CAPTION_REACH_NS, ResolvedSample, Sample, SamplePayload, Tables};
 
 /// The heads a look reads at most, some 200 ms of a disk that seeks in 12 ms. The caption reach
@@ -95,10 +96,16 @@ impl Look {
     }
 
     /// Takes the bytes of what was wanted, the sample they are where they are a caption's.
-    pub(crate) fn served(&mut self, tables: &Tables, mem: Memory) -> Option<ResolvedSample> {
+    /// `found` holds the decode times of the fragments walked.
+    pub(crate) fn served(
+        &mut self,
+        tables: &Tables,
+        found: Option<&list::Found>,
+        mem: Memory,
+    ) -> Option<ResolvedSample> {
         let Step::Caption(n) = self.step else {
             self.left = self.left.saturating_sub(1);
-            self.head(tables, mem.data());
+            self.head(tables, found, mem.data());
             return None;
         };
         self.step = Step::Caption(n + 1);
@@ -149,7 +156,7 @@ impl Look {
 
     /// Goes through the boxes of `data`, read at the start of one, to the end of the stretch or
     /// of what was read.
-    fn head(&mut self, tables: &Tables, data: &[u8]) {
+    fn head(&mut self, tables: &Tables, found: Option<&list::Found>, data: &[u8]) {
         let Step::Head { at, from, .. } = self.step else { return };
         let (mut here, mut moof) = (at, None);
         while here + 8 <= self.until {
@@ -175,7 +182,8 @@ impl Look {
                 moof = Some((here, &rest[header as usize..size as usize]));
             } else if let Some((start, body)) = moof.take_if(|_| kind == boxtype::MDAT) {
                 let place = frag::Place { moof: start, mdat: (here + header, here + size) };
-                let Some(rows) = tables.expanded(body, place) else { return self.settle() };
+                let known = found.and_then(|found| found.clocks_at(start, tables.tracks().len()));
+                let Some(rows) = tables.expanded(body, place, known) else { return self.settle() };
                 rows.into_iter().for_each(|(s, ticks)| self.sample(tables, (s, i64::from(ticks))));
             }
             here += size;

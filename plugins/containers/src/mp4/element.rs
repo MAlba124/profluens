@@ -1350,7 +1350,7 @@ impl Mp4Demux {
         let (Some(reader), Some(look)) = (self.reader.as_ref(), self.looks.first_mut()) else {
             return true;
         };
-        match look.served(&reader.tables(), mem) {
+        match reader.look_served(look, mem) {
             Some(caption) => self.put_sample(ctx, caption, Own::Shared, Emit::Bounded).0,
             None => true,
         }

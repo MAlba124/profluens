@@ -1001,8 +1001,8 @@ fn a_seek_back_in_a_movie_without_an_index_looks_through_the_fragments_walked() 
     assert_eq!(ran.after_flush(1), [34 * S, 44 * S]);
 }
 
-/// A head read without its data, or that states no time, says nothing for sure. The look ends
-/// there and shows no caption from further back.
+/// A head read without its data says nothing for sure. The look ends there and shows no caption
+/// from further back.
 #[test]
 fn a_head_that_does_not_say_what_is_up_ends_the_look() {
     let cues = [(4, 4, "stale"), (8, 12, "up"), (20, 6, "next")];
@@ -1010,10 +1010,17 @@ fn a_head_that_does_not_say_what_is_up_ends_the_look() {
     let parted = shaped(&Shape { parted: 40_000, ..shape });
     let ran = parted.seek(true, 10_500, SeekMode::Accurate);
     assert_eq!(ran.asked_below(parted.at[5]), parted.heads(2, &[8]));
+}
+
+/// Heads that state no time take it from the walk that came by them.
+#[test]
+fn a_seek_among_heads_without_a_time_shows_the_captions_at_theirs() {
+    let cues = [(0, 4, "stale"), (4, 16, "up"), (20, 6, "next")];
+    let shape = Shape { every: 2, text: Some(&cues), texts: 1, ..Shape::default() };
     let timeless = shaped(&Shape { timeless: true, ..shape });
     let ran = timeless.seek(true, 10_500, SeekMode::Accurate);
-    assert_eq!(ran.asked_below(timeless.at[5]), timeless.heads(2, &[8]));
-    assert_eq!(ran.after_flush(1), [0], "the one behind the key, as it is stamped without a time");
+    assert_eq!(ran.after_flush(0).first(), Some(&(10 * S)));
+    assert_eq!(ran.after_flush(1), [4 * S, 20 * S]);
 }
 
 /// A small box between a head and its data does not part them.

@@ -1,10 +1,11 @@
-//! The access points a `sidx` states for the fragments it lists (ISO/IEC 14496-12 8.16.3).
+//! Where a fragmented movie may restart, by its `sidx` and `mfra` (ISO/IEC 14496-12 8.16.3,
+//! 8.8.10) and by the fragments read.
 
 use std::borrow::Cow;
 
 use crate::mp4::boxes;
-use crate::mp4::frag::{self, FragmentRef, Sidx, SidxRef, Tail};
-use crate::mp4::reader::{MAX_INDEX_ENTRIES, Track, TrackKind, in_order};
+use crate::mp4::frag::{self, Brief, FragmentRef, Sidx, SidxRef, Tail};
+use crate::mp4::reader::{MAX_INDEX_ENTRIES, Restart, Sample, Track, TrackKind, in_order};
 
 /// What the references of a track's `sidx` atoms say of access points, taken together.
 #[derive(Clone, Copy, Default)]
@@ -45,7 +46,7 @@ impl Saps {
 }
 
 /// The `sidx` atoms of a chain with the byte each ends at, its anchor.
-fn chain(tail: &Tail) -> impl Iterator<Item = (Sidx, u64)> + '_ {
+pub(crate) fn chain(tail: &Tail) -> impl Iterator<Item = (Sidx, u64)> + '_ {
     let mut at = 0usize;
     let atoms = tail.sidx_ends.iter().map_while(move |end| {
         let header = boxes::read_box_header(&tail.sidx, at).ok()?;
@@ -94,4 +95,284 @@ pub(crate) fn points(
     }
     in_order(&mut points);
     Some(points)
+}
+
+/// The ticks an unknown decode time is counted from, room for any composition offset below it.
+pub(crate) const UNKNOWN: u64 = 1 << 40;
+
+/// Which time a list states for a fragment.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Stated {
+    /// The earliest shown of its samples (8.16.3).
+    #[default]
+    Earliest,
+    /// When its first sync sample is shown (8.8.10).
+    Key,
+    /// When that is decoded, as Bento4 and GStreamer write a `tfra`.
+    Decode,
+}
+
+/// The fragments a list names for one track, ascending, each with the ticks stated.
+#[derive(Default)]
+pub(crate) struct Rows {
+    stated: Stated,
+    /// How far ahead of the samples on the edit list's timeline the ticks are.
+    bias: i64,
+    at: Vec<(u64, i64)>,
+}
+
+impl Rows {
+    /// The rows of a `tfra`, those of `sidx` atoms leave for them.
+    // Cold path, once per open.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn of_tfra(&mut self, rows: &[(u64, u64)]) {
+        self.stated = Stated::Key;
+        self.at.clear();
+        self.at.extend(rows.iter().map(|&(time, at)| (at, time.min(i64::MAX as u64) as i64)));
+        self.at.sort_unstable();
+        self.at.dedup_by_key(|row| row.0);
+    }
+
+    /// Adds the references of `sidx`, anchored at `anchor`, that times a track of `timescale`.
+    // Cold path, once per open.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn of_sidx(&mut self, sidx: &Sidx, anchor: u64, timescale: u32) {
+        if self.stated != Stated::Earliest || self.at.len() >= MAX_ROWS {
+            return;
+        }
+        let (own, theirs) = (u128::from(timescale), u128::from(sidx.timescale.max(1)));
+        self.at.extend(frag::sidx_places(sidx, anchor).map(|(_, time, offset)| {
+            let ticks = (u128::from(time) * own).div_ceil(theirs);
+            (offset, ticks.min(i64::MAX as u128) as i64)
+        }));
+        if !self.at.is_sorted() {
+            self.at.sort_unstable();
+        }
+    }
+
+    fn row(&self, at: u64) -> Option<i64> {
+        let row = self.at.binary_search_by_key(&at, |row| row.0).ok()?;
+        Some(self.at[row].1)
+    }
+
+    /// The time of `track`'s samples in `run` that the list states, None without one.
+    fn seen(stated: Stated, track: usize, run: &[(Sample, u32)]) -> Option<i64> {
+        let mut own = run.iter().map(|(sample, _)| sample).filter(|sample| sample.track() == track);
+        match stated {
+            Stated::Earliest => own.map(Sample::pts).min(),
+            Stated::Key => own.clone().find(|sample| sample.sync()).or(own.next()).map(Sample::pts),
+            Stated::Decode => {
+                own.clone().find(|sample| sample.sync()).or(own.next()).map(Sample::dts)
+            }
+        }
+    }
+
+    /// The first fragment, at `at`, says with what it states of `track` which time its list means.
+    pub(crate) fn weigh(&mut self, at: u64, track: &Track, brief: &Brief) {
+        let (Some(row), Some(key)) = (self.row(at), brief.key.or(brief.first)) else { return };
+        if self.stated != Stated::Key {
+            return;
+        }
+        // a tfra may leave the edit list out
+        let shown = key.0.saturating_sub(track.ahead());
+        let decoded = key.1.saturating_sub(track.ahead());
+        (self.stated, self.bias) = match row {
+            row if row == shown || row == key.0 => (Stated::Key, row - shown),
+            row if row == decoded || row == key.1 => (Stated::Decode, row - decoded),
+            row => (Stated::Key, row.saturating_sub(shown)),
+        };
+    }
+}
+
+/// The most rows held a track, eight sources of an index's entries.
+const MAX_ROWS: usize = 8 * MAX_INDEX_ENTRIES;
+
+/// The decode time every track starts a fragment at, as the walk came to it.
+#[derive(Clone, Default)]
+struct Clocks {
+    at: Vec<u64>,
+    dts: Vec<u64>,
+}
+
+/// What reading a file's fragments shows that its lists do not say.
+#[derive(Clone, Default)]
+pub(crate) struct Found {
+    /// A fragment listed past the first states its decode times, the others are taken to.
+    pub(crate) sure: bool,
+    /// A fragment listed states no decode time, so a restart there has to know it.
+    pub(crate) untimed: bool,
+    clocks: Clocks,
+    /// One of these was found since the index was built last, which knew so many `clocks`.
+    pub(crate) fresh: bool,
+    told: usize,
+}
+
+impl Found {
+    /// The walk came to the fragment at `at` with the decode times `dts`. Whether they are held.
+    // At most once per fragment of a file that leaves decode times out.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn clocked(&mut self, at: u64, dts: &[u64]) -> bool {
+        let Err(place) = self.clocks.at.binary_search(&at) else { return true };
+        if self.clocks.at.len() >= MAX_INDEX_ENTRIES {
+            return false;
+        }
+        self.clocks.at.insert(place, at);
+        let to = place * dts.len();
+        self.clocks.dts.splice(to..to, dts.iter().copied());
+        true
+    }
+
+    /// Whether the index is to be built again, for the clocks once as many are new as pay for it
+    /// unless `now`.
+    pub(crate) fn due(&self, now: bool) -> bool {
+        let new = self.clocks.at.len() - self.told;
+        self.fresh || (self.untimed && new > 0 && (now || new >= self.told / 2))
+    }
+
+    /// An index is built that knows all of this.
+    pub(crate) fn told(&mut self) {
+        (self.fresh, self.told) = (false, self.clocks.at.len());
+    }
+
+    /// The decode time of `track` of `tracks` at the fragment at `at`, where the walk came by it.
+    pub(crate) fn clock(&self, at: u64, track: usize, tracks: usize) -> Option<u64> {
+        self.clocks_at(at, tracks)?.get(track).copied()
+    }
+
+    /// The decode time of each of `tracks` there.
+    pub(crate) fn clocks_at(&self, at: u64, tracks: usize) -> Option<&[u64]> {
+        let place = self.clocks.at.binary_search(&at).ok()?;
+        self.clocks.dts.get(place * tracks..(place + 1) * tracks)
+    }
+}
+
+/// Whether a restart has to time the samples of `track`.
+fn counts(track: &Track) -> bool {
+    track.kind() != TrackKind::Other || track.is_text()
+}
+
+/// The decode time `track` starts the fragment at `at` with, whose samples `run` counts from
+/// [`UNKNOWN`]. By the walk, else by its own list. None where neither says.
+pub(crate) fn decode_time(
+    track: usize,
+    at: u64,
+    run: &[(Sample, u32)],
+    (rows, tracks): (&[Rows], &[Track]),
+    found: &Found,
+) -> Option<u64> {
+    found.clock(at, track, tracks.len()).or_else(|| {
+        let rows = rows.get(track)?;
+        let seen = i128::from(Rows::seen(rows.stated, track, run)?) - i128::from(UNKNOWN);
+        let dts = i128::from(rows.row(at)?) - i128::from(rows.bias) - seen;
+        Some(dts.clamp(0, i128::from(i64::MAX)) as u64)
+    })
+}
+
+/// A decode time near `ns`, where another track starts. Whole packets of `lasts` ticks from the
+/// start, the nearest.
+pub(crate) fn decode_near(ns: u64, timescale: u32, lasts: u32) -> u64 {
+    let (ticks, lasts) =
+        (u128::from(ns) * u128::from(timescale) / 1_000_000_000, u128::from(lasts.max(1)));
+    ((ticks + lasts / 2) / lasts * lasts).min(i64::MAX as u128) as u64
+}
+
+/// Where a movie of fragments may restart, by its lists and by what the walk read.
+pub(crate) struct Places<'a> {
+    pub(crate) points: &'a [FragmentRef],
+    pub(crate) fragments: &'a [FragmentRef],
+    pub(crate) walked: &'a [FragmentRef],
+    /// The first byte a fragment may take.
+    pub(crate) start: u64,
+    /// The fragments whose decode times are known, None where each states its own.
+    pub(crate) timed: Option<Vec<u64>>,
+    /// The most bytes read to come from one of those, a fragment further on is taken to state its
+    /// own.
+    pub(crate) back: u64,
+}
+
+/// The most a restart goes back while no fragment was read that says whether they state their
+/// decode times, 16 s of an 8 Mbit/s film.
+const UNSURE_BACK: u64 = 16 << 20;
+
+/// The fragments a restart can time, ascending, and the bytes it goes back to one. `anchors` start
+/// a segment each, and a segment states its times.
+// Cold path, once per index.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn timed(
+    rows: &[Rows],
+    tracks: &[Track],
+    anchors: &[u64],
+    found: &Found,
+) -> (Option<Vec<u64>>, u64) {
+    // a list for each track times a fragment that does not
+    let bare =
+        |(track, rows): (&Track, &Rows)| track.kind() != TrackKind::Other && rows.at.is_empty();
+    let unsure = !found.sure && tracks.iter().zip(rows).any(bare);
+    let listed = rows.iter().any(|rows| !rows.at.is_empty());
+    let back = match (found.untimed, unsure && listed) {
+        (true, _) => u64::MAX,
+        (false, true) => UNSURE_BACK,
+        (false, false) => return (None, 0),
+    };
+    let mut timed = [anchors, &found.clocks.at].concat();
+    let own: Vec<&Rows> =
+        tracks.iter().zip(rows).filter(|(track, _)| counts(track)).map(|(_, rows)| rows).collect();
+    if let Some((lead, others)) = own.split_first() {
+        let mut next = vec![0usize; others.len()];
+        for (n, (at, _)) in lead.at.iter().enumerate() {
+            // each track has a row before the next fragment of the first
+            let until = lead.at.get(n + 1).map_or(u64::MAX, |row| row.0);
+            let all = others.iter().zip(&mut next).all(|(rows, next)| {
+                *next += rows.at[*next..].iter().take_while(|row| row.0 < *at).count();
+                rows.at.get(*next).is_some_and(|row| row.0 < until)
+            });
+            if all {
+                timed.push(*at);
+            }
+        }
+    }
+    timed.sort_unstable();
+    timed.dedup();
+    (Some(timed), back)
+}
+
+/// The last of `list` at or before `time_ns`.
+fn floor(list: &[FragmentRef], time_ns: u64) -> Option<FragmentRef> {
+    let past = list.partition_point(|fragment| fragment.time_ns <= time_ns);
+    past.checked_sub(1).map(|last| list[last])
+}
+
+impl Places<'_> {
+    /// `at` or the last place before it whose times are known.
+    fn known(&self, at: u64) -> u64 {
+        let Some(timed) = &self.timed else { return at };
+        // a walked fragment was timed when it was listed
+        if self.walked.binary_search_by_key(&at, |fragment| fragment.offset).is_ok() {
+            return at;
+        }
+        let past = timed.partition_point(|place| *place <= at);
+        let from = past.checked_sub(1).map_or(self.start, |last| timed[last]);
+        if at.saturating_sub(from) > self.back { at } else { from }
+    }
+
+    /// Where pictures from the key at or before `video_from` on are read from.
+    pub(crate) fn key(&self, video_from: u64) -> u64 {
+        let key = floor(self.walked, video_from).or_else(|| floor(self.points, video_from));
+        key.map_or(self.start, |key| self.known(key.offset))
+    }
+
+    /// Where a seek to `point` reads from, pictures from the key at or before `video_from` and
+    /// sound from `lead` ns ahead of the point.
+    pub(crate) fn restart(&self, point: u64, video_from: u64, lead: u64) -> Restart {
+        let bound = point.saturating_sub(lead);
+        let sound = floor(self.walked, bound).or_else(|| floor(self.fragments, bound));
+        let sound = sound.map_or(self.start, |fragment| self.known(fragment.offset));
+        let to_byte = self.key(video_from).min(sound);
+        let shown = |list: &[FragmentRef]| {
+            let past = list.partition_point(|fragment| fragment.offset <= to_byte);
+            past.checked_sub(1).map(|last| list[last].time_ns)
+        };
+        let at_ns = shown(self.walked).or_else(|| shown(self.fragments));
+        Restart { to_byte, at_ns: at_ns.map_or(0, |at| at.min(video_from)) }
+    }
 }

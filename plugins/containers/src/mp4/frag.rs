@@ -466,6 +466,21 @@ pub fn expand(
     Ok(Expansion { first, independent })
 }
 
+/// Tells `lacks` each track of `tracks` whose `traf` in the `moof` body states no decode time.
+pub(crate) fn untimed(moof: &[u8], tracks: &[Track], mut lacks: impl FnMut(usize)) {
+    let _ = boxes::for_each_child(moof, |child| {
+        let traf = child.body(moof);
+        if child.kind == boxtype::TRAF
+            && boxes::find_child(traf, boxtype::TFDT)?.is_none()
+            && let Some(tfhd) = boxes::find_child(traf, boxtype::TFHD)?
+        {
+            let id = parse_tfhd(tfhd.body(traf))?.track_id;
+            tracks.iter().position(|track| track.track_id == id).into_iter().for_each(&mut lacks);
+        }
+        Ok(())
+    });
+}
+
 /// Where the data of a traf of a track not read ends, None when a size is the track's default
 /// from a `trex` the reader does not hold, or a box does not parse.
 fn traf_end(traf: &[u8], tfhd: &Tfhd, base: u64) -> Option<u64> {
@@ -619,13 +634,29 @@ pub fn sidx_chain(head: &[u8]) -> Option<u64> {
     next
 }
 
-/// Each track's presentation end in media ticks into `ends`, where a `tfdt` places its rows, and
-/// its rows' durations into `deltas`, from the body of one `moof`. Rows past
-/// [`MAX_FRAGMENT_SAMPLES`] are not read.
+/// The presentation and the decode time of a sample in media ticks.
+pub(crate) type Stamp = (i64, i64);
+
+/// What a `moof` states of a track in media ticks, from 0 on where no `tfdt` places it.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Brief {
+    /// A `traf` holds samples of the track, each with a `tfdt` or not all.
+    pub(crate) held: bool,
+    pub(crate) timed: bool,
+    pub(crate) first: Option<Stamp>,
+    /// The first sync sample.
+    pub(crate) key: Option<Stamp>,
+    /// The earliest presentation and the last end.
+    pub(crate) least: Option<i64>,
+    pub(crate) end: Option<i64>,
+}
+
+/// What the body of one `moof` states of each track into `briefs` and its rows' durations into
+/// `deltas`. Rows past [`MAX_FRAGMENT_SAMPLES`] are not read.
 pub(crate) fn summarize(
     moof: &[u8],
     movie: &Movie<'_>,
-    ends: &mut [Option<i64>],
+    briefs: &mut [Brief],
     deltas: &mut [Tally],
 ) -> Result<(), BoxError> {
     let mut rows = 0usize;
@@ -643,10 +674,13 @@ pub(crate) fn summarize(
             continue;
         };
         let trex = movie.trex.get(index).copied().unwrap_or_default();
-        let mut dts = match boxes::find_child(traf, boxtype::TFDT)? {
+        let Some(brief) = briefs.get_mut(index) else { continue };
+        let tfdt = match boxes::find_child(traf, boxtype::TFDT)? {
             Some(tfdt) => Some(i128::from(parse_tfdt(tfdt.body(traf))?)),
             None => None,
         };
+        (brief.timed, brief.held) = (tfdt.is_some() && (brief.timed || !brief.held), true);
+        let mut dts = tfdt.unwrap_or(0);
         let mut child = 0usize;
         while child + 8 <= traf.len() && !tfhd.empty {
             let h = boxes::read_box_header(traf, child)?;
@@ -655,7 +689,7 @@ pub(crate) fn summarize(
                 continue;
             }
             let mut run = parse_trun(h.body(traf))?;
-            for _ in 0..run.count {
+            for n in 0..run.count {
                 rows += 1;
                 if rows > MAX_FRAGMENT_SAMPLES {
                     return Ok(());
@@ -665,13 +699,21 @@ pub(crate) fn summarize(
                 if let Some(t) = deltas.get_mut(index) {
                     t.add(duration, 1);
                 }
-                let Some(at) = dts else { continue };
-                let end = at + i128::from(row.offset) + i128::from(duration);
-                let end = end.clamp(0, i128::from(i64::MAX)) as i64;
-                if let Some(e) = ends.get_mut(index) {
-                    *e = Some(e.map_or(end, |e| e.max(end)));
+                let ticks = |time: i128| time.clamp(0, i128::from(i64::MAX)) as i64;
+                let shown = dts + i128::from(row.offset);
+                let (stamp, end) =
+                    ((ticks(shown), ticks(dts)), ticks(shown + i128::from(duration)));
+                let flags = match (row.flags, n, run.first_flags) {
+                    (Some(flags), _, _) | (None, 0, Some(flags)) => flags,
+                    _ => tfhd.flags.unwrap_or(trex.flags),
+                };
+                if flags & NON_SYNC == 0 {
+                    brief.key.get_or_insert(stamp);
                 }
-                dts = Some(at + i128::from(duration));
+                brief.first.get_or_insert(stamp);
+                brief.least = Some(brief.least.map_or(stamp.0, |least| least.min(stamp.0)));
+                brief.end = Some(brief.end.map_or(end, |last| last.max(end)));
+                dts += i128::from(duration);
             }
         }
     }

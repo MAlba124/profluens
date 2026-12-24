@@ -79,6 +79,8 @@ struct Film {
     text: bool,
     /// The bytes of a picture.
     size: usize,
+    /// How many fragments a `sidx` names, each stretch has its own ahead of it.
+    segment: usize,
 }
 
 struct Made {
@@ -125,7 +127,14 @@ impl Film {
             timed: true,
         });
         let keys = (0..pictures).step_by(gop as usize).collect();
-        Film { cuts: cuts.collect(), keys, listed, text: false, size: 4 * SIZE }
+        Film {
+            cuts: cuts.collect(),
+            keys,
+            listed,
+            text: false,
+            size: 4 * SIZE,
+            segment: usize::MAX,
+        }
     }
 
     fn head(&self) -> Vec<u8> {
@@ -187,29 +196,36 @@ impl Film {
         [moof, boxed(b"mdat", &data)].concat()
     }
 
+    fn sidx(&self, cuts: &[Cut], fragments: &[Vec<u8>]) -> Vec<u8> {
+        let from = cuts[0].pictures.start * PICTURE;
+        let mut sidx = be32(&[1, 1000, from, 0, fragments.len() as u32]);
+        for (fragment, cut) in fragments.iter().zip(cuts) {
+            let key = self.keys.iter().find(|key| cut.pictures.contains(key));
+            let sap = match (key.map(|key| key - cut.pictures.start), self.listed) {
+                (Some(0), _) => 0x9000_0000,
+                (Some(into), Listed::SidxDeltas) => 0x1000_0000 + into * PICTURE,
+                (Some(_), Listed::SidxWrong) => 0x1000_0000,
+                _ => 0,
+            };
+            let lasts = cut.pictures.len() as u32 * PICTURE;
+            sidx.extend(be32(&[fragment.len() as u32, lasts, sap]));
+        }
+        full(b"sidx", &sidx)
+    }
+
     fn made(self) -> Made {
         let mut file = self.head();
         let head = file.len();
-        let fragments: Vec<Vec<u8>> = self.cuts.iter().map(|cut| self.fragment(cut)).collect();
-        if matches!(self.listed, Listed::Sidx | Listed::SidxDeltas | Listed::SidxWrong) {
-            let mut sidx = be32(&[1, 1000, 0, 0, fragments.len() as u32]);
-            for (fragment, cut) in fragments.iter().zip(&self.cuts) {
-                let key = self.keys.iter().find(|key| cut.pictures.contains(key));
-                let sap = match (key.map(|key| key - cut.pictures.start), self.listed) {
-                    (Some(0), _) => 0x9000_0000,
-                    (Some(into), Listed::SidxDeltas) => 0x1000_0000 + into * PICTURE,
-                    (Some(_), Listed::SidxWrong) => 0x1000_0000,
-                    _ => 0,
-                };
-                let lasts = cut.pictures.len() as u32 * PICTURE;
-                sidx.extend(be32(&[fragment.len() as u32, lasts, sap]));
-            }
-            file.extend(full(b"sidx", &sidx));
-        }
         let mut at = Vec::new();
-        for fragment in &fragments {
-            at.push(file.len() as u32);
-            file.extend(fragment);
+        for cuts in self.cuts.chunks(self.segment) {
+            let fragments: Vec<Vec<u8>> = cuts.iter().map(|cut| self.fragment(cut)).collect();
+            if matches!(self.listed, Listed::Sidx | Listed::SidxDeltas | Listed::SidxWrong) {
+                file.extend(self.sidx(cuts, &fragments));
+            }
+            for fragment in &fragments {
+                at.push(file.len() as u32);
+                file.extend(fragment);
+            }
         }
         if self.listed == Listed::Mfra {
             let tfra = |id: u32, rows: Vec<[u32; 2]>| {
@@ -235,8 +251,16 @@ impl Film {
     }
 }
 
-/// The numbers of the pictures and of the packets that went out.
-type Out = [Vec<u32>; 2];
+/// The numbers of the pictures and of the packets that went out, each with its stamp.
+type Out = [Vec<(u32, u64)>; 2];
+
+fn picture(n: u32) -> (u32, u64) {
+    (n, u64::from(n * PICTURE) * MS)
+}
+
+fn packet(n: u32) -> (u32, u64) {
+    (n, u64::from(n * PACKET) * 1_000_000_000 / 48_000)
+}
 
 impl Made {
     /// The tables as an open reads them, off the head and the tail.
@@ -260,7 +284,7 @@ impl Made {
         let key = self.film.keys.iter().rev().find(|key| **key * PICTURE <= ms).unwrap();
         // the one packet ahead that AAC warms up on
         let heard = (ms * 48).saturating_sub(PACKET) / PACKET;
-        [(*key..pictures).collect(), (heard..packets).collect()]
+        [(*key..pictures).map(picture).collect(), (heard..packets).map(packet).collect()]
     }
 
     /// What a reader the seek restarts puts out, fed `chunk` bytes a time.
@@ -280,9 +304,9 @@ impl Made {
         out
     }
 
-    /// Plays the first pictures through the element, seeks, and gives what went out behind the
-    /// flush. None where the player stays in the group it is in.
-    fn play(&self, pulled: bool, ms: u32, mode: SeekMode) -> Option<Out> {
+    /// Plays `first` pictures and some through the element, seeks, and gives what went out behind
+    /// the flush. None where the player stays in the group it is in.
+    fn play(&self, pulled: bool, first: usize, ms: u32) -> Option<Out> {
         let clock = MockClock::new();
         let shared: Arc<dyn Clock> = Arc::new(clock.clone());
         let mut p = Pipeline::with(DebugSpec::parse("warn"), false, Arc::clone(&shared));
@@ -304,8 +328,8 @@ impl Made {
         let mut run: Stepped = p.step(Arc::clone(&shared)).unwrap();
         let mut sought = false;
         for _ in 0..1_000_000u64 {
-            if !sought && out.lock().unwrap().numbers[0].len() > 2 {
-                p.control().seek(Timestamp(u64::from(ms) * MS), mode).unwrap();
+            if !sought && out.lock().unwrap().numbers[0].len() > first {
+                p.control().seek(Timestamp(u64::from(ms) * MS), SeekMode::Accurate).unwrap();
                 sought = true;
             }
             run.service();
@@ -334,7 +358,7 @@ impl Made {
             }
             let texted = Film { text: true, ..self.film.clone() }.made();
             for (film, pulled) in [(self, false), (&texted, true)] {
-                let Some(out) = film.play(pulled, ms, SeekMode::Accurate) else {
+                let Some(out) = film.play(pulled, 2, ms) else {
                     let index = film.tables().seek_index(&|_| true);
                     let named = |entry: &&IndexEntry| entry.time_ns <= u64::from(ms) * MS;
                     let before = index.entries.iter().filter(named).count();
@@ -349,7 +373,8 @@ impl Made {
 
 fn drain(reader: &mut Mp4Reader, out: &mut Out) {
     while let Some(sample) = reader.next_sample() {
-        out[sample.track_index].push(number(sample.payload.data()));
+        let at = reader.tracks()[sample.track_index].stamp_ns(sample.pts);
+        out[sample.track_index].push((number(sample.payload.data()), at));
     }
 }
 
@@ -457,7 +482,8 @@ impl Element for RecSink {
         while let Some(buf) = inputs.pop() {
             if !buf.flags.contains(BufferFlags::HEADER) {
                 let number = number(buf.memory.data());
-                self.out.lock().unwrap().numbers[self.pad].push(number);
+                let at = buf.pts.nanos().expect("a stamp");
+                self.out.lock().unwrap().numbers[self.pad].push((number, at));
             }
         }
         Ok(Flow::Ok)
@@ -492,7 +518,7 @@ fn a_group_too_large_to_hold_goes_out_where_the_index_names_it() {
         film.size = 4 << 20;
         let film = film.made();
         let [shown, heard] = film.read(3_950, 1 << 20);
-        assert_eq!(shown, (first..45).collect::<Vec<u32>>(), "{listed:?}");
+        assert_eq!(shown, (first..45).map(picture).collect::<Vec<_>>(), "{listed:?}");
         assert_eq!(heard, film.due(3_950)[1], "{listed:?}");
     }
 }
@@ -561,4 +587,45 @@ fn a_sidx_that_states_no_access_point_at_all_still_lists_its_fragments() {
     bare.film = film.film.clone();
     assert_eq!(bare.tables().fragments(), film.tables().fragments());
     bare.assert_seeks(&[700, 2_000, 3_950, 5_950]);
+}
+
+/// Nothing states a decode time but the lists, each a time of its own, so a restart takes it from
+/// them, from the fragments walked, or reads from the start.
+#[test]
+fn a_seek_in_a_movie_without_decode_times_keeps_its_stamps() {
+    let points = [0, 700, 1_950, 2_000, 3_950, 4_050, 5_950];
+    for listed in [Listed::Nowhere, Listed::Mfra, Listed::Sidx] {
+        for cut in [5, 20] {
+            let mut film = Film::even(60, 20, cut, listed);
+            film.cuts.iter_mut().for_each(|cut| cut.timed = false);
+            let film = film.made();
+            film.assert_seeks(&points);
+            for (first, ms) in [(45, 700), (45, 2_450), (30, 4_450)] {
+                let out = film.play(false, first, ms).unwrap_or_else(|| film.due(ms));
+                assert_eq!(out, film.due(ms), "{listed:?} to {ms} ms from {first}");
+            }
+        }
+    }
+}
+
+/// The first fragment of a segment states its times alone, as MP4Box writes them. The `sidx` times
+/// the pictures and not the sound, so a restart goes to the start of a segment.
+#[test]
+fn a_seek_among_fragments_without_decode_times_restarts_at_a_segment() {
+    // the last fragment starts a segment too, so it does not tell of the others
+    for (cut, cuts, segment, size) in [(20, 7, 3, 40_000), (5, 25, 6, 4 * SIZE)] {
+        let mut film = Film::even(cut * cuts, 20, cut, Listed::Sidx);
+        (film.segment, film.size) = (segment, size);
+        for (n, cut) in film.cuts.iter_mut().enumerate() {
+            cut.timed = n % segment == 0;
+        }
+        let film = film.made();
+        // sought before and after the second fragment is read
+        for first in [2, 45] {
+            for ms in [7_450, 9_950, 11_000] {
+                let out = film.play(false, first, ms).expect("a seek");
+                assert_eq!(out, film.due(ms), "to {ms} ms from {first}, {segment} a segment");
+            }
+        }
+    }
 }

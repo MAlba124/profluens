@@ -187,8 +187,8 @@ fn a_target_anywhere_past_the_restart_starts_on_the_samples_of_a_full_decode() {
     assert_eq!(needed, Some(0), "primed from the first sample behind a restart");
 }
 
-#[test]
-fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+/// Two seconds of frames under their stamps, behind their head.
+fn stamped_frames() -> (Vec<u8>, Vec<(Vec<u8>, Timestamp)>) {
     const BLOCK: u64 = 1152;
     let (mut enc, header) =
         FlacEncoder::new_streaming(RATE, CHANNELS, SampleFormat::S16, BLOCK as u32)
@@ -199,7 +199,19 @@ fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
         .enumerate()
         .map(|(index, packet)| (packet, grid(index as u64 * BLOCK, RATE)))
         .collect();
+    (head, stamped)
+}
+
+#[test]
+fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+    let (head, stamped) = stamped_frames();
     for pause_ms in [300, 16_000] {
         pause::check(&mut new(), Some(&head), &stamped, pause_ms, 1);
     }
+}
+
+#[test]
+fn a_loss_an_overlap_and_a_wrong_stamp_leave_the_sound_where_the_stamps_say() {
+    let (head, stamped) = stamped_frames();
+    pause::check_stamps(&new, Some(&head), &stamped);
 }

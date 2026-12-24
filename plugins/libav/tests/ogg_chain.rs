@@ -376,7 +376,8 @@ fn seek_speex(file: &[u8], at: Timestamp) -> Behind {
 
 /// A seek pulled to the start or into the first page of audio reads the file again from byte 0.
 /// Every header goes out flagged, the comment is never decoded as 20 ms of sound, so the decode
-/// behind the flush is ffmpeg's from the seek's point, stamped from it.
+/// behind the flush is ffmpeg's from the seek's point, stamped from it. The granules start
+/// behind the encoder's lookahead, which ffmpeg puts out.
 #[test]
 fn a_speex_seek_pulled_decodes_as_ffmpeg_does_from_its_point() {
     let both: Vec<&str> = THEORA[..4]
@@ -403,9 +404,12 @@ fn a_speex_seek_pulled_decodes_as_ffmpeg_does_from_its_point() {
 }
 
 const RATE: u64 = 16_000;
+/// Samples of libspeex in wideband, its first page's granule is as many short.
+const LOOKAHEAD: usize = 143;
 
 fn speex_matches_from(got: &Recorded, want: &[u8], what: &str) {
     let pcm: Vec<u8> = got.iter().flat_map(|g| g.1.iter().copied()).collect();
+    let want = &want[LOOKAHEAD * 2..];
     assert_eq!(pcm.len(), want.len(), "{what}: every sample from the point once");
     let s = |b: &[u8]| -> Vec<i16> {
         b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect()

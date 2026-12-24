@@ -1,7 +1,7 @@
 //! `opusdec`, Opus packets to `f32` or `s16` PCM at the best rate downstream takes.
 
 use profluens_audio::{
-    DELAY_FIELDS, FIELD_LAYOUT, LAYOUT_FIELD, Place, Rebase, SampleFormat, declared_delay,
+    DELAY_FIELDS, FIELD_LAYOUT, Follow, LAYOUT_FIELD, Place, Rebase, SampleFormat, declared_delay,
     default_layout, delay_frames, link_samples, place,
 };
 use profluens_core::batch::Inputs;
@@ -190,6 +190,11 @@ pub struct OpusDec {
     pending: Pcm,
     pending_pos: usize,
     at: Place,
+    follow: Follow,
+    /// Pending is the sound of one packet that waits for the next stamp.
+    waits: bool,
+    /// Frames of the last packet that decoded.
+    frame_len: usize,
     decoded: u64,
     dropped: u64,
 }
@@ -217,6 +222,9 @@ impl OpusDec {
             pending: Pcm::S16(Vec::new()),
             pending_pos: 0,
             at: Place::default(),
+            follow: Follow::default(),
+            waits: false,
+            frame_len: 0,
             decoded: 0,
             dropped: 0,
         }
@@ -327,6 +335,27 @@ impl OpusDec {
         }
     }
 
+    /// Moves the count to the stamp `pts` of the packet decoded next where the two part.
+    fn settle(&mut self, ctx: &mut Ctx, pts: Timestamp) -> Result<(), Error> {
+        if self.rebase != Rebase::Counting || (pts.is_none() && !self.waits) {
+            return Ok(());
+        }
+        let ready = (self.pending.len() - self.pending_pos) / self.channels.max(1);
+        let apart = self.at.parting(pts, self.rate, self.delay(ctx), ready);
+        let to = self.follow.stamp(pts, apart, self.rate);
+        self.waits = to.hold;
+        if to.by != 0 {
+            log!(&*ctx, Level::Debug, "resync", counted = self.at.position, frames = to.by);
+            self.at.shift(to.by, self.rate);
+        }
+        self.emit_pending(ctx, false).map(|_| ())
+    }
+
+    /// Takes the stamp of a packet still held as it is.
+    fn release(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        self.settle(ctx, Timestamp::NONE)
+    }
+
     fn decode_audio(&mut self, ctx: &mut Ctx, packet: &[u8]) -> Result<(), Error> {
         let decoded = self.dec.decode_into(packet, &mut self.pending).and_then(|ch| {
             let ch = usize::from(ch).max(1);
@@ -357,12 +386,17 @@ impl OpusDec {
                 self.pending.clear();
                 self.pending_pos = 0;
                 self.rebase.dropped();
+                if self.rebase == Rebase::Counting {
+                    // Its own length is not to be trusted, a stamp says better.
+                    self.at.shift(self.frame_len as i64, self.rate);
+                }
                 return Ok(());
             }
         };
         self.pending_pos = 0;
         self.decoded += 1;
         self.announce(ctx, channels);
+        self.frame_len = self.pending.len() / channels;
         if let Some(order) = &self.order {
             match &mut self.pending {
                 Pcm::S16(v) => reorder(v, self.channels, order),
@@ -405,7 +439,7 @@ impl Element for OpusDec {
     }
 
     fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        if !self.emit_pending(ctx, true)? {
+        if !self.waits && !self.emit_pending(ctx, true)? {
             return Ok(Flow::Ok); // pool full, yield with the input buffered
         }
         while let Some(buf) = inputs.pop() {
@@ -416,6 +450,9 @@ impl Element for OpusDec {
                     log!(&*ctx, Level::Warn, "head_rejected", reason = e.reason());
                 }
                 if let Ok(head) = head {
+                    // Its pre-skip is no lead of a packet still held.
+                    self.release(ctx)?;
+                    self.emit_pending(ctx, false)?;
                     log!(
                         &*ctx,
                         Level::Info,
@@ -466,16 +503,10 @@ impl Element for OpusDec {
                 continue; // RFC 7845 section 5.2 comment header
             }
             self.rebase.input(buf.pts);
-            if self.rebase == Rebase::Counting {
-                let mut at = self.at;
-                if let Some(frames) = at.past_pause(buf.pts, self.rate, || self.delay(ctx)) {
-                    log!(&*ctx, Level::Debug, "pause", frames = frames);
-                    self.at = at;
-                }
-            }
+            self.settle(ctx, buf.pts)?;
             self.decode_audio(ctx, data)?;
             self.cut_to(ctx, buf.duration);
-            if !self.emit_pending(ctx, true)? {
+            if !self.waits && !self.emit_pending(ctx, true)? {
                 return Ok(Flow::Ok); // pool filled mid-packet, carry the rest, yield
             }
         }
@@ -492,9 +523,12 @@ impl Element for OpusDec {
                 self.pending_pos = 0;
                 self.rebase = Rebase::Open;
                 self.at.lead = 0;
+                self.follow.restart();
+                self.waits = false;
             }
             // Opus has no decoder-buffered frames, only the carry drains.
             Event::Eos => {
+                self.release(ctx)?;
                 self.emit_pending(ctx, false)?;
                 let level = if self.dropped > 0 { Level::Warn } else { Level::Info };
                 log!(

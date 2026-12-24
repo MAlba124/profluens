@@ -2,7 +2,7 @@
 //! is announced at runtime through [`Ctx::announce_format`].
 
 use profluens_audio::bytes_in::ByteIn;
-use profluens_audio::{DELAY_FIELDS, Place, Rebase, declared_delay, delay_frames};
+use profluens_audio::{DELAY_FIELDS, Follow, Place, Rebase, declared_delay, delay_frames};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
@@ -103,6 +103,9 @@ pub struct FlacDec {
     channels: usize,
     at: Place,
     rebase: Rebase,
+    follow: Follow,
+    /// Pending is the frame of one packet that waits for the next stamp.
+    waits: bool,
     indexing: Option<Option<u64>>,
     index: Indexed,
     input: ByteIn,
@@ -292,6 +295,23 @@ impl FlacDec {
         Ok(())
     }
 
+    /// Moves the count to the stamp `pts` of the packet decoded next where the two part. Without
+    /// one a held frame goes out where its own stamp says.
+    fn settle(&mut self, ctx: &mut Ctx, pts: Timestamp) -> Result<(), Error> {
+        if self.rebase != Rebase::Counting || (pts.is_none() && !self.waits) {
+            return Ok(());
+        }
+        let delay = delay_frames(declared_delay(ctx, Self::IN), self.rate);
+        let ready = (self.pending.len() - self.pending_pos) / self.channels.max(1);
+        let to = self.follow.stamp(pts, self.at.parting(pts, self.rate, delay, ready), self.rate);
+        self.waits = to.hold;
+        if to.by != 0 {
+            log!(&*ctx, Level::Debug, "resync", counted = self.at.position, frames = to.by);
+            self.at.shift(to.by, self.rate);
+        }
+        self.emit_pending(ctx, false).map(|_| ())
+    }
+
     fn pts_now(&self) -> Timestamp {
         if self.rate == 0 {
             return Timestamp::NONE;
@@ -381,18 +401,27 @@ impl FlacDec {
     }
 
     fn pass(&mut self, ctx: &mut Ctx, inputs: &mut Inputs<'_>) -> Result<Flow, Error> {
-        if !self.emit_pending(ctx, true)? {
+        if !self.waits && !self.emit_pending(ctx, true)? {
             // Pool full. Yield without consuming input so the sink drains.
             ctx.hold_end();
             return Ok(Flow::Ok);
         }
         let mut emitted = 0u32;
         loop {
-            let pulled = self.dec.pull_into(&mut self.pending);
+            let mut held = self.waits && !self.pending.is_empty();
+            // More behind the held frame has no stamp of its own.
+            if held && !self.dec.buffered().is_empty() {
+                self.settle(ctx, Timestamp::NONE)?;
+                held = false;
+            }
+            let pulled = if held { Ok(None) } else { self.dec.pull_into(&mut self.pending) };
             self.note_errors(ctx);
             match pulled {
                 Ok(Some(())) => {
                     self.frame_ready(ctx)?;
+                    if self.waits {
+                        continue;
+                    }
                     // Frames before the presentation point do not use up the batch.
                     let produced = self.skip_before_point(ctx);
                     if !self.emit_pending(ctx, true)? {
@@ -424,13 +453,7 @@ impl FlacDec {
                             Framing::Native | Framing::OggBody => {}
                         }
                         self.rebase.input(buf.pts);
-                        if self.rebase == Rebase::Counting
-                            && let Some(frames) = self.at.past_pause(buf.pts, self.rate, || {
-                                delay_frames(declared_delay(ctx, Self::IN), self.rate)
-                            })
-                        {
-                            log!(&*ctx, Level::Debug, "pause", frames = frames);
-                        }
+                        self.settle(ctx, buf.pts)?;
                         self.dec.push(data); // `buf` recycles on drop
                         self.index_head(ctx);
                     }
@@ -479,6 +502,8 @@ impl Element for FlacDec {
         self.channels = 0;
         self.at = Place::default();
         self.rebase = Rebase::Open;
+        self.follow = Follow::default();
+        self.waits = false;
         self.index = if self.indexing.is_some() { Indexed::Head } else { Indexed::Off };
         self.errors = 0;
         // A new run opens with the mapping packet.
@@ -497,6 +522,7 @@ impl Element for FlacDec {
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         if matches!(event, Event::Eos) {
+            self.settle(ctx, Timestamp::NONE)?;
             self.publish_grown(ctx);
             self.log_eos(ctx);
         }
@@ -513,6 +539,8 @@ impl Element for FlacDec {
             self.pending_pos = 0;
             self.rebase = Rebase::Open;
             self.at.lead = 0;
+            self.follow.restart();
+            self.waits = false;
             return Ok(());
         }
         // End of stream. What is left is a truncated tail, which is dropped.
@@ -529,6 +557,8 @@ impl Element for FlacDec {
         self.channels = 0;
         self.at = Place::default();
         self.rebase = Rebase::Open;
+        self.follow = Follow::default();
+        self.waits = false;
         self.index = Indexed::Off;
     }
 }

@@ -589,7 +589,7 @@ fn landed(data: &[u8], target: u64) -> Vec<Ev> {
     }
     let from: Vec<&Packet> =
         packets.iter().filter(|p| p.serial == key && p.granule > page).collect();
-    let stamps = stamps(&from, &packets[0].data, page, clock.stamp(page).unwrap());
+    let stamps = stamps(&from, &packets[0].data, (page, 0), clock.stamp(page).unwrap());
     let mut evs: Vec<Ev> = from
         .iter()
         .zip(stamps)
@@ -611,7 +611,8 @@ fn from_head(packets: &[Packet], serial: u32) -> Vec<Ev> {
     let (head, media) = mine.split_at(Mapping::identify(ident).header_packets(ident) as usize);
     let stamps = match first_start(media, ident) {
         Some(start) => {
-            stamps(media, ident, start, granule_clock(ident).unwrap().stamp(start).unwrap())
+            let at = granule_clock(ident).unwrap().stamp(start).unwrap();
+            stamps(media, ident, (start, lookahead(media, ident)), at)
         }
         None => (0..media.len()).map(|i| (i == 0).then_some(0)).collect(),
     };
@@ -643,22 +644,40 @@ fn first_start(packets: &[&Packet], ident: &[u8]) -> Option<u64> {
     Some(packets[to_end].granule.saturating_sub(samples?))
 }
 
+/// The samples a Speex stream has ahead of its granule 0.
+fn lookahead(packets: &[&Packet], ident: &[u8]) -> u64 {
+    if Mapping::identify(ident) != Mapping::Speex {
+        return 0;
+    }
+    let to_end = packets.iter().position(|p| p.last).expect("a page end");
+    let samples: u64 =
+        packets[..=to_end].iter().filter_map(|p| length(ident, &p.data)).map(u64::from).sum();
+    samples.saturating_sub(packets[to_end].granule)
+}
+
 /// The stamps of a stream's packets from a landing on the page ending at `page` stamped `at`, the
 /// first at `at`, each after it later by the samples between, a page's granule ending its packets.
+/// The first `lead` samples are ahead of the page's granule and stamped with it.
 /// Only the first stamped for a mapping whose packet lengths the demuxer does not read.
-fn stamps(packets: &[&Packet], ident: &[u8], page: u64, at: u64) -> Vec<Option<u64>> {
+fn stamps(
+    packets: &[&Packet],
+    ident: &[u8],
+    (page, lead): (u64, u64),
+    at: u64,
+) -> Vec<Option<u64>> {
     let rate = match (Mapping::identify(ident), granule_clock(ident)) {
         (Mapping::Opus, _) => 48_000u128,
         (Mapping::Flac | Mapping::Speex, Some(GranuleClock::Rate(rate))) => u128::from(rate),
         _ => return (0..packets.len()).map(|i| (i == 0).then_some(at)).collect(),
     };
-    let mut start = page;
+    let mut start = i128::from(page) - i128::from(lead);
     let mut out = Vec::with_capacity(packets.len());
     for p in packets {
-        out.push(Some(at + (u128::from(start - page) * 1_000_000_000 / rate) as u64));
-        start += u64::from(length(ident, &p.data).expect("a packet length"));
+        let since = u128::try_from(start - i128::from(page)).unwrap_or(0);
+        out.push(Some(at + (since * 1_000_000_000 / rate) as u64));
+        start += i128::from(length(ident, &p.data).expect("a packet length"));
         if p.last && p.granule != GRANULE_NONE {
-            start = p.granule;
+            start = i128::from(p.granule);
         }
     }
     out
@@ -900,7 +919,11 @@ fn behind_a_seek_every_pad_restarts_with_its_time() {
             let from = &mine[mine.len() - tail.len()..];
             let start = first_start(from, ident).expect("a page end");
             let at = granule_clock(ident).unwrap().stamp(start).unwrap();
-            assert_eq!(pts_of(b), stamps(from, ident, start, at), "{what} other");
+            assert_eq!(
+                pts_of(b),
+                stamps(from, ident, (start, lookahead(from, ident)), at),
+                "{what} other"
+            );
             assert_eq!(pull.index, push.index, "{what}: the index");
         }
     }
@@ -1023,7 +1046,8 @@ fn from_the_start_every_media_packet_is_stamped_from_the_granules() {
             })
             .sum();
         let start = media[to_end].granule - samples;
-        let want = stamps(&media, ident, start, clock.stamp(start).unwrap());
+        let want =
+            stamps(&media, ident, (start, lookahead(&media, ident)), clock.stamp(start).unwrap());
         for opts in [PUSH, PULL] {
             let out = demux(path, opts);
             let got: Vec<Option<u64>> = out
@@ -1110,7 +1134,7 @@ fn a_speex_or_theora_seek_pulled_lands_by_its_granules() {
         let at = clock.stamp(page).expect("a stamp");
         let pts = match theora {
             true => (0..from.len()).map(|i| Some(at + i as u64 * 1_000_000_000 / 15)).collect(),
-            false => stamps(&from, ident, page, at),
+            false => stamps(&from, ident, (page, 0), at),
         };
         let want: Vec<Ev> = from
             .iter()
@@ -1187,8 +1211,17 @@ fn behind_a_seek_a_theora_files_speex_pad_is_on_its_own_time() {
                 "{what}: {:?}, not the landing's",
                 got[0]
             );
-            assert_eq!(got, stamps(from, ident, start, start * 1_000_000_000 / 16_000), "{what}");
-            assert_eq!(got[1].zip(got[0]).map(|(b, a)| b - a), Some(20_000_000), "{what}");
+            assert_eq!(
+                got,
+                stamps(
+                    from,
+                    ident,
+                    (start, lookahead(from, ident)),
+                    start * 1_000_000_000 / 16_000
+                ),
+                "{what}"
+            );
+            assert_eq!(got[2].zip(got[1]).map(|(b, a)| b - a), Some(20_000_000), "{what}");
         }
     }
 }

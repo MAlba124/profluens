@@ -925,3 +925,34 @@ fn a_5_1_to_stereo_change_is_no_format_change_under_a_stereo_request() {
     assert!((4 * 48_000 - 3072..=4 * 48_000 + 3072).contains(&frames), "{frames} sample frames");
     assert_eq!(warnings(&mut h), 0);
 }
+
+/// Parsed frames go by the stamps no sooner than a second one bears the first out.
+#[test]
+fn one_wrong_stamp_and_jitter_leave_ac3_as_it_is() {
+    let bytes = include_bytes!("fixtures/st96k_20.ac3");
+    let played = |off_ms: &dyn Fn(usize) -> i64| {
+        let mut h = Harness::with_slot_size(LibavAudioDec::ac3(), SLOT);
+        let mut out = Vec::new();
+        for (index, frame) in bytes.chunks(384).enumerate() {
+            let mut b = h.alloc(frame);
+            let pts = 1_000 + index as i64 * 32 + off_ms(index);
+            b.pts = Timestamp::from_millis(pts as u64);
+            h.push(b).expect("push");
+            out.extend(h.drain_outputs());
+        }
+        out.extend(h.eos().expect("eos"));
+        out.iter().map(|b| (b.pts, b.memory.data().to_vec())).collect::<Vec<_>>()
+    };
+    let plain = played(&|_| 0);
+    let sound = |out: &[(Timestamp, Vec<u8>)]| -> Vec<u8> {
+        out.iter().flat_map(|(_, pcm)| pcm.iter().copied()).collect()
+    };
+    for off_ms in [-1_500, -150, 32, 150, 1_500] {
+        let wrong = played(&|index| if index == 10 { off_ms } else { 0 });
+        assert!(sound(&wrong) == sound(&plain), "one stamp {off_ms} ms off");
+        assert_eq!(wrong.last().map(|b| b.0), plain.last().map(|b| b.0), "{off_ms} ms");
+    }
+    // Past half a frame, both ways.
+    let jitter = played(&|index| [0, 17, -4, 9, -17, 3, 18, -9][index % 8]);
+    assert!(sound(&jitter) == sound(&plain), "jitter");
+}

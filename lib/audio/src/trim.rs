@@ -81,49 +81,137 @@ impl Rebase {
     }
 }
 
-/// Stamps a [`StampGrid`] looks back over.
+/// Stamps a [`Follow`] looks back over.
 const GRID_STAMPS: usize = 16;
+/// Sound and picture this far apart pass for one.
+const AGREE_NS: u64 = 20_000_000;
+/// Past this a parting is a pause, an overlap or a wrong stamp, the next stamp says which.
+const LARGE_NS: u64 = 100_000_000;
+/// What two stamps rounded to the millisecond part by at most.
+const STEADY_NS: u64 = 2_000_000;
+/// The least step steady stamps are followed by.
+const STEP_NS: u64 = 5_000_000;
+/// Stamps in a row that have to part the same way for a small move.
+const SAME_WAY: u8 = 4;
 
-/// What the stamps of a container resolve, from the last stamps seen. Frames are whole, so an
-/// exact stamp parts from the count by whole frames. One that does not was rounded, up or down
-/// by less than the common step of the stamps. The count stands on such a stamp too, so a
-/// parting within two steps is no lost frame.
+/// Where the count goes at a stamped packet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct StampGrid {
-    steps: [u64; GRID_STAMPS],
-    next: usize,
-    last: Option<u64>,
-    /// Stamps left before the stamps count as exact again.
-    rounded: usize,
+pub struct Move {
+    /// Frames the count moves by ahead of what is not put out yet, back below zero.
+    pub by: i64,
+    /// The sound of this packet waits for the next stamp.
+    pub hold: bool,
 }
 
-impl StampGrid {
-    /// Takes the stamp of a frame it puts `diff` samples past the count. True when the two agree
-    /// as far as the stamps resolve, within half a frame or within the rounding of the stamps.
-    pub fn agrees(&mut self, stamp: Timestamp, diff: i128, frame_len: usize, rate: u32) -> bool {
-        if stamp.is_none() || frame_len == 0 {
-            return true;
+/// How a decoder that counts samples follows the stamps of its packets. It takes how far each
+/// stamp parts from the count, in frames.
+///
+/// Steady stamps part from the count by what they did before, so a step of [`STEP_NS`] in one is
+/// a lost packet or an overlap. In jittery ones only a parting that lasts is followed. A step and
+/// a large parting are held until the next stamp bears them out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Follow {
+    steps: [u64; GRID_STAMPS],
+    next: usize,
+    last: Option<Timestamp>,
+    rate: u32,
+    /// Stamps left before the stamps count as steady.
+    unsteady: u8,
+    before: i64,
+    /// The least of the last `run` partings, all the same way.
+    least: i64,
+    run: u8,
+    held: Option<i64>,
+}
+
+fn frames_in(ns: u64, rate: u32) -> u64 {
+    (u128::from(ns) * u128::from(rate) / NANOS) as u64
+}
+
+impl Follow {
+    /// Takes a packet stamped `pts`, `apart` frames past the count at `rate`.
+    pub fn stamp(&mut self, pts: Timestamp, apart: i64, rate: u32) -> Move {
+        if pts.is_none() || rate == 0 {
+            return Move { by: self.unstamped(), hold: false };
         }
-        if let Some(last) = self.last.replace(stamp.0)
-            && last != stamp.0
-        {
-            self.steps[self.next] = last.abs_diff(stamp.0);
+        if self.rate != rate {
+            self.rescale(rate);
+        }
+        let mut by = 0;
+        if let Some(held) = self.held.take() {
+            if apart.abs_diff(held) < apart.unsigned_abs() {
+                (by, self.before) = (held, 0);
+            } else {
+                self.unsteady = GRID_STAMPS as u8;
+            }
+        }
+        // A stamp said again was rounded.
+        if self.last == Some(pts) {
+            self.unsteady = GRID_STAMPS as u8;
+            return Move { by, hold: false };
+        }
+        if let Some(last) = self.last.replace(pts) {
+            self.steps[self.next] = last.0.abs_diff(pts.0);
             self.next = (self.next + 1) % GRID_STAMPS;
         }
-        // A sample of slack, an exact stamp is carried in ns.
-        let off = diff.rem_euclid(frame_len as i128);
-        let off_grid = off.min(frame_len as i128 - off) > 1;
-        self.rounded = if off_grid { GRID_STAMPS } else { self.rounded.saturating_sub(1) };
-        let apart = diff.unsigned_abs();
-        if apart <= (frame_len / 2) as u128 {
-            return true;
+        let apart = apart - by;
+        let (off, step) = (apart.unsigned_abs(), apart.abs_diff(self.before));
+        let over = |ns: u64| off > frames_in(ns, rate);
+        let stepped = self.unsteady == 0 && over(STEP_NS) && step > frames_in(STEP_NS, rate);
+        if stepped || (over(LARGE_NS) && !self.rounded(off)) {
+            (self.held, self.run) = (Some(apart), 0);
+            return Move { by, hold: true };
         }
-        // Under two steps nothing tells a rounded stamp from a lost frame, a later stamp does.
-        if self.steps[1] == 0 {
-            return true;
+        self.unsteady = if step > frames_in(STEADY_NS, rate) {
+            GRID_STAMPS as u8
+        } else {
+            self.unsteady.saturating_sub(1)
+        };
+        self.before = apart;
+        if !over(AGREE_NS) || self.rounded(off) {
+            self.run = 0;
+            return Move { by, hold: false };
         }
-        let step = self.steps.iter().fold(0, |g, s| gcd(g, *s));
-        self.rounded > 0 && apart * NANOS < 2 * u128::from(step) * u128::from(rate)
+        if self.run == 0 || (self.least > 0) != (apart > 0) {
+            (self.least, self.run) = (apart, 0);
+        }
+        if off < self.least.unsigned_abs() {
+            self.least = apart;
+        }
+        self.run += 1;
+        if self.run == SAME_WAY {
+            self.run = 0;
+            self.before -= self.least;
+            by += self.least;
+        }
+        Move { by, hold: false }
+    }
+
+    /// No stamp comes to bear the held parting out, so it is taken as it is.
+    pub fn unstamped(&mut self) -> i64 {
+        self.held.take().inspect(|_| self.before = 0).unwrap_or(0)
+    }
+
+    /// The count starts anew. What is known of the stamps stays.
+    pub fn restart(&mut self) {
+        (self.last, self.held) = (None, None);
+        (self.before, self.run) = (0, 0);
+    }
+
+    /// Whether the rounding of the stamps explains a parting of `off` frames. The count stands
+    /// on a rounded stamp too, so it is two of their common steps.
+    #[cold]
+    fn rounded(&self, off: u64) -> bool {
+        let step = self.steps.iter().fold(0, |common, step| gcd(common, *step));
+        self.unsteady > 0 && off < frames_in(step.saturating_mul(2), self.rate)
+    }
+
+    fn rescale(&mut self, rate: u32) {
+        let old = i128::from(self.rate.max(1));
+        let scale = |frames: i64| (i128::from(frames) * i128::from(rate) / old) as i64;
+        (self.before, self.least) = (scale(self.before), scale(self.least));
+        self.held = self.held.map(scale);
+        self.rate = rate;
     }
 }
 
@@ -154,7 +242,7 @@ pub fn delay_frames(delay: Timestamp, rate: u32) -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Place {
     pub position: u64,
-    /// Frames ahead of it that fall before time zero.
+    /// Frames ahead of it to cut, before time zero or put out once already.
     pub lead: u64,
 }
 
@@ -163,30 +251,32 @@ pub fn place(stamped: u64, delay: u64) -> Place {
     Place { position: stamped.saturating_sub(delay), lead: delay.saturating_sub(stamped) }
 }
 
-/// How far past the count a packet's stamp has to be for a pause in the sound. Under it are
-/// rounded stamps, a clock that drifts, and the block a Vorbis packet's sound comes late by.
-const PAUSE_NS: u64 = 100_000_000;
+/// The longest overlap that is cut. Further back the stamps start over and the count with them.
+const MAX_BACK_NS: u64 = 10_000_000_000;
 
 impl Place {
-    /// Moves the count behind a pause, where the next packet is stamped `pts`, `delay` frames
-    /// ahead. Gives the frames of the pause, None while the packets run on.
-    pub fn past_pause(
-        &mut self,
-        pts: Timestamp,
-        rate: u32,
-        delay: impl FnOnce() -> u64,
-    ) -> Option<u64> {
-        if pts.is_none() || rate == 0 || self.lead > 0 {
-            return None;
+    /// How far a packet stamped `pts`, `delay` frames ahead, parts from the count behind `ready`
+    /// frames decoded and not put out.
+    pub fn parting(&self, pts: Timestamp, rate: u32, delay: u64, ready: usize) -> i64 {
+        let whole = |frames: u64| i64::try_from(frames).unwrap_or(i64::MAX);
+        let stamped = whole(position_at(pts, rate)).saturating_sub(whole(delay));
+        let counted = whole(self.position).saturating_sub(whole(self.lead));
+        stamped.saturating_sub(counted.saturating_add(ready as i64))
+    }
+
+    /// Moves the count ahead of the next frame. Going back cuts the frames it has been past.
+    pub fn shift(&mut self, by: i64, rate: u32) {
+        let frames = by.unsigned_abs();
+        if by < 0 {
+            self.lead = self.lead.saturating_add(frames);
+            if self.lead > frames_in(MAX_BACK_NS, rate) {
+                self.position = self.position.saturating_sub(std::mem::take(&mut self.lead));
+            }
+            return;
         }
-        let due = |at: u64| {
-            at.checked_sub(self.position).filter(|ahead| time_at(*ahead, rate).0 > PAUSE_NS)
-        };
-        let stamped = position_at(pts, rate);
-        due(stamped)?;
-        let pause = due(stamped.saturating_sub(delay()))?;
-        self.position += pause;
-        Some(pause)
+        let uncut = frames.min(self.lead);
+        self.lead -= uncut;
+        self.position = self.position.saturating_add(frames - uncut);
     }
 
     pub fn cut(&mut self, frames: usize, rate: u32, point: Option<Timestamp>) -> usize {
@@ -264,42 +354,213 @@ mod tests {
     use super::*;
     use crate::format::SampleFormat;
 
-    #[test]
-    fn a_count_moves_behind_a_pause_and_stands_on_anything_less() {
-        let at = |position, lead| Place { position, lead };
-        let ms = Timestamp::from_millis;
-        let cases = [
-            // position, lead, stamp, delay, the pause
-            (48_000, 0, ms(1_000), 0, None),
-            (48_000, 0, ms(1_100), 0, None),
-            (48_000, 0, ms(1_101), 0, Some(4_848)),
-            (48_000, 0, ms(17_000), 312, Some(767_688)),
-            (48_000, 0, ms(1_104), 312, None),
-            (48_000, 0, ms(500), 0, None),
-            (48_000, 0, Timestamp::NONE, 0, None),
-            (0, 312, ms(5_000), 312, None),
-        ];
-        for (position, lead, pts, delay, want) in cases {
-            let mut place = at(position, lead);
-            assert_eq!(place.past_pause(pts, 48_000, || delay), want, "{position} {pts:?}");
-            assert_eq!(place, at(position + want.unwrap_or(0), lead));
+    const HZ: u32 = 48_000;
+
+    fn ms(millis: i64) -> i64 {
+        millis * i64::from(HZ) / 1000
+    }
+
+    /// A decoder of packets `len` frames long that does what [`Follow`] says. Gives the frame of
+    /// the film each packet is put out at, the packet and by how much it moved the count.
+    struct Counting {
+        follow: Follow,
+        place: Place,
+        ready: usize,
+        moves: Vec<(usize, i64)>,
+    }
+
+    impl Counting {
+        fn at(position: u64) -> Self {
+            let place = Place { position, lead: 0 };
+            Counting { follow: Follow::default(), place, ready: 0, moves: Vec::new() }
         }
-        assert_eq!(at(0, 0).past_pause(ms(5_000), 0, || 0), None, "no rate yet");
+
+        /// The start of this packet's sound if it went out now.
+        fn take(&mut self, index: usize, pts: Timestamp, len: usize) -> i64 {
+            let apart = self.place.parting(pts, HZ, 0, self.ready);
+            let to = self.follow.stamp(pts, apart, HZ);
+            if to.by != 0 {
+                self.moves.push((index, to.by));
+            }
+            self.place.shift(to.by, HZ);
+            for _ in 0..self.ready {
+                self.place.cut(1, HZ, None);
+                self.place.position += u64::from(self.place.lead == 0);
+            }
+            self.ready = 0;
+            let start = self.place.position as i64 - self.place.lead as i64;
+            if to.hold {
+                self.ready = len;
+                return start;
+            }
+            let cut = self.place.cut(len, HZ, None);
+            self.place.position += (len - cut) as u64;
+            start
+        }
+    }
+
+    /// Packets of `len` frames, stamped where they belong plus what `off` says in frames. The
+    /// count starts on the first stamp. Gives the moves, and how far off the last packet stands.
+    fn followed(len: usize, count: usize, off: impl Fn(usize) -> i64) -> (Vec<(usize, i64)>, i64) {
+        let base = 480_000;
+        let due = |index: usize| base + (index * len) as i64 + off(index);
+        let mut decoder = Counting::at(due(0) as u64);
+        let mut last = 0;
+        for index in 0..count {
+            let pts = stamp(due(index) as u128, HZ);
+            last = decoder.take(index, pts, len) - due(index);
+        }
+        (decoder.moves, last)
+    }
+
+    #[test]
+    fn a_step_the_next_stamp_bears_out_is_followed_whole_and_one_it_does_not_is_not() {
+        let from = |at: usize, by: i64| move |index: usize| if index >= at { by } else { 0 };
+        let only = |at: usize, by: i64| move |index: usize| if index == at { by } else { 0 };
+        // The packet length, the step at packet 20, both ways and for each kind of step.
+        for len in [40, 480, 512, 960, 1024, 1152, 1536, 4096, 65_535] {
+            for millis in [6, 10, 21, 60, 85, 99, 101, 150, 700, 1_500, 5_000] {
+                for by in [ms(millis), -ms(millis)] {
+                    // A stamp said twice, ten milliseconds are let stand.
+                    if by == -(len as i64) {
+                        continue;
+                    }
+                    let label = format!("{len} frames, a step of {by}");
+                    let (moves, last) = followed(len, 40, from(20, by));
+                    assert_eq!(moves.len(), 1, "{label}");
+                    assert_eq!(moves[0].0, 21, "{label}");
+                    // Stamps are whole nanoseconds, a frame is lost to that.
+                    assert!(moves[0].1.abs_diff(by) <= 1 && last.abs() <= 1, "{label}");
+                    let (moves, last) = followed(len, 40, only(20, by));
+                    assert!(moves.is_empty() && last.abs() <= 1, "{label} in one stamp");
+                }
+            }
+        }
+        assert_eq!(followed(1024, 40, from(20, ms(4))), (vec![], -ms(4)), "too little to hear");
+    }
+
+    #[test]
+    fn a_loss_ahead_of_each_of_two_packets_is_followed_twice() {
+        let lost = |index: usize| match index {
+            0..20 => 0,
+            20 => ms(200),
+            _ => ms(400),
+        };
+        assert_eq!(followed(1024, 40, lost), (vec![(21, ms(200)), (22, ms(200))], 0));
+    }
+
+    #[test]
+    fn a_wrong_first_stamp_is_left_with_the_second() {
+        for by in [ms(80), ms(1_500), -ms(1_500)] {
+            let first = |index: usize| if index == 0 { by } else { 0 };
+            assert_eq!(followed(1024, 40, first), (vec![(2, -by)], 0));
+        }
+    }
+
+    #[test]
+    fn a_drift_is_followed_each_twenty_milliseconds() {
+        for ppm in [-3_000, -1_000, 1_000, 3_000] {
+            let drift = |index: usize| (index as i64 * 1024) * ppm / 1_000_000;
+            let (moves, last) = followed(1024, 2250, drift);
+            assert!(last.abs() < ms(21), "{ppm} ppm leave {last}");
+            let due = (48 * ppm.abs() / 1000 / 20) as usize;
+            assert!(moves.len().abs_diff(due) <= 1, "{ppm} ppm, {} moves", moves.len());
+            assert!(moves.iter().all(|(_, by)| by.abs() <= ms(21)), "{moves:?}");
+        }
+    }
+
+    /// Off by up to `most` frames each way, the same on every run.
+    fn jitter(most: i64) -> impl Fn(usize) -> i64 {
+        move |index| {
+            // splitmix64
+            let mixed = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mixed = (mixed ^ mixed >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((mixed ^ mixed >> 31) >> 1) as i64 % (2 * most + 1) - most
+        }
+    }
+
+    #[test]
+    fn jitter_is_not_followed() {
+        for len in [40, 512, 960, 1024, 1152, 1536] {
+            for millis in [2, 5, 10] {
+                let (moves, _) = followed(len, 2_000, jitter(ms(millis)));
+                let early = moves.iter().all(|(at, by)| *at < 8 && by.abs() <= ms(20));
+                assert!(early && moves.len() <= 1, "{len} frames, {millis} ms: {moves:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_and_a_lasting_step_are_followed_under_jitter() {
+        for (by, within) in [(ms(700), 2), (-ms(700), 2), (ms(60), 40), (-ms(60), 40)] {
+            let noise = jitter(ms(10));
+            let stamps = |index: usize| noise(index) + if index >= 100 { by } else { 0 };
+            let (moves, last) = followed(1024, 400, stamps);
+            assert!(last.abs() <= ms(40), "{by} leaves {last}");
+            let first = moves.iter().find(|(at, _)| *at >= 100).expect("followed");
+            assert!(first.0 <= 100 + within, "{by} at {first:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_packet_goes_where_its_stamp_says_when_no_other_comes() {
+        let mut follow = Follow::default();
+        let second = Timestamp::from_secs(1);
+        assert_eq!(follow.stamp(second, 0, HZ), Move::default());
+        let held = follow.stamp(Timestamp::from_secs(3), ms(2_000), HZ);
+        assert_eq!(held, Move { by: 0, hold: true });
+        assert_eq!(follow.unstamped(), ms(2_000));
+        assert_eq!(follow.unstamped(), 0, "once");
+        let _ = follow.stamp(Timestamp::from_secs(9), ms(5_000), HZ);
+        let next = follow.stamp(Timestamp::NONE, 0, HZ);
+        assert_eq!(next, Move { by: ms(5_000), hold: false }, "a packet without a stamp");
+        let _ = follow.stamp(Timestamp::from_secs(20), ms(5_000), HZ);
+        follow.restart();
+        assert_eq!(follow.unstamped(), 0, "a flush drops it");
+        assert_eq!(follow.stamp(second, 5, 0), Move::default(), "no rate yet");
+    }
+
+    #[test]
+    fn a_held_parting_is_carried_over_a_change_of_rate() {
+        let mut follow = Follow::default();
+        let _ = follow.stamp(Timestamp::from_secs(1), 48_000, 48_000);
+        let to = follow.stamp(Timestamp::from_millis(1_021), 24_000, 24_000);
+        assert_eq!(to, Move { by: 24_000, hold: false });
+    }
+
+    #[test]
+    fn a_count_moved_back_cuts_what_it_has_been_past_and_starts_over_far_back() {
+        let mut place = Place { position: 48_000, lead: 0 };
+        place.shift(-1_000, HZ);
+        assert_eq!(place, Place { position: 48_000, lead: 1_000 });
+        place.shift(400, HZ);
+        assert_eq!(place, Place { position: 48_000, lead: 600 });
+        assert_eq!(place.parting(Timestamp::from_secs(1), HZ, 0, 0), 600);
+        assert_eq!(place.cut(1024, HZ, None), 600);
+        place.shift(1_000, HZ);
+        assert_eq!(place, Place { position: 49_000, lead: 0 });
+        let mut late = Place { position: 3_600 * 48_000, lead: 0 };
+        late.shift(-3_599 * 48_000, HZ);
+        assert_eq!(late, Place { position: 48_000, lead: 0 }, "a clock that starts over");
+        let mut hostile = Place { position: u64::MAX, lead: u64::MAX };
+        hostile.shift(i64::MIN, HZ);
+        hostile.shift(i64::MAX, HZ);
+        let _ = hostile.parting(Timestamp::MAX, MAX_RATE, u64::MAX, usize::MAX);
     }
 
     /// Stamps of frames `frame` samples long at 48 kHz, one every `per` frames, on a grid of
     /// `grid_ns` (`round` 0 to nearest, 1 down, 2 down and up in turn), `lost.1` frames gone
-    /// ahead of stamp `lost.0`. The count starts at the first stamp. Gives the stamps the grid did
-    /// not agree with.
-    fn disagreed(
+    /// ahead of stamp `lost.0`. The count starts at the first stamp. Gives the moves.
+    fn on_grid(
         frame: u64,
         per: u64,
         grid_ns: u64,
         round: u8,
         phase: u64,
         lost: (u64, u64),
-    ) -> Vec<u64> {
-        let on_grid = |sample: u64, k: u64| {
+    ) -> Vec<(usize, i64)> {
+        let stamped = |sample: u64, k: u64| {
             let ns = sample * 1_000_000_000 / 48_000;
             if grid_ns == 0 {
                 return Timestamp(ns);
@@ -311,20 +572,13 @@ mod tests {
             };
             Timestamp((ns + up) / grid_ns * grid_ns)
         };
-        let mut grid = StampGrid::default();
-        let mut counted = position_at(on_grid(phase * frame, 0), 48_000);
-        let mut out = Vec::new();
+        let mut decoder = Counting::at(position_at(stamped(phase * frame, 0), HZ));
         for k in 0..400u64 {
             let gone = if k >= lost.0 { lost.1 } else { 0 };
-            let stamp = on_grid((phase + k * per + gone) * frame, k);
-            let diff = i128::from(position_at(stamp, 48_000)) - i128::from(counted);
-            if !grid.agrees(stamp, diff, frame as usize, 48_000) {
-                out.push(k);
-                counted = position_at(stamp, 48_000);
-            }
-            counted += per * frame;
+            let pts = stamped((phase + k * per + gone) * frame, k);
+            decoder.take(k as usize, pts, (per * frame) as usize);
         }
-        out
+        decoder.moves
     }
 
     #[test]
@@ -333,7 +587,7 @@ mod tests {
         for per in [1, 2, 3, 5, 6, 7, 24] {
             for phase in 0..6 {
                 for round in 0..3 {
-                    let got = disagreed(40, per, 1_000_000, round, phase, (u64::MAX, 0));
+                    let got = on_grid(40, per, 1_000_000, round, phase, (u64::MAX, 0));
                     assert!(got.is_empty(), "per {per} phase {phase} round {round}: {got:?}");
                 }
             }
@@ -341,43 +595,39 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_lost_under_exact_stamps_disagrees_at_once() {
+    fn stamps_in_steps_of_up_to_a_second_agree_with_the_count() {
+        for grid_ms in [5, 10, 20, 40, 120, 200, 1_000] {
+            for (frame, per) in [(512, 1), (960, 1), (1024, 1), (1152, 1), (1536, 1), (40, 24)] {
+                for round in 0..2 {
+                    let got = on_grid(frame, per, grid_ms * 1_000_000, round, 0, (u64::MAX, 0));
+                    let early = got.iter().all(|(at, _)| *at < 24);
+                    assert!(
+                        got.len() <= 1 && early,
+                        "{grid_ms} ms, {frame} round {round}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_lost_under_steady_stamps_is_followed_at_the_next() {
         // AC-3 frames of 1536 samples, two a stamp, the stamps exact.
         for grid_ns in [0, 11_111] {
-            assert_eq!(disagreed(1536, 2, grid_ns, 1, 0, (u64::MAX, 0)), [], "grid {grid_ns}");
-            assert_eq!(disagreed(1536, 2, grid_ns, 1, 0, (100, 1)), [100], "grid {grid_ns}");
+            assert_eq!(on_grid(1536, 2, grid_ns, 1, 0, (u64::MAX, 0)), [], "grid {grid_ns}");
+            let got = on_grid(1536, 2, grid_ns, 1, 0, (100, 1));
+            assert!(matches!(got[..], [(101, 1535..=1537)]), "grid {grid_ns}: {got:?}");
         }
-        // The same frames under millisecond stamps they land on.
-        assert_eq!(disagreed(1536, 1, 1_000_000, 0, 0, (100, 1)), [100]);
-    }
-
-    #[test]
-    fn a_frame_lost_under_rounded_stamps_of_long_frames_disagrees_at_once() {
-        // AAC frames of 1024 samples under millisecond stamps.
-        for round in 0..3 {
-            assert_eq!(disagreed(1024, 1, 1_000_000, round, 0, (u64::MAX, 0)), []);
-            assert_eq!(disagreed(1024, 1, 1_000_000, round, 0, (100, 1)), [100]);
+        // Under millisecond stamps, AC-3, DTS and AAC.
+        for (frame, round) in [(1536, 0), (512, 0), (512, 2), (1024, 0), (1024, 1), (1024, 2)] {
+            assert_eq!(on_grid(frame, 1, 1_000_000, round, 0, (u64::MAX, 0)), []);
+            let got = on_grid(frame, 1, 1_000_000, round, 0, (100, 1));
+            let near = got.iter().all(|(_, by)| by.abs_diff(frame as i64) <= 96);
+            assert!(got.len() == 1 && got[0].0 == 101 && near, "{frame} round {round}: {got:?}");
         }
-    }
-
-    #[test]
-    fn a_stretch_lost_under_rounded_stamps_of_short_frames_disagrees_at_once() {
-        // Under two stamp steps of TrueHD lost is not told from the rounding, more is.
-        assert_eq!(disagreed(40, 3, 1_000_000, 2, 0, (100, 30)), [100]);
-    }
-
-    #[test]
-    fn one_stamp_off_the_frames_does_not_blunt_exact_stamps_for_good() {
-        let mut grid = StampGrid::default();
-        let at = |k: u64| Timestamp(k * 64_000_000);
-        assert!(grid.agrees(at(0), 0, 1536, 48_000));
-        assert!(grid.agrees(at(1), 0, 1536, 48_000));
-        // A damaged stamp, 1000 samples late.
-        assert!(!grid.agrees(Timestamp(at(2).0 + 20_833_333), 1000, 1536, 48_000));
-        for k in 3..3 + GRID_STAMPS as u64 + 1 {
-            assert!(grid.agrees(at(k), 0, 1536, 48_000), "stamp {k}");
-        }
-        assert!(!grid.agrees(at(30), 1536, 1536, 48_000), "a frame lost of two a stamp");
+        // A stretch of TrueHD.
+        let got = on_grid(40, 3, 1_000_000, 2, 0, (100, 30));
+        assert!(got.len() == 1 && got[0].0 == 101, "{got:?}");
     }
 
     fn grid(n: u64, rate: u32) -> Timestamp {

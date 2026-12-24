@@ -274,7 +274,7 @@ fn unstamped_and_stamped_from_zero_put_out_the_same_stream() {
 }
 
 #[test]
-fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
     let mut encoding = encoder(LibavAacEnc::new());
     let mut packets = Vec::new();
     feed(&mut encoding, 0, RATE as usize, 4096, &mut packets);
@@ -293,4 +293,6 @@ fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
             1,
         );
     }
+    let new = || Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
+    pause::check_stamps(&new, head.first().map(|packet| packet.memory.data()), &stamped);
 }

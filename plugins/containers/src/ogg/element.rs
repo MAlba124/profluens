@@ -309,8 +309,8 @@ struct Run {
     den: u32,
     lengths: Lengths,
     anchor: Timestamp,
-    /// Samples since the anchor.
-    samples: u64,
+    /// Samples since the anchor, below zero what the stream has ahead of its granule 0.
+    samples: i64,
     /// The granule at the anchor, learnt on the first page ending after it.
     base: Option<u64>,
 }
@@ -397,27 +397,33 @@ impl Run {
     }
 
     /// The granule where `packet` starts, the end of its page less the samples from it on
-    /// there, `after` the packets queued behind it. A start before 0, a Speex encoder's
-    /// lookahead, is taken as 0.
+    /// there, `after` the packets queued behind it. A Speex encoder's lookahead starts before 0.
     fn start<'a>(
         &self,
         packet: &Packet,
         mut after: impl Iterator<Item = &'a Packet>,
-    ) -> Option<u64> {
-        let mut samples = u64::from(self.length(&packet.data)?);
+    ) -> Option<i64> {
+        let mut samples = i64::from(self.length(&packet.data)?);
         let mut end = packet;
         while !end.last {
             end = after.find(|p| p.serial == packet.serial)?;
-            samples += u64::from(self.length(&end.data)?);
+            samples += i64::from(self.length(&end.data)?);
         }
-        (end.granule != GRANULE_NONE).then(|| self.linear(end.granule).saturating_sub(samples))
+        if end.granule == GRANULE_NONE {
+            return None;
+        }
+        let start = self.linear(end.granule).cast_signed().saturating_sub(samples);
+        // Granule 0 behind samples says nothing.
+        let ahead = matches!(self.lengths, Lengths::Fixed(_)) && end.granule > 0;
+        Some(if ahead { start } else { start.max(0) })
     }
 
     /// Anchors the clock at the sample of `granule`, its container stamp, ahead of the stream
     /// time by an Opus pre-skip as a demuxer stamps, `offset` the links before it.
-    fn anchor_at(&mut self, granule: u64, offset: u64) {
-        self.anchor = Timestamp(offset.saturating_add(self.ns(granule)));
-        (self.samples, self.base) = (0, Some(granule));
+    fn anchor_at(&mut self, granule: i64, offset: u64) {
+        let on = granule.max(0).cast_unsigned();
+        self.anchor = Timestamp(offset.saturating_add(self.ns(on)));
+        (self.samples, self.base) = (granule.min(0), Some(on));
     }
 
     /// The stamp of a media packet the demuxer had `stamp` for.
@@ -432,17 +438,22 @@ impl Run {
         let Some(anchor) = self.anchor.nanos() else {
             return stamp;
         };
-        let pts = Timestamp(anchor.saturating_add(self.ns(self.samples)));
+        let since = self.samples.max(0).cast_unsigned();
+        let pts = Timestamp(anchor.saturating_add(self.ns(since)));
         let Some(n) = self.length(data) else {
             self.stop();
             return pts;
         };
-        self.samples += u64::from(n);
+        self.samples = self.samples.saturating_add(i64::from(n));
         if last && granule != GRANULE_NONE {
             let granule = self.linear(granule);
             match self.base {
-                None => self.base = granule.checked_sub(self.samples),
-                Some(base) => self.samples = granule.checked_sub(base).unwrap_or(self.samples),
+                None => self.base = granule.checked_add_signed(self.samples.saturating_neg()),
+                // A granule behind the count states a cut, or nothing in a stream that has none.
+                Some(base) => {
+                    let ends = i64::try_from(granule.saturating_sub(base)).unwrap_or(i64::MAX);
+                    self.samples = self.samples.max(ends);
+                }
             }
         }
         pts
@@ -1965,14 +1976,16 @@ mod tests {
             eos: false,
         };
         let page: Vec<Packet> = (0..50).map(|i| packet(i == 49, 15_857)).collect();
-        assert_eq!(r.start(&page[0], page[1..].iter()), Some(0), "a start before 0 is 0");
+        assert_eq!(r.start(&page[0], page[1..].iter()), Some(-143), "the lookahead");
         assert_eq!(r.start(&page[1], page[2..].iter()), Some(177));
-        r.anchor_at(0, 0);
+        assert_eq!(r.start(&packet(true, 0), [].iter()), Some(0), "a stream without granules");
+        r.anchor_at(-143, 0);
         for (i, p) in page.iter().enumerate() {
             let pts = r.stamp(Timestamp::NONE, &p.data, p.granule, p.last);
-            assert_eq!(pts, Timestamp(i as u64 * MS20), "packet {i}");
+            let sample = (i as u64 * 320).saturating_sub(143);
+            assert_eq!(pts, Timestamp(sample * 1_000_000_000 / 16_000), "packet {i}");
         }
-        // the page granule puts the next page on its own time, 15857 samples in
+        // the next page goes on where the granule says, 15857 samples in
         let next = r.stamp(Timestamp::NONE, b"s", 31_857, false);
         assert_eq!(next, Timestamp(15_857 * 1_000_000_000 / 16_000));
     }

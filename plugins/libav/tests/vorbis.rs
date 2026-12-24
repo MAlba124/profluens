@@ -348,7 +348,7 @@ fn hostile_and_truncated_headers_never_panic() {
 }
 
 #[test]
-fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+fn a_pause_a_loss_an_overlap_and_a_wrong_stamp_are_followed_as_stamped() {
     let Some((ogg, _)) = fixture() else { return };
     let all = packets(&ogg);
     // A packet is stamped where the sound before it ends, as the demuxers do.
@@ -367,4 +367,6 @@ fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
         let mut harness = Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
         pause::check(&mut harness, Some(&laced(&all)), &stamped, pause_ms, 30);
     }
+    let new = || Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
+    pause::check_stamps(&new, Some(&laced(&all)), &stamped);
 }

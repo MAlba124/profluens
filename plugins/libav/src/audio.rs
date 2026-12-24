@@ -9,8 +9,8 @@ use std::fmt;
 
 use profluens_audio::bytes_in::ByteIn;
 use profluens_audio::{
-    DELAY_FIELDS, FIELD_DELAY, FIELD_LAYOUT, LAYOUT_FIELD, Place, Rebase, SampleFormat,
-    SampleFormats, StampGrid, convert_interleaved, converted_len, layout_or_default, link_samples,
+    DELAY_FIELDS, FIELD_DELAY, FIELD_LAYOUT, Follow, LAYOUT_FIELD, Place, Rebase, SampleFormat,
+    SampleFormats, convert_interleaved, converted_len, layout_or_default, link_samples,
 };
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
@@ -280,7 +280,9 @@ pub struct LibavAudioDec {
     frame_end: u64,
     /// Times the count moved to an input stamp.
     resyncs: u64,
-    grid: StampGrid,
+    follow: Follow,
+    /// Pending is the sound of one packet that waits for the next stamp.
+    waits: bool,
     /// Backpressure carry. Nothing is decoded while it holds anything.
     pending: Vec<u8>,
     pending_pos: usize,
@@ -334,7 +336,8 @@ impl LibavAudioDec {
             stamps: std::collections::VecDeque::with_capacity(STAMPS),
             frame_end: 0,
             resyncs: 0,
-            grid: StampGrid::default(),
+            follow: Follow::default(),
+            waits: false,
             pending: Vec::new(),
             pending_pos: 0,
             errors: 0,
@@ -464,7 +467,8 @@ impl LibavAudioDec {
         self.rebase = Rebase::Open;
         self.stamps.clear();
         (self.frame_end, self.resyncs) = (0, 0);
-        self.grid = StampGrid::default();
+        self.follow = Follow::default();
+        self.waits = false;
         self.pending.clear();
         self.pending_pos = 0;
         self.errors = 0;
@@ -769,13 +773,11 @@ impl LibavAudioDec {
             match parsed.sent {
                 Some((sent, _)) => {
                     let due = self.frame_stamp(self.base);
-                    let cut = self.restamp(ctx, due);
-                    let before = self.pending.len();
-                    self.after_send(ctx, sent);
-                    if cut > 0 && !self.reformat {
-                        let end = (before + cut * self.stride()).min(self.pending.len());
-                        self.pending.drain(before..end);
+                    // The frames behind the first of a buffer carry no stamp.
+                    if due.is_some() || self.ready() > (self.rate / 2) as usize {
+                        self.settle(ctx, due);
                     }
+                    self.after_send(ctx, sent);
                     return true;
                 }
                 None if parsed.used == 0 => return false,
@@ -801,66 +803,74 @@ impl LibavAudioDec {
         due
     }
 
-    /// Moves the count to the frame's stamp `due` when they part by more than half a frame and
-    /// more than the stamps round by, a lost packet in a transport stream. A gap is filled with
-    /// silence, an overlap returns the frames to cut from the frame's start. Past a second the
-    /// count jumps instead.
-    fn restamp(&mut self, ctx: &mut Ctx, due: Timestamp) -> usize {
-        let counting = self.rebase == Rebase::Counting && self.at.lead == 0;
-        if due.is_none() || !counting || self.reformat || self.held.is_some() {
-            return 0;
+    /// Frames decoded and not put out.
+    fn ready(&self) -> usize {
+        (self.pending.len() - self.pending_pos) / self.stride()
+    }
+
+    /// Moves the count to the stamp `due` of the packet decoded next where the two part.
+    fn settle(&mut self, ctx: &mut Ctx, due: Timestamp) {
+        // Without a stamp there is only a held packet to let go.
+        if due.is_none() && !self.waits {
+            return;
         }
-        if self.rate == 0 || self.channels == 0 || self.frame_len == 0 || self.coded.is_some() {
-            return 0;
+        // A frame held for its new format is decoded and not counted yet.
+        if self.rebase != Rebase::Counting
+            || self.reformat
+            || self.held.is_some()
+            || self.coded.is_some()
+        {
+            return;
         }
-        let stride = self.stride();
-        let counted = self.at.position + ((self.pending.len() - self.pending_pos) / stride) as u64;
         let delay = profluens_audio::delay_frames(
             profluens_audio::declared_delay(ctx, SINK_PAD),
             self.rate,
         );
-        let stamped = profluens_audio::position_at(due, self.rate).saturating_sub(delay);
-        let diff = i128::from(stamped) - i128::from(counted);
-        if self.grid.agrees(due, diff, self.frame_len, self.rate) {
-            return 0;
+        let apart = self.at.parting(due, self.rate, delay, self.ready());
+        let to = self.follow.stamp(due, apart, self.rate);
+        let waited = std::mem::replace(&mut self.waits, to.hold);
+        if to.by == 0 && !to.hold {
+            return;
+        }
+        if waited {
+            self.shift(ctx, to.by);
+        }
+        self.emit_pending(ctx, false);
+        if !waited {
+            self.shift(ctx, to.by);
+        }
+    }
+
+    /// Takes the stamp of a packet still held as it is.
+    fn release(&mut self, ctx: &mut Ctx) {
+        if std::mem::take(&mut self.waits) {
+            let by = self.follow.unstamped();
+            self.shift(ctx, by);
+        }
+    }
+
+    /// Moves the count ahead of what is pending. A short hole in a stream of frames is filled
+    /// here, a longer one is for the sink.
+    fn shift(&mut self, ctx: &mut Ctx, by: i64) {
+        if by == 0 {
+            return;
         }
         self.resyncs += 1;
-        log!(
-            &*ctx,
-            Level::Debug,
-            "resync",
-            counted = counted,
-            stamped = stamped,
-            frames = diff as i64
-        );
-        let frames = diff.unsigned_abs() as usize;
-        if frames > self.rate as usize {
-            self.emit_pending(ctx, false);
-            self.at.position = stamped;
-            return 0;
-        }
-        if diff < 0 {
-            return frames;
+        log!(&*ctx, Level::Debug, "resync", counted = self.at.position, frames = by);
+        if self.framing != Framing::Parse || by < 0 || by > i64::from(self.rate) {
+            self.at.shift(by, self.rate);
+            return;
         }
         let silence = if self.sample == SampleFormat::U8 { 0x80 } else { 0 };
-        self.pending.resize(self.pending.len() + frames * stride, silence);
-        0
+        let fill = by as usize * self.stride();
+        let end = self.pending.len();
+        self.pending.resize(end + fill, silence);
+        self.pending.copy_within(self.pending_pos..end, self.pending_pos + fill);
+        self.pending[self.pending_pos..self.pending_pos + fill].fill(silence);
     }
 
     fn decode_unit(&mut self, ctx: &mut Ctx, data: &[u8], pts: Timestamp) {
-        // Nothing decoded is left here, only a frame held for its new format.
-        if self.rebase == Rebase::Counting
-            && !self.reformat
-            && self.held.is_none()
-            && let Some(frames) = self.at.past_pause(pts, self.rate, || {
-                profluens_audio::delay_frames(
-                    profluens_audio::declared_delay(ctx, SINK_PAD),
-                    self.rate,
-                )
-            })
-        {
-            log!(&*ctx, Level::Debug, "pause", frames = frames);
-        }
+        self.settle(ctx, pts);
         let Some(decoder) = &mut self.decoder else {
             return;
         };
@@ -1053,7 +1063,7 @@ impl LibavAudioDec {
 
     fn skip_before_point(&mut self, ctx: &Ctx) -> bool {
         let stride = self.stride();
-        let frames = (self.pending.len() - self.pending_pos) / stride;
+        let frames = self.ready();
         let skip = self.at.cut(frames, self.rate, ctx.presentation_point());
         self.pending_pos += skip * stride;
         if skip > 0 && skip == frames {
@@ -1112,12 +1122,15 @@ impl LibavAudioDec {
     }
 
     fn gathering(&self) -> bool {
-        let frames = (self.pending.len() - self.pending_pos) / self.stride();
-        frames < (self.rate / MIN_OUT_PER_SEC) as usize && !self.reformat
+        self.waits || self.ready() < (self.rate / MIN_OUT_PER_SEC) as usize && !self.reformat
     }
 
     fn after_packet(&mut self, ctx: &mut Ctx, emitted: &mut u32) -> bool {
         self.place(ctx);
+        if self.waits && !self.reformat {
+            return true;
+        }
+        self.release(ctx);
         let produced = self.skip_before_point(ctx);
         if produced && self.gathering() {
             return true;
@@ -1134,12 +1147,17 @@ impl LibavAudioDec {
         if self.framing == Framing::Parse {
             while self.parse_one(ctx) {
                 self.place(ctx);
-                self.emit_pending(ctx, false);
+                if !self.waits {
+                    self.emit_pending(ctx, false);
+                }
             }
             if let Some(decoder) = &mut self.decoder {
                 match decoder.parse_send(&self.buf, lav::NONE, &mut |_| None) {
                     Ok(lav::Parsed { sent: Some((sent, _)), .. }) => {
+                        let due = self.frame_stamp(self.base + self.buf.len() as u64);
+                        self.settle(ctx, due);
                         self.after_send(ctx, sent);
+                        self.release(ctx);
                         self.place(ctx);
                         self.emit_pending(ctx, false);
                     }
@@ -1157,6 +1175,7 @@ impl LibavAudioDec {
                 self.buf.clear();
             }
         }
+        self.release(ctx);
         let Some(decoder) = &mut self.decoder else {
             return;
         };
@@ -1342,6 +1361,8 @@ impl Element for LibavAudioDec {
                 self.rebase = Rebase::Open;
                 self.primed = false;
                 self.at.lead = 0;
+                self.follow.restart();
+                self.waits = false;
                 self.base = ctx.seek_target().map_or(0, |t| t.to_byte);
                 self.stamps.clear();
                 self.frame_end = self.base;

@@ -199,16 +199,49 @@ fn a_target_past_the_pre_roll_starts_within_a_few_steps_of_a_full_decode() {
     assert!(near.is_some_and(|frames| frames > 80 * 48 && frames <= 200 * 48), "{near:?}");
 }
 
-#[test]
-fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
-    let stamped: Vec<(Vec<u8>, Timestamp)> = packets(2, 40)
+fn stamped_packets(count: usize) -> Vec<(Vec<u8>, Timestamp)> {
+    packets(2, count)
         .into_iter()
         .enumerate()
         .map(|(index, packet)| (packet, grid(index as u64 * PACKET, 48_000)))
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+    let stamped = stamped_packets(40);
     let head = opus_head(2, PRE_SKIP as u16);
     // The pre-skip of 6.5 ms is taken off the stamps.
     for pause_ms in [300, 16_000] {
         pause::check(&mut new(), Some(&head), &stamped, pause_ms, 8);
     }
+}
+
+#[test]
+fn a_loss_an_overlap_and_a_wrong_stamp_leave_the_sound_where_the_stamps_say() {
+    let head = opus_head(2, PRE_SKIP as u16);
+    pause::check_stamps(&new, Some(&head), &stamped_packets(100));
+}
+
+/// A packet that does not decode has its length counted, so the sound behind it stays in place
+/// where no stamp says so.
+#[test]
+fn a_packet_that_does_not_decode_keeps_its_place_without_stamps() {
+    let mut harness = new();
+    let mut all = packets(2, 20);
+    // Code 3 with no frame count byte (RFC 6716 section 3.2.5).
+    all[10] = vec![0xff];
+    let mut out = Vec::new();
+    for (index, packet) in all.iter().enumerate() {
+        let mut buf = harness.alloc(packet);
+        if index == 0 {
+            buf.pts = Timestamp::from_secs(1);
+        }
+        harness.push(buf).expect("push");
+        out.extend(harness.drain_outputs());
+    }
+    out.extend(harness.eos().expect("eos"));
+    let last = out.last().expect("sound");
+    let ends = last.pts.saturating_add(last.duration);
+    assert_eq!(ends, Timestamp::from_millis(1_400));
 }

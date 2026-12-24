@@ -299,6 +299,8 @@ struct Clock {
     stretch: u32,
     /// The last stretch given.
     top: u32,
+    /// The last stretch a track began in with a unit far behind the clock.
+    lone: u32,
     broke: bool,
     marked: bool,
     /// The last unit placed, those handed out late aside, and the first of its line.
@@ -364,6 +366,28 @@ impl Clock {
         Some((decode, present))
     }
 
+    /// The ticks of a unit more than a step off the clock of all tracks where its own track goes
+    /// on there, as one a muxer held to the end of a pause does. The first of a track behind a
+    /// seek has nothing to go on from, so one a stretch may lie far back.
+    fn goes_on(&mut self, dts: u64, last_dts: (u32, i64)) -> Option<i64> {
+        if self.sought || self.broke || self.anchor.is_some() || last_dts == (0, 0) {
+            return None;
+        }
+        let shared = { self.unwrap }.unwrap(dts);
+        if shared.step != Step::Discontinuity {
+            return None;
+        }
+        if last_dts.0 == self.stretch {
+            let mut own = Unwrapper::for_timestamps();
+            own.prime(last_dts.1);
+            let own = own.unwrap(dts);
+            return matches!(own.step, Step::Forward | Step::Rollover).then_some(own.ticks);
+        }
+        let back = self.unwrap.last().is_some_and(|last| shared.ticks < last);
+        (back && std::mem::replace(&mut self.lone, self.stretch) != self.stretch)
+            .then_some(shared.ticks)
+    }
+
     /// `(decode, presentation)` in stream time ns, `None` for a unit without timestamps. `file`
     /// when the unit's offset is a file byte.
     fn place(
@@ -376,7 +400,7 @@ impl Clock {
         let pts = unit.pts?;
         let dts = unit.dts.unwrap_or(pts);
         if let Some(passed) = self.passed.filter(|_| file) {
-            self.follow(unit.offset, dts, passed);
+            self.follow(unit.offset, dts, passed, *last_dts);
         }
         if std::mem::take(&mut self.sought) {
             // The congruent value at or past the start of the time base, less the slack.
@@ -391,6 +415,16 @@ impl Clock {
                     }
                 }
             }
+        }
+        if let Some(ticks) = self.goes_on(dts, *last_dts) {
+            if self.unwrap.last().is_some_and(|last| ticks < last) {
+                *last_dts = (self.stretch, ticks);
+                let mut own = Unwrapper::for_timestamps();
+                own.prime(ticks);
+                let stamp = |ticks| ticks_ns(ticks).saturating_sub(self.shift).max(0) as u64;
+                return Some((stamp(ticks), stamp(own.unwrap(pts).ticks)));
+            }
+            self.unwrap.prime(ticks);
         }
         let placed = self.unwrap.unwrap(dts);
         let behind = *last_dts != (0, 0) && last_dts.0 == self.stretch && placed.ticks < last_dts.1;
@@ -442,7 +476,7 @@ impl Clock {
     }
 
     /// Takes up the time base noted for a unit read again, or behind them the one the read was on.
-    fn follow(&mut self, byte: u64, dts: u64, passed: Mark) {
+    fn follow(&mut self, byte: u64, dts: u64, passed: Mark, last_dts: (u32, i64)) {
         if byte > passed.byte {
             self.unwrap.prime(passed.ticks);
             // a step back right behind it is seen against the units of then
@@ -453,7 +487,14 @@ impl Clock {
         let step = { self.unwrap }.unwrap(dts).step;
         let jumped = self.sought || step == Step::Discontinuity;
         let last = self.placed.filter(|_| !self.sought).map(|mark| mark.byte);
-        let Some(span) = self.spans.again((byte, dts), last, passed.byte, jumped) else { return };
+        let lone = self.lone;
+        let goes_on = jumped && self.goes_on(dts, last_dts).is_some();
+        // asked again where it is placed
+        self.lone = lone;
+        let Some(span) = self.spans.again((byte, dts), last, passed.byte, jumped && !goes_on)
+        else {
+            return;
+        };
         // A break an earlier landing behind it did not know of, what came then was on this line.
         let missed = |last| self.heard.since(last) && self.spans.at(last) == Some(span);
         if jumped && last.is_some_and(missed) {
@@ -548,6 +589,7 @@ impl TsDemux {
                 last_ns: 0,
                 stretch: 1,
                 top: 1,
+                lone: 0,
                 broke: false,
                 marked: false,
                 placed: None,

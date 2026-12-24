@@ -1060,6 +1060,64 @@ fn a_video_that_joins_behind_a_clock_break_is_on_the_clock_of_the_sound_there() 
     }
 }
 
+/// A minute of pictures and a sound that pauses in between, its last unit from ahead of the pause
+/// stored at the end of it, as ffmpeg does.
+fn sound_held_over_a_pause([from, to]: [u64; 2]) -> Vec<u8> {
+    let rows = [(0x02, VIDEO, &[][..]), (0x03, SOUND, &[][..])];
+    let mut ts = common::start(&rows, VIDEO);
+    let [from, to] = [from * PICTURES_PER_S, to * PICTURES_PER_S];
+    for at in 0..60 * PICTURES_PER_S {
+        let stamp = |at: u64| Some(90_000 + at * 90_000 / PICTURES_PER_S);
+        let mut picture = vec![0, 0, 1, 0, 0, if at % 5 == 0 { 0x0F } else { 0x17 }, 0xFF];
+        picture.resize(900, 0x5A);
+        ts.pes(VIDEO, 0, &common::pes_bytes(0xE0, stamp(at), None, &picture, false));
+        let mut sound =
+            |at| ts.pes(SOUND, 0, &common::pes_bytes(0xC0, stamp(at), None, &[0x5A; 100], true));
+        if at == to {
+            sound(from - 1);
+        }
+        if at + 1 < from || at >= to {
+            sound(at);
+        }
+    }
+    ts.out
+}
+
+/// More than a step behind the pictures, on the clock all the same.
+#[test]
+fn a_sound_stored_at_the_end_of_a_long_pause_keeps_its_time() {
+    let ticks = |span: std::ops::Range<u64>| span.map(|at| at as f64 / 5.0).collect::<Vec<_>>();
+    for pause in [[5, 17], [5, 40]] {
+        let file = sound_held_over_a_pause(pause);
+        let sounds = [ticks(0..pause[0] * 5), ticks(pause[1] * 5..300)].concat();
+        for pull in [false, true] {
+            let mut play = Play::of(&file, known(&file), pull);
+            let sound = play.join(1, Timestamp::ZERO, (0, Timestamp::ZERO));
+            let (_, video) = play.end();
+            assert_eq!(seconds(&video), ticks(0..300), "{pause:?}, pulled {pull}");
+            assert_eq!(seconds(&sound.lock().unwrap()), sounds, "{pause:?}, pulled {pull}");
+        }
+        // into the pause, not read yet or read before
+        for (read, to) in [(20, 12), (20, 15), (290, 12), (290, 15), (290, 2)] {
+            let mut play = Play::with(&file, known(&file), true, 0, 2);
+            let sound = play.join(1, Timestamp::ZERO, (0, Timestamp::ZERO));
+            play.until(read);
+            let plan = play.control.seek_when_ready(Timestamp(to * S), SeekMode::Accurate);
+            assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "{plan:?}");
+            play.seen.lock().unwrap().clear();
+            sound.lock().unwrap().clear();
+            let (_, video) = play.end();
+            let case = format!("{pause:?}, sought to {to} behind {read}");
+            let video = seconds(&video);
+            assert!(video[0] <= to as f64, "{case}, from {}", video[0]);
+            assert_eq!(video, ticks((video[0] * 5.0).round() as u64..300), "{case}");
+            let sound = seconds(&sound.lock().unwrap());
+            assert!(sounds.ends_with(&sound), "{case}, {:?}", &sound[..3]);
+            assert!(sound.contains(&(pause[1] as f64)), "{case}");
+        }
+    }
+}
+
 /// The seconds pictures are stored at, the sound's end, the jumps, whether they are flagged and
 /// where the pictures are played.
 type Broken<'a> = (&'a [u64], u64, [(u64, u64); 2], bool, &'a [f64]);

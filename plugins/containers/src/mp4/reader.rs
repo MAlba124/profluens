@@ -1671,6 +1671,7 @@ pub struct Mp4Reader {
     /// shared and stay as read.
     false_keys: Vec<SampleId>,
     landing: [Land; MAX_TRACKS],
+    leads: [Lead; MAX_TRACKS],
     /// The false keys found since [`Self::drop_false_keys`] last took them.
     found: Vec<SampleId>,
     /// Each track's last false key its index restarts went back past, see [`Tables::unkey`].
@@ -1690,6 +1691,17 @@ enum Land {
     On,
     /// Its first sample was none and nothing earlier is read, it waits for the next.
     Waiting,
+}
+
+/// Where a track stands on the pictures that lead an open random access point it started at.
+/// They refer to pictures before it, which were not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lead {
+    Off,
+    /// Its next sample out is the first.
+    First,
+    /// It started at an open point shown at this time, up to its next key.
+    Open(i64),
 }
 
 /// What the demuxer does with a sample whose NAL types were read, see [`Mp4Reader::keyed`].
@@ -1772,6 +1784,7 @@ impl Mp4Reader {
             walk,
             false_keys: Vec::new(),
             landing: [Land::Off; MAX_TRACKS],
+            leads: [Lead::First; MAX_TRACKS],
             found: Vec::new(),
             priors,
             built: Built::default(),
@@ -1801,6 +1814,7 @@ impl Mp4Reader {
         self.buffered = 0;
         self.gates = self.off.map(|off| if off { SHUT } else { 0 });
         self.landing = [Land::Off; MAX_TRACKS];
+        self.leads = [Lead::First; MAX_TRACKS];
         let (listed, start) = self.listed();
         let Self { walk, off, .. } = self;
         if let Some(walk) = walk {
@@ -1873,6 +1887,7 @@ impl Mp4Reader {
         let read = self.tables.rules.get(track).is_some_and(|rule| rule.rap.is_some());
         if let Some(land) = self.landing.get_mut(track) {
             *land = if on && read { Land::On } else { Land::Off };
+            self.leads[track] = Lead::First;
         }
     }
 
@@ -2221,13 +2236,8 @@ impl Mp4Reader {
         data: &[u8],
         back: bool,
     ) -> Keyed {
-        let rule = self.tables.rules.get(track).and_then(|rule| rule.rap);
-        let Some((syntax, len)) = (match index.map_or(0, |id| self.tables.entry_of(id)) {
-            0 => rule,
-            place => {
-                rule.and(self.tables.tracks.get(track)).and_then(|t| rap_of(t.entry_at(place)))
-            }
-        }) else {
+        let place = index.map_or(0, |id| self.tables.entry_of(id));
+        let Some((syntax, len)) = self.syntax_of(track, place) else {
             return Keyed::Put { key: sync };
         };
         let read = rap::random_access(syntax, len, data);
@@ -2257,6 +2267,36 @@ impl Mp4Reader {
         };
         self.landing[track] = Land::Off;
         step
+    }
+
+    /// The NAL syntax and length size of a sample of `track` and its entry `place`.
+    fn syntax_of(&self, track: usize, place: u16) -> Option<(NalSyntax, u8)> {
+        let rule = self.tables.rules.get(track)?.rap;
+        match place {
+            0 => rule,
+            _ => rule.and(self.tables.tracks.get(track)).and_then(|t| rap_of(t.entry_at(place))),
+        }
+    }
+
+    /// Whether `s`, put out next, a key where its `sync` says, leads the open point its track
+    /// started at and refers to what was not read. It is decoded by those that can and not shown.
+    pub(crate) fn leads(&mut self, s: &ResolvedSample) -> bool {
+        let Some(&lead) = self.leads.get(s.track_index) else { return false };
+        let open = match (lead, s.sync) {
+            (Lead::Off, _) => return false,
+            (Lead::Open(at), false) if s.pts >= at => return false,
+            (Lead::Open(_), true) | (Lead::First, false) => None,
+            _ => self.syntax_of(s.track_index, s.entry),
+        };
+        let data = s.payload.data();
+        match (lead, open) {
+            (Lead::Open(_), Some((syntax, len))) => return rap::leads_open(syntax, len, data),
+            (_, Some((syntax, len))) if rap::is_open(syntax, len, data) => {
+                self.leads[s.track_index] = Lead::Open(s.pts);
+            }
+            _ => self.leads[s.track_index] = Lead::Off,
+        }
+        false
     }
 
     /// Restarts `track` at the last sync sample before sample `from` its NAL types did not
@@ -3832,6 +3872,7 @@ fn resolve_track(
                     .map(|h| h.body(stbl_body)),
                 stss: boxes::find_child(stbl_body, boxes::boxtype::STSS)?
                     .map(|h| h.body(stbl_body)),
+                raps: rap_group(stbl_body),
                 edits: edits.clone(),
                 kind,
                 primed: primes(entry.family),
@@ -4174,12 +4215,55 @@ pub(crate) struct Stbl<'a> {
     pub(crate) pcm_frame: u32,
     pub(crate) ctts: Option<&'a [u8]>,
     pub(crate) stss: Option<&'a [u8]>,
+    pub(crate) raps: Option<RapGroup<'a>>,
     pub(crate) edits: Option<EditList>,
     pub(crate) kind: TrackKind,
     /// Audio that keeps what lies before its first edit as priming.
     pub(crate) primed: bool,
     /// The place of each `stsc` row's sample entry, empty where all are the first.
     pub(crate) entry_rows: Vec<u16>,
+}
+
+/// The `rap ` sample group of an `stbl`, the samples a decoder may start at that are no sync
+/// samples (ISO/IEC 14496-12 10.4).
+#[derive(Clone, Copy)]
+pub(crate) struct RapGroup<'a> {
+    /// The rows of the `sbgp`, a count of samples and the entry they are of, 0 for none.
+    pub(crate) rows: &'a [[u8; 8]],
+    /// The entries of the `sgpd`.
+    pub(crate) entries: u32,
+}
+
+/// The `rap ` group of `stbl_body`, None without both of its boxes (8.9.2, 8.9.3). A box
+/// malformed behind the tables is none.
+fn rap_group(stbl_body: &[u8]) -> Option<RapGroup<'_>> {
+    const RAP: [u8; 4] = *b"rap ";
+    let word = |body: &[u8], at: usize| Some(u32::from_be_bytes(*body.get(at..)?.first_chunk()?));
+    let (mut rows, mut entries) = (None, None);
+    let read = boxes::for_each_child(stbl_body, |h| {
+        let body = h.body(stbl_body);
+        if !matches!(h.kind, boxes::boxtype::SBGP | boxes::boxtype::SGPD)
+            || body.get(4..8) != Some(&RAP[..])
+        {
+            return Ok(());
+        }
+        // the parameter behind the type of an sbgp, the default length and default entry of an sgpd
+        let at = match (h.kind, body[0]) {
+            (_, 0) => 8,
+            (_, 1) | (boxes::boxtype::SBGP, _) => 12,
+            _ => 16,
+        };
+        let count = word(body, at);
+        if h.kind == boxes::boxtype::SGPD {
+            entries = entries.or(count);
+        } else if let Some(count) = count {
+            let all = body[at + 4..].as_chunks::<8>().0;
+            rows = rows.or(Some(&all[..all.len().min(count as usize)]));
+        }
+        Ok(())
+    });
+    read.ok()?;
+    Some(RapGroup { rows: rows?, entries: entries? })
 }
 
 fn track_kind(family: &str) -> TrackKind {
@@ -4939,5 +5023,39 @@ mod tests {
         reader.reset_stream();
         walk_all(&mut reader, &file);
         assert_eq!(reader.seek_index(&on, false), timed.seek_index(&on, false));
+    }
+
+    /// The word before the count is of the version, a box of another group or cut short is none.
+    #[test]
+    fn a_rap_group_is_read_in_each_version_of_its_boxes() {
+        let boxed = |kind: &[u8; 4], version: u8, words: &[u32]| {
+            let words: Vec<u8> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+            let size = (12 + words.len()) as u32;
+            [&size.to_be_bytes()[..], kind, &[version, 0, 0, 0], &words].concat()
+        };
+        let (rap, roll) = (u32::from_be_bytes(*b"rap "), u32::from_be_bytes(*b"roll"));
+        let read = |boxes: &[Vec<u8>]| {
+            let stbl = boxes.concat();
+            rap_group(&stbl).map(|group| (group.rows == [[0, 0, 0, 5, 0, 0, 0, 1]], group.entries))
+        };
+        let descriptions = [
+            boxed(b"sgpd", 0, &[rap, 3]),
+            boxed(b"sgpd", 1, &[rap, 1, 3]),
+            boxed(b"sgpd", 2, &[rap, 1, 0, 3]),
+        ];
+        let other = boxed(b"sbgp", 0, &[roll, 1, 9, 9]);
+        for description in descriptions {
+            for rows in [boxed(b"sbgp", 0, &[rap, 1, 5, 1]), boxed(b"sbgp", 1, &[rap, 7, 1, 5, 1])]
+            {
+                let found = read(&[other.clone(), description.clone(), rows]);
+                assert_eq!(found, Some((true, 3)));
+            }
+        }
+        let description = boxed(b"sgpd", 1, &[rap, 1, 3]);
+        let hostile = boxed(b"sbgp", 0, &[rap, u32::MAX, 5, 1, 6]);
+        assert_eq!(read(&[description.clone(), hostile]), Some((true, 3)), "the rows it holds");
+        assert_eq!(read(&[description.clone(), other]), None);
+        assert_eq!(read(&[description.clone(), boxed(b"sbgp", 0, &[])]), None);
+        assert_eq!(read(&[description, vec![0, 0, 0, 3, 1, 1, 1, 1]]), None, "malformed behind");
     }
 }

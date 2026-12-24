@@ -193,6 +193,19 @@ or one past the 1024th, keeps the entry of the row before. Samples of an entry o
 family than the first (`encv` behind `avc1`) are left out with a warning, the pad stays what
 it was linked as.
 
+## Random access points (§8.6.2, §8.9, §10.4)
+
+The points a seek may land on are the samples of the `stss` and those of the `rap ` sample group
+(`sgpd` and `sbgp` in the `stbl`), which holds the open points a writer leaves out of the `stss`.
+The version 2 default entry of an `sgpd`, a compact `csgp` and `num_leading_samples` are not
+read. A group of more than 2^20 samples is left out.
+
+Pictures shown before an open point and decoded behind it may refer to pictures before it. Where
+a track starts at one, the start of the file or behind a seek, those are flagged decode only up
+to the next key. The NAL types say which they are, RASL in HEVC, in H.264 all of those behind a
+point that is no IDR. No other codec's are flagged. An edit that starts at such a picture
+is decoded from the point before.
+
 ## Edit lists (`elst`, §8.6.6)
 
 The demuxer follows a progressive track's whole edit list (`src/mp4/edit.rs`). The list is read

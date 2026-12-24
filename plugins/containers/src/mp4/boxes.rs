@@ -39,6 +39,8 @@ pub mod boxtype {
     pub const STCO: FourCc = fourcc(b"stco"); // 8.7.5 Chunk Offset (32-bit)
     pub const CO64: FourCc = fourcc(b"co64"); // 8.7.5 Chunk Offset (64-bit)
     pub const STSS: FourCc = fourcc(b"stss"); // 8.6.2 Sync Sample
+    pub const SBGP: FourCc = fourcc(b"sbgp"); // 8.9.2 Sample to Group
+    pub const SGPD: FourCc = fourcc(b"sgpd"); // 8.9.3 Sample Group Description
 
     pub const MVEX: FourCc = fourcc(b"mvex"); // 8.8.1 Movie Extends
     pub const MEHD: FourCc = fourcc(b"mehd"); // 8.8.2 Movie Extends Header

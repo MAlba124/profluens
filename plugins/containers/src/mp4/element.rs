@@ -811,6 +811,7 @@ impl Mp4Demux {
             match reader.keyed(s.track_index, index, s.sync, s.payload.data(), back) {
                 Keyed::Put { key } => {
                     s.sync = key;
+                    s.hidden |= reader.leads(&s);
                     return Some((s, own));
                 }
                 Keyed::Skip => log!(ctx, Level::Debug, "key_wait", track = s.track_index),

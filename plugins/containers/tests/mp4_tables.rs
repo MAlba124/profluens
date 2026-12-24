@@ -225,6 +225,8 @@ fn mp4a(rate: u16, config: [u8; 2]) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Idr,
+    /// An I picture a recovery point SEI leads.
+    Open,
     Predicted,
 }
 
@@ -242,11 +244,14 @@ struct Picture {
 fn picture(kind: Kind, number: u32) -> Vec<u8> {
     let (unit, slice) = match kind {
         Kind::Idr => (0x65, 0x88),
+        Kind::Open => (0x41, 0x88),
         Kind::Predicted => (0x41, 0x9A),
     };
     let mut slice = vec![unit, slice, number as u8 | 0x80];
     slice.resize(700, 0x55);
-    [be32(&[slice.len() as u32]), slice].concat()
+    let sei: &[u8] =
+        if kind == Kind::Open { &[0, 0, 0, 5, 0x06, 0x06, 0x01, 0xC4, 0x80] } else { &[] };
+    [sei, &be32(&[slice.len() as u32]), &slice].concat()
 }
 
 struct Film {
@@ -255,6 +260,10 @@ struct Film {
     /// The entry of each audio frame, 1024 ticks of a 48 kHz clock each.
     frames: Vec<u32>,
     sound: Vec<Vec<u8>>,
+    /// The `rap ` group names each open point.
+    raps: bool,
+    /// The media time in ms of the one edit of the video.
+    edit: Option<u32>,
 }
 
 impl Film {
@@ -270,7 +279,46 @@ impl Film {
             video: vec![avc1(128, 0x20)],
             frames: vec![1; 188],
             sound: vec![mp4a(48_000, [0x11, 0x90])],
+            raps: false,
+            edit: None,
         }
+    }
+
+    /// The pictures of [`Film::plain`] with an IDR at the start alone. The I picture of each
+    /// later half second is decoded ahead of the two pictures shown before it, and is in the
+    /// `rap ` group and not in the `stss`, as MP4Box writes open groups.
+    fn open_gops() -> Film {
+        let mut film = Film::plain();
+        for (number, one) in film.pictures.iter_mut().enumerate().skip(1) {
+            let kind = match number % 5 {
+                3 => Kind::Open,
+                _ => Kind::Predicted,
+            };
+            let shown = match number % 5 {
+                3 => number + 2,
+                0 | 4 => number - 1,
+                _ => number,
+            };
+            *one = Picture { kind, shown: shown as u32, sync: false, entry: 1 };
+        }
+        // the last I picture has all it leads
+        film.pictures.truncate(38);
+        film.raps = true;
+        film
+    }
+
+    fn rap_group(&self) -> Vec<u8> {
+        let mut rows = Vec::new();
+        for one in &self.pictures {
+            rows.extend([1, u32::from(one.kind == Kind::Open)]);
+        }
+        let kind = u32::from_be_bytes(*b"rap ");
+        let count = self.pictures.len() as u32;
+        [
+            boxed(b"sgpd", &[&be32(&[1 << 24, kind, 1, 1])[..], &[0x82]].concat()),
+            full(b"sbgp", &be32(&[&[kind, count][..], &rows].concat())),
+        ]
+        .concat()
     }
 
     /// A sample a chunk, the frames of each 100 ms behind the picture decoded then.
@@ -332,6 +380,7 @@ impl Film {
             chunks(&mut self.pictures.iter().map(|one| one.entry)),
             offsets(video_at, count as usize),
             full(b"stss", &be32(&[&[sync.len() as u32][..], &sync].concat())),
+            if self.raps { self.rap_group() } else { Vec::new() },
         ]
         .concat();
         let frames = self.frames.len();
@@ -348,15 +397,21 @@ impl Film {
         mvhd.extend([0u8; 80]);
         let moov = [
             full(b"mvhd", &mvhd),
-            trak(1, b"vide", (1000, count * 100), &video),
-            trak(2, b"soun", (48_000, frames as u32 * 1024), &sound),
+            trak(1, b"vide", (1000, count * 100), self.edit, &video),
+            trak(2, b"soun", (48_000, frames as u32 * 1024), None, &sound),
         ]
         .concat();
         [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"moov", &moov)].concat()
     }
 }
 
-fn trak(id: u32, handler: &[u8; 4], (scale, ticks): (u32, u32), stbl: &[u8]) -> Vec<u8> {
+fn trak(
+    id: u32,
+    handler: &[u8; 4],
+    (scale, ticks): (u32, u32),
+    edit: Option<u32>,
+    stbl: &[u8],
+) -> Vec<u8> {
     let mdhd = [vec![0u8; 8], be32(&[scale, ticks, 0x55c4_0000])].concat();
     let hdlr = [&[0u8; 4][..], handler, &[0u8; 13]].concat();
     let minf = boxed(b"minf", &boxed(b"stbl", stbl));
@@ -364,7 +419,10 @@ fn trak(id: u32, handler: &[u8; 4], (scale, ticks): (u32, u32), stbl: &[u8]) -> 
     let mut tkhd = vec![0u8; 8];
     tkhd.extend(be32(&[id, 0, 4000]));
     tkhd.extend([0u8; 60]);
-    boxed(b"trak", &[full(b"tkhd", &tkhd), boxed(b"mdia", &mdia)].concat())
+    let edts = edit.map_or(Vec::new(), |media| {
+        boxed(b"edts", &full(b"elst", &be32(&[1, ticks - media, media, 1 << 16])))
+    });
+    boxed(b"trak", &[full(b"tkhd", &tkhd), edts, boxed(b"mdia", &mdia)].concat())
 }
 
 struct Ran {
@@ -564,5 +622,82 @@ fn samples_of_another_codec_are_left_out_and_told_once() {
         assert_eq!(stamps(&ran.seen[1]).len(), 188, "{way:?}");
         let [warned] = &ran.warned[..] else { panic!("{way:?} {:?}", ran.warned) };
         assert!(warned.contains("'encv'"), "{warned}");
+    }
+}
+
+/// The stamps of `seen` that are keys, and those that are decoded and not shown.
+fn keys_and_hidden(seen: &[Seen]) -> (Vec<u64>, Vec<u64>) {
+    let (mut keys, mut hidden) = (Vec::new(), Vec::new());
+    for one in seen {
+        if let Seen::Sample { ms, key, shown } = one {
+            keys.extend(key.then_some(*ms));
+            hidden.extend((!shown).then_some(*ms));
+        }
+    }
+    (keys, hidden)
+}
+
+#[test]
+fn a_seek_lands_on_the_open_point_of_the_rap_group_before_it() {
+    let file = Film::open_gops().file();
+    for way in WAYS {
+        let ran = run(&file, way, None);
+        let (keys, hidden) = keys_and_hidden(&ran.seen[0]);
+        assert_eq!(keys, [0, 500, 1000, 1500, 2000, 2500, 3000, 3500], "{way:?}");
+        assert!(hidden.is_empty(), "played through nothing is hidden, {way:?} {hidden:?}");
+        for (to, key) in [(2700, 2500), (2500, 2500), (2400, 2000), (3700, 3500)] {
+            for mode in [SeekMode::Accurate, SeekMode::Key] {
+                let ran = run(&file, way, Some((300, to, mode)));
+                let first = stamps(ran.landed(0)).first().copied();
+                assert_eq!(first, Some(key), "{way:?} {mode:?} {to}");
+            }
+        }
+    }
+}
+
+/// They refer to the group before, which a run that starts at the point did not read.
+#[test]
+fn pictures_that_lead_the_open_point_a_run_starts_at_are_not_shown() {
+    let mut film = Film::open_gops();
+    let file = film.file();
+    for way in WAYS {
+        let ran = run(&file, way, Some((300, 2700, SeekMode::Accurate)));
+        let seen = ran.landed(0);
+        assert_eq!(stamps(seen)[..5], [2500, 2300, 2400, 2600, 2700], "{way:?}");
+        let (keys, hidden) = keys_and_hidden(seen);
+        assert_eq!(keys, [2500, 3000, 3500], "{way:?}");
+        assert_eq!(hidden, [2300, 2400], "those of a later point are shown, {way:?}");
+    }
+    // cut out of a longer one
+    film.pictures.drain(..3);
+    film.pictures.iter_mut().for_each(|one| one.shown -= 3);
+    for way in WAYS {
+        let ran = run(&film.file(), way, None);
+        let (keys, hidden) = keys_and_hidden(&ran.seen[0]);
+        assert_eq!(keys[..2], [200, 700], "{way:?}");
+        assert_eq!(hidden, [0, 100], "{way:?}");
+    }
+}
+
+/// An edit that starts among the pictures that lead an open point shows them, the group they
+/// refer to is decoded ahead of it.
+#[test]
+fn an_edit_that_starts_at_a_leading_picture_decodes_the_group_before() {
+    let mut film = Film::open_gops();
+    // the point at 2 s, what leads it and what it needs up to 2.3 s, then the one at 2.5 s
+    for (media, before, first) in [(2300, 5, [200, 0, 100]), (2500, 2, [0, 100, 200])] {
+        film.edit = Some(media);
+        for way in WAYS {
+            let seen = run(&film.file(), way, None).seen;
+            let (_, hidden) = keys_and_hidden(&seen[0]);
+            assert_eq!(hidden.len(), before, "{media} {way:?}");
+            let shown = |one: &Seen| match one {
+                Seen::Sample { ms, shown: true, .. } => Some(*ms),
+                _ => None,
+            };
+            let shown: Vec<u64> = seen[0].iter().filter_map(shown).collect();
+            assert_eq!(shown[..3], first, "{media} {way:?}");
+            assert_eq!(shown.len() as u32, 38 - media / 100, "{media} {way:?}");
+        }
     }
 }

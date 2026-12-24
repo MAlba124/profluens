@@ -6,8 +6,8 @@
 use crate::mp4::boxes::{self, BoxError, SampleSizes};
 use crate::mp4::edit::{self, Edit, EditList, Lead};
 use crate::mp4::reader::{
-    MAX_SAMPLES, MAX_TRACKS, Mp4Error, PACE_RESUME, PACE_SLACK, PCM_GROUP, Room, Sample, SizeStats,
-    Stbl, TrackKind,
+    MAX_SAMPLES, MAX_TRACKS, Mp4Error, PACE_RESUME, PACE_SLACK, PCM_GROUP, RapGroup, Room, Sample,
+    SizeStats, Stbl, TrackKind,
 };
 
 /// A sample of the tables, ordered as the file stores them, by offset then track.
@@ -836,6 +836,41 @@ fn parse_sync_table(body: &[u8]) -> Result<Box<[u32]>, BoxError> {
     Ok(out.into_boxed_slice())
 }
 
+/// The most samples of a `rap ` group read, a group of more is left out.
+const MAX_RAPS: usize = 1 << 20;
+
+/// Joins the samples of `raps` to the sync samples `sync`, both numbered from 1, and gives those
+/// that were none of them, ascending.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn join_raps(sync: &mut Box<[u32]>, raps: RapGroup<'_>, samples: usize) -> Vec<u32> {
+    let (mut open, mut next) = (Vec::new(), 1u64);
+    for row in raps.rows {
+        let count = u32::from_be_bytes([row[0], row[1], row[2], row[3]]);
+        let entry = u32::from_be_bytes([row[4], row[5], row[6], row[7]]);
+        let end = (next + u64::from(count)).min(samples as u64 + 1);
+        if (1..=raps.entries).contains(&entry) {
+            if open.len() as u64 + (end - next) > MAX_RAPS as u64 {
+                return Vec::new();
+            }
+            open.extend(next as u32..end as u32);
+        }
+        next = end;
+        if next > samples as u64 {
+            break;
+        }
+    }
+    open.retain(|number| sync.binary_search(number).is_err());
+    if !open.is_empty() {
+        let mut all = Vec::with_capacity(sync.len() + open.len());
+        all.extend_from_slice(sync);
+        all.extend_from_slice(&open);
+        all.sort_unstable();
+        *sync = all.into_boxed_slice();
+    }
+    open
+}
+
 /// The starts of the chunks from `first` on.
 fn chunk_starts(offsets: &Offsets, first: usize, out: &mut [u64]) {
     match offsets {
@@ -1044,7 +1079,11 @@ impl TrackTable {
             Some(body) => parse_offset_runs(body, entries as u64)?,
             None => Box::default(),
         };
-        let sync = s.stss.map(parse_sync_table).transpose()?;
+        let mut sync = s.stss.map(parse_sync_table).transpose()?;
+        let open = match (&mut sync, s.raps) {
+            (Some(sync), Some(raps)) => join_raps(sync, raps, entries),
+            _ => Vec::new(),
+        };
         let group = match const_size {
             1 => s.pcm_frame,
             size if size != 0 && size == s.pcm_frame => size,
@@ -1109,7 +1148,7 @@ impl TrackTable {
         let presented = match &s.edits {
             Some(list) if !table.first().done => {
                 let entries = u32::try_from(entries).unwrap_or(u32::MAX);
-                table.follow(track, s.kind, s.primed, list, entries)
+                table.follow(track, (s.kind, s.primed), list, entries, &open)
             }
             _ => true,
         };
@@ -1133,10 +1172,10 @@ impl TrackTable {
     fn follow(
         &mut self,
         track: u16,
-        kind: TrackKind,
-        primed: bool,
+        (kind, primed): (TrackKind, bool),
         list: &EditList,
         entries: u32,
+        open: &[u32],
     ) -> bool {
         let edits = &list.edits;
         let first_media = edits.first().map(|e| e.media);
@@ -1205,17 +1244,28 @@ impl TrackTable {
         };
         let mut needed: Vec<(u32, u32)> = Vec::new();
         if kind == TrackKind::Video {
-            let mut firsts: Vec<(u32, u32)> =
-                shown.iter().copied().filter(|r| r.0 != u32::MAX).collect();
+            let mut firsts: Vec<(u32, u32, i64)> = (shown.iter().zip(edits))
+                .filter(|(range, _)| range.0 != u32::MAX)
+                .map(|(range, edit)| (range.0, range.1, edit.media))
+                .collect();
             firsts.sort_unstable();
+            // what an edit shows of the pictures that lead an open point refers to before it
+            let leads = |key: u32, pts: i64, media: i64| {
+                pts > media && open.binary_search(&(key + 1)).is_ok()
+            };
             match direct {
                 // the sync sample at or before each first, the track's first sample without one
-                true => needed.extend(firsts.iter().map(|&(first, last)| {
+                true => needed.extend(firsts.iter().map(|&(first, last, media)| {
                     let key = match &self.sync {
                         None => first,
                         Some(sync) => {
                             let upto = sync.partition_point(|&s| s <= first + 1);
-                            upto.checked_sub(1).map_or(0, |i| sync[i].saturating_sub(1))
+                            let at = |upto: usize| {
+                                upto.checked_sub(1).map_or(0, |i| sync[i].saturating_sub(1))
+                            };
+                            let key = at(upto);
+                            let pts = self.dts_at(key) + i64::from(self.cts(key, &mut 0));
+                            if leads(key, pts, media) { at(upto - 1) } else { key }
                         }
                     };
                     (key, last)
@@ -1223,15 +1273,17 @@ impl TrackTable {
                 false => {
                     let mut h = self.first();
                     let (mut key, mut at) = (h.at.first + h.k, 0usize);
+                    let (mut before, mut key_pts) = (key, i64::MIN);
                     while let Some((id, s)) = self.kept(track, &mut h) {
                         if at == firsts.len() {
                             break;
                         }
                         if s.sync() {
-                            key = id.n;
+                            (before, key, key_pts) = (key, id.n, s.pts());
                         }
                         while firsts.get(at).is_some_and(|f| f.0 == id.n) {
-                            needed.push((key, firsts[at].1));
+                            let back = leads(key, key_pts, firsts[at].2);
+                            needed.push((if back { before } else { key }, firsts[at].1));
                             at += 1;
                         }
                         self.step(&mut h);
@@ -2764,6 +2816,7 @@ mod tests {
                 pcm_frame: self.pcm_frame,
                 ctts: self.ctts.as_deref(),
                 stss: self.stss.as_deref(),
+                raps: None,
                 edits: self.edits.clone(),
                 kind: self.kind,
                 primed: self.primed,
@@ -3131,6 +3184,67 @@ mod tests {
         assert_eq!(turns[0], (0, PACE_SLACK + 1), "the first runs the slack");
         let middle = &turns[1..turns.len() - 2];
         assert!(middle.iter().all(|turn| turn.1 == each), "{turns:?}");
+    }
+
+    /// Rows past the samples, an entry there is none of and a group too large to be one of
+    /// random access points add nothing and cost nothing.
+    #[test]
+    fn a_rap_group_joins_the_sync_samples_it_does_not_repeat() {
+        let row = |count: u32, entry: u32| {
+            let mut row = [0u8; 8];
+            row[..4].copy_from_slice(&count.to_be_bytes());
+            row[4..].copy_from_slice(&entry.to_be_bytes());
+            row
+        };
+        let join = |rows: &[[u8; 8]], samples: usize| {
+            let mut sync: Box<[u32]> = [1, 5].into();
+            let open = join_raps(&mut sync, RapGroup { rows, entries: 2 }, samples);
+            (sync.to_vec(), open)
+        };
+        let rows = [row(2, 0), row(1, 1), row(1, 3), row(1, 2), row(1, 0), row(u32::MAX, 1)];
+        assert_eq!(join(&rows, 8), (vec![1, 3, 5, 7, 8], vec![3, 7, 8]));
+        assert_eq!(join(&[row(6, 0)], 8), (vec![1, 5], vec![]), "the rest are of none");
+        assert_eq!(join(&[row(u32::MAX, 1); 4], MAX_RAPS + 1), (vec![1, 5], vec![]));
+    }
+
+    /// An edit that shows a picture leading an open point needs the group before the point, one
+    /// that starts at the point does not. By the runs, and by the walk a chunk outside the file
+    /// calls for.
+    #[test]
+    fn an_edit_at_a_picture_that_leads_an_open_point_starts_at_the_key_before() {
+        let shown = [0i32, 1, 4, 2, 3, 5, 6, 9, 7, 8];
+        let late: Vec<u32> =
+            (0..).zip(shown).flat_map(|(n, at)| [1, ((at - n) * 10) as u32]).collect();
+        let rows: Vec<[u8; 8]> =
+            (0..10u8).map(|n| [0, 0, 0, 1, 0, 0, 0, u8::from(n == 2 || n == 7)]).collect();
+        for (media, cut, from) in [(70, false, 2), (90, false, 7), (70, true, 2), (90, true, 7)] {
+            let mut chunks: Vec<u32> = (0..10).map(|n| 100 + 10 * n).collect();
+            if cut {
+                chunks[3] = 10_000;
+            }
+            let entry = ElstEntry { segment_duration: 0, media_time: media, media_rate: 0x1_0000 };
+            let video = Boxes {
+                count: 10,
+                stts: be32(&[1, 10, 10]),
+                sizes: be32(&[10, 10]),
+                stsc: be32(&[1, 1, 1, 1]),
+                offsets: be32(&[&[10][..], &chunks].concat()),
+                co64: false,
+                pcm_frame: 0,
+                ctts: Some(be32(&[&[10][..], &late].concat())),
+                stss: Some(be32(&[1, 1])),
+                edits: edit::follow(&[entry], 1, 1),
+                kind: TrackKind::Video,
+                primed: true,
+            };
+            let raps = Some(RapGroup { rows: &rows, entries: 1 });
+            let limits = Limits { file_len: Some(5_000), ..Limits::default() };
+            let folded = fold_tables(&[Some(Stbl { raps, ..video.stbl() })], limits);
+            let (stbl, ..) = folded.expect("a track");
+            let first = TrackIter::new(&stbl[0], 0).next().expect("a sample");
+            assert_eq!(first.0.number(), from, "{media} {cut}");
+            assert!(first.1.sync());
+        }
     }
 
     /// Sync samples are numbered from 1, a 0 in `stss` names no sample.

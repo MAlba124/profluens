@@ -27,6 +27,43 @@ pub fn random_access(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> Option<b
     classify(syntax, annexb::nals(sample))
 }
 
+/// The type of the NAL unit `sample`'s first slice is in, read as [`random_access`] does. None
+/// where it holds none.
+fn first_slice(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> Option<u8> {
+    let slice = |nal: &[u8]| {
+        let head = *nal.first()?;
+        match syntax {
+            NalSyntax::Avc => Some(head & 0x1f).filter(|kind| (1..=5).contains(kind)),
+            NalSyntax::Hevc => Some((head >> 1) & 0x3f).filter(|kind| *kind <= 31),
+        }
+    };
+    if tiles(len_size, sample) {
+        return Prefixed { rest: sample, len: usize::from(len_size) }.find_map(slice);
+    }
+    annexb::nals(sample).find_map(slice)
+}
+
+/// Whether the random access point `sample` may be followed by pictures shown before it that
+/// refer to pictures decoded before it, an H.264 one that is no IDR and an HEVC CRA or
+/// BLA_W_LP.
+pub fn is_open(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> bool {
+    let kind = first_slice(syntax, len_size, sample);
+    match syntax {
+        NalSyntax::Avc => kind.is_some_and(|kind| kind != 5),
+        NalSyntax::Hevc => matches!(kind, Some(16 | 21)),
+    }
+}
+
+/// Whether the picture `sample`, shown before the open random access point it is decoded behind,
+/// may refer to pictures before that. HEVC says so (RASL, 7.4.2.2), H.264 does not and every one
+/// may.
+pub fn leads_open(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> bool {
+    match syntax {
+        NalSyntax::Avc => true,
+        NalSyntax::Hevc => matches!(first_slice(syntax, len_size, sample), Some(8 | 9)),
+    }
+}
+
 fn tiles(len_size: u8, sample: &[u8]) -> bool {
     let len = usize::from(len_size);
     if !(1..=4).contains(&len) || sample.is_empty() {
@@ -184,6 +221,18 @@ mod tests {
         assert_eq!(at(&[AVC_SEI_RECOVERY, AVC_I]), Some(true));
         assert_eq!(at(&[AVC_SEI_OTHER, AVC_I]), Some(false));
         assert_eq!(at(&[AVC_SPS]), None);
+    }
+
+    #[test]
+    fn an_open_point_is_one_whose_leading_pictures_may_refer_before_it() {
+        let open = |syntax, nals: &[&[u8]]| is_open(syntax, 4, &prefixed(4, nals));
+        assert!(open(NalSyntax::Hevc, &[HEVC_VPS, HEVC_SEI, HEVC_CRA]));
+        assert!(!open(NalSyntax::Hevc, &[HEVC_IDR]));
+        assert!(open(NalSyntax::Avc, &[AVC_SEI_RECOVERY, AVC_I]));
+        assert!(!open(NalSyntax::Avc, &[AVC_SPS, AVC_IDR]));
+        assert!(!open(NalSyntax::Avc, &[AVC_SPS]), "no picture");
+        let leads = |kind: u8| leads_open(NalSyntax::Hevc, 4, &prefixed(4, &[&[kind << 1, 1, 0]]));
+        assert_eq!([6, 7, 8, 9, 1].map(leads), [false, false, true, true, false]);
     }
 
     #[test]

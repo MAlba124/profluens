@@ -375,6 +375,8 @@ pub struct Player {
     run_thread: Option<JoinHandle<()>>,
     #[cfg(test)]
     next_seek_override: Option<Result<CoreSeekPlan, CommandError>>,
+    #[cfg(test)]
+    pre_seek_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct AudioTailHandles {
@@ -527,6 +529,8 @@ impl Player {
             run_thread: Some(parts.run_thread),
             #[cfg(test)]
             next_seek_override: None,
+            #[cfg(test)]
+            pre_seek_hook: None,
         }
     }
 
@@ -1132,7 +1136,7 @@ impl Player {
         if guard.splice_in_edit {
             SpliceSeekGate::InEdit
         } else if !guard.pending_splices.is_empty() || guard.active_item_id != item_id {
-            SpliceSeekGate::CommittedAhead(guard.active_item_id, Arc::clone(&guard.active_anchor))
+            SpliceSeekGate::CommittedAhead
         } else {
             SpliceSeekGate::Ready
         }
@@ -1257,14 +1261,10 @@ impl Player {
                         self.scrub.mark_immediate_done();
                         return Ok(SmartSeekOutcome::Deferred { target_pts: target });
                     }
-                    LocalPost::SpliceCommitted(live_item, live_anchor) => {
+                    LocalPost::SpliceCommitted => {
                         self.pending_through = None;
                         let source_dispatch = SeekDispatch { target, snap, kind: SeekKind::Source };
-                        return match self.dispatch_source_seek_resolved(
-                            source_dispatch,
-                            live_item,
-                            Some(live_anchor),
-                        ) {
+                        return match self.dispatch_source_seek(source_dispatch) {
                             Ok(SeekStatus::Deferred) => {
                                 Ok(SmartSeekOutcome::Deferred { target_pts: target })
                             }
@@ -1334,14 +1334,10 @@ impl Player {
                 self.scrub.mark_immediate_done();
                 return Ok(SmartSeekOutcome::Deferred { target_pts: target });
             }
-            SpliceSeekGate::CommittedAhead(live_item, live_anchor) => {
+            SpliceSeekGate::CommittedAhead => {
                 self.pending_through = None;
                 let source_dispatch = SeekDispatch { target, snap, kind: SeekKind::Source };
-                return match self.dispatch_source_seek_resolved(
-                    source_dispatch,
-                    live_item,
-                    Some(live_anchor),
-                ) {
+                return match self.dispatch_source_seek(source_dispatch) {
                     Ok(SeekStatus::Deferred) => {
                         Ok(SmartSeekOutcome::Deferred { target_pts: target })
                     }
@@ -1375,10 +1371,7 @@ impl Player {
             return LocalPost::DeferredByEdit;
         }
         if !guard.pending_splices.is_empty() || guard.active_item_id != item_id {
-            return LocalPost::SpliceCommitted(
-                guard.active_item_id,
-                Arc::clone(&guard.active_anchor),
-            );
+            return LocalPost::SpliceCommitted;
         }
         // Hold splice lock across posting so a commit cannot interleave with local flush (R3-9,
         // PL-P17).
@@ -1470,17 +1463,13 @@ impl Player {
                     self.scrub.mark_immediate_done();
                     return Ok(SmartSeekOutcome::Deferred { target_pts: dispatch.target });
                 }
-                LocalPost::SpliceCommitted(live_item, live_anchor) => {
+                LocalPost::SpliceCommitted => {
                     let source_dispatch = SeekDispatch {
                         target: dispatch.target,
                         snap: dispatch.snap,
                         kind: SeekKind::Source,
                     };
-                    return match self.dispatch_source_seek_resolved(
-                        source_dispatch,
-                        live_item,
-                        Some(live_anchor),
-                    ) {
+                    return match self.dispatch_source_seek(source_dispatch) {
                         Ok(SeekStatus::Deferred) => {
                             Ok(SmartSeekOutcome::Deferred { target_pts: dispatch.target })
                         }
@@ -1522,17 +1511,13 @@ impl Player {
                     self.scrub.mark_immediate_done();
                     return Ok(SmartSeekOutcome::Deferred { target_pts: dispatch.target });
                 }
-                LocalPost::SpliceCommitted(live_item, live_anchor) => {
+                LocalPost::SpliceCommitted => {
                     let source_dispatch = SeekDispatch {
                         target: dispatch.target,
                         snap: dispatch.snap,
                         kind: SeekKind::Source,
                     };
-                    return match self.dispatch_source_seek_resolved(
-                        source_dispatch,
-                        live_item,
-                        Some(live_anchor),
-                    ) {
+                    return match self.dispatch_source_seek(source_dispatch) {
                         Ok(SeekStatus::Deferred) => {
                             Ok(SmartSeekOutcome::Deferred { target_pts: dispatch.target })
                         }
@@ -2180,47 +2165,31 @@ impl Player {
     }
 
     fn dispatch_source_seek(&mut self, dispatch: SeekDispatch) -> Result<SeekStatus, PlayError> {
-        let (live_item, live_anchor, in_edit) = match &self.splice {
-            Some(splice_arc) => {
-                let guard = splice_arc.lock().unwrap_or_else(|err| err.into_inner());
-                (
-                    Some(guard.active_item_id),
-                    Some(Arc::clone(&guard.active_anchor)),
-                    guard.splice_in_edit,
-                )
-            }
-            None => (None, None, false),
-        };
-        if in_edit {
+        // Locked until the seek is in the log, a splice in between would put it on another item.
+        let splice = self.splice.clone();
+        let guard = splice.as_ref().map(|arc| arc.lock().unwrap_or_else(|err| err.into_inner()));
+        if guard.as_ref().is_some_and(|state| state.splice_in_edit) {
             self.pending_initial_seek = Some(dispatch);
             self.scrub.mark_immediate_done();
             return Ok(SeekStatus::Deferred);
         }
-        self.dispatch_source_seek_inner(dispatch, live_item, live_anchor)
-    }
-
-    fn dispatch_source_seek_resolved(
-        &mut self,
-        dispatch: SeekDispatch,
-        live_item: ItemId,
-        live_anchor: Option<Arc<GaplessAnchor>>,
-    ) -> Result<SeekStatus, PlayError> {
-        self.dispatch_source_seek_inner(dispatch, Some(live_item), live_anchor)
+        let live = guard.as_ref().map(|state| (state.active_item_id, &state.active_anchor));
+        self.post_source_seek(dispatch, live)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn dispatch_source_seek_inner(
+    fn post_source_seek(
         &mut self,
         dispatch: SeekDispatch,
-        resolved_live_item: Option<ItemId>,
-        live_anchor: Option<Arc<GaplessAnchor>>,
+        live: Option<(ItemId, &Arc<GaplessAnchor>)>,
     ) -> Result<SeekStatus, PlayError> {
         // Commit any already-landed deferred rebase BEFORE reading current_line and live_line,
         // while keeping pending_rebase intact if core is still holding a seek so an early ItemLeft
         // return does not disarm the held seek (R3-5, A4-N7, R6-2).
         self.apply_pending_rebase();
         let (current_item, _, current_line, _) = self.current_seek_timeline();
-        let live_item = resolved_live_item.unwrap_or(current_item);
+        let live_item = live.map_or(current_item, |(item_id, _)| item_id);
+        let live_anchor = live.map(|(_, anchor)| anchor);
         let live_line =
             if live_item == current_item { current_line } else { self.timeline.line_of(live_item) };
         let live_target = if live_item == current_item {
@@ -2233,17 +2202,21 @@ impl Player {
             live_line.to_item(pipeline_target)
         };
         // Nothing is played ahead of the item's start, the clock would run through it.
-        let begins = live_anchor.as_ref().map_or(Timestamp::ZERO, |anchor| anchor.begins());
+        let begins = live_anchor.map_or(Timestamp::ZERO, |anchor| anchor.begins());
         let live_target = live_target.max(begins);
         let needs_rebase = live_line.is_moved() || live_item != current_item;
         let held_on_live_anchor = self.pending_rebase.as_ref().is_some_and(|pending| {
-            live_anchor.as_ref().is_some_and(|anchor| Arc::ptr_eq(&pending.anchor, anchor))
+            live_anchor.is_some_and(|anchor| Arc::ptr_eq(&pending.anchor, anchor))
         });
 
-        if needs_rebase && let Some(anchor) = &live_anchor {
+        if needs_rebase && let Some(anchor) = live_anchor {
             anchor.arm_rebase_on_flush(true);
         }
 
+        #[cfg(test)]
+        if let Some(run_hook) = self.pre_seek_hook.take() {
+            run_hook();
+        }
         let pre_seek_gen = self.control.seek_gen();
         #[cfg(test)]
         let seek_result = if let Some(override_result) = self.next_seek_override.take() {
@@ -2262,7 +2235,7 @@ impl Player {
         let plan = match seek_result {
             Ok(plan) => plan,
             Err(CommandError::NotRunning) => {
-                if !held_on_live_anchor && let Some(anchor) = &live_anchor {
+                if !held_on_live_anchor && let Some(anchor) = live_anchor {
                     anchor.arm_rebase_on_flush(false);
                 }
                 self.pending_initial_seek = Some(dispatch);
@@ -2270,7 +2243,7 @@ impl Player {
                 return Ok(SeekStatus::Deferred);
             }
             Err(err) => {
-                if !held_on_live_anchor && let Some(anchor) = &live_anchor {
+                if !held_on_live_anchor && let Some(anchor) = live_anchor {
                     anchor.arm_rebase_on_flush(false);
                 }
                 return Err(PlayError::Command(err));
@@ -2278,7 +2251,7 @@ impl Player {
         };
 
         if matches!(plan, CoreSeekPlan::Unseekable) {
-            if !held_on_live_anchor && let Some(anchor) = &live_anchor {
+            if !held_on_live_anchor && let Some(anchor) = live_anchor {
                 anchor.arm_rebase_on_flush(false);
             }
             return Err(PlayError::Unseekable);
@@ -2303,7 +2276,7 @@ impl Player {
             CoreSeekPlan::Seek { .. } => {
                 self.pending_initial_seek = None;
                 if needs_rebase {
-                    if let Some(anchor) = &live_anchor {
+                    if let Some(anchor) = live_anchor {
                         // Only the base and start on the app side so freshly stamped end trackers
                         // stay intact (A-N6).
                         anchor.clear_latched_base();
@@ -2322,7 +2295,7 @@ impl Player {
             }
             CoreSeekPlan::Skip { .. } => {
                 self.pending_initial_seek = None;
-                if let Some(anchor) = &live_anchor {
+                if let Some(anchor) = live_anchor {
                     anchor.arm_rebase_on_flush(false);
                 }
                 self.scrub.mark_immediate_done();
@@ -2333,7 +2306,7 @@ impl Player {
                 if needs_rebase && let Some(anchor) = live_anchor {
                     self.pending_rebase = Some(PendingRebase {
                         item_id: live_item,
-                        anchor,
+                        anchor: Arc::clone(anchor),
                         pre_seek_gen,
                         same_item: live_item == current_item,
                     });
@@ -2355,7 +2328,7 @@ impl Drop for Player {
 enum SpliceSeekGate {
     Ready,
     InEdit,
-    CommittedAhead(ItemId, Arc<GaplessAnchor>),
+    CommittedAhead,
 }
 
 struct CachedSeekContext {
@@ -2370,7 +2343,7 @@ struct CachedSeekContext {
 
 enum LocalPost<T> {
     DeferredByEdit,
-    SpliceCommitted(ItemId, Arc<GaplessAnchor>),
+    SpliceCommitted,
     Posted(Result<T, CommandError>),
 }
 
@@ -4409,6 +4382,37 @@ mod tests {
 
     #[cfg(feature = "pipewire")]
     #[test]
+    fn no_splice_begins_between_the_look_of_a_seek_and_its_place_in_the_log() {
+        let dir = std::env::temp_dir().join(format!("pf-play-gate-{}", std::process::id()));
+        let mut player = paused_song(&dir);
+        let mut renderer = player.take_capture_renderer().unwrap();
+        let next = dir.join("next.wav");
+        write_test_wav(&next, 24_000, -12_000);
+        player.queue_next_file(&next).unwrap();
+        let begun = Arc::new(AtomicBool::new(false));
+        let (begins, seen) = (Arc::clone(&begun), Arc::clone(&begun));
+        let anchor = {
+            let mut guard = player.splice.as_ref().unwrap().lock().unwrap();
+            guard.pre_commit_hook = Some(Box::new(move || begins.store(true, Ordering::Release)));
+            Arc::clone(&guard.active_anchor)
+        };
+        player.pre_seek_hook = Some(Box::new(move || {
+            // The song comes to its end right here.
+            anchor.mark_branch_eos(StampKind::Audio, 0);
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < deadline && !seen.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!seen.load(Ordering::Acquire), "a splice began under the seek");
+        }));
+        player.seek(Timestamp::from_millis(19_500), SeekMode::Accurate).unwrap();
+        assert!(plays_out(&mut player, &mut renderer, -0.2), "the next item is not heard");
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
     fn an_item_whose_change_failed_and_then_ends_leaves_the_one_that_plays_alone() {
         let dir = std::env::temp_dir().join(format!("pf-play-foreign-{}", std::process::id()));
         let mut player = paused_song(&dir);
@@ -6243,7 +6247,7 @@ mod tests {
         }
         let outcome = player.with_local_seek_guard(ItemId(1), || Ok::<(), CommandError>(()));
         assert!(
-            matches!(outcome, LocalPost::SpliceCommitted(_, _)),
+            matches!(outcome, LocalPost::SpliceCommitted),
             "R3-9 regression: local seek guard failed to detect committed splice"
         );
 
@@ -9334,14 +9338,13 @@ mod tests {
                 player.control.plan(Timestamp::from_secs(1), SeekMode::Accurate),
                 CoreSeekPlan::Unseekable
             );
-            let res = player.dispatch_source_seek_inner(
+            let res = player.post_source_seek(
                 SeekDispatch {
                     target: Timestamp::from_secs(1),
                     snap: SeekSnap::Accurate,
                     kind: SeekKind::Source,
                 },
-                Some(ItemId(1)),
-                Some(Arc::clone(&anchor)),
+                Some((ItemId(1), &anchor)),
             );
             assert!(matches!(res, Err(PlayError::Unseekable)), "got {res:?}");
             assert!(!anchor.is_rebase_armed());

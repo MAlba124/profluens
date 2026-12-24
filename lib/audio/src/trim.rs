@@ -139,7 +139,7 @@ impl Follow {
         }
         let mut by = 0;
         if let Some(held) = self.held.take() {
-            if apart.abs_diff(held) < apart.unsigned_abs() {
+            if apart.abs_diff(held) < self.bears_out(held).unwrap_or(apart.unsigned_abs()) {
                 (by, self.before) = (held, 0);
             } else {
                 self.unsteady = GRID_STAMPS as u8;
@@ -185,6 +185,14 @@ impl Follow {
             by += self.least;
         }
         Move { by, hold: false }
+    }
+
+    /// How near a stamp bears out the small parting `held` among the first ones, which may be of
+    /// a coarse grid. `None` where nearer to it than to the count will do.
+    fn bears_out(&self, held: i64) -> Option<u64> {
+        let shown = self.steps[usize::from(SAME_WAY) - 1] != 0;
+        let small = held.unsigned_abs() <= frames_in(LARGE_NS, self.rate);
+        (small && !shown).then(|| frames_in(STEADY_NS, self.rate))
     }
 
     /// No stamp comes to bear the held parting out, so it is taken as it is.
@@ -608,6 +616,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_first_stamps_of_a_coarse_grid_move_nothing() {
+        for (frame, grid_ms) in [(4096, 40), (4096, 20), (1024, 40), (960, 40), (1152, 40)] {
+            let got = on_grid(frame, 1, grid_ms * 1_000_000, 0, 0, (u64::MAX, 0));
+            assert_eq!(got, [], "{frame} frames, {grid_ms} ms");
+        }
+        let mut decoder = Counting::at(0);
+        for index in 0..100 {
+            decoder.take(index, Timestamp::ZERO, 1024);
+        }
+        assert_eq!(decoder.moves, [], "a stream stamped 0 throughout");
     }
 
     #[test]

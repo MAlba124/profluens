@@ -16,9 +16,21 @@ struct Found {
     mp3: Option<(u32, u32)>,
     /// The first and the last video frame tag's stamp, ms, and how many frame tags.
     frames: Option<(u32, u32, u32)>,
+    /// The least stamp of a frame of either, ms. The tags lie in decode order.
+    begins: Option<u32>,
+    /// The least stamp of any tag of either, the demuxer's 0.
+    origin: Option<u32>,
 }
 
 impl Found {
+    fn reach(&mut self, ts_ms: u32) {
+        self.origin = Some(self.origin.map_or(ts_ms, |least| least.min(ts_ms)));
+    }
+
+    fn frame(&mut self, shown_ms: u32) {
+        self.begins = Some(self.begins.map_or(shown_ms, |least| least.min(shown_ms)));
+    }
+
     /// `tag` read, the configuration records kept by their place in the head.
     fn tag(&mut self, tag: &Tag<'_>, base: u64) {
         let at = tag.pos - base + (tag::TAG_HEADER as u64);
@@ -29,6 +41,7 @@ impl Found {
                 if v.packet == Packet::Skip || v.codec == Video::Unknown {
                     return;
                 }
+                self.reach(tag.header.ts_ms);
                 let codec = *self.video.get_or_insert(v.codec);
                 if v.packet == Packet::Config && codec == v.codec && self.video_record.is_none() {
                     self.video_record = Some((v.from, v.to, at));
@@ -37,12 +50,17 @@ impl Found {
                     let ts = tag.header.ts_ms;
                     let (first, _, n) = self.frames.unwrap_or((ts, ts, 0));
                     self.frames = Some((first, ts, n.saturating_add(1)));
+                    self.frame(ts.saturating_add_signed(v.cts));
                 }
             }
             tag::AUDIO => {
                 let Some(a) = codec::audio_tag(tag.body) else { return };
+                self.reach(tag.header.ts_ms);
                 let (codec, _) = *self.audio.get_or_insert((a.codec, tag.body[0]));
                 let payload = tag.body.get(a.from..).unwrap_or_default();
+                if a.packet == Packet::Frame {
+                    self.frame(tag.header.ts_ms);
+                }
                 match a.packet {
                     Packet::Config if codec == Audio::Aac && self.audio_record.is_none() => {
                         self.audio_record = Some((a.from, tag.body.len(), at));
@@ -80,9 +98,9 @@ fn record(head: &[u8], r: Option<(usize, usize, u64)>) -> &[u8] {
     head.get(at + from..at + to).unwrap_or_default()
 }
 
-/// The video then the audio stream the head's tags and `onMetaData` name, and the duration that
-/// states.
-pub(crate) fn describe(head: &[u8], d: &mut Desc) -> Result<u64, OpenError> {
+/// The video then the audio stream the head's tags and `onMetaData` name, the duration that states
+/// and the stamp of the first frame, 0 for none in the head.
+pub(crate) fn describe(head: &[u8], d: &mut Desc) -> Result<(u64, u64), OpenError> {
     if tag::file_header(head).is_none() {
         return Err(OpenError::NoStreams);
     }
@@ -147,5 +165,7 @@ pub(crate) fn describe(head: &[u8], d: &mut Desc) -> Result<u64, OpenError> {
         return Err(OpenError::NoStreams);
     }
     let duration = meta.duration.filter(|d| d.is_finite() && *d > 0.0 && *d < 4.3e6);
-    Ok(duration.map_or(0, |s| (s * 1e9) as u64))
+    let begins = found.begins.zip(found.origin).map_or(0, |(ms, origin)| ms.saturating_sub(origin));
+    let begins = u64::from(begins) * 1_000_000;
+    Ok((duration.map_or(0, |s| (s * 1e9) as u64), begins))
 }

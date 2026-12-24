@@ -103,13 +103,15 @@ fn a_film_starts_no_later_than_the_first_unit_its_demuxer_sends() {
     let vpx = ["-c:v", "libvpx", "-c:a", "libopus"];
     let fragments = ["-movflags", "frag_keyframe+empty_moov+default_base_moof"];
     let indexed = ["-movflags", "frag_keyframe+global_sidx"];
-    let kinds: [(&str, Vec<&str>); 6] = [
+    // the codec heads of the FLV are stamped 0
+    let kinds: [(&str, Vec<&str>); 7] = [
         ("mkv", avc.to_vec()),
         ("webm", vpx.to_vec()),
         ("mp4", avc.to_vec()),
         ("mov", avc.to_vec()),
         ("frag.mp4", [&avc[..], &fragments[..]].concat()),
         ("sidx.mp4", [&avc[..], &indexed[..]].concat()),
+        ("flv", avc.to_vec()),
     ];
     for (picture, sound) in [("0", "0"), ("5", "5"), ("5", "7"), ("6.5", "5"), ("7200", "7200")] {
         for (kind, codecs) in &kinds {
@@ -148,12 +150,19 @@ fn a_container_that_does_not_say_where_it_starts_starts_at_0() {
     for rel in [
         "plugins/containers/tests/fixtures/mpegts/h264_aac.ts",
         "plugins/containers/tests/fixtures/ps/mpeg2_ac3.vob",
-        "plugins/containers/tests/fixtures/flv/h264_aac.flv",
         "plugins/containers/tests/fixtures/avi/tiny.avi",
         "lib/probe/tests/fixtures/tone.opus",
     ] {
         assert_eq!(open(&fixture(rel)).start_ns, 0, "{rel}");
     }
+}
+
+/// Its codec heads are stamped 0.
+#[test]
+fn an_flv_starts_at_its_first_frame() {
+    let flv = fixture("plugins/containers/tests/fixtures/flv/h264_aac.flv");
+    let opened = open(&flv);
+    assert_eq!((opened.start_ns, sent("h264_aac.flv", &flv, &opened)), (110 * MS, 110 * MS));
 }
 
 /// `cluster` as the first one of a file with a picture and two Opus tracks.

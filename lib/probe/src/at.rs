@@ -772,7 +772,7 @@ impl OpenAt {
 
     fn flv_done(&mut self) -> Result<Option<Need>, OpenError> {
         self.window.truncate(profluens_containers::flv::HEAD);
-        self.duration = flv::describe(&self.window, &mut self.desc)?;
+        (self.duration, self.start) = flv::describe(&self.window, &mut self.desc)?;
         self.head = Arc::from(take(&mut self.window));
         self.done()
     }

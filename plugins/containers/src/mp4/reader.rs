@@ -942,20 +942,22 @@ impl Tables {
     }
 
     /// The samples of the `moof` body `moof` and the ticks each lasts, None where it does not
-    /// hold together or states no decode time and `known` has none for it.
+    /// hold together or states no decode time. With `known` it goes on from there where it
+    /// states none, and leaves there where the next goes on.
     // Cold path, a few times per seek.
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn expanded(
         &self,
         moof: &[u8],
         place: frag::Place,
-        known: Option<&[u64]>,
+        known: Option<&mut Vec<u64>>,
     ) -> Option<Vec<(Sample, u32)>> {
         let movie = frag::Movie { tracks: &self.tracks, trex: &self.frag.as_ref()?.trex };
-        let (mut dts, mut rows) =
-            (known.map_or_else(|| vec![0; self.tracks.len()], <[u64]>::to_vec), Vec::new());
-        let read = frag::expand(moof, &movie, place, &mut dts, &mut rows).ok()?;
-        (read.independent || known.is_some()).then_some(rows)
+        let (mut none, mut rows) = (Vec::new(), Vec::new());
+        let (sure, dts) = known.map_or((false, &mut none), |known| (!known.is_empty(), known));
+        dts.resize(self.tracks.len(), 0);
+        let read = frag::expand(moof, &movie, place, dts, &mut rows).ok()?;
+        (read.independent || sure).then_some(rows)
     }
 
     /// Track `track`'s samples the tables hold and the ticks each lasts, 0 where unknown.

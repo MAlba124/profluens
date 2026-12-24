@@ -45,6 +45,8 @@ pub(crate) struct Look {
     decided: bool,
     left: u32,
     step: Step,
+    /// The decode times the next `moof` of the stretch goes on from, none where one is not known.
+    dts: Vec<u64>,
     /// The last sample found at or before the point, none where it says nothing is up.
     before: Option<Found>,
     /// The first shown of those behind the point, in that order. Behind the look all it puts out.
@@ -57,7 +59,8 @@ impl Look {
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn new(track: usize, point: u64, until: u64) -> Look {
         let (left, step) = (HEADS, Step::Back);
-        Look { track, point, until, decided: false, left, step, before: None, found: Vec::new() }
+        let (dts, found) = (Vec::new(), Vec::new());
+        Look { track, point, until, decided: false, left, step, dts, before: None, found }
     }
 
     /// The next read, its offset and length, the same until it is served or refused. None once
@@ -182,12 +185,23 @@ impl Look {
                 moof = Some((here, &rest[header as usize..size as usize]));
             } else if let Some((start, body)) = moof.take_if(|_| kind == boxtype::MDAT) {
                 let place = frag::Place { moof: start, mdat: (here + header, here + size) };
-                let known = found.and_then(|found| found.clocks_at(start, tables.tracks().len()));
-                let Some(rows) = tables.expanded(body, place, known) else { return self.settle() };
+                if let Some(dts) =
+                    found.and_then(|found| found.clocks_at(start, tables.tracks().len()))
+                {
+                    self.dts = dts.to_vec();
+                }
+                let known = !self.dts.is_empty();
+                let Some(rows) = tables.expanded(body, place, Some(&mut self.dts)) else {
+                    return self.settle();
+                };
+                if !known && !rows.iter().any(|(s, _)| s.track() == self.track) {
+                    self.dts.clear();
+                }
                 rows.into_iter().for_each(|(s, ticks)| self.sample(tables, (s, i64::from(ticks))));
             }
             here += size;
         }
+        self.dts.clear();
         (self.until, self.step) = (from, Step::Back);
     }
 

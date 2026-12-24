@@ -1023,6 +1023,27 @@ fn a_seek_among_heads_without_a_time_shows_the_captions_at_theirs() {
     assert_eq!(ran.after_flush(1), [4 * S, 20 * S]);
 }
 
+/// A caption stored in a fragment no index names goes on from the times of the one named before it.
+#[test]
+fn a_seek_back_among_heads_without_a_time_finds_a_caption_between_two_it_knows() {
+    for timeless in [false, true] {
+        let shape = Shape {
+            every: 2,
+            text: Some(&WORDS),
+            listed: Listed::Mfra(4),
+            texts: 1,
+            timeless,
+            ..Shape::default()
+        };
+        let film = shaped(&shape);
+        let demux = Mp4Demux::resolved(film.reader());
+        let back = Some((40_500, SeekMode::Accurate));
+        let ran = run_to(&film.file, demux, false, Some(50_000), back);
+        assert_eq!(ran.after_flush(0).first(), Some(&(40 * S)), "timeless {timeless}");
+        assert_eq!(ran.after_flush(1), [30 * S, 50 * S], "timeless {timeless}");
+    }
+}
+
 /// A small box between a head and its data does not part them.
 #[test]
 fn a_box_between_a_head_and_its_data_is_stepped_over() {

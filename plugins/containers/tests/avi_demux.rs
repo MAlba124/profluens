@@ -13,7 +13,7 @@ use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
 use profluens_core::error::Error;
-use profluens_core::format::OfferDesc;
+use profluens_core::format::{OfferDesc, Value};
 use profluens_core::id::SinkPad;
 use profluens_core_elements::io::FileSrc;
 
@@ -575,15 +575,30 @@ static ANY_DESC: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
-/// Every media buffer's pts.
-struct StampSink(Arc<Mutex<Vec<i64>>>);
+const SIZES: [&str; 4] = ["rate", "channels", "width", "height"];
+
+/// Every media buffer's pts and the [`SIZES`] the format states.
+#[derive(Default)]
+struct Read {
+    stamps: Vec<i64>,
+    sizes: [Option<i64>; 4],
+}
+
+struct StampSink(Arc<Mutex<Read>>);
 
 impl Element for StampSink {
     fn desc(&self) -> &'static ElementDesc {
         &ANY_DESC
     }
-    fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        let mut stamps = self.0.lock().unwrap();
+    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        let Read { stamps, sizes } = &mut *self.0.lock().unwrap();
+        if let Some(fixed) = ctx.negotiated_sink(SinkPad(0)) {
+            *sizes =
+                SIZES.map(|name| match ctx.field_id(name).and_then(|field| fixed.get(field)) {
+                    Some(Value::Int(size)) => Some(size),
+                    _ => None,
+                });
+        }
         while let Some(buf) = inputs.pop() {
             if !buf.flags.contains(profluens_core::buffer::BufferFlags::HEADER) {
                 stamps.push(buf.pts.nanos().map_or(-1, |n| n as i64));
@@ -593,8 +608,8 @@ impl Element for StampSink {
     }
 }
 
-/// Each pad's stamps of the file `data`, read whole.
-fn stamps(name: &str, data: &[u8]) -> Vec<Vec<i64>> {
+/// What each pad put out of the file `data`, read whole.
+fn read(name: &str, data: &[u8]) -> Vec<Read> {
     let path = std::env::temp_dir().join(format!("pf-avi-{name}-{}.avi", std::process::id()));
     std::fs::write(&path, data).expect("write");
     let path = path.to_string_lossy().into_owned();
@@ -606,14 +621,18 @@ fn stamps(name: &str, data: &[u8]) -> Vec<Vec<i64>> {
     let added = p.preroll().expect("preroll").srcs;
     let mut all = Vec::new();
     for ap in &added {
-        let got = Arc::new(Mutex::new(Vec::new()));
+        let got = Arc::new(Mutex::new(Read::default()));
         let sink = p.add(StampSink(Arc::clone(&got)));
         p.link(ap.element.src(ap.pad), sink.sink(SinkPad(0))).expect("demux ! sink");
         all.push(got);
     }
     p.run().expect("run");
     let _ = std::fs::remove_file(&path);
-    all.iter().map(|s| s.lock().unwrap().clone()).collect()
+    all.iter().map(|got| std::mem::take(&mut *got.lock().unwrap())).collect()
+}
+
+fn stamps(name: &str, data: &[u8]) -> Vec<Vec<i64>> {
+    read(name, data).into_iter().map(|got| got.stamps).collect()
 }
 
 /// A file of 8 bit mono PCM at `rate`, a sample a tick, its `dwStart` `start`, in `chunks`
@@ -661,6 +680,14 @@ fn long_tick_counts_are_stamped_without_drift() {
     let want: Vec<i64> = (0..4).map(|k| k * 1_000_000 * 1_000_000_000 / 44_100).collect();
     assert_eq!(got[1], want);
     assert_eq!(want[3], 68_027_210_884, "0.7 s later than a rounded down tick puts it");
+}
+
+/// A sink that names no field, as in a remux, still gets the sizes of the header.
+#[test]
+fn a_coded_streams_sizes_reach_a_sink_that_names_none_of_them() {
+    let got = read("sizes", &byte_sliced_ac3_file(20));
+    assert_eq!(got[0].sizes, [None, None, Some(160), Some(120)]);
+    assert_eq!(got[1].sizes, [Some(48_000), Some(6), None, None]);
 }
 
 /// `dwStart` delays a stream by its ticks, the duration counts them.

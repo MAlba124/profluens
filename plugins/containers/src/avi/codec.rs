@@ -3,6 +3,7 @@
 use profluens_audio::layout::LAYOUT_FIELD;
 use profluens_audio::{FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE, SampleFormat};
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
+use profluens_video::{FIELD_HEIGHT, FIELD_WIDTH};
 
 use crate::avi::riff::{Stream, StreamKind};
 
@@ -318,15 +319,26 @@ static RAW_FIELDS: [FieldDesc; 4] = [
     LAYOUT_FIELD,
 ];
 
+// The names an announcement states. One with a name no offer of the pipeline declares is dropped
+// whole, and a remux links no decoder to declare them.
+static AUDIO_FIELDS: [FieldDesc; 2] = [RAW_FIELDS[0], RAW_FIELDS[1]];
+static VIDEO_FIELDS: [FieldDesc; 2] = [
+    FieldDesc { field: FIELD_WIDTH, allowed: ConstraintDesc::Any, preferred: None },
+    FieldDesc { field: FIELD_HEIGHT, allowed: ConstraintDesc::Any, preferred: None },
+];
+
 fn offers_of(family: &str) -> &'static [OfferDesc] {
-    static MPEG4: [OfferDesc; 2] = [OfferDesc::any("mpeg4/asp"), OfferDesc::any("bytes")];
-    static H264: [OfferDesc; 2] = [OfferDesc::any("h264/annexb"), OfferDesc::any("bytes")];
-    static VP6: [OfferDesc; 2] = [OfferDesc::any(FAMILY_VP6), OfferDesc::any("bytes")];
-    static VP7: [OfferDesc; 2] = [OfferDesc::any(FAMILY_VP7), OfferDesc::any("bytes")];
-    static FLV1: [OfferDesc; 2] = [OfferDesc::any(FAMILY_FLV1), OfferDesc::any("bytes")];
-    static AC3: [OfferDesc; 2] = [OfferDesc::any("ac3"), OfferDesc::any("bytes")];
-    static DTS: [OfferDesc; 2] = [OfferDesc::any("dts"), OfferDesc::any("bytes")];
-    static MP3: [OfferDesc; 2] = [OfferDesc::any("mp3"), OfferDesc::any("bytes")];
+    const fn sized(family: &'static str, fields: &'static [FieldDesc]) -> [OfferDesc; 2] {
+        [OfferDesc { family, fields }, OfferDesc::any("bytes")]
+    }
+    static MPEG4: [OfferDesc; 2] = sized("mpeg4/asp", &VIDEO_FIELDS);
+    static H264: [OfferDesc; 2] = sized("h264/annexb", &VIDEO_FIELDS);
+    static VP6: [OfferDesc; 2] = sized(FAMILY_VP6, &VIDEO_FIELDS);
+    static VP7: [OfferDesc; 2] = sized(FAMILY_VP7, &VIDEO_FIELDS);
+    static FLV1: [OfferDesc; 2] = sized(FAMILY_FLV1, &VIDEO_FIELDS);
+    static AC3: [OfferDesc; 2] = sized("ac3", &AUDIO_FIELDS);
+    static DTS: [OfferDesc; 2] = sized("dts", &AUDIO_FIELDS);
+    static MP3: [OfferDesc; 2] = sized("mp3", &AUDIO_FIELDS);
     static RAW: [OfferDesc; 2] =
         [OfferDesc { family: FAMILY_AUDIO_RAW, fields: &RAW_FIELDS }, OfferDesc::any("bytes")];
     static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];

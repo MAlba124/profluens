@@ -3,6 +3,8 @@
 // Test code.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "../../../lib/audio/tests/support/pause.rs"]
+mod pause;
 mod support;
 
 use profluens_audio::{position_at, time_at};
@@ -343,4 +345,26 @@ fn hostile_and_truncated_headers_never_panic() {
     }
     let out = survives("noisy audio", &[ident.clone(), comment.clone(), setup.clone()], &noisy);
     assert!(out > 0, "the good packets still decode");
+}
+
+#[test]
+fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+    let Some((ogg, _)) = fixture() else { return };
+    let all = packets(&ogg);
+    // A packet is stamped where the sound before it ends, as the demuxers do.
+    let mut harness = Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
+    let _ = feed(&mut harness, &stream(&all[..3]));
+    let mut frames = 0;
+    let stamped: Vec<(Vec<u8>, Timestamp)> = all[3..]
+        .iter()
+        .map(|(data, _)| {
+            let pts = time_at(frames, RATE);
+            frames += (feed(&mut harness, &[(data, Timestamp::NONE)]).0.len() / STRIDE) as u64;
+            (data.clone(), pts)
+        })
+        .collect();
+    for pause_ms in [300, 16_000] {
+        let mut harness = Harness::with_slot_size(LibavAudioDec::vorbis(), SLOT);
+        pause::check(&mut harness, Some(&laced(&all)), &stamped, pause_ms, 30);
+    }
 }

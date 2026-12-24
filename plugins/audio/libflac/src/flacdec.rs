@@ -2,7 +2,7 @@
 //! is announced at runtime through [`Ctx::announce_format`].
 
 use profluens_audio::bytes_in::ByteIn;
-use profluens_audio::{DELAY_FIELDS, Place, Rebase};
+use profluens_audio::{DELAY_FIELDS, Place, Rebase, declared_delay, delay_frames};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
@@ -424,6 +424,13 @@ impl FlacDec {
                             Framing::Native | Framing::OggBody => {}
                         }
                         self.rebase.input(buf.pts);
+                        if self.rebase == Rebase::Counting
+                            && let Some(frames) = self.at.past_pause(buf.pts, self.rate, || {
+                                delay_frames(declared_delay(ctx, Self::IN), self.rate)
+                            })
+                        {
+                            log!(&*ctx, Level::Debug, "pause", frames = frames);
+                        }
                         self.dec.push(data); // `buf` recycles on drop
                         self.index_head(ctx);
                     }

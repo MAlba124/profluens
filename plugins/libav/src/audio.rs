@@ -847,7 +847,20 @@ impl LibavAudioDec {
         0
     }
 
-    fn decode_unit(&mut self, ctx: &mut Ctx, data: &[u8]) {
+    fn decode_unit(&mut self, ctx: &mut Ctx, data: &[u8], pts: Timestamp) {
+        // Nothing decoded is left here, only a frame held for its new format.
+        if self.rebase == Rebase::Counting
+            && !self.reformat
+            && self.held.is_none()
+            && let Some(frames) = self.at.past_pause(pts, self.rate, || {
+                profluens_audio::delay_frames(
+                    profluens_audio::declared_delay(ctx, SINK_PAD),
+                    self.rate,
+                )
+            })
+        {
+            log!(&*ctx, Level::Debug, "pause", frames = frames);
+        }
         let Some(decoder) = &mut self.decoder else {
             return;
         };
@@ -1231,7 +1244,7 @@ impl LibavAudioDec {
                         self.errors = 0;
                         continue;
                     }
-                    self.decode_unit(ctx, data);
+                    self.decode_unit(ctx, data, inbuf.pts);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1247,7 +1260,7 @@ impl LibavAudioDec {
                         self.open_alac(ctx, data)?;
                         continue;
                     }
-                    self.decode_unit(ctx, data);
+                    self.decode_unit(ctx, data, inbuf.pts);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1258,7 +1271,7 @@ impl LibavAudioDec {
                         continue;
                     }
                     self.rebase.input(inbuf.pts);
-                    self.decode_unit(ctx, data);
+                    self.decode_unit(ctx, data, inbuf.pts);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1269,7 +1282,7 @@ impl LibavAudioDec {
                         continue;
                     }
                     self.rebase.input(inbuf.pts);
-                    self.decode_unit(ctx, data);
+                    self.decode_unit(ctx, data, inbuf.pts);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);

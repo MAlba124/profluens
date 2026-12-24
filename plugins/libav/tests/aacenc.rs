@@ -10,6 +10,9 @@ use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 use profluens_libav::{LibavAacEnc, LibavAudioDec};
 
+#[path = "../../../lib/audio/tests/support/pause.rs"]
+mod pause;
+
 const SLOT: usize = 64 * 1024;
 const RATE: i64 = 48_000;
 /// The encoder's priming, the shift of every stamp.
@@ -268,4 +271,26 @@ fn unstamped_and_stamped_from_zero_put_out_the_same_stream() {
     // the config, the priming packet and one per started frame
     assert_eq!(stamped.len(), 1 + (3 * RATE as usize + 1024).div_ceil(1024));
     assert_eq!(run(false), stamped);
+}
+
+#[test]
+fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+    let mut encoding = encoder(LibavAacEnc::new());
+    let mut packets = Vec::new();
+    feed(&mut encoding, 0, RATE as usize, 4096, &mut packets);
+    packets.extend(encoding.eos().expect("eos"));
+    let (head, packets): (Vec<Buffer>, Vec<Buffer>) =
+        packets.into_iter().partition(|packet| packet.memory.data().len() < 8);
+    let stamped: Vec<(Vec<u8>, Timestamp)> =
+        packets.iter().map(|packet| (packet.memory.data().to_vec(), packet.pts)).collect();
+    for pause_ms in [300, 16_000] {
+        let mut decoding = Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
+        pause::check(
+            &mut decoding,
+            head.first().map(|packet| packet.memory.data()),
+            &stamped,
+            pause_ms,
+            1,
+        );
+    }
 }

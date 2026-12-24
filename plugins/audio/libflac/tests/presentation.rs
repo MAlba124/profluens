@@ -9,6 +9,9 @@ use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
 
 #[path = "../../../../lib/audio/tests/support/exact.rs"]
 mod exact;
+
+#[path = "../../../../lib/audio/tests/support/pause.rs"]
+mod pause;
 mod support;
 
 use exact::{Settle, Stream, delays, grid};
@@ -182,4 +185,21 @@ fn a_target_anywhere_past_the_restart_starts_on_the_samples_of_a_full_decode() {
     let stream = Stream { pieces: &pieces, rate: RATE, stride: STRIDE, stamp: &stamp, first: 0 };
     let needed = stream.primed_after(&new, (1, &[1, 3, 5]), &start_of, (288, 2 * BLOCK as u64, 0));
     assert_eq!(needed, Some(0), "primed from the first sample behind a restart");
+}
+
+#[test]
+fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+    const BLOCK: u64 = 1152;
+    let (mut enc, header) =
+        FlacEncoder::new_streaming(RATE, CHANNELS, SampleFormat::S16, BLOCK as u32)
+            .expect("encoder");
+    let mut owned = per_frame(&mut enc, header, &pcm(RATE as usize * 2)).into_iter();
+    let head = owned.next().expect("head");
+    let stamped: Vec<(Vec<u8>, Timestamp)> = owned
+        .enumerate()
+        .map(|(index, packet)| (packet, grid(index as u64 * BLOCK, RATE)))
+        .collect();
+    for pause_ms in [300, 16_000] {
+        pause::check(&mut new(), Some(&head), &stamped, pause_ms, 1);
+    }
 }

@@ -11,6 +11,9 @@ use profluens_opus::{EncoderConfig, OpusDec};
 #[path = "../../../../lib/audio/tests/support/exact.rs"]
 mod exact;
 
+#[path = "../../../../lib/audio/tests/support/pause.rs"]
+mod pause;
+
 use exact::{Settle, Stream, grid};
 
 fn pcm(samples: usize, channels: usize) -> Vec<i16> {
@@ -194,4 +197,18 @@ fn a_target_past_the_pre_roll_starts_within_a_few_steps_of_a_full_decode() {
     let (near, nearer) = (within(64), within(8));
     eprintln!("opus: within 64 steps {near:?} frames past a restart, within 8 steps {nearer:?}");
     assert!(near.is_some_and(|frames| frames > 80 * 48 && frames <= 200 * 48), "{near:?}");
+}
+
+#[test]
+fn a_pause_in_the_packets_is_a_pause_in_the_sound() {
+    let stamped: Vec<(Vec<u8>, Timestamp)> = packets(2, 40)
+        .into_iter()
+        .enumerate()
+        .map(|(index, packet)| (packet, grid(index as u64 * PACKET, 48_000)))
+        .collect();
+    let head = opus_head(2, PRE_SKIP as u16);
+    // The pre-skip of 6.5 ms is taken off the stamps.
+    for pause_ms in [300, 16_000] {
+        pause::check(&mut new(), Some(&head), &stamped, pause_ms, 8);
+    }
 }

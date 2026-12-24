@@ -240,25 +240,24 @@ impl OpusDec {
         self.pending_pos < self.pending.len()
     }
 
+    /// The container's delay if declared, else the pre-skip.
+    fn delay(&self, ctx: &Ctx) -> u64 {
+        match delay_frames(declared_delay(ctx, Self::IN), self.rate) {
+            0 => self.at_rate(u64::from(self.pre_skip)),
+            declared => declared,
+        }
+    }
+
     /// Container stamps run ahead by the codec delay (RFC 9559 section 5.1.4.1.25, RFC 7845
     /// section 4.3), taken once, the container's if declared else the pre-skip. Behind a head
     /// the pre-skip is cut whatever the stamp (RFC 7845 section 4.2).
     fn place(&mut self, ctx: &Ctx) {
         let Some(stamped) = self.rebase.first_frame(self.rate) else { return };
-        let declared = delay_frames(declared_delay(ctx, Self::IN), self.rate);
-        let delay = if declared > 0 { declared } else { self.at_rate(u64::from(self.pre_skip)) };
+        let delay = self.delay(ctx);
         let (head, at) = (self.at.lead, place(stamped, delay));
         let lead = head.max(at.lead);
         self.at = Place { position: stamped.saturating_add(lead).saturating_sub(delay), lead };
-        log!(
-            ctx,
-            Level::Debug,
-            "place",
-            stamped = stamped,
-            delay = delay,
-            declared = declared > 0,
-            lead = lead
-        );
+        log!(ctx, Level::Debug, "place", stamped = stamped, delay = delay, lead = lead);
     }
 
     /// Ogg has no time (RFC 3533 section 4), so the decoder owns the stream's time base.
@@ -467,6 +466,13 @@ impl Element for OpusDec {
                 continue; // RFC 7845 section 5.2 comment header
             }
             self.rebase.input(buf.pts);
+            if self.rebase == Rebase::Counting {
+                let mut at = self.at;
+                if let Some(frames) = at.past_pause(buf.pts, self.rate, || self.delay(ctx)) {
+                    log!(&*ctx, Level::Debug, "pause", frames = frames);
+                    self.at = at;
+                }
+            }
             self.decode_audio(ctx, data)?;
             self.cut_to(ctx, buf.duration);
             if !self.emit_pending(ctx, true)? {

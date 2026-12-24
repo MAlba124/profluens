@@ -163,7 +163,32 @@ pub fn place(stamped: u64, delay: u64) -> Place {
     Place { position: stamped.saturating_sub(delay), lead: delay.saturating_sub(stamped) }
 }
 
+/// How far past the count a packet's stamp has to be for a pause in the sound. Under it are
+/// rounded stamps, a clock that drifts, and the block a Vorbis packet's sound comes late by.
+const PAUSE_NS: u64 = 100_000_000;
+
 impl Place {
+    /// Moves the count behind a pause, where the next packet is stamped `pts`, `delay` frames
+    /// ahead. Gives the frames of the pause, None while the packets run on.
+    pub fn past_pause(
+        &mut self,
+        pts: Timestamp,
+        rate: u32,
+        delay: impl FnOnce() -> u64,
+    ) -> Option<u64> {
+        if pts.is_none() || rate == 0 || self.lead > 0 {
+            return None;
+        }
+        let due = |at: u64| {
+            at.checked_sub(self.position).filter(|ahead| time_at(*ahead, rate).0 > PAUSE_NS)
+        };
+        let stamped = position_at(pts, rate);
+        due(stamped)?;
+        let pause = due(stamped.saturating_sub(delay()))?;
+        self.position += pause;
+        Some(pause)
+    }
+
     pub fn cut(&mut self, frames: usize, rate: u32, point: Option<Timestamp>) -> usize {
         let lead = self.lead.min(frames as u64) as usize;
         self.lead -= lead as u64;
@@ -238,6 +263,29 @@ mod tests {
 
     use super::*;
     use crate::format::SampleFormat;
+
+    #[test]
+    fn a_count_moves_behind_a_pause_and_stands_on_anything_less() {
+        let at = |position, lead| Place { position, lead };
+        let ms = Timestamp::from_millis;
+        let cases = [
+            // position, lead, stamp, delay, the pause
+            (48_000, 0, ms(1_000), 0, None),
+            (48_000, 0, ms(1_100), 0, None),
+            (48_000, 0, ms(1_101), 0, Some(4_848)),
+            (48_000, 0, ms(17_000), 312, Some(767_688)),
+            (48_000, 0, ms(1_104), 312, None),
+            (48_000, 0, ms(500), 0, None),
+            (48_000, 0, Timestamp::NONE, 0, None),
+            (0, 312, ms(5_000), 312, None),
+        ];
+        for (position, lead, pts, delay, want) in cases {
+            let mut place = at(position, lead);
+            assert_eq!(place.past_pause(pts, 48_000, || delay), want, "{position} {pts:?}");
+            assert_eq!(place, at(position + want.unwrap_or(0), lead));
+        }
+        assert_eq!(at(0, 0).past_pause(ms(5_000), 0, || 0), None, "no rate yet");
+    }
 
     /// Stamps of frames `frame` samples long at 48 kHz, one every `per` frames, on a grid of
     /// `grid_ns` (`round` 0 to nearest, 1 down, 2 down and up in turn), `lost.1` frames gone

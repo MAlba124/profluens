@@ -115,6 +115,9 @@ impl Slot {
 
 pub(crate) const UNSEEN: u64 = 1;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;

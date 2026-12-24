@@ -137,3 +137,6 @@ impl Weave {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

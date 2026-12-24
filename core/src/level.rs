@@ -378,6 +378,9 @@ impl Ranges {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;

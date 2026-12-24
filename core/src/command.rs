@@ -992,12 +992,7 @@ impl Control {
     }
 
     fn extend(&self, w: &Writer, start: Timestamp, rate: Rate) {
-        let last = self.timeline.find(Timestamp::MAX, true);
-        let start = start.max(last.stream_start).max(w.presentation_point);
-        if rate != last.rate && start.is_some() {
-            let running_start = clamp(last.running(start.0));
-            self.timeline.push(Piece { stream_start: start, running_start, rate }, false);
-        }
+        self.timeline.extend(start.max(w.presentation_point), rate);
     }
 
     pub(crate) fn claim(&self, element: ElementId) -> Result<(), ElementId> {

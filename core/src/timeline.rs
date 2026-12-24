@@ -66,6 +66,16 @@ impl Timeline {
         self.head.store(seq + 1, Ordering::Release);
     }
 
+    /// Writer side. `rate` holds from `start` on, or from the newest piece's start if later.
+    pub(crate) fn extend(&self, start: Timestamp, rate: Rate) {
+        let last = self.find(Timestamp::MAX, true);
+        let start = start.max(last.stream_start);
+        if rate != last.rate && start.is_some() {
+            let running_start = clamp(last.running(start.0));
+            self.push(Piece { stream_start: start, running_start, rate }, false);
+        }
+    }
+
     /// The newest piece starting at or before `at`, else the last restart or the oldest kept.
     pub(crate) fn find(&self, at: Timestamp, by_stream: bool) -> Piece {
         let zero = Timestamp::ZERO;
@@ -102,6 +112,9 @@ impl Timeline {
         if r.is_none() { r } else { clamp(self.find(r, false).stream(r.0)) }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(all(test, not(loom)))]
 mod tests {

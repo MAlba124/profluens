@@ -200,6 +200,14 @@ The points a seek may land on are the samples of the `stss` and those of the `ra
 The version 2 default entry of an `sgpd`, a compact `csgp` and `num_leading_samples` are not
 read. A group of more than 2^20 samples is left out.
 
+A sync sample of H.264 or H.265 is checked against its NAL types once read, a file without an
+`stss` and one that flags every sample of a fragment call all of theirs keys. Behind a seek a pulled
+flat file goes back to the random access point before. A source that cannot go back puts
+nothing of the track out before the next one, or the next I picture of H.264 where the file calls
+that a key. After 600 samples it takes the flag. A seek into a fragment whose samples are all
+flagged sync goes on with the pictures held from the fragments before by the NAL types, without
+any it reads it from its first.
+
 Pictures shown before an open point and decoded behind it may refer to pictures before it. Where
 a track starts at one, the start of the file or behind a seek, those are flagged decode only up
 to the next key. The NAL types say which they are, RASL in HEVC, in H.264 all of those behind a

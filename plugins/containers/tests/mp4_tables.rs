@@ -1,13 +1,14 @@
 //! What the sample tables of a flat file say of a sample beside where it lies, played pushed in
 //! small and large buffers and pulled, from the start and after a seek.
 
-#![cfg(feature = "mp4_demux")]
+#![cfg(all(feature = "mp4_demux", feature = "mp4_mux"))]
 // Test fixtures and a test rig, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::mp4::Mp4Demux;
+use profluens_containers::mp4::writer::{self, Entry, Run, TrackMoov};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -227,6 +228,8 @@ enum Kind {
     Idr,
     /// An I picture a recovery point SEI leads.
     Open,
+    /// An I picture nothing leads.
+    Intra,
     Predicted,
 }
 
@@ -244,7 +247,7 @@ struct Picture {
 fn picture(kind: Kind, number: u32) -> Vec<u8> {
     let (unit, slice) = match kind {
         Kind::Idr => (0x65, 0x88),
-        Kind::Open => (0x41, 0x88),
+        Kind::Open | Kind::Intra => (0x41, 0x88),
         Kind::Predicted => (0x41, 0x9A),
     };
     let mut slice = vec![unit, slice, number as u8 | 0x80];
@@ -260,6 +263,8 @@ struct Film {
     /// The entry of each audio frame, 1024 ticks of a 48 kHz clock each.
     frames: Vec<u32>,
     sound: Vec<Vec<u8>>,
+    /// Without an `stss` every sample is a sync one.
+    stss: bool,
     /// The `rap ` group names each open point.
     raps: bool,
     /// The media time in ms of the one edit of the video.
@@ -279,6 +284,7 @@ impl Film {
             video: vec![avc1(128, 0x20)],
             frames: vec![1; 188],
             sound: vec![mp4a(48_000, [0x11, 0x90])],
+            stss: true,
             raps: false,
             edit: None,
         }
@@ -379,7 +385,10 @@ impl Film {
             full(b"stsz", &be32(&[&[0, count][..], &sizes].concat())),
             chunks(&mut self.pictures.iter().map(|one| one.entry)),
             offsets(video_at, count as usize),
-            full(b"stss", &be32(&[&[sync.len() as u32][..], &sync].concat())),
+            match self.stss {
+                true => full(b"stss", &be32(&[&[sync.len() as u32][..], &sync].concat())),
+                false => Vec::new(),
+            },
             if self.raps { self.rap_group() } else { Vec::new() },
         ]
         .concat();
@@ -403,6 +412,37 @@ impl Film {
         .concat();
         [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"moov", &moov)].concat()
     }
+}
+
+/// The pictures of `film` alone in fragments of a second, each flagged a sync sample.
+fn fragmented(film: &Film) -> Vec<u8> {
+    let head = writer::video_head(1, Entry::Avc(AVCC.to_vec()), 128, 96);
+    let tenth = head.timescale / 10;
+    let mut file = Vec::new();
+    writer::ftyp(&mut file, true);
+    let track = TrackMoov {
+        head: &head,
+        edit: Default::default(),
+        table: None,
+        dts: &[],
+        media_duration: 0,
+    };
+    writer::moov(&mut file, &[track], true);
+    for (second, pictures) in (0u32..).zip(film.pictures.chunks(10)) {
+        let data: Vec<Vec<u8>> = pictures.iter().map(|one| picture(one.kind, one.shown)).collect();
+        let sizes: Vec<u32> = data.iter().map(|one| one.len() as u32).collect();
+        let run = Run {
+            track: 1,
+            base_dts: u64::from(second * 10 * tenth),
+            sizes: &sizes,
+            durations: &[tenth; 10],
+            cts: &[0; 10],
+            sync: &[true; 10],
+        };
+        writer::moof(&mut file, second + 1, &[run]);
+        file.extend(data.concat());
+    }
+    file
 }
 
 fn trak(
@@ -700,4 +740,70 @@ fn an_edit_that_starts_at_a_leading_picture_decodes_the_group_before() {
             assert_eq!(shown.len() as u32, 38 - media / 100, "{media} {way:?}");
         }
     }
+}
+
+/// Without an `stss` every sample counts as a sync one and only its NAL types tell. A pulled seek
+/// goes back to the random access point before it, a pushed one cannot and waits for the next.
+/// It put out the second picture behind the landing as a delta.
+#[test]
+fn a_seek_in_a_file_without_an_stss_starts_at_a_random_access_point() {
+    let mut film = Film::plain();
+    film.stss = false;
+    let file = film.file();
+    for way in WAYS {
+        for (to, before, next) in [(2700, 2500, 3000), (900, 500, 1000)] {
+            let ran = run(&file, way, Some((200, to, SeekMode::Accurate)));
+            let Some(&Seen::Sample { ms, key: true, .. }) =
+                ran.landed(0).iter().find(|one| matches!(one, Seen::Sample { .. }))
+            else {
+                panic!("{way:?} {to} starts on no key, {:?}", &ran.landed(0)[..3]);
+            };
+            // where the source pushed past the target before the seek its false keys are known
+            assert!(ms == before || (way.is_some() && ms == next), "{way:?} {to} {ms}");
+            let on: Vec<u64> = (ms / 100..40).map(|at| at * 100).collect();
+            assert_eq!(stamps(ran.landed(0)), on, "{way:?} {to}");
+        }
+    }
+}
+
+/// A film of I pictures and no IDR has no random access point to wait for. Each decodes alone.
+#[test]
+fn a_pushed_seek_in_a_film_of_i_pictures_alone_opens_at_the_next() {
+    let mut film = Film::plain();
+    film.stss = false;
+    film.pictures.iter_mut().skip(1).for_each(|one| one.kind = Kind::Intra);
+    for way in &WAYS[1..3] {
+        let ran = run(&film.file(), *way, Some((200, 2700, SeekMode::Accurate)));
+        let first = stamps(ran.landed(0))[0];
+        assert!((2700..=2800).contains(&first), "{way:?} {first}");
+    }
+}
+
+/// Every picture of a fragment flagged a sync sample says nothing of which one is. The NAL types
+/// do behind pictures held back, else the fragment is read from its first.
+#[test]
+fn a_seek_into_a_fragment_that_flags_every_picture_a_key_starts_at_its_random_access_point() {
+    let file = fragmented(&Film::plain());
+    for way in &WAYS[1..] {
+        for (after, to, key) in [(200, 2700, 2500), (3300, 2000, 2000), (3300, 1400, 1000)] {
+            let ran = run(&file, *way, Some((after, to, SeekMode::Accurate)));
+            let first = ran.landed(0).iter().find(|one| matches!(one, Seen::Sample { .. }));
+            let want = Seen::Sample { ms: key, key: true, shown: true };
+            assert_eq!(first, Some(&want), "{way:?} {to}");
+        }
+    }
+}
+
+/// A film of one IDR that calls every picture a key opens on the flag at last, a pushed seek
+/// would show nothing up to its end.
+#[test]
+fn a_pushed_seek_waits_for_a_random_access_point_within_a_bound() {
+    let mut film = Film::plain();
+    film.stss = false;
+    let later = |shown| Picture { kind: Kind::Predicted, shown, sync: false, entry: 1 };
+    film.pictures = (0..750).map(later).collect();
+    film.pictures[0].kind = Kind::Idr;
+    let ran = run(&film.file(), Some(4096), Some((200, 5000, SeekMode::Accurate)));
+    let first = stamps(ran.landed(0))[0];
+    assert!((65_000..=65_100).contains(&first), "{first}");
 }

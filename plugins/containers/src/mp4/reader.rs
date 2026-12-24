@@ -1689,9 +1689,14 @@ enum Land {
     Off,
     /// A restart landed, its first sample is read for one.
     On,
-    /// Its first sample was none and nothing earlier is read, it waits for the next.
-    Waiting,
+    /// Its first sample was none and nothing earlier is read, it waits for the next, so many
+    /// samples by now.
+    Waiting(u16),
 }
+
+/// The samples a track passes over for a random access point, more than the 10 s most encoders
+/// keep to at 50 pictures a second. Then the sync flag is taken for one.
+const MAX_WAIT: u16 = 600;
 
 /// Where a track stands on the pictures that lead an open random access point it started at.
 /// They refer to pictures before it, which were not read.
@@ -2226,7 +2231,9 @@ impl Mp4Reader {
     /// NAL types of its `data` for H.264 and H.265. A sync sample that is no random access point
     /// leaves the index [`Self::seek_index`] gives. The first a restart lands on steps its
     /// track back to the sync sample before it where the bytes before can be read again,
-    /// `back`, else the track waits for the next sync sample. Outside semver, for the tests.
+    /// `back`, else the track waits for the next random access point, or for a sync sample that is
+    /// an I picture. After [`MAX_WAIT`] samples any sync sample does. Outside semver, for the
+    /// tests.
     #[doc(hidden)]
     pub fn keyed(
         &mut self,
@@ -2259,10 +2266,15 @@ impl Mp4Reader {
                 }
             }
             (Land::On, false, true) => {
-                self.landing[track] = Land::Waiting;
+                self.landing[track] = Land::Waiting(1);
                 return Keyed::Skip;
             }
-            (Land::Waiting, false, false) => return Keyed::Skip,
+            (Land::Waiting(passed), false, _)
+                if !false_sync || (passed < MAX_WAIT && !rap::is_intra(syntax, len, data)) =>
+            {
+                self.landing[track] = Land::Waiting(passed.saturating_add(1));
+                return Keyed::Skip;
+            }
             _ => Keyed::Put { key },
         };
         self.landing[track] = Land::Off;
@@ -2531,13 +2543,13 @@ impl Mp4Reader {
     /// point lets the group out ahead of it. Without a group the track waits for its next key.
     fn hold(&mut self, sample: ResolvedSample, at: u64) -> Option<ResolvedSample> {
         let track = sample.track_index;
+        let syntax = self.syntax_of(track, sample.entry);
         let rule = self.tables.rules.get(track)?;
         let walk = self.walk.as_mut()?;
         let Some(&Gate::From { bound_ns }) = walk.gates.get(track) else { return Some(sample) };
         let shift = i128::from(walk.shift);
-        let key = rule
-            .rap
-            .and_then(|(syntax, len)| rap::random_access(syntax, len, sample.payload.data()));
+        let key =
+            syntax.and_then(|(syntax, len)| rap::random_access(syntax, len, sample.payload.data()));
         let (key, past) = (key.unwrap_or(sample.sync), rule.stamp(sample.pts, shift) > bound_ns);
         let hold = walk.holds.get_mut(track)?;
         if at < hold.from {
@@ -3721,6 +3733,7 @@ impl Walk {
                 Gate::From { bound_ns } => {
                     let (mut best, mut first) = (None, None);
                     let mut past = false;
+                    let mut others = 0;
                     for (n, (sample, duration)) in of.enumerate() {
                         let pts = sample.pts();
                         let shown = stamp(pts);
@@ -3733,7 +3746,15 @@ impl Walk {
                             if shown <= bound_ns {
                                 best = Some(n);
                             }
+                        } else {
+                            others += 1;
                         }
+                    }
+                    // flags that call every picture a key do not tell which is. Behind pictures
+                    // held the NAL types say it, else the first is read for one and what comes
+                    // before the point is decoded
+                    if rule.rap.is_some() && others == 0 {
+                        best = best.and(first).filter(|_| self.holds[track].group.is_empty());
                     }
                     cut[track] = match self.passes(track, rule, (best, first), past, 0) {
                         Pass::From(n) | Pass::Held(n) => n,

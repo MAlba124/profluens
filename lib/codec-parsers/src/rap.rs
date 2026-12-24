@@ -1,4 +1,5 @@
 use crate::annexb;
+use crate::bits::{BitReader, de_emulate};
 use crate::h265parse::is_irap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +63,32 @@ pub fn leads_open(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> bool {
         NalSyntax::Avc => true,
         NalSyntax::Hevc => matches!(first_slice(syntax, len_size, sample), Some(8 | 9)),
     }
+}
+
+/// Whether every slice of the H.264 picture `sample` is an I or SI one, so it decodes by itself.
+/// False for HEVC, a slice header there needs its PPS.
+pub fn is_intra(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> bool {
+    if syntax != NalSyntax::Avc {
+        return false;
+    }
+    if tiles(len_size, sample) {
+        return all_intra(Prefixed { rest: sample, len: usize::from(len_size) });
+    }
+    all_intra(annexb::nals(sample))
+}
+
+fn all_intra<'a>(nals: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut slices = nals.filter(|nal| nal.first().is_some_and(|head| head & 0x1b == 1)).peekable();
+    slices.peek().is_some()
+        && slices.all(|nal| {
+            // the two Exp-Golomb codes ahead of the type and the type end in these
+            let mut body = [0u8; 16];
+            let len = de_emulate(&nal[1..], &mut body);
+            let mut bits = BitReader::new(&body[..len]);
+            bits.ue();
+            let kind = bits.ue() % 5;
+            !bits.overran() && matches!(kind, 2 | 4)
+        })
 }
 
 fn tiles(len_size: u8, sample: &[u8]) -> bool {
@@ -233,6 +260,20 @@ mod tests {
         assert!(!open(NalSyntax::Avc, &[AVC_SPS]), "no picture");
         let leads = |kind: u8| leads_open(NalSyntax::Hevc, 4, &prefixed(4, &[&[kind << 1, 1, 0]]));
         assert_eq!([6, 7, 8, 9, 1].map(leads), [false, false, true, true, false]);
+    }
+
+    #[test]
+    fn a_picture_is_intra_when_all_its_slices_are() {
+        let intra = |nals: &[&[u8]]| is_intra(NalSyntax::Avc, 4, &prefixed(4, nals));
+        // first_mb 0, slice_type 7 or 2 of an I, 5 or 0 of a P
+        let (all_i, one_i, all_p, one_p) =
+            (&[0x41, 0x88], &[0x41, 0xB0], &[0x41, 0x9A], &[1, 0xE0]);
+        assert!(intra(&[AVC_SEI_OTHER, all_i]) && intra(&[all_i, one_i]));
+        assert!(!intra(&[all_p]) && !intra(&[one_p]));
+        assert!(!intra(&[one_i, one_p]), "one slice refers to another picture");
+        assert!(!intra(&[AVC_SPS]), "no picture");
+        assert!(!intra(&[&[0x41]]), "a header cut short");
+        assert!(!is_intra(NalSyntax::Hevc, 4, &prefixed(4, &[HEVC_TRAIL_R])));
     }
 
     #[test]

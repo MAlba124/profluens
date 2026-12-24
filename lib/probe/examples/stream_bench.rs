@@ -715,7 +715,9 @@ fn build_streamer_pipe(
     let sink_el = BenchSink::new(Arc::clone(&shared), sink_mode);
     let sink_id = pipeline.add(sink_el);
     pipeline.set_element_pool(sink_id, SINK_SLOT_BYTES, 1);
-    pipeline.set_link_limit(sink_id, Limit::time(SINK_LINK_LIMIT));
+    pipeline
+        .set_link_limit(sink_id, Limit::time(SINK_LINK_LIMIT))
+        .map_err(|err| BenchError::Pipeline(err.to_string()))?;
     pipeline.preroll().map_err(|err| BenchError::Pipeline(err.to_string()))?;
 
     let video_track = opened.tracks.iter().find(|track| track.kind == TrackKind::Video);

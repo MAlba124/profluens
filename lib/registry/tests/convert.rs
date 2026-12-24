@@ -580,7 +580,8 @@ fn a_sink_replaced_while_playing_takes_the_converters_its_format_needs() {
     let mut r = rig(Shape { rates: &[48_000], channels: &[2], samples: &["f32"] }, f32_48k, 400);
     let first = Arc::clone(&r.heard);
     r.p.link(r.src.src(OUT), r.sink.sink(IN)).unwrap();
-    r.p.set_link_limit(r.sink, profluens_core::level::Limit::time(Timestamp::from_millis(40)));
+    r.p.set_link_limit(r.sink, profluens_core::level::Limit::time(Timestamp::from_millis(40)))
+        .expect("a limit");
     let mut run = r.p.step(Arc::new(r.clock.clone())).expect("step");
     assert!(!advance(&r, &mut run, 60));
     let (b, heard_b) = sink_of(&mut r, &S16_48K);

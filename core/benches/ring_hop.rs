@@ -337,7 +337,8 @@ fn bench_limited_hop(pads: u32) -> (f64, f64) {
         for pad in 0..pads {
             let sink = p.add(HopSink { got: Arc::clone(&got) });
             p.link(src.src(SrcPad(pad)), sink.sink(HopSink::IN)).expect("link");
-            p.set_link_limit(sink, profluens_core::level::Limit::time(Timestamp::from_secs(1)));
+            p.set_link_limit(sink, profluens_core::level::Limit::time(Timestamp::from_secs(1)))
+                .expect("a limit");
         }
         let start = Instant::now();
         p.run().expect("run");

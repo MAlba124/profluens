@@ -114,7 +114,7 @@ fn sink_args(sc: &Scenario, sink: usize) -> SinkArgs {
     args
 }
 
-fn add_sink(sc: &Scenario, rig: &mut Rig, sink: usize) -> ElementId {
+fn add_sink(sc: &Scenario, rig: &mut Rig, sink: usize) -> Result<ElementId, BuildError> {
     let (tx, rx) = spsc::<Row>(TAP_ROWS);
     let control = rig.pipeline.control();
     let id = rig.pipeline.add(FakeSink::new(sink_args(sc, sink), tx, control));
@@ -126,11 +126,12 @@ fn add_sink(sc: &Scenario, rig: &mut Rig, sink: usize) -> ElementId {
         rig.pipeline.set_queue_leaky(id, Leaky::DropNewest);
     }
     if decl.limit > 0 {
-        rig.pipeline.set_link_limit(id, Limit::time(Timestamp(decl.limit)));
+        let limit = Limit::time(Timestamp(decl.limit));
+        rig.pipeline.set_link_limit(id, limit).map_err(BuildError::Core)?;
     }
     rig.taps[sink] = Some(rx);
     rig.sinks[sink] = id;
-    id
+    Ok(id)
 }
 
 fn add_decoder(sc: &Scenario, rig: &mut Rig, shape: Shape) -> ElementId {
@@ -173,7 +174,11 @@ fn add_transform(sc: &Scenario, rig: &mut Rig, shape: Shape) -> ElementId {
     id
 }
 
-fn add_rest(sc: &Scenario, rig: &mut Rig, src: ElementId) -> [Option<Join>; MAX_LINKS] {
+fn add_rest(
+    sc: &Scenario,
+    rig: &mut Rig,
+    src: ElementId,
+) -> Result<[Option<Join>; MAX_LINKS], BuildError> {
     let shape = match sc.topology {
         Topology::Inline => Shape::Inline,
         Topology::FanOut => Shape::Tee,
@@ -190,20 +195,20 @@ fn add_rest(sc: &Scenario, rig: &mut Rig, src: ElementId) -> [Option<Join>; MAX_
         (from, carried, next) = (transform.src(OUT), true, next + 1);
     }
     let lines = (if carried { 1 } else { of_src(0) }, of_sink(0));
-    let first = add_sink(sc, rig, 0);
+    let first = add_sink(sc, rig, 0)?;
     joins[next] = Some(Join { src: from, sink: first.sink(IN), lines, carried });
     if sc.topology.sinks() == 2 {
         let fan = sc.topology == Topology::FanOut;
         let branch = if fan { from.0 } else { src };
         let lines = (if fan { 1 } else { of_src(1) }, of_sink(1));
-        let second = add_sink(sc, rig, 1);
+        let second = add_sink(sc, rig, 1)?;
         let src = match sc.time.two_sources {
             true => rig.sources[1].src(OUT),
             false => branch.src(SrcPad(1)),
         };
         joins[next + 1] = Some(Join { src, sink: second.sink(IN), lines, carried: fan });
     }
-    joins
+    Ok(joins)
 }
 
 fn fixed_of(pipeline: &Pipeline, link: LinkId) -> Fixed {
@@ -273,7 +278,7 @@ pub fn build(sc: &Scenario, plan: &Plan, spec: Arc<MediaSpec>) -> Result<Option<
     let other = if two { pipeline.add(make(spec)?.alone(1)) } else { src };
     let (taps, sinks, sources) = ([None, None], [src; MAX_SINKS], [src, other]);
     let mut rig = Rig { pipeline, clock, taps, sinks, source: src, sources, decoded: None };
-    let joins = add_rest(sc, &mut rig, src);
+    let joins = add_rest(sc, &mut rig, src)?;
     rig.pipeline.preroll().map_err(BuildError::Core)?;
     if two {
         for (n, el) in sources.into_iter().enumerate() {

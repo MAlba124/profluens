@@ -1214,7 +1214,7 @@ fn a_restart_runs_while_the_tails_ring_is_full() {
         r.p.preroll().expect("preroll");
         let video = r.p.select(demux, 0).expect("select");
         let vsink = r.p.add(Node { paced: true, ..r.node(&SINK, Role::Sink) });
-        r.p.set_link_limit(vsink, Limit::time(Timestamp(limit * STEP.0)));
+        r.p.set_link_limit(vsink, Limit::time(Timestamp(limit * STEP.0))).expect("a limit");
         r.link(demux.src(video), vsink.sink(IN));
         let (mut run, mut rng) = (r.step(), Rng(seed));
         assert!(r.run_still(&mut run, &mut rng, 10_000) < 10_000, "seed {seed}: the ring filled");

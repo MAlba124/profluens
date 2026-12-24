@@ -24,7 +24,7 @@ use crate::format::{
 };
 use crate::id::{ElementId, FieldId, FormatId, Interner, LinkId, SinkPad, SrcPad, ValueId};
 use crate::io::{NoBackend, ReactorFactory};
-use crate::level::{Gauge, Limit};
+use crate::level::{Gauge, Held, Limit};
 use crate::log::{
     DebugSpec, Drains, LOG_DRAIN, Lane, Level, LevelFilter, Log, LogDrain, LogWriter, Logs,
     log_channel,
@@ -1113,11 +1113,16 @@ impl Pipeline {
         self.latency_policy = policy;
     }
 
-    /// Limit what the links into `el` hold, in bytes and in stream time.
-    pub fn set_link_limit(&mut self, el: ElementId, limit: Limit) {
+    /// Limit what the links into `el` hold, in bytes and in stream time. A limit of zero is
+    /// refused, a link under one is always full.
+    pub fn set_link_limit(&mut self, el: ElementId, limit: Limit) -> Result<(), Error> {
+        if limit.reached(Held::default()) {
+            return Err(Error::Link(LinkError::ZeroLimit { element: el }));
+        }
         if let Some(t) = self.tune_of(el) {
             t.limit = Some(limit);
         }
+        Ok(())
     }
 
     /// Set low and high marks on the links into `el`, crossing one says `BusMessage::Buffering`.

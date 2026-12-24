@@ -148,7 +148,7 @@ fn play(ahead: Timestamp, limit: Timestamp) -> Outcome {
     for (pad, sink) in sinks.iter().enumerate() {
         p.link(src.src(SrcPad(pad as u32)), sink.sink(SinkPad(0))).expect("link");
         p.set_queue_capacity(*sink, 512);
-        p.set_link_limit(*sink, Limit::time(limit));
+        p.set_link_limit(*sink, Limit::time(limit)).expect("a limit");
     }
     let mut run = p.step(Arc::new(clock.clone())).expect("step");
     drive(&mut run, &clock);
@@ -203,7 +203,7 @@ fn the_latency_report_holds_the_residency_of_each_path() {
         p.link(src.src(SrcPad(pad as u32)), sink.sink(SinkPad(0))).expect("link");
     }
     let second = Timestamp::from_secs(1);
-    p.set_link_limit(sinks[0], Limit::time(second));
+    p.set_link_limit(sinks[0], Limit::time(second)).expect("a limit");
     let residency = |p: &Pipeline, sink: ElementId| {
         p.latency_report().paths.iter().find(|path| path.sink == sink).expect("a path").residency
     };
@@ -212,9 +212,9 @@ fn the_latency_report_holds_the_residency_of_each_path() {
         (second, Timestamp::ZERO),
         "one timed link"
     );
-    p.set_link_limit(sinks[1], Limit::bytes(1 << 20));
+    p.set_link_limit(sinks[1], Limit::bytes(1 << 20)).expect("a limit");
     assert_eq!(residency(&p, sinks[1]), Timestamp::ZERO, "a limit in bytes says no time");
-    p.set_link_limit(sinks[1], Limit::time(second));
+    p.set_link_limit(sinks[1], Limit::time(second)).expect("a limit");
     assert_eq!(
         (residency(&p, sinks[0]), residency(&p, sinks[1])),
         (MAX_INTERLEAVE, MAX_INTERLEAVE),
@@ -301,7 +301,7 @@ fn play_ending(end: bool) -> ([u64; 2], [Option<Timestamp>; 2], usize) {
         });
         p.link(src.src(SrcPad(pad as u32)), sink.sink(SinkPad(0))).expect("link");
         p.set_queue_capacity(sink, 512);
-        p.set_link_limit(sink, Limit::time(Timestamp::from_millis(100)));
+        p.set_link_limit(sink, Limit::time(Timestamp::from_millis(100))).expect("a limit");
     }
     let mut run = p.step(Arc::new(clock.clone())).expect("step");
     drive(&mut run, &clock);

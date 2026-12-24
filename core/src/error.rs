@@ -249,6 +249,8 @@ pub enum LinkError {
     NoCommonFormat(Box<NoCommonFormat>),
     /// The pad's offers come from a probe and none were supplied. Preroll, then link.
     OffersPending { element: ElementId, element_name: &'static str, pad: Box<str> },
+    /// A limit of zero bytes or no time on the links into the element, which would pass nothing.
+    ZeroLimit { element: ElementId },
 }
 
 /// Why a probed pad's offers were refused.
@@ -522,6 +524,9 @@ impl fmt::Display for LinkError {
             LinkError::NoCommonFormat(d) => d.fmt(f),
             LinkError::OffersPending { element_name, pad, .. } => {
                 write!(f, "link: '{element_name}' pad '{pad}' has no offers yet, preroll first")
+            }
+            LinkError::ZeroLimit { element } => {
+                write!(f, "link: a limit of zero on the links into element {}", element.0)
             }
         }
     }
@@ -805,6 +810,7 @@ mod tests {
                 element_name: "vadec",
                 pad: "src".into(),
             }),
+            Error::Link(LinkError::ZeroLimit { element: a }),
             Error::Solve(SolveError::BadFilter(OfferFault::NoValue)),
             offer(true, OfferFault::NotProbed),
             offer(false, OfferFault::Twice),
@@ -876,6 +882,7 @@ mod tests {
             &["'filesrc' (3)", "does IO", "no reactor factory"],
             &["element 3 failed", "bad header at 12"],
             &["'vadec' pad 'src'", "no offers yet", "preroll first"],
+            &["link", "limit of zero", "into element 3"],
             &["filter refused", "admits no value"],
             &["src pad 1 of element 3", "not marked as probed"],
             &["sink pad 1 of element 3", "supplied already"],

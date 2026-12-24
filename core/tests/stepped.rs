@@ -11,7 +11,7 @@ use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
-use profluens_core::error::{Error, Scope};
+use profluens_core::error::{Error, LinkError, Scope};
 use profluens_core::event::Event;
 use profluens_core::feedback::{Feedback, Qos};
 use profluens_core::format::OfferDesc;
@@ -980,7 +980,9 @@ fn commanded_run(seed: u64, setup: Setup) -> Result<Outcomes, String> {
     let Commanded { mut rig, sinks, elements } = commanded(pool_slots);
     rig.p.set_tracing(tracing);
     if limited {
-        sinks.iter().for_each(|sink| rig.p.set_link_limit(*sink, Limit::time(LIMIT)));
+        for sink in &sinks {
+            rig.p.set_link_limit(*sink, Limit::time(LIMIT)).expect("a limit");
+        }
     }
     let mut app = App { script: script(&mut rng), starts: vec![0], ..App::default() };
     if skips {
@@ -2402,6 +2404,27 @@ fn a_link_full_in_bytes_and_low_in_time_stays_high_so_a_player_plays() {
     passes(&mut run, up, 1);
     let said: Vec<Fill> = crossings(&rig, sink).into_iter().map(|(fill, _)| fill).collect();
     assert_eq!(said, [Fill::High]);
+}
+
+#[test]
+fn a_link_limit_of_zero_is_refused_and_the_least_one_passes_a_batch_at_a_time() {
+    let mut rig = Rig::new(32);
+    let src = rig.add(&SRC, Role::Source { count: 4 });
+    let sink = rig.add(&SINK, Role::Sink { timed: false });
+    rig.link(src.src(OUT), sink.sink(IN));
+    rig.p.set_link_limit(sink, Limit::bytes(1)).expect("a byte");
+    for limit in [Limit::bytes(0), Limit::time(Timestamp::ZERO)] {
+        let refused = rig.p.set_link_limit(sink, limit);
+        assert!(
+            matches!(refused, Err(Error::Link(LinkError::ZeroLimit { element })) if element == sink)
+        );
+    }
+    let mut run = rig.step();
+    let groups = [group_of(&run, src), group_of(&run, sink)];
+    for _ in 0..20 {
+        groups.iter().for_each(|group| passes(&mut run, *group, 1));
+    }
+    assert_eq!(rig.rows(sink).len(), 4, "the limit set first holds");
 }
 
 #[test]

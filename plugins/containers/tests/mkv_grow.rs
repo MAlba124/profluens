@@ -159,7 +159,7 @@ fn play(chunk: u64, ranges: bool, whole: bool) -> (Option<Timestamp>, Option<Tim
     let firsts: Vec<Arc<Mutex<Option<Timestamp>>>> = added.iter().map(|_| Arc::default()).collect();
     for (pad, first) in added.iter().zip(&firsts) {
         let sink = p.add(Paced { first: Arc::clone(first) });
-        p.set_link_limit(sink, Limit::time(Timestamp(200 * MS)));
+        p.set_link_limit(sink, Limit::time(Timestamp(200 * MS))).expect("a limit");
         p.set_queue_capacity(sink, 128);
         p.link(pad.element.src(pad.pad), sink.sink(SinkPad(0))).expect("pad -> sink");
     }

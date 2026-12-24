@@ -696,10 +696,11 @@ impl App {
         }
     }
 
-    fn limit(&mut self, sink: ElementId) {
-        if self.limit > 0 {
-            self.p.set_link_limit(sink, Limit::time(Timestamp(self.limit as u64 * STEP)));
+    fn limit(&mut self, sink: ElementId) -> Result<(), Error> {
+        if self.limit == 0 {
+            return Ok(());
         }
+        self.p.set_link_limit(sink, Limit::time(Timestamp(self.limit as u64 * STEP)))
     }
 
     /// The sink whose link is over its limit in both time and buffers. Time alone misreads a joined
@@ -769,7 +770,7 @@ impl App {
         }
         self.links = self.links.max(1 + inner.unwrap_or(link).0).max(1 + link.0);
         let sink = elements[elements.len() - 1];
-        self.limit(sink);
+        self.limit(sink)?;
         let format = typed.map(|t| if shape == 1 && !t.free { t.fixed } else { liked as i64 + 1 });
         let to_end = self.to_end();
         Ok(Branch {
@@ -1078,7 +1079,7 @@ impl App {
                 self.p.remove(old.sink, Leave::Cut)?;
                 let inner = self.p.link(tail.src(OUT), sink.sink(IN))?;
                 self.links = self.links.max(inner.0 + 1);
-                self.limit(sink);
+                self.limit(sink)?;
                 let mut elements = ahead.to_vec();
                 elements.push(sink);
                 let to_end = self.to_end();
@@ -1141,7 +1142,7 @@ impl App {
                 let sink = self.p.add(self.node(&TSINK[id as usize % 4], Role::Sink));
                 let link = self.p.link(ahead[ahead.len() - 1].src(OUT), sink.sink(IN))?;
                 self.links = self.links.max(link.0 + 1);
-                self.limit(sink);
+                self.limit(sink)?;
                 if self.commit(None, false)?.is_some() {
                     self.summary.joined += 1;
                     let fan = Branch {
@@ -1360,7 +1361,7 @@ fn play(sc: &Scenario, tape: &Tape) -> Result<Summary, Verdict> {
         sought: 0,
         caught: None,
     };
-    app.limit(mix);
+    app.limit(mix).map_err(error)?;
     let first = app.branch(1, 1, None, Some(0)).map_err(error)?;
     app.made.push(first.clone());
     app.slots[0] = Some(first);

@@ -4,7 +4,7 @@
 use profluens_containers::mkv::ebml::{id, read_element_header, read_vint};
 use profluens_containers::mkv::reader::block_addition;
 use profluens_containers::mkv::{
-    DemuxError, Parsed, Track, is_audio_family, is_video_family, track_family,
+    DemuxError, Parsed, Track, is_audio_family, is_video_family, parse_seek_head, track_family,
 };
 
 use crate::{Desc, Hdr10Plus, OpenError, SkipWhy, TrackDesc, TrackKind, id_of, plus, ratio};
@@ -26,7 +26,7 @@ pub(crate) struct Passed {
 /// The head [`crate::sniff::head::MkvHeadAt`] reads when `window` holds every element before the
 /// first Cluster, no more than `max` long. Its length, the first Cluster and what the walk passed,
 /// the head ending before the Attachments once Tracks is read. None for one without Info or
-/// Tracks, the machine looks for them behind the Clusters.
+/// Tracks and for one that names a second SeekHead, the machine reads them behind the Clusters.
 pub(crate) fn head_in(window: &[u8], max: u64) -> Option<(usize, u64, Passed)> {
     let ebml = read_element_header(window, 0).ok()?;
     if ebml.id != id::EBML {
@@ -44,7 +44,9 @@ pub(crate) fn head_in(window: &[u8], max: u64) -> Option<(usize, u64, Passed)> {
         let h = read_element_header(window, at).ok()?;
         if h.id == id::CLUSTER {
             let len = cut.unwrap_or(at);
-            return (info && tracks && len as u64 <= max).then_some((len, at as u64, passed));
+            let hops = parse_seek_head(&window[..len]).is_some_and(|sh| sh.next_head.is_some());
+            let whole = info && tracks && !hops && len as u64 <= max;
+            return whole.then_some((len, at as u64, passed));
         }
         if h.id == id::ATTACHMENTS {
             passed.attachments = passed.attachments.or(Some(at as u64));
@@ -86,7 +88,7 @@ pub(crate) fn doc_type(head: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// Where the Cues lie and the metadata the open reads, absolute, by the head's SeekHead and its
+/// Where the Cues lie and the metadata the open reads, absolute, by the SeekHeads and the head's
 /// own elements.
 pub(crate) fn places(p: &Parsed) -> (Option<u64>, Passed) {
     let ix = p.index;

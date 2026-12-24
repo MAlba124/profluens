@@ -986,3 +986,104 @@ fn a_crop_is_handed_on_and_taken_off_before_the_pixel_aspect() {
         assert_eq!(track.crop, kept);
     }
 }
+
+const SEEK_HEAD_ID: [u8; 4] = [0x11, 0x4D, 0x9B, 0x74];
+
+/// `front`, two Clusters, the Cues, `back` and a second SeekHead that names what lies behind the
+/// Clusters, the first naming `front` and the second alone, as mkvpropedit leaves a file whose
+/// head has no room for more. Where each part starts, the Clusters behind `front`.
+fn hopped(front: &[Part], clusters: &[Vec<u8>; 2], back: &[Part]) -> (Vec<u8>, Vec<usize>) {
+    let segment = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska")).len() + SEGMENT_UNKNOWN.len();
+    let build = |at: &[usize]| {
+        let pos = |part: usize| at.get(part).map_or(0, |at| (at - segment) as u64);
+        let point = |tick: u64, part: usize| {
+            let place = el(&[0xB7], &[uel(&[0xF7], 1), uel(&[0xF1], pos(part))].concat());
+            el(&[0xBB], &[uel(&[0xB3], tick), place].concat())
+        };
+        let first = front.len();
+        let cues = el(&CUES_ID, &[point(0, first), point(2000, first + 1)].concat());
+        let mut parts = front.to_vec();
+        parts.extend(clusters.iter().map(|cluster| (None, 0, cluster.clone())));
+        parts.push((None, 0, cues));
+        parts.extend(back.iter().map(|(_, _, part)| (None, 0, part.clone())));
+        let named = std::iter::once(Some(CUES_ID)).chain(back.iter().map(|part| part.0));
+        let seeks = named.enumerate().filter_map(|(n, id)| {
+            let place = uel(&[0x53, 0xAC], pos(first + 2 + n));
+            Some(el(&[0x4D, 0xBB], &[el(&[0x53, 0xAB], &id?), place].concat()))
+        });
+        let second = el(&SEEK_HEAD_ID, &seeks.collect::<Vec<_>>().concat());
+        parts.push((Some(SEEK_HEAD_ID), 0, second));
+        laid(&parts)
+    };
+    let (_, at) = build(&[]);
+    build(&at)
+}
+
+/// The second SeekHead names all the first does not (RFC 9559 section 6.3), so the open reads it.
+#[test]
+fn what_a_second_seek_head_names_is_read_as_what_the_first_does() {
+    let (info, tracks, clusters) = vp8_parts();
+    let (chapters, _, attachments) = synth_mkv_extras_elements();
+    let (info, tracks) = ((Some(INFO_ID), 0, info), (Some(TRACKS_ID), 0, tracks));
+    let tags = tags_el(&[(1, "BPS", "12506"), (1, "DIRECTOR", "Someone")]);
+    let extras = vec![
+        (Some(TAGS_ID), 0, tags),
+        (Some([0x10, 0x43, 0xA7, 0x70]), 0, chapters),
+        (Some([0x19, 0x41, 0xA4, 0x69]), 0, attachments),
+    ];
+    let layouts = [
+        (vec![info.clone(), tracks.clone()], extras.clone()),
+        (vec![info.clone()], [vec![tracks.clone()], extras.clone()].concat()),
+        (vec![], [extras.clone(), vec![tracks, info]].concat()),
+    ];
+    for (front, back) in &layouts {
+        let (file, at) = hopped(front, &clusters, back);
+        let first = at[front.len()];
+        let want = vec![(0, first as u64), (1_000 * MS, at[front.len() + 1] as u64)];
+        // the window holding all of it, a part of the head alone and the head with a Cluster
+        for window in [256 << 10, 64, first + 40] {
+            let how = format!("{} in front, a window of {window}", front.len());
+            let (o, log) = open_with(&file, Want::ALL, Caps { window, ..Caps::default() });
+            let o = o.unwrap();
+            assert_eq!(cues(&o), (first as u64, want.clone(), Some(at[front.len() + 2] as u64)));
+            assert_eq!((o.tracks[0].bitrate, o.duration_ns), (12_506, 3_000 * MS), "{how}");
+            let Meta::Mkv(meta) = o.meta().parts() else { panic!("{how}, {:?}", o.meta()) };
+            assert_eq!((&meta.tags, &meta.chapters), (&extras[0].2, &extras[1].2), "{how}");
+            assert_eq!(meta.pictures.len(), 1, "{how}");
+            assert_eq!(&o.head[..], &file[..first], "the head is the file's own start");
+            assert!(window < file.len() || log.len() == 1, "all of it in the window, {log:?}");
+        }
+        if front.len() == 2 {
+            let caps = Caps { window: first + 40, ..Caps::default() };
+            let log = open_with(&file, Want::ALL, caps).1;
+            let reads: Vec<u64> = log.iter().take(4).map(|need| need.at).collect();
+            let (cues, second) = (at[4] as u64, at[at.len() - 1] as u64);
+            assert_eq!(reads, [0, second, second, cues], "one read of all it names, {log:?}");
+        }
+    }
+}
+
+/// A first SeekHead that puts the second where something else is, past the end or past the cap
+/// leaves the file as one without it.
+#[test]
+fn a_second_seek_head_that_is_not_there_costs_only_what_it_names() {
+    let (info, tracks, clusters) = vp8_parts();
+    let front = [(Some(INFO_ID), 0, info), (Some(TRACKS_ID), 0, tracks)];
+    let (file, at) = hopped(&front, &clusters, &[]);
+    let second = at[at.len() - 1];
+    let mut huge = file.clone();
+    huge[second + 7] = 0x03;
+    let cases = [
+        ("cut before it", file[..second].to_vec()),
+        ("cut in it", file[..second + 20].to_vec()),
+        ("past the end", huge),
+    ];
+    for (what, bytes) in &cases {
+        for window in [256 << 10, 64] {
+            let (o, log) = open_with(bytes, Want::ALL, Caps { window, ..Caps::default() });
+            let o = o.unwrap();
+            assert_eq!((cues(&o).1, o.tracks.len()), (vec![], 1), "{what}");
+            assert!(log.iter().all(|need| need.len <= bytes.len()), "{what} {log:?}");
+        }
+    }
+}

@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use crate::mkv::cues::Cues;
+use crate::mkv::ebml::id;
 use crate::mkv::error::DemuxError;
-use crate::mkv::reader::{MatroskaReader, SeekHeadInfo, Track, parse_seek_head};
-use crate::mkv::tags::{SegmentIndex, index_segment};
+use crate::mkv::reader::{MatroskaReader, SeekHeadInfo, Track, parse_seek_head, seek_head_pos};
+use crate::mkv::tags::{SegmentIndex, index_second, index_segment, second_seek_head};
 
 /// The reader takes the head in pieces, so an element it skips, attached fonts as a rule, is
 /// never copied into it.
@@ -20,7 +21,7 @@ pub struct Parsed {
     /// Nanoseconds a tick, the TimestampScale.
     pub tick: u64,
     pub duration_ns: Option<u64>,
-    /// The front SeekHead, None without a Segment.
+    /// The front SeekHead, with the Cues of a second one read. None without a Segment.
     pub seek_head: Option<SeekHeadInfo>,
     /// Where the Tags, Attachments and Chapters lie, the head's own or its SeekHead's.
     pub index: Option<SegmentIndex>,
@@ -40,8 +41,9 @@ impl Parsed {
         Parsed::of_parts(head, &[])
     }
 
-    /// [`Parsed::of`] with the Info and the Tracks a head lacks in `behind`, whole elements read
-    /// where its SeekHead puts them behind the Clusters (RFC 9559 section 6.1).
+    /// [`Parsed::of`] with the second SeekHead, the Info and the Tracks a head lacks in `behind`,
+    /// whole elements read where its SeekHead puts them behind the Clusters (RFC 9559 sections
+    /// 6.1 and 6.3), the SeekHead first.
     // Cold path, once per open.
     #[allow(clippy::disallowed_methods)]
     pub fn of_parts(head: &[u8], behind: &[u8]) -> Result<Parsed, DemuxError> {
@@ -53,12 +55,22 @@ impl Parsed {
             return Err(DemuxError::TracksIncomplete);
         }
         let tick = r.timestamp_scale();
+        let mut seek_head =
+            parse_seek_head(head).map(|sh| SeekHeadInfo { timestamp_scale: tick, ..sh });
+        let mut index = index_segment(head);
+        if let (Some(sh), Some(second)) = (seek_head.as_mut(), second_seek_head(behind)) {
+            sh.cues_pos = sh.cues_pos.or(seek_head_pos(second, id::CUES));
+            sh.next_head = None;
+        }
+        if let Some(index) = index.as_mut() {
+            index_second(behind, index);
+        }
         Ok(Parsed {
             tracks: r.tracks().to_vec(),
             tick,
             duration_ns: r.duration_ns(),
-            seek_head: parse_seek_head(head).map(|sh| SeekHeadInfo { timestamp_scale: tick, ..sh }),
-            index: index_segment(head),
+            seek_head,
+            index,
             segment_end: crate::mkv::index::segment_end(head),
             first_cluster: head.len() as u64,
             cues: Arc::default(),
@@ -72,12 +84,12 @@ impl Parsed {
         pos(sh).map(|p| sh.segment_data_start.saturating_add(p))
     }
 
-    /// Where the front SeekHead puts the Cues.
+    /// Where the front SeekHead or the second one puts the Cues.
     pub fn cues_pos(&self) -> Option<u64> {
         self.at(|sh| sh.cues_pos)
     }
 
-    /// Where the front SeekHead puts a SeekHead past the head.
+    /// Where the front SeekHead puts a SeekHead past the head, None once that was read.
     pub fn next_head(&self) -> Option<u64> {
         self.at(|sh| sh.next_head)
     }

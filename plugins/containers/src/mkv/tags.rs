@@ -35,7 +35,7 @@ impl SegmentIndex {
 
 /// Where the Segment's metadata masters are in a `prefix` starting at byte 0. Elements in the
 /// window win over `SeekHead` claims, and the first two `SeekHead`s in the window are read. One a
-/// `SeekHead` points to past the window is not.
+/// `SeekHead` points to past the window is for [`index_second`].
 pub fn index_segment(prefix: &[u8]) -> Option<SegmentIndex> {
     let mut at = 0usize;
     let segment_data_start = loop {
@@ -73,6 +73,20 @@ pub fn index_segment(prefix: &[u8]) -> Option<SegmentIndex> {
         at = end;
     }
     Some(index)
+}
+
+/// The body of the second `SeekHead`, read whole past the head as the first of `behind`.
+pub(crate) fn second_seek_head(behind: &[u8]) -> Option<&[u8]> {
+    next_child(behind, 0).filter(|(h, _, _)| h.id == id::SEEK_HEAD).map(|(_, body, _)| body)
+}
+
+/// Adds to `index` what the `SeekHead` at the start of `behind` names and the head does not. The
+/// first one must name the second (RFC 9559 section 6.3), mkvpropedit has it name nothing else
+/// when the head has no room for more.
+pub fn index_second(behind: &[u8], index: &mut SegmentIndex) {
+    if let Some(body) = second_seek_head(behind) {
+        index_seek_head(body, index.segment_data_start, index);
+    }
 }
 
 fn index_seek_head(data: &[u8], segment_data_start: u64, index: &mut SegmentIndex) {

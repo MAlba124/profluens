@@ -12,7 +12,8 @@ use std::io;
 #[cfg(test)]
 use std::io::{Read, Seek, SeekFrom};
 
-use profluens_containers::mkv::tags::index_segment;
+use profluens_containers::mkv::parse_seek_head;
+use profluens_containers::mkv::tags::{index_second, index_segment};
 use profluens_core::fetch::{Fetch, Need, Step};
 #[cfg(test)]
 use profluens_core::fetch::{FileError, drive_file};
@@ -26,6 +27,7 @@ const TRACKS: u32 = 0x1654_AE6B;
 const ATTACHMENTS: u32 = 0x1941_A469;
 const TAGS: u32 = 0x1254_C367;
 const CHAPTERS: u32 = 0x1043_A770;
+const SEEK_HEAD: u32 = 0x114D_9B74;
 /// Top level elements walked for the first Cluster.
 const MKV_MAX_TOP: usize = 4096;
 #[cfg(test)]
@@ -158,9 +160,10 @@ pub struct MkvHead {
     /// The bytes before the first Cluster. Short of it at Attachments or an element past the
     /// cap that follow Tracks, attached fonts are read through the SeekHead by what wants them.
     pub head: Vec<u8>,
-    /// The Info and the Tracks `head` lacks, whole one after the other, read where its SeekHead
-    /// puts them. Such a file is laid out by RFC 9559 section 6.1, an edit that outgrew the head
-    /// leaves it. Empty as a rule.
+    /// The second SeekHead when the first names it and no Cues, then the Info and the Tracks
+    /// `head` lacks, whole one after the other, read where a SeekHead puts them. Such a file is
+    /// laid out by RFC 9559 sections 6.1 and 6.3, an edit that outgrew the head leaves it. Empty
+    /// as a rule.
     pub behind: Vec<u8>,
     pub first_cluster: u64,
     /// Where the walk passed the Attachments, for a head cut before them whose SeekHead names
@@ -226,6 +229,7 @@ enum MkvState {
     /// That element whole, from `from` on in `behind`.
     BehindBody {
         from: usize,
+        id: u32,
     },
 }
 
@@ -234,8 +238,9 @@ enum MkvState {
 /// `max` end the head before them and the walk goes on past for the first Cluster. An element
 /// past `max` before Tracks is refused. A
 /// walk that breaks past such a cut takes the cut as the first Cluster, the demuxer finds the real
-/// one by its id. Info or Tracks the head lacks are read last, by its SeekHead. One that is not
-/// there, is cut by the file's end or passes `max` with the head is left out.
+/// one by its id. A second SeekHead the first names is read behind the head, then Info or Tracks
+/// it lacks where either puts them. One that is not there, is cut by the file's end or passes `max`
+/// with the head is left out.
 #[derive(Debug)]
 pub struct MkvHeadAt {
     max: u64,
@@ -356,14 +361,32 @@ impl MkvHeadAt {
         Ok(Step::Need(Need { at: self.head_from as u64, len: len - self.head_from }))
     }
 
-    /// The head is read, the Info and the Tracks past its end follow.
+    /// The head is read, the second SeekHead past its end follows.
     fn headed(&mut self) -> Step<MkvHead> {
-        let index = index_segment(&self.head).unwrap_or_default();
+        let from = self.head.len() as u64;
+        let second = parse_seek_head(&self.head)
+            .and_then(|sh| sh.next_head?.checked_add(sh.segment_data_start))
+            .filter(|at| (from..self.len).contains(at));
+        match second {
+            Some(at) => self.ask(MkvState::Behind { at, id: SEEK_HEAD }, at),
+            None => self.placed(),
+        }
+    }
+
+    /// The SeekHeads are read, the Info and the Tracks past the head follow.
+    fn placed(&mut self) -> Step<MkvHead> {
+        let mut index = index_segment(&self.head).unwrap_or_default();
+        index_second(&self.behind, &mut index);
         let (from, len) = (self.head.len() as u64, self.len);
         let past =
             |at: Option<u64>, id| at.filter(|at| (from..len).contains(at)).map(|at| (at, id));
         self.named = [past(index.info, INFO), past(index.tracks, TRACKS)];
         self.next_behind()
+    }
+
+    /// What follows the element `id` behind the Clusters, read or not there.
+    fn after(&mut self, id: u32) -> Step<MkvHead> {
+        if id == SEEK_HEAD { self.placed() } else { self.next_behind() }
     }
 
     /// The next element behind the Clusters by its head, or what was read.
@@ -454,17 +477,17 @@ impl MkvHeadAt {
                 Ok(self.headed())
             }
             MkvState::Behind { at, id } => {
-                let Some(len) = self.behind_len(at, id) else { return Ok(self.next_behind()) };
+                let Some(len) = self.behind_len(at, id) else { return Ok(self.after(id)) };
                 let from = self.behind.len();
                 self.behind.resize(from + len, 0);
-                self.state = MkvState::BehindBody { from };
+                self.state = MkvState::BehindBody { from, id };
                 Ok(Step::Need(Need { at, len }))
             }
-            MkvState::BehindBody { from } => {
+            MkvState::BehindBody { from, id } => {
                 if from + self.got != self.behind.len() {
                     self.behind.truncate(from);
                 }
-                Ok(self.next_behind())
+                Ok(self.after(id))
             }
         }
     }
@@ -489,7 +512,7 @@ impl Fetch for MkvHeadAt {
     fn buf(&mut self) -> &mut [u8] {
         match self.state {
             MkvState::Head => &mut self.head[self.head_from..],
-            MkvState::BehindBody { from } => &mut self.behind[from..],
+            MkvState::BehindBody { from, .. } => &mut self.behind[from..],
             _ => &mut self.hd,
         }
     }

@@ -218,6 +218,19 @@ fn a_cut_out_of_the_middle_shows_both_edits_back_to_back() {
     assert_eq!(decoded(file), (0..9).map(stamp).collect::<Vec<_>>());
 }
 
+/// Four pictures last 266.67 ms, stated as 267 ms the first edit runs 6 ticks into the second.
+#[test]
+fn edits_a_rounded_movie_tick_apart_are_all_shown() {
+    let file = with_edits(&[(267, 0), (733, 4 * PICTURE as i32)]);
+    let reader = Mp4Reader::new(&file).expect("the movie resolves");
+    assert_eq!(reader.tracks()[0].edit_refused, None);
+    let times: Vec<(i64, bool)> = reader.samples().map(|s| (s.pts(), s.hidden())).collect();
+    let late = |n: i64| if n < 4 { 0 } else { 6 };
+    let want: Vec<(i64, bool)> = (0..15).map(|n| (n * PICTURE + late(n), false)).collect();
+    assert_eq!(times, want);
+    assert_eq!(decoded(file).len(), 15);
+}
+
 #[test]
 fn a_leading_empty_edit_starts_the_track_later() {
     let file = with_edits(&[(500, -1), (1000, 0)]);

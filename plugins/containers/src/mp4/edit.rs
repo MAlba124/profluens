@@ -111,6 +111,13 @@ pub(crate) fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<Ed
         // A segment of zero runs to the end of the media, the form a fragmented movie uses.
         let len = if seg == 0 || movie == 0 { i64::MAX } else { to_media(seg, media, movie) };
         let edit = Edit { start, media: e.media_time, len };
+        // Lengths are in movie ticks, so the edit before may be rounded up past this one's start
+        if let Some(last) = list.edits.last_mut().filter(|last| last.len != i64::MAX) {
+            let over = last.end_media().saturating_sub(edit.media);
+            if (1..=to_media(1, media, movie)).contains(&over) && edit.media > last.media {
+                last.len = edit.media - last.media;
+            }
+        }
         if e.media_time < 0 || list.edits.last().is_some_and(|last| edit.media < last.end_media()) {
             list.refused = Some(EditRefusal::Backwards);
             continue;
@@ -305,6 +312,33 @@ mod tests {
         assert_eq!(follow(&[entry(1, 0)], 44_100, 1000).unwrap().edits[0].len, 45);
         assert_eq!(follow(&[entry(0, 7)], 1000, 1000).unwrap().edits[0].len, i64::MAX);
         assert!(follow(&[], 1000, 1000).is_none());
+    }
+
+    #[test]
+    fn an_overlap_of_a_rounded_movie_tick_is_no_step_back() {
+        // 44.1 kHz cut at 76645, 1028.98 ticks of 600 behind 1014, rounded to 1029
+        let list = follow(&[entry(1029, 1014), entry(600, -1), entry(1800, 76_645)], 44_100, 600);
+        let list = list.unwrap();
+        assert_eq!(list.refused, None);
+        assert_eq!(
+            list.edits,
+            [
+                Edit { start: 0, media: 1014, len: 75_631 },
+                Edit { start: 119_732, media: 76_645, len: 132_300 }
+            ]
+        );
+        // a tick is 74 of the media here, the first edit ends at 76646
+        let refused = |media_time: i64| {
+            let entries = [entry(1029, 1014), entry(1800, media_time)];
+            follow(&entries, 44_100, 600).unwrap().refused
+        };
+        assert_eq!(refused(76_572), None);
+        assert_eq!(refused(76_571), Some(EditRefusal::Backwards));
+        // no overlap reaches back to where the edit before starts, nor into one that is open
+        let list = follow(&[entry(1, 1000), entry(100, 1000)], 44_100, 600).unwrap();
+        assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Backwards)));
+        let list = follow(&[entry(0, 0), entry(100, 5000)], 44_100, 0).unwrap();
+        assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Backwards)));
     }
 
     #[test]

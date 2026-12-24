@@ -330,7 +330,7 @@ fn a_link_is_said_high_and_low_in_turn_and_last_high_where_it_is_high() {
     let mut link = Judged::any(marks);
     let (at, said, stretch) = (link.ends.at, link.said, link.ends.stretch_taken);
     let step = link.step();
-    // Rows taken in decode order go back. A take that fills the link so is not said high.
+    // Rows taken in decode order go back, see the next proof.
     kani::assume(link.ends.stretch_taken != stretch || link.ends.at >= at);
     assert!(link.high_was_said(), "a level at its high mark was said high");
 
@@ -344,4 +344,18 @@ fn a_link_is_said_high_and_low_in_turn_and_last_high_where_it_is_high() {
     kani::cover!(step == 1 && link.said == Some(Fill::High), "high until the low mark");
     kani::cover!(marks.0 == Limit::NONE && now(Fill::Low), "low is empty");
     kani::cover!(marks.1 == Limit::NONE && link.gauge.held().bytes > 0, "no marks");
+}
+
+#[kani::proof]
+fn a_feeder_that_rests_has_said_high_a_link_a_take_back_in_time_filled() {
+    let mut link = Judged::any((any_limit(), any_limit()));
+    link.gauge.set_limit(any_limit());
+    let (at, said) = (link.ends.at, link.said);
+    link.take();
+    let missed = !link.high_was_said();
+    kani::assume(link.gauge.full());
+    // As `resting` does before it says the pad is full.
+    link.judge(true);
+    assert!(link.high_was_said());
+    kani::cover!(missed && link.ends.at < at && said == Some(Fill::Low), "back in decode order");
 }

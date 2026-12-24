@@ -361,6 +361,10 @@ fn fed(d: &DownLink, (bytes, from, to): (u64, Timestamp, Timestamp), eos: bool, 
     if eos {
         d.level.end();
     }
+    say_risen(d, bus);
+}
+
+fn say_risen(d: &DownLink, bus: &BusSender) {
     if let Some((element, pad)) = d.mark {
         d.level.judge(true, |fill, held| {
             bus.send(BusMessage::Buffering { element, pad: Some(pad), fill, held })
@@ -1475,6 +1479,8 @@ impl Group {
             // Raised before the second look, so the next take signals this group.
             d.room.raise();
             if d.level.full() {
+                // A take that went back in decode order can fill it with no feed to say so.
+                say_risen(d, self.ctxs[self.elements.len() - 1].bus());
                 return Some(d.pad);
             }
         }
@@ -6216,7 +6222,7 @@ mod tests {
         assert_eq!((n(&short.stops), n(&long.stops)), (1, 1));
     }
 
-    use crate::level::{Held, Limit};
+    use crate::level::{Fill, Held, Limit};
 
     fn timed(pool: &Pool, first: u64, rows: u64) -> Batch {
         let mut b = Batch::new(BYTES);
@@ -6260,6 +6266,39 @@ mod tests {
             r.clock.advance(MS(10));
         }
         assert_eq!(n(&r.seen[0].buffers), 3);
+    }
+
+    fn decode_order(k: u64) -> (u32, Timestamp) {
+        (0, MS([0, 40, 20, 80, 60][k as usize % 5] + 80 * (k / 5)))
+    }
+
+    #[test]
+    fn a_group_resting_on_a_link_at_its_high_mark_has_said_it_high() {
+        let src = Probe { lay: Some(decode_order), emit: Some(100), ..probe(&SRC) };
+        let mut r = rig_sized(vec![src], &[], &[0], 64, Leaky::Block, 64);
+        let level = Arc::clone(&r.group.downstream[0].level);
+        level.set_marks(Limit::time(MS(10)), Limit::time(MS(70)));
+        level.set_limit(Limit::time(MS(70)));
+        r.group.downstream[0].mark = Some((ElementId(1), SinkPad(0)));
+        // The consumer as `tell_taken` tells of it, at its front row or behind the last.
+        let take = |bytes: u64, at: Timestamp| {
+            level.take(bytes, at);
+            let mut said = None;
+            level.judge(false, |fill, _| said = Some(fill));
+            said
+        };
+        r.group.pass().unwrap();
+        assert_eq!(take(8, MS(10)), Some(Fill::Low), "it took row 0, the player pauses");
+        r.group.pass().unwrap();
+        assert_eq!(take(8, MS(40)), None, "row 40 is at its front");
+        r.group.pass().unwrap();
+        r.group.pass().unwrap();
+        assert_eq!(level.held().time, MS(50), "rows 20 and 80 are behind it");
+        assert_eq!(take(16, MS(20)), None, "row 20 is at its front");
+        assert_eq!(settle(&mut r), ring(0), "the feeder rests at {:?}", level.held());
+        let said = std::iter::from_fn(|| r.bus.try_recv())
+            .any(|msg| matches!(msg, BusMessage::Buffering { fill: Fill::High, .. }));
+        assert!(said, "a player paused on the low mark is told to play");
     }
 
     #[test]

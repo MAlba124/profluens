@@ -847,6 +847,51 @@ fn a_unit_without_a_duration_makes_a_picture_without_one() {
     assert!(run(known).iter().all(|d| *d == known), "a known duration rides along");
 }
 
+/// The picture coding extension states the repeated fields (H.262 6.2.3.1).
+fn repeat_first_field(unit: &mut [u8]) {
+    let ext = unit.windows(5).position(|w| w[..4] == [0, 0, 1, 0xB5] && w[4] >> 4 == 8);
+    unit[ext.expect("a picture coding extension") + 7] |= 0x02;
+}
+
+/// A PES of several pictures states the time of the first alone.
+#[test]
+fn a_picture_without_a_stamp_goes_behind_the_one_before_it_in_show_order() {
+    let codec = ["-c:v", "mpeg2video", "-bf", "2", "-g", "12"];
+    let Some(bytes) = stream("mpeg2_pes", "64x48", 24, "yuv420p", &codec, "mpeg2video") else {
+        return;
+    };
+    let mut units = support::mpeg2_units(&bytes);
+    let mut h = Harness::with_slot_size(LibavMpeg2Dec::new(), SLOT);
+    let shown = decode_all(&mut h, &units);
+    let order: Vec<usize> = shown.iter().map(|o| (o.pts.0 / FRAME_NS) as usize).collect();
+    assert_ne!(order, (0..24).collect::<Vec<_>>(), "the pictures are reordered");
+
+    // the sixth picture shown lasts two frames, the time in frames of each one shown
+    repeat_first_field(&mut units[order[5]]);
+    let time = |shown: usize| shown + usize::from(shown > 5);
+    for every in [3, 5] {
+        let mut h = Harness::with_slot_size(LibavMpeg2Dec::new(), SLOT);
+        let mut out = Vec::new();
+        for (at, unit) in units.iter().enumerate() {
+            let mut buf = h.alloc(unit);
+            if at % every == 0 {
+                let place = order.iter().position(|unit| *unit == at).expect("shown");
+                buf.pts = self::at(time(place));
+            }
+            h.push(buf).expect("push");
+            out.extend(take(h.drain_outputs()));
+        }
+        out.extend(take(h.eos().expect("eos")));
+        let got: Vec<_> = out.iter().map(|o| o.pts).collect();
+        assert_eq!(got, (0..24).map(|k| at(time(k))).collect::<Vec<_>>(), "one in {every}");
+        h.seek(0, at(100)).expect("seek");
+        let buf = h.alloc(&units[0]);
+        h.push(buf).expect("push");
+        let out = take(h.eos().expect("eos"));
+        assert_eq!(out[0].pts, Timestamp::NONE, "nothing to go behind after a flush");
+    }
+}
+
 #[test]
 fn a_dry_pool_holds_the_decoder_back_and_loses_nothing() {
     let c = Case {

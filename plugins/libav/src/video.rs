@@ -302,6 +302,9 @@ pub struct LavVideo<const KIND: u8> {
     /// The stamps of units sent and not yet given to a picture, smallest first, see
     /// [`decode_order`].
     stamps: BinaryHeap<Reverse<i64>>,
+    /// Where the last picture put out ends in show order, for one that comes without a stamp. A
+    /// PES states the time of the first picture beginning in it alone (H.222.0 2.4.3.7).
+    due: Option<i64>,
     /// Theora's identification header, held until its setup header comes.
     ident: Vec<u8>,
     laced: Vec<u8>,
@@ -438,7 +441,7 @@ impl<const KIND: u8> LavVideo<KIND> {
     }
 
     fn receive_all(&mut self, out: &mut Out<'_>) {
-        let LavVideo { held, decoder: Some(decoder), supply, lost, stamps, .. } = self else {
+        let LavVideo { held, decoder: Some(decoder), supply, lost, stamps, due, .. } = self else {
             return;
         };
         loop {
@@ -450,6 +453,11 @@ impl<const KIND: u8> LavVideo<KIND> {
                         true => stamps.pop().map_or(frame.pts(), |Reverse(s)| s),
                         false => frame.pts(),
                     };
+                    let at = match (at, *due) {
+                        (lav::NONE, Some(due)) => due,
+                        _ => at,
+                    };
+                    *due = frame.shown().filter(|_| at != lav::NONE).map(|shown| at + shown);
                     if !place(held, supply, frame, at, out) {
                         *lost += 1;
                         if *lost <= WARNINGS {
@@ -820,6 +828,7 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
             failed: 0,
             lost: 0,
             stamps: BinaryHeap::with_capacity(STAMPS + 1),
+            due: None,
             ident: Vec::new(),
             laced: Vec::new(),
             refs: Refs::Wanted,
@@ -855,6 +864,7 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
         }
         self.open_failed = false;
         self.stamps.clear();
+        self.due = None;
         self.lead.clear();
         self.refs = Refs::Wanted;
     }

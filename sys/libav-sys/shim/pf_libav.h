@@ -102,6 +102,9 @@ typedef struct pf_lav_frame {
     int64_t in_slot;
     int64_t pts;
     int64_t duration;
+    /* How long a picture is shown in nanoseconds by the stream's own frame rate, its
+     * repeated fields counted, 0 when the stream states none. */
+    int64_t shown;
     int32_t width;
     int32_t height;
     int32_t pixfmt;

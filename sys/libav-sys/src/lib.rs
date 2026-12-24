@@ -92,6 +92,7 @@ pub struct pf_lav_frame {
     pub in_slot: i64,
     pub pts: i64,
     pub duration: i64,
+    pub shown: i64,
     pub width: i32,
     pub height: i32,
     pub pixfmt: i32,
@@ -118,13 +119,13 @@ pub struct pf_lav_frame {
     pub skip: i32,
 }
 
-const _: () = assert!(size_of::<pf_lav_frame>() == 264);
+const _: () = assert!(size_of::<pf_lav_frame>() == 272);
 const _: () = assert!(offset_of!(pf_lav_frame, in_slot) == 136);
-const _: () = assert!(offset_of!(pf_lav_frame, primaries) == 184);
-const _: () = assert!(offset_of!(pf_lav_frame, mastering_primaries) == 204);
-const _: () = assert!(offset_of!(pf_lav_frame, channel_mask) == 248);
-const _: () = assert!(offset_of!(pf_lav_frame, chroma_location) == 256);
-const _: () = assert!(offset_of!(pf_lav_frame, skip) == 260);
+const _: () = assert!(offset_of!(pf_lav_frame, primaries) == 192);
+const _: () = assert!(offset_of!(pf_lav_frame, mastering_primaries) == 212);
+const _: () = assert!(offset_of!(pf_lav_frame, channel_mask) == 256);
+const _: () = assert!(offset_of!(pf_lav_frame, chroma_location) == 264);
+const _: () = assert!(offset_of!(pf_lav_frame, skip) == 268);
 const _: () = assert!(size_of::<pf_lav_slots>() == 24);
 
 /// What an audio decoder is asked for at open, all zero for nothing.

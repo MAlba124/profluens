@@ -769,6 +769,12 @@ impl Frame {
         self.raw.duration
     }
 
+    /// How long the picture is shown, its duration, else by the stream's frame rate in
+    /// nanoseconds with the repeated fields, `None` where the stream states neither.
+    pub fn shown(&self) -> Option<i64> {
+        [self.raw.duration, self.raw.shown].into_iter().find(|length| *length > 0)
+    }
+
     pub fn width(&self) -> u32 {
         self.raw.width.max(0) as u32
     }

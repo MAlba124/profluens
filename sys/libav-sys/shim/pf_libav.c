@@ -27,13 +27,13 @@
 
 _Static_assert(sizeof(pf_lav_mv) == 20, "pf_lav_mv layout");
 
-_Static_assert(sizeof(pf_lav_frame) == 264, "pf_lav_frame layout");
+_Static_assert(sizeof(pf_lav_frame) == 272, "pf_lav_frame layout");
 _Static_assert(offsetof(pf_lav_frame, in_slot) == 136, "pf_lav_frame.in_slot");
-_Static_assert(offsetof(pf_lav_frame, primaries) == 184, "pf_lav_frame.primaries");
-_Static_assert(offsetof(pf_lav_frame, mastering_primaries) == 204, "pf_lav_frame.mastering");
-_Static_assert(offsetof(pf_lav_frame, channel_mask) == 248, "pf_lav_frame.channel_mask");
-_Static_assert(offsetof(pf_lav_frame, chroma_location) == 256, "pf_lav_frame.chroma_location");
-_Static_assert(offsetof(pf_lav_frame, skip) == 260, "pf_lav_frame.skip");
+_Static_assert(offsetof(pf_lav_frame, primaries) == 192, "pf_lav_frame.primaries");
+_Static_assert(offsetof(pf_lav_frame, mastering_primaries) == 212, "pf_lav_frame.mastering");
+_Static_assert(offsetof(pf_lav_frame, channel_mask) == 256, "pf_lav_frame.channel_mask");
+_Static_assert(offsetof(pf_lav_frame, chroma_location) == 264, "pf_lav_frame.chroma_location");
+_Static_assert(offsetof(pf_lav_frame, skip) == 268, "pf_lav_frame.skip");
 _Static_assert(sizeof(pf_lav_slots) == 24, "pf_lav_slots layout");
 _Static_assert(sizeof(pf_lav_audio_opts) == 8, "pf_lav_audio_opts layout");
 
@@ -456,6 +456,9 @@ int pf_lav_receive(pf_lav_dec *d, pf_lav_frame *f)
         f->matrix = src->colorspace;
         f->range = range;
         f->chroma_location = src->chroma_location;
+        AVRational rate = d->ctx->framerate;
+        if (rate.num > 0 && rate.den > 0)
+            f->shown = av_rescale(1000000000LL * (2 + src->repeat_pict), rate.den, 2LL * rate.num);
         side_data(src, f);
     } else {
         int channels = src->ch_layout.nb_channels;

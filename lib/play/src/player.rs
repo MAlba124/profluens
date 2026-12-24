@@ -2513,7 +2513,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         timeline,
         control,
         signal,
-        expected_flush_gen,
+        held_gen,
         expected_seek_gen,
     ) = {
         let mut guard = lock_splice_on_run_thread(splice);
@@ -2521,12 +2521,10 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         {
             guard.last_splice_thread = Some(thread::current().id());
         }
-        // Read ahead of the state, so a flush in between is seen by the recheck.
-        let flush_gen = guard.active_anchor.flush_gen();
-        if guard.active_anchor.state() != AnchorState::Held {
+        let Some(held_gen) = guard.active_anchor.held_under() else {
             // Signal stays armed on the anchor so the next EOS fires cleanly (NF9).
             return;
-        }
+        };
         let Some(prepared) = guard.queued_next.take() else {
             guard.active_anchor.clear_has_next();
             guard.active_anchor.release_hold();
@@ -2548,7 +2546,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
             Arc::clone(&guard.timeline),
             Arc::clone(&guard.control),
             guard.signal.clone(),
-            flush_gen,
+            held_gen,
             seek_gen,
         )
     };
@@ -2625,13 +2623,12 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
             built.anchor.set_signal(sig);
         }
 
-        // Recheck flush_gen and seek_gen under the splice lock, then drop the lock before
+        // Recheck the hold and seek_gen under the splice lock, then drop the lock before
         // commit_at so inline settle/change hooks never deadlock on splice.lock() (R2-5, R4-1,
         // R5-4). splice_in_edit remains true across commit_at so local and source seeks defer.
         let force_busy = {
             let mut guard = lock_splice_on_run_thread(splice);
-            if old_anchor.flush_gen() != expected_flush_gen
-                || control.seek_gen() != expected_seek_gen
+            if old_anchor.held_under() != Some(held_gen) || control.seek_gen() != expected_seek_gen
             {
                 return SpliceOutcome::CancelledBySeek;
             }
@@ -2794,7 +2791,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
                     match restored {
                         Ok(reprepared) if guard.active_anchor.force_has_next() => {
                             guard.queued_next = Some(reprepared);
-                            if guard.active_anchor.flush_gen() == expected_flush_gen {
+                            if guard.active_anchor.held_under() == Some(held_gen) {
                                 guard.has_deferred_splice.store(true, Ordering::Release);
                                 retry = true;
                             }
@@ -4295,16 +4292,15 @@ mod tests {
         let mut player = Player::open_file(&path_1, config).unwrap();
         let mut renderer = player.take_capture_renderer().unwrap();
 
-        // Fire the splice trigger then immediately bump flush_gen so the queued edit hits the
-        // flush_gen mismatch cancellation path (NF9). Old code dropped the trigger and hung.
+        // Fire the splice trigger then flush at once so the queued edit finds no hold (NF9). Old
+        // code dropped the trigger and hung.
         {
             let guard = player.splice.as_ref().unwrap().lock().unwrap();
             let anchor = Arc::clone(&guard.active_anchor);
             drop(guard);
-            let stale_gen = anchor.flush_gen();
-            anchor.mark_branch_eos(StampKind::Audio);
-            anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
-            assert_ne!(anchor.flush_gen(), stale_gen);
+            anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
+            anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, anchor.seek_gen());
+            assert_eq!(anchor.state(), AnchorState::Playing);
         }
         // Give the run thread a moment to execute and cancel the stale edit before playing.
         thread::sleep(Duration::from_millis(30));
@@ -4380,7 +4376,7 @@ mod tests {
 
         let failed = GaplessAnchor::new(BRANCH_AUDIO, true);
         failed.set_signal(Arc::clone(&signal));
-        failed.mark_branch_eos(StampKind::Audio);
+        failed.mark_branch_eos(StampKind::Audio, 0);
         wait_until("the run thread has looked", || {
             splice.lock().unwrap().last_splice_thread.is_some()
         });
@@ -5427,6 +5423,8 @@ mod tests {
             let mut guard = splice_arc.lock().unwrap();
             let old_anchor = Arc::clone(&guard.active_anchor);
             let old_elements = guard.active_elements.clone();
+            // A splice is committed only for an item at its end.
+            old_anchor.mark_branch_eos(StampKind::Audio, old_anchor.seek_gen());
             old_anchor.retire();
             let fake_new_anchor = GaplessAnchor::new(BRANCH_AUDIO, false);
             guard.active_item_id = ItemId(2);
@@ -5914,7 +5912,7 @@ mod tests {
         {
             let guard = splice_arc.lock().unwrap();
             // Trigger the real SpliceSignal -> driver_hook -> splice_next_on_run_thread path.
-            guard.active_anchor.mark_branch_eos(StampKind::Audio);
+            guard.active_anchor.mark_branch_eos(StampKind::Audio, guard.active_anchor.seek_gen());
         }
         let wait_deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < wait_deadline {
@@ -5944,7 +5942,11 @@ mod tests {
                 "R3-6 regression: has_next was not forced back on cancelled splice"
             );
             // Reset ended_mask so normal playback from 0 reaches EOS and splices the restored file.
-            guard.active_anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
+            guard.active_anchor.reset_for_flush(
+                StampKind::Audio,
+                Timestamp::ZERO,
+                guard.active_anchor.seek_gen(),
+            );
         }
 
         // Play through item 1 -> item 2 (from the rewound cloned FD!) -> EOS.
@@ -6241,7 +6243,7 @@ mod tests {
         // splice_in_edit=true).
         {
             let mut guard = player.splice.as_ref().unwrap().lock().unwrap();
-            guard.active_anchor.mark_branch_eos(StampKind::Audio);
+            guard.active_anchor.mark_branch_eos(StampKind::Audio, guard.active_anchor.seek_gen());
             guard.splice_in_edit = true;
         }
         // queue_next_file must stash instead of returning TooLate (A-N5).
@@ -7497,7 +7499,9 @@ mod tests {
                 let guard = player.splice.as_ref().unwrap().lock().unwrap();
                 guard.skip_driver_splice.store(true, Ordering::Release);
                 assert_eq!(guard.active_item_id, ItemId(1));
-                guard.active_anchor.mark_branch_eos(StampKind::Audio);
+                guard
+                    .active_anchor
+                    .mark_branch_eos(StampKind::Audio, guard.active_anchor.seek_gen());
                 assert_eq!(guard.active_anchor.state(), crate::gapless::AnchorState::Held);
                 Arc::clone(&guard.skip_driver_splice)
             };
@@ -7510,7 +7514,11 @@ mod tests {
                     "clear_next failed to release Held anchor"
                 );
                 // Reset anchor for clean playback of item 1 to EOS without item 2.
-                guard.active_anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
+                guard.active_anchor.reset_for_flush(
+                    StampKind::Audio,
+                    Timestamp::ZERO,
+                    guard.active_anchor.seek_gen(),
+                );
             }
             skip_flag.store(false, Ordering::Release);
             player.play();
@@ -8689,7 +8697,7 @@ mod tests {
                 0 => {
                     // A4-N8 half 1: stashed item 3 must have pre-armed incoming_anchor before
                     // commit_at, so an immediate EOS hits Held, not Ended.
-                    incoming_anchor.mark_branch_eos(StampKind::Audio);
+                    incoming_anchor.mark_branch_eos(StampKind::Audio, incoming_anchor.seek_gen());
                     assert_eq!(
                         incoming_anchor.state(),
                         crate::gapless::AnchorState::Held,
@@ -8701,7 +8709,7 @@ mod tests {
                     // pending_commit_anchor immediately.
                     let queued_id = player.queue_next_file(&path_3).unwrap();
                     assert_eq!(queued_id, ItemId(3));
-                    incoming_anchor.mark_branch_eos(StampKind::Audio);
+                    incoming_anchor.mark_branch_eos(StampKind::Audio, incoming_anchor.seek_gen());
                     assert_eq!(
                         incoming_anchor.state(),
                         crate::gapless::AnchorState::Held,
@@ -8712,7 +8720,7 @@ mod tests {
                     // A6-N3: clear_next during commit_at must disarm pending_commit_anchor so EOS
                     // transitions to Ended instead of stalling in Held.
                     player.clear_next();
-                    incoming_anchor.mark_branch_eos(StampKind::Audio);
+                    incoming_anchor.mark_branch_eos(StampKind::Audio, incoming_anchor.seek_gen());
                     assert_eq!(
                         incoming_anchor.state(),
                         crate::gapless::AnchorState::Ended,
@@ -8790,7 +8798,7 @@ mod tests {
             Arc::clone(guard.pending_commit_anchor.as_ref().expect("pending_commit_anchor"))
         };
         // Drive incoming_anchor into Held before clear_next runs so the release_hold branch runs.
-        incoming_anchor.mark_branch_eos(StampKind::Audio);
+        incoming_anchor.mark_branch_eos(StampKind::Audio, incoming_anchor.seek_gen());
         assert_eq!(incoming_anchor.state(), crate::gapless::AnchorState::Held);
 
         player.clear_next();
@@ -8861,7 +8869,7 @@ mod tests {
             Arc::clone(guard.pending_commit_anchor.as_ref().expect("pending_commit_anchor"))
         };
         // Incoming anchor reaches EOS with has_next=false -> Ended before queue_next_file runs.
-        incoming_anchor.mark_branch_eos(StampKind::Audio);
+        incoming_anchor.mark_branch_eos(StampKind::Audio, incoming_anchor.seek_gen());
         assert_eq!(incoming_anchor.state(), crate::gapless::AnchorState::Ended);
 
         let queue_res = player.queue_next_file(&path_3);
@@ -9362,7 +9370,9 @@ mod tests {
         let queued = player.queue_next_file(&path_3);
         assert!(matches!(queued, Ok(ItemId(3))), "queue got {queued:?}");
         assert!(incoming_anchor.should_hold_eos());
-        incoming_anchor.mark_branch_eos(StampKind::Audio);
+        // Marked for a seek ahead of the stamper's own, which then leaves the marks alone.
+        let by_hand = incoming_anchor.seek_gen() + 1;
+        incoming_anchor.mark_branch_eos(StampKind::Audio, by_hand);
         assert_eq!(incoming_anchor.state(), crate::gapless::AnchorState::Playing);
         assert!(incoming_anchor.should_hold_eos(), "has_next still set before swap");
         release_window.store(true, Ordering::Release);
@@ -9384,29 +9394,14 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(2));
         }
-        // Wait for the incoming stamper's post-swap FlushStart to advance flush_gen (which clears
-        // ended_mask via reset_for_flush), then re-mark audio EOS before video EOS (A9-N1).
-        let flush_deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < flush_deadline && incoming_anchor.flush_gen() == 0 {
-            let _ = renderer.render(&mut scratch);
-            while let Some(event) = player.poll_event() {
-                if matches!(event, PlayerEvent::QueueDropped { item_id: ItemId(3) }) {
-                    saw_dropped = true;
-                }
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        let saw_flush = incoming_anchor.flush_gen() > 0;
         let still_holds = incoming_anchor.should_hold_eos();
-        incoming_anchor.mark_branch_eos(StampKind::Audio);
-        incoming_anchor.mark_branch_eos(StampKind::Video);
+        incoming_anchor.mark_branch_eos(StampKind::Video, by_hand);
         let final_state = incoming_anchor.state();
         release_window.store(true, Ordering::Release);
         player.stop();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(swapped, "swap did not run");
         assert!(!saw_dropped, "swap dropped an item queue_next_file had accepted");
-        assert!(saw_flush, "incoming anchor never processed post-swap FlushStart within 10s");
         assert!(still_holds, "swap cleared has_next set by queue_next_file");
         assert_eq!(
             final_state,

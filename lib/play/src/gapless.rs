@@ -125,22 +125,94 @@ impl ItemLine {
     }
 }
 
+/// How far an item is, in one word so that each step is taken and seen whole. The group of every
+/// branch applies a seek on its own, so an end counts only under the seek it was reached in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Phase {
+    /// The newest seek a branch has started over for.
+    seek_gen: u64,
+    retired: bool,
+    has_next: bool,
+    state: AnchorState,
+    /// The branches at their end under that seek.
+    ended: u8,
+}
+
+impl Phase {
+    const fn pack(self) -> u64 {
+        (self.seek_gen << 8)
+            | ((self.retired as u64) << 6)
+            | ((self.has_next as u64) << 5)
+            | ((self.state as u64) << 3)
+            | self.ended as u64
+    }
+
+    fn unpack(word: u64) -> Self {
+        Self {
+            seek_gen: word >> 8,
+            retired: word & (1 << 6) != 0,
+            has_next: word & (1 << 5) != 0,
+            state: AnchorState::from_u8((word >> 3) as u8 & 3),
+            ended: word as u8 & (BRANCH_AUDIO | BRANCH_VIDEO | BRANCH_TEXT),
+        }
+    }
+
+    fn holds(self) -> bool {
+        self.state == AnchorState::Held || (self.state == AnchorState::Playing && self.has_next)
+    }
+
+    fn is_over(self, needed: u8) -> bool {
+        needed != 0 && self.ended & needed == needed
+    }
+
+    /// The first branch to get to a newer seek starts the item over for all of them.
+    fn under(self, seek_gen: u64) -> Self {
+        if seek_gen <= self.seek_gen {
+            return self;
+        }
+        let state = if self.retired { self.state } else { AnchorState::Playing };
+        Self { seek_gen, state, ended: 0, ..self }
+    }
+
+    /// `branch` starts over for the seek, the ends others reached behind it stand.
+    fn flushed(self, branch: u8, seek_gen: u64, needed: u8) -> Self {
+        if seek_gen < self.seek_gen {
+            return self;
+        }
+        let mut next = self.under(seek_gen);
+        next.ended &= !branch;
+        if !next.retired && !next.is_over(needed) {
+            next.state = AnchorState::Playing;
+        }
+        next
+    }
+
+    /// `branch` is at its end behind the seek. One from before a newer seek is none.
+    fn at_end(self, branch: u8, seek_gen: u64, needed: u8) -> Self {
+        if seek_gen < self.seek_gen {
+            return self;
+        }
+        let mut next = self.under(seek_gen);
+        next.ended |= branch;
+        if !next.retired && next.state == AnchorState::Playing && next.is_over(needed) {
+            next.state = if next.has_next { AnchorState::Held } else { AnchorState::Ended };
+        }
+        next
+    }
+}
+
 /// Coordinates EOS, shared item base latching, and exact end-PTS handoff across all active
 /// branches of a single playing item.
 pub struct GaplessAnchor {
     active_mask: AtomicU8,
-    ended_mask: AtomicU8,
-    state: AtomicU8,
+    /// A packed `Phase`.
+    phase: AtomicU64,
     audio_end_ns: AtomicU64,
     video_end_ns: AtomicU64,
     latched_base_ns: AtomicU64,
     start_ns: AtomicU64,
     begins: Timestamp,
     rebase_on_next_flush: AtomicBool,
-    flush_gen: AtomicU64,
-    retired_flush_gen: AtomicU64,
-    has_next: AtomicBool,
-    retired: AtomicBool,
     signal: OnceLock<Arc<SpliceSignal>>,
 }
 
@@ -169,20 +241,17 @@ impl GaplessAnchor {
     // Cold setup, once per media item.
     #[allow(clippy::disallowed_methods)]
     pub fn with_line(active_mask: u8, has_next: bool, line: ItemLine) -> Arc<Self> {
+        let phase =
+            Phase { seek_gen: 0, retired: false, has_next, state: AnchorState::Playing, ended: 0 };
         Arc::new(Self {
             active_mask: AtomicU8::new(active_mask),
-            ended_mask: AtomicU8::new(0),
-            state: AtomicU8::new(AnchorState::Playing as u8),
+            phase: AtomicU64::new(phase.pack()),
             audio_end_ns: AtomicU64::new(0),
             video_end_ns: AtomicU64::new(0),
             latched_base_ns: AtomicU64::new(line.base.0),
             start_ns: AtomicU64::new(line.start.0),
             begins: line.start,
             rebase_on_next_flush: AtomicBool::new(false),
-            flush_gen: AtomicU64::new(0),
-            retired_flush_gen: AtomicU64::new(0),
-            has_next: AtomicBool::new(has_next),
-            retired: AtomicBool::new(false),
             signal: OnceLock::new(),
         })
     }
@@ -195,8 +264,27 @@ impl GaplessAnchor {
         self.active_mask.load(Ordering::Acquire)
     }
 
+    /// The branches whose ends make up the end of the item.
+    fn needed(&self) -> u8 {
+        let active = self.active_mask();
+        let media = active & (BRANCH_AUDIO | BRANCH_VIDEO);
+        if media != 0 { media } else { active }
+    }
+
+    fn phase(&self) -> Phase {
+        Phase::unpack(self.phase.load(Ordering::SeqCst))
+    }
+
+    /// Takes one step and gives the phase before and after it.
+    fn turn(&self, step: impl Fn(Phase) -> Phase) -> (Phase, Phase) {
+        let order = Ordering::SeqCst;
+        let was = self.phase.update(order, order, |word| step(Phase::unpack(word)).pack());
+        let was = Phase::unpack(was);
+        (was, step(was))
+    }
+
     pub fn state(&self) -> AnchorState {
-        AnchorState::from_u8(self.state.load(Ordering::Acquire))
+        self.phase().state
     }
 
     pub fn is_ended(&self) -> bool {
@@ -204,11 +292,19 @@ impl GaplessAnchor {
     }
 
     pub fn is_retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
+        self.phase().retired
     }
 
-    pub fn flush_gen(&self) -> u64 {
-        self.flush_gen.load(Ordering::Acquire)
+    /// The seek behind which the item holds its end for the next one.
+    pub fn held_under(&self) -> Option<u64> {
+        let phase = self.phase();
+        (phase.state == AnchorState::Held).then_some(phase.seek_gen)
+    }
+
+    /// The newest seek a branch has started over for.
+    #[cfg(test)]
+    pub fn seek_gen(&self) -> u64 {
+        self.phase().seek_gen
     }
 
     pub fn set_signal(&self, signal: Arc<SpliceSignal>) {
@@ -216,41 +312,30 @@ impl GaplessAnchor {
     }
 
     /// Retires this anchor once a successor splice is committed or playback stops.
-    /// Retired anchors ignore subsequent flushes and never re-hold EOS.
+    /// Retired anchors still note flushes and ends but change their state for neither.
     pub fn retire(&self) {
-        let gen_at_retire = self.flush_gen.load(Ordering::SeqCst);
-        self.retired_flush_gen.store(gen_at_retire, Ordering::SeqCst);
-        self.retired.store(true, Ordering::SeqCst);
-        self.has_next.store(false, Ordering::SeqCst);
+        self.turn(|phase| Phase { retired: true, has_next: false, ..phase });
     }
 
     /// Reverses retirement when a committed splice fails at start and core rolls back (R3-3, R4-6,
-    /// A5-N5). If a flush happened while retired, restores `Playing` with cleared `ended_mask`;
-    /// otherwise keeps `ended_mask` and marks `Ended` so `queue_next_file` returns `TooLate`.
+    /// A5-N5). An item still at its end is `Ended` so `queue_next_file` returns `TooLate`, one
+    /// sought since then plays.
     pub fn revive(&self) {
-        let retired_gen = self.retired_flush_gen.load(Ordering::SeqCst);
-        let flush_moved = self.flush_gen.load(Ordering::SeqCst) != retired_gen;
-        self.has_next.store(false, Ordering::SeqCst);
-        if flush_moved {
-            self.ended_mask.store(0, Ordering::SeqCst);
-            self.state.store(AnchorState::Playing as u8, Ordering::Release);
-        } else {
-            self.state.store(AnchorState::Ended as u8, Ordering::Release);
-        }
-        self.retired.store(false, Ordering::SeqCst);
+        let needed = self.needed();
+        self.turn(|phase| {
+            let over = phase.is_over(needed);
+            let state = if over { AnchorState::Ended } else { AnchorState::Playing };
+            Phase { retired: false, has_next: false, state, ..phase }
+        });
     }
 
     /// Marks `has_next` unconditionally on a live anchor when restoring a cancelled splice (R3-6).
     pub fn force_has_next(&self) -> bool {
-        if self.retired.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.has_next.store(true, Ordering::SeqCst);
-        true
+        self.turn(|phase| Phase { has_next: !phase.retired, ..phase }).1.has_next
     }
 
     pub fn clear_has_next(&self) {
-        self.has_next.store(false, Ordering::SeqCst);
+        self.turn(|phase| Phase { has_next: false, ..phase });
     }
 
     /// Updates the per-kind end timestamp. Text cues are excluded from gapless media boundaries.
@@ -346,116 +431,70 @@ impl GaplessAnchor {
         self.rebase_on_next_flush.load(Ordering::Acquire)
     }
 
-    /// Atomically marks `has_next` using SeqCst Dekker ordering with `mark_branch_eos`.
-    /// Rejects only when an active audio or video branch already saw EOS or the anchor ended.
+    /// Marks `has_next` unless an active audio or video branch is at its end or the item is over.
     pub fn try_mark_has_next(&self) -> bool {
-        if self.retired.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.has_next.store(true, Ordering::SeqCst);
-        let active = self.active_mask();
-        let media = active & (BRANCH_AUDIO | BRANCH_VIDEO);
-        let watch = if media != 0 { media } else { active };
-        if self.is_ended()
-            || self.retired.load(Ordering::SeqCst)
-            || (self.ended_mask.load(Ordering::SeqCst) & watch) != 0
-        {
-            self.has_next.store(false, Ordering::SeqCst);
-            return false;
-        }
-        true
+        let needed = self.needed();
+        let step = |phase: Phase| {
+            let over = matches!(phase.state, AnchorState::Ended | AnchorState::Released);
+            Phase { has_next: !over && !phase.retired && phase.ended & needed == 0, ..phase }
+        };
+        self.turn(step).1.has_next
     }
 
-    pub fn mark_branch_eos(&self, kind: StampKind) {
-        if self.retired.load(Ordering::SeqCst) {
-            return;
-        }
-        let prev = self.ended_mask.fetch_or(kind.mask(), Ordering::SeqCst);
-        let now = prev | kind.mask();
-        let active = self.active_mask();
-        let required = active & (BRANCH_AUDIO | BRANCH_VIDEO);
-        let target = if required != 0 { required } else { active };
-        if target == 0 || (now & target) != target {
-            return;
-        }
-        if !self.retired.load(Ordering::SeqCst) && self.has_next.load(Ordering::SeqCst) {
-            if self
-                .state
-                .compare_exchange(
-                    AnchorState::Playing as u8,
-                    AnchorState::Held as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-                && let Some(signal) = self.signal.get()
-            {
-                signal.request();
-            }
-        } else {
-            let _ = self.state.compare_exchange(
-                AnchorState::Playing as u8,
-                AnchorState::Ended as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+    /// The branch is at its end behind the seek of `seek_gen`, the one its group applied last.
+    pub fn mark_branch_eos(&self, kind: StampKind, seek_gen: u64) {
+        let needed = self.needed();
+        let (was, now) = self.turn(|phase| phase.at_end(kind.mask(), seek_gen, needed));
+        if was.state != AnchorState::Held
+            && now.state == AnchorState::Held
+            && let Some(signal) = self.signal.get()
+        {
+            signal.request();
         }
     }
 
     /// Whether silence follows the last sound of the item up to the end of its pictures, which
     /// a next item waits for. The sound branch counts as ended once that is put out.
-    fn fills_sound(&self) -> bool {
+    fn fills_sound(&self, seek_gen: u64) -> bool {
         if self.active_mask() & BRANCH_VIDEO == 0 {
             return false;
         }
-        if self.state() == AnchorState::Playing && self.should_hold_eos() {
-            return true;
-        }
-        self.mark_branch_eos(StampKind::Audio);
-        // A next item queued since then is let in, its queuing saw no branch at its end.
-        let late = self.state() == AnchorState::Playing && self.should_hold_eos();
-        if late {
-            self.ended_mask.fetch_and(!BRANCH_AUDIO, Ordering::SeqCst);
-        }
-        late
+        // One step, so a next item is let in or finds the sound at its end.
+        let needed = self.needed();
+        let step = |phase: Phase| {
+            if phase.holds() { phase } else { phase.at_end(BRANCH_AUDIO, seek_gen, needed) }
+        };
+        self.turn(step).1.holds()
     }
 
     fn has_ended(&self, kind: StampKind) -> bool {
-        self.ended_mask.load(Ordering::SeqCst) & kind.mask() != 0
+        self.phase().ended & kind.mask() != 0
     }
 
     pub fn should_hold_eos(&self) -> bool {
-        match self.state() {
-            AnchorState::Held => true,
-            AnchorState::Playing => {
-                !self.retired.load(Ordering::Acquire) && self.has_next.load(Ordering::Acquire)
-            }
-            AnchorState::Ended | AnchorState::Released => false,
-        }
+        self.phase().holds()
     }
 
     pub fn release_hold(&self) {
-        self.state.store(AnchorState::Released as u8, Ordering::Release);
+        self.turn(|phase| Phase { state: AnchorState::Released, ..phase });
     }
 
-    /// The branch starts over at `from` on the pipeline's timeline, its end if nothing follows.
-    pub fn reset_for_flush(&self, kind: StampKind, from: Timestamp) {
-        if self.retired.load(Ordering::SeqCst) {
-            self.flush_gen.fetch_add(1, Ordering::SeqCst);
-            return;
+    /// The branch starts over at `from` on the pipeline's timeline, its end if nothing follows,
+    /// for the seek of `seek_gen`.
+    pub fn reset_for_flush(&self, kind: StampKind, from: Timestamp, seek_gen: u64) {
+        let needed = self.needed();
+        if !self.is_retired() {
+            if self.rebase_on_next_flush.swap(false, Ordering::AcqRel) {
+                self.reset_base_to_zero();
+            }
+            let from = from.nanos().unwrap_or(0);
+            match kind {
+                StampKind::Audio => self.audio_end_ns.store(from, Ordering::Release),
+                StampKind::Video => self.video_end_ns.store(from, Ordering::Release),
+                StampKind::Text => {}
+            }
         }
-        if self.rebase_on_next_flush.swap(false, Ordering::AcqRel) {
-            self.reset_base_to_zero();
-        }
-        let from = from.nanos().unwrap_or(0);
-        match kind {
-            StampKind::Audio => self.audio_end_ns.store(from, Ordering::Release),
-            StampKind::Video => self.video_end_ns.store(from, Ordering::Release),
-            StampKind::Text => {}
-        }
-        self.flush_gen.fetch_add(1, Ordering::SeqCst);
-        self.ended_mask.store(0, Ordering::SeqCst);
-        self.state.store(AnchorState::Playing as u8, Ordering::Release);
+        self.turn(|phase| phase.flushed(kind.mask(), seek_gen, needed));
     }
 }
 
@@ -824,7 +863,7 @@ impl BranchStamper {
         };
         self.sound = SoundState::Filling { begun };
         if done {
-            anchor.mark_branch_eos(StampKind::Audio);
+            anchor.mark_branch_eos(StampKind::Audio, ctx.applied_seek_gen());
             self.sound = SoundState::Ended;
         }
     }
@@ -985,17 +1024,18 @@ impl Element for BranchStamper {
                 // Drop re-sought audio from a draining retired item, but clear if revived (R3-3).
                 self.discard_retired = self.own_anchor.is_retired();
                 let from = ctx.presentation_point().unwrap_or(Timestamp::ZERO);
-                self.own_anchor.reset_for_flush(self.kind, from);
+                self.own_anchor.reset_for_flush(self.kind, from, ctx.applied_seek_gen());
             }
             Event::Eos => {
                 self.eos_seen = true;
+                let seek_gen = ctx.applied_seek_gen();
                 if let Some((pts, step)) = self.last_picture {
                     self.own_anchor.advance_end(self.kind, pts.saturating_add(step));
                 }
-                if self.kind == StampKind::Audio && self.own_anchor.fills_sound() {
+                if self.kind == StampKind::Audio && self.own_anchor.fills_sound(seek_gen) {
                     self.sound = SoundState::Filling { begun: false };
                 } else {
-                    self.own_anchor.mark_branch_eos(self.kind);
+                    self.own_anchor.mark_branch_eos(self.kind, seek_gen);
                 }
                 self.hold(ctx);
             }
@@ -1067,7 +1107,7 @@ impl Element for SilentBranch {
                 return Ok(Flow::Ok);
             }
             self.over = true;
-            self.own_anchor.mark_branch_eos(StampKind::Audio);
+            self.own_anchor.mark_branch_eos(StampKind::Audio, ctx.applied_seek_gen());
         }
         if self.own_anchor.should_hold_eos() {
             ctx.await_outside();
@@ -1080,7 +1120,7 @@ impl Element for SilentBranch {
         if let Event::FlushStart = event {
             self.over = false;
             let from = ctx.presentation_point().unwrap_or(Timestamp::ZERO);
-            self.own_anchor.reset_for_flush(StampKind::Audio, from);
+            self.own_anchor.reset_for_flush(StampKind::Audio, from, ctx.applied_seek_gen());
         }
         Ok(())
     }
@@ -1350,7 +1390,7 @@ mod tests {
         assert!(anchor.try_mark_has_next(), "another film may still be queued");
 
         anchor.advance_end(StampKind::Video, Timestamp::from_millis(150));
-        anchor.mark_branch_eos(StampKind::Video);
+        anchor.mark_branch_eos(StampKind::Video, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Playing, "the last 10 ms are to be filled");
         assert_eq!(silence(&mut harness), Some((140, 150)));
         assert_eq!(anchor.state(), AnchorState::Held);
@@ -1366,7 +1406,7 @@ mod tests {
             anchor.advance_end(StampKind::Video, Timestamp::from_millis(picture));
             harness.push_event(Event::Eos).unwrap();
             assert_eq!(silence(&mut harness), None);
-            anchor.mark_branch_eos(StampKind::Video);
+            anchor.mark_branch_eos(StampKind::Video, anchor.seek_gen());
             assert_eq!(silence(&mut harness), None);
             assert_eq!((anchor.state(), anchor.end_pts()), (state, Timestamp::from_millis(20)));
         }
@@ -1400,7 +1440,7 @@ mod tests {
             assert_eq!(silence(&mut harness), None);
             anchor.advance_end(StampKind::Video, Timestamp::from_millis(400));
             assert_eq!(silence(&mut harness), Some((300, 400)), "from the target on");
-            anchor.mark_branch_eos(StampKind::Video);
+            anchor.mark_branch_eos(StampKind::Video, anchor.seek_gen());
             silence(&mut harness);
             let next = GaplessAnchor::new(BRANCH_AUDIO, false);
             assert_eq!(next.latch_base(Some(&anchor)).0, Timestamp::from_millis(400));
@@ -1485,23 +1525,23 @@ mod tests {
         anchor.set_signal(Arc::clone(&signal));
 
         // Text alone does not trigger.
-        anchor.mark_branch_eos(StampKind::Text);
+        anchor.mark_branch_eos(StampKind::Text, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Playing);
         assert!(!signal.take());
 
         // Audio alone does not trigger while video is active.
-        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Playing);
         assert!(anchor.should_hold_eos());
 
         // Video completes A|V -> transitions to Held and fires trigger once.
-        anchor.mark_branch_eos(StampKind::Video);
+        anchor.mark_branch_eos(StampKind::Video, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Held);
         assert!(anchor.should_hold_eos());
         assert!(signal.take());
 
         // Repeating mark_branch_eos does not double-fire.
-        anchor.mark_branch_eos(StampKind::Video);
+        anchor.mark_branch_eos(StampKind::Video, anchor.seek_gen());
         assert!(!signal.take());
 
         // Release hold transitions to Released.
@@ -1509,28 +1549,117 @@ mod tests {
         assert_eq!(anchor.state(), AnchorState::Released);
         assert!(!anchor.should_hold_eos());
 
-        // Flush resets an unretired anchor to Playing, bumps flush_gen, and keeps signal armed
-        // (NF9).
-        let gen_before = anchor.flush_gen();
-        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
+        // Flush resets an unretired anchor to Playing and keeps signal armed (NF9).
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Playing);
-        assert_eq!(anchor.flush_gen(), gen_before + 1);
 
         // Second EOS after a flush re-fires the armed signal cleanly.
-        anchor.mark_branch_eos(StampKind::Audio);
-        anchor.mark_branch_eos(StampKind::Video);
+        anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
+        anchor.mark_branch_eos(StampKind::Video, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Held);
         assert!(signal.take());
-        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, anchor.seek_gen());
 
         // Without has_next, partial audio EOS rejects try_mark_has_next (PL-P11 / PL-N6).
         anchor.clear_has_next();
-        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
         assert!(!anchor.try_mark_has_next());
-        anchor.mark_branch_eos(StampKind::Video);
+        anchor.mark_branch_eos(StampKind::Video, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Ended);
         assert!(anchor.is_ended());
         assert!(!anchor.should_hold_eos());
+    }
+
+    /// Where the branches of a film stand after each took a seek behind its end and got there,
+    /// one branch after the other.
+    fn sought_in_order(order: [StampKind; 3]) -> (AnchorState, bool) {
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO | BRANCH_TEXT, true);
+        let signal = SpliceSignal::headless();
+        anchor.set_signal(Arc::clone(&signal));
+        let timeline = GaplessTimeline::new(sample_segment(1, 0));
+        let mut branches = order.map(|kind| {
+            let (own, line) = (Arc::clone(&anchor), Arc::clone(&timeline));
+            Harness::new(BranchStamper::new(ItemId(1), kind, None, own, line))
+        });
+        for branch in &mut branches {
+            branch.seek_to(Timestamp::from_millis(3_400), None).unwrap();
+            branch.push_event(Event::Eos).unwrap();
+        }
+        for branch in &mut branches {
+            branch.crank().unwrap();
+        }
+        (anchor.state(), signal.take())
+    }
+
+    #[test]
+    fn an_end_reached_behind_a_seek_outlives_the_later_flush_of_another_branch() {
+        use StampKind::{Audio, Text, Video};
+        for order in [
+            [Video, Audio, Text],
+            [Video, Text, Audio],
+            [Audio, Video, Text],
+            [Audio, Text, Video],
+            [Text, Video, Audio],
+            [Text, Audio, Video],
+        ] {
+            let held = (AnchorState::Held, true);
+            assert_eq!(sought_in_order(order), held, "the next item is asked for, {order:?}");
+        }
+    }
+
+    #[test]
+    fn an_end_from_before_a_seek_counts_for_nothing_behind_it() {
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO, true);
+        anchor.mark_branch_eos(StampKind::Audio, 0);
+        anchor.reset_for_flush(StampKind::Video, Timestamp::ZERO, 1);
+        anchor.mark_branch_eos(StampKind::Video, 1);
+        assert_eq!(anchor.held_under(), None, "the sound has yet to start over");
+        anchor.mark_branch_eos(StampKind::Audio, 0);
+        assert_eq!(anchor.held_under(), None, "it ends on its way there");
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, 1);
+        anchor.mark_branch_eos(StampKind::Audio, 1);
+        assert_eq!(anchor.held_under(), Some(1));
+        // a seek the pictures have left behind already
+        anchor.reset_for_flush(StampKind::Video, Timestamp::ZERO, 3);
+        anchor.mark_branch_eos(StampKind::Video, 3);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, 2);
+        anchor.mark_branch_eos(StampKind::Audio, 2);
+        assert_eq!(anchor.held_under(), None);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, 3);
+        anchor.mark_branch_eos(StampKind::Audio, 3);
+        assert_eq!(anchor.held_under(), Some(3));
+    }
+
+    #[test]
+    fn a_phase_comes_back_from_its_word() {
+        use AnchorState::{Ended, Held, Playing, Released};
+        for (seek_gen, state) in [(0, Playing), (1, Ended), (77, Held), ((1 << 56) - 1, Released)] {
+            for bits in 0..32u8 {
+                let (retired, has_next) = (bits & 8 != 0, bits & 16 != 0);
+                let phase = Phase { seek_gen, retired, has_next, state, ended: bits & 7 };
+                assert_eq!(Phase::unpack(phase.pack()), phase);
+            }
+        }
+    }
+
+    /// A next item is queued while the only branch gets to its end. Either it is let in and the
+    /// item holds, or it is refused and the item ends.
+    #[test]
+    fn a_next_item_queued_at_the_end_is_held_for_or_refused() {
+        for round in 0..2_000 {
+            let anchor = GaplessAnchor::new(BRANCH_AUDIO, false);
+            let gate = std::sync::Barrier::new(2);
+            let let_in = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    gate.wait();
+                    anchor.mark_branch_eos(StampKind::Audio, 0);
+                });
+                gate.wait();
+                anchor.try_mark_has_next()
+            });
+            let state = if let_in { AnchorState::Held } else { AnchorState::Ended };
+            assert_eq!(anchor.state(), state, "round {round}, let in {let_in}");
+        }
     }
 
     #[test]
@@ -1539,7 +1668,7 @@ mod tests {
         let anchor = GaplessAnchor::new(BRANCH_AUDIO, true);
         anchor.set_signal(Arc::clone(&signal));
 
-        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Held);
         assert!(signal.take());
 
@@ -1551,10 +1680,10 @@ mod tests {
         assert!(!anchor.try_mark_has_next());
 
         // A post-splice source seek flushes the draining stamper and re-delivers EOS (R2-1).
-        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Released);
         assert!(!anchor.should_hold_eos());
-        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Released);
         assert!(!anchor.should_hold_eos());
         assert!(!signal.take());
@@ -1564,7 +1693,7 @@ mod tests {
     fn subtitle_eos_does_not_reject_queue_next_before_media_ends() {
         let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO | BRANCH_TEXT, false);
         // Text branch reaches EOS ~15s early because subtitles are not held in PlaybackBuffer.
-        anchor.mark_branch_eos(StampKind::Text);
+        anchor.mark_branch_eos(StampKind::Text, anchor.seek_gen());
         assert_eq!(anchor.state(), AnchorState::Playing);
         // Queuing the next item must still succeed until an active audio/video branch ends (R2-2).
         assert!(anchor.try_mark_has_next());
@@ -1629,7 +1758,7 @@ mod tests {
         harness.fix_sink_format(BranchStamper::IN, FAMILY, &fields);
 
         // Simulate commit retiring the anchor, then ChangeFailed calling revive() (R3-3).
-        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
         anchor.retire();
         assert!(anchor.is_retired());
         assert!(!anchor.try_mark_has_next());
@@ -1677,12 +1806,12 @@ mod tests {
     #[test]
     fn revive_restores_playing_when_flush_moved_since_retire() {
         let anchor = GaplessAnchor::new(BRANCH_AUDIO, true);
-        anchor.mark_branch_eos(StampKind::Audio);
+        anchor.mark_branch_eos(StampKind::Audio, anchor.seek_gen());
         anchor.retire();
         assert!(anchor.is_retired());
 
         // A seek flush arrives between retire() (at commit) and revive() (at ChangeFailed).
-        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, anchor.seek_gen());
         anchor.revive();
         assert!(!anchor.is_retired());
         assert_eq!(

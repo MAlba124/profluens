@@ -943,6 +943,46 @@ impl Tables {
         self.span(id).or_else(|| self.lasts(id))
     }
 
+    /// A time in ns no sound or picture of the movie is shown before, sound less its
+    /// [`Track::delay_ticks`]. By the first samples of the tables, for a track without any by the
+    /// first `moof` of `head` or a `sidx` in it. None where one of the tracks states none.
+    // Cold path, once per open.
+    #[allow(clippy::disallowed_methods)]
+    pub fn begins_ns(&self, head: &[u8]) -> Option<u64> {
+        let shown = |t: &Track| matches!(t.kind(), TrackKind::Audio | TrackKind::Video);
+        let first = |kind| {
+            let mut at = 0;
+            std::iter::from_fn(|| {
+                let h = boxes::read_box_header(head, at).ok()?;
+                at = h.end;
+                Some(h)
+            })
+            .find(|h| h.kind == kind)
+        };
+        let place = frag::Place { moof: 0, mdat: (0, Sample::MAX_OFFSET) };
+        let rows = self
+            .frag
+            .as_ref()
+            .and_then(|_| first(boxes::boxtype::MOOF))
+            .and_then(|h| self.expanded(h.body(head), place))
+            .unwrap_or_default();
+        let mut least = None::<u64>;
+        for (i, track) in self.tracks.iter().enumerate().filter(|(_, t)| shown(t)) {
+            let table = self.table(i);
+            let pts = if !table.is_empty() {
+                table.begins(i as u16)?
+            } else if self.frag.is_some() {
+                let own = rows.iter().map(|(s, _)| s).filter(|s| s.track() == i && !s.hidden());
+                own.map(Sample::pts).min().or_else(|| indexed_from(head, track))?
+            } else {
+                continue;
+            };
+            let ns = ticks_to_ns(pts, track.timescale);
+            least = Some(least.map_or(ns, |at| at.min(ns)));
+        }
+        least
+    }
+
     pub fn fragments(&self) -> &[FragmentRef] {
         self.frag.as_ref().map_or(&[], |frag| &frag.fragments)
     }
@@ -2881,6 +2921,22 @@ fn late_ns(tracks: &[Track]) -> i64 {
 fn lead_of(tracks: &[Track]) -> Option<usize> {
     let of = |kind| tracks.iter().position(|track| track.kind() == kind);
     of(TrackKind::Video).or(of(TrackKind::Audio))
+}
+
+/// The earliest time a `sidx` in `head` states for `track`, the edits applied (8.16.3).
+fn indexed_from(head: &[u8], track: &Track) -> Option<i64> {
+    let mut at = 0;
+    while let Ok(h) = boxes::read_box_header(head, at) {
+        at = h.end;
+        let sidx = (h.kind == boxes::boxtype::SIDX).then(|| frag::parse_sidx(h.body(head)).ok());
+        let own = |sidx: &frag::Sidx| {
+            sidx.reference_id == track.track_id && sidx.timescale == track.timescale
+        };
+        if let Some(sidx) = sidx.flatten().filter(own) {
+            return Some(sidx.earliest.min(i64::MAX as u64) as i64);
+        }
+    }
+    None
 }
 
 /// The fragments the `sidx` atoms behind the `moov` index, and the end of the last. Those of

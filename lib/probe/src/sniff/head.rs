@@ -166,6 +166,8 @@ pub struct MkvHead {
     /// as a rule.
     pub behind: Vec<u8>,
     pub first_cluster: u64,
+    /// Where that Cluster ends, `u64::MAX` where it does not say. 0 where the walk met none.
+    pub first_end: u64,
     /// Where the walk passed the Attachments, for a head cut before them whose SeekHead names
     /// none.
     pub attachments: Option<u64>,
@@ -256,6 +258,7 @@ pub struct MkvHeadAt {
     got: usize,
     tracks: bool,
     first_cluster: u64,
+    first_end: u64,
     behind: Vec<u8>,
     /// Where the Info and the Tracks still to read behind the Clusters start.
     named: [Option<(u64, u32)>; 2],
@@ -286,6 +289,7 @@ impl MkvHeadAt {
             got: 0,
             tracks: false,
             first_cluster: 0,
+            first_end: 0,
             behind: Vec::new(),
             named: [None; 2],
             cut: None,
@@ -399,6 +403,7 @@ impl MkvHeadAt {
             head: std::mem::take(&mut self.head),
             behind: std::mem::take(&mut self.behind),
             first_cluster: self.first_cluster,
+            first_end: self.first_end,
             attachments: self.attachments,
             tags: self.tags,
             chapters: self.chapters,
@@ -447,6 +452,7 @@ impl MkvHeadAt {
                     Err(e) => return Err(e),
                 };
                 if id == CLUSTER {
+                    self.first_end = size.and_then(|s| data.checked_add(s)).unwrap_or(u64::MAX);
                     return self.finish(Some((at, self.cut.unwrap_or(at))), at);
                 }
                 let end = match size.and_then(|s| data.checked_add(s)) {

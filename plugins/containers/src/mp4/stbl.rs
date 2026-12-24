@@ -375,6 +375,9 @@ impl Default for TrackTable {
     }
 }
 
+/// The samples [`TrackTable::begins`] looks through for one that is shown.
+const SHOWN_WITHIN: u32 = 4096;
+
 /// How many of `len` ascending keys are at or below `at`, tried at `hint` and the one behind it
 /// before a search, so a walk forward costs no search. `hint` is left at the answer.
 fn upto(len: usize, key: impl Fn(usize) -> u32, at: u32, hint: &mut u32) -> usize {
@@ -1689,6 +1692,35 @@ impl TrackTable {
             }
         }
         Some(s)
+    }
+
+    /// When the track's first sample is shown, the least of the first few, which may be stored out
+    /// of the order they are shown in. None where the first [`SHOWN_WITHIN`] samples from the
+    /// first edit on show none.
+    pub(crate) fn begins(&self, track: u16) -> Option<i64> {
+        let from = match &self.edits {
+            Edits::Followed { needed, kept, .. } => {
+                needed.first().map(|range| range.0).or(kept.map(|range| range.0)).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        let (mut h, mut least, mut shown) = (self.first(), None::<i64>, 0usize);
+        for n in from..from.saturating_add(SHOWN_WITHIN) {
+            self.to_sample(&mut h, n);
+            if h.done || shown == REORDERED {
+                break;
+            }
+            if let Some(s) = self.resolve(track, &mut h).filter(|s| !s.hidden()) {
+                least = Some(least.map_or(s.pts(), |pts| pts.min(s.pts())));
+                shown += 1;
+            }
+        }
+        least
+    }
+
+    /// Whether the tables state no sample inside the file.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.first().done
     }
 
     /// The first sample from `h` on the edit list keeps, `h` left at it.

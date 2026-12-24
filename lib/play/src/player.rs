@@ -32,7 +32,7 @@ use profluens_video::gpuframe::GpuFrameChannel;
 
 use crate::autoplug::{
     AudioBranchSpec, AudioTarget, SinkChoice, VideoBranchSpec, VideoDecoderFactory,
-    VideoProfileHint, attach_audio_branch, attach_video_branch, build_audio_tail,
+    VideoProfileHint, attach_audio_branch, attach_video_branch, build_file_audio_tail,
     build_subtitle_tail, build_video_tail_scaled, can_decode, can_decode_subtitle,
 };
 use crate::cuesink::{ActiveCue, CueBoard, CueSink};
@@ -40,7 +40,7 @@ use crate::error::PlayError;
 use crate::framesink::FrameSlot;
 use crate::gapless::{
     BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, GaplessAnchor, GaplessTimeline, ItemId,
-    SpliceSignal, StampKind, TimelineSegment,
+    ItemLine, SpliceSignal, StampKind, TimelineSegment,
 };
 use crate::rebuffer::{BufferSample, RebufferAction, RebufferConfig, RebufferMachine};
 use crate::scrub::{ScrubMachine, SeekDispatch, SeekKind};
@@ -618,7 +618,7 @@ impl Player {
             None
         };
         let audio_tail = if has_audio_track {
-            build_audio_tail(&mut pipeline, &config.audio, config.eq, config.gain)?
+            build_file_audio_tail(&mut pipeline, &config.audio, config.eq, config.gain)?
         } else {
             None
         };
@@ -664,12 +664,14 @@ impl Player {
             tracks: config.tracks,
         };
 
+        let start_pts = item_start(&prepared.opened, false);
         let initial_tracks = prepared.tracks.clone();
         #[allow(clippy::disallowed_methods)]
         let empty_initial_elements = Vec::new();
         let timeline = GaplessTimeline::new(TimelineSegment {
             item_id: ItemId(1),
             base_pts: Timestamp::ZERO,
+            start_pts,
             duration,
             tracks: initial_tracks,
             elements: empty_initial_elements,
@@ -701,6 +703,7 @@ impl Player {
         timeline.register_segment(TimelineSegment {
             item_id: ItemId(1),
             base_pts: Timestamp::ZERO,
+            start_pts,
             duration,
             tracks: built.tracks,
             elements: built.elements.clone(),
@@ -856,6 +859,7 @@ impl Player {
         let timeline = GaplessTimeline::new(TimelineSegment {
             item_id: ItemId(1),
             base_pts: Timestamp::ZERO,
+            start_pts: Timestamp::ZERO,
             duration: handles.duration,
             tracks: handles.tracks,
             elements: empty_elements,
@@ -1167,27 +1171,28 @@ impl Player {
         self.rebuffer.reset_for_seek();
         let target = dispatch.target;
         let snap = dispatch.snap;
-        let (item_id, position_pts, shown_pts, base_pts, frame_ns, maybe_bufs, cached_video_keys) =
+        let (item_id, position_pts, shown_pts, line, frame_ns, maybe_bufs, cached_video_keys) =
             match cached_ctx {
                 Some(ctx) => (
                     ctx.item_id,
                     ctx.position_pts,
                     ctx.shown_pts,
-                    ctx.base_pts,
+                    ctx.line,
                     ctx.frame_ns,
                     ctx.item_bufs,
                     ctx.video_keys,
                 ),
                 None => {
-                    let (resolved_id, pos, base, frame) = self.current_seek_timeline();
-                    let shown = self.shown_pts_with_base(base).unwrap_or(pos);
+                    let (resolved_id, pos, line, frame) = self.current_seek_timeline();
+                    let shown = self.shown_pts_on(line).unwrap_or(pos);
                     let bufs = lookup_item_buffers(&self.buffers_by_item, resolved_id);
-                    (resolved_id, pos, shown, base, frame, bufs, None)
+                    (resolved_id, pos, shown, line, frame, bufs, None)
                 }
             };
 
-        // Route item N>1 (base > 0) seeks through SourceSeek so decoders rebase cleanly to 0 (NF1).
-        if base_pts > Timestamp::ZERO {
+        // Route the seeks of an item moved on the timeline through SourceSeek so decoders rebase
+        // cleanly onto its own stamps (NF1).
+        if line.is_moved() {
             self.pending_through = None;
             let source_dispatch = SeekDispatch { target, snap, kind: SeekKind::Source };
             return match self.dispatch_source_seek(source_dispatch) {
@@ -1249,7 +1254,7 @@ impl Player {
                 return self.handle_already_shown(item_id, dispatch, land_pts);
             }
             SkipPlan::LocalThrough { land_pts } => {
-                let pipeline_land = base_pts.saturating_add(land_pts);
+                let pipeline_land = line.to_pipeline(land_pts);
                 let append_outcome = self.with_local_seek_guard(item_id, || {
                     self.control.append(Request::SkipTo { to_time: pipeline_land })
                 });
@@ -1302,7 +1307,7 @@ impl Player {
             | SkipPlan::LocalCut { cut_pts, land_pts } => {
                 self.pending_through = None;
                 return self.execute_local_cut_seek(
-                    item_id, dispatch, plan, &item_bufs, audio_keys, base_pts, cut_pts, land_pts,
+                    item_id, dispatch, plan, &item_bufs, audio_keys, line, cut_pts, land_pts,
                 );
             }
             SkipPlan::SourceSeek { target_pts, .. } => {
@@ -1395,7 +1400,7 @@ impl Player {
         plan: SkipPlan,
         item_bufs: &ItemBuffers,
         audio_keys_at_target: BufferKeys,
-        base_pts: Timestamp,
+        line: ItemLine,
         cut_pts: Timestamp,
         land_pts: Timestamp,
     ) -> Result<SmartSeekOutcome, PlayError> {
@@ -1443,7 +1448,7 @@ impl Player {
             None
         };
 
-        let pipeline_land = base_pts.saturating_add(land_pts);
+        let pipeline_land = line.to_pipeline(land_pts);
         let arm_buffers = || {
             if let Some(handle) = &item_bufs.video {
                 handle.request_local_seek_for(cut_pts, land_pts, pipeline_land);
@@ -1575,7 +1580,7 @@ impl Player {
     /// still seek finishes with an accurate seek.
     pub fn scrub_to(&mut self, target: Timestamp) -> Result<SmartSeekOutcome, PlayError> {
         self.apply_pending_rebase();
-        let (item_id, position_pts, base_pts, frame_ns) = self.current_seek_timeline();
+        let (item_id, position_pts, line, frame_ns) = self.current_seek_timeline();
         let maybe_bufs = lookup_item_buffers(&self.buffers_by_item, item_id);
         // Query video keys once to obtain both key_spacing_ns and keyframe bounds (PL-P17).
         let video_keys = maybe_bufs
@@ -1583,7 +1588,7 @@ impl Player {
             .and_then(|bufs| bufs.video.as_ref())
             .map(|handle| handle.query_keys(target));
         let key_spacing_ns = video_keys.map_or(0, |keys| keys.snapshot.key_spacing_ns);
-        let shown_pts = self.shown_pts_with_base(base_pts).unwrap_or(position_pts);
+        let shown_pts = self.shown_pts_on(line).unwrap_or(position_pts);
         let snap = if should_scrub_exact(target, shown_pts, key_spacing_ns) {
             SeekSnap::Accurate
         } else {
@@ -1598,7 +1603,7 @@ impl Player {
                 item_id,
                 position_pts,
                 shown_pts,
-                base_pts,
+                line,
                 frame_ns,
                 item_bufs: maybe_bufs,
                 video_keys,
@@ -1747,11 +1752,11 @@ impl Player {
         }
     }
 
-    fn current_seek_timeline(&self) -> (ItemId, Timestamp, Timestamp, u64) {
-        self.timeline.resolve_with_base(self.control.position()).unwrap_or((
+    fn current_seek_timeline(&self) -> (ItemId, Timestamp, ItemLine, u64) {
+        self.timeline.resolve_with_line(self.control.position()).unwrap_or((
             self.announced_item,
             Timestamp::ZERO,
-            Timestamp::ZERO,
+            ItemLine::OWN,
             0,
         ))
     }
@@ -1770,18 +1775,17 @@ impl Player {
         self.current_item_and_position().1
     }
 
-    fn shown_pts_with_base(&self, base_pts: Timestamp) -> Option<Timestamp> {
+    fn shown_pts_on(&self, line: ItemLine) -> Option<Timestamp> {
         let slot = self.frame_slot.as_ref()?;
         let raw = slot.last_presented_pts();
         if raw.is_none() {
             return None;
         }
-        if raw >= base_pts { Some(raw.saturating_sub(base_pts)) } else { None }
+        (raw >= line.base).then(|| line.to_item(raw))
     }
 
     fn shown_pts_for(&self, item_id: ItemId) -> Option<Timestamp> {
-        let (base_pts, _) = self.timeline.base_and_frame_ns(item_id);
-        self.shown_pts_with_base(base_pts)
+        self.shown_pts_on(self.timeline.line_of(item_id))
     }
 
     /// Item-relative timestamp of the last presented video frame, if any.
@@ -2030,7 +2034,7 @@ impl Player {
     fn commit_rebase_entry(&mut self, pending: PendingRebase) {
         pending.anchor.clear_latched_base();
         if let Some(mut segment) = self.timeline.segment_for(pending.item_id) {
-            segment.base_pts = Timestamp::ZERO;
+            (segment.base_pts, segment.start_pts) = (Timestamp::ZERO, Timestamp::ZERO);
             self.timeline.reset_to(segment);
         }
         if pending.same_item {
@@ -2218,27 +2222,24 @@ impl Player {
         resolved_live_item: Option<ItemId>,
         live_anchor: Option<Arc<GaplessAnchor>>,
     ) -> Result<SeekStatus, PlayError> {
-        // Commit any already-landed deferred rebase BEFORE reading current_base and live_base,
+        // Commit any already-landed deferred rebase BEFORE reading current_line and live_line,
         // while keeping pending_rebase intact if core is still holding a seek so an early ItemLeft
         // return does not disarm the held seek (R3-5, A4-N7, R6-2).
         self.apply_pending_rebase();
-        let (current_item, _, current_base, _) = self.current_seek_timeline();
+        let (current_item, _, current_line, _) = self.current_seek_timeline();
         let live_item = resolved_live_item.unwrap_or(current_item);
-        let live_base = if live_item == current_item {
-            current_base
-        } else {
-            self.timeline.base_and_frame_ns(live_item).0
-        };
+        let live_line =
+            if live_item == current_item { current_line } else { self.timeline.line_of(live_item) };
         let live_target = if live_item == current_item {
             dispatch.target
         } else {
-            let pipeline_target = current_base.saturating_add(dispatch.target);
-            if pipeline_target < live_base {
+            let pipeline_target = current_line.to_pipeline(dispatch.target);
+            if pipeline_target < live_line.base {
                 return Err(PlayError::ItemLeft { item_id: current_item, target: dispatch.target });
             }
-            pipeline_target.saturating_sub(live_base)
+            live_line.to_item(pipeline_target)
         };
-        let needs_rebase = live_base > Timestamp::ZERO || live_item != current_item;
+        let needs_rebase = live_line.is_moved() || live_item != current_item;
         let held_on_live_anchor = self.pending_rebase.as_ref().is_some_and(|pending| {
             live_anchor.as_ref().is_some_and(|anchor| Arc::ptr_eq(&pending.anchor, anchor))
         });
@@ -2307,12 +2308,12 @@ impl Player {
                 self.pending_initial_seek = None;
                 if needs_rebase {
                     if let Some(anchor) = &live_anchor {
-                        // Only zero latched base on the app side so freshly stamped end trackers
+                        // Only the base and start on the app side so freshly stamped end trackers
                         // stay intact (A-N6).
                         anchor.clear_latched_base();
                     }
                     if let Some(mut segment) = self.timeline.segment_for(live_item) {
-                        segment.base_pts = Timestamp::ZERO;
+                        (segment.base_pts, segment.start_pts) = (Timestamp::ZERO, Timestamp::ZERO);
                         self.timeline.reset_to(segment);
                     }
                     if live_item == current_item {
@@ -2365,7 +2366,7 @@ struct CachedSeekContext {
     item_id: ItemId,
     position_pts: Timestamp,
     shown_pts: Timestamp,
-    base_pts: Timestamp,
+    line: ItemLine,
     frame_ns: u64,
     item_bufs: Option<Arc<ItemBuffers>>,
     video_keys: Option<BufferKeys>,
@@ -2492,6 +2493,7 @@ fn run_driver_hook(
 
 struct BuiltItem {
     elements: Vec<ElementId>,
+    start_pts: Timestamp,
     anchor: Arc<GaplessAnchor>,
     item_buffers: ItemBuffers,
     tracks: Vec<TrackInfo>,
@@ -2682,6 +2684,7 @@ fn splice_next_on_run_thread(
         timeline.register_segment(TimelineSegment {
             item_id: next_id,
             base_pts: expected_base,
+            start_pts: built.start_pts,
             duration: next_duration,
             tracks: built.tracks,
             elements: built.elements.clone(),
@@ -2916,6 +2919,7 @@ fn build_item_branches(
     )?;
     let duration = (prepared.opened.duration_ns > 0)
         .then(|| Timestamp::from_nanos(prepared.opened.duration_ns));
+    let start_pts = item_start(&prepared.opened, prev_anchor.is_some());
     if let Some((_, file_src_id, _)) = pipeline.link_into(demux_id, SinkPad(0)) {
         created_out.push(file_src_id);
     }
@@ -2924,6 +2928,7 @@ fn build_item_branches(
     timeline.register_segment(TimelineSegment {
         item_id: prepared.item_id,
         base_pts: expected_base,
+        start_pts,
         duration,
         tracks: prepared.tracks.clone(),
         elements: created_out.clone(),
@@ -2959,7 +2964,8 @@ fn build_item_branches(
         )
     });
 
-    let own_anchor = GaplessAnchor::new(0, initial_has_next);
+    let line = ItemLine { base: Timestamp::NONE, start: start_pts };
+    let own_anchor = GaplessAnchor::with_line(0, initial_has_next, line);
     let mut attached_mask = 0u8;
     let mut selected_tracks = SelectedTracks::default();
     let mut video_buffer = None;
@@ -3103,6 +3109,7 @@ fn build_item_branches(
 
     Ok(BuiltItem {
         elements: created_out.clone(),
+        start_pts,
         anchor: own_anchor,
         item_buffers: ItemBuffers {
             video: video_buffer,
@@ -3112,6 +3119,18 @@ fn build_item_branches(
         tracks: prepared.tracks,
         selected_tracks,
     })
+}
+
+/// A film whose clock starts sooner than this is played from 0 on its own stamps, which keeps
+/// its first seeks in the buffers.
+const MIN_START_NS: u64 = 250_000_000;
+
+/// The stamp an item is played from. A queued one follows the item before it at once.
+fn item_start(opened: &Opened, queued: bool) -> Timestamp {
+    match opened.start_ns {
+        start if queued || start >= MIN_START_NS => Timestamp::from_nanos(start),
+        _ => Timestamp::ZERO,
+    }
 }
 
 // Cold file open setup, reads container header before pipeline starts.
@@ -4825,6 +4844,7 @@ mod tests {
             player.timeline.reset_to(TimelineSegment {
                 item_id: ItemId(2),
                 base_pts: Timestamp::from_secs(5),
+                start_pts: Timestamp::ZERO,
                 duration: Some(Timestamp::from_secs(10)),
                 tracks: Vec::new(),
                 elements: Vec::new(),
@@ -4936,6 +4956,7 @@ mod tests {
             player.timeline.reset_to(TimelineSegment {
                 item_id: ItemId(2),
                 base_pts: Timestamp::from_secs(5),
+                start_pts: Timestamp::ZERO,
                 duration: Some(Timestamp::from_secs(10)),
                 tracks: Vec::new(),
                 elements: Vec::new(),
@@ -5043,6 +5064,7 @@ mod tests {
             player.timeline.reset_to(TimelineSegment {
                 item_id: ItemId(2),
                 base_pts: Timestamp::from_secs(5),
+                start_pts: Timestamp::ZERO,
                 duration: Some(Timestamp::from_secs(10)),
                 tracks: Vec::new(),
                 elements: Vec::new(),
@@ -5125,6 +5147,7 @@ mod tests {
         player.timeline.register_segment(TimelineSegment {
             item_id: ItemId(2),
             base_pts: Timestamp::from_secs(2),
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(1)),
             tracks: Vec::new(),
             elements: Vec::new(),
@@ -5525,6 +5548,7 @@ mod tests {
         player.timeline.reset_to(TimelineSegment {
             item_id: ItemId(1),
             base_pts: Timestamp::ZERO,
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(5)),
             tracks: Vec::new(),
             elements: Vec::new(),
@@ -5532,6 +5556,7 @@ mod tests {
         player.timeline.register_segment(TimelineSegment {
             item_id: ItemId(2),
             base_pts: Timestamp::from_secs(5),
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(10)),
             tracks: Vec::new(),
             elements: Vec::new(),
@@ -5670,6 +5695,7 @@ mod tests {
             player.timeline.reset_to(TimelineSegment {
                 item_id: ItemId(1),
                 base_pts: Timestamp::ZERO,
+                start_pts: Timestamp::ZERO,
                 duration: Some(Timestamp::from_secs(5)),
                 tracks: Vec::new(),
                 elements: Vec::new(),
@@ -5677,6 +5703,7 @@ mod tests {
             player.timeline.register_segment(TimelineSegment {
                 item_id: ItemId(2),
                 base_pts: Timestamp::from_secs(5),
+                start_pts: Timestamp::ZERO,
                 duration: Some(Timestamp::from_secs(10)),
                 tracks: Vec::new(),
                 elements: Vec::new(),
@@ -6197,6 +6224,7 @@ mod tests {
         player.timeline.reset_to(TimelineSegment {
             item_id: ItemId(2),
             base_pts: Timestamp::from_secs(5),
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(10)),
             tracks: Vec::new(),
             elements: Vec::new(),
@@ -6464,6 +6492,7 @@ mod tests {
         player.timeline.register_segment(TimelineSegment {
             item_id: ItemId(2),
             base_pts: Timestamp::from_secs(10),
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(5)),
             tracks: Vec::new(),
             elements: vec![src_id],
@@ -8047,7 +8076,7 @@ mod tests {
                 plan,
                 &item_bufs_1,
                 audio_keys,
-                Timestamp::ZERO,
+                ItemLine::OWN,
                 cut_pts,
                 land_pts,
             )
@@ -8086,7 +8115,7 @@ mod tests {
             plan,
             &item_bufs_1,
             audio_keys,
-            Timestamp::ZERO,
+            ItemLine::OWN,
             cut_pts,
             land_pts,
         );
@@ -8255,6 +8284,7 @@ mod tests {
         player.timeline.register_segment(TimelineSegment {
             item_id: ItemId(2),
             base_pts: Timestamp::from_secs(10),
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(5)),
             tracks: Vec::new(),
             elements: Vec::new(),
@@ -8466,6 +8496,7 @@ mod tests {
         player.timeline.reset_to(TimelineSegment {
             item_id: ItemId(1),
             base_pts: Timestamp::ZERO,
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(2)),
             tracks: vec![TrackInfo {
                 id: 0,
@@ -8488,6 +8519,7 @@ mod tests {
         player.timeline.register_segment(TimelineSegment {
             item_id: ItemId(2),
             base_pts: Timestamp::from_secs(2),
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_secs(5)),
             tracks: Vec::new(),
             elements: Vec::new(),
@@ -8974,6 +9006,7 @@ mod tests {
             player.timeline.reset_to(TimelineSegment {
                 item_id: ItemId(1),
                 base_pts: Timestamp::ZERO,
+                start_pts: Timestamp::ZERO,
                 duration: Some(Timestamp::from_secs(5)),
                 tracks: Vec::new(),
                 elements: Vec::new(),
@@ -8981,6 +9014,7 @@ mod tests {
             player.timeline.register_segment(TimelineSegment {
                 item_id: ItemId(2),
                 base_pts: Timestamp::from_secs(5),
+                start_pts: Timestamp::ZERO,
                 duration: Some(Timestamp::from_secs(10)),
                 tracks: Vec::new(),
                 elements: Vec::new(),

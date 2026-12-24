@@ -372,7 +372,9 @@ fn sdr_tracks_skip_hdr10plus_key_reads() {
     let (sdr_mkv, first_cluster) =
         mkv_with_colour(&avc_track(&rec), 1, 1, &[simple_block(1, &key_unit(Some(&PLUS), 40))]);
     let small_caps = Caps { window: 64, ..Caps::default() };
-    let (opened_sdr, log_sdr) = open_with(&sdr_mkv, Want::ALL, small_caps);
+    // An open for playback reads the first Cluster's Timestamp too.
+    let want = Want { index: false, ..Want::ALL };
+    let (opened_sdr, log_sdr) = open_with(&sdr_mkv, want, small_caps);
     let opened_sdr = opened_sdr.unwrap();
     assert_eq!(video(&opened_sdr).hdr10plus, Hdr10Plus::None);
     assert!(

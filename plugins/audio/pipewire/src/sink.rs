@@ -191,6 +191,7 @@ pub struct PipeWireSink {
     front_prepared: bool,
     front_cursor: Option<Timestamp>,
     provides_clock: bool,
+    from_start: bool,
     count: Option<Count>,
     parting: Parting,
     ring_tail: Option<Timestamp>,
@@ -267,6 +268,7 @@ impl PipeWireSink {
             front_prepared: false,
             front_cursor: None,
             provides_clock: true,
+            from_start: false,
             count: None,
             parting: Parting::default(),
             ring_tail: None,
@@ -288,6 +290,13 @@ impl PipeWireSink {
             #[cfg(test)]
             before_in_ring_skip: None,
         }
+    }
+
+    /// Leads a first sound that is stamped late with silence from running time 0 on, as a file
+    /// has it. Without it the first sound of a run plays at once, as a live source has it.
+    pub fn lead_from_start(mut self) -> Self {
+        self.from_start = true;
+        self
     }
 
     pub fn shared(&self) -> &Arc<OutShared> {
@@ -676,7 +685,9 @@ impl PipeWireSink {
         }
         if trim.pts.is_some() {
             // Behind a seek the sound is due at the presentation point, which may lie in a pause.
-            let begins = pres_point.map(|point| ctx.running_time(point));
+            let begins = pres_point
+                .map(|point| ctx.running_time(point))
+                .or(self.from_start.then_some(Timestamp::ZERO));
             self.follow(trim.pts, begins, kept_frames, rate);
         }
 
@@ -1438,6 +1449,20 @@ mod tests {
 
             tone_at(&mut harness, 0.9, Timestamp::from_millis(10 + pause * 1_000));
             assert_eq!(silence_before(&mut harness, &mut renderer, 0.9), frames, "{pause} s");
+        }
+    }
+
+    #[test]
+    fn a_first_sound_stamped_late_is_led_by_silence_where_the_sink_leads_from_the_start() {
+        for (leads, silent) in [(true, 96_000usize), (false, 0)] {
+            let (mut sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+            if leads {
+                sink = sink.lead_from_start();
+            }
+            let mut harness = Harness::new(sink);
+            fix_stereo_f32(&mut harness, 48_000);
+            tone_at(&mut harness, 0.9, Timestamp::from_secs(2));
+            assert_eq!(silence_before(&mut harness, &mut renderer, 0.9), silent, "leads {leads}");
         }
     }
 

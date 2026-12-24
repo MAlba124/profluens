@@ -30,7 +30,7 @@ pub use framesink::{
 };
 pub use gapless::{
     AnchorState, BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, GaplessAnchor,
-    GaplessTimeline, ItemId, SpliceSignal, StampKind, TimelineSegment,
+    GaplessTimeline, ItemId, ItemLine, SpliceSignal, StampKind, TimelineSegment,
 };
 pub use player::{
     BufferStats, CustomHandles, Player, PlayerConfig, PlayerEvent, SeekStatus, SmartSeekOutcome,

@@ -50,6 +50,8 @@ enum Stage {
     Key {
         pre: usize,
     },
+    /// The head of a Matroska file's first Cluster, for [`Opened::start_ns`].
+    Begin,
     Done,
 }
 
@@ -90,6 +92,7 @@ pub struct OpenAt {
     head_prefix: bool,
     desc: Desc,
     duration: u64,
+    start: u64,
     index: Index,
     meta: Meta,
     chapters: Chapters,
@@ -110,7 +113,14 @@ pub struct OpenAt {
     key_at: u64,
     /// The walk's last read came back short, nothing lies past it.
     key_short: bool,
+    /// The first Cluster of a Matroska file while its Timestamp is not read.
+    begin: Option<u64>,
+    /// Where that Cluster ends, 0 where none was met.
+    begin_end: u64,
 }
+
+/// The read of a first Cluster's Timestamp, room for the elements ahead of it.
+const BEGIN_READ: usize = 4 << 10;
 
 impl OpenAt {
     pub fn new(len: u64, want: Want, caps: Caps) -> OpenAt {
@@ -128,6 +138,7 @@ impl OpenAt {
             head_prefix: true,
             desc: Desc::default(),
             duration: 0,
+            start: 0,
             index: Index::None,
             meta: Meta::None,
             chapters: Chapters::None,
@@ -141,6 +152,8 @@ impl OpenAt {
             walk: None,
             key_at: 0,
             key_short: false,
+            begin: None,
+            begin_end: 0,
         }
     }
 
@@ -240,6 +253,7 @@ impl OpenAt {
                     self.key.truncate(pre + self.got);
                     self.key_read()
                 }
+                Stage::Begin => self.begin_done(),
                 Stage::Done => return Ok(None),
             }?;
             if next.is_some() {
@@ -414,6 +428,7 @@ impl OpenAt {
     }
 
     fn mkv_head(&mut self, h: MkvHead) -> Result<Option<Need>, OpenError> {
+        self.begin_end = h.first_end;
         let passed = mkv::Passed { tags: h.tags, attachments: h.attachments, chapters: h.chapters };
         self.mkv_described(Arc::from(h.head), &h.behind, h.first_cluster, passed)
     }
@@ -545,7 +560,45 @@ impl OpenAt {
             self.walk = Some(mkv::Walk::new(first, self.len, &self.desc.tracks));
         }
         self.index = Index::Mkv(Arc::new(take(&mut self.mkv.parsed)));
+        self.begin = Some(first).filter(|&at| self.want.index && at > 0 && at < self.len);
+        if let Some(held) = self.begin.and_then(|at| Some(self.held_from(at)?.0)) {
+            let start = self.begins(held);
+            let end = mkv::cluster_len(held).map(|len| first.saturating_add(len));
+            self.begin_end = end.unwrap_or(self.begin_end);
+            if let Some(start) = start {
+                (self.start, self.begin) = (start, None);
+            }
+        }
+        self.begin = self.begin.filter(|&at| self.begin_end > at);
         self.walk_next()
+    }
+
+    /// When the first Cluster at the start of `b` begins.
+    fn begins(&self, b: &[u8]) -> Option<u64> {
+        let Index::Mkv(p) = &self.index else { return None };
+        mkv::begins(b, p.tick, &self.desc.tracks)
+    }
+
+    /// The first Cluster was read as `b`, it is not read again.
+    fn begins_in(&mut self, b: &[u8]) {
+        (self.start, self.begin) = (self.begins(b).unwrap_or(0), None);
+    }
+
+    fn begin_done(&mut self) -> Result<Option<Need>, OpenError> {
+        self.key.truncate(self.got);
+        let key = take(&mut self.key);
+        self.begins_in(&key);
+        self.key_next()
+    }
+
+    /// The read of the first Cluster's Timestamp where no read before held it.
+    fn begin_next(&mut self) -> Result<Option<Need>, OpenError> {
+        let Some(at) = self.begin else { return self.key_next() };
+        let len = (self.begin_end.min(self.len) - at).min(BEGIN_READ as u64) as usize;
+        self.key.clear();
+        self.key.resize(len, 0);
+        self.stage = Stage::Begin;
+        Ok(Some(Need { at, len }))
     }
 
     fn mp4(&mut self, head: Arc<[u8]>) -> Result<Option<Need>, OpenError> {
@@ -588,6 +641,9 @@ impl OpenAt {
         let head = Arc::clone(&self.head);
         (self.duration, self.index) =
             mp4::describe(&head, self.len, self.want, tail, &mut self.desc, &mut self.keys)?;
+        if let Index::Mp4(tables) = &self.index {
+            self.start = tables.begins_ns(&head).unwrap_or(0);
+        }
         // read in file order
         self.keys.sort_unstable_by_key(|k| std::cmp::Reverse(k.at));
         if (self.want.meta || self.want.chapters)
@@ -845,6 +901,11 @@ impl OpenAt {
     fn walk_next(&mut self) -> Result<Option<Need>, OpenError> {
         let Index::Mkv(p) = &self.index else { return self.key_next() };
         let p = Arc::clone(p);
+        if self.begin.is_some_and(|at| at == self.key_at) && !self.key.is_empty() {
+            let key = take(&mut self.key);
+            self.begins_in(&key);
+            self.key = key;
+        }
         let mut tracks = take(&mut self.desc.tracks);
         let mut need = None;
         while let Some(mut w) = self.walk.take() {
@@ -870,7 +931,7 @@ impl OpenAt {
         self.desc.tracks = tracks;
         let Some(n) = need else {
             (self.walk, self.key) = (None, Vec::new());
-            return self.key_next();
+            return self.begin_next();
         };
         self.key.clear();
         self.key.resize(n.len, 0);
@@ -938,6 +999,7 @@ impl OpenAt {
             kind: self.kind,
             len: self.len,
             duration_ns: self.duration,
+            start_ns: self.start,
             head: std::mem::replace(&mut self.head, Arc::from(&[][..])),
             tracks: d.tracks,
             arena: d.arena,
@@ -1004,6 +1066,7 @@ impl Fetch for OpenAt {
                 let pre = *pre;
                 &mut self.key[pre..]
             }
+            Stage::Begin => &mut self.key,
             Stage::Start | Stage::Done => &mut [],
         }
     }

@@ -498,12 +498,33 @@ pub fn build_video_tail_scaled(
     Ok(build_video_tail(pipeline, sink_choice))
 }
 
-#[cfg(feature = "pipewire")]
+/// The audio tail for a pipeline of the caller, the first sound of its run plays at once.
 pub fn build_audio_tail(
     pipeline: &mut Pipeline,
     target: &AudioTarget,
     initial_eq: EqParams,
     initial_gain: f32,
+) -> Result<Option<AudioTail>, PlayError> {
+    audio_tail(pipeline, target, initial_eq, initial_gain, false)
+}
+
+/// The audio tail for a file, whose first sound may be due later than its first picture.
+pub(crate) fn build_file_audio_tail(
+    pipeline: &mut Pipeline,
+    target: &AudioTarget,
+    initial_eq: EqParams,
+    initial_gain: f32,
+) -> Result<Option<AudioTail>, PlayError> {
+    audio_tail(pipeline, target, initial_eq, initial_gain, true)
+}
+
+#[cfg(feature = "pipewire")]
+fn audio_tail(
+    pipeline: &mut Pipeline,
+    target: &AudioTarget,
+    initial_eq: EqParams,
+    initial_gain: f32,
+    from_start: bool,
 ) -> Result<Option<AudioTail>, PlayError> {
     let (sink, shared, capture_renderer) = match target {
         AudioTarget::None => return Ok(None),
@@ -518,6 +539,7 @@ pub fn build_audio_tail(
             (pw_sink, shared, Some(renderer))
         }
     };
+    let sink = if from_start { sink.lead_from_start() } else { sink };
 
     let join_id = pipeline.add(AudioJoin::new());
     let stretch_id = pipeline.add(AudioStretch::new(Rate::ONE));
@@ -544,11 +566,12 @@ pub fn build_audio_tail(
 }
 
 #[cfg(not(feature = "pipewire"))]
-pub fn build_audio_tail(
+fn audio_tail(
     _pipeline: &mut Pipeline,
     _target: &AudioTarget,
     _initial_eq: EqParams,
     _initial_gain: f32,
+    _from_start: bool,
 ) -> Result<Option<AudioTail>, PlayError> {
     Ok(None)
 }
@@ -774,6 +797,7 @@ mod tests {
         GaplessTimeline::new(TimelineSegment {
             item_id: ItemId(1),
             base_pts: Timestamp::ZERO,
+            start_pts: Timestamp::ZERO,
             duration: None,
             tracks: Vec::new(),
             elements: Vec::new(),

@@ -390,8 +390,10 @@ fn cues_in_the_head_are_not_read_again() {
         assert_eq!(cues(&o).1.len(), 40, "window {window}");
         assert_eq!(cues(&o).2, Some(f.cues_at));
         assert_eq!(&o.head[..], &f.bytes[..f.clusters[0] as usize]);
-        let past = &log[1..];
+        // the last read is the first Cluster's Timestamp, for the start of the film
+        let past = &log[1..log.len() - usize::from(window < 256 << 10)];
         assert!(past.iter().all(|n| n.at + n.len as u64 <= f.clusters[0] + 12), "{log:?}");
+        assert!(log.last().is_some_and(|n| n.len <= 4 << 10 || window == 256 << 10), "{log:?}");
         let again = log.iter().filter(|n| n.at < window as u64).count();
         assert_eq!(again, 1, "the window alone touches its bytes, {log:?}");
     }

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use profluens_audio::format::{AudioFormat, negotiated_audio_format};
 use profluens_audio::trim::{position_at, time_at};
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::Buffer;
 use profluens_core::command::Control;
 use profluens_core::couple::Coupling;
 use profluens_core::ctx::Ctx;
@@ -113,6 +114,30 @@ impl SpliceSignal {
     }
 }
 
+/// Where an item lies on the pipeline's timeline. What the item stamps `start` plays at `base`,
+/// both are 0 for one that plays on its own stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemLine {
+    pub base: Timestamp,
+    pub start: Timestamp,
+}
+
+impl ItemLine {
+    pub const OWN: ItemLine = ItemLine { base: Timestamp::ZERO, start: Timestamp::ZERO };
+
+    pub fn to_pipeline(self, item_pts: Timestamp) -> Timestamp {
+        self.base.saturating_add(item_pts.saturating_sub(self.start))
+    }
+
+    pub fn to_item(self, pipeline_pts: Timestamp) -> Timestamp {
+        pipeline_pts.saturating_sub(self.base).saturating_add(self.start)
+    }
+
+    pub fn is_moved(self) -> bool {
+        self != Self::OWN
+    }
+}
+
 /// Coordinates EOS, shared item base latching, and exact end-PTS handoff across all active
 /// branches of a single playing item.
 pub struct GaplessAnchor {
@@ -122,6 +147,7 @@ pub struct GaplessAnchor {
     audio_end_ns: AtomicU64,
     video_end_ns: AtomicU64,
     latched_base_ns: AtomicU64,
+    start_ns: AtomicU64,
     rebase_on_next_flush: AtomicBool,
     flush_gen: AtomicU64,
     retired_flush_gen: AtomicU64,
@@ -144,13 +170,25 @@ impl GaplessAnchor {
         has_next: bool,
         initial_base: Timestamp,
     ) -> Arc<Self> {
+        Self::with_line(
+            active_mask,
+            has_next,
+            ItemLine { base: initial_base, start: Timestamp::ZERO },
+        )
+    }
+
+    /// The base may be `NONE`, it is latched from the end of the item before then.
+    // Cold setup, once per media item.
+    #[allow(clippy::disallowed_methods)]
+    pub fn with_line(active_mask: u8, has_next: bool, line: ItemLine) -> Arc<Self> {
         Arc::new(Self {
             active_mask: AtomicU8::new(active_mask),
             ended_mask: AtomicU8::new(0),
             state: AtomicU8::new(AnchorState::Playing as u8),
             audio_end_ns: AtomicU64::new(0),
             video_end_ns: AtomicU64::new(0),
-            latched_base_ns: AtomicU64::new(initial_base.0),
+            latched_base_ns: AtomicU64::new(line.base.0),
+            start_ns: AtomicU64::new(line.start.0),
             rebase_on_next_flush: AtomicBool::new(false),
             flush_gen: AtomicU64::new(0),
             retired_flush_gen: AtomicU64::new(0),
@@ -272,15 +310,28 @@ impl GaplessAnchor {
         }
     }
 
-    /// Resets the shared item base and per-kind end trackers to zero when a seek rebases item N>1.
-    pub fn reset_base_to_zero(&self) {
+    /// The first item of a player begins at pipeline time 0.
+    fn begin_alone(&self) {
         self.latched_base_ns.store(0, Ordering::Release);
         self.audio_end_ns.store(0, Ordering::Release);
         self.video_end_ns.store(0, Ordering::Release);
     }
 
-    /// Clears only the latched base to zero without wiping freshly stamped end trackers.
+    /// The item stamp that plays at the base, 0 from the first seek on.
+    pub fn start(&self) -> Timestamp {
+        Timestamp::from_nanos(self.start_ns.load(Ordering::Acquire))
+    }
+
+    /// Puts the item on its own stamps and its end trackers to zero when a seek rebases it.
+    pub fn reset_base_to_zero(&self) {
+        self.clear_latched_base();
+        self.audio_end_ns.store(0, Ordering::Release);
+        self.video_end_ns.store(0, Ordering::Release);
+    }
+
+    /// Puts the item on its own stamps without wiping freshly stamped end trackers.
     pub fn clear_latched_base(&self) {
+        self.start_ns.store(0, Ordering::Release);
         self.latched_base_ns.store(0, Ordering::Release);
     }
 
@@ -389,9 +440,27 @@ impl GaplessAnchor {
 pub struct TimelineSegment {
     pub item_id: ItemId,
     pub base_pts: Timestamp,
+    /// The item stamp that plays at `base_pts`.
+    pub start_pts: Timestamp,
     pub duration: Option<Timestamp>,
     pub tracks: Vec<TrackInfo>,
     pub elements: Vec<ElementId>,
+}
+
+impl TimelineSegment {
+    fn line(&self) -> ItemLine {
+        let base = if self.base_pts.is_some() { self.base_pts } else { Timestamp::ZERO };
+        ItemLine { base, start: self.start_pts }
+    }
+
+    /// The item position at `pipeline_pos`, where it starts before it plays.
+    fn position_at(&self, pipeline_pos: Timestamp) -> Timestamp {
+        if pipeline_pos.is_some() && self.base_pts.is_some() {
+            self.line().to_item(pipeline_pos)
+        } else {
+            self.start_pts
+        }
+    }
 }
 
 /// Shared timeline mapping monotonic pipeline timestamps back to individual gapless items.
@@ -435,6 +504,7 @@ impl GaplessTimeline {
         let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(existing) = guard.iter_mut().find(|entry| entry.item_id == segment.item_id) {
             existing.base_pts = segment.base_pts;
+            existing.start_pts = segment.start_pts;
             existing.duration = segment.duration;
             existing.tracks = segment.tracks;
             existing.elements = segment.elements;
@@ -524,20 +594,15 @@ impl GaplessTimeline {
                 .find(|seg| seg.base_pts.is_some() && pipeline_pos >= seg.base_pts)
                 .or_else(|| guard.first())?
         };
-        let item_pos = if pipeline_pos.is_some() && active.base_pts.is_some() {
-            pipeline_pos.saturating_sub(active.base_pts)
-        } else {
-            Timestamp::ZERO
-        };
-        Some((active.item_id, item_pos, active.duration))
+        Some((active.item_id, active.position_at(pipeline_pos), active.duration))
     }
 
-    /// Resolves `(item_id, item_pos, base_pts, frame_ns)` in a single lock for hot scrub paths
+    /// Resolves `(item_id, item_pos, line, frame_ns)` in a single lock for hot scrub paths
     /// (PL-P17).
-    pub fn resolve_with_base(
+    pub fn resolve_with_line(
         &self,
         pipeline_pos: Timestamp,
-    ) -> Option<(ItemId, Timestamp, Timestamp, u64)> {
+    ) -> Option<(ItemId, Timestamp, ItemLine, u64)> {
         let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
         let active = if pipeline_pos.is_none() {
             guard.first()?
@@ -548,18 +613,17 @@ impl GaplessTimeline {
                 .find(|seg| seg.base_pts.is_some() && pipeline_pos >= seg.base_pts)
                 .or_else(|| guard.first())?
         };
-        let base_pts = if active.base_pts.is_some() { active.base_pts } else { Timestamp::ZERO };
-        let item_pos = if pipeline_pos.is_some() && active.base_pts.is_some() {
-            pipeline_pos.saturating_sub(active.base_pts)
-        } else {
-            Timestamp::ZERO
-        };
         let frame_ns = active
             .tracks
             .iter()
             .find(|track| track.kind == TrackKind::Video)
             .map_or(0, |track| track.frame_ns);
-        Some((active.item_id, item_pos, base_pts, frame_ns))
+        Some((active.item_id, active.position_at(pipeline_pos), active.line(), frame_ns))
+    }
+
+    pub fn line_of(&self, item_id: ItemId) -> ItemLine {
+        let guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        guard.iter().find(|seg| seg.item_id == item_id).map_or(ItemLine::OWN, TimelineSegment::line)
     }
 
     pub fn segment_for(&self, item_id: ItemId) -> Option<TimelineSegment> {
@@ -628,7 +692,7 @@ impl BranchStamper {
         timeline: Arc<GaplessTimeline>,
     ) -> Self {
         if prev_anchor.is_none() {
-            own_anchor.reset_base_to_zero();
+            own_anchor.begin_alone();
         }
         Self {
             item_id,
@@ -642,12 +706,12 @@ impl BranchStamper {
         }
     }
 
-    fn active_base(&self) -> Timestamp {
+    fn active_line(&self) -> ItemLine {
         let (base, latched_now) = self.own_anchor.latch_base(self.prev_anchor.as_deref());
         if latched_now {
             self.timeline.update_base(self.item_id, base);
         }
-        base
+        ItemLine { base, start: self.own_anchor.start() }
     }
 
     fn refresh_audio_format(&mut self, ctx: &Ctx) {
@@ -655,6 +719,15 @@ impl BranchStamper {
             self.audio_fmt = negotiated_audio_format(ctx, Self::IN);
         }
     }
+}
+
+/// Takes what lies before `start` off a cue. False for one that is over by then.
+fn cut_cue(cue: &mut Buffer, start: Timestamp) -> bool {
+    if cue.pts.is_none() || cue.pts >= start || cue.duration.is_none() {
+        return true;
+    }
+    cue.duration = cue.duration.saturating_sub(start.saturating_sub(cue.pts));
+    cue.duration > Timestamp::ZERO
 }
 
 impl Element for BranchStamper {
@@ -677,12 +750,15 @@ impl Element for BranchStamper {
             if self.discard_retired && self.own_anchor.is_retired() {
                 continue;
             }
-            let base = self.active_base();
+            let line = self.active_line();
+            if self.kind == StampKind::Text && !cut_cue(&mut buf, line.start) {
+                continue;
+            }
             if buf.pts.is_some() {
-                buf.pts = base.saturating_add(buf.pts);
+                buf.pts = line.to_pipeline(buf.pts);
             }
             if buf.dts.is_some() {
-                buf.dts = base.saturating_add(buf.dts);
+                buf.dts = line.to_pipeline(buf.dts);
             }
             let end_pts = match (self.kind, self.audio_fmt, buf.pts.is_some()) {
                 (StampKind::Audio, Some(fmt), true) if fmt.frame_stride() > 0 => {
@@ -712,14 +788,14 @@ impl Element for BranchStamper {
                 ctx.forward_format(Self::OUT, fmt.clone());
             }
             Event::Gap { until } => {
-                let base = self.active_base();
-                let shifted = if until.is_some() { base.saturating_add(*until) } else { *until };
+                let line = self.active_line();
+                let shifted = if until.is_some() { line.to_pipeline(*until) } else { *until };
                 ctx.push_event(Self::OUT, Event::Gap { until: shifted });
             }
             Event::Segment { base: seg_base, rate } => {
-                let base = self.active_base();
+                let line = self.active_line();
                 let shifted =
-                    if seg_base.is_some() { base.saturating_add(*seg_base) } else { *seg_base };
+                    if seg_base.is_some() { line.to_pipeline(*seg_base) } else { *seg_base };
                 ctx.push_event(Self::OUT, Event::Segment { base: shifted, rate: *rate });
             }
             Event::Tags(_) | Event::Patch { .. } => {
@@ -757,6 +833,7 @@ mod tests {
         TimelineSegment {
             item_id: ItemId(id),
             base_pts: Timestamp::from_millis(base_ms),
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_millis(10)),
             tracks: Vec::new(),
             elements: vec![ElementId(id as u32)],
@@ -795,6 +872,7 @@ mod tests {
         timeline.register_segment(TimelineSegment {
             item_id: ItemId(2),
             base_pts: Timestamp::NONE,
+            start_pts: Timestamp::ZERO,
             duration: Some(Timestamp::from_millis(10)),
             tracks: Vec::new(),
             elements: vec![ElementId(2)],
@@ -828,6 +906,68 @@ mod tests {
         let out_three = harness_two.pull(BranchStamper::OUT).unwrap();
         assert_eq!(out_three.pts, Timestamp::from_millis(5));
         assert_eq!(anchor_two.end_pts(), Timestamp::from_millis(15));
+    }
+
+    /// A stamper of `kind` for an item whose own stamp 5 s plays at 1 s.
+    fn from_5_at_1(kind: StampKind) -> (Harness, Arc<GaplessAnchor>, Arc<GaplessTimeline>) {
+        let line = ItemLine { base: Timestamp::NONE, start: Timestamp::from_secs(5) };
+        let timeline = GaplessTimeline::new(sample_segment(1, 0));
+        timeline.register_segment(TimelineSegment {
+            base_pts: Timestamp::NONE,
+            start_pts: line.start,
+            ..sample_segment(2, 0)
+        });
+        let before = GaplessAnchor::new(BRANCH_VIDEO, true);
+        before.advance_end(StampKind::Video, Timestamp::from_secs(1));
+        let own = GaplessAnchor::with_line(BRANCH_VIDEO, false, line);
+        let stamper = BranchStamper::new(
+            ItemId(2),
+            kind,
+            Some(before),
+            Arc::clone(&own),
+            Arc::clone(&timeline),
+        );
+        (Harness::new(stamper), own, timeline)
+    }
+
+    #[test]
+    fn an_item_that_starts_at_5_s_is_put_on_from_the_end_of_the_one_before() {
+        let (mut harness, own, timeline) = from_5_at_1(StampKind::Video);
+        let stamped = |harness: &mut Harness, pts, dts| {
+            let mut unit = harness.alloc(&[0u8; 8]);
+            (unit.pts, unit.dts) = (Timestamp::from_millis(pts), Timestamp::from_millis(dts));
+            harness.push(unit).unwrap();
+            let out = harness.pull(BranchStamper::OUT).unwrap();
+            (out.pts, out.dts)
+        };
+        let first = stamped(&mut harness, 5_040, 4_960);
+        assert_eq!(first, (Timestamp::from_millis(1_040), Timestamp::from_secs(1)));
+
+        let (item, shown, line, _) =
+            timeline.resolve_with_line(Timestamp::from_millis(1_040)).unwrap();
+        assert_eq!((item, shown), (ItemId(2), Timestamp::from_millis(5_040)));
+        assert_eq!(line.to_pipeline(shown), Timestamp::from_millis(1_040));
+        assert_eq!(timeline.line_of(ItemId(2)), line);
+
+        own.reset_base_to_zero();
+        let sought = stamped(&mut harness, 7_000, 7_000);
+        assert_eq!(sought, (Timestamp::from_secs(7), Timestamp::from_secs(7)), "behind a seek");
+    }
+
+    #[test]
+    fn a_cue_that_began_before_the_item_starts_is_cut_to_what_is_left_of_it() {
+        let (mut harness, ..) = from_5_at_1(StampKind::Text);
+        for (pts, duration) in [(3_000, 1_000), (4_000, 1_500), (5_200, 300)] {
+            let mut cue = harness.alloc(b"cue");
+            cue.pts = Timestamp::from_millis(pts);
+            cue.duration = Timestamp::from_millis(duration);
+            harness.push(cue).unwrap();
+        }
+        let shown: Vec<_> = std::iter::from_fn(|| harness.pull(BranchStamper::OUT))
+            .map(|cue| (cue.pts, cue.duration))
+            .collect();
+        let at = |pts, duration| (Timestamp::from_millis(pts), Timestamp::from_millis(duration));
+        assert_eq!(shown, [at(1_000, 500), at(1_200, 300)]);
     }
 
     #[test]

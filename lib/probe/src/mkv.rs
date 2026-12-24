@@ -193,6 +193,75 @@ fn track(t: &Track, d: &mut Desc) {
     d.push(out);
 }
 
+/// The blocks [`begins`] looks at.
+const BEGIN_BLOCKS: u32 = 64;
+/// What a sound may lie ahead of the picture its Cluster is stamped by, the frames a codec holds
+/// back.
+const AHEAD_NS: u64 = 100_000_000;
+
+/// The octets of the Cluster at the start of `b`, `u64::MAX` for one that does not say.
+pub(crate) fn cluster_len(b: &[u8]) -> Option<u64> {
+    let cluster = read_element_header(b, 0).ok().filter(|h| h.id == id::CLUSTER)?;
+    Some(cluster.data_end().ok()?.map_or(u64::MAX, |end| end as u64))
+}
+
+/// When the Cluster at the start of `b` begins, its Timestamp less the largest delay of a sound
+/// track, in ns at `tick` ns a tick. A block of a sound or picture track among the first ones in
+/// `b` that lies before it, as pictures of an open group do, is where it begins. [`AHEAD_NS`]
+/// earlier where `b` ends ahead of the first block of one of them. None where its Timestamp is
+/// not in `b`.
+pub(crate) fn begins(b: &[u8], tick: u64, tracks: &[TrackDesc]) -> Option<u64> {
+    let cluster = read_element_header(b, 0).ok().filter(|h| h.id == id::CLUSTER)?;
+    let end = cluster.data_end().ok()?.map_or(b.len(), |end| end.min(b.len()));
+    let shown = |t: &&TrackDesc| matches!(t.kind, TrackKind::Audio | TrackKind::Video);
+    let (mut at, mut stamp, mut early, mut blocks) = (cluster.data_start, None, 0i16, 0);
+    // a bit for each track, one past the 64th counts as met
+    let mut unmet = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| shown(t))
+        .fold(0, |bits, (i, _)| bits | 1u64.checked_shl(i as u32).unwrap_or(0));
+    while at < end && blocks < BEGIN_BLOCKS {
+        let Ok(h) = read_element_header(&b[..end], at) else { break };
+        if h.id == id::CLUSTER {
+            break;
+        }
+        if h.id == id::BLOCK_GROUP {
+            at = h.data_start;
+            continue;
+        }
+        let Ok(Some(next)) = h.data_end() else { break };
+        if h.id == id::TIMESTAMP {
+            let octets = b.get(h.data_start..next).filter(|octets| octets.len() <= 8)?;
+            stamp = Some(octets.iter().fold(0u64, |ticks, &octet| ticks << 8 | u64::from(octet)));
+        }
+        if h.id == id::SIMPLE_BLOCK || h.id == id::BLOCK {
+            blocks += 1;
+            let of = block_at(&b[h.data_start.min(b.len())..], tracks);
+            if let Some((track, rel)) = of.filter(|&(track, _)| shown(&&tracks[track])) {
+                unmet &= !1u64.checked_shl(track as u32).unwrap_or(0);
+                early = early.min(rel);
+            }
+        }
+        at = next;
+    }
+    let whole = cluster.data_end().ok()?.is_some_and(|end| at >= end);
+    let ahead = if unmet == 0 || whole { 0 } else { AHEAD_NS };
+    let delays = tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.delay_ns);
+    let ticks = stamp?.saturating_sub(u64::from(early.unsigned_abs()));
+    let start = ticks.saturating_mul(tick).saturating_sub(delays.max().unwrap_or(0));
+    Some(start.saturating_sub(ahead))
+}
+
+/// The place in `tracks` of the track the block body `block` belongs to and the ticks it lies
+/// from its Cluster's Timestamp.
+fn block_at(block: &[u8], tracks: &[TrackDesc]) -> Option<(usize, i16)> {
+    let (number, n, _) = read_vint(block, 0).ok()?;
+    let rel = block.get(n..n + 2)?;
+    let track = tracks.iter().position(|t| u64::from(t.id) == number)?;
+    Some((track, i16::from_be_bytes([rel[0], rel[1]])))
+}
+
 /// The walk of the first Cluster for [`TrackDesc::hdr10plus`], an element head at a time. A block
 /// is read for its frame's lead and its BlockAdditions alone, the frame's bulk is jumped over.
 #[derive(Clone, Copy, Debug)]

@@ -352,6 +352,11 @@ pub struct Opened {
     pub kind: Kind,
     pub len: u64,
     pub duration_ns: u64,
+    /// No sound or picture is shown before this time, on the clock of the unit stamps with a
+    /// sound track's `delay_ns` taken off. A lower bound and mostly the time of the first one, 0
+    /// for unknown. Stated for Matroska and MP4 where [`Want::index`] asks, at the price of one
+    /// small read where a Matroska file's first Cluster is not in the bytes read.
+    pub start_ns: u64,
     /// The bytes the demuxer starts from, empty for a bare file. A Matroska demuxer starts from
     /// the head parsed in the [`Index`], the head ending before any Attachments behind Tracks.
     /// An MP4 demuxer starts from the tables in the [`Index`], see [`Opened::shed_head`].
@@ -1011,6 +1016,7 @@ mod tests {
             kind: Kind::Mkv,
             len: 0,
             duration_ns: 0,
+            start_ns: 0,
             head: Arc::from(&[][..]),
             tracks: Vec::new(),
             arena: d.arena,

@@ -5902,9 +5902,9 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path_1 = dir.join("item1.wav");
         let path_2 = dir.join("item2_unlinked.wav");
-        // 6.0s item 1 so downstream element channels cannot drain item 1 to EOS before
-        // queue_next_file runs under heavy load (R6-4).
-        write_ramped_wav(&path_1, 288_000);
+        // 20 s of item 1 are more than fits between the file and a paused sink, so it is not at its
+        // end before queue_next_file runs (R6-4).
+        write_ramped_wav(&path_1, 960_000);
         write_ramped_neg_wav(&path_2, 48_000);
 
         let config = PlayerConfig {
@@ -7492,11 +7492,11 @@ mod tests {
         let path_2_long = dir.join("l2_long.wav");
         let path_3 = dir.join("l3.wav");
         write_test_wav(&path_1, 24_000, 8_000);
-        // 4.0s items so demuxer/downstream buffers with 200ms buffer cannot reach EOS before
-        // clear_next, queue_next_file, or fault injection runs (R4-7, R6-4).
-        write_test_wav(&path_1_long, 192_000, 8_000);
+        // 20 s are more than fits between the file and a sink that is not read, so these items are
+        // not at their end before clear_next, queue_next_file or fault injection runs (R4-7, R6-4).
+        write_test_wav(&path_1_long, 960_000, 8_000);
         write_test_wav(&path_2, 24_000, -8_000);
-        write_test_wav(&path_2_long, 192_000, -8_000);
+        write_test_wav(&path_2_long, 960_000, -8_000);
         write_test_wav(&path_3, 24_000, 14_000);
 
         // 1. Multiple splices before one poll emit TrackChanged(2) then TrackChanged(3) in order,
@@ -7835,9 +7835,9 @@ mod tests {
         let path_2 = dir.join("r2_fail.wav");
         let path_3 = dir.join("r3_stashed.wav");
         let path_4 = dir.join("r4_after_seek.wav");
-        // 5.0s ramped item 1 (exceeds downstream pipeline + ring capacity so post-seek item 1
-        // stays Playing long enough to queue item 4), 0.5s items 2/3/4.
-        write_ramped_wav(&path_1, 240_000);
+        // 20 s of item 1 are more than fits between the file and the sink, so it still plays behind
+        // the seek when item 4 is queued, 0.5s items 2/3/4.
+        write_ramped_wav(&path_1, 960_000);
         write_test_wav(&path_2, 24_000, -10_000);
         write_test_wav(&path_3, 24_000, 15_000);
         write_test_wav(&path_4, 24_000, -18_000);

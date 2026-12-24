@@ -2355,9 +2355,15 @@ impl MkvDemux {
         }
     }
 
-    /// None for a block dropped or one that does not decode.
+    /// None for a block dropped, one that does not decode and a caption over before the point
+    /// the run started for. Only its block says when a text cued without a duration ends, one of 0
+    /// says nothing.
     fn cued_out(&mut self, f: CuedFrame) -> Option<Out> {
         let view = f.mem?;
+        let over = |d: &u64| *d > 0 && f.pts_ns.saturating_add(*d) <= self.cued_from;
+        if f.duration_ns.as_ref().is_some_and(over) {
+            return None;
+        }
         let coded = self.seek.parsed.tracks.iter().find(|t| t.track_number == f.track);
         let addition = coded.zip(f.additions).and_then(|(track, body)| {
             let at = block_addition(body.data(), track.t35_add_id)?;

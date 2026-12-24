@@ -1670,6 +1670,27 @@ fn a_text_caption_cued_without_a_duration_is_sent_at_a_seek_behind_the_next_one(
     }
 }
 
+/// A Cues without durations says nothing of a caption over before the target, its block does.
+#[test]
+fn a_caption_its_block_ends_before_the_target_is_not_sent_at_a_seek() {
+    // 20 a second of 400 ms each, eight up at any time, but for one that says 0
+    let lasts = |n: u64| if n == 250 { 0 } else { 400 };
+    let captions: Vec<(u64, u64)> = (0..400).map(|n| (1_000 + n * 50, lasts(n))).collect();
+    let film = Film { secs: 30, key: &|s| s % 2 == 0, captions: &captions, ..FILM };
+    let file = film.build();
+    let cues = untimed_cues(&file, &film, true);
+    for streams in [&[VIDEO, TEXT][..], &[TEXT]] {
+        let set = |demux: MkvDemux| demux.with_cues(cues.clone(), Some(0));
+        let mut play = Play::with(Serving::Ranges, None, &file, streams, set);
+        play.seek(16_000);
+        play.until(|_| false);
+        let texts: Vec<u64> = play.taken(TEXT).iter().map(|text| text.0).collect();
+        let sent = |text: &&(u64, u64)| text.0 > 15_600 || text.1 == 0;
+        let want: Vec<u64> = captions.iter().filter(sent).map(|text| text.0).collect();
+        assert_eq!(texts, want, "{streams:?}");
+    }
+}
+
 /// Typeset ASS builds a sign of any count of events up at once, more than the reads in flight and
 /// than the pool has buffers. Past what a hostile Cues is held to the latest are read.
 #[test]

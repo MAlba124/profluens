@@ -882,6 +882,23 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_picture_branch_links_to_the_plain_and_to_the_gpu_tail() {
+        let nv12 = DmabufFormat {
+            fourcc: profluens_video::gpuframe::DRM_FORMAT_NV12,
+            modifiers: vec![profluens_video::gpuframe::DRM_FORMAT_MOD_LINEAR],
+        };
+        for choice in [SinkChoice::Raw, SinkChoice::Dmabuf(vec![nv12])] {
+            let mut pipeline = Pipeline::new();
+            let tail = build_video_tail(&mut pipeline, &choice);
+            pipeline.preroll().unwrap();
+            let anchor = GaplessAnchor::new(BRANCH_AUDIO, false);
+            let empty = pipeline.add(crate::gapless::EmptyBranch::new(anchor));
+            let src = empty.src(crate::gapless::EmptyBranch::OUT);
+            pipeline.link(src, tail.entry_id.sink(FrameSink::IN)).unwrap();
+        }
+    }
+
+    #[test]
     fn unsupported_codec_leaves_no_dangling_elements() {
         let mut pipeline = Pipeline::new();
         let src = pipeline.add(TestSrc::new(1));

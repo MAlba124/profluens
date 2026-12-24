@@ -29,8 +29,9 @@ pub use framesink::{
     FrameSink, FrameSinkError, FrameSlot, PresentedFrame, PresentedGpuFrame, PresentedRawFrame,
 };
 pub use gapless::{
-    AnchorState, BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, GaplessAnchor,
-    GaplessTimeline, ItemId, ItemLine, SilentBranch, SpliceSignal, StampKind, TimelineSegment,
+    AnchorState, BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch,
+    GaplessAnchor, GaplessTimeline, ItemId, ItemLine, SilentBranch, SpliceSignal, StampKind,
+    TimelineSegment,
 };
 pub use player::{
     BufferStats, CustomHandles, Player, PlayerConfig, PlayerEvent, SeekStatus, SmartSeekOutcome,

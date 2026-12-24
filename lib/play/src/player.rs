@@ -39,9 +39,9 @@ use crate::autoplug::{
 };
 use crate::cuesink::{ActiveCue, CueBoard, CueSink};
 use crate::error::PlayError;
-use crate::framesink::FrameSlot;
+use crate::framesink::{FrameSink, FrameSlot};
 use crate::gapless::{
-    BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, GaplessAnchor, GaplessTimeline, ItemId,
+    BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch, GaplessAnchor, GaplessTimeline, ItemId,
     ItemLine, SilentBranch, SpliceSignal, StampKind, TimelineSegment,
 };
 use crate::rebuffer::{BufferSample, RebufferAction, RebufferConfig, RebufferMachine};
@@ -3075,6 +3075,14 @@ fn build_item_branches(
         pipeline.link(silence_id.src(SilentBranch::OUT), audio_join_id.sink(AudioJoin::IN))?;
         downstream_flush.push(silence_id);
         attached_mask |= BRANCH_AUDIO;
+    }
+
+    if let Some(video_entry_id) = tails.video_entry
+        && attached_mask == BRANCH_AUDIO
+    {
+        let empty_id = pipeline.add(EmptyBranch::new(Arc::clone(&own_anchor)));
+        created_out.push(empty_id);
+        pipeline.link(empty_id.src(EmptyBranch::OUT), video_entry_id.sink(FrameSink::IN))?;
     }
 
     if let Some(subtitle_sink_id) = tails.subtitle_sink {

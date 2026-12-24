@@ -530,6 +530,8 @@ impl Element for FrameSink {
             Event::SkippedTo { .. } => {
                 self.fresh = true;
             }
+            // An item without pictures, the first one of the next item waits for its time.
+            Event::Gap { .. } => self.fresh = false,
             Event::Eos => {
                 self.ending = true;
                 self.hold_last(ctx);

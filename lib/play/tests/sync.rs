@@ -207,3 +207,22 @@ fn films_without_sound_follow_each_other_by_the_time_of_the_last_picture() {
     let from = seen.iter().position(|&seen| seen >= 10_001).unwrap() as i64 * 10;
     assert!((960..=1_040).contains(&from), "the second film sets in at {from} ms");
 }
+
+#[test]
+fn a_song_behind_a_film_leaves_it_its_last_pictures_and_the_next_film_its_first() {
+    let first = Film::new(1, ms(0, 1_600), ms(0, 1_600)).write("ahead_of_song");
+    let song = Film::new(10_001, None, ms(0, 4_000)).write("song");
+    let third = Film::new(20_001, ms(0, 1_500), ms(0, 1_500)).write("behind_song");
+    let mut film = Watched::open(&first, Some(&song));
+    film.play(1_700);
+    let shown = film.moments.iter().map(|now| now.seen).max().unwrap();
+    assert!(shown >= 157, "the last picture seen is {shown}");
+    film.player.queue_next_file(&third).unwrap();
+    film.play(500);
+    film.player.seek(Timestamp::from_millis(3_000), SeekMode::Accurate).unwrap();
+    film.play(1_900);
+    let begins = film.moments.iter().position(|now| now.heard >= 20_001).unwrap();
+    let early = film.moments[..begins - 5].iter().position(|now| now.seen >= 20_001);
+    assert_eq!(early, None, "a picture of the next film while the song plays");
+    joins(&film, 157, 20_001);
+}

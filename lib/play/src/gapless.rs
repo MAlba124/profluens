@@ -1058,6 +1058,69 @@ impl Element for SilentBranch {
     }
 }
 
+static EMPTY_DESC: ElementDesc = ElementDesc {
+    name: "emptybranch",
+    sinks: &[],
+    srcs: &SRCS,
+    props: &[],
+    sched: SchedHint::Active,
+    inputs: InputPolicy::None,
+    latency: LatencyDesc::NONE,
+    make_default: None,
+    io: false,
+    couplings: &[],
+};
+
+/// How often an empty branch looks whether its item is over.
+const EMPTY_LOOK: Duration = Duration::from_millis(50);
+
+/// The picture branch of an item without pictures. It puts out nothing and tells no format, its
+/// link alone lets the picture tail play out the pictures of the item before and keeps the tail
+/// for those of the next.
+pub struct EmptyBranch {
+    own_anchor: Arc<GaplessAnchor>,
+    /// The tail knows that no picture is to come for now.
+    told: bool,
+}
+
+impl EmptyBranch {
+    pub const OUT: SrcPad = SrcPad(0);
+
+    pub fn new(own_anchor: Arc<GaplessAnchor>) -> Self {
+        Self { own_anchor, told: false }
+    }
+}
+
+impl Element for EmptyBranch {
+    fn desc(&self) -> &'static ElementDesc {
+        &EMPTY_DESC
+    }
+
+    fn start(&mut self, _ctx: &mut Ctx) -> Result<(), Error> {
+        self.told = false;
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if !self.told {
+            let until = ctx.presentation_point().unwrap_or(Timestamp::ZERO);
+            ctx.push_event(Self::OUT, Event::Gap { until });
+            self.told = true;
+        }
+        let over = self.own_anchor.is_retired() || self.own_anchor.has_ended(StampKind::Audio);
+        if over && !self.own_anchor.should_hold_eos() {
+            return Ok(Flow::Eos);
+        }
+        ctx.wake_within(EMPTY_LOOK);
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        self.told &= !matches!(event, Event::FlushStart);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::expect_used, clippy::unwrap_used)]
 mod tests {

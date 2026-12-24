@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use profluens_audio::{EqHandle, EqParams, GAIN_MAX, GAIN_MIN};
+use profluens_audio::{
+    AudioFormat, AudioJoin, EqHandle, EqParams, GAIN_MAX, GAIN_MIN, SampleFormat,
+};
 use profluens_core::bus::{Bus, BusMessage, State as PipelineState};
 use profluens_core::command::{BranchScope, CommandError, Control, Request};
 use profluens_core::error::{Error as CoreError, TopologyError};
@@ -40,7 +42,7 @@ use crate::error::PlayError;
 use crate::framesink::FrameSlot;
 use crate::gapless::{
     BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, GaplessAnchor, GaplessTimeline, ItemId,
-    ItemLine, SpliceSignal, StampKind, TimelineSegment,
+    ItemLine, SilentBranch, SpliceSignal, StampKind, TimelineSegment,
 };
 use crate::rebuffer::{BufferSample, RebufferAction, RebufferConfig, RebufferMachine};
 use crate::scrub::{ScrubMachine, SeekDispatch, SeekKind};
@@ -3061,6 +3063,19 @@ fn build_item_branches(
         created_out.extend(attached.elements);
     }
 
+    if let Some(audio_join_id) = tails.audio_join
+        && attached_mask == BRANCH_VIDEO
+    {
+        // An item without sound keeps the sound tail fed, a tail without a link ends for good.
+        let format = AudioFormat::new(build_config.audio_sample_rate, 2, SampleFormat::F32);
+        let silence = SilentBranch::new(prev_anchor.clone(), Arc::clone(&own_anchor), format);
+        let silence_id = pipeline.add(silence);
+        created_out.push(silence_id);
+        pipeline.link(silence_id.src(SilentBranch::OUT), audio_join_id.sink(AudioJoin::IN))?;
+        downstream_flush.push(silence_id);
+        attached_mask |= BRANCH_AUDIO;
+    }
+
     if let Some(subtitle_sink_id) = tails.subtitle_sink {
         #[allow(clippy::disallowed_methods)]
         let mut sub_routes = Vec::new();
@@ -3391,7 +3406,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[cfg(feature = "pipewire")]
-    use profluens_audio::{AudioFormat, Band, BandKind, SampleFormat, write_pcm_wav};
+    use profluens_audio::{Band, BandKind, write_pcm_wav};
     #[cfg(feature = "pipewire")]
     use profluens_libflac::{FlacEncoder, SampleFormat as FlacSampleFormat};
     #[cfg(feature = "pipewire")]

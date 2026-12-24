@@ -117,3 +117,49 @@ fn a_seek_behind_the_end_of_a_film_or_of_its_sound_leads_to_the_start_of_the_que
         assert!(film.worst_apart(60).abs() <= APART, "{name} {} ms apart", film.worst_apart(60));
     }
 }
+
+/// How long the picture stood still at most between the steps `from` and `to`, in ms.
+fn stands(film: &Watched, from: usize, to: usize) -> usize {
+    let seen: Vec<u16> = film.moments[from..to].iter().map(|now| now.seen).collect();
+    seen.chunk_by(|one, next| one == next).map(<[u16]>::len).max().unwrap_or(0) * 10
+}
+
+#[test]
+fn a_film_without_sound_in_a_queue_leaves_the_sound_of_its_neighbours_whole() {
+    let first = Film::new(1, ms(0, 1_000), ms(0, 1_000)).write("ahead_of_silent");
+    let silent = Film::new(10_001, ms(0, 3_600), None).write("silent");
+    let third = Film::new(20_001, ms(0, 1_500), ms(0, 1_500)).write("behind_silent");
+    let mut film = Watched::open(&first, Some(&silent));
+    film.play(1_050);
+    film.player.queue_next_file(&third).unwrap();
+    film.play(4_300);
+    let last = film.moments.iter().map(|now| now.heard).filter(|&heard| heard < 10_000).max();
+    assert_eq!(last, Some(100), "the first film is heard to its end");
+    assert!(film.moments.iter().all(|now| !(10_001..20_001).contains(&now.heard)));
+    joins(&film, 10_357, 20_001);
+    assert!(stands(&film, 100, 530) <= 130, "stands for {} ms", stands(&film, 100, 530));
+}
+
+#[test]
+fn a_seek_inside_a_film_without_sound_goes_on_from_there_to_the_next_film() {
+    let first = Film::new(1, ms(0, 600), ms(0, 600)).write("ahead_of_sought");
+    let silent = Film::new(10_001, ms(0, 3_000), None).write("silent_sought");
+    let third = Film::new(20_001, ms(0, 1_500), ms(0, 1_500)).write("behind_sought");
+    let mut film = Watched::open(&first, Some(&silent));
+    film.play(800);
+    for (target, step) in [(1_500u64, 80usize), (200, 120), (2_400, 160)] {
+        assert_eq!(film.moments.len(), step);
+        film.player.seek(Timestamp::from_millis(target), SeekMode::Accurate).unwrap();
+        film.play(400);
+        let now = *film.moments.last().unwrap();
+        let about = target + 250..=target + 450;
+        assert!(about.contains(&now.position), "sought {target}, now {now:?}");
+        let shown = u64::from(now.seen - 10_001) * 10;
+        assert!(about.contains(&shown), "sought {target}, shows {shown}");
+        if target == 200 {
+            film.player.queue_next_file(&third).unwrap();
+        }
+    }
+    film.play(700);
+    joins(&film, 10_297, 20_001);
+}

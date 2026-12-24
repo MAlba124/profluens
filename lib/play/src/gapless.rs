@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use profluens_audio::format::{AudioFormat, negotiated_audio_format};
+use profluens_audio::format::{AudioFormat, announce_raw, negotiated_audio_format};
 use profluens_audio::trim::{position_at, time_at};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::Buffer;
@@ -765,28 +765,16 @@ impl BranchStamper {
         // read ahead of the end, which no longer grows then
         let over = anchor.has_ended(StampKind::Video);
         let picture = anchor.end_of(StampKind::Video);
+        let further = picture.saturating_sub(anchor.end_of(StampKind::Audio));
+        begun |= further > Timestamp::from_nanos(FILL_FROM_NS);
         let format = self.audio_fmt.filter(|format| format.frame_stride() > 0);
-        let mut left = 0;
-        while let Some(format) = format.filter(|_| anchor.should_hold_eos()) {
-            let sound = anchor.end_of(StampKind::Audio);
-            let from = position_at(sound, format.sample_rate);
-            left = position_at(picture, format.sample_rate).saturating_sub(from);
-            begun |= picture.saturating_sub(sound) > Timestamp::from_nanos(FILL_FROM_NS);
-            if !begun || left == 0 || !ctx.room(Self::OUT) {
-                break;
-            }
-            let frames = left.min(position_at(Timestamp::from_nanos(FILL_NS), format.sample_rate));
-            let bytes = frames as usize * format.frame_stride();
-            let Ok(Some(mut silence)) = ctx.try_alloc_sized(bytes) else { break };
-            silence.memory.as_mut_full()[..bytes].fill(0);
-            silence.memory.set_len(bytes);
-            silence.pts = sound;
-            anchor.advance_end(StampKind::Audio, time_at(from + frames, format.sample_rate));
-            ctx.out(Self::OUT).push(silence);
-            left -= frames;
-        }
+        let done = match format.filter(|_| anchor.should_hold_eos()) {
+            Some(format) if begun => put_silence(ctx, Self::OUT, &anchor, format, picture) && over,
+            Some(_) => over,
+            None => true,
+        };
         self.sound = SoundState::Filling { begun };
-        if !anchor.should_hold_eos() || format.is_none() || over && (left == 0 || !begun) {
+        if done {
             anchor.mark_branch_eos(StampKind::Audio);
             self.sound = SoundState::Ended;
         }
@@ -816,6 +804,38 @@ impl BranchStamper {
         if self.kind == StampKind::Audio {
             self.audio_fmt = negotiated_audio_format(ctx, Self::IN);
         }
+    }
+}
+
+/// Puts out silence from the end of the item's sound up to `until`, as far as there is room.
+/// Whether it got there.
+fn put_silence(
+    ctx: &mut Ctx,
+    pad: SrcPad,
+    anchor: &GaplessAnchor,
+    format: AudioFormat,
+    until: Timestamp,
+) -> bool {
+    let rate = format.sample_rate;
+    let to = position_at(until, rate);
+    let most = position_at(Timestamp::from_nanos(FILL_NS), rate);
+    loop {
+        let pts = anchor.end_of(StampKind::Audio);
+        let from = position_at(pts, rate);
+        let frames = to.saturating_sub(from).min(most);
+        if frames == 0 {
+            return true;
+        }
+        if !ctx.room(pad) {
+            return false;
+        }
+        let bytes = frames as usize * format.frame_stride();
+        let Ok(Some(mut silence)) = ctx.try_alloc_sized(bytes) else { return false };
+        silence.memory.as_mut_full()[..bytes].fill(0);
+        silence.memory.set_len(bytes);
+        silence.pts = pts;
+        anchor.advance_end(StampKind::Audio, time_at(from + frames, rate));
+        ctx.out(pad).push(silence);
     }
 }
 
@@ -918,6 +938,87 @@ impl Element for BranchStamper {
                 self.hold(ctx);
             }
             _ => {}
+        }
+        Ok(())
+    }
+}
+
+static SILENCE_DESC: ElementDesc = ElementDesc {
+    name: "silentbranch",
+    sinks: &[],
+    srcs: &SILENCE_SRCS,
+    props: &[],
+    sched: SchedHint::Active,
+    inputs: InputPolicy::None,
+    latency: LatencyDesc::NONE,
+    make_default: None,
+    io: false,
+    couplings: &[],
+};
+static SILENCE_SRCS: [PadDesc; 1] =
+    [PadDesc { name: "src", offers: &profluens_audio::format::RAW_ANY_OFFER }];
+
+/// The sound branch of an item without sound. Silence for as long as its pictures last, which
+/// keeps the sound tail linked and the clock running from the item before to the next.
+pub struct SilentBranch {
+    prev_anchor: Option<Arc<GaplessAnchor>>,
+    own_anchor: Arc<GaplessAnchor>,
+    format: AudioFormat,
+    over: bool,
+}
+
+impl SilentBranch {
+    pub const OUT: SrcPad = SrcPad(0);
+
+    pub fn new(
+        prev_anchor: Option<Arc<GaplessAnchor>>,
+        own_anchor: Arc<GaplessAnchor>,
+        format: AudioFormat,
+    ) -> Self {
+        Self { prev_anchor, own_anchor, format, over: false }
+    }
+}
+
+impl Element for SilentBranch {
+    fn desc(&self) -> &'static ElementDesc {
+        &SILENCE_DESC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        self.over = false;
+        announce_raw(ctx, Self::OUT, self.format, None);
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if !self.over {
+            // The pictures latch the base, the item before it is over by then.
+            let over = self.own_anchor.has_ended(StampKind::Video) || self.own_anchor.is_retired();
+            let picture = self.own_anchor.end_of(StampKind::Video);
+            if picture > Timestamp::ZERO || over {
+                let base = self.own_anchor.latch_base(self.prev_anchor.as_deref()).0;
+                self.own_anchor.advance_end(StampKind::Audio, base);
+            }
+            let filled = put_silence(ctx, Self::OUT, &self.own_anchor, self.format, picture);
+            if !(filled && over) {
+                ctx.wake_within(FILL_LOOK);
+                return Ok(Flow::Ok);
+            }
+            self.over = true;
+            self.own_anchor.mark_branch_eos(StampKind::Audio);
+        }
+        if self.own_anchor.should_hold_eos() {
+            ctx.await_outside();
+            return Ok(Flow::Ok);
+        }
+        Ok(Flow::Eos)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if let Event::FlushStart = event {
+            self.over = false;
+            let from = ctx.presentation_point().unwrap_or(Timestamp::ZERO);
+            self.own_anchor.reset_for_flush(StampKind::Audio, from);
         }
         Ok(())
     }

@@ -3156,7 +3156,7 @@ fn resolve_track(
 
     let stsd =
         boxes::find_child(stbl_body, boxes::boxtype::STSD)?.ok_or(Mp4Error::Missing("stsd"))?;
-    let entry = codec::parse_stsd(stsd.body(stbl_body))?;
+    let entry = codec::parse_stsd_at(stsd.body(stbl_body), mdhd.timescale)?;
 
     // A track missing a mandatory table is skipped, not an error. Chapter and metadata
     // tracks often carry an empty stbl.

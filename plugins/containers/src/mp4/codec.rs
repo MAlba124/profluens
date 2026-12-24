@@ -159,6 +159,11 @@ pub(crate) fn is_hevc_entry(kind: &boxes::FourCc) -> bool {
 
 /// Parse the first sample entry of an `stsd` payload (8.5.2). Later entries are ignored.
 pub fn parse_stsd(body: &[u8]) -> Result<SampleEntry, BoxError> {
+    parse_stsd_at(body, 0)
+}
+
+/// [`parse_stsd`] of a track whose `mdhd` states `timescale`, 0 for unknown.
+pub(crate) fn parse_stsd_at(body: &[u8], timescale: u32) -> Result<SampleEntry, BoxError> {
     if body.len() < 8 {
         return Err(BoxError::Truncated("stsd header"));
     }
@@ -168,10 +173,19 @@ pub fn parse_stsd(body: &[u8]) -> Result<SampleEntry, BoxError> {
     }
     let entries = &body[8..];
     let h = boxes::read_box_header(entries, 0)?;
-    parse_sample_entry(&h, entries)
+    parse_sample_entry(&h, entries, Within { version: body[0], timescale })
 }
 
-fn parse_sample_entry(h: &BoxHeader, data: &[u8]) -> Result<SampleEntry, BoxError> {
+/// What lies around a sample entry and bears on how it is read.
+#[derive(Clone, Copy)]
+struct Within {
+    /// The version of the `stsd`.
+    version: u8,
+    /// The `mdhd` timescale of the track, 0 for unknown.
+    timescale: u32,
+}
+
+fn parse_sample_entry(h: &BoxHeader, data: &[u8], within: Within) -> Result<SampleEntry, BoxError> {
     let kind = h.kind;
     let family = family_for(kind);
     let payload = h.body(data);
@@ -200,13 +214,13 @@ fn parse_sample_entry(h: &BoxHeader, data: &[u8]) -> Result<SampleEntry, BoxErro
         }
     } else if family == "audio/raw" {
         // A broken uncompressed entry leaves its track as bytes, as an unknown entry does.
-        if parse_audio_entry(payload, &mut entry).is_err() {
+        if parse_audio_entry(payload, &mut entry, within).is_err() {
             entry.family = "bytes";
         }
     } else if matches!(family, "opus" | "ac3" | "eac3" | "flac" | "mp3" | "alac")
         || &kind == b"mp4a"
     {
-        parse_audio_entry(payload, &mut entry)?;
+        parse_audio_entry(payload, &mut entry, within)?;
     }
     Ok(entry)
 }
@@ -409,7 +423,11 @@ pub fn visual_colour(children: &[u8]) -> StreamColor {
     c
 }
 
-fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxError> {
+fn parse_audio_entry(
+    payload: &[u8],
+    entry: &mut SampleEntry,
+    within: Within,
+) -> Result<(), BoxError> {
     // Samplerate at octet 24 (12.2.3).
     const CHANNELS_OFF: usize = 16;
     const RATE_OFF: usize = 24;
@@ -426,11 +444,11 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
     ]) >> 16;
 
     // A QTFF SoundDescription (version at octet 8) inserts 16 (v1) or 36 (v2) octets
-    // before the children.
+    // before the children, the version 1 of ISO/IEC 14496-12 12.2.3, in an stsd of version 1, none.
     let version = u16::from_be_bytes([payload[8], payload[9]]);
     entry.bit_depth = u32::from(u16::from_be_bytes([payload[18], payload[19]]));
     let children_off = match version {
-        1 => CHILDREN_OFF + 16,
+        1 if within.version == 0 => CHILDREN_OFF + 16,
         2 => {
             qt_v2_fields(payload, entry);
             CHILDREN_OFF + 36
@@ -442,6 +460,17 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
         let children = payload.get(children_off..)?;
         child_body(children, kind).or_else(|| child_body(child_body(children, b"wave")?, kind))
     };
+    if let Some(rate) = child(b"srat").and_then(srat_rate) {
+        entry.sample_rate = rate;
+    } else if entry.family == "audio/raw" {
+        // 16.16 holds no rate past 65535, a writer without an srat leaves its low 16 bits or 0
+        let scale = within.timescale;
+        let cut = entry.sample_rate == 0
+            || (scale > u32::from(u16::MAX) && entry.sample_rate == scale & 0xFFFF);
+        if cut && (1..MAX_RATE).contains(&scale) {
+            entry.sample_rate = scale;
+        }
+    }
     match &entry.kind {
         b"fLaC" => {
             if let Some(head) = child(b"dfLa").and_then(flac_head) {
@@ -497,7 +526,9 @@ fn parse_audio_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxE
         "aac" => {
             if let Some(asc) = profluens_codec_parsers::asc::parse(&entry.config_record) {
                 entry.channels = asc.channels().unwrap_or(entry.channels);
-                if asc.sbr || entry.sample_rate == 0 {
+                // SBR told in band alone leaves the entry's, unless 16.16 cannot hold the rate
+                let past = asc.out_rate > u32::from(u16::MAX);
+                if asc.sbr || entry.sample_rate == 0 || past {
                     entry.sample_rate = asc.out_rate;
                 }
             }
@@ -524,6 +555,12 @@ const MAX_RATE: u32 = 10_000_000;
 /// A rate in range, else 0 for unknown.
 fn rate_in_range(rate: f64) -> u32 {
     if (1.0..f64::from(MAX_RATE)).contains(&rate) { rate as u32 } else { 0 }
+}
+
+/// The rate of an `srat` body, a version and flags then 32 bits (ISO/IEC 14496-12 12.2.3).
+fn srat_rate(srat: &[u8]) -> Option<u32> {
+    let rate = srat.get(4..8).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes)?;
+    (1..MAX_RATE).contains(&rate).then_some(rate)
 }
 
 fn channels_in_range(channels: u32) -> Option<u32> {
@@ -1412,6 +1449,66 @@ mod tests {
         let cut = qt_entry(2, (0, 0), (48_000.0, 2), &[]);
         let e = stsd_of(b"alac", &cut[..36]);
         assert_eq!((e.sample_rate, e.channels), (0, 0));
+    }
+
+    /// An `stsd` of `version` around an entry of `kind`.
+    fn stsd_at(version: u8, kind: &[u8; 4], entry: &[u8], timescale: u32) -> SampleEntry {
+        let stsd = [&[version, 0, 0, 0, 0, 0, 0, 1][..], &box_bytes(kind, entry)].concat();
+        parse_stsd_at(&stsd, timescale).unwrap()
+    }
+
+    /// The `samplerate` of an entry is 16.16, a rate past 65535 is in the `srat` box of a version
+    /// 1 entry (ISO/IEC 14496-12 12.2.3), whose children start where those of version 0 do.
+    #[test]
+    fn a_pcm_rate_past_the_16_16_field_is_the_one_srat_states() {
+        let srat = |rate: u32| box_bytes(b"srat", &[&[0u8; 4][..], &rate.to_be_bytes()].concat());
+        let pcmc = box_bytes(b"pcmC", &[0, 0, 0, 0, 1, 24]);
+        let children = [srat(96_000), pcmc.clone()].concat();
+        let entry = |version: u16, rate: u32, children: &[u8]| {
+            let mut entry = qt_entry(0, (2, rate), (0.0, 0), children);
+            entry[8..10].copy_from_slice(&version.to_be_bytes());
+            entry
+        };
+        let want = ("audio/raw", 96_000, 2, Some(Pcm { sample: "s24", frame: 6 }));
+        // as ffmpeg writes it, half the rate in the field, then as GStreamer and GPAC do
+        for (version, field) in [(1, 48_000), (0, 0), (0, 96_000 & 0xFFFF)] {
+            let e = stsd_at(version, b"ipcm", &entry(version.into(), field, &children), 96_000);
+            assert_eq!((e.family, e.sample_rate, e.channels, e.pcm), want, "{version} {field}");
+        }
+        // no rate at all in srat leaves the field's
+        let none = [srat(0), pcmc].concat();
+        let e = stsd_at(1, b"ipcm", &entry(1, 48_000, &none), 48_000);
+        assert_eq!((e.family, e.sample_rate), ("audio/raw", 48_000));
+    }
+
+    /// Without an `srat` the timescale of the track is the rate where the field holds its low 16
+    /// bits or nothing, as qtmux writes a `sowt` entry.
+    #[test]
+    fn a_pcm_rate_cut_to_16_bits_is_the_timescale() {
+        let rate_of = |field: u32, timescale: u32| {
+            let e = stsd_at(0, b"sowt", &qt_entry(1, (2, field), (0.0, 0), &[]), timescale);
+            (e.family, e.sample_rate)
+        };
+        assert_eq!(rate_of(96_000 & 0xFFFF, 96_000), ("audio/raw", 96_000));
+        assert_eq!(rate_of(192_000 & 0xFFFF, 192_000), ("audio/raw", 192_000));
+        assert_eq!(rate_of(0, 96_000), ("audio/raw", 96_000));
+        assert_eq!(rate_of(48_000, 96_000), ("audio/raw", 48_000), "a rate of its own stands");
+        assert_eq!(rate_of(44_100, 600), ("audio/raw", 44_100));
+        assert_eq!(rate_of(0, 0), ("bytes", 0));
+        assert_eq!(rate_of(0, u32::MAX), ("bytes", 0), "no rate");
+    }
+
+    #[test]
+    fn an_aac_rate_past_the_16_16_field_is_the_one_its_config_states() {
+        let of = |asc: &[u8], field: u32| {
+            let esds = box_bytes(b"esds", &esds_body(0x40, asc, false));
+            stsd_at(0, b"mp4a", &qt_entry(0, (2, field), (0.0, 0), &esds), 96_000).sample_rate
+        };
+        // LC, 96 kHz, stereo
+        assert_eq!(of(&[0x10, 0x10], 96_000 & 0xFFFF), 96_000);
+        assert_eq!(of(&[0x10, 0x10], 48_000), 96_000);
+        // LC, 24 kHz, whose entry states the rate SBR told in band puts out
+        assert_eq!(of(&[0x13, 0x10], 48_000), 48_000);
     }
 
     #[test]

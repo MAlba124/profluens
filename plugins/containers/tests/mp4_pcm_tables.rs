@@ -370,3 +370,19 @@ fn a_pcm_group_lasts_the_frames_it_holds() {
     let head = movie(&sizes, &times, &chunk, 2600, 4096, &[]);
     assert_eq!(spans(&head, 2600), [Some(1024), Some(1024), Some(552)]);
 }
+
+/// A 96 kHz track whose entry holds the low 16 bits of its rate, the `mdhd` timescale has it all.
+#[test]
+fn a_rate_the_entry_cannot_hold_is_the_timescale_of_the_track() {
+    let mut head =
+        movie(&be32(&[1, 100]), &be32(&[1, 100, 1]), &be32(&[1, 1, 100, 1]), 100, 4096, &[]);
+    let body_of = |head: &[u8], kind: &[u8; 4]| {
+        head.windows(4).position(|name| name == kind).expect("the box") + 4
+    };
+    let (mdhd, twos) = (body_of(&head, b"mdhd"), body_of(&head, b"twos"));
+    head[mdhd + 12..mdhd + 16].copy_from_slice(&96_000u32.to_be_bytes());
+    head[twos + 24..twos + 28].copy_from_slice(&(96_000u32 << 16).to_be_bytes());
+    let tables = Tables::resolve(&head, &[], Default::default()).expect("resolves");
+    let entry = &tables.tracks()[0].entry;
+    assert_eq!((entry.family, entry.sample_rate), ("audio/raw", 96_000));
+}

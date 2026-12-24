@@ -29,6 +29,15 @@ fn a_sound_that_sets_in_2_s_after_the_picture_is_heard_with_its_picture() {
 }
 
 #[test]
+fn a_song_whose_sound_sets_in_late_plays_at_once() {
+    let path = Film::new(1, None, ms(200, 1_500)).write("late_song");
+    let mut song = Watched::open(&path, None);
+    song.play(600);
+    let heard = first_heard(&song.moments);
+    assert!(heard <= 15, "the first sound after {heard} steps");
+}
+
+#[test]
 fn a_film_whose_clock_starts_at_5_s_plays_at_once_and_on_its_own_time() {
     let path = Film::new(1, ms(5_000, 8_000), ms(5_000, 8_000)).write("starts_at_5");
     let mut film = Watched::open(&path, None);

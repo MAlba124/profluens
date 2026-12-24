@@ -34,8 +34,9 @@ use profluens_video::gpuframe::GpuFrameChannel;
 
 use crate::autoplug::{
     AudioBranchSpec, AudioTarget, SinkChoice, VideoBranchSpec, VideoDecoderFactory,
-    VideoProfileHint, attach_audio_branch, attach_video_branch, build_file_audio_tail,
-    build_subtitle_tail, build_video_tail_scaled, can_decode, can_decode_subtitle,
+    VideoProfileHint, attach_audio_branch, attach_video_branch, build_audio_tail,
+    build_file_audio_tail, build_subtitle_tail, build_video_tail_scaled, can_decode,
+    can_decode_subtitle,
 };
 use crate::cuesink::{ActiveCue, CueBoard, CueSink};
 use crate::error::PlayError;
@@ -619,10 +620,15 @@ impl Player {
         } else {
             None
         };
-        let audio_tail = if has_audio_track {
-            build_file_audio_tail(&mut pipeline, &config.audio, config.eq, config.gain)?
-        } else {
-            None
+        // Sound alone has no picture to wait for.
+        let audio_tail = match (has_audio_track, has_video) {
+            (true, true) => {
+                build_file_audio_tail(&mut pipeline, &config.audio, config.eq, config.gain)?
+            }
+            (true, false) => {
+                build_audio_tail(&mut pipeline, &config.audio, config.eq, config.gain)?
+            }
+            (false, _) => None,
         };
         let subtitle_tail = has_text.then(|| build_subtitle_tail(&mut pipeline));
 

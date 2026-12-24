@@ -99,3 +99,21 @@ fn a_film_queued_while_the_pictures_go_on_without_sound_follows_them() {
     film.play(2_900);
     joins(&film, 317, 20_001);
 }
+
+#[test]
+fn a_seek_behind_the_end_of_a_film_or_of_its_sound_leads_to_the_start_of_the_queued_one() {
+    for (sound_to, target) in [(3_000, 3_400), (3_000, 2_990), (1_500, 2_600)] {
+        let name = format!("sought_behind_{sound_to}_{target}");
+        let first = Film::new(1, ms(0, 3_000), ms(0, sound_to)).write(&name);
+        let second = Film::new(10_001, ms(0, 1_500), ms(0, 1_500)).write("behind_the_seek");
+        let mut film = Watched::open(&first, Some(&second));
+        film.play(400);
+        film.player.seek(Timestamp::from_millis(target), SeekMode::Accurate).unwrap();
+        film.play(1_300);
+        let heard = film.moments.iter().map(|now| now.heard).find(|&heard| heard > 10_000);
+        assert!(heard.is_some_and(|heard| heard <= 10_002), "{name} goes on at {heard:?}");
+        let seen = film.moments.iter().map(|now| now.seen).find(|&seen| seen > 10_000);
+        assert!(seen.is_some_and(|seen| seen <= 10_005), "{name} goes on at {seen:?}");
+        assert!(film.worst_apart(60).abs() <= APART, "{name} {} ms apart", film.worst_apart(60));
+    }
+}

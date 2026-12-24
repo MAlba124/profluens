@@ -4287,7 +4287,7 @@ mod tests {
             drop(guard);
             let stale_gen = anchor.flush_gen();
             anchor.mark_branch_eos(StampKind::Audio);
-            anchor.reset_for_flush(StampKind::Audio);
+            anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
             assert_ne!(anchor.flush_gen(), stale_gen);
         }
         // Give the run thread a moment to execute and cancel the stale edit before playing.
@@ -5880,7 +5880,7 @@ mod tests {
                 "R3-6 regression: has_next was not forced back on cancelled splice"
             );
             // Reset ended_mask so normal playback from 0 reaches EOS and splices the restored file.
-            guard.active_anchor.reset_for_flush(StampKind::Audio);
+            guard.active_anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
         }
 
         // Play through item 1 -> item 2 (from the rewound cloned FD!) -> EOS.
@@ -7447,7 +7447,7 @@ mod tests {
                     "clear_next failed to release Held anchor"
                 );
                 // Reset anchor for clean playback of item 1 to EOS without item 2.
-                guard.active_anchor.reset_for_flush(StampKind::Audio);
+                guard.active_anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
             }
             skip_flag.store(false, Ordering::Release);
             player.play();

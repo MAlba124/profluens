@@ -447,19 +447,20 @@ impl GaplessAnchor {
         self.state.store(AnchorState::Released as u8, Ordering::Release);
     }
 
-    pub fn reset_for_flush(&self, kind: StampKind) {
+    /// The branch starts over at `from` on the pipeline's timeline, its end if nothing follows.
+    pub fn reset_for_flush(&self, kind: StampKind, from: Timestamp) {
         if self.retired.load(Ordering::SeqCst) {
             self.flush_gen.fetch_add(1, Ordering::SeqCst);
             return;
         }
         if self.rebase_on_next_flush.swap(false, Ordering::AcqRel) {
             self.reset_base_to_zero();
-        } else {
-            match kind {
-                StampKind::Audio => self.audio_end_ns.store(0, Ordering::Release),
-                StampKind::Video => self.video_end_ns.store(0, Ordering::Release),
-                StampKind::Text => {}
-            }
+        }
+        let from = from.nanos().unwrap_or(0);
+        match kind {
+            StampKind::Audio => self.audio_end_ns.store(from, Ordering::Release),
+            StampKind::Video => self.video_end_ns.store(from, Ordering::Release),
+            StampKind::Text => {}
         }
         self.flush_gen.fetch_add(1, Ordering::SeqCst);
         self.ended_mask.store(0, Ordering::SeqCst);
@@ -904,7 +905,8 @@ impl Element for BranchStamper {
                 self.sound = SoundState::Sound;
                 // Drop re-sought audio from a draining retired item, but clear if revived (R3-3).
                 self.discard_retired = self.own_anchor.is_retired();
-                self.own_anchor.reset_for_flush(self.kind);
+                let from = ctx.presentation_point().unwrap_or(Timestamp::ZERO);
+                self.own_anchor.reset_for_flush(self.kind, from);
             }
             Event::Eos => {
                 self.eos_seen = true;
@@ -1163,6 +1165,23 @@ mod tests {
     }
 
     #[test]
+    fn an_item_sought_behind_its_end_ends_at_the_target_and_the_next_follows_there() {
+        for armed in [false, true] {
+            let (mut harness, anchor) = sound_until_20(true);
+            anchor.arm_rebase_on_flush(armed);
+            harness.seek_to(Timestamp::from_millis(300), None).unwrap();
+            harness.push_event(Event::Eos).unwrap();
+            assert_eq!(silence(&mut harness), None);
+            anchor.advance_end(StampKind::Video, Timestamp::from_millis(400));
+            assert_eq!(silence(&mut harness), Some((300, 400)), "from the target on");
+            anchor.mark_branch_eos(StampKind::Video);
+            silence(&mut harness);
+            let next = GaplessAnchor::new(BRANCH_AUDIO, false);
+            assert_eq!(next.latch_base(Some(&anchor)).0, Timestamp::from_millis(400));
+        }
+    }
+
+    #[test]
     fn anchor_audio_masters_boundary_over_longer_video_and_text() {
         let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO | BRANCH_TEXT, false);
         anchor.advance_end(StampKind::Audio, Timestamp::from_secs(10));
@@ -1211,7 +1230,7 @@ mod tests {
         // Flush resets an unretired anchor to Playing, bumps flush_gen, and keeps signal armed
         // (NF9).
         let gen_before = anchor.flush_gen();
-        anchor.reset_for_flush(StampKind::Audio);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
         assert_eq!(anchor.state(), AnchorState::Playing);
         assert_eq!(anchor.flush_gen(), gen_before + 1);
 
@@ -1220,7 +1239,7 @@ mod tests {
         anchor.mark_branch_eos(StampKind::Video);
         assert_eq!(anchor.state(), AnchorState::Held);
         assert_eq!(signal.take(), Some(gen_before + 1));
-        anchor.reset_for_flush(StampKind::Audio);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
 
         // Without has_next, partial audio EOS rejects try_mark_has_next (PL-P11 / PL-N6).
         anchor.clear_has_next();
@@ -1250,7 +1269,7 @@ mod tests {
         assert!(!anchor.try_mark_has_next());
 
         // A post-splice source seek flushes the draining stamper and re-delivers EOS (R2-1).
-        anchor.reset_for_flush(StampKind::Audio);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
         assert_eq!(anchor.state(), AnchorState::Released);
         assert!(!anchor.should_hold_eos());
         anchor.mark_branch_eos(StampKind::Audio);
@@ -1381,7 +1400,7 @@ mod tests {
         assert!(anchor.is_retired());
 
         // A seek flush arrives between retire() (at commit) and revive() (at ChangeFailed).
-        anchor.reset_for_flush(StampKind::Audio);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
         anchor.revive();
         assert!(!anchor.is_retired());
         assert_eq!(

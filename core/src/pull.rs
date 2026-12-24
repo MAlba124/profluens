@@ -188,10 +188,7 @@ impl Feed {
     /// last slot is left to the consumer for what it puts out, whatever the depth.
     pub fn ask(&mut self, ctx: &mut Ctx, pad: SinkPad) {
         let most = self.depth.min(ctx.pool_slots().saturating_sub(1).max(1));
-        while self.held() < most
-            && self.end.is_none_or(|end| self.asked < end)
-            && ctx.asks_left(pad) > 0
-        {
+        while self.wants(most) && ctx.asks_left(pad) > 0 {
             let Some(buf) = ctx.try_alloc() else {
                 // the pool refused a window, the first and every 64th time with its state
                 static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -210,21 +207,37 @@ impl Feed {
                 }
                 return;
             };
-            let room = self.end.map_or(u64::MAX, |end| end - self.asked);
-            let len = (self.window as u64).min(buf.memory.capacity() as u64).min(room) as u32;
-            if ctx
-                .ask(pad, Ask { offset: self.asked, len, tag: self.restarts | self.asked, buf })
-                .is_err()
-            {
+            let (tag, len) = self.next_ask(buf.memory.capacity());
+            if ctx.ask(pad, Ask { offset: self.asked, len, tag, buf }).is_err() {
                 return;
             }
-            self.asks.push_back((self.asked, len));
-            (self.asked, self.out) = (self.asked + len as u64, self.out + 1);
+            self.sent(len);
         }
-        if !self.over && !self.held && self.end.is_some_and(|end| self.asked >= end) {
+        if self.spent() {
             self.over = true;
             ctx.end_asks(pad);
         }
+    }
+
+    fn wants(&self, most: u32) -> bool {
+        self.held() < most && self.end.is_none_or(|end| self.asked < end)
+    }
+
+    /// The tag and length of the next window into a buffer of `capacity`.
+    fn next_ask(&self, capacity: usize) -> (u64, u32) {
+        let room = self.end.map_or(u64::MAX, |end| end - self.asked);
+        let len = (self.window as u64).min(capacity as u64).min(room) as u32;
+        (self.restarts | self.asked, len)
+    }
+
+    fn sent(&mut self, len: u32) {
+        self.asks.push_back((self.asked, len));
+        (self.asked, self.out) = (self.asked + len as u64, self.out + 1);
+    }
+
+    /// Whether every window was asked and the source is still to be told.
+    fn spent(&self) -> bool {
+        !self.over && !self.held && self.end.is_some_and(|end| self.asked >= end)
     }
 
     /// Asks `len` bytes at `offset` beside the windows, handed back as [`Fed::Aside`]. False to
@@ -241,12 +254,16 @@ impl Feed {
 
     /// The next window in file order or a range asked aside, as it comes.
     pub fn take(&mut self, ctx: &mut Ctx, pad: SinkPad, inputs: &mut Inputs<'_>) -> Option<Fed> {
+        self.take_from(|| ctx.next_served(pad, inputs))
+    }
+
+    fn take_from(&mut self, mut served: impl FnMut() -> Option<(u64, Buffer)>) -> Option<Fed> {
         loop {
             if let Some(i) = self.early.iter().position(|(at, _)| *at == self.next) {
                 let (at, buf) = self.early.remove(i)?;
                 return Some(self.hand(at, buf));
             }
-            let (tag, buf) = ctx.next_served(pad, inputs)?;
+            let (tag, buf) = served()?;
             if tag & ASIDE != 0 {
                 return Some(Fed::Aside { tag: tag as u32, buf });
             }
@@ -283,3 +300,6 @@ impl Feed {
         Fed::Window { at, buf }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs;

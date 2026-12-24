@@ -201,21 +201,33 @@ fn file_run<F: Fetch>(
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 fn read_full(file: &std::fs::File, at: u64, buf: &mut [u8]) -> Result<usize, io::ErrorKind> {
     use std::os::unix::fs::FileExt as _;
+    fill_from(at, buf, |rest, off| file.read_at(rest, off).map_err(|e| e.kind()))
+}
+
+#[cfg(unix)]
+fn fill_from(
+    at: u64,
+    buf: &mut [u8],
+    mut read_at: impl FnMut(&mut [u8], u64) -> Result<usize, io::ErrorKind>,
+) -> Result<usize, io::ErrorKind> {
     let mut got = 0;
     while got < buf.len() {
         // pread refuses an offset past i64::MAX, no file reaches it
         let Some(off) = at.checked_add(got as u64).filter(|&o| o <= i64::MAX as u64) else {
             break;
         };
-        match file.read_at(&mut buf[got..], off) {
+        match read_at(&mut buf[got..], off) {
             Ok(0) => break,
             Ok(n) => got += n.min(buf.len() - got),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.kind()),
+            Err(io::ErrorKind::Interrupted) => {}
+            Err(kind) => return Err(kind),
         }
     }
     Ok(got)
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 // Test fixtures allocate and touch the disk freely.

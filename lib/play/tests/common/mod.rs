@@ -186,7 +186,8 @@ pub struct Moment {
 
 pub struct Watched {
     pub player: Player,
-    renderer: Renderer,
+    /// None for a film without sound.
+    renderer: Option<Renderer>,
     pub moments: Vec<Moment>,
     pub over: bool,
 }
@@ -201,7 +202,7 @@ impl Watched {
         };
         let mut player = Player::open_file(path, config).unwrap();
         player.set_audio_offset_ns(0).unwrap();
-        let renderer = player.take_capture_renderer().unwrap();
+        let renderer = player.take_capture_renderer();
         Self { player, renderer, moments: Vec::new(), over: false }
     }
 
@@ -210,7 +211,9 @@ impl Watched {
         let mut block = [0.0f32; 960];
         let begun = Instant::now();
         for step in 1..=span_ms / MOMENT_MS {
-            self.renderer.render(&mut block);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.render(&mut block);
+            }
             let heard = (block[480] * 32_768.0).round() as u16;
             let due = begun + Duration::from_millis(step * MOMENT_MS);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));

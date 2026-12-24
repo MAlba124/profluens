@@ -163,3 +163,47 @@ fn a_seek_inside_a_film_without_sound_goes_on_from_there_to_the_next_film() {
     film.play(700);
     joins(&film, 10_297, 20_001);
 }
+
+/// Where the player was done, in ms from its start.
+fn over_after(film: &Watched) -> usize {
+    assert!(film.over, "not over after {} ms", film.moments.len() * 10);
+    film.moments.len() * 10
+}
+
+#[test]
+fn a_film_is_over_when_its_last_picture_had_its_time() {
+    let mut slow = Film::new(1, ms(0, 1_500), None);
+    slow.picture_step = 500;
+    let mut film = Watched::open(&slow.write("two_a_second"), None);
+    film.play(2_500);
+    let over = over_after(&film);
+    assert!((1_400..=1_700).contains(&over), "over after {over} ms");
+
+    let mut film = Watched::open(&slow.write("two_a_second_held"), None);
+    film.play(1_200);
+    film.player.pause();
+    film.play(1_000);
+    assert!(!film.over, "a pause in the last picture ends nothing");
+    film.player.play();
+    film.play(1_000);
+    let over = over_after(&film);
+    assert!((2_400..=2_750).contains(&over), "over after {over} ms");
+
+    let plain = Film::new(1, ms(0, 1_000), ms(0, 1_000)).write("ends_together");
+    let mut film = Watched::open(&plain, None);
+    film.play(2_000);
+    let over = over_after(&film);
+    assert!((950..=1_250).contains(&over), "over after {over} ms");
+}
+
+#[test]
+fn films_without_sound_follow_each_other_by_the_time_of_the_last_picture() {
+    let first = Film::new(1, ms(0, 1_000), None).write("silent_one");
+    let second = Film::new(10_001, ms(0, 1_000), None).write("silent_two");
+    let mut film = Watched::open(&first, Some(&second));
+    film.play(1_700);
+    let seen: Vec<u16> = film.moments.iter().map(|now| now.seen).collect();
+    assert!(seen.contains(&97), "the last picture of the first film");
+    let from = seen.iter().position(|&seen| seen >= 10_001).unwrap() as i64 * 10;
+    assert!((960..=1_040).contains(&from), "the second film sets in at {from} ms");
+}

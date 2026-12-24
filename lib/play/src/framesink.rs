@@ -6,6 +6,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
@@ -279,6 +280,57 @@ impl Default for LinkMeta {
     }
 }
 
+/// The time the last picture has on the screen, which the end of the stream waits for.
+#[derive(Clone, Copy, Debug)]
+struct LastPicture {
+    pts: Timestamp,
+    /// From the picture before it, for one that does not state its duration.
+    step: Timestamp,
+    until: Timestamp,
+}
+
+impl LastPicture {
+    const NONE: Self = Self { pts: Timestamp::NONE, step: Timestamp::ZERO, until: Timestamp::NONE };
+
+    fn shown(&mut self, pts: Timestamp, duration: Timestamp) {
+        if pts.is_none() {
+            return;
+        }
+        if self.pts.is_some() && pts > self.pts {
+            self.step = pts.saturating_sub(self.pts);
+        }
+        let lasts = if duration.is_some() { duration } else { self.step };
+        (self.pts, self.until) = (pts, pts.saturating_add(lasts));
+    }
+}
+
+/// A look at the clock while the end is held.
+#[derive(Clone, Copy)]
+struct Look {
+    wall: Instant,
+    clock: Timestamp,
+    /// How long the clock stood in all.
+    stood: Duration,
+}
+
+impl Look {
+    /// The look after `before`, `runs` while the clock is not paused.
+    fn after(before: Option<Look>, wall: Instant, clock: Timestamp, runs: bool) -> Look {
+        let mut stood = Duration::ZERO;
+        if let Some(before) = before {
+            let moved = clock.saturating_sub(before.clock).nanos().unwrap_or(0);
+            let still = (wall - before.wall).saturating_sub(Duration::from_nanos(moved));
+            stood = before.stood + if runs { still } else { Duration::ZERO };
+        }
+        Look { wall, clock, stood }
+    }
+}
+
+/// How often a held end looks at the clock, and how long that may stand without a pause before
+/// the end is let go.
+const HOLD_LOOK: Duration = Duration::from_millis(100);
+const STOOD_MAX: Duration = Duration::from_millis(300);
+
 pub struct FrameSink {
     slot: FrameSlot,
     gpu_channel: Option<Arc<GpuFrameChannel>>,
@@ -286,6 +338,9 @@ pub struct FrameSink {
     frame_rx: Option<FrameRx>,
     meta: LinkMeta,
     fresh: bool,
+    last: LastPicture,
+    ending: bool,
+    look: Option<Look>,
     last_gpu_token: u64,
 }
 
@@ -303,6 +358,9 @@ impl FrameSink {
             frame_rx: None,
             meta: LinkMeta::default(),
             fresh: false,
+            last: LastPicture::NONE,
+            ending: false,
+            look: None,
             last_gpu_token: 0,
         };
         (sink, slot)
@@ -317,6 +375,9 @@ impl FrameSink {
             frame_rx: None,
             meta: LinkMeta::default(),
             fresh: false,
+            last: LastPicture::NONE,
+            ending: false,
+            look: None,
             last_gpu_token: 0,
         };
         (sink, slot)
@@ -345,6 +406,27 @@ impl FrameSink {
         let color = StreamColor::read(ctx, fixed);
 
         self.meta = LinkMeta { is_gpu, modifier, width, height, pixfmt, color, rotation };
+    }
+
+    fn begin(&mut self) {
+        (self.fresh, self.last, self.ending, self.look) = (true, LastPicture::NONE, false, None);
+    }
+
+    /// Holds the end until the last picture had its time.
+    // The wall clock is read some 10 times a second, once the stream is over.
+    #[allow(clippy::disallowed_methods)]
+    fn hold_last(&mut self, ctx: &mut Ctx) {
+        if self.last.until.is_none() || ctx.due(self.last.until) {
+            return;
+        }
+        // no lateness is told while paused
+        let runs = ctx.lateness(Timestamp::ZERO).is_some();
+        let look = Look::after(self.look, Instant::now(), ctx.now(), runs);
+        self.look = Some(look);
+        if look.stood < STOOD_MAX {
+            ctx.hold_end();
+            ctx.wake_within(HOLD_LOOK);
+        }
     }
 
     fn publish_buffer(&mut self, ctx: &Ctx, buf: Buffer) {
@@ -386,7 +468,7 @@ impl Element for FrameSink {
     }
 
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        self.fresh = true;
+        self.begin();
         self.last_gpu_token = 0;
         self.refresh_meta(ctx);
         if let Some(channel) = &self.gpu_channel
@@ -425,6 +507,9 @@ impl Element for FrameSink {
             let Some(buf) = inputs.pop() else {
                 break;
             };
+            if !is_preview {
+                self.last.shown(buf.pts, buf.duration);
+            }
             if let Some(superseded) = newest_due.replace(buf) {
                 ctx.count_drop();
                 self.discard_gpu_token(superseded.memory.data());
@@ -432,6 +517,9 @@ impl Element for FrameSink {
         }
         if let Some(buf) = newest_due {
             self.publish_buffer(ctx, buf);
+        }
+        if self.ending {
+            self.hold_last(ctx);
         }
         Ok(Flow::Ok)
     }
@@ -442,8 +530,12 @@ impl Element for FrameSink {
             Event::SkippedTo { .. } => {
                 self.fresh = true;
             }
+            Event::Eos => {
+                self.ending = true;
+                self.hold_last(ctx);
+            }
             Event::FlushStart => {
-                self.fresh = true;
+                self.begin();
                 let seek_gen = ctx.applied_seek_gen();
                 if let Some(frame_rx) = self.frame_rx.as_mut() {
                     frame_rx.flush_before(seek_gen);
@@ -563,6 +655,22 @@ mod tests {
             crop_y: 0,
         };
         (frame, header.to_bytes())
+    }
+
+    #[test]
+    fn a_clock_that_stands_without_a_pause_lets_a_held_end_go() {
+        let begun = Instant::now();
+        // the wall and the clock in ms, and whether the clock runs
+        let steps = [(0, 0, true), (100, 100, true), (400, 100, false), (500, 200, true)];
+        let mut look = None;
+        for (wall, clock, runs) in steps {
+            let wall = begun + Duration::from_millis(wall);
+            look = Some(Look::after(look, wall, Timestamp::from_millis(clock), runs));
+        }
+        assert_eq!(look.unwrap().stood, Duration::ZERO, "a pause does not count");
+        let stands = begun + Duration::from_millis(800);
+        let look = Look::after(look, stands, Timestamp::from_millis(200), true);
+        assert!(look.stood >= STOOD_MAX);
     }
 
     #[test]

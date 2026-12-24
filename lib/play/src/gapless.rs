@@ -727,6 +727,10 @@ pub struct BranchStamper {
     audio_fmt: Option<AudioFormat>,
     eos_seen: bool,
     sound: SoundState,
+    /// The time a picture has that does not state its own, 0 for unknown.
+    frame_ns: u64,
+    /// The last picture's end where neither it nor the track states one, from the step before it.
+    last_picture: Option<(Timestamp, Timestamp)>,
     discard_retired: bool,
 }
 
@@ -753,7 +757,29 @@ impl BranchStamper {
             audio_fmt: None,
             eos_seen: false,
             sound: SoundState::Sound,
+            frame_ns: 0,
+            last_picture: None,
             discard_retired: false,
+        }
+    }
+
+    /// The time each picture of the track has where it does not state its own.
+    pub fn with_frame_ns(mut self, frame_ns: u64) -> Self {
+        self.frame_ns = frame_ns;
+        self
+    }
+
+    /// Gives a picture without a duration the one of the track, else keeps the step from the
+    /// picture before for the last one.
+    fn time_picture(&mut self, picture: &mut Buffer) {
+        if picture.pts.is_none() || picture.duration.is_some() {
+            self.last_picture = None;
+        } else if self.frame_ns > 0 {
+            picture.duration = Timestamp::from_nanos(self.frame_ns);
+        } else {
+            let (last, step) = self.last_picture.unwrap_or((picture.pts, Timestamp::ZERO));
+            let now = if picture.pts > last { picture.pts.saturating_sub(last) } else { step };
+            self.last_picture = Some((picture.pts.max(last), now));
         }
     }
 
@@ -856,6 +882,7 @@ impl Element for BranchStamper {
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         self.eos_seen = false;
         self.sound = SoundState::Sound;
+        self.last_picture = None;
         self.discard_retired = false;
         self.refresh_audio_format(ctx);
         Ok(())
@@ -878,6 +905,9 @@ impl Element for BranchStamper {
             }
             if buf.dts.is_some() {
                 buf.dts = line.to_pipeline(buf.dts);
+            }
+            if self.kind == StampKind::Video {
+                self.time_picture(&mut buf);
             }
             let end_pts = match (self.kind, self.audio_fmt, buf.pts.is_some()) {
                 (StampKind::Audio, Some(fmt), true) if fmt.frame_stride() > 0 => {
@@ -923,6 +953,7 @@ impl Element for BranchStamper {
             Event::FlushStart => {
                 self.eos_seen = false;
                 self.sound = SoundState::Sound;
+                self.last_picture = None;
                 // Drop re-sought audio from a draining retired item, but clear if revived (R3-3).
                 self.discard_retired = self.own_anchor.is_retired();
                 let from = ctx.presentation_point().unwrap_or(Timestamp::ZERO);
@@ -930,6 +961,9 @@ impl Element for BranchStamper {
             }
             Event::Eos => {
                 self.eos_seen = true;
+                if let Some((pts, step)) = self.last_picture {
+                    self.own_anchor.advance_end(self.kind, pts.saturating_add(step));
+                }
                 if self.kind == StampKind::Audio && self.own_anchor.fills_sound() {
                     self.sound = SoundState::Filling { begun: false };
                 } else {
@@ -1279,6 +1313,28 @@ mod tests {
             silence(&mut harness);
             let next = GaplessAnchor::new(BRANCH_AUDIO, false);
             assert_eq!(next.latch_base(Some(&anchor)).0, Timestamp::from_millis(400));
+        }
+    }
+
+    #[test]
+    fn the_last_picture_ends_by_its_own_duration_or_its_track_s_or_the_step_before_it() {
+        for (duration, frame_ns, end) in [(70, 40_000_000, 170), (0, 40_000_000, 140), (0, 0, 150)]
+        {
+            let anchor = GaplessAnchor::new(BRANCH_VIDEO, true);
+            let timeline = GaplessTimeline::new(sample_segment(1, 0));
+            let kind = StampKind::Video;
+            let stamper = BranchStamper::new(ItemId(1), kind, None, Arc::clone(&anchor), timeline);
+            let mut harness = Harness::new(stamper.with_frame_ns(frame_ns));
+            for pts in [0, 50, 100] {
+                let mut picture = harness.alloc(&[1]);
+                picture.pts = Timestamp::from_millis(pts);
+                if duration > 0 {
+                    picture.duration = Timestamp::from_millis(duration);
+                }
+                harness.push(picture).unwrap();
+            }
+            harness.push_event(Event::Eos).unwrap();
+            assert_eq!(anchor.end_pts(), Timestamp::from_millis(end), "{duration} {frame_ns}");
         }
     }
 

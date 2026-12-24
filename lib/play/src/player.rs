@@ -2987,7 +2987,8 @@ fn build_item_branches(
             prev_anchor.clone(),
             Arc::clone(&own_anchor),
             Arc::clone(&timeline),
-        );
+        )
+        .with_frame_ns(track.frame_ns);
         let attached = attach_video_branch(
             pipeline,
             &VideoBranchSpec {

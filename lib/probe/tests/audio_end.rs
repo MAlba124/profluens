@@ -120,6 +120,19 @@ fn an_mp3_ends_where_its_lame_tag_says() {
     let track = audio(&fixture("plugins/containers/tests/fixtures/mp3/mono_128.mp3"));
     let end = (17_280 - 576 - 1269 + 529) * 1_000_000_000 / 44_100;
     assert_eq!((track.delay_ns, track.audio_end_ns), (576 * 1_000_000_000 / 44_100, end));
+    // the demuxer has a decoder cut its 529 samples with the delay
+    let opened = open(&fixture("plugins/containers/tests/fixtures/mp3/mono_128.mp3"));
+    let real = (17_280 - 576 - 1269) * 1_000_000_000 / 44_100;
+    assert!(opened.sound_end_ns(&track).abs_diff(real) <= 1);
+}
+
+/// The LAME tag of the first file counts the frames and bytes of that one alone.
+#[test]
+fn two_mp3_files_in_one_state_no_end() {
+    let file = fixture("plugins/containers/tests/fixtures/mp3/mono_128.mp3");
+    let opened = open(&file.repeat(2));
+    let track = opened.tracks[0];
+    assert_eq!((track.audio_end_ns, opened.sound_end_ns(&track)), (0, 0));
 }
 
 /// 10 packets of 960 after a pre-skip of 312, the last page's granule 500 short of them.

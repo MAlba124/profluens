@@ -41,8 +41,8 @@ use crate::cuesink::{ActiveCue, CueBoard, CueSink};
 use crate::error::PlayError;
 use crate::framesink::{FrameSink, FrameSlot};
 use crate::gapless::{
-    BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch, GaplessAnchor, GaplessTimeline, ItemId,
-    ItemLine, SilentBranch, SpliceSignal, StampKind, TimelineSegment,
+    BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch, GaplessAnchor,
+    GaplessTimeline, ItemId, ItemLine, SilentBranch, SpliceSignal, StampKind, TimelineSegment,
 };
 use crate::rebuffer::{BufferSample, RebufferAction, RebufferConfig, RebufferMachine};
 use crate::scrub::{ScrubMachine, SeekDispatch, SeekKind};
@@ -3033,7 +3033,8 @@ fn build_item_branches(
             prev_anchor.clone(),
             Arc::clone(&own_anchor),
             Arc::clone(&timeline),
-        );
+        )
+        .with_sound_end(prepared.opened.sound_end_ns(track));
         let mut audio_buf_cfg = build_config.buffer_config;
         if audio_buf_cfg.preroll_ns == 0 {
             audio_buf_cfg.preroll_ns = track.seek_preroll_ns;

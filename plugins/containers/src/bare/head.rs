@@ -101,6 +101,9 @@ pub struct BareHead {
     pub cbr: Option<(u64, u64)>,
     /// LAME encoder delay and padding in samples, the gapless trim, not applied to stamps.
     pub gapless: (u32, u32),
+    /// The stream goes on behind the bytes its Xing or Info frame counts, as MP3 files put one
+    /// behind the other do. What the frame says of the end is that of the first one.
+    pub outlasts_tag: bool,
 }
 
 impl BareHead {
@@ -111,11 +114,13 @@ impl BareHead {
 
     /// Where an MP3's real audio ends in ns on the clock of its stamps less the LAME delay, from
     /// the stream's samples less the delay and the padding, the decoder's 529 samples ahead of
-    /// them. 0 without a LAME tag or a sample count.
+    /// them. 0 without a LAME tag or a sample count and where the stream goes on behind them.
     pub fn audio_end_ns(&self) -> u64 {
         let (delay, padding) = (u64::from(self.gapless.0), u64::from(self.gapless.1));
         match self.codec {
-            Codec::Mpa { .. } if self.gapless != (0, 0) && self.samples != 0 => {
+            Codec::Mpa { .. }
+                if self.gapless != (0, 0) && self.samples != 0 && !self.outlasts_tag =>
+            {
                 let real = self.samples.saturating_sub(delay).saturating_sub(padding);
                 self.ns(real + crate::mp3::index::DECODER_DELAY).max(0) as u64
             }
@@ -514,6 +519,7 @@ impl OpenAt {
                 .collect(),
             cbr: None,
             gapless: (0, 0),
+            outlasts_tag: false,
         };
         let duration_ns = h.ns(si.total);
         self.state = OpenState::Start;
@@ -568,6 +574,7 @@ impl OpenAt {
             points: Vec::new(),
             cbr: Some((spf * align, 1)),
             gapless: (0, 0),
+            outlasts_tag: false,
         };
         self.state = OpenState::Start;
         let duration_ns = h.ns(samples);
@@ -830,6 +837,10 @@ fn open_mp3(audio: &[u8], tag: u64, end: u64) -> Result<BareHead, BareError> {
         (true, Some(d), Some(p)) => (d, p),
         _ => (0, 0),
     };
+    // some writers leave the tag's own frame out of the count
+    let outlasts_tag = props
+        .stream_bytes
+        .is_some_and(|bytes| span > u64::from(bytes) + crate::mp3::index::FRAME_MAX);
     Ok(BareHead {
         codec: Codec::Mpa { stream: l.stream },
         family: "mp3",
@@ -843,6 +854,7 @@ fn open_mp3(audio: &[u8], tag: u64, end: u64) -> Result<BareHead, BareError> {
         points,
         cbr: l.cbr,
         gapless,
+        outlasts_tag,
     })
 }
 
@@ -886,6 +898,7 @@ fn open_adts(audio: &[u8], tag: u64, end: u64) -> Result<BareHead, BareError> {
         points: Vec::new(),
         cbr: None,
         gapless: (0, 0),
+        outlasts_tag: false,
     };
     Ok(BareHead { duration_ns: h.ns(samples), ..h })
 }
@@ -968,6 +981,7 @@ fn open_sync(kind: SyncKind, audio: &[u8], tag: u64, end: u64) -> Result<BareHea
         points: Vec::new(),
         cbr,
         gapless: (0, 0),
+        outlasts_tag: false,
     };
     Ok(BareHead { duration_ns: h.ns(samples), ..h })
 }

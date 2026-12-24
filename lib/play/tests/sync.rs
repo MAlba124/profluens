@@ -5,6 +5,8 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::{Film, Moment, Watched, ms};
 use profluens_core::pipeline::SeekMode;
 use profluens_core::time::Timestamp;
@@ -225,4 +227,19 @@ fn a_song_behind_a_film_leaves_it_its_last_pictures_and_the_next_film_its_first(
     let early = film.moments[..begins - 5].iter().position(|now| now.seen >= 20_001);
     assert_eq!(early, None, "a picture of the next film while the song plays");
     joins(&film, 157, 20_001);
+}
+
+#[test]
+fn the_padding_at_the_end_of_an_aac_and_of_an_mp3_track_is_not_played() {
+    // 1 s of sound in an edit that ends 128 samples ahead of the last frame, and 15435 samples at
+    // 44.1 kHz by the LAME tag, which are 16800 at the rate of the device
+    for (film, frames) in [("mp4/tiny_av.mp4", 48_000), ("mp3/mono_128.mp3", 16_800)] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/containers/tests/fixtures")
+            .join(film);
+        let mut watched = Watched::open(&path, None);
+        watched.play(2_000);
+        assert!(watched.over);
+        assert_eq!(watched.frames, frames, "{film}");
+    }
 }

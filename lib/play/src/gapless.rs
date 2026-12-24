@@ -727,6 +727,9 @@ pub struct BranchStamper {
     audio_fmt: Option<AudioFormat>,
     eos_seen: bool,
     sound: SoundState,
+    /// Where the sound of the track ends in item time, what is decoded past it is padding of its
+    /// coder. `NONE` for unknown.
+    sound_end: Timestamp,
     /// The time a picture has that does not state its own, 0 for unknown.
     frame_ns: u64,
     /// The last picture's end where neither it nor the track states one, from the step before it.
@@ -757,10 +760,38 @@ impl BranchStamper {
             audio_fmt: None,
             eos_seen: false,
             sound: SoundState::Sound,
+            sound_end: Timestamp::NONE,
             frame_ns: 0,
             last_picture: None,
             discard_retired: false,
         }
+    }
+
+    /// Cuts the sound at `end_ns` in item time, 0 for a track that does not state its end.
+    pub fn with_sound_end(mut self, end_ns: u64) -> Self {
+        self.sound_end = if end_ns > 0 { Timestamp::from_nanos(end_ns) } else { Timestamp::NONE };
+        self
+    }
+
+    /// Takes what lies past the end of the sound off a buffer. False where nothing is left.
+    fn cut_padding(&self, sound: &mut Buffer) -> bool {
+        let format = self.audio_fmt.filter(|format| format.frame_stride() > 0);
+        let Some(format) = format.filter(|_| self.sound_end.is_some() && sound.pts.is_some())
+        else {
+            return true;
+        };
+        let (rate, stride) = (format.sample_rate, format.frame_stride());
+        let from = position_at(sound.pts, rate);
+        let room = position_at(self.sound_end, rate).saturating_sub(from);
+        if room >= (sound.memory.len() / stride) as u64 {
+            return true;
+        }
+        let Some(kept) = sound.memory.slice(0, room as usize * stride).filter(|_| room > 0) else {
+            return false;
+        };
+        sound.memory = kept;
+        sound.duration = time_at(from + room, rate).saturating_sub(sound.pts);
+        true
     }
 
     /// The time each picture of the track has where it does not state its own.
@@ -771,15 +802,16 @@ impl BranchStamper {
 
     /// Gives a picture without a duration the one of the track, else keeps the step from the
     /// picture before for the last one.
-    fn time_picture(&mut self, picture: &mut Buffer) {
-        if picture.pts.is_none() || picture.duration.is_some() {
+    fn time_picture(&mut self, picture: &mut Buffer, line: ItemLine) {
+        let pts = if picture.pts.is_some() { line.to_pipeline(picture.pts) } else { picture.pts };
+        if pts.is_none() || picture.duration.is_some() {
             self.last_picture = None;
         } else if self.frame_ns > 0 {
             picture.duration = Timestamp::from_nanos(self.frame_ns);
         } else {
-            let (last, step) = self.last_picture.unwrap_or((picture.pts, Timestamp::ZERO));
-            let now = if picture.pts > last { picture.pts.saturating_sub(last) } else { step };
-            self.last_picture = Some((picture.pts.max(last), now));
+            let (last, step) = self.last_picture.unwrap_or((pts, Timestamp::ZERO));
+            let now = if pts > last { pts.saturating_sub(last) } else { step };
+            self.last_picture = Some((pts.max(last), now));
         }
     }
 
@@ -897,7 +929,15 @@ impl Element for BranchStamper {
                 continue;
             }
             let line = self.active_line();
-            if self.kind == StampKind::Text && !cut_cue(&mut buf, line.start) {
+            let left = match self.kind {
+                StampKind::Audio => self.cut_padding(&mut buf),
+                StampKind::Text => cut_cue(&mut buf, line.start),
+                StampKind::Video => {
+                    self.time_picture(&mut buf, line);
+                    true
+                }
+            };
+            if !left {
                 continue;
             }
             if buf.pts.is_some() {
@@ -905,9 +945,6 @@ impl Element for BranchStamper {
             }
             if buf.dts.is_some() {
                 buf.dts = line.to_pipeline(buf.dts);
-            }
-            if self.kind == StampKind::Video {
-                self.time_picture(&mut buf);
             }
             let end_pts = match (self.kind, self.audio_fmt, buf.pts.is_some()) {
                 (StampKind::Audio, Some(fmt), true) if fmt.frame_stride() > 0 => {
@@ -1399,6 +1436,40 @@ mod tests {
             harness.push_event(Event::Eos).unwrap();
             assert_eq!(anchor.end_pts(), Timestamp::from_millis(end), "{duration} {frame_ns}");
         }
+    }
+
+    #[test]
+    fn what_a_coder_padded_behind_the_end_of_the_sound_is_cut_to_the_sample() {
+        // item time 5 s plays at 1 s, the sound ends 1000 samples into the second buffer
+        let line = ItemLine { base: Timestamp::NONE, start: Timestamp::from_secs(5) };
+        let before = GaplessAnchor::new(BRANCH_AUDIO, true);
+        before.advance_end(StampKind::Audio, Timestamp::from_secs(1));
+        let own = GaplessAnchor::with_line(BRANCH_AUDIO, false, line);
+        let end = time_at(5 * 48_000 + 2_024, 48_000);
+        let stamper = BranchStamper::new(
+            ItemId(1),
+            StampKind::Audio,
+            Some(before),
+            Arc::clone(&own),
+            GaplessTimeline::new(sample_segment(1, 0)),
+        );
+        let mut harness = Harness::new(stamper.with_sound_end(end.0));
+        let fields = [
+            (FIELD_RATE, ValueDesc::Int(48_000)),
+            (FIELD_CHANNELS, ValueDesc::Int(2)),
+            (FIELD_SAMPLE, ValueDesc::Id("f32")),
+        ];
+        harness.fix_sink_format(BranchStamper::IN, FAMILY, &fields);
+        for unit in 0..4 {
+            let mut sound = harness.alloc(&[1u8; 1024 * 8]);
+            sound.pts = time_at(5 * 48_000 + unit * 1024, 48_000);
+            harness.push(sound).unwrap();
+        }
+        let frames: Vec<usize> = std::iter::from_fn(|| harness.pull(BranchStamper::OUT))
+            .map(|sound| sound.memory.len() / 8)
+            .collect();
+        assert_eq!(frames, [1024, 1000]);
+        assert_eq!(own.end_pts(), time_at(48_000 + 2_024, 48_000), "the next item follows there");
     }
 
     #[test]

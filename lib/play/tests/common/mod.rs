@@ -189,6 +189,8 @@ pub struct Watched {
     /// None for a film without sound.
     renderer: Option<Renderer>,
     pub moments: Vec<Moment>,
+    /// The frames of sound the player gave.
+    pub frames: usize,
     pub over: bool,
 }
 
@@ -203,7 +205,7 @@ impl Watched {
         let mut player = Player::open_file(path, config).unwrap();
         player.set_audio_offset_ns(0).unwrap();
         let renderer = player.take_capture_renderer();
-        Self { player, renderer, moments: Vec::new(), over: false }
+        Self { player, renderer, moments: Vec::new(), frames: 0, over: false }
     }
 
     /// Plays for `span_ms` of the device's time or until the player is done.
@@ -212,18 +214,19 @@ impl Watched {
         let begun = Instant::now();
         for step in 1..=span_ms / MOMENT_MS {
             if let Some(renderer) = &mut self.renderer {
-                renderer.render(&mut block);
+                self.frames += renderer.render(&mut block);
             }
             let heard = (block[480] * 32_768.0).round() as u16;
             let due = begun + Duration::from_millis(step * MOMENT_MS);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
-            let seen = self.player.frame_slot().unwrap().with_latest(|frame| match frame {
+            let shown = |frame: Option<&PresentedFrame>| match frame {
                 Some(PresentedFrame::Raw(raw)) => {
                     let bytes = raw.memory.data();
                     u16::from_le_bytes([bytes[0], bytes[1]])
                 }
                 _ => 0,
-            });
+            };
+            let seen = self.player.frame_slot().map_or(0, |slot| slot.with_latest(shown));
             let position = self.player.position().nanos().unwrap_or(0) / 1_000_000;
             self.moments.push(Moment { heard, seen, position });
             while let Some(event) = self.player.poll_event() {

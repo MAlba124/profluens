@@ -375,6 +375,18 @@ pub struct Opened {
 }
 
 impl Opened {
+    /// Where the real sound of `track` ends on the stamps of what a decoder puts out behind
+    /// [`pipeline::demuxer`], 0 for a track that states no end. The demuxer of a bare MP3 has the
+    /// decoder's own delay cut too, which [`TrackDesc::audio_end_ns`] counts in.
+    pub fn sound_end_ns(&self, track: &TrackDesc) -> u64 {
+        let ahead = match self.kind {
+            Kind::Mp3 => profluens_containers::mp3::index::DECODER_DELAY,
+            _ => 0,
+        };
+        let ahead_ns = ahead * 1_000_000_000 / u64::from(track.rate.max(1));
+        track.audio_end_ns.saturating_sub(ahead_ns)
+    }
+
     /// [`Brand::of`] its head.
     pub fn brand(&self) -> Brand {
         Brand::of(self.kind, &self.head)

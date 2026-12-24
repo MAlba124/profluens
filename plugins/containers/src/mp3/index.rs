@@ -9,7 +9,10 @@ use profluens_core::time::Timestamp;
 
 use crate::mp3::props::{AudioProps, TAG_FRAME_PROBE, TagFrame, XingToc, probe_props, tag_frame};
 
-/// Audio past the tag searched for the first frame. A Layer III frame is at most 1441 bytes.
+/// The bytes of the largest Layer III frame.
+pub const FRAME_MAX: u64 = 1441;
+
+/// Audio past the tag searched for the first frame.
 pub const WINDOW: usize = 8 * 1024;
 
 const TAG_HEAD: usize = 10;

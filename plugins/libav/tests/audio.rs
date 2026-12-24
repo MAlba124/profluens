@@ -960,6 +960,41 @@ fn one_wrong_stamp_and_jitter_leave_ac3_as_it_is() {
     assert!(sound(&jitter) == sound(&plain), "jitter");
 }
 
+/// A seek may land on units the decoder can not start at, the parser steps over them.
+#[test]
+fn truehd_from_inside_a_group_is_at_the_stamp_of_its_first_whole_unit() {
+    let Some(bytes) = stream("group.thd", 2, &["-c:a", "truehd", "-strict", "-2", "-f", "truehd"])
+    else {
+        return;
+    };
+    // an access unit states its length in words of 16 bits, a major sync leads a group
+    let mut units = Vec::new();
+    let mut rest = &bytes[..];
+    while rest.len() > 8 {
+        let len = usize::from(u16::from_be_bytes([rest[0] & 0x0F, rest[1]])) * 2;
+        let (unit, behind) = rest.split_at(len.min(rest.len()));
+        units.push(unit);
+        rest = behind;
+    }
+    let sync = |unit: &[u8]| unit.len() > 8 && unit[4..7] == [0xF8, 0x72, 0x6F];
+    let first = units.iter().position(|unit| sync(unit)).expect("a major sync");
+    let from = first + 3;
+    let whole = from + units[from..].iter().position(|unit| sync(unit)).expect("a second one");
+    let at = |unit: usize| Timestamp::from_millis(1_000 + (unit * 40).div_ceil(48) as u64);
+    let mut h = Harness::with_slot_size(LibavAudioDec::truehd(), SLOT);
+    let mut out = Vec::new();
+    for (index, unit) in units.iter().enumerate().skip(from) {
+        let mut buf = h.alloc(unit);
+        buf.pts = at(index);
+        h.push(buf).expect("push");
+        out.extend(h.drain_outputs());
+    }
+    out.extend(h.eos().expect("eos"));
+    assert!(whole > from + 2, "units ahead of the sync");
+    let starts = out.first().expect("sound").pts;
+    assert!(starts.0.abs_diff(at(whole).0) < 1_000_000, "{starts:?}, not {:?}", at(whole));
+}
+
 /// Frames that go through the parser, a packet each.
 #[test]
 fn a_parsed_frame_that_is_not_to_be_heard_is_decoded_and_left_out() {

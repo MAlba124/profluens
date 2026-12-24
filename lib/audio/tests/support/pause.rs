@@ -9,6 +9,7 @@ const MS: u64 = 1_000_000;
 /// Feeds `packets` stamped in whole milliseconds as Matroska does, those from the middle on
 /// `pause_ms` later. The sound before and behind the pause has to run on without a break, and the
 /// pause has to open where the middle packet says, to within `slack_ms`.
+#[allow(dead_code)] // not every test file takes this
 pub fn check(
     harness: &mut Harness,
     head: Option<&[u8]>,

@@ -800,8 +800,7 @@ impl LibavAudioDec {
             self.drop_front(parsed.used);
             match parsed.sent {
                 Some((sent, _)) => {
-                    let unheard = self.unheard.contains(&self.frame_end);
-                    let (due, inside) = self.frame_stamp(self.base);
+                    let Stated { due, inside, unheard } = self.stated(self.base, parsed.len);
                     // The frames behind the first of a buffer carry no stamp.
                     if unheard {
                         self.clear_way(ctx);
@@ -817,22 +816,29 @@ impl LibavAudioDec {
         }
     }
 
-    /// The stamp of the frame parsed out up to byte `end`, that of the input buffer it is the
-    /// first to begin in, a PES states the time of that one (H.222.0 2.4.3.7). `true` where the
-    /// buffer began inside the frame before, a container that cuts by size may mean its first byte.
-    fn frame_stamp(&mut self, end: u64) -> (Timestamp, bool) {
-        let start = std::mem::replace(&mut self.frame_end, end);
-        let mut due = (std::mem::replace(&mut self.next_stamp, Timestamp::NONE), true);
+    /// What the input buffers say of the frame of `len` bytes parsed out up to byte `end`. Its
+    /// stamp is that of the buffer it is the first to begin in, a PES states the time of that one
+    /// (H.222.0 2.4.3.7).
+    fn stated(&mut self, end: u64, len: usize) -> Stated {
+        let behind = std::mem::replace(&mut self.frame_end, end);
+        let start = end.saturating_sub(len as u64).max(behind);
+        let mut due = std::mem::replace(&mut self.next_stamp, Timestamp::NONE);
+        let mut inside = true;
         while let Some(&(at, pts)) = self.stamps.front()
             && at < end
         {
             self.stamps.pop_front();
-            match at == start {
-                true => due = (pts, false),
-                false => self.next_stamp = pts,
+            if at > start {
+                self.next_stamp = pts;
+            } else {
+                (due, inside) = (pts, at < start);
             }
         }
-        due
+        // the parser stepped over what it can not start on
+        if start > behind && due.is_some() && self.rebase != Rebase::Counting {
+            self.rebase = Rebase::At(due);
+        }
+        Stated { due, inside, unheard: self.unheard.contains(&start) }
     }
 
     /// Frames decoded and not put out.
@@ -1206,9 +1212,9 @@ impl LibavAudioDec {
             }
             if let Some(decoder) = &mut self.decoder {
                 match decoder.parse_send(&self.buf, lav::NONE, &mut |_| None) {
-                    Ok(lav::Parsed { sent: Some((sent, _)), .. }) => {
-                        let unheard = self.unheard.contains(&self.frame_end);
-                        let (due, inside) = self.frame_stamp(self.base + self.buf.len() as u64);
+                    Ok(lav::Parsed { sent: Some((sent, _)), len, .. }) => {
+                        let end = self.base + self.buf.len() as u64;
+                        let Stated { due, inside, unheard } = self.stated(end, len);
                         match unheard {
                             true => self.clear_way(ctx),
                             false => self.settle(ctx, due, inside),
@@ -1534,6 +1540,16 @@ fn lace(out: &mut Vec<u8>, ident: &[u8], setup: &[u8]) {
     out.extend_from_slice(ident);
     out.extend_from_slice(&VORBIS_COMMENT);
     out.extend_from_slice(setup);
+}
+
+/// What the input states of a frame parsed out of it.
+struct Stated {
+    due: Timestamp,
+    /// The buffer that carried the stamp began inside the frame before, a container that cuts by
+    /// size may mean its first byte.
+    inside: bool,
+    /// It is decoded and not heard.
+    unheard: bool,
 }
 
 /// The stamp after libavcodec drops `skip` front samples. A zero stamp is held.

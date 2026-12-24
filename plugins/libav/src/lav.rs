@@ -307,6 +307,8 @@ pub enum Received {
 
 pub struct Parsed {
     pub used: usize,
+    /// The bytes of the packet sent.
+    pub len: usize,
     /// A packet the decoder refused is no parse error, the bytes behind it are still the stream.
     pub sent: Option<(Result<Sent, LavError>, i64)>,
 }
@@ -459,13 +461,13 @@ impl Decoder {
             return Err(LavError::from_code(used));
         }
         if out.is_null() || len == 0 {
-            return Ok(Parsed { used: used as usize, sent: None });
+            return Ok(Parsed { used: used as usize, len: 0, sent: None });
         }
         // SAFETY: the parser's packet stays valid until its next call, after this send.
         let code = self.with_direct(direct, |raw| unsafe {
             ffi::pf_lav_send(raw, out, len, out_pts, NONE, 0)
         });
-        Ok(Parsed { used: used as usize, sent: Some((sent(code), out_pts)) })
+        Ok(Parsed { used: used as usize, len, sent: Some((sent(code), out_pts)) })
     }
 
     pub fn drain(&mut self) -> Result<(), LavError> {

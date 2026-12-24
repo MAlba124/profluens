@@ -987,6 +987,16 @@ impl Tables {
         self.frag.as_ref().map_or(&[], |frag| &frag.fragments)
     }
 
+    /// Whether no key lies past the one at `key_ns` up to `point`, by the fragments listed.
+    fn last_key_before(&self, point: u64, key_ns: u64) -> bool {
+        let Some(frag) = &self.frag else { return false };
+        let next = frag.fragments.partition_point(|fragment| fragment.time_ns <= point);
+        let last = next.checked_sub(1).and_then(|last| frag.fragments.get(last));
+        // a list may state a time in ticks of its own
+        let is_last = last.is_some_and(|last| last.time_ns <= key_ns.saturating_add(1_000_000));
+        is_last && (frag.whole || next < frag.fragments.len())
+    }
+
     pub fn fragmented_duration_ns(&self) -> u64 {
         self.frag.as_ref().map_or(0, |frag| frag.duration_ns)
     }
@@ -1481,7 +1491,28 @@ struct Walk {
     /// How many of `walked` the index built last holds.
     published: usize,
     reach: Reach,
+    /// What each track holds back behind a restart, see [`Mp4Reader::hold`].
+    holds: Vec<Hold>,
+    /// The samples let out of a hold, ahead of the rest of the run.
+    freed: VecDeque<ResolvedSample>,
 }
+
+/// The pictures of a track from the last random access point at or before the point of a seek, as
+/// far as read. A group of pictures may run over many fragments, and only one past the point says
+/// that no later key comes before it.
+// An empty Vec allocates nothing.
+#[derive(Default)]
+struct Hold {
+    on: bool,
+    bytes: usize,
+    /// Where a source that went back for another track resumes this one.
+    from: u64,
+    group: Vec<ResolvedSample>,
+}
+
+/// The most the tracks of a stream hold back together. A larger group goes out from its key where
+/// the index says it is the last before the point, else its track starts at the next key.
+const HELD_MAX: usize = 64 << 20;
 
 /// Where the walk stands on the fragments the index lists, see [`Walk::walked`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1691,8 +1722,12 @@ impl Mp4Reader {
         if self.paced {
             self.repace();
         }
-        if let Some(gate) = self.walk.as_mut().and_then(|walk| walk.gates.get_mut(track)) {
-            *gate = if on { Gate::NextSync } else { Gate::Shut };
+        if let Some(walk) = self.walk.as_mut() {
+            if let Some(gate) = walk.gates.get_mut(track) {
+                *gate = if on { Gate::NextSync } else { Gate::Shut };
+                walk.holds[track] = Hold::default();
+                walk.freed.retain(|sample| sample.track_index != track);
+            }
             return;
         }
         let video = self.tables.rules.get(track).is_some_and(|rule| rule.kind == TrackKind::Video);
@@ -1728,7 +1763,18 @@ impl Mp4Reader {
         }
         if let Some(walk) = self.walk.as_mut() {
             let resume = walk.resume(&self.cursor);
+            // the other tracks keep what they hold, it lies before the resume
+            let mut freed = std::mem::take(&mut walk.freed);
+            freed.retain(|sample| sample.track_index != track);
+            let mut holds = std::mem::take(&mut walk.holds);
+            for (at, hold) in holds.iter_mut().enumerate() {
+                match at != track && !hold.group.is_empty() {
+                    true => hold.from = hold.from.max(resume),
+                    false => *hold = Hold::default(),
+                }
+            }
             walk.restart(to_byte);
+            (walk.freed, walk.holds) = (freed, holds);
             for gate in walk.gates.iter_mut().filter(|gate| **gate == Gate::Open) {
                 *gate = Gate::Past { byte: resume };
             }
@@ -2283,8 +2329,63 @@ impl Mp4Reader {
         })
     }
 
+    /// Takes `sample` of a track that holds back. A random access point at or before the point of
+    /// the seek starts its group anew, by its NAL types where they say. The first sample past the
+    /// point lets the group out ahead of it. Without a group the track waits for its next key.
+    fn hold(&mut self, sample: ResolvedSample, at: u64) -> Option<ResolvedSample> {
+        let track = sample.track_index;
+        let rule = self.tables.rules.get(track)?;
+        let walk = self.walk.as_mut()?;
+        let Some(&Gate::From { bound_ns }) = walk.gates.get(track) else { return Some(sample) };
+        let shift = i128::from(walk.shift);
+        let key = rule
+            .rap
+            .and_then(|(syntax, len)| rap::random_access(syntax, len, sample.payload.data()));
+        let (key, past) = (key.unwrap_or(sample.sync), rule.stamp(sample.pts, shift) > bound_ns);
+        let hold = walk.holds.get_mut(track)?;
+        if at < hold.from {
+            return None;
+        }
+        match (key, past) {
+            (true, false) => (hold.bytes, hold.group) = (0, Vec::new()),
+            (false, _) if hold.group.is_empty() => return None,
+            (true, true) if hold.group.is_empty() => {
+                walk.release(track);
+                return Some(sample);
+            }
+            _ => {}
+        }
+        // a copy, the window would hold every slot of the source's pool
+        let sample = sample.owned();
+        hold.bytes += sample.payload.data().len();
+        hold.group.push(sample);
+        let from = hold.group.first().map_or(0, |first| rule.stamp(first.pts, shift));
+        if past {
+            walk.release(track);
+        } else if walk.holds.iter().map(|hold| hold.bytes).sum::<usize>() > HELD_MAX {
+            match self.tables.last_key_before(bound_ns, from) {
+                true => walk.release(track),
+                false => walk.holds[track] = Hold { on: true, ..Hold::default() },
+            }
+        }
+        None
+    }
+
+    /// The stream is over, what is held back goes out.
+    pub fn finish(&mut self) {
+        let Some(walk) = self.walk.as_mut() else { return };
+        for track in 0..walk.holds.len() {
+            if !walk.holds[track].group.is_empty() {
+                walk.release(track);
+            }
+        }
+    }
+
     fn next_fragment_sample(&mut self) -> Option<ResolvedSample> {
         loop {
+            if let Some(sample) = self.walk.as_mut()?.freed.pop_front() {
+                return Some(sample);
+            }
             let (step, at) = self.walk.as_ref().map(|walk| (walk.step, walk.at))?;
             match step {
                 Step::Lost => {
@@ -2314,7 +2415,13 @@ impl Mp4Reader {
                                 };
                             }
                             walk.next += 1;
-                            return Some(sample);
+                            match walk.holds[s.track()].on {
+                                false => return Some(sample),
+                                true => match self.hold(sample, s.offset()) {
+                                    Some(sample) => return Some(sample),
+                                    None => continue,
+                                },
+                            }
                         }
                         None => {
                             walk.run.clear();
@@ -2331,7 +2438,13 @@ impl Mp4Reader {
                     let mut sample = self.slice(wanted)?;
                     self.cursor.advance(&self.tables.stbl);
                     sample.span = self.span_ahead(id, wanted);
-                    return Some(sample);
+                    match self.walk.as_ref()?.holds[wanted.track()].on {
+                        false => return Some(sample),
+                        true => match self.hold(sample, wanted.offset()) {
+                            Some(sample) => return Some(sample),
+                            None => continue,
+                        },
+                    }
                 }
                 Step::Box => {
                     self.drop_before(at);
@@ -2512,27 +2625,31 @@ impl Mp4Reader {
                 _ => {}
             }
         }
-        for (track, (gate, byte)) in walk.gates.iter_mut().zip(gates.iter_mut()).enumerate() {
-            *byte = match *gate {
+        for (track, byte) in gates.iter_mut().enumerate().take(walk.gates.len()) {
+            *byte = match walk.gates[track] {
                 Gate::Open => 0,
                 Gate::Shut => SHUT,
-                Gate::From { .. } if best[track] == SHUT => first[track],
                 Gate::From { bound_ns } => {
-                    let Some((pts, n)) = last[track] else { continue };
                     let rule = &tables.rules[track];
-                    let duration = tables.stbl[track].lasts(n).unwrap_or(0);
-                    if rule.stamp(pts, shift) >= bound_ns
-                        || rule.stamp(pts.saturating_add(duration), shift) > bound_ns
-                    {
-                        best[track]
-                    } else {
-                        SHUT
+                    let past = last[track].is_some_and(|(pts, n)| {
+                        let duration = tables.stbl[track].lasts(n).unwrap_or(0);
+                        rule.stamp(pts, shift) >= bound_ns
+                            || rule.stamp(pts.saturating_add(duration), shift) > bound_ns
+                    });
+                    let of = |byte: u64| Some(byte).filter(|byte| *byte != SHUT);
+                    match walk.passes(track, rule, (of(best[track]), of(first[track])), past, 0) {
+                        Pass::From(byte) => byte,
+                        Pass::Held(from) => {
+                            *byte = from;
+                            continue;
+                        }
+                        Pass::None => SHUT,
                     }
                 }
                 Gate::NextSync | Gate::Past { .. } => first[track],
             };
             if *byte != SHUT {
-                *gate = Gate::Open;
+                walk.gates[track] = Gate::Open;
             }
         }
         cursor.seek_byte(&tables.stbl, body);
@@ -2593,6 +2710,7 @@ impl Mp4Reader {
             walk.shift = walk.shift.saturating_add(later);
         }
         walk.epoch = walk.epoch.wrapping_add(1);
+        walk.unhold();
         walk.walked.clear();
         (walk.published, walk.reach) = (0, Reach::Off);
         let rules = rules_of(&movie.tracks);
@@ -2635,6 +2753,19 @@ pub struct ResolvedSample {
 pub enum SamplePayload {
     Slice(Memory),
     Copied(Vec<u8>),
+}
+
+impl ResolvedSample {
+    /// With its bytes copied out of the window.
+    // Per picture held back behind a seek.
+    #[allow(clippy::disallowed_methods)]
+    fn owned(self) -> ResolvedSample {
+        let payload = match self.payload {
+            SamplePayload::Slice(mem) => SamplePayload::Copied(mem.data().to_vec()),
+            copied => copied,
+        };
+        ResolvedSample { payload, ..self }
+    }
 }
 
 impl SamplePayload {
@@ -3038,6 +3169,14 @@ fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>) {
     });
 }
 
+/// What [`Walk::passes`] lets through of a run.
+enum Pass<T> {
+    None,
+    From(T),
+    /// From there into the track's hold.
+    Held(T),
+}
+
 impl Walk {
     // Cold path, once per reader of a fragmented movie.
     #[allow(clippy::disallowed_methods)]
@@ -3059,6 +3198,57 @@ impl Walk {
             walked: Vec::new(),
             published: 0,
             reach: Reach::Off,
+            holds: (0..tracks).map(|_| Hold::default()).collect(),
+            freed: VecDeque::new(),
+        }
+    }
+
+    /// Drops what the tracks hold back and what they let out of it.
+    fn unhold(&mut self) {
+        self.holds.iter_mut().for_each(|hold| *hold = Hold::default());
+        self.freed.clear();
+    }
+
+    /// Lets out what `track` holds back, it passes from here on.
+    fn release(&mut self, track: usize) {
+        let hold = std::mem::take(&mut self.holds[track]);
+        self.freed.extend(hold.group);
+        self.gates[track] = Gate::Open;
+    }
+
+    /// How `track`, waiting for the point of a seek, passes a run it has its last key at or before
+    /// the point at `best` in, else its first key at `first`. `past` where the run reaches the
+    /// point, `start` is the first place of it.
+    fn passes<T>(
+        &mut self,
+        track: usize,
+        rule: &Rule,
+        (best, first): (Option<T>, Option<T>),
+        past: bool,
+        start: T,
+    ) -> Pass<T> {
+        let from = match best {
+            Some(best) if past => Some(best),
+            Some(best) if rule.kind == TrackKind::Video => {
+                self.holds[track].on = true;
+                let from = if self.holds[track].group.is_empty() { best } else { start };
+                return Pass::Held(from);
+            }
+            Some(_) => None,
+            None if rule.kind == TrackKind::Video
+                && (rule.rap.is_some() || !self.holds[track].group.is_empty()) =>
+            {
+                self.holds[track].on = true;
+                return Pass::Held(start);
+            }
+            None => first,
+        };
+        match from {
+            Some(from) => {
+                (self.holds[track], self.gates[track]) = (Hold::default(), Gate::Open);
+                Pass::From(from)
+            }
+            None => Pass::None,
         }
     }
 
@@ -3067,6 +3257,7 @@ impl Walk {
         self.head.clear();
         self.run.clear();
         self.next_dts.iter_mut().for_each(|next| *next = 0);
+        self.unhold();
     }
 
     fn lose(&mut self, error: Mp4Error) {
@@ -3120,28 +3311,24 @@ impl Walk {
     }
 
     /// Let through the run as each track's gate says, in `moof` order. A sync sample comes from
-    /// the sample flags (ISO/IEC 14496-12 8.8.3.1). A fragment ending before the bound is
-    /// dropped whole and the gate stays.
+    /// the sample flags (ISO/IEC 14496-12 8.8.3.1). Pictures of a fragment ending before the bound
+    /// are held back, sound of one is dropped and the gate stays.
     fn gate(&mut self, rules: &[Rule]) {
         if self.gates.iter().all(|gate| *gate == Gate::Open) {
             return;
         }
         let mut cut = [0usize; MAX_TRACKS];
         let shift = i128::from(self.shift);
-        for (track, (gate, rule)) in self.gates.iter_mut().zip(rules).enumerate() {
+        for (track, rule) in rules.iter().enumerate().take(self.gates.len()) {
             let video = rule.kind == TrackKind::Video;
             let stamp = |pts: i64| rule.stamp(pts, shift);
             let of = self.run.iter().filter(|(s, _)| s.track() == track);
-            cut[track] = match *gate {
-                Gate::Open => 0,
-                Gate::Shut => usize::MAX,
-                Gate::NextSync => match of.clone().position(|(s, _)| s.sync() || !video) {
-                    Some(n) => {
-                        *gate = Gate::Open;
-                        n
-                    }
-                    None => usize::MAX,
-                },
+            let mut sync = of.clone();
+            let next = match self.gates[track] {
+                Gate::Open => Some(0),
+                Gate::Shut => None,
+                Gate::NextSync => sync.position(|(s, _)| s.sync() || !video),
+                Gate::Past { byte } => sync.position(|(s, _)| s.offset() >= byte),
                 Gate::From { bound_ns } => {
                     let (mut best, mut first) = (None, None);
                     let mut past = false;
@@ -3159,24 +3346,17 @@ impl Walk {
                             }
                         }
                     }
-                    let from = match (best, first, past) {
-                        (Some(best), _, true) => Some(best),
-                        (None, Some(first), _) => Some(first),
-                        _ => None,
+                    cut[track] = match self.passes(track, rule, (best, first), past, 0) {
+                        Pass::From(n) | Pass::Held(n) => n,
+                        Pass::None => usize::MAX,
                     };
-                    if from.is_some() {
-                        *gate = Gate::Open;
-                    }
-                    from.unwrap_or(usize::MAX)
+                    continue;
                 }
-                Gate::Past { byte } => match of.clone().position(|(s, _)| s.offset() >= byte) {
-                    Some(n) => {
-                        *gate = Gate::Open;
-                        n
-                    }
-                    None => usize::MAX,
-                },
             };
+            cut[track] = next.unwrap_or(usize::MAX);
+            if next.is_some() {
+                self.gates[track] = Gate::Open;
+            }
         }
         let mut seen = [0usize; MAX_TRACKS];
         self.run.retain(|(s, _)| {

@@ -1,0 +1,513 @@
+//! Seeks in fragmented MP4 (ISO/IEC 14496-12 8.8) whose fragments and access points do not line up.
+
+#![cfg(feature = "mp4_demux")]
+// Test fixtures and a test rig, not an element.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+use profluens_containers::mp4::frag::{self, TailAt};
+use profluens_containers::mp4::{Limits, Mp4Demux, Mp4Reader, Tables};
+use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
+use profluens_core::clock::{Clock, MockClock};
+use profluens_core::ctx::Ctx;
+use profluens_core::element::{
+    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
+};
+use profluens_core::error::Error;
+use profluens_core::event::Event;
+use profluens_core::format::OfferDesc;
+use profluens_core::id::{SinkPad, SrcPad};
+use profluens_core::log::DebugSpec;
+use profluens_core::pipeline::{Pipeline, SeekMode};
+use profluens_core::pull::Ask;
+use profluens_core::sched::Stepped;
+use profluens_core::time::Timestamp;
+
+const MS: u64 = 1_000_000;
+/// The milliseconds a picture lasts, and the ticks at 48 kHz a packet of sound does.
+const PICTURE: u32 = 100;
+const PACKET: u32 = 1024;
+const SIZE: usize = 1500;
+
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+fn full(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    boxed(kind, &[&[0u8; 4][..], body].concat())
+}
+
+fn be32(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_be_bytes()).collect()
+}
+
+/// The pictures and the packets of sound a fragment holds, and whether it states its times.
+#[derive(Clone)]
+struct Cut {
+    pictures: Range<u32>,
+    packets: Range<u32>,
+    timed: bool,
+}
+
+/// What names the fragments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Listed {
+    Nowhere,
+    /// A `sidx` with a reference a fragment of the pictures.
+    Sidx,
+    /// An `mfra` with a table a track, the pictures' of those with a key.
+    Mfra,
+}
+
+#[derive(Clone)]
+struct Film {
+    cuts: Vec<Cut>,
+    /// The pictures that are access points.
+    keys: Vec<u32>,
+    listed: Listed,
+    /// A text track without a caption, so the file is pulled where its source serves ranges.
+    text: bool,
+    /// The bytes of a picture.
+    size: usize,
+}
+
+struct Made {
+    film: Film,
+    file: Vec<u8>,
+    head: usize,
+}
+
+fn trak(id: u32, handler: &[u8; 4], scale: u32, dims: [u32; 2], entry: &[u8]) -> Vec<u8> {
+    let mut tkhd = vec![0u8; 8];
+    tkhd.extend(be32(&[id, 0, 0]));
+    tkhd.extend([0u8; 52]);
+    tkhd.extend(be32(&[dims[0] << 16, dims[1] << 16]));
+    let mut mdhd = vec![0u8; 8];
+    mdhd.extend(be32(&[scale, 0, 0x55c4_0000]));
+    let hdlr = [&[0u8; 4][..], handler, &[0u8; 13]].concat();
+    let stbl = [
+        full(b"stsd", &[&be32(&[1])[..], entry].concat()),
+        full(b"stts", &be32(&[0])),
+        full(b"stsz", &be32(&[0, 0])),
+        full(b"stsc", &be32(&[0])),
+        full(b"stco", &be32(&[0])),
+    ]
+    .concat();
+    let minf = boxed(b"minf", &boxed(b"stbl", &stbl));
+    let mdia = boxed(b"mdia", &[full(b"mdhd", &mdhd), full(b"hdlr", &hdlr), minf].concat());
+    boxed(b"trak", &[full(b"tkhd", &tkhd), mdia].concat())
+}
+
+/// A sample that names its track and number.
+fn sample(track: u8, n: u32, size: usize) -> Vec<u8> {
+    let mut body = vec![track; size];
+    body[..4].copy_from_slice(&n.to_be_bytes());
+    body
+}
+
+impl Film {
+    /// A group of `gop` pictures over fragments of `cut` pictures, a second of sound beside.
+    fn even(pictures: u32, gop: u32, cut: u32, listed: Listed) -> Film {
+        let packets = |picture: u32| (picture * PICTURE * 48).div_ceil(PACKET);
+        let cuts = (0..pictures).step_by(cut as usize).map(|from| Cut {
+            pictures: from..(from + cut).min(pictures),
+            packets: packets(from)..packets((from + cut).min(pictures)),
+            timed: true,
+        });
+        let keys = (0..pictures).step_by(gop as usize).collect();
+        Film { cuts: cuts.collect(), keys, listed, text: false, size: SIZE }
+    }
+
+    fn head(&self) -> Vec<u8> {
+        let mut vp09 = vec![0u8; 78];
+        vp09[7] = 1;
+        vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
+        let mut mp4a = vec![0u8; 28];
+        mp4a[7] = 1;
+        mp4a[16..18].copy_from_slice(&[0, 2]);
+        mp4a[24..26].copy_from_slice(&48_000u16.to_be_bytes());
+        let mut esds = vec![0x03, 22, 0, 1, 0, 0x04, 17, 0x40];
+        esds.extend([0u8; 12]);
+        esds.extend([0x05, 2, 0x11, 0x90]);
+        mp4a.extend(full(b"esds", &esds));
+        let mut tx3g = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        tx3g.extend([0u8; 30]);
+        let mut mvhd = vec![0u8; 8];
+        mvhd.extend(be32(&[1000, 0]));
+        mvhd.extend([0u8; 80]);
+        let mut moov = full(b"mvhd", &mvhd);
+        moov.extend(trak(1, b"vide", 1000, [64, 48], &boxed(b"vp09", &vp09)));
+        moov.extend(trak(2, b"soun", 48_000, [0, 0], &boxed(b"mp4a", &mp4a)));
+        let mut mvex = full(b"trex", &be32(&[1, 1, PICTURE, self.size as u32, 0]));
+        mvex.extend(full(b"trex", &be32(&[2, 1, PACKET, SIZE as u32, 0])));
+        if self.text {
+            moov.extend(trak(3, b"text", 1000, [0, 0], &boxed(b"tx3g", &tx3g)));
+            mvex.extend(full(b"trex", &be32(&[3, 1, 0, 0, 0])));
+        }
+        moov.extend(boxed(b"mvex", &mvex));
+        [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"moov", &moov)].concat()
+    }
+
+    fn fragment(&self, cut: &Cut) -> Vec<u8> {
+        let Cut { pictures, packets, timed } = cut;
+        let traf = |id: u32, at: u32, data: u32, flags: &[u32]| {
+            if flags.is_empty() {
+                return Vec::new();
+            }
+            let mut trun = be32(&[0x0000_0401, flags.len() as u32, data]);
+            trun.extend(be32(flags));
+            let tfhd = boxed(b"tfhd", &be32(&[0x0002_0000, id]));
+            let tfdt = if *timed { full(b"tfdt", &be32(&[at])) } else { Vec::new() };
+            boxed(b"traf", &[tfhd, tfdt, boxed(b"trun", &trun)].concat())
+        };
+        let shown: Vec<u32> = pictures
+            .clone()
+            .map(|n| if self.keys.contains(&n) { 0x0200_0000 } else { 0x0101_0000 })
+            .collect();
+        let heard = vec![0x0200_0000; packets.len()];
+        let moof = |data: u32| {
+            let sound = data + (shown.len() * self.size) as u32;
+            let mut body = traf(1, pictures.start * PICTURE, data, &shown);
+            body.extend(traf(2, packets.start * PACKET, sound, &heard));
+            boxed(b"moof", &body)
+        };
+        let moof = moof(moof(0).len() as u32 + 8);
+        let mut data: Vec<u8> = pictures.clone().flat_map(|n| sample(b'V', n, self.size)).collect();
+        data.extend(packets.clone().flat_map(|n| sample(b'A', n, SIZE)));
+        [moof, boxed(b"mdat", &data)].concat()
+    }
+
+    fn made(self) -> Made {
+        let mut file = self.head();
+        let head = file.len();
+        let fragments: Vec<Vec<u8>> = self.cuts.iter().map(|cut| self.fragment(cut)).collect();
+        if self.listed == Listed::Sidx {
+            let mut sidx = be32(&[1, 1000, 0, 0, fragments.len() as u32]);
+            for (fragment, cut) in fragments.iter().zip(&self.cuts) {
+                let sap = if self.keys.contains(&cut.pictures.start) { 0x9000_0000 } else { 0 };
+                let lasts = cut.pictures.len() as u32 * PICTURE;
+                sidx.extend(be32(&[fragment.len() as u32, lasts, sap]));
+            }
+            file.extend(full(b"sidx", &sidx));
+        }
+        let mut at = Vec::new();
+        for fragment in &fragments {
+            at.push(file.len() as u32);
+            file.extend(fragment);
+        }
+        if self.listed == Listed::Mfra {
+            let tfra = |id: u32, rows: Vec<[u32; 2]>| {
+                let mut tfra = be32(&[id, 0, rows.len() as u32]);
+                rows.iter().for_each(|row| tfra.extend([&be32(row)[..], &[1, 1, 1]].concat()));
+                full(b"tfra", &tfra)
+            };
+            let cuts = || self.cuts.iter().zip(&at);
+            let shown = cuts().filter_map(|(cut, at)| {
+                let key = self.keys.iter().find(|key| cut.pictures.contains(key))?;
+                Some([key * PICTURE, *at])
+            });
+            let heard = cuts().filter(|(cut, _)| !cut.packets.is_empty());
+            let mut tables = tfra(1, shown.collect());
+            tables.extend(tfra(
+                2,
+                heard.map(|(cut, at)| [cut.packets.start * PACKET, *at]).collect(),
+            ));
+            let mfro = full(b"mfro", &be32(&[tables.len() as u32 + 24]));
+            file.extend(boxed(b"mfra", &[tables, mfro].concat()));
+        }
+        Made { film: self, file, head }
+    }
+}
+
+/// The numbers of the pictures and of the packets that went out.
+type Out = [Vec<u32>; 2];
+
+impl Made {
+    /// The tables as an open reads them, off the head and the tail.
+    fn tables(&self) -> Tables {
+        let len = self.file.len() as u64;
+        let head = &self.file[..self.head + 400.min(self.file.len() - self.head)];
+        let mut at = TailAt::new(len, frag::sidx_chain(head));
+        let tail = profluens_core::fetch::drive_slice(&mut at, &self.file).unwrap();
+        let mut tables = Tables::resolve(head, &tail.mfra, Limits::default()).expect("resolves");
+        tables.last_fragment(&tail.moof);
+        tables.sidx_chain(&tail, len);
+        tables
+    }
+
+    /// The pictures from the last key at or before `ms` on, the sound from its preroll on.
+    fn due(&self, ms: u32) -> Out {
+        let (pictures, packets) = (
+            self.film.cuts.iter().map(|cut| cut.pictures.end).max().unwrap(),
+            self.film.cuts.iter().map(|cut| cut.packets.end).max().unwrap(),
+        );
+        let key = self.film.keys.iter().rev().find(|key| **key * PICTURE <= ms).unwrap();
+        // the one packet ahead that AAC warms up on
+        let heard = (ms * 48).saturating_sub(PACKET) / PACKET;
+        [(*key..pictures).collect(), (heard..packets).collect()]
+    }
+
+    /// What a reader the seek restarts puts out, fed `chunk` bytes a time.
+    fn read(&self, ms: u32, chunk: usize) -> Out {
+        let mut reader = Mp4Reader::shared(Arc::new(self.tables()));
+        let point = u64::from(ms) * MS;
+        let restart = reader.tables().restart(point, point, &|_| true);
+        reader.seek_stream(restart.to_byte, Some(point), point);
+        let mut out = Out::default();
+        for piece in self.file[restart.to_byte as usize..].chunks(chunk) {
+            reader.push_bytes(piece);
+            drain(&mut reader, &mut out);
+        }
+        reader.finish();
+        drain(&mut reader, &mut out);
+        assert_eq!(reader.take_error(), None);
+        out
+    }
+
+    /// Plays the first pictures through the element, seeks, and gives what went out behind the
+    /// flush. None where the player stays in the group it is in.
+    fn play(&self, pulled: bool, ms: u32, mode: SeekMode) -> Option<Out> {
+        let clock = MockClock::new();
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        let mut p = Pipeline::with(DebugSpec::parse("warn"), false, Arc::clone(&shared));
+        p.set_select_all(false);
+        let file = Arc::from(self.file.as_slice());
+        let src = p.add(MemSrc { file, offer: pulled, at: 0 });
+        let demux = p.add(Mp4Demux::resolved(Mp4Reader::shared(Arc::new(self.tables()))));
+        // small, so the read is still in the first group when the seek comes
+        p.set_element_pool_bytes(src, 4 << 10, 4, 16 << 10);
+        p.set_element_pool_bytes(demux, 16 << 10, 16, 32 << 10);
+        p.link(src.src(OUT), demux.sink(Mp4Demux::IN)).unwrap();
+        p.preroll().unwrap();
+        let out: Arc<Mutex<Seen>> = Arc::default();
+        for n in 0..2 {
+            let pad = p.select(demux, n).unwrap();
+            let sink = p.add(RecSink { pad: n as usize, out: Arc::clone(&out) });
+            p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+        }
+        let mut run: Stepped = p.step(Arc::clone(&shared)).unwrap();
+        let mut sought = false;
+        for _ in 0..1_000_000u64 {
+            if !sought && out.lock().unwrap().numbers[0].len() > 2 {
+                p.control().seek(Timestamp(u64::from(ms) * MS), mode).unwrap();
+                sought = true;
+            }
+            run.service();
+            let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
+                let Some(to) = run.next_deadline() else { break };
+                if to > clock.now() {
+                    clock.advance(Timestamp(to.0 - clock.now().0));
+                }
+                continue;
+            };
+            run.pass(group).expect("a pass");
+        }
+        let _ = run.finish();
+        let seen = out.lock().unwrap();
+        assert!(sought, "the seek came before the end");
+        (seen.flushes == [1, 1]).then(|| seen.numbers.clone())
+    }
+
+    /// Every way to run a seek to `ms` gives what the file means.
+    fn assert_seeks(&self, points: &[u32]) {
+        let listed = self.film.listed;
+        for &ms in points {
+            let due = self.due(ms);
+            for chunk in [1 << 20, 4000, 97] {
+                assert_eq!(self.read(ms, chunk), due, "{listed:?} to {ms} ms in {chunk} bytes");
+            }
+            let texted = Film { text: true, ..self.film.clone() }.made();
+            for (film, pulled) in [(self, false), (&texted, true)] {
+                let Some(out) = film.play(pulled, ms, SeekMode::Accurate) else {
+                    assert_eq!(due[0][0], 0, "no seek to {ms} ms");
+                    continue;
+                };
+                assert_eq!(out, due, "{listed:?} pulled {pulled} to {ms} ms");
+            }
+        }
+    }
+}
+
+fn drain(reader: &mut Mp4Reader, out: &mut Out) {
+    while let Some(sample) = reader.next_sample() {
+        out[sample.track_index].push(number(sample.payload.data()));
+    }
+}
+
+fn number(data: &[u8]) -> u32 {
+    u32::from_be_bytes(data[..4].try_into().unwrap())
+}
+
+static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
+static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];
+static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];
+static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &ANY }];
+
+const fn desc(
+    name: &'static str,
+    sinks: &'static [PadDesc],
+    srcs: &'static [PadDesc],
+) -> ElementDesc {
+    ElementDesc {
+        name,
+        sinks,
+        srcs,
+        props: &[],
+        sched: SchedHint::Active,
+        inputs: if sinks.is_empty() { InputPolicy::None } else { InputPolicy::Any },
+        latency: LatencyDesc::NONE,
+        make_default: None,
+        io: false,
+        couplings: &[],
+    }
+}
+
+static SRC: ElementDesc = desc("memsrc", &[], &SRC_PADS);
+static SINK: ElementDesc = desc("recsink", &SINK_PADS, &[]);
+const OUT: SrcPad = SrcPad(0);
+
+/// Serves the ranges asked, or pushes the file from byte `at` on.
+struct MemSrc {
+    file: Arc<[u8]>,
+    offer: bool,
+    at: usize,
+}
+
+impl Element for MemSrc {
+    fn desc(&self) -> &'static ElementDesc {
+        &SRC
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        if self.offer {
+            ctx.offer_ranges(OUT);
+        }
+        Ok(())
+    }
+
+    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        assert_eq!(ctx.pulled(OUT), self.offer);
+        if !self.offer {
+            if self.at >= self.file.len() {
+                return Ok(Flow::Eos);
+            }
+            let Some(mut buf) = ctx.try_alloc() else { return Ok(Flow::Ok) };
+            let n = buf.memory.capacity().min(self.file.len() - self.at);
+            buf.memory.as_mut_full()[..n].copy_from_slice(&self.file[self.at..self.at + n]);
+            buf.memory.set_len(n);
+            ctx.out(OUT).push(buf);
+            self.at += n;
+            return Ok(Flow::Ok);
+        }
+        while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(OUT) {
+            let from = (offset as usize).min(self.file.len());
+            let to = (from + len as usize).min(self.file.len());
+            buf.memory.as_mut_full()[..to - from].copy_from_slice(&self.file[from..to]);
+            buf.memory.set_len(to - from);
+            ctx.serve(OUT, tag, buf);
+        }
+        Ok(if ctx.asks_over(OUT) { Flow::Eos } else { Flow::Ok })
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if let (Event::FlushStart, Some(target)) = (event, ctx.seek_target()) {
+            self.at = target.to_byte as usize;
+        }
+        Ok(())
+    }
+}
+
+/// What the pads saw behind their last flush.
+#[derive(Default)]
+struct Seen {
+    numbers: Out,
+    flushes: [u32; 2],
+}
+
+struct RecSink {
+    pad: usize,
+    out: Arc<Mutex<Seen>>,
+}
+
+impl Element for RecSink {
+    fn desc(&self) -> &'static ElementDesc {
+        &SINK
+    }
+
+    fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(buf) = inputs.pop() {
+            if !buf.flags.contains(BufferFlags::HEADER) {
+                let number = number(buf.memory.data());
+                self.out.lock().unwrap().numbers[self.pad].push(number);
+            }
+        }
+        Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            let mut seen = self.out.lock().unwrap();
+            seen.numbers[self.pad].clear();
+            seen.flushes[self.pad] += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Groups of 20 pictures in fragments of 5, so three of four fragments start with pictures that
+/// need one before them.
+#[test]
+fn a_seek_into_a_group_over_several_fragments_starts_at_its_key() {
+    for listed in [Listed::Nowhere, Listed::Mfra] {
+        let film = Film::even(60, 20, 5, listed).made();
+        film.assert_seeks(&[0, 700, 1_950, 2_000, 3_950, 4_050, 5_600, 5_950]);
+    }
+}
+
+/// Groups of 80 MiB, more than is held back. One the index names as the last before the point goes
+/// out from its key, where nothing says so the pictures start at the next key.
+#[test]
+fn a_group_too_large_to_hold_goes_out_where_the_index_names_it() {
+    for (listed, first) in [(Listed::Mfra, 20), (Listed::Nowhere, 40)] {
+        let mut film = Film::even(45, 20, 5, listed);
+        film.size = 4 << 20;
+        let film = film.made();
+        let [shown, heard] = film.read(3_950, 1 << 20);
+        assert_eq!(shown, (first..45).collect::<Vec<u32>>(), "{listed:?}");
+        assert_eq!(heard, film.due(3_950)[1], "{listed:?}");
+    }
+}
+
+/// The sound goes on where it was when the source goes back for it, and the pictures held for the
+/// point of the seek before are neither lost nor doubled.
+#[test]
+fn a_track_that_joins_while_a_group_is_held_leaves_it_whole() {
+    let film = Film::even(60, 20, 5, Listed::Nowhere).made();
+    let (ms, whole) = (3_700u32, film.due(3_700));
+    let point = u64::from(ms) * MS;
+    let cut = film.file.windows(4).enumerate().filter(|(_, kind)| kind == b"moof").nth(6);
+    let cut = cut.unwrap().0 + 4000;
+    let mut reader = Mp4Reader::shared(Arc::new(film.tables()));
+    reader.select(1, false);
+    let restart = reader.tables().restart(point, point, &|_| true).to_byte;
+    reader.seek_stream(restart, Some(point), point);
+    let mut out = Out::default();
+    for (join, bytes) in [(false, restart as usize..cut), (true, restart as usize..film.file.len())]
+    {
+        if join {
+            assert_eq!(out, Out::default(), "the group is still held");
+            reader.rejoin(1, restart, point);
+        }
+        for piece in film.file[bytes].chunks(500) {
+            reader.push_bytes(piece);
+            drain(&mut reader, &mut out);
+        }
+    }
+    assert_eq!(out, whole);
+}

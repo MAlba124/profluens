@@ -1879,6 +1879,9 @@ impl Element for Mp4Demux {
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         match event {
             Event::Eos => {
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.finish();
+                }
                 self.flush_exact(ctx);
                 self.publish_walked(ctx, true);
                 self.publish_stale(ctx, true);

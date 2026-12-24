@@ -146,13 +146,16 @@ library is a dependency of any kind.
   off again. `Tables::restart` names the `moof` of the last indexed fragment at or before
   what any track needs, and with no index the first fragment, so a file with neither is sought by reading it from its first fragment to
   the target, all of it through the source and none of it through a decoder. Behind
-  the restart each track is let through by its stamps. Video passes from the last
-  sync sample at or before the point and audio from its pre-roll ahead of it, both
-  found in the first fragment that reaches past them.
+  the restart each track is let through by its stamps. Audio passes from its pre-roll
+  ahead of the point. Video passes from the last sync sample at or before the point. A
+  fragment need not start with one (§8.8.4), so the pictures from the last seen on are
+  copied and held until one past the point, or the end of the stream, says that no later
+  one comes before it. An H.264 or H.265 picture the flags leave out counts as one by its
+  NAL types. At most 64 MiB are held. A larger group goes out from its key where the
+  index names it as the last before the point, else video starts at the next key.
 - **Not read.** A `sidx` that refers to another `sidx` is stepped over. `saio`/`saiz`
   and `senc` (encrypted samples), `sbgp`/`sgpd` in a fragment, and more than one sample
-  description per track. A group of pictures spread over several fragments, sought
-  into behind its first, starts at the next sync sample.
+  description per track.
 
 ## Edit lists (`elst`, §8.6.6)
 

@@ -194,6 +194,11 @@ fn walk(file: &[u8]) -> Walk {
         if size < header {
             return Walk::Malformed;
         }
+        // the head ends at an mdat behind the moov, whole or cut short with the file
+        if &file[a + 4..a + 8] == b"mdat" && moov.is_some() {
+            mdat = Some(at);
+            break;
+        }
         let Some(end) = at.checked_add(size).filter(|&e| e <= len) else {
             return Walk::Truncated;
         };

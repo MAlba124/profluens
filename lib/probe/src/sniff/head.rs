@@ -916,6 +916,12 @@ impl Mp4Walk {
                     if size < header {
                         return Err(Mp4HeadError::Malformed { at });
                     }
+                    // The head ends at an mdat behind the moov, whole or cut short with the file.
+                    if &hdr[4..8] == b"mdat" && self.moov.is_some() {
+                        self.mdat = Some(at);
+                        self.state = Mp4State::Prefix;
+                        continue;
+                    }
                     let Some(end) = at.checked_add(size).filter(|end| *end <= len) else {
                         let end = at.saturating_add(size);
                         return Err(Mp4HeadError::Truncated { at, end, len });
@@ -1241,6 +1247,30 @@ mod tests {
         let err = drive_slice_log(&mut Mp4HeadAt::new(&big, MAX_MOOV + 64), &big, &mut log);
         assert!(matches!(err, Err(Mp4HeadError::TooLarge { at: 12, .. })), "{err:?}");
         assert!(log.is_empty(), "nothing read for either, {log:?}");
+    }
+
+    /// A file cut short in its mdat plays up to the cut wherever the moov ahead of it ends.
+    #[test]
+    fn mp4_head_ahead_of_a_cut_mdat_is_whole() {
+        let lead = boxes(&[(b"ftyp", b"isom"), (b"moov", &[0x4D; 1000])]);
+        let large = [&1u32.to_be_bytes()[..], b"mdat", &1016u64.to_be_bytes(), &[7; 40]].concat();
+        for mdat in [boxes(&[(b"mdat", &[0x55; 1000])]), large] {
+            let file = [&lead[..], &mdat[..56]].concat();
+            let len = file.len() as u64;
+            for window in [0, 64, lead.len() + 4, file.len()] {
+                let window = &file[..window.min(file.len())];
+                let head = drive_slice(&mut Mp4HeadAt::new(window, len), &file).expect("head");
+                assert_eq!(head, lead, "{}", window.len());
+            }
+            assert_eq!(crate::mp4::head_in(&file, len), Some(lead.len()), "the walk in a window");
+        }
+        // the moov itself cut
+        let err = drive_slice(&mut Mp4HeadAt::new(&lead[..64], 900), &lead[..900]);
+        assert!(matches!(err, Err(Mp4HeadError::Truncated { at: 12, end: 1020, len: 900 })));
+        // no moov ahead of the cut mdat
+        let file = boxes(&[(b"ftyp", b"isom"), (b"mdat", &[0x55; 1000])]);
+        let err = drive_slice(&mut Mp4HeadAt::new(&file[..64], 900), &file[..900]);
+        assert!(matches!(err, Err(Mp4HeadError::Truncated { at: 12, .. })), "{err:?}");
     }
 
     #[test]

@@ -311,10 +311,14 @@ impl GaplessAnchor {
         let _ = self.signal.set(signal);
     }
 
-    /// Retires this anchor once a successor splice is committed or playback stops.
-    /// Retired anchors still note flushes and ends but change their state for neither.
+    /// Retires this anchor once a successor splice is committed or playback stops. It holds its
+    /// end until it is released, whatever seek comes, as sinks at their end cancel the change.
     pub fn retire(&self) {
-        self.turn(|phase| Phase { retired: true, has_next: false, ..phase });
+        self.turn(|phase| {
+            let released = phase.state == AnchorState::Released;
+            let state = if released { phase.state } else { AnchorState::Held };
+            Phase { retired: true, has_next: false, state, ..phase }
+        });
     }
 
     /// Reverses retirement when a committed splice fails at start and core rolls back (R3-3, R4-6,
@@ -1628,6 +1632,18 @@ mod tests {
         anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, 3);
         anchor.mark_branch_eos(StampKind::Audio, 3);
         assert_eq!(anchor.held_under(), Some(3));
+    }
+
+    #[test]
+    fn an_item_sought_while_its_change_is_on_its_way_holds_its_end_until_that_settles() {
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO, true);
+        anchor.mark_branch_eos(StampKind::Audio, 0);
+        anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO, 1);
+        anchor.retire();
+        anchor.mark_branch_eos(StampKind::Audio, 1);
+        assert!(anchor.should_hold_eos(), "the sinks would end ahead of the next item");
+        anchor.release_hold();
+        assert!(!anchor.should_hold_eos());
     }
 
     #[test]

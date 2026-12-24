@@ -2514,17 +2514,18 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         control,
         signal,
         held_gen,
-        expected_seek_gen,
     ) = {
         let mut guard = lock_splice_on_run_thread(splice);
         #[cfg(test)]
         {
             guard.last_splice_thread = Some(thread::current().id());
         }
-        let Some(held_gen) = guard.active_anchor.held_under() else {
-            // Signal stays armed on the anchor so the next EOS fires cleanly (NF9).
+        let held_gen = guard.control.seek_gen();
+        if guard.active_anchor.held_under() != Some(held_gen) {
+            // It plays, or a seek on its way is about to end the hold. The end behind that asks
+            // anew (NF9).
             return;
-        };
+        }
         let Some(prepared) = guard.queued_next.take() else {
             guard.active_anchor.clear_has_next();
             guard.active_anchor.release_hold();
@@ -2535,7 +2536,6 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         };
         guard.active_anchor.clear_has_next();
         guard.splice_in_edit = true;
-        let seek_gen = guard.control.seek_gen();
         (
             prepared,
             guard.tails.clone(),
@@ -2547,7 +2547,6 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
             Arc::clone(&guard.control),
             guard.signal.clone(),
             held_gen,
-            seek_gen,
         )
     };
 
@@ -2628,8 +2627,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         // R5-4). splice_in_edit remains true across commit_at so local and source seeks defer.
         let force_busy = {
             let mut guard = lock_splice_on_run_thread(splice);
-            if old_anchor.held_under() != Some(held_gen) || control.seek_gen() != expected_seek_gen
-            {
+            if old_anchor.held_under() != Some(held_gen) || control.seek_gen() != held_gen {
                 return SpliceOutcome::CancelledBySeek;
             }
             if guard.deferred_queued_next.is_some() {
@@ -4364,6 +4362,51 @@ mod tests {
         }
     }
 
+    /// Plays to the end and gives whether a sample below `under` was heard.
+    #[cfg(feature = "pipewire")]
+    fn plays_out(player: &mut Player, renderer: &mut Renderer, under: f32) -> bool {
+        let (mut heard, mut over) = (false, false);
+        let mut scratch = [0.0f32; 1024];
+        player.play();
+        wait_until("the player is over", || {
+            while !over {
+                let frames = renderer.render(&mut scratch);
+                heard |= scratch[..frames * 2].iter().any(|sample| *sample < under);
+                over = std::iter::from_fn(|| player.poll_event())
+                    .any(|event| matches!(event, PlayerEvent::Eos));
+                if frames == 0 {
+                    break;
+                }
+            }
+            over
+        });
+        heard
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn no_next_item_is_spliced_in_while_a_seek_is_on_its_way() {
+        let dir = std::env::temp_dir().join(format!("pf-play-on-way-{}", std::process::id()));
+        let mut player = paused_song(&dir);
+        let mut renderer = player.take_capture_renderer().unwrap();
+        let next = dir.join("next.wav");
+        write_test_wav(&next, 24_000, -12_000);
+        player.queue_next_file(&next).unwrap();
+        // A seek in the log which no branch has started over for.
+        player.control().branch_flush(Timestamp::ZERO, &[], &[]).unwrap();
+        let splice = Arc::clone(player.splice.as_ref().unwrap());
+        splice.lock().unwrap().active_anchor.mark_branch_eos(StampKind::Audio, 0);
+        wait_until("the run thread has looked", || {
+            splice.lock().unwrap().last_splice_thread.is_some()
+        });
+        assert!(splice.lock().unwrap().queued_next.is_some(), "spliced in ahead of the seek");
+
+        player.seek(Timestamp::from_millis(19_500), SeekMode::Accurate).unwrap();
+        assert!(plays_out(&mut player, &mut renderer, -0.2), "the next item is not heard");
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "pipewire")]
     #[test]
     fn an_item_whose_change_failed_and_then_ends_leaves_the_one_that_plays_alone() {
@@ -5941,15 +5984,10 @@ mod tests {
                 guard.active_anchor.should_hold_eos(),
                 "R3-6 regression: has_next was not forced back on cancelled splice"
             );
-            // Reset ended_mask so normal playback from 0 reaches EOS and splices the restored file.
-            guard.active_anchor.reset_for_flush(
-                StampKind::Audio,
-                Timestamp::ZERO,
-                guard.active_anchor.seek_gen(),
-            );
         }
 
-        // Play through item 1 -> item 2 (from the rewound cloned FD!) -> EOS.
+        // A seek to 0 flushes item 1, which plays on into item 2 (from the rewound cloned FD!).
+        player.seek(Timestamp::ZERO, SeekMode::Accurate).unwrap();
         player.play();
         let mut saw_item_two_audio = false;
         let mut saw_eos = false;

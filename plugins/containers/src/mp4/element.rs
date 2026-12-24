@@ -1443,6 +1443,11 @@ impl Mp4Demux {
                 log!(ctx, Level::Debug, "seek", target = target.at, at = at, from = from);
                 if windowed {
                     looks.extend(reader.looks(point.unwrap_or(video_from), target.to_byte));
+                } else if !ctx.pulls(Self::IN) && !ctx.still() {
+                    let before = reader.captions_before(point.unwrap_or(video_from), at);
+                    if before > 0 {
+                        log!(ctx, Level::Warn, "captions_skipped", tracks = before, at = at);
+                    }
                 }
             }
         }

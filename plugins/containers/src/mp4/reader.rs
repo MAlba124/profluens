@@ -23,6 +23,11 @@ pub use crate::mp4::stbl::SampleId;
 use crate::mp4::stbl::{Cursor, Keys, Seeker, TrackIter, TrackTable};
 use stein_arena::ArenaError;
 
+/// The most a pushed restart steps back of the keyframe for a caption that is not up yet. It is
+/// read in order, with all the pictures behind it, and a track stored ahead of a film would have
+/// each seek read the film from its start. 16 s of an 8 Mbit/s film.
+pub(crate) const NEXT_CAPTION_BYTES: u64 = 16 << 20;
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Mp4Error {
     Box(BoxError),
@@ -1034,7 +1039,7 @@ impl Tables {
     /// The time to byte map of the movie. Sync samples of the first
     /// video track, else the first audio track thinned to [`MAX_INDEX_ENTRIES`], or one entry
     /// per indexed fragment. An entry restarts ahead for audio pre-roll and for the sample up
-    /// on a caption track `on`.
+    /// on a caption track `on`, else its next within [`NEXT_CAPTION_BYTES`].
     pub fn seek_index(&self, on: &dyn Fn(usize) -> bool) -> Index {
         self.index_without(on, &[], true, &[]).0
     }
@@ -1116,6 +1121,8 @@ impl Tables {
             return (Index { duration, ..Index::default() }, 0);
         };
         let (stream, grouped) = (Some(track as u32), self.tracks[track].kind() == TrackKind::Video);
+        // captions are named for a pushed source, a pulled one reads the next caption alone
+        let back = if captions { NEXT_CAPTION_BYTES } else { u64::MAX };
         let (captions, uncued) = if captions { self.captions() } else { Default::default() };
         let mut entries: Vec<IndexEntry> = Vec::new();
         let ascends = |entries: &[IndexEntry], time_ns: u64, byte: u64| {
@@ -1183,12 +1190,13 @@ impl Tables {
             index_steps(1);
             let time_ns = self.tracks[track].stamp_ns(s.pts());
             if ascends(&entries, time_ns, s.offset()) {
+                let least = s.offset().saturating_sub(back);
                 if entries.is_empty() {
                     let step = LEAD_STEP_NS.max(time_ns.div_ceil(MAX_LEAD));
                     let ahead = (0..time_ns).step_by(step as usize);
-                    lead = ahead.map(|at| (at, sweep.restart(at, on).to_byte)).collect();
+                    lead = ahead.map(|at| (at, sweep.restart(at, least, on).to_byte)).collect();
                 }
-                let r = sweep.restart(time_ns, on);
+                let r = sweep.restart(time_ns, least, on);
                 entries.push(IndexEntry {
                     time_ns,
                     byte: s.offset(),
@@ -1329,7 +1337,8 @@ struct Sweep<'a> {
 }
 
 impl Sweep<'_> {
-    fn restart(&mut self, point: u64, on: &dyn Fn(usize) -> bool) -> Restart {
+    /// `least` is the first byte a caption behind `point` is gone back to.
+    fn restart(&mut self, point: u64, least: u64, on: &dyn Fn(usize) -> bool) -> Restart {
         let tables = self.tables;
         let mut restart = Restart { to_byte: u64::MAX, at_ns: u64::MAX };
         for (i, ((rule, track), cursor)) in
@@ -1351,7 +1360,7 @@ impl Sweep<'_> {
             let pick = match rule.kind {
                 TrackKind::Other => best
                     .filter(|&(_, pts)| tables.caption_up(i, point, pts))
-                    .or_else(|| cursor.upcoming().map(place)),
+                    .or_else(|| cursor.upcoming().map(place).filter(|next| next.0 >= least)),
                 _ => best.or(first),
             };
             if let Some((offset, pts)) = pick {
@@ -1794,6 +1803,18 @@ impl Mp4Reader {
     pub(crate) fn looks(&self, point: u64, until: u64) -> impl Iterator<Item = Look> + '_ {
         let on = |track: &usize| self.tables.caption(*track, &|track| self.is_on(track));
         (0..self.tables.tracks.len()).filter(on).map(move |track| Look::new(track, point, until))
+    }
+
+    /// How many caption tracks that are on have their sample up at `point`, else their next,
+    /// stored before `from`, where a pushed source restarted. Those captions do not come.
+    pub(crate) fn captions_before(&self, point: u64, from: u64) -> usize {
+        if self.walk.is_some() {
+            return 0;
+        }
+        let before = |&track: &usize| {
+            self.is_on(track) && self.tables.caption_from(track, point).is_some_and(|at| at < from)
+        };
+        (0..self.tables.tracks.len()).filter(before).count()
     }
 
     /// Whether the tables list a fragment, and the first byte past the `moov` one may take.

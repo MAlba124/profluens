@@ -19,7 +19,7 @@ use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
-use profluens_core::log::DebugSpec;
+use profluens_core::log::{DebugSpec, Level, LogRecord, LogWriter};
 use profluens_core::pipeline::{Pipeline, SeekMode};
 use profluens_core::pull::Ask;
 use profluens_core::sched::Stepped;
@@ -179,6 +179,11 @@ fn film(ahead: bool) -> Vec<u8> {
 
 /// [`film`] with these captions.
 fn film_of(captions: &[(u32, u32)], ahead: bool) -> Vec<u8> {
+    film_apart(captions, ahead, 0)
+}
+
+/// [`film_of`] with `hole` bytes of nothing ahead of the first picture.
+fn film_apart(captions: &[(u32, u32)], ahead: bool, hole: usize) -> Vec<u8> {
     let mut vp09 = vec![0u8; 78];
     vp09[7] = 1;
     vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
@@ -241,6 +246,7 @@ fn film_of(captions: &[(u32, u32)], ahead: bool) -> Vec<u8> {
             text_at.push(base + data.len() as u32);
             data.extend_from_slice(bytes);
         }
+        data.resize(data.len() + hole, 0);
         for n in 0..PICTURES {
             video_at.push(base + data.len() as u32);
             let mut picture = vec![b'V'];
@@ -280,6 +286,18 @@ struct Ran {
     captions: usize,
     /// The caption streams the index named uncued when the run ended.
     uncued: Vec<u32>,
+    warned: Vec<&'static str>,
+}
+
+#[derive(Default)]
+struct Warned(Mutex<Vec<&'static str>>);
+
+impl LogWriter for Warned {
+    fn record(&self, record: &LogRecord) {
+        self.0.lock().unwrap().push(record.event);
+    }
+
+    fn line(&self, _level: Level, _message: std::fmt::Arguments<'_>) {}
 }
 
 impl Ran {
@@ -359,7 +377,9 @@ fn script(file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[Do]) -> Ran {
 fn script_in(budget: u64, file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[Do]) -> Ran {
     let clock = MockClock::new();
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
-    let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let mut p = Pipeline::with(DebugSpec::parse("warn"), false, Arc::clone(&shared));
+    let warned = Arc::new(Warned::default());
+    p.set_log_writer(Arc::clone(&warned) as Arc<dyn LogWriter>);
     p.set_select_all(false);
     let asked: Asked = Arc::default();
     let src =
@@ -432,7 +452,8 @@ fn script_in(budget: u64, file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[D
     drop(p);
     let seen = std::mem::take(&mut *out.lock().unwrap());
     let asked = std::mem::take(&mut *asked.lock().unwrap());
-    Ran { seen, asked, restart, captions, uncued }
+    let warned = std::mem::take(&mut *warned.0.lock().unwrap());
+    Ran { seen, asked, restart, captions, uncued, warned }
 }
 
 /// Where sample `n` of track `track` lies and its size.
@@ -496,6 +517,35 @@ fn a_seek_into_a_long_gap_reads_the_next_caption_stored_ahead_of_every_picture()
     let index = Mp4Reader::new(&near).expect("resolves").tables().seek_index(&|_| true);
     let entry = index.entries.iter().find(|entry| entry.time_ns == 40 * S).expect("an entry");
     assert_eq!(entry.restart, entry.byte, "a caption stored behind the key moves no restart");
+}
+
+/// A caption that is not up yet is gone back for within 16 MB of the key by a pushed source, which
+/// reads all that lies between, and said where it is left out. One up is at any distance, and a
+/// pulled source reads either alone.
+#[test]
+fn a_pushed_seek_goes_back_for_the_next_caption_within_a_bound() {
+    const NEXT: &[(u32, u32)] = &[(2, 3), (50, 4)];
+    for (captions, hole, back) in
+        [(NEXT, 15 << 20, true), (NEXT, 17 << 20, false), (&CAPTIONS, 17 << 20, true)]
+    {
+        let file = film_apart(captions, true, hole);
+        let (key, caption) = (sample_at(&file, 0, 40).0, sample_at(&file, 1, 3).0);
+        let index = Mp4Reader::new(&file).expect("resolves").tables().seek_index(&|_| true);
+        let entry = index.entries.iter().find(|entry| entry.time_ns == 40 * S).expect("an entry");
+        let restart = if back { caption } else { key };
+        assert_eq!((entry.byte, entry.restart), (key, restart), "{captions:?} {hole}");
+        for pushed in [true, false] {
+            let demux = Mp4Demux::new(file.clone());
+            let to = Some((40_500, SeekMode::Accurate));
+            let ran = run_to(&file, demux, pushed, Some(5_000), to);
+            let name = format!("{captions:?} {hole} pushed {pushed}");
+            assert_eq!(ran.after_flush(0).first(), Some(&(40 * S)), "{name}");
+            let skipped = pushed && !back;
+            assert_eq!(ran.after_flush(1).last(), (!skipped).then_some(&(50 * S)), "{name}");
+            let said = ran.warned.iter().filter(|event| **event == "captions_skipped").count();
+            assert_eq!(said, usize::from(skipped), "{name} {:?}", ran.warned);
+        }
+    }
 }
 
 /// A text track switched on while the video plays restarts at the key of the position, its

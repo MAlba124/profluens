@@ -31,6 +31,7 @@ pub mod rpu;
 pub mod side;
 mod simd;
 pub mod sink;
+pub mod stand;
 pub mod t35;
 pub mod testsrc;
 pub mod vp9;

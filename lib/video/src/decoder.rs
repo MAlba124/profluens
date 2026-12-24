@@ -38,6 +38,7 @@ use crate::gpuframe::{
 pub use crate::h26x::Scan;
 use crate::side::Writer;
 use crate::simd::{self, Lanes};
+use crate::stand::{Reached, Standing};
 
 const SINK_PAD: SinkPad = SinkPad(0);
 const SRC_PAD: SrcPad = SrcPad(0);
@@ -237,6 +238,7 @@ pub const fn desc_with_props(
     }
 }
 
+#[derive(Clone)]
 pub struct Picture {
     pub width: u32,
     pub height: u32,
@@ -280,6 +282,7 @@ pub enum HeldLayout {
 }
 
 /// A picture the codec keeps until a pool slot is free.
+#[derive(Clone)]
 pub struct Held {
     pub width: u32,
     pub height: u32,
@@ -292,6 +295,7 @@ pub struct Held {
 }
 
 /// A picture in a pool slot or codec memory. `offsets` and `strides` are bytes into `memory`.
+#[derive(Clone)]
 pub struct Sent {
     pub memory: Memory,
     pub width: u32,
@@ -317,6 +321,7 @@ impl Sent {
     }
 }
 
+#[derive(Clone)]
 enum Ready {
     Owned(Picture),
     Held(Held),
@@ -339,10 +344,93 @@ impl Ready {
             Ready::Sent(s) => s.pts,
         }
     }
+
+    fn duration(&self) -> Timestamp {
+        match self {
+            Ready::Owned(p) => p.duration,
+            Ready::Held(h) => h.duration,
+            Ready::Sent(s) => s.duration,
+        }
+    }
+
+    fn handle(&self) -> Option<u32> {
+        match self {
+            Ready::Held(h) => Some(h.handle),
+            Ready::Owned(_) | Ready::Sent(_) => None,
+        }
+    }
+}
+
+/// A picture to be put out at `at`, its own stamp or the presentation point it stands at.
+struct Due {
+    picture: Ready,
+    at: Timestamp,
+    duration: Timestamp,
+    flags: BufferFlags,
+}
+
+impl Due {
+    fn new(picture: Ready, flags: BufferFlags) -> Due {
+        let (at, duration) = (picture.pts(), picture.duration());
+        Due { picture, at, duration, flags }
+    }
+}
+
+/// The pictures on their way out.
+#[derive(Default)]
+struct Queue {
+    ready: VecDeque<Due>,
+    standing: Standing<Ready>,
+    /// Taken out of [`Standing`] during a codec call, given back to the codec behind it.
+    spent: Vec<Ready>,
+    /// The next picture before the point goes out as a preview.
+    preview: bool,
+}
+
+impl Queue {
+    /// Whether another picture than the one taken out has the codec's `handle`.
+    fn shares(&self, handle: u32) -> bool {
+        let same = |p: &Ready| p.handle() == Some(handle);
+        self.ready.iter().any(|d| same(&d.picture)) || self.standing.kept().is_some_and(same)
+    }
+
+    /// Queue `picture`, or keep it while it may be the one that stands at the point.
+    fn put(&mut self, before: bool, picture: Ready) {
+        let pts = picture.pts();
+        if before {
+            let wanted = self.standing.wants(pts);
+            if std::mem::take(&mut self.preview) {
+                if wanted {
+                    self.spent.extend(self.standing.keep(pts, picture.clone()));
+                }
+                self.ready.push_back(Due::new(picture, BufferFlags::PREVIEW));
+            } else if wanted {
+                self.spent.extend(self.standing.keep(pts, picture));
+            }
+            return;
+        }
+        let stood = self.reach(pts);
+        self.ready.extend(stood);
+        self.ready.push_back(Due::new(picture, BufferFlags::empty()));
+    }
+
+    /// The kept picture when the one of `pts` leaves a hole behind the point.
+    fn reach(&mut self, pts: Timestamp) -> Option<Due> {
+        match self.standing.reach(pts) {
+            Reached::Nothing => None,
+            Reached::Drop(kept) => {
+                self.spent.push(kept);
+                None
+            }
+            Reached::Show { picture, at, duration } => {
+                Some(Due { picture, at, duration, flags: BufferFlags::empty() })
+            }
+        }
+    }
 }
 
 pub struct Out<'a> {
-    ready: &'a mut VecDeque<Ready>,
+    queue: &'a mut Queue,
     ctx: &'a mut Ctx,
     watch: &'a mut Watch,
     takes: PixelFormats,
@@ -364,23 +452,27 @@ impl Out<'_> {
 
     pub fn push(&mut self, picture: Picture) {
         self.watch.pictures = self.watch.pictures.saturating_add(1);
-        if !self.decode_only(picture.pts) {
-            self.ready.push_back(Ready::Owned(picture));
-        }
+        self.put(Ready::Owned(picture));
     }
 
     /// Queue a held picture. `false` when it is before the presentation point and the codec must
     /// release it.
     pub fn push_held(&mut self, held: Held) -> bool {
         self.watch.pictures = self.watch.pictures.saturating_add(1);
-        if self.decode_only(held.pts) {
+        self.put(Ready::Held(held))
+    }
+
+    fn put(&mut self, picture: Ready) -> bool {
+        let pts = picture.pts();
+        if self.decode_only(pts) {
             return false;
         }
-        self.ready.push_back(Ready::Held(held));
+        self.queue.put(self.ctx.before_presentation(pts, Timestamp::ZERO), picture);
         true
     }
 
-    /// Whether `pts` is before the presentation point. `true` counts it dropped, so do not push it.
+    /// Whether the picture of `pts` is before the presentation point and of no use there. `true`
+    /// counts it dropped, so do not push it.
     pub fn decode_only(&mut self, pts: Timestamp) -> bool {
         if self.watch.hidden.take(pts) {
             self.ctx.count_drop();
@@ -390,11 +482,8 @@ impl Out<'_> {
             return false;
         }
         // A codec may ask before packing and again on push for the same picture.
-        if pts.is_some() && pts == self.watch.preview {
-            return false;
-        }
-        if self.ctx.take_preview() {
-            self.watch.preview = pts;
+        self.queue.preview |= self.ctx.take_preview();
+        if self.queue.preview || self.queue.standing.wants(pts) {
             return false;
         }
         self.ctx.count_drop();
@@ -403,11 +492,7 @@ impl Out<'_> {
 
     pub fn push_sent(&mut self, sent: Sent) -> bool {
         self.watch.pictures = self.watch.pictures.saturating_add(1);
-        if self.decode_only(sent.pts) {
-            return false;
-        }
-        self.ready.push_back(Ready::Sent(sent));
-        true
+        self.put(Ready::Sent(sent))
     }
 
     /// A pool slot of at least `bytes`. `None` is backpressure, call [`starve`](Self::starve).
@@ -456,6 +541,7 @@ pub const MAX_SLOTS: u32 = 40;
 
 pub const SILENT_UNITS: u32 = 48;
 
+#[derive(Default)]
 struct Watch {
     pictures: u64,
     warned: bool,
@@ -463,33 +549,7 @@ struct Watch {
     settled: bool,
     failed: Option<Error>,
     starved: bool,
-    preview: Timestamp,
     hidden: Hidden,
-}
-
-impl Default for Watch {
-    fn default() -> Self {
-        Watch {
-            pictures: 0,
-            warned: false,
-            silent: 0,
-            settled: false,
-            failed: None,
-            starved: false,
-            preview: Timestamp::NONE,
-            hidden: Hidden::default(),
-        }
-    }
-}
-
-impl Watch {
-    fn preview_flag(&mut self, pts: Timestamp) -> BufferFlags {
-        if pts.is_some() && pts == self.preview {
-            self.preview = Timestamp::NONE;
-            return BufferFlags::PREVIEW;
-        }
-        BufferFlags::empty()
-    }
 }
 
 /// Fixed ring of decode-only stamps. The demuxer stamps a decode-only unit at or before its first
@@ -1411,7 +1471,7 @@ impl DmabufOut {
 pub struct VideoDec<C: Codec> {
     codec: C,
     dmabuf: Option<DmabufOut>,
-    ready: VecDeque<Ready>,
+    queue: Queue,
     shape: Option<(u32, u32, &'static str, Color)>,
     stalled: bool,
     watch: Watch,
@@ -1435,7 +1495,7 @@ impl<C: Codec> VideoDec<C> {
         Self {
             codec: C::new(),
             dmabuf: None,
-            ready: VecDeque::new(),
+            queue: Queue::default(),
             shape: None,
             stalled: false,
             watch: Watch::default(),
@@ -1494,7 +1554,8 @@ impl<C: Codec> VideoDec<C> {
             }
         };
         self.codec.for_each_held(&mut note);
-        for r in &self.ready {
+        let queued = self.queue.ready.iter().map(|d| &d.picture);
+        for r in queued.chain(self.queue.standing.kept()) {
             if let Ready::Sent(s) = r {
                 note(&s.memory);
             }
@@ -1529,7 +1590,8 @@ impl<C: Codec> VideoDec<C> {
     }
 
     fn emit(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        while let Some(p) = self.ready.front() {
+        while let Some(due) = self.queue.ready.front() {
+            let p = &due.picture;
             let shape = p.shape();
             let (width, height, pixfmt, color) = shape;
             // A layout the importer takes with the link's modifier, the picture's own or NV12.
@@ -1630,7 +1692,7 @@ impl<C: Codec> VideoDec<C> {
             };
             let dst = buf.memory.as_mut_full();
             let scratch = self.dmabuf.as_mut().map(|d| &mut d.scratch);
-            let (pts, duration) = match p {
+            match p {
                 Ready::Owned(p) if nv12 => {
                     let f = PixelFormat::from_caps_name(p.pixfmt).unwrap_or(PixelFormat::I420);
                     let mut planes = [PlaneRef::EMPTY; 3];
@@ -1645,7 +1707,6 @@ impl<C: Codec> VideoDec<C> {
                     if let Err(error) = packed {
                         return Err(self.fatal(ctx, error));
                     }
-                    (p.pts, p.duration)
                 }
                 Ready::Owned(p) if pitch.is_some() => {
                     let f = PixelFormat::from_caps_name(p.pixfmt).unwrap_or(PixelFormat::I420);
@@ -1657,7 +1718,6 @@ impl<C: Codec> VideoDec<C> {
                     if let Err(error) = pack_planes_at(dst, f, (width, height), &planes, pitch) {
                         return Err(self.fatal(ctx, error));
                     }
-                    (p.pts, p.duration)
                 }
                 Ready::Owned(p) => {
                     let mut at = 0;
@@ -1665,7 +1725,6 @@ impl<C: Codec> VideoDec<C> {
                         dst[at..at + plane.len()].copy_from_slice(plane);
                         at += plane.len();
                     }
-                    (p.pts, p.duration)
                 }
                 Ready::Held(h) => {
                     let planes = self.codec.held_planes(h.handle);
@@ -1673,7 +1732,6 @@ impl<C: Codec> VideoDec<C> {
                     let packed =
                         pack_slot(dst, scratch, nv12, from, (h.width, h.height), &planes, pitch)
                             .unwrap_or(Err(VideoDecError::HeldLayout { layout: h.layout, pixfmt }));
-                    let (pts, duration, handle) = (h.pts, h.duration, h.handle);
                     match packed {
                         Ok(n) => debug_assert_eq!(n, need),
                         Err(error) => {
@@ -1681,8 +1739,6 @@ impl<C: Codec> VideoDec<C> {
                             return Err(Error::element_failed(ctx.element(), error));
                         }
                     }
-                    self.codec.release_held(handle);
-                    (pts, duration)
                 }
                 Ready::Sent(s) => {
                     let planes = s.planes();
@@ -1697,15 +1753,17 @@ impl<C: Codec> VideoDec<C> {
                             return Err(Error::element_failed(ctx.element(), error));
                         }
                     }
-                    (s.pts, s.duration)
                 }
-            };
+            }
             buf.memory.set_len(need);
-            buf.pts = pts;
-            buf.duration = duration;
-            buf.flags = self.watch.preview_flag(pts);
+            let Some(due) = self.queue.ready.pop_front() else {
+                return Ok(true);
+            };
+            (buf.pts, buf.duration, buf.flags) = (due.at, due.duration, due.flags);
             log!(&*ctx, Level::Trace, "frame", pts = buf.pts);
-            let side = self.carry.take(pts.0).unwrap_or(&[]);
+            let stamp = due.picture.pts();
+            self.let_go(due.picture);
+            let side = self.carry.get(stamp.0).unwrap_or(&[]);
             match (dmabuf, link, self.dmabuf.as_mut()) {
                 (Some(dmabuf), Some((fourcc, _)), Some(d)) => {
                     let pixfmt = PixelFormat::from_caps_name(pixfmt).unwrap_or(PixelFormat::I420);
@@ -1729,24 +1787,23 @@ impl<C: Codec> VideoDec<C> {
                     let sent = ended.and_then(|()| {
                         export(d, ctx, buf, dmabuf, fourcc, &packed[..n], size, side)
                     });
-                    if let Err(error) = sent {
-                        // Held was already released, a later drop_all must not see it again.
-                        self.ready.pop_front();
-                        return Err(Error::element_failed(ctx.element(), error));
-                    }
+                    sent.map_err(|error| Error::element_failed(ctx.element(), error))?;
                 }
                 _ => {
                     attach_side(ctx, &mut buf.memory, side);
                     ctx.out(SRC_PAD).push(buf);
                 }
             }
-            self.ready.pop_front();
+            self.free_side(stamp);
         }
         Ok(true)
     }
 
     fn export_sent(&mut self, ctx: &mut Ctx, fourcc: u32) -> Result<(), Error> {
-        let Some(Ready::Sent(sent)) = self.ready.pop_front() else {
+        let Some(due) = self.queue.ready.pop_front() else {
+            return Ok(());
+        };
+        let Ready::Sent(sent) = due.picture else {
             return Ok(());
         };
         let ended = Dmabuf::of(&sent.memory).and_then(|d| sync_write(d.fd, false).map(|()| d));
@@ -1758,18 +1815,17 @@ impl<C: Codec> VideoDec<C> {
             *plane = (sent.offsets[p], sent.strides[p]);
         }
         let mut buf = ctx.buffer_of(sent.memory);
-        buf.pts = sent.pts;
-        buf.duration = sent.duration;
-        buf.flags = self.watch.preview_flag(sent.pts);
+        (buf.pts, buf.duration, buf.flags) = (due.at, due.duration, due.flags);
         log!(&*ctx, Level::Trace, "frame", pts = buf.pts);
-        let side = self.carry.take(sent.pts.0).unwrap_or(&[]);
+        let side = self.carry.get(sent.pts.0).unwrap_or(&[]);
         let Some(d) = self.dmabuf.as_mut() else {
             return Ok(());
         };
         let shown = (sent.width, sent.height);
         let size = Size { coded: shown, shown };
-        let sent = export(d, ctx, buf, dmabuf, fourcc, &planes[..n], size, side);
-        sent.map_err(|error| Error::element_failed(ctx.element(), error))
+        let exported = export(d, ctx, buf, dmabuf, fourcc, &planes[..n], size, side);
+        self.free_side(sent.pts);
+        exported.map_err(|error| Error::element_failed(ctx.element(), error))
     }
 
     fn after_call(&mut self, ctx: &mut Ctx, pictures: u64) -> Result<(), Error> {
@@ -1804,16 +1860,48 @@ impl<C: Codec> VideoDec<C> {
         }
     }
 
+    /// Free the side data of the picture of `pts` unless it is kept to go out again.
+    fn free_side(&mut self, pts: Timestamp) {
+        if self.queue.standing.kept().is_none_or(|kept| kept.pts() != pts) {
+            self.carry.free(pts.0);
+        }
+    }
+
+    /// Give a picture back to the codec. One that is a preview and stands at the point goes with
+    /// the last of the two.
+    fn let_go(&mut self, picture: Ready) {
+        if let Some(handle) = picture.handle()
+            && !self.queue.shares(handle)
+        {
+            self.codec.release_held(handle);
+        }
+    }
+
     fn drop_front(&mut self) {
-        if let Some(Ready::Held(h)) = self.ready.pop_front() {
-            self.codec.release_held(h.handle);
+        if let Some(due) = self.queue.ready.pop_front() {
+            self.let_go(due.picture);
+        }
+    }
+
+    fn drop_spent(&mut self) {
+        while let Some(picture) = self.queue.spent.pop() {
+            self.let_go(picture);
         }
     }
 
     fn drop_all(&mut self) {
-        while !self.ready.is_empty() {
+        while !self.queue.ready.is_empty() {
             self.drop_front();
         }
+        self.queue.spent.extend(self.queue.standing.clear());
+        self.drop_spent();
+        self.queue.preview = false;
+    }
+
+    /// Follow the presentation point, a start in the middle comes with no event.
+    fn aim(&mut self, ctx: &Ctx) {
+        self.queue.spent.extend(self.queue.standing.aim(ctx.presentation_point()));
+        self.drop_spent();
     }
 }
 
@@ -1885,6 +1973,9 @@ impl<C: Codec> Element for VideoDec<C> {
     }
 
     fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if self.queue.standing.point() != ctx.presentation_point() {
+            self.aim(ctx);
+        }
         loop {
             // No slot, stop taking input. Held pictures keep EOS waiting.
             if !self.emit(ctx)? {
@@ -1904,8 +1995,20 @@ impl<C: Codec> Element for VideoDec<C> {
             };
             let unit = inbuf.memory.data();
             let only = inbuf.flags.contains(BufferFlags::DECODE_ONLY);
-            let before = !again && (only || ctx.before_presentation(inbuf.pts, Timestamp::ZERO));
-            if (before || !again && too_late(ctx)) && self.codec.disposable(unit) {
+            if !again && !only {
+                self.queue.standing.note(inbuf.pts);
+            }
+            if let Some(next) = inputs.front()
+                && !next.flags.contains(BufferFlags::DECODE_ONLY)
+            {
+                self.queue.standing.note(next.pts);
+            }
+            let before = only || ctx.before_presentation(inbuf.pts, Timestamp::ZERO);
+            let spare = match before {
+                true => only || !self.queue.standing.wants(inbuf.pts),
+                false => too_late(ctx),
+            };
+            if !again && spare && self.codec.disposable(unit) {
                 log!(&*ctx, Level::Trace, "skip_disposable", pts = inbuf.pts, before = before);
                 ctx.count_drop();
                 continue;
@@ -1919,8 +2022,9 @@ impl<C: Codec> Element for VideoDec<C> {
             let pictures = self.watch.pictures;
             self.watch.warned = false;
             let mut out =
-                Out { ready: &mut self.ready, ctx, watch: &mut self.watch, takes: self.takes };
+                Out { queue: &mut self.queue, ctx, watch: &mut self.watch, takes: self.takes };
             self.codec.decode_memory(&inbuf.memory, inbuf.pts, inbuf.duration, &mut out);
+            self.drop_spent();
             self.after_call(ctx, pictures)?;
             // Wait for a slot unless the pool grew, then retry at once.
             if std::mem::take(&mut self.watch.starved) {
@@ -1944,11 +2048,12 @@ impl<C: Codec> Element for VideoDec<C> {
                 self.tell_late(ctx, q.lateness > 0)
             }
             Event::FlushStart => {
-                log!(&*ctx, Level::Debug, "flush", ready = self.ready.len());
+                log!(&*ctx, Level::Debug, "flush", ready = self.queue.ready.len());
                 self.report_refused(ctx);
                 self.tell_late(ctx, false);
                 self.carry.clear();
                 self.drop_all();
+                self.aim(ctx);
                 self.pending = None;
                 self.codec.reset();
                 self.stalled = false;
@@ -1961,29 +2066,44 @@ impl<C: Codec> Element for VideoDec<C> {
             }
             // A skip keeps codec state since the pictures it needs are in flight.
             Event::SkippedTo { to_time } => {
-                let mut i = 0;
+                self.aim(ctx);
+                self.queue.preview = false;
                 let mut dropped = 0u32;
-                while i < self.ready.len() {
-                    if !ctx.before_presentation(self.ready[i].pts(), Timestamp::ZERO) {
-                        i += 1;
+                for _ in 0..self.queue.ready.len() {
+                    let Some(due) = self.queue.ready.pop_front() else {
+                        break;
+                    };
+                    let pts = due.picture.pts();
+                    if !ctx.before_presentation(pts, Timestamp::ZERO) {
+                        self.queue.ready.push_back(due);
                         continue;
                     }
                     ctx.count_drop();
                     dropped += 1;
-                    if let Some(Ready::Held(h)) = self.ready.remove(i) {
-                        self.codec.release_held(h.handle);
-                    }
+                    self.queue.spent.extend(self.queue.standing.keep(pts, due.picture));
                 }
+                // What still waits may be the first past the point.
+                if let Some(first) = self.queue.ready.front().map(|due| due.at)
+                    && let Some(stood) = self.queue.reach(first)
+                {
+                    self.queue.ready.push_front(stood);
+                }
+                self.drop_spent();
                 log!(&*ctx, Level::Debug, "skip", to = *to_time, dropped = dropped);
             }
             // Emit what is held. Without slots the end waits and `process` drains the rest.
             Event::Eos => {
                 self.codec.finish(&mut Out {
-                    ready: &mut self.ready,
+                    queue: &mut self.queue,
                     ctx,
                     watch: &mut self.watch,
                     takes: self.takes,
                 });
+                if let Some((picture, at)) = self.queue.standing.end() {
+                    let due = Due { at, ..Due::new(picture, BufferFlags::empty()) };
+                    self.queue.ready.push_back(due);
+                }
+                self.drop_spent();
                 if let Some(e) = self.watch.failed.take() {
                     return Err(e);
                 }
@@ -1992,7 +2112,7 @@ impl<C: Codec> Element for VideoDec<C> {
                     Level::Info,
                     "eos",
                     pictures = self.watch.pictures,
-                    ready = self.ready.len(),
+                    ready = self.queue.ready.len(),
                 );
                 self.report_refused(ctx);
                 if !self.emit(ctx)? {

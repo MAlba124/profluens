@@ -541,7 +541,6 @@ pub struct PlaybackBuffer {
     reemit_header_idx: Option<usize>,
     last_key_pts: Timestamp,
     key_spacing_ns: u64,
-    local_land_pts: Timestamp,
     need_discont: bool,
     eos_seen: bool,
     ended: bool,
@@ -571,7 +570,6 @@ impl PlaybackBuffer {
             reemit_header_idx: None,
             last_key_pts: Timestamp::NONE,
             key_spacing_ns: 0,
-            local_land_pts: Timestamp::NONE,
             need_discont: false,
             eos_seen: false,
             ended: false,
@@ -743,7 +741,6 @@ impl PlaybackBuffer {
         });
         let applied = if let Some(idx) = target_idx {
             self.read_idx = idx;
-            self.local_land_pts = req.land_pts;
             self.need_discont = true;
             let target_seq = self.packets[idx].seq;
             let after = self.headers.partition_point(|hdr| hdr.at_seq <= target_seq);
@@ -887,15 +884,6 @@ impl PlaybackBuffer {
                 flags.insert(BufferFlags::DISCONT);
                 self.need_discont = false;
             }
-            // Keep marking decode-only until a keyframe reaches or passes local_land_pts
-            // so reordered B-frames with pts < local_land_pts after a P-frame stay marked.
-            if self.local_land_pts.is_some() && meta.pts.is_some() {
-                if meta.pts < self.local_land_pts {
-                    flags.insert(BufferFlags::DECODE_ONLY);
-                } else if meta.is_key {
-                    self.local_land_pts = Timestamp::NONE;
-                }
-            }
 
             out_buf.pts = meta.pts;
             out_buf.dts = meta.dts;
@@ -976,7 +964,6 @@ impl PlaybackBuffer {
         self.back_bytes = 0;
         self.ahead_bytes = 0;
         self.last_key_pts = Timestamp::NONE;
-        self.local_land_pts = Timestamp::NONE;
         self.need_discont = false;
         self.headers.clear();
         self.next_header_idx = 0;
@@ -1124,11 +1111,9 @@ mod tests {
         let out0 = harness.pull(PlaybackBuffer::OUT).unwrap();
         assert_eq!(out0.memory.data(), b"KEY0");
         assert!(out0.flags.contains(BufferFlags::DISCONT));
-        assert!(out0.flags.contains(BufferFlags::DECODE_ONLY));
 
         let out1 = harness.pull(PlaybackBuffer::OUT).unwrap();
         assert_eq!(out1.memory.data(), b"DLT1");
-        assert!(!out1.flags.contains(BufferFlags::DECODE_ONLY));
     }
 
     #[test]
@@ -1181,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn reordered_b_frames_stay_decode_only_until_next_keyframe() {
+    fn a_local_seek_leaves_what_is_before_the_point_to_the_decoder() {
         let config = PlaybackBufferConfig::default();
         let (buf_elem, handle) = PlaybackBuffer::new(config);
         let mut harness = Harness::new(buf_elem);
@@ -1194,7 +1179,10 @@ mod tests {
             (80, false, b"B080"),
             (160, true, b"I160"),
         ] {
-            let pkt = make_pkt(&mut harness, pts_ms, key, tag);
+            let mut pkt = make_pkt(&mut harness, pts_ms, key, tag);
+            if tag == b"B040" {
+                pkt.flags.insert(BufferFlags::DECODE_ONLY);
+            }
             harness.push(pkt).unwrap();
             let _ = harness.pull(PlaybackBuffer::OUT);
         }
@@ -1204,18 +1192,11 @@ mod tests {
         harness.crank().unwrap();
         assert_eq!(handle.applied_local_seek_status(), (seq, true));
 
-        let out_i0 = harness.pull(PlaybackBuffer::OUT).unwrap();
-        let out_p120 = harness.pull(PlaybackBuffer::OUT).unwrap();
-        let out_b40 = harness.pull(PlaybackBuffer::OUT).unwrap();
-        let out_b80 = harness.pull(PlaybackBuffer::OUT).unwrap();
-        let out_i160 = harness.pull(PlaybackBuffer::OUT).unwrap();
-
-        assert!(out_i0.flags.contains(BufferFlags::DECODE_ONLY));
-        assert!(!out_p120.flags.contains(BufferFlags::DECODE_ONLY));
-        // B40 arrives after P120 in decode order and must still be marked DECODE_ONLY.
-        assert!(out_b40.flags.contains(BufferFlags::DECODE_ONLY));
-        assert!(!out_b80.flags.contains(BufferFlags::DECODE_ONLY));
-        assert!(!out_i160.flags.contains(BufferFlags::DECODE_ONLY));
+        // The flag hides a picture for good, the one that stands at the point must not have it.
+        let hidden: Vec<bool> = std::iter::from_fn(|| harness.pull(PlaybackBuffer::OUT))
+            .map(|out| out.flags.contains(BufferFlags::DECODE_ONLY))
+            .collect();
+        assert_eq!(hidden, [false, false, true, false, false], "only as the demuxer gave it");
     }
 
     #[test]

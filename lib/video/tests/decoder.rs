@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
+use profluens_core::batch::Batch;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
 use profluens_core::element::{Element, ElementDesc, PadDesc};
@@ -30,6 +31,7 @@ use profluens_video::gpuframe::{
 use profluens_video::side::{FrameMeta, Kind, Writer};
 use profluens_video::{FAMILY, PixelFormat};
 
+const BYTES: profluens_core::id::FormatId = profluens_core::id::FormatId(0);
 const SHOW: u8 = b'S';
 // Decodes but shows nothing, like a hidden reference frame.
 const HIDE: u8 = b'H';
@@ -759,10 +761,11 @@ fn a_skip_gives_back_a_held_picture_from_before_the_point() {
     push(&mut h, LEND, 2, 10); // held
     push(&mut h, LEND, 2, 30); // in the input
     h.skip_to(Timestamp::from_nanos(20)).expect("skip");
-    assert_eq!(releases().len(), 2, "the held picture at 10 is before the point");
+    assert_eq!(releases().len(), 1, "the held picture at 10 may be the one at the point");
     assert!(!calls().contains(&Call::Reset));
     drop(h.drain_outputs());
     h.crank().expect("crank");
+    assert_eq!(releases().len(), 3, "the one at 30 is close enough to it");
     let out = h.drain_outputs();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].pts, Timestamp::from_nanos(30));
@@ -2131,4 +2134,148 @@ fn pack_nv12_writes_gray_with_flat_chroma_and_refuses_a_layout_it_cannot_narrow(
     let refused =
         decoder::pack_nv12(&mut dst, None, HeldLayout::Planar10, PixelFormat::P010, 6, 6, &planes);
     assert!(matches!(refused, Err(VideoDecError::HeldLayout { .. })), "{refused:?}");
+}
+
+const SEC: fn(u64) -> u64 = |seconds| seconds * 1_000_000_000;
+
+fn stamps(out: &[Buffer]) -> Vec<(u64, u8, bool)> {
+    out.iter()
+        .map(|b| {
+            let ms = b.pts.0 / 1_000_000;
+            (ms, b.memory.data()[0], b.flags.contains(BufferFlags::PREVIEW))
+        })
+        .collect()
+}
+
+// Four sparse pictures, filled 0 to 3.
+fn push_sparse(h: &mut Harness) {
+    for seconds in [2, 8, 20, 26] {
+        push(h, SHOW, 2, SEC(seconds));
+    }
+}
+
+#[test]
+fn a_seek_between_two_sparse_pictures_shows_the_one_before_it_at_the_point() {
+    let mut h = Harness::new(FakeDec::new());
+    h.seek(0, ns(SEC(14))).expect("seek");
+    push_sparse(&mut h);
+    let out = h.drain_outputs();
+    assert_eq!(stamps(&out), [(14_000, 1, false), (20_000, 2, false), (26_000, 3, false)]);
+    assert_eq!(out[0].duration, ns(SEC(6)), "up to the next one");
+    h.seek(0, ns(SEC(8))).expect("seek");
+    push_sparse(&mut h);
+    let out = h.drain_outputs();
+    assert_eq!(stamps(&out), [(8_000, 1, false), (20_000, 2, false), (26_000, 3, false)]);
+}
+
+#[test]
+fn the_last_picture_stands_at_a_point_behind_it() {
+    let mut h = Harness::new(FakeDec::new());
+    h.seek(0, ns(SEC(30))).expect("seek");
+    push_sparse(&mut h);
+    assert!(h.drain_outputs().is_empty());
+    let out = h.eos().expect("eos");
+    assert_eq!(stamps(&out), [(30_000, 3, false)]);
+}
+
+#[test]
+fn a_preview_is_shown_again_at_the_point_when_it_stands_there() {
+    let mut h = one_slot();
+    lend_ready(&mut h);
+    forget_calls();
+    h.seek_preview(0, ns(SEC(14))).expect("seek");
+    push(&mut h, LEND, 2, SEC(8));
+    push(&mut h, LEND, 2, SEC(20));
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let out = h.drain_outputs();
+        seen.extend(out.iter().map(|b| (b.pts.0 / SEC(1), b.memory.data().to_vec(), b.flags)));
+        drop(out);
+        h.crank().expect("crank");
+    }
+    let none = BufferFlags::empty();
+    let (first, next) = (lent_packed(2, 0), lent_packed(2, 1));
+    let want = [(8, first.clone(), BufferFlags::PREVIEW), (14, first, none), (20, next, none)];
+    assert_eq!(seen, want);
+    assert_eq!(releases(), [0, 1], "each given back once");
+}
+
+#[test]
+fn a_reordered_picture_nothing_refers_to_is_decoded_when_it_stands_at_the_point() {
+    let units = [(REF, 0), (REF, 12), (LEAF, 4), (LEAF, 8)];
+    let mut full = Harness::new(GopDec::new());
+    for (op, seconds) in units {
+        push(&mut full, op, 2, SEC(seconds));
+    }
+    let mut all = full.drain_outputs();
+    all.extend(full.eos().expect("eos"));
+    let want = all[all.len() - 2..].iter().map(|b| b.memory.data()[0]).collect::<Vec<_>>();
+    forget_calls();
+
+    let mut h = Harness::new(GopDec::new());
+    h.seek(0, ns(SEC(10))).expect("seek");
+    let mut batch = Batch::new(BYTES);
+    for (op, seconds) in units {
+        batch.push(unit(&mut h, op, 2, SEC(seconds)));
+    }
+    h.push_batch(batch).expect("push");
+    let mut out = h.drain_outputs();
+    out.extend(h.eos().expect("eos"));
+    assert_eq!(stamps(&out), [(10_000, want[0], false), (12_000, want[1], false)]);
+    assert_eq!(decoded(), 3, "the leaf at 4 was skipped, the one at 8 is known behind it");
+}
+
+#[test]
+fn a_skip_past_a_waiting_picture_keeps_it_for_the_point() {
+    let mut h = one_slot();
+    lend_ready(&mut h);
+    for seconds in [0, 2, 20] {
+        push(&mut h, LEND, 2, SEC(seconds)); // 2 s waits for a slot
+    }
+    h.skip_to(ns(SEC(10))).expect("skip");
+    drop(h.drain_outputs());
+    h.crank().expect("crank");
+    let out = h.drain_outputs();
+    assert_eq!(out.iter().map(|b| b.pts.0).collect::<Vec<_>>(), [SEC(10)]);
+    assert_eq!(out[0].memory.data(), lent_packed(2, 1));
+}
+
+#[test]
+fn a_hidden_picture_does_not_stand_at_the_point() {
+    let mut h = Harness::new(FakeDec::new());
+    h.seek(0, ns(SEC(14))).expect("seek");
+    push(&mut h, SHOW, 2, SEC(2));
+    let mut hidden = unit(&mut h, SHOW, 2, SEC(8));
+    hidden.flags = BufferFlags::DECODE_ONLY;
+    h.push(hidden).expect("push");
+    push(&mut h, SHOW, 2, SEC(20));
+    assert_eq!(stamps(&h.drain_outputs()), [(14_000, 0, false), (20_000, 2, false)]);
+}
+
+#[test]
+fn a_flush_forgets_the_picture_kept_for_the_point() {
+    let mut h = Harness::new(FakeDec::new());
+    h.seek(0, ns(SEC(14))).expect("seek");
+    push(&mut h, SHOW, 2, SEC(8));
+    h.seek(0, ns(SEC(16))).expect("seek");
+    push(&mut h, SHOW, 2, SEC(20));
+    assert_eq!(stamps(&h.drain_outputs()), [(20_000, 0, false)]);
+}
+
+#[test]
+fn a_group_before_the_point_keeps_one_picture_and_only_across_a_hole() {
+    for (behind, kept) in [(SEC(1), 0), (SEC(9), 1)] {
+        let mut h = Harness::new(FakeDec::new());
+        lend_ready(&mut h);
+        h.seek(0, ns(SEC(1))).expect("seek");
+        forget_calls();
+        let mut batch = Batch::new(BYTES);
+        for frame in 0..25 {
+            batch.push(unit(&mut h, LEND, 2, frame * SEC(1) / 25));
+        }
+        batch.push(unit(&mut h, LEND, 2, behind));
+        h.push_batch(batch).expect("push");
+        assert_eq!(releases().len(), kept + 1);
+        assert_eq!(h.drain_outputs().len(), kept + 1);
+    }
 }

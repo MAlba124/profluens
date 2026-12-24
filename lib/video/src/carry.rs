@@ -66,11 +66,25 @@ impl Carry {
 
     /// The side data of the picture of `pts`, freeing its entry.
     pub fn take(&mut self, pts: u64) -> Option<&[u8]> {
-        if pts == FREE {
-            return None;
-        }
-        let i = self.keys.iter().position(|&k| k == pts)?;
+        let i = self.find(pts)?;
         self.keys[i] = FREE;
+        let n = usize::from(self.lens[i]);
+        Some(&self.arena[i * SIDE_CAP..i * SIDE_CAP + n])
+    }
+
+    fn find(&self, pts: u64) -> Option<usize> {
+        self.keys.iter().position(|&k| k == pts).filter(|_| pts != FREE)
+    }
+
+    pub fn free(&mut self, pts: u64) {
+        if let Some(i) = self.find(pts) {
+            self.keys[i] = FREE;
+        }
+    }
+
+    /// The side data of the picture of `pts`.
+    pub fn get(&self, pts: u64) -> Option<&[u8]> {
+        let i = self.find(pts)?;
         let n = usize::from(self.lens[i]);
         Some(&self.arena[i * SIDE_CAP..i * SIDE_CAP + n])
     }

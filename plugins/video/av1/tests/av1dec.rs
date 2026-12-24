@@ -132,6 +132,17 @@ fn check(f: &Fixture, out: &[Frame], from: usize) {
     }
 }
 
+// A point past the last frame shows that one, stamped at the point.
+fn check_from(f: &Fixture, out: &[Frame], from: usize) {
+    let n = f.expected.len();
+    if from < n {
+        return check(f, out, from);
+    }
+    assert_eq!(out.len(), 1, "{}: frames out from {from}", f.name);
+    assert_eq!(out[0].pts, at(from), "{}: the last frame at the point", f.name);
+    assert_eq!(md5::md5_hex(&out[0].bytes), f.expected[n - 1].md5, "{}: last frame", f.name);
+}
+
 fn warnings(h: &mut Harness) -> Vec<Error> {
     h.bus_messages()
         .into_iter()
@@ -552,7 +563,7 @@ fn from_the_presentation_point_on_the_pictures_are_those_of_a_full_decode() {
         let mut h = harness();
         h.seek(0, at(point)).expect("seek");
         let out = decode_all(&mut h, &f.units);
-        check(&f, &out, point);
+        check_from(&f, &out, point);
         assert_eq!(h.input_len(), 0, "every unit before the point was still taken");
 
         let mut h = harness();
@@ -561,7 +572,7 @@ fn from_the_presentation_point_on_the_pictures_are_those_of_a_full_decode() {
         let mut out = feed(&mut h, &f.units, 2..n);
         out.extend(frames(h.eos().expect("eos")));
         let from = point.max(before.len());
-        check(&f, &out, from);
+        check_from(&f, &out, from);
     }
 }
 

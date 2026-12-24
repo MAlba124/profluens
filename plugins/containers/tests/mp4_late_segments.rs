@@ -1,4 +1,4 @@
-//! Segments whose init states an empty edit, through `Mp4Reader`.
+//! Segments whose init states an edit, through `Mp4Reader`.
 
 #![cfg(all(feature = "mp4_demux", feature = "mp4_mux"))]
 // Tests own their fixtures.
@@ -104,4 +104,67 @@ fn a_decode_time_near_the_last_a_track_can_hold_is_read_behind_an_empty_edit() {
     let mut reader = Mp4Reader::new(&late_init(&[500])).expect("resolves");
     reader.push_bytes(&[late_init(&[500]), far].concat());
     assert_eq!(std::iter::from_fn(|| reader.next_sample()).count(), 2);
+}
+
+/// Two fragments of a video track shown from `edit` on, a picture each 100 ms, decode order
+/// I0 P3 B1 B2 P6 B4 B5 in the first and I7 P8 in the second. The stamp in milliseconds of each
+/// picture and whether it is hidden, a seek to `point` first where there is one.
+fn cut_video(edit: writer::Edit, point: Option<u64>) -> Vec<(u64, bool)> {
+    let vpcc = vec![0, 10, 0x80, 2, 2, 2, 0, 0];
+    let mut head = writer::video_head(1, writer::Entry::Vp9(vpcc), 64, 48);
+    head.timescale = 1000;
+    let track = writer::TrackMoov { head: &head, edit, table: None, dts: &[], media_duration: 0 };
+    let mut file = Vec::new();
+    writer::ftyp(&mut file, true);
+    writer::moov(&mut file, &[track], true);
+    let first = file.len() as u64;
+    let shown: [&[i64]; 2] = [&[0, 300, 100, 200, 600, 400, 500], &[700, 800]];
+    for (n, pts) in shown.into_iter().enumerate() {
+        let base = n as i64 * 700;
+        let cts: Vec<i64> = (0i64..).zip(pts).map(|(at, pts)| pts - base - at * 100).collect();
+        let sync: Vec<bool> = (0..pts.len()).map(|at| at == 0).collect();
+        let run = writer::Run {
+            track: 1,
+            base_dts: base as u64,
+            sizes: &vec![8; pts.len()],
+            durations: &vec![100; pts.len()],
+            cts: &cts,
+            sync: &sync,
+        };
+        writer::moof(&mut file, n as u32 + 1, &[run]);
+        file.extend(std::iter::repeat_n(7, pts.len() * 8));
+    }
+    let mut reader = Mp4Reader::new(&file).expect("the movie resolves");
+    let from = point.map_or(0, |point| {
+        reader.seek_stream(first, Some(point), point);
+        first as usize
+    });
+    reader.push_bytes(&file[from..]);
+    let read = std::iter::from_fn(|| reader.next_sample());
+    let out = read.map(|s| (s.pts, s.hidden)).collect::<Vec<_>>();
+    assert_eq!(reader.take_error(), None);
+    let track = &reader.tracks()[0];
+    out.into_iter().map(|(pts, hidden)| (track.stamp_ns(pts) / 1_000_000, hidden)).collect()
+}
+
+/// A picture shown before the first edit's media time is decoded and not shown (8.6.6), stamped
+/// where the edit starts as one of a movie that is not fragmented is.
+#[test]
+fn a_fragments_pictures_ahead_of_the_first_edit_are_hidden() {
+    let edit = |empty, media_time| writer::Edit { empty, media_time, duration: 0 };
+    let shown = |stamps: &[u64]| stamps.iter().map(|&ms| (ms, false)).collect::<Vec<_>>();
+    let cut = |at: u64| {
+        let behind = [100, 0, 400, 200, 300, 500, 600].map(|ms| (at + ms, false));
+        // I0 B1 ahead of the edit, P3 B2 and the rest behind it
+        [&[(at, true), behind[0], (at, true)][..], &behind[1..]].concat()
+    };
+    assert_eq!(cut_video(edit(0, 200), None), cut(0));
+    assert_eq!(cut_video(edit(50, 200), None), cut(50), "behind an empty edit");
+    assert_eq!(cut_video(edit(0, 200), Some(150_000_000)), cut(0), "a seek into the group");
+    // the first group whole ahead of the edit
+    let late = [&[(0, true); 8][..], &shown(&[0])].concat();
+    assert_eq!(cut_video(edit(0, 800), None), late);
+    let whole = [0, 300, 100, 200, 600, 400, 500, 700, 800];
+    assert_eq!(cut_video(edit(0, 0), None), shown(&whole), "no edit");
+    assert_eq!(cut_video(edit(50, 0), None), shown(&whole.map(|ms| ms + 50)), "an empty one");
 }

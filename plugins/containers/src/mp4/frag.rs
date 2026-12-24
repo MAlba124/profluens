@@ -381,6 +381,7 @@ pub fn expand(
             first = Some(first.map_or(start, |f| f.min(start)));
         }
         let hidden_to = track.late_priming();
+        let shown_from = track.shown_from();
         let mut offset = base;
         let mut child = 0usize;
         while child + 8 <= traf.len() && !tfhd.empty {
@@ -429,6 +430,10 @@ pub fn expand(
                 let mut sample = Sample::new(index as u16, offset, size, stamp(raw), pts, sync)?;
                 if hidden_to.is_some_and(|to| pts.saturating_add(i64::from(duration)) <= to) {
                     sample.hide();
+                }
+                if let Some(from) = shown_from.filter(|&from| pts < from) {
+                    sample.hide();
+                    sample.present_at(from);
                 }
                 out.push((sample, duration));
                 offset = end;

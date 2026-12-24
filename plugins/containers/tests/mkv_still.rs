@@ -347,7 +347,16 @@ fn a_still_of_two_videos_is_of_the_one_the_index_names() {
         let mut play = Play::of(&file, pulled, &[VIDEO, OTHER]);
         assert_eq!(play.still(9_100), [vec![9_000], NONE, NONE], "{ahead} ms ahead");
         let mut play = Play::of(&file, pulled, &[OTHER]);
-        let shown = if ahead == 0 { 9_000 } else { 9_800 };
+        if !pulled {
+            // the first pass tells how it is read
+            play.drive(3);
+        }
+        // the Cues name no key of it, pulled it is sought as without Cues
+        let shown = match (ahead, pulled) {
+            (0, true) => 10_000,
+            (0, false) => 9_000,
+            _ => 9_800,
+        };
         assert_eq!(play.still(9_100), [NONE, vec![shown], NONE], "{ahead} ms ahead, alone");
     }
     let file = build(Film { cues: Some((2, 0)), ..FILM });
@@ -440,6 +449,34 @@ fn a_seek_of_a_lone_video_starts_at_its_own_key_whichever_the_first_cued_is() {
     }
 }
 
+/// Cues are optional for each video (RFC 9559 section 22.1). Those of another place a seek near,
+/// a pulled run looks for the last key of its own there and may start a key or two before it.
+#[test]
+fn a_seek_of_a_video_the_cues_leave_out_starts_at_or_before_its_own_last_key() {
+    let modes = [SeekMode::Keyframe, SeekMode::Accurate];
+    let links: [(u32, u64, &[u32]); 3] =
+        [(OTHER, 1, &[OTHER, SOUND]), (OTHER, 1, &[OTHER]), (VIDEO, 2, &[VIDEO, SOUND])];
+    for (apart, (stream, cued, linked)) in
+        SPACINGS.into_iter().flat_map(|apart| links.map(|link| (apart, link)))
+    {
+        let file = build(Film { cues: Some((cued, 0)), apart, ..FILM });
+        let every = apart[stream as usize];
+        for (mode, to) in modes.into_iter().flat_map(|mode| TARGETS.map(|to| (mode, to))) {
+            for read in [None, Some(36_000)] {
+                let mut play = Play::of(&file, true, linked);
+                read.into_iter().for_each(|ms| play.play_to(stream, ms));
+                let first = play.first_of(stream, to, mode);
+                let how = format!(
+                    "{first:?} for {to} ms, {mode:?}, {linked:?} cued {cued}, keys {apart:?}, {read:?}"
+                );
+                let key = to / every * every;
+                let near = |first: u64| first <= key && first + 7_000 >= key;
+                assert!(first.is_some_and(near), "{how}");
+            }
+        }
+    }
+}
+
 /// Without Cues the index grows by the keys of the video that plays.
 #[test]
 fn an_index_grown_from_the_file_is_of_the_video_that_plays() {
@@ -463,7 +500,8 @@ fn an_index_grown_from_the_file_is_of_the_video_that_plays() {
 fn a_seek_behind_a_switch_of_videos_starts_at_a_key_of_the_new_one() {
     for (apart, to) in SPACINGS.into_iter().flat_map(|apart| TARGETS.map(|to| (apart, to))) {
         // the source here starts over for a track that joins only when it is pulled
-        for (cues, pulled) in [(Some((BOTH, 0)), true), (Some((BOTH, 0)), false), (None, true)] {
+        let both = Some((BOTH, 0));
+        for (cues, pulled) in [(both, true), (both, false), (None, true), (Some((1, 0)), true)] {
             let mut play = Play::of(&build(Film { cues, apart, ..FILM }), pulled, &[VIDEO, SOUND]);
             play.play_to(VIDEO, 1_000);
             play.pipeline.remove(play.sinks[0], Leave::Cut).unwrap();

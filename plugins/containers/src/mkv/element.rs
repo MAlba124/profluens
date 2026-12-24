@@ -1123,6 +1123,10 @@ struct Seek {
     read: CuesRead,
     /// Shared with the other runs over the file when the open read them.
     cues: std::sync::Arc<Cues>,
+    /// The Cues name a video but none of the linked, they are optional for each. They only tell
+    /// the bytes of a pulled run then, its keyframes are looked for as without Cues. A pushed one
+    /// cannot go back for a keyframe and starts at the cue before its target.
+    unkeyed: bool,
     /// The caption cues' ends, from `cues` and the tracks.
     ends: Vec<CueEnd>,
     /// Each cued track's last cue and the widest gap between two of its cues.
@@ -1143,6 +1147,14 @@ struct Seek {
     reserve: Option<u64>,
     /// The read under way is of a SeekHead past the header, to find the Cues in.
     hop: bool,
+}
+
+#[cfg(feature = "mkv_demux")]
+impl Seek {
+    /// Whether the keyframes of the video are noted as they are read.
+    fn grows(&self) -> bool {
+        self.cues.is_empty() || self.unkeyed
+    }
 }
 
 /// What the published index takes from the Cues apart from the linked tracks, and the entries
@@ -1473,6 +1485,7 @@ impl MkvDemux {
                 segment_data_start: 0,
                 read: CuesRead::Done,
                 cues: std::sync::Arc::default(),
+                unkeyed: false,
                 ends: Vec::new(),
                 tails: Vec::new(),
                 of_cues: OfCues::default(),
@@ -1770,6 +1783,12 @@ impl MkvDemux {
     fn publish(&mut self, ctx: &Ctx) {
         (self.seek.due, self.seek.awaits_key) = (false, false);
         let (entries, unread, complete, key) = match self.seek.cues.is_empty() {
+            false if self.seek.unkeyed => {
+                let entries = self.true_entries(ctx);
+                // where the keyframes between two cues lie is not known
+                let unread = entries.iter().map(|entry| entry.time_ns).collect();
+                (entries, unread, false, self.seek.grown.key)
+            }
             false => (self.true_entries(ctx), Vec::new(), self.seek.whole, self.seek.of_cues.key),
             true => {
                 let (entries, unread) = self.seek.grown.publish();
@@ -1892,6 +1911,7 @@ impl MkvDemux {
         (self.seek.cues, self.seek.whole) = (std::sync::Arc::new(cues), whole);
         self.seek.false_cues.clear();
         self.cues_changed(ctx);
+        self.follow_linked(false);
         self.reader.mark(None);
         self.publish(ctx);
     }
@@ -2798,7 +2818,7 @@ impl MkvDemux {
         let Some((pts, verdict)) = self.false_key.take() else { return false };
         let (key, tick) = (self.key_track, self.tick(back));
         let held = back && verdict == FalseKey::Held && ctx.pulls(Self::IN);
-        let before = match self.seek.cues.is_empty() {
+        let before = match self.seek.grows() {
             false => self.false_cue(key, pts, tick, held),
             true => {
                 let grown = &mut self.seek.grown;
@@ -3259,16 +3279,26 @@ impl MkvDemux {
         self.cues_changed(ctx);
     }
 
-    /// The index of a file without Cues grows by the keyframes of a video that plays. It moves to
-    /// the first linked one when its own is not, a sound alone leaves it. The index published
-    /// stays until a keyframe of the new one is read. Without a Duration the entries alone place a
-    /// seek, those read are then kept.
+    /// The index of a file without Cues, or with those of another video, grows by the keyframes of
+    /// a video that plays. It moves to the first linked one when its own is not, a sound alone
+    /// leaves it. The index published stays until a keyframe of the new one is read. Without a
+    /// Duration and Cues the entries alone place a seek, those read are then kept.
     fn follow_linked(&mut self, start: bool) {
         let seek = &mut self.seek;
         let mut videos = self.pad_tracks.iter().filter(|pt| pt.linked && pt.kind == Kind::Video);
-        let Some(first) = videos.clone().next().map(|pt| pt.track_number) else { return };
+        let first = videos.clone().next().map(|pt| pt.track_number);
+        let cued =
+            |pt: &PadTrack| pt.kind == Kind::Video && seek.cues.track(pt.track_number).is_some();
+        let other = !videos.clone().any(cued) && self.pad_tracks.iter().any(cued);
+        let unkeyed = !self.pushed && first.is_some() && other;
+        if unkeyed && !seek.unkeyed {
+            // what was read under the Cues grew nothing
+            seek.grown.jump(start);
+        }
+        seek.unkeyed = unkeyed;
+        let Some(first) = first else { return };
         if videos.any(|pt| seek.grown.key == Some(pt.track_number))
-            || !(start || seek.duration.is_some())
+            || !(start || seek.duration.is_some() || !seek.cues.is_empty())
         {
             return;
         }
@@ -3290,7 +3320,8 @@ impl MkvDemux {
     /// of the target for one before it, no further back than the last one read before it.
     fn aimed(&self, from: SeekTarget) -> (u64, Option<u64>) {
         let (grown, byte) = (&self.seek.grown, from.to_byte);
-        let estimated = self.seek.cues.is_empty() && self.mid_segment(byte) && !grown.keyed(byte);
+        let keyed = !self.seek.unkeyed && grown.keyed(byte);
+        let estimated = self.seek.grows() && self.mid_segment(byte) && !keyed;
         let (Some(index), Some(at)) = (self.rated.as_ref().filter(|_| estimated), from.at.nanos())
         else {
             return (byte, None);
@@ -3371,7 +3402,11 @@ impl MkvDemux {
         let back = index.resolve(reach).map_or(byte, |(back, _)| back);
         let back = back.max(least).min(byte);
         let read = |(from, to): (u64, u64)| from <= back && byte <= to;
-        let starts = |pt: &PadTrack| pt.last.is_none() && !pt.walked.is_some_and(read);
+        // read by its cues when those name its blocks
+        let of = &self.seek.of_cues;
+        let aside = |pt: &PadTrack| of.aside_on && of.aside.contains(&pt.track_number);
+        let starts =
+            |pt: &PadTrack| pt.last.is_none() && !pt.walked.is_some_and(read) && !aside(pt);
         if linked(Kind::Other).any(starts) { back } else { byte }
     }
 
@@ -3403,7 +3438,7 @@ impl MkvDemux {
         let from = self.last_read(from);
         let (aimed, aim) = self.aimed(from);
         let kept = self.not_past_the_video(aimed);
-        let uncued = self.seek.cues.is_empty() && self.seek.read == CuesRead::Done;
+        let uncued = self.seek.grows() && self.seek.read == CuesRead::Done;
         let byte = if uncued && !ctx.still() { self.with_captions(kept) } else { kept };
         let target = from.at.nanos().filter(|_| uncued && !ctx.still() && aim.is_some());
         let first = self.seek.parsed.first_cluster;
@@ -3411,8 +3446,7 @@ impl MkvDemux {
         self.walk_at(byte);
         self.still_done = false;
         self.held_false_keys = [None; 8];
-        let up_from = from.to_byte.min(byte);
-        self.up = if self.still_track(ctx).is_some() { None } else { self.up_from(ctx, up_from) };
+        self.up = if self.still_track(ctx).is_some() { None } else { self.up_from(ctx, byte) };
         (self.read_to, self.restart_ns) = (0, from.at.nanos().unwrap_or(0));
         (self.rap_read, self.key_backs) = (None, 0);
         self.pad_tracks.iter_mut().for_each(|pt| pt.read_to = None);
@@ -3577,7 +3611,8 @@ impl MkvDemux {
             let walked = self.walk_on(ctx)?;
             // ahead of the drain, which may wait for room as long as playback is paused. A seek
             // waits for Cues still read, not for the keys
-            if self.seek.due && self.seek.read == CuesRead::Done {
+            let grown = self.seek.due && self.seek.cues.is_empty();
+            if grown && self.seek.read == CuesRead::Done {
                 self.publish(ctx);
             }
             if !walked || !self.pull.plan.ready() {
@@ -4495,7 +4530,9 @@ impl MkvDemux {
         if !self.pushed {
             // nothing is read aside of a pushed stream, its restarts go back for the captions
             self.pushed = true;
-            if self.seek.of_cues.aside_on && !self.seek.of_cues.aside.is_empty() {
+            let aside = self.seek.of_cues.aside_on && !self.seek.of_cues.aside.is_empty();
+            if aside || self.seek.unkeyed {
+                self.seek.unkeyed = false;
                 self.publish(ctx);
             }
         }

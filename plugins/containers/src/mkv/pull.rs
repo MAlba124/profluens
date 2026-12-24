@@ -341,8 +341,9 @@ impl Walk {
             return self.lost(ReadError::Malformed("element larger than its kind holds"));
         }
         let parsed = block || id == id::INFO || id == id::TIMESTAMP;
-        // Damage read as an element, its size would take the walk anywhere up to the end.
-        if !parsed && !PASSED.contains(&id) {
+        // Damage read as an element, its size would take the walk anywhere up to the end. In a
+        // sized Cluster it ends within, an element not known is skipped there (RFC 9559 section 7).
+        if !parsed && self.cluster_end.is_none() && !PASSED.contains(&id) {
             return self.lost(ReadError::Malformed("no Matroska element at this level"));
         }
         if !parsed {

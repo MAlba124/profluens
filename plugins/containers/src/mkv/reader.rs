@@ -589,8 +589,10 @@ impl MatroskaReader {
             return Err(ReadError::Malformed("element larger than its kind holds"));
         }
         let parsed = max.is_some() || block;
-        // Damage read as an element, its size would skip the stream up to anywhere.
-        if !parsed && self.tracks_ready && !PASSED.contains(&id) {
+        // Damage read as an element, its size would skip the stream up to anywhere. In a sized
+        // Cluster it ends within, an element not known is skipped there (RFC 9559 section 7).
+        let bounded = self.cluster_end.is_some();
+        if !parsed && !bounded && self.tracks_ready && !PASSED.contains(&id) {
             return Err(ReadError::Malformed("no Matroska element at this level"));
         }
         if data_end > self.buf.len() {

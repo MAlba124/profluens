@@ -354,6 +354,34 @@ fn a_junk_octet_in_one_cluster_costs_that_cluster_alone() {
     }
 }
 
+/// A reader must skip an element it does not know that fits its parent (RFC 9559 section 7).
+#[test]
+fn an_element_no_one_knows_in_a_sized_cluster_costs_nothing() {
+    let want: Vec<_> =
+        (0..4u64).flat_map(|c| (0..3).map(move |k| Some((c * 1000 + k * 10) * MS))).collect();
+    for unknown in [&[0xCF][..], &[0x4F, 0xFF], &[0x1F, 0x4D, 0xBB, 0x01]] {
+        // ahead of the blocks, between two and behind the last, one of them past a small push
+        for (before, len) in [(0, 12), (1, 12), (1, 400), (3, 12)] {
+            let clusters: Vec<Vec<u8>> = (0..4u8)
+                .map(|c| {
+                    let picture =
+                        |k: i16| simple_block(1, k * 10, if k == 0 { 0x80 } else { 0 }, &[c]);
+                    let mut blocks: Vec<Vec<u8>> = (0..3).map(picture).collect();
+                    blocks.insert(before, binary(unknown, &vec![0xA3; len]));
+                    cluster(u64::from(c) * 1000, &blocks)
+                })
+                .collect();
+            let f = file(MS, Some(4000.0), &[vp8_track()], &clusters);
+            for (pull, chunk) in MODES {
+                let ran = play(&f, pull, chunk, Seek::None);
+                let how = format!("{unknown:02X?} at {before}, pull {pull} chunk {chunk}");
+                assert_eq!((ran.pts(), ran.failed), (want.clone(), false), "{how}");
+                assert_eq!(ran.warnings, Vec::<String>::new(), "{how}");
+            }
+        }
+    }
+}
+
 #[test]
 fn trailing_zeros_end_the_stream_like_its_end() {
     let mut f = vp8_file(MS, 1000, 4);

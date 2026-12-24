@@ -28,6 +28,8 @@ pub const SIZED_TOP: usize = 16 << 20;
 /// The largest exact buffer served. Elements size them from file fields, so a hostile length
 /// is refused instead of mapped.
 pub const EXACT_MAX: usize = 256 << 20;
+/// The largest slot mapped. A view counts its offset and length in 32 bits.
+const SLOT_MAX: usize = u32::MAX as usize;
 const CLASS_REGION_BYTES: usize = 256 * 1024;
 const CLASS_FIRST_SLOTS: u32 = 32;
 /// The least class a reserved one serves in place of its own.
@@ -527,9 +529,13 @@ struct Region {
 unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
-/// The alignment, stride and length of a region, `None` past the address space.
+/// The alignment, stride and length of a region, `None` for slots past [`SLOT_MAX`] and past the
+/// address space.
 #[inline]
 fn region_layout(slot_size: usize, slots: u32, align: usize) -> Option<(usize, usize, usize)> {
+    if slot_size > SLOT_MAX {
+        return None;
+    }
     let align = align.max(MIN_ALIGN).next_power_of_two();
     let stride = slot_size.max(1).checked_next_multiple_of(align)?;
     let len = stride.checked_mul(slots.max(1) as usize)?;
@@ -3567,6 +3573,21 @@ mod tests {
             let mapped = pool.stats().bytes_mapped;
             assert!(mapped <= REGION_BYTES as u64, "{slot_size} at {align} mapped {mapped}");
         }
+    }
+
+    // Maps close to 4 GiB of address space and touches none of it.
+    #[test]
+    fn a_slot_past_what_a_view_counts_is_refused() {
+        for size in [SLOT_MAX + 1, 8 << 30] {
+            let refused = Pool::bounded(size, 1).acquire_or_refused();
+            assert_eq!(refused.err(), Some(Refused { bytes: size }));
+        }
+        let mut whole = Pool::bounded(SLOT_MAX, 1).try_acquire().expect("the largest slot");
+        whole.set_len(usize::MAX);
+        let part = whole.slice(2 << 30, 1 << 30).unwrap();
+        let inner = part.slice((1 << 30) - 16, 16).unwrap();
+        let at = inner.data().as_ptr() as usize - whole.data().as_ptr() as usize;
+        assert_eq!((whole.len(), at), (SLOT_MAX, (3 << 30) - 16));
     }
 
     #[test]

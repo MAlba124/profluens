@@ -122,13 +122,13 @@ fn a_stride_is_aligned_and_holds_its_slot_or_there_is_no_region() {
             assert!(stride & (align_used - 1) == 0);
             assert!(stride >= slot_size && stride >= 1);
             assert!(stride - slot_size.max(1) < align_used, "no line is wasted");
-            assert!(len == stride);
+            assert!(len == stride && slot_size <= u32::MAX as usize);
             kani::cover!(!align.is_power_of_two(), "an alignment rounded up");
             kani::cover!(stride > slot_size, "a padded slot");
         }
         None => {
-            assert!(slot_size > usize::MAX - align.max(MIN_ALIGN).next_power_of_two());
-            kani::cover!(align <= MIN_ALIGN, "a size past the address space");
+            assert!(slot_size > SLOT_MAX);
+            kani::cover!(align <= MIN_ALIGN, "a slot past what a view counts");
         }
     }
 }

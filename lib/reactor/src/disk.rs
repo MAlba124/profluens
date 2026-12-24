@@ -50,6 +50,17 @@ pub(crate) struct Storage {
     pub(crate) slow: bool,
     /// Filesystem supports non-blocking buffered `RWF_NOWAIT` reads.
     pub(crate) nowait: bool,
+    /// A cold read waits for extent and checksum blocks inside the submit, even with
+    /// `RWF_NOWAIT` (btrfs).
+    pub(crate) blocks_cold: bool,
+}
+
+impl Storage {
+    /// Whether an open tries `RWF_NOWAIT`. A library scan's small random reads are mostly warm
+    /// and keep the try where a cold one blocks.
+    pub(crate) const fn tries_inline(self, random: bool) -> bool {
+        self.nowait && (random || !self.blocks_cold)
+    }
 }
 
 /// How reads of one file go out, see [`crate::OsReactor::set_reads`].
@@ -100,22 +111,22 @@ pub(crate) const fn fs_supports_nowait(fs_type: i64) -> bool {
 #[allow(clippy::unnecessary_cast)]
 pub(crate) fn probe_storage(fd: BorrowedFd<'_>, dev: u64) -> Storage {
     match rustix::fs::fstatfs(fd).map(|stat| stat.f_type as i64) {
-        Ok(FUSE_SUPER_MAGIC) => Storage { slow: true, nowait: false },
+        Ok(FUSE_SUPER_MAGIC) => Storage { slow: true, nowait: false, blocks_cold: false },
         Ok(BTRFS_SUPER_MAGIC) => {
             let slow = btrfs_rotational(fd);
-            Storage { slow, nowait: !slow }
+            Storage { slow, nowait: !slow, blocks_cold: true }
         }
         Ok(fs_type) => {
             let slow = rotational(dev);
-            Storage { slow, nowait: !slow && fs_supports_nowait(fs_type) }
+            Storage { slow, nowait: !slow && fs_supports_nowait(fs_type), blocks_cold: false }
         }
-        Err(_) => Storage { slow: rotational(dev), nowait: false },
+        Err(_) => Storage { slow: rotational(dev), nowait: false, blocks_cold: false },
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn probe_storage(_fd: BorrowedFd<'_>, _dev: u64) -> Storage {
-    Storage { slow: false, nowait: false }
+    Storage { slow: false, nowait: false, blocks_cold: false }
 }
 
 /// A btrfs file's device number names no block device, the file system tells its devices. In
@@ -188,6 +199,15 @@ mod tests {
         assert!(sys::btrfs_max_id(f.as_fd()).is_err());
         assert!(sys::btrfs_dev_path(f.as_fd(), 1, &mut sys::BtrfsDev::default()).is_none());
         assert!(!btrfs_rotational(f.as_fd()));
+    }
+
+    #[test]
+    fn a_stream_on_storage_that_blocks_cold_never_tries_inline() {
+        let btrfs = Storage { slow: false, nowait: true, blocks_cold: true };
+        assert!(!btrfs.tries_inline(false));
+        assert!(btrfs.tries_inline(true));
+        assert!(Storage { blocks_cold: false, ..btrfs }.tries_inline(false));
+        assert!(!Storage { nowait: false, ..btrfs }.tries_inline(true));
     }
 
     #[test]

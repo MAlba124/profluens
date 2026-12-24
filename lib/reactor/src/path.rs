@@ -302,8 +302,12 @@ impl OsReactor {
                 let storage = self.devices.classify(fd.as_fd(), file_dev);
                 let in_order = self.reads.resolve_in_order(storage.slow);
                 let random = mode == OpenMode::Random;
-                let (read_punt, device_probe) =
-                    self.devices.initial_punt(file_dev, storage.nowait, random, self.punting);
+                let (read_punt, device_probe) = self.devices.initial_punt(
+                    file_dev,
+                    storage.tries_inline(random),
+                    random,
+                    self.punting,
+                );
                 (in_order, read_punt, device_probe)
             } else {
                 (false, punt::ReadPunt::Always, false)

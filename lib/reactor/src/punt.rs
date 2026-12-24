@@ -235,6 +235,7 @@ struct DeviceEntry {
     dev: u64,
     slow: bool,
     nowait: bool,
+    blocks_cold: bool,
     temp: DeviceTemp,
 }
 
@@ -243,6 +244,7 @@ impl DeviceEntry {
         dev: 0,
         slow: false,
         nowait: false,
+        blocks_cold: false,
         temp: DeviceTemp::Unknown { probe_sent: false },
     };
 }
@@ -318,7 +320,11 @@ impl DeviceCache {
         if dev != 0
             && let Some(entry) = self.find(dev)
         {
-            return Storage { slow: entry.slow, nowait: entry.nowait };
+            return Storage {
+                slow: entry.slow,
+                nowait: entry.nowait,
+                blocks_cold: entry.blocks_cold,
+            };
         }
         let storage = disk::probe_storage(fd, dev);
         if dev != 0 {
@@ -481,6 +487,7 @@ impl DeviceCache {
             dev,
             slow: storage.slow,
             nowait: storage.nowait,
+            blocks_cold: storage.blocks_cold,
             temp: DeviceTemp::Unknown { probe_sent: false },
         };
     }
@@ -570,7 +577,7 @@ mod tests {
     #[test]
     fn device_cache_gates_wave_one_and_recovers_on_hit() {
         let mut cache = DeviceCache::new();
-        cache.insert(42, Storage { slow: false, nowait: true });
+        cache.insert(42, Storage { slow: false, nowait: true, blocks_cold: false });
         // First random open probes inline, wave-1 siblings punt until probe lands.
         assert!(matches!(
             cache.initial_punt(42, true, true, ReadPunting::Adaptive),
@@ -617,7 +624,7 @@ mod tests {
         assert_eq!(warming.decide(), ReadDispatch::Nowait);
 
         let mut cache = DeviceCache::new();
-        cache.insert(99, Storage { slow: false, nowait: true });
+        cache.insert(99, Storage { slow: false, nowait: true, blocks_cold: false });
         assert!(matches!(
             cache.initial_punt(99, true, true, ReadPunting::Adaptive),
             (ReadPunt::Inline { .. }, true)
@@ -637,13 +644,13 @@ mod tests {
     #[test]
     fn slow_submit_guard_penalizes_only_recorded_devices_even_after_eviction() {
         let mut cache = DeviceCache::new();
-        cache.insert(7, Storage { slow: false, nowait: true });
-        cache.insert(8, Storage { slow: false, nowait: true });
+        cache.insert(7, Storage { slow: false, nowait: true, blocks_cold: false });
+        cache.insert(8, Storage { slow: false, nowait: true, blocks_cold: false });
         let mut pending = PendingNowaitDevs::default();
         pending.record(7);
         // Evict device 7 by filling and wrapping the 16-slot cache with new device IDs.
         for dev in 100..116u64 {
-            cache.insert(dev, Storage { slow: false, nowait: true });
+            cache.insert(dev, Storage { slow: false, nowait: true, blocks_cold: false });
         }
         assert!(cache.find(7).is_none());
         // Device 114 now occupies slot 0 where device 7 lived; it must not be blamed.

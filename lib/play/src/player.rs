@@ -42,9 +42,8 @@ use crate::cuesink::{ActiveCue, CueBoard, CueSink};
 use crate::error::PlayError;
 use crate::framesink::{FrameSink, FrameSlot};
 use crate::gapless::{
-    AnchorState, BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch,
-    GaplessAnchor, GaplessTimeline, ItemId, ItemLine, SilentBranch, SpliceSignal, StampKind,
-    TimelineSegment,
+    BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch, GaplessAnchor,
+    GaplessTimeline, ItemId, ItemLine, SilentBranch, SpliceSignal, StampKind, TimelineSegment,
 };
 use crate::rebuffer::{BufferSample, RebufferAction, RebufferConfig, RebufferMachine};
 use crate::scrub::{ScrubMachine, SeekDispatch, SeekKind};
@@ -291,6 +290,14 @@ struct SpliceState {
 }
 
 impl SpliceState {
+    /// Nothing holds the end of an item whose next one could not be put back.
+    fn let_go_without_next(&self) {
+        if self.queued_next.is_none() {
+            self.active_anchor.clear_has_next();
+            self.active_anchor.release_hold();
+        }
+    }
+
     fn clear_deferred_splice(&mut self) {
         self.has_deferred_splice.store(false, Ordering::Release);
     }
@@ -974,11 +981,9 @@ impl Player {
             guard.active_anchor.clear_has_next();
             if let Some(incoming_anchor) = &guard.pending_commit_anchor {
                 incoming_anchor.clear_has_next();
-                if incoming_anchor.state() == AnchorState::Held {
-                    incoming_anchor.release_hold();
-                }
+                incoming_anchor.release_hold();
             }
-            if guard.active_anchor.state() == AnchorState::Held && !guard.splice_in_edit {
+            if !guard.splice_in_edit {
                 guard.active_anchor.release_hold();
             }
             Arc::clone(&guard.control)
@@ -2507,7 +2512,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
             ctrl.wake();
             return;
         };
-        guard.active_anchor.clear_has_next();
+        // The item goes on holding, a seek that cancels the edit may bring it to its end in here.
         guard.splice_in_edit = true;
         (
             prepared,
@@ -2733,6 +2738,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
                         }
                     }
                 }
+                guard.let_go_without_next();
             }
             control.wake();
         }
@@ -2779,6 +2785,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
                         }
                     }
                 }
+                guard.let_go_without_next();
                 retry
             };
             if can_retry && !changing_from_run_thread(pipeline) {
@@ -2800,6 +2807,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
                 }
                 guard.pending_events.push_back(PlayerEvent::SpliceFailed(Arc::new(err)));
             }
+            old_anchor.clear_has_next();
             old_anchor.release_hold();
             control.wake();
         }
@@ -3369,6 +3377,7 @@ fn add_start_holding_test_element(pipeline: &mut Pipeline, hold_ms: u64) -> [Ele
 )]
 mod tests {
     use super::*;
+    use crate::gapless::AnchorState;
     #[cfg(feature = "pipewire")]
     use std::io::Write;
     #[cfg(feature = "pipewire")]
@@ -4375,6 +4384,43 @@ mod tests {
         assert!(splice.lock().unwrap().queued_next.is_some(), "spliced in ahead of the seek");
 
         player.seek(Timestamp::from_millis(19_500), SeekMode::Accurate).unwrap();
+        assert!(plays_out(&mut player, &mut renderer, -0.2), "the next item is not heard");
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn a_next_item_outlives_a_seek_that_gets_to_the_end_again_while_its_splice_is_built() {
+        let dir = std::env::temp_dir().join(format!("pf-play-in-edit-{}", std::process::id()));
+        let mut player = paused_song(&dir);
+        let mut renderer = player.take_capture_renderer().unwrap();
+        let next = dir.join("next.wav");
+        write_test_wav(&next, 24_000, -12_000);
+        player.queue_next_file(&next).unwrap();
+        let control = Arc::clone(player.control());
+        // Planned ahead and sent by hand, one the player sends waits for the edit.
+        let mut plan = CoreSeekPlan::Unseekable;
+        wait_until("the song can be sought", || {
+            plan = control.plan(Timestamp::from_millis(19_950), SeekMode::Accurate);
+            matches!(plan, CoreSeekPlan::Seek { .. })
+        });
+        let CoreSeekPlan::Seek { to_byte, key, to_time } = plan else { return };
+        let anchor = {
+            let mut guard = player.splice.as_ref().unwrap().lock().unwrap();
+            let source = guard.active_elements[0];
+            let anchor = Arc::clone(&guard.active_anchor);
+            let sought = Arc::clone(&anchor);
+            guard.pre_commit_hook = Some(Box::new(move || {
+                control.seek_bytes(to_time, &[(source, to_byte, key)]).unwrap();
+                wait_until("the song is at its end again", || {
+                    sought.seek_gen() == 1 && sought.state() != AnchorState::Playing
+                });
+            }));
+            anchor
+        };
+        anchor.mark_branch_eos(StampKind::Audio, 0);
+        wait_until("the seek is applied", || anchor.seek_gen() == 1);
         assert!(plays_out(&mut player, &mut renderer, -0.2), "the next item is not heard");
         player.stop();
         let _ = std::fs::remove_dir_all(&dir);

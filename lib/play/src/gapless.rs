@@ -479,8 +479,12 @@ impl GaplessAnchor {
         self.phase().holds()
     }
 
+    /// Lets go of an end held for a next item, one that plays on behind a seek is left alone.
     pub fn release_hold(&self) {
-        self.turn(|phase| Phase { state: AnchorState::Released, ..phase });
+        self.turn(|phase| match phase.state {
+            AnchorState::Held => Phase { state: AnchorState::Released, ..phase },
+            _ => phase,
+        });
     }
 
     /// The branch starts over at `from` on the pipeline's timeline, its end if nothing follows,

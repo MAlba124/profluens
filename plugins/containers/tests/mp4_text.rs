@@ -318,7 +318,8 @@ fn movie_beside_video(text: &[(u32, Vec<u8>)], pictures: u32) -> Vec<u8> {
 }
 
 /// A cue sample stored ahead of the keyframe a seek lands on is gone back for while its track is
-/// on, not past the reach, and a track that is off moves nothing.
+/// on, not past the reach. With none up the next cue stored ahead is, and a track that is off
+/// moves nothing.
 #[test]
 fn a_seek_goes_back_for_the_cue_up_on_a_track_that_is_on() {
     const S: u64 = 1_000_000_000;
@@ -334,10 +335,11 @@ fn a_seek_goes_back_for_the_cue_up_on_a_track_that_is_on() {
     let entry = |index: &profluens_core::pipeline::Index, sec: u64| {
         index.entries.iter().find(|e| e.time_ns == sec * S).copied().expect("an entry")
     };
-    // 3 s is inside "Up", 1 s inside the gap before it, 30 s past the reach of the gap from 5 s
+    // 3 s is inside "Up", 1 s inside the gap before it, 30 s past the reach of the gap from 5 s,
+    // so "Last" is the first the track needs
     assert_eq!((entry(&on, 3).restart, entry(&on, 3).restart_ns), (offset(1, 1), 2 * S));
     assert_eq!(entry(&on, 1).restart, offset(1, 0));
-    assert_eq!(entry(&on, 30).restart, offset(0, 30), "{:?}", entry(&on, 30));
+    assert_eq!(entry(&on, 30).restart, offset(1, 3), "{:?}", entry(&on, 30));
     assert_eq!(entry(&on, 40).restart, offset(1, 3));
     let off = tables.seek_index(&|_| false);
     assert!(off.entries.iter().all(|e| e.restart == e.byte), "{:?}", off.entries);

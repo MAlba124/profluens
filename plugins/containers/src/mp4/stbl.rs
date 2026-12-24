@@ -2382,6 +2382,20 @@ impl<'a> Seeker<'a> {
             }
         }
     }
+
+    /// The sample behind the last taken, None past the last.
+    pub(crate) fn upcoming(&mut self) -> Option<(SampleId, Sample)> {
+        match &mut self.seek {
+            Seek::Keys(keys) => keys.peek().copied(),
+            Seek::Every(every) => every.peek().copied(),
+            Seek::Rising { head, next, end } if *next < *end => {
+                self.table.to_sample(head, *next);
+                let sample = self.table.resolve(self.track, head)?;
+                Some((SampleId::new(self.track, head.offset, *next), sample))
+            }
+            Seek::Rising { .. } => None,
+        }
+    }
 }
 
 /// A track's place in the walk of the file and its next sample there.

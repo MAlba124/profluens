@@ -627,6 +627,8 @@ impl ExactSizeIterator for Samples<'_> {}
 struct Pick {
     best: (u64, i64),
     first: (u64, i64),
+    /// A caption track's first sample behind the point.
+    next: (u64, i64),
 }
 
 /// The largest tick count [`ticks_to_ns`] stamps at or before `ns`, compared in ticks
@@ -1253,8 +1255,9 @@ impl Tables {
 
     /// The offset each track's samples pass from, into `gates`, behind a source that
     /// restarted at `floor`. Video from the last sync sample at or before `video_from`,
-    /// audio from its pre-roll ahead of `point`, a caption track `on` from its sample up at
+    /// audio from its pre-roll ahead of `point`, a caption track `on` from its sample at
     /// `point`, anything else whole. Each track is walked from the floor to its own bound.
+    /// The restart goes back for the caption up at `point`, else for the first behind it.
     fn gates(
         &self,
         point: Option<u64>,
@@ -1265,7 +1268,7 @@ impl Tables {
         gates: &mut [u64; MAX_TRACKS],
     ) -> Restart {
         const NONE: (u64, i64) = (u64::MAX, 0);
-        let mut picks = [Pick { best: NONE, first: NONE }; MAX_TRACKS];
+        let mut picks = [Pick { best: NONE, first: NONE, next: NONE }; MAX_TRACKS];
         for (i, (pick, rule)) in picks.iter_mut().zip(&self.rules).enumerate() {
             let bound_ns = match (rule.kind, point) {
                 (TrackKind::Video, _) => video_from,
@@ -1281,26 +1284,27 @@ impl Tables {
             let place = |(_, s): (SampleId, Sample)| (s.offset(), s.pts());
             pick.first = seeker.first.map_or(NONE, place);
             pick.best = seeker.best.map_or(NONE, place);
+            if rule.kind == TrackKind::Other {
+                pick.next = seeker.upcoming().map_or(NONE, place);
+            }
         }
         let mut restart = Restart { to_byte: u64::MAX, at_ns: u64::MAX };
         for (i, ((gate, pick), track)) in gates.iter_mut().zip(&picks).zip(&self.tracks).enumerate()
         {
-            let gated = match (track.kind(), point) {
-                (TrackKind::Other, Some(point)) => {
-                    pick.best != NONE && self.caption_up(i, point, pick.best.1)
+            let (from, needed) = match (track.kind(), point) {
+                (TrackKind::Other, Some(point)) if pick.best != NONE => {
+                    let up = self.caption_up(i, point, pick.best.1);
+                    (pick.best.0, if up { pick.best } else { pick.next })
                 }
-                (TrackKind::Other, None) | (TrackKind::Audio, None) => false,
-                _ => true,
+                (TrackKind::Other, _) => (floor, pick.next),
+                (TrackKind::Audio, None) => (floor, NONE),
+                _ if pick.best != NONE => (pick.best.0, pick.best),
+                _ => (pick.first.0, pick.first),
             };
-            let (offset, pts) = match (gated, pick.best != NONE) {
-                (false, _) => (floor, None),
-                (true, true) => (pick.best.0, Some(pick.best.1)),
-                (true, false) => (pick.first.0, (pick.first != NONE).then_some(pick.first.1)),
-            };
-            *gate = offset;
-            if let Some(pts) = pts {
-                restart.to_byte = restart.to_byte.min(offset);
-                restart.at_ns = restart.at_ns.min(track.stamp_ns(pts));
+            *gate = from;
+            if needed != NONE {
+                restart.to_byte = restart.to_byte.min(needed.0);
+                restart.at_ns = restart.at_ns.min(track.stamp_ns(needed.1));
             }
         }
         if restart.to_byte == u64::MAX {
@@ -1336,9 +1340,11 @@ impl Sweep<'_> {
             cursor.advance(&past, &|id| false_key(self.false_keys, id));
             let place = |(_, s): (SampleId, Sample)| (s.offset(), s.pts());
             let (best, first) = (cursor.best.map(place), cursor.first.map(place));
-            // A caption is up from its sample on, a later one is not
+            // The caption up, else the next, which may be stored ahead of the keyframe
             let pick = match rule.kind {
-                TrackKind::Other => best.filter(|&(_, pts)| tables.caption_up(i, point, pts)),
+                TrackKind::Other => best
+                    .filter(|&(_, pts)| tables.caption_up(i, point, pts))
+                    .or_else(|| cursor.upcoming().map(place)),
                 _ => best.or(first),
             };
             if let Some((offset, pts)) = pick {

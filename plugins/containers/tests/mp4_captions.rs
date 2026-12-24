@@ -174,6 +174,11 @@ const CAPTIONS: [(u32, u32); 3] = [(2, 3), (30, 15), (50, 4)];
 /// One `vp09` keyframe a second beside a `tx3g` track, a sample a chunk. A text sample is
 /// stored behind the picture of the second it starts at.
 fn film(ahead: bool) -> Vec<u8> {
+    film_of(&CAPTIONS, ahead)
+}
+
+/// [`film`] with these captions.
+fn film_of(captions: &[(u32, u32)], ahead: bool) -> Vec<u8> {
     let mut vp09 = vec![0u8; 78];
     vp09[7] = 1;
     vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
@@ -182,7 +187,7 @@ fn film(ahead: bool) -> Vec<u8> {
     entry.extend(boxed(b"ftab", &[0, 1, 0, 1, 5, b'A', b'r', b'i', b'a', b'l']));
     let mut text: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     let mut at = 0;
-    for (n, (start, len)) in CAPTIONS.into_iter().enumerate() {
+    for (n, (start, len)) in captions.iter().copied().enumerate() {
         if start > at {
             text.push((at, start - at, tx3g("")));
         }
@@ -467,6 +472,30 @@ fn a_pulled_seek_reads_a_caption_stored_ahead_of_every_picture_and_no_picture_be
     assert_eq!(below.iter().map(|a| a.1).sum::<u32>(), 11 + 2 + 11 + 2, "{below:?}");
     assert_eq!(ran.after_flush(0).first(), Some(&(40 * S)));
     assert_eq!(ran.after_flush(1), [30 * S, 50 * S]);
+}
+
+/// No caption is up at the target or its key, the last one ended longer ago than the reach. The
+/// next, stored ahead of every picture, is read all the same and no older sample is.
+#[test]
+fn a_seek_into_a_long_gap_reads_the_next_caption_stored_ahead_of_every_picture() {
+    let file = film_of(&[(2, 3), (50, 4)], true);
+    let (key, next) = (sample_at(&file, 0, 40).0, sample_at(&file, 1, 3));
+    for pushed in [true, false] {
+        for mode in [SeekMode::Accurate, SeekMode::Keyframe, SeekMode::Preview] {
+            let demux = Mp4Demux::new(file.clone());
+            let ran = run_to(&file, demux, pushed, Some(5_000), Some((40_500, mode)));
+            assert_eq!(ran.after_flush(0).first(), Some(&(40 * S)), "{mode:?} pushed {pushed}");
+            assert_eq!(ran.after_flush(1), [50 * S], "{mode:?} pushed {pushed}");
+            let below = ran.asked_below(key);
+            assert!(below.iter().all(|asked| asked.0 >= next.0), "{below:?}");
+        }
+    }
+    let tables = Mp4Reader::new(&file).expect("resolves").tables();
+    assert_eq!(tables.restart(40 * S, 40 * S, &|_| true).to_byte, next.0);
+    let near = film_of(&[(2, 3), (50, 4)], false);
+    let index = Mp4Reader::new(&near).expect("resolves").tables().seek_index(&|_| true);
+    let entry = index.entries.iter().find(|entry| entry.time_ns == 40 * S).expect("an entry");
+    assert_eq!(entry.restart, entry.byte, "a caption stored behind the key moves no restart");
 }
 
 /// A text track switched on while the video plays restarts at the key of the position, its

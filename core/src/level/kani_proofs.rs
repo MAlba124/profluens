@@ -223,15 +223,6 @@ fn any_limit() -> Limit {
     Limit { bytes: kani::any(), time: Timestamp(kani::any()) }
 }
 
-/// Every mark high names is one low names under it, so no level is on both sides. On both, `judge`
-/// says high and then low.
-fn apart(low: Limit, high: Limit) -> bool {
-    if low == Limit::NONE {
-        return high.time.is_none() && high.bytes > 0;
-    }
-    (high.bytes == NONE || low.bytes < high.bytes) && (high.time.is_none() || low.time < high.time)
-}
-
 /// A link with marks whose ends each judge what they did, as `sched` has them do.
 struct Judged {
     gauge: Gauge,
@@ -336,7 +327,6 @@ impl Judged {
 #[kani::proof]
 fn a_link_is_said_high_and_low_in_turn_and_last_high_where_it_is_high() {
     let marks = (any_limit(), any_limit());
-    kani::assume(apart(marks.0, marks.1));
     let mut link = Judged::any(marks);
     let (at, said, stretch) = (link.ends.at, link.said, link.ends.stretch_taken);
     let step = link.step();

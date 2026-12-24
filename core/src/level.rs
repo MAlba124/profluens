@@ -293,7 +293,14 @@ impl Gauge {
             true if fed >= taken && fill != HIGH && (ended || high.reached(held)) => {
                 Some((Fill::High, held))
             }
-            false if fed == taken && fill != LOW && !ended && under(low, held) => {
+            // Marks in unlike measures can both be met, and a level at its high mark is high.
+            false
+                if fed == taken
+                    && fill != LOW
+                    && !ended
+                    && under(low, held)
+                    && !high.reached(held) =>
+            {
                 Some((Fill::Low, held))
             }
             _ => None,
@@ -503,6 +510,24 @@ mod tests {
         assert!(l.restarted(1));
         l.judge(false, say);
         assert_eq!(heard(), [Fill::Low], "the end was the old stretch's");
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn a_link_at_its_high_byte_mark_is_high_though_its_time_is_under_the_low_mark() {
+        let l = Gauge::default();
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |fill: Fill, _: Held| said.borrow_mut().push(fill);
+        l.set_marks(Limit::time(ms(1_000)), Limit { bytes: 8, time: ms(4_000) });
+        l.feed(8, ms(0), ms(640));
+        l.judge(true, say);
+        assert_eq!(*said.borrow(), [Fill::High], "not low again at once");
+        l.feed(1, ms(640), ms(700));
+        l.judge(true, say);
+        assert_eq!(*said.borrow(), [Fill::High], "nor said at every feed");
+        l.take(5, ms(400));
+        l.judge(false, say);
+        assert_eq!(*said.borrow(), [Fill::High, Fill::Low]);
     }
 
     #[test]

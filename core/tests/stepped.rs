@@ -2389,6 +2389,22 @@ fn a_link_with_marks_says_each_crossing_once_and_its_end_reads_high() {
 }
 
 #[test]
+fn a_link_full_in_bytes_and_low_in_time_stays_high_so_a_player_plays() {
+    let mut rig = Rig::new(32);
+    let src = rig.add(&SRC, Role::Source { count: 40 });
+    let sink = rig.add(&SINK, Role::Sink { timed: true });
+    rig.link(src.src(OUT), sink.sink(IN));
+    rig.p.set_queue_capacity(sink, 16);
+    let high = Limit { bytes: 1, time: HIGH_MARK };
+    rig.p.set_link_marks(sink, Limit::time(LOW_MARK), high);
+    let mut run = rig.step();
+    let up = group_of(&run, src);
+    passes(&mut run, up, 1);
+    let said: Vec<Fill> = crossings(&rig, sink).into_iter().map(|(fill, _)| fill).collect();
+    assert_eq!(said, [Fill::High]);
+}
+
+#[test]
 fn a_seek_says_no_crossing_between_its_flushes_and_the_new_stretch_is_judged() {
     for consumer_first in [true, false] {
         let (rig, sink, mut run, [up, down]) = marked(40, false);

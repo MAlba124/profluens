@@ -225,6 +225,21 @@ fn a_region_never_has_more_slots_than_its_return_word_counts() {
     kani::cover!(class_slots == 1, "a slot a region");
 }
 
+/// As `take_main` maps it, whatever the embedder aligns slots to.
+#[kani::proof]
+fn a_main_region_of_more_than_a_slot_stays_within_its_bytes() {
+    let (slot_size, align_log): (usize, u32) = (kani::any(), kani::any());
+    kani::assume(align_log < usize::BITS);
+    let align = 1usize << align_log;
+
+    let slots = main_region_slots(slot_size, align);
+    if let Some((_, _, len)) = region_layout(slot_size, slots, align) {
+        assert!(slots == 1 || len <= REGION_BYTES);
+        kani::cover!(slots > 1 && align > slot_size && align > MIN_ALIGN, "padded slots");
+        kani::cover!(slots == 1 && len > REGION_BYTES, "one slot past the region bytes");
+    }
+}
+
 /// One release onto any word a region can hold. By induction any run of them up to the slots.
 #[kani::proof]
 #[kani::unwind(2)]

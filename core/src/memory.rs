@@ -74,6 +74,11 @@ pub fn region_slots(stride: usize) -> u32 {
     big.max(small) as u32
 }
 
+/// Slots a main region of slots of `slot_size`, each padded to `align`, maps.
+fn main_region_slots(slot_size: usize, align: usize) -> u32 {
+    region_layout(slot_size, 1, align).map_or(1, |(_, stride, _)| region_slots(stride))
+}
+
 fn small_class(n: usize) -> Option<(usize, usize)> {
     if n <= 256 {
         let size = n.max(64).next_power_of_two();
@@ -1422,7 +1427,7 @@ impl Pool {
                 let attached: u64 = reg.main.iter().map(|h| h.out as u64).sum();
                 let draining = reg.counts.out.saturating_sub(attached);
                 let room = max.saturating_sub(reg.mapped as u64 + draining);
-                let slots = room.min(region_slots(reg.slot_size) as u64) as u32;
+                let slots = room.min(main_region_slots(reg.slot_size, inner.align) as u64) as u32;
                 if slots == 0 {
                     return Ok(None);
                 }
@@ -3550,6 +3555,17 @@ mod tests {
         for n in [SIZED_TOP + 1, isize::MAX as usize, (7 << 61) + 1, usize::MAX] {
             assert!(!pool.serves_sized(n), "{n}");
             assert!(pool.try_acquire_sized(n).is_err(), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_main_region_maps_at_most_its_bytes_at_any_alignment() {
+        for (slot_size, align) in [(64, MIN_ALIGN), (64, 2 << 20), (2396745, MIN_ALIGN)] {
+            let config = PoolConfig { align, ..PoolConfig::heap(slot_size, 64) };
+            let pool = Pool::with_config(config);
+            let _held = pool.try_acquire().unwrap();
+            let mapped = pool.stats().bytes_mapped;
+            assert!(mapped <= REGION_BYTES as u64, "{slot_size} at {align} mapped {mapped}");
         }
     }
 

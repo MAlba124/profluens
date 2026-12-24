@@ -113,9 +113,9 @@ library is a dependency of any kind.
 - **Times.** A sample's decode time is its `tfdt` plus the durations before it, and with
   no `tfdt` the track goes on where its last fragment ended. Of the edit list only the
   first edit's media time comes off and the empty edits ahead of it are added, all a
-  fragmented movie writes. Pictures before that media time are hidden and stamped where the
-  edit starts, as those of a progressive file are (below), but every one is kept, also the
-  groups no shown picture needs. A sync sample is one whose flags leave
+  fragmented movie writes. Pictures before that media time are stamped where the edit
+  starts, and hidden but for the one its `trun` duration keeps up past it (§8.6.6). Every one
+  is kept, also the groups no shown picture needs. A sync sample is one whose flags leave
   `sample_is_non_sync_sample` clear (§8.8.3.1).
 - **One timeline across segments.** A source of segments flags the first buffer of each
   (`BufferFlags::SEGMENT`). With a `pts` the segment starts a stretch of the timeline at

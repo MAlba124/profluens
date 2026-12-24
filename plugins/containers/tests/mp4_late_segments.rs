@@ -107,9 +107,20 @@ fn a_decode_time_near_the_last_a_track_can_hold_is_read_behind_an_empty_edit() {
 }
 
 /// Two fragments of a video track shown from `edit` on, a picture each 100 ms, decode order
-/// I0 P3 B1 B2 P6 B4 B5 in the first and I7 P8 in the second. The stamp in milliseconds of each
-/// picture and whether it is hidden, a seek to `point` first where there is one.
+/// I0 P3 B1 B2 P6 B4 B5 in the first and I7 P8 in the second, through [`cut_film`].
 fn cut_video(edit: writer::Edit, point: Option<u64>) -> Vec<(u64, bool)> {
+    let first = [0, 300, 100, 200, 600, 400, 500].map(|pts| (pts, 100));
+    cut_film(&[&first, &[(700, 100), (800, 100)]], edit, point)
+}
+
+/// Fragments of a video track shown from `edit` on, each picture as when it shows and how long it
+/// lasts in milliseconds, in decode order and the first of each a key. The stamp in milliseconds
+/// of each picture and whether it is hidden, a seek to `point` first where there is one.
+fn cut_film(
+    fragments: &[&[(i64, u32)]],
+    edit: writer::Edit,
+    point: Option<u64>,
+) -> Vec<(u64, bool)> {
     let vpcc = vec![0, 10, 0x80, 2, 2, 2, 0, 0];
     let mut head = writer::video_head(1, writer::Entry::Vp9(vpcc), 64, 48);
     head.timescale = 1000;
@@ -118,21 +129,26 @@ fn cut_video(edit: writer::Edit, point: Option<u64>) -> Vec<(u64, bool)> {
     writer::ftyp(&mut file, true);
     writer::moov(&mut file, &[track], true);
     let first = file.len() as u64;
-    let shown: [&[i64]; 2] = [&[0, 300, 100, 200, 600, 400, 500], &[700, 800]];
-    for (n, pts) in shown.into_iter().enumerate() {
-        let base = n as i64 * 700;
-        let cts: Vec<i64> = (0i64..).zip(pts).map(|(at, pts)| pts - base - at * 100).collect();
-        let sync: Vec<bool> = (0..pts.len()).map(|at| at == 0).collect();
+    let mut dts = 0;
+    for (n, pictures) in fragments.iter().enumerate() {
+        let base_dts = dts as u64;
+        let mut cts = Vec::new();
+        for &(pts, lasts) in *pictures {
+            cts.push(pts - dts);
+            dts += i64::from(lasts);
+        }
+        let durations: Vec<u32> = pictures.iter().map(|&(_, lasts)| lasts).collect();
+        let sync: Vec<bool> = (0..pictures.len()).map(|at| at == 0).collect();
         let run = writer::Run {
             track: 1,
-            base_dts: base as u64,
-            sizes: &vec![8; pts.len()],
-            durations: &vec![100; pts.len()],
+            base_dts,
+            sizes: &vec![8; pictures.len()],
+            durations: &durations,
             cts: &cts,
             sync: &sync,
         };
         writer::moof(&mut file, n as u32 + 1, &[run]);
-        file.extend(std::iter::repeat_n(7, pts.len() * 8));
+        file.extend(std::iter::repeat_n(7, pictures.len() * 8));
     }
     let mut reader = Mp4Reader::new(&file).expect("the movie resolves");
     let from = point.map_or(0, |point| {
@@ -167,4 +183,18 @@ fn a_fragments_pictures_ahead_of_the_first_edit_are_hidden() {
     let whole = [0, 300, 100, 200, 600, 400, 500, 700, 800];
     assert_eq!(cut_video(edit(0, 0), None), shown(&whole), "no edit");
     assert_eq!(cut_video(edit(50, 0), None), shown(&whole.map(|ms| ms + 50)), "an empty one");
+}
+
+/// The picture up where the edit starts, begun before it, is shown from there (8.6.6). One that
+/// ends just there is not.
+#[test]
+fn a_fragments_picture_up_where_the_edit_starts_is_shown_from_there() {
+    let edit = |empty, media_time| writer::Edit { empty, media_time, duration: 0 };
+    let still: &[&[(i64, u32)]] = &[&[(0, 1000), (1000, 100)], &[(1100, 100)]];
+    let up = [(0, false), (400, false), (500, false)];
+    assert_eq!(cut_film(still, edit(0, 600), None), up);
+    assert_eq!(cut_film(still, edit(0, 600), Some(100_000_000)), up, "a seek into it");
+    let late = up.map(|(ms, hidden)| (ms + 50, hidden));
+    assert_eq!(cut_film(still, edit(50, 600), None), late, "behind an empty edit");
+    assert_eq!(cut_film(still, edit(0, 1000), None), [(0, true), (0, false), (100, false)]);
 }

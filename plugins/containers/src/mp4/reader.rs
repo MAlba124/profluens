@@ -363,8 +363,8 @@ impl Track {
         (primes(self.entry.family) && self.lead > 0).then_some(self.lead)
     }
 
-    /// Where the first edit of a video track is shown. A fragment's pictures before it are
-    /// decoded and not shown (8.6.6). None without an edit that moves the track.
+    /// Where the first edit of a video track is shown. A fragment's pictures that end before it
+    /// are decoded and not shown (8.6.6). None without an edit that moves the track.
     pub(crate) fn shown_from(&self) -> Option<i64> {
         let moved = self.media_time != 0 || self.lead != 0;
         (moved && self.kind() == TrackKind::Video).then_some(self.lead)

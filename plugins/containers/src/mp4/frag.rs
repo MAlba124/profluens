@@ -428,11 +428,15 @@ pub fn expand(
                 let pts = stamp(raw + i128::from(row.offset));
                 let sync = flags & NON_SYNC == 0;
                 let mut sample = Sample::new(index as u16, offset, size, stamp(raw), pts, sync)?;
-                if hidden_to.is_some_and(|to| pts.saturating_add(i64::from(duration)) <= to) {
+                let shown_to = pts.saturating_add(i64::from(duration));
+                if hidden_to.is_some_and(|to| shown_to <= to) {
                     sample.hide();
                 }
                 if let Some(from) = shown_from.filter(|&from| pts < from) {
-                    sample.hide();
+                    // the picture up where the edit starts is shown from there
+                    if shown_to <= from {
+                        sample.hide();
+                    }
                     sample.present_at(from);
                 }
                 out.push((sample, duration));

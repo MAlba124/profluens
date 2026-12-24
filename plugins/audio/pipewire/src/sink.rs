@@ -8,6 +8,7 @@ use profluens_audio::format::{
 };
 use profluens_audio::trim::{Trim, trim_frames};
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::Buffer;
 use profluens_core::clock::Clock;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
@@ -194,6 +195,8 @@ pub struct PipeWireSink {
     from_start: bool,
     count: Option<Count>,
     parting: Parting,
+    /// The frames of pending silence that lead up to the front by its stamp.
+    front_gap: usize,
     ring_tail: Option<Timestamp>,
     offset_ns: i64,
     offset_applied: bool,
@@ -271,6 +274,7 @@ impl PipeWireSink {
             from_start: false,
             count: None,
             parting: Parting::default(),
+            front_gap: 0,
             ring_tail: None,
             offset_ns: 0,
             offset_applied: false,
@@ -504,6 +508,7 @@ impl PipeWireSink {
         self.front_cursor = None;
         self.count = None;
         self.parting = Parting::default();
+        self.front_gap = 0;
         self.ring_tail = None;
         self.in_ring_skip_active = false;
         if reset_offset_applied {
@@ -737,12 +742,41 @@ impl PipeWireSink {
             at
         } else if by > 0 {
             self.pending_silence_frames = self.pending_silence_frames.saturating_add(wide);
+            self.front_gap = wide;
             due.saturating_add(moved)
         } else {
             self.pending_skip_frames = self.pending_skip_frames.saturating_add(wide);
             due.saturating_sub(moved)
         };
         self.count = Some(Count { from, frames: frames as u64, rate });
+    }
+
+    /// Takes back what is left of the silence ahead of the front of `frames` where one of the
+    /// buffers behind it is stamped well before it. The front's stamp was the wrong one.
+    fn doubt_front(&mut self, ctx: &Ctx, rows: &[Buffer], frames: usize) {
+        let left = self.front_gap.min(self.pending_silence_frames);
+        if left == 0 {
+            return;
+        }
+        let stamps = rows.iter().map(|row| row.pts).enumerate().filter(|(_, pts)| pts.is_some());
+        let Some((ahead, next)) = stamps.min_by_key(|&(_, pts)| pts) else { return };
+        let front = rows[0].pts;
+        if ahead == 0 || front.is_none() {
+            return;
+        }
+        let rate = self.current_rate(ctx);
+        let back = ctx.running_time(front).saturating_sub(ctx.running_time(next));
+        if back.0 <= SURE_PARTING_NS {
+            return;
+        }
+        let taken = left.min(ns_to_frames(back.0, rate).saturating_add(ahead * frames));
+        self.pending_silence_frames -= taken;
+        self.front_gap = 0;
+        let early = Timestamp::from_nanos(frames_to_ns(taken, rate));
+        if let Some(count) = &mut self.count {
+            count.from = count.from.saturating_sub(early);
+        }
+        self.front_cursor = self.front_cursor.map(|cursor| cursor.saturating_sub(early));
     }
 
     /// When the next frame into the ring is heard, `cursor` is the running time of the front's.
@@ -899,6 +933,7 @@ impl Element for PipeWireSink {
                 continue;
             }
 
+            self.doubt_front(ctx, inputs.rows(), total_frames);
             if !self.drain_pending_silence(ctx, rate) {
                 break;
             }
@@ -1463,6 +1498,38 @@ mod tests {
             fix_stereo_f32(&mut harness, 48_000);
             tone_at(&mut harness, 0.9, Timestamp::from_secs(2));
             assert_eq!(silence_before(&mut harness, &mut renderer, 0.9), silent, "leads {leads}");
+        }
+    }
+
+    #[test]
+    fn a_stamp_far_ahead_of_the_next_one_costs_no_more_silence_than_was_played_by_then() {
+        for (leads, before, wrong) in [(true, 0u64, 1u64), (false, 30, 1), (true, 0, 3)] {
+            let short = OutConfig { ring_secs: 0.08, ..OutConfig::default() };
+            let (mut sink, mut renderer) = PipeWireSink::capture(short);
+            if leads {
+                sink = sink.lead_from_start();
+            }
+            let mut harness = Harness::new(sink);
+            fix_stereo_f32(&mut harness, 48_000);
+            for ms in (0..before).step_by(10) {
+                tone_at(&mut harness, 0.3, Timestamp::from_millis(ms));
+            }
+            for ms in (before..before + 10 * wrong).step_by(10) {
+                tone_at(&mut harness, 0.3, Timestamp::from_millis(20_000 + ms));
+            }
+            for ms in (before + 10 * wrong..before + 1_000).step_by(10) {
+                tone_at(&mut harness, 0.9, Timestamp::from_millis(ms));
+            }
+            let (mut out, mut heard) = (vec![0.0f32; 480 * CHANNELS], Vec::new());
+            for _ in 0..200 {
+                let frames = renderer.render(&mut out);
+                heard.extend(out[..frames * CHANNELS].iter().step_by(CHANNELS));
+                harness.crank().unwrap();
+            }
+            let silent = count_of(&heard, 0.0);
+            assert!(silent > 0 && silent <= 100 * 48, "{silent} frames of silence");
+            let due = (1_000 + before as usize) * 48;
+            assert!(heard.len().abs_diff(due) <= 480, "{} frames, not {due}", heard.len());
         }
     }
 

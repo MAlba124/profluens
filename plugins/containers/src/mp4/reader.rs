@@ -3366,9 +3366,13 @@ fn resolve_track(
     Ok(Some((track, stbl)))
 }
 
+/// More than an AAC coder pads at the end, some packets of 2048 samples at 8 kHz.
+const MAX_PADDING_NS: u64 = 1_000_000_000;
+
 /// The audio end an iTunSMPB item states as `priming` and `samples` for the movie's one audio
 /// track, when it is AAC and no edit states the end or takes priming off. Its stamps keep the
-/// priming, the real audio ends behind it.
+/// priming, the real audio ends behind it. An end the track outlasts by more than a coder pads is
+/// that of another file, as one joined or cut keeps the item.
 fn gapless_end(tracks: &mut [Track], priming: u64, samples: u64) {
     let mut audio = tracks.iter_mut().filter(|track| track.kind() == TrackKind::Audio);
     let (Some(track), None) = (audio.next(), audio.next()) else { return };
@@ -3381,9 +3385,9 @@ fn gapless_end(tracks: &mut [Track], priming: u64, samples: u64) {
         .map(|asc| asc.out_rate)
         .filter(|&rate| rate != 0)
         .unwrap_or(track.entry.sample_rate);
-    if rate != 0 {
-        track.audio_end_ns =
-            ticks_to_ns(end, rate).saturating_add(ticks_to_ns(track.lead, track.timescale));
+    let ends_ns = if rate != 0 { ticks_to_ns(end, rate) } else { 0 };
+    if ends_ns != 0 && track.duration_ns <= ends_ns.saturating_add(MAX_PADDING_NS) {
+        track.audio_end_ns = ends_ns.saturating_add(ticks_to_ns(track.lead, track.timescale));
     }
 }
 

@@ -110,6 +110,8 @@ fn an_aac_track_without_an_edit_ends_where_its_itunsmpb_says() {
     let edit = Edit { empty: 0, media_time: 2112, duration: 200 };
     let edited = audio(&aac_movie(12, edit, &freeform_udta("iTunSMPB", smpb)));
     assert_eq!(edited.audio_end_ns, 200 * MS, "the edit wins");
+    let joined = audio(&aac_movie(120, NO_EDIT, &freeform_udta("iTunSMPB", smpb)));
+    assert_eq!(joined.audio_end_ns, 0, "the item counts a tenth of the track");
 }
 
 /// mono_128.mp3, LAME's Info frame stating 15 frames of 1152, a delay of 576 and a padding of

@@ -21,7 +21,7 @@ use profluens_core::time::Timestamp;
 use profluens_video::color::{COLOR_OFFER_FIELDS, StreamColor};
 
 use crate::mp4::boxes::FourCc;
-use crate::mp4::codec::{self, Reframer};
+use crate::mp4::codec::{self, Reframer, SampleEntry};
 use crate::mp4::look::Look;
 use crate::mp4::pull::{GAP, Plan, RUN, SMALL, State};
 use crate::mp4::reader::{
@@ -149,6 +149,10 @@ struct PadTrack {
     duration_ns: u64,
     /// An AVC or HEVC track with its record, its units can leave as stored.
     can_store: bool,
+    /// The place of the sample entry it is wired by, see [`crate::mp4::reader::Track::entry_at`].
+    entry: u16,
+    /// Samples of another codec were left out and told.
+    refused: bool,
     /// Its units leave as stored, wired as in remux mode, as `h264/avcc` or `h265/hvcc`. Read
     /// off the pad's consumers each time the pad starts.
     stored: bool,
@@ -184,8 +188,8 @@ fn nameable(ctx: &Ctx, fields: &mut Vec<(&'static str, ValueDesc)>) {
     fields.retain(|(name, v)| ctx.field_id(name).is_some() && known(v));
 }
 
-fn text_of(track: &crate::mp4::reader::Track) -> Option<FourCc> {
-    matches!(&track.entry.kind, b"tx3g" | b"wvtt").then_some(track.entry.kind)
+fn text_of(entry: &SampleEntry) -> Option<FourCc> {
+    matches!(&entry.kind, b"tx3g" | b"wvtt").then_some(entry.kind)
 }
 
 #[derive(Clone, Copy)]
@@ -697,62 +701,60 @@ impl Mp4Demux {
     // Cold path, once per track.
     #[allow(clippy::disallowed_methods)]
     fn track_wiring(
-        track: &crate::mp4::reader::Track,
+        entry: &SampleEntry,
         passthrough: bool,
     ) -> Result<(&'static str, Vec<u8>, Reframer), Mp4Error> {
-        if passthrough && is_nal_entry(&track.entry.kind) {
-            let k = &track.entry.kind;
-            if track.entry.config_record.is_empty() {
+        if passthrough && is_nal_entry(&entry.kind) {
+            let k = &entry.kind;
+            if entry.config_record.is_empty() {
                 return Err(Mp4Error::NoConfigRecord { entry: *k });
             }
             let is_hevc = crate::mp4::codec::is_hevc_entry(k);
             let family = if is_hevc { "h265/hvcc" } else { "h264/avcc" };
-            return Ok((family, track.entry.config_record.clone(), Reframer::Passthrough));
+            return Ok((family, entry.config_record.clone(), Reframer::Passthrough));
         }
-        Ok((track.family(), track.codec_head().to_vec(), *track.reframer()))
+        Ok((entry.family, entry.codec_head.clone(), entry.reframer))
     }
 
     fn announce_of(
         track: &crate::mp4::reader::Track,
+        entry: &SampleEntry,
         family: &'static str,
         passthrough: bool,
     ) -> Announce {
         let duration_ns = if passthrough { track.duration_ns } else { 0 };
         let audio = matches!(family, "opus" | "aac" | "ac3" | "eac3" | "flac" | "mp3" | "alac")
-            || track.entry.sample_rate != 0
-            || track.entry.channels != 0;
-        if codec::is_video_family(track.family()) {
+            || entry.sample_rate != 0
+            || entry.channels != 0;
+        if codec::is_video_family(entry.family) {
             Announce::Video {
-                width: track.width,
-                height: track.height,
+                width: if entry.width != 0 { entry.width } else { track.width },
+                height: if entry.height != 0 { entry.height } else { track.height },
                 duration_ns,
-                colour: track.entry.colour,
+                colour: entry.colour,
                 rotation: track.rotation,
             }
         } else if audio {
             Announce::Audio {
-                rate: track.entry.sample_rate,
-                channels: track.entry.channels,
+                rate: entry.sample_rate,
+                channels: entry.channels,
                 duration_ns,
                 delay_ns: crate::mp4::reader::ticks_to_ns(track.delay_ticks(), track.timescale),
-                sample: track.entry.pcm.map(|p| p.sample),
+                sample: entry.pcm.map(|p| p.sample),
             }
         } else {
             Announce::Bare
         }
     }
 
-    fn can_store_track(track: &crate::mp4::reader::Track, passthrough: bool) -> bool {
-        if passthrough || !is_nal_entry(&track.entry.kind) || track.entry.config_record.is_empty() {
+    fn can_store_entry(entry: &SampleEntry, passthrough: bool) -> bool {
+        if passthrough || !is_nal_entry(&entry.kind) || entry.config_record.is_empty() {
             return false;
         }
-        let is_hevc = crate::mp4::codec::is_hevc_entry(&track.entry.kind);
-        matches!(track.reframer(), Reframer::Nal { .. })
-            && profluens_codec_parsers::record::nal_head_from_config(
-                &track.entry.config_record,
-                is_hevc,
-            )
-            .is_ok()
+        let is_hevc = crate::mp4::codec::is_hevc_entry(&entry.kind);
+        matches!(entry.reframer, Reframer::Nal { .. })
+            && profluens_codec_parsers::record::nal_head_from_config(&entry.config_record, is_hevc)
+                .is_ok()
     }
 
     fn rewire(
@@ -762,18 +764,20 @@ impl Mp4Demux {
         passthrough: bool,
     ) {
         for (pt, track) in pad_tracks.iter_mut().zip(tracks) {
-            pt.can_store = Self::can_store_track(track, passthrough);
+            pt.entry = 0;
+            pt.can_store = Self::can_store_entry(&track.entry, passthrough);
             let stored = passthrough || (pt.stored && pt.can_store);
-            let Ok((family, codec_head, reframer)) = Self::track_wiring(track, stored) else {
+            let Ok((family, codec_head, reframer)) = Self::track_wiring(&track.entry, stored)
+            else {
                 let (id, fourcc) = (track.track_id, track.entry.kind);
                 log!(ctx, Level::Warn, "rewire_failed", track = id, fourcc = fourcc);
                 continue;
             };
             (pt.family, pt.codec_head, pt.reframer) = (family, codec_head, reframer);
-            pt.announce = Self::announce_of(track, family, passthrough);
+            pt.announce = Self::announce_of(track, &track.entry, family, passthrough);
             (pt.timescale, pt.delay_ticks, pt.started) =
                 (track.timescale, track.delay_ticks(), false);
-            (pt.text, pt.duration_ns) = (text_of(track), track.duration_ns);
+            (pt.text, pt.duration_ns) = (text_of(&track.entry), track.duration_ns);
         }
     }
 
@@ -842,9 +846,11 @@ impl Mp4Demux {
                 };
                 let (track_index, pts, dts, sync, hidden) =
                     (s.track(), s.pts(), s.dts(), s.sync(), s.hidden());
-                let span = self.reader.as_ref().and_then(|r| r.span_at(p.index));
+                let reader = self.reader.as_ref();
+                let span = reader.and_then(|r| r.span_at(p.index));
+                let entry = reader.map_or(0, |r| r.entry_at(p.index));
                 break Some((
-                    ResolvedSample { track_index, pts, dts, sync, hidden, span, payload },
+                    ResolvedSample { track_index, pts, dts, sync, hidden, span, entry, payload },
                     own,
                     Some(p.index),
                 ));
@@ -906,6 +912,11 @@ impl Mp4Demux {
         how: Emit,
     ) -> (bool, bool) {
         let fmt = self.out_fmt;
+        if self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.entry != s.entry)
+            && !self.turn(ctx, s.track_index, s.entry)
+        {
+            return (self.pending.is_empty() && !self.exact_out, false);
+        }
         let turned = match self.pad_tracks.get(s.track_index) {
             // ahead of the sample the pad starts with, which the answer frames
             Some(pt) if !pt.started => self.wire(ctx, s.track_index),
@@ -1455,7 +1466,8 @@ impl Mp4Demux {
             (pt.started, pt.discont) = (false, false);
         }
         for (pt, t) in self.pad_tracks.iter_mut().zip(reader.tracks()) {
-            let wiring = Self::track_wiring(t, self.passthrough || pt.stored);
+            let entry = t.entry_at(pt.entry);
+            let wiring = Self::track_wiring(entry, self.passthrough || pt.stored);
             pt.codec_head = wiring.map(|(_, head, _)| head).unwrap_or_default();
         }
         self.pending.clear();
@@ -1597,14 +1609,41 @@ impl Mp4Demux {
         let (Some(track), Some(pt)) = (track, self.pad_tracks.get_mut(idx)) else {
             return false;
         };
-        let was = pt.stored;
+        let (was, entry) = (pt.stored, track.entry_at(pt.entry));
+        pt.can_store = Self::can_store_entry(entry, self.passthrough);
         pt.stored = pt.can_store && takes_stored(ctx, pt.pad, track);
+        pt.text = text_of(entry);
         // a track that does not wire keeps its family and goes without a head
-        let wiring = Self::track_wiring(track, self.passthrough || pt.stored);
+        let wiring = Self::track_wiring(entry, self.passthrough || pt.stored);
         let (family, head, reframer) = wiring.unwrap_or((pt.family, empty(), pt.reframer));
         (pt.family, pt.codec_head, pt.reframer) = (family, head, reframer);
-        pt.announce = Self::announce_of(track, family, self.passthrough);
+        pt.announce = Self::announce_of(track, entry, family, self.passthrough);
         was != pt.stored
+    }
+
+    /// Samples of track `idx` are of its entry `place` from here on, the pad starts again with
+    /// its codec head. False where that is of another codec than the pad was made for, told once
+    /// and its samples left out.
+    // Cold path, once per change of the sample entry.
+    #[cold]
+    fn turn(&mut self, ctx: &mut Ctx, idx: usize, place: u16) -> bool {
+        let track = self.reader.as_ref().and_then(|reader| reader.tracks().get(idx));
+        let (Some(track), Some(pt)) = (track, self.pad_tracks.get_mut(idx)) else {
+            return true;
+        };
+        let entry = track.entry_at(place);
+        if entry.family == track.family() {
+            (pt.entry, pt.started) = (place, false);
+            return true;
+        }
+        pt.discont = true;
+        if !std::mem::replace(&mut pt.refused, true) {
+            let (track, entry) = (track.track_id, entry.kind);
+            let element = ctx.element();
+            let error = Error::element_failed(element, Mp4Error::OtherCodec { track, entry });
+            ctx.post(BusMessage::Warning { element, error });
+        }
+        false
     }
 
     /// A pad that left as stored lost its link. What it told is withdrawn, or the next consumer
@@ -1633,7 +1672,8 @@ impl Mp4Demux {
             return;
         }
         let stored = self.passthrough || pt.stored;
-        if let Some((_, head, _)) = track.and_then(|t| Self::track_wiring(t, stored).ok()) {
+        let entry = track.map(|t| t.entry_at(pt.entry));
+        if let Some((_, head, _)) = entry.and_then(|e| Self::track_wiring(e, stored).ok()) {
             Self::emit_exact(ctx, pad, Stamps::default(), BufferFlags::HEADER, &head, 0);
         }
     }
@@ -1656,13 +1696,13 @@ impl Element for Mp4Demux {
             }
         };
         for (i, track) in reader.tracks().iter().enumerate() {
-            let (family, codec_head, reframer) = Self::track_wiring(track, self.passthrough)
+            let (family, codec_head, reframer) = Self::track_wiring(&track.entry, self.passthrough)
                 .map_err(|e| Error::element_failed(ctx.element(), e))?;
-            let announce = Self::announce_of(track, family, self.passthrough);
+            let announce = Self::announce_of(track, &track.entry, family, self.passthrough);
             log_track(ctx, track, family, announce);
             // remux mode stores every NAL track already, a track without a valid record falls back
             // to Annex B
-            let can_store = Self::can_store_track(track, self.passthrough);
+            let can_store = Self::can_store_entry(&track.entry, self.passthrough);
             let name = format!("src_track{}", track.track_id);
             let stream = ctx.add_stream(Stream {
                 kind: match track.kind() {
@@ -1705,7 +1745,9 @@ impl Element for Mp4Demux {
                 announce,
                 started: false,
                 delay_ticks: track.delay_ticks(),
-                text: text_of(track),
+                text: text_of(&track.entry),
+                entry: 0,
+                refused: false,
                 duration_ns: track.duration_ns,
                 can_store,
                 stored: false,

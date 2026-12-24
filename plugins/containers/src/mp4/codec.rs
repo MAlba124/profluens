@@ -157,7 +157,7 @@ pub(crate) fn is_hevc_entry(kind: &boxes::FourCc) -> bool {
     matches!(kind, b"hvc1" | b"hev1" | b"dvh1" | b"dvhe")
 }
 
-/// Parse the first sample entry of an `stsd` payload (8.5.2). Later entries are ignored.
+/// Parse the first sample entry of an `stsd` payload (8.5.2).
 pub fn parse_stsd(body: &[u8]) -> Result<SampleEntry, BoxError> {
     parse_stsd_at(body, 0)
 }
@@ -174,6 +174,103 @@ pub(crate) fn parse_stsd_at(body: &[u8], timescale: u32) -> Result<SampleEntry, 
     let entries = &body[8..];
     let h = boxes::read_box_header(entries, 0)?;
     parse_sample_entry(&h, entries, Within { version: body[0], timescale })
+}
+
+/// The most entries of one `stsd` read.
+pub(crate) const MAX_ENTRIES: usize = 1024;
+
+/// The sample entries the chunks of a track name (8.7.4).
+pub(crate) struct Described {
+    /// Each entry in the order the chunks first name it, never empty.
+    pub(crate) entries: Vec<SampleEntry>,
+    /// The place in `entries` of each `stsc` row's, empty where all are the first.
+    pub(crate) rows: Vec<u16>,
+}
+
+/// What is known of an entry of an `stsd` as its chunks are gone through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Known {
+    New,
+    /// Its place among those named.
+    At(u16),
+    /// It does not parse.
+    Bad,
+}
+
+/// Whether a pad tells and decodes samples of either entry the same, whatever else the two state,
+/// a data reference, a pixel aspect ratio, a bitrate or a compressor's name.
+fn alike(one: &SampleEntry, other: &SampleEntry) -> bool {
+    one.kind == other.kind
+        && one.codec_head == other.codec_head
+        && one.config_record == other.config_record
+        && (one.family, one.width, one.height) == (other.family, other.width, other.height)
+        && (one.sample_rate, one.channels, one.pcm)
+            == (other.sample_rate, other.channels, other.pcm)
+        && (one.reframer, one.colour) == (other.reframer, other.colour)
+}
+
+/// The entries of the `stsd` payload `body` that rows of the `stsc` payload `stsc` with samples
+/// name, the first entry where there are none. A row that names an entry there is none of, one
+/// that does not parse or one past [`MAX_ENTRIES`] keeps the entry of the row before.
+pub(crate) fn described(
+    body: &[u8],
+    stsc: Option<&[u8]>,
+    timescale: u32,
+) -> Result<Described, BoxError> {
+    let word = |bytes: &[u8]| bytes.first_chunk().map_or(0, |bytes| u32::from_be_bytes(*bytes));
+    let count = word(body.get(4..).unwrap_or_default());
+    let rows = stsc.and_then(|stsc| {
+        let rows = stsc.get(8..)?.as_chunks::<12>().0;
+        rows.get(..word(&stsc[4..]) as usize)
+    });
+    let rows = rows.unwrap_or_default();
+    let named = |row: &[u8; 12]| word(&row[8..]);
+    if count < 2 || rows.iter().all(|row| named(row) == 1) {
+        return Ok(Described { entries: vec![parse_stsd_at(body, timescale)?], rows: Vec::new() });
+    }
+    let data = &body[8..];
+    let (mut boxes, mut at) = (Vec::new(), 0usize);
+    while boxes.len() < MAX_ENTRIES.min(count as usize)
+        && let Ok(entry) = boxes::read_box_header(data, at)
+    {
+        at = entry.end;
+        boxes.push((entry, Known::New));
+    }
+    let within = Within { version: body[0], timescale };
+    let mut entries: Vec<SampleEntry> = Vec::new();
+    let (mut slots, mut slot) = (Vec::with_capacity(rows.len()), 0u16);
+    for row in rows {
+        let index = (named(row) as usize).checked_sub(1);
+        let samples = word(&row[4..]) > 0;
+        if let Some((entry, known)) = index.and_then(|index| boxes.get_mut(index))
+            && samples
+        {
+            if *known == Known::New {
+                *known = match parse_sample_entry(entry, data, within) {
+                    Ok(parsed) => {
+                        let last = entries.get(usize::from(slot));
+                        if !last.is_some_and(|last| alike(last, &parsed)) {
+                            slot = entries.len() as u16;
+                            entries.push(parsed);
+                        }
+                        Known::At(slot)
+                    }
+                    Err(_) => Known::Bad,
+                };
+            }
+            if let Known::At(at) = *known {
+                slot = at;
+            }
+        }
+        slots.push(slot);
+    }
+    if entries.is_empty() {
+        entries.push(parse_stsd_at(body, timescale)?);
+    }
+    if entries.len() == 1 {
+        slots.clear();
+    }
+    Ok(Described { entries, rows: slots })
 }
 
 /// What lies around a sample entry and bears on how it is read.
@@ -1593,5 +1690,42 @@ mod tests {
         }
         let e = stsd_of(b"alac", &qt_entry(2, (0, 0), (48_000.0, 64), &short));
         assert_eq!(e.channels, 64, "the cap itself is taken");
+    }
+
+    /// A count past what a box holds, an index past the entries and a row of no samples cost
+    /// nothing and turn to nothing.
+    #[test]
+    fn the_rows_of_an_stsc_name_the_entries_the_stsd_holds() {
+        let entry = |rate: u16| {
+            let mut body = vec![0u8; 28];
+            body[7] = 1;
+            body[16..18].copy_from_slice(&[0, 2]);
+            body[24..26].copy_from_slice(&rate.to_be_bytes());
+            [&36u32.to_be_bytes()[..], b"mp4a", &body].concat()
+        };
+        let stsd = |count: u32, entries: &[Vec<u8>]| {
+            [&[0u8; 4][..], &count.to_be_bytes(), &entries.concat()].concat()
+        };
+        let stsc = |count: u32, rows: &[[u32; 3]]| {
+            let rows: Vec<u8> = rows.as_flattened().iter().flat_map(|v| v.to_be_bytes()).collect();
+            [&[0u8; 4][..], &count.to_be_bytes(), &rows].concat()
+        };
+        let read = |stsd: &[u8], stsc: &[u8]| {
+            let found = described(stsd, Some(stsc), 0).unwrap();
+            let rates: Vec<u32> = found.entries.iter().map(|entry| entry.sample_rate).collect();
+            (rates, found.rows)
+        };
+        let two = [entry(8000), entry(16000)];
+        let rows = [[1, 1, 2], [2, 1, 1], [3, 0, 2], [4, 1, 0], [5, 1, u32::MAX], [6, 1, 2]];
+        assert_eq!(
+            read(&stsd(u32::MAX, &two), &stsc(6, &rows)),
+            (vec![16000, 8000], vec![0, 1, 1, 1, 1, 0])
+        );
+        assert_eq!(read(&stsd(2, &two), &stsc(1, &rows)), (vec![16000], vec![]));
+        assert_eq!(read(&stsd(2, &two), &stsc(u32::MAX, &rows)), (vec![8000], vec![]));
+        assert_eq!(read(&stsd(1, &two), &stsc(6, &rows)), (vec![8000], vec![]));
+        let many = vec![[1, 1, MAX_ENTRIES as u32 + 1]];
+        let full = vec![entry(8000); MAX_ENTRIES + 2];
+        assert_eq!(read(&stsd(full.len() as u32, &full), &stsc(1, &many)).0, [8000]);
     }
 }

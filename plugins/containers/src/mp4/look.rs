@@ -120,6 +120,7 @@ impl Look {
             sync: s.sync(),
             hidden: s.hidden(),
             span: (ticks > 0).then_some(ticks),
+            entry: 0,
             payload: SamplePayload::Slice(mem),
         })
     }

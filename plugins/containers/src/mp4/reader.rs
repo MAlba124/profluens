@@ -43,6 +43,7 @@ pub enum Mp4Error {
     TooManyTracks { limit: usize },
     Index(ArenaError),
     EditList { track: u32, refused: EditRefusal },
+    OtherCodec { track: u32, entry: boxes::FourCc },
 }
 
 /// A track of the movie left out for what its boxes state, the rest play.
@@ -149,6 +150,12 @@ impl std::fmt::Display for Mp4Error {
             Mp4Error::EditList { track, refused } => {
                 write!(f, "mp4demux: track {track} edit list, {refused}")
             }
+            Mp4Error::OtherCodec { track, entry } => write!(
+                f,
+                "mp4demux: track {track} turns to samples of another codec, '{}', they are left \
+                 out",
+                entry.escape_ascii()
+            ),
         }
     }
 }
@@ -289,7 +296,11 @@ pub struct Track {
     /// fragment's samples have it taken off and the empty edits ahead of the edit added.
     pub media_time: i64,
     pub edit_refused: Option<EditRefusal>,
+    /// The entry of the track's first samples.
     pub entry: SampleEntry,
+    /// The entries its later samples turn to, in the order they do (8.5.2, 8.7.4), and the ticks
+    /// each one's frames decode to as [`Track::frame_decodes`]. See [`Track::entry_at`].
+    pub(crate) others: Vec<(SampleEntry, u32)>,
     pub width: u32,
     pub height: u32,
     /// Degrees clockwise the picture is turned to show, from the track header's matrix.
@@ -325,6 +336,13 @@ pub struct Track {
 impl Track {
     pub fn family(&self) -> &'static str {
         self.entry.family
+    }
+
+    /// The entry at `place` of those the samples name, 0 for the first, the first too for a
+    /// place past them. See [`ResolvedSample::entry`].
+    pub fn entry_at(&self, place: u16) -> &SampleEntry {
+        let other = usize::from(place).checked_sub(1).and_then(|other| self.others.get(other));
+        other.map_or(&self.entry, |other| &other.0)
     }
 
     pub fn codec_head(&self) -> &[u8] {
@@ -380,11 +398,13 @@ impl Track {
         self.entry.family.starts_with("subtitle/")
     }
 
-    /// The ticks an audio sample decodes to, the codec's frame where it fixes one, else
-    /// `stated`, what the timing tables give. A muxer shortens the last frame's `stts` delta to
-    /// the real end and stretches a first `trun` duration over a gap, the frame decodes whole.
-    fn decodes(&self, stated: impl FnOnce() -> Option<i64>) -> Option<i64> {
-        match self.frame_decodes {
+    /// The ticks an audio sample of entry `place` decodes to, the codec's frame where it fixes
+    /// one, else `stated`, what the timing tables give. A muxer shortens the last frame's `stts`
+    /// delta to the real end and stretches a first `trun` duration over a gap, the frame decodes
+    /// whole.
+    fn decodes(&self, place: u16, stated: impl FnOnce() -> Option<i64>) -> Option<i64> {
+        let other = usize::from(place).checked_sub(1).and_then(|other| self.others.get(other));
+        match other.map_or(self.frame_decodes, |other| other.1) {
             0 => stated(),
             frame => Some(i64::from(frame)),
         }
@@ -810,8 +830,10 @@ impl Tables {
             .tracks
             .iter()
             .map(|t| {
-                let e = &t.entry;
-                e.codec_head.len() + e.config_record.len() + t.title.len() + t.language_tag.len()
+                let held = |e: &SampleEntry| e.codec_head.len() + e.config_record.len();
+                let others: usize = t.others.iter().map(|other| held(&other.0)).sum();
+                let others = others + size_of_val(t.others.as_slice());
+                held(&t.entry) + others + t.title.len() + t.language_tag.len()
             })
             .sum();
         let frag = self
@@ -993,7 +1015,13 @@ impl Tables {
     /// included. None for another kind.
     pub(crate) fn lasts(&self, id: SampleId) -> Option<i64> {
         let track = self.tracks.get(id.track()).filter(|t| t.kind() == TrackKind::Audio)?;
-        track.decodes(|| self.stbl.get(id.track()).and_then(|table| table.lasts(id.number())))
+        let table = self.table(id.track());
+        track.decodes(table.entry_at(id.number()), || table.lasts(id.number()))
+    }
+
+    /// The place of sample `id`'s entry, see [`Track::entry_at`].
+    pub(crate) fn entry_of(&self, id: SampleId) -> u16 {
+        self.table(id.track()).entry_at(id.number())
     }
 
     /// What [`ResolvedSample::span`] holds for sample `id`.
@@ -2139,6 +2167,7 @@ impl Mp4Reader {
         let mut sample = self.slice(s)?;
         self.cursor.advance(&self.tables.stbl);
         sample.span = self.span_ahead(id, s);
+        sample.entry = self.tables.entry_of(id);
         self.last = Some(id);
         Some(sample)
     }
@@ -2169,6 +2198,10 @@ impl Mp4Reader {
         self.tables.span_of(id)
     }
 
+    pub(crate) fn entry_at(&self, id: SampleId) -> u16 {
+        self.tables.entry_of(id)
+    }
+
     /// The sample [`Self::next_sample`] gave last, None for a fragment's.
     pub(crate) fn last_index(&self) -> Option<SampleId> {
         self.last.filter(|_| self.walk.is_none())
@@ -2188,7 +2221,13 @@ impl Mp4Reader {
         data: &[u8],
         back: bool,
     ) -> Keyed {
-        let Some((syntax, len)) = self.tables.rules.get(track).and_then(|rule| rule.rap) else {
+        let rule = self.tables.rules.get(track).and_then(|rule| rule.rap);
+        let Some((syntax, len)) = (match index.map_or(0, |id| self.tables.entry_of(id)) {
+            0 => rule,
+            place => {
+                rule.and(self.tables.tracks.get(track)).and_then(|t| rap_of(t.entry_at(place)))
+            }
+        }) else {
             return Keyed::Put { key: sync };
         };
         let read = rap::random_access(syntax, len, data);
@@ -2396,6 +2435,7 @@ impl Mp4Reader {
                 sync: s.sync(),
                 hidden: s.hidden(),
                 span: None,
+                entry: 0,
                 payload: SamplePayload::Copied(Vec::new()),
             });
         }
@@ -2441,6 +2481,7 @@ impl Mp4Reader {
             sync: s.sync(),
             hidden: s.hidden(),
             span: None,
+            entry: 0,
             payload,
         })
     }
@@ -2529,7 +2570,9 @@ impl Mp4Reader {
                                     _ if track.is_text() => {
                                         span_in(&walk.run, walk.next).or(end.map(|e| e - s.pts()))
                                     }
-                                    TrackKind::Audio => track.decodes(|| Some(i64::from(duration))),
+                                    TrackKind::Audio => {
+                                        track.decodes(0, || Some(i64::from(duration)))
+                                    }
                                     _ => None,
                                 };
                             }
@@ -2557,6 +2600,7 @@ impl Mp4Reader {
                     let mut sample = self.slice(wanted)?;
                     self.cursor.advance(&self.tables.stbl);
                     sample.span = self.span_ahead(id, wanted);
+                    sample.entry = self.tables.entry_of(id);
                     match self.walk.as_ref()?.holds[wanted.track()].on {
                         false => return Some(sample),
                         true => match self.hold(sample, wanted.offset()) {
@@ -2890,6 +2934,9 @@ pub struct ResolvedSample {
     /// The ticks the sample lasts. A text sample's up to its track's next, an audio sample's
     /// the ticks its frame decodes to, the last of a track included. None for any other.
     pub span: Option<i64>,
+    /// The place of its sample entry among those of its track, [`Track::entry_at`]. 0 for a
+    /// fragment's.
+    pub entry: u16,
     pub payload: SamplePayload,
 }
 
@@ -3169,18 +3216,18 @@ fn rules_of(tracks: &[Track]) -> Vec<Rule> {
             timescale: track.timescale,
             delay_ticks: if primes(track.family()) { track.delay_ticks() } else { 0 },
             pre_roll_ns: track.pre_roll_ns(),
-            rap: rap_of(track),
+            rap: rap_of(&track.entry),
         })
         .collect()
 }
 
-fn rap_of(track: &Track) -> Option<(NalSyntax, u8)> {
-    let syntax = match track.entry.family {
+fn rap_of(entry: &SampleEntry) -> Option<(NalSyntax, u8)> {
+    let syntax = match entry.family {
         "h264/annexb" => NalSyntax::Avc,
         "h265/annexb" => NalSyntax::Hevc,
         _ => return None,
     };
-    Some((syntax, rap::length_size(syntax, &track.entry.config_record)))
+    Some((syntax, rap::length_size(syntax, &entry.config_record)))
 }
 
 /// How late in ns the empty edits show the video and audio track that is the least so. A segment
@@ -3722,14 +3769,17 @@ fn resolve_track(
 
     let stsd =
         boxes::find_child(stbl_body, boxes::boxtype::STSD)?.ok_or(Mp4Error::Missing("stsd"))?;
-    let entry = codec::parse_stsd_at(stsd.body(stbl_body), mdhd.timescale)?;
-
     // A track missing a mandatory table is skipped, not an error. Chapter and metadata
     // tracks often carry an empty stbl.
     let stts = boxes::find_child(stbl_body, boxes::boxtype::STTS)?;
     let sizes_box = boxes::find_child(stbl_body, boxes::boxtype::STSZ)?
         .or(boxes::find_child(stbl_body, boxes::boxtype::STZ2)?);
     let stsc = boxes::find_child(stbl_body, boxes::boxtype::STSC)?;
+    let stsc_body = stsc.map(|h| h.body(stbl_body));
+    let described = codec::described(stsd.body(stbl_body), stsc_body, mdhd.timescale)?;
+    let codec::Described { entries, rows: entry_rows } = described;
+    let mut entries = entries.into_iter();
+    let entry = entries.next().ok_or(Mp4Error::Missing("stsd entry"))?;
     let chunk_offsets_box = boxes::find_child(stbl_body, boxes::boxtype::STCO)?
         .or(boxes::find_child(stbl_body, boxes::boxtype::CO64)?);
 
@@ -3785,6 +3835,7 @@ fn resolve_track(
                 edits: edits.clone(),
                 kind,
                 primed: primes(entry.family),
+                entry_rows,
             })
         }
         _ if fragmented => None,
@@ -3812,7 +3863,10 @@ fn resolve_track(
         let end = stbl.as_ref().and_then(crate::mp4::stbl::pictures_end).unwrap_or(0);
         duration_ns = duration_ns.max(ticks_to_ns(end.saturating_add(late), mdhd.timescale));
     }
-    let frame_decodes = frame_decodes(&entry, mdhd.timescale, frame_ticks);
+    let ticks_of = |entry: &SampleEntry| frame_decodes(entry, mdhd.timescale, frame_ticks);
+    let others = entries.map(|other| (ticks_of(&other), other)).map(|(ticks, e)| (e, ticks));
+    let others: Vec<(SampleEntry, u32)> = others.collect();
+    let frame_decodes = ticks_of(&entry);
     // the stamps less the delay run on the edits' timeline, the last one ends the audio
     let audio_end_ns = match edits.as_ref() {
         Some(list) if kind == TrackKind::Audio && list.refused.is_none() && movie_scale != 0 => {
@@ -3828,6 +3882,7 @@ fn resolve_track(
         media_time,
         edit_refused: edits.as_ref().and_then(|l| l.refused),
         entry,
+        others,
         width,
         height,
         rotation: tkhd.map_or(0, |t| t.rotation),
@@ -4123,6 +4178,8 @@ pub(crate) struct Stbl<'a> {
     pub(crate) kind: TrackKind,
     /// Audio that keeps what lies before its first edit as priming.
     pub(crate) primed: bool,
+    /// The place of each `stsc` row's sample entry, empty where all are the first.
+    pub(crate) entry_rows: Vec<u16>,
 }
 
 fn track_kind(family: &str) -> TrackKind {

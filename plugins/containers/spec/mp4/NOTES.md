@@ -179,8 +179,19 @@ library is a dependency of any kind.
   fragment is taken to state its own, and a track that does not starts on its packets' grid
   near the track that is timed.
 - **Not read.** A `sidx` that refers to another `sidx` is stepped over. `saio`/`saiz`
-  and `senc` (encrypted samples), `sbgp`/`sgpd` in a fragment, and more than one sample
-  description per track.
+  and `senc` (encrypted samples), `sbgp`/`sgpd` in a fragment, and the sample description
+  a `tfhd` or `trex` names, every sample of a fragment is taken to be of the first.
+
+## Sample descriptions (§8.5.2, §8.7.4)
+
+Each `stsc` row names the `stsd` entry its chunks' samples are of. A track is described by the
+entry of its first samples. Where a later sample names another entry the pad tells its format
+again and sends that entry's codec head ahead of the sample, and so it does behind a seek,
+whichever way it crossed the change. An entry that differs from the one before it in its
+`data_reference_index`, a pixel aspect ratio, a bitrate or a name alone is no change. A row that names an entry the `stsd` does not hold, or one that does not parse,
+or one past the 1024th, keeps the entry of the row before. Samples of an entry of another codec
+family than the first (`encv` behind `avc1`) are left out with a warning, the pad stays what
+it was linked as.
 
 ## Edit lists (`elst`, §8.6.6)
 

@@ -340,6 +340,9 @@ pub(crate) struct TrackTable {
     offsets: Box<[OffsetRun]>,
     /// The sync samples numbered from 1, None when every one is.
     sync: Option<Box<[u32]>>,
+    /// The first sample of each run of one sample entry and its place in the track's, empty for
+    /// a track of one entry.
+    entries: Box<[(u32, u16)]>,
     /// The chunks before `live` the file's end cuts, with the samples of each inside it,
     /// by chunk.
     cuts: Box<[(u32, u32)]>,
@@ -365,6 +368,7 @@ impl Default for TrackTable {
             times: Box::default(),
             offsets: Box::default(),
             sync: None,
+            entries: Box::default(),
             cuts: Box::default(),
             live: 0,
             edits: Edits::None,
@@ -756,6 +760,23 @@ fn build_stsc_runs(
     })
 }
 
+/// The runs of samples of one entry by the place `rows` gives each `stsc` row, the samples before
+/// each of `runs` in `groups` for grouped PCM. Empty where `rows` is.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn entry_runs(runs: &[ChunkRun], groups: Option<&[u32]>, rows: &[u16]) -> Box<[(u32, u16)]> {
+    let mut out: Vec<(u32, u16)> = Vec::new();
+    // chunks ahead of the first row's are a run of their own
+    let ahead = runs.len().saturating_sub(rows.len());
+    for (at, (run, &entry)) in runs.iter().skip(ahead).zip(rows).enumerate() {
+        let first = groups.map_or(run.first_entry, |groups| groups[ahead + at]);
+        if run.per_chunk > 0 && out.last().is_none_or(|last| last.1 != entry) {
+            out.push((first, entry));
+        }
+    }
+    out.into_boxed_slice()
+}
+
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
 fn parse_offset_runs(body: &[u8], entries: u64) -> Result<Box<[OffsetRun]>, BoxError> {
@@ -1064,6 +1085,8 @@ impl TrackTable {
         let stated_samples = if group == 0 { entries as u64 } else { grouped };
         let total = if prefix { inside } else { stated_samples }.min(u64::from(u32::MAX)) as u32;
         let times = build_time_runs(stts_slice, entries as u64)?;
+        let firsts = if group == 0 { None } else { Some(&groups[..]) };
+        let entry_runs = entry_runs(&runs, firsts, &s.entry_rows);
         let mut table = TrackTable {
             chunks,
             by_offset: None,
@@ -1074,6 +1097,7 @@ impl TrackTable {
             times,
             offsets,
             sync,
+            entries: entry_runs,
             cuts: cuts.into_boxed_slice(),
             live,
             edits: Edits::None,
@@ -1458,6 +1482,7 @@ impl TrackTable {
             + size_of_val(&*self.times)
             + size_of_val(&*self.offsets)
             + self.sync.as_ref().map_or(0, |sync| size_of_val(&**sync))
+            + size_of_val(&*self.entries)
             + size_of_val(&*self.cuts)
             + edits
     }
@@ -1780,6 +1805,15 @@ impl TrackTable {
         let from = self.dts(first, &mut hint);
         let to = self.dts(first.saturating_add(count), &mut hint);
         Some(to.saturating_sub(from).min(i64::MAX as u64) as i64)
+    }
+
+    /// The place of sample `n`'s entry among the track's, see [`crate::mp4::reader::Track`].
+    pub(crate) fn entry_at(&self, n: u32) -> u16 {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let run = self.entries.partition_point(|run| run.0 <= n).checked_sub(1);
+        run.map_or(0, |run| self.entries[run].1)
     }
 
     /// When sample `n` of a [`TrackTable::rising`] track is presented.
@@ -2733,6 +2767,7 @@ mod tests {
                 edits: self.edits.clone(),
                 kind: self.kind,
                 primed: self.primed,
+                entry_rows: Vec::new(),
             }
         }
     }

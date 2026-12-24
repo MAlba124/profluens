@@ -17,7 +17,8 @@ use crate::mkv::ReframeError;
 use crate::mp4::boxes::{self, BoxError, BoxHeader};
 use crate::mp4::codec::{self, Reframer, SampleEntry};
 use crate::mp4::edit::{self, EditList, EditRefusal};
-use crate::mp4::frag::{self, FragmentRef, MAX_FRAGMENT_HEAD, Trex};
+use crate::mp4::frag::{self, FragmentRef, MAX_FRAGMENT_HEAD, Sidx, Trex};
+use crate::mp4::list;
 use crate::mp4::look::Look;
 pub use crate::mp4::stbl::SampleId;
 use crate::mp4::stbl::{Cursor, Keys, Seeker, TrackIter, TrackTable};
@@ -459,6 +460,11 @@ pub struct Tables {
 struct FragTables {
     trex: Vec<Trex>,
     fragments: Vec<FragmentRef>,
+    /// Those of `fragments` a restart may take, each when its key is shown, where a `sidx` tells
+    /// them apart. None where all are.
+    points: Option<Vec<FragmentRef>>,
+    /// The `sidx` atoms of the head that list the pictures, each with its anchor.
+    led: Vec<(Sidx, u64)>,
     start: u64,
     duration_ns: u64,
     /// A `sidx` or an `mfra` listed every fragment, else those past the last listed are unknown.
@@ -666,24 +672,33 @@ impl Tables {
         let rules = rules_of(&movie.tracks);
         let frag = movie.trex.map(|trex| {
             let mut fragments = Vec::new();
-            let (indexed_to, past) = index_head(head, moov.end, &movie.tracks, &mut fragments);
+            let mut led = Vec::new();
+            let (indexed_to, past) =
+                index_head(head, moov.end, &movie.tracks, &mut fragments, &mut led);
             let listed = fragments.len();
             index_mfra(mfra, &movie.tracks, &mut fragments);
+            let mut points = list::points(&led, None, &movie.tracks);
+            if let Some(points) = &mut points {
+                let (sidx, mfra) = fragments.split_at(listed);
+                let known = |row: &&FragmentRef| {
+                    sidx.binary_search_by_key(&row.offset, |fragment| fragment.offset).is_ok()
+                };
+                points.extend(mfra.iter().filter(|row| !known(row)));
+                in_order(points);
+            }
             // A local sidx can cover only the first segment.
             let len = limits.file_len.unwrap_or(head.len() as u64);
             let trailer =
                 len == head.len() as u64 && past < len && frag::mfra_size(head) == Some(len - past);
             let whole = fragments.len() > listed || (listed > 0 && (past == len || trailer));
-            fragments.sort_unstable();
-            fragments.dedup_by_key(|f| f.offset);
-            thin(&mut fragments);
+            in_order(&mut fragments);
             let duration_ns = if movie.duration_ns != 0 { movie.duration_ns } else { indexed_to };
             let first = Cursor::new(&movie.stbl).peek().map(|(_, sample)| sample.offset());
             let start = match first {
                 Some(offset) if offset < moov.body_start as u64 => 0,
                 _ => moov.end as u64,
             };
-            FragTables { trex, fragments, start, duration_ns, whole }
+            FragTables { trex, fragments, points, led, start, duration_ns, whole }
         });
         let (skipped, broken, unread) = (movie.skipped, movie.broken, movie.unread);
         let (stbl, count) = (movie.stbl, movie.count);
@@ -990,11 +1005,12 @@ impl Tables {
     /// Whether no key lies past the one at `key_ns` up to `point`, by the fragments listed.
     fn last_key_before(&self, point: u64, key_ns: u64) -> bool {
         let Some(frag) = &self.frag else { return false };
-        let next = frag.fragments.partition_point(|fragment| fragment.time_ns <= point);
-        let last = next.checked_sub(1).and_then(|last| frag.fragments.get(last));
+        let points = frag.points();
+        let next = points.partition_point(|fragment| fragment.time_ns <= point);
+        let last = next.checked_sub(1).and_then(|last| points.get(last));
         // a list may state a time in ticks of its own
         let is_last = last.is_some_and(|last| last.time_ns <= key_ns.saturating_add(1_000_000));
-        is_last && (frag.whole || next < frag.fragments.len())
+        is_last && (frag.whole || next < points.len())
     }
 
     pub fn fragmented_duration_ns(&self) -> u64 {
@@ -1074,9 +1090,10 @@ impl Tables {
                 tracks[i].duration_ns = tracks[i].duration_ns.max(ns);
             }
         }
-        frag.fragments.sort_unstable();
-        frag.fragments.dedup_by_key(|f| f.offset);
-        thin(&mut frag.fragments);
+        in_order(&mut frag.fragments);
+        if let Some(points) = list::points(&frag.led, Some(tail), tracks) {
+            frag.points = Some(points);
+        }
         frag.whole = (frag.whole || (refs > 0 && past == len)) && tail.capped_at.is_none();
         let ns = match tail.capped_at {
             Some(at) if at > 0 => (u128::from(walked) * u128::from(len) / u128::from(at))
@@ -1179,9 +1196,10 @@ impl Tables {
             entries.last().is_none_or(|last| time_ns > last.time_ns && byte >= last.byte)
         };
         if let Some(frag) = &self.frag {
-            let first = ((frag.fragments.is_empty() && walked.is_empty()) || self.count > 0)
+            let points = frag.points();
+            let first = ((points.is_empty() && walked.is_empty()) || self.count > 0)
                 .then_some(FragmentRef { time_ns: 0, offset: frag.start });
-            let listed = frag.fragments.iter().chain(walked).copied();
+            let listed = points.iter().chain(walked).copied();
             for f in first.into_iter().chain(listed) {
                 if ascends(&entries, f.time_ns, f.offset) {
                     let r = frag.restart(f.time_ns, f.time_ns, &self.rules, walked);
@@ -1426,6 +1444,10 @@ impl Sweep<'_> {
 }
 
 impl FragTables {
+    fn points(&self) -> &[FragmentRef] {
+        self.points.as_deref().unwrap_or(&self.fragments)
+    }
+
     /// `walked` are the fragments read on past the last listed, see [`Walk::walked`].
     fn restart(
         &self,
@@ -1441,7 +1463,7 @@ impl FragTables {
             let at = list.partition_point(|fragment| fragment.time_ns <= bound).checked_sub(1)?;
             list.get(at).copied()
         };
-        match behind(walked).or_else(|| behind(&self.fragments)) {
+        match behind(walked).or_else(|| behind(self.points())) {
             Some(fragment) => Restart { to_byte: fragment.offset, at_ns: fragment.time_ns },
             None => Restart { to_byte: self.start, at_ns: 0 },
         }
@@ -2716,7 +2738,8 @@ impl Mp4Reader {
         let rules = rules_of(&movie.tracks);
         let start = self.tables.frag.as_ref().map_or(0, |f| f.start);
         let duration_ns = movie.duration_ns;
-        let frag = FragTables { trex, fragments: Vec::new(), start, duration_ns, whole: true };
+        let (fragments, points, led) = (Vec::new(), None, Vec::new());
+        let frag = FragTables { trex, fragments, points, led, start, duration_ns, whole: true };
         let stbl: Vec<TrackTable> = movie.tracks.iter().map(|_| TrackTable::default()).collect();
         self.cursor = Cursor::new(&stbl);
         self.tables = Arc::new(Tables {
@@ -3071,12 +3094,14 @@ fn indexed_from(head: &[u8], track: &Track) -> Option<i64> {
 }
 
 /// The fragments the `sidx` atoms behind the `moov` index, and the end of the last. Those of
-/// the lead track where it has one, another's states when that track shows.
+/// the lead track where it has one, another's states when that track shows. The atoms go into
+/// `pictures` where the lead track is video.
 fn index_head(
     head: &[u8],
     mut at: usize,
     tracks: &[Track],
     out: &mut Vec<FragmentRef>,
+    pictures: &mut Vec<(Sidx, u64)>,
 ) -> (u64, u64) {
     let (mut end_ns, mut past) = (0u64, 0u64);
     let lead = lead_of(tracks).map(|lead| tracks[lead].track_id);
@@ -3094,6 +3119,10 @@ fn index_head(
             }
             past = past.max(frag::sidx_past(&sidx, h.end as u64));
             end_ns = end_ns.max(frag::sidx_end_ns(&sidx));
+            if track.is_some_and(|own| own.kind() == TrackKind::Video && led == Some(own.track_id))
+            {
+                pictures.push((sidx, h.end as u64));
+            }
         }
         at = h.end;
     }
@@ -3127,6 +3156,13 @@ fn fragment_rates(head: &[u8], mut at: usize, tracks: &mut [Track], trex: &[Trex
             track.frame_decodes = frame_decodes(&track.entry, track.timescale, track.frame_ticks);
         }
     }
+}
+
+/// `fragments` ascending, one a byte, thinned.
+pub(crate) fn in_order(fragments: &mut Vec<FragmentRef>) {
+    fragments.sort_unstable();
+    fragments.dedup_by_key(|fragment| fragment.offset);
+    thin(fragments);
 }
 
 /// Every few of `fragments` from the first, at most [`MAX_INDEX_ENTRIES`] left, as the index

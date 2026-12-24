@@ -143,7 +143,11 @@ library is a dependency of any kind.
 - **Seeking.** `Tables::fragments` is the index, from a `sidx` in the head and the chain
   behind it or from the `mfra` handed to `Mp4Reader::indexed`. Their times are presentation
   times with the edit list applied (§8.8.10, §8.16.3), so its media time is not taken
-  off again. `Tables::restart` names the `moof` of the last indexed fragment at or before
+  off again. A reference of a `sidx` for video that states no access point (`starts_with_SAP`
+  0, `SAP_type` 0) is no place to restart. One with a type is from `SAP_delta_time` past its
+  start on, or from its end on where a delta in the list cannot be true, MP4Box writes 0 and
+  -1. A list that states none for any reference is taken as one that leaves it out, and
+  every fragment listed counts. `Tables::restart` names the `moof` of the last indexed fragment at or before
   what any track needs, and with no index the first fragment, so a file with neither is sought by reading it from its first fragment to
   the target, all of it through the source and none of it through a decoder. Behind
   the restart each track is let through by its stamps. Audio passes from its pre-roll

@@ -21,7 +21,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
-use profluens_core::pipeline::{Pipeline, SeekMode};
+use profluens_core::pipeline::{IndexEntry, Pipeline, SeekMode};
 use profluens_core::pull::Ask;
 use profluens_core::sched::Stepped;
 use profluens_core::time::Timestamp;
@@ -59,8 +59,12 @@ struct Cut {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Listed {
     Nowhere,
-    /// A `sidx` with a reference a fragment of the pictures.
+    /// A `sidx` with a reference a fragment of the pictures, those that start with a key said to.
     Sidx,
+    /// One that also says how far into a fragment its key lies.
+    SidxDeltas,
+    /// One that says a fragment holds a key past its start, and nothing true of where.
+    SidxWrong,
     /// An `mfra` with a table a track, the pictures' of those with a key.
     Mfra,
 }
@@ -121,7 +125,7 @@ impl Film {
             timed: true,
         });
         let keys = (0..pictures).step_by(gop as usize).collect();
-        Film { cuts: cuts.collect(), keys, listed, text: false, size: SIZE }
+        Film { cuts: cuts.collect(), keys, listed, text: false, size: 4 * SIZE }
     }
 
     fn head(&self) -> Vec<u8> {
@@ -187,10 +191,16 @@ impl Film {
         let mut file = self.head();
         let head = file.len();
         let fragments: Vec<Vec<u8>> = self.cuts.iter().map(|cut| self.fragment(cut)).collect();
-        if self.listed == Listed::Sidx {
+        if matches!(self.listed, Listed::Sidx | Listed::SidxDeltas | Listed::SidxWrong) {
             let mut sidx = be32(&[1, 1000, 0, 0, fragments.len() as u32]);
             for (fragment, cut) in fragments.iter().zip(&self.cuts) {
-                let sap = if self.keys.contains(&cut.pictures.start) { 0x9000_0000 } else { 0 };
+                let key = self.keys.iter().find(|key| cut.pictures.contains(key));
+                let sap = match (key.map(|key| key - cut.pictures.start), self.listed) {
+                    (Some(0), _) => 0x9000_0000,
+                    (Some(into), Listed::SidxDeltas) => 0x1000_0000 + into * PICTURE,
+                    (Some(_), Listed::SidxWrong) => 0x1000_0000,
+                    _ => 0,
+                };
                 let lasts = cut.pictures.len() as u32 * PICTURE;
                 sidx.extend(be32(&[fragment.len() as u32, lasts, sap]));
             }
@@ -325,7 +335,10 @@ impl Made {
             let texted = Film { text: true, ..self.film.clone() }.made();
             for (film, pulled) in [(self, false), (&texted, true)] {
                 let Some(out) = film.play(pulled, ms, SeekMode::Accurate) else {
-                    assert_eq!(due[0][0], 0, "no seek to {ms} ms");
+                    let index = film.tables().seek_index(&|_| true);
+                    let named = |entry: &&IndexEntry| entry.time_ns <= u64::from(ms) * MS;
+                    let before = index.entries.iter().filter(named).count();
+                    assert_eq!(before, 1, "no seek to {ms} ms");
                     continue;
                 };
                 assert_eq!(out, due, "{listed:?} pulled {pulled} to {ms} ms");
@@ -510,4 +523,42 @@ fn a_track_that_joins_while_a_group_is_held_leaves_it_whole() {
         }
     }
     assert_eq!(out, whole);
+}
+
+/// A reference that states no access point is no place to restart, one that states it later in
+/// its fragment is from there on. One whose states cannot be true is from its end on.
+#[test]
+fn a_seek_restarts_where_the_sidx_states_an_access_point() {
+    for listed in [Listed::Sidx, Listed::SidxDeltas, Listed::SidxWrong] {
+        Film::even(60, 20, 5, listed)
+            .made()
+            .assert_seeks(&[700, 1_950, 2_000, 3_950, 4_050, 5_950]);
+    }
+    for listed in [Listed::SidxDeltas, Listed::SidxWrong] {
+        let film = Film::even(63, 20, 7, listed).made();
+        film.assert_seeks(&[700, 1_950, 2_000, 2_050, 2_800, 3_950, 4_000, 4_250, 5_950]);
+        let index = film.tables().seek_index(&|_| true);
+        let named: Vec<u64> = index.entries.iter().map(|entry| entry.time_ns / MS).collect();
+        match listed {
+            Listed::SidxDeltas => assert_eq!(named, [0, 2_000, 4_000, 6_000]),
+            _ => assert_eq!(named.len(), 4, "{named:?}"),
+        }
+    }
+}
+
+/// A list whose references state nothing at all is taken as one that leaves it out.
+#[test]
+fn a_sidx_that_states_no_access_point_at_all_still_lists_its_fragments() {
+    let mut film = Film::even(60, 20, 20, Listed::Sidx);
+    let keys = std::mem::take(&mut film.keys);
+    let mut bare = film.clone().made();
+    film.keys = keys;
+    let film = film.made();
+    let from = |file: &[u8]| file.windows(4).position(|kind| kind == b"moof").unwrap();
+    let (bare_at, film_at) = (from(&bare.file), from(&film.file));
+    assert_eq!(bare_at, film_at);
+    bare.file.splice(bare_at.., film.file[film_at..].iter().copied());
+    bare.film = film.film.clone();
+    assert_eq!(bare.tables().fragments(), film.tables().fragments());
+    bare.assert_seeks(&[700, 2_000, 3_950, 5_950]);
 }

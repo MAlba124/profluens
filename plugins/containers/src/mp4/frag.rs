@@ -184,6 +184,10 @@ pub struct SidxRef {
     pub size: u32,
     pub duration: u32,
     pub starts_with_sap: bool,
+    /// The type of the first access point, 0 where none is stated, and the ticks it is shown
+    /// past the first picture.
+    pub sap_type: u8,
+    pub sap_delta: u32,
 }
 
 /// Outside semver, for the tests.
@@ -215,6 +219,8 @@ pub fn parse_sidx(body: &[u8]) -> Result<Sidx, BoxError> {
             size: reference & 0x7FFF_FFFF,
             duration,
             starts_with_sap: sap >> 31 != 0,
+            sap_type: ((sap >> 28) & 7) as u8,
+            sap_delta: sap & 0x0FFF_FFFF,
         });
     }
     Ok(Sidx { reference_id, timescale, earliest, first_offset, refs })
@@ -230,20 +236,29 @@ pub struct FragmentRef {
 /// Outside semver, for the tests.
 #[doc(hidden)]
 pub fn sidx_fragments(sidx: &Sidx, anchor: u64, track: Option<&Track>, out: &mut Vec<FragmentRef>) {
-    let (mut time, mut offset) = (sidx.earliest, anchor.saturating_add(sidx.first_offset));
-    for r in &sidx.refs {
-        if !r.index {
-            out.push(FragmentRef { time_ns: sidx_ns(sidx, track, time), offset });
-        }
-        time = time.saturating_add(u64::from(r.duration));
-        offset = offset.saturating_add(u64::from(r.size));
-    }
+    out.extend(
+        sidx_places(sidx, anchor)
+            .map(|(_, time, offset)| FragmentRef { time_ns: sidx_ns(sidx, track, time), offset }),
+    );
+}
+
+/// The references of a `sidx` anchored at `anchor` to media, each with the tick and the byte it
+/// starts at.
+pub(crate) fn sidx_places(sidx: &Sidx, anchor: u64) -> impl Iterator<Item = (&SidxRef, u64, u64)> {
+    let mut at = (sidx.earliest, anchor.saturating_add(sidx.first_offset));
+    let places = sidx.refs.iter().map(move |entry| {
+        let (time, offset) = at;
+        at.0 = time.saturating_add(u64::from(entry.duration));
+        at.1 = offset.saturating_add(u64::from(entry.size));
+        (entry, time, offset)
+    });
+    places.filter(|(entry, ..)| !entry.index)
 }
 
 /// `ticks` of a `sidx` in ns, a presentation time the edit list is already applied to (8.16.3),
 /// stamped as the samples of `track` are where it is the stream the index times in its own
 /// timescale.
-fn sidx_ns(sidx: &Sidx, track: Option<&Track>, ticks: u64) -> u64 {
+pub(crate) fn sidx_ns(sidx: &Sidx, track: Option<&Track>, ticks: u64) -> u64 {
     let t = ticks.min(i64::MAX as u64) as i64;
     let named = |tr: &&Track| tr.track_id == sidx.reference_id && tr.timescale == sidx.timescale;
     match track.filter(named) {

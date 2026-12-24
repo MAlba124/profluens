@@ -5,7 +5,9 @@ use std::borrow::Cow;
 
 use crate::mp4::boxes;
 use crate::mp4::frag::{self, Brief, FragmentRef, Sidx, SidxRef, Tail};
-use crate::mp4::reader::{MAX_INDEX_ENTRIES, Restart, Sample, Track, TrackKind, in_order};
+use crate::mp4::reader::{
+    MAX_INDEX_ENTRIES, Restart, Sample, Track, TrackKind, in_order, ticks_to_ns,
+};
 
 /// What the references of a track's `sidx` atoms say of access points, taken together.
 #[derive(Clone, Copy, Default)]
@@ -150,6 +152,11 @@ impl Rows {
         }
     }
 
+    /// When the samples of `row` are shown, by the edit list.
+    fn shown(&self, row: &(u64, i64), timescale: u32) -> u64 {
+        ticks_to_ns(row.1.saturating_sub(self.bias), timescale)
+    }
+
     fn row(&self, at: u64) -> Option<i64> {
         let row = self.at.binary_search_by_key(&at, |row| row.0).ok()?;
         Some(self.at[row].1)
@@ -202,6 +209,9 @@ pub(crate) struct Found {
     /// A fragment listed states no decode time, so a restart there has to know it.
     pub(crate) untimed: bool,
     clocks: Clocks,
+    /// The most ns the sound stored from a fragment on starts behind its pictures, so much of it
+    /// lies before the fragment. In whole [`SKEW_STEP`]s.
+    skew: u64,
     /// One of these was found since the index was built last, which knew so many `clocks`.
     pub(crate) fresh: bool,
     told: usize,
@@ -222,6 +232,41 @@ impl Found {
         true
     }
 
+    /// The pictures of a fragment are shown from `shown` on, the sound of `track` stored from there
+    /// on is from `sound` on. Within one packet none that starts behind the pictures lies before.
+    pub(crate) fn skewed(&mut self, track: &Track, shown: u64, sound: u64) {
+        let ns = sound.saturating_sub(shown).saturating_sub(packet_ns(track));
+        let steps = ns.div_ceil(SKEW_STEP).saturating_mul(SKEW_STEP).min(SKEW_MAX);
+        if steps > self.skew {
+            (self.skew, self.fresh) = (steps, true);
+        }
+    }
+
+    /// What the `moof` that `briefs` tell of says of the skew, the pictures those of `lead`. The
+    /// next goes on behind its end unless it is the `last`.
+    pub(crate) fn skew_in(&mut self, briefs: &[Brief], tracks: &[Track], lead: usize, last: bool) {
+        let ns = |track: usize, ticks: Option<i64>| {
+            Some(ticks_to_ns(ticks?.saturating_sub(tracks[track].ahead()), tracks[track].timescale))
+        };
+        for track in (0..briefs.len()).filter(|track| tracks[*track].kind() == TrackKind::Audio) {
+            let (own, shown) = (&briefs[track], &briefs[lead]);
+            if own.timed != shown.timed && shown.held {
+                continue;
+            }
+            // without pictures, those of its time come behind it
+            let end = match shown.held {
+                true => ns(lead, shown.end),
+                false => ns(track, own.least),
+            };
+            let ends = (end.filter(|_| !last), own.end);
+            for (from, sound) in [(ns(lead, shown.least), own.least), ends] {
+                if let (Some(from), Some(sound)) = (from, ns(track, sound)) {
+                    self.skewed(&tracks[track], from, sound);
+                }
+            }
+        }
+    }
+
     /// Whether the index is to be built again, for the clocks once as many are new as pay for it
     /// unless `now`.
     pub(crate) fn due(&self, now: bool) -> bool {
@@ -232,6 +277,10 @@ impl Found {
     /// An index is built that knows all of this.
     pub(crate) fn told(&mut self) {
         (self.fresh, self.told) = (false, self.clocks.at.len());
+    }
+
+    pub(crate) fn skew(&self) -> u64 {
+        self.skew
     }
 
     /// The decode time of `track` of `tracks` at the fragment at `at`, where the walk came by it.
@@ -245,6 +294,16 @@ impl Found {
         self.clocks.dts.get(place * tracks..(place + 1) * tracks)
     }
 }
+
+/// How long a packet of `track` lasts, 0 where unknown.
+fn packet_ns(track: &Track) -> u64 {
+    ticks_to_ns(i64::from(track.frame_ticks), track.timescale)
+}
+
+/// The skew is noted in steps, so an index is not built again for each packet more of it.
+const SKEW_STEP: u64 = 100_000_000;
+/// The most skew a restart goes back for.
+const SKEW_MAX: u64 = 30_000_000_000;
 
 /// Whether a restart has to time the samples of `track`.
 fn counts(track: &Track) -> bool {
@@ -281,6 +340,10 @@ pub(crate) struct Places<'a> {
     pub(crate) points: &'a [FragmentRef],
     pub(crate) fragments: &'a [FragmentRef],
     pub(crate) walked: &'a [FragmentRef],
+    /// What the lists say of each sound track, none for one they leave out.
+    pub(crate) sounds: Vec<Option<(&'a Rows, &'a Track)>>,
+    /// See [`Found::skew`].
+    pub(crate) skew: u64,
     /// The first byte a fragment may take.
     pub(crate) start: u64,
     /// The fragments whose decode times are known, None where each states its own.
@@ -336,6 +399,22 @@ pub(crate) fn timed(
     (Some(timed), back)
 }
 
+/// The lists of the sound tracks of `tracks`, none for one that names no fragment or not in the
+/// order they are shown.
+// Cold path, once per index.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn sounds<'a>(
+    rows: &'a [Rows],
+    tracks: &'a [Track],
+) -> Vec<Option<(&'a Rows, &'a Track)>> {
+    let own = tracks.iter().enumerate().filter(|(_, track)| track.kind() == TrackKind::Audio);
+    own.map(|(n, track)| {
+        let rows = rows.get(n).filter(|rows| rows.at.len() > 1)?;
+        rows.at.is_sorted_by_key(|row| row.1).then_some((rows, track))
+    })
+    .collect()
+}
+
 /// The last of `list` at or before `time_ns`.
 fn floor(list: &[FragmentRef], time_ns: u64) -> Option<FragmentRef> {
     let past = list.partition_point(|fragment| fragment.time_ns <= time_ns);
@@ -361,12 +440,35 @@ impl Places<'_> {
         key.map_or(self.start, |key| self.known(key.offset))
     }
 
+    /// Where the sound from `bound` on lies, by the list of its track, else by the pictures stored
+    /// with it.
+    fn sound(&self, rows: Option<(&Rows, &Track)>, bound: u64) -> u64 {
+        let near = |list| floor(list, bound.checked_sub(self.skew)?);
+        let walked = near(self.walked);
+        let place = match rows {
+            Some((rows, track)) if walked.is_none() => {
+                // see [`Found::skewed`]
+                let until = bound.saturating_add(packet_ns(track).max(1));
+                let past = rows.at.partition_point(|row| rows.shown(row, track.timescale) < until);
+                let last = past.checked_sub(1).map_or(self.start, |last| rows.at[last].0);
+                // never past the pictures shown then
+                let near =
+                    floor(self.fragments, bound).map_or(self.start, |fragment| fragment.offset);
+                last.clamp(self.start, near.max(self.start))
+            }
+            _ => walked
+                .or_else(|| near(self.fragments))
+                .map_or(self.start, |fragment| fragment.offset),
+        };
+        self.known(place)
+    }
+
     /// Where a seek to `point` reads from, pictures from the key at or before `video_from` and
     /// sound from `lead` ns ahead of the point.
     pub(crate) fn restart(&self, point: u64, video_from: u64, lead: u64) -> Restart {
         let bound = point.saturating_sub(lead);
-        let sound = floor(self.walked, bound).or_else(|| floor(self.fragments, bound));
-        let sound = sound.map_or(self.start, |fragment| self.known(fragment.offset));
+        let least = self.sounds.iter().map(|rows| self.sound(*rows, bound)).min();
+        let sound = least.unwrap_or_else(|| self.sound(None, bound));
         let to_byte = self.key(video_from).min(sound);
         let shown = |list: &[FragmentRef]| {
             let past = list.partition_point(|fragment| fragment.offset <= to_byte);

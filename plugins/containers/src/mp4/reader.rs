@@ -710,6 +710,9 @@ impl Tables {
                 for ((rows, track), brief) in rows.iter_mut().zip(&movie.tracks).zip(briefs) {
                     rows.weigh(*at, track, brief);
                 }
+                if let Some(lead) = lead_of(&movie.tracks) {
+                    known.skew_in(briefs, &movie.tracks, lead, false);
+                }
             }
             FragTables {
                 trex,
@@ -1066,6 +1069,9 @@ impl Tables {
         let movie = frag::Movie { tracks: &self.tracks, trex: &frag.trex };
         if frag::summarize(h.body(moof), &movie, &mut briefs, &mut deltas).is_err() {
             return;
+        }
+        if let Some(lead) = lead_of(&self.tracks) {
+            frag.known.skew_in(&briefs, &self.tracks, lead, true);
         }
         for (track, brief) in self.tracks.iter_mut().zip(briefs) {
             frag.known.untimed |= brief.held && !brief.timed;
@@ -1498,7 +1504,7 @@ impl FragTables {
     /// [`Walk::walked`], and `found` what reading them showed.
     fn places<'a>(
         &'a self,
-        tracks: &[Track],
+        tracks: &'a [Track],
         walked: &'a [FragmentRef],
         found: &Found,
     ) -> Places<'a> {
@@ -1507,6 +1513,8 @@ impl FragTables {
             points: self.points(),
             fragments: &self.fragments,
             walked,
+            sounds: list::sounds(&self.rows, tracks),
+            skew: found.skew(),
             start: self.start,
             timed,
             back,
@@ -2646,6 +2654,7 @@ impl Mp4Reader {
             };
             walk.head.clear();
             let timed = walk.timed(moof, independent, tables);
+            walk.skew(tables);
             if walk.reach != Reach::Off {
                 let lead = tables.lead();
                 let key = walk
@@ -3507,6 +3516,31 @@ impl Walk {
             (self.found.untimed, self.found.fresh) = (true, true);
         }
         self.clocked(at)
+    }
+
+    /// Notes how far behind its pictures the sound stored from the fragment in hand on starts.
+    fn skew(&mut self, tables: &Tables) {
+        let Some(lead) = tables.lead() else { return };
+        let mut leasts = [i64::MAX; MAX_TRACKS];
+        for (sample, _) in &self.run {
+            let least = &mut leasts[sample.track()];
+            *least = sample.pts().min(*least);
+        }
+        let first = |track: usize| Some(leasts[track]).filter(|least| *least < i64::MAX);
+        let Some(shown) = first(lead) else { return };
+        let shown = ticks_to_ns(shown, tables.tracks[lead].timescale);
+        for (n, track) in tables.tracks.iter().enumerate() {
+            if track.kind() != TrackKind::Audio || n == lead {
+                continue;
+            }
+            // none here, it goes on where its last fragment ended
+            let on = (!self.unknown[n] && self.before[n] > 0).then(|| {
+                (self.before[n].min(i64::MAX as u64) as i64).saturating_sub(track.ahead())
+            });
+            if let Some(first) = first(n).or(on) {
+                self.found.skewed(track, shown, ticks_to_ns(first, track.timescale));
+            }
+        }
     }
 
     /// Notes the decode times at the fragment at `at`, none where one is not known.

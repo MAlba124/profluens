@@ -147,11 +147,14 @@ library is a dependency of any kind.
   0, `SAP_type` 0) is no place to restart. One with a type is from `SAP_delta_time` past its
   start on, or from its end on where a delta in the list cannot be true, MP4Box writes 0 and
   -1. A list that states none for any reference is taken as one that leaves it out, and
-  every fragment listed counts. `Tables::restart` names the `moof` of the last indexed fragment at or before
-  what any track needs, and with no index the first fragment, so a file with neither is sought by reading it from its first fragment to
-  the target, all of it through the source and none of it through a decoder. Behind
-  the restart each track is let through by its stamps. Audio passes from its pre-roll
-  ahead of the point. Video passes from the last sync sample at or before the point. A
+  every fragment listed counts. `Tables::restart` names the `moof` of the last indexed
+  fragment at or before what any track needs, and with no index the first fragment, so a file
+  with neither is sought by reading it from its first fragment to the target, all of it
+  through the source and none of it through a decoder. Sound need not lie with the pictures
+  of its time. A sound track with a list of its own is read from the fragment that names, one
+  without from as far ahead as the most any fragment read so far, or the first and the last,
+  stores it behind its pictures, up to 30 s. Behind the restart each track is let through by
+  its stamps. Audio passes from its pre-roll ahead of the point. Video passes from the last sync sample at or before the point. A
   fragment need not start with one (§8.8.4), so the pictures from the last seen on are
   copied and held until one past the point, or the end of the stream, says that no later
   one comes before it. An H.264 or H.265 picture the flags leave out counts as one by its

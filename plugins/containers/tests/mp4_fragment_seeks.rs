@@ -629,3 +629,34 @@ fn a_seek_among_fragments_without_decode_times_restarts_at_a_segment() {
         }
     }
 }
+
+/// The sound of a fragment starts 30 packets behind its pictures, the 0.6 s ahead of it lie in the
+/// fragment before. Nothing lists the sound but the `mfra`.
+#[test]
+fn a_seek_reaches_sound_stored_with_earlier_pictures() {
+    for listed in [Listed::Nowhere, Listed::Sidx, Listed::Mfra] {
+        let mut film = Film::even(60, 5, 5, listed);
+        let last = film.cuts.len() - 1;
+        for (n, cut) in film.cuts.iter_mut().enumerate() {
+            let shifted = |packet: u32| if packet == 0 { 0 } else { packet + 30 };
+            let end = if n == last { cut.packets.end } else { shifted(cut.packets.end) };
+            cut.packets = shifted(cut.packets.start).min(end)..end;
+        }
+        film.made().assert_seeks(&[0, 700, 1_950, 2_000, 2_100, 3_950, 4_050, 5_200]);
+    }
+}
+
+/// The sound of a stretch comes in a fragment of its own, ahead of that of its pictures.
+#[test]
+fn a_seek_reaches_sound_in_a_fragment_ahead_of_its_pictures() {
+    for listed in [Listed::Nowhere, Listed::Mfra] {
+        let mut film = Film::even(60, 10, 10, listed);
+        let apart = |cut: Cut| {
+            let Cut { pictures, packets, timed } = cut;
+            let first = pictures.start;
+            [Cut { pictures: first..first, packets, timed }, Cut { pictures, packets: 0..0, timed }]
+        };
+        film.cuts = film.cuts.drain(..).flat_map(apart).collect();
+        film.made().assert_seeks(&[0, 700, 1_950, 2_000, 2_100, 3_950, 4_050, 5_200]);
+    }
+}

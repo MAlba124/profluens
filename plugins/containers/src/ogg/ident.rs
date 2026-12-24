@@ -63,6 +63,81 @@ pub fn parse_vorbis_ident(packet: &[u8]) -> Option<VorbisIdent> {
     Some(VorbisIdent { channels, sample_rate })
 }
 
+/// What the length of a Vorbis packet is read by, the two block sizes of the identification
+/// header and which modes of the setup header use the long one (Vorbis I sections 4.2.2, 4.2.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VorbisBlocks {
+    pub sample_rate: u32,
+    short: u32,
+    long: u32,
+    /// The bits of a packet's mode number, `u8::MAX` while no setup header was read.
+    mode_bits: u8,
+    /// Bit `n` set for a mode `n` of long blocks.
+    longs: u64,
+}
+
+/// A mode is a block flag, a window and a transform type, both 0, and a mapping number.
+const MODE_BITS: usize = 1 + 16 + 16 + 8;
+/// The mode count, 6 bits, is one less than there are.
+const MODES_MAX: usize = 64;
+
+impl VorbisBlocks {
+    pub fn of_ident(packet: &[u8]) -> Option<VorbisBlocks> {
+        let ident = parse_vorbis_ident(packet)?;
+        let sizes = packet[28];
+        let (short, long) = (sizes & 0x0F, sizes >> 4);
+        (6 <= short && short <= long && long <= 13).then_some(VorbisBlocks {
+            sample_rate: ident.sample_rate,
+            short: 1 << short,
+            long: 1 << long,
+            mode_bits: u8::MAX,
+            longs: 0,
+        })
+    }
+
+    /// Reads the modes off the end of the setup header, where they stand ahead of the framing
+    /// bit. Reading up to them from its start takes parsing every codebook.
+    pub fn with_setup(self, packet: &[u8]) -> Option<VorbisBlocks> {
+        let body = packet.strip_prefix(b"\x05vorbis")?;
+        let bits = |at: usize, count: usize| {
+            (0..count).fold(0u32, |value, bit| {
+                let at = at + bit;
+                value | u32::from(body[at / 8] >> (at % 8) & 1) << bit
+            })
+        };
+        let last = body.iter().rposition(|byte| *byte != 0)?;
+        let mut start = last * 8 + 7 - body[last].leading_zeros() as usize;
+        let (mut longs, mut found) = (0u64, None);
+        for modes in 1..=MODES_MAX {
+            // a mode, and the count ahead of the first
+            let Some(at) = start.checked_sub(MODE_BITS).filter(|at| *at >= 6) else {
+                break;
+            };
+            if bits(at + 1, 32) != 0 || bits(at + 33, 8) >= MODES_MAX as u32 {
+                break;
+            }
+            start = at;
+            longs = longs << 1 | u64::from(bits(at, 1));
+            if bits(at - 6, 6) as usize + 1 == modes {
+                found = Some((modes, longs));
+            }
+        }
+        let (modes, longs) = found?;
+        let mode_bits = (usize::BITS - (modes - 1).leading_zeros()) as u8;
+        Some(VorbisBlocks { mode_bits, longs, ..self })
+    }
+
+    /// The block size of an audio packet (section 4.3.1), `None` for what is no audio.
+    pub fn block(&self, packet: &[u8]) -> Option<u32> {
+        let first = *packet.first()?;
+        if first & 1 != 0 || self.mode_bits > 6 {
+            return None;
+        }
+        let mode = first >> 1 & ((1 << self.mode_bits) - 1);
+        Some(if self.longs >> mode & 1 == 1 { self.long } else { self.short })
+    }
+}
+
 /// The Speex identification header (Speex manual section 7.3, Table 7.1), as much of it as a
 /// container needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +360,45 @@ pub fn flac_frame_samples(frame: &[u8]) -> Option<u32> {
         8..=15 => Some(256 << (code - 8)),
         _ => None,
     }
+}
+
+/// The coded number of a FLAC frame (RFC 9639 section 9.1.5) and how far on the next one's is
+/// behind `samples`, a frame where the block size is fixed, its samples where it varies.
+pub fn flac_frame_number(frame: &[u8], samples: u32) -> Option<(u64, u64)> {
+    let lead = *frame.get(4)?;
+    let coded = lead.leading_ones() as usize;
+    let number = match coded {
+        0 => u64::from(lead),
+        2..=7 => {
+            let rest = frame.get(5..4 + coded)?;
+            let top = u64::from(lead & (0x7F >> coded));
+            rest.iter().fold(top, |number, byte| number << 6 | u64::from(byte & 0x3F))
+        }
+        _ => return None,
+    };
+    Some((number, if frame[1] & 1 == 0 { 1 } else { u64::from(samples) }))
+}
+
+/// A setup header whose modes have the block flags `longs`, behind `lead` bits of codebooks.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn vorbis_setup(longs: &[bool], lead: usize) -> Vec<u8> {
+    let mut bits: Vec<bool> = (0..lead).map(|bit| bit % 3 == 0).collect();
+    let mut put = |value: usize, count: usize| {
+        bits.extend((0..count).map(|bit| value >> bit & 1 == 1));
+    };
+    put(longs.len() - 1, 6);
+    for long in longs {
+        put(usize::from(*long), 1);
+        put(0, 32);
+        put(0, 8);
+    }
+    put(1, 1);
+    let mut packet = b"\x05vorbis".to_vec();
+    for byte in bits.chunks(8) {
+        packet.push(byte.iter().enumerate().fold(0, |sum, (at, bit)| sum | u8::from(*bit) << at));
+    }
+    packet
 }
 
 #[cfg(test)]
@@ -536,6 +650,68 @@ mod tests {
             parse_vorbis_ident(&PAYLOAD),
             Some(VorbisIdent { channels: 2, sample_rate: 44_100 })
         );
+    }
+
+    #[test]
+    fn a_flac_frame_states_its_number() {
+        let fixed = |number: &[u8]| [&[0xFF, 0xF8, 0xC9, 0x18], number, &[0; 4]].concat();
+        assert_eq!(flac_frame_number(&fixed(&[0x7F]), 4096), Some((127, 1)));
+        assert_eq!(flac_frame_number(&fixed(&[0xC2, 0x80]), 4096), Some((128, 1)));
+        let long = [0xFE, 0xAF, 0x9F, 0xB5, 0xA3, 0xB8, 0x80];
+        assert_eq!(flac_frame_number(&fixed(&long), 4096), Some((51_000_000_000, 1)));
+        assert_eq!(flac_frame_number(&fixed(&[0x80]), 4096), None);
+        assert_eq!(flac_frame_number(&[0xFF, 0xF8, 0xC9, 0x18, 0xC2], 4096), None, "cut short");
+        assert_eq!(flac_frame_number(&[0xFF, 0xF9, 0xC9, 0x18, 9], 4096), Some((9, 4096)));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_vorbis_packet_tells_its_block_size_by_its_mode() {
+        let mut ident = vorbis_ident(0, 2, 44_100);
+        ident[28] = 0xB8;
+        let blocks = VorbisBlocks::of_ident(&ident).expect("ident");
+        assert_eq!(blocks.block(&[0]), None, "no modes yet");
+        for lead in 0..9 {
+            let two = blocks.with_setup(&vorbis_setup(&[false, true], 50 + lead)).expect("setup");
+            assert_eq!(
+                [0b000, 0b010, 0b001].map(|b| two.block(&[b])),
+                [Some(256), Some(2048), None]
+            );
+            let one = blocks.with_setup(&vorbis_setup(&[true], 50 + lead)).expect("setup");
+            assert_eq!(one.block(&[0b10]), Some(2048), "one mode takes no bits");
+            let five = [false, true, true, false, true];
+            let five = blocks.with_setup(&vorbis_setup(&five, 50 + lead)).expect("setup");
+            let got: Vec<_> = (0..5u8).map(|mode| five.block(&[mode << 1])).collect();
+            assert_eq!(got, [256, 2048, 2048, 256, 2048].map(Some));
+        }
+        let all = blocks.with_setup(&vorbis_setup(&[true; 64], 80)).expect("setup");
+        assert_eq!(all.block(&[63 << 1]), Some(2048));
+        assert_eq!(blocks.block(&[]), None);
+        ident[28] = 0x8B;
+        assert_eq!(VorbisBlocks::of_ident(&ident), None, "the short block is the longer");
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_vorbis_setup_header_of_anything_is_read_to_an_end() {
+        let mut ident = vorbis_ident(0, 2, 44_100);
+        ident[28] = 0xB8;
+        let blocks = VorbisBlocks::of_ident(&ident).expect("ident");
+        let full = vorbis_setup(&[false, true], 90);
+        for len in 0..full.len() {
+            let _ = blocks.with_setup(&full[..len]);
+        }
+        for fill in [0u8, 1, 0x80, 0xFF] {
+            for len in [0, 1, 5, 6, 7, 400, 4000] {
+                let mut packet = b"\x05vorbis".to_vec();
+                packet.resize(7 + len, fill);
+                assert_eq!(blocks.with_setup(&packet), None, "{len} of {fill}");
+            }
+        }
+        let mut zeros = b"\x05vorbis".to_vec();
+        zeros.resize(4000, 0);
+        zeros.push(1);
+        assert!(blocks.with_setup(&zeros).is_some_and(|b| b.block(&[0]) == Some(256)));
     }
 
     #[test]

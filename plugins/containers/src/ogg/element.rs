@@ -38,7 +38,8 @@ use crate::ogg::duration::{
 };
 #[cfg(feature = "ogg_demux")]
 use crate::ogg::ident::{
-    Mapping, flac_frame_samples, opus_packet_samples, speex_packet_samples, theora_frames,
+    Mapping, VorbisBlocks, flac_frame_number, flac_frame_samples, opus_packet_samples,
+    speex_packet_samples, theora_frames,
 };
 #[cfg(feature = "ogg_demux")]
 use crate::ogg::page::GRANULE_NONE;
@@ -297,7 +298,7 @@ impl Track {
     }
 }
 
-/// The clock of a track whose packet lengths the demuxer reads, Opus, FLAC, Speex and Theora. A
+/// The clock of a track whose packet lengths the demuxer reads. A
 /// stamp anchors it, the packets after go out at the anchor plus the samples between. Each page's
 /// granule keeps it on time, a packet lost to a bad page costs no drift.
 #[cfg(feature = "ogg_demux")]
@@ -313,6 +314,12 @@ struct Run {
     samples: i64,
     /// The granule at the anchor, learnt on the first page ending after it.
     base: Option<u64>,
+    /// The next packet is the first that ends on its page.
+    opens: bool,
+    /// The block of the Vorbis packet before, 0 for none, half of it overlaps the next.
+    block: u32,
+    /// The coded number due on the next FLAC frame, and the samples one stands for.
+    number: Option<(u64, u32)>,
 }
 
 /// How a packet's length in ticks is read.
@@ -329,6 +336,9 @@ enum Lengths {
         shift: u8,
         lag: u64,
     },
+    /// A quarter of the block before and a quarter of its own, the first packet nothing
+    /// (Vorbis I section 4.3.8).
+    Vorbis(VorbisBlocks),
 }
 
 #[cfg(feature = "ogg_demux")]
@@ -341,6 +351,9 @@ impl Default for Run {
             anchor: Timestamp::NONE,
             samples: 0,
             base: None,
+            opens: true,
+            block: 0,
+            number: None,
         }
     }
 }
@@ -359,9 +372,31 @@ impl Run {
             (_, Some(GranuleClock::Theora(t))) => {
                 (t.fps_num, t.fps_den, Lengths::Theora { shift: t.shift, lag: t.lag })
             }
+            // the rate comes with the modes
+            (Mapping::Vorbis, _) => match VorbisBlocks::of_ident(ident) {
+                Some(blocks) => (0, 1, Lengths::Vorbis(blocks)),
+                None => (0, 1, Lengths::Opus),
+            },
             _ => (0, 1, Lengths::Opus),
         };
         self.stop();
+    }
+
+    /// Reads a header packet behind the first. A Vorbis setup header that does not parse leaves
+    /// the packets unstamped.
+    fn setup(&mut self, head: &[u8]) {
+        if let Lengths::Vorbis(blocks) = self.lengths
+            && let Some(blocks) = blocks.with_setup(head)
+        {
+            (self.rate, self.lengths) = (blocks.sample_rate, Lengths::Vorbis(blocks));
+        }
+    }
+
+    /// Takes a packet the decoder gets ahead of the clock, to overlap the next with.
+    fn prime(&mut self, data: &[u8]) {
+        if let Lengths::Vorbis(blocks) = self.lengths {
+            self.block = blocks.block(data).unwrap_or(0);
+        }
     }
 
     fn ns(&self, ticks: u64) -> u64 {
@@ -380,15 +415,22 @@ impl Run {
     /// Until the next stamp the packets go out unstamped.
     fn stop(&mut self) {
         (self.anchor, self.samples, self.base) = (Timestamp::NONE, 0, None);
+        (self.opens, self.block, self.number) = (true, 0, None);
     }
 
-    fn length(&self, data: &[u8]) -> Option<u32> {
+    /// The ticks of a packet behind one of `block`, which its own takes the place of.
+    fn length(&self, block: &mut u32, data: &[u8]) -> Option<u32> {
         match (self.rate, self.lengths) {
             (0, _) => None,
             (_, Lengths::Flac) => flac_frame_samples(data),
             (_, Lengths::Opus) => opus_packet_samples(data),
             (_, Lengths::Fixed(n)) => Some(n),
             (_, Lengths::Theora { .. }) => Some(1),
+            (_, Lengths::Vorbis(blocks)) => {
+                let own = blocks.block(data)?;
+                let before = std::mem::replace(block, own);
+                Some(if before == 0 { 0 } else { before / 4 + own / 4 })
+            }
         }
     }
 
@@ -397,24 +439,31 @@ impl Run {
     }
 
     /// The granule where `packet` starts, the end of its page less the samples from it on
-    /// there, `after` the packets queued behind it. A Speex encoder's lookahead starts before 0.
+    /// there, `after` the packets queued behind it. A Speex encoder's lookahead starts before 0,
+    /// and so does what a first Vorbis page cuts at the start (Vorbis I section A.2).
     fn start<'a>(
         &self,
         packet: &Packet,
         mut after: impl Iterator<Item = &'a Packet>,
     ) -> Option<i64> {
-        let mut samples = i64::from(self.length(&packet.data)?);
+        let mut block = self.block;
+        let mut samples = i64::from(self.length(&mut block, &packet.data)?);
         let mut end = packet;
         while !end.last {
             end = after.find(|p| p.serial == packet.serial)?;
-            samples += i64::from(self.length(&end.data)?);
+            samples += i64::from(self.length(&mut block, &end.data)?);
         }
         if end.granule == GRANULE_NONE {
             return None;
         }
         let start = self.linear(end.granule).cast_signed().saturating_sub(samples);
         // Granule 0 behind samples says nothing.
-        let ahead = matches!(self.lengths, Lengths::Fixed(_)) && end.granule > 0;
+        let ahead = match self.lengths {
+            Lengths::Fixed(_) => end.granule > 0,
+            // on the last page the cut is at the end
+            Lengths::Vorbis(_) => end.granule > 0 && !end.eos,
+            _ => false,
+        };
         Some(if ahead { start } else { start.max(0) })
     }
 
@@ -426,24 +475,73 @@ impl Run {
         (self.samples, self.base) = (granule.min(0), Some(on));
     }
 
+    /// Moves the clock on to where `packet`, the first or the last of a page, starts by the
+    /// page's granule, when that is a packet or more ahead. What came before it is lost or a
+    /// pause. A page behind the clock changes nothing, its granule states a cut.
+    ///
+    /// Where in a page a pause lies FLAC frames state by their numbers, other sound does not. No
+    /// page lost, one of a second or more is taken to lie ahead of the last packet, ffmpeg ends
+    /// a page with the packet that makes it that long. Theora pages end ahead of a pause.
+    fn catch_up<'a>(&mut self, packet: &Packet, after: impl Iterator<Item = &'a Packet>) {
+        let missing = self.missing(&packet.data);
+        let due = self.opens || packet.last || missing.is_some_and(|samples| samples > 0);
+        let Some(base) = self.base.filter(|_| self.rate != 0 && due) else {
+            return;
+        };
+        let Some(start) = self.start(packet, after) else {
+            return;
+        };
+        let at = start.saturating_sub(base.cast_signed());
+        let own = self.length(&mut { self.block }, &packet.data).unwrap_or(0);
+        let ahead = at.saturating_sub(self.samples);
+        if ahead < i64::from(own.max(1)) {
+            return;
+        }
+        let second = match self.lengths {
+            Lengths::Theora { .. } => i64::MAX,
+            _ => i64::from(self.rate),
+        };
+        self.samples += match missing {
+            _ if packet.last => ahead,
+            Some(samples) if samples > 0 || !packet.gap => ahead.min(samples),
+            None if !packet.gap && ahead >= second => 0,
+            _ => ahead,
+        };
+    }
+
+    /// The samples the number of a FLAC frame says are missing ahead of it.
+    fn missing(&self, data: &[u8]) -> Option<i64> {
+        let (due, each) = self.number?;
+        let (number, _) = flac_frame_number(data, 0)?;
+        i64::try_from(number.saturating_sub(due).saturating_mul(u64::from(each))).ok()
+    }
+
     /// The stamp of a media packet the demuxer had `stamp` for.
     fn stamp(&mut self, stamp: Timestamp, data: &[u8], granule: u64, last: bool) -> Timestamp {
         if self.rate == 0 {
             return stamp;
         }
         if stamp.is_some() {
+            let (block, number) = (self.block, self.number);
             self.stop();
-            self.anchor = stamp;
+            (self.anchor, self.block, self.number) = (stamp, block, number);
         }
+        self.opens = last;
         let Some(anchor) = self.anchor.nanos() else {
             return stamp;
         };
         let since = self.samples.max(0).cast_unsigned();
         let pts = Timestamp(anchor.saturating_add(self.ns(since)));
-        let Some(n) = self.length(data) else {
+        let mut block = self.block;
+        let Some(n) = self.length(&mut block, data) else {
             self.stop();
             return pts;
         };
+        self.block = block;
+        if self.lengths == Lengths::Flac {
+            self.number = flac_frame_number(data, n)
+                .map(|(number, step)| (number.saturating_add(step), if step == 1 { n } else { 1 }));
+        }
         self.samples = self.samples.saturating_add(i64::from(n));
         if last && granule != GRANULE_NONE {
             let granule = self.linear(granule);
@@ -1011,6 +1109,9 @@ impl OggDemux {
         {
             t.run.anchor_at(g, t.offset);
         }
+        if stamp.is_none() {
+            t.run.catch_up(packet, self.reader.queued());
+        }
         if packet.last
             && packet.granule != GRANULE_NONE
             && let Some(ns) = t.clock.and_then(|c| c.ns(packet.granule))
@@ -1038,6 +1139,9 @@ impl OggDemux {
             track.heads = 0;
         }
         let head = track.heads > 0;
+        if head {
+            track.run.setup(data);
+        }
         track.heads = track.heads.saturating_sub(1);
         head
     }
@@ -1182,7 +1286,7 @@ impl OggDemux {
             self.tell_rate(ctx);
             let skipped = self.skips(packet.serial, packet.granule);
             let Some(at) = placed.filter(|_| !skipped) else {
-                self.keep(skipped, packet.data);
+                self.keep(skipped, placed, packet.data);
                 continue;
             };
             let head = self.head(at, &packet.data);
@@ -1250,7 +1354,7 @@ impl OggDemux {
             let placed = self.place(ctx, &packet);
             let skipped = self.skips(packet.serial, packet.granule);
             let Some(at) = placed.filter(|_| !skipped) else {
-                self.keep(skipped, packet.data);
+                self.keep(skipped, placed, packet.data);
                 continue;
             };
             let head = self.head(at, &packet.data);
@@ -1295,9 +1399,12 @@ impl OggDemux {
         }
     }
 
-    fn keep(&mut self, skipped: bool, data: Vec<u8>) {
+    fn keep(&mut self, skipped: bool, placed: Option<usize>, data: Vec<u8>) {
         match skipped && self.primes {
             true => {
+                if let Some(at) = placed {
+                    self.tracks[at].run.prime(&data);
+                }
                 if let Some(old) = self.lead.replace(data) {
                     self.reader.recycle(old);
                 }
@@ -1438,9 +1545,13 @@ impl OggDemux {
             t.stamp = match (t.run.rate, head) {
                 (0, true) => Timestamp::ZERO,
                 (0, false) => stamp,
-                (_, false) if t.serial == key => stamp,
                 _ => Timestamp::NONE,
             };
+            // the page behind may start later, past a pause
+            if t.run.rate != 0 && !head && t.serial == key {
+                let granule = t.run.linear(l.granule);
+                t.run.anchor_at(granule.cast_signed(), offset);
+            }
         }
     }
 
@@ -1939,6 +2050,7 @@ mod tests {
             serial: 1,
             bos: false,
             eos: false,
+            gap: false,
         };
         // frames 4 to 6 on a page ending at count 7, two past the keyframe at count 5
         let (first, rest) =
@@ -1974,6 +2086,7 @@ mod tests {
             serial: 1,
             bos: false,
             eos: false,
+            gap: false,
         };
         let page: Vec<Packet> = (0..50).map(|i| packet(i == 49, 15_857)).collect();
         assert_eq!(r.start(&page[0], page[1..].iter()), Some(-143), "the lookahead");
@@ -1988,6 +2101,154 @@ mod tests {
         // the next page goes on where the granule says, 15857 samples in
         let next = r.stamp(Timestamp::NONE, b"s", 31_857, false);
         assert_eq!(next, Timestamp(15_857 * 1_000_000_000 / 16_000));
+    }
+
+    /// 48 kHz, blocks of 256 and 2048, mode 0 short and mode 1 long.
+    #[allow(clippy::disallowed_methods)]
+    fn vorbis() -> Vec<Vec<u8>> {
+        let mut ident = b"\x01vorbis\0\0\0\0\x02\x80\xbb\0\0".to_vec();
+        ident.resize(28, 0);
+        ident.extend_from_slice(&[0xB8, 1]);
+        let setup = crate::ogg::ident::vorbis_setup(&[false, true], 77);
+        vec![ident, b"\x03vorbis\0\0\0\0\0\0\0\0\x01".to_vec(), setup]
+    }
+
+    const SHORT: &[u8] = &[0b00];
+    const LONG: &[u8] = &[0b10];
+
+    /// Pages of packets and granules through the demuxer, the stamps of the media in samples at
+    /// 48 kHz.
+    fn stamped(heads: &[Vec<u8>], pages: &[(&[&[u8]], u64)], eos: bool) -> Vec<Option<u64>> {
+        stamped_without(None, heads, pages, eos)
+    }
+
+    /// The same with the page of number `lost` left out of the file.
+    #[allow(clippy::disallowed_methods)]
+    fn stamped_without(
+        lost: Option<usize>,
+        heads: &[Vec<u8>],
+        pages: &[(&[&[u8]], u64)],
+        eos: bool,
+    ) -> Vec<Option<u64>> {
+        let mut writer = OggWriter::new(7);
+        let mut file = Vec::new();
+        for head in heads {
+            writer.write_packet(&mut file, head, 0).expect("write");
+            writer.flush(&mut file);
+        }
+        for (page, (packets, granule)) in pages.iter().enumerate() {
+            let before = file.len();
+            for packet in *packets {
+                writer.write_packet(&mut file, packet, *granule).expect("write");
+            }
+            match eos && page + 1 == pages.len() {
+                true => writer.finish(&mut file),
+                false => writer.flush(&mut file),
+            }
+            if lost == Some(heads.len() + page) {
+                file.truncate(before);
+            }
+        }
+        let mut harness = profluens_core::harness::Harness::new(OggDemux::new());
+        let mut out = Vec::new();
+        for chunk in file.chunks(4096) {
+            let input = harness.alloc(chunk);
+            harness.push(input).expect("push");
+            out.extend(harness.drain_outputs());
+        }
+        out.extend(harness.eos().expect("eos"));
+        let media = out.iter().filter(|b| !b.flags.contains(BufferFlags::HEADER));
+        media.map(|b| b.pts.nanos().map(|ns| (ns * 48).div_ceil(1_000_000))).collect()
+    }
+
+    #[test]
+    fn vorbis_packets_are_timed_by_their_blocks() {
+        // 128 between two short ones, 576 at a change, 1024 between two long ones
+        let first = [SHORT, SHORT, LONG, LONG];
+        let pages: [(&[&[u8]], u64); 2] = [(&first, 1728), (&[SHORT, SHORT], 2432)];
+        let want = [0, 0, 128, 704, 1728, 2304].map(Some);
+        assert_eq!(stamped(&vorbis(), &pages, true), want);
+        let late: [(&[&[u8]], u64); 1] = [(&first, 1728 + 48_000)];
+        let want = [48_000, 48_000, 48_128, 48_704].map(Some);
+        assert_eq!(stamped(&vorbis(), &late, false), want, "a stream that starts at 1 s");
+    }
+
+    #[test]
+    fn a_vorbis_page_short_of_its_packets_states_a_cut_at_the_start_or_at_the_end() {
+        let first = [LONG, LONG, LONG];
+        let start: [(&[&[u8]], u64); 2] = [(&first, 1500), (&[LONG], 2524)];
+        assert_eq!(stamped(&vorbis(), &start, false), [0, 0, 476, 1500].map(Some));
+        let end: [(&[&[u8]], u64); 1] = [(&first, 1500)];
+        assert_eq!(stamped(&vorbis(), &end, true), [0, 0, 1024].map(Some), "one page alone");
+        let end: [(&[&[u8]], u64); 2] = [(&first, 2048), (&[LONG, LONG], 3500)];
+        assert_eq!(stamped(&vorbis(), &end, true), [0, 0, 1024, 2048, 3072].map(Some));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_vorbis_setup_header_that_does_not_parse_leaves_the_packets_unstamped() {
+        let mut heads = vorbis();
+        heads[2] = b"\x05vorbis what".to_vec();
+        let pages: [(&[&[u8]], u64); 1] = [(&[LONG, LONG], 1024)];
+        assert_eq!(stamped(&heads, &pages, false), [None, None]);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_page_behind_a_hole_goes_out_where_its_granule_puts_it() {
+        const SEC: u64 = 48_000;
+        let opus = vec![
+            b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0".to_vec(),
+            b"OpusTags\0\0\0\0\0\0\0\0".to_vec(),
+        ];
+        let three: &[&[u8]] = &[&PACKET, &PACKET, &PACKET];
+        // the page from 2880 on lost, or a pause of up to a second ahead of it
+        let want = |hole: u64| -> Vec<_> {
+            let behind = [2880, 3840, 4800, 5760, 6720, 7680].map(|at| hole + at);
+            [0, 960, 1920].into_iter().chain(behind).map(Some).collect()
+        };
+        let half = [(three, 2880), (three, SEC / 2 + 5760), (three, SEC / 2 + 8640)];
+        assert_eq!(stamped(&opus, &half, false), want(SEC / 2));
+        let lost =
+            [(three, 2880), (three, SEC + 2880), (three, 2 * SEC + 5760), (three, 2 * SEC + 8640)];
+        assert_eq!(stamped_without(Some(3), &opus, &lost, false), want(2 * SEC));
+        // no page lost, the pause made the page long enough to end
+        let pause = [(three, 2880), (three, 3 * SEC + 5760), (three, 3 * SEC + 8640)];
+        let late = [4800, 5760, 6720, 7680].map(|at| 3 * SEC + at);
+        let all = [0, 960, 1920, 2880, 3840].into_iter().chain(late).map(Some).collect::<Vec<_>>();
+        assert_eq!(stamped(&opus, &pause, false), all);
+        let one: &[&[u8]] = &[&PACKET];
+        let pages = [(one, 960), (one, 2880), (one, 3840)];
+        assert_eq!(stamped(&opus, &pages, false), [0, 1920, 2880].map(Some), "one packet lost");
+
+        let long: &[&[u8]] = &[LONG, LONG];
+        let pages = [(long, 1024), (long, SEC / 2 + 2048)];
+        assert_eq!(stamped(&vorbis(), &pages, false), [0, 0, SEC / 2, SEC / 2 + 1024].map(Some));
+    }
+
+    /// Frames of 4096 samples by their numbers, two pauses in the second page and one of 3 s ahead
+    /// of the last frame of the next.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_pause_in_a_flac_page_lies_where_the_frame_numbers_have_it() {
+        let mut mapping = vec![0u8; 17 + 34];
+        mapping[..17].copy_from_slice(b"\x7fFLAC\x01\x00\x00\x01fLaC\x80\x00\x00\x22");
+        mapping[27..30].copy_from_slice(&[0x0B, 0xB8, 0x02]);
+        let heads = [mapping, vec![0x84, 0, 0, 4, 0, 0, 0, 0]];
+        let numbers = [0u8, 1, 3, 4, 9, 10, 46, 47];
+        let frames = numbers.map(|number| [0xFF, 0xF8, 0xC0, 0x18, number, 0, 0]);
+        let frames: Vec<&[u8]> = frames.iter().map(|frame| frame.as_slice()).collect();
+        let ends = [4096, 40_960, 47 * 4096, 48 * 4096];
+        let pages = [&frames[..1], &frames[1..5], &frames[5..7], &frames[7..]];
+        let pages: Vec<_> = pages.into_iter().zip(ends).collect();
+        let want = numbers.map(|number| Some(u64::from(number) * 4096));
+        assert_eq!(stamped(&heads, &pages, false), want);
+        // a stream numbered on through the pauses leaves them ahead of the last frame of a page
+        let frames: [_; 5] = std::array::from_fn(|at| [0xFF, 0xF8, 0xC0, 0x18, at as u8, 0, 0]);
+        let frames: Vec<&[u8]> = frames.iter().map(|frame| frame.as_slice()).collect();
+        let pages = [(&frames[..1], 4096), (&frames[1..], 100 * 4096)];
+        let want = [0, 1, 2, 3, 99].map(|number| Some(number * 4096));
+        assert_eq!(stamped(&heads, &pages, false), want);
     }
 
     #[test]

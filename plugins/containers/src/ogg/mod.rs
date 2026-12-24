@@ -42,9 +42,9 @@ pub use element::OggMux;
 #[cfg(feature = "ogg_demux")]
 pub use element::{DemuxError, OggDemux};
 pub use ident::{
-    EMITS, Mapping, OpusHead, SPEEX_MAGIC, SpeexHead, TheoraIdent, VorbisIdent, flac_frame_samples,
-    opus_packet_samples, parse_opus_head, parse_speex_head, parse_theora_ident, parse_vorbis_ident,
-    speex_packet_samples,
+    EMITS, Mapping, OpusHead, SPEEX_MAGIC, SpeexHead, TheoraIdent, VorbisBlocks, VorbisIdent,
+    flac_frame_number, flac_frame_samples, opus_packet_samples, parse_opus_head, parse_speex_head,
+    parse_theora_ident, parse_vorbis_ident, speex_packet_samples,
 };
 #[cfg(feature = "ogg_mux")]
 pub use mux_multi::{MuxError, OggMuxN};

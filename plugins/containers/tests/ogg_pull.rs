@@ -14,7 +14,7 @@ use std::time::Duration;
 use profluens_containers::ogg::seek::{Bisect, Landing, Step};
 use profluens_containers::ogg::{
     GRANULE_NONE, GranuleClock, Mapping, OGG_TAIL_FIRST, OGG_TAIL_LEN, OggDemux, Packet,
-    PageHeader, demux_all, flac_frame_samples, granule_clock, opus_packet_samples,
+    PageHeader, VorbisBlocks, demux_all, flac_frame_samples, granule_clock, opus_packet_samples,
     speex_packet_samples,
 };
 use profluens_core::batch::Inputs;
@@ -589,14 +589,16 @@ fn landed(data: &[u8], target: u64) -> Vec<Ev> {
     }
     let from: Vec<&Packet> =
         packets.iter().filter(|p| p.serial == key && p.granule > page).collect();
-    let stamps = stamps(&from, &packets[0].data, (page, 0), clock.stamp(page).unwrap());
+    let vorbis = Mapping::identify(&packets[0].data) == Mapping::Vorbis;
+    let lead = last_on_page(data, key, page).filter(|_| vorbis);
+    let lens = Lens::behind(&packets, lead.as_deref());
+    let stamps = stamps(&from, lens, (page, 0), clock.stamp(page).unwrap());
     let mut evs: Vec<Ev> = from
         .iter()
         .zip(stamps)
         .map(|(p, pts)| Ev::Buf { pts, flags: 0, bytes: p.data.clone() })
         .collect();
-    let vorbis = Mapping::identify(&packets[0].data) == Mapping::Vorbis;
-    if let Some(lead) = last_on_page(data, key, page).filter(|_| vorbis && !evs.is_empty()) {
+    if let Some(lead) = lead.filter(|_| !evs.is_empty()) {
         evs.insert(0, Ev::Buf { pts: None, flags: 0, bytes: lead });
     }
     evs
@@ -609,10 +611,12 @@ fn from_head(packets: &[Packet], serial: u32) -> Vec<Ev> {
     let mine: Vec<&Packet> = packets.iter().filter(|p| p.serial == serial).collect();
     let ident = &mine[0].data;
     let (head, media) = mine.split_at(Mapping::identify(ident).header_packets(ident) as usize);
-    let stamps = match first_start(media, ident) {
+    let heads: Vec<Packet> = head.iter().map(|p| (*p).clone()).collect();
+    let lens = Lens::behind(&heads, None);
+    let stamps = match first_start(media, lens) {
         Some(start) => {
             let at = granule_clock(ident).unwrap().stamp(start).unwrap();
-            stamps(media, ident, (start, lookahead(media, ident)), at)
+            stamps(media, lens, (start, lookahead(media, ident)), at)
         }
         None => (0..media.len()).map(|i| (i == 0).then_some(0)).collect(),
     };
@@ -626,21 +630,50 @@ fn from_head(packets: &[Packet], serial: u32) -> Vec<Ev> {
     heads.chain(media).collect()
 }
 
-/// The samples of `packet` where the demuxer reads them, Opus, FLAC and Speex.
-fn length(ident: &[u8], packet: &[u8]) -> Option<u32> {
-    match Mapping::identify(ident) {
-        Mapping::Opus => opus_packet_samples(packet),
-        Mapping::Flac => flac_frame_samples(packet),
-        Mapping::Speex => speex_packet_samples(ident),
-        _ => None,
+/// What a stream's packet lengths are read by, a Vorbis one's by the block before too.
+#[derive(Clone, Copy)]
+struct Lens<'a> {
+    ident: &'a [u8],
+    blocks: Option<VorbisBlocks>,
+    before: Option<u32>,
+}
+
+impl<'a> From<&'a Vec<u8>> for Lens<'a> {
+    fn from(ident: &'a Vec<u8>) -> Self {
+        Lens { ident, blocks: None, before: None }
+    }
+}
+
+impl<'a> Lens<'a> {
+    /// Read behind the header packets `heads` and `lead`, decoded ahead of what is stamped.
+    fn behind(heads: &'a [Packet], lead: Option<&[u8]>) -> Self {
+        let blocks = VorbisBlocks::of_ident(&heads[0].data);
+        let blocks = blocks.map(|b| b.with_setup(&heads[2].data).expect("a setup header"));
+        let before = blocks.zip(lead).and_then(|(b, lead)| b.block(lead));
+        Lens { blocks, before, ..Lens::from(&heads[0].data) }
+    }
+
+    /// The samples of the next packet, `None` where the demuxer reads none.
+    fn length(&mut self, packet: &[u8]) -> Option<u32> {
+        match Mapping::identify(self.ident) {
+            Mapping::Opus => opus_packet_samples(packet),
+            Mapping::Flac => flac_frame_samples(packet),
+            Mapping::Speex => speex_packet_samples(self.ident),
+            Mapping::Vorbis => {
+                let own = self.blocks?.block(packet)?;
+                Some(self.before.replace(own).map_or(0, |before| before / 4 + own / 4))
+            }
+            _ => None,
+        }
     }
 }
 
 /// The granule `packets[0]` starts at, its page's granule less the samples to it, 0 at the least.
-fn first_start(packets: &[&Packet], ident: &[u8]) -> Option<u64> {
+fn first_start<'a>(packets: &[&Packet], lens: impl Into<Lens<'a>>) -> Option<u64> {
+    let mut lens = lens.into();
     let to_end = packets.iter().position(|p| p.last)?;
     let samples: Option<u64> =
-        packets[..=to_end].iter().map(|p| length(ident, &p.data).map(u64::from)).sum();
+        packets[..=to_end].iter().map(|p| lens.length(&p.data).map(u64::from)).sum();
     Some(packets[to_end].granule.saturating_sub(samples?))
 }
 
@@ -650,8 +683,7 @@ fn lookahead(packets: &[&Packet], ident: &[u8]) -> u64 {
         return 0;
     }
     let to_end = packets.iter().position(|p| p.last).expect("a page end");
-    let samples: u64 =
-        packets[..=to_end].iter().filter_map(|p| length(ident, &p.data)).map(u64::from).sum();
+    let samples = (to_end as u64 + 1) * u64::from(speex_packet_samples(ident).expect("a length"));
     samples.saturating_sub(packets[to_end].granule)
 }
 
@@ -659,15 +691,18 @@ fn lookahead(packets: &[&Packet], ident: &[u8]) -> u64 {
 /// first at `at`, each after it later by the samples between, a page's granule ending its packets.
 /// The first `lead` samples are ahead of the page's granule and stamped with it.
 /// Only the first stamped for a mapping whose packet lengths the demuxer does not read.
-fn stamps(
+fn stamps<'a>(
     packets: &[&Packet],
-    ident: &[u8],
+    lens: impl Into<Lens<'a>>,
     (page, lead): (u64, u64),
     at: u64,
 ) -> Vec<Option<u64>> {
-    let rate = match (Mapping::identify(ident), granule_clock(ident)) {
+    let mut lens = lens.into();
+    let rate = match (Mapping::identify(lens.ident), granule_clock(lens.ident)) {
         (Mapping::Opus, _) => 48_000u128,
-        (Mapping::Flac | Mapping::Speex, Some(GranuleClock::Rate(rate))) => u128::from(rate),
+        (Mapping::Flac | Mapping::Speex | Mapping::Vorbis, Some(GranuleClock::Rate(rate))) => {
+            u128::from(rate)
+        }
         _ => return (0..packets.len()).map(|i| (i == 0).then_some(at)).collect(),
     };
     let mut start = i128::from(page) - i128::from(lead);
@@ -675,7 +710,7 @@ fn stamps(
     for p in packets {
         let since = u128::try_from(start - i128::from(page)).unwrap_or(0);
         out.push(Some(at + (since * 1_000_000_000 / rate) as u64));
-        start += i128::from(length(ident, &p.data).expect("a packet length"));
+        start += i128::from(lens.length(&p.data).expect("a packet length"));
         if p.last && p.granule != GRANULE_NONE {
             start = i128::from(p.granule);
         }

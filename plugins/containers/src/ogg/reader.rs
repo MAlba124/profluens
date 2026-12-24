@@ -20,6 +20,9 @@ pub struct Packet {
     pub eos: bool,
     /// True for the last packet finishing on its page, the one `granule` ends.
     pub last: bool,
+    /// True for the first packet finishing behind a page of its bitstream that did not come, by
+    /// the page sequence number (section 6, field 6).
+    pub gap: bool,
     /// The packet payload (concatenated segment bytes).
     pub data: Vec<u8>,
 }
@@ -30,6 +33,9 @@ struct StreamState {
     pending_bos: bool,
     discarding: bool,
     last_page: u64,
+    /// The page sequence number due next.
+    due: Option<u32>,
+    gap: bool,
 }
 
 /// A packet has no length field (RFC 3533 section 5), so one that never ends is dropped past this.
@@ -48,6 +54,8 @@ impl StreamState {
             pending_bos: false,
             discarding: false,
             last_page: 0,
+            due: None,
+            gap: false,
         }
     }
 }
@@ -348,6 +356,8 @@ fn handle_page(
     }
     let state = streams.entry(serial).or_insert_with(StreamState::new);
     state.last_page = page_number;
+    let sequence = page.sequence();
+    state.gap |= state.due.replace(sequence.wrapping_add(1)).is_some_and(|due| due != sequence);
     if bos {
         state.pending_bos = true;
     }
@@ -405,6 +415,7 @@ fn handle_page(
             // packet.
             eos: eos && is_last_on_page,
             last: last_end == Some(i),
+            gap: std::mem::take(&mut state.gap),
             data,
         };
         state.pending_bos = false;

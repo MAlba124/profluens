@@ -54,6 +54,7 @@ fn expected(serial: u32, packets: &[(Vec<u8>, u64)]) -> Vec<Packet> {
         .iter()
         .enumerate()
         .map(|(i, (data, gran))| Packet {
+            gap: false,
             serial,
             granule: *gran,
             bos: i == 0,

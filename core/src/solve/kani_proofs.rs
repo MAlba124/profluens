@@ -211,20 +211,20 @@ fn no_fractions(_: (i32, i32), _: (i32, i32)) -> Option<core::cmp::Ordering> {
 }
 
 fn choice_is_in(solver: &Solver, domain: DomC) {
-    let (liked, second, value) = (int(), int(), int());
+    let (liked, second) = (int(), int());
 
     let choice = solver.choose(domain, Some(liked), Some(second));
 
     let Some((chosen, reason)) = choice else {
-        unreachable!("only `Any` and `Empty` leave a field open");
+        assert!(domain == DomC::Empty && !solver.accepts(domain, liked));
+        return;
     };
     if solver.accepts(domain, liked) {
         assert!((chosen, reason) == (liked, Reason::SrcPreferred));
     } else if solver.accepts(domain, second) {
         assert!((chosen, reason) == (second, Reason::SinkPreferred));
     }
-    // A range upside down holds nothing, `choose` is not asked to notice.
-    assert!(solver.accepts(domain, chosen) || !solver.accepts(domain, value));
+    assert!(solver.accepts(domain, chosen));
     kani::cover!(reason == Reason::SinkPreferred, "the sink's preference");
     kani::cover!(!matches!(reason, Reason::SrcPreferred | Reason::SinkPreferred), "its own");
 }
@@ -235,14 +235,16 @@ fn choice_is_in(solver: &Solver, domain: DomC) {
 #[kani::stub(std::vec::Vec::push, push_in_room)]
 #[kani::stub(std::vec::Vec::reserve, room_is_there)]
 #[kani::stub(crate::format::rat_cmp, no_fractions)]
-fn a_choice_is_a_value_of_its_domain_unless_the_domain_holds_none() {
+fn a_choice_is_a_value_of_its_domain() {
     let mut vals = [NO_VALUE; 6];
     let mut solver = over_values(&mut vals);
     solver.vals.extend_from_slice(&[int(), int(), int()]);
-    solver.vals.extend_from_slice(&[int(), int(), Value::Int(3)]);
+    let (min, max) = (int(), int());
+    let range = solver.range(min, max, Value::Int(3));
+    assert!((range == DomC::Empty) == (min > max), "a range upside down holds nothing");
     match kani::any::<u8>() % 3 {
         0 => choice_is_in(&solver, DomC::Set(0, 3)),
-        1 => choice_is_in(&solver, DomC::Range(3)),
+        1 => choice_is_in(&solver, range),
         _ => choice_is_in(&solver, DomC::Eq(int())),
     }
     core::mem::forget(solver);

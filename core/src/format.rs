@@ -45,6 +45,13 @@ impl PartialOrd for Value {
     }
 }
 
+impl Value {
+    /// `false` where the two have no order.
+    pub(crate) fn is_at_most(self, other: Value) -> bool {
+        self.partial_cmp(&other).is_some_and(core::cmp::Ordering::is_le)
+    }
+}
+
 /// The closed constraint language a pad may declare per field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Constraint<'a> {
@@ -188,13 +195,15 @@ pub(crate) struct InternedField {
 }
 
 impl Interned {
+    /// An offer with a field no value fits is left out, it can never be fixed.
     // Once per pad, at its first link or at preroll.
     #[allow(clippy::disallowed_methods)]
     pub fn intern(offers: &[OfferSpec<'_>], names: [&mut Interner; 3]) -> Self {
         let [formats, fields, values] = names;
         let mut out = Self { offers: Vec::new(), fields: Vec::new(), sets: Vec::new() };
         for o in offers {
-            out.offers.push((FormatId(formats.intern(o.family)), o.fields.len(), o.is_wildcard()));
+            let (fields_at, sets_at) = (out.fields.len(), out.sets.len());
+            let mut fits_none = false;
             for f in o.fields {
                 let mut lower = |v: ValueSpec<'_>| v.lower(values);
                 let at = out.sets.len();
@@ -209,6 +218,11 @@ impl Interned {
                         Constraint::Set(&[])
                     }
                 };
+                fits_none |= match (f.allowed, &allowed) {
+                    (ConstraintSpec::Set(vs), _) => vs.is_empty(),
+                    (_, Constraint::Range { min, max, .. }) => !min.is_at_most(*max),
+                    _ => false,
+                };
                 let preferred = f.preferred.map(lower);
                 let field = FieldId(fields.intern(f.field));
                 out.fields.push(InternedField {
@@ -218,6 +232,13 @@ impl Interned {
                     preferred,
                 });
             }
+            let family = FormatId(formats.intern(o.family));
+            if fits_none {
+                out.fields.truncate(fields_at);
+                out.sets.truncate(sets_at);
+                continue;
+            }
+            out.offers.push((family, o.fields.len(), o.is_wildcard()));
         }
         out
     }

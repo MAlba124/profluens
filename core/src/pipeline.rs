@@ -1188,6 +1188,9 @@ impl Pipeline {
         }
         let names = [&mut self.formats, &mut self.fields, &mut self.values];
         let offers = Interned::intern(&[OfferSpec { family: WILDCARD, fields: filter }], names);
+        if offers.offers.is_empty() {
+            return Err(Error::Solve(SolveError::BadFilter(OfferFault::NoValue)));
+        }
         let line = filter.iter().map(|f| format!("{}={}", f.field, constraint_line(&f.allowed)));
         let line = line.collect::<Vec<_>>().join(", ").into();
         self.link_journaled(src, sink, Some(Arc::new(Filter { offers, line })))

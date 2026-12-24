@@ -264,6 +264,8 @@ pub enum OfferFault {
     ReservedFamily,
     /// The probe found more than a limit in `format` allows.
     OverLimit { what: &'static str, found: u32, limit: u32 },
+    /// A field of a filter with an empty set or a range upside down, so no format passes.
+    NoValue,
 }
 
 /// Both ends of a link whose offers do not intersect.
@@ -537,6 +539,7 @@ impl fmt::Display for OfferFault {
             OfferFault::OverLimit { what, found, limit } => {
                 write!(f, "{found} {what}, the limit is {limit}")
             }
+            OfferFault::NoValue => f.write_str("a field in it admits no value"),
         }
     }
 }
@@ -802,6 +805,7 @@ mod tests {
                 element_name: "vadec",
                 pad: "src".into(),
             }),
+            Error::Solve(SolveError::BadFilter(OfferFault::NoValue)),
             offer(true, OfferFault::NotProbed),
             offer(false, OfferFault::Twice),
             offer(true, OfferFault::Frozen),
@@ -872,6 +876,7 @@ mod tests {
             &["'filesrc' (3)", "does IO", "no reactor factory"],
             &["element 3 failed", "bad header at 12"],
             &["'vadec' pad 'src'", "no offers yet", "preroll first"],
+            &["filter refused", "admits no value"],
             &["src pad 1 of element 3", "not marked as probed"],
             &["sink pad 1 of element 3", "supplied already"],
             &["src pad 1", "in preroll", "frozen after"],

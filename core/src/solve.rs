@@ -673,6 +673,9 @@ impl Solver {
     }
 
     pub(crate) fn range(&mut self, min: Value, max: Value, step: Value) -> DomC {
+        if !min.is_at_most(max) {
+            return DomC::Empty;
+        }
         self.vals.extend_from_slice(&[min, max, step]);
         DomC::Range(self.vals.len() as u32 - 3)
     }

@@ -7,7 +7,7 @@ use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
-use profluens_core::error::{Error, LinkEnd, LinkError, NoCommonFormat, OfferFault};
+use profluens_core::error::{Error, LinkEnd, LinkError, NoCommonFormat, OfferFault, SolveError};
 use profluens_core::format::{
     ConstraintDesc, ConstraintSpec, FieldDesc, FieldSpec, MAX_PROBED_OFFERS, OfferDesc, OfferSpec,
     PROBED, Value, ValueDesc, ValueSpec,
@@ -474,4 +474,86 @@ fn the_dump_and_the_description_show_probed_offers_or_pending() {
     assert!(dot.contains("label=\"screen\\nsink: video/gpu, pixfmt=b, modifier={2}\""), "{dot}");
     assert!(dot.contains("e0 -> e1 [label=\"video/gpu, pixfmt=b, modifier=2\"]"), "{dot}");
     assert!(!dot.contains(PROBED), "the marker is never shown\n{dot}");
+}
+
+static WILD_SINK: [PadDesc; 1] = [PadDesc { name: "sink", offers: &[OfferDesc::wildcard()] }];
+static ANY_SCREEN: ElementDesc = desc("anyscreen", &WILD_SINK, &[]);
+
+#[test]
+fn an_offer_with_an_empty_set_is_passed_over() {
+    let mut p = Pipeline::new();
+    let (cam, _) = add(&mut p, &CAMERA, &[mode("a", &[]), mode("b", &[6])], Quirk::None);
+    let screen = p.add(Device {
+        desc: &ANY_SCREEN,
+        modes: Vec::new(),
+        quirk: Quirk::Silent,
+        seen: Arc::default(),
+    });
+    p.preroll().expect("preroll");
+    let link = p.link(cam.src(OUT), screen.sink(IN)).expect("b is whole");
+    assert_eq!(fixed(&p, link), ("b".to_string(), 6));
+}
+
+static UPSIDE_DOWN: ConstraintDesc = ConstraintDesc::Range {
+    min: ValueDesc::Int(9),
+    max: ValueDesc::Int(3),
+    step: ValueDesc::Int(1),
+};
+static UPSIDE_DOWN_FIELDS: [FieldDesc; 1] =
+    [FieldDesc { field: "modifier", allowed: UPSIDE_DOWN, preferred: None }];
+static TWO_FIELDS: [FieldDesc; 1] = [FieldDesc {
+    field: "modifier",
+    allowed: ConstraintDesc::Eq(ValueDesc::Int(2)),
+    preferred: None,
+}];
+static UPSIDE_DOWN_FIRST: [OfferDesc; 2] = [
+    OfferDesc { family: "video/gpu", fields: &UPSIDE_DOWN_FIELDS },
+    OfferDesc { family: "video/gpu", fields: &TWO_FIELDS },
+];
+static UPSIDE_DOWN_SRC: [PadDesc; 1] = [PadDesc { name: "src", offers: &UPSIDE_DOWN_FIRST }];
+static UPSIDE_DOWN_CAMERA: ElementDesc = desc("upsidedown", &[], &UPSIDE_DOWN_SRC);
+
+#[test]
+fn an_offer_with_an_upside_down_range_is_passed_over() {
+    let mut p = Pipeline::new();
+    let device =
+        |desc| Device { desc, modes: Vec::new(), quirk: Quirk::Silent, seen: Arc::default() };
+    let cam = p.add(device(&UPSIDE_DOWN_CAMERA));
+    let screen = p.add(device(&ANY_SCREEN));
+    let link = p.link(cam.src(OUT), screen.sink(IN)).expect("the second offer is whole");
+    let modifier = p.field_id("modifier").and_then(|id| p.negotiated(link)?.get(id));
+    assert_eq!(modifier, Some(Value::Int(2)));
+}
+
+#[test]
+fn a_pad_whose_every_offer_holds_no_value_links_to_nothing() {
+    let mut p = Pipeline::new();
+    let device = |desc, quirk| Device { desc, modes: Vec::new(), quirk, seen: Arc::default() };
+    let (cam, _) = add(&mut p, &CAMERA, &[mode("a", &[])], Quirk::None);
+    let screen = p.add(device(&ANY_SCREEN, Quirk::Silent));
+    p.preroll().expect("preroll");
+    let refused = p.link(cam.src(OUT), screen.sink(IN));
+    assert!(matches!(refused, Err(Error::Link(LinkError::NoCommonFormat(_)))), "{refused:?}");
+}
+
+#[test]
+fn a_filter_no_value_passes_is_refused_by_name() {
+    let mut p = Pipeline::new();
+    let (cam, _) = add(&mut p, &CAMERA, &[mode("b", &[6])], Quirk::None);
+    let screen = p.add(Device {
+        desc: &ANY_SCREEN,
+        modes: Vec::new(),
+        quirk: Quirk::Silent,
+        seen: Arc::default(),
+    });
+    p.preroll().expect("preroll");
+    for allowed in [UPSIDE_DOWN, ConstraintSpec::Set(&[])] {
+        let filter = [FieldSpec { field: "modifier", allowed, preferred: None }];
+        let refused = p.link_filtered(cam.src(OUT), screen.sink(IN), &filter);
+        let fault = OfferFault::NoValue;
+        assert!(
+            matches!(refused, Err(Error::Solve(SolveError::BadFilter(found))) if found == fault)
+        );
+    }
+    p.link(cam.src(OUT), screen.sink(IN)).expect("the link is whole without a filter");
 }

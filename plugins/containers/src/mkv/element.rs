@@ -57,7 +57,7 @@ use crate::mkv::false_keys::{FalseCues, near};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::index::{
     CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, UP_MAX, cue_end, cue_ends,
-    cue_entries_of, overlaps, placed, up_at,
+    cue_entries_of, key_track, overlaps, placed, up_at,
 };
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::mux_multi::HeldPools;
@@ -1151,6 +1151,7 @@ struct Seek {
 #[cfg(feature = "mkv_demux")]
 #[derive(Default)]
 struct OfCues {
+    /// The track the entries of the latest linked set are of.
     key: Option<u64>,
     spans: Vec<CaptionSpan>,
     left_out: Vec<u64>,
@@ -1160,8 +1161,16 @@ struct OfCues {
     aside: Vec<u64>,
     /// `sets` leave the `aside` tracks out.
     aside_on: bool,
-    /// The linked track numbers and their entries, the latest first.
-    sets: Vec<(Vec<u64>, Vec<IndexEntry>)>,
+    /// The latest first.
+    sets: Vec<LinkedSet>,
+}
+
+#[cfg(feature = "mkv_demux")]
+struct LinkedSet {
+    linked: Vec<u64>,
+    /// The track `entries` are of, see [`key_track`].
+    key: Option<u64>,
+    entries: Vec<IndexEntry>,
 }
 
 /// Linked sets whose entries are kept, a track switched to and back and the set between.
@@ -1701,11 +1710,9 @@ impl MkvDemux {
         let captions: Vec<Caption> = spans.iter().filter_map(caption).collect();
         let captions = crate::captions_by_time(&captions);
         let uncued = left_out.iter().filter_map(|&t| stream(t)).collect();
-        let key = crate::mkv::index::key_track(&seek.cues, tracks);
         let aside = placed(&seek.cues, tracks);
         log!(ctx, Level::Debug, "captions", count = captions.len(), cues = seek.cues.len());
-        seek.of_cues =
-            OfCues { key, spans, left_out, captions, uncued, aside, ..OfCues::default() };
+        seek.of_cues = OfCues { spans, left_out, captions, uncued, aside, ..OfCues::default() };
     }
 
     /// The entries of the Cues for the tracks linked now, computed only for a linked set not
@@ -1722,23 +1729,24 @@ impl MkvDemux {
             of.sets.clear();
         }
         let aside: &[u64] = if now { &of.aside } else { &[] };
-        let set = match of.sets.iter().position(|(set, _)| linked().eq(set.iter().copied())) {
+        let set = match of.sets.iter().position(|set| linked().eq(set.linked.iter().copied())) {
             Some(at) => of.sets.remove(at),
             None => {
-                let on = |n: u64| {
-                    !aside.contains(&n) && pads.iter().any(|pt| pt.linked && pt.track_number == n)
-                };
+                let plays = |n: u64| linked().any(|linked| linked == n);
+                let on = |n: u64| !aside.contains(&n) && plays(n);
+                let (cues, tracks) = (&seek.cues, &seek.parsed.tracks);
+                let key = key_track(cues, tracks, &plays);
                 let spans = (&of.spans[..], &of.left_out[..]);
-                let entries =
-                    cue_entries_of(&seek.cues, &seek.parsed.tracks, spans, of.key, &on, seek.tick);
+                let entries = cue_entries_of(cues, tracks, spans, key, &on, seek.tick);
                 let n = (entries.len(), linked().count());
                 log!(ctx, Level::Debug, "entries", count = n.0, linked = n.1);
                 of.sets.truncate(LINKED_SETS - 1);
-                (linked().collect(), entries)
+                LinkedSet { linked: linked().collect(), key, entries }
             }
         };
+        of.key = set.key;
         of.sets.insert(0, set);
-        of.sets[0].1.clone()
+        of.sets[0].entries.clone()
     }
 
     /// The entries of the Cues less the key track's cues judged false keyframes.
@@ -3251,6 +3259,26 @@ impl MkvDemux {
         self.cues_changed(ctx);
     }
 
+    /// The index of a file without Cues grows by the keyframes of a video that plays. It moves to
+    /// the first linked one when its own is not, a sound alone leaves it. The index published
+    /// stays until a keyframe of the new one is read. Without a Duration the entries alone place a
+    /// seek, those read are then kept.
+    fn follow_linked(&mut self, start: bool) {
+        let seek = &mut self.seek;
+        let mut videos = self.pad_tracks.iter().filter(|pt| pt.linked && pt.kind == Kind::Video);
+        let Some(first) = videos.clone().next().map(|pt| pt.track_number) else { return };
+        if videos.any(|pt| seek.grown.key == Some(pt.track_number))
+            || !(start || seek.duration.is_some())
+        {
+            return;
+        }
+        seek.grown = Grown::of(first);
+        seek.grown.jump(start);
+        self.sought = None;
+        self.reader.marks().for_each(drop);
+        self.reader.mark(seek.grown.key.filter(|_| seek.cues.is_empty()));
+    }
+
     /// A restart byte other than the file or Segment start may land inside an element, so the
     /// walk scans for a Cluster there. Coalesced resets leave no other clue.
     fn mid_segment(&self, byte: u64) -> bool {
@@ -4373,7 +4401,6 @@ impl Element for MkvDemux {
         // A seek landing before the header was pushed still knows the tracks and scale.
         let duration = self.seek.duration.nanos();
         self.reader.seed(&self.seek.parsed.tracks, self.seek.tick, duration);
-        self.reader.mark(self.seek.grown.key.filter(|_| self.seek.cues.is_empty()));
         if let CuesRead::Asked { at, len, .. } = self.seek.read {
             self.seek.read = CuesRead::Want { at, len };
         }
@@ -4387,6 +4414,8 @@ impl Element for MkvDemux {
             (pt.pad, pt.linked) =
                 (pad.unwrap_or(SrcPad(u32::MAX)), pad.is_some_and(|pad| ctx.pad_linked(pad)));
         }
+        self.follow_linked(true);
+        self.reader.mark(self.seek.grown.key.filter(|_| self.seek.cues.is_empty()));
         let linked = || self.pad_tracks.iter().filter(|pt| pt.linked);
         let key = linked().find(|pt| pt.track.pixel_width > 0).or_else(|| linked().next());
         self.key_track = key.map(|pt| pt.track_number);
@@ -4555,6 +4584,7 @@ impl MkvDemux {
                     self.untell(ctx, *pad);
                 }
                 self.relink(ctx, *pad, *on, *restart);
+                self.follow_linked(false);
                 if !self.seek.cues.is_empty() {
                     self.publish(ctx);
                 }

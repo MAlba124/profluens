@@ -33,12 +33,20 @@ pub const PRE_ROLL_BYTES: u64 = 512 << 10;
 /// 8 Mbit/s film. A caption stored further back shows from its track's next one.
 pub(crate) const CAPTION_BYTES: u64 = 8 << 20;
 
-/// The first video track the Cues name (RFC 9559 section 22.1), else the first audio track.
-pub(crate) fn key_track(cues: &Cues, tracks: &[Track]) -> Option<u64> {
-    let cued = |t: &&Track| cues.track(t.track_number).is_some();
-    let of =
-        |is: fn(&str) -> bool| tracks.iter().filter(|t| is(family_for(&t.codec_id))).find(cued);
-    of(is_video_family).or_else(|| of(is_audio_family)).map(|t| t.track_number)
+/// The first `linked` video track the Cues name (RFC 9559 section 22.1), else the first they
+/// name, else the first audio track.
+pub(crate) fn key_track(
+    cues: &Cues,
+    tracks: &[Track],
+    linked: &dyn Fn(u64) -> bool,
+) -> Option<u64> {
+    let of = |is: fn(&str) -> bool| {
+        let cued = |t: &&Track| cues.track(t.track_number).is_some();
+        tracks.iter().filter(move |t| is(family_for(&t.codec_id))).filter(cued)
+    };
+    let plays = of(is_video_family).find(|t| linked(t.track_number));
+    let first = || of(is_video_family).chain(of(is_audio_family)).next();
+    plays.or_else(first).map(|t| t.track_number)
 }
 
 pub(crate) fn audio_lead(track: &Track, tick: u64) -> u64 {
@@ -59,12 +67,12 @@ pub(crate) fn cue_entries(
     tick: u64,
 ) -> Vec<IndexEntry> {
     let (spans, left_out) = captions(cues, tracks);
-    let key = key_track(cues, tracks);
+    let key = key_track(cues, tracks, linked);
     cue_entries_of(cues, tracks, (&spans, &left_out), key, linked, tick)
 }
 
-/// [`cue_entries`] from the [`captions`] and the [`key_track`] of `cues`, which the linked
-/// tracks leave as they are.
+/// [`cue_entries`] from the [`captions`] of `cues`, which the linked tracks leave as they are,
+/// and the [`key_track`].
 // Cold path, once per linked set.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn cue_entries_of(
@@ -401,6 +409,11 @@ pub(crate) const REORDER: u64 = 1_000_000_000;
 pub(crate) const BACK_FAR: u64 = 40_000_000_000;
 
 impl Grown {
+    /// An index of the keyframes of `key`, with nothing read.
+    pub(crate) fn of(key: u64) -> Grown {
+        Grown { key: Some(key), ..Grown::default() }
+    }
+
     pub(crate) fn cluster(&mut self, byte: u64) {
         self.cluster = Some(byte);
     }
@@ -1008,10 +1021,10 @@ mod tests {
             }
             let cues = Cues::of(&random_cues(&mut state, &cued));
             let (spans, left_out) = captions(&cues, &tracks);
-            let key = key_track(&cues, &tracks);
             for _ in 0..4 {
                 let mask = next(&mut state) % 64;
                 let linked = |t: u64| (1..=6).contains(&t) && mask & (1 << (t - 1)) != 0;
+                let key = key_track(&cues, &tracks, &linked);
                 uncued_runs += usize::from(left_out.iter().any(|&t| linked(t)));
                 let args = (&spans[..], &left_out[..]);
                 let got = cue_entries_of(&cues, &tracks, args, key, &linked, 1_000_000);
@@ -1120,7 +1133,7 @@ mod tests {
     fn audio_alone_is_its_own_index_and_restarts_its_pre_roll_ahead() {
         let tracks = vec![track(2, "A_OPUS")];
         let cues: Vec<Cue> = (0..4).map(|n| cue(2, n * S, 100 + n * 100, None)).collect();
-        assert_eq!(key_track(&Cues::of(&cues), &tracks), Some(2));
+        assert_eq!(key_track(&Cues::of(&cues), &tracks, &|_| true), Some(2));
         let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
         assert_eq!(restarts(&entries), [(100, 0), (100, 0), (200, 10), (300, 20)]);
     }

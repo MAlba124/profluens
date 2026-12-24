@@ -23,6 +23,7 @@ use profluens_core::pipeline::{Pipeline, SeekMode, Serves};
 use profluens_core::pull::Ask;
 use profluens_core::sched::Stepped;
 use profluens_core::time::Timestamp;
+use profluens_core::topology::Leave;
 
 const MS: u64 = 1_000_000;
 const OUT: SrcPad = SrcPad(0);
@@ -142,21 +143,25 @@ const VIDEO: u32 = 0;
 const OTHER: u32 = 1;
 const SOUND: u32 = 2;
 
-/// Two video tracks and a sound in Clusters of 2 s. A keyframe each second and a picture each
-/// 100 ms, those of the other video stored ahead of the first's.
+/// Two video tracks and a sound in Clusters of 2 s. A picture each 100 ms, those of the other
+/// video stored ahead of the first's.
 #[derive(Clone, Copy)]
 struct Film {
     stored: Stored,
     /// How far before the first's the other video's pictures are stamped, in ms.
     ahead: u64,
-    /// The track the Cues name, and how far past its keyframes in ms.
+    /// The track the Cues name, [`BOTH`] for the two videos, and how far past its keyframes in ms.
     cues: Option<(u64, u64)>,
+    /// The ms from one keyframe to the next in the first video and in the other.
+    apart: [u64; 2],
 }
 
-const FILM: Film = Film { stored: Stored::Simple, ahead: 0, cues: Some((1, 0)) };
+const BOTH: u64 = 0;
+const FILM: Film =
+    Film { stored: Stored::Simple, ahead: 0, cues: Some((1, 0)), apart: [1_000, 1_000] };
 
 fn build(film: Film) -> Vec<u8> {
-    let Film { stored, ahead, cues: cued } = film;
+    let Film { stored, ahead, cues: cued, apart } = film;
     let mut writer = MatroskaWriter::new(vec![
         TrackConfig::video(1, "V_VP9", Vec::new(), 64, 48),
         TrackConfig::video(2, "V_VP9", Vec::new(), 64, 48),
@@ -183,12 +188,14 @@ fn build(film: Film) -> Vec<u8> {
         let mut cluster = Vec::new();
         ebml::write_uint(&mut cluster, id::TIMESTAMP, base);
         for ms in (0..2_000u64).step_by(100) {
-            let key = ms % 1_000 == 0;
+            let key = |track: u64| {
+                apart.get(track as usize - 1).is_some_and(|apart| (base + ms) % apart == 0)
+            };
             let other = (ms + 1_000 - ahead) as i64 - 1_000;
             for (track, rel) in [(2u8, other), (1, ms as i64), (3, ms as i64)] {
                 let rel = (rel as i16).to_be_bytes();
                 let laced = stored == Stored::Laced && track != 3;
-                let whole = key || track == 3;
+                let whole = key(track.into()) || track == 3;
                 let simple = stored != Stored::Group || track == 3;
                 let flags = if whole && simple { 0x80 } else { 0 } | if laced { 0x04 } else { 0 };
                 let mut block = vec![0x80 | track, rel[0], rel[1], flags];
@@ -205,7 +212,9 @@ fn build(film: Film) -> Vec<u8> {
                 }
                 ebml::write_binary(&mut cluster, id::BLOCK_GROUP, &group);
             }
-            if let Some((of, late)) = cued.filter(|_| key) {
+            for of in [1, 2].into_iter().filter(|&track| key(track)) {
+                let named = |cued: &(u64, u64)| cued.0 == of || cued.0 == BOTH;
+                let Some((_, late)) = cued.filter(named) else { continue };
                 let mut places = Vec::new();
                 ebml::write_uint(&mut places, id::CUE_TRACK, of);
                 ebml::write_uint(&mut places, id::CUE_CLUSTER_POSITION, at);
@@ -236,6 +245,8 @@ struct Play {
     src: ElementId,
     demux: ElementId,
     seen: [Seen; 3],
+    /// Of the streams linked from the start, in their order.
+    sinks: Vec<ElementId>,
 }
 
 impl Play {
@@ -260,17 +271,17 @@ impl Play {
         pipeline.set_element_pool_bytes(demux, 128 << 10, 512, 16 << 20);
         pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).unwrap();
         pipeline.preroll().unwrap();
-        for &stream in streams {
-            Play::link(&mut pipeline, demux, stream, &seen);
-        }
+        let mut link = |&stream: &u32| Play::link(&mut pipeline, demux, stream, &seen);
+        let sinks = streams.iter().map(&mut link).collect();
         let run = pipeline.step(shared).unwrap();
-        Play { pipeline, run, clock, src, demux, seen }
+        Play { pipeline, run, clock, src, demux, seen, sinks }
     }
 
-    fn link(pipeline: &mut Pipeline, demux: ElementId, stream: u32, seen: &[Seen; 3]) {
+    fn link(pipeline: &mut Pipeline, demux: ElementId, stream: u32, seen: &[Seen; 3]) -> ElementId {
         let pad = pipeline.select(demux, stream).unwrap();
         let sink = pipeline.add(RecSink(Arc::clone(&seen[stream as usize])));
         pipeline.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+        sink
     }
 
     /// Runs `passes` at most, or until nothing is left to do.
@@ -380,5 +391,87 @@ fn a_still_past_the_last_keyframe_shows_one_before_it_and_the_run_goes_on() {
         let mut play = Play::of(&build(Film { cues, ..FILM }), true, &[VIDEO, SOUND]);
         assert_eq!(play.still(39_900), [vec![38_000], NONE, NONE], "{cues:?}");
         assert_eq!(play.still(30_900)[0], [31_000], "{cues:?}");
+    }
+}
+
+impl Play {
+    /// Runs until `stream` put out its frame at `ms`.
+    fn play_to(&mut self, stream: u32, ms: u64) {
+        while self.taken(stream).last().is_none_or(|last| *last < ms) {
+            self.drive(1);
+        }
+    }
+
+    /// The first picture `stream` shows of a seek to `ms`, the run then over but for a still's.
+    fn first_of(&mut self, stream: u32, ms: u64, mode: SeekMode) -> Option<u64> {
+        // no position, a target within what was read is sought too
+        self.pipeline.control().seek_from(Timestamp::NONE, Timestamp(ms * MS), mode).unwrap();
+        self.drive(100_000);
+        self.taken(stream).first().copied()
+    }
+}
+
+/// The keyframe spacings of two videos, angles of one film and a cover stored ahead of it.
+const SPACINGS: [[u64; 2]; 3] = [[2_000, 5_000], [5_000, 2_000], [40_000, 5_000]];
+const TARGETS: [u64; 3] = [7_300, 2_900, 23_900];
+
+/// Each video has cues of its own (RFC 9559 section 22.1), the other's say nothing of its keys.
+#[test]
+fn a_seek_of_a_lone_video_starts_at_its_own_key_whichever_the_first_cued_is() {
+    let modes = [SeekMode::Keyframe, SeekMode::Accurate, SeekMode::Key];
+    let links: [(u32, &[u32]); 4] = [
+        (OTHER, &[OTHER, SOUND]),
+        (OTHER, &[OTHER]),
+        (VIDEO, &[VIDEO, SOUND]),
+        (VIDEO, &[VIDEO, OTHER]),
+    ];
+    for apart in SPACINGS {
+        let file = build(Film { cues: Some((BOTH, 0)), apart, ..FILM });
+        for (stream, linked) in links {
+            let every = apart[stream as usize];
+            for (pulled, mode) in [true, false].into_iter().flat_map(|on| modes.map(|m| (on, m))) {
+                for to in TARGETS {
+                    let first = Play::of(&file, pulled, linked).first_of(stream, to, mode);
+                    let how = format!("{to} ms, {mode:?}, {linked:?}, pulled {pulled}");
+                    assert_eq!(first, Some(to / every * every), "{how}, keys {apart:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Without Cues the index grows by the keys of the video that plays.
+#[test]
+fn an_index_grown_from_the_file_is_of_the_video_that_plays() {
+    for (apart, to) in SPACINGS.into_iter().flat_map(|apart| TARGETS.map(|to| (apart, to))) {
+        let file = build(Film { cues: None, apart, ..FILM });
+        let key = to / apart[1] * apart[1];
+        // past the eighth key, the index publishes by doubling steps
+        for (pulled, read) in [(true, None), (true, Some(36_000)), (false, Some(36_000))] {
+            let mut play = Play::of(&file, pulled, &[OTHER, SOUND]);
+            read.into_iter().for_each(|ms| play.play_to(OTHER, ms));
+            let first = play.first_of(OTHER, to, SeekMode::Accurate);
+            let how = format!("{first:?} for {to} ms, keys {apart:?}, pulled {pulled}, {read:?}");
+            // with nothing read the walk aims 5 s back, so it may start a key or two before
+            let back = if read.is_none() { 5_000 } else { 0 };
+            assert!(first.is_some_and(|first| first <= key && first + back >= key), "{how}");
+        }
+    }
+}
+
+#[test]
+fn a_seek_behind_a_switch_of_videos_starts_at_a_key_of_the_new_one() {
+    for (apart, to) in SPACINGS.into_iter().flat_map(|apart| TARGETS.map(|to| (apart, to))) {
+        // the source here starts over for a track that joins only when it is pulled
+        for (cues, pulled) in [(Some((BOTH, 0)), true), (Some((BOTH, 0)), false), (None, true)] {
+            let mut play = Play::of(&build(Film { cues, apart, ..FILM }), pulled, &[VIDEO, SOUND]);
+            play.play_to(VIDEO, 1_000);
+            play.pipeline.remove(play.sinks[0], Leave::Cut).unwrap();
+            play.join(OTHER, 100);
+            play.play_to(OTHER, 30_000);
+            let first = play.first_of(OTHER, to, SeekMode::Accurate);
+            let how = format!("{to} ms, keys {apart:?}, cues {cues:?}, pulled {pulled}");
+            assert_eq!(first, Some(to / apart[1] * apart[1]), "{how}");
+        }
     }
 }

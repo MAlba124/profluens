@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use profluens_audio::format::{
     FAMILY, FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE, negotiated_audio_format,
 };
-use profluens_audio::trim::trim_frames;
+use profluens_audio::trim::{Trim, trim_frames};
 use profluens_core::batch::Inputs;
 use profluens_core::clock::Clock;
 use profluens_core::ctx::Ctx;
@@ -32,7 +32,12 @@ const NS_PER_SEC: u128 = 1_000_000_000;
 const GAP_TOLERANCE_NS: u64 = 10_000_000;
 /// The longest pause played as silence, a jump past it is taken for broken timestamps.
 const MAX_GAP_FILL_NS: u64 = 600_000_000_000;
-const MAX_OVERLAP_SKIP_NS: u64 = 500_000_000;
+const MAX_OVERLAP_SKIP_NS: u64 = 2_000_000_000;
+/// A parting of the stamps this wide is one at once, a smaller one has to last some buffers.
+const SURE_PARTING_NS: u64 = 50_000_000;
+const PARTED_BUFFERS: i64 = 8;
+/// Added to running time to cut in, a span at a slow rate can reach under zero.
+const CUT_LIFT: Timestamp = Timestamp::from_secs(3_600);
 const MIN_WAKE_MS: u64 = 1;
 const MAX_WAKE_MS: u64 = 10;
 const DEFAULT_EOS_DRAIN_CAP_MS: u64 = 2_000;
@@ -129,6 +134,52 @@ pub static DESC_FIXED_RATE: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
+/// Where the frames handed on stand in running time.
+#[derive(Clone, Copy)]
+struct Count {
+    from: Timestamp,
+    frames: u64,
+    rate: u32,
+}
+
+impl Count {
+    fn at(self) -> Timestamp {
+        let ns = u128::from(self.frames) * NS_PER_SEC / u128::from(self.rate.max(1));
+        self.from.saturating_add(Timestamp::from_nanos(ns as u64))
+    }
+}
+
+/// The last buffers whose stamps left the count to one side.
+#[derive(Clone, Copy, Default)]
+struct Parting {
+    sum_ns: i64,
+    buffers: i64,
+}
+
+impl Parting {
+    /// By how much the count has to move, zero while the stamps agree with it or may only jitter.
+    fn settle(&mut self, apart_ns: i64) -> i64 {
+        let width = apart_ns.unsigned_abs();
+        if width <= GAP_TOLERANCE_NS {
+            *self = Self::default();
+            return 0;
+        }
+        if width > SURE_PARTING_NS {
+            *self = Self::default();
+            return apart_ns;
+        }
+        if self.sum_ns.signum() != apart_ns.signum() {
+            *self = Self::default();
+        }
+        self.sum_ns += apart_ns;
+        self.buffers += 1;
+        if self.buffers < PARTED_BUFFERS {
+            return 0;
+        }
+        std::mem::take(self).sum_ns / PARTED_BUFFERS
+    }
+}
+
 pub struct PipeWireSink {
     out: AudioOut,
     opened_rate: Option<u32>,
@@ -138,10 +189,11 @@ pub struct PipeWireSink {
     rate_drain_deadline: Option<Instant>,
     pending_offset: usize,
     front_prepared: bool,
-    front_cursor_pts: Option<Timestamp>,
+    front_cursor: Option<Timestamp>,
     provides_clock: bool,
-    expected_pts: Option<Timestamp>,
-    ring_tail_pts: Option<Timestamp>,
+    count: Option<Count>,
+    parting: Parting,
+    ring_tail: Option<Timestamp>,
     offset_ns: i64,
     offset_applied: bool,
     in_ring_skip_active: bool,
@@ -213,10 +265,11 @@ impl PipeWireSink {
             rate_drain_deadline: None,
             pending_offset: 0,
             front_prepared: false,
-            front_cursor_pts: None,
+            front_cursor: None,
             provides_clock: true,
-            expected_pts: None,
-            ring_tail_pts: None,
+            count: None,
+            parting: Parting::default(),
+            ring_tail: None,
             offset_ns: 0,
             offset_applied: false,
             in_ring_skip_active: false,
@@ -418,13 +471,11 @@ impl PipeWireSink {
             }
             let pushed_frames = pushed / CHANNELS;
             self.pending_silence_frames = self.pending_silence_frames.saturating_sub(pushed_frames);
-            // Advance ring_tail_pts across pushed silence so an immediate SkippedTo computes the
+            // Advance ring_tail across pushed silence so an immediate SkippedTo computes the
             // right suffix instead of over-dropping (B5-N4).
-            if let Some(tail) = self.ring_tail_pts.or(self.front_cursor_pts) {
-                self.ring_tail_pts = Some(
-                    tail.saturating_add(Timestamp::from_nanos(frames_to_ns(pushed_frames, rate))),
-                );
-            }
+            self.ring_tail = self.ring_tail.map(|tail| {
+                tail.saturating_add(Timestamp::from_nanos(frames_to_ns(pushed_frames, rate)))
+            });
         }
         true
     }
@@ -441,9 +492,10 @@ impl PipeWireSink {
     fn reset_stream_tracking(&mut self, reset_offset_applied: bool) {
         self.pending_offset = 0;
         self.front_prepared = false;
-        self.front_cursor_pts = None;
-        self.expected_pts = None;
-        self.ring_tail_pts = None;
+        self.front_cursor = None;
+        self.count = None;
+        self.parting = Parting::default();
+        self.ring_tail = None;
         self.in_ring_skip_active = false;
         if reset_offset_applied {
             self.offset_applied = false;
@@ -596,41 +648,22 @@ impl PipeWireSink {
         }
     }
 
-    fn prepare_front(
-        &mut self,
-        ctx: &Ctx,
-        pts: Timestamp,
-        duration: Timestamp,
-        total_frames: usize,
-        rate: u32,
-    ) -> bool {
-        let dur = if duration.is_some() {
-            duration
-        } else {
-            Timestamp::from_nanos(frames_to_ns(total_frames, rate))
-        };
+    fn prepare_front(&mut self, ctx: &Ctx, pts: Timestamp, total_frames: usize, rate: u32) -> bool {
         // Only shift presentation_point back to source media time for buffers continuing after an
         // in-ring skip so negative-offset short post-seek buffers are not over-trimmed (B4-N1,
         // R5-1).
         let pres_point = ctx.presentation_point();
         let shift_for_in_ring =
             self.in_ring_skip_active && self.offset_applied && self.offset_ns != 0;
-        let trim_target = match pres_point {
-            Some(point) if shift_for_in_ring => {
-                Some(apply_signed_offset(point, self.offset_ns.saturating_neg()))
+        let trim_target = pres_point.map(|point| {
+            if shift_for_in_ring {
+                let heard = ctx.running_time(point);
+                ctx.stream_time(apply_signed_offset(heard, self.offset_ns.saturating_neg()))
+            } else {
+                point
             }
-            other => other,
-        };
-        if let Some(target) = trim_target
-            && shift_for_in_ring
-        {
-            if pts.is_some() && pts.saturating_add(dur) <= target {
-                return false;
-            }
-        } else if ctx.before_presentation(pts, dur) {
-            return false;
-        }
-        let trim = trim_frames(pts, total_frames, rate, trim_target);
+        });
+        let trim = trim_running(ctx, pts, total_frames, rate, trim_target);
         if trim.skip >= total_frames {
             return false;
         }
@@ -641,26 +674,10 @@ impl PipeWireSink {
             self.apply_offset_delta(self.offset_ns, rate);
             self.offset_applied = true;
         }
-
-        // Behind a seek the sound is due at the presentation point, which may lie in a pause.
-        if let Some(expected) = self.expected_pts.or(pres_point)
-            && trim.pts.is_some()
-        {
-            if trim.pts.0 > expected.0.saturating_add(GAP_TOLERANCE_NS) {
-                let gap_ns = trim.pts.0 - expected.0;
-                // Re-anchor past the cap (D-N9).
-                if gap_ns <= MAX_GAP_FILL_NS {
-                    self.pending_silence_frames =
-                        self.pending_silence_frames.saturating_add(ns_to_frames(gap_ns, rate));
-                }
-            } else if expected.0 > trim.pts.0.saturating_add(GAP_TOLERANCE_NS) {
-                let overlap_ns = expected.0 - trim.pts.0;
-                // Cap overlap skipping and treat larger backward jumps as discontinuities (NF12).
-                if overlap_ns <= MAX_OVERLAP_SKIP_NS {
-                    self.pending_skip_frames =
-                        self.pending_skip_frames.saturating_add(ns_to_frames(overlap_ns, rate));
-                }
-            }
+        if trim.pts.is_some() {
+            // Behind a seek the sound is due at the presentation point, which may lie in a pause.
+            let begins = pres_point.map(|point| ctx.running_time(point));
+            self.follow(trim.pts, begins, kept_frames, rate);
         }
 
         if self.pending_skip_frames > 0 {
@@ -669,27 +686,63 @@ impl PipeWireSink {
             start_frame += drop_now;
         }
 
-        if trim.pts.is_some() {
-            let end_ns = frames_to_ns(kept_frames, rate);
-            self.expected_pts = Some(trim.pts.saturating_add(Timestamp::from_nanos(end_ns)));
-        }
-
         if start_frame >= total_frames {
             return false;
         }
-        self.front_cursor_pts = if trim.pts.is_some() {
+        self.front_cursor = trim.pts.is_some().then(|| {
             let skipped_after_trim = start_frame.saturating_sub(trim.skip);
-            Some(
-                trim.pts
-                    .saturating_add(Timestamp::from_nanos(frames_to_ns(skipped_after_trim, rate))),
-            )
-        } else {
-            None
-        };
+            trim.pts.saturating_add(Timestamp::from_nanos(frames_to_ns(skipped_after_trim, rate)))
+        });
+        if let Some(cursor) = self.front_cursor {
+            self.ring_tail = Some(self.heard_at(cursor, rate));
+        }
         self.pending_offset = start_frame * FRAME_BYTES;
         self.front_prepared = true;
         true
     }
+
+    /// Counts `frames` stamped `at` in running time on, and fills or cuts what the stamps have
+    /// left the count by. The first ones of a run are due where it `begins`.
+    fn follow(&mut self, at: Timestamp, begins: Option<Timestamp>, frames: usize, rate: u32) {
+        let counted = self.count.map(Count::at);
+        let due = counted.or(begins).unwrap_or(at);
+        let apart = (i128::from(at.0) - i128::from(due.0))
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        let by = match counted {
+            Some(_) => self.parting.settle(apart),
+            None if apart.unsigned_abs() > GAP_TOLERANCE_NS => apart,
+            None => 0,
+        };
+        if by == 0
+            && let Some(count) = self.count.as_mut().filter(|count| count.rate == rate)
+        {
+            count.frames += frames as u64;
+            return;
+        }
+        let wide = ns_to_frames(by.unsigned_abs(), rate);
+        let moved = Timestamp::from_nanos(frames_to_ns(wide, rate));
+        // Past the caps the stamps start over (D-N9, NF12).
+        let from = if by > MAX_GAP_FILL_NS as i64 || by < -(MAX_OVERLAP_SKIP_NS as i64) {
+            at
+        } else if by > 0 {
+            self.pending_silence_frames = self.pending_silence_frames.saturating_add(wide);
+            due.saturating_add(moved)
+        } else {
+            self.pending_skip_frames = self.pending_skip_frames.saturating_add(wide);
+            due.saturating_sub(moved)
+        };
+        self.count = Some(Count { from, frames: frames as u64, rate });
+    }
+
+    /// When the next frame into the ring is heard, `cursor` is the running time of the front's.
+    fn heard_at(&self, cursor: Timestamp, rate: u32) -> Timestamp {
+        let late = frames_to_ns(self.pending_skip_frames, rate);
+        let ahead = frames_to_ns(self.pending_silence_frames, rate);
+        apply_signed_offset(cursor, self.offset_ns)
+            .saturating_add(Timestamp::from_nanos(late))
+            .saturating_sub(Timestamp::from_nanos(ahead))
+    }
+
     #[allow(clippy::disallowed_methods)]
     fn check_paused_watchdog(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         if self.is_paused()
@@ -709,6 +762,26 @@ impl PipeWireSink {
         ctx.wake_within(Duration::from_millis(50));
         Ok(())
     }
+}
+
+/// Cuts `frames` stamped `pts` in stream time to `point`, the stamp that is left in running time.
+fn trim_running(
+    ctx: &Ctx,
+    pts: Timestamp,
+    frames: usize,
+    rate: u32,
+    point: Option<Timestamp>,
+) -> Trim {
+    let Some(point) = point.filter(|point| pts < *point) else {
+        return trim_frames(ctx.running_time(pts), frames, rate, None);
+    };
+    let at = ctx.running_time(point);
+    // As long as the same span behind the point, where the rate that is played now holds.
+    let mirrored = ctx.running_time(point.saturating_add(point.saturating_sub(pts)));
+    let lifted = at.saturating_add(CUT_LIFT);
+    let start = lifted.saturating_sub(mirrored.saturating_sub(at));
+    let trim = trim_frames(start, frames, rate, Some(lifted));
+    Trim { pts: trim.pts.saturating_sub(CUT_LIFT), ..trim }
 }
 
 fn apply_signed_offset(pts: Timestamp, offset_ns: i64) -> Timestamp {
@@ -802,17 +875,15 @@ impl Element for PipeWireSink {
             if total_frames == 0 {
                 self.pending_offset = 0;
                 self.front_prepared = false;
-                self.front_cursor_pts = None;
+                self.front_cursor = None;
                 inputs.pop();
                 continue;
             }
 
-            if !self.front_prepared
-                && !self.prepare_front(ctx, front.pts, front.duration, total_frames, rate)
-            {
+            if !self.front_prepared && !self.prepare_front(ctx, front.pts, total_frames, rate) {
                 self.pending_offset = 0;
                 self.front_prepared = false;
-                self.front_cursor_pts = None;
+                self.front_cursor = None;
                 inputs.pop();
                 continue;
             }
@@ -826,7 +897,7 @@ impl Element for PipeWireSink {
             if aligned_len == 0 {
                 self.pending_offset = 0;
                 self.front_prepared = false;
-                self.front_cursor_pts = None;
+                self.front_cursor = None;
                 inputs.pop();
                 continue;
             }
@@ -837,17 +908,17 @@ impl Element for PipeWireSink {
                 break;
             }
             let written_frames = written_samples / CHANNELS;
-            if let Some(cursor) = self.front_cursor_pts {
+            if let Some(cursor) = self.front_cursor {
                 let next_cursor = cursor
                     .saturating_add(Timestamp::from_nanos(frames_to_ns(written_frames, rate)));
-                self.front_cursor_pts = Some(next_cursor);
-                self.ring_tail_pts = Some(apply_signed_offset(next_cursor, self.offset_ns));
+                self.front_cursor = Some(next_cursor);
+                self.ring_tail = Some(self.heard_at(next_cursor, rate));
             }
             self.pending_offset += written_bytes;
             if self.pending_offset + FRAME_BYTES > data.len() {
                 self.pending_offset = 0;
                 self.front_prepared = false;
-                self.front_cursor_pts = None;
+                self.front_cursor = None;
                 inputs.pop();
             }
         }
@@ -886,13 +957,14 @@ impl Element for PipeWireSink {
                 let rate = self.current_rate(ctx);
                 let ring_frames = self.out.ring().len() / CHANNELS;
                 let kept_in_ring = if ring_frames > 0
-                    && let Some(tail_pres) = self.ring_tail_pts
+                    && let Some(tail_pres) = self.ring_tail
                 {
                     let ring_dur_ns = frames_to_ns(ring_frames, rate);
                     let head_pres = Timestamp::from_nanos(tail_pres.0.saturating_sub(ring_dur_ns));
-                    if *to_time >= head_pres && *to_time < tail_pres {
+                    let to_run = ctx.running_time(*to_time);
+                    if to_run >= head_pres && to_run < tail_pres {
                         let clock_now = self.out.clock().now().nanos().unwrap_or(0);
-                        let keep_ns = tail_pres.0.saturating_sub(to_time.0);
+                        let keep_ns = tail_pres.0.saturating_sub(to_run.0);
                         let keep_frames = ns_to_frames(keep_ns, rate);
                         #[cfg(test)]
                         if let Some(hook) = self.before_in_ring_skip.as_mut() {
@@ -959,8 +1031,8 @@ impl Element for PipeWireSink {
     fn stop(&mut self, _ctx: &mut Ctx) {
         self.pending_offset = 0;
         self.front_prepared = false;
-        self.front_cursor_pts = None;
-        self.ring_tail_pts = None;
+        self.front_cursor = None;
+        self.ring_tail = None;
         self.in_ring_skip_active = false;
         self.pending_rate_change = None;
         self.rate_drain_remaining = Duration::ZERO;
@@ -1190,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn skipped_to_resets_expected_pts_without_gap_fill_and_reapplies_offset() {
+    fn skipped_to_resets_the_count_without_gap_fill_and_reapplies_offset() {
         let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
         let mut harness = Harness::new(sink);
         fix_stereo_f32(&mut harness, 48_000);
@@ -1937,7 +2009,7 @@ mod tests {
 
         // Push 40ms (1920 frames) of 0.9 at pts 90..130ms -> 80ms (3840 frames) gap silence fills
         // the 85.3ms (4096-frame) ring completely before buf2 writes a single sample (480 + 3840 =
-        // 4320 > 4096). Only drain_pending_silence advancing ring_tail_pts moves tail past 10ms to
+        // 4320 > 4096). Only drain_pending_silence advancing ring_tail moves tail past 10ms to
         // ~85.3ms (B5-N4).
         let bytes_b = encode_frames(&[[0.9, 0.9]; 1920]);
         let mut buf_b = harness.alloc(&bytes_b);
@@ -1947,7 +2019,7 @@ mod tests {
 
         // Skip forward to 50ms: must stay in-ring (50ms < 85.3ms) and keep 40ms silence (50..90ms,
         // split across ring + pending_silence_frames) + 40ms buf2 = 80ms (3840 frames). Without
-        // advancing ring_tail_pts in drain_pending_silence, tail stays at 10ms and SkippedTo
+        // advancing ring_tail in drain_pending_silence, tail stays at 10ms and SkippedTo
         // flushes the whole ring (B5-N4).
         harness.skip_to(Timestamp::from_millis(50)).unwrap();
         let mut total = Vec::new();
@@ -2029,6 +2101,215 @@ mod tests {
             "B4-N4 regression: expected 300ms plateau (0.7), got {}",
             collected[1000]
         );
+    }
+
+    #[test]
+    fn a_step_back_of_700_ms_is_cut_and_the_sound_behind_it_goes_on_in_time() {
+        let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+        let mut harness = Harness::new(sink);
+        fix_stereo_f32(&mut harness, 48_000);
+        let mut out = vec![0.0f32; 480 * CHANNELS];
+        for ms in (0..1_000).step_by(10) {
+            tone_at(&mut harness, 0.3, Timestamp::from_millis(ms));
+            assert_eq!(renderer.render(&mut out), 480);
+        }
+        let mut heard = 0;
+        for ms in (300..1_200).step_by(10) {
+            tone_at(&mut harness, 0.9, Timestamp::from_millis(ms));
+            heard += renderer.render(&mut out);
+        }
+        assert_eq!(heard, 200 * 48, "all but the 700 ms that were heard before");
+    }
+
+    #[test]
+    fn partings_of_5_ms_add_up_until_they_are_filled() {
+        let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+        let mut harness = Harness::new(sink);
+        fix_stereo_f32(&mut harness, 48_000);
+        let mut out = vec![0.0f32; 48_000 * CHANNELS];
+        let mut frames = 0;
+        for k in 0..100 {
+            tone_at(&mut harness, 0.3, Timestamp::from_millis(15 * k));
+            frames += renderer.render(&mut out);
+        }
+        let due = (99 * 15 + 10) * 48;
+        assert!(frames <= due && due - frames <= 50 * 48, "{frames} frames of {due}");
+    }
+
+    #[test]
+    fn a_clock_that_drifts_away_is_followed_and_one_that_jitters_is_not() {
+        let play = |stamp_us: &dyn Fn(u64) -> u64| {
+            let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+            let mut harness = Harness::new(sink);
+            fix_stereo_f32(&mut harness, 48_000);
+            let mut out = vec![0.0f32; 48_000 * CHANNELS];
+            let mut frames = 0;
+            for k in 0..3_000 {
+                tone_at(&mut harness, 0.3, Timestamp::from_nanos(stamp_us(k) * 1_000));
+                frames += renderer.render(&mut out);
+            }
+            frames
+        };
+        let told = 3_000 * 480;
+        for (name, us, more) in [("slow", 10_010, 1_440i64), ("fast", 9_990, -1_440)] {
+            let off = play(&|k| k * us) as i64 - told - more;
+            assert!(off.abs() <= 11 * 48, "{name} is {off} frames off");
+        }
+        let rounded = play(&|k| (k * 10_000 + 20_000) / 40_000 * 40_000);
+        assert_eq!(rounded as i64, told, "stamps in steps of 40 ms");
+        let jitter = play(&|k| 100_000 + k * 10_000 + k * 7_919 % 24_000 - 12_000);
+        assert_eq!(jitter as i64, told, "stamps 12 ms off each way");
+    }
+
+    static TIMED_OFFERS: [OfferDesc; 1] = [OfferDesc::any(FAMILY)];
+    static TIMED_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &TIMED_OFFERS }];
+    static TIMED_DESC: ElementDesc = ElementDesc {
+        name: "test-timed-src",
+        sinks: &[],
+        srcs: &TIMED_PADS,
+        props: &[],
+        sched: SchedHint::Active,
+        inputs: InputPolicy::None,
+        latency: LatencyDesc::NONE,
+        make_default: None,
+        io: false,
+        couplings: &[],
+    };
+
+    /// Puts out 20 ms of sound for each stamp, on a timeline that runs at `rate` from the start.
+    struct Timed {
+        rate: profluens_core::time::Rate,
+        tones: Vec<(f32, Timestamp)>,
+        sent: usize,
+        over: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Element for Timed {
+        fn desc(&self) -> &'static ElementDesc {
+            &TIMED_DESC
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            if self.sent == 0 {
+                ctx.retime(Timestamp::ZERO, self.rate);
+            }
+            while let Some((value, pts)) = self.tones.get(self.sent) {
+                let Ok(Some(mut buf)) = ctx.try_alloc_sized(960 * FRAME_BYTES) else {
+                    return Ok(Flow::Ok);
+                };
+                let pcm = encode_frames(&[[*value, *value]; 960]);
+                buf.memory.as_mut_full()[..pcm.len()].copy_from_slice(&pcm);
+                buf.memory.set_len(pcm.len());
+                buf.pts = *pts;
+                ctx.out(profluens_core::id::SrcPad(0)).push(buf);
+                self.sent += 1;
+            }
+            if self.over.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(Flow::Eos);
+            }
+            ctx.wake_within(Duration::from_millis(1));
+            Ok(Flow::Ok)
+        }
+    }
+
+    /// `ms` of a tone from `from_ms` in stream time, stamped as a stretcher at `rate` does.
+    fn stretched(value: f32, from_ms: u64, ms: u64, rate: (u64, u64)) -> Vec<(f32, Timestamp)> {
+        let step = 20_000_000 * rate.0 / rate.1;
+        let count = ms * 1_000_000 / step;
+        (0..count).map(|k| (value, Timestamp(from_ms * 1_000_000 + k * step))).collect()
+    }
+
+    /// All that is heard, one value a frame. Once the first sound waits `then` is called, true
+    /// from it says that it moved the ring.
+    fn heard_at(
+        rate: (u64, u64),
+        tones: Vec<(f32, Timestamp)>,
+        then: impl FnOnce(&profluens_core::command::Control) -> bool,
+    ) -> Vec<f32> {
+        use profluens_core::pipeline::Pipeline;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let over = Arc::new(AtomicBool::new(false));
+        let first = tones.len().min(20) * 960 * CHANNELS;
+        let (sink, mut renderer) = PipeWireSink::capture(OutConfig::default());
+        let ring = Arc::clone(sink.out.ring());
+        let mut pipeline = Pipeline::new();
+        let rate = profluens_core::time::Rate::new(rate.0 as i64, rate.1 as i64).unwrap();
+        let source = pipeline.add(Timed { rate, tones, sent: 0, over: Arc::clone(&over) });
+        let sink = pipeline.add(sink);
+        pipeline.link(source.src(profluens_core::id::SrcPad(0)), sink.sink(SinkPad(0))).unwrap();
+        let control = pipeline.control();
+        let run = std::thread::spawn(move || pipeline.run());
+        while ring.len() < first && !run.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let flushed = ring.flush_gen();
+        let moved = then(&control);
+        while moved && ring.flush_gen() == flushed && !run.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        over.store(true, Ordering::Release);
+        let (mut heard, mut out) = (Vec::new(), vec![0.0f32; 480 * CHANNELS]);
+        loop {
+            let done = run.is_finished();
+            let frames = renderer.render(&mut out);
+            heard.extend(out[..frames * CHANNELS].iter().step_by(CHANNELS));
+            if frames == 0 {
+                if done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+        run.join().unwrap().unwrap();
+        heard
+    }
+
+    fn count_of(heard: &[f32], value: f32) -> usize {
+        heard.iter().filter(|sample| (**sample - value).abs() < 1e-3).count()
+    }
+
+    #[test]
+    fn at_another_speed_no_silence_is_put_in_and_no_sound_is_cut() {
+        for rate in [(3, 2), (1, 2), (2, 1), (21, 20)] {
+            let tones = stretched(0.5, 0, 6_000, rate);
+            let frames = tones.len() * 960;
+            let heard = heard_at(rate, tones, |_| false);
+            assert_eq!((heard.len(), count_of(&heard, 0.5)), (frames, frames), "at {rate:?}");
+        }
+    }
+
+    #[test]
+    fn a_pause_at_another_speed_is_as_long_as_the_picture_takes_for_it() {
+        for (rate, silent) in [((2, 1), 2 * 48_000), ((1, 2), 8 * 48_000)] {
+            let mut tones = stretched(0.5, 0, 1_000, rate);
+            tones.extend(stretched(0.9, 5_000, 1_000, rate));
+            let heard = heard_at(rate, tones, |_| false);
+            assert_eq!(count_of(&heard, 0.0), silent, "at {rate:?}");
+        }
+    }
+
+    #[test]
+    fn a_skip_into_a_pause_at_speed_2_plays_the_rest_of_it() {
+        use profluens_core::command::Request;
+        let mut tones = stretched(0.5, 0, 800, (2, 1));
+        tones.extend(stretched(0.9, 9_000, 2_000, (2, 1)));
+        let heard = heard_at((2, 1), tones, |control| {
+            control.append(Request::SkipTo { to_time: Timestamp::from_secs(5) }).is_ok()
+        });
+        let from = heard.iter().position(|sample| *sample > 0.8).unwrap();
+        assert_eq!(count_of(&heard[..from], 0.0), 2 * 48_000, "4 s of the film");
+    }
+
+    #[test]
+    fn a_skip_inside_the_ring_at_speed_2_keeps_the_sound_from_its_target_on() {
+        use profluens_core::command::Request;
+        let mut tones = stretched(0.5, 0, 400, (2, 1));
+        tones.extend(stretched(0.9, 400, 400, (2, 1)));
+        let heard = heard_at((2, 1), tones, |control| {
+            control.append(Request::SkipTo { to_time: Timestamp::from_millis(500) }).is_ok()
+        });
+        assert_eq!(heard.len(), 150 * 48, "300 ms of the film are left");
+        assert_eq!(count_of(&heard, 0.5), 0);
     }
 
     #[test]

@@ -361,6 +361,20 @@ impl Engine {
         true
     }
 
+    /// Whether the output still owes input the splices at `rate` took, or took too little. The
+    /// frames that settle it are played before the rate goes to one.
+    fn settles(&mut self, rate: Rate) -> bool {
+        let (num, den) = (i64::from(rate.num()), i64::from(rate.den()));
+        if num == den || self.buffered_frames() == 0 {
+            return false;
+        }
+        if self.copy_remaining == 0 {
+            self.copy_remaining = (self.owed / (num - den)).max(0) as usize;
+        }
+        // At a half no splice takes the debt back, what is left of it is under a period.
+        self.copy_remaining > 0 || self.owed / (num - den) < 0 && 2 * num != den
+    }
+
     fn encode_round(&mut self) -> Result<(), K> {
         self.out_f32.clear();
         for s in &self.out {
@@ -395,6 +409,8 @@ pub struct AudioStretch {
     in_stride: usize,
     carry: Vec<u8>,
     next_in: Option<u64>,
+    /// Where the next output frame stands in the input. The splices go around this line.
+    line: Option<u64>,
     restate: bool,
     resyncs: u64,
     /// Claims and retimes the pipeline timeline, off for a stretcher of one branch among several.
@@ -438,6 +454,7 @@ impl AudioStretch {
             in_stride: 0,
             carry: Vec::new(),
             next_in: None,
+            line: None,
             restate: true,
             resyncs: 0,
             retimes: true,
@@ -584,14 +601,14 @@ impl AudioStretch {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.reset();
                 }
-                self.next_in = Some(at);
+                (self.next_in, self.line) = (Some(at), Some(at));
             }
-            (None, Some(_)) => self.next_in = at,
+            (None, Some(_)) => (self.next_in, self.line) = (at, at),
             _ => {}
         }
         if self.restate && self.next_in.is_some() {
             self.restate = false;
-            self.retime(ctx, self.stamp(self.head()));
+            self.retime(ctx, self.stamp(self.line));
         }
         Ok(())
     }
@@ -606,27 +623,18 @@ impl AudioStretch {
         if self.asked == self.rate {
             return;
         }
-        let mut ahead = 0;
         if let Some(engine) = self.engine.as_mut() {
-            let per = i64::from(self.rate.num()) - i64::from(self.rate.den());
-            if self.asked == Rate::ONE && per != 0 {
-                ahead = (engine.owed / per).max(0);
-                engine.owed -= ahead * per;
+            if self.asked == Rate::ONE && engine.settles(self.rate) {
+                return;
             }
-            engine.owed = engine.owed * i64::from(self.asked.num()) / i64::from(self.rate.num());
+            // In frames of the input, which the change leaves where they are.
+            engine.owed = engine.owed * i64::from(self.asked.den()) / i64::from(self.rate.den());
             engine.copy_remaining = 0;
         }
-        log!(
-            &*ctx,
-            Level::Debug,
-            "rate_switch",
-            num = self.asked.num(),
-            den = self.asked.den(),
-            ahead = ahead
-        );
+        log!(&*ctx, Level::Debug, "rate_switch", num = self.asked.num(), den = self.asked.den());
         self.rate = self.asked;
         if !self.restate {
-            self.retime(ctx, self.stamp(self.head().map(|head| head + ahead as u64)));
+            self.retime(ctx, self.stamp(self.line));
         }
     }
 
@@ -666,7 +674,7 @@ impl AudioStretch {
     fn drain(&mut self, ctx: &mut Ctx, eos: bool) -> Result<(), Error> {
         loop {
             self.switch(ctx);
-            let (rate, head) = (self.rate, self.head());
+            let rate = self.rate;
             let Some(engine) = self.engine.as_mut() else {
                 return Ok(());
             };
@@ -681,11 +689,20 @@ impl AudioStretch {
             let made = engine.out.len() / engine.channels;
             engine.owed +=
                 taken as i64 * i64::from(rate.den()) - made as i64 * i64::from(rate.num());
-            self.flush_round(ctx, head, taken)?;
+            let ended = eos && engine.buffered_frames() == 0;
+            let apart = (-engine.owed).div_euclid(i64::from(rate.den()));
+            let next = if ended {
+                self.next_in
+            } else {
+                self.head().map(|head| head.saturating_add_signed(apart))
+            };
+            let next = next.max(self.line);
+            self.flush_round(ctx, next)?;
         }
     }
 
-    fn flush_round(&mut self, ctx: &mut Ctx, head: Option<u64>, taken: usize) -> Result<(), Error> {
+    /// Puts out what the round made, stamped from the line to `next`.
+    fn flush_round(&mut self, ctx: &mut Ctx, next: Option<u64>) -> Result<(), Error> {
         let pcm = {
             let Some(engine) = self.engine.as_mut() else {
                 return Ok(());
@@ -697,7 +714,8 @@ impl AudioStretch {
             engine.assert_no_growth();
             std::mem::take(&mut engine.out_pcm)
         };
-        let r = self.push_pcm(ctx, &pcm, head, taken);
+        let r = self.push_pcm(ctx, &pcm, self.line, next);
+        self.line = next;
         if let Some(engine) = self.engine.as_mut() {
             engine.out_pcm = pcm;
             engine.out_pcm.clear();
@@ -709,15 +727,16 @@ impl AudioStretch {
         &mut self,
         ctx: &mut Ctx,
         bytes: &[u8],
-        head: Option<u64>,
-        taken: usize,
+        from: Option<u64>,
+        to: Option<u64>,
     ) -> Result<(), Error> {
         let stride = self.in_stride;
         if stride == 0 {
             return Err(failed(ctx, DESC.name, K::OutputStrideUnknown));
         }
         let made = (bytes.len() / stride).max(1) as u64;
-        let at = |off: usize| head.map(|head| head + (off / stride) as u64 * taken as u64 / made);
+        let span = from.zip(to).map(|(from, to)| (from, to.saturating_sub(from)));
+        let at = |off: usize| span.map(|(from, len)| from + (off / stride) as u64 * len / made);
         let mut off = 0;
         while off < bytes.len() {
             let Some(mut buf) = ctx.alloc_exact(bytes.len() - off) else {
@@ -751,7 +770,7 @@ impl AudioStretch {
             error: failed(ctx, DESC.name, kind),
         });
         self.switch(ctx);
-        self.retime(ctx, self.stamp(self.head()));
+        self.retime(ctx, self.stamp(self.line));
     }
 }
 
@@ -774,7 +793,7 @@ impl Element for AudioStretch {
         self.fed = false;
         self.learn_from_sink(ctx);
         self.carry.clear();
-        (self.next_in, self.restate, self.resyncs) = (None, true, 0);
+        (self.next_in, self.line, self.restate, self.resyncs) = (None, None, true, 0);
         Ok(())
     }
 
@@ -800,6 +819,7 @@ impl Element for AudioStretch {
             let len = buf.memory.data().len();
             if self.rate == Rate::ONE && self.is_idle() && len % self.in_stride == 0 {
                 self.next_in = self.next_in.map(|next| next + (len / self.in_stride) as u64);
+                self.line = self.next_in;
                 ctx.out(Self::OUT).push(buf);
                 continue;
             }
@@ -835,7 +855,8 @@ impl Element for AudioStretch {
                 if let Some(engine) = self.engine.as_mut() {
                     engine.reset();
                 }
-                (self.next_in, self.restate, self.rate) = (None, true, self.asked);
+                (self.next_in, self.line) = (None, None);
+                (self.restate, self.rate) = (true, self.asked);
             }
             Event::Eos => {
                 self.drain(ctx, true)?;
@@ -859,7 +880,7 @@ impl Element for AudioStretch {
                     // What is held plays out at the format it came in, the stamps start over
                     self.drain(ctx, true)?;
                     self.carry.clear();
-                    (self.next_in, self.restate) = (None, true);
+                    (self.next_in, self.line, self.restate) = (None, None, true);
                 }
                 if !self.fed || moved {
                     self.unlearn();
@@ -983,6 +1004,34 @@ mod tests {
                 let (long, _) = worst_offset(&[rate(num, den)], 300, usize::MAX);
                 assert!(long <= short.max(period), "{num}/{den} grew from {short} to {long}");
             }
+        }
+    }
+
+    /// The splices jump by up to a period, a sink that counts the frames must not see it.
+    #[test]
+    fn the_stamps_follow_the_frames_put_out_and_not_the_splices() {
+        use profluens_core::harness::Harness;
+        for (num, den) in [(21, 20), (19, 20), (3, 2), (3, 4), (2, 1), (1, 2), (4, 1), (1, 4)] {
+            let mut harness = Harness::new(AudioStretch::new(rate(num, den)));
+            let fields = [
+                (FIELD_RATE, ValueDesc::Int(HZ as i64)),
+                (FIELD_CHANNELS, ValueDesc::Int(1)),
+                (FIELD_SAMPLE, ValueDesc::Id("f32")),
+            ];
+            harness.fix_sink_format(AudioStretch::IN, FAMILY, &fields);
+            let (mut made, mut worst) = (0u64, 0u64);
+            for k in 0..100 {
+                let mut buf = harness.alloc(&voiced(1_000, k * 1_000));
+                buf.pts = time_at(k as u64 * 1_000, HZ as u32);
+                harness.push(buf).unwrap();
+                while let Some(out) = harness.pull(AudioStretch::OUT) {
+                    let even = made * num as u64 / den as u64;
+                    worst = worst.max(position_at(out.pts, HZ as u32).abs_diff(even));
+                    made += out.memory.len() as u64 / 4;
+                }
+            }
+            assert!(made > 10_000, "{num}/{den} made {made} frames");
+            assert!(worst <= 1, "{num}/{den} stamps are up to {worst} frames off the line");
         }
     }
 

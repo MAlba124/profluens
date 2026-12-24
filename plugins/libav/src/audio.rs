@@ -13,6 +13,7 @@ use profluens_audio::{
     SampleFormats, convert_interleaved, converted_len, layout_or_default, link_samples,
 };
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
 use profluens_core::couple::Coupling;
 use profluens_core::ctx::Ctx;
@@ -554,6 +555,29 @@ impl LibavAudioDec {
         }
     }
 
+    /// Another AudioSpecificConfig behind the first. One that does not open leaves no decoder, the
+    /// packets behind it are not of the old config.
+    fn reconfigure(&mut self, ctx: &mut Ctx, data: &[u8]) {
+        self.rehead = false;
+        self.errors = 0;
+        self.head.1 = 0;
+        if let Some(room) = self.head.0.get_mut(..data.len()) {
+            room.copy_from_slice(data);
+            self.head.1 = data.len();
+        }
+        match Decoder::open_audio(lav::Codec::Aac, data, false, self.opts) {
+            Ok(decoder) => {
+                log!(&*ctx, Level::Debug, "aac_reconfig", config = data.len());
+                self.decoder = Some(decoder);
+            }
+            Err(e) => {
+                log!(&*ctx, Level::Warn, "open_failed", codec = "aac", err = e.code());
+                self.decoder = None;
+                Self::warn(ctx, LavAudioError::Open(e));
+            }
+        }
+    }
+
     fn open_alac(&mut self, ctx: &mut Ctx, data: &[u8]) -> Result<(), Error> {
         let fail = |e| Err(Error::element_failed(ctx.element(), LavAudioError::Open(e)));
         let Some(atom) = alac_atom(data) else { return fail(LavError::Argument) };
@@ -571,13 +595,10 @@ impl LibavAudioDec {
     }
 
     fn vorbis_audio(&mut self, ctx: &mut Ctx, data: &[u8]) -> bool {
-        let changed = std::mem::take(&mut self.rehead);
         if data.is_empty() || data == self.vorbis.laced.as_slice() {
             return false;
         }
-        if (self.framing == Framing::VorbisHead || changed)
-            && let Some([ident, _, _]) = split_laced(data)
-        {
+        if let Some([ident, _, _]) = split_laced(data) {
             self.vorbis.ident.clear();
             self.vorbis.ident.extend_from_slice(ident);
             self.vorbis.laced.clear();
@@ -1221,7 +1242,8 @@ impl LibavAudioDec {
                 return Ok(Flow::Ok);
             };
             let data = inbuf.memory.data();
-            if !self.framing.in_band_heads() {
+            let head = inbuf.flags.contains(BufferFlags::HEADER);
+            if !head && !self.framing.in_band_heads() {
                 self.rebase.input(inbuf.pts);
             }
             self.scan(ctx, data);
@@ -1248,19 +1270,12 @@ impl LibavAudioDec {
                 }
                 Framing::AacHead => self.configure(ctx, data)?,
                 Framing::AacRaw => {
-                    let changed = std::mem::take(&mut self.rehead);
-                    if self.is_head(data) || data.is_empty() {
+                    if data.is_empty() || self.is_head(data) {
+                        self.rehead &= data.is_empty();
                         continue;
                     }
-                    if changed
-                        && data.len() <= HEAD_MAX
-                        && let Ok(d) = Decoder::open_audio(lav::Codec::Aac, data, false, self.opts)
-                    {
-                        log!(&*ctx, Level::Debug, "aac_reconfig", config = data.len());
-                        self.decoder = Some(d);
-                        self.head.1 = data.len();
-                        self.head.0[..data.len()].copy_from_slice(data);
-                        self.errors = 0;
+                    if head || (self.rehead && is_aac_config(data)) {
+                        self.reconfigure(ctx, data);
                         continue;
                     }
                     self.decode_unit(ctx, data, inbuf.pts);
@@ -1271,11 +1286,12 @@ impl LibavAudioDec {
                 }
                 Framing::AlacHead => self.open_alac(ctx, data)?,
                 Framing::AlacRaw => {
-                    let changed = std::mem::take(&mut self.rehead);
-                    if self.is_head(data) || data.is_empty() {
+                    if data.is_empty() || self.is_head(data) {
+                        self.rehead &= data.is_empty();
                         continue;
                     }
-                    if changed && alac_atom(data).is_some() {
+                    if (head || self.rehead) && alac_atom(data).is_some() {
+                        self.rehead = false;
                         self.open_alac(ctx, data)?;
                         continue;
                     }
@@ -1389,8 +1405,7 @@ impl Element for LibavAudioDec {
                 }
             }
             Event::FormatChange(_) => {
-                self.rehead =
-                    matches!(self.framing, Framing::AacRaw | Framing::VorbisRaw | Framing::AlacRaw);
+                self.rehead = matches!(self.framing, Framing::AacRaw | Framing::AlacRaw);
                 log!(&*ctx, Level::Debug, "format_event", rehead = self.rehead);
             }
             _ => {}
@@ -1421,6 +1436,14 @@ fn alac_atom(cookie: &[u8]) -> Option<[u8; 36]> {
 /// ADTS sync word (ISO/IEC 14496-3 1.A.2.2.1).
 fn is_adts(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0xFF && data[1] & 0xF0 == 0xF0
+}
+
+/// Whether an unflagged packet is an AudioSpecificConfig of AAC Main, LC or HE (ISO/IEC 14496-3
+/// 1.6.2.1). A raw_data_block opens with an element id and a tag, 0 for the first of a stream.
+fn is_aac_config(data: &[u8]) -> bool {
+    let &[first, second, ..] = data else { return false };
+    let rate = (first & 7) << 1 | second >> 7;
+    data.len() <= HEAD_MAX && matches!(first >> 3, 1 | 2 | 5 | 29) && matches!(rate, 0..=12 | 15)
 }
 
 fn vorbis_header(packet: &[u8]) -> Option<u8> {
@@ -1749,6 +1772,18 @@ mod tests {
         assert_eq!(past_skip(Rebase::At(Timestamp::ZERO), 128, 48_000, true), Rebase::At(n));
         assert_eq!(past_skip(Rebase::Open, 1024, 44_100, false), Rebase::Open);
         assert_eq!(past_skip(Rebase::Counting, 1024, 44_100, true), Rebase::Counting);
+    }
+
+    #[test]
+    fn a_config_is_told_from_a_raw_data_block() {
+        for config in [&[0x12, 0x10][..], &[0x11, 0x90], &[0x2b, 0x92, 0x08, 0], &[0x0a, 0x10]] {
+            assert!(is_aac_config(config), "{config:x?}");
+        }
+        // A channel pair, a single channel and a fill element, each of tag 0.
+        for block in [&[0x21, 0x10, 0x04][..], &[0x01, 0x40, 0x20], &[0xde, 0x02], &[0x12], &[]] {
+            assert!(!is_aac_config(block), "{block:x?}");
+        }
+        assert!(!is_aac_config(&[0x12; HEAD_MAX + 1]), "too long");
     }
 
     #[test]

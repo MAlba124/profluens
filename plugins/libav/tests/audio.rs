@@ -6,6 +6,7 @@
 
 mod support;
 
+use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
 use profluens_core::format::{Value, ValueDesc};
 use profluens_core::harness::Harness;
@@ -955,4 +956,67 @@ fn one_wrong_stamp_and_jitter_leave_ac3_as_it_is() {
     // Past half a frame, both ways.
     let jitter = played(&|index| [0, 17, -4, 9, -17, 3, 18, -9][index % 8]);
     assert!(sound(&jitter) == sound(&plain), "jitter");
+}
+
+/// A buffer ahead of the decoder sends a change of format on at once and keeps the config in its
+/// place, so packets of the old config come between the two.
+#[test]
+fn an_aac_config_behind_packets_of_the_old_one_is_taken_where_it_stands() {
+    let raw = |name: &str, rate: u32, channels: u32| {
+        let input = format!("sine=frequency=440:sample_rate={rate}:duration=1");
+        let channels = channels.to_string();
+        let args = ["-f", "lavfi", "-i", &input, "-ac", &channels, "-c:a", "aac", "-f", "adts"];
+        support::make(name, &args).map(|bytes| support::adts_to_raw(&bytes))
+    };
+    let old = raw("change_stereo.aac", 48_000, 2);
+    let new = [("change_mono.aac", 48_000, 1), ("change_rate.aac", 44_100, 2)];
+    for (name, rate, channels) in new {
+        let (Some((config, units)), Some((next_config, next_units))) =
+            (old.clone(), raw(name, rate, channels))
+        else {
+            return;
+        };
+        let mut alone = Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
+        let plain: Vec<Vec<u8>> =
+            std::iter::once(next_config.clone()).chain(next_units.iter().cloned()).collect();
+        let (want, _) = decode(&mut alone, &plain);
+        for flagged in [true, false] {
+            let mut h = Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
+            let mut out = Vec::new();
+            let mut feed = |h: &mut Harness, data: &[u8], pts: Timestamp, head: bool| {
+                let mut buf = h.alloc(data);
+                buf.pts = pts;
+                if head && flagged {
+                    buf.flags = BufferFlags::HEADER;
+                }
+                h.push(buf).expect("push");
+                out.extend(h.drain_outputs());
+            };
+            feed(&mut h, &config, Timestamp::ZERO, true);
+            for (index, unit) in units[..20].iter().enumerate() {
+                if index == 12 {
+                    h.change_sink_format(LibavAudioDec::IN, "aac", &[]).expect("event");
+                }
+                feed(&mut h, unit, profluens_audio::time_at(index as u64 * 1024, 48_000), false);
+            }
+            feed(&mut h, &next_config, Timestamp::NONE, true);
+            let from = profluens_audio::time_at(20 * 1024, 48_000);
+            for (index, unit) in next_units.iter().enumerate() {
+                let pts = from.0 + profluens_audio::time_at(index as u64 * 1024, rate).0;
+                feed(&mut h, unit, Timestamp(pts), false);
+            }
+            out.extend(h.eos().expect("eos"));
+            let what = format!("{name}, flagged {flagged}");
+            assert_eq!(warnings(&mut h), 0, "{what}: the config is no sound");
+            assert_eq!(announced(&h, "rate"), Some(i64::from(rate)), "{what}");
+            assert_eq!(announced(&h, "channels"), Some(i64::from(channels)), "{what}");
+            let split = out.iter().position(|b| b.pts.0 + 1_000 >= from.0).expect("the new sound");
+            assert!(out[split].pts.0.abs_diff(from.0) < 1_000, "{what}: {:?}", out[split].pts);
+            let sound = |out: &[profluens_core::buffer::Buffer]| -> Vec<u8> {
+                out.iter().flat_map(|b| b.memory.data().iter().copied()).collect()
+            };
+            assert_eq!(sound(&out[..split]).len() % (20 * 1024), 0, "{what}: 20 whole old units");
+            assert!(sound(&out[split..]) == want, "{what}: the new sound as decoded alone");
+        }
+    }
 }

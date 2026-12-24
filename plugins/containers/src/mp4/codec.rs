@@ -1481,6 +1481,31 @@ mod tests {
         assert_eq!((e.family, e.sample_rate), ("audio/raw", 48_000));
     }
 
+    /// The version 1 entry of an `stsd` of version 1 is no longer than one of version 0. In an
+    /// `stsd` of version 0 it is QuickTime's, 16 octets longer.
+    #[test]
+    fn a_version_1_entry_keeps_its_codec_head_in_either_stsd() {
+        let streaminfo = [&[0u8, 0, 0, 0, 0x80, 0, 0, 34][..], &[7; 34]].concat();
+        let dops = [0, 2, 1, 0x38, 0, 0, 0xBB, 0x80, 0, 0, 0];
+        let read = |stsd: u8, kind: &[u8; 4], entry: &[u8]| {
+            let e = stsd_at(stsd, kind, entry, 48_000);
+            (e.family, e.config_record, e.codec_head, e.sample_rate, e.channels)
+        };
+        for (kind, family, child) in [
+            (b"mp4a", "aac", box_bytes(b"esds", &esds_body(0x40, &[0x11, 0x90], false))),
+            (b"fLaC", "flac", box_bytes(b"dfLa", &streaminfo)),
+            (b"Opus", "opus", box_bytes(b"dOps", &dops)),
+        ] {
+            let plain = read(0, kind, &qt_entry(0, (2, 48_000), (0.0, 0), &child));
+            assert!(plain.0 == family && !plain.1.is_empty(), "{family}");
+            let mut iso = qt_entry(0, (2, 48_000), (0.0, 0), &child);
+            iso[8..10].copy_from_slice(&1u16.to_be_bytes());
+            assert_eq!(read(1, kind, &iso), plain);
+            let quicktime = qt_entry(1, (2, 48_000), (0.0, 0), &child);
+            assert_eq!(read(0, kind, &quicktime), plain);
+        }
+    }
+
     /// Without an `srat` the timescale of the track is the rate where the field holds its low 16
     /// bits or nothing, as qtmux writes a `sowt` entry.
     #[test]

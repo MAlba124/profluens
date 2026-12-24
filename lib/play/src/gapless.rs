@@ -149,6 +149,7 @@ pub struct GaplessAnchor {
     video_end_ns: AtomicU64,
     latched_base_ns: AtomicU64,
     start_ns: AtomicU64,
+    begins: Timestamp,
     rebase_on_next_flush: AtomicBool,
     flush_gen: AtomicU64,
     retired_flush_gen: AtomicU64,
@@ -190,6 +191,7 @@ impl GaplessAnchor {
             video_end_ns: AtomicU64::new(0),
             latched_base_ns: AtomicU64::new(line.base.0),
             start_ns: AtomicU64::new(line.start.0),
+            begins: line.start,
             rebase_on_next_flush: AtomicBool::new(false),
             flush_gen: AtomicU64::new(0),
             retired_flush_gen: AtomicU64::new(0),
@@ -329,6 +331,11 @@ impl GaplessAnchor {
     /// The item stamp that plays at the base, 0 from the first seek on.
     pub fn start(&self) -> Timestamp {
         Timestamp::from_nanos(self.start_ns.load(Ordering::Acquire))
+    }
+
+    /// The item stamp it was first played from, seeks aside.
+    pub fn begins(&self) -> Timestamp {
+        self.begins
     }
 
     /// Puts the item on its own stamps and its end trackers to zero when a seek rebases it.

@@ -2247,6 +2247,9 @@ impl Player {
             }
             live_line.to_item(pipeline_target)
         };
+        // Nothing is played ahead of the item's start, the clock would run through it.
+        let begins = live_anchor.as_ref().map_or(Timestamp::ZERO, |anchor| anchor.begins());
+        let live_target = live_target.max(begins);
         let needs_rebase = live_line.is_moved() || live_item != current_item;
         let held_on_live_anchor = self.pending_rebase.as_ref().is_some_and(|pending| {
             live_anchor.as_ref().is_some_and(|anchor| Arc::ptr_eq(&pending.anchor, anchor))

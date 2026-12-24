@@ -10,6 +10,7 @@ use std::path::Path;
 use common::{Film, Moment, Watched, ms};
 use profluens_core::pipeline::SeekMode;
 use profluens_core::time::Timestamp;
+use profluens_play::SeekSnap;
 
 /// What a picture of 40 ms, a block of 10 ms and a late wakeup put between the two.
 const APART: i64 = 90;
@@ -60,6 +61,24 @@ fn a_seek_in_a_film_whose_clock_starts_at_5_s_goes_to_the_time_the_film_states()
     assert!((7_300..=7_700).contains(&now.position), "behind the seek {now:?}");
     assert!((730..=771).contains(&now.heard), "behind the seek {now:?}");
     assert!(film.worst_apart(60).abs() <= APART, "{} ms apart", film.worst_apart(60));
+}
+
+#[test]
+fn a_seek_ahead_of_the_start_of_a_film_goes_to_its_start() {
+    let path = Film::new(1, ms(5_000, 9_000), ms(5_000, 9_000)).write("seeks_ahead_of_5");
+    for smart in [false, true] {
+        let mut film = Watched::open(&path, None);
+        film.play(600);
+        if smart {
+            film.player.seek_smart(Timestamp::ZERO, SeekSnap::Accurate).unwrap();
+        } else {
+            film.player.seek(Timestamp::ZERO, SeekMode::Accurate).unwrap();
+        }
+        film.play(500);
+        let now = *film.moments.last().unwrap();
+        assert!((5_200..=5_500).contains(&now.position), "smart {smart}, behind the seek {now:?}");
+        assert!((520..=551).contains(&now.heard), "smart {smart}, behind the seek {now:?}");
+    }
 }
 
 #[test]

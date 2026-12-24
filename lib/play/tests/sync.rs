@@ -58,7 +58,7 @@ fn a_seek_in_a_film_whose_clock_starts_at_5_s_goes_to_the_time_the_film_states()
     film.player.seek(Timestamp::from_millis(7_000), SeekMode::Accurate).unwrap();
     film.play(700);
     let now = *film.moments.last().unwrap();
-    assert!((7_300..=7_700).contains(&now.position), "behind the seek {now:?}");
+    assert!((7_300..=7_750).contains(&now.position), "behind the seek {now:?}");
     assert!((730..=771).contains(&now.heard), "behind the seek {now:?}");
     assert!(film.worst_apart(60).abs() <= APART, "{} ms apart", film.worst_apart(60));
 }

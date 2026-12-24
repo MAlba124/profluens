@@ -557,3 +557,33 @@ fn a_filter_no_value_passes_is_refused_by_name() {
     }
     p.link(cam.src(OUT), screen.sink(IN)).expect("the link is whole without a filter");
 }
+
+const fn seventeen() -> [FieldDesc; 17] {
+    const NAMES: [&str; 17] =
+        ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"];
+    let mut fields =
+        [FieldDesc { field: "a", allowed: ConstraintDesc::Eq(ValueDesc::Int(1)), preferred: None };
+            17];
+    let mut at = 0;
+    while at < 17 {
+        fields[at].field = NAMES[at];
+        at += 1;
+    }
+    fields
+}
+static SEVENTEEN: [FieldDesc; 17] = seventeen();
+static SEVENTEEN_OFFER: [OfferDesc; 1] = [OfferDesc { family: "video/gpu", fields: &SEVENTEEN }];
+static SEVENTEEN_SRC: [PadDesc; 1] = [PadDesc { name: "src", offers: &SEVENTEEN_OFFER }];
+static SEVENTEEN_CAMERA: ElementDesc = desc("seventeen", &[], &SEVENTEEN_SRC);
+
+#[test]
+fn a_static_offer_of_seventeen_fields_is_refused_without_a_panic() {
+    let mut p = Pipeline::new();
+    let device =
+        |desc| Device { desc, modes: Vec::new(), quirk: Quirk::Silent, seen: Arc::default() };
+    let cam = p.add(device(&SEVENTEEN_CAMERA));
+    let screen = p.add(device(&ANY_SCREEN));
+    let fault = OfferFault::OverLimit { what: "fields in an offer", found: 17, limit: 16 };
+    let refused = offer_err(p.link(cam.src(OUT), screen.sink(IN)).err());
+    assert_eq!(refused, (cam, true, 0, fault));
+}

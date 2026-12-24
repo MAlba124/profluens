@@ -1978,6 +1978,11 @@ impl Pipeline {
             let pending = LinkError::OffersPending { element: el, element_name, pad: name };
             return Err(Error::Link(pending));
         }
+        if let Some(offer) = menu.iter().find(|offer| offer.fields.len() > MAX_OFFER_FIELDS) {
+            let (found, limit) = (offer.fields.len() as u32, MAX_OFFER_FIELDS as u32);
+            let fault = OfferFault::OverLimit { what: "fields in an offer", found, limit };
+            return Err(Error::Offer { element: el, src: key.0, pad: key.1, fault });
+        }
         let names = [&mut self.formats, &mut self.fields, &mut self.values];
         let (offers, lines) = (Interned::intern(menu, names), menu.iter().map(|o| o.family.into()));
         let next = self.menu_ids;

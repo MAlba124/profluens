@@ -19,6 +19,7 @@ use std::sync::atomic::{
     AtomicBool as Busy, AtomicU32 as Next, AtomicU64 as Word, fence as handshake,
 };
 
+use crate::home::Home;
 use crate::station::{Starved, Station};
 
 /// Classes of 64, 128 and 256 bytes, then four per doubling to 16 MiB.
@@ -41,8 +42,11 @@ pub const MIN_REGION_BYTES: usize = 64 << 10;
 pub const SMALL_REGION_SLOTS: u32 = 64;
 /// Acquires between the takes that keep the high water within its bound.
 const TAKE_SPAN: u32 = 32;
-/// Idle regions closed to make room for one mapped past a reserve, at most.
+/// Idle regions closed to make room for a new one, at most.
 const EVICT_MOST: usize = 8;
+/// Class takes between two sweeps for empty regions, and the most one closes.
+const SWEEP_SPAN: u64 = 64;
+const SWEEP_MOST: usize = 32;
 /// Charge bit of a sized slot counted under the count cap.
 const COUNTED: u32 = 1 << 31;
 /// Read bytes a pool's reactor credits keep in flight, see [`Pool::io_depth`].
@@ -258,7 +262,7 @@ unsafe impl Sync for Allocator {}
 /// Names a heap region's pages in the process's maps, or clears them on `None`.
 pub type Namer = unsafe fn(base: *mut u8, len: usize, name: Option<&CStr>) -> bool;
 
-static NAMER: OnceLock<Namer> = OnceLock::new();
+pub(crate) static NAMER: OnceLock<Namer> = OnceLock::new();
 
 /// Sets the process's heap region namer, the first call wins.
 pub fn set_namer(namer: Namer) {
@@ -301,8 +305,12 @@ fn region_name<'a>(buf: &'a mut [u8; NAME_MAX], owner: &Owner, class: usize) -> 
             break;
         }
     }
+    owned_name(buf, owner, [&digits[i..], unit])
+}
+
+fn owned_name<'a>(buf: &'a mut [u8; NAME_MAX], owner: &Owner, what: [&[u8]; 2]) -> &'a CStr {
     let mut at = 0;
-    for part in [b"pf:pool:", &owner.bytes[..owner.len as usize], b":", &digits[i..], unit] {
+    for part in [b"pf:pool:", &owner.bytes[..owner.len as usize], b":", what[0], what[1]] {
         let take = part.len().min(NAME_MAX - 1 - at);
         buf[at..at + take].copy_from_slice(&part[..take]);
         at += take;
@@ -398,6 +406,18 @@ impl Allocator {
     /// Zeroed heap memory, the default.
     pub const HEAP: Allocator =
         Allocator { ctx: std::ptr::null_mut(), map: heap_map, unmap: heap_unmap, register: None };
+
+    /// # Safety
+    /// As `map` in [`Allocator::new`].
+    pub(crate) unsafe fn map(&self, len: usize, align: usize, name: &CStr) -> *mut u8 {
+        unsafe { (self.map)(self.ctx, len, align, name) }
+    }
+
+    /// # Safety
+    /// `base` came from [`map`](Self::map) with this layout and was not registered.
+    pub(crate) unsafe fn unmap(&self, base: *mut u8, len: usize, align: usize) {
+        unsafe { (self.unmap)(self.ctx, base, len, align, 0) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -609,13 +629,13 @@ struct Held {
     out: u32,
     locked: bool,
     keep: Keep,
-    /// [`Regions::releases`] when a slot last came back under the lock.
-    idle_at: u64,
+    /// Empty at the last sweep, and not taken from since.
+    empty: bool,
 }
 
 impl Held {
     fn new(region: NonNull<Region>, locked: bool, keep: Keep) -> Held {
-        Held { region, free: 0, spare: END, out: 0, locked, keep, idle_at: 0 }
+        Held { region, free: 0, spare: END, out: 0, locked, keep, empty: false }
     }
 }
 
@@ -630,6 +650,7 @@ fn pop(h: &mut Held) -> Option<u32> {
     let r = unsafe { h.region.as_ref() };
     let slot = h.free;
     h.free = r.next[slot as usize].load(Ordering::Relaxed);
+    h.empty = false;
     h.out += 1;
     Some(slot)
 }
@@ -743,31 +764,38 @@ fn from_bursts(
     near.filter(|h| h.keep == Keep::Burst).find_map(|h| pop(h).map(|slot| (h.region, slot)))
 }
 
-/// Closes regions kept past a reserve with nothing out, the longest idle first, until `need`
-/// more class bytes fit `budget`. What a stream stopped asking for makes room for what it asks
-/// now, and a region in use is never the one to go. The closed are unmapped once the lock is
-/// gone.
-fn evict_idle(
+/// Closes regions with nothing out, of the classes not asked for the longest, until `need` bytes
+/// are free for `wanted`. Classes peak at different moments, so a pool holds what was out at the
+/// worst one and not the sum of every class's own. The closed are unmapped once the lock is gone.
+fn make_room(
     reg: &mut Regions,
-    need: usize,
-    budget: u64,
+    wanted: usize,
+    mut need: usize,
 ) -> [Option<NonNull<Region>>; EVICT_MOST] {
     let mut closed = [None; EVICT_MOST];
     for gone in &mut closed {
-        if (reg.class_bytes + need) as u64 <= budget {
+        if need == 0 {
             break;
         }
-        let idle = reg.small.iter().enumerate().flat_map(|(class, list)| {
-            let kept = list.iter().enumerate().filter(|(_, h)| h.keep == Keep::Burst && h.out == 0);
-            kept.map(move |(at, h)| (h.idle_at, class, at))
+        let idle = (0..SMALL_CLASSES).filter(|class| *class != wanted).filter_map(|class| {
+            let free = |h: &Held| h.keep != Keep::Reserved && h.out == 0;
+            Some((reg.asked[class], class, reg.small[class].iter().rposition(free)?))
         });
         let Some((_, class, at)) = idle.min() else { break };
-        let h = reg.small[class].swap_remove(at);
-        // SAFETY: a held region is mapped.
-        reg.class_bytes -= unsafe { h.region.as_ref() }.len;
-        *gone = close(h, &mut reg.counts);
+        let (region, len) = close_at(reg, class, at);
+        *gone = region;
+        need = need.saturating_sub(len);
     }
     closed
+}
+
+/// Closes a class region, with the bytes it had.
+fn close_at(reg: &mut Regions, class: usize, at: usize) -> (Option<NonNull<Region>>, usize) {
+    let h = reg.small[class].swap_remove(at);
+    // SAFETY: a held region is mapped.
+    let len = unsafe { h.region.as_ref() }.len;
+    reg.class_bytes -= len;
+    (close(h, &mut reg.counts), len)
 }
 
 /// Pops the free slot whose touched bytes fit `want` most tightly, else the most touched.
@@ -874,15 +902,13 @@ fn release_locked(region: NonNull<Region>, slot: u32) {
         drop(regions);
         return drain(region, slot);
     }
-    let Regions { small, counts, class_bytes, releases, .. } = &mut *regions;
+    let Regions { small, counts, class_bytes, .. } = &mut *regions;
     let list = &mut small[class as usize];
     let at = list.iter().position(|h| h.region == region).expect("an attached region is listed");
     let h = &mut list[at];
     r.next[slot as usize].store(h.free, Ordering::Relaxed);
     h.free = slot;
     h.out -= 1;
-    *releases += 1;
-    h.idle_at = *releases;
     let charge = r.sized[slot as usize].charge.load(Ordering::Relaxed);
     counts.bytes_out -= (charge & !COUNTED) as u64;
     counts.sized_out -= (charge & COUNTED != 0) as u64;
@@ -1032,8 +1058,9 @@ struct Regions {
     classes: u128,
     reserves: u128,
     class_bytes: usize,
-    /// Slots that came back under the lock, the clock a kept region's idle time is read on.
-    releases: u64,
+    /// Class takes, and the count at the last take of each class.
+    takes: u64,
+    asked: [u64; SMALL_CLASSES],
     counts: Counts,
 }
 
@@ -1062,6 +1089,8 @@ struct PoolInner {
     slot_size: AtomicUsize,
     align: usize,
     allocator: Allocator,
+    /// Where class regions come from, `None` inside when nothing could be reserved.
+    home: OnceLock<Option<Arc<Home>>>,
     owner: Owner,
     max_slots: AtomicU32,
     bytes_budget: u64,
@@ -1080,6 +1109,14 @@ unsafe impl Sync for PoolInner {}
 impl PoolInner {
     fn lock(&self) -> Seated<'_, Regions> {
         self.regions.take()
+    }
+
+    fn class_allocator(&self) -> Allocator {
+        let home = self.home.get_or_init(|| {
+            let mut buf = [0u8; NAME_MAX];
+            Home::reserve(self.bytes_budget, owned_name(&mut buf, &self.owner, [b"sized", b""]))
+        });
+        home.as_ref().map_or(Allocator::HEAP, Home::allocator)
     }
 
     fn keep(&self) -> u64 {
@@ -1139,6 +1176,32 @@ impl PoolInner {
         if passes(&reg.counts) {
             self.reclaim(reg);
         }
+    }
+
+    /// Closes the class regions that were empty at the last sweep and still are, for unmapping once
+    /// the lock is gone. Their chunks serve whatever class asks next.
+    #[cold]
+    fn sweep(&self, reg: &mut Regions) -> [Option<NonNull<Region>>; SWEEP_MOST] {
+        self.reclaim(reg);
+        let mut closed = [None; SWEEP_MOST];
+        let mut gone = closed.iter_mut();
+        let mut classes = reg.classes;
+        while classes != 0 {
+            let class = classes.trailing_zeros() as usize;
+            classes &= classes - 1;
+            for at in (0..reg.small[class].len()).rev() {
+                let held = &mut reg.small[class][at];
+                if held.keep == Keep::Reserved || held.out > 0 {
+                    continue;
+                }
+                if !std::mem::replace(&mut held.empty, true) {
+                    continue;
+                }
+                let Some(gone) = gone.next() else { return closed };
+                *gone = close_at(reg, class, at).0;
+            }
+        }
+        closed
     }
 
     fn enlist(&self, station: &Arc<Station>) {
@@ -1210,7 +1273,8 @@ impl Pool {
             classes: 0,
             reserves: 0,
             class_bytes: 0,
-            releases: 0,
+            takes: 0,
+            asked: [0; SMALL_CLASSES],
             counts: Counts::default(),
         };
         Self {
@@ -1219,6 +1283,7 @@ impl Pool {
                 slot_size: AtomicUsize::new(slot_size),
                 align: config.align.max(MIN_ALIGN).next_power_of_two(),
                 allocator: config.allocator,
+                home: OnceLock::new(),
                 owner: Owner::new(owner),
                 max_slots: AtomicU32::new(config.slots.max(1)),
                 bytes_budget: config.bytes,
@@ -1476,7 +1541,7 @@ impl Pool {
         }
         let (pool, kind) = (Arc::downgrade(&self.inner), Kind::Small(class as u8));
         let unmapped = ReserveError::Unmapped { bytes: size.saturating_mul(count as usize) };
-        let region = Region::map(Allocator::HEAP, size, count, MIN_ALIGN, kind, true, pool)
+        let region = Region::map(inner.class_allocator(), size, count, MIN_ALIGN, kind, true, pool)
             .ok_or(unmapped)?;
         inner.slot_allocations.fetch_add(1, Ordering::Relaxed);
         // SAFETY: just mapped.
@@ -1548,14 +1613,19 @@ impl Pool {
                 let past = (reg.class_bytes + size * slots as usize) as u64 > inner.bytes_budget;
                 let keep = if above != 0 { Keep::Burst } else { Keep::Budget };
                 let locked = above != 0 || (!list.is_empty() && (past || slots == 1));
-                let idle = match past && above != 0 {
-                    true => evict_idle(reg, size * slots as usize, inner.bytes_budget),
-                    false => [None; EVICT_MOST],
+                let need = size * slots as usize;
+                // A reserve's bursts stay for its next peak while they fit the budget.
+                let need = match above != 0 {
+                    true => ((reg.class_bytes + need) as u64).saturating_sub(inner.bytes_budget)
+                        as usize,
+                    false => need,
                 };
+                let idle = make_room(reg, class, need);
                 drop(regions);
                 unmap_closed(idle.into_iter().flatten(), &inner.bytes_mapped);
+                let allocator = inner.class_allocator();
                 let mapped = map_or_least(&inner.map_failures, slots, |slots| {
-                    Region::map(Allocator::HEAP, size, slots, MIN_ALIGN, kind, locked, pool.clone())
+                    Region::map(allocator, size, slots, MIN_ALIGN, kind, locked, pool.clone())
                 });
                 regions = inner.lock();
                 let reg = &mut *regions;
@@ -1591,7 +1661,10 @@ impl Pool {
         };
         let memory =
             commit_class_take(inner, &mut regions, class, (region, slot), size, budget.is_some());
+        let due = regions.takes.is_multiple_of(SWEEP_SPAN);
+        let empty = if due { Some(inner.sweep(&mut regions)) } else { None };
         drop(regions);
+        unmap_closed(empty.into_iter().flatten().flatten(), &inner.bytes_mapped);
         unmap_unattached(redundant);
         Ok(Some(memory))
     }
@@ -1766,6 +1839,8 @@ fn commit_class_take(
             || (counted && counts.buffers_out() >= counts.high_water)
     };
     reg.since_take += 1;
+    reg.takes += 1;
+    reg.asked[class] = reg.takes;
     if high(&reg.counts) {
         inner.water(reg, Some(class), high);
     }
@@ -2994,8 +3069,10 @@ mod tests {
 
     #[test]
     fn an_unreserved_big_class_still_sheds() {
-        let pool = Pool::with_config(PoolConfig { bytes: 2 << 20, ..PoolConfig::heap(64, 24) });
-        drop(pool.try_acquire_sized(512 << 10).unwrap().unwrap());
+        let bytes = (2 << 20) + (64 << 10);
+        let pool = Pool::with_config(PoolConfig { bytes, ..PoolConfig::heap(64, 24) });
+        // One slot of four in use, so the region counts whole and cannot make room.
+        let _other = pool.try_acquire_sized(64 << 10).unwrap().unwrap();
         for _ in 0..10 {
             let held: Vec<Memory> =
                 (0..2).map(|_| pool.try_acquire_sized(1 << 20).unwrap().unwrap()).collect();
@@ -3019,6 +3096,71 @@ mod tests {
             0,
             "nothing mapped"
         );
+    }
+
+    #[test]
+    fn idle_class_regions_go_once_the_stream_moved_on() {
+        let pool = Pool::with_config(PoolConfig { bytes: 1 << 30, ..PoolConfig::heap(64, 4096) });
+        let take = |size: usize| pool.try_acquire_sized(size).unwrap().expect("within the budget");
+        // One scene per class, 4 MiB out each, one buffer kept from the first scene.
+        let kept = take(40 << 10);
+        for size in [40 << 10, 60 << 10, 90 << 10, 120 << 10, 180 << 10, 250 << 10, 350 << 10] {
+            let mut live = std::collections::VecDeque::new();
+            for _ in 0..4096 {
+                live.push_back(take(size));
+                if live.len() * size > 4 << 20 {
+                    live.pop_front();
+                }
+            }
+            let stats = pool.stats();
+            assert!(stats.bytes_mapped <= stats.bytes_high * 2, "{stats:?}");
+        }
+        assert_eq!(kept.capacity(), 40 << 10, "a region with a slot out stays");
+        let steady = pool.stats().slot_allocations;
+        let mut live = std::collections::VecDeque::new();
+        for _ in 0..4096 {
+            live.push_back(take(350 << 10));
+            if live.len() > 8 {
+                live.pop_front();
+            }
+        }
+        assert_eq!(pool.stats().slot_allocations, steady, "a steady stream maps nothing more");
+        drop((kept, live));
+        let stats = pool.stats();
+        assert_eq!((stats.outstanding, stats.bytes_out), (0, 0));
+    }
+
+    #[test]
+    fn regions_close_under_returns_from_other_threads_and_no_slot_is_out_twice() {
+        let pool = Pool::with_config(PoolConfig { bytes: 1 << 30, ..PoolConfig::heap(64, 4096) });
+        std::thread::scope(|scope| {
+            for thread in 0..4u8 {
+                let (give, taken) = std::sync::mpsc::sync_channel::<(Memory, u8)>(64);
+                let pool = &pool;
+                scope.spawn(move || {
+                    for step in 0..6000usize {
+                        // The sizes move on every 500 takes, so classes fall idle all the time.
+                        let size = (8 << 10) * (1 + (step / 500 * 5 + step % 3) % 29);
+                        let mut memory = pool.try_acquire_sized(size).unwrap().expect("budget");
+                        let mark = thread.wrapping_mul(61).wrapping_add(step as u8);
+                        memory.set_len(size);
+                        let bytes = memory.as_mut_full();
+                        (bytes[0], bytes[size / 2], bytes[size - 1]) = (mark, mark, mark);
+                        give.send((memory, mark)).unwrap();
+                    }
+                });
+                scope.spawn(move || {
+                    for (memory, mark) in taken {
+                        let bytes = memory.data();
+                        let seen = [bytes[0], bytes[bytes.len() / 2], bytes[bytes.len() - 1]];
+                        assert_eq!(seen, [mark; 3], "another owner wrote the slot");
+                    }
+                });
+            }
+        });
+        let stats = pool.stats();
+        assert_eq!((stats.outstanding, stats.bytes_out), (0, 0));
+        assert!(stats.slot_allocations > stats.regions, "regions closed on the way, {stats:?}");
     }
 
     #[test]

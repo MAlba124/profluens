@@ -26,6 +26,7 @@ pub mod fetch;
 pub mod format;
 #[cfg(feature = "harness")]
 pub mod harness;
+mod home;
 pub mod id;
 pub mod io;
 pub mod language;

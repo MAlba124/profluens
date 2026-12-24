@@ -72,6 +72,27 @@ fn a_heap_region_is_named_while_mapped_and_cleared_when_freed() {
 }
 
 #[test]
+fn sized_buffers_of_every_class_share_one_named_mapping() {
+    if !anon_names() {
+        return;
+    }
+    name::install();
+    let pool = Pool::named(PoolConfig { bytes: 64 << 20, ..PoolConfig::heap(64, 64) }, "sizedtest");
+    let held = [5 << 10, 70 << 10, 1 << 20].map(|size| {
+        let mut memory = pool.try_acquire_sized(size).expect("a class").expect("within the budget");
+        memory.as_mut_full().fill(1);
+        memory
+    });
+    let (rss, maps) = resident("pf:pool:sizedtest:sized").expect("the reservation by name");
+    assert_eq!(maps, 1, "one mapping for all classes");
+    assert!(rss >= 1100, "what was written is resident, {rss} KiB");
+    drop(pool);
+    assert!(resident("pf:pool:sizedtest:sized").is_some(), "mapped for the buffers still out");
+    drop(held);
+    assert_eq!(resident("pf:pool:sizedtest:sized"), None, "gone with the last buffer");
+}
+
+#[test]
 fn a_udmabuf_regions_memfd_carries_its_pools_name() {
     let dev = match udmabuf::device() {
         Ok(dev) => dev,

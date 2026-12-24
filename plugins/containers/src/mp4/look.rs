@@ -188,7 +188,8 @@ impl Look {
                 if let Some(dts) =
                     found.and_then(|found| found.clocks_at(start, tables.tracks().len()))
                 {
-                    self.dts = dts.to_vec();
+                    self.dts.clear();
+                    self.dts.extend_from_slice(dts);
                 }
                 let known = !self.dts.is_empty();
                 let Some(rows) = tables.expanded(body, place, Some(&mut self.dts)) else {

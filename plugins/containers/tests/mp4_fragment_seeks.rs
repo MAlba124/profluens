@@ -256,9 +256,7 @@ impl Film {
             let shown = cuts().filter_map(|(cut, at)| {
                 let mut keys = self.keys.iter().copied();
                 let key = match self.listed {
-                    Listed::MfraAll => {
-                        Some(cut.pictures.start).filter(|_| !cut.pictures.is_empty())
-                    }
+                    Listed::MfraAll => (!cut.pictures.is_empty()).then_some(cut.pictures.start),
                     _ => keys.find(|key| cut.pictures.contains(key)),
                 };
                 Some([key? * PICTURE, *at])

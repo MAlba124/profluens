@@ -2463,7 +2463,10 @@ impl Mp4Reader {
             return None;
         }
         match (key, past) {
-            (true, false) => (hold.bytes, hold.group) = (0, Vec::new()),
+            (true, false) => {
+                hold.bytes = 0;
+                hold.group.clear();
+            }
             (false, _) if hold.group.is_empty() => return None,
             (true, true) if hold.group.is_empty() => {
                 walk.release(track);

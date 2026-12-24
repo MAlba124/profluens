@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use profluens_audio::format::{AudioFormat, negotiated_audio_format};
 use profluens_audio::trim::{position_at, time_at};
@@ -280,6 +281,14 @@ impl GaplessAnchor {
         }
     }
 
+    fn end_of(&self, kind: StampKind) -> Timestamp {
+        match kind {
+            StampKind::Audio => Timestamp::from_nanos(self.audio_end_ns.load(Ordering::Acquire)),
+            StampKind::Video => Timestamp::from_nanos(self.video_end_ns.load(Ordering::Acquire)),
+            StampKind::Text => Timestamp::ZERO,
+        }
+    }
+
     /// Returns the gapless boundary end PTS. When audio is active, audio masters the boundary so
     /// a slightly longer video or subtitle track never introduces an audible gap.
     pub fn end_pts(&self) -> Timestamp {
@@ -400,6 +409,28 @@ impl GaplessAnchor {
                 Ordering::Acquire,
             );
         }
+    }
+
+    /// Whether silence follows the last sound of the item up to the end of its pictures, which
+    /// a next item waits for. The sound branch counts as ended once that is put out.
+    fn fills_sound(&self) -> bool {
+        if self.active_mask() & BRANCH_VIDEO == 0 {
+            return false;
+        }
+        if self.state() == AnchorState::Playing && self.should_hold_eos() {
+            return true;
+        }
+        self.mark_branch_eos(StampKind::Audio);
+        // A next item queued since then is let in, its queuing saw no branch at its end.
+        let late = self.state() == AnchorState::Playing && self.should_hold_eos();
+        if late {
+            self.ended_mask.fetch_and(!BRANCH_AUDIO, Ordering::SeqCst);
+        }
+        late
+    }
+
+    fn has_ended(&self, kind: StampKind) -> bool {
+        self.ended_mask.load(Ordering::SeqCst) & kind.mask() != 0
     }
 
     pub fn should_hold_eos(&self) -> bool {
@@ -667,6 +698,23 @@ pub static DESC: ElementDesc = ElementDesc {
     couplings: &COUPLINGS,
 };
 
+/// What the sound branch of an item puts out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoundState {
+    /// The sound of the item.
+    Sound,
+    /// Silence behind its last sound while its pictures go on.
+    Filling { begun: bool },
+    /// Nothing more, the branch is marked ended.
+    Ended,
+}
+
+/// The most a buffer of silence lasts, and how often a fill looks for new pictures.
+const FILL_NS: u64 = 20_000_000;
+const FILL_LOOK: Duration = Duration::from_millis(10);
+/// Pictures that go on for no longer than this behind the sound are cut by the next item.
+const FILL_FROM_NS: u64 = 40_000_000;
+
 /// Zero-copy pass-through element that offsets an item's timestamps onto the continuous
 /// gapless pipeline timeline and holds EOS while a queued next item is spliced in.
 pub struct BranchStamper {
@@ -677,6 +725,7 @@ pub struct BranchStamper {
     timeline: Arc<GaplessTimeline>,
     audio_fmt: Option<AudioFormat>,
     eos_seen: bool,
+    sound: SoundState,
     discard_retired: bool,
 }
 
@@ -702,7 +751,55 @@ impl BranchStamper {
             timeline,
             audio_fmt: None,
             eos_seen: false,
+            sound: SoundState::Sound,
             discard_retired: false,
+        }
+    }
+
+    /// Puts out silence from the end of the sound up to the end of the pictures known so far, and
+    /// marks the branch ended once those are over.
+    fn fill(&mut self, ctx: &mut Ctx) {
+        let SoundState::Filling { mut begun } = self.sound else { return };
+        let anchor = Arc::clone(&self.own_anchor);
+        // read ahead of the end, which no longer grows then
+        let over = anchor.has_ended(StampKind::Video);
+        let picture = anchor.end_of(StampKind::Video);
+        let format = self.audio_fmt.filter(|format| format.frame_stride() > 0);
+        let mut left = 0;
+        while let Some(format) = format.filter(|_| anchor.should_hold_eos()) {
+            let sound = anchor.end_of(StampKind::Audio);
+            let from = position_at(sound, format.sample_rate);
+            left = position_at(picture, format.sample_rate).saturating_sub(from);
+            begun |= picture.saturating_sub(sound) > Timestamp::from_nanos(FILL_FROM_NS);
+            if !begun || left == 0 || !ctx.room(Self::OUT) {
+                break;
+            }
+            let frames = left.min(position_at(Timestamp::from_nanos(FILL_NS), format.sample_rate));
+            let bytes = frames as usize * format.frame_stride();
+            let Ok(Some(mut silence)) = ctx.try_alloc_sized(bytes) else { break };
+            silence.memory.as_mut_full()[..bytes].fill(0);
+            silence.memory.set_len(bytes);
+            silence.pts = sound;
+            anchor.advance_end(StampKind::Audio, time_at(from + frames, format.sample_rate));
+            ctx.out(Self::OUT).push(silence);
+            left -= frames;
+        }
+        self.sound = SoundState::Filling { begun };
+        if !anchor.should_hold_eos() || format.is_none() || over && (left == 0 || !begun) {
+            anchor.mark_branch_eos(StampKind::Audio);
+            self.sound = SoundState::Ended;
+        }
+    }
+
+    /// Holds the end of the branch while a next item is waited for.
+    fn hold(&self, ctx: &mut Ctx) {
+        if !self.own_anchor.should_hold_eos() {
+            return;
+        }
+        ctx.hold_end();
+        match self.sound {
+            SoundState::Filling { .. } => ctx.wake_within(FILL_LOOK),
+            SoundState::Sound | SoundState::Ended => ctx.await_outside(),
         }
     }
 
@@ -737,6 +834,7 @@ impl Element for BranchStamper {
 
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         self.eos_seen = false;
+        self.sound = SoundState::Sound;
         self.discard_retired = false;
         self.refresh_audio_format(ctx);
         Ok(())
@@ -774,9 +872,9 @@ impl Element for BranchStamper {
             ctx.out(Self::OUT).push(buf);
         }
 
-        if self.eos_seen && self.own_anchor.should_hold_eos() {
-            ctx.hold_end();
-            ctx.await_outside();
+        if self.eos_seen {
+            self.fill(ctx);
+            self.hold(ctx);
         }
         Ok(Flow::Ok)
     }
@@ -803,17 +901,19 @@ impl Element for BranchStamper {
             }
             Event::FlushStart => {
                 self.eos_seen = false;
+                self.sound = SoundState::Sound;
                 // Drop re-sought audio from a draining retired item, but clear if revived (R3-3).
                 self.discard_retired = self.own_anchor.is_retired();
                 self.own_anchor.reset_for_flush(self.kind);
             }
             Event::Eos => {
                 self.eos_seen = true;
-                self.own_anchor.mark_branch_eos(self.kind);
-                if self.own_anchor.should_hold_eos() {
-                    ctx.hold_end();
-                    ctx.await_outside();
+                if self.kind == StampKind::Audio && self.own_anchor.fills_sound() {
+                    self.sound = SoundState::Filling { begun: false };
+                } else {
+                    self.own_anchor.mark_branch_eos(self.kind);
                 }
+                self.hold(ctx);
             }
             _ => {}
         }
@@ -968,6 +1068,98 @@ mod tests {
             .collect();
         let at = |pts, duration| (Timestamp::from_millis(pts), Timestamp::from_millis(duration));
         assert_eq!(shown, [at(1_000, 500), at(1_200, 300)]);
+    }
+
+    /// The sound stamper of a film whose sound ends at 20 ms, 10 ms of it put out.
+    fn sound_until_20(has_next: bool) -> (Harness, Arc<GaplessAnchor>) {
+        let anchor = GaplessAnchor::new(BRANCH_AUDIO | BRANCH_VIDEO, has_next);
+        let stamper = BranchStamper::new(
+            ItemId(1),
+            StampKind::Audio,
+            None,
+            Arc::clone(&anchor),
+            GaplessTimeline::new(sample_segment(1, 0)),
+        );
+        let mut harness = Harness::new(stamper);
+        let fields = [
+            (FIELD_RATE, ValueDesc::Int(48_000)),
+            (FIELD_CHANNELS, ValueDesc::Int(2)),
+            (FIELD_SAMPLE, ValueDesc::Id("f32")),
+        ];
+        harness.fix_sink_format(BranchStamper::IN, FAMILY, &fields);
+        let mut sound = harness.alloc(&vec![1u8; 960 * 8]);
+        sound.pts = Timestamp::ZERO;
+        harness.push(sound).unwrap();
+        assert!(harness.pull(BranchStamper::OUT).is_some());
+        (harness, anchor)
+    }
+
+    /// Where the silence put out since the last look starts and ends in ms.
+    fn silence(harness: &mut Harness) -> Option<(u64, u64)> {
+        harness.crank().unwrap();
+        let mut span: Option<(u64, u64)> = None;
+        while let Some(quiet) = harness.pull(BranchStamper::OUT) {
+            assert!(quiet.memory.data().iter().all(|&byte| byte == 0));
+            let from = quiet.pts.nanos().unwrap() / 1_000_000;
+            assert!(span.is_none_or(|(_, end)| end == from), "{span:?} then {from}");
+            let to = from + quiet.memory.len() as u64 / 8 / 48;
+            assert!(to - from <= 20, "a buffer of {from} to {to}");
+            span = Some((span.map_or(from, |(first, _)| first), to));
+        }
+        span
+    }
+
+    #[test]
+    fn silence_follows_the_sound_as_far_as_the_pictures_are_known_while_a_film_is_queued() {
+        let (mut harness, anchor) = sound_until_20(true);
+        anchor.advance_end(StampKind::Video, Timestamp::from_millis(100));
+        harness.push_event(Event::Eos).unwrap();
+        assert_eq!(silence(&mut harness), Some((20, 100)));
+        assert_eq!(silence(&mut harness), None, "no new picture");
+        anchor.advance_end(StampKind::Video, Timestamp::from_millis(140));
+        assert_eq!(silence(&mut harness), Some((100, 140)));
+        assert_eq!(anchor.state(), AnchorState::Playing);
+        assert!(anchor.try_mark_has_next(), "another film may still be queued");
+
+        anchor.advance_end(StampKind::Video, Timestamp::from_millis(150));
+        anchor.mark_branch_eos(StampKind::Video);
+        assert_eq!(anchor.state(), AnchorState::Playing, "the last 10 ms are to be filled");
+        assert_eq!(silence(&mut harness), Some((140, 150)));
+        assert_eq!(anchor.state(), AnchorState::Held);
+        assert_eq!(anchor.end_pts(), Timestamp::from_millis(150));
+    }
+
+    #[test]
+    fn pictures_that_go_on_for_less_than_40_ms_and_films_without_a_next_one_get_no_silence() {
+        for (has_next, picture, state) in
+            [(true, 55, AnchorState::Held), (false, 500, AnchorState::Ended)]
+        {
+            let (mut harness, anchor) = sound_until_20(has_next);
+            anchor.advance_end(StampKind::Video, Timestamp::from_millis(picture));
+            harness.push_event(Event::Eos).unwrap();
+            assert_eq!(silence(&mut harness), None);
+            anchor.mark_branch_eos(StampKind::Video);
+            assert_eq!(silence(&mut harness), None);
+            assert_eq!((anchor.state(), anchor.end_pts()), (state, Timestamp::from_millis(20)));
+        }
+    }
+
+    #[test]
+    fn a_fill_ends_with_its_queue_and_starts_over_behind_a_flush() {
+        let (mut harness, anchor) = sound_until_20(true);
+        anchor.advance_end(StampKind::Video, Timestamp::from_millis(100));
+        harness.push_event(Event::Eos).unwrap();
+        assert!(silence(&mut harness).is_some());
+        anchor.clear_has_next();
+        anchor.advance_end(StampKind::Video, Timestamp::from_millis(200));
+        assert_eq!(silence(&mut harness), None, "the queue was cleared");
+        assert!(!anchor.should_hold_eos());
+        assert!(!anchor.try_mark_has_next(), "the end of the sound is let go");
+
+        harness.push_event(Event::FlushStart).unwrap();
+        assert!(anchor.try_mark_has_next());
+        anchor.advance_end(StampKind::Video, Timestamp::from_millis(300));
+        assert_eq!(silence(&mut harness), None, "the sound is not over");
     }
 
     #[test]

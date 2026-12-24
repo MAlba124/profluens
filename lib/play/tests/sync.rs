@@ -65,3 +65,37 @@ fn a_queued_film_whose_clock_starts_at_5_s_follows_without_a_gap() {
     let seen = i64::from(now.seen) - i64::from(now.heard);
     assert!(seen.abs() * 10 <= APART, "in the second film {now:?}");
 }
+
+/// What is heard and seen where `mark` sets in, and that all of the film before it was seen.
+fn joins(film: &Watched, last: u16, mark: u16) {
+    let seen: Vec<u16> = film.moments.iter().map(|now| now.seen).collect();
+    let before = seen.iter().copied().filter(|&seen| seen < mark).max().unwrap();
+    assert!(before + 8 > last, "the last picture seen is {before}");
+    let first = seen.iter().copied().find(|&seen| seen >= mark).expect("the next film");
+    assert!(first <= mark + 4, "the next film begins at {first}");
+    let heard = film.moments.iter().map(|now| now.heard).find(|&heard| heard >= mark).unwrap();
+    assert!(heard <= mark + 1, "the sound of the next film begins at {heard}");
+    let from = film.moments.iter().position(|now| now.seen >= mark && now.heard >= mark).unwrap();
+    assert!(film.worst_apart(from).abs() <= APART, "{} ms apart", film.worst_apart(from));
+}
+
+#[test]
+fn a_film_whose_sound_ends_early_is_seen_to_its_end_before_the_queued_one() {
+    let first = Film::new(1, ms(0, 1_600), ms(0, 800)).write("sound_ends_early");
+    let second = Film::new(10_001, ms(0, 1_500), ms(0, 1_500)).write("after_early_end");
+    let mut film = Watched::open(&first, Some(&second));
+    film.play(2_300);
+    joins(&film, 157, 10_001);
+}
+
+#[test]
+fn a_film_queued_while_the_pictures_go_on_without_sound_follows_them() {
+    let first = Film::new(1, ms(0, 3_200), ms(0, 600)).write("sound_long_over");
+    let second = Film::new(10_001, ms(0, 1_500), ms(0, 1_500)).write("takes_the_place");
+    let third = Film::new(20_001, ms(0, 1_500), ms(0, 1_500)).write("queued_late");
+    let mut film = Watched::open(&first, Some(&second));
+    film.play(1_000);
+    film.player.queue_next_file(&third).unwrap();
+    film.play(2_900);
+    joins(&film, 317, 20_001);
+}

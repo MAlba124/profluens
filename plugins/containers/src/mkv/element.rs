@@ -3789,10 +3789,10 @@ impl MkvDemux {
             let pull = &mut self.pull;
             let step = match pull.stash.take() {
                 Some(step) => step,
-                None => pull.walk.next(pull.win.as_ref()),
+                None => pull.walk.next(pull.win.as_ref(), &self.seek.parsed.tracks),
             };
             let seek = &mut self.seek;
-            let grow = seek.cues.is_empty();
+            let grow = seek.grows();
             if std::mem::take(&mut pull.walk.skipped) {
                 seek.grown.jump(false);
             }

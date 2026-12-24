@@ -13,7 +13,7 @@ use crate::mkv::encoding::{self, Coding};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::inflate::InflateError;
 #[cfg(feature = "mkv_demux")]
-use crate::mkv::pull::PASSED;
+use crate::mkv::pull::{PASSED, UNKNOWN_MAX, known_after};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::tags::next_child;
 #[cfg(feature = "mkv_demux")]
@@ -589,11 +589,22 @@ impl MatroskaReader {
             return Err(ReadError::Malformed("element larger than its kind holds"));
         }
         let parsed = max.is_some() || block;
-        // Damage read as an element, its size would skip the stream up to anywhere. In a sized
-        // Cluster it ends within, an element not known is skipped there (RFC 9559 section 7).
+        // Damage read as an element, its size would skip the stream up to anywhere. An element
+        // not known is skipped in a sized Cluster, it ends within (RFC 9559 section 7), and
+        // elsewhere when it is small and a known one follows it.
         let bounded = self.cluster_end.is_some();
         if !parsed && !bounded && self.tracks_ready && !PASSED.contains(&id) {
-            return Err(ReadError::Malformed("no Matroska element at this level"));
+            let small = header.size.is_some_and(|size| size <= UNKNOWN_MAX);
+            let after = self.buf.get(data_end..).unwrap_or_default();
+            let bounds = (None, self.segment_end);
+            let follows = |cut| small && known_after(after, cut, elem_end, bounds, &self.tracks);
+            if !follows(false) {
+                // the octets that say may be still to come
+                return Err(match follows(true) {
+                    true => ReadError::Incomplete,
+                    false => ReadError::Malformed("no Matroska element at this level"),
+                });
+            }
         }
         if data_end > self.buf.len() {
             if !parsed {

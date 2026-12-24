@@ -382,6 +382,44 @@ fn an_element_no_one_knows_in_a_sized_cluster_costs_nothing() {
     }
 }
 
+/// The same with Clusters of unknown size, as a stream has. Nothing near bounds it there, a known
+/// element behind it tells it from damage.
+#[test]
+fn an_element_no_one_knows_in_a_cluster_of_unknown_size_costs_nothing() {
+    let want: Vec<_> =
+        (0..4u64).flat_map(|c| (0..3).map(move |k| Some((c * 1000 + k * 10) * MS))).collect();
+    for unknown in [&[0xCF][..], &[0x4F, 0xFF], &[0x1F, 0x4D, 0xBB, 0x01]] {
+        // ahead of the Timestamp too, and past the first window read
+        for (before, len) in [(0, 12), (1, 12), (2, 400), (2, 20_000), (4, 12)] {
+            let mut clusters = Vec::new();
+            for index in 0..4u8 {
+                let picture =
+                    |k: i16| simple_block(1, k * 10, if k == 0 { 0x80 } else { 0 }, &[index]);
+                let mut children = vec![uint(id::TIMESTAMP, u64::from(index) * 1000)];
+                children.extend((0..3).map(picture));
+                children.insert(before, binary(unknown, &vec![0xA3; len]));
+                let mut open = Vec::new();
+                ebml::write_id(&mut open, id::CLUSTER);
+                ebml::write_unknown_size(&mut open);
+                open.extend(children.concat());
+                clusters.push(open);
+            }
+            for duration in [None, Some(4000.0)] {
+                let f = file(MS, duration, &[vp8_track()], &clusters);
+                for (pull, chunk) in MODES.into_iter().chain([(false, 1)]) {
+                    if chunk == 1 && len > 400 {
+                        continue;
+                    }
+                    let ran = play(&f, pull, chunk, Seek::None);
+                    let how = format!("{unknown:02X?} of {len} at {before}, {pull} {chunk}");
+                    assert_eq!((ran.pts(), ran.failed), (want.clone(), false), "{how}");
+                    assert_eq!(ran.warnings, Vec::<String>::new(), "{how}");
+                }
+            }
+        }
+    }
+}
+
 /// A seek scans for the Cluster it starts at, whatever small element is ahead of the Timestamp.
 #[test]
 fn a_seek_finds_a_cluster_whose_timestamp_comes_second() {

@@ -73,7 +73,11 @@ pub(crate) const PASSED: [&[u8]; 13] = [
     id::EBML,
 ];
 
-/// Whether `after`, the octets past a block ending at `at`, are the end of the file or start an
+/// The most an element not known holds to be skipped where no sized Cluster bounds it. Damage
+/// taken for one then costs little more than the scan for the next Cluster.
+pub(crate) const UNKNOWN_MAX: u64 = 64 << 10;
+
+/// Whether `after`, the octets past an element ending at `at`, are the end of the file or start an
 /// element that may follow it and ends within `(cluster_end, segment_end)`, a SimpleBlock of one
 /// of `tracks`. `eof` when the file ends within them.
 fn followed(
@@ -126,9 +130,28 @@ fn followed(
     }
 }
 
-/// A block past the pool's sized budget probed at its declared end.
+/// [`followed`] for an element not known, which may also lie ahead of its Cluster's Timestamp.
+pub(crate) fn known_after(
+    after: &[u8],
+    eof: bool,
+    at: u64,
+    bounds: (Option<u64>, Option<u64>),
+    tracks: &[Track],
+) -> bool {
+    let Some(timestamp) = after.strip_prefix(id::TIMESTAMP) else {
+        return followed(after, eof, at, bounds, tracks);
+    };
+    match ebml::read_size(timestamp, 0) {
+        Ok((size, _)) => size.is_some_and(|size| size <= 8),
+        Err(error) => eof && error == ReadError::Incomplete,
+    }
+}
+
+/// A block past the pool's sized budget or an element not known, probed at its declared end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Vetted {
+    /// What may follow it, see [`followed`] and [`known_after`].
+    unknown: bool,
     /// Where it starts.
     at: u64,
     /// Where it ends.
@@ -277,7 +300,7 @@ impl Walk {
         Step::Window { offset, len, whole }
     }
 
-    pub(crate) fn next(&mut self, win: Option<&Window>) -> Step {
+    pub(crate) fn next(&mut self, win: Option<&Window>, tracks: &[Track]) -> Step {
         let Some(win) = win else {
             return self.ask(self.pos, None, 0);
         };
@@ -329,7 +352,7 @@ impl Walk {
         // one flipped size bit would read up to the most a block holds, so a large one is read
         // once an element follows where it ends
         if block && size > SIZED_TOP as u64 && size <= MAX_HELD_ELEMENT {
-            match self.vet(elem_end) {
+            match self.vet(elem_end, false) {
                 Some(true) => {}
                 Some(false) => {
                     return self.lost(ReadError::Malformed("no element where a large block ends"));
@@ -341,10 +364,25 @@ impl Walk {
             return self.lost(ReadError::Malformed("element larger than its kind holds"));
         }
         let parsed = block || id == id::INFO || id == id::TIMESTAMP;
-        // Damage read as an element, its size would take the walk anywhere up to the end. In a
-        // sized Cluster it ends within, an element not known is skipped there (RFC 9559 section 7).
+        // Damage read as an element, its size would take the walk anywhere up to the end. An
+        // element not known is skipped in a sized Cluster, it ends within (RFC 9559 section 7),
+        // and elsewhere when it is small and a known one follows it.
         if !parsed && self.cluster_end.is_none() && !PASSED.contains(&id) {
-            return self.lost(ReadError::Malformed("no Matroska element at this level"));
+            let after = data.get((elem_end - win.base) as usize..);
+            let sound = match after.filter(|after| win.eof || after.len() >= PROBE as usize) {
+                _ if size > UNKNOWN_MAX => Some(false),
+                Some(after) => {
+                    Some(known_after(after, win.eof, elem_end, (None, self.end), tracks))
+                }
+                None => self.vet(elem_end, true),
+            };
+            match sound {
+                Some(true) => {}
+                Some(false) => {
+                    return self.lost(ReadError::Malformed("no Matroska element at this level"));
+                }
+                None => return Step::Probe { offset: elem_end - 1 },
+            }
         }
         if !parsed {
             return Step::Skip { to: elem_end };
@@ -408,14 +446,14 @@ impl Walk {
         Step::Skip { to: elem_end }
     }
 
-    /// Whether a block past the pool's sized budget ending at `elem_end` is sound, None until
-    /// its [`Step::Probe`] is served.
-    fn vet(&mut self, elem_end: u64) -> Option<bool> {
+    /// Whether an element, a block past the pool's sized budget or an `unknown` one, ending at
+    /// `elem_end` is sound, None until its [`Step::Probe`] is served.
+    fn vet(&mut self, elem_end: u64, unknown: bool) -> Option<bool> {
         let (at, end) = (self.pos, elem_end);
         match self.vetted.filter(|vetted| (vetted.at, vetted.end) == (at, end)) {
             Some(vetted) => vetted.sound,
             None => {
-                self.vetted = Some(Vetted { at, end, sound: None });
+                self.vetted = Some(Vetted { unknown, at, end, sound: None });
                 None
             }
         }
@@ -432,9 +470,10 @@ impl Walk {
         let closes = bounds.0 == Some(vetted.end) || bounds.1 == Some(vetted.end);
         let eof = data.len() < PROBE as usize;
         // none, the file ends before the block's last octet
+        let follows = if vetted.unknown { known_after } else { followed };
         let sound = data
             .split_first()
-            .is_some_and(|(_, after)| closes || followed(after, eof, vetted.end, bounds, tracks));
+            .is_some_and(|(_, after)| closes || follows(after, eof, vetted.end, bounds, tracks));
         self.vetted = Some(Vetted { sound: Some(sound), ..vetted });
     }
 
@@ -1064,7 +1103,7 @@ mod tests {
             };
             let mut win: Option<Window> = None;
             for _ in 0..1_000_000 {
-                let step = self.w.next(win.as_ref());
+                let step = self.w.next(win.as_ref(), &[]);
                 run.steps.push(step);
                 match step {
                     Step::Skip { to } | Step::Block { next: to, .. } => self.w.pos = to,
@@ -1368,9 +1407,9 @@ mod tests {
     fn vetted(data: &[u8], bounds: Bounds) -> Option<bool> {
         let mut walker = Walk::new();
         (walker.pos, walker.cluster_end, walker.end) = (7, bounds.0, bounds.1);
-        assert_eq!(walker.vet(100), None, "a probe out");
+        assert_eq!(walker.vet(100, false), None, "a probe out");
         walker.probed(data, &tracks_of(&[1, 2]));
-        walker.vet(100)
+        walker.vet(100, false)
     }
 
     /// A probe mid-file, the block's last octet, `next` and more.

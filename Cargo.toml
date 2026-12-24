@@ -33,9 +33,9 @@ members = [
 
 [workspace.dependencies]
 # From git until its next release, a patch would not reach a build outside the workspace.
-stein-arena = { version = "0.1.0", git = "https://github.com/MAlba124/steinlibs", rev = "a17619f8068e832af11a969b929116de3cda3eb5" }
+stein-arena = { version = "0.1.0", git = "https://github.com/MAlba124/steinlibs", rev = "ca42bc693c14078bbe10bc470da0db65646c3017" }
 # No default driver feature.
-stein-io = { version = "0.1.0", git = "https://github.com/MAlba124/steinlibs", rev = "a17619f8068e832af11a969b929116de3cda3eb5", default-features = false }
+stein-io = { version = "0.1.0", git = "https://github.com/MAlba124/steinlibs", rev = "ca42bc693c14078bbe10bc470da0db65646c3017", default-features = false }
 
 [workspace.package]
 version = "0.1.0"

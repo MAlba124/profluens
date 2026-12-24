@@ -86,6 +86,27 @@ fn small_class(n: usize) -> Option<(usize, usize)> {
     (class < SMALL_CLASSES).then_some((class, (1 << e) + k * step))
 }
 
+/// The class of `n` within `budget`, else the largest size that is served.
+fn class_within(n: usize, budget: u64) -> Result<(usize, usize), TooLarge> {
+    let within = |&(_, size): &(usize, usize)| size as u64 <= budget;
+    small_class(n).filter(within).ok_or_else(|| {
+        let top = (SIZED_TOP as u64).min(budget) as usize;
+        let max = match small_class(top) {
+            _ if top < 64 => 0,
+            Some((_, size)) if size <= top => size,
+            Some((class, _)) => class_size(class - 1),
+            None => SIZED_TOP,
+        };
+        TooLarge { n, max }
+    })
+}
+
+/// Slots the next region of a class of `size` maps, with `held` regions of it already.
+fn class_region_slots(held: usize, size: usize) -> u32 {
+    let doubled = CLASS_FIRST_SLOTS << held.min(16);
+    doubled.min((CLASS_REGION_BYTES / size) as u32).max(1)
+}
+
 fn class_size(class: usize) -> usize {
     match class {
         0..=2 => 64 << class,
@@ -361,6 +382,12 @@ pub(crate) fn take_heap_refused() -> Option<Refused> {
     Some(Refused { bytes })
 }
 
+/// Bytes from `raw` to the first multiple of `align` with room for a word before it.
+#[inline]
+fn heap_skip(raw: usize, align: usize) -> usize {
+    (raw + 8).next_multiple_of(align) - raw
+}
+
 // The word before the base keeps the start to free, its low bit set once named.
 unsafe fn heap_map(_: *mut (), len: usize, align: usize, name: &CStr) -> *mut u8 {
     #[cfg(any(test, feature = "test-hooks"))]
@@ -378,7 +405,7 @@ unsafe fn heap_map(_: *mut (), len: usize, align: usize, name: &CStr) -> *mut u8
     if raw.is_null() {
         return raw;
     }
-    let skip = (raw as usize + 8).next_multiple_of(align) - raw as usize;
+    let skip = heap_skip(raw as usize, align);
     // SAFETY: `skip` is at most `align + 7`, so the base, `len` past it and the word before lie in
     // the allocation.
     unsafe {
@@ -488,6 +515,15 @@ struct Region {
 unsafe impl Send for Region {}
 unsafe impl Sync for Region {}
 
+/// The alignment, stride and length of a region, `None` past the address space.
+#[inline]
+fn region_layout(slot_size: usize, slots: u32, align: usize) -> Option<(usize, usize, usize)> {
+    let align = align.max(MIN_ALIGN).next_power_of_two();
+    let stride = slot_size.max(1).checked_next_multiple_of(align)?;
+    let len = stride.checked_mul(slots.max(1) as usize)?;
+    Some((align, stride, len))
+}
+
 impl Region {
     #[allow(clippy::disallowed_methods)]
     fn map(
@@ -499,9 +535,7 @@ impl Region {
         locked: bool,
         pool: Weak<PoolInner>,
     ) -> Option<NonNull<Region>> {
-        let align = align.max(MIN_ALIGN).next_power_of_two();
-        let stride = slot_size.max(1).checked_next_multiple_of(align)?;
-        let len = stride.checked_mul(slots.max(1) as usize)?;
+        let (align, stride, len) = region_layout(slot_size, slots, align)?;
         let mut buf = [0u8; NAME_MAX];
         let name = pool.upgrade().map_or(c"", |p| region_name(&mut buf, &p.owner, slot_size));
         // SAFETY: the allocator's contract, `len` is nonzero and `align` a power of two.
@@ -1514,18 +1548,7 @@ impl Pool {
     }
 
     fn sized_class(&self, n: usize) -> Result<(usize, usize), TooLarge> {
-        let budget = self.inner.bytes_budget;
-        let within = |&(_, size): &(usize, usize)| size as u64 <= budget;
-        small_class(n).filter(within).ok_or_else(|| {
-            let top = (SIZED_TOP as u64).min(budget) as usize;
-            let max = match small_class(top) {
-                _ if top < 64 => 0,
-                Some((_, size)) if size <= top => size,
-                Some((class, _)) => class_size(class - 1),
-                None => SIZED_TOP,
-            };
-            TooLarge { n, max }
-        })
+        class_within(n, self.inner.bytes_budget)
     }
 
     /// Maps `count` buffers of the class serving `size` for the life of the pool. Each call adds a
@@ -1607,8 +1630,7 @@ impl Pool {
             None => {
                 let list = &mut reg.small[class];
                 let (pool, kind) = (Arc::downgrade(&self.inner), Kind::Small(class as u8));
-                let doubled = CLASS_FIRST_SLOTS << list.len().min(16);
-                let slots = doubled.min((CLASS_REGION_BYTES / size) as u32).max(1);
+                let slots = class_region_slots(list.len(), size);
                 // Past a reserve or the budget, or one large slot, releases under the lock.
                 let past = (reg.class_bytes + size * slots as usize) as u64 > inner.bytes_budget;
                 let keep = if above != 0 { Keep::Burst } else { Keep::Budget };
@@ -2119,7 +2141,14 @@ impl Memory {
             *self = Memory::EMPTY;
             return;
         };
-        let n = want.min(fresh.capacity());
+        self.copy_into(r, &mut fresh);
+        *self = fresh;
+    }
+
+    /// The whole slot of this view of `r` into `fresh`, with the window and the side data.
+    #[inline]
+    fn copy_into(&self, r: &Region, fresh: &mut Memory) {
+        let n = r.slot_size.min(fresh.capacity());
         // SAFETY: a read of the whole slot, which other views may read too.
         let whole = unsafe { std::slice::from_raw_parts(r.slot_ptr(self.slot), n) };
         fresh.as_mut_full()[..n].copy_from_slice(whole);
@@ -2128,7 +2157,6 @@ impl Memory {
         if self.side != 0 {
             let _ = fresh.set_side(self.side());
         }
-        *self = fresh;
     }
 
     /// The used bytes as native-endian 16 bit words, a trailing odd byte left out.
@@ -2272,6 +2300,9 @@ impl Clone for Memory {
 pub struct SyncPoint {
     _priv: (),
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 // Test vectors, not an element hot path.

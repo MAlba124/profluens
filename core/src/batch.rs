@@ -311,7 +311,8 @@ impl<'a> OutBatch<'a> {
     }
 
     /// Moves the input span onto this output, stopping where [`Inputs::pop`] would. Returns how
-    /// many rows.
+    /// many rows. After a pop off the same batch the output may count as newest the stamp of a row
+    /// popped, since only a walk over the rows would say.
     pub fn forward(&mut self, inputs: &mut Inputs<'_>) -> usize {
         let Some(batch) = inputs.batch.as_mut() else {
             return 0;

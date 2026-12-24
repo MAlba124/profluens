@@ -3984,6 +3984,9 @@ struct LogGate {
 
 const DRAINS_WAITING: usize = 64;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, clippy::unwrap_used)]
 mod change_hook_tests {

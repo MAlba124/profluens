@@ -219,6 +219,11 @@ pub(crate) fn plan(
     if stuck {
         return SeekPlan::Unseekable;
     }
+    join(to, s)
+}
+
+/// The one seek of every path in `s`, its targets left there.
+fn join(to: Timestamp, s: &mut Scratch) -> SeekPlan {
     let one_source = s.routes.iter().all(|r| r.source == s.routes[0].source);
     let single = s.seeks.len() == 1 && s.timed.is_empty() && one_source;
     if s.seeks.is_empty() {
@@ -270,6 +275,9 @@ pub(crate) fn duration(view: &View) -> Option<Timestamp> {
             .map(Timestamp)
     })
 }
+
+#[cfg(kani)]
+mod kani_proofs;
 
 #[cfg(test)]
 // Tests build their graphs and indexes on the heap.

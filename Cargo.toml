@@ -37,6 +37,10 @@ stein-arena = { version = "0.1.0", git = "https://github.com/MAlba124/steinlibs"
 # No default driver feature.
 stein-io = { version = "0.1.0", git = "https://github.com/MAlba124/steinlibs", rev = "ca42bc693c14078bbe10bc470da0db65646c3017", default-features = false }
 
+# A stub stands in for what a Kani proof leaves out of its claim.
+[workspace.metadata.kani.unstable]
+stubbing = true
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

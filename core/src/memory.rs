@@ -311,6 +311,13 @@ impl Owner {
     }
 }
 
+/// The empty name. No `c""`, which Kani cannot read.
+#[allow(clippy::manual_c_str_literals)]
+fn unnamed() -> &'static CStr {
+    // SAFETY: one NUL, at the end.
+    unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") }
+}
+
 fn region_name<'a>(buf: &'a mut [u8; NAME_MAX], owner: &Owner, class: usize) -> &'a CStr {
     let (mut n, unit): (usize, &[u8]) = match class {
         c if c >= 1 << 20 && c % (1 << 20) == 0 => (c >> 20, b"M"),
@@ -337,7 +344,7 @@ fn owned_name<'a>(buf: &'a mut [u8; NAME_MAX], owner: &Owner, what: [&[u8]; 2]) 
         at += take;
     }
     buf[at] = 0;
-    CStr::from_bytes_until_nul(&buf[..=at]).unwrap_or(c"")
+    CStr::from_bytes_until_nul(&buf[..=at]).unwrap_or(unnamed())
 }
 
 /// The most alignment `calloc` serves, past it `alloc_zeroed` writes every byte.
@@ -537,7 +544,7 @@ impl Region {
     ) -> Option<NonNull<Region>> {
         let (align, stride, len) = region_layout(slot_size, slots, align)?;
         let mut buf = [0u8; NAME_MAX];
-        let name = pool.upgrade().map_or(c"", |p| region_name(&mut buf, &p.owner, slot_size));
+        let name = pool.upgrade().map_or(unnamed(), |p| region_name(&mut buf, &p.owner, slot_size));
         // SAFETY: the allocator's contract, `len` is nonzero and `align` a power of two.
         let base = NonNull::new(unsafe { (allocator.map)(allocator.ctx, len, align, name) })?;
         let token = match allocator.register {
@@ -925,6 +932,40 @@ fn release(region: NonNull<Region>, slot: u32) {
     }
 }
 
+/// A slot of a listed region freed under the lock. Returns the region when that closed it, for
+/// [`unmap_closed`].
+fn put_back(
+    regions: &mut Regions,
+    class: usize,
+    region: NonNull<Region>,
+    slot: u32,
+    budget: u64,
+) -> Option<NonNull<Region>> {
+    // SAFETY: a held region is mapped.
+    let r = unsafe { region.as_ref() };
+    let Regions { small, counts, class_bytes, .. } = regions;
+    let list = &mut small[class];
+    let at = list.iter().position(|h| h.region == region).expect("an attached region is listed");
+    let h = &mut list[at];
+    r.next[slot as usize].store(h.free, Ordering::Relaxed);
+    h.free = slot;
+    h.out -= 1;
+    let charge = r.sized[slot as usize].charge.load(Ordering::Relaxed);
+    counts.bytes_out -= (charge & !COUNTED) as u64;
+    counts.sized_out -= (charge & COUNTED != 0) as u64;
+    let past = *class_bytes as u64 > budget;
+    let shed = match h.keep {
+        Keep::Budget => at > 0 && past,
+        Keep::Reserved => false,
+        Keep::Burst => past,
+    };
+    if h.out > 0 || !shed {
+        return None;
+    }
+    *class_bytes -= r.len;
+    close(list.swap_remove(at), counts)
+}
+
 fn release_locked(region: NonNull<Region>, slot: u32) {
     // SAFETY: the view's count on the slot kept the region mapped until this call.
     let r = unsafe { region.as_ref() };
@@ -936,27 +977,7 @@ fn release_locked(region: NonNull<Region>, slot: u32) {
         drop(regions);
         return drain(region, slot);
     }
-    let Regions { small, counts, class_bytes, .. } = &mut *regions;
-    let list = &mut small[class as usize];
-    let at = list.iter().position(|h| h.region == region).expect("an attached region is listed");
-    let h = &mut list[at];
-    r.next[slot as usize].store(h.free, Ordering::Relaxed);
-    h.free = slot;
-    h.out -= 1;
-    let charge = r.sized[slot as usize].charge.load(Ordering::Relaxed);
-    counts.bytes_out -= (charge & !COUNTED) as u64;
-    counts.sized_out -= (charge & COUNTED != 0) as u64;
-    let past = *class_bytes as u64 > pool.bytes_budget;
-    let shed = match h.keep {
-        Keep::Budget => at > 0 && past,
-        Keep::Reserved => false,
-        Keep::Burst => past,
-    };
-    let mut closed = None;
-    if h.out == 0 && shed {
-        *class_bytes -= r.len;
-        closed = close(list.swap_remove(at), counts);
-    }
+    let closed = put_back(&mut regions, class as usize, region, slot, pool.bytes_budget);
     drop(regions);
     unmap_closed(closed, &pool.bytes_mapped);
     pool.starved.wake();
@@ -2301,6 +2322,8 @@ pub struct SyncPoint {
     _priv: (),
 }
 
+#[cfg(kani)]
+mod kani_ownership;
 #[cfg(kani)]
 mod kani_proofs;
 

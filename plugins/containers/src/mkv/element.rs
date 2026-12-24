@@ -66,7 +66,9 @@ use crate::mkv::parsed::Parsed;
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::pull::{Need, PROBE, Plan, Planned, Room, Span, State, Step, Walk, Window};
 #[cfg(feature = "mkv_demux")]
-use crate::mkv::reader::{Frame, MatroskaReader, PTS_NONE, Track, cues_typical, seek_head_pos};
+use crate::mkv::reader::{
+    Frame, MatroskaReader, PTS_NONE, Track, block_addition, cues_typical, seek_head_pos,
+};
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::restate::{Guard, Restated, Stated};
 #[cfg(feature = "mkv_demux")]
@@ -2329,8 +2331,13 @@ impl MkvDemux {
     fn cued_out(&mut self, f: CuedFrame) -> Option<Out> {
         let view = f.mem?;
         let coded = self.seek.parsed.tracks.iter().find(|t| t.track_number == f.track);
+        let addition = coded.zip(f.additions).and_then(|(track, body)| {
+            let at = block_addition(body.data(), track.t35_add_id)?;
+            body.slice(at.start, at.len())
+        });
         let bytes = match coded.map(|t| &t.coding).filter(|c| c.transforms()) {
-            None => Bytes::View(view, true),
+            // not rewritten in place beside a view of its slot
+            None => Bytes::View(view, addition.is_none()),
             Some(coding) => {
                 Bytes::Owned(self.reader.decode_frame(f.track, &coding.frames, view.data())?)
             }
@@ -2341,7 +2348,7 @@ impl MkvDemux {
             duration_ns: f.duration_ns,
             keyframe: true,
             bytes,
-            t35: Bytes::Owned(empty()),
+            t35: addition.map_or(Bytes::Owned(empty()), |view| Bytes::View(view, false)),
             discard_ns: 0,
             cluster: 0,
         })

@@ -7,9 +7,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use profluens_containers::mkv::ebml::id;
+use profluens_containers::mkv::ebml::{self, id};
 use profluens_containers::mkv::{
-    MatroskaWriter, MkvDemux, TrackConfig, parse_cue_tracks, parse_seek_head,
+    Cue, Cues, MatroskaWriter, MkvDemux, TrackConfig, parse_cue_tracks, parse_seek_head,
 };
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
@@ -159,13 +159,23 @@ fn run_with(file: &[u8], pull: bool, tracks: &[u64], slots: Option<u32>) -> (Vec
 }
 
 fn run_timed(file: &[u8], pull: bool, tracks: &[u64], slots: Option<u32>) -> (Vec<Timed>, u64) {
+    run_demux(MkvDemux::new(header(file)), file, pull, tracks, slots)
+}
+
+fn run_demux(
+    demux: MkvDemux,
+    file: &[u8],
+    pull: bool,
+    tracks: &[u64],
+    slots: Option<u32>,
+) -> (Vec<Timed>, u64) {
     let mut p = profluens_reactor::pipeline();
     if let Some(n) = slots {
         p.set_pool(4096, n);
     }
     let served = Arc::new(AtomicU64::new(0));
     let src = p.add(MemSrc { data: file.to_vec(), pull, pos: 0, served: Arc::clone(&served) });
-    let demux = p.add(MkvDemux::new(header(file)));
+    let demux = p.add(demux);
     p.link(src.src(SrcPad(0)), demux.sink(MkvDemux::IN)).expect("src ! demux");
     let pads = p.preroll().expect("preroll").srcs;
     let mut got = Vec::new();
@@ -322,4 +332,70 @@ fn an_uncued_caption_whose_next_block_lies_past_the_wait_goes_without_a_duration
     assert_eq!(spans(&got[1]), none, "the pictures ran a second past each");
     let (alone, _) = run_timed(&file, true, &[2, 3], None);
     assert_eq!(spans(&alone[0]), each_until_the_next(1_600), "nothing else read, it waits");
+}
+
+/// A second of video each Cluster and a caption of a `codec` track in it, its settings and
+/// identifier in a BlockAdditional, with Cues that place the caption.
+fn with_additions(codec: &str) -> (Vec<u8>, Cues) {
+    let text = TrackConfig::audio(2, codec, Vec::new(), 0.0, 0, 0);
+    let mut writer = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240), text]);
+    writer.set_duration_ns(4_000 * MS);
+    let mut out = Vec::new();
+    writer.write_header(&mut out).unwrap();
+    let mut cues = Vec::new();
+    for sec in 0..4u64 {
+        let mut cluster = Vec::new();
+        ebml::write_uint(&mut cluster, id::TIMESTAMP, sec * 1_000);
+        let picture = [&[0x81, 0, 0, 0x80][..], &[7; 2_000]].concat();
+        ebml::write_binary(&mut cluster, id::SIMPLE_BLOCK, &picture);
+        let cue = |track, relative| Cue {
+            time_ns: sec * 1_000 * MS,
+            track,
+            byte: out.len() as u64,
+            duration_ns: None,
+            relative,
+        };
+        cues.extend([cue(1, None), cue(2, Some(cluster.len() as u64))]);
+        let mut more = Vec::new();
+        let addition = format!("line:{sec}0%\ncue-{sec}\n");
+        ebml::write_binary(&mut more, id::BLOCK_ADDITIONAL, addition.as_bytes());
+        let mut additions = Vec::new();
+        ebml::write_binary(&mut additions, id::BLOCK_MORE, &more);
+        let mut group = Vec::new();
+        let block = [&[0x82, 0, 0, 0][..], format!("caption {sec}").as_bytes()].concat();
+        ebml::write_binary(&mut group, id::BLOCK, &block);
+        ebml::write_uint(&mut group, id::BLOCK_DURATION, 500);
+        // one without, as mkvmerge leaves a cue of no settings
+        if sec != 3 {
+            ebml::write_binary(&mut group, id::BLOCK_ADDITIONS, &additions);
+        }
+        ebml::write_binary(&mut cluster, id::BLOCK_GROUP, &group);
+        ebml::write_binary(&mut out, id::CLUSTER, &cluster);
+    }
+    (out, Cues::of(&cues))
+}
+
+/// The Matroska WebVTT mapping keeps a cue's settings and identifier beside its Block.
+#[test]
+fn a_caption_read_at_its_cue_keeps_its_block_additions() {
+    let vtt = |sec: u64| match sec {
+        3 => "\n\ncaption 3".to_string(),
+        _ => format!("cue-{sec}\nline:{sec}0%\ncaption {sec}"),
+    };
+    let plain = |sec: u64| format!("caption {sec}");
+    let cases: [(&str, &dyn Fn(u64) -> String); 2] =
+        [("S_TEXT/WEBVTT", &vtt), ("S_TEXT/UTF8", &plain)];
+    for (codec, text) in cases {
+        let (file, cues) = with_additions(codec);
+        let want: Vec<String> = (0..4).map(text).collect();
+        for (pull, tracks) in [(false, &[1, 2][..]), (true, &[1, 2]), (false, &[2]), (true, &[2])] {
+            let demux = MkvDemux::new(header(&file)).with_cues(cues.clone(), Some(0));
+            let (got, served) = run_demux(demux, &file, pull, tracks, None);
+            let texts: Vec<String> = got[got.len() - 1]
+                .iter()
+                .map(|(_, _, bytes)| String::from_utf8_lossy(bytes).into_owned())
+                .collect();
+            assert_eq!(texts, want, "{codec}, pulled {pull}, tracks {tracks:?}, {served} read");
+        }
+    }
 }

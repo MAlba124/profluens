@@ -1291,6 +1291,8 @@ pub(crate) struct CuedBlock {
     pub duration_ns: Option<u64>,
     pub keyframe: bool,
     pub payload: std::ops::Range<usize>,
+    /// The body of its BlockAdditions.
+    pub additions: Option<std::ops::Range<usize>>,
 }
 
 /// Outside semver, for the tests.
@@ -1319,12 +1321,13 @@ pub(crate) fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<Cue
     if end > el.len() {
         return Err(ReadError::Incomplete);
     }
-    let (body, keyframe, duration_ns) = if h.id == id::SIMPLE_BLOCK {
-        ((h.data_start, end), None, None)
+    let (body, keyframe, duration_ns, additions) = if h.id == id::SIMPLE_BLOCK {
+        ((h.data_start, end), None, None, None)
     } else if h.id == id::BLOCK_GROUP {
         let g = block_group_parts(&el[h.data_start..end], scale)?;
         let (a, b) = g.block.ok_or(ReadError::Malformed("BlockGroup without a Block"))?;
-        ((h.data_start + a, h.data_start + b), Some(g.keyframe), g.duration_ns)
+        let additions = g.additions.map(|(from, to)| h.data_start + from..h.data_start + to);
+        ((h.data_start + a, h.data_start + b), Some(g.keyframe), g.duration_ns, additions)
     } else {
         return Err(ReadError::Malformed("no block at the cued place"));
     };
@@ -1338,6 +1341,7 @@ pub(crate) fn cued_block(el: &[u8], cluster_tick: i64, scale: u64) -> Result<Cue
         duration_ns,
         keyframe: keyframe.unwrap_or(flags & 0x80 != 0),
         payload: body.0 + start..body.1,
+        additions,
     })
 }
 

@@ -64,7 +64,7 @@ enum Head {
 enum Slot {
     Need(u32),
     Asked { tag: u64, len: u32 },
-    Ready { mem: Memory, pts_ns: u64, duration_ns: Option<u64> },
+    Ready { mem: Memory, additions: Option<Memory>, pts_ns: u64, duration_ns: Option<u64> },
     Dropped,
     Refused,
 }
@@ -80,6 +80,8 @@ pub(crate) struct CuedFrame {
     pub(crate) pts_ns: u64,
     pub(crate) duration_ns: Option<u64>,
     pub(crate) mem: Option<Memory>,
+    /// The body of its BlockAdditions, in the slot of `mem`.
+    pub(crate) additions: Option<Memory>,
 }
 
 pub(crate) struct Cued {
@@ -321,9 +323,12 @@ impl Cued {
             return Slot::Dropped;
         }
         match mem.slice(b.payload.start, b.payload.len()) {
-            Some(frame) => {
-                Slot::Ready { mem: frame, pts_ns, duration_ns: b.duration_ns.or(r.duration_ns) }
-            }
+            Some(frame) => Slot::Ready {
+                mem: frame,
+                additions: b.additions.and_then(|at| mem.slice(at.start, at.len())),
+                pts_ns,
+                duration_ns: b.duration_ns.or(r.duration_ns),
+            },
             None => Slot::Dropped,
         }
     }
@@ -335,9 +340,9 @@ impl Cued {
         let r = self.refs[self.first];
         self.first += 1;
         match self.slots.pop_front()? {
-            Slot::Ready { mem, pts_ns, duration_ns } => {
+            Slot::Ready { mem, additions, pts_ns, duration_ns } => {
                 self.read += 1;
-                Some(CuedFrame { track: r.track, pts_ns, duration_ns, mem: Some(mem) })
+                Some(CuedFrame { track: r.track, pts_ns, duration_ns, mem: Some(mem), additions })
             }
             slot => {
                 self.untrusted |= self.read == 0 && !matches!(slot, Slot::Refused);
@@ -347,6 +352,7 @@ impl Cued {
                     pts_ns: r.time_ns,
                     duration_ns: r.duration_ns,
                     mem: None,
+                    additions: None,
                 })
             }
         }

@@ -8,7 +8,7 @@ use profluens_containers::mkv::walk::MetaAt;
 use profluens_core::fetch::Need;
 use profluens_probe::parts::{Index, Meta};
 use profluens_probe::sniff::head::{MkvHeadAt, MkvHeadError};
-use profluens_probe::{Caps, Kind, OpenError, Opened, TrackKind, Want};
+use profluens_probe::{Caps, Crop, Kind, OpenError, Opened, TrackKind, Want};
 
 /// What the tunnel opener reads today, the head a top level element head at a time, the Cues and
 /// the Tags with the attached pictures, each through its own machine.
@@ -945,4 +945,44 @@ fn a_seek_head_that_misses_tracks_or_info_is_no_place_for_them() {
     let head = at[1] as u64;
     let (o, _) = open_with(&file, Want::ALL, Caps { max_head: head + 8, ..Caps::default() });
     assert_eq!(o.err(), Some(OpenError::NoTracks), "past the cap with the head");
+}
+
+/// RFC 9559 section 15.1, the picture is cropped before it is resized, so DisplayWidth and
+/// DisplayHeight are the shape of what the crop leaves.
+#[test]
+fn a_crop_is_handed_on_and_taken_off_before_the_pixel_aspect() {
+    let (info, _, [first, _]) = vp8_parts();
+    let track = |crop: [u64; 4], display: Option<(u64, u64)>| {
+        let [left, top, right, bottom] = crop;
+        let mut video = [uel(&[0xB0], 320), uel(&[0xBA], 240)].concat();
+        for (id, pixels) in [(0xCC, left), (0xBB, top), (0xDD, right), (0xAA, bottom)] {
+            video.extend(uel(&[0x54, id], pixels));
+        }
+        if let Some((width, height)) = display {
+            video.extend([uel(&[0x54, 0xB0], width), uel(&[0x54, 0xBA], height)].concat());
+        }
+        let codec = el(&[0x86], b"V_VP8");
+        let entry = [uel(&[0xD7], 1), uel(&[0x83], 1), codec, el(&[0xE0], &video)].concat();
+        let tracks = el(&TRACKS_ID, &el(&[0xAE], &entry));
+        let parts = [info.clone(), tracks, first.clone()].map(|part| (None, 0, part));
+        open(&laid(&parts).0).tracks[0]
+    };
+    for (crop, display, par) in [
+        ([0, 40, 0, 40], Some((320, 160)), (1, 1)),
+        ([0, 40, 0, 40], Some((320, 240)), (2, 3)),
+        ([40, 0, 40, 0], Some((320, 240)), (4, 3)),
+        ([8, 6, 4, 2], None, (1, 1)),
+        ([0; 4], Some((320, 160)), (3, 2)),
+        // one that leaves nothing is none
+        ([160, 0, 160, 0], Some((320, 160)), (3, 2)),
+        ([0, 0, 0, u64::MAX], Some((320, 160)), (3, 2)),
+    ] {
+        let track = track(crop, display);
+        assert_eq!((track.width, track.height), (320, 240), "the coded size stays");
+        assert_eq!(track.par, par, "{crop:?} shown as {display:?}");
+        let [left, top, right, bottom] = crop.map(|pixels| pixels as u32);
+        let want = Crop { left, top, right, bottom };
+        let kept = want.of(320, 240).map_or(Crop::default(), |_| want);
+        assert_eq!(track.crop, kept);
+    }
 }

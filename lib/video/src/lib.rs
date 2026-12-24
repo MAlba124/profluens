@@ -43,7 +43,7 @@ pub use format::{
 };
 pub use frame::{VideoFrameMut, VideoFrameRef};
 pub use geometry::{
-    PlaneGeometry, frame_size, plane_count, plane_geometries, plane_geometry, plane_offset,
+    Crop, PlaneGeometry, frame_size, plane_count, plane_geometries, plane_geometry, plane_offset,
 };
 pub use parse::RawVideoParse;
 pub use side::FrameMeta;

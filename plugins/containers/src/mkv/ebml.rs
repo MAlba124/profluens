@@ -58,6 +58,10 @@ pub mod id {
     pub const VIDEO: &[u8] = &[0xE0];
     pub const PIXEL_WIDTH: &[u8] = &[0xB0];
     pub const PIXEL_HEIGHT: &[u8] = &[0xBA];
+    pub const PIXEL_CROP_BOTTOM: &[u8] = &[0x54, 0xAA];
+    pub const PIXEL_CROP_TOP: &[u8] = &[0x54, 0xBB];
+    pub const PIXEL_CROP_LEFT: &[u8] = &[0x54, 0xCC];
+    pub const PIXEL_CROP_RIGHT: &[u8] = &[0x54, 0xDD];
     pub const DISPLAY_WIDTH: &[u8] = &[0x54, 0xB0];
     pub const DISPLAY_HEIGHT: &[u8] = &[0x54, 0xBA];
     pub const DISPLAY_UNIT: &[u8] = &[0x54, 0xB2];

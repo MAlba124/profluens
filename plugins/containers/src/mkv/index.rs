@@ -547,6 +547,7 @@ mod tests {
             bit_depth: 0,
             pixel_width: 0,
             pixel_height: 0,
+            crop: Default::default(),
             display_width: 0,
             display_height: 0,
             display_unit: 0,

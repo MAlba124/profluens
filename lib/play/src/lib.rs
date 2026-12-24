@@ -48,4 +48,6 @@ pub use skip::{
     DEFAULT_KEY_SPACING_NS, SeekSnap, SkipInput, SkipPlan, plan_skip, should_scrub_exact,
 };
 pub use submux::SubMux;
-pub use tracks::{ChapterInfo, SelectedTracks, TrackChoice, TrackInfo, TrackKind, TrackSelection};
+pub use tracks::{
+    ChapterInfo, Crop, SelectedTracks, TrackChoice, TrackInfo, TrackKind, TrackSelection,
+};

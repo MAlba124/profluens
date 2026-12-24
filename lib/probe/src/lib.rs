@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 pub use at::OpenAt;
 pub use batch::{BatchError, OpenBatch, Reads};
+pub use profluens_video::Crop;
 use profluens_video::color::{HdrStatic, StreamColor};
 pub use sniff::Kind;
 use sniff::{AviHeadError, MkvHeadError, Mp4HeadError};
@@ -179,6 +180,9 @@ pub struct TrackDesc {
     pub depth: u8,
     pub width: u32,
     pub height: u32,
+    /// What Matroska has cut off the `width` by `height` picture before it is shown, bars as a
+    /// rule. The demuxer and the decoder leave it on, who shows the picture cuts it.
+    pub crop: Crop,
     /// Pixel aspect ratio, 1 to 1 where the container states none.
     pub par: (u32, u32),
     /// Degrees clockwise the picture turns to stand upright.
@@ -257,6 +261,7 @@ impl TrackDesc {
             depth: 0,
             width: 0,
             height: 0,
+            crop: Crop::default(),
             // nothing stated yet, `Desc::push` makes it square when nothing does
             par: (0, 0),
             rotation: 0,

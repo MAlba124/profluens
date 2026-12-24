@@ -49,6 +49,9 @@ pub struct Track {
     pub bit_depth: u32,
     pub pixel_width: u32,
     pub pixel_height: u32,
+    /// `PixelCropLeft` and its three, cut off the picture before it is resized to the display
+    /// size (RFC 9559 section 15.1). None where they leave nothing.
+    pub crop: profluens_video::Crop,
     /// `DisplayWidth` and `DisplayHeight` in `display_unit`, 0 where absent, their default is
     /// then the cropped pixel size (RFC 9559 section 5.1.4.1.28.12).
     pub display_width: u32,
@@ -791,6 +794,7 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
         bit_depth: 0,
         pixel_width: 0,
         pixel_height: 0,
+        crop: Default::default(),
         display_width: 0,
         display_height: 0,
         display_unit: 0,
@@ -962,16 +966,25 @@ fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
 
 #[cfg(feature = "mkv_demux")]
 fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
+    let pixels = |body: &[u8]| read_uint(body).min(u64::from(u32::MAX)) as u32;
     let mut at = 0;
     while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Video"))? {
         if id == id::PIXEL_WIDTH {
             track.pixel_width = read_uint(body) as u32;
         } else if id == id::PIXEL_HEIGHT {
             track.pixel_height = read_uint(body) as u32;
+        } else if id == id::PIXEL_CROP_LEFT {
+            track.crop.left = pixels(body);
+        } else if id == id::PIXEL_CROP_TOP {
+            track.crop.top = pixels(body);
+        } else if id == id::PIXEL_CROP_RIGHT {
+            track.crop.right = pixels(body);
+        } else if id == id::PIXEL_CROP_BOTTOM {
+            track.crop.bottom = pixels(body);
         } else if id == id::DISPLAY_WIDTH {
-            track.display_width = read_uint(body).min(u64::from(u32::MAX)) as u32;
+            track.display_width = pixels(body);
         } else if id == id::DISPLAY_HEIGHT {
-            track.display_height = read_uint(body).min(u64::from(u32::MAX)) as u32;
+            track.display_height = pixels(body);
         } else if id == id::DISPLAY_UNIT {
             track.display_unit = read_uint(body).min(u64::from(u8::MAX)) as u8;
         } else if id == id::PROJECTION {
@@ -980,6 +993,9 @@ fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
         } else if id == id::COLOUR {
             parse_colour(body, track)?;
         }
+    }
+    if track.crop.of(track.pixel_width, track.pixel_height).is_none() {
+        track.crop = Default::default();
     }
     Ok(())
 }

@@ -8,6 +8,26 @@ const fn half_up(n: u32) -> u32 {
     n.div_ceil(2)
 }
 
+/// Pixels a container has cut off each side of the decoded picture before it is turned, resized
+/// and shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Crop {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+impl Crop {
+    /// What is left of a `width`x`height` picture, `None` for nothing.
+    pub fn of(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let cut = |side: u32, a: u32, b: u32| side.checked_sub(a)?.checked_sub(b);
+        let (width, height) =
+            (cut(width, self.left, self.right)?, cut(height, self.top, self.bottom)?);
+        (width > 0 && height > 0).then_some((width, height))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PlaneGeometry {
     pub stride: usize,

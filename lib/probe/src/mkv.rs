@@ -173,11 +173,14 @@ fn track(t: &Track, d: &mut Desc) {
         TrackKind::Video => profluens_codec_parsers::config::config_depth(family, &t.codec_private),
         _ => t.bit_depth.min(255) as u8,
     };
-    (out.width, out.height) = (t.pixel_width, t.pixel_height);
+    (out.width, out.height, out.crop) = (t.pixel_width, t.pixel_height, t.crop);
     if kind == TrackKind::Video && t.display_width > 0 && t.display_height > 0 {
-        // pixels or an aspect ratio, either is the display shape
-        let (w, h) = (u64::from(t.pixel_width), u64::from(t.pixel_height));
-        out.par = ratio(u64::from(t.display_width) * h, u64::from(t.display_height) * w);
+        // pixels or an aspect ratio, either is the shape the cropped picture is shown at
+        let (w, h) = t.crop.of(t.pixel_width, t.pixel_height).unwrap_or_default();
+        out.par = ratio(
+            u64::from(t.display_width) * u64::from(h),
+            u64::from(t.display_height) * u64::from(w),
+        );
     }
     out.rotation = t.rotation;
     out.frame_ns = t.default_duration_ns.unwrap_or(0);

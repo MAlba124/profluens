@@ -1,6 +1,6 @@
 //! Media track metadata and selection shared between `gapless` timeline tracking and `player`.
 
-pub use profluens_probe::TrackKind;
+pub use profluens_probe::{Crop, TrackKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackInfo {
@@ -13,6 +13,8 @@ pub struct TrackInfo {
     pub forced: bool,
     pub width: u32,
     pub height: u32,
+    /// Cut off the decoded picture before it is turned and shown, the frames still have it.
+    pub crop: Crop,
     pub rotation: u16,
     pub channels: u16,
     pub sample_rate: u32,

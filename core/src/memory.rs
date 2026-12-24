@@ -1316,6 +1316,11 @@ impl Pool {
                     Region::map(allocator, slot_size, slots, align, Kind::Main, false, pool.clone())
                 });
                 regions = inner.lock();
+                // A group that found every slot reserved enlisted before this lock. A refusal wakes
+                // nobody, the caller may be the one enlisted.
+                if mapped.is_some() {
+                    inner.starved.wake();
+                }
                 let reg = &mut *regions;
                 // A resize or retire in between dropped the reservation with the regions.
                 if reg.retired || reg.slot_size != slot_size {
@@ -2614,6 +2619,32 @@ mod tests {
         drop(b);
         pool.retire();
         assert_eq!(pool.stats().bytes_mapped, 0);
+    }
+
+    #[test]
+    fn a_group_that_waits_while_another_thread_maps_is_woken_by_the_new_region() {
+        static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+        static WAITER: std::sync::OnceLock<Arc<Station>> = std::sync::OnceLock::new();
+        // The pool's group takes a slot while the other thread's map has the lock free and every
+        // slot up to the cap reserved. The first region maps with nobody waiting.
+        unsafe fn register(_: *mut (), _: *mut u8, _: usize, _: usize) -> Option<u64> {
+            if let Some(waiter) = WAITER.get() {
+                let taken = POOL.get()?.try_acquire_or_enlist(Some(waiter));
+                assert!(matches!(taken, Ok(None)), "every slot is reserved, so it waits");
+            }
+            Some(1)
+        }
+        let allocator = Allocator { register: Some(register), ..Allocator::HEAP };
+        let config = PoolConfig { allocator, ..PoolConfig::heap(1 << 20, 12) };
+        let pool = POOL.get_or_init(|| Pool::with_config(config));
+        let held: Vec<Memory> = (0..8).map(|_| pool.try_acquire().expect("a slot")).collect();
+        let station = WAITER.get_or_init(|| Arc::new(Station::new()));
+        let seen = station.epoch();
+        // A group downstream writes in place to a buffer something else still reads.
+        let mut shared = held[0].clone();
+        shared.as_mut_full()[0] = 1;
+        assert_eq!((held.len() as u32, pool.free_slots()), (8, 3), "the copy mapped 4 slots");
+        assert_ne!(station.epoch(), seen, "3 slots free and the group that waits for one parked");
     }
 
     #[test]

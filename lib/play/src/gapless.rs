@@ -70,48 +70,34 @@ impl AnchorState {
     }
 }
 
-/// Lock-free atomic flag polled on the pipeline run thread when an active item's media
-/// branches reach EOS with a queued successor ready to splice.
+/// Asks the pipeline run thread to look whether the active item holds its end for the next one.
+/// Any item may ask, one whose change failed runs on for a while, so the look alone decides.
 pub struct SpliceSignal {
     requested: AtomicBool,
-    flush_gen: AtomicU64,
     control: Option<Arc<Control>>,
 }
 
 impl SpliceSignal {
     #[allow(clippy::disallowed_methods)]
     pub fn new(control: Arc<Control>) -> Arc<Self> {
-        Arc::new(Self {
-            requested: AtomicBool::new(false),
-            flush_gen: AtomicU64::new(0),
-            control: Some(control),
-        })
+        Arc::new(Self { requested: AtomicBool::new(false), control: Some(control) })
     }
 
     #[cfg(test)]
     #[allow(clippy::disallowed_methods)]
     pub fn headless() -> Arc<Self> {
-        Arc::new(Self {
-            requested: AtomicBool::new(false),
-            flush_gen: AtomicU64::new(0),
-            control: None,
-        })
+        Arc::new(Self { requested: AtomicBool::new(false), control: None })
     }
 
-    pub fn request(&self, flush_gen: u64) {
-        self.flush_gen.store(flush_gen, Ordering::Release);
+    pub fn request(&self) {
         self.requested.store(true, Ordering::Release);
         if let Some(ctrl) = &self.control {
             ctrl.wake_driver();
         }
     }
 
-    pub fn take(&self) -> Option<u64> {
-        if self.requested.swap(false, Ordering::AcqRel) {
-            Some(self.flush_gen.load(Ordering::Acquire))
-        } else {
-            None
-        }
+    pub fn take(&self) -> bool {
+        self.requested.swap(false, Ordering::AcqRel)
     }
 }
 
@@ -402,11 +388,9 @@ impl GaplessAnchor {
                     Ordering::Acquire,
                 )
                 .is_ok()
+                && let Some(signal) = self.signal.get()
             {
-                let flush_gen = self.flush_gen.load(Ordering::Acquire);
-                if let Some(signal) = self.signal.get() {
-                    signal.request(flush_gen);
-                }
+                signal.request();
             }
         } else {
             let _ = self.state.compare_exchange(
@@ -1503,7 +1487,7 @@ mod tests {
         // Text alone does not trigger.
         anchor.mark_branch_eos(StampKind::Text);
         assert_eq!(anchor.state(), AnchorState::Playing);
-        assert!(signal.take().is_none());
+        assert!(!signal.take());
 
         // Audio alone does not trigger while video is active.
         anchor.mark_branch_eos(StampKind::Audio);
@@ -1514,11 +1498,11 @@ mod tests {
         anchor.mark_branch_eos(StampKind::Video);
         assert_eq!(anchor.state(), AnchorState::Held);
         assert!(anchor.should_hold_eos());
-        assert_eq!(signal.take(), Some(0));
+        assert!(signal.take());
 
         // Repeating mark_branch_eos does not double-fire.
         anchor.mark_branch_eos(StampKind::Video);
-        assert!(signal.take().is_none());
+        assert!(!signal.take());
 
         // Release hold transitions to Released.
         anchor.release_hold();
@@ -1536,7 +1520,7 @@ mod tests {
         anchor.mark_branch_eos(StampKind::Audio);
         anchor.mark_branch_eos(StampKind::Video);
         assert_eq!(anchor.state(), AnchorState::Held);
-        assert_eq!(signal.take(), Some(gen_before + 1));
+        assert!(signal.take());
         anchor.reset_for_flush(StampKind::Audio, Timestamp::ZERO);
 
         // Without has_next, partial audio EOS rejects try_mark_has_next (PL-P11 / PL-N6).
@@ -1557,7 +1541,7 @@ mod tests {
 
         anchor.mark_branch_eos(StampKind::Audio);
         assert_eq!(anchor.state(), AnchorState::Held);
-        assert_eq!(signal.take(), Some(0));
+        assert!(signal.take());
 
         // Commit retires anchor and hook settles to release the hold.
         anchor.retire();
@@ -1573,7 +1557,7 @@ mod tests {
         anchor.mark_branch_eos(StampKind::Audio);
         assert_eq!(anchor.state(), AnchorState::Released);
         assert!(!anchor.should_hold_eos());
-        assert!(signal.take().is_none());
+        assert!(!signal.take());
     }
 
     #[test]

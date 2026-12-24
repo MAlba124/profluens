@@ -42,8 +42,9 @@ use crate::cuesink::{ActiveCue, CueBoard, CueSink};
 use crate::error::PlayError;
 use crate::framesink::{FrameSink, FrameSlot};
 use crate::gapless::{
-    BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch, GaplessAnchor,
-    GaplessTimeline, ItemId, ItemLine, SilentBranch, SpliceSignal, StampKind, TimelineSegment,
+    AnchorState, BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, BranchStamper, EmptyBranch,
+    GaplessAnchor, GaplessTimeline, ItemId, ItemLine, SilentBranch, SpliceSignal, StampKind,
+    TimelineSegment,
 };
 use crate::rebuffer::{BufferSample, RebufferAction, RebufferConfig, RebufferMachine};
 use crate::scrub::{ScrubMachine, SeekDispatch, SeekKind};
@@ -260,7 +261,6 @@ struct SpliceState {
     pending_splices: VecDeque<PendingSplice>,
     queued_next: Option<PreparedFile>,
     deferred_queued_next: Option<PreparedFile>,
-    deferred_splice_gen: Option<u64>,
     has_deferred_splice: Arc<AtomicBool>,
     pending_events: VecDeque<PlayerEvent>,
     pending_failed_errors: Vec<(u32, Arc<PlayError>)>,
@@ -291,20 +291,8 @@ struct SpliceState {
 }
 
 impl SpliceState {
-    fn set_deferred_splice(&mut self, flush_gen: u64) {
-        self.deferred_splice_gen = Some(flush_gen);
-        self.has_deferred_splice.store(true, Ordering::Release);
-    }
-
     fn clear_deferred_splice(&mut self) {
-        self.deferred_splice_gen = None;
         self.has_deferred_splice.store(false, Ordering::Release);
-    }
-
-    fn take_deferred_splice(&mut self) -> Option<u64> {
-        let taken = self.deferred_splice_gen.take();
-        self.has_deferred_splice.store(false, Ordering::Release);
-        taken
     }
 
     fn record_failed_elements(&mut self, elements: &[ElementId]) {
@@ -748,7 +736,6 @@ impl Player {
             pending_splices: VecDeque::new(),
             queued_next,
             deferred_queued_next: None,
-            deferred_splice_gen: None,
             has_deferred_splice: Arc::clone(&has_deferred_splice),
             pending_events: VecDeque::new(),
             pending_failed_errors,
@@ -983,13 +970,11 @@ impl Player {
             guard.active_anchor.clear_has_next();
             if let Some(incoming_anchor) = &guard.pending_commit_anchor {
                 incoming_anchor.clear_has_next();
-                if incoming_anchor.state() == crate::gapless::AnchorState::Held {
+                if incoming_anchor.state() == AnchorState::Held {
                     incoming_anchor.release_hold();
                 }
             }
-            if guard.active_anchor.state() == crate::gapless::AnchorState::Held
-                && !guard.splice_in_edit
-            {
+            if guard.active_anchor.state() == AnchorState::Held && !guard.splice_in_edit {
                 guard.active_anchor.release_hold();
             }
             Arc::clone(&guard.control)
@@ -2470,7 +2455,7 @@ fn run_driver_hook(
     let Some(splice_arc) = weak_for_driver.upgrade() else {
         return;
     };
-    if let Some(expected_flush_gen) = signal.take() {
+    if signal.take() {
         #[cfg(test)]
         if skip_driver_splice.load(Ordering::Acquire) {
             return;
@@ -2480,25 +2465,22 @@ fn run_driver_hook(
         #[cfg(not(test))]
         let bypass_changing = false;
         if !bypass_changing && changing_from_run_thread(pipe) {
-            let mut guard = lock_splice_on_run_thread(&splice_arc);
-            if guard.active_anchor.flush_gen() == expected_flush_gen {
-                guard.set_deferred_splice(expected_flush_gen);
-            }
+            has_deferred_splice.store(true, Ordering::Release);
             return;
         }
-        splice_next_on_run_thread(pipe, &splice_arc, expected_flush_gen);
+        splice_next_on_run_thread(pipe, &splice_arc);
         return;
     }
     #[cfg(test)]
     if skip_driver_splice.load(Ordering::Acquire) {
         return;
     }
-    // Mirror deferred_splice_gen in an atomic so idle ticks never settle or lock (A5-N6, C5-N2).
-    if has_deferred_splice.load(Ordering::Acquire) && !changing_from_run_thread(pipe) {
-        let retry_gen = lock_splice_on_run_thread(&splice_arc).take_deferred_splice();
-        if let Some(expected_flush_gen) = retry_gen {
-            splice_next_on_run_thread(pipe, &splice_arc, expected_flush_gen);
-        }
+    // Idle ticks never settle or lock (A5-N6, C5-N2).
+    if has_deferred_splice.load(Ordering::Acquire)
+        && !changing_from_run_thread(pipe)
+        && has_deferred_splice.swap(false, Ordering::AcqRel)
+    {
+        splice_next_on_run_thread(pipe, &splice_arc);
     }
 }
 
@@ -2520,11 +2502,7 @@ enum SpliceOutcome {
 
 // Cold gapless splice edit on the run thread, once per track boundary.
 #[allow(clippy::too_many_lines)]
-fn splice_next_on_run_thread(
-    pipeline: &mut Pipeline,
-    splice: &Arc<Mutex<SpliceState>>,
-    expected_flush_gen: u64,
-) {
+fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceState>>) {
     let (
         prepared,
         tails,
@@ -2535,6 +2513,7 @@ fn splice_next_on_run_thread(
         timeline,
         control,
         signal,
+        expected_flush_gen,
         expected_seek_gen,
     ) = {
         let mut guard = lock_splice_on_run_thread(splice);
@@ -2542,7 +2521,9 @@ fn splice_next_on_run_thread(
         {
             guard.last_splice_thread = Some(thread::current().id());
         }
-        if guard.active_anchor.flush_gen() != expected_flush_gen {
+        // Read ahead of the state, so a flush in between is seen by the recheck.
+        let flush_gen = guard.active_anchor.flush_gen();
+        if guard.active_anchor.state() != AnchorState::Held {
             // Signal stays armed on the anchor so the next EOS fires cleanly (NF9).
             return;
         }
@@ -2567,6 +2548,7 @@ fn splice_next_on_run_thread(
             Arc::clone(&guard.timeline),
             Arc::clone(&guard.control),
             guard.signal.clone(),
+            flush_gen,
             seek_gen,
         )
     };
@@ -2813,7 +2795,7 @@ fn splice_next_on_run_thread(
                         Ok(reprepared) if guard.active_anchor.force_has_next() => {
                             guard.queued_next = Some(reprepared);
                             if guard.active_anchor.flush_gen() == expected_flush_gen {
-                                guard.set_deferred_splice(expected_flush_gen);
+                                guard.has_deferred_splice.store(true, Ordering::Release);
                                 retry = true;
                             }
                         }
@@ -2896,7 +2878,7 @@ fn settle_pending_change(splice: &Arc<Mutex<SpliceState>>, change_id: u32, succe
                 guard.pending_events.push_back(PlayerEvent::SpliceFailed(play_err));
             }
         }
-        let wake_driver = succeeded && guard.deferred_splice_gen.is_some();
+        let wake_driver = succeeded && guard.has_deferred_splice.load(Ordering::Acquire);
         (pending.old_anchor, Arc::clone(&guard.control), wake_driver)
     };
     if succeeded {
@@ -4357,6 +4339,57 @@ mod tests {
         assert!(saw_eos, "NF9 regression: item 1 hung at EOS after cancelled splice");
     }
 
+    /// A paused player of one song of 20 s, which is far from its end while the test looks.
+    #[cfg(feature = "pipewire")]
+    fn paused_song(dir: &Path) -> Player {
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join("song.wav");
+        write_ramped_wav(&path, 960_000);
+        let config = PlayerConfig {
+            audio: AudioTarget::Capture(OutConfig::default()),
+            start_paused: true,
+            buffer_config: PlaybackBufferConfig {
+                max_ahead_ns: 200_000_000,
+                ..PlaybackBufferConfig::default()
+            },
+            ..PlayerConfig::default()
+        };
+        let player = Player::open_file(&path, config).unwrap();
+        wait_until("the run is paused", || player.control().is_paused());
+        player
+    }
+
+    #[cfg(feature = "pipewire")]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "waited 10 s until {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn an_item_whose_change_failed_and_then_ends_leaves_the_one_that_plays_alone() {
+        let dir = std::env::temp_dir().join(format!("pf-play-foreign-{}", std::process::id()));
+        let mut player = paused_song(&dir);
+        let next = dir.join("next.wav");
+        write_test_wav(&next, 24_000, -12_000);
+        let splice = Arc::clone(player.splice.as_ref().unwrap());
+        let signal = splice.lock().unwrap().signal.clone().unwrap();
+
+        let failed = GaplessAnchor::new(BRANCH_AUDIO, true);
+        failed.set_signal(Arc::clone(&signal));
+        failed.mark_branch_eos(StampKind::Audio);
+        wait_until("the run thread has looked", || {
+            splice.lock().unwrap().last_splice_thread.is_some()
+        });
+        assert_eq!(splice.lock().unwrap().active_anchor.state(), AnchorState::Playing);
+        assert!(player.queue_next_file(&next).is_ok(), "the song is far from its end");
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(feature = "pipewire")]
     #[test]
     fn failed_branch_flush_cancels_pending_local_seek_in_player() {
@@ -4913,7 +4946,6 @@ mod tests {
                 pending_splices: VecDeque::new(),
                 queued_next: None,
                 deferred_queued_next: None,
-                deferred_splice_gen: None,
                 has_deferred_splice: Arc::new(AtomicBool::new(false)),
                 pending_events: VecDeque::new(),
                 pending_failed_errors: Vec::new(),
@@ -5025,7 +5057,6 @@ mod tests {
                 pending_splices: VecDeque::new(),
                 queued_next: None,
                 deferred_queued_next: None,
-                deferred_splice_gen: None,
                 has_deferred_splice: Arc::new(AtomicBool::new(false)),
                 pending_events: VecDeque::new(),
                 pending_failed_errors: Vec::new(),
@@ -5625,7 +5656,6 @@ mod tests {
             pending_splices: VecDeque::new(),
             queued_next: None,
             deferred_queued_next: None,
-            deferred_splice_gen: None,
             has_deferred_splice: Arc::new(AtomicBool::new(false)),
             pending_events: VecDeque::new(),
             pending_failed_errors: Vec::new(),
@@ -6435,7 +6465,6 @@ mod tests {
             pending_splices: VecDeque::new(),
             queued_next: None,
             deferred_queued_next: None,
-            deferred_splice_gen: None,
             has_deferred_splice: Arc::new(AtomicBool::new(false)),
             pending_events: VecDeque::new(),
             pending_failed_errors: Vec::new(),
@@ -7662,11 +7691,10 @@ mod tests {
                 (
                     guard.last_splice_thread,
                     format!(
-                        "active={:?} anchor={:?} has_next={} deferred={:?} has_def={} queued={} pending={} paused={} pend_pause={} pos={:?} fin={}",
+                        "active={:?} anchor={:?} has_next={} deferred={} queued={} pending={} paused={} pend_pause={} pos={:?} fin={}",
                         guard.active_item_id,
                         guard.active_anchor.state(),
                         guard.active_anchor.should_hold_eos(),
-                        guard.deferred_splice_gen,
                         guard.has_deferred_splice.load(Ordering::Acquire),
                         guard.queued_next.is_some(),
                         guard.pending_splices.len(),
@@ -9082,7 +9110,6 @@ mod tests {
                 pending_splices: VecDeque::new(),
                 queued_next: None,
                 deferred_queued_next: None,
-                deferred_splice_gen: None,
                 has_deferred_splice: Arc::new(AtomicBool::new(false)),
                 pending_events: VecDeque::new(),
                 pending_failed_errors: Vec::new(),

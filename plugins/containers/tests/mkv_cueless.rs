@@ -1669,3 +1669,26 @@ fn a_text_caption_cued_without_a_duration_is_sent_at_a_seek_behind_the_next_one(
         }
     }
 }
+
+/// Typeset ASS builds a sign of any count of events up at once, more than the reads in flight and
+/// than the pool has buffers. Past what a hostile Cues is held to the latest are read.
+#[test]
+fn every_caption_up_at_a_seek_is_sent_however_many_there_are() {
+    for (count, sent) in [(70u64, 70), (150, 150), (4_200, 4_096)] {
+        let captions: Vec<(u64, u64)> = (0..count).map(|n| (2_000 + n, 16_000)).collect();
+        let film = Film { secs: 30, key: &|s| s % 2 == 0, captions: &captions, ..FILM };
+        let file = film.build();
+        let cues = untimed_cues(&file, &film, true);
+        for streams in [&[VIDEO, TEXT][..], &[VIDEO, SOUND, TEXT]] {
+            let set = |demux: MkvDemux| demux.with_cues(cues.clone(), Some(0));
+            let mut play = Play::with(Serving::Ranges, None, &file, streams, set);
+            play.seek(10_300);
+            play.until(|_| false);
+            let want: Vec<(u64, bool)> =
+                captions[(count - sent) as usize..].iter().map(|text| (text.0, true)).collect();
+            let texts = play.taken(TEXT);
+            assert_eq!((texts.len(), play.taken(VIDEO)[0]), (want.len(), (10_000, true)));
+            assert_eq!(texts, want, "{count} up, {streams:?}");
+        }
+    }
+}

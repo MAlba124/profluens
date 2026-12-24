@@ -56,8 +56,8 @@ use crate::mkv::extras::{Extras, MkvExtras, parse_attachments, parse_chapters};
 use crate::mkv::false_keys::{FalseCues, near};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::index::{
-    CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of,
-    overlaps, placed, up_at,
+    CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, UP_MAX, cue_end, cue_ends,
+    cue_entries_of, overlaps, placed, up_at,
 };
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::mux_multi::HeldPools;
@@ -3384,7 +3384,7 @@ impl MkvDemux {
         self.still_done = false;
         self.held_false_keys = [None; 8];
         let up_from = from.to_byte.min(byte);
-        self.up = if self.still_track(ctx).is_some() { None } else { self.up_from(up_from) };
+        self.up = if self.still_track(ctx).is_some() { None } else { self.up_from(ctx, up_from) };
         (self.read_to, self.restart_ns) = (0, from.at.nanos().unwrap_or(0));
         (self.rap_read, self.key_backs) = (None, 0);
         self.pad_tracks.iter_mut().for_each(|pt| pt.read_to = None);
@@ -3421,8 +3421,8 @@ impl MkvDemux {
     }
 
     /// The read of the captions a restart at `byte` leaves behind, none when the linked tracks
-    /// are read by their cues anyway or have none there.
-    fn up_from(&self, byte: u64) -> Option<Cued> {
+    /// are read by their cues anyway or have none there. The latest [`UP_MAX`] of more.
+    fn up_from(&self, ctx: &Ctx, byte: u64) -> Option<Cued> {
         let of = &self.seek.of_cues;
         if self.cued.is_some() || !of.aside_on || of.aside.is_empty() {
             return None;
@@ -3432,7 +3432,12 @@ impl MkvDemux {
             of.aside.contains(&n) && pads.iter().any(|pt| pt.linked && pt.track_number == n)
         };
         let (seek, from) = (&self.seek, self.cued_from);
-        let refs = up_at(&seek.cues, &seek.parsed.tracks, &seek.ends, &aside, byte, from);
+        let mut refs = up_at(&seek.cues, &seek.parsed.tracks, &seek.ends, &aside, byte, from);
+        let over = refs.len().saturating_sub(UP_MAX);
+        if over > 0 {
+            log!(ctx, Level::Warn, "captions_up_cut", from = from, left_out = over, max = UP_MAX);
+            refs.drain(..over);
+        }
         (!refs.is_empty()).then(|| Cued::new(refs, &[], seek.tick, 0))
     }
 

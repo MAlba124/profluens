@@ -8,7 +8,7 @@ pub(crate) use profluens_core::pipeline::CAPTION_REACH;
 use profluens_core::pipeline::IndexEntry;
 
 use crate::mkv::codec::{family_for, is_audio_family, is_video_family, lead_of};
-use crate::mkv::cued::{IN_FLIGHT, Ref, in_order};
+use crate::mkv::cued::{Ref, in_order};
 use crate::mkv::cues::{Cues, TrackView};
 use crate::mkv::reader::Track;
 
@@ -264,10 +264,13 @@ pub(crate) fn placed(cues: &Cues, tracks: &[Track]) -> Vec<u64> {
     tracks.iter().filter(|t| is_caption(t)).map(|t| t.track_number).filter(all).collect()
 }
 
+/// The most captions up at a restart that are read aside. Typeset ASS has hundreds up at once, a
+/// Cues that names more is taken for a hostile one.
+pub(crate) const UP_MAX: usize = 4096;
+
 /// The blocks a restart at `byte` reads past of the `aside` tracks' captions still to show at
 /// `point`, ascending by time. One up at the point, and one a remux stored ahead of its time,
-/// both in a Cluster before `byte`. One without a duration is up as [`captions`] takes it. The
-/// latest [`IN_FLIGHT`] when a hostile Cues names more.
+/// both in a Cluster before `byte`. One without a duration is up as [`captions`] takes it.
 // Cold path, once per restart.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn up_at(
@@ -298,7 +301,6 @@ pub(crate) fn up_at(
     }
     let mut refs = in_order(&refs);
     refs.dedup_by_key(|r| (r.cluster, r.relative));
-    refs.drain(..refs.len().saturating_sub(IN_FLIGHT));
     refs
 }
 

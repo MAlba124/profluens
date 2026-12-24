@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::mkv::ebml::{self, id};
-use profluens_containers::mkv::{MatroskaWriter, MkvDemux, TrackConfig, parse_seek_head};
+use profluens_containers::mkv::{
+    Cue, Cues, MatroskaWriter, MkvDemux, TrackConfig, parse_seek_head,
+};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};
@@ -1624,5 +1626,46 @@ fn a_seek_past_the_keys_known_beside_captions_walks_to_its_target_once() {
             Some(&(40_000, true)),
             "{streams:?}, the film read {times} times"
         );
+    }
+}
+
+/// The film's keys and captions as Cues without a CueDuration, each caption's block placed or not.
+fn untimed_cues(file: &[u8], film: &Film<'_>, placed: bool) -> Cues {
+    let clusters = clusters(file);
+    let cue = |ms: u64, track: u64, relative: Option<u64>| {
+        let byte = clusters[(ms / 1_000) as usize];
+        Cue { time_ns: ms * MS, track, byte, duration_ns: None, relative }
+    };
+    let keys = (0..film.secs).filter(|&s| (film.key)(s)).map(|s| cue(s * 1_000, 1, None));
+    let blocks = file.windows(7).enumerate().filter(|(_, window)| *window == b"caption");
+    let captions = film.captions.iter().zip(blocks).map(|(&(ms, _), (text, _))| {
+        let cluster = clusters[(ms / 1_000) as usize] as usize;
+        let data = ebml::read_element_header(file, cluster).unwrap().data_start;
+        // the BlockGroup's and the Block's heads and the block's own are 8 octets
+        cue(ms, 3, placed.then_some((text - 8 - data) as u64))
+    });
+    Cues::of(&keys.chain(captions).collect::<Vec<_>>())
+}
+
+/// CueDuration is optional (RFC 9559 section 5.1.5.1.2.4) and text captions overlap, so a later
+/// one is no end of one that lasts by its BlockDuration.
+#[test]
+fn a_text_caption_cued_without_a_duration_is_sent_at_a_seek_behind_the_next_one() {
+    let captions = [(2_000, 16_000), (4_000, 2_000), (7_000, 500)];
+    let film = Film { secs: 30, key: &|s| s % 2 == 0, captions: &captions, ..FILM };
+    let file = film.build();
+    for placed in [true, false] {
+        let cues = untimed_cues(&file, &film, placed);
+        for streams in [&[VIDEO, TEXT][..], &[SOUND, TEXT], &[TEXT]] {
+            for to_ms in [3_500, 5_100, 10_300, 17_900] {
+                let set = |demux: MkvDemux| demux.with_cues(cues.clone(), Some(0));
+                let mut play = Play::with(Serving::Ranges, None, &file, streams, set);
+                play.seek(to_ms);
+                play.until(|_| false);
+                let texts = play.taken(TEXT);
+                let how = format!("{to_ms} ms, {streams:?}, placed {placed}, {texts:?}");
+                assert_eq!(texts.iter().filter(|text| text.0 == 2_000).count(), 1, "{how}");
+            }
+        }
     }
 }

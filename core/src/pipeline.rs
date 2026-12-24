@@ -291,8 +291,8 @@ pub const CAPTION_REACH: u64 = 20_000_000_000;
 pub struct Caption {
     pub stream: u32,
     pub time_ns: u64,
-    /// Its duration's end, else its stream's next caption, the stream's last reaches
-    /// [`CAPTION_REACH`].
+    /// Its duration's end, else for a bitmap its stream's next caption. A text of no known
+    /// duration and the stream's last reach [`CAPTION_REACH`].
     pub end_ns: u64,
     pub byte: u64,
 }

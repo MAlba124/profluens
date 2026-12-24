@@ -89,6 +89,8 @@ pub(crate) struct Cued {
     slots: VecDeque<Slot>,
     next: usize,
     proposal: Option<Proposal>,
+    /// The tracks whose captions show beside each other.
+    texts: Vec<u64>,
     scale: u64,
     pub(crate) dropped: u32,
     read: u64,
@@ -118,9 +120,11 @@ impl Cued {
         Some(refs)
     }
 
+    /// Reads `refs` from the blocks up at `from_ns` on, `texts` the tracks whose captions show
+    /// beside each other.
     // Cold path, once per cued read.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn new(refs: Vec<Ref>, scale: u64, from_ns: u64) -> Cued {
+    pub(crate) fn new(refs: Vec<Ref>, texts: &[u64], scale: u64, from_ns: u64) -> Cued {
         let mut clusters: Vec<u64> = refs.iter().map(|r| r.cluster).collect();
         clusters.sort_unstable();
         clusters.dedup();
@@ -132,6 +136,7 @@ impl Cued {
             slots: VecDeque::with_capacity(IN_FLIGHT),
             next: 0,
             proposal: None,
+            texts: texts.to_vec(),
             scale: scale.max(1),
             dropped: 0,
             read: 0,
@@ -144,7 +149,7 @@ impl Cued {
 
     /// Reads on from the blocks up at `from_ns`. One without a duration, a bitmap composition,
     /// is up until its track's next, so each track's last one before `from_ns` is read too,
-    /// within the caption reach.
+    /// within the caption reach. Of a text every one there is, any may outlast the next.
     pub(crate) fn restart(&mut self, from_ns: u64) {
         self.slots.clear();
         self.proposal = None;
@@ -163,8 +168,8 @@ impl Cued {
             if r.time_ns < reach {
                 break;
             }
-            let last = !self.refs[i + 1..ahead].iter().any(|o| o.track == r.track);
-            if r.duration_ns.is_none() && last {
+            let last = || !self.refs[i + 1..ahead].iter().any(|o| o.track == r.track);
+            if r.duration_ns.is_none() && (self.texts.contains(&r.track) || last()) {
                 next = i;
             }
         }
@@ -447,15 +452,16 @@ mod tests {
         };
         let open = [cue(3, 1_000, None), cue(3, 3_000, None), cue(3, 5_000, None)];
         let refs = Cued::refs(&Cues::of(&open), &[3]).expect("placed");
-        let c = Cued::new(refs.clone(), 1_000_000, 4_000_000_000);
+        let c = Cued::new(refs.clone(), &[], 1_000_000, 4_000_000_000);
         assert_eq!(c.resume_time(), Some(3_000_000_000), "the one up at 4 s");
-        let c = Cued::new(refs.clone(), 1_000_000, 5_000_000_000);
+        let c = Cued::new(refs.clone(), &[], 1_000_000, 5_000_000_000);
         assert_eq!(c.resume_time(), Some(3_000_000_000), "up until 5 s, the next starts there");
-        let c = Cued::new(refs, 1_000_000, 40_000_000_000);
+        let c = Cued::new(refs, &[], 1_000_000, 40_000_000_000);
         assert_eq!(c.resume_time(), None, "past the reach");
         let timed = [cue(3, 1_000, Some(500)), cue(3, 3_000, Some(500)), cue(3, 5_000, Some(500))];
         let c = Cued::new(
             Cued::refs(&Cues::of(&timed), &[3]).expect("placed"),
+            &[],
             1_000_000,
             4_000_000_000,
         );
@@ -464,17 +470,22 @@ mod tests {
             [cue(3, 1_000, None), cue(7, 2_000, None), cue(3, 3_000, None), cue(7, 6_000, None)];
         let c = Cued::new(
             Cued::refs(&Cues::of(&two), &[3, 7]).expect("placed"),
+            &[],
             1_000_000,
             4_000_000_000,
         );
         assert_eq!(c.resume_time(), Some(2_000_000_000), "track 7's last before 4 s too");
+        let refs = Cued::refs(&Cues::of(&two), &[3, 7]).expect("placed");
+        let from = |ns| Cued::new(refs.clone(), &[3], 1_000_000, ns).resume_time();
+        assert_eq!(from(4_000_000_000), Some(1_000_000_000), "a text may outlast its next");
+        assert_eq!(from(22_000_000_000), Some(3_000_000_000), "within the reach");
     }
 
     #[test]
     fn blocks_are_read_at_their_cues_in_order() {
         let (f, cues) = file(&[(1_000, &[(0, "a"), (700, "b")]), (5_000, &[(10, "c")])], 100);
         let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("all placed");
-        let mut c = Cued::new(refs, 1_000_000, 0);
+        let mut c = Cued::new(refs, &[], 1_000_000, 0);
         let got = read(&mut c, &f);
         let ms = 1_000_000;
         let want = [(1_000 * ms, "a"), (1_700 * ms, "b"), (5_010 * ms, "c")];
@@ -491,7 +502,8 @@ mod tests {
         let long = "x".repeat(BLOCK_FIRST as usize * 2);
         let (f, mut cues) = file(&[(0, &[(0, "a"), (100, &long), (200, "c")])], 0);
         cues[2].relative = cues[2].relative.map(|r| r + 1);
-        let mut c = Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), 1_000_000, 0);
+        let mut c =
+            Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), &[], 1_000_000, 0);
         let got = read(&mut c, &f);
         assert_eq!(got[0].1.as_deref(), Some("a"));
         assert_eq!(got[1].1.as_ref().map(|s| s.len()), Some(long.len()), "read again whole");
@@ -499,7 +511,8 @@ mod tests {
         assert_eq!(c.dropped, 1);
         assert!(!c.untrusted(), "blocks read before it");
         cues[0].relative = cues[0].relative.map(|r| r + 1);
-        let mut c = Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), 1_000_000, 0);
+        let mut c =
+            Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), &[], 1_000_000, 0);
         read(&mut c, &f);
         assert!(c.untrusted(), "the first dropped");
     }
@@ -509,7 +522,7 @@ mod tests {
         let long = "x".repeat(BLOCK_FIRST as usize * 2);
         let (bytes, cues) = file(&[(0, &[(0, &long), (100, "b")])], 0);
         let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
-        let mut cued = Cued::new(refs, 1_000_000, 0);
+        let mut cued = Cued::new(refs, &[], 1_000_000, 0);
         let got = read_within(&mut cued, &bytes, BLOCK_FIRST);
         let texts: Vec<_> = got.iter().map(|frame| frame.1.as_deref()).collect();
         assert_eq!(texts, [None, Some("b")]);
@@ -531,7 +544,7 @@ mod tests {
         let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
         assert_eq!(refs, clean);
         for (from, want) in [(0, &["a", "b", "c"][..]), (2_000, &["c"][..])] {
-            let mut cued = Cued::new(refs.clone(), ms, from * ms);
+            let mut cued = Cued::new(refs.clone(), &[], ms, from * ms);
             let got = read(&mut cued, &bytes);
             let texts: Vec<_> = got.iter().filter_map(|frame| frame.1.as_deref()).collect();
             assert_eq!(texts, want, "from {from} ms");
@@ -599,7 +612,8 @@ mod tests {
             duration_ns: None,
             relative: Some(0),
         }));
-        let mut c = Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), 1_000_000, 0);
+        let mut c =
+            Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), &[], 1_000_000, 0);
         let got = read(&mut c, &f);
         assert_eq!(got.len(), n as usize + 1);
         assert_eq!(got[0].1.as_deref(), Some("a"));

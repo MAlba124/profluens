@@ -221,9 +221,16 @@ fn is_caption(t: &Track) -> bool {
     !is_audio_family(family_for(&t.codec_id)) && !is_video_family(family_for(&t.codec_id))
 }
 
+/// Whether captions of `track` show beside each other, a text. A bitmap composition replaces
+/// the one before.
+pub(crate) fn overlaps(track: &Track) -> bool {
+    matches!(family_for(&track.codec_id), "subtitle/srt" | "subtitle/ass" | "subtitle/vtt")
+}
+
 /// Every cue of every caption track as `(track, start, end, byte)` in cue order, and the
-/// caption tracks the Cues leave out. A cue without a duration, a bitmap composition, is up
-/// until its track's next cue.
+/// caption tracks the Cues leave out. A cue without a duration (RFC 9559 section 5.1.5.1.2.4) is
+/// up until its track's next cue for a bitmap composition. A text may outlast the next, only
+/// its block says, and is taken to be up for the reach.
 // Cold path, once per stream and link change.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn captions(cues: &Cues, tracks: &[Track]) -> (Vec<CaptionSpan>, Vec<u64>) {
@@ -237,7 +244,10 @@ pub(crate) fn captions(cues: &Cues, tracks: &[Track]) -> (Vec<CaptionSpan>, Vec<
         for (i, (time, byte)) in points(own).enumerate() {
             let end = match own.duration_ns(i) {
                 Some(d) => time.saturating_add(d),
-                None => times.get(i + 1).map_or(time.saturating_add(CAPTION_REACH), |&n| n),
+                None => {
+                    let next = times.get(i + 1).filter(|_| !overlaps(t));
+                    next.map_or(time.saturating_add(CAPTION_REACH), |&n| n)
+                }
             };
             spans.push((t.track_number, time, end.max(time), byte));
         }
@@ -256,11 +266,13 @@ pub(crate) fn placed(cues: &Cues, tracks: &[Track]) -> Vec<u64> {
 
 /// The blocks a restart at `byte` reads past of the `aside` tracks' captions still to show at
 /// `point`, ascending by time. One up at the point, and one a remux stored ahead of its time,
-/// both in a Cluster before `byte`. The latest [`IN_FLIGHT`] when a hostile Cues names more.
+/// both in a Cluster before `byte`. One without a duration is up as [`captions`] takes it. The
+/// latest [`IN_FLIGHT`] when a hostile Cues names more.
 // Cold path, once per restart.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn up_at(
     cues: &Cues,
+    tracks: &[Track],
     ends: &[CueEnd],
     aside: &dyn Fn(u64) -> bool,
     byte: u64,
@@ -270,11 +282,13 @@ pub(crate) fn up_at(
     let mut refs: Vec<Ref> = Vec::new();
     for v in cues.tracks().filter(|v| aside(v.track())) {
         let track = v.track();
+        let text = tracks.iter().any(|t| t.track_number == track && overlaps(t));
         let within = v.times().partition_point(|&t| t < reach(point));
         for (i, (time_ns, cluster)) in points(v).take(within).enumerate() {
             let duration_ns = v.duration_ns(i);
             let end = match duration_ns {
                 Some(d) => time_ns.saturating_add(d),
+                None if text => reach(time_ns),
                 None => cue_end(ends, track, time_ns).unwrap_or(reach(time_ns)),
             };
             if let Some(relative) = v.relative(i).filter(|_| cluster < byte && end > point) {
@@ -292,7 +306,8 @@ pub(crate) fn up_at(
 pub(crate) type CueEnd = (u64, u64, Option<u64>);
 
 /// Every cue of every caption track by track then start, ending at its CueDuration, else at its
-/// track's next cue. A track's last cue without a duration has no end.
+/// track's next cue, where a block that states no duration ends (section 5.1.3.5.3). A track's
+/// last cue without a duration has no end.
 // Cold path, once per Cues read.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn cue_ends(cues: &Cues, tracks: &[Track]) -> Vec<CueEnd> {
@@ -812,6 +827,28 @@ mod tests {
         assert_eq!(at(7), (5_000, 80), "14 s, the last one is up for the reach");
     }
 
+    /// Texts overlap, so one without a CueDuration is up for the reach whatever comes next.
+    #[test]
+    fn a_text_cue_without_a_duration_is_up_past_the_next() {
+        for codec in ["S_TEXT/UTF8", "S_TEXT/ASS", "S_TEXT/WEBVTT"] {
+            let (mut cues, mut tracks) = film(false);
+            tracks.push(track(3, codec));
+            let placed = |time, byte| Cue { relative: Some(7), ..cue(3, time, byte, None) };
+            cues.extend([placed(55 * S / 10, 3_400), placed(9 * S, 5_600)]);
+            cues.sort_by_key(|c| c.time_ns);
+            let entries = cue_entries(&cues, &tracks, &|n| n == 3, 1_000_000);
+            assert_eq!(entries[2].restart_ns, 4 * S, "4 s, nothing up");
+            for entry in &entries[3..] {
+                let from = (entry.restart, entry.restart_ns);
+                assert_eq!(from, (3_000, 4 * S), "{codec} at {}", entry.time_ns);
+            }
+            let packed = Cues::of(&cues);
+            let ends = cue_ends(&packed, &tracks);
+            let up = |at| up_at(&packed, &tracks, &ends, &|n| n == 3, 7_000, at).len();
+            assert_eq!([up(12 * S), up(255 * S / 10), up(29 * S)], [2, 1, 0], "{codec}");
+        }
+    }
+
     #[test]
     fn a_caption_block_ends_at_its_tracks_next_cue_the_last_without_one() {
         let (mut cues, mut tracks) = film(false);
@@ -1225,7 +1262,7 @@ mod tests {
         assert_eq!(placed(&packed, &tracks), [3, 4]);
         let ends = cue_ends(&packed, &tracks);
         let up = |on: &dyn Fn(u64) -> bool, byte: u64, at: u64| -> Vec<(u64, u64)> {
-            let refs = up_at(&packed, &ends, on, byte, at * S);
+            let refs = up_at(&packed, &tracks, &ends, on, byte, at * S);
             refs.iter().map(|r| (r.track, r.time_ns / S)).collect()
         };
         let both = |_: u64| true;

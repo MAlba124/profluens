@@ -57,7 +57,7 @@ use crate::mkv::false_keys::{FalseCues, near};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::index::{
     CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, cue_end, cue_ends, cue_entries_of,
-    placed, up_at,
+    overlaps, placed, up_at,
 };
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::mux_multi::HeldPools;
@@ -3424,8 +3424,9 @@ impl MkvDemux {
         let aside = |n: u64| {
             of.aside.contains(&n) && pads.iter().any(|pt| pt.linked && pt.track_number == n)
         };
-        let refs = up_at(&self.seek.cues, &self.seek.ends, &aside, byte, self.cued_from);
-        (!refs.is_empty()).then(|| Cued::new(refs, self.seek.tick, 0))
+        let (seek, from) = (&self.seek, self.cued_from);
+        let refs = up_at(&seek.cues, &seek.parsed.tracks, &seek.ends, &aside, byte, from);
+        (!refs.is_empty()).then(|| Cued::new(refs, &[], seek.tick, 0))
     }
 
     /// The lead of a seek to `at`, none without a linked video track.
@@ -3580,7 +3581,12 @@ impl MkvDemux {
             Some(refs) => {
                 log!(ctx, Level::Debug, "cued", blocks = refs.len() as u64, from = self.cued_from);
                 self.up = None;
-                self.cued = Some(Cued::new(refs, self.seek.tick, self.cued_from));
+                let mut texts = numbers;
+                texts.retain(|&n| {
+                    let mut tracks = self.seek.parsed.tracks.iter();
+                    tracks.any(|t| t.track_number == n && overlaps(t))
+                });
+                self.cued = Some(Cued::new(refs, &texts, self.seek.tick, self.cued_from));
                 Read::Cued
             }
             None => {

@@ -1635,6 +1635,11 @@ struct Walk {
 #[derive(Default)]
 struct Hold {
     on: bool,
+    /// The run in hand flags every picture a key. Where the NAL types name none the group starts
+    /// at the first.
+    every: bool,
+    /// The group starts at such a picture.
+    weak: bool,
     bytes: usize,
     /// Where a source that went back for another track resumes this one.
     from: u64,
@@ -2561,10 +2566,11 @@ impl Mp4Reader {
         }
         match (key, past) {
             (true, false) => {
-                hold.bytes = 0;
+                (hold.bytes, hold.weak) = (0, false);
                 hold.group.clear();
             }
-            (false, _) if hold.group.is_empty() => return None,
+            (false, _) if hold.group.is_empty() && !hold.every => return None,
+            (false, _) if hold.group.is_empty() => hold.weak = true,
             (true, true) if hold.group.is_empty() => {
                 walk.release(track);
                 return Some(sample);
@@ -2579,7 +2585,8 @@ impl Mp4Reader {
         if past {
             walk.release(track);
         } else if walk.holds.iter().map(|hold| hold.bytes).sum::<usize>() > HELD_MAX {
-            match self.tables.last_key_before(&walk.walked, bound_ns, from) {
+            let weak = walk.holds[track].weak;
+            match weak || self.tables.last_key_before(&walk.walked, bound_ns, from) {
                 true => walk.release(track),
                 false => walk.holds[track] = Hold { on: true, ..Hold::default() },
             }
@@ -3754,12 +3761,10 @@ impl Walk {
                             others += 1;
                         }
                     }
-                    // flags that call every picture a key do not tell which is. Behind pictures
-                    // held the NAL types say it, else the first is read for one and what comes
-                    // before the point is decoded
-                    if rule.rap.is_some() && others == 0 {
-                        best = best.and(first).filter(|_| self.holds[track].group.is_empty());
-                    }
+                    // flags that call every picture a key do not tell which is, the NAL types do
+                    let every = rule.rap.is_some() && others == 0;
+                    best = best.filter(|_| !every);
+                    self.holds[track].every = every;
                     cut[track] = match self.passes(track, rule, (best, first), past, 0) {
                         Pass::From(n) | Pass::Held(n) => n,
                         Pass::None => usize::MAX,

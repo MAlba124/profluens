@@ -794,6 +794,33 @@ fn a_seek_into_a_fragment_that_flags_every_picture_a_key_starts_at_its_random_ac
     }
 }
 
+/// Where they are all keys the last at the point is one of them, none before it is decoded.
+#[test]
+fn a_seek_into_a_fragment_of_keys_alone_starts_at_the_last_before_the_point() {
+    let mut film = Film::plain();
+    film.pictures.iter_mut().for_each(|one| one.kind = Kind::Idr);
+    let file = fragmented(&film);
+    for way in &WAYS[1..] {
+        for (after, to, from) in [(200, 2750, 27), (3300, 2000, 20), (3300, 1950, 19)] {
+            let ran = run(&file, *way, Some((after, to, SeekMode::Accurate)));
+            assert_eq!(stamps(ran.landed(0)), TENTHS(from..40), "{way:?} {to}");
+        }
+    }
+}
+
+/// Pictures all flagged keys of which the NAL types name none still open, at the first I picture
+/// behind the one the fragment starts with.
+#[test]
+fn a_seek_into_a_fragment_of_i_pictures_alone_is_read_from_its_first() {
+    let mut film = Film::plain();
+    film.pictures.iter_mut().skip(1).for_each(|one| one.kind = Kind::Intra);
+    let file = fragmented(&film);
+    for way in &WAYS[1..] {
+        let ran = run(&file, *way, Some((3300, 2700, SeekMode::Accurate)));
+        assert_eq!(stamps(ran.landed(0)), TENTHS(21..40), "{way:?}");
+    }
+}
+
 /// A film of one IDR that calls every picture a key opens on the flag at last, a pushed seek
 /// would show nothing up to its end.
 #[test]

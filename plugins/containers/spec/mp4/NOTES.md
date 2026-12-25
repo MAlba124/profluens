@@ -206,8 +206,7 @@ A sync sample of H.264 or H.265 is checked against its NAL types once read, a fi
 flat file goes back to the random access point before. A source that cannot go back puts
 nothing of the track out before the next one, or the next I picture of H.264 where the file calls
 that a key. After 600 samples it takes the flag. A seek into a fragment whose samples are all
-flagged sync goes on with the pictures held from the fragments before by the NAL types, without
-any it reads it from its first.
+flagged sync starts at the last the NAL types name before the point, without any at its first.
 
 Pictures shown before an open point and decoded behind it may refer to pictures before it. Where
 a track starts at one, the start of the file or behind a seek, those are flagged decode only up

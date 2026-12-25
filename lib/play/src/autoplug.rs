@@ -10,9 +10,11 @@ use profluens_audio::{
 use profluens_audio::{AudioEq, AudioGain, AudioStretch};
 use profluens_core::element::Element;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
+use profluens_core::level::Limit;
 use profluens_core::pipeline::Pipeline;
 #[cfg(feature = "pipewire")]
 use profluens_core::time::Rate;
+use profluens_core::time::Timestamp;
 use profluens_core::topology::Leave;
 use profluens_core_elements::flow::{PlaybackBuffer, PlaybackBufferConfig, PlaybackBufferHandle};
 use profluens_libav::{
@@ -582,6 +584,10 @@ pub fn build_subtitle_tail(pipeline: &mut Pipeline) -> SubtitleTail {
     SubtitleTail { sink_id, cue_board }
 }
 
+/// What each of the two links behind a picture decoder holds. Without it a decoder fills its pool,
+/// 64 pictures decoded again behind every seek.
+const PICTURES_AHEAD: Limit = Limit::time(Timestamp::from_millis(300));
+
 fn rollback_elements(pipeline: &mut Pipeline, created: &[ElementId]) {
     for elem in created.iter().rev() {
         let _ = pipeline.remove(*elem, Leave::Cut);
@@ -643,6 +649,8 @@ pub fn attach_video_branch(
         } else {
             pipeline.link(buf_id.src(PlaybackBuffer::OUT), stamper_id.sink(BranchStamper::IN))?;
         }
+        pipeline.set_link_limit(stamper_id, PICTURES_AHEAD)?;
+        pipeline.set_link_limit(spec.tail_sink_id, PICTURES_AHEAD)?;
         pipeline.link(stamper_id.src(BranchStamper::OUT), spec.tail_sink_id.sink(FrameSink::IN))?;
         Ok(())
     })();
@@ -790,8 +798,10 @@ mod tests {
         BRANCH_AUDIO, BRANCH_TEXT, BRANCH_VIDEO, GaplessAnchor, GaplessTimeline, ItemId, StampKind,
         TimelineSegment,
     };
-    use profluens_core::time::Timestamp;
+    use profluens_core::clock::MockClock;
+    use profluens_core::time::Rational;
     use profluens_core_elements::testing::TestSrc;
+    use profluens_video::{PixelFormat, VideoFormat, VideoTestSrc};
 
     fn dummy_timeline() -> Arc<GaplessTimeline> {
         GaplessTimeline::new(TimelineSegment {
@@ -954,6 +964,36 @@ mod tests {
             Err(PlayError::UnsupportedCodec { kind: TrackKind::Audio, family: "audio/unknown" })
         ));
         assert_eq!(pipeline.element_count(), before);
+    }
+
+    #[test]
+    fn the_links_behind_every_picture_branch_are_bounded_by_time() {
+        let mut pipeline = Pipeline::new();
+        let vtail = build_video_tail(&mut pipeline, &SinkChoice::Raw);
+        let format = VideoFormat::new(16, 16, PixelFormat::I420, Rational { num: 24, den: 1 });
+        let src = pipeline.add(VideoTestSrc::new(format, 1, 1));
+        let anchor = GaplessAnchor::new(BRANCH_VIDEO, false);
+        let own = Arc::clone(&anchor);
+        let stamper = BranchStamper::new(ItemId(1), StampKind::Video, None, own, dummy_timeline());
+        let spec = VideoBranchSpec {
+            src_element: src,
+            src_pad: SrcPad(0),
+            family: VIDEO_RAW_FAMILY,
+            profile: VideoProfileHint::default(),
+            tail_sink_id: vtail.entry_id,
+            gpu_channel: None,
+            use_hardware: false,
+            custom_factory: None,
+            buffer_config: PlaybackBufferConfig::default(),
+        };
+        let branch = attach_video_branch(&mut pipeline, &spec, stamper).expect("a branch");
+        let tap = pipeline.tap_handle();
+        let _run = pipeline.step(Arc::new(MockClock::new())).expect("a run");
+        for (element, pad) in
+            [(branch.elements[1], BranchStamper::IN), (vtail.entry_id, FrameSink::IN)]
+        {
+            assert_eq!(tap.link_limit(element, pad), Some(PICTURES_AHEAD));
+        }
     }
 
     #[test]

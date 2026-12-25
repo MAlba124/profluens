@@ -180,7 +180,8 @@ library is a dependency of any kind.
   16 MiB, as MP4Box states the `tfdt` of a segment's first fragment alone. Past that the
   fragment is taken to state its own, and a track that does not starts on its packets' grid
   near the track that is timed. A pushed source cannot look back for the caption up, so with a
-  text track such a movie is read from its first fragment there.
+  text track such a movie is read from its first fragment there. So is one without a list on any
+  source, MP4Box stores captions tens of seconds ahead of the pictures of their time.
 - **Not read.** A `sidx` that refers to another `sidx` is stepped over. `saio`/`saiz`
   and `senc` (encrypted samples), `sbgp`/`sgpd` in a fragment, and the sample description
   a `tfhd` or `trex` names, every sample of a fragment is taken to be of the first.

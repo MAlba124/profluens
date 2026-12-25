@@ -1044,6 +1044,37 @@ fn a_pushed_seek_among_heads_without_a_time_keeps_the_caption_up() {
     }
 }
 
+/// The captions of the whole movie lie in its first fragments, as MP4Box stores them. A second seek
+/// restarts at none it walked past them.
+#[test]
+fn a_second_seek_among_heads_without_a_time_keeps_captions_stored_far_ahead() {
+    let cues = [(0, 43, "first"), (43, 5, "ahead"), (48, 4, "last")];
+    let film = shaped(&Shape {
+        every: 2,
+        text: Some(&cues),
+        listed: Listed::Nowhere,
+        texts: 1,
+        ahead: 40,
+        timeless: true,
+        ..Shape::default()
+    });
+    let steps = [
+        Do::Till(Some(1_000)),
+        Do::On(1, 1_000),
+        Do::Till(Some(3_000)),
+        Do::Seek(16_500, SeekMode::Accurate),
+        Do::Till(Some(20_000)),
+        Do::Seek(34_500, SeekMode::Accurate),
+        Do::Till(None),
+    ];
+    for pushed in [false, true] {
+        let ran = script(&film.file, Mp4Demux::resolved(film.reader()), pushed, &steps);
+        let shown = ran.after_flush(1);
+        assert!(shown.ends_with(&[43 * S, 48 * S]), "pushed {pushed} {shown:?}");
+        assert_eq!(ran.after_flush(0).first(), Some(&(34 * S)), "pushed {pushed}");
+    }
+}
+
 /// A caption stored in a fragment no index names goes on from the times of the one named before it.
 #[test]
 fn a_seek_back_among_heads_without_a_time_finds_a_caption_between_two_it_knows() {

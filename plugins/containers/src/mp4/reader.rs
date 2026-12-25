@@ -1287,8 +1287,10 @@ impl Tables {
         if let Some(frag) = &self.frag {
             let found = found.unwrap_or(&frag.known);
             // no list says where a pushed source finds the captions up, and without decode times
-            // no fragment on the way back to them says how far it is
-            let whole = pushed && found.timeless() && self.has_captions();
+            // no fragment on the way back to them says how far it is. Nor does a list say how far
+            // ahead of the point those behind it are stored where there is none
+            let unlisted = pushed || frag.fragments.is_empty();
+            let whole = unlisted && found.timeless() && self.has_captions();
             let walked = if whole { &[][..] } else { walked };
             let places = frag.places(&self.tracks, walked, found);
             let points = if whole { &[][..] } else { places.points };

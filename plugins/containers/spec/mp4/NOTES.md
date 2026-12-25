@@ -140,28 +140,27 @@ library is a dependency of any kind.
   followed a read a fragment by the sizes each names (`frag::TailAt`,
   `Tables::sidx_chain`) up to `frag::MAX_SIDX_READS` reads, past which the length reached
   is scaled by bytes. An empty edit states no length.
-- **Seeking.** `Tables::fragments` is the index, from a `sidx` in the head and the chain
-  behind it or from the `mfra` handed to `Mp4Reader::indexed`. Their times are presentation
-  times with the edit list applied (§8.8.10, §8.16.3), so its media time is not taken
-  off again. A reference of a `sidx` for video that states no access point (`starts_with_SAP`
-  0, `SAP_type` 0) is no place to restart. One with a type is from `SAP_delta_time` past its
-  start on, or from its end on where a delta in the list cannot be true, MP4Box writes 0 and
-  -1. A list that states none for any reference is taken as one that leaves it out, and
-  every fragment listed counts. A seek ahead of the first access point stated starts at the
-  first fragment. `Tables::restart` names the `moof` of the last indexed
-  fragment at or before what any track needs, and with no index the first fragment, so a file
-  with neither is sought by reading it from its first fragment to the target, all of it
-  through the source and none of it through a decoder. Sound need not lie with the pictures
-  of its time. A sound track with a list of its own is read from the fragment that names, one
-  without from as far ahead as the most any fragment read so far, or the first and the last,
-  stores it behind its pictures, up to 30 s. Behind the restart each track is let through by
-  its stamps. Audio passes from its pre-roll ahead of the point. Video passes from the last sync sample at or before the point. A
-  fragment need not start with one (§8.8.4), so the pictures from the last seen on are
-  copied and held until one past the point, or the end of the stream, says that no later
-  one comes before it. An H.264 or H.265 picture the flags leave out counts as one by its
-  NAL types. At most 64 MiB are held, the rows that list the pictures counted. A
-  larger group goes out from its key where the index or the fragments read before the seek
-  name it as the last before the point, else video starts at the next key.
+- **Seeking.** `Tables::fragments` is the index, from a `sidx` in the head and the chain behind it
+  or from the `mfra` handed to `Mp4Reader::indexed`. Their times are presentation times with the
+  edit list applied (§8.8.10, §8.16.3), so its media time is not taken off again. A reference of a
+  `sidx` for video that states no access point (`starts_with_SAP` 0, `SAP_type` 0) is no place to
+  restart. One with a type is from `SAP_delta_time` past its start on, or from its end on where a
+  delta in the list cannot be true, MP4Box writes 0 and -1. A list that states none for any
+  reference is taken as one that leaves it out, and every fragment listed counts. A seek ahead of
+  the first access point stated starts at the first fragment. `Tables::restart` names the `moof`
+  of the last indexed fragment at or before what any track needs, and with no index the first
+  fragment, so a file with neither is sought by reading it from its first fragment to the target,
+  all of it through the source and none of it through a decoder. Sound need not lie with the
+  pictures of its time. A sound track with a list of its own is read from the fragment that names,
+  one without from as far ahead as the most any fragment read so far, or the first and the last,
+  stores it behind its pictures, up to 30 s. Behind the restart each track is let through by its
+  stamps. Audio passes from its pre-roll ahead of the point. Video passes from the last sync
+  sample at or before the point. A fragment need not start with one (§8.8.4), so the pictures from
+  the last seen on are copied and held until one past the point, or the end of the stream, says
+  that no later one comes before it. An H.264 or H.265 picture the flags leave out counts as one
+  by its NAL types. At most 64 MiB are held, the rows that list the pictures counted. A larger
+  group goes out from its key where the index or the fragments read before the seek name it as the
+  last before the point, else video starts at the next key.
 - **The times of a `tfra`** are those shown, by §8.8.10. GStreamer and Bento4 write the
   decode time, others count from the first sample or leave the edit list out. The first
   fragment, read with the head, says how far they are from its key as shown, and all are
@@ -192,11 +191,11 @@ Each `stsc` row names the `stsd` entry its chunks' samples are of. A track is de
 entry of its first samples. Where a later sample names another entry the pad tells its format
 again and sends that entry's codec head ahead of the sample, and so it does behind a seek,
 whichever way it crossed the change. An entry that differs from the one before it in its
-`data_reference_index`, a pixel aspect ratio, a bitrate or a name alone is no change. A row that names an entry the `stsd` does not hold, or one that does not parse,
-or one past the 1024th, keeps the entry of the row before. A track with an entry whose codec head
-is longer than 16 KiB keeps the first alone, a change sends one again. Samples of an entry of another codec
-family than the first (`encv` behind `avc1`) are left out with a warning, the pad stays what
-it was linked as.
+`data_reference_index`, a pixel aspect ratio, a bitrate or a name alone is no change. A row that
+names an entry the `stsd` does not hold, or one that does not parse, or one past the 1024th, keeps
+the entry of the row before. A track with an entry whose codec head is longer than 16 KiB keeps
+the first alone, a change sends one again. Samples of an entry of another codec family than the
+first (`encv` behind `avc1`) are left out with a warning, the pad stays what it was linked as.
 
 ## Random access points (§8.6.2, §8.9, §10.4)
 
@@ -206,8 +205,8 @@ The version 2 default entry of an `sgpd`, a compact `csgp` and `num_leading_samp
 read. A group of more than 2^20 samples is left out.
 
 A sync sample of H.264 or H.265 is checked against its NAL types once read, a file without an
-`stss` and one that flags every sample of a fragment call all of theirs keys. Behind a seek a pulled
-flat file goes back to the random access point before. A source that cannot go back puts
+`stss` and one that flags every sample of a fragment call all of theirs keys. Behind a seek a
+pulled flat file goes back to the random access point before. A source that cannot go back puts
 nothing of the track out before the next one, or the next I picture of H.264 where the file calls
 that a key. After 600 samples it takes the flag. A seek into a fragment whose samples are all
 flagged sync starts at the last the NAL types name before the point, without any at its first.

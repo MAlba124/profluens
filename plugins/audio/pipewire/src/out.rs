@@ -25,6 +25,8 @@ const SCRATCH_FRAMES: usize = 8192;
 const MIN_INTERP_NS: u64 = 5_000_000;
 const MAX_INTERP_NS: u64 = 100_000_000;
 const NS_PER_SEC: u128 = 1_000_000_000;
+// The clock jumps ahead with no signal when the device delay drops, a wait sees it this late.
+const MAX_NAP_NS: u64 = 100_000_000;
 const EPOCH_SHIFT: u32 = 48;
 const AWAITING_POST_FLUSH_BIT: u64 = 1u64 << 47;
 const FRAMES_MASK: u64 = AWAITING_POST_FLUSH_BIT - 1;
@@ -889,7 +891,7 @@ impl Clock for AudioClock {
         let now_val = self.now().0;
         match deadline.0.saturating_sub(now_val) {
             0 => Nap::Due,
-            left => Nap::Sleep(Duration::from_nanos(left.min(20_000_000))),
+            left => Nap::Sleep(Duration::from_nanos(left.min(MAX_NAP_NS))),
         }
     }
 }
@@ -1880,6 +1882,16 @@ pub(crate) mod tests {
 
         let drift_ns = after_resume.0.saturating_sub(before_pause.0);
         assert!(drift_ns < 5_000_000, "pause/resume ratcheted clock by {drift_ns} ns");
+    }
+
+    #[test]
+    fn nap_is_the_time_left_up_to_its_cap() {
+        let (out, _renderer) = AudioOut::capture(OutConfig::default());
+        let clock = out.clock();
+        assert_eq!(clock.nap(Timestamp::ZERO), Nap::Due);
+        let nap = |ms| clock.nap(Timestamp::from_millis(ms));
+        assert_eq!(nap(42), Nap::Sleep(Duration::from_millis(42)), "a picture gap is one wait");
+        assert_eq!(nap(5_000), Nap::Sleep(Duration::from_nanos(MAX_NAP_NS)));
     }
 
     #[test]

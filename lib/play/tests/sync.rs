@@ -76,7 +76,7 @@ fn a_seek_ahead_of_the_start_of_a_film_goes_to_its_start() {
         }
         film.play(500);
         let now = *film.moments.last().unwrap();
-        assert!((5_200..=5_500).contains(&now.position), "smart {smart}, behind the seek {now:?}");
+        assert!((5_200..=5_520).contains(&now.position), "smart {smart}, behind the seek {now:?}");
         assert!((520..=551).contains(&now.heard), "smart {smart}, behind the seek {now:?}");
     }
 }

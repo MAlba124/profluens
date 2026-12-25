@@ -179,6 +179,10 @@ pub(crate) fn parse_stsd_at(body: &[u8], timescale: u32) -> Result<SampleEntry, 
 /// The most entries of one `stsd` read.
 pub(crate) const MAX_ENTRIES: usize = 1024;
 
+/// The longest codec head a track of several entries is followed with, real ones take some hundred
+/// bytes. Each change sends one again, which a small file could name for every sample.
+const MAX_TURNED: usize = 16 << 10;
+
 /// The sample entries the chunks of a track name (8.7.4).
 pub(crate) struct Described {
     /// Each entry in the order the chunks first name it, never empty.
@@ -211,7 +215,8 @@ fn alike(one: &SampleEntry, other: &SampleEntry) -> bool {
 
 /// The entries of the `stsd` payload `body` that rows of the `stsc` payload `stsc` with samples
 /// name, the first entry where there are none. A row that names an entry there is none of, one
-/// that does not parse or one past [`MAX_ENTRIES`] keeps the entry of the row before.
+/// that does not parse or one past [`MAX_ENTRIES`] keeps the entry of the row before. One with a
+/// head past [`MAX_TURNED`] leaves all rows to the first.
 pub(crate) fn described(
     body: &[u8],
     stsc: Option<&[u8]>,
@@ -266,6 +271,11 @@ pub(crate) fn described(
     }
     if entries.is_empty() {
         entries.push(parse_stsd_at(body, timescale)?);
+    }
+    let heavy =
+        |entry: &SampleEntry| entry.codec_head.len().max(entry.config_record.len()) > MAX_TURNED;
+    if entries.iter().any(heavy) {
+        entries.truncate(1);
     }
     if entries.len() == 1 {
         slots.clear();

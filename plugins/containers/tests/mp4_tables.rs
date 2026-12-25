@@ -647,6 +647,25 @@ fn an_entry_of_the_same_description_or_of_none_changes_nothing() {
     }
 }
 
+/// Each change would send one of them again, so a small file could ask for any amount.
+#[test]
+fn a_track_with_a_codec_head_of_no_real_length_keeps_its_first() {
+    let mut film = Film::plain();
+    let pps = [&[0x68, 0xCB, 0x83, 0xCB][..], &[0x20; 20_000]].concat();
+    let avcc = [&AVCC[..32], &(pps.len() as u16).to_be_bytes(), &pps].concat();
+    let mut heavy = vec![0u8; 78];
+    heavy[7] = 1;
+    heavy[24..28].copy_from_slice(&[0, 128, 0, 96]);
+    heavy.extend(boxed(b"avcC", &avcc));
+    film.video.push(boxed(b"avc1", &heavy));
+    film.pictures.iter_mut().skip(1).step_by(2).for_each(|one| one.entry = 2);
+    for way in WAYS {
+        let ran = run(&film.file(), way, None);
+        assert_eq!(heads(&ran.seen[0]), [(avc_head(0x20), 0)], "{way:?}");
+        assert_eq!(stamps(&ran.seen[0]), TENTHS(0..40), "{way:?}");
+    }
+}
+
 /// A decoder of the first codec makes nothing of them, an encrypted tail for one.
 #[test]
 fn samples_of_another_codec_are_left_out_and_told_once() {

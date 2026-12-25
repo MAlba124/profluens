@@ -40,7 +40,8 @@ const PARTED_BUFFERS: i64 = 8;
 /// Added to running time to cut in, a span at a slow rate can reach under zero.
 const CUT_LIFT: Timestamp = Timestamp::from_secs(3_600);
 const MIN_WAKE_MS: u64 = 1;
-const MAX_WAKE_MS: u64 = 10;
+// Errors and a pause set outside wait this long at most, a ring under 200 ms is asked sooner.
+const MAX_WAKE_MS: u64 = 50;
 const DEFAULT_EOS_DRAIN_CAP_MS: u64 = 2_000;
 const EOS_QUANTUM_MARGIN_FRAMES: usize = 1024;
 const PAUSED_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1164,6 +1165,28 @@ mod tests {
             wake < Duration::from_secs(1),
             "expected bounded wake_within when ring is full, got {wake:?}"
         );
+    }
+
+    #[test]
+    fn full_ring_is_asked_again_within_a_quarter_of_it() {
+        for ring_secs in [0.02, 0.05, 0.1, 0.5, 1.0] {
+            let (sink, _renderer) =
+                PipeWireSink::capture(OutConfig { ring_secs, follow_rate: true });
+            let ring = Arc::clone(sink.out.ring());
+            let mut harness = Harness::new(sink);
+            fix_stereo_f32(&mut harness, 48_000);
+            let chunk = encode_frames(&[[0.5, 0.5]; 2048]);
+            for idx in 0..50u64 {
+                let mut buf = harness.alloc(&chunk);
+                buf.pts = Timestamp::from_nanos(frames_to_ns(2048 * idx as usize, 48_000));
+                harness.push(buf).unwrap();
+            }
+            let held_ms = ring.len() as u64 / CHANNELS as u64 / 48;
+            let (_until, wake) = harness.take_wakes();
+            assert!(wake >= Duration::from_millis(MIN_WAKE_MS));
+            let most_ms = (held_ms / 4 + 1).min(MAX_WAKE_MS);
+            assert!(wake <= Duration::from_millis(most_ms), "{held_ms} ms held, {wake:?}");
+        }
     }
 
     #[test]

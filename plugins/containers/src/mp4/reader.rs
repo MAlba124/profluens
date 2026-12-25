@@ -3678,8 +3678,11 @@ impl Walk {
             return independent;
         }
         if independent && !self.found.untimed {
-            let past_first = listed.first().is_some_and(|first| first.offset < at);
-            (self.found.sure, self.found.fresh) = (past_first, self.found.fresh || past_first);
+            // a segment's first states its times where the others may not
+            let anchors = tables.frag.as_ref().map_or(&[][..], |frag| &frag.anchors);
+            let tells = listed.first().is_some_and(|first| first.offset < at)
+                && anchors.binary_search(&at).is_err();
+            (self.found.sure, self.found.fresh) = (tells, self.found.fresh || tells);
             return true;
         }
         if !self.found.untimed {

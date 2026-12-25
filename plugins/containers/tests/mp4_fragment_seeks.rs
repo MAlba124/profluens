@@ -335,6 +335,11 @@ impl Made {
     /// Plays `first` pictures and some through the element, seeks, and gives what went out behind
     /// the flush. None where the player stays in the group it is in.
     fn play(&self, pulled: bool, first: usize, ms: u32) -> Option<Out> {
+        self.play_on(pulled, &[(first, ms)])
+    }
+
+    /// [`Self::play`] with a seek for each of `seeks`, counted from the one before.
+    fn play_on(&self, pulled: bool, seeks: &[(usize, u32)]) -> Option<Out> {
         let clock = MockClock::new();
         let shared: Arc<dyn Clock> = Arc::new(clock.clone());
         let mut p = Pipeline::with(DebugSpec::parse("warn"), false, Arc::clone(&shared));
@@ -354,11 +359,16 @@ impl Made {
             p.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
         }
         let mut run: Stepped = p.step(Arc::clone(&shared)).unwrap();
-        let mut sought = false;
+        let mut sought = 0usize;
         for _ in 0..1_000_000u64 {
-            if !sought && out.lock().unwrap().numbers[0].len() > first {
+            let due = |seen: &Seen, first: usize| {
+                seen.flushes == [sought as u32; 2] && seen.numbers[0].len() > first
+            };
+            if let Some(&(first, ms)) = seeks.get(sought)
+                && due(&out.lock().unwrap(), first)
+            {
                 p.control().seek(Timestamp(u64::from(ms) * MS), SeekMode::Accurate).unwrap();
-                sought = true;
+                sought += 1;
             }
             run.service();
             let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) else {
@@ -372,8 +382,8 @@ impl Made {
         }
         let _ = run.finish();
         let seen = out.lock().unwrap();
-        assert!(sought, "the seek came before the end");
-        (seen.flushes == [1, 1]).then(|| seen.numbers.clone())
+        assert_eq!(sought, seeks.len(), "the seeks came before the end");
+        (seen.flushes == [sought as u32; 2]).then(|| seen.numbers.clone())
     }
 
     /// Every way to run a seek to `ms` gives what the file means.
@@ -719,6 +729,29 @@ fn a_seek_among_fragments_without_decode_times_restarts_at_a_segment() {
                 assert_eq!(out, film.due(ms), "to {ms} ms from {first}, {segment} a segment");
             }
         }
+    }
+}
+
+/// A seek that lands on the start of a segment read a fragment that states its times. That says
+/// nothing of the others, so one right behind it goes back to such a start too.
+#[test]
+fn a_seek_right_behind_one_to_the_start_of_a_segment_restarts_at_a_segment() {
+    let (cut, segment) = (20, 3);
+    let mut film = Film::even(cut * 7, 20, cut, Listed::SidxDeltas);
+    // a second into a fragment, so the sound of a key lies in it too
+    film.keys = std::iter::once(0).chain((1..7).map(|n| n * cut + 10)).collect();
+    (film.segment, film.size) = (segment, 40_000);
+    // the sound of a fragment starts a few packets behind its pictures
+    let shifted = |packet: u32| if packet == 0 { 0 } else { packet + 4 };
+    let all = film.cuts.last().expect("a fragment").packets.end;
+    for (n, cut) in film.cuts.iter_mut().enumerate() {
+        cut.timed = n % segment == 0;
+        cut.packets = shifted(cut.packets.start)..shifted(cut.packets.end).min(all);
+    }
+    let film = film.made();
+    for ms in [9_950, 11_000] {
+        let out = film.play_on(false, &[(2, 7_500), (0, ms)]).expect("two seeks");
+        assert_eq!(out, film.due(ms), "to {ms} ms");
     }
 }
 

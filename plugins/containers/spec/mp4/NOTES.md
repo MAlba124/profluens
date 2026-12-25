@@ -176,8 +176,8 @@ library is a dependency of any kind.
   fragment says which time a `tfra` states, when its key is shown (§8.8.10) or decoded, with
   the edit list or without. A fragment is a place to restart where every track with samples
   is timed so, or where a chained `sidx` starts a segment. Where a list covers not every track
-  and no listed fragment past the first was read, a restart goes back to such a place up to
-  16 MiB, as MP4Box states the `tfdt` of a segment's first fragment alone. Past that the
+  and no listed fragment that starts no segment was read, a restart goes back to such a place
+  up to 16 MiB, as MP4Box states the `tfdt` of a segment's first fragment alone. Past that the
   fragment is taken to state its own, and a track that does not starts on its packets' grid
   near the track that is timed. A pushed source cannot look back for the caption up, so with a
   text track such a movie is read from its first fragment there. So is one without a list on any

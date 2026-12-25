@@ -1785,6 +1785,8 @@ impl Group {
         let trace_t0 = self.shared.tracing.load(Ordering::Relaxed).then(|| self.shared.trace_ns());
         self.deliver_due_events(i, progressed)?;
         self.drop_refused(i);
+        // One said in an event ahead of a pass that rested on a full ring is not this pass's.
+        self.ctxs[i].take_end_held();
         let with_input = !(i == 0 && (self.is_source || self.fan_in));
         let pending = self.ctxs[i].pending();
         let flow = process_within(&mut *self.elements[i], &mut self.ctxs[i], with_input, room);
@@ -3747,6 +3749,15 @@ mod tests {
         let mark = r.down[0].0.try_pop().expect("the consumer holds the mark");
         assert!(mark.eos && mark.is_empty());
         assert!(r.down[0].0.try_pop().is_none(), "exactly one mark");
+    }
+
+    #[test]
+    fn an_end_held_before_the_pass_does_not_hold_it() {
+        let mut r = rig(vec![source(0)], &[], &[0]);
+        r.group.ctxs[0].hold_end();
+        assert_eq!(settle(&mut r), IDLE);
+        assert_eq!(r.group.phase, Phase::Ended);
+        assert!(r.down[0].0.try_pop().is_some_and(|batch| batch.eos));
     }
 
     #[test]

@@ -918,8 +918,6 @@ fn release(region: NonNull<Region>, slot: u32) {
     if let Some(side) = r.side.get() {
         side.claims[slot as usize].store(0, Ordering::Release);
     }
-    // The next owner's count, set here so the acquirer never writes the slot's line.
-    r.counts[slot as usize].store(1, Ordering::Relaxed);
     if r.locked {
         return release_locked(region, slot);
     }
@@ -2052,8 +2050,13 @@ impl Drop for Memory {
         // As in `Arc`'s drop, release orders our use of the bytes before the next owner's.
         let count = &r.counts[self.slot as usize];
         // The one view goes back with no atomic write, the push's release ordering our use.
-        if count.load(Ordering::Acquire) == 1 || count.fetch_sub(1, Ordering::Release) == 1 {
+        if count.load(Ordering::Acquire) == 1 {
+            // Left at one, so a slot never shared keeps its count's line shared by both cores.
+            release(region, self.slot);
+        } else if count.fetch_sub(1, Ordering::Release) == 1 {
             let _ = count.load(Ordering::Acquire);
+            // The next owner's count, set here so the acquirer never writes the slot's line.
+            count.store(1, Ordering::Relaxed);
             release(region, self.slot);
         }
     }

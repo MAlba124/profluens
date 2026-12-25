@@ -1977,13 +1977,15 @@ impl<C: Codec> Element for VideoDec<C> {
             self.aim(ctx);
         }
         loop {
+            let held = !self.queue.ready.is_empty();
             // No slot, stop taking input. Held pictures keep EOS waiting.
             if !self.emit(ctx)? {
                 ctx.hold_end();
                 return Ok(Flow::Ok);
             }
+            // A picture put out goes downstream now, the next decode would hold it back.
             // Decode-only takes no slot, so check for a pending seek or skip here.
-            if ctx.command_pending() {
+            if held && self.pending.is_none() || ctx.command_pending() {
                 return Ok(Flow::Ok);
             }
             let (inbuf, again) = match self.pending.take() {

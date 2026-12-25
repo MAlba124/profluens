@@ -16,6 +16,7 @@ use profluens_core::error::Error;
 use profluens_core::event::Event;
 use profluens_core::format::{FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::harness::Harness;
+use profluens_core::id::FormatId;
 use profluens_core::memory::{Memory, Pool, PoolConfig};
 use profluens_core::time::Timestamp;
 use profluens_video::color::{Matrix, Range};
@@ -500,7 +501,7 @@ fn no_slot_holds_the_picture_and_stops_taking_input() {
     drop(staged);
 
     h.crank().expect("crank");
-    assert_eq!(calls().len(), 3, "unit 2 decoded once the held picture left");
+    assert_eq!(calls().len(), 2, "the held picture goes out ahead of the next decode");
     let out = h.drain_outputs();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].pts, Timestamp::from_nanos(10));
@@ -512,6 +513,21 @@ fn no_slot_holds_the_picture_and_stops_taking_input() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].pts, Timestamp::from_nanos(20));
     assert_eq!(calls().len(), 3, "nothing decoded twice");
+}
+
+#[test]
+fn a_picture_out_ends_the_call_and_the_units_behind_it_wait() {
+    let mut h = Harness::new(FakeDec::new());
+    let mut units = Batch::new(FormatId(0));
+    for (at, op) in [HIDE, SHOW, SHOW, HIDE, TWO].into_iter().enumerate() {
+        units.push(unit(&mut h, op, 2, at as u64 * 10));
+    }
+    h.push_batch(units).expect("push");
+    for (decoded, shown) in [(2, 1), (3, 1), (5, 2)] {
+        assert_eq!((calls().len(), h.drain_outputs().len()), (decoded, shown));
+        h.crank().expect("crank");
+    }
+    assert_eq!((calls().len(), h.drain_outputs().len()), (5, 0), "all of it decoded once");
 }
 
 #[test]
@@ -1256,8 +1272,11 @@ fn a_codec_out_of_slots_is_given_the_unit_again() {
     assert_eq!(staged.len(), slack, "only the units before got out");
     drop(staged);
     h.crank().expect("crank");
-    let out = h.drain_outputs();
-    assert_eq!(out.len(), 2, "the starved unit and the show unit behind it");
+    let mut out = h.drain_outputs();
+    assert_eq!(out.len(), 1, "the starved unit alone");
+    h.crank().expect("crank");
+    out.extend(h.drain_outputs());
+    assert_eq!(out.len(), 2, "and the show unit behind it");
     assert_eq!(out[0].pts, Timestamp::from_nanos(slack as u64 * 10));
     assert_eq!(
         out[0].memory.data(),

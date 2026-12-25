@@ -2,14 +2,19 @@ use std::cell::RefCell;
 use std::fmt;
 use std::io::{self, Write};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::Thread;
+#[cfg(not(loom))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+#[cfg(loom)]
+use loom::sync::atomic::AtomicU64;
 
 use crate::clock::Clock;
 use crate::id::ElementId;
 use crate::ring::{Consumer, Producer, spsc};
+use crate::station::Station;
 use crate::time::Timestamp;
 
 /// Log severity, most severe first.
@@ -354,6 +359,7 @@ impl LogRecord {
 pub struct LogSink {
     tx: Producer<LogRecord>,
     dropped: Arc<AtomicU64>,
+    hub: &'static LogHub,
 }
 
 impl LogSink {
@@ -362,6 +368,7 @@ impl LogSink {
         if self.tx.try_push(rec).is_err() {
             self.dropped.fetch_add(1, Relaxed);
         }
+        self.hub.rouse();
     }
 
     pub fn dropped(&self) -> u64 {
@@ -433,9 +440,14 @@ impl LogDrain {
 }
 
 pub fn log_channel(capacity: usize) -> (LogSink, LogDrain) {
+    channel_on(&LOG_DRAIN, capacity)
+}
+
+fn channel_on(hub: &'static LogHub, capacity: usize) -> (LogSink, LogDrain) {
     let (tx, rx) = spsc::<LogRecord>(capacity);
     let dropped = Arc::new(AtomicU64::new(0));
-    (LogSink { tx, dropped: dropped.clone() }, LogDrain { rx, dropped, reported: 0, last: None })
+    let sink = LogSink { tx, dropped: dropped.clone(), hub };
+    (sink, LogDrain { rx, dropped, reported: 0, last: None })
 }
 
 /// A log handle that stamps records with the current element.
@@ -788,67 +800,88 @@ pub(crate) fn close_lane(lane: &Lane) {
 /// The one log drain thread of the process, serving every threaded run.
 pub(crate) struct LogHub {
     waiting: Mutex<Waiting>,
+    /// Where the drain thread sleeps, signaled after a record, a drain or a run is put where it
+    /// looks.
+    station: Station,
     #[cfg(test)]
-    turns: AtomicU64,
+    turns: std::sync::atomic::AtomicU64,
 }
 
 struct Waiting {
-    thread: Option<Thread>,
+    started: bool,
     lanes: Vec<Lane>,
 }
 
-pub(crate) static LOG_DRAIN: LogHub = LogHub::new();
+// Lazy, as a loom atomic is not const.
+pub(crate) static LOG_DRAIN: LazyLock<LogHub> = LazyLock::new(LogHub::new);
+
+/// Gathers a burst into few writes, and the quiet a drain thread wants before it sleeps.
+#[cfg(not(loom))]
+const GATHER: Duration = Duration::from_millis(2);
 
 impl LogHub {
-    // A const empty list, no allocation.
+    // An empty list, no allocation.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) const fn new() -> LogHub {
+    pub(crate) fn new() -> LogHub {
         LogHub {
-            waiting: Mutex::new(Waiting { thread: None, lanes: Vec::new() }),
+            waiting: Mutex::new(Waiting { started: false, lanes: Vec::new() }),
+            station: Station::new(),
             #[cfg(test)]
-            turns: AtomicU64::new(0),
+            turns: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Wake the drain thread, for free of a syscall unless it sleeps.
+    pub(crate) fn rouse(&self) {
+        self.station.signal();
     }
 
     /// Hand a run's drains to the drain thread, started here at the first run that logs.
     pub(crate) fn register(&'static self, lane: &Lane) -> io::Result<()> {
         let mut waiting = lock(&self.waiting);
-        if waiting.thread.is_none() {
-            let builder = std::thread::Builder::new().name("pf-log-drain".into());
-            waiting.thread = Some(builder.spawn(|| self.run())?.thread().clone());
+        if !waiting.started {
+            std::thread::Builder::new().name("pf-log-drain".into()).spawn(|| self.run())?;
+            waiting.started = true;
         }
         waiting.lanes.push(Arc::clone(lane));
-        if let Some(thread) = &waiting.thread {
-            thread.unpark();
-        }
+        drop(waiting);
+        self.rouse();
         Ok(())
+    }
+
+    /// One look at every lane, true when a record was taken.
+    fn look(&self, lanes: &mut Vec<Lane>) -> bool {
+        #[cfg(test)]
+        self.turns.fetch_add(1, Relaxed);
+        lanes.append(&mut lock(&self.waiting).lanes);
+        let mut progressed = false;
+        lanes.retain(|lane| sweep_held(lane, &mut progressed));
+        progressed
     }
 
     // The process drain thread, not an element.
     #[allow(clippy::disallowed_methods)]
     fn run(&self) {
-        let (first, most) = (Duration::from_millis(2), Duration::from_millis(64));
-        let (mut idle, mut lanes, mut joining) = (first, Vec::new(), Vec::new());
+        let (mut lanes, mut gathered) = (Vec::new(), true);
         loop {
-            #[cfg(test)]
-            self.turns.fetch_add(1, Relaxed);
-            std::mem::swap(&mut lock(&self.waiting).lanes, &mut joining);
-            lanes.append(&mut joining);
-            if lanes.is_empty() {
-                // `register` unparks, so a run that comes while this checks is not missed.
-                std::thread::park();
-                idle = first;
-                continue;
-            }
-            let mut progressed = false;
-            lanes.retain(|lane| sweep_held(lane, &mut progressed));
-            match progressed {
-                true => idle = first,
-                false => {
-                    std::thread::park_timeout(idle);
-                    idle = (idle * 2).min(most);
-                }
-            }
+            self.turn(&mut lanes, &mut gathered);
+        }
+    }
+
+    /// One look, then a nap to gather more, or a sleep until a signal after an empty nap.
+    // The process drain thread, not an element.
+    #[allow(clippy::disallowed_methods)]
+    fn turn(&self, lanes: &mut Vec<Lane>, gathered: &mut bool) {
+        // Before the look, so what comes after it moves the epoch and ends the park at once.
+        let seen = self.station.epoch();
+        if self.look(lanes) {
+            *gathered = false;
+        } else if !*gathered {
+            #[cfg(not(loom))]
+            std::thread::sleep(GATHER);
+            *gathered = true;
+        } else {
+            self.station.park(seen, None, None);
         }
     }
 }
@@ -872,7 +905,7 @@ fn sweep_held(lane: &Lane, progressed: &mut bool) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 // Test vectors, not an element hot path.
 #[allow(clippy::disallowed_methods)]
 mod tests {
@@ -1184,8 +1217,8 @@ mod tests {
         }
     }
 
-    fn lane(session: u64, cap: usize, writer: &Arc<Routed>) -> (Log, Lane) {
-        let (sink, drain) = log_channel(cap);
+    fn lane(hub: &'static LogHub, session: u64, cap: usize, writer: &Arc<Routed>) -> (Log, Lane) {
+        let (sink, drain) = channel_on(hub, cap);
         let mut log = Log::new(sink, Arc::new(LevelFilter::with_level(Level::Trace)));
         log.set_session(session);
         let (_, joining) = spsc(1);
@@ -1204,9 +1237,9 @@ mod tests {
 
     #[test]
     fn two_runs_share_the_drain_thread_and_each_writer_gets_its_own_records() {
-        static HUB: LogHub = LogHub::new();
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
         let (a, b) = (Arc::new(Routed::default()), Arc::new(Routed::default()));
-        let ((log_a, lane_a), (log_b, lane_b)) = (lane(1, 256, &a), lane(2, 256, &b));
+        let ((log_a, lane_a), (log_b, lane_b)) = (lane(&HUB, 1, 256, &a), lane(&HUB, 2, 256, &b));
         HUB.register(&lane_a).unwrap();
         HUB.register(&lane_b).unwrap();
         for i in 0..100u64 {
@@ -1224,9 +1257,9 @@ mod tests {
 
     #[test]
     fn the_end_of_a_run_takes_its_drains_back_and_loses_no_record() {
-        static HUB: LogHub = LogHub::new();
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
         let w = Arc::new(Routed::default());
-        let (log, lane) = lane(3, 1 << 14, &w);
+        let (log, lane) = lane(&HUB, 3, 1 << 14, &w);
         HUB.register(&lane).unwrap();
         let emitted = 10_000u64;
         let log = std::thread::spawn(move || {
@@ -1249,9 +1282,9 @@ mod tests {
 
     #[test]
     fn the_drain_thread_parks_without_a_timeout_while_it_holds_no_run() {
-        static HUB: LogHub = LogHub::new();
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
         let w = Arc::new(Routed::default());
-        let (log, first) = lane(4, 64, &w);
+        let (log, first) = lane(&HUB, 4, 64, &w);
         HUB.register(&first).unwrap();
         log!(&log, Level::Info, "one", i = 0u64);
         wait_for("the first record", || w.len() == 1);
@@ -1263,7 +1296,7 @@ mod tests {
             HUB.turns.load(Relaxed) == before
         });
         assert!(still, "the drain thread kept turning with no run");
-        let (log, second) = lane(4, 64, &w);
+        let (log, second) = lane(&HUB, 4, 64, &w);
         HUB.register(&second).unwrap();
         log!(&log, Level::Info, "two", i = 1u64);
         wait_for("a run that registers wakes it", || w.len() == 2);
@@ -1271,9 +1304,9 @@ mod tests {
 
     #[test]
     fn the_drain_thread_still_counts_what_a_full_ring_drops() {
-        static HUB: LogHub = LogHub::new();
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
         let w = Arc::new(Routed::default());
-        let (log, lane) = lane(5, 4, &w);
+        let (log, lane) = lane(&HUB, 5, 4, &w);
         let emitted = 200u64;
         for i in 0..emitted {
             log!(&log, Level::Info, "x", i = i);
@@ -1293,10 +1326,11 @@ mod tests {
 
     #[test]
     fn a_writer_that_panics_loses_only_its_own_run() {
-        static HUB: LogHub = LogHub::new();
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
         let bad = Arc::new(Routed { panics: true, ..Routed::default() });
         let good = Arc::new(Routed::default());
-        let ((log_bad, lane_bad), (log_good, lane_good)) = (lane(6, 64, &bad), lane(7, 64, &good));
+        let ((log_bad, lane_bad), (log_good, lane_good)) =
+            (lane(&HUB, 6, 64, &bad), lane(&HUB, 7, 64, &good));
         HUB.register(&lane_bad).unwrap();
         log!(&log_bad, Level::Info, "boom", i = 0u64);
         wait_for("the bad run to be dropped", || lane_bad.lock().unwrap().is_none());
@@ -1327,9 +1361,9 @@ mod tests {
 
     #[test]
     fn a_run_that_logs_faster_than_its_writer_leaves_the_drain_to_the_others() {
-        static HUB: LogHub = LogHub::new();
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
         let echo = Arc::new(Echo::default());
-        let (sink, drain) = log_channel(64);
+        let (sink, drain) = channel_on(&HUB, 64);
         let mut log = Log::new(sink, Arc::new(LevelFilter::with_level(Level::Trace)));
         log.set_session(8);
         log!(&log, Level::Info, "echo", i = 0u64);
@@ -1341,7 +1375,7 @@ mod tests {
         HUB.register(&busy).unwrap();
         wait_for("the echo to run", || echo.seen.load(Relaxed) > 1000);
         let other = Arc::new(Routed::default());
-        let (log_other, lane_other) = lane(9, 64, &other);
+        let (log_other, lane_other) = lane(&HUB, 9, 64, &other);
         HUB.register(&lane_other).unwrap();
         log!(&log_other, Level::Info, "other", i = 0u64);
         wait_for("the other run's record past the busy one", || other.len() == 1);
@@ -1349,5 +1383,184 @@ mod tests {
         echo.log.lock().unwrap().take();
         close_lane(&busy);
         close_lane(&lane_other);
+    }
+
+    fn looks(hub: &LogHub) -> u64 {
+        hub.turns.load(Relaxed)
+    }
+
+    /// Whether some 300 ms pass with no look, a poll at 64 ms at most would show.
+    fn rests(hub: &LogHub) -> bool {
+        (0..20).any(|_| {
+            let before = looks(hub);
+            std::thread::sleep(Duration::from_millis(300));
+            looks(hub) == before
+        })
+    }
+
+    #[test]
+    fn a_quiet_run_lets_the_drain_thread_sleep_and_its_next_record_wakes_it() {
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
+        let w = Arc::new(Routed::default());
+        let (log, lane) = lane(&HUB, 10, 64, &w);
+        HUB.register(&lane).unwrap();
+        for round in 0..3 {
+            assert!(rests(&HUB), "the drain thread polls a run with nothing to say");
+            log!(&log, Level::Info, "one", i = round as u64);
+            wait_for("the record of a sleeping drain", || w.len() == round + 1);
+        }
+        close_lane(&lane);
+    }
+
+    #[test]
+    fn a_drain_that_joins_a_quiet_run_is_swept_from_its_first_record() {
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
+        let w = Arc::new(Routed::default());
+        let (tx, joining) = spsc(4);
+        let writer = Some(Arc::clone(&w) as Arc<dyn LogWriter>);
+        let drains = Drains { held: Vec::new(), joining, writer, styled: false };
+        let lane: Lane = Arc::new(Mutex::new(Some(drains)));
+        HUB.register(&lane).unwrap();
+        assert!(rests(&HUB));
+        let (sink, drain) = channel_on(&HUB, 64);
+        assert!(tx.try_push(drain).is_ok());
+        let log = Log::new(sink, Arc::new(LevelFilter::with_level(Level::Trace)));
+        log!(&log, Level::Info, "joined", i = 0u64);
+        wait_for("the joined element's record", || w.len() == 1);
+        close_lane(&lane);
+    }
+
+    #[test]
+    fn records_of_many_threads_with_pauses_all_arrive() {
+        static HUB: LazyLock<LogHub> = LazyLock::new(LogHub::new);
+        let w = Arc::new(Routed::default());
+        let made: Vec<(Log, Lane)> = (0..4).map(|k| lane(&HUB, k, 1024, &w)).collect();
+        let runs = made.into_iter().map(|(log, lane)| {
+            HUB.register(&lane).unwrap();
+            let emit = move || {
+                for i in 0..300u64 {
+                    log!(&log, Level::Info, "x", i = i);
+                    // Around the gather nap, so many a push meets a drain falling asleep.
+                    std::thread::sleep(Duration::from_micros(i * 13 % 3000));
+                }
+                log.dropped()
+            };
+            (std::thread::spawn(emit), lane)
+        });
+        let runs: Vec<_> = runs.collect();
+        let mut lanes = Vec::new();
+        for (emitter, lane) in runs {
+            assert_eq!(emitter.join().unwrap(), 0);
+            lanes.push(lane);
+        }
+        // No end of a run sweeps here, a lost wake would leave the last records behind.
+        wait_for("every record", || w.len() == 1200);
+        lanes.iter().for_each(close_lane);
+    }
+}
+
+// The sleep has no timeout, so a lost wake is a deadlock loom reports.
+#[cfg(all(test, loom))]
+#[allow(clippy::disallowed_methods)]
+mod loom_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64 as Tally;
+
+    /// Counts records, a drop notice for the records it stands for.
+    #[derive(Default)]
+    struct Count(Tally);
+
+    impl LogWriter for Count {
+        fn record(&self, rec: &LogRecord) {
+            let told = match (rec.event, rec.fields[0].val) {
+                ("log.dropped", FieldValue::Uint(n)) => n,
+                _ => 1,
+            };
+            self.0.fetch_add(told, Relaxed);
+        }
+
+        fn line(&self, _: Level, _: fmt::Arguments<'_>) {}
+    }
+
+    const RECORD: LogRecord = LogRecord {
+        ts: Timestamp::ZERO,
+        session: 0,
+        element: ElementId(0),
+        name: "",
+        level: Level::Warn,
+        event: "x",
+        nfields: 0,
+        fields: [EMPTY_FIELD; MAX_FIELDS],
+        text: Text::EMPTY,
+    };
+
+    /// A hub whose drain thread is the model's main thread.
+    fn hub() -> &'static LogHub {
+        let hub: &'static LogHub = Box::leak(Box::new(LogHub::new()));
+        lock(&hub.waiting).started = true;
+        hub
+    }
+
+    fn lane(held: Vec<LogDrain>, joining: Consumer<LogDrain>, count: &Arc<Count>) -> Lane {
+        let writer = Some(Arc::clone(count) as Arc<dyn LogWriter>);
+        Arc::new(Mutex::new(Some(Drains { held, joining, writer, styled: false })))
+    }
+
+    fn drain_until(hub: &LogHub, count: &Count, all: u64) {
+        let (mut lanes, mut gathered) = (Vec::new(), true);
+        while count.0.load(Relaxed) < all {
+            hub.turn(&mut lanes, &mut gathered);
+        }
+    }
+
+    #[test]
+    fn loom_log_push_or_drop_wakes_a_drain_falling_asleep() {
+        // Two pushes against a full turn of the drain take minutes unbounded.
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(4);
+        model.check(|| {
+            let (hub, count) = (hub(), Arc::new(Count::default()));
+            let (sink, drain) = channel_on(hub, 1);
+            let (_, joining) = spsc(1);
+            hub.register(&lane(vec![drain], joining, &count)).unwrap();
+            let pusher = loom::thread::spawn(move || {
+                sink.push(RECORD);
+                sink.push(RECORD);
+            });
+            drain_until(hub, &count, 2);
+            pusher.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_log_register_wakes_a_drain_falling_asleep() {
+        loom::model(|| {
+            let (hub, count) = (hub(), Arc::new(Count::default()));
+            let (sink, drain) = channel_on(hub, 1);
+            let (_, joining) = spsc(1);
+            let lane = lane(vec![drain], joining, &count);
+            let run = loom::thread::spawn(move || {
+                sink.push(RECORD);
+                hub.register(&lane).unwrap();
+            });
+            drain_until(hub, &count, 1);
+            run.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_log_a_drain_that_joins_is_swept() {
+        loom::model(|| {
+            let (hub, count) = (hub(), Arc::new(Count::default()));
+            let (tx, joining) = spsc(1);
+            hub.register(&lane(Vec::new(), joining, &count)).unwrap();
+            let edit = loom::thread::spawn(move || {
+                let (sink, drain) = channel_on(hub, 1);
+                assert!(tx.try_push(drain).is_ok());
+                sink.push(RECORD);
+            });
+            drain_until(hub, &count, 1);
+            edit.join().unwrap();
+        });
     }
 }

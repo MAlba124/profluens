@@ -3679,6 +3679,7 @@ impl Pipeline {
                 (logs[k], lost) = (None, (lost.0 + 1, ElementId(*el)));
             }
         }
+        LOG_DRAIN.rouse();
         if lost.0 > 0 {
             let error = Error::Topology(TopologyError::LogsLost { count: lost.0 });
             self.bus_sender.send(BusMessage::Warning { element: lost.1, error });

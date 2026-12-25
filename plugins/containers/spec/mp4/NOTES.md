@@ -165,7 +165,8 @@ library is a dependency of any kind.
 - **The times of a `tfra`** are those shown, by §8.8.10. GStreamer and Bento4 write the
   decode time, others count from the first sample or leave the edit list out. The first
   fragment, read with the head, says how far they are from its key as shown, and all are
-  moved by that.
+  moved by that. A list whose times go back by more than a second as the fragments are stored
+  is not read.
 - **Lists that name fragments without a key.** ffmpeg names every fragment it cuts by time
   as one that starts with an access point. One read that holds no sync sample by the time
   listed leaves the index, and a restart at one not read goes back twice the longest stretch

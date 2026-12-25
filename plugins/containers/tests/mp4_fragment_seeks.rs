@@ -665,6 +665,22 @@ fn a_seek_ahead_of_the_first_access_point_stated_starts_at_the_first_fragment() 
     film.assert_seeks(&[700, 1_950, 5_950]);
 }
 
+/// An `mfra` that names the fragments the other way round is not of its file, which is read as one
+/// without.
+#[test]
+fn a_seek_in_a_movie_whose_mfra_runs_backwards_lands_right() {
+    let mut film = Film::even(60, 10, 5, Listed::Mfra).made();
+    let rows = film.file.windows(4).position(|kind| kind == b"tfra").unwrap() + 4 + 16;
+    let offset = |n: usize| rows + 11 * n + 4;
+    let named: Vec<[u8; 4]> =
+        (0..6).map(|n| film.file[offset(n)..offset(n) + 4].try_into().unwrap()).collect();
+    for (n, at) in named.iter().rev().enumerate() {
+        film.file[offset(n)..offset(n) + 4].copy_from_slice(at);
+    }
+    assert_eq!(film.tables().fragments(), []);
+    film.assert_seeks(&[700, 1_950, 3_950, 5_950]);
+}
+
 /// Nothing states a decode time but the lists, each a time of its own, so a restart takes it from
 /// them, from the fragments walked, or reads from the start.
 #[test]

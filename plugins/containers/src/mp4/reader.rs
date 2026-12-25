@@ -3440,6 +3440,18 @@ fn thin(fragments: &mut Vec<FragmentRef>) {
     }
 }
 
+/// Whether the times of the `tfra` rows `rows`, each with its byte, ascend as their fragments are
+/// stored, a second for pictures shown out of order. A list that says otherwise is not of its file.
+fn in_file_order(rows: &mut [(u64, u64)], timescale: u32) -> bool {
+    rows.sort_unstable_by_key(|row| row.1);
+    let mut most = 0u64;
+    // GStreamer lists the end of a track at byte 0
+    rows.iter().filter(|row| row.1 > 0).all(|row| {
+        most = most.max(row.0);
+        row.0.saturating_add(u64::from(timescale)) >= most
+    })
+}
+
 fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>, listed: &mut [Rows]) {
     let Ok(h) = boxes::read_box_header(mfra, 0) else {
         return;
@@ -3449,6 +3461,17 @@ fn index_mfra(mfra: &[u8], tracks: &[Track], out: &mut Vec<FragmentRef>, listed:
     }
     let body = h.body(mfra);
     let Some(track) = tracks.get(lead_of(tracks).unwrap_or(0)) else { return };
+    let mut ordered = true;
+    let _ = boxes::for_each_child(body, |child| {
+        if child.kind == boxes::boxtype::TFRA {
+            let (id, mut rows) = frag::parse_tfra(child.body(body))?;
+            ordered &= id != track.track_id || in_file_order(&mut rows, track.timescale);
+        }
+        Ok(())
+    });
+    if !ordered {
+        return;
+    }
     let _ = boxes::for_each_child(body, |child| {
         if child.kind != boxes::boxtype::TFRA {
             return Ok(());

@@ -1293,8 +1293,15 @@ impl Tables {
             let places = frag.places(&self.tracks, walked, found);
             let points = if whole { &[][..] } else { places.points };
             let lead_ns = sound_lead(&self.rules);
+            // a sidx may state the first access point past the start, what lies before it is
+            // decoded from there
+            let ahead = frag.fragments.first().filter(|first| {
+                frag.points.is_some()
+                    && points.first().is_some_and(|key| first.time_ns < key.time_ns)
+            });
             let first = ((points.is_empty() && walked.is_empty()) || self.count > 0)
-                .then_some(FragmentRef { time_ns: 0, offset: frag.start });
+                .then_some(FragmentRef { time_ns: 0, offset: frag.start })
+                .or(ahead.copied());
             let listed = points.iter().chain(walked).copied();
             for f in first.into_iter().chain(listed) {
                 let holds = entries.is_empty() || !places.is_false(f.offset);

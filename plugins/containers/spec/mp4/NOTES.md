@@ -147,7 +147,8 @@ library is a dependency of any kind.
   0, `SAP_type` 0) is no place to restart. One with a type is from `SAP_delta_time` past its
   start on, or from its end on where a delta in the list cannot be true, MP4Box writes 0 and
   -1. A list that states none for any reference is taken as one that leaves it out, and
-  every fragment listed counts. `Tables::restart` names the `moof` of the last indexed
+  every fragment listed counts. A seek ahead of the first access point stated starts at the
+  first fragment. `Tables::restart` names the `moof` of the last indexed
   fragment at or before what any track needs, and with no index the first fragment, so a file
   with neither is sought by reading it from its first fragment to the target, all of it
   through the source and none of it through a decoder. Sound need not lie with the pictures

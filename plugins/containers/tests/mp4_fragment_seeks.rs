@@ -650,6 +650,21 @@ fn a_sidx_that_states_no_access_point_at_all_still_lists_its_fragments() {
     bare.assert_seeks(&[700, 2_000, 3_950, 5_950]);
 }
 
+/// A `sidx` whose first reference states no access point says nothing of what is shown before the
+/// one it does state. A seek there lands where the movie starts and not past its target.
+#[test]
+fn a_seek_ahead_of_the_first_access_point_stated_starts_at_the_first_fragment() {
+    let mut film = Film::even(60, 10, 10, Listed::Sidx).made();
+    // the flags of the first reference
+    let sap = film.head + 8 + 4 + 20 + 8;
+    assert_eq!(film.file[sap..sap + 4], 0x9000_0000u32.to_be_bytes());
+    film.file[sap..sap + 4].fill(0);
+    let index = film.tables().seek_index(&|_| true);
+    let first: Vec<u64> = index.entries.iter().take(2).map(|key| key.time_ns).collect();
+    assert_eq!(first, [0, 1000 * MS]);
+    film.assert_seeks(&[700, 1_950, 5_950]);
+}
+
 /// Nothing states a decode time but the lists, each a time of its own, so a restart takes it from
 /// them, from the fragments walked, or reads from the start.
 #[test]

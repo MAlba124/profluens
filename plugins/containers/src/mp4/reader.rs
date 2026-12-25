@@ -1073,15 +1073,16 @@ impl Tables {
         self.frag.as_ref().map_or(&[], |frag| &frag.fragments)
     }
 
-    /// Whether no key lies past the one at `key_ns` up to `point`, by the fragments listed.
-    fn last_key_before(&self, point: u64, key_ns: u64) -> bool {
+    /// Whether no key lies past the one at `key_ns` up to `point`, by the fragments listed and
+    /// those `walked` past them.
+    fn last_key_before(&self, walked: &[FragmentRef], point: u64, key_ns: u64) -> bool {
         let Some(frag) = &self.frag else { return false };
-        let points = frag.points();
-        let next = points.partition_point(|fragment| fragment.time_ns <= point);
-        let last = next.checked_sub(1).and_then(|last| points.get(last));
+        let past = |list: &[FragmentRef]| list.partition_point(|key| key.time_ns <= point);
+        let (points, next, near) = (frag.points(), past(frag.points()), past(walked));
+        let last = walked[..near].last().or(points[..next].last());
         // a list may state a time in ticks of its own
         let is_last = last.is_some_and(|last| last.time_ns <= key_ns.saturating_add(1_000_000));
-        is_last && (frag.whole || next < points.len())
+        is_last && (frag.whole || next < points.len() || near < walked.len())
     }
 
     pub fn fragmented_duration_ns(&self) -> u64 {
@@ -2578,7 +2579,7 @@ impl Mp4Reader {
         if past {
             walk.release(track);
         } else if walk.holds.iter().map(|hold| hold.bytes).sum::<usize>() > HELD_MAX {
-            match self.tables.last_key_before(bound_ns, from) {
+            match self.tables.last_key_before(&walk.walked, bound_ns, from) {
                 true => walk.release(track),
                 false => walk.holds[track] = Hold { on: true, ..Hold::default() },
             }

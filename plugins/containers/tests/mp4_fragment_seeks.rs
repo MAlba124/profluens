@@ -551,10 +551,10 @@ fn a_group_too_large_to_hold_goes_out_where_the_index_names_it() {
     }
 }
 
-/// A group of more pictures than are held, of four bytes each. It goes out from
-/// its key where the index names that alone.
+/// A group of more pictures than are held, of four bytes each. Once the file was read its own keys
+/// say that none comes past the one the group starts at.
 #[test]
-fn a_group_of_too_many_pictures_to_hold_goes_out_where_the_index_names_it() {
+fn a_group_of_too_many_pictures_to_hold_goes_out_where_its_last_key_is_known() {
     let (gop, all) = (400_000, 401_000);
     let film = |listed| {
         let mut film = Film::even(all, gop, gop / 4, listed);
@@ -567,6 +567,21 @@ fn a_group_of_too_many_pictures_to_hold_goes_out_where_the_index_names_it() {
     assert_eq!(shown(&film(Listed::Mfra).read(ms, 1 << 20)), (Some(0), all));
     let film = film(Listed::Nowhere);
     assert_eq!(shown(&film.read(ms, 1 << 20)), (Some(gop), all - gop));
+
+    let mut reader = Mp4Reader::shared(Arc::new(film.tables()));
+    let point = u64::from(ms) * MS;
+    for (sought, count) in [(false, all), (true, all)] {
+        let from = if sought { film.head } else { 0 };
+        if sought {
+            reader.seek_stream(from as u64, Some(point), point);
+        }
+        let mut out = Out::default();
+        for piece in film.file[from..].chunks(1 << 20) {
+            reader.push_bytes(piece);
+            drain(&mut reader, &mut out);
+        }
+        assert_eq!(shown(&out), (Some(0), count), "sought {sought}");
+    }
 }
 
 /// The sound goes on where it was when the source goes back for it, and the pictures held for the

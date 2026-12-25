@@ -551,6 +551,24 @@ fn a_group_too_large_to_hold_goes_out_where_the_index_names_it() {
     }
 }
 
+/// A group of more pictures than are held, of four bytes each. It goes out from
+/// its key where the index names that alone.
+#[test]
+fn a_group_of_too_many_pictures_to_hold_goes_out_where_the_index_names_it() {
+    let (gop, all) = (400_000, 401_000);
+    let film = |listed| {
+        let mut film = Film::even(all, gop, gop / 4, listed);
+        film.cuts.iter_mut().for_each(|cut| cut.packets = 0..0);
+        film.size = 4;
+        film.made()
+    };
+    let shown = |seen: &Out| (seen[0].first().map(|one| one.0), seen[0].len() as u32);
+    let ms = gop * PICTURE - 50;
+    assert_eq!(shown(&film(Listed::Mfra).read(ms, 1 << 20)), (Some(0), all));
+    let film = film(Listed::Nowhere);
+    assert_eq!(shown(&film.read(ms, 1 << 20)), (Some(gop), all - gop));
+}
+
 /// The sound goes on where it was when the source goes back for it, and the pictures held for the
 /// point of the seek before are neither lost nor doubled.
 #[test]

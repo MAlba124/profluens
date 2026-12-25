@@ -1643,6 +1643,9 @@ struct Hold {
 /// The most the tracks of a stream hold back together. A larger group goes out from its key where
 /// the index says it is the last before the point, else its track starts at the next key.
 const HELD_MAX: usize = 64 << 20;
+/// What a picture held takes beside its bytes, a row of a list that grows by doubling and an
+/// allocation, so a group of tiny ones is bounded too.
+const HELD_ROW: usize = 2 * size_of::<ResolvedSample>() + 32;
 
 /// Where the walk stands on the fragments the index lists, see [`Walk::walked`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2569,7 +2572,7 @@ impl Mp4Reader {
         }
         // a copy, the window would hold every slot of the source's pool
         let sample = sample.owned();
-        hold.bytes += sample.payload.data().len();
+        hold.bytes += sample.payload.data().len() + HELD_ROW;
         hold.group.push(sample);
         let from = hold.group.first().map_or(0, |first| rule.stamp(first.pts, shift));
         if past {

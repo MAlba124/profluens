@@ -2072,8 +2072,13 @@ impl Mp4Reader {
 
     /// The looks back a seek to `point` from byte `until` takes, one a caption track that is on.
     pub(crate) fn looks(&self, point: u64, until: u64) -> impl Iterator<Item = Look> + '_ {
+        self.captions_on().map(move |track| Look::new(track, point, until))
+    }
+
+    /// The caption tracks that are on, the only ones whose link moves a restart of the index.
+    pub(crate) fn captions_on(&self) -> impl Iterator<Item = usize> + '_ {
         let on = |track: &usize| self.tables.caption(*track, &|track| self.is_on(track));
-        (0..self.tables.tracks.len()).filter(on).map(move |track| Look::new(track, point, until))
+        (0..self.tables.tracks.len()).filter(on)
     }
 
     /// How many caption tracks that are on have their sample up at `point`, else their next,

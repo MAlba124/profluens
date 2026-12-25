@@ -25,7 +25,7 @@ use crate::mp4::codec::{self, Reframer, SampleEntry};
 use crate::mp4::look::Look;
 use crate::mp4::pull::{GAP, Plan, RUN, SMALL, State};
 use crate::mp4::reader::{
-    IndexDrop, Keyed, Limits, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload,
+    IndexDrop, Keyed, Limits, MAX_TRACKS, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload,
 };
 
 static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
@@ -357,6 +357,15 @@ fn grow(ctx: &mut Ctx) -> Option<u32> {
 /// pushed run has in its source's pool.
 const VIEW_SLOTS: u32 = 64;
 
+/// What of the links the seek index depends on, beside the samples read.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct IndexShape {
+    /// The caption tracks linked, no other track's link moves a restart.
+    captions: [u64; MAX_TRACKS / 64],
+    /// It names no captions.
+    aside: bool,
+}
+
 pub struct Mp4Demux {
     head: Vec<u8>,
     limits: Limits,
@@ -379,6 +388,8 @@ pub struct Mp4Demux {
     looks: Vec<Look>,
     looking: bool,
     rated: Option<profluens_core::pipeline::Index>,
+    /// What `rated` was built for.
+    shape: IndexShape,
     /// The input was pushed. A caption track that joins is then not read from before the
     /// restart, the index names its captions so the restart goes back for them.
     pushed: bool,
@@ -498,6 +509,7 @@ impl Mp4Demux {
             looks: Vec::new(),
             looking: false,
             rated: None,
+            shape: IndexShape::default(),
             pushed: false,
             teller: rate::Teller::default(),
             dropped: 0,
@@ -1547,13 +1559,28 @@ impl Mp4Demux {
         }
     }
 
+    /// Publishes the index again after a link change, which builds it over every sample only
+    /// where the change moves an entry.
+    fn relinked(&mut self, ctx: &Ctx) {
+        let shape = self.reader.as_ref().map(|reader| shape_of(reader, !self.pushed));
+        if shape.is_none_or(|shape| shape == self.shape) {
+            // Samples read since may have moved it all the same.
+            self.publish_walked(ctx, true);
+            self.keys_found(ctx);
+            self.publish_stale(ctx, true);
+            return;
+        }
+        self.republish(ctx);
+    }
+
     /// Publishes the index again for the tracks selected now.
     fn republish(&mut self, ctx: &Ctx) {
         let Some(reader) = self.reader.as_mut() else {
             return;
         };
         let on: Vec<bool> = (0..self.pad_tracks.len()).map(|i| reader.is_on(i)).collect();
-        let aside = !self.pushed;
+        self.shape = shape_of(reader, !self.pushed);
+        let aside = self.shape.aside;
         let index = reader.seek_index(&|i| on.get(i).is_some_and(|on| *on), !aside);
         let was_uncued = self.rated.as_ref().is_some_and(|rated| !rated.uncued.is_empty());
         let index = self.indexed(index, aside);
@@ -1781,6 +1808,7 @@ impl Element for Mp4Demux {
         // No pad is linked at the open, the start publishes again for the caption tracks that are
         let aside = !reader.is_fragmented();
         let index = self.indexed(reader.seek_index(&|_| false, !aside), aside);
+        self.shape = IndexShape { aside, ..IndexShape::default() };
         log!(
             &*ctx,
             Level::Info,
@@ -1830,7 +1858,7 @@ impl Element for Mp4Demux {
             }
         }
         self.still_done = false;
-        self.republish(ctx);
+        self.relinked(ctx);
         self.restart(ctx, None)
     }
 
@@ -1948,7 +1976,7 @@ impl Element for Mp4Demux {
                     self.untell(ctx, *pad);
                 }
                 self.relink(ctx, *pad, *on, *restart);
-                self.republish(ctx);
+                self.relinked(ctx);
             }
             Event::SrcJoined { pad } => self.greet(ctx, *pad),
             _ => {}
@@ -1966,6 +1994,14 @@ impl Element for Mp4Demux {
         self.still_done = false;
         self.hold = Hold::Off;
     }
+}
+
+fn shape_of(reader: &Mp4Reader, aside: bool) -> IndexShape {
+    let mut captions = [0; MAX_TRACKS / 64];
+    for track in reader.captions_on() {
+        captions[track / 64] |= 1 << (track % 64);
+    }
+    IndexShape { captions, aside }
 }
 
 fn next_wanted_for(

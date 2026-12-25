@@ -2,6 +2,7 @@
 // Test fixtures and a test rig, not an element.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use profluens_core::event::Event;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log::{DebugSpec, Level, LogRecord, LogWriter};
-use profluens_core::pipeline::{Pipeline, SeekMode};
+use profluens_core::pipeline::{Index, Pipeline, SeekMode};
 use profluens_core::pull::Ask;
 use profluens_core::sched::Stepped;
 use profluens_core::time::Timestamp;
@@ -287,6 +288,8 @@ struct Ran {
     /// The caption streams the index named uncued when the run ended.
     uncued: Vec<u32>,
     warned: Vec<&'static str>,
+    /// The index after each step.
+    indexes: Vec<Index>,
 }
 
 #[derive(Default)]
@@ -345,6 +348,8 @@ enum Do {
     Till(Option<u64>),
     /// Plays until so many ranges were asked since the last seek or switch.
     Asked(usize),
+    /// Plays until the last switch is spliced in.
+    Spliced,
     /// Switches caption stream `n` on at so many ms with the restart the index names.
     On(u32, u64),
     /// Switches it off, by the next switch on.
@@ -417,10 +422,16 @@ fn script_in(budget: u64, file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[D
         let seen = out.lock().unwrap();
         seen.iter().any(|(n, s)| *n == 0 && s.stamp().is_some_and(|t| t >= ms * MS))
     };
-    let mut restart = None;
+    let (mut restart, mut indexes) = (None, Vec::new());
     for step in steps {
         match *step {
             Do::Till(until) => go(&mut run, &|| until.is_some_and(past)),
+            Do::Spliced => {
+                while p.changing() {
+                    let turns = Cell::new(0);
+                    go(&mut run, &|| turns.replace(1) == 1);
+                }
+            }
             Do::Asked(count) => go(&mut run, &|| asked.lock().unwrap().len() >= count),
             Do::On(n, ms) => {
                 let at = Timestamp(ms * MS);
@@ -440,6 +451,7 @@ fn script_in(budget: u64, file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[D
                 p.control().seek(Timestamp(ms * MS), mode).unwrap();
             }
         }
+        indexes.extend(p.index(demux).map(|index| (*index).clone()));
     }
     let captions = p.index(demux).map_or(0, |ix| ix.captions.len());
     let uncued = p.index(demux).map(|ix| ix.uncued.clone()).unwrap_or_default();
@@ -453,7 +465,7 @@ fn script_in(budget: u64, file: &[u8], demux: Mp4Demux, pushed: bool, steps: &[D
     let seen = std::mem::take(&mut *out.lock().unwrap());
     let asked = std::mem::take(&mut *asked.lock().unwrap());
     let warned = std::mem::take(&mut *warned.0.lock().unwrap());
-    Ran { seen, asked, restart, captions, uncued, warned }
+    Ran { seen, asked, restart, captions, uncued, warned, indexes }
 }
 
 /// Where sample `n` of track `track` lies and its size.
@@ -588,6 +600,36 @@ fn a_pushed_run_keeps_the_captions_in_its_index_and_a_pulled_one_names_none() {
     let file = film(false);
     assert_eq!(run(&file, true, None, None).captions, CAPTIONS.len() + 4, "every text sample");
     assert_eq!(play(&file, None, None).captions, 0);
+}
+
+/// Only a caption track's link moves a restart. The picture's off and on keeps the index, and it
+/// is the one a fresh build of the tables gives.
+#[test]
+fn a_link_of_another_track_keeps_the_index_a_rebuild_would_give() {
+    let file = film(false);
+    for pushed in [false, true] {
+        let steps = [
+            Do::Till(Some(3_000)),
+            Do::On(1, 5_000),
+            Do::Spliced,
+            Do::Off(0),
+            Do::On(0, 20_000),
+            Do::Spliced,
+        ];
+        let ran = script(&file, Mp4Demux::new(file.to_vec()), pushed, &steps);
+        let built = |on: bool| {
+            let tables = Mp4Reader::new(&file).expect("resolves").tables();
+            tables.seek_index(&|track| on && track == 1)
+        };
+        let (off, on) = (built(false), built(true));
+        assert_ne!(off.entries, on.entries, "a caption track's link moves the restarts");
+        let at = |step: usize| &ran.indexes[step];
+        assert_eq!(at(0).entries, off.entries);
+        for step in [2, 5] {
+            assert_eq!(at(step).entries, on.entries, "step {step}, pushed {pushed}");
+            assert_eq!(at(step).captions.is_empty(), !pushed);
+        }
+    }
 }
 
 /// The bytes of a picture of [`fragmented`], wider than a head is read.

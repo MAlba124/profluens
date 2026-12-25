@@ -241,6 +241,8 @@ pub(crate) struct Found {
     pub(crate) sure: bool,
     /// A fragment listed states no decode time, so a restart there has to know it.
     pub(crate) untimed: bool,
+    /// One read does, listed or not.
+    bare: bool,
     clocks: Clocks,
     /// The most ns the sound stored from a fragment on starts behind its pictures, so much of it
     /// lies before the fragment. In whole [`SKEW_STEP`]s.
@@ -257,6 +259,16 @@ pub(crate) struct Found {
 }
 
 impl Found {
+    /// A fragment that states no decode time was read.
+    pub(crate) fn bare(&mut self) {
+        (self.bare, self.fresh) = (true, self.fresh || !self.bare);
+    }
+
+    /// Whether some fragments state no decode time.
+    pub(crate) fn timeless(&self) -> bool {
+        self.bare || self.untimed
+    }
+
     /// The walk came to the fragment at `at` with the decode times `dts`. Whether they are held.
     // At most once per fragment of a file that leaves decode times out.
     #[allow(clippy::disallowed_methods)]

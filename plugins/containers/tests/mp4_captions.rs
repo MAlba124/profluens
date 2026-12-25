@@ -1023,6 +1023,27 @@ fn a_seek_among_heads_without_a_time_shows_the_captions_at_theirs() {
     assert_eq!(ran.after_flush(1), [4 * S, 20 * S]);
 }
 
+/// A pushed source cannot look back for the caption up, and no list says where it lies. Without
+/// decode times such a movie is read from its start.
+#[test]
+fn a_pushed_seek_among_heads_without_a_time_keeps_the_caption_up() {
+    let cues = [(0, 4, "stale"), (4, 46, "up"), (50, 6, "next")];
+    for listed in [Listed::Nowhere, Listed::Sidx] {
+        let shape = Shape { every: 2, text: Some(&cues), listed, texts: 1, ..Shape::default() };
+        let film = shaped(&Shape { timeless: true, ..shape });
+        for seek in [Some((40_500, SeekMode::Accurate)), None] {
+            let text_ms = if seek.is_some() { 5_000 } else { 40_500 };
+            let demux = Mp4Demux::resolved(film.reader());
+            let ran = run_to(&film.file, demux, true, Some(text_ms), seek);
+            let shown = ran.after_flush(1);
+            assert!(shown.ends_with(&[4 * S, 50 * S]), "{listed:?} {seek:?} {shown:?}");
+            if seek.is_some() {
+                assert_eq!(ran.after_flush(0).first(), Some(&(40 * S)), "{listed:?}");
+            }
+        }
+    }
+}
+
 /// A caption stored in a fragment no index names goes on from the times of the one named before it.
 #[test]
 fn a_seek_back_among_heads_without_a_time_finds_a_caption_between_two_it_knows() {

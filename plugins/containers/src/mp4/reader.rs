@@ -1278,15 +1278,20 @@ impl Tables {
         };
         let (stream, grouped) = (Some(track as u32), self.tracks[track].kind() == TrackKind::Video);
         // captions are named for a pushed source, a pulled one reads the next caption alone
-        let back = if captions { NEXT_CAPTION_BYTES } else { u64::MAX };
+        let (pushed, back) = (captions, if captions { NEXT_CAPTION_BYTES } else { u64::MAX });
         let (captions, uncued) = if captions { self.captions() } else { Default::default() };
         let mut entries: Vec<IndexEntry> = Vec::new();
         let ascends = |entries: &[IndexEntry], time_ns: u64, byte: u64| {
             entries.last().is_none_or(|last| time_ns > last.time_ns && byte >= last.byte)
         };
         if let Some(frag) = &self.frag {
-            let places = frag.places(&self.tracks, walked, found.unwrap_or(&frag.known));
-            let points = places.points;
+            let found = found.unwrap_or(&frag.known);
+            // no list says where a pushed source finds the captions up, and without decode times
+            // no fragment on the way back to them says how far it is
+            let whole = pushed && found.timeless() && self.has_captions();
+            let walked = if whole { &[][..] } else { walked };
+            let places = frag.places(&self.tracks, walked, found);
+            let points = if whole { &[][..] } else { places.points };
             let lead_ns = sound_lead(&self.rules);
             let first = ((points.is_empty() && walked.is_empty()) || self.count > 0)
                 .then_some(FragmentRef { time_ns: 0, offset: frag.start });
@@ -2770,7 +2775,12 @@ impl Mp4Reader {
                 read = frag::expand(&walk.head, &movie, place, &mut walk.next_dts, &mut walk.run);
             }
             let (first, independent) = match read {
-                Ok(run) => (run.first, run.independent),
+                Ok(run) => {
+                    if !run.independent && !walk.run.is_empty() {
+                        walk.found.bare();
+                    }
+                    (run.first, run.independent)
+                }
                 Err(e) => {
                     walk.error.get_or_insert(e);
                     (None, false)

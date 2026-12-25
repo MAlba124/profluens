@@ -178,7 +178,8 @@ library is a dependency of any kind.
   and no listed fragment past the first was read, a restart goes back to such a place up to
   16 MiB, as MP4Box states the `tfdt` of a segment's first fragment alone. Past that the
   fragment is taken to state its own, and a track that does not starts on its packets' grid
-  near the track that is timed.
+  near the track that is timed. A pushed source cannot look back for the caption up, so with a
+  text track such a movie is read from its first fragment there.
 - **Not read.** A `sidx` that refers to another `sidx` is stepped over. `saio`/`saiz`
   and `senc` (encrypted samples), `sbgp`/`sgpd` in a fragment, and the sample description
   a `tfhd` or `trex` names, every sample of a fragment is taken to be of the first.

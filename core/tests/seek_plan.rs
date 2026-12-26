@@ -1,4 +1,4 @@
-use profluens_core::pipeline::{Caption, Index, IndexEntry, Reach, SeekMode, SeekPlan};
+use profluens_core::pipeline::{Caption, Index, IndexEntry, Reach, SeekMode, SeekPlan, Snap};
 use profluens_core::time::Timestamp;
 
 const MS: fn(u64) -> Timestamp = Timestamp::from_millis;
@@ -829,5 +829,27 @@ mod warm {
         assert_eq!(alloc_calls() - before, 1, "the edit and its answer in one box");
         let refused = Err(profluens_core::command::CommandError::NotRunning);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [refused], "no run serves edits");
+    }
+}
+
+#[test]
+fn a_snap_takes_the_keyframe_of_its_side_and_none_where_one_may_be_unread() {
+    let index = gops();
+    let late = whole(&[(10_000_000_000, 0)], 40_000);
+    let growing = Index { complete: false, unread: vec![20_000_000_000], ..gops() };
+    let cases = [
+        ("nearer the one before", &index, 14_000, [Some(10), Some(20), Some(10)]),
+        ("nearer the one after", &index, 16_000, [Some(10), Some(20), Some(20)]),
+        ("half way", &index, 15_000, [Some(10), Some(20), Some(10)]),
+        ("on one", &index, 20_000, [Some(20); 3]),
+        ("behind the last", &index, 39_000, [Some(30); 3]),
+        ("ahead of the first", &late, 4_000, [Some(10); 3]),
+        ("in a stretch not read", &growing, 14_000, [None; 3]),
+        ("on one behind a stretch not read", &growing, 20_000, [Some(20); 3]),
+        ("behind the last read", &growing, 39_000, [None; 3]),
+    ];
+    for (name, index, target, expected) in cases {
+        let at = |side| index.snap(MS(target), side).map(|entry| entry.time_ns / 1_000_000_000);
+        assert_eq!([Snap::Before, Snap::After, Snap::Nearest].map(at), expected, "{name}");
     }
 }

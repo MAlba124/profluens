@@ -109,6 +109,41 @@ fn index_keyframe_is_the_last_at_or_before_the_target_and_never_a_guess() {
     kani::cover!(!case.index.complete && key.is_some(), "known inside a growing index");
 }
 
+/// A snap names the entry of its side, the other one only where its side has none, and nothing
+/// where a keyframe may be unread.
+#[kani::proof]
+#[kani::unwind(5)]
+fn index_snap_is_the_entry_of_its_side_and_never_a_guess() {
+    let case = any_case::<3>();
+    let target = some_time();
+    let around = truth(&case, target.0);
+    let side = match kani::any::<u8>() % 3 {
+        0 => Snap::Before,
+        1 => Snap::After,
+        _ => Snap::Nearest,
+    };
+
+    let key = case.index.snap(target, side).copied();
+
+    assert!(key.is_none() == (around.unknown || case.index.entries.is_empty()));
+    if let (Some(key), Some(floor), Some(next)) = (key, around.floor, around.next) {
+        let (behind, ahead) = (target.0 - floor.time_ns, next.time_ns - target.0);
+        let takes_next = match side {
+            Snap::Before => false,
+            Snap::After => behind > 0,
+            Snap::Nearest => ahead < behind,
+        };
+        assert!(key == if takes_next { next } else { floor });
+    } else if let Some(key) = key {
+        assert!(Some(key) == around.floor.or(around.next));
+    }
+    assert!(case.index.snap(Timestamp::NONE, side).is_none());
+
+    kani::cover!(key.is_some() && key == around.next && side == Snap::Nearest, "nearer after");
+    kani::cover!(key.is_some() && around.floor.is_none(), "ahead of the first");
+    kani::cover!(around.unknown, "where one may be unread");
+}
+
 /// A seek lands at or before its target, at the keyframe where that is known, never behind the
 /// entry before and never past the entry after. Only ahead of the first entry is it that entry.
 #[kani::proof]

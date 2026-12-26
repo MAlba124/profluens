@@ -345,6 +345,15 @@ impl Default for Index {
     }
 }
 
+/// Which keyframe [`Index::snap`] takes for a target that is not on one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Snap {
+    Before,
+    After,
+    /// The one before where both are as near.
+    Nearest,
+}
+
 /// The entries around a target and whether its keyframe is unknown, see [`Index::around`].
 struct Around<'a> {
     floor: Option<&'a IndexEntry>,
@@ -409,6 +418,23 @@ impl Index {
     pub fn keyframe(&self, target: Timestamp) -> Option<&IndexEntry> {
         let around = self.around(target.nanos()?);
         around.floor.filter(|_| !around.unknown)
+    }
+
+    /// The keyframe on `side` of `target`, or the one on the other side where `side` has none.
+    /// `None` where one between the two may not have been read.
+    pub fn snap(&self, target: Timestamp, side: Snap) -> Option<&IndexEntry> {
+        let ns = target.nanos()?;
+        let Around { floor, next, unknown } = self.around(ns);
+        if unknown {
+            return None;
+        }
+        let nearer = |next: &&IndexEntry| match (side, floor) {
+            (_, None) => true,
+            (Snap::Before, _) => false,
+            (Snap::After, Some(floor)) => floor.time_ns < ns,
+            (Snap::Nearest, Some(floor)) => next.time_ns - ns < ns - floor.time_ns,
+        };
+        next.filter(nearer).or(floor)
     }
 
     /// The byte to resume reading from and the stream time it lands on, `None` if unseekable.

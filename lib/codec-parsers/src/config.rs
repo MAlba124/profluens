@@ -6,6 +6,8 @@ use std::sync::LazyLock;
 
 use memchr::memmem::Finder;
 
+pub use crate::param_sets::ParamSets;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     NoSps,
@@ -27,7 +29,7 @@ impl fmt::Display for ConfigError {
             Self::NoVps => f.write_str("no video parameter set ahead of the first picture"),
             Self::ShortSps => f.write_str("a sequence parameter set ends early"),
             Self::SetTooLarge { len } => write!(f, "a parameter set of {len} bytes, past 65535"),
-            Self::TooManySets => write!(f, "more than {MAX_SETS} parameter sets of one kind"),
+            Self::TooManySets => f.write_str("more parameter sets of one kind than a record holds"),
             Self::NoSequenceHeader => {
                 f.write_str("the first temporal unit has no sequence header OBU")
             }
@@ -352,137 +354,6 @@ pub fn unreferenced(codec: NalCodec, head: &[u8], au: &[u8]) -> bool {
         vcl = true;
     }
     vcl
-}
-
-pub const MAX_SETS: usize = 16;
-
-#[derive(Clone, Debug)]
-pub struct ParamSets {
-    codec: NalCodec,
-    bytes: Vec<u8>,
-    spans: Vec<(NalKind, usize, usize)>,
-}
-
-impl ParamSets {
-    // Cold path, once per track.
-    #[allow(clippy::disallowed_methods)]
-    pub fn new(codec: NalCodec) -> Self {
-        Self { codec, bytes: Vec::new(), spans: Vec::new() }
-    }
-
-    pub fn codec(&self) -> NalCodec {
-        self.codec
-    }
-
-    fn sets(&self, kind: NalKind) -> impl Iterator<Item = &[u8]> {
-        self.spans.iter().filter(move |s| s.0 == kind).map(|&(_, a, b)| &self.bytes[a..b])
-    }
-
-    pub fn absorb(&mut self, data: &[u8]) -> Result<(), ConfigError> {
-        for (begin, end) in nal_ranges(data) {
-            let nal = &data[begin..end];
-            let kind = self.codec.kind(nal[0]);
-            if !matches!(kind, NalKind::Vps | NalKind::Sps | NalKind::Pps) {
-                continue;
-            }
-            if nal.len() > u16::MAX as usize {
-                return Err(ConfigError::SetTooLarge { len: nal.len() });
-            }
-            if self.sets(kind).any(|s| s == nal) {
-                continue;
-            }
-            if self.sets(kind).count() >= MAX_SETS {
-                return Err(ConfigError::TooManySets);
-            }
-            let at = self.bytes.len();
-            self.bytes.extend_from_slice(nal);
-            self.spans.push((kind, at, self.bytes.len()));
-        }
-        Ok(())
-    }
-
-    pub fn record(&self) -> Result<Vec<u8>, ConfigError> {
-        match self.codec {
-            NalCodec::H264 => self.avcc(),
-            NalCodec::H265 => self.hvcc(),
-        }
-    }
-
-    /// The coded size from the first SPS. H.264's would take a full SPS parse, so it is `None`.
-    pub fn size(&self) -> Option<(u32, u32)> {
-        match self.codec {
-            NalCodec::H265 => {
-                let sps = hevc_sps(self.sets(NalKind::Sps).next()?).ok()?;
-                Some((sps.width, sps.height))
-            }
-            NalCodec::H264 => None,
-        }
-    }
-
-    // Cold path, once per track.
-    #[allow(clippy::disallowed_methods)]
-    fn avcc(&self) -> Result<Vec<u8>, ConfigError> {
-        let sps = self.sets(NalKind::Sps).next().ok_or(ConfigError::NoSps)?;
-        if self.sets(NalKind::Pps).next().is_none() {
-            return Err(ConfigError::NoPps);
-        }
-        let info = avc_sps(sps)?;
-        let mut out = Vec::with_capacity(16 + self.bytes.len());
-        out.extend_from_slice(&[1, info.profile, info.compat, info.level, 0xFF]);
-        out.push(0xE0 | self.sets(NalKind::Sps).count() as u8);
-        for s in self.sets(NalKind::Sps) {
-            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
-            out.extend_from_slice(s);
-        }
-        out.push(self.sets(NalKind::Pps).count() as u8);
-        for s in self.sets(NalKind::Pps) {
-            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
-            out.extend_from_slice(s);
-        }
-        // Fields past the PPS for profiles other than Baseline, Main or Extended, as ffmpeg writes
-        // them (section 5.3.3.1.2).
-        if !matches!(info.profile, 66 | 77 | 88) {
-            out.push(0xFC | info.chroma);
-            out.push(0xF8 | info.luma_bits);
-            out.push(0xF8 | info.chroma_bits);
-            out.push(0);
-        }
-        Ok(out)
-    }
-
-    // Cold path, once per track.
-    #[allow(clippy::disallowed_methods)]
-    fn hvcc(&self) -> Result<Vec<u8>, ConfigError> {
-        let sps = self.sets(NalKind::Sps).next().ok_or(ConfigError::NoSps)?;
-        if self.sets(NalKind::Vps).next().is_none() {
-            return Err(ConfigError::NoVps);
-        }
-        if self.sets(NalKind::Pps).next().is_none() {
-            return Err(ConfigError::NoPps);
-        }
-        let h = hevc_sps(sps)?;
-        let mut out = Vec::with_capacity(32 + self.bytes.len());
-        out.push(1);
-        out.push(h.ptl[0]);
-        out.extend_from_slice(&h.ptl[1..12]);
-        out.extend_from_slice(&[0xF0, 0x00, 0xFC]);
-        out.push(0xFC | h.chroma);
-        out.push(0xF8 | h.luma_bits);
-        out.push(0xF8 | h.chroma_bits);
-        out.extend_from_slice(&[0, 0]);
-        out.push((h.layers << 3) | (u8::from(h.nested) << 2) | 3);
-        out.push(3);
-        for (kind, t) in [(NalKind::Vps, 32u8), (NalKind::Sps, 33), (NalKind::Pps, 34)] {
-            // array_completeness 0, the sets may come in band too (`hev1`).
-            out.push(t);
-            out.extend_from_slice(&(self.sets(kind).count() as u16).to_be_bytes());
-            for s in self.sets(kind) {
-                out.extend_from_slice(&(s.len() as u16).to_be_bytes());
-                out.extend_from_slice(s);
-            }
-        }
-        Ok(out)
-    }
 }
 
 /// Payload bytes with emulation prevention removed (H.264 section 7.4.1).

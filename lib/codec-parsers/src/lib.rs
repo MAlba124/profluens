@@ -14,10 +14,14 @@ pub mod asc;
 pub mod bits;
 pub mod color;
 pub mod config;
+#[cfg(any(test, feature = "fixture"))]
+#[doc(hidden)]
+pub mod fixture;
 pub mod h264parse;
 pub mod h265parse;
 pub mod level;
 pub mod mpeg_audio;
+pub mod param_sets;
 pub mod prefixed;
 pub mod rap;
 pub mod record;

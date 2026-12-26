@@ -368,7 +368,7 @@ impl Film {
         };
         let mut late = Vec::new();
         for (number, one) in self.pictures.iter().enumerate() {
-            late.extend([1, (one.shown as i32 - number as i32) as u32 * 100]);
+            late.extend([1, ((one.shown as i32 - number as i32) * 100) as u32]);
         }
         let mut ctts = boxed(b"ctts", &be32(&[&[1 << 24, count][..], &late].concat()));
         if self.pictures.iter().zip(0..).all(|(one, number)| one.shown == number) {

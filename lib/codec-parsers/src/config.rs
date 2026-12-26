@@ -214,6 +214,35 @@ pub struct UnitScan {
     pub kept_len: usize,
 }
 
+impl UnitScan {
+    /// Adds a NAL of at least its header byte, `vcl` whether a picture's came before. False for a
+    /// parameter set.
+    fn add(&mut self, codec: NalCodec, nal: &[u8], vcl: &mut bool) -> bool {
+        let head = nal[0];
+        match codec.kind(head) {
+            NalKind::Vps | NalKind::Sps | NalKind::Pps => {
+                self.param_sets = true;
+                return false;
+            }
+            NalKind::Vcl => {
+                let tid = match codec {
+                    NalCodec::H264 => (head & 0x60 == 0).then_some(0),
+                    NalCodec::H265 => {
+                        let kind = (head >> 1) & 0x3F;
+                        let second = nal.get(1).filter(|_| kind <= 14 && kind & 1 == 0);
+                        second.map(|byte| (byte & 7).saturating_sub(1))
+                    }
+                };
+                self.nonref = if *vcl { self.nonref.filter(|&p| Some(p) == tid) } else { tid };
+                *vcl = true;
+            }
+            NalKind::Other => {}
+        }
+        self.kept_len += 4 + nal.len();
+        true
+    }
+}
+
 /// One pass over an Annex B access unit. Its NALs other than parameter sets go onto `kept` as
 /// ranges of `au` without trailing zero bytes, `kept_bytes` writes them out.
 pub fn scan_unit(codec: NalCodec, au: &[u8], kept: &mut Vec<(usize, usize)>) -> UnitScan {
@@ -221,30 +250,46 @@ pub fn scan_unit(codec: NalCodec, au: &[u8], kept: &mut Vec<(usize, usize)>) -> 
     let mut s = UnitScan::default();
     let mut vcl = false;
     for (a, b) in nal_ranges(au) {
-        let h = au[a];
-        match codec.kind(h) {
-            NalKind::Vps | NalKind::Sps | NalKind::Pps => {
-                s.param_sets = true;
-                continue;
-            }
-            NalKind::Vcl => {
-                let tid = match codec {
-                    NalCodec::H264 => (h & 0x60 == 0).then_some(0),
-                    NalCodec::H265 => {
-                        let t = (h >> 1) & 0x3F;
-                        let free = t <= 14 && t & 1 == 0 && a + 1 < b;
-                        free.then(|| (au[a + 1] & 7).saturating_sub(1))
-                    }
-                };
-                s.nonref = if vcl { s.nonref.filter(|&p| Some(p) == tid) } else { tid };
-                vcl = true;
-            }
-            NalKind::Other => {}
+        if s.add(codec, &au[a..b], &mut vcl) {
+            kept.push((a, b));
         }
-        kept.push((a, b));
-        s.kept_len += 4 + (b - a);
     }
     s
+}
+
+/// What [`scan_unit_prefixed`] finds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScannedUnit {
+    pub scan: UnitScan,
+    /// The unit is already what `kept_bytes` would write behind lengths.
+    pub direct: bool,
+}
+
+/// [`scan_unit`] for a unit behind lengths of `length_size` octets. `None` with `kept` empty for
+/// one that ends early or holds no NAL.
+pub fn scan_unit_prefixed(
+    codec: NalCodec,
+    au: &[u8],
+    length_size: u8,
+    kept: &mut Vec<(usize, usize)>,
+) -> Option<ScannedUnit> {
+    kept.clear();
+    let mut scan = UnitScan::default();
+    let (mut vcl, mut seen, mut walked) = (false, false, 0usize);
+    crate::prefixed::for_each(au, length_size, |start, end| {
+        walked = end;
+        if start < end {
+            seen = true;
+            if scan.add(codec, &au[start..end], &mut vcl) {
+                kept.push((start, end));
+            }
+        }
+    });
+    if walked != au.len() || !seen {
+        kept.clear();
+        return None;
+    }
+    Some(ScannedUnit { scan, direct: length_size == 4 && scan.kept_len == au.len() })
 }
 
 /// `unreferenced` from a scan, `head` read only for an HEVC unit that may be.

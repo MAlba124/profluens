@@ -9,6 +9,7 @@ use crate::h264parse::{self, Pps, Sps};
 use crate::prefixed;
 
 const SLICE: u8 = 1;
+const PARTITION_A: u8 = 2;
 const IDR: u8 = 5;
 const MMCO_RESET: u32 = 5;
 /// Holds the three numbers a slice header starts with.
@@ -85,7 +86,9 @@ impl FieldSets {
             };
             let nal_type = nal[0] & 0x1f;
             let starts_picture = nal[1] & 0x80 != 0;
-            if !(SLICE..=IDR).contains(&nal_type) || (first.is_some() && !starts_picture) {
+            if !matches!(nal_type, SLICE | PARTITION_A | IDR)
+                || (first.is_some() && !starts_picture)
+            {
                 continue;
             }
             let Some((header, ref_idc)) = self.slice(nal) else {
@@ -113,7 +116,7 @@ impl FieldSets {
 }
 
 /// Whether `next` is the other field of the frame `first` starts.
-pub fn second_of(first: Slice, next: Slice) -> bool {
+fn second_of(first: Slice, next: Slice) -> bool {
     let frame_num = if first.resets { 0 } else { first.frame_num };
     first.bottom != next.bottom
         && first.reference == next.reference

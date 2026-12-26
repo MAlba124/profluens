@@ -53,6 +53,16 @@ fn a_slice_header_tells_a_frame_a_field_and_a_unit_that_holds_both_fields() {
             Coded::BothFields,
         ),
         (
+            "a top field in data partitions",
+            with_pps(&[0]),
+            vec![
+                key(Picture::Top),
+                vec![0x43, 0x84, 0xa1, 0xd5, 0xaa, 0x80],
+                vec![0x44, 0xa5, 0x5a],
+            ],
+            Coded::Field(top),
+        ),
+        (
             "the last of many picture sets",
             with_pps(&[1, 2, 3, 4, 5, 6, 7, 8, 0]),
             vec![next(Picture::Bottom, 3)],

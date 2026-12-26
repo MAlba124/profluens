@@ -12,7 +12,7 @@ const CUEI: u32 = u32::from_be_bytes(*b"CUEI");
 const KLVA: u32 = u32::from_be_bytes(*b"KLVA");
 const VANC: u32 = u32::from_be_bytes(*b"VANC");
 
-/// See [`Opened::may_have_unnamed_audio`].
+/// See [`Opened::only_audio_is_unnamed`].
 pub(crate) fn may_be_audio(opened: &Opened) -> bool {
     let mut skipped = opened.skipped.iter().map(|stream| stream.id);
     match opened.kind {

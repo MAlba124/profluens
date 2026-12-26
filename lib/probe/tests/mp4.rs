@@ -154,3 +154,11 @@ fn a_fragmented_movie_index_is_complete_only_with_its_fragments_listed() {
         }
     }
 }
+
+#[test]
+fn only_audio_no_track_describes_is_unnamed() {
+    let mut named = open(&fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4"));
+    assert!(!named.only_audio_is_unnamed(), "its AAC track is described");
+    named.tracks.retain(|track| track.kind != TrackKind::Audio);
+    assert!(named.only_audio_is_unnamed(), "no track is left for its sound");
+}

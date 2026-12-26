@@ -389,11 +389,17 @@ impl Opened {
         track.audio_end_ns.saturating_sub(ahead_ns)
     }
 
-    /// Whether a stream without a [`TrackDesc`] is audio or cannot be told from it, so a player
-    /// can say the sound is missing and not that there is none. Reads the head, so call it ahead
-    /// of [`Opened::shed_head`]. False for Matroska, whose tracks of unknown codecs are named.
-    pub fn may_have_unnamed_audio(&self) -> bool {
-        unnamed::may_be_audio(self)
+    /// Whether no [`TrackDesc`] is audio and a stream without one is, or cannot be told from it, so
+    /// a player can say the sound is missing and not that there is none. Reads the head, so call it
+    /// ahead of [`Opened::shed_head`]. False for Matroska, whose tracks of unknown codecs are
+    /// named.
+    pub fn only_audio_is_unnamed(&self) -> bool {
+        let is_audio = |track: &TrackDesc| match track.kind {
+            TrackKind::Audio => true,
+            TrackKind::Other => track.channels > 0,
+            TrackKind::Video | TrackKind::Text => false,
+        };
+        !self.tracks.iter().any(is_audio) && unnamed::may_be_audio(self)
     }
 
     /// [`Brand::of`] its head.

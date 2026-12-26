@@ -14,6 +14,7 @@ pub mod asc;
 pub mod bits;
 pub mod color;
 pub mod config;
+pub mod fields;
 #[cfg(any(test, feature = "fixture"))]
 #[doc(hidden)]
 pub mod fixture;

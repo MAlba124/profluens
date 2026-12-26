@@ -120,32 +120,40 @@ fn chap_ids(trak: &[u8]) -> &[u8] {
     child(trak, TREF).and_then(|tref| child(tref, CHAP)).unwrap_or_default()
 }
 
+/// The bodies of the `trak` boxes of a `moov` body.
+fn traks(moov: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        while at + 8 <= moov.len() {
+            walked();
+            let h = read_box_header(moov, at).ok()?;
+            at = h.end;
+            if h.kind == boxtype::TRAK {
+                return Some(h.body(moov));
+            }
+        }
+        None
+    })
+}
+
+/// The ids the `tref/chap` of each `trak` of a `moov` body names, [`MAX_CHAP_IDS`] of each.
+pub(crate) fn chapter_ids(moov: &[u8]) -> impl Iterator<Item = u32> {
+    let named = |trak| chap_ids(trak).as_chunks::<4>().0.iter().take(MAX_CHAP_IDS);
+    traks(moov).flat_map(named).map(|id| u32::from_be_bytes(*id))
+}
+
 /// The chapter track of a whole `moov` box, the first track a `tref/chap` names whose handler
 /// is text or subtitles, image chapter tracks passed over. Only the first [`MAX_CHAP_IDS`] ids
 /// are tried, each against the first trak of that id. None when there is none or its tables
 /// do not parse.
 pub fn chapter_track(moov: &[u8]) -> Option<ChapterTrack> {
     let body = body_of(moov)?;
-    let traks = || {
-        let mut at = 0usize;
-        std::iter::from_fn(move || {
-            while at + 8 <= body.len() {
-                walked();
-                let h = read_box_header(body, at).ok()?;
-                at = h.end;
-                if h.kind == boxtype::TRAK {
-                    return Some(h.body(body));
-                }
-            }
-            None
-        })
-    };
-    let chap = traks().map(chap_ids).find(|c| !c.is_empty())?;
+    let chap = traks(body).map(chap_ids).find(|c| !c.is_empty())?;
     let chap = chap.as_chunks::<4>().0;
     let wanted = &chap[..chap.len().min(MAX_CHAP_IDS)];
     // the first trak of each wanted id, found in one walk
     let mut found: [Option<&[u8]>; MAX_CHAP_IDS] = [None; MAX_CHAP_IDS];
-    for trak in traks() {
+    for trak in traks(body) {
         let Some(id) = track_id(trak) else { continue };
         for (slot, want) in found.iter_mut().zip(wanted) {
             if slot.is_none() && u32::from_be_bytes(*want) == id {

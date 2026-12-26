@@ -284,6 +284,17 @@ impl std::fmt::Debug for Sample {
     }
 }
 
+/// What a track of a codec no family names holds, by its handler (8.4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unnamed {
+    /// Pictures of the track's size.
+    Picture,
+    Sound {
+        /// The channels its sample entry states, 0 for unknown.
+        channels: u32,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct Track {
     pub track_id: u32,
@@ -298,6 +309,8 @@ pub struct Track {
     pub edit_refused: Option<EditRefusal>,
     /// The entry of the track's first samples.
     pub entry: SampleEntry,
+    /// None for a track of a known family, of another handler and for a chapter's images.
+    pub unnamed: Option<Unnamed>,
     /// The entries its later samples turn to, in the order they do (8.5.2, 8.7.4), and the ticks
     /// each one's frames decode to as [`Track::frame_decodes`]. See [`Track::entry_at`].
     pub(crate) others: Vec<(SampleEntry, u32)>,
@@ -3229,6 +3242,14 @@ pub(crate) fn fold_tables(
 fn resolve_moov(moov_body: &[u8], limits: Option<Limits>) -> Result<Movie, Mp4Error> {
     let Traks { mut tracks, stbls, skipped, broken, unread, mvex, movie_scale } =
         resolve_traks(moov_body, limits.is_some())?;
+    if tracks.iter().any(|track| track.unnamed == Some(Unnamed::Picture)) {
+        for id in crate::mp4::chapters::chapter_ids(moov_body) {
+            tracks
+                .iter_mut()
+                .filter(|track| track.track_id == id)
+                .for_each(|track| track.unnamed = None);
+        }
+    }
     if let Some((priming, samples)) = crate::mp4::ilst::itunsmpb(moov_body) {
         gapless_end(&mut tracks, priming, samples);
     }
@@ -3906,6 +3927,15 @@ fn resolve_track(
     let edits = edit_list(trak_body, mdhd.timescale, movie_scale)?;
     let media_time = edits.as_ref().map_or(0, EditList::first_media);
     let kind = track_kind(entry.family);
+    let unnamed = match crate::mp4::ilst::handler_type(mdia_body).as_ref() {
+        _ if kind != TrackKind::Other => None,
+        Some(b"vide") => Some(Unnamed::Picture),
+        Some(b"soun") => {
+            let format = crate::mp4::ilst::audio_format(mdia_body, mdhd.timescale);
+            Some(Unnamed::Sound { channels: format.map_or(0, |(_, channels)| channels) })
+        }
+        _ => None,
+    };
 
     let (bytes, size_stats) = if collect_stats {
         let stats = sizes_box.and_then(|box_hdr| {
@@ -4003,6 +4033,7 @@ fn resolve_track(
         media_time,
         edit_refused: edits.as_ref().and_then(|l| l.refused),
         entry,
+        unnamed,
         others,
         width,
         height,

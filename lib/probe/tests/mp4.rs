@@ -162,3 +162,67 @@ fn only_audio_no_track_describes_is_unnamed() {
     named.tracks.retain(|track| track.kind != TrackKind::Audio);
     assert!(named.only_audio_is_unnamed(), "no track is left for its sound");
 }
+
+/// `tiny_av.mp4` with the sample entries of its picture and its sound renamed.
+fn renamed(video: &[u8; 4], sound: &[u8; 4]) -> Vec<u8> {
+    let mut file = fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
+    for (from, to) in [(b"avc1", video), (b"mp4a", sound)] {
+        let at = find_nth(&file, b"stsd", if from == b"avc1" { 0 } else { 1 }) + 16;
+        assert_eq!(&file[at..at + 4], from);
+        file[at..at + 4].copy_from_slice(to);
+    }
+    file
+}
+
+/// The kind, the channels and the size of each track.
+fn forms(file: &[u8]) -> Vec<(TrackKind, u16, (u32, u32))> {
+    let tracks = open(file).tracks;
+    tracks.iter().map(|track| (track.kind, track.channels, (track.width, track.height))).collect()
+}
+
+/// A codec no family names leaves its track of no kind, its channels or its size tell what it is.
+#[test]
+fn a_track_of_an_unknown_codec_states_its_channels_or_its_size_by_its_handler() {
+    let named = forms(&renamed(b"avc1", b"mp4a"));
+    let [(TrackKind::Video, 0, size), (TrackKind::Audio, channels, (0, 0))] = named[..] else {
+        panic!("{named:?}")
+    };
+    assert!(size.0 > 0 && size.1 > 0 && channels > 0, "{named:?}");
+
+    let picture = (TrackKind::Other, 0, size);
+    let sound = (TrackKind::Other, channels, (0, 0));
+    assert_eq!(forms(&renamed(b"apcn", b"mp4a")), [picture, named[1]]);
+    assert_eq!(forms(&renamed(b"avc1", b"ulaw")), [named[0], sound]);
+}
+
+/// The JPEG track of an audiobook's chapter images is no video of the file.
+#[test]
+fn a_chapter_image_track_states_no_size() {
+    let mut file = renamed(b"jpeg", b"mp4a");
+    let edits = find_nth(&file, b"edts", 1) - 4;
+    let len = u32::from_be_bytes(file[edits..edits + 4].try_into().unwrap()) as usize;
+    let chapters =
+        [&20u32.to_be_bytes()[..], b"tref", &12u32.to_be_bytes(), b"chap", &[0, 0, 0, 1]];
+    let free = [&(len as u32 - 20).to_be_bytes()[..], b"free"].concat();
+    let boxes = [chapters.concat(), free].concat();
+    file[edits..edits + boxes.len()].copy_from_slice(&boxes);
+
+    assert_eq!(forms(&file)[0], (TrackKind::Other, 0, (0, 0)));
+}
+
+/// ffmpeg enables the default track of each kind alone, of a codec it is known by or not.
+#[test]
+fn a_default_of_an_unknown_codec_is_stated_beside_a_disabled_track_of_its_handler() {
+    let Some(mut file) = ffmpeg(
+        "two_sounds.mp4",
+        &[&SINE[..], &SINE, &["-map", "0", "-map", "1", "-c:a", "aac"]].concat(),
+    ) else {
+        return;
+    };
+    let first = find_nth(&file, b"mp4a", 0);
+    file[first..first + 4].copy_from_slice(b"ulaw");
+
+    let defaults: Vec<bool> = open(&file).tracks.iter().map(|track| track.default).collect();
+
+    assert_eq!(defaults, [true, false]);
+}

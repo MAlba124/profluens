@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use profluens_containers::mkv::Reframer;
 use profluens_containers::mp4::frag::{self, Tail};
-use profluens_containers::mp4::{Limits, Tables, Track, TrackKind as Mp4Kind};
+use profluens_containers::mp4::{Limits, Tables, Track, TrackKind as Mp4Kind, Unnamed};
 
 use crate::parts::Index;
 use crate::plus::{KEY_READ, Key};
@@ -60,12 +60,18 @@ pub(crate) fn describe(
 
 /// MP4 has no default flag. ffmpeg enables the default track of each kind and not the others,
 /// so tkhd's enabled flag states a default only where some tracks of the kind are enabled and
-/// others not. A muxer enabling every track, or the one track of its kind, states none.
+/// others not. A muxer enabling every track, or the one track of its kind, states none. A track of
+/// an unknown codec counts by its handler.
 fn stated_defaults(tracks: &mut [TrackDesc]) {
+    let of = |t: &TrackDesc| match t.kind {
+        TrackKind::Other if t.channels > 0 => TrackKind::Audio,
+        TrackKind::Other if t.width > 0 => TrackKind::Video,
+        kind => kind,
+    };
     for kind in [TrackKind::Video, TrackKind::Audio, TrackKind::Text, TrackKind::Other] {
-        let mixed = tracks.iter().filter(|t| t.kind == kind).any(|t| !t.default);
+        let mixed = tracks.iter().filter(|t| of(t) == kind).any(|t| !t.default);
         if !mixed {
-            tracks.iter_mut().filter(|t| t.kind == kind).for_each(|t| t.default = false);
+            tracks.iter_mut().filter(|t| of(t) == kind).for_each(|t| t.default = false);
         }
     }
 }
@@ -125,6 +131,13 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
             _ => e.bit_depth.min(255) as u8,
         };
         (out.width, out.height) = (e.width, e.height);
+        match t.unnamed {
+            Some(Unnamed::Picture) => (out.width, out.height) = (t.width, t.height),
+            Some(Unnamed::Sound { channels }) => {
+                out.channels = channels.min(u32::from(u16::MAX)) as u16;
+            }
+            None => {}
+        }
         if e.par.0 > 0 && e.par.1 > 0 {
             out.par = crate::ratio(u64::from(e.par.0), u64::from(e.par.1));
         }

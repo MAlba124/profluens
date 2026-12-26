@@ -558,7 +558,7 @@ fn elst_presented_ticks(body: &[u8]) -> Option<u64> {
     (presented != 0).then_some(total)
 }
 
-fn handler_type(mdia: &[u8]) -> Option<FourCc> {
+pub(crate) fn handler_type(mdia: &[u8]) -> Option<FourCc> {
     let h = boxes::find_child(mdia, HDLR).ok()??;
     let b = h.body(mdia).get(8..12)?;
     Some([b[0], b[1], b[2], b[3]])
@@ -567,7 +567,7 @@ fn handler_type(mdia: &[u8]) -> Option<FourCc> {
 /// The rate and channels the demuxer reads of the sample entry, else those of its fields. A
 /// version 2 QuickTime sound description stores the rate as `f64` at octet 32 and the
 /// channels as u32 at octet 40 (8.5.2, 12.2.3).
-fn audio_format(mdia: &[u8], timescale: u32) -> Option<(u32, u32)> {
+pub(crate) fn audio_format(mdia: &[u8], timescale: u32) -> Option<(u32, u32)> {
     let minf = boxes::find_child(mdia, boxtype::MINF).ok()??;
     let minf = minf.body(mdia);
     let stbl = boxes::find_child(minf, boxtype::STBL).ok()??;

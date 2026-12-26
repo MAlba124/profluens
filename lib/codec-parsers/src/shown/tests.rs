@@ -40,3 +40,19 @@ fn a_vp8_or_vp9_frame_or_superframe_states_whether_it_is_shown() {
         assert_eq!(unit(family, bytes), is_shown, "{family} {name}");
     }
 }
+
+#[test]
+fn a_superframe_index_is_read_only_where_both_its_markers_and_its_sizes_hold() {
+    let mut ranges = [(0, 0); VP9_FRAMES_MAX];
+    let eight = [&[0x80; 8][..], &[0xc7], &[1; 8], &[0xc7]].concat();
+    assert_eq!(vp9_frames(&eight, &mut ranges), 8, "the most frames an index names");
+    assert_eq!(ranges, [0, 1, 2, 3, 4, 5, 6, 7].map(|at| (at, at + 1)));
+    for (name, chunk) in [
+        ("another byte in place of the first marker", [0x80, 0x82, 0xc0, 1, 1, 0xc1]),
+        ("a frame that reaches into the index", [0x80, 0x82, 0xc1, 1, 2, 0xc1]),
+    ] {
+        assert_eq!(vp9_frames(&chunk, &mut ranges), 1, "{name}");
+        assert_eq!(ranges[0], (0, chunk.len()), "{name}");
+    }
+    assert_eq!(vp9_frames(&[], &mut ranges), 0);
+}

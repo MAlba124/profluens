@@ -27,6 +27,7 @@ use profluens_core::time::Timestamp;
 use crate::flv::amf;
 use crate::flv::codec::{self, Audio, Packet, Video};
 use crate::flv::index::{self, Grown};
+use crate::flv::records::Records;
 use crate::flv::tag::{self, ENHANCED, Expect, Reader, Tag};
 use crate::unread::Unread;
 
@@ -105,6 +106,7 @@ struct Track {
     need_key: bool,
     /// The configuration record as read, avcC, hvcC, av1C, vpcC or AudioSpecificConfig.
     record: Vec<u8>,
+    records: Records,
     head: Vec<u8>,
     nal: Option<Reframer>,
     form: Form,
@@ -122,6 +124,24 @@ impl Track {
         }
         (self.resume, self.read) = (None, Some(pos));
         false
+    }
+
+    /// The record of a tag at `pos`, `None` where that is not known.
+    fn read_record(&mut self, ctx: &Ctx, record: &[u8], pos: Option<u64>) -> bool {
+        if let Some(pos) = pos.filter(|_| (1..=MAX_RECORD).contains(&record.len())) {
+            self.records.read(pos, record, record == self.record);
+        }
+        self.set_record(ctx, record)
+    }
+
+    /// Takes the record in force where reading goes on, `None` for somewhere unknown.
+    fn jump(&mut self, ctx: &Ctx, to: Option<u64>) {
+        let Some(to) = to else { return self.records.lose() };
+        let mut records = std::mem::take(&mut self.records);
+        if let Some(record) = records.jump(to) {
+            self.set_record(ctx, record);
+        }
+        self.records = records;
     }
 
     // Once per configuration record, rare in a stream.
@@ -291,8 +311,8 @@ struct Found {
     /// The codec and the first body octet of the first tag of each kind.
     video: Option<(Video, u8)>,
     audio: Option<(Audio, u8)>,
-    video_record: Option<(Video, Vec<u8>)>,
-    audio_record: Option<Vec<u8>>,
+    video_record: Option<(Video, Vec<u8>, u64)>,
+    audio_record: Option<(Vec<u8>, u64)>,
     mp3: Option<(u32, u32)>,
     origin: Option<u32>,
 }
@@ -328,7 +348,7 @@ impl Found {
                 let (codec, _) = *self.video.get_or_insert((v.codec, first));
                 if v.packet == Packet::Config && codec == v.codec && self.video_record.is_none() {
                     let record = tag.body.get(v.from..v.to).unwrap_or_default();
-                    self.video_record = Some((codec, record.to_vec()));
+                    self.video_record = Some((codec, record.to_vec(), tag.pos));
                 }
             }
             tag::AUDIO => {
@@ -338,7 +358,7 @@ impl Found {
                 let payload = tag.body.get(a.from..).unwrap_or_default();
                 match a.packet {
                     Packet::Config if codec == Audio::Aac && self.audio_record.is_none() => {
-                        self.audio_record = Some(payload.to_vec());
+                        self.audio_record = Some((payload.to_vec(), tag.pos));
                     }
                     Packet::Frame if self.mp3.is_none() && codec.family() == Some("mp3") => {
                         self.mp3 = codec::mp3_form(payload);
@@ -597,13 +617,14 @@ impl Live {
             return;
         };
         let payload = tag.body.get(v.from..v.to).unwrap_or_default();
+        let pos = (!self.grown.lost).then_some(tag.pos);
         let t = &mut self.tracks[n];
         if t.again(tag.pos) {
             return;
         }
         match v.packet {
             Packet::Config => {
-                if t.set_record(ctx, payload) {
+                if t.read_record(ctx, payload, pos) {
                     t.started = false;
                 }
                 return;
@@ -653,13 +674,14 @@ impl Live {
             return;
         };
         let payload = tag.body.get(a.from..).unwrap_or_default();
+        let pos = (!self.grown.lost).then_some(tag.pos);
         let t = &mut self.tracks[n];
         if t.again(tag.pos) {
             return;
         }
         match a.packet {
             Packet::Config => {
-                if t.set_record(ctx, payload) {
+                if t.read_record(ctx, payload, pos) {
                     t.started = false;
                 }
                 return;
@@ -702,8 +724,12 @@ impl Live {
         }
     }
 
-    /// Reading goes on at `to`, `None` for somewhere unknown.
-    fn jump(&mut self, to: Option<u64>) {
+    /// Reading goes on at `to`, `None` for somewhere unknown. A track that drops what it reads
+    /// again keeps its record.
+    fn jump(&mut self, ctx: &Ctx, to: Option<u64>) {
+        for t in self.tracks.iter_mut().filter(|t| t.resume.is_none()) {
+            t.jump(ctx, to);
+        }
         self.grown.lost = to.is_none();
         self.grown.unread.jump(to);
         self.unlisted.jump(to);
@@ -811,6 +837,7 @@ impl FlvDemux {
             started: false,
             need_key: video,
             record: Vec::new(),
+            records: Records::default(),
             head: Vec::new(),
             nal: matches!(codec, Codec::Video(v) if v.nal()).then_some(NAL4),
             form,
@@ -878,10 +905,12 @@ impl Element for FlvDemux {
         let live = &mut self.live;
         for t in &mut live.tracks {
             match (t.codec, &found.video_record, &found.audio_record) {
-                (Codec::Video(v), Some((codec, record)), _) if v == *codec => {
-                    t.set_record(ctx, record)
+                (Codec::Video(v), Some((codec, record, pos)), _) if v == *codec => {
+                    t.read_record(ctx, record, Some(*pos))
                 }
-                (Codec::Audio(Audio::Aac), _, Some(record)) => t.set_record(ctx, record),
+                (Codec::Audio(Audio::Aac), _, Some((record, pos))) => {
+                    t.read_record(ctx, record, Some(*pos))
+                }
                 _ => false,
             };
         }
@@ -958,7 +987,7 @@ impl Element for FlvDemux {
         live.reset_tracks();
         live.key = None;
         live.rekey();
-        live.jump(Some(0));
+        live.jump(ctx, Some(0));
         (live.exact, live.dropped, live.bad, live.strays) = (false, 0, 0, 0);
         live.park.rows.clear();
         live.park.bytes.clear();
@@ -1003,7 +1032,7 @@ impl FlvDemux {
                     let Some(buf) = inputs.pop() else { return Ok(Flow::Ok) };
                     if buf.flags.contains(BufferFlags::DISCONT) {
                         log!(&*ctx, Level::Debug, "discont");
-                        self.lose_place();
+                        self.lose_place(ctx);
                     }
                     (buf.memory, 0)
                 }
@@ -1017,10 +1046,10 @@ impl FlvDemux {
     }
 
     /// Input from somewhere unknown, read on from the next tag found.
-    fn lose_place(&mut self) {
+    fn lose_place(&mut self, ctx: &Ctx) {
         self.reader.resync();
-        self.live.jump(None);
         self.live.reset_tracks();
+        self.live.jump(ctx, None);
     }
 
     /// With `restart` the source went back for the track and the reader reads on from there.
@@ -1030,7 +1059,7 @@ impl FlvDemux {
             return;
         };
         if let Some(target) = restart.filter(|_| on) {
-            self.rejoin(at, pad, target);
+            self.rejoin(ctx, at, pad, target);
         }
         let live = &mut self.live;
         let t = &mut live.tracks[at];
@@ -1043,7 +1072,7 @@ impl FlvDemux {
     /// The track drops what it parked for a full pool, it was read ahead of the restart and
     /// would go out first and again when read. The other tracks keep theirs and drop what they
     /// read again up to their last tag.
-    fn rejoin(&mut self, at: usize, pad: SrcPad, target: SeekTarget) {
+    fn rejoin(&mut self, ctx: &Ctx, at: usize, pad: SrcPad, target: SeekTarget) {
         let live = &mut self.live;
         let old = live.tracks[at].pad;
         live.park.rows.retain(|row| match *row {
@@ -1057,7 +1086,7 @@ impl FlvDemux {
         }
         self.feeding = None;
         self.reader.restart(target.to_byte);
-        self.live.jump(Some(target.to_byte));
+        self.live.jump(ctx, Some(target.to_byte));
     }
 
     fn on_event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
@@ -1098,15 +1127,15 @@ impl FlvDemux {
                 let target = ctx.seek_target();
                 let at = target.map_or(0, |t| t.to_byte);
                 log!(&*ctx, Level::Debug, "flush", seek = target.is_some(), at = at);
+                self.live.reset_tracks();
                 match target {
                     Some(target) => {
                         self.reader.restart(target.to_byte);
-                        self.live.jump(Some(target.to_byte));
+                        self.live.jump(ctx, Some(target.to_byte));
                     }
-                    None => self.lose_place(),
+                    None => self.lose_place(ctx),
                 }
                 let live = &mut self.live;
-                live.reset_tracks();
                 (live.exact, self.feeding) = (false, None);
                 live.park.rows.clear();
                 live.park.bytes.clear();

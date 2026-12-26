@@ -7,6 +7,7 @@ pub mod amf;
 pub mod codec;
 pub mod element;
 pub mod index;
+mod records;
 pub mod tag;
 
 pub use codec::EMITS;

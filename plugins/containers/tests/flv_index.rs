@@ -14,8 +14,10 @@ use profluens_containers::flv::FlvDemux;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::clock::MockClock;
 use profluens_core::command::ALL;
+use profluens_core::ctx::SeekTarget;
+use profluens_core::event::Event;
 use profluens_core::harness::Harness;
-use profluens_core::id::ElementId;
+use profluens_core::id::{ElementId, SrcPad};
 use profluens_core::log::DebugSpec;
 use profluens_core::pipeline::{Index, Pipeline, SeekMode, SeekPlan};
 use profluens_core::sched::Stepped;
@@ -300,4 +302,67 @@ fn a_seek_into_the_middle_of_a_tag_scans_for_the_next_keyframe() {
         let frames = after.iter().filter(|u| u.2 & BufferFlags::HEADER.0 == 0).count();
         assert_eq!(frames - video.len(), sound, "{name} the sound from the next tag");
     }
+}
+
+type Sent = (Option<u64>, Vec<u8>, u32);
+
+/// Two recordings joined, one second each of one keyframe and one AAC frame behind their own
+/// records, and where the frames of each start.
+fn joined() -> (Vec<u8>, [u64; 2]) {
+    use profluens_codec_parsers::fixture::{IDR, PPS, PPS_NEXT, SPS, avcc, prefixed};
+    let mut data = b"FLV\x01\x05\0\0\0\x09\0\0\0\0".to_vec();
+    let mut tag = |kind: u8, ms: u32, body: &[&[u8]]| {
+        let (at, body) = (data.len() as u64, body.concat());
+        let size = (body.len() as u32).to_be_bytes();
+        let time = ms.to_be_bytes();
+        data.extend([kind, size[1], size[2], size[3], time[1], time[2], time[3], time[0], 0, 0, 0]);
+        data.extend_from_slice(&body);
+        data.extend((body.len() as u32 + 11).to_be_bytes());
+        at
+    };
+    let recordings: [(u32, u8, [u8; 4], [u8; 2]); 2] =
+        [(0, 4, PPS, [0x12, 0x10]), (1000, 2, PPS_NEXT, [0x11, 0x90])];
+    let frames = recordings.map(|(ms, length_size, pps, config)| {
+        tag(9, ms, &[&[0x17, 0, 0, 0, 0], &avcc(length_size, &[&SPS], &[&pps])]);
+        tag(8, ms, &[&[0xaf, 0], &config]);
+        let at = tag(9, ms, &[&[0x17, 1, 0, 0, 0], &prefixed(length_size, &[&IDR])]);
+        tag(8, ms, &[&[0xaf, 1], &[0x21, ms as u8, 0x49]]);
+        at
+    });
+    (data, frames)
+}
+
+fn read_on(h: &mut Harness, data: &[u8]) -> Vec<Sent> {
+    let buf = h.alloc(data);
+    h.push(buf).expect("push");
+    let sent = |b: &Buffer| (b.pts.nanos(), b.memory.data().to_vec(), b.flags.0);
+    h.drain_outputs().iter().map(sent).collect()
+}
+
+#[test]
+fn a_seek_over_a_change_of_records_takes_those_in_force_at_its_target() {
+    let (data, [first, second]) = joined();
+    let mut h = harness(&data);
+    let whole = read_on(&mut h, &data);
+    assert_eq!(whole.len(), 8, "a head and a frame of each stream, twice");
+    assert_ne!(whole[0].1, whole[4].1);
+
+    h.seek(first, Timestamp(0)).expect("seek back");
+    assert_eq!(read_on(&mut h, &data[first as usize..]), whole);
+    h.seek(first, Timestamp(0)).expect("seek back");
+    h.seek(second, Timestamp(1000 * MS)).expect("seek on, nothing read in between");
+    assert_eq!(read_on(&mut h, &data[second as usize..]), whole[4..]);
+}
+
+#[test]
+fn a_track_that_joins_takes_the_records_in_force_where_it_reads_on() {
+    let (data, [first, _]) = joined();
+    let mut h = harness(&data);
+    let whole = read_on(&mut h, &data);
+    let restart = SeekTarget { to_byte: first, at: Timestamp(0) };
+    let joins = Event::SrcLinked { pad: SrcPad(0), on: true, restart: Some(restart) };
+    h.push_event(joins).expect("joins");
+
+    let video: Vec<Sent> = whole.chunks(4).flat_map(|of| of[..2].to_vec()).collect();
+    assert_eq!(read_on(&mut h, &data[first as usize..]), video, "the sound went out before");
 }

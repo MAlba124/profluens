@@ -215,7 +215,8 @@ fn record_holds(codec: NalCodec, rec: &[u8], nal: &[u8]) -> bool {
     whole && found
 }
 
-/// Whether the Annex B `au` holds a parameter set the record `rec` does not.
+/// Whether the Annex B `au` holds a parameter set the record `rec` does not, from as many of its
+/// first sets as H.264 has ids.
 pub fn sets_differ(codec: NalCodec, rec: &[u8], au: &[u8]) -> bool {
     let mut unsearched = param_sets::UNIT_SETS_MAX;
     piece_differs(codec, rec, au, &mut unsearched)
@@ -250,7 +251,8 @@ pub fn sets_differ_around(codec: NalCodec, rec: &[u8], au: &[u8], kept: &[(usize
     false
 }
 
-/// The head `rec` with the sets of `au` in place of those of their ids, empty where `au` has none.
+/// The head `rec` with the sets of `au` in place of those of their ids, empty where `au`
+/// has none or they make no record.
 pub fn run_head_over(family: &str, rec: &[u8], au: &[u8]) -> Vec<u8> {
     let Some(codec) = nal_codec(family) else {
         return run_head(family, au);
@@ -684,6 +686,9 @@ fn aac(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
 
 fn alac(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
     const CONFIG: usize = 24;
+    // what FFmpeg's decoder opens
+    const FRAME_LENGTH_MAX: u32 = 4096 * 4096;
+    const CHANNELS_MAX: u8 = 8;
     let config = match raw {
         [_, _, _, _, b'a', b'l', b'a', b'c', ..] if raw.len() >= 12 + CONFIG => {
             &raw[12..12 + CONFIG]
@@ -692,7 +697,10 @@ fn alac(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
         _ => return Err(HeadError::Alac),
     };
     let frame_length = u32::from_be_bytes([config[0], config[1], config[2], config[3]]);
-    if frame_length == 0 || !matches!(config[5], 16 | 20 | 24 | 32) || config[9] == 0 {
+    let decodes = (1..=FRAME_LENGTH_MAX).contains(&frame_length)
+        && matches!(config[5], 16 | 20 | 24 | 32)
+        && (1..=CHANNELS_MAX).contains(&config[9]);
+    if !decodes {
         return Err(HeadError::Alac);
     }
     Ok(config.to_vec())

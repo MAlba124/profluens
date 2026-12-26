@@ -80,6 +80,12 @@ fn each_family_s_head_takes_its_one_form() {
         ("aac", "899000".into(), "899000".into()),
         ("aac", XHE_AAC.into(), XHE_AAC.into()),
         ("alac", ALAC_COOKIE.into(), ALAC_COOKIE.into()),
+        (
+            "mpeg4/asp",
+            "000001b0f5 00000120 0086 000001b6 10".into(),
+            "000001b0f5 00000120 0086".into(),
+        ),
+        ("mpeg4/asp", "000001b0f5 000001b6 10".into(), String::new()),
         ("alac", format!("00000024 616c6163 00000000 {ALAC_COOKIE}"), ALAC_COOKIE.into()),
     ];
     for (family, source, want) in cases {
@@ -140,6 +146,8 @@ fn a_head_its_decoder_cannot_start_from_makes_no_copy() {
         ("aac", "f9464322 1cc05852 002000a0 4046d0".into(), HeadError::Aac),
         ("aac", "f9464322 1cc05852 002000a0 4046".into(), HeadError::Aac),
         ("alac", zero_frames, HeadError::Alac),
+        ("alac", ALAC_COOKIE.replacen("00001000", "01000001", 1), HeadError::Alac),
+        ("alac", ALAC_COOKIE.replacen("0e 02", "0e 09", 1), HeadError::Alac),
     ];
     for (family, source, want) in cases {
         assert_eq!(head(family, &hex(&source)), Err(want), "{family} {source}");

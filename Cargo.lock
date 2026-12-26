@@ -957,16 +957,18 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "stein-arena"
-version = "0.1.0"
-source = "git+https://github.com/MAlba124/steinlibs?rev=e15f66e71984cf4bb394fb8a9bd46cd28fe90bda#e15f66e71984cf4bb394fb8a9bd46cd28fe90bda"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "499c1bd532d0bbe853115daff51b0dc4e6fe83d2e76e55f0058d630d129e75da"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "stein-io"
-version = "0.1.0"
-source = "git+https://github.com/MAlba124/steinlibs?rev=e15f66e71984cf4bb394fb8a9bd46cd28fe90bda#e15f66e71984cf4bb394fb8a9bd46cd28fe90bda"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdeaebbe45e574248f9bde6396eebc3bb4cae4c78f25e44ddc7b5a5f7e5401f4"
 dependencies = [
  "io-uring",
  "libc",

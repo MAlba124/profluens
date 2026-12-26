@@ -21,6 +21,7 @@ pub mod fixture;
 pub mod h264parse;
 pub mod h265parse;
 pub mod head;
+pub mod leading;
 pub mod level;
 pub mod mpeg_audio;
 pub mod param_sets;

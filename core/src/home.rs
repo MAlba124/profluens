@@ -26,6 +26,14 @@ struct Free {
     /// Most chunks out in this window and in the one before.
     peaks: [u32; 2],
     maps: u32,
+    /// Idle chunks taken out to be discarded, which no region holds.
+    discarding: u32,
+}
+
+impl Free {
+    fn held(&self) -> u32 {
+        self.chunks.out() - self.discarding
+    }
 }
 
 pub(crate) struct Home {
@@ -48,7 +56,7 @@ impl Home {
             unsafe { namer(chunks.ptr(0), last - first, Some(name)) };
         }
         Some(Arc::new(Home {
-            free: Mutex::new(Free { chunks, peaks: [0; 2], maps: 0 }),
+            free: Mutex::new(Free { chunks, peaks: [0; 2], maps: 0, discarding: 0 }),
             first,
             last,
         }))
@@ -70,18 +78,20 @@ impl Home {
         let mut free = self.lock();
         let given = free.chunks.give(run);
         debug_assert!(given.is_ok(), "{given:?}");
-        let keep = free.peaks[0].max(free.peaks[1]) + SLACK - free.chunks.out();
+        let keep = free.peaks[0].max(free.peaks[1]) + SLACK - free.held();
         if free.chunks.idle() <= keep + keep / 4 {
             return;
         }
         let chunk = free.chunks.chunk_size();
         while let Some(run) = free.chunks.take_idle(keep) {
-            let start = free.chunks.ptr(run.at);
+            let (start, count) = (free.chunks.ptr(run.at), run.count);
+            free.discarding += count;
             drop(free);
             // SAFETY: the run was just taken, so it is this call's alone.
-            unsafe { discard_run(start, chunk, run.count) };
+            unsafe { discard_run(start, chunk, count) };
             free = self.lock();
             free.chunks.give_discarded(run);
+            free.discarding -= count;
         }
     }
 }
@@ -102,7 +112,7 @@ unsafe fn map(ctx: *mut (), len: usize, align: usize, name: &CStr) -> *mut u8 {
         free.maps = 0;
         free.peaks = [0, free.peaks[0]];
     }
-    free.peaks[0] = free.peaks[0].max(free.chunks.out());
+    free.peaks[0] = free.peaks[0].max(free.held());
     let base = run.map(|run| free.chunks.ptr(run.at));
     drop(free);
     // SAFETY: as [`Allocator::HEAP`] maps.

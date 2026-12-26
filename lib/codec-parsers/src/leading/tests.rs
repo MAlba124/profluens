@@ -34,13 +34,44 @@ fn the_leading_pictures_of_a_key_are_dropped_where_nothing_was_decoded_before_it
     const BLA: u8 = 16;
     const END: u8 = 36;
     type Case<'a> = (&'a str, &'a [&'a [u8]], &'a [bool]);
-    let cases: [Case; 5] = [
+    let cases: [Case; 12] = [
         ("the first key", &[&[CRA], &[RASL], &[RADL], &[TRAIL]], &[false, true, false, false]),
         ("a later key", &[&[CRA], &[TRAIL], &[CRA], &[RASL]], &[false; 4]),
         ("a broken link", &[&[CRA], &[CRA], &[BLA], &[RASL]], &[false, false, false, true]),
         (
             "behind the end of a sequence",
             &[&[CRA], &[CRA, END], &[CRA], &[RASL]],
+            &[false, false, false, true],
+        ),
+        (
+            "the end of a sequence in a unit of its own",
+            &[&[CRA], &[TRAIL], &[END], &[CRA], &[RASL]],
+            &[false, false, false, false, true],
+        ),
+        (
+            "the end of a sequence ahead of the key in its unit",
+            &[&[CRA], &[TRAIL], &[END, CRA], &[RASL]],
+            &[false, false, false, true],
+        ),
+        (
+            "behind the end of the bitstream",
+            &[&[CRA], &[TRAIL, 37], &[CRA], &[RASL]],
+            &[false, false, false, true],
+        ),
+        (
+            "an IDR behind another key",
+            &[&[CRA], &[TRAIL], &[19], &[RASL]],
+            &[false, false, false, true],
+        ),
+        ("a RASL picture others refer to", &[&[CRA], &[9]], &[false, true]),
+        (
+            "a broken link without RASL",
+            &[&[CRA], &[TRAIL], &[17], &[RASL]],
+            &[false, false, false, true],
+        ),
+        (
+            "a broken link without leading",
+            &[&[CRA], &[TRAIL], &[18], &[RASL]],
             &[false, false, false, true],
         ),
         ("no key yet", &[&[RASL], &[TRAIL]], &[false, false]),

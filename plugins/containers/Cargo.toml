@@ -57,6 +57,7 @@ profluens-codec-parsers = { path = "../../lib/codec-parsers", version = "0.1.0" 
 stein-arena = { workspace = true, optional = true }
 
 [dev-dependencies]
+profluens-codec-parsers = { path = "../../lib/codec-parsers", features = ["fixture"] }
 profluens-core = { path = "../../core", features = ["harness"] }
 profluens-reactor = { path = "../../lib/reactor" }
 profluens-sim = { path = "../../lib/sim", features = ["harness", "driver"] }

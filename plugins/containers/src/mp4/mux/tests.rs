@@ -211,6 +211,35 @@ mod annexb {
         mux.accept(ctx, 0, buf)
     }
 
+    #[test]
+    fn an_hevc_track_is_as_large_as_the_sps_its_record_holds() {
+        use profluens_codec_parsers::fixture::{
+            HEVC_IDR, HEVC_PPS, HEVC_SPS, HEVC_VPS, hevc_sps_sized,
+        };
+        let replaced = hevc_sps_sized(0, (128, 64), &[(4, 2)]);
+        let held = profluens_codec_parsers::config::hevc_sps(&HEVC_SPS).unwrap();
+        let old = profluens_codec_parsers::config::hevc_sps(&replaced).unwrap();
+        assert_ne!((held.width, held.height), (old.width, old.height));
+        let sets: [&[u8]; 3] = [&HEVC_VPS, &HEVC_SPS, &HEVC_PPS];
+        let twice: [&[u8]; 5] = [&HEVC_VPS, &replaced, &HEVC_SPS, &HEVC_PPS, &HEVC_IDR];
+        for (name, units) in [
+            ("sets ahead of the picture", vec![unit(4, &sets), unit(4, &[&HEVC_IDR])]),
+            ("a set sent twice", vec![unit(4, &twice)]),
+        ] {
+            let (tx, _bus) = Bus::channel();
+            let mut ctx = bare_ctx(Pool::new(4096), tx, 1, 1);
+            set_sink_format(&mut ctx, SinkPad(0), FixedFormat::new(FormatId(1)));
+            let mut mux = Mp4Mux::tracks(Mode::Progressive, 1);
+            mux.start(&mut ctx).unwrap();
+            mux.lanes[0].setup = Setup::AnnexB(ParamSets::new(NalCodec::H265));
+            for bytes in &units {
+                send(&mut mux, &mut ctx, bytes, 0).unwrap();
+            }
+            let head = mux.lanes[0].head.as_ref().unwrap();
+            assert_eq!((head.width, head.height), (held.width, held.height), "{name}");
+        }
+    }
+
     /// One progressive H.264 lane past its first picture.
     fn rig() -> (Mp4Mux, Ctx) {
         let (tx, _bus) = Bus::channel();

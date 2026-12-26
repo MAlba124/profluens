@@ -542,17 +542,7 @@ impl Mp4Mux {
                     NalCodec::H264 => Entry::Avc(record),
                     NalCodec::H265 => {
                         if w == 0 || h == 0 {
-                            let sps = profluens_codec_parsers::config::nal_ranges(data)
-                                .map(|(a, b)| &data[a..b])
-                                .find(|n| {
-                                    codec.kind(n[0])
-                                        == profluens_codec_parsers::config::NalKind::Sps
-                                });
-                            if let Some(s) =
-                                sps.and_then(|s| profluens_codec_parsers::config::hevc_sps(s).ok())
-                            {
-                                (w, h) = (s.width, s.height);
-                            }
+                            (w, h) = sets.size().unwrap_or((w, h));
                         }
                         Entry::Hevc { record, inband: true }
                     }

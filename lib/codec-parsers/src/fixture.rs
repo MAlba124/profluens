@@ -112,6 +112,10 @@ pub fn hevc_pps(id: u32) -> Vec<u8> {
 }
 
 pub fn hevc_sps(id: u32, sub_layers: &[(u32, u32)]) -> Vec<u8> {
+    hevc_sps_sized(id, (64, 64), sub_layers)
+}
+
+pub fn hevc_sps_sized(id: u32, size: (u32, u32), sub_layers: &[(u32, u32)]) -> Vec<u8> {
     let mut sps = BitWriter::default();
     sps.put(4, 0);
     sps.put(3, sub_layers.len() as u64 - 1);
@@ -129,8 +133,8 @@ pub fn hevc_sps(id: u32, sub_layers: &[(u32, u32)]) -> Vec<u8> {
     }
     sps.ue(id);
     sps.ue(1);
-    sps.ue(64);
-    sps.ue(64);
+    sps.ue(size.0);
+    sps.ue(size.1);
     sps.put(1, 0);
     sps.ue(0);
     sps.ue(0);

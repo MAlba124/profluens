@@ -41,7 +41,7 @@ stein-io = { version = "0.2.0", default-features = false }
 stubbing = true
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/MAlba124/profluens"

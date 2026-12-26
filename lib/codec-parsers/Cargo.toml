@@ -11,7 +11,7 @@ include = ["/src/**", "/LICENSE"]
 name = "profluens_codec_parsers"
 
 [dependencies]
-profluens-video = { path = "../video", version = "0.1.0" }
+profluens-video = { path = "../video", version = "0.2.0" }
 memchr = "2.8"
 
 [features]

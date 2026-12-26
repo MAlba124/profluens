@@ -11,6 +11,6 @@ include = ["/src/**", "/LICENSE"]
 name = "profluens_memory"
 
 [dependencies]
-profluens-core = { path = "../../core", version = "0.1.0" }
+profluens-core = { path = "../../core", version = "0.2.0" }
 # Syscalls core does not make.
 libc = "0.2"

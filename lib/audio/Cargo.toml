@@ -8,8 +8,8 @@ repository.workspace = true
 include = ["/src/**", "/LICENSE"]
 
 [dependencies]
-profluens-core = { path = "../../core", version = "0.1.0" }
-profluens-registry = { path = "../registry", version = "0.1.0" }
+profluens-core = { path = "../../core", version = "0.2.0" }
+profluens-registry = { path = "../registry", version = "0.2.0" }
 
 [dev-dependencies]
 profluens-reactor = { path = "../reactor" }

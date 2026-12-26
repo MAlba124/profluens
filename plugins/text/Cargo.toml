@@ -13,7 +13,7 @@ name = "profluens_text"
 profluens-core = { path = "../../core" }
 profluens-registry = { path = "../../lib/registry" }
 profluens-video = { path = "../../lib/video" }
-profluens-subparse = { path = "../subparse", version = "=0.1.0" } # exact, the bitmaps use hidden profluens_subparse::pod
+profluens-subparse = { path = "../subparse", version = "=0.2.0" } # exact, the bitmaps use hidden profluens_subparse::pod
 
 [dev-dependencies]
 profluens-core = { path = "../../core", features = ["harness"] }

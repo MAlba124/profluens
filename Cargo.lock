@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-core",
  "profluens-core-elements",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-av1"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "profluens-core",
@@ -524,14 +524,14 @@ dependencies = [
 
 [[package]]
 name = "profluens-bitstream"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-codec-parsers",
 ]
 
 [[package]]
 name = "profluens-codec-parsers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memchr",
  "profluens-video",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-containers"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "loom",
  "profluens-core",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-core-elements"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "profluens-core",
@@ -576,11 +576,11 @@ dependencies = [
 
 [[package]]
 name = "profluens-hls"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "profluens-libav"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "profluens-audio",
@@ -596,21 +596,21 @@ dependencies = [
 
 [[package]]
 name = "profluens-libav-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "profluens-libdav1d-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "profluens-libflac"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-audio",
  "profluens-containers",
@@ -626,21 +626,21 @@ dependencies = [
 
 [[package]]
 name = "profluens-libflac-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "profluens-libopus-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "profluens-memory"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "profluens-core",
@@ -648,7 +648,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-opus"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-audio",
  "profluens-containers",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-pipewire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pipewire",
  "profluens-audio",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-play"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-audio",
  "profluens-av1",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-probe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "profluens-audio",
  "profluens-codec-parsers",
@@ -711,7 +711,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-reactor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "profluens-core",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-registry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-audio",
  "profluens-av1",
@@ -740,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-core",
  "profluens-sim",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-subparse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-core",
  "profluens-registry",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-tags"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "profluens-containers",
  "profluens-core",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "profluens-containers",
  "profluens-core",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-vaapi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "profluens-av1",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "profluens-video"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fearless_simd",
  "libc",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "md5",
  "proc-macro2",

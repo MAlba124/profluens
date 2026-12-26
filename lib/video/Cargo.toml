@@ -8,10 +8,10 @@ repository.workspace = true
 include = ["/src/**", "/LICENSE"]
 
 [dependencies]
-profluens-core = { path = "../../core", version = "0.1.0" }
-profluens-registry = { path = "../registry", version = "0.1.0" }
+profluens-core = { path = "../../core", version = "0.2.0" }
+profluens-registry = { path = "../registry", version = "0.2.0" }
 # The decoder shell's dmabuf mode.
-profluens-memory = { path = "../memory", version = "0.1.0" }
+profluens-memory = { path = "../memory", version = "0.2.0" }
 libc = "0.2"
 memchr = "2.8"
 # Runtime dispatched AVX2 for the pack loops.

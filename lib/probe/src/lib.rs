@@ -17,6 +17,7 @@ mod ps;
 pub mod sniff;
 mod sps;
 mod ts;
+mod unnamed;
 mod wav;
 
 use std::fmt;
@@ -386,6 +387,13 @@ impl Opened {
         };
         let ahead_ns = ahead * 1_000_000_000 / u64::from(track.rate.max(1));
         track.audio_end_ns.saturating_sub(ahead_ns)
+    }
+
+    /// Whether a stream without a [`TrackDesc`] is audio or cannot be told from it, so a player
+    /// can say the sound is missing and not that there is none. Reads the head, so call it ahead
+    /// of [`Opened::shed_head`]. False for Matroska, whose tracks of unknown codecs are named.
+    pub fn may_have_unnamed_audio(&self) -> bool {
+        unnamed::may_be_audio(self)
     }
 
     /// [`Brand::of`] its head.

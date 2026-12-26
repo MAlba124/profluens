@@ -421,7 +421,7 @@ impl Index {
     }
 
     /// The keyframe on `side` of `target`, or the one on the other side where `side` has none.
-    /// `None` where one between the two may not have been read.
+    /// `None` without entries or a target, and where one between the two may not have been read.
     pub fn snap(&self, target: Timestamp, side: Snap) -> Option<&IndexEntry> {
         let ns = target.nanos()?;
         let Around { floor, next, unknown } = self.around(ns);

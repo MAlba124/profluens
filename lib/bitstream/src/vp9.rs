@@ -199,18 +199,7 @@ impl Default for StreamState {
     }
 }
 
-/// Whether a frame is shown, a shown frame or one shown again, read from its first bits
-/// without the header parse. False for a frame too short.
-pub fn peek_shown(frame: &[u8]) -> bool {
-    let Some(&b) = frame.first() else {
-        return false;
-    };
-    // frame_marker, profile_low_bit, profile_high_bit, reserved_zero for profile 3
-    let at = if b >> 4 & 3 == 3 { 5 } else { 4 };
-    let bit = |i: usize| frame.get(i / 8).is_some_and(|&x| x >> (7 - i % 8) & 1 == 1);
-    // show_existing_frame, or frame_type then show_frame
-    bit(at) || bit(at + 2)
-}
+pub use profluens_codec_parsers::shown::vp9_frame as peek_shown;
 
 /// A frame decoding may start at, a key frame or an intra-only frame (libvpx and libav start
 /// at either).

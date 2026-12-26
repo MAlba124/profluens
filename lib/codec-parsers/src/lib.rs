@@ -2,7 +2,9 @@
 //! B and length prefixed NAL units, the H.264 and H.265 parameter set and slice header parsers,
 //! the VUI colour, the avcC, hvcC and av1C records, the start of a random access point, the
 //! levels an encoder states, the bounded list the slice header parsers fill, the AAC
-//! AudioSpecificConfig and the MPEG audio frame header.
+//! AudioSpecificConfig, the MPEG audio frame header, the codec head a decoder opens
+//! with, the H.264 field pictures that make a frame, the leading pictures a decoder drops and the
+//! units that show no picture.
 //!
 //! Depends on profluens-video, and through it on profluens-core, for three things. The SPS parsers
 //! state their colour as a [`profluens_video::color::StreamColor`], [`annexb::start_code`] is
@@ -28,5 +30,6 @@ pub mod param_sets;
 pub mod prefixed;
 pub mod rap;
 pub mod record;
+pub mod shown;
 
 pub use profluens_video::fixed;

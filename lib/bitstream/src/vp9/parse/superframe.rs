@@ -1,4 +1,4 @@
-const SUPERFRAME_MARKER: u8 = 0b110;
+use profluens_codec_parsers::shown::{VP9_FRAMES_MAX, vp9_frames};
 
 /// Split a chunk into the `(start, end)` ranges of its frames in decode order. A
 /// malformed index is the section B.4 single-frame fallback, never an error.
@@ -10,61 +10,10 @@ pub fn split_superframe(chunk: &[u8]) -> Vec<(usize, usize)> {
 }
 
 pub fn split_superframe_into(chunk: &[u8], out: &mut Vec<(usize, usize)>) {
+    let mut ranges = [(0, 0); VP9_FRAMES_MAX];
+    let count = vp9_frames(chunk, &mut ranges);
     out.clear();
-    if superframe_frame_sizes(chunk, out) {
-        return;
-    }
-    if !chunk.is_empty() {
-        out.push((0, chunk.len()));
-    }
-}
-
-fn superframe_frame_sizes(chunk: &[u8], out: &mut Vec<(usize, usize)>) -> bool {
-    let len = chunk.len();
-    if len == 0 {
-        return false;
-    }
-
-    let marker_byte = chunk[len - 1];
-    if (marker_byte >> 5) != SUPERFRAME_MARKER {
-        return false;
-    }
-
-    let bytes_per_framesize = ((marker_byte >> 3) & 0b11) as usize + 1; // SzBytes
-    let num_frames = (marker_byte & 0b111) as usize + 1; // NumFrames
-
-    let sz_index = 2 + num_frames * bytes_per_framesize;
-    if len < sz_index {
-        return false;
-    }
-
-    let index_start = len - sz_index;
-    if chunk[index_start] != marker_byte {
-        return false;
-    }
-
-    // Section B.2.1: NumFrames little-endian sizes of SzBytes each.
-    let mut p = index_start + 1;
-    let mut off = 0usize;
-    for _ in 0..num_frames {
-        let mut sz = 0usize;
-        for b in 0..bytes_per_framesize {
-            sz |= (chunk[p + b] as usize) << (8 * b);
-        }
-        p += bytes_per_framesize;
-        // A corrupt size must not panic the caller's slice.
-        let end = match off.checked_add(sz) {
-            Some(e) if e <= index_start => e,
-            _ => {
-                out.clear(); // Discard the partial fill, the caller applies the section B.4 fallback.
-                return false;
-            }
-        };
-        out.push((off, end));
-        off = end;
-    }
-
-    true
+    out.extend_from_slice(&ranges[..count]);
 }
 
 #[cfg(test)]
@@ -72,6 +21,8 @@ fn superframe_frame_sizes(chunk: &[u8], out: &mut Vec<(usize, usize)>) -> bool {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    const SUPERFRAME_MARKER: u8 = 0b110;
 
     fn marker(bytes_per_minus_1: u8, frames_minus_1: u8) -> u8 {
         (SUPERFRAME_MARKER << 5) | ((bytes_per_minus_1 & 0b11) << 3) | (frames_minus_1 & 0b111)

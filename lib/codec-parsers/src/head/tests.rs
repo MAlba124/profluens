@@ -228,11 +228,13 @@ fn hvcc_of(per_kind: u16) -> Vec<u8> {
 }
 
 #[test]
-fn an_hvcc_holds_at_most_64_sets_a_kind_and_repeats_none_without_end() {
+fn an_hvcc_holds_at_most_64_sets_a_kind_and_sets_without_an_id_are_counted() {
     let too_many = Err(HeadError::ParamSets(ConfigError::TooManySets));
-    let repeated = |copies: usize| {
-        hvcc([&[HEVC_VPS.to_vec()], &[HEVC_SPS.to_vec()], &vec![HEVC_PPS.to_vec(); copies]])
+    let repeated = |pps: &[u8], copies: usize| {
+        hvcc([&[HEVC_VPS.to_vec()], &[HEVC_SPS.to_vec()], &vec![pps.to_vec(); copies]])
     };
+    let mut upper_layer = HEVC_PPS;
+    upper_layer[1] |= 1 << 3;
     let every_pps: Vec<Vec<u8>> = (0..64).map(hevc_pps).collect();
     let every_id = hvcc([&[HEVC_VPS.to_vec()], &[HEVC_SPS.to_vec()], &every_pps]);
 
@@ -240,8 +242,13 @@ fn an_hvcc_holds_at_most_64_sets_a_kind_and_repeats_none_without_end() {
         assert!(head("h265/annexb", &whole).is_ok_and(|made| !made.is_empty()));
     }
     assert_eq!(head("h265/annexb", &hvcc_of(65)), too_many);
-    assert_eq!(head("h265/annexb", &repeated(500)), head("h265/annexb", &repeated(1)));
-    assert_eq!(head("h265/annexb", &repeated(575)), too_many);
+    for (pps, copies) in [(HEVC_PPS, 5000), (upper_layer, 500)] {
+        assert_eq!(
+            head("h265/annexb", &repeated(&pps, copies)),
+            head("h265/annexb", &repeated(&pps, 1))
+        );
+    }
+    assert_eq!(head("h265/annexb", &repeated(&upper_layer, 575)), too_many);
 }
 
 #[test]

@@ -26,7 +26,7 @@ pub mod head;
 pub mod leading;
 pub mod level;
 pub mod mpeg_audio;
-pub mod param_sets;
+mod param_sets;
 pub mod prefixed;
 pub mod rap;
 pub mod record;

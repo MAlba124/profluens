@@ -23,7 +23,7 @@ const PUTS_MAX: usize = 2 * UNIT_SETS_MAX;
 
 /// What a set does to one of its kind and id already held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Put {
+pub(crate) enum Put {
     Replace,
     Keep,
 }
@@ -36,7 +36,7 @@ struct Span {
     end: usize,
 }
 
-/// The latest set of each id, in the order the ids came and back to back in `bytes`.
+/// The latest set of each id, in the order the ids came.
 #[derive(Clone, Debug)]
 pub struct ParamSets {
     codec: NalCodec,
@@ -59,7 +59,7 @@ impl ParamSets {
     }
 
     /// Holds `nal` when it is a parameter set. One whose id does not parse goes by its bytes.
-    pub fn put(&mut self, nal: &[u8], put: Put) -> Result<(), ConfigError> {
+    pub(crate) fn put(&mut self, nal: &[u8], put: Put) -> Result<(), ConfigError> {
         let Some(&first) = nal.first() else {
             return Ok(());
         };
@@ -70,44 +70,54 @@ impl ParamSets {
         if nal.len() > usize::from(u16::MAX) {
             return Err(ConfigError::SetTooLarge { len: nal.len() });
         }
+        let id = set_id(self.codec, kind, nal);
+        let found = self.spans.iter().position(|span| {
+            span.kind == kind
+                && span.id == id
+                && (id.is_some() || &self.bytes[span.start..span.end] == nal)
+        });
+        if let Some(at) = found.filter(|_| id.is_some()) {
+            let held = self.spans[at];
+            if put == Put::Keep || &self.bytes[held.start..held.end] == nal {
+                return Ok(());
+            }
+        }
         if self.puts == PUTS_MAX {
             return Err(ConfigError::TooManySets);
         }
         self.puts += 1;
-        let id = set_id(self.codec, kind, nal);
-        let same = |span: &Span| span.kind == kind && span.id.is_some() && span.id == id;
-        let found = match self.spans.iter().position(same) {
-            Some(at) => Some(at),
-            None => self
-                .spans
-                .iter()
-                .position(|span| span.kind == kind && &self.bytes[span.start..span.end] == nal),
-        };
-        match (found, put) {
-            (Some(_), Put::Keep) => Ok(()),
-            (Some(at), Put::Replace) => {
-                if &self.bytes[self.spans[at].start..self.spans[at].end] != nal {
-                    let old = self.spans[at];
-                    self.bytes.splice(old.start..old.end, nal.iter().copied());
-                    self.spans[at] =
-                        Span { kind, id, start: old.start, end: old.start + nal.len() };
-                    for later in &mut self.spans[at + 1..] {
-                        later.start = later.start - old.end + old.start + nal.len();
-                        later.end = later.end - old.end + old.start + nal.len();
-                    }
-                }
-                Ok(())
-            }
-            (None, _) if self.count(kind) >= count_max(self.codec, kind) => {
-                Err(ConfigError::TooManySets)
-            }
-            (None, _) => {
-                let start = self.bytes.len();
-                self.bytes.extend_from_slice(nal);
-                self.spans.push(Span { kind, id, start, end: self.bytes.len() });
-                Ok(())
-            }
+        if found.is_some() && id.is_none() {
+            return Ok(());
         }
+        if found.is_none() && self.count(kind) >= count_max(self.codec, kind) {
+            return Err(ConfigError::TooManySets);
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(nal);
+        let span = Span { kind, id, start, end: self.bytes.len() };
+        match found {
+            Some(at) => {
+                self.spans[at] = span;
+                self.compact();
+            }
+            None => self.spans.push(span),
+        }
+        Ok(())
+    }
+
+    /// Drops the bytes of replaced sets once they are more than those held.
+    fn compact(&mut self) {
+        let held: usize = self.spans.iter().map(|span| span.end - span.start).sum();
+        if self.bytes.len() - held <= held {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(held);
+        for span in &mut self.spans {
+            let start = bytes.len();
+            bytes.extend_from_slice(&self.bytes[span.start..span.end]);
+            (span.start, span.end) = (start, bytes.len());
+        }
+        self.bytes = bytes;
     }
 
     /// The sets of an Annex B `data`, each in place of the one of its id.

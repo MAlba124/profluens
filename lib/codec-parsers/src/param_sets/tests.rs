@@ -34,7 +34,7 @@ fn the_same_set_ahead_of_every_unit_never_runs_out() {
 }
 
 #[test]
-fn a_set_that_changes_ahead_of_every_unit_takes_no_more_room_than_one() {
+fn a_set_that_changes_ahead_of_every_unit_takes_a_bounded_room() {
     let long = h264_pps(200);
     let mut sut = ParamSets::new(NalCodec::H264);
     sut.absorb(&annexb(&[&SPS, &PPS, &long])).unwrap();
@@ -44,6 +44,16 @@ fn a_set_that_changes_ahead_of_every_unit_takes_no_more_room_than_one() {
         sut.absorb(&annexb(&[next])).unwrap();
     }
 
-    assert_eq!(sut.bytes.len(), held);
+    assert!(sut.bytes.len() <= 2 * held + X264_SPS.len());
     assert_eq!(sut.record(), Ok(avcc(4, &[&SPS], &[&PPS, &long])));
+}
+
+#[test]
+fn a_unit_that_repeats_its_sets_without_end_is_taken() {
+    let repeated = [&[&SPS[..]][..], &[&PPS[..]; 600], &[&IDR[..]]].concat();
+    let mut sut = ParamSets::new(NalCodec::H264);
+
+    sut.absorb(&annexb(&repeated)).unwrap();
+
+    assert_eq!(sut.record(), Ok(avcc(4, &[&SPS], &[&PPS])));
 }

@@ -1043,15 +1043,19 @@ fn a_seek_back_in_a_movie_without_an_index_looks_through_the_fragments_walked() 
     assert_eq!(ran.after_flush(1), [34 * S, 44 * S]);
 }
 
-/// A head read without its data says nothing for sure. The look ends there and shows no caption
-/// from further back.
+/// Another box parts a head from its data, past the end of the read that held the head. The look
+/// goes on to the data and shows the caption up there.
 #[test]
-fn a_head_that_does_not_say_what_is_up_ends_the_look() {
+fn a_head_parted_from_its_data_is_followed_to_the_caption_up() {
     let cues = [(4, 4, "stale"), (8, 12, "up"), (20, 6, "next")];
     let shape = Shape { every: 2, text: Some(&cues), texts: 1, ..Shape::default() };
     let parted = shaped(&Shape { parted: 40_000, ..shape });
     let ran = parted.seek(true, 10_500, SeekMode::Accurate);
-    assert_eq!(ran.asked_below(parted.at[5]), parted.heads(2, &[8]));
+    assert_eq!(ran.after_flush(0).first(), Some(&(10 * S)));
+    assert_eq!(ran.after_flush(1), [8 * S, 20 * S]);
+    let asked = ran.asked_below(parted.at[5]);
+    assert_eq!(asked[..1], parted.heads(2, &[8]), "no fragment before the caption's");
+    assert_eq!(asked.len(), 3, "the head, its data's and the caption, {asked:?}");
 }
 
 /// Heads that state no time take it from the walk that came by them.

@@ -319,7 +319,8 @@ fn fragmented() -> Option<Film> {
     let mut film = mp4(
         (2_000, 0),
         &[
-            &["-c:a", "flac", "-strict", "-2", "-frag_duration", "500000"][..],
+            &["-c:a", "flac", "-frame_size", "4608", "-strict", "-2"][..],
+            &["-frag_duration", "500000"],
             &["-movflags", "empty_moov+default_base_moof+frag_discont"],
         ]
         .concat(),

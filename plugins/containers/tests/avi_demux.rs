@@ -8,6 +8,7 @@ use std::time::Duration;
 use profluens_containers::avi::AviDemux;
 use profluens_containers::avi::riff::{self, MoviWalker, StreamKind};
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -468,6 +469,14 @@ static DIGEST_DESC: ElementDesc = ElementDesc {
 struct Digest(usize, u64);
 
 impl Digest {
+    fn buffer(&mut self, data: &[u8], pts: u64, flags: BufferFlags) {
+        self.0 += 1;
+        self.eat(&(data.len() as u64).to_le_bytes());
+        self.eat(&pts.to_le_bytes());
+        self.eat(&flags.0.to_le_bytes());
+        self.eat(data);
+    }
+
     fn eat(&mut self, bytes: &[u8]) {
         for b in bytes {
             self.1 = (self.1 ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
@@ -485,12 +494,7 @@ impl Element for DigestSink {
         let mut taken = 0;
         let mut d = self.0.lock().unwrap();
         while let Some(b) = inputs.pop() {
-            let data = b.memory.data();
-            d.0 += 1;
-            d.eat(&(data.len() as u64).to_le_bytes());
-            d.eat(&b.pts.0.to_le_bytes());
-            d.eat(&b.flags.0.to_le_bytes());
-            d.eat(data);
+            d.buffer(b.memory.data(), b.pts.0, b.flags);
             taken += 1;
         }
         drop(d);
@@ -526,6 +530,50 @@ fn sliced_file(frames: u8) -> (String, Vec<u8>) {
     (path.to_string_lossy().into_owned(), file)
 }
 
+/// The generated file's pictures and AC-3 frames as its chunks hold them, whichever ffmpeg made it.
+/// 25 pictures a second, the B-VOPs shown ahead of the picture stored before them, and AC-3 frames
+/// of 1536 samples at 48 kHz.
+fn ac3_digests(file: &[u8]) -> [Digest; 2] {
+    const B_VOP: u8 = 2;
+    let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = file.windows(4).position(|tag| tag == b"movi").expect("a movi") + 4;
+    let (mut pictures, mut sound) = (Vec::new(), Vec::new());
+    while let Some(tag @ (b"00dc" | b"01wb")) = file.get(at..at + 4).and_then(|t| t.as_array()) {
+        let data = &file[at + 8..at + 8 + word(at + 4)];
+        match tag {
+            b"00dc" => pictures.push(data),
+            _ => sound.extend_from_slice(data),
+        }
+        at += 8 + data.len().next_multiple_of(2);
+    }
+    let vop_at =
+        |data: &[u8]| data.windows(4).position(|code| code == [0, 0, 1, 0xB6]).expect("a VOP");
+    let kind = |vop: &[u8]| vop[vop_at(vop) + 4] >> 6;
+    let mut shown = vec![0u64; pictures.len()];
+    let (mut next, mut held) = (0, None);
+    for (nth, vop) in pictures.iter().enumerate() {
+        let out = if kind(vop) == B_VOP { Some(nth) } else { held.replace(nth) };
+        if let Some(out) = out {
+            shown[out] = next;
+            next += 1;
+        }
+    }
+    shown[held.expect("a picture")] = next;
+    let mut out = [Digest(0, 0xcbf2_9ce4_8422_2325); 2];
+    // the headers ahead of the first VOP go out alone first
+    let headers = vop_at(pictures[0]);
+    out[0].buffer(&pictures[0][..headers], 0, BufferFlags::HEADER);
+    for (vop, nth) in pictures.iter().zip(shown) {
+        let flags = if kind(vop) == 0 { BufferFlags::KEYFRAME } else { BufferFlags::empty() };
+        out[0].buffer(vop, nth * 40_000_000, flags);
+    }
+    // 96 kbit/s, frames of 384 bytes
+    for (nth, frame) in sound.chunks(384).enumerate() {
+        out[1].buffer(frame, nth as u64 * 32_000_000, BufferFlags::empty());
+    }
+    out
+}
+
 /// Every buffer as it came out before chunks went straight from the walker into the pool.
 #[test]
 fn the_buffers_put_out_are_unchanged() {
@@ -536,11 +584,9 @@ fn the_buffers_put_out_are_unchanged() {
     // the audio stamped by its tick count scaled at once, no longer a rounded down tick apart
     assert_eq!(tiny, [Digest(76, 0x9ed7_62e7_0068_f03b), Digest(87, 0xf22f_93a9_edcb_673d)]);
     assert_eq!(sliced, [Digest(16, 0x206c_768b_dea6_55a8), Digest(20, 0xdfe8_7a79_3d12_bc05)]);
-    if std::path::Path::new(AC3).exists() {
-        let header = std::fs::read(AC3).expect("fixture")[..64 << 10].to_vec();
-        let ac3 = digests(AC3, header, 32, Duration::ZERO);
-        // its B-VOPs stamped in presentation order (`retime`)
-        assert_eq!(ac3, [Digest(126, 0xc8c5_57fd_7b0c_2ce2), Digest(157, 0xe5af_5f69_17fb_71e6)]);
+    if let Ok(file) = std::fs::read(AC3) {
+        let ac3 = digests(AC3, file[..64 << 10].to_vec(), 32, Duration::ZERO);
+        assert_eq!(ac3, ac3_digests(&file));
     } else if std::env::var_os("CI").is_some() {
         panic!("CI is set but generated fixture {AC3} is missing (run cargo xtask fixtures)");
     }

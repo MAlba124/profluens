@@ -366,3 +366,21 @@ fn a_track_that_joins_takes_the_records_in_force_where_it_reads_on() {
     let video: Vec<Sent> = whole.chunks(4).flat_map(|of| of[..2].to_vec()).collect();
     assert_eq!(read_on(&mut h, &data[first as usize..]), video, "the sound went out before");
 }
+
+/// Without duration or file length, a metadata keyframe list cannot be marked complete.
+#[test]
+fn unknown_duration_and_length_leave_a_keyframe_list_open() {
+    let mut data = twice(&fixture("h264_aac"), 4133);
+    let field = b"duration";
+    let offset = data.windows(field.len()).position(|window| window == field).expect("duration");
+    data[offset..offset + field.len()].copy_from_slice(b"untitled");
+
+    let out = common::run_with(&data, FlvDemux::new(data.to_vec()), 4096);
+    let index = out.index.expect("published index");
+    assert!(!index.complete);
+
+    let keys: Vec<u64> = index.entries.iter().map(|entry| entry.time_ns).collect();
+    let first: Vec<u64> = [0, 1000, 2000, 3000].iter().map(|ms| ms * MS).collect();
+    let second: Vec<u64> = first.iter().map(|time| time + 4133 * MS).collect();
+    assert_eq!(keys, [first, second].concat());
+}

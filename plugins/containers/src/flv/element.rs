@@ -752,7 +752,10 @@ const LIST_GAP_NS: u64 = 20_000_000_000;
 /// within a long GOP of the end and the bytes behind it three mean GOPs at most.
 fn reaches_end(listed: &[IndexEntry], duration: Timestamp, file_len: Option<u64>) -> bool {
     let Some(last) = listed.last() else { return false };
-    let timed = duration.nanos().is_none_or(|d| last.time_ns.saturating_add(LIST_GAP_NS) >= d);
+    if duration.nanos().is_none() && file_len.is_none() {
+        return false;
+    }
+    let timed = duration.nanos().is_none_or(|dur| last.time_ns.saturating_add(LIST_GAP_NS) >= dur);
     let gop = last.byte / listed.len() as u64;
     let sized = file_len.is_none_or(|len| last.byte.saturating_add(3 * gop) >= len);
     timed && sized

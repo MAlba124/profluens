@@ -52,7 +52,8 @@ pub enum Event {
     SrcJoined {
         pad: SrcPad,
     },
-    /// A splice replaced or removed the upstream of sink pad `pad`.
+    /// A splice replaced or removed the upstream of sink pad `pad`. A new one of another format
+    /// has its `FormatChange` follow.
     SinkLinked {
         pad: SinkPad,
         on: bool,

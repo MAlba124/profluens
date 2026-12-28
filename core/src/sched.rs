@@ -1084,17 +1084,32 @@ impl Group {
         } = part;
         self.splice_cuts(down_cut, up_cut, &up_add, leave)?;
         #[allow(clippy::disallowed_methods)]
-        let mut formats = Vec::new();
-        edits.retain(|(_, edit)| match edit {
-            PadEdit::SinkFormat(pad, format) if handover.contains(pad) => {
+        let (mut formats, mut changed) = (Vec::new(), Vec::new());
+        let head = &mut self.ctxs[0];
+        edits.retain(|(_, edit)| {
+            let PadEdit::SinkFormat(pad, format) = edit else { return true };
+            if handover.contains(pad) {
                 formats.push((*pad, format.clone()));
-                false
+                return false;
             }
-            _ => true,
+            // What the last producer on the pad was refused for went with it.
+            head.set_refused(*pad, false);
+            // A pad that never had a format reads its first one, as at a start.
+            match head.negotiated_sink(*pad) {
+                None => true,
+                Some(now) => {
+                    if now != format {
+                        changed.push((*pad, format.clone()));
+                    }
+                    false
+                }
+            }
         });
         let restart = self.splice_edits(edits, &mut down_add, seek_gen)?;
         let joined = !up_add.is_empty();
         self.splice_adds(down_add, up_add, restart, &formats, seek_gen)?;
+        // Once the links stand, they say which input is the pad's.
+        changed.into_iter().for_each(|(pad, format)| self.tell_format(pad, format));
         if leave.is_some() {
             (self.leaving, self.undone) = (leave, undo);
             self.cut_head = self.is_source || self.upstream.is_empty();
@@ -1729,8 +1744,8 @@ impl Group {
         }
     }
 
-    /// Queue the change to `format` behind the head's input on `pad`, for a hand-over that no end
-    /// of stream carries it in.
+    /// Queue the change to `format` behind the head's input on `pad`, for a new producer that no
+    /// end of stream carries it in for.
     fn tell_format(&mut self, pad: SinkPad, format: FixedFormat) {
         let mut told = Batch::new(self.ctxs[0].out_format());
         told.push_event(Event::FormatChange(format));

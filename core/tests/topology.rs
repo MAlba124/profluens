@@ -12,7 +12,7 @@ use profluens_core::element::{
 use profluens_core::error::PropError;
 use profluens_core::error::{Error, GraphError, Scope, TopologyError};
 use profluens_core::event::Event;
-use profluens_core::format::{OfferDesc, Value};
+use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::id::{ElementId, FormatId, LinkId, SinkPad, SrcPad};
 use profluens_core::level::Limit;
 use profluens_core::log::{DebugSpec, Level, LogRecord, LogWriter, Loggable, Logs, with_logs};
@@ -64,6 +64,30 @@ static DEMUX: ElementDesc = desc("tdemux", &ONE_IN, &[], SchedHint::Passive);
 static IO_SINK: ElementDesc =
     ElementDesc { io: true, ..desc("tiosink", &ONE_IN, &[], SchedHint::Active) };
 
+const fn at_rate(rate: i64) -> [FieldDesc; 1] {
+    [FieldDesc {
+        field: "rate",
+        allowed: ConstraintDesc::Eq(ValueDesc::Int(rate)),
+        preferred: None,
+    }]
+}
+
+static RATES: [[FieldDesc; 1]; 2] = [at_rate(1), at_rate(2)];
+static RATED: [[OfferDesc; 2]; 2] = [
+    [OfferDesc { family: "audio/raw", fields: &RATES[0] }, OfferDesc::any("video/raw")],
+    [OfferDesc { family: "audio/raw", fields: &RATES[1] }, OfferDesc::any("video/raw")],
+];
+static ANY_RATE: [OfferDesc; 1] = [OfferDesc::any("audio/raw")];
+static RATED_OUT: [[PadDesc; 1]; 2] =
+    [[PadDesc { name: "src", offers: &RATED[0] }], [PadDesc { name: "src", offers: &RATED[1] }]];
+static RATED_IN: [PadDesc; 2] =
+    [PadDesc { name: "a", offers: &ANY_RATE }, PadDesc { name: "b", offers: &ANY_RATE }];
+static RATED_SRC: [ElementDesc; 2] = [
+    desc("tsrcr1", &[], &RATED_OUT[0], SchedHint::Active),
+    desc("tsrcr2", &[], &RATED_OUT[1], SchedHint::Active),
+];
+static RATED_SINK: ElementDesc = desc("tsinkr", &RATED_IN, &[], SchedHint::Active);
+
 const IN: SinkPad = SinkPad(0);
 const IN_B: SinkPad = SinkPad(1);
 const OUT: SrcPad = SrcPad(0);
@@ -96,7 +120,8 @@ enum What {
     SrcLinked(u32, bool, Option<u64>),
     SrcJoined(u32),
     SinkLinked(u32, bool),
-    Format,
+    /// The pad and the rate told, 0 for none.
+    Format(u32, i64),
     Logs(bool),
     Latency(u64),
 }
@@ -141,6 +166,8 @@ struct Node {
     /// 0 waits in `process` once, 1 says it is there, 2 lets it go.
     hold: Option<Arc<AtomicU8>>,
     told: u64,
+    /// The row ahead of which a source announces a family no sink here takes.
+    foreign: Option<u64>,
     reasons: Reasons,
 }
 
@@ -247,6 +274,10 @@ impl Element for Node {
                 {
                     ctx.await_recycle();
                     return Ok(Flow::Ok);
+                }
+                if self.foreign == Some(self.next) {
+                    self.foreign = None;
+                    ctx.announce_format(OUT, "video/raw", &[]);
                 }
                 for p in linked {
                     self.emit(ctx, SrcPad(p), p, self.next);
@@ -360,7 +391,13 @@ impl Element for Node {
                 self.emit(ctx, *pad, HEADER, self.next);
             }
             Event::SinkLinked { pad, on } => self.note(ctx, What::SinkLinked(pad.0, *on)),
-            Event::FormatChange(_) => self.note(ctx, What::Format),
+            Event::FormatChange(told) => {
+                let rate = match ctx.field_id("rate").and_then(|rate| told.get(rate)) {
+                    Some(Value::Int(rate)) => rate,
+                    _ => 0,
+                };
+                self.note(ctx, What::Format(ctx.event_pad().map_or(0, |pad| pad.0), rate));
+            }
             _ => {}
         }
         Ok(())
@@ -395,6 +432,7 @@ impl Node {
             doom: None,
             hold: None,
             told: 0,
+            foreign: None,
             reasons: Reasons::default(),
         }
     }
@@ -428,6 +466,7 @@ impl Rig {
             doom: None,
             hold: None,
             told: 0,
+            foreign: None,
             reasons,
         }
     }
@@ -1297,6 +1336,7 @@ fn a_running_pipeline_is_edited_from_another_thread() {
             doom: None,
             hold: None,
             told: 0,
+            foreign: None,
             reasons: Reasons::default(),
         };
         let mut joined = Vec::new();
@@ -1569,6 +1609,7 @@ fn an_element_that_joins_logs_through_the_gate_of_the_run() {
                 doom: None,
                 hold: None,
                 told: 0,
+                foreign: None,
                 reasons: Reasons::default(),
             });
         }
@@ -2125,7 +2166,11 @@ fn a_drained_branch_hands_its_sink_over_to_the_one_that_replaces_it() {
             1,
             "seed {seed}: the end of the stream is the new one's"
         );
-        assert_eq!(r.count(sink, What::Format), 1, "seed {seed}: told of the new one's format");
+        assert_eq!(
+            r.count(sink, What::Format(0, 0)),
+            1,
+            "seed {seed}: told of the new one's format"
+        );
     }
 }
 
@@ -2160,7 +2205,11 @@ fn a_seek_during_a_hand_over_plays_the_new_branch_from_the_point() {
             (300..400).collect::<Vec<_>>()[..],
             "seed {seed}: from the point on, once"
         );
-        assert_eq!(r.count(sink, What::Format), 1, "seed {seed}: told of the new one's format");
+        assert_eq!(
+            r.count(sink, What::Format(0, 0)),
+            1,
+            "seed {seed}: told of the new one's format"
+        );
     }
 }
 
@@ -2191,6 +2240,96 @@ fn a_seek_after_a_source_swap_restarts_the_new_source_at_the_target() {
         let dropped = r.of(sink).iter().filter(|w| matches!(w, What::Dropped(..))).count();
         assert_eq!(dropped, 0, "seed {seed}: the new source restarts at the target, not at 0");
     }
+}
+
+/// Swap the source on `pad` by a cut, for one of `rate`, once a seeded while has played. What the
+/// sink saw from its new link on.
+fn swapped_by_cut(
+    r: &mut Rig,
+    (run, rng): (&mut Stepped, &mut Rng),
+    (old, sink, pad): (ElementId, ElementId, SinkPad),
+    rate: usize,
+) -> Vec<What> {
+    r.p.remove(old, Leave::Cut).expect("remove");
+    let new = r.add(&RATED_SRC[rate - 1], Role::Source);
+    r.link(new.src(OUT), sink.sink(pad));
+    r.p.commit().expect("commit");
+    assert!(r.run(run, rng, None), "the run ends");
+    let saw = r.of(sink);
+    let linked = What::SinkLinked(pad.0, true);
+    let at = saw.iter().rposition(|what| *what == linked).expect("the new link");
+    saw[at + 1..].to_vec()
+}
+
+fn formats(saw: &[What]) -> Vec<What> {
+    saw.iter().filter(|what| matches!(what, What::Format(..))).copied().collect()
+}
+
+#[test]
+fn a_cut_swap_tells_a_format_that_differs_ahead_of_the_new_rows() {
+    for seed in scaled(40) {
+        for (pads, rate) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            let mut r = Rig::new();
+            let sink = r.add(&RATED_SINK, Role::Sink);
+            let srcs: Vec<ElementId> =
+                (0..pads).map(|_| r.add(&RATED_SRC[0], Role::Source)).collect();
+            for (src, pad) in srcs.iter().zip([IN, IN_B]) {
+                r.link(src.src(OUT), sink.sink(pad));
+            }
+            let (mut run, mut rng) = (r.step(), Rng(seed));
+            let passes = 20 + rng.below(60);
+            assert!(!r.run(&mut run, &mut rng, Some(passes)));
+            let pad = [IN, IN_B][pads - 1];
+            let on = (srcs[pads - 1], sink, pad);
+            let saw = swapped_by_cut(&mut r, (&mut run, &mut rng), on, rate);
+            run.finish().expect("finish");
+            let want = if rate == 2 { vec![What::Format(pad.0, 2)] } else { vec![] };
+            assert_eq!(formats(&saw), want, "seed {seed}: {pads} pads, rate {rate}");
+            if pads == 1 && rate == 2 {
+                let first = saw.iter().position(|what| matches!(what, What::Row(..)));
+                let told = saw.iter().position(|what| matches!(what, What::Format(..)));
+                assert!(told < first, "seed {seed}: told ahead of the first new row");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cut_swap_to_a_pad_that_played_before_tells_that_pad() {
+    for seed in scaled(20) {
+        let mut r = Rig::new();
+        let sink = r.add(&RATED_SINK, Role::Sink);
+        let (a, b) = (r.add(&RATED_SRC[0], Role::Source), r.add(&RATED_SRC[0], Role::Source));
+        r.link(a.src(OUT), sink.sink(IN));
+        r.link(b.src(OUT), sink.sink(IN_B));
+        let (mut run, mut rng) = (r.step(), Rng(seed));
+        assert!(!r.run(&mut run, &mut rng, Some(40)));
+        r.p.remove(b, Leave::Cut).expect("remove");
+        r.p.commit().expect("commit");
+        while r.p.changing() {
+            assert!(!r.run(&mut run, &mut rng, Some(1)), "seed {seed}: the cut lands");
+        }
+        // The head's one link moves from the first pad to the second.
+        let on = (a, sink, IN_B);
+        let saw = swapped_by_cut(&mut r, (&mut run, &mut rng), on, 2);
+        run.finish().expect("finish");
+        assert_eq!(formats(&saw), [What::Format(1, 2)], "seed {seed}");
+    }
+}
+
+#[test]
+fn a_cut_swap_behind_a_refused_format_plays_the_new_rows() {
+    let mut r = Rig::new();
+    let old = Node { foreign: Some(5), ..r.node(&RATED_SRC[0], Role::Source) };
+    let (old, sink) = (r.p.add(old), r.add(&RATED_SINK, Role::Sink));
+    r.link(old.src(OUT), sink.sink(IN));
+    let (mut run, mut rng) = (r.step(), Rng(1));
+    assert!(!r.run(&mut run, &mut rng, Some(80)));
+    assert_eq!(r.rows(sink), (0..5).collect::<Vec<_>>(), "the rest is behind the refusal");
+    let saw = swapped_by_cut(&mut r, (&mut run, &mut rng), (old, sink, IN), 1);
+    run.finish().expect("finish");
+    let rows = saw.iter().filter(|what| matches!(what, What::Row(..))).count();
+    assert_eq!(rows, 400, "the new source's format is taken");
 }
 
 #[test]
@@ -2941,7 +3080,7 @@ fn joined_across(between: Between, total: u64, swapped: Option<u64>) -> Vec<u64>
     assert!(r.run(&mut run, &mut rng, None), "{between:?} {total} {swapped:?}: the run ends");
     run.finish().expect("finish");
     assert_eq!(
-        r.count(merge, What::Format),
+        r.count(merge, What::Format(1, 0)),
         usize::from(swapped.is_some()),
         "{between:?} {total} {swapped:?}: a swap tells the format"
     );

@@ -4,11 +4,14 @@
 //!     [--mode push|pull|ordered|file] [--chunk N] [--runs N] [--check]
 //! ordered pulls as from a disk that seeks. file reads through filesrc and the reactor on the
 //! threads a player has, timed whole with the CPU time of the process.
+//! --stored takes H.264 and HEVC units as stored, as the VA-API decoders do.
+//! --hold keeps the last N buffers of each track, as a slow consumer does.
 //! --check hashes what comes out in place of timing it, to compare two builds.
 
 // A command line tool, not an element. It allocates and reads the file it is given.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -40,8 +43,7 @@ use profluens_core_elements::io::FileSrc;
 use profluens_probe::pipeline::{BuildError, Out, demuxer_from_source, route};
 use profluens_probe::{Caps, OpenAt, Opened, Want};
 
-const USAGE: &str =
-    "usage: demux_bench FILE... [--mode push|pull|ordered|file] [--chunk N] [--runs N] [--check]";
+const USAGE: &str = "usage: demux_bench FILE... [--mode push|pull|ordered|file] [--chunk N] [--runs N] [--check] [--stored] [--hold N]";
 const SRC_SLOTS: u32 = 8;
 /// A source slot, what a pulled demuxer asks for at once fits in it.
 const SRC_SLOT: usize = 1 << 20;
@@ -97,11 +99,20 @@ struct Args {
     chunk: usize,
     runs: usize,
     check: bool,
+    stored: bool,
+    hold: usize,
 }
 
 fn parse_args(mut given: impl Iterator<Item = String>) -> Result<Args, BenchError> {
-    let mut args =
-        Args { paths: Vec::new(), mode: Mode::Push, chunk: 256 << 10, runs: 5, check: false };
+    let mut args = Args {
+        paths: Vec::new(),
+        mode: Mode::Push,
+        chunk: 256 << 10,
+        runs: 5,
+        check: false,
+        stored: false,
+        hold: 0,
+    };
     while let Some(arg) = given.next() {
         let mut number = || {
             let value = given.next().and_then(|value| value.parse().ok());
@@ -111,6 +122,8 @@ fn parse_args(mut given: impl Iterator<Item = String>) -> Result<Args, BenchErro
             "--chunk" => args.chunk = number()?,
             "--runs" => args.runs = number()?,
             "--check" => args.check = true,
+            "--stored" => args.stored = true,
+            "--hold" => args.hold = number()?,
             "--mode" => match given.next().as_deref() {
                 Some("push") => args.mode = Mode::Push,
                 Some("pull") => args.mode = Mode::Pull,
@@ -140,6 +153,14 @@ struct Tally {
 static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 
 static ANY: [OfferDesc; 1] = [OfferDesc::wildcard()];
+/// The stored families ahead of the Annex B ones. One that takes any family asks for Annex B.
+static STORED: [OfferDesc; 4] = [
+    OfferDesc::any("h264/avcc"),
+    OfferDesc::any("h264/annexb"),
+    OfferDesc::any("h265/hvcc"),
+    OfferDesc::any("h265/annexb"),
+];
+static STORED_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &STORED }];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES }];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &ANY }];
 
@@ -164,6 +185,7 @@ const fn desc(
 
 static SRC: ElementDesc = desc("benchsrc", &[], &SRC_PADS);
 static SINK: ElementDesc = desc("benchsink", &SINK_PADS, &[]);
+static STORED_SINK: ElementDesc = desc("storedsink", &STORED_PADS, &[]);
 const OUT: SrcPad = SrcPad(0);
 
 struct BenchSrc {
@@ -248,6 +270,9 @@ struct BenchSink {
     tally: Arc<Tally>,
     check: bool,
     hash: u64,
+    stored: bool,
+    hold: usize,
+    held: VecDeque<Buffer>,
 }
 
 /// FNV-1a a word at a time, `bytes` ending in a word padded with zeros.
@@ -264,7 +289,7 @@ fn hashed(mut hash: u64, words: [u64; 5], bytes: &[u8]) -> u64 {
 
 impl Element for BenchSink {
     fn desc(&self) -> &'static ElementDesc {
-        &SINK
+        if self.stored { &STORED_SINK } else { &SINK }
     }
 
     fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
@@ -276,6 +301,10 @@ impl Element for BenchSink {
                 let (data, flags) = (buf.memory.data(), u64::from(buf.flags.0));
                 let words = [buf.pts.0, buf.dts.0, buf.duration.0, flags, data.len() as u64];
                 self.hash = hashed(self.hash, words, data);
+            }
+            if self.hold > 0 {
+                self.held.truncate(self.hold - 1);
+                self.held.push_front(buf);
             }
         }
         self.tally.samples.fetch_add(samples, Ordering::Relaxed);
@@ -338,9 +367,20 @@ fn run(path: &str, args: &Args, tally: &Arc<Tally>) -> Result<(Timed, String), B
     p.preroll()?;
     let outs = outs(&p, demux, &opened);
     for (at, out) in outs.iter().enumerate() {
+        let family = match out {
+            Out::Stream(stream) => p.streams(demux).get(*stream as usize).map(|s| s.codec),
+            Out::Pad(_) => None,
+        };
+        let nal = family.is_some_and(|f| STORED.iter().any(|offer| offer.family == f));
         let pad = out.pad(&mut p, demux)?;
-        let sink =
-            p.add(BenchSink { tally: Arc::clone(tally), check: args.check, hash: at as u64 });
+        let sink = p.add(BenchSink {
+            tally: Arc::clone(tally),
+            check: args.check,
+            hash: at as u64,
+            stored: args.stored && nal,
+            hold: args.hold,
+            held: VecDeque::with_capacity(args.hold),
+        });
         p.link(demux.src(pad), sink.sink(SinkPad(0)))?;
     }
     let label = format!("{} {} tracks", opened.kind.label(), outs.len());
@@ -349,6 +389,8 @@ fn run(path: &str, args: &Args, tally: &Arc<Tally>) -> Result<(Timed, String), B
         let start = Instant::now();
         p.run()?;
         let drive_ns = start.elapsed().as_nanos() as u64;
+        // filesrc counts none of its reads here, the file is read once
+        tally.read_bytes.store(len, Ordering::Relaxed);
         return Ok((Timed { open_ns, build_ns, drive_ns, read_ns: 0 }, label));
     }
     let mut run = p.step(on_clock)?;
@@ -391,6 +433,14 @@ fn cpu_ms() -> u64 {
     ticks.sum::<u64>() * 10
 }
 
+/// The most the process held resident, over every file so far.
+fn peak_mb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let kb = line.and_then(|line| line.split_whitespace().next()?.parse::<u64>().ok());
+    kb.unwrap_or(0) >> 10
+}
+
 fn median(runs: &[Timed], of: impl Fn(&Timed) -> u64) -> f64 {
     let mut values: Vec<u64> = runs.iter().map(of).collect();
     values.sort_unstable();
@@ -423,7 +473,7 @@ fn bench(path: &str, args: &Args) -> Result<(), BenchError> {
     let name = path.rsplit('/').next().unwrap_or(path);
     println!(
         "{label:<16} open {:>8.2} ms  build {:>7.2} ms  read {:>7.1} ms  demux {:>7.1} ms  \
-         {:>6.0} ns/sample  {:>6.1} GB/s  {:>8} samples {:>7.0} B avg  {:>6} reads  {:>5.1}% out  cpu {:>5} ms  {name}",
+         {:>6.0} ns/sample  {:>6.1} GB/s  {:>8} samples {:>7.0} B avg  {:>6} reads  {:>5.1}% out  cpu {:>5} ms  peak {:>4} MB  {name}",
         median(&runs, |t| t.open_ns) / 1e6,
         median(&runs, |t| t.build_ns) / 1e6,
         median(&runs, |t| t.read_ns) / 1e6,
@@ -435,6 +485,7 @@ fn bench(path: &str, args: &Args) -> Result<(), BenchError> {
         count(&tally.reads),
         100.0 * count(&tally.sample_bytes) / count(&tally.read_bytes).max(1.0),
         (cpu_ms() - cpu_before) / args.runs as u64,
+        peak_mb(),
     );
     Ok(())
 }

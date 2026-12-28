@@ -47,6 +47,9 @@ pub(crate) struct Look {
     step: Step,
     /// The decode times the next `moof` of the stretch goes on from, none where one is not known.
     dts: Vec<u64>,
+    /// A `moof` whose `mdat` fell past the end of the read that held it.
+    moof_at: Option<u64>,
+    moof_body: Vec<u8>,
     /// The last sample found at or before the point, none where it says nothing is up.
     before: Option<Found>,
     /// The first shown of those behind the point, in that order. Behind the look all it puts out.
@@ -59,8 +62,20 @@ impl Look {
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn new(track: usize, point: u64, until: u64) -> Look {
         let (left, step) = (HEADS, Step::Back);
-        let (dts, found) = (Vec::new(), Vec::new());
-        Look { track, point, until, decided: false, left, step, dts, before: None, found }
+        let (dts, moof_body, found) = (Vec::new(), Vec::new(), Vec::new());
+        Look {
+            track,
+            point,
+            until,
+            decided: false,
+            left,
+            step,
+            dts,
+            moof_at: None,
+            moof_body,
+            before: None,
+            found,
+        }
     }
 
     /// The next read, its offset and length, the same until it is served or refused. None once
@@ -82,6 +97,8 @@ impl Look {
 
     /// The track went off or restarts, what is read for it goes nowhere.
     pub(crate) fn end(&mut self) {
+        self.moof_at = None;
+        self.moof_body.clear();
         self.found.clear();
         self.step = Step::Caption(0);
     }
@@ -153,6 +170,8 @@ impl Look {
 
     /// Nothing more is looked through, the captions found are read in the order shown.
     fn settle(&mut self) {
+        self.moof_at = None;
+        self.moof_body.clear();
         self.before.take().into_iter().for_each(|up| self.found.insert(0, up));
         self.found.truncate(CAPTIONS);
         self.step = Step::Caption(0);
@@ -168,12 +187,21 @@ impl Look {
             let left = self.until - here;
             let Some((kind, header, size)) = box_head(rest, left) else {
                 // cut by the end of the read, else no box or a head parted from its data
-                return match here > at && moof.is_none() {
-                    true => self.step = Step::Head { at: here, len: u64::from(HEAD), from },
-                    false => self.settle(),
-                };
+                if here > at {
+                    if let Some((start, body)) = moof {
+                        self.moof_at = Some(start);
+                        self.moof_body.clear();
+                        self.moof_body.extend_from_slice(body);
+                    }
+                    self.step = Step::Head { at: here, len: u64::from(HEAD), from };
+                } else {
+                    self.settle();
+                }
+                return;
             };
             if kind == boxtype::MOOF {
+                self.moof_at = None;
+                self.moof_body.clear();
                 // whole, with the header of the `mdat` behind it that bounds its samples
                 let want = (size + 16).min(left);
                 if (rest.len() as u64) < want {
@@ -184,25 +212,35 @@ impl Look {
                     return;
                 }
                 moof = Some((here, &rest[header as usize..size as usize]));
-            } else if let Some((start, body)) = moof.take_if(|_| kind == boxtype::MDAT) {
-                let place = frag::Place { moof: start, mdat: (here + header, here + size) };
-                if let Some(dts) =
-                    found.and_then(|found| found.clocks_at(start, tables.tracks().len()))
-                {
-                    self.dts.clear();
-                    self.dts.extend_from_slice(dts);
-                }
-                let known = !self.dts.is_empty();
-                let Some(rows) = tables.expanded(body, place, Some(&mut self.dts)) else {
-                    return self.settle();
+            } else if kind == boxtype::MDAT {
+                let matched = match moof.take() {
+                    Some((start, body)) => Some((start, body)),
+                    None => self.moof_at.take().map(|start| (start, self.moof_body.as_slice())),
                 };
-                if !known && !rows.iter().any(|(s, _)| s.track() == self.track) {
-                    self.dts.clear();
+                if let Some((start, body)) = matched {
+                    let place = frag::Place { moof: start, mdat: (here + header, here + size) };
+                    if let Some(dts) =
+                        found.and_then(|found| found.clocks_at(start, tables.tracks().len()))
+                    {
+                        self.dts.clear();
+                        self.dts.extend_from_slice(dts);
+                    }
+                    let known = !self.dts.is_empty();
+                    let Some(rows) = tables.expanded(body, place, Some(&mut self.dts)) else {
+                        return self.settle();
+                    };
+                    if !known && !rows.iter().any(|(sample, _)| sample.track() == self.track) {
+                        self.dts.clear();
+                    }
+                    rows.into_iter()
+                        .for_each(|(sample, ticks)| self.sample(tables, (sample, i64::from(ticks))));
+                    self.moof_body.clear();
                 }
-                rows.into_iter().for_each(|(s, ticks)| self.sample(tables, (s, i64::from(ticks))));
             }
             here += size;
         }
+        self.moof_at = None;
+        self.moof_body.clear();
         self.dts.clear();
         (self.until, self.step) = (from, Step::Back);
     }
@@ -244,7 +282,113 @@ fn is_gap(kind: &FourCc, size: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_gap;
+    use super::*;
+
+    fn box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn full_box_body(version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![version];
+        out.extend_from_slice(&flags.to_be_bytes()[1..]);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn join_bytes(parts: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+        out
+    }
+
+    fn identity_matrix(out: &mut Vec<u8>) {
+        for value in [0x0001_0000_u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    fn text_tables() -> Tables {
+        let mut mvhd_body = full_box_body(0, 0, &[]);
+        for value in [0_u32, 0, 1_000_000_000, 0, 0x0001_0000] {
+            mvhd_body.extend_from_slice(&value.to_be_bytes());
+        }
+        mvhd_body.extend_from_slice(&0x0100_u16.to_be_bytes());
+        mvhd_body.extend_from_slice(&0_u16.to_be_bytes());
+        mvhd_body.extend_from_slice(&[0_u8; 8]);
+        identity_matrix(&mut mvhd_body);
+        mvhd_body.extend_from_slice(&[0_u8; 24]);
+        mvhd_body.extend_from_slice(&2_u32.to_be_bytes());
+        let mvhd = box_bytes(b"mvhd", &mvhd_body);
+
+        let mut tkhd_body = full_box_body(0, 3, &[]);
+        for value in [0_u32, 0, 1, 0, 0] {
+            tkhd_body.extend_from_slice(&value.to_be_bytes());
+        }
+        tkhd_body.extend_from_slice(&[0_u8; 8]);
+        for value in [0_u16, 0, 0, 0] {
+            tkhd_body.extend_from_slice(&value.to_be_bytes());
+        }
+        identity_matrix(&mut tkhd_body);
+        tkhd_body.extend_from_slice(&[0_u8; 8]);
+        let tkhd = box_bytes(b"tkhd", &tkhd_body);
+
+        let mut mdhd_body = full_box_body(0, 0, &[]);
+        for value in [0_u32, 0, 1_000_000_000, 0] {
+            mdhd_body.extend_from_slice(&value.to_be_bytes());
+        }
+        mdhd_body.extend_from_slice(&0x55C4_u16.to_be_bytes());
+        mdhd_body.extend_from_slice(&0_u16.to_be_bytes());
+        let mdhd = box_bytes(b"mdhd", &mdhd_body);
+
+        let mut hdlr_body = full_box_body(0, 0, &[]);
+        hdlr_body.extend_from_slice(&0_u32.to_be_bytes());
+        hdlr_body.extend_from_slice(b"text");
+        hdlr_body.extend_from_slice(&[0_u8; 12]);
+        hdlr_body.push(0);
+        let hdlr = box_bytes(b"hdlr", &hdlr_body);
+
+        let mut tx3g_body = vec![0_u8; 6];
+        tx3g_body.extend_from_slice(&1_u16.to_be_bytes());
+        tx3g_body.resize(8 + 64, 0);
+        let tx3g = box_bytes(b"tx3g", &tx3g_body);
+
+        let mut stsd_body = full_box_body(0, 0, &1_u32.to_be_bytes());
+        stsd_body.extend_from_slice(&tx3g);
+        let stsd = box_bytes(b"stsd", &stsd_body);
+        let stts = box_bytes(b"stts", &full_box_body(0, 0, &0_u32.to_be_bytes()));
+        let stsc = box_bytes(b"stsc", &full_box_body(0, 0, &0_u32.to_be_bytes()));
+        let stsz = box_bytes(b"stsz", &full_box_body(0, 0, &[0_u8; 8]));
+        let stco = box_bytes(b"stco", &full_box_body(0, 0, &0_u32.to_be_bytes()));
+        let stbl = box_bytes(b"stbl", &join_bytes(&[&stsd, &stts, &stsc, &stsz, &stco]));
+
+        let nmhd = box_bytes(b"nmhd", &full_box_body(0, 0, &[]));
+        let url = box_bytes(b"url ", &full_box_body(0, 1, &[]));
+        let mut dref_body = full_box_body(0, 0, &1_u32.to_be_bytes());
+        dref_body.extend_from_slice(&url);
+        let dinf = box_bytes(b"dinf", &box_bytes(b"dref", &dref_body));
+        let minf = box_bytes(b"minf", &join_bytes(&[&nmhd, &dinf, &stbl]));
+        let mdia = box_bytes(b"mdia", &join_bytes(&[&mdhd, &hdlr, &minf]));
+        let trak = box_bytes(b"trak", &join_bytes(&[&tkhd, &mdia]));
+
+        let mut trex_body = full_box_body(0, 0, &[]);
+        for value in [1_u32, 1, 0, 0, 0] {
+            trex_body.extend_from_slice(&value.to_be_bytes());
+        }
+        let mvex = box_bytes(b"mvex", &box_bytes(b"trex", &trex_body));
+        let moov = box_bytes(b"moov", &join_bytes(&[&mvhd, &trak, &mvex]));
+
+        let mut ftyp_body = b"isom".to_vec();
+        ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isom");
+        let head = join_bytes(&[&box_bytes(b"ftyp", &ftyp_body), &moov]);
+        Tables::resolve(&head, &[], crate::mp4::reader::Limits::default()).expect("tables")
+    }
 
     #[test]
     fn a_text_length_of_none_and_an_empty_cue_box_are_gaps() {
@@ -252,5 +396,50 @@ mod tests {
         assert_eq!(sizes(b"tx3g"), [true, true, false, false, false]);
         assert_eq!(sizes(b"wvtt"), [true, true, true, true, false]);
         assert_eq!(sizes(b"stpp"), [true, false, false, false, false]);
+    }
+
+    /// A box between `moof` and `mdat` that ends on a read boundary still fetches the `mdat`
+    /// header and recovers the caption sample.
+    #[test]
+    fn head_follows_moof_across_an_intervening_box_to_mdat() {
+        let tables = text_tables();
+        let point = 1_000_000_000_u64;
+
+        let tfhd = box_bytes(b"tfhd", &full_box_body(0, 0x0002_0000, &1_u32.to_be_bytes()));
+        let tfdt = box_bytes(b"tfdt", &full_box_body(1, 0, &point.to_be_bytes()));
+        let mut trun_body = full_box_body(0, 0x0000_0301, &[]);
+        trun_body.extend_from_slice(&1_u32.to_be_bytes());
+        trun_body.extend_from_slice(&1048_i32.to_be_bytes());
+        trun_body.extend_from_slice(&1_u32.to_be_bytes());
+        trun_body.extend_from_slice(&16_u32.to_be_bytes());
+        let trun = box_bytes(b"trun", &trun_body);
+        let traf = box_bytes(b"traf", &join_bytes(&[&tfhd, &tfdt, &trun]));
+        let moof_pad = box_bytes(b"free", &vec![0_u8; 936]);
+        let moof = box_bytes(b"moof", &join_bytes(&[&traf, &moof_pad]));
+
+        // free(31736), moof(1024), free(16), mdat(24), trailing padding to 40000.
+        let mut file = box_bytes(b"free", &vec![0_u8; 31_728]);
+        file.extend_from_slice(&moof);
+        file.extend_from_slice(&box_bytes(b"free", &[0_u8; 8]));
+        file.extend_from_slice(&box_bytes(b"mdat", &[0_u8; 16]));
+        file.extend_from_slice(&box_bytes(b"free", &vec![0_u8; 7_192]));
+
+        let walked = [
+            FragmentRef { time_ns: point - 1, offset: 0 },
+            FragmentRef { time_ns: point, offset: 40_000 },
+        ];
+        let mut look = Look::new(0, point, 40_000);
+
+        assert_eq!(look.want(&tables, &walked), Some((0, HEAD)));
+        look.head(&tables, None, &file[..32_768]);
+        assert_eq!(look.want(&tables, &walked), Some((31_736, 1040)));
+        look.head(&tables, None, &file[31_736..32_776]);
+
+        let next = look.want(&tables, &walked);
+        assert!(matches!(next, Some((32_776, len)) if len >= 8), "next read {next:?}");
+        let (offset, len) = next.unwrap();
+        look.head(&tables, None, &file[offset as usize..(offset as usize + len as usize)]);
+
+        assert_eq!(look.want(&tables, &walked), Some((32_784, 16)));
     }
 }

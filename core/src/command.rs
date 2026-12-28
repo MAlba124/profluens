@@ -644,8 +644,9 @@ impl Control {
     /// Flush only downstream branches starting after `pivots` (flushing groups containing `flush`
     /// and any elements reachable downstream of them) and rebase presentation to `to_time`.
     /// A `flush` entry flushes its whole scheduling group, so a source in that group gets no seek
-    /// target and restarts at byte 0. Data in flight toward a flushed group from a producer outside
-    /// the scope is dropped and not replayed. The flush advances the seek generation.
+    /// target and restarts at byte 0. Batches in flight from in-scope producers are dropped as
+    /// stale, while in-flight data and end-of-stream from producers outside the scope are
+    /// preserved. The flush advances the seek generation.
     #[allow(clippy::disallowed_methods)]
     pub fn branch_flush(
         &self,
@@ -734,6 +735,24 @@ impl Control {
             .rev()
             .find(|(at, _)| *at == seek_gen)
             .map(|(_, scope)| Arc::clone(scope))
+    }
+
+    /// The newest scoped flush after `after`, up to `upto`, that reached what feeds `pad` of
+    /// `head`.
+    pub(crate) fn last_flush_into(
+        &self,
+        head: ElementId,
+        pad: crate::id::SinkPad,
+        after: u64,
+        upto: u64,
+    ) -> Option<u64> {
+        let writer = relock(&self.writer);
+        let mut flushes = writer.branch_flushes.iter().rev();
+        flushes
+            .find(|(at, scope)| {
+                *at > after && *at <= upto && self.upstream_in_scope(head, pad, scope)
+            })
+            .map(|(at, _)| *at)
     }
 
     pub(crate) fn upstream_in_scope(

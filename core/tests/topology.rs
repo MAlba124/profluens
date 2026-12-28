@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::{Clock, MockClock};
-use profluens_core::command::{ALL, CommandError, Control, Request};
+use profluens_core::command::{ALL, BranchScope, CommandError, Control, Request};
 use profluens_core::ctx::{Ctx, Disposition, StopReason, Stream, StreamKind};
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -2868,5 +2868,100 @@ fn a_source_added_ahead_of_one_commit_and_linked_in_the_next_starts_at_its_targe
         let sent: Vec<What> =
             r.of(second).into_iter().filter(|what| matches!(what, What::Sent(_))).collect();
         assert_eq!(sent, [What::Sent(100)], "early {early}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Between {
+    Nothing,
+    /// A scoped flush of the merge that leaves the joining source out.
+    FlushMerge,
+    /// One that has the joining source in its scope.
+    FlushJoined,
+    Seek,
+}
+
+/// A source prerolls into a running merge, then `between` lands before the splice does. A second
+/// join that has not prerolled holds the splice. The joined rows the merge took.
+fn joined_across(between: Between, total: u64, swapped: Option<u64>) -> Vec<u64> {
+    let mut r = Rig::new();
+    let (src, merge, sink) =
+        (r.add(&SRC, Role::Source), r.add(&MERGE, Role::Merge), r.add(&SINK, Role::Sink));
+    r.link(src.src(OUT), merge.sink(IN));
+    r.link(merge.src(OUT), sink.sink(IN));
+    let old = swapped.map(|total| {
+        let old = Node { total, ..r.node(&SRC, Role::Source) };
+        let old = r.p.add(old);
+        r.link(old.src(OUT), merge.sink(IN_B));
+        old
+    });
+    let (other_src, other, other_sink) =
+        (r.add(&SRC, Role::Source), r.add(&MERGE, Role::Merge), r.add(&SINK, Role::Sink));
+    r.link(other_src.src(OUT), other.sink(IN));
+    r.link(other.src(OUT), other_sink.sink(IN));
+    let (mut run, mut rng) = (r.step(), Rng(3));
+    assert!(!r.run(&mut run, &mut rng, Some(80)));
+
+    if let Some(old) = old {
+        r.p.remove(old, Leave::Drain).expect("remove");
+    }
+    let joined = Node { total, ..r.node(&SRC2, Role::Source) };
+    let joined = r.p.add(joined);
+    r.link(joined.src(OUT_B), merge.sink(IN_B));
+    let late = r.add(&SRC2, Role::Source);
+    r.link(late.src(OUT_B), other.sink(IN_B));
+    r.p.commit().expect("commit");
+    let group = |run: &Stepped| (0..run.groups()).find(|g| run.elements(*g).contains(&joined));
+    while group(&run).is_none() {
+        assert!(!r.run(&mut run, &mut rng, Some(1)));
+    }
+    let at = group(&run).expect("the joined group");
+    for _ in 0..12 {
+        run.service();
+        if run.ready(at) {
+            run.pass(at).expect("pass");
+        }
+    }
+    assert!(r.p.changing(), "the late join holds the splice");
+
+    let flush = |scope| run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+    match between {
+        Between::Nothing => {}
+        Between::FlushMerge => drop(flush(BranchScope::new([src], [merge, sink]))),
+        Between::FlushJoined => drop(flush(BranchScope::new([src], [joined, merge, sink]))),
+        Between::Seek => {
+            run.control().seek_bytes(Timestamp::ZERO, &[(ALL, 0, Timestamp::ZERO)]).expect("seek");
+        }
+    }
+    assert!(r.run(&mut run, &mut rng, None), "{between:?} {total} {swapped:?}: the run ends");
+    run.finish().expect("finish");
+    let seq = |what| match what {
+        What::Row(1, seq) => Some(seq),
+        _ => None,
+    };
+    r.of(merge).into_iter().filter_map(seq).collect()
+}
+
+#[test]
+fn what_a_join_prerolled_outlives_a_scoped_flush_ahead_of_its_splice() {
+    // Three rows are all in the ring by the splice, the end of the stream with them.
+    for total in [3, 30] {
+        for swapped in [None, Some(3), Some(400)] {
+            let whole: Vec<u64> = (0..total).collect();
+            for between in [Between::Nothing, Between::FlushMerge] {
+                let rows = joined_across(between, total, swapped);
+                assert_eq!(rows, whole, "{between:?} {total} {swapped:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_a_join_prerolled_is_stale_once_a_flush_ahead_of_its_splice_reached_it() {
+    for total in [3, 30] {
+        for between in [Between::FlushJoined, Between::Seek] {
+            let rows = joined_across(between, total, None);
+            assert_eq!(rows, (0..total).collect::<Vec<_>>(), "{between:?} {total}: once");
+        }
     }
 }

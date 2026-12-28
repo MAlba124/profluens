@@ -5,7 +5,7 @@
 // Tests own their fixtures and their recordings.
 #![allow(clippy::disallowed_methods)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
@@ -17,6 +17,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
+use profluens_core::memory::Memory;
 use profluens_core::pipeline::Pipeline;
 use profluens_core::pull::Ask;
 
@@ -79,6 +80,8 @@ struct Src {
     data: Arc<Vec<u8>>,
     at: usize,
     asks: Option<(Arc<AtomicU32>, bool)>,
+    /// The most bytes asked by one pass.
+    most: Arc<AtomicU64>,
 }
 
 impl Element for Src {
@@ -109,7 +112,10 @@ impl Element for Src {
             self.at += n;
             return Ok(Flow::Ok);
         };
+        let mut waiting = 0;
         while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(SrcPad(0)) {
+            waiting += u64::from(len);
+            self.most.fetch_max(waiting, Ordering::Relaxed);
             asks.fetch_add(1, Ordering::Relaxed);
             let from = (offset as usize).min(self.data.len());
             let to = (from + len as usize).min(self.data.len());
@@ -123,7 +129,8 @@ impl Element for Src {
 
 type Out = (Option<u64>, u32, Vec<u8>);
 
-struct Rec(Arc<Mutex<Vec<Out>>>);
+/// What came out, and the buffers themselves.
+struct Rec(Arc<Mutex<Vec<Out>>>, Arc<Mutex<Vec<Memory>>>);
 
 impl Element for Rec {
     fn desc(&self) -> &'static ElementDesc {
@@ -134,6 +141,10 @@ impl Element for Rec {
         let mut out = self.0.lock().unwrap();
         while let Some(buf) = inputs.pop() {
             out.push((buf.pts.nanos(), buf.flags.0, buf.memory.data().to_vec()));
+            let mut kept = self.1.lock().unwrap();
+            if kept.len() < kept.capacity() {
+                kept.push(buf.memory);
+            }
         }
         Ok(Flow::Ok)
     }
@@ -148,10 +159,25 @@ enum Read {
 
 /// What each pad puts out and the ranges asked, none for a pushed file.
 fn pads(file: &Arc<Vec<u8>>, read: Read, remux: bool) -> (Vec<Vec<Out>>, u32) {
+    let run = run(file, read, remux, 0);
+    (run.pads, run.asks)
+}
+
+struct Run {
+    pads: Vec<Vec<Out>>,
+    asks: u32,
+    /// The first buffers of every pad, as many as told.
+    kept: Vec<Memory>,
+    most: u64,
+}
+
+fn run(file: &Arc<Vec<u8>>, read: Read, remux: bool, keep: usize) -> Run {
+    let kept = Arc::new(Mutex::new(Vec::with_capacity(keep)));
+    let most = Arc::new(AtomicU64::new(0));
     let asks = Arc::new(AtomicU32::new(0));
     let mut p = Pipeline::new();
     let pulled = (read != Read::Pushed).then(|| (Arc::clone(&asks), read == Read::InOrder));
-    let src = p.add(Src { data: Arc::clone(file), at: 0, asks: pulled });
+    let src = p.add(Src { data: Arc::clone(file), at: 0, asks: pulled, most: Arc::clone(&most) });
     let demux = match remux {
         true => p.add(Mp4Demux::passthrough(file.to_vec())),
         false => p.add(Mp4Demux::new(file.to_vec())),
@@ -160,12 +186,13 @@ fn pads(file: &Arc<Vec<u8>>, read: Read, remux: bool) -> (Vec<Vec<Out>>, u32) {
     let added = p.preroll().expect("preroll").srcs;
     let recs: Vec<Arc<Mutex<Vec<Out>>>> = added.iter().map(|_| Arc::default()).collect();
     for (pad, rec) in added.iter().zip(&recs) {
-        let sink = p.add(Rec(Arc::clone(rec)));
+        let sink = p.add(Rec(Arc::clone(rec), Arc::clone(&kept)));
         p.link(pad.element.src(pad.pad), sink.sink(SinkPad(0))).expect("link");
     }
     p.run().expect("run");
-    let out = recs.iter().map(|rec| std::mem::take(&mut *rec.lock().unwrap())).collect();
-    (out, asks.load(Ordering::Relaxed))
+    let pads = recs.iter().map(|rec| std::mem::take(&mut *rec.lock().unwrap())).collect();
+    let kept = std::mem::take(&mut *kept.lock().unwrap());
+    Run { pads, asks: asks.load(Ordering::Relaxed), kept, most: most.load(Ordering::Relaxed) }
 }
 
 fn assert_same(pushed: &[Vec<Out>], pulled: &[Vec<Out>], what: &str) {
@@ -280,6 +307,23 @@ fn long_runs_of_samples_of_few_or_no_bytes_come_out_whole_and_in_order() {
             assert!(pulled == pushed, "remux {remux} in order {}", read == Read::InOrder);
         }
     }
+}
+
+/// Of samples that need no rewrite the large ones share the slot of their range, a small one has
+/// a slot of its own. A source that reads at once is asked little ahead of the walk.
+#[test]
+fn large_samples_as_stored_are_views_of_their_range_and_few_are_read_ahead() {
+    let samples: Vec<Vec<u8>> =
+        (0..600).map(|n| vec![n as u8; if n % 3 == 1 { 300 } else { 20_000 }]).collect();
+    let file = Arc::new(raw_movie(&samples));
+    let run = run(&file, Read::AtOnce, false, 60);
+    assert!(run.pads[0].iter().map(|out| &out.2).eq(&samples), "every sample out as stored");
+    assert!(run.most <= (2 << 20) + (256 << 10), "{} bytes asked at once", run.most);
+    let slots: Vec<_> = run.kept.iter().map(|m| m.slot_id().expect("pooled")).collect();
+    let beside = |at: usize| slots.iter().filter(|slot| **slot == slots[at]).count() - 1;
+    let shared = (0..slots.len()).filter(|at| beside(*at) > 0).count();
+    assert!(shared >= 30, "{shared} of 40 large samples share a range");
+    assert!((0..slots.len()).filter(|at| at % 3 == 1).all(|at| beside(at) == 0));
 }
 
 /// A remux puts its samples out as views of their ranges, long from the first whatever the

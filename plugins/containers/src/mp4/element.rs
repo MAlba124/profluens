@@ -23,7 +23,7 @@ use profluens_video::color::{COLOR_OFFER_FIELDS, StreamColor};
 use crate::mp4::boxes::FourCc;
 use crate::mp4::codec::{self, Reframer, SampleEntry};
 use crate::mp4::look::Look;
-use crate::mp4::pull::{GAP, Plan, RUN, SMALL, State};
+use crate::mp4::pull::{AHEAD, GAP, Plan, RUN, SMALL, State, VIEW_MIN};
 use crate::mp4::reader::{
     IndexDrop, Keyed, Limits, MAX_TRACKS, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload,
 };
@@ -1001,8 +1001,8 @@ impl Mp4Demux {
         let mut payload = s.payload;
         let as_is = match (&payload, own) {
             (SamplePayload::Slice(_), Own::Pushed) => matches!(reframer, Reframer::Passthrough),
-            (SamplePayload::Slice(_), Own::Shared) => {
-                *passthrough && matches!(reframer, Reframer::Passthrough)
+            (SamplePayload::Slice(mem), Own::Shared) => {
+                (*passthrough || mem.len() >= VIEW_MIN) && matches!(reframer, Reframer::Passthrough)
             }
             (SamplePayload::Copied(_), _) => false,
             (SamplePayload::Slice(_), Own::Whole) => {
@@ -1166,8 +1166,10 @@ impl Mp4Demux {
             s.size() <= most && (in_order || as_is)
         };
         let gap = if in_order { GAP } else { 0 };
+        // the last range may lie past it, so large samples are still read a few at once
+        let ahead = if in_order { bytes } else { bytes.min(AHEAD) };
         while ctx.asks_left(Self::IN) > 0
-            && self.plan.held < bytes
+            && self.plan.held < ahead
             && self.plan.ranges < ranges
             && !self.plan.full()
         {

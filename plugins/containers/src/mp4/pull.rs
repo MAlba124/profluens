@@ -9,7 +9,7 @@ use profluens_core::pull::RangeError;
 
 use crate::mp4::reader::{Sample, SampleId};
 
-/// The largest sample that shares a range and is copied out of it. A larger one is read alone
+/// The largest sample that shares a range. A larger one is read alone
 /// and reframed where it lies.
 pub(crate) const SMALL: u32 = 64 << 10;
 /// The most a range of several samples reads.
@@ -23,6 +23,12 @@ const RAMP: u64 = 64;
 /// The most bytes between two samples of a range a source reads in order, a track that is off
 /// stored there. Reading them costs less than a read of its own.
 pub(crate) const GAP: u32 = 64 << 10;
+/// The most bytes asked of a source that reads at once. More of them, 8 MiB before, fell out of the
+/// last level cache between their read and their walk, and cost up to twice the CPU time.
+pub(crate) const AHEAD: u64 = 2 << 20;
+/// A sample from this size leaves the range it shares as a view, a smaller one as a copy. A view
+/// keeps its whole range until the consumer lets go of it.
+pub(crate) const VIEW_MIN: usize = 16 << 10;
 /// The most samples planned at once. One of few or no bytes charges its range next to nothing,
 /// so the bytes held do not bound their count.
 pub(crate) const PLANNED: usize = 16 << 10;

@@ -681,6 +681,8 @@ fn a_slow_track_beside_a_fast_one_interleaves_and_the_duration_is_patched() {
     let last_audio = audio.last().unwrap().0;
     let out = Arc::new(Mutex::new(Vec::new()));
     let mut p = Pipeline::new();
+    // the mux writes what it holds, further out of order, where a pool runs short
+    p.set_pool(128 << 10, 1024);
     let vfields = vec![("width", ValueDesc::Int(320)), ("height", ValueDesc::Int(240))];
     let v = p.add(PacedSrc {
         inner: AnnSrc::new("h264/avcc", vfields, avcc_record(), video),

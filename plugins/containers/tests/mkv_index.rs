@@ -353,6 +353,8 @@ fn a_pushed_stream_grows_its_index_and_publishes_it_as_it_goes() {
     let at = clusters(&file);
     assert_eq!(at.len(), 200);
     let mut p = Pipeline::new();
+    // few buffers in flight, so a look at the sink is at most those behind
+    p.set_pool(128 << 10, 8);
     let src = p.add(MemSrc { data: file.clone(), chunk: 96, pos: 0, pull: None });
     let (demux, seen) = build(&mut p, src, MkvDemux::new(header(&file)), &|_| true);
     assert_eq!(

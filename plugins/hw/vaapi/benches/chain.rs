@@ -39,7 +39,9 @@ use profluens_probe::{Caps, OpenAt, Opened, TrackDesc, TrackKind, Want};
 use profluens_vaapi::gpuframe::{GpuFrameChannel, Handoff};
 use profluens_vaapi::stats::{Snapshot, Stats};
 use profluens_vaapi::vpp::{Target, VaapiPostProc};
-use profluens_vaapi::{VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc};
+use profluens_vaapi::{
+    VaapiAv1Dec, VaapiH264Dec, VaapiH264Enc, VaapiH265Dec, VaapiH265Enc, VaapiVp9Dec,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sched {
@@ -403,8 +405,8 @@ fn open(path: &Path, family: &str) -> Opened2 {
         eprintln!("{}: no video track", path.display());
         std::process::exit(1);
     };
-    if !matches!(track.family, "h264/annexb" | "h265/annexb") {
-        eprintln!("{}: the video is {}, want H.264 or HEVC", path.display(), track.family);
+    if !matches!(track.family, "h264/annexb" | "h265/annexb" | "vp9" | "av1") {
+        eprintln!("{}: no decoder for {}", path.display(), track.family);
         std::process::exit(1);
     }
     let _ = family;
@@ -436,6 +438,16 @@ fn run(a: &Args, o: &Opened2, v: Variant, frames: u64, clock: Option<&Clock>) ->
     let (dec, dec_stats): (Box<dyn Element>, Arc<Stats>) = match o.track.family {
         "h264/annexb" => {
             let d = VaapiH264Dec::new_zerocopy(Arc::clone(&ca));
+            let s = d.stats();
+            (Box::new(d), s)
+        }
+        "vp9" => {
+            let d = VaapiVp9Dec::new_zerocopy(Arc::clone(&ca));
+            let s = d.stats();
+            (Box::new(d), s)
+        }
+        "av1" => {
+            let d = VaapiAv1Dec::new_zerocopy(Arc::clone(&ca));
             let s = d.stats();
             (Box::new(d), s)
         }

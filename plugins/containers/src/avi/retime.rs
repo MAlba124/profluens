@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 
+use profluens_codec_parsers::annexb::start_code;
 use profluens_codec_parsers::bits::{BitReader, de_emulate};
 use profluens_codec_parsers::h264parse::{self, Nal, PocState, Pps, Sps};
 
@@ -397,8 +398,7 @@ impl Retime {
 fn starts(data: &[u8]) -> ([usize; MOST_VOPS], usize, Option<usize>) {
     let (mut vops, mut n, mut vol) = ([0usize; MOST_VOPS], 0usize, None);
     let mut at = 0usize;
-    while let Some(i) = data.get(at..).and_then(|d| d.windows(3).position(|w| w == [0, 0, 1])) {
-        let p = at + i;
+    while let Some(p) = start_code(data, at) {
         match data.get(p + 3) {
             Some(0xB6) if n < MOST_VOPS => {
                 vops[n] = p;

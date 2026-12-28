@@ -279,3 +279,34 @@ fn a_chunk_without_a_vop_goes_as_it_came() {
     assert_eq!(stamps, [0, 2 * STEP]);
     assert_eq!(acts, [Act::Unit { from: 0, to: 30, key: None }; 2]);
 }
+
+/// Bytes of a small alphabet, start codes everywhere, against a walk of every byte.
+#[test]
+fn the_vop_scan_finds_what_a_byte_walk_does() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % n) as usize
+    };
+    for _ in 0..2_000 {
+        let len = below(120);
+        let data: Vec<u8> =
+            (0..len).map(|_| [0, 0, 0, 1, 1, 0xB6, 0x20, 0x2F, 0x30][below(9)]).collect();
+        let (mut vops, mut count, mut vol) = ([0; MOST_VOPS], 0, None);
+        for at in 0..len.saturating_sub(3) {
+            match data[at..at + 4] {
+                [0, 0, 1, 0xB6] => {
+                    if let Some(vop) = vops.get_mut(count) {
+                        *vop = at;
+                    }
+                    count += 1;
+                }
+                [0, 0, 1, 0x20..=0x2F] => vol = vol.or(Some(at)),
+                _ => {}
+            }
+        }
+        assert_eq!(starts(&data), (vops, count, vol), "{data:?}");
+    }
+}

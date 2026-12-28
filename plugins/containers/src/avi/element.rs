@@ -696,12 +696,17 @@ impl AviDemux {
             let chunk = self.walker.peek_chunk()?;
             let (stream_index, id) = (chunk.stream_index, chunk.id);
             let unit = Unit { stream_index, id, spot: Spot::Walker(chunk) };
+            let consumed = self.walker.consumed();
+            let at = self.origin.and_then(|(byte, from)| Some(byte + consumed.checked_sub(from)?));
+            if self.movi_first.is_none()
+                && let Some(at) = at
+            {
+                self.movi_first = Some(Some(at));
+            }
             let Some(i) = self.pad_streams.iter().position(|ps| ps.stream_index == stream_index)
             else {
                 return Some(unit);
             };
-            let consumed = self.walker.consumed();
-            let at = self.origin.and_then(|(byte, from)| Some(byte + consumed.checked_sub(from)?));
             let ps = &mut self.pad_streams[i];
             match (at, ps.resume) {
                 (Some(at), Some(to)) if at <= to => {
@@ -782,8 +787,9 @@ impl AviDemux {
         }
         let cut = (self.movi_data_start.saturating_sub(self.skipped)) as usize;
         let cut = cut.min(data.len());
-        let first = riff::first_chunk(&data[cut..], 0).map(|at| at + self.movi_data_start);
-        self.movi_first.get_or_insert(first);
+        if let Some(first) = riff::first_chunk(&data[cut..], 0) {
+            self.movi_first.get_or_insert(Some(first + self.movi_data_start));
+        }
         self.walker.push(&data[cut..]);
         self.skipped = end;
         self.in_movi = true;
@@ -978,6 +984,9 @@ impl AviDemux {
                 }
                 Fed::Aside { buf, .. } => self.aside_in(ctx, buf),
             }
+        }
+        if self.movi_first.is_none() && feed.ended() {
+            self.movi_first = Some(None);
         }
         if self.movi_first.is_some()
             && let Some(buf) = self.first_piece.take()

@@ -920,3 +920,35 @@ fn a_broken_standard_index_falls_back_to_idx1() {
     assert!(body[0].ix.is_empty() && !body[0].body.is_empty());
     assert!(!index.whole && index.scan.entries.len() == 10);
 }
+
+/// When the first pull window ends right inside `movi` before the first chunk, an ambiguous
+/// `idx1` waits until the walker reaches the first real chunk before choosing its offset base.
+#[test]
+fn short_first_window_waits_for_first_movi_chunk_before_settling_idx1() {
+    const WINDOW: usize = 256 << 10;
+    let wanted_start = WINDOW - 4;
+    let lead = wanted_start + 1024;
+    let mut film = film_led(8, 300, Tail::Idx1, lead);
+    let movi = profluens_containers::avi::probe_header(&film.data).unwrap().1.unwrap();
+    let old_start = movi.movi_data_start as usize;
+    let padding = wanted_start - old_start;
+    let movi_list = old_start - 12;
+    let junk = chunk(b"JUNK", &vec![0; padding - 8]);
+    assert_eq!(junk.len(), padding);
+    drop(film.data.splice(movi_list..movi_list, junk));
+    for laid in &mut film.chunks {
+        laid.at += padding as u64;
+    }
+    let riff = (film.data.len() - 8) as u32;
+    film.data[4..8].copy_from_slice(&riff.to_le_bytes());
+    film.len = film.data.len() as u64;
+
+    let movi = profluens_containers::avi::probe_header(&film.data).unwrap().1.unwrap();
+    assert_eq!(movi.movi_data_start as usize + 4, WINDOW);
+
+    let path = write("split_window_idx1.avi", &film.data);
+    let head = head_to_movi(&film.data);
+    let (_, index) = play(&path, head, film.len, false);
+    assert_eq!(index.entries, keyframes(&film));
+    assert!(index.complete);
+}

@@ -391,12 +391,16 @@ impl VaapiH264Enc {
     }
 
     fn ensure_session(&mut self, ctx: &mut Ctx, fmt: InFormat) -> bool {
+        let mut idr_pic_id = 0;
         if let Some(s) = &self.session {
             if s.engine.width == fmt.width && s.engine.height == fmt.height && s.color == self.color
             {
                 return true;
             }
             log!(&*ctx, Level::Debug, "reinit", width = fmt.width, height = fmt.height);
+            // Consecutive IDRs differ in idr_pic_id (7.4.3), across a session rebuild too. At the
+            // start of a GOP it is the next one's already.
+            idr_pic_id = (s.idr_pic_id + u16::from(s.gop_pos > 0)) & 0xF;
             self.reads.tell(ctx, &self.fences, true);
             self.fences.close(ctx);
             self.session = None;
@@ -508,8 +512,7 @@ impl VaapiH264Enc {
             packed_mask,
             gop_pos: 0,
             frame_num: 0,
-            // Consecutive IDRs differ in idr_pic_id (7.4.3), across a session rebuild too.
-            idr_pic_id: self.session.as_ref().map_or(0, |s| s.idr_pic_id.wrapping_add(1) & 0xF),
+            idr_pic_id,
             mbs_w,
             mbs_h,
             sps_refs,
@@ -1700,6 +1703,66 @@ mod tests {
             h264parse::split_nals(au).iter().any(|n| n.unit_type == h264parse::NAL_SLICE_IDR)
         };
         assert!(idr(0) && idr(1) && !idr(2), "the flags match the slices");
+    }
+
+    /// Two IDR pictures in a row differ in idr_pic_id (7.4.3), also where a new size puts a
+    /// session of its own between them.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn idr_pictures_in_a_row_differ_in_their_id_across_sessions() {
+        let test = "idr_pictures_in_a_row_differ_in_their_id_across_sessions";
+        let Some(caps) = crate::probe() else {
+            return eprintln!("skip {test}: no VA-API device");
+        };
+        if !caps.supports_encode("h264/annexb") {
+            return eprintln!("skip {test}: no H.264 encode entrypoint");
+        }
+        let mut hx =
+            profluens_core::harness::Harness::with_pool(VaapiH264Enc::new(), 256 * 1024, 16);
+        let raw = |w: u32, h: u32| {
+            [
+                ("width", ValueDesc::Int(w.into())),
+                ("height", ValueDesc::Int(h.into())),
+                ("pixfmt", ValueDesc::Id("nv12")),
+                ("fps", ValueDesc::Rat(25, 1)),
+            ]
+        };
+        let sizes = [(384u32, 128u32), (416, 160), (384, 128), (384, 160)];
+        for (at, (w, h)) in sizes.into_iter().enumerate() {
+            match at {
+                0 => hx.fix_sink_format(VaapiH264Enc::IN, "video/raw", &raw(w, h)),
+                _ => hx
+                    .change_sink_format(VaapiH264Enc::IN, "video/raw", &raw(w, h))
+                    .expect("the new size"),
+            }
+            let mut picture = hx.alloc(&noise(w, h, at as u64));
+            picture.pts = Timestamp::from_nanos(at as u64 * 40_000_000);
+            hx.push(picture).expect("pushed");
+        }
+        let out = hx.eos().expect("the end");
+        let ids: Vec<u32> = out
+            .iter()
+            .map(|unit| {
+                let au = unit.memory.data();
+                let nals = h264parse::split_nals(au);
+                let raw =
+                    |kind: u8| nals.iter().find(|nal| nal.unit_type == kind).map(|nal| nal.raw(au));
+                let sps = h264parse::parse_sps(raw(h264parse::NAL_SPS).expect("SPS")).expect("SPS");
+                let pps = raw(h264parse::NAL_PPS).expect("PPS");
+                let pps = h264parse::parse_pps(pps).expect("PPS");
+                let slice = raw(h264parse::NAL_SLICE_IDR).expect("an IDR slice");
+                let header = h264parse::parse_slice_header(
+                    slice,
+                    slice[0] & 0x1F,
+                    slice[0] >> 5 & 3,
+                    &sps,
+                    &pps,
+                );
+                header.expect("a slice header").idr_pic_id
+            })
+            .collect();
+        assert_eq!(ids.len(), sizes.len(), "{test} every picture an IDR");
+        assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "{test} ids {ids:?}");
     }
 
     /// A flush while a picture is on the GPU, the pictures after it code clean and open on a

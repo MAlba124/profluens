@@ -1840,3 +1840,70 @@ fn a_video_linked_after_start_updates_key_track_for_false_keys() {
         assert_eq!(times, [0, 80 * MS], "link_late={link_late}");
     }
 }
+
+/// 8-bit FLAC (`sample = s8`) negotiates with MkvMux and remuxes cleanly.
+#[test]
+fn eight_bit_flac_negotiates_with_mkv_mux() {
+    use profluens_containers::mkv::MkvMux;
+
+    let mut streaminfo = [0u8; 34];
+    streaminfo[0..2].copy_from_slice(&4096u16.to_be_bytes());
+    streaminfo[2..4].copy_from_slice(&4096u16.to_be_bytes());
+    let (rate, channels, bits) = (44_100u32, 2u32, 8u32);
+    streaminfo[10] = (rate >> 12) as u8;
+    streaminfo[11] = (rate >> 4) as u8;
+    streaminfo[12] = (((rate & 0x0F) << 4) | ((channels - 1) << 1) | ((bits - 1) >> 4)) as u8;
+    streaminfo[13] = (((bits - 1) & 0x0F) << 4) as u8;
+
+    let mut head = b"fLaC".to_vec();
+    head.extend_from_slice(&[0x80, 0, 0, 34]);
+    head.extend_from_slice(&streaminfo);
+
+    let mut writer = MatroskaWriter::new(vec![TrackConfig::audio(
+        1, "A_FLAC", head, 44_100.0, 2, 8,
+    )]);
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("FLAC header");
+    writer.write_frame(&mut file, 1, 0, &[0xFF, 0xF8, 0x00, 0x00], true).expect("FLAC frame");
+    writer.finalize(&mut file);
+    let file = sized(file);
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let out = Arc::new(Mutex::new(Vec::new()));
+
+    let src = pipeline.add(PushAllSrc { file: file.clone(), pos: 0 });
+    let demux = pipeline.add(MkvDemux::with_parsed(Arc::new(parsed(&file))).without_extras());
+    pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+    let added = pipeline.preroll().expect("preroll");
+    assert_eq!(added.srcs.len(), 1);
+
+    let mux = pipeline.add(MkvMux::from_caps());
+    let sink = pipeline.add(RecSink { pad: 0, out: Arc::clone(&out) });
+    pipeline.link(demux.src(added.srcs[0].pad), mux.sink(MkvMux::IN)).expect("demux -> mux");
+    pipeline.link(mux.src(MkvMux::OUT), sink.sink(SinkPad(0))).expect("mux -> sink");
+
+    let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+    for pass_idx in 0..1_000u64 {
+        while let Some(message) = pipeline.bus().try_recv() {
+            if let BusMessage::Error { error, .. } = message {
+                panic!("bus error {error}");
+            }
+        }
+        let ready: Vec<usize> = (0..run.groups()).filter(|group| run.ready(*group)).collect();
+        if ready.is_empty() {
+            match run.next_deadline() {
+                Some(at) if at > clock.now() => clock.advance(Timestamp(at.0 - clock.now().0)),
+                Some(_) => {}
+                None => break,
+            }
+            continue;
+        }
+        run.pass(ready[pass_idx as usize % ready.len()]).expect("pass");
+    }
+    let _ = run.finish();
+
+    let seen = out.lock().unwrap();
+    assert!(seen.iter().any(|(pad, event)| *pad == 0 && matches!(event, Seen::Frame { .. })));
+}

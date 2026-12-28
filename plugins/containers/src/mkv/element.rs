@@ -90,8 +90,9 @@ static OFFERS: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 /// The sink declares every field and value name its announcements carry, since declaring is what
 /// interns them.
 #[cfg(feature = "mkv_mux")]
-static MUX_SAMPLE_VALUES: [ValueDesc; 5] = [
+static MUX_SAMPLE_VALUES: [ValueDesc; 6] = [
     ValueDesc::Id("u8"),
+    ValueDesc::Id("s8"),
     ValueDesc::Id("s16"),
     ValueDesc::Id("s24"),
     ValueDesc::Id("s32"),

@@ -206,7 +206,8 @@ impl OsReactor {
         }
         lent.free.push(bid);
         lent.held -= 1;
-        if lent.held == 0 {
+        // Only cancel if multishot is still active in the kernel.
+        if c.more() && lent.held == 0 {
             self.dry(on);
         }
         let Some(buf) =

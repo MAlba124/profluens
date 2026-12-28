@@ -559,6 +559,41 @@ fn sought(file: &[u8], to: Timestamp) -> ([Units; 2], u64) {
     ([video, sound], read.load(Ordering::Relaxed))
 }
 
+/// Parts of `group` seconds one behind the other, the clock goes on and every counter starts over,
+/// as a joined HLS download has them.
+fn joined_parts(pictures: u64, group: u64) -> Vec<u8> {
+    let mut file = grouped_film(pictures, group);
+    let mut counters = [0u8; 1 << 13];
+    let mut starts = 0;
+    for packet in file.chunks_exact_mut(188) {
+        let pid = usize::from(packet[1] & 0x1F) << 8 | usize::from(packet[2]);
+        let picture = packet[1] & 0x40 != 0 && pid == usize::from(VIDEO);
+        if picture && starts % (group * PICTURES_PER_S) == 0 {
+            counters = [0; 1 << 13];
+        }
+        starts += u64::from(picture);
+        packet[3] = packet[3] & 0xF0 | counters[pid];
+        counters[pid] = (counters[pid] + 1) & 0x0F;
+    }
+    file
+}
+
+/// The keyframe a seek waits for opens a part, so it brings a break beside the one owed for the
+/// units dropped ahead of it. Charged twice, the pictures behind it went too.
+#[test]
+fn a_seek_in_parts_whose_counters_start_over_plays_every_picture_behind_the_keyframe() {
+    for group in [1, 4, 8] {
+        let file = joined_parts(300, group);
+        for to_ms in [3_900, 9_800, 29_800, 45_100, 58_900] {
+            let ([video, _], _) = sought(&file, Timestamp(to_ms * 1_000_000));
+            let case = format!("{group} s a part to {to_ms} ms");
+            let pictures = unbroken(&video).unwrap_or_else(|| panic!("a hole, {case}, {video:?}"));
+            assert!(key(&video[0]) && *pictures.start() <= to_ms / 200, "{pictures:?}, {case}");
+            assert_eq!(*pictures.end(), 299, "{case}");
+        }
+    }
+}
+
 /// The stamps in steps of a picture, `None` where one is missing, twice or out of order.
 fn unbroken(units: &[(Option<u64>, u32)]) -> Option<std::ops::RangeInclusive<u64>> {
     let steps: Option<Vec<u64>> = units.iter().map(|u| Some(u.0? * PICTURES_PER_S / S)).collect();
@@ -1883,8 +1918,7 @@ fn adts_header_split_across_three_pes_packets_emits_frame() {
     let mut stream = Ts::new();
     stream.section(0, &common::pat_section(1, 0, &[(1, 0x1000)]));
     stream.section(0x1000, &common::pmt_section(1, 0, 0x101, &[], &[(0x0F, 0x101, &[])]));
-    let pieces: [&[u8]; 3] =
-        [&[0xFF], &[0xF1], &[0x50, 0x80, 0x01, 0x3F, 0xFC, 0x11, 0x22]];
+    let pieces: [&[u8]; 3] = [&[0xFF], &[0xF1], &[0x50, 0x80, 0x01, 0x3F, 0xFC, 0x11, 0x22]];
     for piece in pieces {
         stream.pes(0x101, 0, &common::pes_bytes(0xC0, None, None, piece, true));
     }

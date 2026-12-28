@@ -821,7 +821,8 @@ impl TsDemux {
             .place_held(unit, &mut track.last_dts, track.began)
             .or_else(|| clock.place(unit, &mut track.last_dts, track.lead_ns, file));
         track.began = clock.mark();
-        let broke = bits & UF_DISCONTINUITY != 0 || std::mem::take(&mut track.owed);
+        // Paid by this unit even where it brings a break of its own.
+        let broke = std::mem::take(&mut track.owed) || bits & UF_DISCONTINUITY != 0;
         let mut flags = if broke { BufferFlags::DISCONT } else { BufferFlags::empty() };
         let keys = grown.keys(unit.pid);
         // Every unit of audio decodes alone.

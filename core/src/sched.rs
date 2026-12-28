@@ -1687,11 +1687,14 @@ impl Group {
         }
     }
 
-    fn hand_over_dead(&mut self) {
+    fn hand_over_dead(&mut self, progressed: &mut bool) {
         for link in 0..self.upstream.len() {
-            let up = &self.upstream[link];
-            if up.next.is_some() && up.data.is_closed() && up.data.is_empty() {
+            while self.upstream[link].next.is_some()
+                && self.upstream[link].data.is_closed()
+                && self.upstream[link].data.is_empty()
+            {
                 self.hand_over(link);
+                *progressed = true;
             }
         }
     }
@@ -1705,14 +1708,18 @@ impl Group {
     }
 
     fn feed(&mut self, progressed: &mut bool) -> Result<(), Error> {
-        self.hand_over_dead();
-        if self.fan_in {
+        self.hand_over_dead(progressed);
+        let result = if self.fan_in {
             self.feed_fan_in(progressed)
         } else if !self.upstream.is_empty() {
             self.feed_linear(progressed)
         } else {
             Ok(())
+        };
+        if result.is_ok() {
+            self.hand_over_dead(progressed);
         }
+        result
     }
 
     fn feed_fan_in(&mut self, progressed: &mut bool) -> Result<(), Error> {
@@ -7135,5 +7142,46 @@ mod tests {
             control.is_finished(),
             "flush_scoped failed to recompute head_done when all producers were out-of-scope and Ended"
         );
+    }
+
+    #[test]
+    fn handover_after_draining_stale_batch_on_closed_ring_does_not_park() {
+        let mut rig_inst = rig(vec![probe(&SINK)], &[0], &[]);
+        let (new_tx, new_rx) = spsc::<Batch>(4);
+        let (new_shells_tx, _new_shells_rx) = spsc::<Batch>(4);
+        let next_up = UpLink::new(
+            SinkPad(0),
+            new_rx,
+            new_shells_tx,
+            Arc::new(Station::new()),
+            Arc::new(Room::new()),
+            Arc::default(),
+            Arc::default(),
+        );
+        queue_behind(&mut rig_inst.group.upstream[0], next_up, None);
+
+        // Old producer pushes stale gen=0 EOS and exits (closing old ring).
+        let mut stale_eos = Batch::new(BYTES);
+        stale_eos.seek_gen = 0;
+        stale_eos.eos = true;
+        assert!(rig_inst.up[0].0.try_push(stale_eos).is_ok());
+        rig_inst.up.clear();
+
+        // New producer already pushed gen=1 data + EOS before the sink runs.
+        let mut fresh = batch(&rig_inst.pool, 1);
+        fresh.seek_gen = 1;
+        fresh.eos = true;
+        assert!(new_tx.try_push(fresh).is_ok());
+        drop(new_tx);
+
+        rig_inst.group.seek_gen = 1;
+
+        let outcome = rig_inst.group.pass().unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Progressed,
+            "sink parked on closed empty ring instead of handing over to queued next link"
+        );
+        assert!(rig_inst.group.upstream[0].next.is_none(), "handover completed in the same pass");
     }
 }

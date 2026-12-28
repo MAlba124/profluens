@@ -1715,3 +1715,24 @@ fn a_still_ahead_of_where_the_reader_went_back_keeps_its_time_and_the_sound_too(
     }
     assert!(wrong.is_empty(), "stills due, shown, holes of the sound, its end {wrong:?}");
 }
+
+/// Seeking back across a clock restart already played over keeps continuous timestamps on replay.
+#[test]
+fn a_seek_back_over_a_clock_restart_keeps_timestamps_continuous() {
+    let play_and_seek_back = |breaks: u64, read_before_seek: usize| -> (Vec<(f64, f64)>, f64) {
+        let file = restarted_film(400, 4, breaks);
+        let demux = PsDemux::new(file[..4096].to_vec())
+            .with_duration(file.len() as u64, 80_000_000_000);
+        let (mut play, [_video, sound]) = Play::with(&file, demux, None, [0, 1], 2);
+        while sound.lock().unwrap().len() < read_before_seek {
+            play.pass();
+        }
+        play.seek(Timestamp(5_700_000_000));
+        play.end();
+        let sound = since(&sound);
+        (holes(&sound), *sound.last().expect("sound"))
+    };
+    assert_eq!(play_and_seek_back(400, 250), (vec![], 79.8));
+    assert_eq!(play_and_seek_back(150, 100), (vec![], 79.6));
+    assert_eq!(play_and_seek_back(150, 250), (vec![], 79.6));
+}

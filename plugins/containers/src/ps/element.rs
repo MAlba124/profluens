@@ -441,7 +441,8 @@ impl Clock {
         if let (Some(passed), Some(byte)) = (self.passed, at) {
             self.follow(byte, dts, passed);
         }
-        if std::mem::take(&mut self.sought) {
+        let sought = std::mem::take(&mut self.sought);
+        if sought {
             match at.and_then(|at| self.spans.line(at, dts)) {
                 Some(span) => {
                     self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
@@ -480,7 +481,7 @@ impl Clock {
         self.unwrap.prime(placed.ticks);
         let stream = |ns: i64| ns.saturating_sub(self.shift).max(0) as u64;
         let (decode, present) = (stream(decode), stream(present));
-        self.last_ns = self.last_ns.max(present);
+        self.last_ns = if sought { present } else { self.last_ns.max(present) };
         if let Some(byte) = at {
             let mark = Mark {
                 byte,
@@ -1546,6 +1547,7 @@ impl Element for PsDemux {
                 self.seeking = target.is_some();
                 if let Some(target) = target {
                     (self.paired, self.began) = (true, target.to_byte);
+                    self.clock.last_ns = target.at.nanos().unwrap_or(0);
                     self.demux.set_position(target.to_byte);
                 }
             }

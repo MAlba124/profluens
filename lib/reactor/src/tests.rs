@@ -458,6 +458,63 @@ fn simulated_nowait_eopnotsupp_latches_always_on_slot_and_device() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_open_that_never_reads_hands_its_device_probe_to_a_later_one() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = test_dir().join(format!("pf-reactor-idle-probe-{}.bin", std::process::id()));
+    std::fs::write(&fixture, vec![7u8; 4096]).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let file_dev = probe_file.metadata().expect("meta").dev();
+    let storage = crate::disk::probe_storage(probe_file.as_fd(), file_dev);
+    drop(probe_file);
+    if !storage.nowait {
+        let _ = std::fs::remove_file(&fixture);
+        return;
+    }
+
+    let pool = Pool::new(4096);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let token = |reactor: &OsReactor, handle| reactor.slot(handle).expect("slot").device_probe;
+    let idle = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Random);
+    assert_ne!(token(&reactor, idle), 0, "the first open holds the probe");
+    let mut taker = None;
+    for op_id in 2..40u64 {
+        let handle = open_file(&mut reactor, &mut seen, op_id, &fixture, OpenMode::Random);
+        if token(&reactor, handle) != 0 {
+            taker = Some(handle);
+            break;
+        }
+    }
+    let taker = taker.expect("a later open takes the probe the idle one sits on");
+
+    // A probe read holds the probe while it flies, and one that fails lets go of it.
+    let read_op = Op::Read { handle: taker, offset: 0, at: 0, len: 4096 };
+    reactor.faults.refuse_nowait_errno = Some(rustix::io::Errno::IO);
+    one(&mut reactor, 45, read_op, Some(bare(&pool)));
+    assert_eq!(reactor.devices.probe_reads(file_dev), 1);
+    assert!(matches!(wait(&mut reactor, &mut seen, 45).result, IoResult::Err(_)));
+    assert_eq!(reactor.devices.probe_reads(file_dev), 0);
+    assert_ne!(token(&reactor, taker), 0, "still its to retry");
+    reactor.faults.refuse_nowait_errno = None;
+
+    let mut read = |reactor: &mut OsReactor, op_id, handle| {
+        one(reactor, op_id, Op::Read { handle, offset: 0, at: 0, len: 4096 }, Some(bare(&pool)));
+        assert_eq!(wait(reactor, &mut seen, op_id).result, IoResult::Ok(4096));
+    };
+    read(&mut reactor, 50, idle);
+    let stats = reactor.punt_stats();
+    assert_eq!((stats.punted_direct, stats.nowait_hits + stats.nowait_misses), (1, 0));
+    assert_eq!(token(&reactor, idle), 0, "it no longer thinks it probes");
+    read(&mut reactor, 51, taker);
+    let stats = reactor.punt_stats();
+    assert_eq!((stats.punted_direct, stats.nowait_hits + stats.nowait_misses), (1, 1));
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn invalid_read_einval_does_not_disable_nowait_on_device() {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;

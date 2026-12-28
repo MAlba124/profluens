@@ -8,7 +8,9 @@ use stein_io::Backend;
 use stein_io::queue::{self, Cqe, Fd, Key};
 
 use crate::file_pool::{FileDone, FileJob, FileOutcome, FileWork, JobTag, Lane};
-use crate::punt::{CONCURRENT_INLINE_MAX_BYTES, ReadDispatch, ReadTry};
+use crate::punt::{
+    CONCURRENT_INLINE_MAX_BYTES, RANDOM_MISS_THRESHOLD, ReadDispatch, ReadPunt, ReadTry,
+};
 use crate::{BELL, Gate, HINT, Kind, NONE, OsReactor, Slot, State, errno, io_error, sys};
 
 pub(crate) enum Started {
@@ -251,6 +253,7 @@ impl OsReactor {
         let dispatch = if is_retry || prefer_parallel {
             ReadDispatch::Punted
         } else {
+            self.drop_lapsed_probe(on);
             match self.slot_mut(on) {
                 Ok(slot) => {
                     if slot.last_read_end != 0 && offset != slot.last_read_end {
@@ -269,8 +272,10 @@ impl OsReactor {
         match pushed {
             Ok(key) => {
                 if dispatch == ReadDispatch::Nowait {
-                    let file_dev = self.slot(on).map_or(0, |slot| slot.dev);
+                    let (file_dev, token) =
+                        self.slot(on).map_or((0, 0), |slot| (slot.dev, slot.device_probe));
                     self.nowait_devs.record(file_dev);
+                    self.devices.probe_read(file_dev, token);
                 }
                 if let Some(pending) = self.ops[idx as usize].as_mut() {
                     pending.read_try = match (read_try, dispatch) {
@@ -711,13 +716,13 @@ impl OsReactor {
         self.punt_stats.nowait_unsupported += 1;
         let Ok(slot) = self.slot_mut(handle) else { return };
         let file_dev = slot.dev;
-        slot.device_probe = false;
+        slot.device_probe = 0;
         slot.punt.latch_always();
         self.devices.mark_no_nowait(file_dev);
         if file_dev != 0 {
             for sibling in &mut self.slots {
                 if matches!(sibling.kind, Kind::File { .. }) && sibling.dev == file_dev {
-                    sibling.device_probe = false;
+                    sibling.device_probe = 0;
                     sibling.punt.latch_always();
                 }
             }
@@ -727,6 +732,20 @@ impl OsReactor {
     fn abort_read_probe(&mut self, handle: Handle) {
         if let Ok(slot) = self.slot_mut(handle) {
             slot.punt.on_probe_aborted();
+            let (file_dev, token) = (slot.dev, slot.device_probe);
+            self.devices.probe_aborted(file_dev, token);
+        }
+    }
+
+    /// Punt a file whose device probe went to a later open, it reads as if opened without one.
+    fn drop_lapsed_probe(&mut self, handle: Handle) {
+        let held = self.slot(handle).map_or((0, 0), |slot| (slot.dev, slot.device_probe));
+        if held.1 == 0 || !self.devices.probe_lapsed(held.0, held.1) {
+            return;
+        }
+        if let Ok(slot) = self.slot_mut(handle) {
+            slot.device_probe = 0;
+            slot.punt = ReadPunt::punted(RANDOM_MISS_THRESHOLD);
         }
     }
 
@@ -746,7 +765,7 @@ impl OsReactor {
         self.punt_stats.nowait_hits += 1;
         if let Ok(slot) = self.slot_mut(handle) {
             let file_dev = slot.dev;
-            slot.device_probe = false;
+            slot.device_probe = 0;
             slot.punt.on_hit();
             self.devices.on_hit(file_dev);
         }
@@ -755,7 +774,7 @@ impl OsReactor {
     fn record_read_miss(&mut self, handle: Handle) {
         if let Ok(slot) = self.slot_mut(handle) {
             let file_dev = slot.dev;
-            slot.device_probe = false;
+            slot.device_probe = 0;
             slot.punt.on_miss();
             self.devices.on_miss(file_dev);
         }

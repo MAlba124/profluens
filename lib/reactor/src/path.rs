@@ -264,7 +264,7 @@ impl OsReactor {
                     slot.ordered = false;
                     slot.dev = stat.dev;
                     slot.punt = punt::ReadPunt::Always;
-                    slot.device_probe = false;
+                    slot.device_probe = 0;
                     slot.last_read_end = 0;
                 }
                 IoResult::File { handle, len: stat.len, in_order: false }
@@ -310,7 +310,7 @@ impl OsReactor {
                 );
                 (in_order, read_punt, device_probe)
             } else {
-                (false, punt::ReadPunt::Always, false)
+                (false, punt::ReadPunt::Always, 0)
             };
         match self.insert(kind, fd) {
             Ok(handle) if pipe => IoResult::File { handle, len: NO_LEN, in_order: false },
@@ -326,7 +326,12 @@ impl OsReactor {
                 self.hint(handle, hint);
                 IoResult::File { handle, len, in_order: ordered }
             }
-            Err(e) => IoResult::Err(e),
+            Err(e) => {
+                if device_probe != 0 {
+                    self.devices.release_probe(file_dev, device_probe);
+                }
+                IoResult::Err(e)
+            }
         }
     }
 

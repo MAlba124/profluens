@@ -198,8 +198,8 @@ struct Slot {
     dev: u64,
     /// Per-file adaptive `RWF_NOWAIT` punting state.
     punt: punt::ReadPunt,
-    /// Whether this open reserved a device-level probe that has not yet reported a hit or miss.
-    device_probe: bool,
+    /// Non-zero token when this open reserved a device-level probe that has not yet resolved.
+    device_probe: u64,
     /// End offset of the last submitted read, for sequential seek detection.
     last_read_end: u64,
 }
@@ -527,8 +527,7 @@ impl OsReactor {
             let s = &mut self.slots[i as usize];
             (s.kind, s.fd, s.busy_read, s.busy_write, s.flying, s.closing, s.ordered) =
                 (kind, Some(fd), false, false, 0, NONE, false);
-            (s.dev, s.punt, s.device_probe, s.last_read_end) =
-                (0, punt::ReadPunt::Always, false, 0);
+            (s.dev, s.punt, s.device_probe, s.last_read_end) = (0, punt::ReadPunt::Always, 0, 0);
             if let Some(lent) = s.lent.as_mut() {
                 lent.reset();
             }
@@ -549,7 +548,7 @@ impl OsReactor {
             ordered: false,
             dev: 0,
             punt: punt::ReadPunt::Always,
-            device_probe: false,
+            device_probe: 0,
             last_read_end: 0,
         };
         self.slots.push(s);
@@ -558,8 +557,8 @@ impl OsReactor {
 
     pub(crate) fn release_take_fd(&mut self, handle: Handle) -> Option<OwnedFd> {
         let Ok(slot) = self.slot_mut(handle) else { return None };
-        let release_dev = slot.device_probe.then_some(slot.dev);
-        slot.device_probe = false;
+        let release_probe = (slot.device_probe != 0).then_some((slot.dev, slot.device_probe));
+        slot.device_probe = 0;
         slot.kind = Kind::Free;
         slot.generation = slot.generation.wrapping_add(1);
         let fd = slot.fd.take();
@@ -567,8 +566,8 @@ impl OsReactor {
             // Epoll watched it by number, which the kernel reuses.
             self.q.forget(fd.as_raw_fd());
         }
-        if let Some(file_dev) = release_dev {
-            self.devices.release_probe(file_dev);
+        if let Some((file_dev, token)) = release_probe {
+            self.devices.release_probe(file_dev, token);
         }
         self.free_slots.push(handle.slot());
         fd
@@ -822,6 +821,7 @@ impl OsReactor {
         self.devices.on_slow_submit(pending, latch);
         for slot in &mut self.slots {
             if matches!(slot.kind, Kind::File { .. }) && pending.contains(slot.dev) {
+                slot.device_probe = 0;
                 slot.punt.on_slow_submit(latch);
             }
         }

@@ -223,11 +223,40 @@ impl ReadPunt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceTemp {
     /// First random open probes inline while concurrent opens in the same burst punt.
-    Unknown { probe_sent: bool },
+    Unknown { until_probe: u8, probe: Probe },
     /// Device proved resident in page cache, random opens start inline.
     Warm { cold_streak: u8 },
     /// Device is cold, random opens punt directly with periodic backoff probes.
-    Cold { until_probe: u8, interval: u8, probe_in_flight: bool },
+    Cold { until_probe: u8, interval: u8, probe: Probe },
+}
+
+/// The device-level probe one open handle holds. Until its read is submitted a later open can take
+/// it over, so a handle that never reads does not keep the device from being probed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Probe {
+    /// Zero when no handle holds it.
+    token: u64,
+    /// `RWF_NOWAIT` reads of the holder in flight.
+    reads: u32,
+}
+
+impl Probe {
+    const NONE: Self = Self { token: 0, reads: 0 };
+}
+
+impl DeviceTemp {
+    const UNKNOWN: Self = Self::Unknown { until_probe: 0, probe: Probe::NONE };
+
+    const fn cold(interval: u8) -> Self {
+        Self::Cold { until_probe: interval, interval, probe: Probe::NONE }
+    }
+
+    fn probe_mut(&mut self) -> Option<&mut Probe> {
+        match self {
+            Self::Unknown { probe, .. } | Self::Cold { probe, .. } => Some(probe),
+            Self::Warm { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,13 +269,8 @@ struct DeviceEntry {
 }
 
 impl DeviceEntry {
-    const EMPTY: Self = Self {
-        dev: 0,
-        slow: false,
-        nowait: false,
-        blocks_cold: false,
-        temp: DeviceTemp::Unknown { probe_sent: false },
-    };
+    const EMPTY: Self =
+        Self { dev: 0, slow: false, nowait: false, blocks_cold: false, temp: DeviceTemp::UNKNOWN };
 }
 
 /// Exact `st_dev` IDs that have unsubmitted `RWF_NOWAIT` reads queued in the current ring batch.
@@ -309,11 +333,17 @@ pub(crate) struct DeviceCache {
     entries: [DeviceEntry; MAX_DEVICES],
     len: usize,
     evict_cursor: usize,
+    next_probe_token: u64,
 }
 
 impl DeviceCache {
     pub(crate) const fn new() -> Self {
-        Self { entries: [DeviceEntry::EMPTY; MAX_DEVICES], len: 0, evict_cursor: 0 }
+        Self {
+            entries: [DeviceEntry::EMPTY; MAX_DEVICES],
+            len: 0,
+            evict_cursor: 0,
+            next_probe_token: 1,
+        }
     }
 
     pub(crate) fn classify(&mut self, fd: BorrowedFd<'_>, dev: u64) -> Storage {
@@ -333,59 +363,100 @@ impl DeviceCache {
         storage
     }
 
-    /// Returns `(initial_punt, owns_device_probe)` for a newly opened file.
+    /// Returns `(initial_punt, probe_token)` for a newly opened file (zero when no probe is owned).
     pub(crate) fn initial_punt(
         &mut self,
         dev: u64,
         nowait: bool,
         random: bool,
         policy: ReadPunting,
-    ) -> (ReadPunt, bool) {
+    ) -> (ReadPunt, u64) {
         if policy == ReadPunting::Always || !nowait {
-            return (ReadPunt::Always, false);
+            return (ReadPunt::Always, 0);
         }
         if !random {
-            return (ReadPunt::inline(SEQUENTIAL_MISS_THRESHOLD), false);
+            return (ReadPunt::inline(SEQUENTIAL_MISS_THRESHOLD), 0);
         }
-        let Some(entry) = (dev != 0).then(|| self.find_mut(dev)).flatten() else {
-            return (ReadPunt::inline(RANDOM_MISS_THRESHOLD), false);
+        if dev == 0 {
+            return (ReadPunt::inline(RANDOM_MISS_THRESHOLD), 0);
+        }
+        let used = &mut self.entries[..self.len];
+        let Some(entry) = used.iter_mut().find(|entry| entry.dev == dev) else {
+            return (ReadPunt::inline(RANDOM_MISS_THRESHOLD), 0);
         };
-        match &mut entry.temp {
-            DeviceTemp::Unknown { probe_sent } => {
-                if !*probe_sent {
-                    *probe_sent = true;
-                    (ReadPunt::inline(RANDOM_MISS_THRESHOLD), true)
-                } else {
-                    (ReadPunt::punted(RANDOM_MISS_THRESHOLD), false)
-                }
+        let (until_probe, interval, probe) = match &mut entry.temp {
+            DeviceTemp::Warm { .. } => return (ReadPunt::inline(RANDOM_MISS_THRESHOLD), 0),
+            DeviceTemp::Unknown { until_probe, probe } => {
+                (until_probe, DEVICE_INITIAL_PROBE, probe)
             }
-            DeviceTemp::Warm { .. } => (ReadPunt::inline(RANDOM_MISS_THRESHOLD), false),
-            DeviceTemp::Cold { until_probe, interval, probe_in_flight } => {
-                if *until_probe == 0 {
-                    *until_probe = *interval;
-                    *probe_in_flight = true;
-                    (ReadPunt::inline(RANDOM_MISS_THRESHOLD), true)
-                } else {
-                    *until_probe -= 1;
-                    (ReadPunt::punted(RANDOM_MISS_THRESHOLD), false)
-                }
+            DeviceTemp::Cold { until_probe, interval, probe } => (until_probe, *interval, probe),
+        };
+        if *until_probe > 0 || probe.reads > 0 {
+            *until_probe = until_probe.saturating_sub(1);
+            return (ReadPunt::punted(RANDOM_MISS_THRESHOLD), 0);
+        }
+        let token = self.next_probe_token;
+        self.next_probe_token = token.wrapping_add(1).max(1);
+        *until_probe = interval;
+        *probe = Probe { token, reads: 0 };
+        (ReadPunt::inline(RANDOM_MISS_THRESHOLD), token)
+    }
+
+    /// Whether the probe behind `token` was taken over, or resolved cold, before its holder read.
+    pub(crate) fn probe_lapsed(&self, dev: u64, token: u64) -> bool {
+        self.find(dev).is_some_and(|entry| match entry.temp {
+            DeviceTemp::Unknown { probe, .. } | DeviceTemp::Cold { probe, .. } => {
+                probe.token != token
             }
+            DeviceTemp::Warm { .. } => false,
+        })
+    }
+
+    /// An `RWF_NOWAIT` read of the probe's holder was submitted, no open takes it over meanwhile.
+    pub(crate) fn probe_read(&mut self, dev: u64, token: u64) {
+        if let Some(probe) = self.held_probe(dev, token) {
+            probe.reads = probe.reads.saturating_add(1);
         }
     }
 
-    /// Releases an unused device-level probe reservation when a handle closes without reading.
-    pub(crate) fn release_probe(&mut self, dev: u64) {
-        if dev == 0 {
+    /// Such a read ended with neither a hit nor a miss.
+    pub(crate) fn probe_aborted(&mut self, dev: u64, token: u64) {
+        if let Some(probe) = self.held_probe(dev, token) {
+            probe.reads = probe.reads.saturating_sub(1);
+        }
+    }
+
+    /// Probe reads in flight on `dev`.
+    #[cfg(test)]
+    pub(crate) fn probe_reads(&self, dev: u64) -> u32 {
+        self.find(dev).map_or(0, |entry| match entry.temp {
+            DeviceTemp::Unknown { probe, .. } | DeviceTemp::Cold { probe, .. } => probe.reads,
+            DeviceTemp::Warm { .. } => 0,
+        })
+    }
+
+    fn held_probe(&mut self, dev: u64, token: u64) -> Option<&mut Probe> {
+        if dev == 0 || token == 0 {
+            return None;
+        }
+        self.find_mut(dev)?.temp.probe_mut().filter(|probe| probe.token == token)
+    }
+
+    /// Releases an unused device-level probe reservation when its owning handle closes without
+    /// reading.
+    pub(crate) fn release_probe(&mut self, dev: u64, token: u64) {
+        if dev == 0 || token == 0 {
             return;
         }
         let Some(entry) = self.find_mut(dev) else {
             return;
         };
         match &mut entry.temp {
-            DeviceTemp::Unknown { probe_sent } => *probe_sent = false,
-            DeviceTemp::Cold { until_probe, probe_in_flight, .. } if *probe_in_flight => {
-                *until_probe = 0;
-                *probe_in_flight = false;
+            DeviceTemp::Unknown { until_probe, probe }
+            | DeviceTemp::Cold { until_probe, probe, .. }
+                if probe.token == token =>
+            {
+                (*until_probe, *probe) = (0, Probe::NONE);
             }
             _ => {}
         }
@@ -409,33 +480,20 @@ impl DeviceCache {
         };
         match entry.temp {
             DeviceTemp::Unknown { .. } => {
-                entry.temp = DeviceTemp::Cold {
-                    until_probe: DEVICE_INITIAL_PROBE,
-                    interval: DEVICE_INITIAL_PROBE,
-                    probe_in_flight: false,
-                };
+                entry.temp = DeviceTemp::cold(DEVICE_INITIAL_PROBE);
             }
             DeviceTemp::Warm { cold_streak } => {
                 let next_streak = cold_streak.saturating_add(1);
                 if next_streak >= RANDOM_MISS_THRESHOLD {
-                    entry.temp = DeviceTemp::Cold {
-                        until_probe: DEVICE_INITIAL_PROBE,
-                        interval: DEVICE_INITIAL_PROBE,
-                        probe_in_flight: false,
-                    };
+                    entry.temp = DeviceTemp::cold(DEVICE_INITIAL_PROBE);
                 } else {
                     entry.temp = DeviceTemp::Warm { cold_streak: next_streak };
                 }
             }
-            DeviceTemp::Cold { interval, probe_in_flight: true, .. } => {
-                let next_interval = interval.saturating_mul(2).min(DEVICE_MAX_PROBE);
-                entry.temp = DeviceTemp::Cold {
-                    until_probe: next_interval,
-                    interval: next_interval,
-                    probe_in_flight: false,
-                };
+            DeviceTemp::Cold { interval, probe, .. } if probe.token != 0 => {
+                entry.temp = DeviceTemp::cold(interval.saturating_mul(2).min(DEVICE_MAX_PROBE));
             }
-            DeviceTemp::Cold { probe_in_flight: false, .. } => {}
+            DeviceTemp::Cold { .. } => {}
         }
     }
 
@@ -447,11 +505,7 @@ impl DeviceCache {
             if latch {
                 entry.nowait = false;
             } else {
-                entry.temp = DeviceTemp::Cold {
-                    until_probe: DEVICE_MAX_PROBE,
-                    interval: DEVICE_MAX_PROBE,
-                    probe_in_flight: false,
-                };
+                entry.temp = DeviceTemp::cold(DEVICE_MAX_PROBE);
             }
         }
     }
@@ -488,7 +542,7 @@ impl DeviceCache {
             slow: storage.slow,
             nowait: storage.nowait,
             blocks_cold: storage.blocks_cold,
-            temp: DeviceTemp::Unknown { probe_sent: false },
+            temp: DeviceTemp::UNKNOWN,
         };
     }
 }
@@ -579,36 +633,32 @@ mod tests {
         let mut cache = DeviceCache::new();
         cache.insert(42, Storage { slow: false, nowait: true, blocks_cold: false });
         // First random open probes inline, wave-1 siblings punt until probe lands.
+        let (punt, token) = cache.initial_punt(42, true, true, ReadPunting::Adaptive);
+        assert!(matches!(punt, ReadPunt::Inline { .. }) && token != 0);
         assert!(matches!(
             cache.initial_punt(42, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Inline { .. }, true)
-        ));
-        assert!(matches!(
-            cache.initial_punt(42, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Punted { .. }, false)
+            (ReadPunt::Punted { .. }, 0)
         ));
         // Miss puts device into Cold for DEVICE_INITIAL_PROBE opens.
         cache.on_miss(42);
         for _ in 0..DEVICE_INITIAL_PROBE {
             assert!(matches!(
                 cache.initial_punt(42, true, true, ReadPunting::Adaptive),
-                (ReadPunt::Punted { .. }, false)
+                (ReadPunt::Punted { .. }, 0)
             ));
         }
         // Next open probes inline.
-        assert!(matches!(
-            cache.initial_punt(42, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Inline { .. }, true)
-        ));
+        let (punt, cold_token) = cache.initial_punt(42, true, true, ReadPunting::Adaptive);
+        assert!(matches!(punt, ReadPunt::Inline { .. }) && cold_token != 0 && cold_token != token);
         // Probe hit immediately flips device to Warm so all later opens start inline.
         cache.on_hit(42);
         assert!(matches!(
             cache.initial_punt(42, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Inline { .. }, false)
+            (ReadPunt::Inline { .. }, 0)
         ));
         assert!(matches!(
             cache.initial_punt(42, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Inline { .. }, false)
+            (ReadPunt::Inline { .. }, 0)
         ));
     }
 
@@ -625,19 +675,21 @@ mod tests {
 
         let mut cache = DeviceCache::new();
         cache.insert(99, Storage { slow: false, nowait: true, blocks_cold: false });
+        let (punt, first_token) = cache.initial_punt(99, true, true, ReadPunting::Adaptive);
+        assert!(matches!(punt, ReadPunt::Inline { .. }) && first_token != 0);
         assert!(matches!(
             cache.initial_punt(99, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Inline { .. }, true)
-        ));
-        assert!(matches!(
-            cache.initial_punt(99, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Punted { .. }, false)
+            (ReadPunt::Punted { .. }, 0)
         ));
         // Unused probe handle closes without reading: next open immediately reclaims the probe.
-        cache.release_probe(99);
+        cache.release_probe(99, first_token);
+        let (punt, second_token) = cache.initial_punt(99, true, true, ReadPunting::Adaptive);
+        assert!(matches!(punt, ReadPunt::Inline { .. }) && second_token != 0);
+        // Closing with an old stale token never cancels the newer probe.
+        cache.release_probe(99, first_token);
         assert!(matches!(
             cache.initial_punt(99, true, true, ReadPunting::Adaptive),
-            (ReadPunt::Inline { .. }, true)
+            (ReadPunt::Punted { .. }, 0)
         ));
     }
 
@@ -674,5 +726,86 @@ mod tests {
         assert!(!pending.contains(0));
         assert!(!pending.contains(25));
         assert!(!pending.contains(999));
+    }
+
+    #[test]
+    fn cold_device_never_grants_second_probe_while_probe_in_flight() {
+        let mut cache = DeviceCache::new();
+        cache.insert(55, Storage { slow: false, nowait: true, blocks_cold: false });
+        let (punt, init_token) = cache.initial_punt(55, true, true, ReadPunting::Adaptive);
+        assert!(matches!(punt, ReadPunt::Inline { .. }) && init_token != 0);
+        cache.on_miss(55);
+        for _ in 0..DEVICE_INITIAL_PROBE {
+            assert!(matches!(
+                cache.initial_punt(55, true, true, ReadPunting::Adaptive),
+                (ReadPunt::Punted { .. }, 0)
+            ));
+        }
+        // First cold probe is granted.
+        let (punt, cold_token) = cache.initial_punt(55, true, true, ReadPunting::Adaptive);
+        assert!(matches!(punt, ReadPunt::Inline { .. }) && cold_token != 0);
+        cache.probe_read(55, cold_token);
+        // Even after another full interval of opens while that probe is still in flight,
+        // no second handle receives a concurrent device probe.
+        for _ in 0..(DEVICE_INITIAL_PROBE + 2) {
+            assert!(matches!(
+                cache.initial_punt(55, true, true, ReadPunting::Adaptive),
+                (ReadPunt::Punted { .. }, 0)
+            ));
+        }
+        // A stale earlier token cannot release the active cold probe.
+        cache.release_probe(55, init_token);
+        assert!(matches!(
+            cache.initial_punt(55, true, true, ReadPunting::Adaptive),
+            (ReadPunt::Punted { .. }, 0)
+        ));
+        // Releasing the active cold probe token lets the next open probe immediately.
+        cache.release_probe(55, cold_token);
+        let (punt, next_token) = cache.initial_punt(55, true, true, ReadPunting::Adaptive);
+        assert!(matches!(punt, ReadPunt::Inline { .. }) && next_token != 0);
+    }
+
+    #[test]
+    fn a_probe_holder_that_never_reads_gives_way_after_an_interval() {
+        for cold in [false, true] {
+            let mut cache = DeviceCache::new();
+            cache.insert(7, Storage { slow: false, nowait: true, blocks_cold: false });
+            if cold {
+                cache.on_miss(7);
+                for _ in 0..DEVICE_INITIAL_PROBE {
+                    cache.initial_punt(7, true, true, ReadPunting::Adaptive);
+                }
+            }
+            let mut open = || cache.initial_punt(7, true, true, ReadPunting::Adaptive);
+            let (_, idle) = open();
+            assert_ne!(idle, 0, "cold {cold}");
+            for _ in 0..DEVICE_INITIAL_PROBE {
+                assert!(matches!(open(), (ReadPunt::Punted { .. }, 0)), "cold {cold}");
+            }
+            let (punt, next) = open();
+            assert!(matches!(punt, ReadPunt::Inline { .. }) && next != 0 && next != idle);
+            assert!(cache.probe_lapsed(7, idle) && !cache.probe_lapsed(7, next));
+            // Neither the old holder's read nor its close touches the new probe.
+            cache.probe_read(7, idle);
+            cache.release_probe(7, idle);
+            assert!(!cache.probe_lapsed(7, next), "cold {cold}");
+            cache.on_hit(7);
+            assert!(!cache.probe_lapsed(7, idle), "a warm device reads inline whoever asks");
+        }
+    }
+
+    #[test]
+    fn an_aborted_probe_read_can_be_taken_over_once_no_other_flies() {
+        let mut cache = DeviceCache::new();
+        cache.insert(7, Storage { slow: false, nowait: true, blocks_cold: false });
+        let (_, holder) = cache.initial_punt(7, true, true, ReadPunting::Adaptive);
+        cache.probe_read(7, holder);
+        cache.probe_read(7, holder);
+        cache.probe_aborted(7, holder);
+        for _ in 0..2 * DEVICE_INITIAL_PROBE {
+            assert_eq!(cache.initial_punt(7, true, true, ReadPunting::Adaptive).1, 0);
+        }
+        cache.probe_aborted(7, holder);
+        assert_ne!(cache.initial_punt(7, true, true, ReadPunting::Adaptive).1, 0);
     }
 }

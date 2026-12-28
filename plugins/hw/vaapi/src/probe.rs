@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::ffi;
-use crate::va::Display;
+use crate::va::{Config, Display};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileCaps {
@@ -22,6 +22,8 @@ pub struct ProfileCaps {
     pub dec_proc: bool,
     /// What an encoder on EncSlice and on EncSliceLP takes, default where there is none.
     pub enc_refs: [EncRefs; 2],
+    /// The smallest picture the encoder takes, 0 where the driver names none.
+    pub enc_min: (u32, u32),
 }
 
 /// The references an encode entrypoint takes a picture, and whether its inter pictures are low
@@ -67,6 +69,17 @@ impl VaCaps {
 
     pub fn supports_encode(&self, family: &str) -> bool {
         self.encode_families.contains(&family)
+    }
+
+    /// Whether every profile of `family` with an encoder takes pictures of `width` x `height`.
+    /// VCN encodes no HEVC under 384 wide on some GPUs, 130 on others.
+    pub fn encodes(&self, family: &str, width: u32, height: u32) -> bool {
+        let mut coded = self
+            .profiles
+            .iter()
+            .filter(|p| (p.enc || p.enc_lp) && family_named(p.name) == Some(family))
+            .peekable();
+        coded.peek().is_some() && coded.all(|p| width >= p.enc_min.0 && height >= p.enc_min.1)
     }
 
     pub fn decodes_profile(&self, name: &str) -> bool {
@@ -215,6 +228,23 @@ fn profile_name(profile: ffi::VAProfile) -> &'static str {
     }
 }
 
+/// The smallest picture an encode entrypoint takes, 0 where the driver names none.
+fn smallest(
+    display: &Display,
+    profile: ffi::VAProfile,
+    entrypoint: ffi::VAEntrypoint,
+) -> (u32, u32) {
+    let depth = match profile {
+        ffi::VAProfileHEVCMain10 => ffi::VA_RT_FORMAT_YUV420_10,
+        _ => ffi::VA_RT_FORMAT_YUV420,
+    };
+    let attribs = Config::new_encode_rc(display, profile, entrypoint, depth, ffi::VA_RC_CQP)
+        .and_then(|config| crate::va::surface_attributes(display.raw(), config.id()))
+        .unwrap_or_default();
+    let of = |kind| attribs.iter().find(|a| a.0 == kind).map_or(0, |a| a.1);
+    (of(ffi::VASurfaceAttribMinWidth), of(ffi::VASurfaceAttribMinHeight))
+}
+
 fn query_caps(display: &Display, device: PathBuf) -> VaCaps {
     let mut decode_families: Vec<&'static str> = Vec::new();
     let mut encode_families: Vec<&'static str> = Vec::new();
@@ -265,18 +295,14 @@ fn query_caps(display: &Display, device: PathBuf) -> VaCaps {
                 continue;
             };
             let vld = entries.contains(&ffi::VAEntrypointVLD);
-            let dec_proc = vld
-                && crate::va::config_attribute(
-                    display,
-                    profile,
-                    ffi::VAEntrypointVLD,
-                    ffi::VAConfigAttribDecProcessing,
-                )
-                .is_ok_and(|v| v == Some(ffi::VA_DEC_PROCESSING));
+            let dec_proc = vld && crate::va::decode_processing(display, profile);
             let refs = |ep| match entries.contains(&ep) {
                 true => EncRefs::query(display, profile, ep),
                 false => EncRefs::default(),
             };
+            let encoder = [ffi::VAEntrypointEncSlice, ffi::VAEntrypointEncSliceLP]
+                .into_iter()
+                .find(|ep| entries.contains(ep));
             let caps = ProfileCaps {
                 name: profile_name(profile),
                 vld,
@@ -284,6 +310,7 @@ fn query_caps(display: &Display, device: PathBuf) -> VaCaps {
                 enc_lp: entries.contains(&ffi::VAEntrypointEncSliceLP),
                 dec_proc,
                 enc_refs: [refs(ffi::VAEntrypointEncSlice), refs(ffi::VAEntrypointEncSliceLP)],
+                enc_min: encoder.map_or((0, 0), |ep| smallest(display, profile, ep)),
             };
             profiles.push(caps);
             if caps.vld && !decode_families.contains(&family) {
@@ -309,6 +336,38 @@ fn query_caps(display: &Display, device: PathBuf) -> VaCaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_under_the_smallest_of_any_profile_is_not_encoded() {
+        let profile = |name, enc, enc_min| ProfileCaps {
+            name,
+            vld: true,
+            enc,
+            enc_lp: false,
+            dec_proc: false,
+            enc_refs: Default::default(),
+            enc_min,
+        };
+        let caps = VaCaps {
+            device: PathBuf::new(),
+            vendor: String::new(),
+            version: (1, 0),
+            decode_families: Vec::new(),
+            encode_families: Vec::new(),
+            profiles: vec![
+                profile("H264High", true, (0, 0)),
+                profile("HEVCMain", true, (130, 128)),
+                profile("HEVCMain10", true, (384, 128)),
+                profile("VP9Profile0", false, (0, 0)),
+            ],
+            video_proc: false,
+        };
+        assert!(caps.encodes("h264/annexb", 16, 16), "no limit named");
+        assert!(caps.encodes("h265/annexb", 384, 128), "the limit itself");
+        assert!(!caps.encodes("h265/annexb", 320, 240), "under Main 10's width");
+        assert!(!caps.encodes("h265/annexb", 384, 127), "under the height");
+        assert!(!caps.encodes("vp9", 1920, 1080), "no encoder");
+    }
 
     #[test]
     fn a_configuration_decides_in_place_of_the_environment() {

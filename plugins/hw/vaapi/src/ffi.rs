@@ -30,6 +30,7 @@ pub const VA_STATUS_ERROR_HW_BUSY: VAStatus = 0x22;
 pub const VA_CODED_BUF_STATUS_BROKEN: u32 = 0x200 | 0x1000 | 0x8000;
 pub const VA_STATUS_ERROR_TIMEDOUT: VAStatus = 0x26;
 pub const VA_STATUS_ERROR_UNIMPLEMENTED: VAStatus = 0x14;
+pub const VA_STATUS_ERROR_INVALID_VALUE: VAStatus = 0x19;
 pub const VA_INVALID_ID: VAGenericID = 0xffff_ffff;
 pub const VA_MAPBUFFER_FLAG_WRITE: u32 = 2;
 pub const VA_INVALID_SURFACE: VASurfaceID = VA_INVALID_ID;
@@ -112,6 +113,8 @@ pub const VAGenericValueTypeInteger: VAGenericValueType = 1;
 pub const VAGenericValueTypePointer: VAGenericValueType = 3;
 
 pub const VASurfaceAttribPixelFormat: VASurfaceAttribType = 1;
+pub const VASurfaceAttribMinWidth: VASurfaceAttribType = 2;
+pub const VASurfaceAttribMinHeight: VASurfaceAttribType = 4;
 pub const VASurfaceAttribMemoryType: VASurfaceAttribType = 6;
 pub const VASurfaceAttribExternalBufferDescriptor: VASurfaceAttribType = 7;
 pub const VA_SURFACE_ATTRIB_SETTABLE: u32 = 0x0000_0002;

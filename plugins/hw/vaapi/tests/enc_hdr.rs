@@ -78,9 +78,10 @@ fn hdr10_keeps_its_colour_and_metadata_through_the_encoder() {
     let ok = profluens_vaapi::probe().is_some_and(|c| {
         c.decodes_profile("HEVCMain10")
             && c.profiles.iter().any(|p| p.name == "HEVCMain10" && (p.enc || p.enc_lp))
+            && c.encodes("h265/annexb", 128, 128)
     });
     if !ok {
-        return eprintln!("skip {test}: no HEVC Main 10 decode and encode");
+        return eprintln!("skip {test}: no HEVC Main 10 decode and encode of 128x128");
     }
     let units = Codec::H265.units(HDR10);
     let out = transcode(&units);

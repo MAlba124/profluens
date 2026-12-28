@@ -44,6 +44,7 @@ fn run(
         }
         None => VaapiPostProc::new(target),
     };
+    let vpp = vpp.with_fixed_size();
     let stats = vpp.stats();
     let dec = p.add_boxed(codec.decoder(channels.map(|c| c.0)));
     let vpp = p.add(vpp);
@@ -55,7 +56,7 @@ fn run(
     p.link(vpp.src(VaapiPostProc::OUT), enc.sink(SinkPad(0))).expect("vpp to encoder");
     p.link(enc.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("encoder to sink");
     p.set_element_pool(dec, 512 * 1024, 32);
-    p.set_element_pool(vpp, 256 * 1024, 16);
+    p.set_element_pool(vpp, 512 * 1024, 16);
     p.set_element_pool(enc, 256 * 1024, 16);
     p.run().expect("the run ends");
     let warnings = chain::warnings(&p);
@@ -153,8 +154,8 @@ fn h264_on_dmabufs_encodes_what_the_cpu_path_does() {
 
 #[test]
 fn hevc_on_dmabufs_encodes_what_the_cpu_path_does() {
-    let target = Target { max_width: 256, max_height: 192, depth: 8 };
-    let picture = 256 * 192 * 3 / 2;
+    let target = Target { max_width: 384, max_height: 288, depth: 8 };
+    let picture = 384 * 288 * 3 / 2;
     check(
         "hevc_on_dmabufs_encodes_what_the_cpu_path_does",
         Codec::H265,
@@ -167,9 +168,9 @@ fn hevc_on_dmabufs_encodes_what_the_cpu_path_does() {
 
 #[test]
 fn main10_on_dmabufs_encodes_what_the_cpu_path_does_and_decodes_to_ten_bits() {
-    // iHD on Gen12 encodes no HEVC picture under 128 wide on either entrypoint
-    let target = Target { max_width: 128, max_height: 128, depth: 10 };
-    let picture = 128 * 128 * 3;
+    // iHD on Gen12 encodes no HEVC picture under 128 wide on either entrypoint, VCN 5 under 384
+    let target = Target { max_width: 384, max_height: 384, depth: 10 };
+    let picture = 384 * 384 * 3;
     let test = "main10_on_dmabufs_encodes_what_the_cpu_path_does_and_decodes_to_ten_bits";
     check(
         test,

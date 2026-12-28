@@ -1101,6 +1101,7 @@ mod tests {
                     enc_lp: false,
                     dec_proc: false,
                     enc_refs: Default::default(),
+                    enc_min: (0, 0),
                 },
                 ProfileCaps {
                     name: "HEVCMain",
@@ -1109,6 +1110,7 @@ mod tests {
                     enc_lp: false,
                     dec_proc: false,
                     enc_refs: Default::default(),
+                    enc_min: (0, 0),
                 },
                 ProfileCaps {
                     name: "VP9Profile0",
@@ -1117,6 +1119,7 @@ mod tests {
                     enc_lp: false,
                     dec_proc: false,
                     enc_refs: Default::default(),
+                    enc_min: (0, 0),
                 },
             ],
             video_proc: false,

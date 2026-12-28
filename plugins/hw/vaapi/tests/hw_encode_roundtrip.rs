@@ -15,8 +15,8 @@ use profluens_vaapi::h264parse;
 const IN: SinkPad = SinkPad(0);
 const OUT: SrcPad = SrcPad(0);
 
-const W: usize = 320;
-const H: usize = 240;
+const W: usize = 384;
+const H: usize = 256;
 const FRAMES: usize = 24;
 const MIN_PSNR_DB: f64 = 30.0;
 
@@ -240,7 +240,7 @@ fn h264_live_knobs_retarget_and_force_keyframe() {
     };
 
     let mut enc = Harness::with_slot_size(
-        profluens_vaapi::VaapiH264Enc::new().with_bitrate(4000).with_gop(200).with_hrd_ms(500),
+        profluens_vaapi::VaapiH264Enc::new().with_bitrate(8000).with_gop(200).with_hrd_ms(500),
         512 * 1024,
     );
     enc.fix_sink_format(
@@ -280,13 +280,13 @@ fn h264_live_knobs_retarget_and_force_keyframe() {
     out.extend(enc.eos().expect("encoder eos"));
     assert_eq!(out.len(), 64, "all frames encoded");
 
-    // The full 4x drop is unreachable on noise since the controller saturates at QP 51.
+    // The full 8x drop is unreachable on noise since the controller saturates at QP 51.
     let avg = |bufs: &[Buffer]| -> f64 {
         bufs.iter().map(|b| b.memory.data().len() as f64).sum::<f64>() / bufs.len() as f64
     };
     let before = avg(&out[10..30]);
     let after = avg(&out[35..60]);
-    eprintln!("live bitrate: avg frame {before:.0} B @4000kbps -> {after:.0} B @1000kbps");
+    eprintln!("live bitrate: avg frame {before:.0} B @8000kbps -> {after:.0} B @1000kbps");
     assert!(
         after < before / 1.5,
         "frame sizes must track the live bitrate drop (before {before:.0} B, after {after:.0} B)"

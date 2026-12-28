@@ -17,6 +17,8 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 
 use profluens_vaapi::gpuframe::GpuFrameChannel;
+use profluens_vaapi::va::Display;
+use profluens_vaapi::vpp::proc::Proc;
 use profluens_vaapi::vpp::{Target, VaapiPostProc};
 use profluens_vaapi::{VaapiH264Dec, VaapiH265Dec, VaapiVp9Dec};
 
@@ -273,6 +275,11 @@ fn pq_shrunk_then_tone_mapped_is_the_vpp_scaling_then_tone_mapping() {
     let test = "pq_shrunk_then_tone_mapped";
     if !shrinks(Dec::Nal(Codec::H265), "HEVCMain10", test) {
         return;
+    }
+    let caps = profluens_vaapi::probe().expect("probed");
+    let display = Display::open(&caps.device).expect("the probed device opens");
+    if !Proc::new(&display).expect("a processing context").tone_maps() {
+        return eprintln!("skip {test}: {} does not tone map", caps.vendor);
     }
     let units = Codec::H265.units(PQ);
     let (tx, rx) = mpsc::channel();

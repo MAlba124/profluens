@@ -116,6 +116,8 @@ pub const DEFAULT_QP: u8 = 26;
 
 /// The SPS and PPS (Annex B) a session writes, known before a device opens, `color` the one
 /// [`VaapiH264Enc::with_colour`] pins.
+/// radeonsi writes sets of its own over these, on some GPUs without the 8x8 transform, there only
+/// the ones in band describe the stream.
 pub fn parameter_sets(
     width: u32,
     height: u32,
@@ -1683,7 +1685,7 @@ mod tests {
         if !caps.supports_encode("h264/annexb") {
             return eprintln!("skip {test}: no H.264 encode entrypoint");
         }
-        let (w, h) = (128u32, 64u32);
+        let (w, h) = (384u32, 128u32);
         let mut hx =
             profluens_core::harness::Harness::with_pool(VaapiH264Enc::new(), 256 * 1024, 16);
         hx.fix_sink_format(
@@ -1733,7 +1735,7 @@ mod tests {
         if !caps.supports_encode("h264/annexb") {
             return eprintln!("skip {test}: no encode entrypoint");
         }
-        let (w, h) = (128u32, 64u32);
+        let (w, h) = (384u32, 128u32);
         let mut hx = profluens_core::harness::Harness::with_pool(
             VaapiH264Enc::new().with_bitrate(500),
             256 * 1024,

@@ -108,7 +108,7 @@ fn each_picture_keeps_its_own_hdr10plus_through_the_scaler_and_the_encoder() {
         return;
     }
     let units = sourced();
-    let (out, warned) = run(&units, Target { max_width: 128, max_height: 128, depth: 10 });
+    let (out, warned) = run(&units, Target { max_width: 384, max_height: 384, depth: 10 });
     assert!(warned.is_empty(), "{test} warned {warned:?}");
     assert_eq!(out.len(), units.len(), "{test} every picture encoded");
     for (pts, au) in &out {

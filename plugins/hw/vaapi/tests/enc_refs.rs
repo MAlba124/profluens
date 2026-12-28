@@ -28,8 +28,8 @@ use chain::{Codec, Collect, UnitSrc};
 
 /// 80 pictures of a moving test pattern, then bars.
 const MOVING: &[u8] = include_bytes!("fixtures/scenecut_320x240.h264");
-const W: usize = 320;
-const H: usize = 240;
+const W: usize = 384;
+const H: usize = 288;
 const GOP: u32 = 32;
 
 /// The fixture's pictures as NV12, in order.
@@ -40,10 +40,8 @@ fn input() -> Vec<Vec<u8>> {
     let ch = GpuFrameChannel::new();
     let src = p.add(UnitSrc::new(Codec::H264.units(MOVING)));
     let dec = p.add(VaapiH264Dec::new_zerocopy(Arc::clone(&ch)));
-    let vpp = p.add(VaapiPostProc::new_zerocopy(
-        Target { max_width: W as u32, max_height: H as u32, depth: 8 },
-        ch,
-    ));
+    let target = Target { max_width: W as u32, max_height: H as u32, depth: 8 };
+    let vpp = p.add(VaapiPostProc::new_zerocopy(target, ch).with_fixed_size());
     let sink = p.add(Collect(tx));
     p.preroll().expect("preroll");
     p.link(src.src(SrcPad(0)), dec.sink(SinkPad(0))).expect("src to decoder");

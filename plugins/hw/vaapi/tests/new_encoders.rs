@@ -18,7 +18,7 @@ fn check(test: &str, el: impl Element + 'static, family: &str, profile: &str) {
         eprintln!("skip {test}: no VA-API device");
         return;
     };
-    let (w, h) = (128u32, 64u32);
+    let (w, h) = (384u32, 128u32);
     let mut hx = Harness::with_pool(el, 256 * 1024, 16);
     hx.fix_sink_format(
         SinkPad(0),

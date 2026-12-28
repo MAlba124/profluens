@@ -60,10 +60,12 @@ fn run(encode: bool) -> Vec<Vec<u8>> {
 #[test]
 fn moving_pictures_decode_back_to_what_the_encoder_took() {
     let ok = profluens_vaapi::probe().is_some_and(|c| {
-        c.supports("h264/annexb") && c.supports("h265/annexb") && c.supports_encode("h265/annexb")
+        c.supports("h264/annexb")
+            && c.supports("h265/annexb")
+            && c.encodes("h265/annexb", W as u32, H as u32)
     });
     if !ok {
-        return eprintln!("skip: no H.264 decode, HEVC decode and encode");
+        return eprintln!("skip: no H.264 decode, HEVC decode and encode of {W}x{H}");
     }
     let input = run(false);
     let coded = run(true);

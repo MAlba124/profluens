@@ -22,8 +22,8 @@ use profluens_vaapi::{
     Settings, VaapiAv1Enc, VaapiH264Enc, VaapiH265Enc, VaapiVp8Enc, VaapiVp9Enc,
 };
 
-const W: u32 = 128;
-const H: u32 = 64;
+const W: u32 = 384;
+const H: u32 = 128;
 const FRAMES: u64 = 24;
 const FRAME_NS: u64 = 40_000_000;
 

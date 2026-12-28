@@ -62,9 +62,9 @@ fn encode(hevc: bool, ahead: Option<(u32, u32)>) -> Vec<(Timestamp, Vec<u8>)> {
 fn check(test: &str, hevc: bool) {
     let family = if hevc { "h265/annexb" } else { "h264/annexb" };
     if !profluens_vaapi::probe()
-        .is_some_and(|c| c.supports("h264/annexb") && c.supports_encode(family))
+        .is_some_and(|c| c.supports("h264/annexb") && c.encodes(family, 320, 240))
     {
-        eprintln!("skip {test}: no VA-API H.264 decode and the encoder");
+        eprintln!("skip {test}: no VA-API H.264 decode and encoder of 320x240");
         return;
     }
     let lazy = encode(hevc, None);

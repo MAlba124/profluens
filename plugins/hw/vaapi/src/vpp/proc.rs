@@ -226,37 +226,9 @@ impl Proc {
     // Cold: once per session.
     #[allow(clippy::disallowed_methods)]
     fn surface_formats(&self) -> VaResult<Vec<u32>> {
-        let mut n = 0u32;
-        // SAFETY: config live, a null list asks the count.
-        check(
-            unsafe {
-                ffi::vaQuerySurfaceAttributes(self.dpy, self.config, ptr::null_mut(), &mut n)
-            },
-            "vaQuerySurfaceAttributes",
-        )?;
-        let empty = ffi::VASurfaceAttrib {
-            type_: 0,
-            flags: 0,
-            value: ffi::VAGenericValue { type_: 0, value: ffi::VAGenericValueUnion { i: 0 } },
-        };
-        let mut list = vec![empty; n as usize];
-        // SAFETY: list holds n entries, the driver writes at most n and sets how many.
-        check(
-            unsafe {
-                ffi::vaQuerySurfaceAttributes(self.dpy, self.config, list.as_mut_ptr(), &mut n)
-            },
-            "vaQuerySurfaceAttributes",
-        )?;
-        list.truncate(n as usize);
-        Ok(list
-            .iter()
-            .filter(|a| {
-                a.type_ == ffi::VASurfaceAttribPixelFormat
-                    && a.value.type_ == ffi::VAGenericValueTypeInteger
-            })
-            // SAFETY: an integer value, its tag says so
-            .map(|a| unsafe { a.value.value.i } as u32)
-            .collect())
+        let attribs = crate::va::surface_attributes(self.dpy, self.config)?;
+        let formats = attribs.iter().filter(|a| a.0 == ffi::VASurfaceAttribPixelFormat);
+        Ok(formats.map(|a| a.1).collect())
     }
 
     // Cold: once per session.

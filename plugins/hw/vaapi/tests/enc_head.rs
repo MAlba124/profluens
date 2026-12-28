@@ -100,12 +100,18 @@ fn first_unit(
 }
 
 fn device(test: &str, decode: &str, encode: &str) -> bool {
-    let ok = profluens_vaapi::probe()
-        .is_some_and(|c| c.decodes_profile(decode) && c.supports_encode(encode));
-    if !ok {
+    let Some(caps) =
+        profluens_vaapi::probe().filter(|c| c.decodes_profile(decode) && c.supports_encode(encode))
+    else {
         eprintln!("skip {test}: no VA-API {decode} decode and {encode} encode");
+        return false;
+    };
+    // radeonsi codes the sets anew from the packed ones it is given
+    if caps.vendor.contains("Mesa") {
+        eprintln!("skip {test}: {} writes sets of its own", caps.vendor);
+        return false;
     }
-    ok
+    true
 }
 
 #[test]

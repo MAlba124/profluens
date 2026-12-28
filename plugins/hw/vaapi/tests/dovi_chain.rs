@@ -66,7 +66,7 @@ fn run(units: &[Vec<u8>], target: Target) -> (Vec<(Timestamp, Vec<u8>)>, Vec<Str
         VaapiH265Enc::new_zerocopy(Arc::clone(&b))
             .with_qp(26)
             .with_gop(30)
-            .with_dovi((256, 256), 0),
+            .with_dovi((2 * target.max_width, 2 * target.max_height), 0),
     );
     let sink = p.add(Collect(tx));
     p.preroll().expect("preroll");
@@ -107,7 +107,7 @@ fn each_picture_keeps_its_own_rpu_through_the_scaler_as_a_single_layers() {
         return;
     }
     let units = sourced();
-    let (out, warned) = run(&units, Target { max_width: 128, max_height: 128, depth: 10 });
+    let (out, warned) = run(&units, Target { max_width: 384, max_height: 384, depth: 10 });
     assert!(warned.is_empty(), "{test} warned {warned:?}");
     assert_eq!(out.len(), units.len(), "{test} every picture encoded");
     for (pts, au) in &out {

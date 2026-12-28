@@ -19,7 +19,7 @@ use crate::{VaapiH264Enc, VaapiH265Enc};
 const FRAMES: u64 = 300;
 /// The picture size changes here, a session of its own from this picture on.
 const SWITCH: u64 = 200;
-const SIZES: [(u32, u32); 2] = [(320, 240), (352, 288)];
+const SIZES: [(u32, u32); 2] = [(384, 256), (416, 288)];
 /// The pictures a dry pool holds on to, the encoder stages what it codes meanwhile.
 const HELD: std::ops::Range<u64> = 20..31;
 const DRY_SLOTS: u32 = 4;

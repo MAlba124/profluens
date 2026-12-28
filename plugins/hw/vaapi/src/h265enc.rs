@@ -137,6 +137,7 @@ fn session_refs(r: probe::EncRefs) -> u32 {
 /// before one opens, from the probe. `qp`, `brc`, `low_power` as the session has them, `color`
 /// the one [`VaapiH265Enc::with_colour`] pins. A session the driver refuses on its first
 /// entrypoint writes the next one's. None without a probe or an encoder of the profile.
+/// radeonsi writes sets of its own over these, there only the ones in band describe the stream.
 #[allow(clippy::too_many_arguments)]
 pub fn parameter_sets(
     width: u32,
@@ -1800,7 +1801,7 @@ mod tests {
         if !caps.supports_encode("h265/annexb") {
             return eprintln!("skip {test}: no HEVC encode entrypoint");
         }
-        let (w, h) = (128u32, 64u32);
+        let (w, h) = (384u32, 128u32);
         let mut hx =
             profluens_core::harness::Harness::with_pool(VaapiH265Enc::new(), 256 * 1024, 16);
         hx.fix_sink_format(
@@ -1850,7 +1851,7 @@ mod tests {
         if !caps.supports_encode("h265/annexb") {
             return eprintln!("skip {test}: no encode entrypoint");
         }
-        let (w, h) = (128u32, 64u32);
+        let (w, h) = (384u32, 128u32);
         let mut hx = profluens_core::harness::Harness::with_pool(
             VaapiH265Enc::new().with_bitrate(500),
             256 * 1024,
@@ -1921,7 +1922,7 @@ mod tests {
             eprintln!("skip {test}: no HEVC encode entrypoint");
             return None;
         }
-        let (w, h) = (128u32, 64u32);
+        let (w, h) = (384u32, 128u32);
         let enc = VaapiH265Enc::new().with_gop(2).with_colour(vui);
         let enc = if dovi { enc.with_dovi((2 * w, 2 * h), 0) } else { enc };
         let mut hx = profluens_core::harness::Harness::with_pool(enc, 256 * 1024, 16);

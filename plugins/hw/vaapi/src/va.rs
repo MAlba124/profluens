@@ -193,6 +193,7 @@ impl Config {
     }
 
     /// A decode config whose pictures are also scaled in the call, see [`crate::decproc`].
+    /// radeonsi lists the attribute, refuses a config that names it and scales on a plain one.
     pub fn new_decode_processing(
         display: &Display,
         profile: ffi::VAProfile,
@@ -217,6 +218,9 @@ impl Config {
                 &mut id,
             )
         };
+        if st == ffi::VA_STATUS_ERROR_INVALID_VALUE && decode_processing(display, profile) {
+            return Self::new_decode_for(display, profile, format);
+        }
         check(st, "vaCreateConfig(dec processing)")?;
         Ok(Config { dpy: display.raw(), id })
     }
@@ -327,6 +331,43 @@ pub fn config_attribute(
         unsafe { ffi::vaGetConfigAttributes(display.raw(), profile, entrypoint, &mut attrib, 1) };
     check(st, "vaGetConfigAttributes")?;
     Ok(if attrib.value == ffi::VA_ATTRIB_NOT_SUPPORTED { None } else { Some(attrib.value) })
+}
+
+/// Whether the driver lists scaling in the decode call for `profile`.
+pub fn decode_processing(display: &Display, profile: ffi::VAProfile) -> bool {
+    let attrib = ffi::VAConfigAttribDecProcessing;
+    config_attribute(display, profile, ffi::VAEntrypointVLD, attrib)
+        .is_ok_and(|v| v == Some(ffi::VA_DEC_PROCESSING))
+}
+
+/// The integer surface attributes of `config`, their type and value.
+// Cold: once per session or probe.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn surface_attributes(
+    dpy: ffi::VADisplay,
+    config: ffi::VAConfigID,
+) -> VaResult<Vec<(ffi::VASurfaceAttribType, u32)>> {
+    let mut count = 0u32;
+    // SAFETY: config live, a null list asks the count.
+    let st =
+        unsafe { ffi::vaQuerySurfaceAttributes(dpy, config, std::ptr::null_mut(), &mut count) };
+    check(st, "vaQuerySurfaceAttributes")?;
+    let empty = ffi::VASurfaceAttrib {
+        type_: 0,
+        flags: 0,
+        value: ffi::VAGenericValue { type_: 0, value: ffi::VAGenericValueUnion { i: 0 } },
+    };
+    let mut list = vec![empty; count as usize];
+    // SAFETY: list holds count entries, the driver writes at most count and sets how many.
+    let st = unsafe { ffi::vaQuerySurfaceAttributes(dpy, config, list.as_mut_ptr(), &mut count) };
+    check(st, "vaQuerySurfaceAttributes")?;
+    list.truncate(count as usize);
+    Ok(list
+        .iter()
+        .filter(|attrib| attrib.value.type_ == ffi::VAGenericValueTypeInteger)
+        // SAFETY: an integer value, its tag says so
+        .map(|attrib| (attrib.type_, unsafe { attrib.value.value.i } as u32))
+        .collect())
 }
 
 impl Drop for Config {

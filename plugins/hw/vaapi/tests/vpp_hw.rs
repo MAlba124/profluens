@@ -197,6 +197,8 @@ fn a_placed_picture_sits_in_black_bars() {
     let plan = plan_fixed(w, h, NV12, Target { max_width: 640, max_height: 480, depth: 8 })
         .expect("a plan");
     assert_eq!((plan.width, plan.height, plan.place), (640, 480, (0, 60, 640, 360)));
+    // where the driver paints no bars the element fills them, dec_shrink tests that
+    let bars = p.paints_background(&d);
     let src = surfaces(&d, NV12, w, h, 1).expect("a source surface");
     paint(&d, src.ids()[0], NV12, w, h);
     for out in format::OUTPUTS {
@@ -223,6 +225,9 @@ fn a_placed_picture_sits_in_black_bars() {
             (320, 20, BLACK, "the bar above"),
             (320, 460, BLACK, "the bar below"),
         ] {
+            if want == BLACK && !bars {
+                continue;
+            }
             let got = at(x, y);
             for c in 0..3 {
                 assert!(

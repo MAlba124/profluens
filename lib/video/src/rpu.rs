@@ -209,10 +209,11 @@ fn walk(t: &mut Tee<'_, '_>, flat: bool, fit: &Fit) -> Result<Seen, DoviError> {
     };
     t.u(3)?; // vdr_rpu_normalized_idc, bl_video_full_range_flag
     let bl = t.ue()?;
-    // ext_mapping_idc is in the bits past the low 8
-    let el = t.ue()? & 0xFF;
+    // ext_mapping_idc is the 8 bits past the low 8
+    let el = t.ue()?;
+    let (el, ext) = (el & 0xFF, el >> 8);
     let vdr = t.ue()?;
-    if bl > 8 || el > 8 || vdr > 8 {
+    if bl > 8 || el > 8 || vdr > 8 || ext > 0xFF {
         return Err(DoviError::Range("bit depth"));
     }
     let (bl, el) = (bl + 8, el + 8);
@@ -702,5 +703,31 @@ mod tests {
         let mut other = sample(P8);
         other[0] = 3 << 2;
         assert_eq!(single(RpuForm::Nal, &nal_form(&other), &SAME), Err(DoviError::RpuType(3)));
+    }
+
+    /// Found by the hdr fuzz target, the rewrite kept an ext_mapping_idc the header parser refuses.
+    #[test]
+    fn an_ext_mapping_idc_past_eight_bits_is_refused() {
+        let mut rpu = vec![8, 9, 8, 0x40, 0x61, 8, 0, 0, 3, 0, 0x60, 0x1E, 0x24, 0xAD];
+        rpu.extend_from_slice(&crc32(&rpu).to_be_bytes());
+        rpu.push(0x80);
+        let half = Fit { from: (3840, 2160), turns: 0, to: (1920, 1080) };
+        let refused = DoviError::Range("bit depth");
+        assert_eq!(RpuHeader::parse(RpuForm::Nal, &nal_form(&rpu)), Err(refused));
+        assert_eq!(single(RpuForm::Nal, &nal_form(&rpu), &half), Err(refused));
+
+        // the depth is read ahead of dm_compression, which ends the walk
+        let with_ext = |ext: u32| {
+            let mut w = BitWriter::new();
+            w.u(2, 6).u(18, 11).u(1, 4).u(0, 4);
+            w.u(1, 1).u(0, 1).u(0, 2).ue(23).u(0, 3);
+            w.ue(2).ue(ext << 8 | 2).ue(4);
+            w.u(0, 1).u(1, 3).u(0, 32).u(0, 32);
+            let mut bytes = w.into_bytes();
+            bytes.push(0x80);
+            single(RpuForm::Nal, &nal_form(&bytes), &SAME)
+        };
+        assert_eq!(with_ext(0xFF), Err(DoviError::Unsupported("dm_compression")));
+        assert_eq!(with_ext(0x100), Err(refused));
     }
 }

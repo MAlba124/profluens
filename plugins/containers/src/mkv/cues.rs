@@ -394,26 +394,57 @@ fn children<'a>(data: &'a [u8], f: &mut dyn FnMut(&'a [u8], &'a [u8])) {
     }
 }
 
+/// The ID, body and end of the child at `at` when its ID and size take an octet each, as all of a
+/// CuePoint's mostly do. None for any other, which the full parser is left to judge.
+#[inline]
+fn small_child(data: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
+    let &[id, size] = data.get(at..)?.first_chunk()?;
+    if id < 0x80 || !(0x80..0xFF).contains(&size) {
+        return None;
+    }
+    let end = at + 2 + usize::from(size & 0x7F);
+    Some((&data[at..at + 1], data.get(at + 2..end)?, end))
+}
+
+/// The child of a CuePoint body at `at`, None past the last and at a malformed one.
+#[inline]
+fn point_child(point: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
+    small_child(point, at).or_else(|| next_child(point, at).map(|(h, body, end)| (h.id, body, end)))
+}
+
 fn each_point(body: &[u8], segment_data_start: u64, scale: u64, f: &mut dyn FnMut(Raw)) {
     children(body, &mut |id, point| {
         if id != id::CUE_POINT {
             return;
         }
-        // The CueTime may follow the positions it stamps.
-        let mut time = None;
-        children(point, &mut |id, v| {
+        // The CueTime may follow the positions it stamps. The first position is kept as the time
+        // is looked for, so a point of one, as most are, is walked once.
+        let (mut time, mut first, mut rest) = (None, None, None);
+        let mut at = 0;
+        while let Some((id, value, end)) = point_child(point, at) {
             if id == id::CUE_TIME {
-                time = Some(read_uint(v).saturating_mul(scale));
+                time = Some(read_uint(value).saturating_mul(scale));
+            } else if id == id::CUE_TRACK_POSITIONS {
+                match first {
+                    None => first = Some(value),
+                    Some(_) => rest = rest.or(Some(at)),
+                }
             }
-        });
-        let Some(time_ns) = time else { return };
-        children(point, &mut |id, v| {
+            at = end;
+        }
+        let (Some(time_ns), Some(first)) = (time, first) else { return };
+        if let Some(cue) = position(first, segment_data_start, time_ns) {
+            f(cue);
+        }
+        let Some(mut at) = rest else { return };
+        while let Some((id, value, end)) = point_child(point, at) {
             if id == id::CUE_TRACK_POSITIONS
-                && let Some(c) = position(v, segment_data_start, time_ns)
+                && let Some(cue) = position(value, segment_data_start, time_ns)
             {
-                f(c);
+                f(cue);
             }
-        });
+            at = end;
+        }
     });
 }
 
@@ -421,7 +452,17 @@ fn each_point(body: &[u8], segment_data_start: u64, scale: u64, f: &mut dyn FnMu
 fn position(data: &[u8], segment_data_start: u64, time_ns: u64) -> Option<Raw> {
     let (mut track, mut pos, mut ticks, mut relative) = (None, None, None, None);
     let mut at = 0;
-    while let Some((id, body)) = ebml::child(data, &mut at, ebml::UNSAID).ok()? {
+    loop {
+        let (id, body) = match small_child(data, at) {
+            Some((id, body, end)) => {
+                at = end;
+                (id, body)
+            }
+            None => match ebml::child(data, &mut at, ebml::UNSAID).ok()? {
+                Some(child) => child,
+                None => break,
+            },
+        };
         let value = read_uint(body);
         if id == id::CUE_TRACK {
             track = Some(value);
@@ -575,6 +616,49 @@ mod tests {
         assert_eq!(Cues::parse(&[], 0, MS), Cues::default());
         let body = ebml::read_element_header(&whole, 0).expect("a head").data_start;
         assert_eq!(Cues::parse(&whole[body..], 0, MS), Cues::default(), "a payload alone");
+    }
+
+    /// Points of up to three times and four positions in any order, sizes in one octet or eight,
+    /// and a byte broken now and then.
+    #[test]
+    fn a_point_in_any_order_holds_what_the_plain_parse_reads_of_it() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let master = |rng: &mut Rng, out: &mut Vec<u8>, id: &[u8], body: &[u8]| {
+            if rng.below(4) > 0 {
+                return ebml::write_binary(out, id, body);
+            }
+            out.extend_from_slice(id);
+            let at = ebml::reserve_size(out);
+            out.extend_from_slice(body);
+            ebml::patch_size(out, at, body.len() as u64);
+        };
+        for _ in 0..400 {
+            let mut body = Vec::new();
+            for _ in 0..rng.below(12) {
+                let (mut times, mut positions) = (rng.below(3), rng.below(5));
+                let mut point = Vec::new();
+                while times + positions > 0 {
+                    if rng.below(times + positions) < times {
+                        times -= 1;
+                        ebml::write_uint(&mut point, id::CUE_TIME, rng.below(9_000));
+                        continue;
+                    }
+                    positions -= 1;
+                    let mut position = Vec::new();
+                    ebml::write_uint(&mut position, id::CUE_TRACK, 1 + rng.below(3));
+                    ebml::write_uint(&mut position, id::CUE_CLUSTER_POSITION, rng.below(1 << 30));
+                    master(&mut rng, &mut point, id::CUE_TRACK_POSITIONS, &position);
+                }
+                master(&mut rng, &mut body, id::CUE_POINT, &point);
+            }
+            if rng.below(3) == 0 && !body.is_empty() {
+                let at = rng.below(body.len() as u64) as usize;
+                body[at] ^= 1 << rng.below(8);
+            }
+            let mut bytes = Vec::new();
+            ebml::write_binary(&mut bytes, id::CUES, &body);
+            same(&bytes, 100, MS);
+        }
     }
 
     /// A CuePoint whose time follows its positions stamps them, one without a time is dropped.

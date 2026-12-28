@@ -101,7 +101,7 @@ pub(crate) fn cue_entries_of(
         .filter(on)
         .filter(|t| is_audio_family(family_for(&t.codec_id)))
         .filter(|t| !video || lead_of(t).pre_roll > SHORT_PRE_ROLL)
-        .map(|t| (of(t.track_number), audio_lead(t, tick), 0))
+        .map(|track| (of(track.track_number), audio_lead(track, tick), 0))
         .collect();
     let mut captions: Vec<(u64, u64, u64)> = spans
         .iter()
@@ -119,7 +119,7 @@ pub(crate) fn cue_entries_of(
     // Both were a scan per key, minutes on a Cues of a few hundred thousand points.
     // With no caption to place, as in most files, none of it is asked.
     let swept = if captions.is_empty() { &[][..] } else { &keys[..] };
-    let mut by_byte: Vec<(u64, u64)> = swept.iter().map(|&(t, b)| (b, t)).collect();
+    let mut by_byte: Vec<(u64, u64)> = swept.iter().map(|&(time, byte)| (byte, time)).collect();
     by_byte.sort_unstable();
     let mut text: Vec<Option<(u64, u64)>> = vec![None; keys.len()];
     let mut up: BinaryHeap<Reverse<(u64, u64, u64)>> = BinaryHeap::new();
@@ -160,7 +160,7 @@ pub(crate) fn cue_entries_of(
                 let list = if own.is_empty() { &keys[..] } else { &own[..] };
                 // the keys ascend, so what the last one passed stays passed
                 let from = time.saturating_sub(*lead);
-                *passed += list[*passed..].iter().take_while(|p| p.0 <= from).count();
+                *passed += list[*passed..].iter().take_while(|cue| cue.0 <= from).count();
                 if let Some(at) = list[..*passed].last().copied().filter(near) {
                     earliest = earliest.min(at);
                 }
@@ -664,11 +664,11 @@ mod tests {
     #[test]
     fn generated_audio_cues_restart_each_entry_where_a_search_does() {
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut below = |n: u64| {
+        let mut below = |bound: u64| {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            state % n
+            state % bound
         };
         let tick = 1_000_000;
         for round in 0..200 {
@@ -681,23 +681,28 @@ mod tests {
                     byte += below(PRE_ROLL_BYTES);
                 }
             }
-            cues.sort_by_key(|c| c.time_ns);
+            cues.sort_by_key(|cue| cue.time_ns);
             let tracks = [track(1, "V_VP9"), track(2, "A_OPUS"), track(3, "A_VORBIS")];
-            let linked = |n: u64| n > 1 || video;
+            let linked = |number: u64| number > 1 || video;
             let list = |number: u64| -> Vec<(u64, u64)> {
-                cues.iter().filter(|c| c.track == number).map(|c| (c.time_ns, c.byte)).collect()
+                cues.iter()
+                    .filter(|cue| cue.track == number)
+                    .map(|cue| (cue.time_ns, cue.byte))
+                    .collect()
             };
             let entries = cue_entries(&cues, &tracks, &linked, tick);
-            let keys: Vec<(u64, u64)> = entries.iter().map(|e| (e.time_ns, e.byte)).collect();
+            let keys: Vec<(u64, u64)> =
+                entries.iter().map(|entry| (entry.time_ns, entry.byte)).collect();
             for entry in &entries {
                 let mut earliest = (entry.time_ns, entry.byte);
-                for t in &tracks[1..] {
-                    let own = Some(list(t.track_number)).filter(|own| !own.is_empty());
+                for track in &tracks[1..] {
+                    let own = Some(list(track.track_number)).filter(|own| !own.is_empty());
                     let own = own.unwrap_or_else(|| keys.clone());
-                    let from = entry.time_ns.saturating_sub(audio_lead(t, tick));
-                    let found = own[..own.partition_point(|p| p.0 <= from)].last().copied();
-                    let near =
-                        |p: &(u64, u64)| !video || entry.byte.saturating_sub(p.1) <= PRE_ROLL_BYTES;
+                    let from = entry.time_ns.saturating_sub(audio_lead(track, tick));
+                    let found = own[..own.partition_point(|cue| cue.0 <= from)].last().copied();
+                    let near = |cue: &(u64, u64)| {
+                        !video || entry.byte.saturating_sub(cue.1) <= PRE_ROLL_BYTES
+                    };
                     earliest = found.filter(near).map_or(earliest, |found| earliest.min(found));
                 }
                 let want = restart_of(earliest, entry.time_ns, entry.byte);

@@ -1154,9 +1154,9 @@ impl Mp4Demux {
             return;
         };
         let AskCaps { bytes, ranges, small: most, .. } = self.ask_caps;
-        // A source that reads in order is asked few long ranges, the samples of every track
-        // copied out of them. One that reads them at once keeps a sample that is reframed in a
-        // buffer of its own, rewritten where it lies.
+        // A source that reads in order is asked few long ranges, the samples of every track put
+        // out from them, as views or copies. One that reads them at once keeps a sample that is
+        // reframed in a buffer of its own, rewritten where it lies.
         let in_order = ctx.pulls_in_order(Self::IN);
         let (pad_tracks, remux) = (&self.pad_tracks, self.passthrough);
         let small = |s: &crate::mp4::reader::Sample| {
@@ -1166,7 +1166,8 @@ impl Mp4Demux {
             s.size() <= most && (in_order || as_is)
         };
         let gap = if in_order { GAP } else { 0 };
-        // the last range may lie past it, so large samples are still read a few at once
+        // The last range may lie past it. Samples of a megabyte go two or three at once, those
+        // past the cap one at a time.
         let ahead = if in_order { bytes } else { bytes.min(AHEAD) };
         while ctx.asks_left(Self::IN) > 0
             && self.plan.held < ahead

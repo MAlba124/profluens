@@ -314,12 +314,12 @@ fn long_runs_of_samples_of_few_or_no_bytes_come_out_whole_and_in_order() {
 #[test]
 fn large_samples_as_stored_are_views_of_their_range_and_few_are_read_ahead() {
     let samples: Vec<Vec<u8>> =
-        (0..600).map(|n| vec![n as u8; if n % 3 == 1 { 300 } else { 20_000 }]).collect();
+        (0..600).map(|at| vec![at as u8; if at % 3 == 1 { 300 } else { 20_000 }]).collect();
     let file = Arc::new(raw_movie(&samples));
     let run = run(&file, Read::AtOnce, false, 60);
     assert!(run.pads[0].iter().map(|out| &out.2).eq(&samples), "every sample out as stored");
     assert!(run.most <= (2 << 20) + (256 << 10), "{} bytes asked at once", run.most);
-    let slots: Vec<_> = run.kept.iter().map(|m| m.slot_id().expect("pooled")).collect();
+    let slots: Vec<_> = run.kept.iter().map(|memory| memory.slot_id().expect("pooled")).collect();
     let beside = |at: usize| slots.iter().filter(|slot| **slot == slots[at]).count() - 1;
     let shared = (0..slots.len()).filter(|at| beside(*at) > 0).count();
     assert!(shared >= 30, "{shared} of 40 large samples share a range");

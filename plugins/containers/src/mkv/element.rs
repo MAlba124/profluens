@@ -1333,7 +1333,8 @@ enum Read {
 const MAX_PARK_FREE: usize = 8;
 
 /// A frame from this size leaves the window it shares as a view, a smaller one as a copy. A view
-/// keeps its whole window until the consumer lets go of it.
+/// keeps its whole window until the consumer lets go of it, so the pool's bytes must cover what a
+/// consumer holds in windows and not in frames.
 #[cfg(feature = "mkv_demux")]
 const VIEW_MIN: usize = 16 << 10;
 

@@ -22,7 +22,7 @@ Even when a worker starts with `MkvDemux::with_parsed(Arc<Parsed>)`, each new `M
    - `of_cues.spans: Vec<CaptionSpan>`
    - `of_cues.captions: Vec<Caption>` + `sort_unstable_by_key`
 2. `publish()` → `cued_entries()` (`element.rs:1398, 1429`):
-   - Runs `cue_entries_of()` (`index.rs:69`), allocating `keys`, `by_byte` (+ sort), `order` (+ sort), `text`, `BinaryHeap`, and `Vec<IndexEntry>`.
+   - Runs `cue_entries_of()` (`index.rs:69`), allocating `keys`, `by_byte` (+ sort, only with captions to place), `order` (+ sort), `text`, `BinaryHeap`, and `Vec<IndexEntry>`.
    - Clones `entries` and `captions` multiple times (`of.sets`, return from `cued_entries`, `self.rated = Some(index.clone())`, and `ctx.publish_index(index)`).
 
 When a transcode worker only links video + 1 audio track, all subtitle cue work is wasted on every single worker spin-up.
@@ -58,9 +58,8 @@ Per cue on a video track with `CueRelativePosition`:
 2. **Store `clusters` as narrow `u32` or block-base + `u32` delta (8 B → ~4 B/cue):**
    - For files ≤ 4 GiB: store `clusters` directly as `u32` (matching `profluens_containers::mp4::stbl::Offsets::Narrow`).
    - For > 4 GiB 4K remuxes: store one `u64` base offset per 64 cues (`bases: Box<[u64]>`) and `u32` deltas `cluster[i] - bases[i >> 6]` (falling back to `u64` only if any 64-cue block spans ≥ 4 GiB). Lookup is `bases[i >> 6] + u64::from(deltas[i])` — branchless, ~4.125 B/cue even on 100 GB files.
-3. **Cut `Cues::parse()` from 4 passes to 2 (or 1) + support track filtering:**
-   - Currently `build()` calls `each_point()` twice (count pass + fill pass), and `each_point()` calls `children()` twice per `CuePoint` (once for `CUE_TIME`, once for `CUE_TRACK_POSITIONS`) (`cues.rs:419-440`) = **4 walks over every `CuePoint`**.
-   - In ~99.9% of MKVs, `CUE_TIME` comes *before* `CUE_TRACK_POSITIONS`. Parse `CUE_TIME` and `CUE_TRACK_POSITIONS` in a single pass per `CuePoint`, falling back to a second scan of that `CuePoint` only if a `CueTrackPositions` appeared before `CueTime`.
+3. **Cut `Cues::parse()` from 2 passes to 1 + support track filtering:**
+   - `build()` runs `each_point()` twice, a count pass and a fill pass. `each_point()` walks a `CuePoint` of one position once, and one of several positions twice at most.
    - Add an optional track-filter predicate/bitmask to `Cues::parse_for(...)` so a transcode job that only cares about specific tracks skips parsing and storing 30+ irrelevant subtitle tracks (5–10× less RAM and parse time on anime / Blu-ray remuxes).
 
 ---

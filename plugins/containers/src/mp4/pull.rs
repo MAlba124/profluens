@@ -15,7 +15,7 @@ pub(crate) const SMALL: u32 = 64 << 10;
 /// The most a range of several samples reads.
 pub(crate) const RUN: u32 = 256 << 10;
 /// A source that reads in order is asked ranges of at most one part in this many of what was
-/// asked since the restart, where the samples are copied out of them. The reads behind a seek
+/// asked since the restart, unless a remux puts its samples out as views. The reads behind a seek
 /// stay the size of its samples, so the next seek waits for no more than it did, and a long read
 /// comes to [`RUN`] within 16 MiB. With a part in 8 a USB disk read three times the bytes behind
 /// a seek, and a seek 150 ms after it took 16 ms against 14.
@@ -27,7 +27,8 @@ pub(crate) const GAP: u32 = 64 << 10;
 /// last level cache between their read and their walk, and cost up to twice the CPU time.
 pub(crate) const AHEAD: u64 = 2 << 20;
 /// A sample from this size leaves the range it shares as a view, a smaller one as a copy. A view
-/// keeps its whole range until the consumer lets go of it.
+/// keeps its whole range until the consumer lets go of it, so the pool's bytes must cover what a
+/// consumer holds in ranges and not in samples.
 pub(crate) const VIEW_MIN: usize = 16 << 10;
 /// The most samples planned at once. One of few or no bytes charges its range next to nothing,
 /// so the bytes held do not bound their count.
@@ -77,7 +78,7 @@ impl Plan {
         self.items.len() >= PLANNED
     }
 
-    /// The most a range read in order and copied out of reads now, see [`RAMP`].
+    /// The most a range read in order reads now, see [`RAMP`].
     pub(crate) fn run(&self) -> u32 {
         (self.asked / RAMP).min(u64::from(RUN)) as u32
     }

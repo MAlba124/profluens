@@ -268,7 +268,7 @@ fn pulled_avc_frames_come_out_as_annex_b_byte_for_byte() {
 #[test]
 fn large_frames_as_stored_are_views_of_their_window_and_small_ones_copies() {
     let blocks: Vec<Vec<u8>> =
-        (0..60u32).map(|n| nal(&[], if n % 3 == 1 { 300 } else { 20_000 }, n)).collect();
+        (0..60u32).map(|at| nal(&[], if at % 3 == 1 { 300 } else { 20_000 }, at)).collect();
     let mut writer = MatroskaWriter::new(vec![TrackConfig::video(1, "V_VP9", vec![], 640, 360)]);
     let mut file = Vec::new();
     writer.write_header(&mut file).expect("header");
@@ -278,7 +278,7 @@ fn large_frames_as_stored_are_views_of_their_window_and_small_ones_copies() {
     writer.finalize(&mut file);
     let kept = demux_kept(file, POOL_SLOTS, DEMUX_BYTES, true);
     assert!(kept.frames == blocks, "every frame out as stored");
-    let slots: Vec<_> = kept.held.iter().map(|m| m.slot_id().expect("pooled")).collect();
+    let slots: Vec<_> = kept.held.iter().map(|memory| memory.slot_id().expect("pooled")).collect();
     let beside = |at: usize| slots.iter().filter(|slot| **slot == slots[at]).count() - 1;
     let shared = (0..blocks.len()).filter(|at| beside(*at) > 0).count();
     assert!(shared >= 20, "{shared} of 40 large frames share a window");

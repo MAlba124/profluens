@@ -354,11 +354,10 @@ impl VaapiH265Dec {
         let width = sps.width().max(16);
         let height = sps.height().max(16);
         let (crop_x, crop_y) = sps.crop_origin();
-        // Surfaces must cover whole CTBs (section 7.4.3.2.1). iHD vaCreateContext fails on the
-        // cropped size.
-        let ctb = 1u32 << sps.ctb_log2_size_y();
-        let coded_w = (sps.pic_width_in_ctbs() * ctb).max(16);
-        let coded_h = (sps.pic_height_in_ctbs() * ctb).max(16);
+        // The size the SPS codes, as ffmpeg asks for. iHD vaCreateContext fails on the cropped one.
+        // Rounded up to whole CTBs radeonsi left the end of each picture undecoded.
+        let coded_w = sps.pic_width_in_luma_samples.max(16);
+        let coded_h = sps.pic_height_in_luma_samples.max(16);
         let ten_bit = sps.is_ten_bit();
         let depth = sps.depth();
         let format = match depth {
@@ -390,6 +389,7 @@ impl VaapiH265Dec {
         if let Some(va) = &self.va {
             if va.width == width
                 && va.height == height
+                && (va.coded_w, va.coded_h) == (coded_w, coded_h)
                 && va.format == format
                 && va.rext == rext
                 && va.twins.as_ref().map(|t| t.plan) == shrink

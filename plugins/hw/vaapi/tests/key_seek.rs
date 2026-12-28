@@ -90,12 +90,6 @@ fn out(harness: &mut Harness) -> Vec<Picture> {
     harness.drain_outputs().iter().map(|buf| (buf.pts, buf.memory.data().to_vec())).collect()
 }
 
-/// Not the bytes, on radeonsi the HEVC decoder gives some B pictures other ones from run to run,
-/// where ffmpeg over the same driver does not.
-fn stamps(pictures: &[Picture]) -> Vec<Timestamp> {
-    pictures.iter().map(|picture| picture.0).collect()
-}
-
 fn finish(mut harness: Harness) -> Vec<Picture> {
     let mut pictures = out(&mut harness);
     let rest = harness.eos().expect("eos");
@@ -140,7 +134,7 @@ fn units_behind_a_key_seek_go_out_in_order() {
         for (pts, unit) in &stream.units {
             push(&mut harness, *pts, unit);
         }
-        assert_eq!(stamps(&finish(harness)), stamps(&pictures), "{codec:?}");
+        assert!(finish(harness) == pictures, "{codec:?}, the pictures of a plain run");
     }
 }
 
@@ -158,8 +152,7 @@ fn a_seek_that_plays_on_shows_the_pictures_of_a_plain_run() {
         for (pts, unit) in &stream.units[key..] {
             push(&mut harness, *pts, unit);
         }
-        let mut want = stamps(&pictures);
-        want.retain(|pts| *pts >= from);
-        assert_eq!(stamps(&finish(harness)), want, "{codec:?}");
+        let want: Vec<_> = pictures.iter().filter(|picture| picture.0 >= from).cloned().collect();
+        assert!(finish(harness) == want, "{codec:?} from {from:?}");
     }
 }

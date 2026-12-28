@@ -96,6 +96,7 @@ enum What {
     SrcLinked(u32, bool, Option<u64>),
     SrcJoined(u32),
     SinkLinked(u32, bool),
+    Format,
     Logs(bool),
     Latency(u64),
 }
@@ -359,6 +360,7 @@ impl Element for Node {
                 self.emit(ctx, *pad, HEADER, self.next);
             }
             Event::SinkLinked { pad, on } => self.note(ctx, What::SinkLinked(pad.0, *on)),
+            Event::FormatChange(_) => self.note(ctx, What::Format),
             _ => {}
         }
         Ok(())
@@ -2123,6 +2125,7 @@ fn a_drained_branch_hands_its_sink_over_to_the_one_that_replaces_it() {
             1,
             "seed {seed}: the end of the stream is the new one's"
         );
+        assert_eq!(r.count(sink, What::Format), 1, "seed {seed}: told of the new one's format");
     }
 }
 
@@ -2157,6 +2160,7 @@ fn a_seek_during_a_hand_over_plays_the_new_branch_from_the_point() {
             (300..400).collect::<Vec<_>>()[..],
             "seed {seed}: from the point on, once"
         );
+        assert_eq!(r.count(sink, What::Format), 1, "seed {seed}: told of the new one's format");
     }
 }
 
@@ -2882,7 +2886,8 @@ enum Between {
 }
 
 /// A source prerolls into a running merge, then `between` lands before the splice does. A second
-/// join that has not prerolled holds the splice. The joined rows the merge took.
+/// join that has not prerolled holds the splice. The joined rows the merge took, once told of
+/// their format if they replace those of another.
 fn joined_across(between: Between, total: u64, swapped: Option<u64>) -> Vec<u64> {
     let mut r = Rig::new();
     let (src, merge, sink) =
@@ -2935,6 +2940,11 @@ fn joined_across(between: Between, total: u64, swapped: Option<u64>) -> Vec<u64>
     }
     assert!(r.run(&mut run, &mut rng, None), "{between:?} {total} {swapped:?}: the run ends");
     run.finish().expect("finish");
+    assert_eq!(
+        r.count(merge, What::Format),
+        usize::from(swapped.is_some()),
+        "{between:?} {total} {swapped:?}: a swap tells the format"
+    );
     let seq = |what| match what {
         What::Row(1, seq) => Some(seq),
         _ => None,

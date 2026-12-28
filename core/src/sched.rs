@@ -1349,7 +1349,7 @@ impl Group {
                 }
                 None => {
                     self.upstream.retain(|u| u.pad != pad);
-                    self.ctxs[0].set_negotiated_sink(pad, format.clone());
+                    self.tell_format(pad, format.clone());
                     i += 1;
                 }
             }
@@ -1721,11 +1721,23 @@ impl Group {
         };
         let (up, format) = *next;
         if let Some(format) = format {
-            self.ctxs[0].set_negotiated_sink(up.pad, format);
+            self.tell_format(up.pad, format);
         }
         self.upstream[link] = up;
         if self.upstream[link].room.take() {
             self.upstream[link].peer.signal();
+        }
+    }
+
+    /// Queue the change to `format` behind the head's input on `pad`, for a hand-over that no end
+    /// of stream carries it in.
+    fn tell_format(&mut self, pad: SinkPad, format: FixedFormat) {
+        let mut told = Batch::new(self.ctxs[0].out_format());
+        told.push_event(Event::FormatChange(format));
+        if self.fan_in {
+            self.ctxs[0].append_input_on(pad, &mut told);
+        } else {
+            self.ctxs[0].input_append(&mut told);
         }
     }
 
@@ -7380,5 +7392,48 @@ mod tests {
             "sink parked on closed empty ring instead of handing over to queued next link"
         );
         assert!(rig_inst.group.upstream[0].next.is_none(), "handover completed in the same pass");
+    }
+
+    /// Queue a producer of `rate` behind link 0, what it pushes to the head.
+    fn queue_next(rig: &mut Rig, pad: u32, rate: i64) -> Producer<Batch> {
+        let (data_tx, data) = spsc::<Batch>(4);
+        let (shells, _) = spsc::<Batch>(4);
+        let (peer, room) = (Arc::new(Station::new()), Arc::new(Room::new()));
+        let next =
+            UpLink::new(SinkPad(pad), data, shells, peer, room, Arc::default(), Arc::default());
+        queue_behind(&mut rig.group.upstream[0], next, Some(audio(rate)));
+        data_tx
+    }
+
+    #[test]
+    fn a_hand_over_off_a_dead_link_tells_each_format_ahead_of_its_rows() {
+        for (desc, ups, reads) in [(&SINK, &[0][..], &[][..]), (&MUX, &[0, 1][..], &[0, 1][..])] {
+            // How the old link dies: cut behind a row, or with a stale end of stream.
+            for stale in [false, true] {
+                let mut rig = rig(vec![Probe { log: true, reads, ..probe(desc) }], ups, &[]);
+                let skipped = queue_next(&mut rig, 0, 1);
+                let new = queue_next(&mut rig, 0, 2);
+                rig.group.seek_gen = 1;
+                let mut last = batch(&rig.pool, 1);
+                (last.seek_gen, last.eos) = (u64::from(!stale), stale);
+                assert!(rig.up[0].0.try_push(last).is_ok());
+                drop(rig.up.remove(0));
+                drop(skipped);
+                let mut fresh = batch(&rig.pool, 1);
+                fresh.seek_gen = 1;
+                assert!(new.try_push(fresh).is_ok());
+                for _ in 0..4 {
+                    rig.group.pass().unwrap();
+                }
+                let mut want = vec![Saw::Format(1), Saw::Format(2), Saw::Buffer];
+                if !stale {
+                    want.insert(0, Saw::Buffer);
+                }
+                let saw = rig.seen[0].log.lock().unwrap().clone();
+                assert_eq!(saw, want, "{} stale {stale}", desc.name);
+                let negotiated = rig.group.ctxs[0].negotiated_sink(SinkPad(0)).map(rate_of);
+                assert_eq!(negotiated, Some(2), "{} stale {stale}", desc.name);
+            }
+        }
     }
 }

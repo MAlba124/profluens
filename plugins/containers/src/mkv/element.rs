@@ -3313,6 +3313,11 @@ impl MkvDemux {
     /// leaves it. The index published stays until a keyframe of the new one is read. Without a
     /// Duration and Cues the entries alone place a seek, those read are then kept.
     fn follow_linked(&mut self, start: bool) {
+        let linked = || self.pad_tracks.iter().filter(|pad_track| pad_track.linked);
+        let key = linked()
+            .find(|pad_track| pad_track.track.pixel_width > 0)
+            .or_else(|| linked().next());
+        self.key_track = key.map(|pad_track| pad_track.track_number);
         let seek = &mut self.seek;
         let mut videos = self.pad_tracks.iter().filter(|pt| pt.linked && pt.kind == Kind::Video);
         let first = videos.clone().next().map(|pt| pt.track_number);
@@ -4483,9 +4488,6 @@ impl Element for MkvDemux {
         }
         self.follow_linked(true);
         self.reader.mark(self.seek.grown.key.filter(|_| self.seek.cues.is_empty()));
-        let linked = || self.pad_tracks.iter().filter(|pt| pt.linked);
-        let key = linked().find(|pt| pt.track.pixel_width > 0).or_else(|| linked().next());
-        self.key_track = key.map(|pt| pt.track_number);
         self.scratch.clear();
         self.reframe_buf.clear();
         self.pending.clear();

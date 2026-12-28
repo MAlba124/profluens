@@ -1637,3 +1637,206 @@ fn three_consecutive_false_cues_in_still_seek_scan_to_unflagged_idr() {
     }
     let _ = run.finish();
 }
+
+/// Linking a video track after start updates the key track so false keyframes are still dropped
+/// from the published seek index.
+#[test]
+fn a_video_linked_after_start_updates_key_track_for_false_keys() {
+    const AVCC: [u8; 21] = [
+        1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 5, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 1, 0, 5, 0x68, 0xCB,
+        0x83, 0xCB, 0x20,
+    ];
+    const OPUS_HEAD: &[u8; 19] = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+
+    let build_unit = |nal_header: u8| {
+        let mut unit = vec![0, 0, 0x07, 0xD0, nal_header];
+        unit.resize(2004, 0x5A);
+        unit
+    };
+    let build_block = |track: u8, timecode: i16, flags: u8, payload: &[u8]| {
+        let mut block = vec![0x80 | track];
+        block.extend_from_slice(&timecode.to_be_bytes());
+        block.push(flags);
+        block.extend_from_slice(payload);
+        block
+    };
+
+    let mut doc = Vec::new();
+    ebml::write_string(&mut doc, id::DOC_TYPE, "matroska");
+    let mut file = Vec::new();
+    ebml::write_binary(&mut file, id::EBML, &doc);
+    ebml::write_id(&mut file, id::SEGMENT);
+    ebml::write_unknown_size(&mut file);
+    let segment_data_start = file.len() as u64;
+
+    let mut info = Vec::new();
+    ebml::write_uint(&mut info, id::TIMESTAMP_SCALE, 1_000_000);
+    ebml::write_binary(&mut file, id::INFO, &info);
+
+    let mut tracks = Vec::new();
+    let mut audio = Vec::new();
+    ebml::write_uint(&mut audio, id::TRACK_NUMBER, 1);
+    ebml::write_uint(&mut audio, id::TRACK_TYPE, 2);
+    ebml::write_string(&mut audio, id::CODEC_ID, "A_OPUS");
+    ebml::write_binary(&mut audio, id::CODEC_PRIVATE, OPUS_HEAD);
+    ebml::write_binary(&mut audio, id::AUDIO, &[]);
+    ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &audio);
+
+    let mut video = Vec::new();
+    ebml::write_uint(&mut video, id::TRACK_NUMBER, 2);
+    ebml::write_uint(&mut video, id::TRACK_TYPE, 1);
+    ebml::write_string(&mut video, id::CODEC_ID, "V_MPEG4/ISO/AVC");
+    ebml::write_binary(&mut video, id::CODEC_PRIVATE, &AVCC);
+    let mut size = Vec::new();
+    ebml::write_uint(&mut size, id::PIXEL_WIDTH, 64);
+    ebml::write_uint(&mut size, id::PIXEL_HEIGHT, 48);
+    ebml::write_binary(&mut video, id::VIDEO, &size);
+    ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &video);
+    ebml::write_binary(&mut file, id::TRACKS, &tracks);
+
+    let mut cluster = Vec::new();
+    ebml::write_uint(&mut cluster, id::TIMESTAMP, 0);
+    let mut relative = Vec::new();
+    for idx in 0..3u64 {
+        let ms = idx * 40;
+        relative.push(cluster.len() as u64);
+        let nal_header = if idx % 2 == 0 { 0x65 } else { 0x41 };
+        let video_block = build_block(2, ms as i16, 0x80, &build_unit(nal_header));
+        ebml::write_binary(&mut cluster, id::SIMPLE_BLOCK, &video_block);
+        let audio_block = build_block(1, ms as i16, 0, &[0xFC, idx as u8]);
+        ebml::write_binary(&mut cluster, id::SIMPLE_BLOCK, &audio_block);
+    }
+
+    let cluster_at = file.len() as u64;
+    ebml::write_binary(&mut file, id::CLUSTER, &cluster);
+    let cues_at = file.len() as u64;
+
+    let mut points = Vec::new();
+    for idx in 0..3u64 {
+        let mut point = Vec::new();
+        ebml::write_uint(&mut point, id::CUE_TIME, idx * 40);
+        let mut positions = Vec::new();
+        ebml::write_uint(&mut positions, id::CUE_TRACK, 2);
+        ebml::write_uint(&mut positions, id::CUE_CLUSTER_POSITION, cluster_at - segment_data_start);
+        ebml::write_uint(&mut positions, id::CUE_RELATIVE_POSITION, relative[idx as usize]);
+        ebml::write_binary(&mut point, id::CUE_TRACK_POSITIONS, &positions);
+        ebml::write_binary(&mut points, id::CUE_POINT, &point);
+    }
+    ebml::write_binary(&mut file, id::CUES, &points);
+
+    struct GatedPushSrc {
+        file: Arc<[u8]>,
+        release: Arc<std::sync::atomic::AtomicBool>,
+        sent: bool,
+    }
+
+    impl Element for GatedPushSrc {
+        fn desc(&self) -> &'static ElementDesc {
+            &SRC
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            if !self.release.load(std::sync::atomic::Ordering::SeqCst) {
+                ctx.wake_within(std::time::Duration::ZERO);
+                return Ok(Flow::Ok);
+            }
+            if self.sent {
+                return Ok(Flow::Eos);
+            }
+            let len = self.file.len();
+            let Some(mut buf) = ctx.alloc_exact(len) else {
+                return Ok(Flow::Ok);
+            };
+            buf.memory.as_mut_full()[..len].copy_from_slice(&self.file[..]);
+            buf.memory.set_len(len);
+            self.sent = true;
+            ctx.out(OUT).push(buf);
+            Ok(Flow::Eos)
+        }
+    }
+
+    for link_late in [false, true] {
+        let head = head_of(&file);
+        let mut parsed = Parsed::of(&head).expect("head");
+        let seg_info = parse_seek_head(&head).expect("segment");
+        parsed.cues = Arc::new(Cues::parse(
+            &file[cues_at as usize..],
+            seg_info.segment_data_start,
+            seg_info.timestamp_scale,
+        ));
+        parsed.cued_at = Some(cues_at);
+
+        let clock = MockClock::new();
+        let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+        let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let src = pipeline.add(GatedPushSrc {
+            file: Arc::from(file.as_slice()),
+            release: Arc::clone(&release),
+            sent: false,
+        });
+        let demux = pipeline.add(MkvDemux::with_parsed(Arc::new(parsed)).without_extras());
+        pipeline.set_element_pool(src, 1 << 20, 8);
+        pipeline.set_element_pool_bytes(demux, 128 << 10, 256, 32 << 20);
+        pipeline.link(src.src(OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
+        let added = pipeline.preroll().expect("preroll");
+        let audio_sink = pipeline.add(RecSink { pad: 0, out: Arc::clone(&out) });
+        let video_sink = pipeline.add(RecSink { pad: 1, out: Arc::clone(&out) });
+        pipeline
+            .link(demux.src(added.srcs[0].pad), audio_sink.sink(SinkPad(0)))
+            .expect("audio");
+        if !link_late {
+            pipeline
+                .link(demux.src(added.srcs[1].pad), video_sink.sink(SinkPad(0)))
+                .expect("video");
+        }
+
+        let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
+        for pass_idx in 0usize..10_000 {
+            while let Some(message) = pipeline.bus().try_recv() {
+                if let BusMessage::Error { error, .. } = message {
+                    panic!("bus error {error}");
+                }
+            }
+            if pass_idx == 200 && link_late {
+                pipeline
+                    .link(demux.src(added.srcs[1].pad), video_sink.sink(SinkPad(0)))
+                    .expect("video");
+                pipeline.commit().expect("commit");
+            }
+            if pass_idx == 400 {
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let ready: Vec<usize> = (0..run.groups()).filter(|group| run.ready(*group)).collect();
+            if ready.is_empty() {
+                match run.next_deadline() {
+                    Some(at) if at > clock.now() => clock.advance(Timestamp(at.0 - clock.now().0)),
+                    Some(_) => {}
+                    None if pass_idx > 400 => break,
+                    None => {}
+                }
+                continue;
+            }
+            run.pass(ready[pass_idx % ready.len()]).expect("pass");
+        }
+        let _ = run.finish();
+        let index = pipeline.index(demux).expect("index");
+        let times: Vec<u64> = index.entries.iter().map(|entry| entry.time_ns).collect();
+        let frames: Vec<(Option<u64>, bool)> = out
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(pad, event)| match (*pad, event) {
+                (1, Seen::Frame { pts, key, .. }) => Some((*pts, *key)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            frames,
+            [(Some(0), true), (Some(40 * MS), false), (Some(80 * MS), true)],
+            "link_late={link_late}"
+        );
+        assert_eq!(times, [0, 80 * MS], "link_late={link_late}");
+    }
+}

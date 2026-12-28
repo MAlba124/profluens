@@ -1033,6 +1033,7 @@ impl PsDemux {
         }
         self.park.clear();
         (self.feeding, self.ending) = (None, false);
+        self.demux.set_position(self.demux.position());
         self.clock.scr.reset();
         (self.clock.sought, self.clock.back, self.clock.broke) = (true, false, false);
         (self.clock.placed, self.clock.passed, self.clock.seam) = (None, None, None);

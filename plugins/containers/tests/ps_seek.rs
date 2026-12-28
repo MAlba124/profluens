@@ -1736,3 +1736,80 @@ fn a_seek_back_over_a_clock_restart_keeps_timestamps_continuous() {
     assert_eq!(play_and_seek_back(150, 100), (vec![], 79.6));
     assert_eq!(play_and_seek_back(150, 250), (vec![], 79.6));
 }
+
+/// A DISCONT buffer in pushed mode drops any partial PES carried across the gap.
+#[test]
+fn a_pushed_discont_drops_carried_partial_pes() {
+    struct DiscontPush {
+        stage: u8,
+    }
+
+    impl Element for DiscontPush {
+        fn desc(&self) -> &'static ElementDesc {
+            &SRC
+        }
+
+        fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+            ctx.publish_serves(Serves::FILE);
+            Ok(())
+        }
+
+        fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+            ctx.publish_serves(Serves::FILE);
+            Ok(())
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            let partial_video = [0x00, 0x00, 0x01, 0xE0, 0x00, 0x20, 0x80];
+            let complete_audio = [0x00, 0x00, 0x01, 0xC0, 0x00, 0x04, 0x0F, 0xAA, 0xBB, 0xCC];
+            let (bytes, flags) = match self.stage {
+                0 => (&partial_video[..], BufferFlags::empty()),
+                1 => (&complete_audio[..], BufferFlags::DISCONT),
+                _ => return Ok(Flow::Eos),
+            };
+            let Some(mut buf) = ctx.try_alloc() else {
+                return Ok(Flow::Ok);
+            };
+            buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+            buf.memory.set_len(bytes.len());
+            buf.flags = flags;
+            ctx.out(SrcPad(0)).push(buf);
+            self.stage += 1;
+            Ok(Flow::Ok)
+        }
+    }
+
+    struct PayloadSink {
+        seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Element for PayloadSink {
+        fn desc(&self) -> &'static ElementDesc {
+            &SINK
+        }
+
+        fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+            while let Some(buf) = inputs.pop() {
+                self.seen.lock().expect("seen").push(buf.memory.data().to_vec());
+            }
+            Ok(Flow::Ok)
+        }
+    }
+
+    let file = grouped_film(32, 1);
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add(DiscontPush { stage: 0 });
+    let demux = pipeline.add(PsDemux::new(file[..4096].to_vec()));
+    pipeline.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
+    pipeline.link(src.src(SrcPad(0)), demux.sink(PsDemux::IN)).expect("src to demux");
+    pipeline.set_select_all(false);
+    pipeline.preroll().expect("preroll");
+    let pad = pipeline.select(demux, 1).expect("audio pad");
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = pipeline.add(PayloadSink { seen: Arc::clone(&seen) });
+    pipeline.link(demux.src(pad), sink.sink(SinkPad(0))).expect("demux to sink");
+    pipeline.run().expect("run ends");
+
+    let actual = seen.lock().expect("seen").clone();
+    assert_eq!(actual, vec![vec![0xAA, 0xBB, 0xCC]]);
+}

@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use profluens_av1::Av1Dec;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
 use profluens_core::format::{Value, ValueDesc};
@@ -13,6 +12,7 @@ use profluens_core::harness::Harness;
 use profluens_core::id::SrcPad;
 use profluens_core::memory::PoolConfig;
 use profluens_core::time::Timestamp;
+use profluens_dav1d::Av1Dec;
 use profluens_video::gpuframe::{
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010, DmabufFormat, F_HEIGHT, F_LAYOUT,
     F_MODIFIER, F_WIDTH, FAMILY_VIDEO_GPU, FrameRx, GpuFrameChannel, GpuFrameHeader,

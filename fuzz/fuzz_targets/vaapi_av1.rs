@@ -17,6 +17,7 @@ use profluens_bitstream::av1::parse::obu::{self, Bits, leb128, next_obu, obus};
 use profluens_bitstream::av1::parse::refs::RefFrame;
 use profluens_bitstream::av1::parse::seq::{SequenceHeader, parse_sequence_header};
 use profluens_bitstream::av1::parse::stream::{Frame, Stream, decoded_frames};
+use profluens_fuzz::obu::{Header, put_leb128, put_obu};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&knob, rest)) = data.split_first() else {
@@ -227,9 +228,6 @@ fn headers(b: &[u8]) {
 /// reference writer put.
 fn framing(b: &[u8]) {
     for o in obus(b) {
-        let Ok(o) = o else {
-            break;
-        };
         let at = o.payload.as_ptr() as usize - b.as_ptr() as usize;
         assert!(at + o.payload.len() <= b.len() && o.obu_type <= 15);
         assert!(o.extension || (o.temporal_id, o.spatial_id) == (0, 0));
@@ -241,16 +239,11 @@ fn framing(b: &[u8]) {
         let ty = c[0] >> 3 & 15;
         let ext = c[0] & 4 != 0;
         let payload = &c[1..];
-        let mut header = vec![ty << 3 | u8::from(ext) << 2 | 2];
-        if ext {
-            header.push((i as u8 & 7) << 5 | (c[0] & 3) << 3);
-        }
-        stream.extend_from_slice(&header);
-        put_leb128(&mut stream, payload.len() as u64);
-        stream.extend_from_slice(payload);
+        let layers = ext.then_some((i as u8 & 7, c[0] & 3));
+        put_obu(&mut stream, Header { obu_type: ty, forbidden: false, layers }, payload);
         want.push((ty, payload));
     }
-    let got: Vec<_> = obus(&stream).map(|o| o.expect("a written OBU refused")).collect();
+    let got: Vec<_> = obus(&stream).collect();
     assert_eq!(got.len(), want.len());
     for (o, (ty, p)) in got.iter().zip(&want) {
         assert!(o.obu_type == *ty && o.payload == *p);
@@ -263,18 +256,6 @@ fn framing(b: &[u8]) {
         assert_eq!(leb128(&e), Ok((v, e.len() - 1)), "leb128 of {v}");
     }
     bits(b);
-}
-
-fn put_leb128(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            return;
-        }
-        out.push(b | 0x80);
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

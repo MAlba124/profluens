@@ -9,7 +9,7 @@ use profluens_registry::{Elements, Raw, decoder_for, decoders_for, encoder_for, 
 static SETS: [Elements; 15] = [
     profluens_opus::ELEMENTS,
     profluens_libflac::ELEMENTS,
-    profluens_av1::ELEMENTS,
+    profluens_dav1d::ELEMENTS,
     profluens_libav::ELEMENTS,
     profluens_vaapi::ELEMENTS,
     profluens_text::ELEMENTS,
@@ -124,7 +124,8 @@ fn decoders_by_family() {
 
 #[test]
 fn a_set_put_first_is_preferred() {
-    let hw_first = [profluens_vaapi::ELEMENTS, profluens_libav::ELEMENTS, profluens_av1::ELEMENTS];
+    let hw_first =
+        [profluens_vaapi::ELEMENTS, profluens_libav::ELEMENTS, profluens_dav1d::ELEMENTS];
     assert_eq!(decoder_for(&hw_first, "h264/annexb").map(|d| d.name), Some("vaapih264dec"));
     assert_eq!(decoder_for(&hw_first, "av1").map(|d| d.name), Some("vaapiav1dec"));
     let all: Vec<&str> = decoders_for(&hw_first, "av1").map(|d| d.name).collect();

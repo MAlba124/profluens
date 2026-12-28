@@ -7,6 +7,8 @@
 
 use std::fmt;
 
+use profluens_video::av1::obus;
+
 use crate::bits::{BitReader, de_emulate};
 use crate::config::{self, ConfigError, NalCodec, NalKind};
 use crate::param_sets::{self, ParamSets, Put, avcc_extended, hevc_layer};
@@ -487,10 +489,6 @@ pub fn hvcc_top_layer(head: &[u8]) -> Option<u8> {
 }
 
 const AV1C_MARKER: u8 = 0x81;
-const OBU_FORBIDDEN: u8 = 0x80;
-const OBU_EXTENSION: u8 = 0x04;
-const OBU_HAS_SIZE_FIELD: u8 = 0x02;
-const LEB128_MAX_BYTES: usize = 8;
 const NAL_RECORD_VERSION: u8 = 1;
 const VORBIS_FRAMING_BIT: u8 = 1;
 const OPUS_SILENT: u8 = 255;
@@ -512,30 +510,9 @@ fn av1(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
     }
 }
 
-fn obus_framed(mut obus: &[u8]) -> bool {
-    while let Some((&header, rest)) = obus.split_first() {
-        if header & OBU_FORBIDDEN != 0 || header & OBU_HAS_SIZE_FIELD == 0 {
-            return false;
-        }
-        let rest =
-            if header & OBU_EXTENSION != 0 { rest.get(1..).unwrap_or_default() } else { rest };
-        let Some(next) = leb128(rest).and_then(|(size, payload)| payload.get(size..)) else {
-            return false;
-        };
-        obus = next;
-    }
-    true
-}
-
-fn leb128(bytes: &[u8]) -> Option<(usize, &[u8])> {
-    let mut value = 0u64;
-    for (index, &byte) in bytes.iter().take(LEB128_MAX_BYTES).enumerate() {
-        value |= u64::from(byte & 0x7F) << (7 * index);
-        if byte & 0x80 == 0 {
-            return Some((usize::try_from(value).ok()?, &bytes[index + 1..]));
-        }
-    }
-    None
+/// Whether an av1C may hold the OBUs of `data`, each with its size field (AV1 in ISOBMFF 2.3.3).
+fn obus_framed(data: &[u8]) -> bool {
+    obus(data).all(|obu| obu.is_ok_and(|o| o.has_size && !o.forbidden))
 }
 
 fn vol(raw: &[u8]) -> &[u8] {

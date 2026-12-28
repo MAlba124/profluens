@@ -23,7 +23,7 @@ profluens-opus = { path = "../../plugins/audio/opus" }
 profluens-libflac = { path = "../../plugins/audio/libflac", features = ["encoder"] }
 profluens-libav = { path = "../../plugins/libav" }
 profluens-vaapi = { path = "../../plugins/hw/vaapi" }
-profluens-av1 = { path = "../../plugins/video/av1" }
+profluens-dav1d = { path = "../../plugins/video/dav1d" }
 profluens-text = { path = "../../plugins/text" }
 profluens-subparse = { path = "../../plugins/subparse" }
 profluens-containers = { path = "../../plugins/containers" }

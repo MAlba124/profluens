@@ -63,7 +63,7 @@ fn run(units: &[Vec<u8>], gpu: bool) -> (Vec<(Timestamp, Vec<u8>)>, Vec<String>)
     let mut p = Pipeline::new();
     p.set_pool(256 * 1024, 16);
     let src = p.add(UnitSrc::new(units.to_vec()));
-    let dec = p.add(profluens_av1::Av1Dec::new());
+    let dec = p.add(profluens_dav1d::Av1Dec::new());
     let vpp = p.add(vpp);
     let enc = p.add(enc.with_qp(26).with_gop(30));
     let sink = p.add(Collect(tx));

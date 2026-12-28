@@ -565,7 +565,7 @@ impl Mp4Mux {
                 let (record, seq) = profluens_codec_parsers::config::av1c(data)
                     .map_err(|cause| MuxError::Config { pad, cause })?;
                 let (w, h) = match (lane.width, lane.height) {
-                    (0, _) | (_, 0) => (seq.width, seq.height),
+                    (0, _) | (_, 0) => (seq.max_frame_width, seq.max_frame_height),
                     wh => wh,
                 };
                 let head = Self::video_head(lane, Entry::Av1(record), w, h);

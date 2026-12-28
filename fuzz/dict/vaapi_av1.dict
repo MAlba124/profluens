@@ -1,4 +1,4 @@
-# OBU headers of plugins/hw/vaapi/src/av1dec/obu.rs, has_size set, and the extension byte.
+# OBU headers of lib/video/src/av1.rs, has_size set, and the extension byte.
 td="\x12\x00"
 seq_header="\x0a"
 frame_header="\x1a"

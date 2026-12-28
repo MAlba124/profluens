@@ -500,7 +500,7 @@ fn versions(ctx: &Ctx) -> String {
 }
 
 pub fn fixtures(root: &Path) -> Result<(), Error> {
-    let dir = root.join("plugins/video/av1/tests/fixtures");
+    let dir = root.join("plugins/video/dav1d/tests/fixtures");
     let work = util::temp_dir("av1")?;
     let ctx = Ctx { dir: &dir, work: &work.path };
     for s in STREAMS {

@@ -209,8 +209,16 @@ mod lav {
     pub const AGAIN: u8 = 0x40;
 }
 
-pub const TARGETS: [&str; 7] =
-    ["vaapi_h264", "vaapi_h265", "vaapi_av1", "vaapi_vp9", "libav_dec", "opus_dec", "probe"];
+pub const TARGETS: [&str; 8] = [
+    "vaapi_h264",
+    "vaapi_h265",
+    "vaapi_av1",
+    "av1_unit",
+    "vaapi_vp9",
+    "libav_dec",
+    "opus_dec",
+    "probe",
+];
 
 /// opus_dec knobs: s16 at 48 kHz, f32, s16 at 16 kHz with a sink delay, f32 at 24 kHz in batches
 /// of two.
@@ -468,7 +476,36 @@ fn av1(w: &mut Writer<'_>, name: &str, b: &[u8]) -> Result<(), Error> {
         u.extend_from_slice(&frame[..frame.len().min(4096)]);
         w.put("vaapi_av1", name, 3, &u)?;
     }
-    Ok(())
+    av1_units(w, name, &temporal_units(b, &all))
+}
+
+/// A low overhead stream cut ahead of each temporal delimiter.
+fn temporal_units(b: &[u8], obus: &[(u8, &[u8])]) -> Vec<Vec<u8>> {
+    let mut units: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    for (kind, payload) in obus {
+        let end = payload.as_ptr() as usize - b.as_ptr() as usize + payload.len();
+        if *kind == 2 || units.is_empty() {
+            units.push(Vec::new());
+        }
+        if let Some(unit) = units.last_mut() {
+            unit.extend_from_slice(&b[at..end]);
+        }
+        at = end;
+    }
+    units
+}
+
+/// The av1_unit target, the first unit alone and as an av1C, the units through dav1d.
+fn av1_units(w: &mut Writer<'_>, name: &str, units: &[Vec<u8>]) -> Result<(), Error> {
+    let Some(first) = units.first() else {
+        return Ok(());
+    };
+    let first = &first[..first.len().min(4096)];
+    w.put("av1_unit", name, 0, &first[..first.len().min(256)])?;
+    w.put("av1_unit", name, 1, first)?;
+    w.put("av1_unit", name, 2, &records(units))?;
+    w.put("av1_unit", name, 3, first)
 }
 
 fn ivf_frames(b: &[u8]) -> Vec<Vec<u8>> {
@@ -708,7 +745,11 @@ mod tests {
     #[test]
     fn obus_read_sized_headers_and_extensions() {
         let b = [0x12, 0, 0x0A, 2, 0xAA, 0xBB, 0x36, 0x20, 1, 0xCC];
-        assert_eq!(obus(&b), [(2, &[][..]), (1, &[0xAA, 0xBB]), (6, &[0xCC])]);
+        let all = obus(&b);
+        assert_eq!(all, [(2, &[][..]), (1, &[0xAA, 0xBB]), (6, &[0xCC])]);
+        assert_eq!(temporal_units(&b, &all), [&b[..]]);
+        let two = [&b[..], &[0x12, 0, 0x32, 1, 7]].concat();
+        assert_eq!(temporal_units(&two, &obus(&two)), [&b[..], &[0x12, 0, 0x32, 1, 7]]);
     }
 
     #[test]

@@ -69,11 +69,14 @@ fn av1c_from_a_temporal_unit_matches_ffmpeg() {
     tu.extend_from_slice(&[0x32, 0x03, 0xAA, 0xBB, 0xCC]);
     let (ours, seq) = av1c(&tu).unwrap();
     assert_eq!(ours, rec);
-    assert_eq!((seq.width, seq.height, seq.profile), (128, 96, 0));
+    assert_eq!((seq.max_frame_width, seq.max_frame_height, seq.seq_profile), (128, 96, 0));
     assert_eq!(leading_temporal_delimiter(&tu), 2);
     assert_eq!(leading_temporal_delimiter(&tu[2..]), 0);
     assert_eq!(av1c(&[0x32, 0x01, 0x00]), Err(ConfigError::NoSequenceHeader));
-    assert_eq!(av1c(&[0x0A, 0x09, 0x00]), Err(ConfigError::BadObu), "a size past the unit");
+    let past = Err(ConfigError::Obu(ObuError::Size));
+    assert_eq!(av1c(&[0x0A, 0x09, 0x00]), past, "a size past the unit");
+    let cut = Err(ConfigError::SequenceHeader(SequenceError::Truncated));
+    assert_eq!(av1c(&[0x0A, 0x01, 0x00]), cut);
 }
 
 #[test]
@@ -120,7 +123,7 @@ fn truncations_never_panic() {
             let _ = avc_sps(cut);
             let _ = hevc_sps(cut);
             let _ = av1c(cut);
-            let _ = av1_sequence_header(cut);
+            let _ = parse_sequence_header(cut);
             let _ = scan(NalCodec::H265, cut);
             let mut sets = ParamSets::new(NalCodec::H265);
             let _ = sets.absorb(cut);

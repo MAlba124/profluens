@@ -23,7 +23,7 @@ members = [
     "plugins/subparse",
     "plugins/tags",
     "plugins/text",
-    "plugins/video/av1",
+    "plugins/video/dav1d",
     "sys/libav-sys",
     "sys/libdav1d-sys",
     "sys/libflac-sys",

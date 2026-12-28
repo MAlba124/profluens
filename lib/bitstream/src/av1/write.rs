@@ -1,6 +1,4 @@
-pub const OBU_SEQUENCE_HEADER: u8 = 1;
-pub const OBU_FRAME_HEADER: u8 = 3;
-pub const OBU_TILE_GROUP: u8 = 4;
+use profluens_video::av1::{OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TILE_GROUP};
 
 const PRIMARY_REF_NONE: u8 = 7;
 const MAX_TILE_WIDTH: u32 = 4096;

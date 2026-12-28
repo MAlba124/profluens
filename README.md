@@ -11,7 +11,7 @@ cargo check --workspace --all-targets
 cargo nextest run --cargo-profile fasttest
 ```
 
-`profluens-libdav1d-sys` (behind `profluens-av1`) builds dav1d 1.5.4, `profluens-libav-sys` (behind `profluens-libav`) the FFmpeg 9.0.2 decoders it uses, `profluens-libflac-sys` (behind `profluens-libflac`) libFLAC and `profluens-libopus-sys` (behind `profluens-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
+`profluens-libdav1d-sys` (behind `profluens-dav1d`) builds dav1d 1.5.4, `profluens-libav-sys` (behind `profluens-libav`) the FFmpeg 9.0.2 decoders it uses, `profluens-libflac-sys` (behind `profluens-libflac`) libFLAC and `profluens-libopus-sys` (behind `profluens-opus`) libopus 1.6.1, each from its git submodule under `sys/`, statically linked. They need `meson`, `ninja`, a C compiler and `nasm` on the path, which the `nix develop` shell has.
 
 ## License
 

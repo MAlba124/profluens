@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use profluens_bitstream::av1::parse::shown::{Seq, shown};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{Element, ElementDesc, PadDesc, PropDesc};
 use profluens_core::format::{Constraint, FieldDesc, OfferDesc, Value, ValueDesc};
@@ -17,7 +18,7 @@ use profluens_video::gpuframe::{DmabufFormat, GpuFrameChannel};
 use crate::dav1d::{
     self, Dav1dError, Decoder, OpenError, Picture, PictureSupply, Settings, Stamps,
 };
-use crate::tu::{self, Last, Seq};
+use crate::tu::Last;
 
 static PIXFMTS: [ValueDesc; 6] = [
     ValueDesc::Id("i420"),
@@ -260,7 +261,7 @@ impl Av1 {
             duration: to_dav1d(duration, -1),
             serial: *serial,
         };
-        last.note(*serial, tu::shown(bytes, seq));
+        last.note(*serial, shown(bytes, seq));
         *serial += 1;
         let still = out.ctx().still();
         let mut emit = |p: Picture| last.take(p.serial(), p, |p| Self::place(held, supply, p, out));

@@ -6,8 +6,6 @@ use std::sync::{Arc, Mutex};
 #[path = "support/md5.rs"]
 mod md5;
 
-use profluens_av1::dav1d;
-use profluens_av1::{Av1Dec, Av1DecError};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::Buffer;
 use profluens_core::bus::BusMessage;
@@ -22,6 +20,8 @@ use profluens_core::harness::Harness;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
+use profluens_dav1d::dav1d;
+use profluens_dav1d::{Av1Dec, Av1DecError};
 
 const FRAME_NS: u64 = 40_000_000;
 

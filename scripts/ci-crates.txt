@@ -7,7 +7,7 @@ profluens-play lib/play
 profluens-libav plugins/libav
 profluens-reactor lib/reactor
 profluens-vaapi plugins/hw/vaapi
-profluens-av1 plugins/video/av1
+profluens-dav1d plugins/video/dav1d
 profluens-text plugins/text
 profluens-probe lib/probe
 profluens-containers plugins/containers
@@ -16,4 +16,5 @@ profluens-opus plugins/audio/opus
 profluens-subparse plugins/subparse
 profluens-registry lib/registry
 profluens-codec-parsers lib/codec-parsers
+profluens-bitstream lib/bitstream
 xtask xtask

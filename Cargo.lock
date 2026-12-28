@@ -509,24 +509,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "profluens-av1"
-version = "0.2.0"
-dependencies = [
- "libc",
- "profluens-core",
- "profluens-core-elements",
- "profluens-libdav1d-sys",
- "profluens-memory",
- "profluens-registry",
- "profluens-sim",
- "profluens-video",
-]
-
-[[package]]
 name = "profluens-bitstream"
 version = "0.2.0"
 dependencies = [
  "profluens-codec-parsers",
+ "profluens-video",
 ]
 
 [[package]]
@@ -573,6 +560,21 @@ dependencies = [
  "profluens-core",
  "profluens-reactor",
  "profluens-registry",
+]
+
+[[package]]
+name = "profluens-dav1d"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "profluens-bitstream",
+ "profluens-core",
+ "profluens-core-elements",
+ "profluens-libdav1d-sys",
+ "profluens-memory",
+ "profluens-registry",
+ "profluens-sim",
+ "profluens-video",
 ]
 
 [[package]]
@@ -677,11 +679,11 @@ name = "profluens-play"
 version = "0.2.0"
 dependencies = [
  "profluens-audio",
- "profluens-av1",
  "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
  "profluens-core-elements",
+ "profluens-dav1d",
  "profluens-libav",
  "profluens-libflac",
  "profluens-opus",
@@ -727,9 +729,9 @@ name = "profluens-registry"
 version = "0.2.0"
 dependencies = [
  "profluens-audio",
- "profluens-av1",
  "profluens-containers",
  "profluens-core",
+ "profluens-dav1d",
  "profluens-libav",
  "profluens-libflac",
  "profluens-opus",
@@ -787,12 +789,12 @@ name = "profluens-vaapi"
 version = "0.2.0"
 dependencies = [
  "libc",
- "profluens-av1",
  "profluens-bitstream",
  "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
  "profluens-core-elements",
+ "profluens-dav1d",
  "profluens-libav",
  "profluens-libdav1d-sys",
  "profluens-memory",

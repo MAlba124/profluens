@@ -28,6 +28,7 @@ profluens-bitstream = { path = "../lib/bitstream" }
 profluens-opus = { path = "../plugins/audio/opus" }
 profluens-probe = { path = "../lib/probe" }
 profluens-libav = { path = "../plugins/libav" }
+profluens-dav1d = { path = "../plugins/video/dav1d" }
 
 # Own workspace, so the root one neither builds nor excludes it.
 [workspace]
@@ -179,6 +180,13 @@ bench = false
 [[bin]]
 name = "vaapi_av1"
 path = "fuzz_targets/vaapi_av1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "av1_unit"
+path = "fuzz_targets/av1_unit.rs"
 test = false
 doc = false
 bench = false

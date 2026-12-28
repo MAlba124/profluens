@@ -11,6 +11,7 @@ name = "profluens_bitstream"
 
 [dependencies]
 profluens-codec-parsers = { path = "../codec-parsers" }
+profluens-video = { path = "../video" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

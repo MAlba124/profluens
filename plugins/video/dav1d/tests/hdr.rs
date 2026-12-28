@@ -1,9 +1,9 @@
 // Test code. The allocation ban is for element hot paths.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_av1::Av1Dec;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_dav1d::Av1Dec;
 use profluens_video::bits::BitWriter;
 use profluens_video::dovi::RpuForm;
 use profluens_video::side::FrameMeta;

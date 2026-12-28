@@ -1,9 +1,9 @@
 // Test code, where fixtures and case buffers live on the heap.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_av1::Av1Dec;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
+use profluens_dav1d::Av1Dec;
 use profluens_sim::corrupt::harness::{Fed, drive_pieces};
 use profluens_sim::corrupt::{
     Chunking, Corpus, Input, Tracking, corpus_gate, heap_bounded, iterations,

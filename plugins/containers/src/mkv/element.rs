@@ -270,7 +270,7 @@ impl BuiltVideo {
             Framing::Av1 => {
                 let (record, seq) =
                     profluens_codec_parsers::config::av1c(data).map_err(MuxError::Config)?;
-                ("V_AV1", record, Some((seq.width, seq.height)))
+                ("V_AV1", record, Some((seq.max_frame_width, seq.max_frame_height)))
             }
             Framing::Verbatim => return Ok(None),
         };

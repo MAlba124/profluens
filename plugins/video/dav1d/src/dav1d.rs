@@ -1,4 +1,4 @@
-//! The one unsafe module of profluens-av1, safe wrappers over dav1d's context and pictures.
+//! The one unsafe module of profluens-dav1d, safe wrappers over dav1d's context and pictures.
 
 use std::fmt;
 use std::os::raw::{c_int, c_uint, c_void};

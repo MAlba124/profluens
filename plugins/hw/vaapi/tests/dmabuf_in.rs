@@ -143,8 +143,8 @@ fn libav_h265(d: Option<(&Arc<GpuFrameChannel>, &[DmabufFormat])>) -> Box<dyn El
 
 fn dav1d(d: Option<(&Arc<GpuFrameChannel>, &[DmabufFormat])>) -> Box<dyn Element> {
     match d {
-        Some((ch, f)) => Box::new(profluens_av1::Av1Dec::new().with_dmabuf(Arc::clone(ch), f)),
-        None => Box::new(profluens_av1::Av1Dec::new()),
+        Some((ch, f)) => Box::new(profluens_dav1d::Av1Dec::new().with_dmabuf(Arc::clone(ch), f)),
+        None => Box::new(profluens_dav1d::Av1Dec::new()),
     }
 }
 

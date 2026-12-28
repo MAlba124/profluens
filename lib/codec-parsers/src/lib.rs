@@ -1,18 +1,19 @@
 //! The codec headers a demuxer, a repackager or a decoder reads. A bit reader and writer, Annex
 //! B and length prefixed NAL units, the H.264 and H.265 parameter set and slice header parsers,
-//! the VUI colour, the avcC, hvcC and av1C records, the start of a random access point, the
-//! levels an encoder states, the bounded list the slice header parsers fill, the AAC
-//! AudioSpecificConfig, the MPEG audio frame header, the codec head a decoder opens
-//! with, the H.264 field pictures that make a frame, the leading pictures a decoder drops and the
-//! units that show no picture.
+//! the VUI colour, the avcC, hvcC and av1C records, the AV1 bit reader and sequence header, the
+//! start of a random access point, the levels an encoder states, the bounded list the slice header
+//! parsers fill, the AAC AudioSpecificConfig, the MPEG audio frame header, the codec head a decoder
+//! opens with, the H.264 field pictures that make a frame, the leading pictures a decoder drops and
+//! the units that show no picture.
 //!
-//! Depends on profluens-video, and through it on profluens-core, for three things. The SPS parsers
+//! Depends on profluens-video, and through it on profluens-core, for four things. The SPS parsers
 //! state their colour as a [`profluens_video::color::StreamColor`], [`annexb::start_code`] is
-//! profluens-video's start code search re-exported, and so is the bounded list, [`fixed`]. Nothing
-//! here takes part in a pipeline.
+//! profluens-video's start code search re-exported, so is the bounded list, [`fixed`], and AV1 is
+//! read over the OBU walk of [`profluens_video::av1`]. Nothing here takes part in a pipeline.
 
 pub mod annexb;
 pub mod asc;
+pub mod av1;
 pub mod bits;
 pub mod color;
 pub mod config;

@@ -14,7 +14,7 @@ workspace = true
 
 [features]
 default = ["video", "pipewire"]
-video = ["dep:profluens-vaapi", "dep:profluens-av1"]
+video = ["dep:profluens-vaapi", "dep:profluens-dav1d"]
 pipewire = ["dep:profluens-pipewire"]
 
 [dependencies]
@@ -31,7 +31,7 @@ profluens-libflac = { path = "../../plugins/audio/libflac" }
 profluens-subparse = { path = "../../plugins/subparse" }
 profluens-tags = { path = "../../plugins/tags" }
 profluens-vaapi = { path = "../../plugins/hw/vaapi", optional = true }
-profluens-av1 = { path = "../../plugins/video/av1", optional = true }
+profluens-dav1d = { path = "../../plugins/video/dav1d", optional = true }
 profluens-pipewire = { path = "../../plugins/audio/pipewire", optional = true }
 
 [dev-dependencies]

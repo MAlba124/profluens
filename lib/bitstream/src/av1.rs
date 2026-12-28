@@ -10,7 +10,7 @@ pub mod write;
 
 /// The first sequence header of a temporal unit, None when it carries none or a broken one.
 pub fn sequence_of(tu: &[u8]) -> Option<SequenceHeader> {
-    let o = obus(tu).map_while(Result::ok).find(|o| o.obu_type == OBU_SEQUENCE_HEADER)?;
+    let o = obus(tu).find(|o| o.obu_type == OBU_SEQUENCE_HEADER)?;
     parse_sequence_header(o.payload).ok()
 }
 

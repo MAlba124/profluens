@@ -1,14 +1,14 @@
+//! OBUs as a decoder takes them, over the framing of [`profluens_video::av1`], and tile groups.
+
 use std::fmt;
 
-pub const OBU_SEQUENCE_HEADER: u8 = 1;
-pub const OBU_TEMPORAL_DELIMITER: u8 = 2;
-pub const OBU_FRAME_HEADER: u8 = 3;
-pub const OBU_TILE_GROUP: u8 = 4;
-pub const OBU_METADATA: u8 = 5;
-pub const OBU_FRAME: u8 = 6;
-pub const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
-pub const OBU_TILE_LIST: u8 = 8;
-pub const OBU_PADDING: u8 = 15;
+pub use profluens_codec_parsers::av1::{Bits, SequenceError, Truncated};
+use profluens_video::av1;
+pub use profluens_video::av1::{
+    OBU_FRAME, OBU_FRAME_HEADER, OBU_METADATA, OBU_PADDING, OBU_REDUNDANT_FRAME_HEADER,
+    OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, OBU_TILE_GROUP, OBU_TILE_LIST, Obu, ObuError,
+    in_operating_point, leb128,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Av1Error {
@@ -45,164 +45,49 @@ impl fmt::Display for Av1Error {
 
 impl std::error::Error for Av1Error {}
 
-#[derive(Clone, Copy, Debug)]
-pub struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize,
+impl From<Truncated> for Av1Error {
+    fn from(_: Truncated) -> Self {
+        Av1Error::Truncated
+    }
 }
 
-impl<'a> Bits<'a> {
-    pub fn new(data: &'a [u8]) -> Bits<'a> {
-        Bits { data, pos: 0 }
-    }
-
-    pub fn pos(&self) -> usize {
-        self.pos
-    }
-
-    fn bit(&mut self) -> Result<u32, Av1Error> {
-        let byte = *self.data.get(self.pos >> 3).ok_or(Av1Error::Truncated)?;
-        let b = u32::from(byte >> (7 - (self.pos & 7)) & 1);
-        self.pos += 1;
-        Ok(b)
-    }
-
-    pub fn f(&mut self, n: u32) -> Result<u32, Av1Error> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = v << 1 | self.bit()?;
+impl From<SequenceError> for Av1Error {
+    fn from(e: SequenceError) -> Self {
+        match e {
+            SequenceError::Truncated => Av1Error::Truncated,
+            SequenceError::Profile(profile) => Av1Error::Profile(profile),
+            SequenceError::Invalid(what) => Av1Error::Invalid(what),
         }
-        Ok(v)
     }
+}
 
-    pub fn flag(&mut self) -> Result<bool, Av1Error> {
-        Ok(self.bit()? == 1)
-    }
-
-    pub fn u8(&mut self, n: u32) -> Result<u8, Av1Error> {
-        Ok(self.f(n)? as u8)
-    }
-
-    pub fn su(&mut self, n: u32) -> Result<i32, Av1Error> {
-        let v = self.f(n)? as i32;
-        let sign = 1i32 << (n - 1);
-        Ok(if v & sign != 0 { v - 2 * sign } else { v })
-    }
-
-    pub fn ns(&mut self, n: u32) -> Result<u32, Av1Error> {
-        if n <= 1 {
-            return Ok(0);
+impl From<ObuError> for Av1Error {
+    fn from(e: ObuError) -> Self {
+        match e {
+            ObuError::Truncated => Av1Error::Truncated,
+            ObuError::Leb128 => Av1Error::Leb128,
+            ObuError::Size => Av1Error::ObuSize,
         }
-        let w = 32 - n.leading_zeros();
-        let m = (1u32 << w) - n;
-        let v = self.f(w - 1)?;
-        if v < m {
-            return Ok(v);
-        }
-        Ok((v << 1) - m + self.bit()?)
     }
+}
 
-    pub fn uvlc(&mut self) -> Result<u32, Av1Error> {
-        let mut zeros = 0u32;
-        while self.bit()? == 0 {
-            zeros += 1;
-            if zeros >= 32 {
-                return Ok(u32::MAX);
-            }
-        }
-        Ok(self.f(zeros)?.saturating_add((1u32 << zeros) - 1))
+/// [`av1::next_obu`] that refuses the forbidden bit.
+pub fn next_obu(data: &[u8]) -> Result<(Obu<'_>, usize), Av1Error> {
+    let (obu, len) = av1::next_obu(data)?;
+    if obu.forbidden {
+        return Err(Av1Error::ForbiddenBit);
     }
+    Ok((obu, len))
+}
 
-    pub fn byte_align(&mut self) {
-        self.pos = self.pos.next_multiple_of(8);
-    }
+/// The OBUs of `data` up to the first one a decoder refuses.
+pub fn obus(data: &[u8]) -> impl Iterator<Item = Obu<'_>> {
+    av1::obus(data).map_while(|obu| obu.ok().filter(|o| !o.forbidden))
 }
 
 pub fn le(data: &[u8], n: usize) -> Option<u32> {
     let b = data.get(..n)?;
     Some(b.iter().enumerate().fold(0u32, |v, (i, &x)| v | u32::from(x) << (8 * i)))
-}
-
-pub fn leb128(data: &[u8]) -> Result<(u32, usize), Av1Error> {
-    let mut v = 0u64;
-    for i in 0..8 {
-        let b = *data.get(i).ok_or(Av1Error::Truncated)?;
-        v |= u64::from(b & 0x7F) << (7 * i);
-        if b & 0x80 == 0 {
-            let v = u32::try_from(v).map_err(|_| Av1Error::Leb128)?;
-            return Ok((v, i + 1));
-        }
-    }
-    Err(Av1Error::Leb128)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Obu<'a> {
-    pub obu_type: u8,
-    pub extension: bool,
-    pub temporal_id: u8,
-    pub spatial_id: u8,
-    pub payload: &'a [u8],
-}
-
-/// An OBU with no size field runs to the end of `data`.
-pub fn next_obu(data: &[u8]) -> Result<(Obu<'_>, usize), Av1Error> {
-    let h = *data.first().ok_or(Av1Error::Truncated)?;
-    if h & 0x80 != 0 {
-        return Err(Av1Error::ForbiddenBit);
-    }
-    let obu_type = h >> 3 & 0x0F;
-    let extension = h & 0x04 != 0;
-    let has_size = h & 0x02 != 0;
-    let mut at = 1;
-    let (mut temporal_id, mut spatial_id) = (0, 0);
-    if extension {
-        let e = *data.get(1).ok_or(Av1Error::Truncated)?;
-        temporal_id = e >> 5;
-        spatial_id = e >> 3 & 3;
-        at = 2;
-    }
-    let size = if has_size {
-        let (v, n) = leb128(data.get(at..).ok_or(Av1Error::Truncated)?)?;
-        at += n;
-        v as usize
-    } else {
-        data.len().checked_sub(at).ok_or(Av1Error::Truncated)?
-    };
-    let end = at.checked_add(size).filter(|&e| e <= data.len()).ok_or(Av1Error::ObuSize)?;
-    Ok((Obu { obu_type, extension, temporal_id, spatial_id, payload: &data[at..end] }, end))
-}
-
-pub fn obus(mut data: &[u8]) -> impl Iterator<Item = Result<Obu<'_>, Av1Error>> {
-    std::iter::from_fn(move || {
-        if data.is_empty() {
-            return None;
-        }
-        match next_obu(data) {
-            Ok((obu, n)) => {
-                data = &data[n..];
-                Some(Ok(obu))
-            }
-            Err(e) => {
-                data = &[];
-                Some(Err(e))
-            }
-        }
-    })
-}
-
-/// The drop rule of section 6.2.1.
-pub fn in_operating_point(obu: &Obu<'_>, idc: u16) -> bool {
-    if obu.obu_type == OBU_SEQUENCE_HEADER
-        || obu.obu_type == OBU_TEMPORAL_DELIMITER
-        || idc == 0
-        || !obu.extension
-    {
-        return true;
-    }
-    let temporal = idc >> obu.temporal_id & 1 == 1;
-    let spatial = idc >> (u16::from(obu.spatial_id) + 8) & 1 == 1;
-    temporal && spatial
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,65 +163,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn descriptors_read_as_section_4_10_says() {
-        // 1, 0101, su(4) of 1101 is -3, ns(5) of 11 then 1 is 3*2-3+1 = 4.
-        let data = [0b1010_1110, 0b1111_0000];
-        let mut r = Bits::new(&data);
-        assert_eq!(r.f(1), Ok(1));
-        assert_eq!(r.f(4), Ok(0b0101));
-        assert_eq!(r.su(4), Ok(-3));
-        // ns(5): w 3, m 3, v = f(2) = 0b11 = 3, not below m, so 2v - m + bit.
-        assert_eq!(r.ns(5), Ok(4));
-        assert_eq!(r.pos(), 12);
-        r.byte_align();
-        assert_eq!(r.pos(), 16);
-        assert_eq!(r.f(1), Err(Av1Error::Truncated));
-        // uvlc of 001 01 is 2^2 - 1 + 1 = 4.
-        assert_eq!(Bits::new(&[0b0010_1000]).uvlc(), Ok(4));
+    fn a_decoder_refuses_the_forbidden_bit() {
+        assert_eq!(next_obu(&[0x92, 0x00]), Err(Av1Error::ForbiddenBit));
+        assert_eq!(next_obu(&[0x12, 0x05, 0]), Err(Av1Error::ObuSize));
+        assert_eq!(next_obu(&[0x12, 0x80]), Err(Av1Error::Truncated));
+        assert_eq!(next_obu(&[]), Err(Av1Error::Truncated));
+        let (obu, len) = next_obu(&[0x0A, 0x01, 0xAA, 0xBB]).unwrap();
+        assert_eq!((obu.obu_type, obu.payload, len), (OBU_SEQUENCE_HEADER, &[0xAA][..], 3));
         assert_eq!(le(&[0x34, 0x12, 0xFF], 2), Some(0x1234));
-    }
-
-    #[test]
-    fn leb128_per_4_10_5() {
-        assert_eq!(leb128(&[0xE5, 0x8E, 0x26]), Ok((624_485, 3)));
-        assert_eq!(leb128(&[0x80, 0x80, 0x80, 0x80, 0x00]), Ok((0, 5)), "padded zero");
-        assert_eq!(leb128(&[0x80]), Err(Av1Error::Truncated));
-        assert_eq!(leb128(&[0xFF; 9]), Err(Av1Error::Leb128));
-        assert_eq!(leb128(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F]), Err(Av1Error::Leb128), "past 32 bits");
-    }
-
-    #[test]
-    fn obus_split_a_temporal_unit() {
-        let tu = [0x12, 0x00, 0x7E, 0b0100_1000, 0x02, 0xAA, 0xBB, 0x30, 1, 2, 3];
-        let got: Vec<_> = obus(&tu).collect();
-        assert_eq!(got.len(), 3);
-        let td = got[0].unwrap();
-        assert_eq!((td.obu_type, td.payload.len()), (OBU_TEMPORAL_DELIMITER, 0));
-        let pad = got[1].unwrap();
-        assert_eq!(
-            (pad.obu_type, pad.temporal_id, pad.spatial_id, pad.payload),
-            (OBU_PADDING, 2, 1, &[0xAA, 0xBB][..])
-        );
-        let frame = got[2].unwrap();
-        assert_eq!((frame.obu_type, frame.payload), (OBU_FRAME, &[1, 2, 3][..]));
-        assert_eq!(obus(&[0x12, 0x05, 0]).next(), Some(Err(Av1Error::ObuSize)));
-        assert_eq!(obus(&[0x92, 0x00]).next(), Some(Err(Av1Error::ForbiddenBit)));
-    }
-
-    #[test]
-    fn the_operating_point_drops_other_layers() {
-        let obu = |t, s| Obu {
-            obu_type: OBU_FRAME,
-            extension: true,
-            temporal_id: t,
-            spatial_id: s,
-            payload: &[],
-        };
-        let idc = 0b1_0000_0011;
-        assert!(in_operating_point(&obu(1, 0), idc));
-        assert!(!in_operating_point(&obu(2, 0), idc));
-        assert!(!in_operating_point(&obu(0, 1), idc));
-        assert!(in_operating_point(&obu(5, 3), 0), "idc 0 takes all");
     }
 
     #[test]

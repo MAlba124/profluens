@@ -1,5 +1,5 @@
 [package]
-name = "profluens-av1"
+name = "profluens-dav1d"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,10 +7,11 @@ repository.workspace = true
 publish = false
 
 [lib]
-name = "profluens_av1"
+name = "profluens_dav1d"
 
 [dependencies]
 profluens-core = { path = "../../../core" }
+profluens-bitstream = { path = "../../../lib/bitstream" }
 profluens-registry = { path = "../../../lib/registry" }
 profluens-video = { path = "../../../lib/video" }
 # dav1d, built from a submodule and linked static.

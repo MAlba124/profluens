@@ -7,6 +7,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use profluens_core::format::ValueDesc;
+use profluens_fuzz::obu::{Header, put_leb128, put_obu};
 use profluens_video::bits::{BitWriter, Bits};
 use profluens_video::carry::{Carry, ENTRIES};
 use profluens_video::color::{
@@ -440,36 +441,26 @@ fn annexb(unit: &[u8], mode: u8) {
     assert!(runs[0] == runs[1], "two scans of one unit differ");
 }
 
-fn leb128_bytes(mut v: u64, out: &mut Vec<u8>) {
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        out.push(if v > 0 { b | 0x80 } else { b });
-        if v == 0 {
-            return;
-        }
-    }
+/// The type and payload of each OBU ahead of the first broken one.
+fn split(tu: &[u8]) -> Vec<(u8, &[u8])> {
+    av1::obus(tu).map_while(Result::ok).map(|o| (o.obu_type, o.payload)).collect()
 }
 
 fn obus(tu: &[u8]) {
-    let mut at = 0;
-    if let Some(v) = av1::leb128(tu, &mut at) {
-        assert!(v <= u64::from(u32::MAX) && (1..=8).contains(&at));
+    if let Ok((v, len)) = av1::leb128(tu) {
+        assert!((1..=8).contains(&len));
         let mut enc = Vec::new();
-        leb128_bytes(v, &mut enc);
-        assert!(enc.len() <= at);
-        let mut at2 = 0;
-        assert_eq!((av1::leb128(&enc, &mut at2), at2), (Some(v), enc.len()));
+        put_leb128(&mut enc, u64::from(v));
+        assert!(enc.len() <= len);
+        assert_eq!(av1::leb128(&enc), Ok((v, enc.len())));
     }
-    let walk: Vec<(u8, &[u8])> = av1::obus(tu).collect();
+    let walk = split(tu);
     let mut re = Vec::with_capacity(tu.len() + 16);
     for &(kind, p) in &walk {
         assert!(kind < 16 && within(tu, p));
-        re.push(kind << 3 | 0x02);
-        leb128_bytes(p.len() as u64, &mut re);
-        re.extend_from_slice(p);
+        put_obu(&mut re, Header { obu_type: kind, forbidden: false, layers: None }, p);
     }
-    assert_eq!(av1::obus(&re).collect::<Vec<_>>(), walk, "re-framed OBUs read back different");
+    assert_eq!(split(&re), walk, "re-framed OBUs read back different");
     let mut outs: [ScanOut; 2] = Default::default();
     for (out, src) in outs.iter_mut().zip([tu, &re[..]]) {
         let mut side = [0u8; SIDE_CAP];

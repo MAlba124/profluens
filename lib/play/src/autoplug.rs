@@ -401,7 +401,7 @@ pub fn build_video_decoder_with_profile(
 fn build_software_video_decoder(family: &str) -> Option<Box<dyn Element>> {
     match family {
         #[cfg(feature = "video")]
-        "av1" => Some(Box::new(profluens_av1::Av1Dec::new())),
+        "av1" => Some(Box::new(profluens_dav1d::Av1Dec::new())),
         "h264/annexb" => Some(Box::new(LibavH264Dec::new())),
         "h265/annexb" => Some(Box::new(LibavH265Dec::new())),
         "vp8" => Some(Box::new(LibavVp8Dec::new())),
@@ -1178,7 +1178,7 @@ mod tests {
             profluens_opus::ELEMENTS,
             profluens_libflac::ELEMENTS,
             #[cfg(feature = "video")]
-            profluens_av1::ELEMENTS,
+            profluens_dav1d::ELEMENTS,
             profluens_libav::ELEMENTS,
         ];
 

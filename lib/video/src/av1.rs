@@ -1,55 +1,135 @@
-//! HDR metadata OBUs of an AV1 temporal unit (AV1 5.8).
+//! The OBU framing of an AV1 temporal unit (AV1 5.3), the one walk every crate reads OBUs with,
+//! and the HDR metadata OBUs in it (AV1 5.8).
 
 #![deny(unsafe_code)]
 #![warn(dead_code)]
+
+use std::fmt;
 
 use crate::color::{ContentLight, Mastering};
 use crate::h26x::Scan;
 use crate::side::Kind;
 use crate::t35::{T35Kind, classify};
 
+pub const OBU_SEQUENCE_HEADER: u8 = 1;
+pub const OBU_TEMPORAL_DELIMITER: u8 = 2;
+pub const OBU_FRAME_HEADER: u8 = 3;
+pub const OBU_TILE_GROUP: u8 = 4;
 pub const OBU_METADATA: u8 = 5;
-pub const METADATA_HDR_CLL: u64 = 1;
-pub const METADATA_HDR_MDCV: u64 = 2;
-pub const METADATA_ITUT_T35: u64 = 4;
+pub const OBU_FRAME: u8 = 6;
+pub const OBU_REDUNDANT_FRAME_HEADER: u8 = 7;
+pub const OBU_TILE_LIST: u8 = 8;
+pub const OBU_PADDING: u8 = 15;
+pub const METADATA_HDR_CLL: u32 = 1;
+pub const METADATA_HDR_MDCV: u32 = 2;
+pub const METADATA_ITUT_T35: u32 = 4;
 
-/// `leb128()` (AV1 4.10.5), `None` past the end or past 32 bits.
-pub fn leb128(data: &[u8], at: &mut usize) -> Option<u64> {
-    let mut v = 0u64;
-    for i in 0..8 {
-        let b = *data.get(*at)?;
-        *at += 1;
-        v |= u64::from(b & 0x7F) << (i * 7);
-        if b & 0x80 == 0 {
-            return (v <= u64::from(u32::MAX)).then_some(v);
-        }
-    }
-    None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObuError {
+    Truncated,
+    Leb128,
+    Size,
 }
 
-/// The OBUs of a temporal unit as `(obu_type, payload)`.
-pub fn obus(tu: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let mut at = 0;
+impl fmt::Display for ObuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ObuError::Truncated => "data ends inside an OBU header",
+            ObuError::Leb128 => "leb128 too long or too large",
+            ObuError::Size => "obu_size past the end of the unit",
+        })
+    }
+}
+
+impl std::error::Error for ObuError {}
+
+/// `leb128()` (AV1 4.10.5) at the front of `data`, the value and its length.
+pub fn leb128(data: &[u8]) -> Result<(u32, usize), ObuError> {
+    let mut value = 0u64;
+    for index in 0..8 {
+        let byte = *data.get(index).ok_or(ObuError::Truncated)?;
+        value |= u64::from(byte & 0x7F) << (7 * index);
+        if byte & 0x80 == 0 {
+            let value = u32::try_from(value).map_err(|_| ObuError::Leb128)?;
+            return Ok((value, index + 1));
+        }
+    }
+    Err(ObuError::Leb128)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Obu<'a> {
+    pub obu_type: u8,
+    /// `obu_forbidden_bit`, dav1d reads such an OBU, other readers refuse it.
+    pub forbidden: bool,
+    pub extension: bool,
+    pub has_size: bool,
+    pub temporal_id: u8,
+    pub spatial_id: u8,
+    pub payload: &'a [u8],
+}
+
+/// The OBU at the front of `data` and its length, header included (AV1 5.3). One with no size
+/// field runs to the end of `data`.
+pub fn next_obu(data: &[u8]) -> Result<(Obu<'_>, usize), ObuError> {
+    let header = *data.first().ok_or(ObuError::Truncated)?;
+    let (extension, has_size) = (header & 0x04 != 0, header & 0x02 != 0);
+    let mut at = 1;
+    let (mut temporal_id, mut spatial_id) = (0, 0);
+    if extension {
+        let layers = *data.get(1).ok_or(ObuError::Truncated)?;
+        (temporal_id, spatial_id) = (layers >> 5, layers >> 3 & 3);
+        at = 2;
+    }
+    let mut end = data.len();
+    if has_size {
+        let (size, len) = leb128(&data[at..])?;
+        at += len;
+        end = at.checked_add(size as usize).filter(|&e| e <= end).ok_or(ObuError::Size)?;
+    }
+    let obu = Obu {
+        obu_type: header >> 3 & 0x0F,
+        forbidden: header & 0x80 != 0,
+        extension,
+        has_size,
+        temporal_id,
+        spatial_id,
+        payload: &data[at..end],
+    };
+    Ok((obu, end))
+}
+
+/// The OBUs of a temporal unit, an error ends them.
+pub fn obus(mut data: &[u8]) -> impl Iterator<Item = Result<Obu<'_>, ObuError>> {
     std::iter::from_fn(move || {
-        let header = *tu.get(at)?;
-        let (kind, ext, has_size) = (header >> 3 & 0x0F, header & 0x04 != 0, header & 0x02 != 0);
-        at += 1 + usize::from(ext);
-        let size = match has_size {
-            true => leb128(tu, &mut at)? as usize,
-            false => tu.len().checked_sub(at)?,
-        };
-        let payload = tu.get(at..at.checked_add(size)?)?;
-        at += size;
-        Some((kind, payload))
+        if data.is_empty() {
+            return None;
+        }
+        let next = next_obu(data);
+        data = next.map_or(&[], |(_, len)| &data[len..]);
+        Some(next.map(|(obu, _)| obu))
     })
 }
 
+/// The drop rule of AV1 6.2.1, whether `idc` decodes the layer of `obu`.
+pub fn in_operating_point(obu: &Obu<'_>, idc: u16) -> bool {
+    if obu.obu_type == OBU_SEQUENCE_HEADER
+        || obu.obu_type == OBU_TEMPORAL_DELIMITER
+        || idc == 0
+        || !obu.extension
+    {
+        return true;
+    }
+    let temporal = idc >> obu.temporal_id & 1 == 1;
+    let spatial = idc >> (u16::from(obu.spatial_id) + 8) & 1 == 1;
+    temporal && spatial
+}
+
 pub fn metadata(payload: &[u8], scan: &mut Scan<'_>) {
-    let mut at = 0;
-    let Some(kind) = leb128(payload, &mut at) else {
+    let Ok((kind, len)) = leb128(payload) else {
         return;
     };
-    let body = &payload[at..];
+    let body = &payload[len..];
     match kind {
         METADATA_HDR_CLL => {
             if let Some(l) = ContentLight::from_cta861(body) {
@@ -83,9 +163,9 @@ pub fn metadata(payload: &[u8], scan: &mut Scan<'_>) {
 
 /// Scans OBUs in order and stops at the first malformed one, later OBUs are not seen.
 pub fn scan(tu: &[u8], scan: &mut Scan<'_>) {
-    for (kind, payload) in obus(tu) {
-        if kind == OBU_METADATA {
-            metadata(payload, scan);
+    for obu in obus(tu).map_while(Result::ok) {
+        if obu.obu_type == OBU_METADATA {
+            metadata(obu.payload, scan);
         }
     }
 }
@@ -113,10 +193,53 @@ mod tests {
 
     #[test]
     fn leb128_per_4_10_5() {
-        let mut at = 0;
-        assert_eq!(leb128(&[0xE5, 0x8E, 0x26], &mut at), Some(624_485));
-        assert_eq!(at, 3);
-        assert_eq!(leb128(&[0x80], &mut 0), None, "cut");
+        assert_eq!(leb128(&[0xE5, 0x8E, 0x26]), Ok((624_485, 3)));
+        assert_eq!(leb128(&[0x80, 0x80, 0x80, 0x80, 0x00]), Ok((0, 5)), "padded zero");
+        assert_eq!(leb128(&[0x80]), Err(ObuError::Truncated));
+        assert_eq!(leb128(&[0xFF; 9]), Err(ObuError::Leb128));
+        assert_eq!(leb128(&[0xFF, 0xFF, 0xFF, 0xFF, 0x7F]), Err(ObuError::Leb128), "past 32 bits");
+    }
+
+    #[test]
+    fn obus_split_a_temporal_unit() {
+        let tu = [0x12, 0x00, 0x7E, 0b0100_1000, 0x02, 0xAA, 0xBB, 0xB0, 1, 2, 3];
+        let got: Vec<_> = obus(&tu).collect();
+        assert_eq!(got.len(), 3);
+        let delimiter = got[0].unwrap();
+        assert_eq!((delimiter.obu_type, delimiter.payload.len()), (OBU_TEMPORAL_DELIMITER, 0));
+        assert!(delimiter.has_size && !delimiter.extension && !delimiter.forbidden);
+        let pad = got[1].unwrap();
+        assert_eq!(
+            (pad.obu_type, pad.temporal_id, pad.spatial_id, pad.payload),
+            (OBU_PADDING, 2, 1, &[0xAA, 0xBB][..])
+        );
+        let frame = got[2].unwrap();
+        assert_eq!((frame.obu_type, frame.payload), (OBU_FRAME, &[1, 2, 3][..]));
+        assert!(frame.forbidden && !frame.has_size, "the last one runs to the end");
+        let cut = |tu: &[u8]| obus(tu).map(|o| o.map(|o| o.obu_type)).collect::<Vec<_>>();
+        assert_eq!(cut(&[0x12, 0x05, 0]), [Err(ObuError::Size)], "an error is the last item");
+        assert_eq!(cut(&[0x12, 0x00, 0x34]), [Ok(2), Err(ObuError::Truncated)], "no extension");
+        assert_eq!(cut(&[0x32]), [Err(ObuError::Truncated)], "no size");
+    }
+
+    #[test]
+    fn the_operating_point_drops_other_layers() {
+        let layer = |temporal_id, spatial_id| Obu {
+            obu_type: OBU_FRAME,
+            forbidden: false,
+            extension: true,
+            has_size: true,
+            temporal_id,
+            spatial_id,
+            payload: &[],
+        };
+        let idc = 0b1_0000_0011;
+        assert!(in_operating_point(&layer(1, 0), idc));
+        assert!(!in_operating_point(&layer(2, 0), idc));
+        assert!(!in_operating_point(&layer(0, 1), idc));
+        assert!(in_operating_point(&layer(5, 3), 0), "idc 0 takes all");
+        let sequence = Obu { obu_type: OBU_SEQUENCE_HEADER, ..layer(2, 0) };
+        assert!(in_operating_point(&sequence, idc), "a sequence header has no layer");
     }
 
     #[test]
@@ -166,7 +289,7 @@ mod tests {
     #[test]
     fn an_obu_with_an_extension_and_no_size_runs_to_the_end() {
         let tu = [OBU_METADATA << 3 | 0x04, 0x00, 1, 0x00, 0x10, 0x00, 0x08];
-        let all: Vec<_> = obus(&tu).collect();
-        assert_eq!(all, [(OBU_METADATA, &[1, 0x00, 0x10, 0x00, 0x08][..])]);
+        let all: Vec<_> = obus(&tu).map(|o| o.map(|o| (o.obu_type, o.payload))).collect();
+        assert_eq!(all, [Ok((OBU_METADATA, &[1, 0x00, 0x10, 0x00, 0x08][..]))]);
     }
 }

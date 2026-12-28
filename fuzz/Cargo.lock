@@ -202,6 +202,7 @@ name = "profluens-bitstream"
 version = "0.2.0"
 dependencies = [
  "profluens-codec-parsers",
+ "profluens-video",
 ]
 
 [[package]]
@@ -233,6 +234,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "profluens-dav1d"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "profluens-bitstream",
+ "profluens-core",
+ "profluens-libdav1d-sys",
+ "profluens-registry",
+ "profluens-video",
+]
+
+[[package]]
 name = "profluens-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -242,6 +255,7 @@ dependencies = [
  "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
+ "profluens-dav1d",
  "profluens-libav",
  "profluens-libflac",
  "profluens-opus",
@@ -269,6 +283,13 @@ dependencies = [
 
 [[package]]
 name = "profluens-libav-sys"
+version = "0.2.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "profluens-libdav1d-sys"
 version = "0.2.0"
 dependencies = [
  "cc",

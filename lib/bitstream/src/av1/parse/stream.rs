@@ -163,7 +163,6 @@ impl Stream {
 
 pub fn decoded_frames(tu: &[u8], reduced_still: bool) -> usize {
     obu::obus(tu)
-        .map_while(Result::ok)
         .filter(|o| matches!(o.obu_type, obu::OBU_FRAME | obu::OBU_FRAME_HEADER))
         .filter(|o| reduced_still || o.payload.first().is_some_and(|b| b & 0x80 == 0))
         .count()

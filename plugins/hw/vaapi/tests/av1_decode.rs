@@ -16,7 +16,7 @@ use profluens_core::format::Value;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 
-use profluens_av1::Av1Dec;
+use profluens_dav1d::Av1Dec;
 use profluens_vaapi::VaapiAv1Dec;
 
 const GRAIN_MIN_PSNR_DB: f64 = 30.0;

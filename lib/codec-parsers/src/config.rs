@@ -6,6 +6,9 @@ use std::sync::LazyLock;
 
 use memchr::memmem::Finder;
 
+use profluens_video::av1::{OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, ObuError, next_obu};
+
+use crate::av1::{SequenceError, SequenceHeader, parse_sequence_header};
 pub use crate::param_sets::ParamSets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,8 +20,8 @@ pub enum ConfigError {
     SetTooLarge { len: usize },
     TooManySets,
     NoSequenceHeader,
-    BadObu,
-    ShortSequenceHeader,
+    Obu(ObuError),
+    SequenceHeader(SequenceError),
 }
 
 impl fmt::Display for ConfigError {
@@ -33,8 +36,8 @@ impl fmt::Display for ConfigError {
             Self::NoSequenceHeader => {
                 f.write_str("the first temporal unit has no sequence header OBU")
             }
-            Self::BadObu => f.write_str("an OBU runs past its temporal unit"),
-            Self::ShortSequenceHeader => f.write_str("the sequence header OBU ends early"),
+            Self::Obu(cause) => write!(f, "a temporal unit does not split into OBUs, {cause}"),
+            Self::SequenceHeader(cause) => write!(f, "the sequence header OBU is broken, {cause}"),
         }
     }
 }
@@ -580,206 +583,40 @@ pub fn hevc_sps(nal: &[u8]) -> Result<HevcSps, ConfigError> {
     f().ok_or(ConfigError::ShortSps)
 }
 
-const OBU_SEQUENCE_HEADER: u8 = 1;
-const OBU_TEMPORAL_DELIMITER: u8 = 2;
-
-fn obu_at(data: &[u8], at: usize) -> Result<(u8, usize, usize, usize), ConfigError> {
-    let h = *data.get(at).ok_or(ConfigError::BadObu)?;
-    let kind = (h >> 3) & 0x0F;
-    let ext = h & 0x04 != 0;
-    let has_size = h & 0x02 != 0;
-    let mut p = at + 1 + usize::from(ext);
-    let size = if has_size {
-        let mut v = 0u64;
-        let mut i = 0;
-        loop {
-            let b = *data.get(p).ok_or(ConfigError::BadObu)?;
-            p += 1;
-            v |= u64::from(b & 0x7F) << (7 * i);
-            i += 1;
-            if b & 0x80 == 0 {
-                break;
-            }
-            if i == 8 {
-                return Err(ConfigError::BadObu);
-            }
-        }
-        usize::try_from(v).map_err(|_| ConfigError::BadObu)?
-    } else {
-        data.len().checked_sub(p).ok_or(ConfigError::BadObu)?
-    };
-    let end = p.checked_add(size).filter(|&e| e <= data.len()).ok_or(ConfigError::BadObu)?;
-    Ok((kind, at, p, end))
-}
-
 pub fn leading_temporal_delimiter(data: &[u8]) -> usize {
-    match obu_at(data, 0) {
-        Ok((OBU_TEMPORAL_DELIMITER, _, _, end)) => end,
+    match next_obu(data) {
+        Ok((obu, len)) if obu.obu_type == OBU_TEMPORAL_DELIMITER => len,
         _ => 0,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Av1Seq {
-    pub profile: u8,
-    pub level: u8,
-    pub tier: u8,
-    pub high_bitdepth: bool,
-    pub twelve_bit: bool,
-    pub mono: bool,
-    pub sub_x: bool,
-    pub sub_y: bool,
-    pub chroma_position: u8,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[allow(clippy::too_many_lines)]
-pub fn av1_sequence_header(p: &[u8]) -> Result<Av1Seq, ConfigError> {
-    let f = || -> Option<Av1Seq> {
-        let mut r = Bits::new(p);
-        let profile = r.bits(3)? as u8;
-        r.bit()?; // still_picture
-        let reduced = r.bit()? == 1;
-        let (mut level, mut tier) = (0u8, 0u8);
-        let mut timing = false;
-        let mut decoder_model = false;
-        let mut delay_len = 0u32;
-        if reduced {
-            level = r.bits(5)? as u8;
-        } else {
-            timing = r.bit()? == 1;
-            if timing {
-                r.skip(64)?;
-                if r.bit()? == 1 {
-                    let mut zeros = 0u32;
-                    while r.bit()? == 0 {
-                        zeros += 1;
-                        if zeros >= 32 {
-                            return None;
-                        }
-                    }
-                    r.skip(zeros as usize)?;
-                }
-                decoder_model = r.bit()? == 1;
-                if decoder_model {
-                    delay_len = r.bits(5)? + 1;
-                    r.skip(32 + 5 + 5)?;
-                }
-            }
-            let initial_display = r.bit()? == 1;
-            let points = r.bits(5)? + 1;
-            for i in 0..points {
-                r.skip(12)?;
-                let l = r.bits(5)? as u8;
-                let t = if l > 7 { r.bit()? as u8 } else { 0 };
-                if i == 0 {
-                    (level, tier) = (l, t);
-                }
-                if decoder_model && r.bit()? == 1 {
-                    r.skip(2 * delay_len as usize + 1)?;
-                }
-                if initial_display && r.bit()? == 1 {
-                    r.skip(4)?;
-                }
-            }
-        }
-        let wbits = r.bits(4)? + 1;
-        let hbits = r.bits(4)? + 1;
-        let width = r.bits(wbits)? + 1;
-        let height = r.bits(hbits)? + 1;
-        if !reduced && r.bit()? == 1 {
-            r.skip(4 + 3)?;
-        }
-        r.skip(3)?; // 128x128 superblock, filter intra, intra edge filter
-        if !reduced {
-            r.skip(4)?; // interintra, masked compound, warped motion, dual filter
-            let order_hint = r.bit()? == 1;
-            if order_hint {
-                r.skip(2)?;
-            }
-            let force_screen = if r.bit()? == 1 { 2 } else { r.bit()? };
-            if force_screen > 0 && r.bit()? == 0 {
-                r.bit()?;
-            }
-            if order_hint {
-                r.skip(3)?;
-            }
-        }
-        r.skip(3)?; // superres, cdef, restoration
-        let high_bitdepth = r.bit()? == 1;
-        let twelve_bit = profile == 2 && high_bitdepth && r.bit()? == 1;
-        let mono = profile != 1 && r.bit()? == 1;
-        let (mut cp, mut tc, mut mc) = (2u32, 2u32, 2u32);
-        if r.bit()? == 1 {
-            cp = r.bits(8)?;
-            tc = r.bits(8)?;
-            mc = r.bits(8)?;
-        }
-        let (mut sub_x, mut sub_y, mut chroma_position) = (true, true, 0u8);
-        if mono {
-            r.bit()?;
-        } else if cp == 1 && tc == 13 && mc == 0 {
-            (sub_x, sub_y) = (false, false);
-        } else {
-            r.bit()?; // color_range
-            match profile {
-                0 => {}
-                1 => (sub_x, sub_y) = (false, false),
-                _ if twelve_bit => {
-                    sub_x = r.bit()? == 1;
-                    sub_y = sub_x && r.bit()? == 1;
-                }
-                _ => (sub_x, sub_y) = (true, false),
-            }
-            if sub_x && sub_y {
-                chroma_position = r.bits(2)? as u8;
-            }
-        }
-        let _ = timing;
-        Some(Av1Seq {
-            profile,
-            level,
-            tier,
-            high_bitdepth,
-            twelve_bit,
-            mono,
-            sub_x,
-            sub_y,
-            chroma_position,
-            width,
-            height,
-        })
-    };
-    f().ok_or(ConfigError::ShortSequenceHeader)
-}
-
+/// The av1C record (AV1 in ISOBMFF 2.3) of the first sequence header in `tu`, and that header.
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
-pub fn av1c(tu: &[u8]) -> Result<(Vec<u8>, Av1Seq), ConfigError> {
+pub fn av1c(tu: &[u8]) -> Result<(Vec<u8>, SequenceHeader), ConfigError> {
     let mut at = 0usize;
     while at < tu.len() {
-        let (kind, start, payload, end) = obu_at(tu, at)?;
-        if kind == OBU_SEQUENCE_HEADER {
-            let s = av1_sequence_header(&tu[payload..end])?;
-            let mut out = Vec::with_capacity(4 + end - start);
+        let (obu, len) = next_obu(&tu[at..]).map_err(ConfigError::Obu)?;
+        if obu.obu_type == OBU_SEQUENCE_HEADER {
+            let s = parse_sequence_header(obu.payload).map_err(ConfigError::SequenceHeader)?;
+            let mut out = Vec::with_capacity(4 + len);
             out.push(0x81);
-            out.push((s.profile << 5) | (s.level & 0x1F));
+            out.push((s.seq_profile << 5) | s.seq_level_idx_0);
             out.push(
-                (s.tier << 7)
-                    | (u8::from(s.high_bitdepth) << 6)
-                    | (u8::from(s.twelve_bit) << 5)
-                    | (u8::from(s.mono) << 4)
-                    | (u8::from(s.sub_x) << 3)
-                    | (u8::from(s.sub_y) << 2)
-                    | s.chroma_position,
+                (s.seq_tier_0 << 7)
+                    | (u8::from(s.color.bit_depth > 8) << 6)
+                    | (u8::from(s.color.bit_depth == 12) << 5)
+                    | (u8::from(s.color.mono_chrome) << 4)
+                    | (u8::from(s.color.subsampling_x) << 3)
+                    | (u8::from(s.color.subsampling_y) << 2)
+                    | s.color.chroma_sample_position,
             );
             out.push(0);
             // The OBU with its size field (section 2.3.3).
-            out.extend_from_slice(&tu[start..end]);
+            out.extend_from_slice(&tu[at..at + len]);
             return Ok((out, s));
         }
-        at = end;
+        at += len;
     }
     Err(ConfigError::NoSequenceHeader)
 }

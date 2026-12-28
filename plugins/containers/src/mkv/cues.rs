@@ -409,7 +409,8 @@ fn small_child(data: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
 /// The child of a CuePoint body at `at`, None past the last and at a malformed one.
 #[inline]
 fn point_child(point: &[u8], at: usize) -> Option<(&[u8], &[u8], usize)> {
-    small_child(point, at).or_else(|| next_child(point, at).map(|(h, body, end)| (h.id, body, end)))
+    small_child(point, at)
+        .or_else(|| next_child(point, at).map(|(header, body, end)| (header.id, body, end)))
 }
 
 fn each_point(body: &[u8], segment_data_start: u64, scale: u64, f: &mut dyn FnMut(Raw)) {
@@ -616,6 +617,24 @@ mod tests {
         assert_eq!(Cues::parse(&[], 0, MS), Cues::default());
         let body = ebml::read_element_header(&whole, 0).expect("a head").data_start;
         assert_eq!(Cues::parse(&whole[body..], 0, MS), Cues::default(), "a payload alone");
+    }
+
+    /// `FF` states no size. Taken for a body of 127 bytes, the walk would go on to a second cue.
+    #[test]
+    fn a_child_of_unknown_size_ends_its_point() {
+        let mut position = Vec::new();
+        ebml::write_uint(&mut position, id::CUE_TRACK, 1);
+        ebml::write_uint(&mut position, id::CUE_CLUSTER_POSITION, 700);
+        let mut point = Vec::new();
+        ebml::write_uint(&mut point, id::CUE_TIME, 5);
+        ebml::write_binary(&mut point, id::CUE_TRACK_POSITIONS, &position);
+        point.extend_from_slice(&[0xEC, 0xFF]);
+        point.extend_from_slice(&[0; 127]);
+        ebml::write_binary(&mut point, id::CUE_TRACK_POSITIONS, &position);
+        let (mut body, mut bytes) = (Vec::new(), Vec::new());
+        ebml::write_binary(&mut body, id::CUE_POINT, &point);
+        ebml::write_binary(&mut bytes, id::CUES, &body);
+        assert_eq!(same(&bytes, 100, MS).len(), 1);
     }
 
     /// Points of up to three times and four positions in any order, sizes in one octet or eight,

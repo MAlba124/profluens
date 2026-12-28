@@ -697,9 +697,10 @@ mod tests {
         const BATCHES: u64 = 100_000;
         let c = ElementCounters::default();
         std::thread::scope(|scope| {
-            scope.spawn(|| (0..BATCHES).for_each(|_| c.record_out(2, 10)));
+            let writer = scope.spawn(|| (0..BATCHES).for_each(|_| c.record_out(2, 10)));
             let mut last = 0;
-            while last < BATCHES {
+            // ends with the writer, so a lost count fails below and does not spin here
+            while !writer.is_finished() {
                 let now = c.snapshot().batches_out;
                 assert!(now >= last, "{now} after {last}");
                 last = now;

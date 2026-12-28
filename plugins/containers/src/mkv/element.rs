@@ -1278,7 +1278,7 @@ pub struct MkvDemux {
     /// The newest stamp read of any linked picture or sound track since the last restart, and
     /// the restart's time or the first stamp read when later, where a track with nothing read
     /// yet is taken to stand.
-    read_to: u64,
+    read_to: Option<u64>,
     restart_ns: u64,
     /// The most a frame past the pool's sized budget takes in an exact buffer.
     exact_max: usize,
@@ -1523,7 +1523,7 @@ impl MkvDemux {
             false_key: None,
             rap_read: None,
             key_backs: 0,
-            read_to: 0,
+            read_to: None,
             restart_ns: 0,
             exact_max: EXACT_MAX,
             exact_out: false,
@@ -2434,13 +2434,13 @@ impl MkvDemux {
             }
             if frame.pts_ns != PTS_NONE && pt.kind != Kind::Other {
                 pt.read_to = pt.read_to.max(Some(frame.pts_ns));
-                if self.read_to == 0 {
+                if self.read_to.is_none() {
                     // a clock that starts late is no silence
                     self.restart_ns = self.restart_ns.max(frame.pts_ns);
                 }
-                if frame.pts_ns > self.read_to {
-                    self.read_to = frame.pts_ns;
-                    let (at, from, tails) = (self.read_to, self.restart_ns, &self.seek.tails[..]);
+                if self.read_to.is_none_or(|at| frame.pts_ns > at) {
+                    self.read_to = Some(frame.pts_ns);
+                    let (at, from, tails) = (frame.pts_ns, self.restart_ns, &self.seek.tails[..]);
                     if self.pad_tracks.iter().any(|pt| over_now(pt, at, from, tails)) {
                         // the ended pad's end goes out before anything read past it
                         self.front.push_front(frame);
@@ -2826,7 +2826,8 @@ impl MkvDemux {
     /// it has some, else by the stream alone, so its consumers end while the others play on.
     /// True when one ended.
     fn end_over(&mut self, ctx: &mut Ctx) -> bool {
-        let (at, from, tails) = (self.read_to, self.restart_ns, &self.seek.tails[..]);
+        let Some(at) = self.read_to else { return false };
+        let (from, tails) = (self.restart_ns, &self.seek.tails[..]);
         let mut ended = false;
         for pt in self.pad_tracks.iter_mut().filter(|pt| over_now(pt, at, from, tails)) {
             pt.over = true;
@@ -3136,7 +3137,7 @@ impl MkvDemux {
             };
         }
         self.video_from = ctx.seek_target().and_then(|target| target.at.nanos());
-        (self.read_to, self.rap_read, self.key_backs) = (0, None, 0);
+        (self.read_to, self.rap_read, self.key_backs) = (None, None, 0);
         self.restart_ns = self.video_from.or(point).unwrap_or(0);
     }
 
@@ -3178,7 +3179,7 @@ impl MkvDemux {
                 }
                 pt.read_to = None;
             }
-            (self.read_to, self.rap_read, self.key_backs) = (0, None, 0);
+            (self.read_to, self.rap_read, self.key_backs) = (None, None, 0);
             self.restart_ns = restart.and_then(|t| t.at.nanos()).unwrap_or(0);
         }
         let pt = &mut self.pad_tracks[idx];
@@ -3482,7 +3483,7 @@ impl MkvDemux {
         self.still_done = false;
         self.held_false_keys = [None; 8];
         self.up = if self.still_track(ctx).is_some() { None } else { self.up_from(ctx, byte) };
-        (self.read_to, self.restart_ns) = (0, from.at.nanos().unwrap_or(0));
+        (self.read_to, self.restart_ns) = (None, from.at.nanos().unwrap_or(0));
         (self.rap_read, self.key_backs) = (None, 0);
         self.pad_tracks.iter_mut().for_each(|pt| pt.read_to = None);
         let resync = self.mid_segment(byte);
@@ -4504,7 +4505,7 @@ impl Element for MkvDemux {
         self.pull.walk.set_cap((stats.bytes_budget / 4).clamp(256, u32::MAX as u64) as u32);
         (self.cued, self.cued_off, self.cued_from, self.walk_from) = (None, false, 0, 0);
         self.up = None;
-        (self.read_to, self.restart_ns, self.false_key, self.reach) = (0, 0, None, None);
+        (self.read_to, self.restart_ns, self.false_key, self.reach) = (None, 0, None, None);
         (self.rap_read, self.key_backs) = (None, 0);
         self.lost = 0;
         self.still_done = false;

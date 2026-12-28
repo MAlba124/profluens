@@ -1907,3 +1907,27 @@ fn eight_bit_flac_negotiates_with_mkv_mux() {
     let seen = out.lock().unwrap();
     assert!(seen.iter().any(|(pad, event)| *pad == 0 && matches!(event, Seen::Frame { .. })));
 }
+
+/// A first frame at PTS 0 sets `read_to` so a long gap to the second frame does not shift
+/// `restart_ns` and delay ending a silent track.
+#[test]
+fn unread_audio_track_ends_after_gap_from_zero() {
+    const OPUS_HEAD: &[u8; 19] = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+    let mut writer = MatroskaWriter::new(vec![
+        TrackConfig::audio(1, "A_OPUS", OPUS_HEAD.to_vec(), 48_000.0, 2, 0),
+        TrackConfig::audio(2, "A_OPUS", OPUS_HEAD.to_vec(), 48_000.0, 2, 0),
+    ]);
+    writer.set_duration_ns(200 * S);
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    let packet = [0xFC, 0];
+    writer.write_frame(&mut file, 1, 0, &packet, true).expect("track 1 at 0");
+    writer.write_frame(&mut file, 1, 120 * S, &packet, true).expect("track 1 at 120 s");
+    writer.write_frame(&mut file, 2, 180 * S, &packet, true).expect("track 2 at 180 s");
+    writer.finalize(&mut file);
+    let file = sized(file);
+
+    let ran = play(&file, &|_| true, None, &|_| false);
+    assert!(ran.after_flush(0).iter().any(|(pts, _)| *pts == 120 * S));
+    assert!(!ran.after_flush(1).iter().any(|(pts, _)| *pts == 180 * S));
+}

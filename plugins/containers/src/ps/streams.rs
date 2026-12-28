@@ -134,6 +134,9 @@ pub fn rank(key: u16) -> (u8, u16) {
 
 pub const VIDEO_0: u16 = key_of(0xE0, 0);
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -409,6 +409,12 @@ impl Track {
         (moved && self.kind() == TrackKind::Video).then_some(self.lead)
     }
 
+    /// Whether the movie lasts as long as this track, no chapter track or one of a codec not
+    /// known, see [`length_ns`].
+    fn plays(&self) -> bool {
+        self.kind() != TrackKind::Other || self.is_text()
+    }
+
     pub fn is_text(&self) -> bool {
         self.entry.family.starts_with("subtitle/")
     }
@@ -1128,13 +1134,16 @@ impl Tables {
                 frag.known.keyless();
             }
         }
+        let any_plays = self.tracks.iter().any(Track::plays);
         for (track, brief) in self.tracks.iter_mut().zip(briefs) {
             frag.known.untimed |= brief.held && !brief.timed;
             frag.known.sure |= brief.held && brief.timed;
             let Some(end) = brief.end.filter(|_| brief.timed) else { continue };
             let ns = track.stamp_ns(end.saturating_sub(track.ahead()));
             track.duration_ns = track.duration_ns.max(ns);
-            frag.duration_ns = frag.duration_ns.max(ns);
+            if track.plays() || !any_plays {
+                frag.duration_ns = frag.duration_ns.max(ns);
+            }
         }
     }
 
@@ -1181,7 +1190,9 @@ impl Tables {
             }
             frag.fragments.truncate(kept);
             let ns = frag::sidx_end_ns(&sidx);
-            walked = walked.max(ns);
+            if states_length(tracks, index) {
+                walked = walked.max(ns);
+            }
             if let (None, Some(i)) = (tail.capped_at, index) {
                 tracks[i].duration_ns = tracks[i].duration_ns.max(ns);
             }
@@ -3398,7 +3409,9 @@ fn index_head(
                 frag::sidx_fragments(&sidx, h.end as u64, track, out);
             }
             past = past.max(frag::sidx_past(&sidx, h.end as u64));
-            end_ns = end_ns.max(frag::sidx_end_ns(&sidx));
+            if states_length(tracks, own) {
+                end_ns = end_ns.max(frag::sidx_end_ns(&sidx));
+            }
             if track.is_some_and(|own| own.kind() == TrackKind::Video && led == Some(own.track_id))
             {
                 pictures.push((sidx, h.end as u64));
@@ -4384,11 +4397,16 @@ fn rap_group(stbl_body: &[u8]) -> Option<RapGroup<'_>> {
 pub fn length_ns(tracks: &[Track]) -> u64 {
     let (mut played, mut other) = (0, 0);
     for track in tracks {
-        let plays = track.kind() != TrackKind::Other || track.is_text();
-        let longest = if plays { &mut played } else { &mut other };
+        let longest = if track.plays() { &mut played } else { &mut other };
         *longest = track.duration_ns.max(*longest);
     }
     if played == 0 { other } else { played }
+}
+
+/// Whether a `sidx` of track `own` states the movie's length, one of a track that does not play
+/// only where none does.
+fn states_length(tracks: &[Track], own: Option<usize>) -> bool {
+    own.is_none_or(|own| tracks[own].plays()) || !tracks.iter().any(Track::plays)
 }
 
 fn track_kind(family: &str) -> TrackKind {

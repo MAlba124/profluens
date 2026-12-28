@@ -4,7 +4,6 @@ mod common;
 
 use common::*;
 use profluens_audio::layout::{BL, BR, FC, FL, FR, LFE};
-use profluens_containers::mp4::{Limits, Tables};
 use profluens_probe::TrackKind;
 
 const SINE: [&str; 4] = ["-f", "lavfi", "-i", "sine=d=1:r=48000"];
@@ -241,14 +240,26 @@ fn a_movie_lasts_its_pictures_and_not_its_chapter_track() {
     let form = ["-i", chapters.to_str().unwrap(), "-map_chapters", "1", "-c:v", "libx264"];
     let Some(mut bytes) = ffmpeg("chapters.mp4", &[&source[..], &form].concat()) else { return };
     let lengths = |bytes: &[u8]| {
-        let tables = Tables::resolve(bytes, &[], Limits::default()).unwrap();
-        (open(bytes).duration_ns, tables.seek_index(&|_| true).duration.nanos().unwrap())
+        let opened = open(bytes);
+        let profluens_probe::parts::Index::Mp4(tables) = opened.index().parts() else {
+            panic!("no index")
+        };
+        (opened.duration_ns, tables.seek_index(&|_| true).duration.nanos().unwrap())
     };
 
     let opened = open(&bytes);
     let other = opened.tracks.iter().find(|track| track.kind == TrackKind::Other).unwrap();
     assert!(other.duration_ns > 8_000_000 * MS, "the chapter track's own length stays");
     assert_eq!(lengths(&bytes), (3_000 * MS, 3_000 * MS));
+
+    let flags = "frag_keyframe+empty_moov+default_base_moof";
+    for (name, more) in [("chapters_moof.mp4", ""), ("chapters_sidx.mp4", "+global_sidx")] {
+        let flags = format!("{flags}{more}");
+        let cut = ffmpeg(name, &[&source[..], &form, &["-movflags", &flags]].concat()).unwrap();
+        let (length, indexed) = lengths(&cut);
+        assert!((3_000 * MS..3_200 * MS).contains(&length), "{name} lasts {length} ns");
+        assert!((3_000 * MS..3_200 * MS).contains(&indexed), "{name} index lasts {indexed} ns");
+    }
 
     let entry = find_nth(&bytes, b"avc1", 1);
     bytes[entry..entry + 4].copy_from_slice(b"zzzz");

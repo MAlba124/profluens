@@ -333,9 +333,14 @@ impl GaplessAnchor {
         });
     }
 
-    /// Marks `has_next` unconditionally on a live anchor when restoring a cancelled splice (R3-6).
+    /// Marks `has_next` on an item that is not over, also with branches at their end, when
+    /// restoring a cancelled splice (R3-6).
     pub fn force_has_next(&self) -> bool {
-        self.turn(|phase| Phase { has_next: !phase.retired, ..phase }).1.has_next
+        let step = |phase: Phase| {
+            let over = matches!(phase.state, AnchorState::Ended | AnchorState::Released);
+            Phase { has_next: !over && !phase.retired, ..phase }
+        };
+        self.turn(step).1.has_next
     }
 
     pub fn clear_has_next(&self) {
@@ -426,9 +431,10 @@ impl GaplessAnchor {
         self.latched_base_ns.store(0, Ordering::Release);
     }
 
-    /// Arms or disarms an atomic rebase-to-zero on the next `FlushStart`.
-    pub fn arm_rebase_on_flush(&self, arm: bool) {
-        self.rebase_on_next_flush.store(arm, Ordering::Release);
+    /// Arms or disarms an atomic rebase-to-zero on the next `FlushStart`. Whether it was armed,
+    /// a flush for an older seek takes it too.
+    pub fn arm_rebase_on_flush(&self, arm: bool) -> bool {
+        self.rebase_on_next_flush.swap(arm, Ordering::AcqRel)
     }
 
     pub fn is_rebase_armed(&self) -> bool {
@@ -623,6 +629,21 @@ impl GaplessTimeline {
         }
     }
 
+    /// Puts the item on its own stamps and takes the ones before it off. One spliced in behind it
+    /// since then stays. False where the item is not on the timeline.
+    pub fn rebase(&self, item_id: ItemId) -> bool {
+        let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(segment) = guard.iter_mut().find(|entry| entry.item_id == item_id) else {
+            return false;
+        };
+        (segment.base_pts, segment.start_pts) = (Timestamp::ZERO, Timestamp::ZERO);
+        guard.retain(|entry| entry.item_id >= item_id);
+        let mut ch_guard = self.chapters.lock().unwrap_or_else(|err| err.into_inner());
+        ch_guard.retain(|(id, _)| *id >= item_id);
+        true
+    }
+
+    #[cfg(test)]
     pub fn reset_to(&self, segment: TimelineSegment) {
         let keep_id = segment.item_id;
         let mut guard = self.segments.lock().unwrap_or_else(|err| err.into_inner());

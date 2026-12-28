@@ -237,6 +237,11 @@ struct PendingSplice {
     old_item_id: ItemId,
     old_elements: Vec<ElementId>,
     old_anchor: Arc<GaplessAnchor>,
+    /// What a seek of the new item takes off the timeline.
+    old_segment: Option<TimelineSegment>,
+    old_chapters: Vec<ChapterInfo>,
+    /// The newest seek as the change was committed.
+    seek_gen: u64,
     new_item_id: ItemId,
     new_elements: Vec<ElementId>,
 }
@@ -265,6 +270,8 @@ struct SpliceState {
     pending_failed_errors: Vec<(u32, Arc<PlayError>)>,
     failed_elements: Vec<ElementId>,
     splice_in_edit: bool,
+    /// `clear_next` was called for the item the edit is for.
+    edit_cleared: bool,
     pending_commit_anchor: Option<Arc<GaplessAnchor>>,
     signal: Option<Arc<SpliceSignal>>,
     next_item_seq: u64,
@@ -287,6 +294,9 @@ struct SpliceState {
     skip_driver_changing_once: Arc<AtomicBool>,
     #[cfg(test)]
     force_busy_on_item: Option<ItemId>,
+    /// The active item says once more that its index is coming, and never publishes it.
+    #[cfg(test)]
+    withhold_index: bool,
 }
 
 impl SpliceState {
@@ -296,6 +306,48 @@ impl SpliceState {
             self.active_anchor.clear_has_next();
             self.active_anchor.release_hold();
         }
+    }
+
+    /// Ends an edit that was given up. What was stashed in it is next, else its own item goes back
+    /// in the queue unless `clear_next` took it out. True where the end is still held for the
+    /// next one, a splice is then marked as put off.
+    fn put_back_edit(
+        &mut self,
+        item_id: ItemId,
+        restored: Result<PreparedFile, Arc<PlayError>>,
+    ) -> bool {
+        self.splice_in_edit = false;
+        self.pending_commit_anchor = None;
+        let cleared = std::mem::replace(&mut self.edit_cleared, false);
+        let next = match (self.deferred_queued_next.take(), restored) {
+            (Some(stashed), _) => {
+                if !cleared {
+                    let new = stashed.item_id;
+                    self.pending_events.push_back(PlayerEvent::QueueReplaced { old: item_id, new });
+                }
+                Some(stashed)
+            }
+            (None, _) if cleared => None,
+            (None, Ok(prepared)) => Some(prepared),
+            (None, Err(err)) => {
+                self.pending_events.push_back(PlayerEvent::SpliceFailed(err));
+                None
+            }
+        };
+        if let Some(next) = next {
+            if self.active_anchor.force_has_next() {
+                self.queued_next = Some(next);
+            } else {
+                let dropped = PlayerEvent::QueueDropped { item_id: next.item_id };
+                self.pending_events.push_back(dropped);
+            }
+        }
+        self.let_go_without_next();
+        let held = self.active_anchor.held_under() == Some(self.control.seek_gen());
+        if held {
+            self.has_deferred_splice.store(true, Ordering::Release);
+        }
+        held
     }
 
     fn clear_deferred_splice(&mut self) {
@@ -752,6 +804,7 @@ impl Player {
             pending_failed_errors,
             failed_elements,
             splice_in_edit: false,
+            edit_cleared: false,
             pending_commit_anchor: None,
             signal: Some(Arc::clone(&signal)),
             next_item_seq,
@@ -771,6 +824,8 @@ impl Player {
             skip_driver_changing_once: Arc::clone(&skip_driver_changing_once),
             #[cfg(test)]
             force_busy_on_item: None,
+            #[cfg(test)]
+            withhold_index: false,
         }));
         built.anchor.set_signal(Arc::clone(&signal));
 
@@ -965,6 +1020,7 @@ impl Player {
             let mut guard = splice_arc.lock().unwrap_or_else(|err| err.into_inner());
             guard.queued_next = None;
             guard.deferred_queued_next = None;
+            guard.edit_cleared = guard.splice_in_edit;
             guard.clear_deferred_splice();
             guard.active_anchor.clear_has_next();
             if let Some(incoming_anchor) = &guard.pending_commit_anchor {
@@ -2001,12 +2057,15 @@ impl Player {
 
     fn commit_rebase_entry(&mut self, pending: PendingRebase) {
         pending.anchor.clear_latched_base();
-        if let Some(mut segment) = self.timeline.segment_for(pending.item_id) {
-            (segment.base_pts, segment.start_pts) = (Timestamp::ZERO, Timestamp::ZERO);
-            self.timeline.reset_to(segment);
-        }
-        if pending.same_item {
+        if self.timeline.rebase(pending.item_id) && pending.same_item {
             self.announced_item = pending.item_id;
+        }
+    }
+
+    /// The seek the rebase was armed for never came. A flush for an older one may have taken it.
+    fn drop_rebase_entry(&mut self, pending: PendingRebase) {
+        if !pending.anchor.arm_rebase_on_flush(false) {
+            self.commit_rebase_entry(pending);
         }
     }
 
@@ -2027,7 +2086,7 @@ impl Player {
             if self.control.seek_gen() > pending.pre_seek_gen {
                 self.commit_rebase_entry(pending);
             } else {
-                pending.anchor.arm_rebase_on_flush(false);
+                self.drop_rebase_entry(pending);
             }
         } else {
             self.pending_rebase = Some(pending);
@@ -2202,6 +2261,13 @@ impl Player {
         if needs_rebase && let Some(anchor) = live_anchor {
             anchor.arm_rebase_on_flush(true);
         }
+        let armed_here = live_anchor.filter(|_| needs_rebase && !held_on_live_anchor);
+        let refused_rebase = armed_here.map(|anchor| PendingRebase {
+            item_id: live_item,
+            anchor: Arc::clone(anchor),
+            pre_seek_gen: 0,
+            same_item: live_item == current_item,
+        });
 
         #[cfg(test)]
         if let Some(run_hook) = self.pre_seek_hook.take() {
@@ -2225,24 +2291,24 @@ impl Player {
         let plan = match seek_result {
             Ok(plan) => plan,
             Err(CommandError::NotRunning) => {
-                if !held_on_live_anchor && let Some(anchor) = live_anchor {
-                    anchor.arm_rebase_on_flush(false);
+                if let Some(refused) = refused_rebase {
+                    self.drop_rebase_entry(refused);
                 }
                 self.pending_initial_seek = Some(dispatch);
                 self.scrub.mark_immediate_done();
                 return Ok(SeekStatus::Deferred);
             }
             Err(err) => {
-                if !held_on_live_anchor && let Some(anchor) = live_anchor {
-                    anchor.arm_rebase_on_flush(false);
+                if let Some(refused) = refused_rebase {
+                    self.drop_rebase_entry(refused);
                 }
                 return Err(PlayError::Command(err));
             }
         };
 
         if matches!(plan, CoreSeekPlan::Unseekable) {
-            if !held_on_live_anchor && let Some(anchor) = live_anchor {
-                anchor.arm_rebase_on_flush(false);
+            if let Some(refused) = refused_rebase {
+                self.drop_rebase_entry(refused);
             }
             return Err(PlayError::Unseekable);
         }
@@ -2258,7 +2324,7 @@ impl Player {
             if pre_seek_gen > prev_pending.pre_seek_gen {
                 self.commit_rebase_entry(prev_pending);
             } else if !keep_same_anchor_armed {
-                prev_pending.anchor.arm_rebase_on_flush(false);
+                self.drop_rebase_entry(prev_pending);
             }
         }
 
@@ -2271,10 +2337,7 @@ impl Player {
                         // stay intact (A-N6).
                         anchor.clear_latched_base();
                     }
-                    if let Some(mut segment) = self.timeline.segment_for(live_item) {
-                        (segment.base_pts, segment.start_pts) = (Timestamp::ZERO, Timestamp::ZERO);
-                        self.timeline.reset_to(segment);
-                    }
+                    self.timeline.rebase(live_item);
                     if live_item == current_item {
                         self.announced_item = live_item;
                     }
@@ -2418,6 +2481,15 @@ fn run_driver_hook(
     let Some(splice_arc) = weak_for_driver.upgrade() else {
         return;
     };
+    #[cfg(test)]
+    {
+        let mut guard = lock_splice_on_run_thread(&splice_arc);
+        if std::mem::replace(&mut guard.withhold_index, false) {
+            for element in &guard.active_elements {
+                pipe.will_index(*element);
+            }
+        }
+    }
     if signal.take() {
         #[cfg(test)]
         if skip_driver_splice.load(Ordering::Acquire) {
@@ -2458,7 +2530,8 @@ struct BuiltItem {
 
 enum SpliceOutcome {
     Committed,
-    CancelledBySeek,
+    /// By a seek or `clear_next`.
+    Cancelled,
     Busy,
     Failed(PlayError),
 }
@@ -2489,9 +2562,21 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
             // anew (NF9).
             return;
         }
+        if guard.queued_next.is_some() {
+            // The index it waits for may never come. It would be planned on the next item, so it
+            // goes with the end of this one, as at the end of a run.
+            let left = guard.control.drop_held();
+            if guard.control.seek_gen() != held_gen {
+                return;
+            }
+            if let Some((target, _)) = left {
+                let item_id = guard.active_item_id;
+                let err = Arc::new(PlayError::ItemLeft { item_id, target });
+                guard.pending_events.push_back(PlayerEvent::SeekFailed(err));
+            }
+        }
         let Some(prepared) = guard.queued_next.take() else {
-            guard.active_anchor.clear_has_next();
-            guard.active_anchor.release_hold();
+            guard.let_go_without_next();
             let ctrl = Arc::clone(&guard.control);
             drop(guard);
             ctrl.wake();
@@ -2499,6 +2584,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         };
         // The item goes on holding, a seek that cancels the edit may bring it to its end in here.
         guard.splice_in_edit = true;
+        guard.edit_cleared = false;
         (
             prepared,
             guard.tails.clone(),
@@ -2556,7 +2642,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
                 )
             };
             if inject_start_fail {
-                let [fail_src, fail_sink] = add_start_failing_test_element(pipeline);
+                let [fail_src, fail_sink] = add_start_failing_test_element(pipeline, hold_ms);
                 created_elements.push(fail_src);
                 created_elements.push(fail_sink);
             }
@@ -2590,8 +2676,10 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         // R5-4). splice_in_edit remains true across commit_at so local and source seeks defer.
         let force_busy = {
             let mut guard = lock_splice_on_run_thread(splice);
-            if old_anchor.held_under() != Some(held_gen) || control.seek_gen() != held_gen {
-                return SpliceOutcome::CancelledBySeek;
+            let sought =
+                old_anchor.held_under() != Some(held_gen) || control.seek_gen() != held_gen;
+            if sought || guard.edit_cleared {
+                return SpliceOutcome::Cancelled;
             }
             if guard.deferred_queued_next.is_some() {
                 built.anchor.force_has_next();
@@ -2665,6 +2753,9 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
             old_item_id,
             old_elements,
             old_anchor: Arc::clone(&old_anchor),
+            old_segment: timeline.segment_for(old_item_id),
+            old_chapters: timeline.chapters_for(old_item_id),
+            seek_gen: held_gen,
             new_item_id: next_id,
             new_elements,
         });
@@ -2675,7 +2766,7 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
         SpliceOutcome::Committed => {
             control.wake();
         }
-        SpliceOutcome::CancelledBySeek => {
+        SpliceOutcome::Cancelled | SpliceOutcome::Busy => {
             pipeline.abandon();
             timeline.remove(next_id);
             let restored = backup_file.and_then(|mut file| {
@@ -2689,90 +2780,16 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
                     chapters: backup_chapters,
                 })
             });
-            {
-                let mut guard = lock_splice_on_run_thread(splice);
-                guard.record_failed_elements(&created_elements);
-                guard.splice_in_edit = false;
-                guard.pending_commit_anchor = None;
-                if let Some(deferred) = guard.deferred_queued_next.take() {
-                    let new_id = deferred.item_id;
-                    if guard.active_anchor.force_has_next() {
-                        guard.queued_next = Some(deferred);
-                        guard
-                            .pending_events
-                            .push_back(PlayerEvent::QueueReplaced { old: next_id, new: new_id });
-                    } else {
-                        guard
-                            .pending_events
-                            .push_back(PlayerEvent::QueueDropped { item_id: new_id });
-                    }
-                } else if guard.queued_next.is_none() {
-                    match restored {
-                        Ok(reprepared) if guard.active_anchor.force_has_next() => {
-                            guard.queued_next = Some(reprepared);
-                        }
-                        Ok(_) => {
-                            guard
-                                .pending_events
-                                .push_back(PlayerEvent::QueueDropped { item_id: next_id });
-                        }
-                        Err(source) => {
-                            guard.pending_events.push_back(PlayerEvent::SpliceFailed(Arc::new(
-                                PlayError::FileOpen { path: backup_path, source },
-                            )));
-                        }
-                    }
-                }
-                guard.let_go_without_next();
-            }
-            control.wake();
-        }
-        SpliceOutcome::Busy => {
-            pipeline.abandon();
-            timeline.remove(next_id);
-            let restored = backup_file.and_then(|mut file| {
-                file.seek(SeekFrom::Start(0))?;
-                Ok(PreparedFile {
-                    item_id: next_id,
-                    file,
-                    path: backup_path.clone(),
-                    opened: backup_opened,
-                    tracks: backup_tracks,
-                    chapters: backup_chapters,
-                })
-            });
+            let restored = restored
+                .map_err(|source| Arc::new(PlayError::FileOpen { path: backup_path, source }));
             // Drop splice lock BEFORE calling pipeline.changing() because changing() runs settle()
             // inline and can invoke settle_pending_change (R5-4).
             let can_retry = {
                 let mut guard = lock_splice_on_run_thread(splice);
                 guard.record_failed_elements(&created_elements);
-                guard.splice_in_edit = false;
-                guard.pending_commit_anchor = None;
-                let mut retry = false;
-                if guard.queued_next.is_none() {
-                    match restored {
-                        Ok(reprepared) if guard.active_anchor.force_has_next() => {
-                            guard.queued_next = Some(reprepared);
-                            if guard.active_anchor.held_under() == Some(held_gen) {
-                                guard.has_deferred_splice.store(true, Ordering::Release);
-                                retry = true;
-                            }
-                        }
-                        Ok(_) => {
-                            guard
-                                .pending_events
-                                .push_back(PlayerEvent::QueueDropped { item_id: next_id });
-                        }
-                        Err(source) => {
-                            guard.pending_events.push_back(PlayerEvent::SpliceFailed(Arc::new(
-                                PlayError::FileOpen { path: backup_path, source },
-                            )));
-                        }
-                    }
-                }
-                guard.let_go_without_next();
-                retry
+                guard.put_back_edit(next_id, restored)
             };
+            control.wake();
             if can_retry && !changing_from_run_thread(pipeline) {
                 control.wake_driver();
             }
@@ -2791,9 +2808,9 @@ fn splice_next_on_run_thread(pipeline: &mut Pipeline, splice: &Arc<Mutex<SpliceS
                         .push_back(PlayerEvent::QueueDropped { item_id: stashed.item_id });
                 }
                 guard.pending_events.push_back(PlayerEvent::SpliceFailed(Arc::new(err)));
+                // Under the lock, an item queued after it marks the anchor for itself.
+                guard.let_go_without_next();
             }
-            old_anchor.clear_has_next();
-            old_anchor.release_hold();
             control.wake();
         }
     }
@@ -2826,6 +2843,16 @@ fn settle_pending_change(splice: &Arc<Mutex<SpliceState>>, change_id: u32, succe
                     guard
                         .pending_events
                         .push_back(PlayerEvent::QueueDropped { item_id: stranded.item_id });
+                }
+                // A seek of the new item took the old one off the timeline and put the pipeline on
+                // item time, which is where the old one is given back.
+                if guard.control.seek_gen() > pending.seek_gen {
+                    pending.old_anchor.reset_base_to_zero();
+                    if let Some(segment) = pending.old_segment {
+                        guard.timeline.register_segment(segment);
+                        guard.timeline.set_chapters(pending.old_item_id, pending.old_chapters);
+                        guard.timeline.rebase(pending.old_item_id);
+                    }
                 }
                 pending.old_anchor.revive();
                 guard.active_item_id = pending.old_item_id;
@@ -3213,7 +3240,7 @@ fn pick_track<'a>(
 }
 
 #[cfg(test)]
-fn add_start_failing_test_element(pipeline: &mut Pipeline) -> [ElementId; 2] {
+fn add_start_failing_test_element(pipeline: &mut Pipeline, hold_ms: u64) -> [ElementId; 2] {
     use profluens_core::batch::Inputs;
     use profluens_core::ctx::Ctx;
     use profluens_core::element::{
@@ -3257,12 +3284,15 @@ fn add_start_failing_test_element(pipeline: &mut Pipeline) -> [ElementId; 2] {
         io: false,
         couplings: &[],
     };
-    struct FailOnStart;
+    struct FailOnStart(u64);
     impl Element for FailOnStart {
         fn desc(&self) -> &'static ElementDesc {
             &FAIL_DESC
         }
+        // Holds the change in flight for a test, no media runs here.
+        #[allow(clippy::disallowed_methods)]
         fn start(&mut self, ctx: &mut Ctx) -> Result<(), CoreError> {
+            thread::sleep(std::time::Duration::from_millis(self.0));
             Err(CoreError::element_failed(ctx.element(), InjectedStartFail))
         }
         fn process(&mut self, _ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, CoreError> {
@@ -3279,7 +3309,7 @@ fn add_start_failing_test_element(pipeline: &mut Pipeline) -> [ElementId; 2] {
         }
     }
 
-    let fail_src = pipeline.add(FailOnStart);
+    let fail_src = pipeline.add(FailOnStart(hold_ms));
     let fail_sink = pipeline.add(FailSink);
     let _ = pipeline.link((fail_src, profluens_core::id::SrcPad(0)), (fail_sink, SinkPad(0)));
     [fail_src, fail_sink]
@@ -5026,6 +5056,7 @@ mod tests {
                 pending_failed_errors: Vec::new(),
                 failed_elements: Vec::new(),
                 splice_in_edit: false,
+                edit_cleared: false,
                 pending_commit_anchor: None,
                 signal: None,
                 next_item_seq: 3,
@@ -5038,6 +5069,7 @@ mod tests {
                 skip_driver_splice: Arc::new(AtomicBool::new(false)),
                 skip_driver_changing_once: Arc::new(AtomicBool::new(false)),
                 force_busy_on_item: None,
+                withhold_index: false,
             })));
             // Wait until run thread starts and source has published serves.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -5137,6 +5169,7 @@ mod tests {
                 pending_failed_errors: Vec::new(),
                 failed_elements: Vec::new(),
                 splice_in_edit: false,
+                edit_cleared: false,
                 pending_commit_anchor: None,
                 signal: None,
                 next_item_seq: 3,
@@ -5149,6 +5182,7 @@ mod tests {
                 skip_driver_splice: Arc::new(AtomicBool::new(false)),
                 skip_driver_changing_once: Arc::new(AtomicBool::new(false)),
                 force_busy_on_item: None,
+                withhold_index: false,
             })));
 
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -5514,6 +5548,9 @@ mod tests {
                 old_item_id: ItemId(1),
                 old_elements,
                 old_anchor,
+                old_segment: None,
+                old_chapters: Vec::new(),
+                seek_gen: 0,
                 new_item_id: ItemId(2),
                 new_elements: Vec::new(),
             });
@@ -5738,6 +5775,7 @@ mod tests {
             pending_failed_errors: Vec::new(),
             failed_elements: Vec::new(),
             splice_in_edit: false,
+            edit_cleared: false,
             pending_commit_anchor: None,
             signal: None,
             next_item_seq: 3,
@@ -5750,6 +5788,7 @@ mod tests {
             skip_driver_splice: Arc::new(AtomicBool::new(false)),
             skip_driver_changing_once: Arc::new(AtomicBool::new(false)),
             force_busy_on_item: None,
+            withhold_index: false,
         })));
 
         let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -6546,6 +6585,7 @@ mod tests {
             pending_failed_errors: Vec::new(),
             failed_elements: vec![src_id],
             splice_in_edit: false,
+            edit_cleared: false,
             pending_commit_anchor: None,
             signal: None,
             next_item_seq: 2,
@@ -6558,6 +6598,7 @@ mod tests {
             skip_driver_splice: Arc::new(AtomicBool::new(false)),
             skip_driver_changing_once: Arc::new(AtomicBool::new(false)),
             force_busy_on_item: None,
+            withhold_index: false,
         }));
         player.splice = Some(Arc::clone(&splice));
 
@@ -6594,6 +6635,9 @@ mod tests {
                 old_item_id: ItemId(1),
                 old_elements: Vec::new(),
                 old_anchor: GaplessAnchor::new(BRANCH_AUDIO, false),
+                old_segment: None,
+                old_chapters: Vec::new(),
+                seek_gen: 0,
                 new_item_id: ItemId(2),
                 new_elements: Vec::new(),
             });
@@ -8464,6 +8508,301 @@ mod tests {
     }
 
     #[cfg(feature = "pipewire")]
+    type Splice = Arc<Mutex<SpliceState>>;
+
+    /// A player of a rising first item with a flat one queued, and the folder of both.
+    #[cfg(feature = "pipewire")]
+    fn two_items(
+        name: &str,
+        frames: [usize; 2],
+        setup: impl FnOnce(&Splice),
+    ) -> (Player, Renderer, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("pf-play-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let paths = [dir.join("1.wav"), dir.join("2.wav")];
+        write_ramped_wav(&paths[0], frames[0]);
+        write_test_wav(&paths[1], frames[1], -18_000);
+        let config = PlayerConfig {
+            audio: AudioTarget::Capture(OutConfig::default()),
+            initial_next: Some(paths[1].clone()),
+            start_paused: true,
+            ..PlayerConfig::default()
+        };
+        let mut player = Player::open_file_with_splice_setup(&paths[0], config, setup).unwrap();
+        let renderer = player.take_capture_renderer().unwrap();
+        (player, renderer, dir)
+    }
+
+    /// Renders and polls until `done`, giving the events seen on the way.
+    #[cfg(feature = "pipewire")]
+    fn play_until(
+        player: &mut Player,
+        renderer: &mut Renderer,
+        what: &str,
+        mut done: impl FnMut(&Player, &[PlayerEvent], &[f32]) -> bool,
+    ) -> Vec<PlayerEvent> {
+        let mut events = Vec::new();
+        let mut scratch = [0.0f32; 512];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let frames = renderer.render(&mut scratch);
+            while let Some(event) = player.poll_event() {
+                events.push(event);
+            }
+            if done(player, &events, &scratch[..frames * 2]) {
+                return events;
+            }
+            assert!(Instant::now() < deadline, "{what} never came, events {events:?}");
+            if frames == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[cfg(feature = "pipewire")]
+    fn active_item(player: &Player) -> ItemId {
+        player.splice.as_ref().unwrap().lock().unwrap().active_item_id
+    }
+
+    /// Has the seeks of the active item held from here on.
+    #[cfg(feature = "pipewire")]
+    fn withhold_index(player: &Player) {
+        let splice = player.splice.as_ref().unwrap();
+        splice.lock().unwrap().withhold_index = true;
+        while splice.lock().unwrap().withhold_index {
+            player.control().wake_driver();
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn a_seek_held_for_an_item_ends_with_it_and_not_on_the_next() {
+        let (mut player, mut renderer, dir) = two_items("held", [960_000, 48_000], |_| {});
+        let ready = |player: &Player, _: &[PlayerEvent], _: &[f32]| {
+            player.control().position().is_some() && player.control().settled()
+        };
+        play_until(&mut player, &mut renderer, "the head", ready);
+        withhold_index(&player);
+        let target = Timestamp::from_millis(700);
+        assert_eq!(player.seek(target, SeekMode::Accurate).unwrap(), SeekStatus::Deferred);
+        assert_eq!(player.control().pending().map(|held| held.0), Some(target));
+        player.play();
+        let events = play_until(&mut player, &mut renderer, "item 2", |_, events, _| {
+            events.iter().any(|event| matches!(event, PlayerEvent::Eos))
+        });
+        assert_eq!((player.control().pending(), player.control().seek_gen()), (None, 0));
+        let left = |event: &PlayerEvent| {
+            matches!(event, PlayerEvent::SeekFailed(err)
+                if matches!(**err, PlayError::ItemLeft { item_id: ItemId(1), target: at } if at == target))
+        };
+        assert_eq!(events.iter().filter(|event| left(event)).count(), 1, "{events:?}");
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn a_seek_held_for_an_item_that_fails_does_not_reach_the_one_before() {
+        let (mut player, mut renderer, dir) = two_items("heldfail", [48_000, 240_000], |splice| {
+            let mut guard = splice.lock().unwrap();
+            guard.fail_next_splice_start = true;
+            guard.hold_next_splice_start_ms = 500;
+        });
+        player.play();
+        play_until(&mut player, &mut renderer, "the second", |player, _, _| {
+            player.current_item() == ItemId(2)
+        });
+        // Behind the header, which takes the promise of an index back.
+        thread::sleep(Duration::from_millis(50));
+        withhold_index(&player);
+        let status = player.seek(Timestamp::from_millis(200), SeekMode::Accurate).unwrap();
+        assert_eq!(status, SeekStatus::Deferred);
+        play_until(&mut player, &mut renderer, "the end", |_, events, _| {
+            events.iter().any(|event| matches!(event, PlayerEvent::Eos))
+        });
+        assert_eq!((active_item(&player), player.control().seek_gen()), (ItemId(1), 0));
+        let at = player.position();
+        assert!(at >= Timestamp::from_secs(1), "at {at:?}, it was over and the seek not for it");
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn an_item_a_failed_change_gives_back_behind_a_seek_is_on_the_timeline() {
+        // The third fails behind the second, which was moved on the timeline.
+        let (mut player, mut renderer, dir) = two_items("giveback", [48_000, 96_000], |_| {});
+        let path_3 = dir.join("3.wav");
+        write_test_wav(&path_3, 240_000, 22_000);
+        player.play();
+        play_until(&mut player, &mut renderer, "the second", |player, _, _| {
+            active_item(player) == ItemId(2)
+        });
+        {
+            let mut guard = player.splice.as_ref().unwrap().lock().unwrap();
+            guard.fail_next_splice_start = true;
+            guard.hold_next_splice_start_ms = 500;
+        }
+        assert_eq!(player.queue_next_file(&path_3).unwrap(), ItemId(3));
+        play_until(&mut player, &mut renderer, "the third", |player, _, _| {
+            player.current_item() == ItemId(3)
+        });
+        thread::sleep(Duration::from_millis(50));
+        let status = player.seek(Timestamp::from_millis(500), SeekMode::Accurate).unwrap();
+        assert_eq!((status, player.control().seek_gen()), (SeekStatus::Dispatched, 1));
+        assert_eq!(active_item(&player), ItemId(3), "the change failed ahead of the seek");
+        play_until(&mut player, &mut renderer, "the end", |_, events, _| {
+            events.iter().any(|event| matches!(event, PlayerEvent::Eos))
+        });
+        assert_eq!((active_item(&player), player.current_item()), (ItemId(2), ItemId(2)));
+        assert_eq!(player.timeline.line_of(ItemId(2)), ItemLine::OWN);
+        let base = player.splice.as_ref().unwrap().lock().unwrap().active_anchor.latch_base(None);
+        assert_eq!(base, (Timestamp::ZERO, false));
+        assert!(player.timeline.segment_for(ItemId(2)).is_some());
+        assert_eq!(player.position(), player.control().position());
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn clear_next_in_an_edit_takes_its_item_out() {
+        // Alone, with a seek that cancels the edit, and with another item queued after it.
+        for mode in 0..3 {
+            let (at_edit, edit_began) = std::sync::mpsc::channel::<()>();
+            let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            let name = format!("cleared{mode}");
+            let (mut player, mut renderer, dir) = two_items(&name, [48_000, 24_000], |splice| {
+                splice.lock().unwrap().pre_commit_hook = Some(Box::new(move || {
+                    at_edit.send(()).unwrap();
+                    may_go_on.recv().unwrap();
+                }));
+            });
+            let path_3 = dir.join("3.wav");
+            write_test_wav(&path_3, 24_000, 32_000);
+            player.play();
+            play_until(&mut player, &mut renderer, "the edit", |_, _, _| {
+                edit_began.try_recv().is_ok()
+            });
+            player.clear_next();
+            match mode {
+                1 => drop(player.control().branch_flush(Timestamp::ZERO, &[], &[]).unwrap()),
+                2 => assert_eq!(player.queue_next_file(&path_3).unwrap(), ItemId(3)),
+                _ => {}
+            }
+            go_on.send(()).unwrap();
+            let (mut heard_2, mut heard_3) = (false, false);
+            let events = play_until(&mut player, &mut renderer, "the end", |_, events, sound| {
+                heard_2 |= sound.iter().any(|sample| *sample < -0.45);
+                heard_3 |= sound.iter().any(|sample| *sample > 0.93);
+                events.iter().any(|event| matches!(event, PlayerEvent::Eos))
+            });
+            assert!(!heard_2, "mode {mode}, the cleared item played");
+            assert_eq!(heard_3, mode == 2, "mode {mode}, {events:?}");
+            let splice = Arc::clone(player.splice.as_ref().unwrap());
+            assert!(splice.lock().unwrap().queued_next.is_none(), "mode {mode}");
+            let replaced = |event: &PlayerEvent| matches!(event, PlayerEvent::QueueReplaced { .. });
+            assert!(!events.iter().any(replaced), "mode {mode}, {events:?}");
+            player.stop();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn a_failed_edit_lets_go_of_its_item_before_another_can_be_queued() {
+        for _ in 0..32 {
+            let (mut player, mut renderer, dir) =
+                two_items("failedit", [24_000, 24_000], |splice| {
+                    let mut guard = splice.lock().unwrap();
+                    guard.queued_next.as_mut().unwrap().opened.tracks.clear();
+                });
+            let splice = Arc::clone(player.splice.as_ref().unwrap());
+            // Whoever gets the lock first behind the failure finds nothing marked for a next item.
+            let watcher = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let guard = splice.lock().unwrap();
+                    let failed =
+                        |event: &PlayerEvent| matches!(event, PlayerEvent::SpliceFailed(_));
+                    if guard.pending_events.iter().any(failed) {
+                        return Some(guard.active_anchor.should_hold_eos());
+                    }
+                }
+                None
+            });
+            player.play();
+            let mut scratch = [0.0f32; 512];
+            while !watcher.is_finished() {
+                let _ = renderer.render(&mut scratch);
+                thread::sleep(Duration::from_micros(200));
+            }
+            assert_eq!(watcher.join().unwrap(), Some(false));
+            player.stop();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn a_rebase_seen_late_leaves_the_next_item_on_the_timeline() {
+        let (mut player, mut renderer, dir) = two_items("late", [48_000, 240_000], |_| {});
+        let anchor = {
+            let guard = player.splice.as_ref().unwrap().lock().unwrap();
+            Arc::clone(&guard.active_anchor)
+        };
+        player.play();
+        play_until(&mut player, &mut renderer, "the second", |player, _, _| {
+            active_item(player) == ItemId(2)
+        });
+        // As if the held seek of an item 1 that was moved landed, and nobody polled since.
+        player.control().branch_flush(Timestamp::ZERO, &[], &[]).unwrap();
+        player.pending_rebase =
+            Some(PendingRebase { item_id: ItemId(1), anchor, pre_seek_gen: 0, same_item: true });
+        player.apply_pending_rebase();
+        assert!(player.timeline.segment_for(ItemId(2)).is_some());
+        player.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pipewire")]
+    #[test]
+    fn a_refused_seek_whose_rebase_an_older_flush_took_moves_the_timeline_too() {
+        let refusals =
+            [Ok(CoreSeekPlan::Unseekable), Err(CommandError::Full), Err(CommandError::NotRunning)];
+        for (taken, refusal) in [true, false]
+            .into_iter()
+            .flat_map(|taken| refusals.into_iter().map(move |refusal| (taken, refusal)))
+        {
+            let (mut player, mut renderer, dir) = two_items("arm", [24_000, 240_000], |_| {});
+            player.play();
+            play_until(&mut player, &mut renderer, "the second", |_, _, sound| {
+                sound.iter().any(|sample| *sample < -0.45)
+            });
+            assert!(player.timeline.line_of(ItemId(2)).is_moved());
+            let anchor = {
+                let guard = player.splice.as_ref().unwrap().lock().unwrap();
+                Arc::clone(&guard.active_anchor)
+            };
+            if taken {
+                let flushed = Arc::clone(&anchor);
+                player.pre_seek_hook = Some(Box::new(move || {
+                    let seek_gen = flushed.seek_gen();
+                    flushed.reset_for_flush(StampKind::Audio, Timestamp::ZERO, seek_gen);
+                }));
+            }
+            player.next_seek_override = Some(refusal);
+            let _ = player.seek(Timestamp::from_millis(100), SeekMode::Accurate);
+            let on_own = anchor.latch_base(None).0 == Timestamp::ZERO;
+            assert_eq!((on_own, anchor.is_rebase_armed()), (taken, false));
+            assert_eq!(player.timeline.line_of(ItemId(2)).is_moved(), !taken);
+            player.stop();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "pipewire")]
     #[test]
     fn cancelled_splice_with_stashed_queue_emits_queue_replaced_and_plays_new_item() {
         // Exercises A4-N3 cancel path: a seek cancels item 1 -> 2 while item 3 was stashed during
@@ -9197,6 +9536,7 @@ mod tests {
                 pending_failed_errors: Vec::new(),
                 failed_elements: Vec::new(),
                 splice_in_edit: false,
+                edit_cleared: false,
                 pending_commit_anchor: None,
                 signal: None,
                 next_item_seq: 3,
@@ -9208,6 +9548,7 @@ mod tests {
                 skip_driver_splice: Arc::new(AtomicBool::new(false)),
                 skip_driver_changing_once: Arc::new(AtomicBool::new(false)),
                 force_busy_on_item: None,
+                withhold_index: false,
             })));
 
             let start_deadline = Instant::now() + Duration::from_secs(2);

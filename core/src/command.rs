@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::clock::Clock;
-use crate::counters::Roster;
+use crate::counters::{Roster, View};
 use crate::ctx::SeekTarget;
 use crate::id::ElementId;
 use crate::pipeline::{Pipeline, SchedulerStats, SeekMode, SeekPlan, Seekable};
@@ -481,6 +481,9 @@ impl Control {
             return Err(CommandError::NotRunning);
         }
         *held = (plan == SeekPlan::Deferred).then_some(Held { from, to, mode });
+        if held.is_some() {
+            s.hold();
+        }
         self.holding.store(held.is_some(), Ordering::Release);
         self.carry(plan, &s.targets, mode)?;
         Ok(plan)
@@ -522,11 +525,23 @@ impl Control {
         to: Timestamp,
         mode: SeekMode,
     ) -> SeekPlan {
+        self.planned_if(s, position, to, mode, |_, _| true).unwrap_or(SeekPlan::Unseekable)
+    }
+
+    /// The plan if the view it is made on passes `fits`, None where it does not.
+    fn planned_if(
+        &self,
+        s: &mut crate::seeker::Scratch,
+        position: Timestamp,
+        to: Timestamp,
+        mode: SeekMode,
+        fits: impl Fn(&crate::seeker::Scratch, &View) -> bool,
+    ) -> Option<SeekPlan> {
         s.targets.clear();
-        let Some(view) = self.view.get() else { return SeekPlan::Unseekable };
+        let view = self.view.get()?;
         // Settled before the counters are read, see the planner's docs.
         let settled = self.settled();
-        view.read(|v| crate::seeker::plan(v, settled, (position, to, mode), s))
+        view.read(|v| fits(s, v).then(|| crate::seeker::plan(v, settled, (position, to, mode), s)))
     }
 
     fn carry(
@@ -542,7 +557,8 @@ impl Control {
         }
     }
 
-    /// Plan the held seek again on what was just published, and send it once no longer held.
+    /// Plan the held seek again on what was just published, and send it once no longer held. It
+    /// is dropped once nothing it was held for is linked.
     pub(crate) fn resolve_pending(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let (held, s) = &mut *pending;
@@ -554,7 +570,12 @@ impl Control {
             self.holding.store(false, Ordering::Release);
             return;
         }
-        let plan = self.planned(s, from.unwrap_or_else(|| self.position()), to, mode);
+        let position = from.unwrap_or_else(|| self.position());
+        let Some(plan) = self.planned_if(s, position, to, mode, |s, v| s.holds_on(v)) else {
+            *held = None;
+            self.holding.store(false, Ordering::Release);
+            return;
+        };
         if plan == SeekPlan::Deferred {
             return;
         }
@@ -572,6 +593,14 @@ impl Control {
         if self.holding.load(Ordering::Acquire) {
             self.resolve_pending();
         }
+    }
+
+    /// Take back the seek held for an index, if one is. One that was sent by then is in
+    /// [`seek_gen`](Self::seek_gen).
+    pub fn drop_held(&self) -> Option<(Timestamp, SeekMode)> {
+        let held = self.pending.lock().unwrap_or_else(|e| e.into_inner()).0.take()?;
+        self.holding.store(false, Ordering::Release);
+        Some((held.to, held.mode))
     }
 
     /// The seek held for an index, if one is.

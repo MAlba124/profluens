@@ -15,6 +15,23 @@ pub(crate) struct Scratch {
     timed: Vec<ElementId>,
     seeks: Vec<Step>,
     pub(crate) targets: Vec<Target>,
+    /// The indexed sources there were when a seek was held.
+    held_for: Vec<ElementId>,
+}
+
+impl Scratch {
+    /// Keeps the sources of the plan just made, the seek is held for them.
+    pub(crate) fn hold(&mut self) {
+        self.held_for.clear();
+        let indexed = self.routes.iter().filter(|route| route.publisher.is_some());
+        self.held_for.extend(indexed.map(|route| route.source));
+    }
+
+    /// Whether any of them is still linked. A seek is not for what took their place.
+    pub(crate) fn holds_on(&self, view: &View) -> bool {
+        let linked = |el: ElementId| view.edges.iter().any(|edge| edge.0 == el);
+        self.held_for.iter().any(|el| linked(*el))
+    }
 }
 
 /// A path a seek restarts, how its source is addressed, its plan and where it restarts.
@@ -309,6 +326,7 @@ mod tests {
         Addressed, Index, IndexEntry, Pipeline, SeekMode, SeekPlan, Seekable, Serves,
     };
     use crate::time::Timestamp;
+    use crate::topology::Leave;
 
     const MS: fn(u64) -> Timestamp = Timestamp::from_millis;
 
@@ -731,6 +749,127 @@ mod tests {
         assert_eq!(control.duration(), Some(MS(32_000)), "an index's");
         p.counters_of(demux).set_duration(40_000_000_000);
         assert_eq!(control.duration(), Some(MS(40_000)), "the stated one");
+        control.stop();
+        drop(run);
+    }
+
+    /// Idles and says an index is coming, as a demuxer does ahead of its head. Fails its start
+    /// where asked to.
+    struct Announces {
+        desc: &'static ElementDesc,
+        fails: bool,
+    }
+
+    impl Element for Announces {
+        fn desc(&self) -> &'static ElementDesc {
+            self.desc
+        }
+
+        fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+            if self.desc.name == DEMUX.name {
+                ctx.will_index();
+            }
+            Ok(())
+        }
+
+        fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+            match self.fails {
+                true => Err(Error::element_failed(ctx.element(), std::fmt::Error)),
+                false => Ok(()),
+            }
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            ctx.await_outside();
+            Ok(Flow::Ok)
+        }
+    }
+
+    fn announcing(p: &mut Pipeline, fails: bool) -> [ElementId; 3] {
+        let [s, d, k] = [&FILE, &DEMUX, &SINK]
+            .map(|desc| p.add(Announces { desc, fails: fails && desc.srcs.is_empty() }));
+        link(p, (s, 0), (d, 0));
+        link(p, (d, 0), (k, 0));
+        p.preroll().expect("prerolls");
+        [s, d, k]
+    }
+
+    fn change_through(p: &mut Pipeline, run: &mut crate::sched::Stepped) {
+        for _ in 0..400 {
+            run.service();
+            for group in run.running().to_vec() {
+                let _ = run.pass(group);
+            }
+            if !p.changing() {
+                return;
+            }
+        }
+        panic!("the change goes on");
+    }
+
+    #[test]
+    fn a_held_seek_is_not_sent_to_what_took_the_place_of_its_source() {
+        for how in [Leave::Cut, Leave::Drain] {
+            let mut p = Pipeline::new();
+            let old = announcing(&mut p, false);
+            let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+            let control = p.control();
+            assert_eq!(control.seek(MS(5_000), SeekMode::Accurate), Ok(SeekPlan::Deferred));
+            for el in old {
+                p.remove(el, how).expect("leaves");
+            }
+            let [_, next, _] = announcing(&mut p, false);
+            p.commit().expect("commits");
+            change_through(&mut p, &mut run);
+            p.publish_index(next, gops(true));
+            assert_eq!((control.pending(), control.seek_gen()), (None, 0), "{how:?}");
+            assert!(matches!(
+                control.seek(MS(5_000), SeekMode::Accurate),
+                Ok(SeekPlan::Seek { .. })
+            ));
+            control.stop();
+            drop(run);
+        }
+    }
+
+    #[test]
+    fn a_seek_held_for_a_change_that_fails_goes_with_it() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        for el in old {
+            p.remove(el, Leave::Drain).expect("leaves");
+        }
+        announcing(&mut p, true);
+        p.commit().expect("commits");
+        assert_eq!(control.seek(MS(5_000), SeekMode::Accurate), Ok(SeekPlan::Deferred));
+        change_through(&mut p, &mut run);
+        assert!(p.failed_change().is_some());
+        assert_eq!(control.pending(), None);
+        p.publish_index(old[1], gops(true));
+        assert_eq!(control.seek_gen(), 0, "not on the source that is back");
+        control.stop();
+        drop(run);
+    }
+
+    #[test]
+    fn a_held_seek_outlives_a_change_beside_its_source_and_can_be_taken_back() {
+        let mut p = Pipeline::new();
+        let (first, second) = (announcing(&mut p, false), announcing(&mut p, false));
+        let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        assert_eq!(control.drop_held(), None);
+        assert_eq!(control.seek(MS(5_000), SeekMode::Accurate), Ok(SeekPlan::Deferred));
+        for el in first {
+            p.remove(el, Leave::Cut).expect("leaves");
+        }
+        p.commit().expect("commits");
+        change_through(&mut p, &mut run);
+        assert_eq!(control.pending(), Some((MS(5_000), SeekMode::Accurate)), "one source is left");
+        assert_eq!(control.drop_held(), Some((MS(5_000), SeekMode::Accurate)));
+        p.publish_index(second[1], gops(true));
+        assert_eq!((control.pending(), control.seek_gen()), (None, 0), "taken back");
         control.stop();
         drop(run);
     }

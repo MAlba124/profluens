@@ -137,9 +137,9 @@ pub(crate) fn cue_entries_of(
         let far = |block: u64| {
             video && below(block).is_some_and(|at| byte.saturating_sub(at.1) > CAPTION_BYTES)
         };
-        // Gone, out of reach or too far stays so, the keys only move forward.
+        // Gone, out of reach, before the first key or too far stays so, the keys only move forward.
         while let Some(Reverse((block, start, end))) = up.peek()
-            && (*start < reach || *end <= time || far(*block))
+            && (*start < reach || *end <= time || below(*block).is_none() || far(*block))
         {
             up.pop();
         }
@@ -1093,7 +1093,7 @@ mod tests {
                 video && below(block).is_some_and(|at| byte.saturating_sub(at.1) > CAPTION_BYTES)
             };
             while let Some(Reverse((block, start, end))) = up.peek()
-                && (*start < reach || *end <= time || far(*block))
+                && (*start < reach || *end <= time || below(*block).is_none() || far(*block))
             {
                 up.pop();
             }
@@ -1291,5 +1291,24 @@ mod tests {
         let mut unplaced = cues;
         unplaced[3].relative = None;
         assert_eq!(placed(&Cues::of(&unplaced), &tracks), [4]);
+    }
+
+    /// A caption stored before the first keyframe has no key below it and must not shadow
+    /// another active caption in the heap.
+    #[test]
+    fn a_caption_before_the_first_key_does_not_hide_another_caption() {
+        let reach = CAPTION_REACH;
+        let cues = Cues::of(&[
+            Cue { time_ns: 0, track: 1, byte: 100, duration_ns: None, relative: None },
+            Cue { time_ns: reach / 2, track: 1, byte: 200, duration_ns: None, relative: None },
+        ]);
+        let spans: [CaptionSpan; 2] = [(2, 0, reach, 50), (3, 0, reach, 150)];
+        let left_out: [u64; 0] = [];
+
+        let entries =
+            cue_entries_of(&cues, &[], (&spans, &left_out), Some(1), &|_| true, 1_000_000);
+        let second =
+            entries.iter().find(|entry| entry.time_ns == reach / 2).expect("second video cue");
+        assert_eq!((second.restart_ns, second.restart), (0, 100));
     }
 }

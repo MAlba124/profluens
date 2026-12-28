@@ -1443,7 +1443,10 @@ impl OggDemux {
             self.reader.recycle(c.data);
         }
         self.stamp_all(Timestamp::NONE);
-        self.tracks.iter_mut().for_each(|t| t.run.stop());
+        for track in &mut self.tracks {
+            track.heads = 0;
+            track.run.stop();
+        }
         (self.data_seen, self.switching) = (false, false);
         self.unland();
         (self.at, self.measured) = (Timestamp::NONE, rate::ByteRate::default());

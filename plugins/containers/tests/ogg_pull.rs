@@ -1457,3 +1457,105 @@ fn pushed_chained_extent_reports_unknown_duration() {
     let index = out.index.as_deref().expect("published index");
     assert_eq!(index.duration, Timestamp::NONE);
 }
+
+/// Seeking past the headers before they finish reading clears the pending header count so media
+/// packets after the seek are not emitted as HEADER buffers.
+#[test]
+fn early_seek_clears_pending_header_count() {
+    use profluens_containers::ogg::page::write_page;
+
+    struct EarlySeekSource {
+        head: Vec<u8>,
+        media: Vec<u8>,
+        events: Arc<Mutex<Vec<Ev>>>,
+        sent_head: bool,
+        sent_media: bool,
+    }
+
+    impl EarlySeekSource {
+        fn push_slice(ctx: &mut Ctx, data: &[u8]) {
+            let mut buf = ctx.alloc();
+            buf.memory.as_mut_full()[..data.len()].copy_from_slice(data);
+            buf.memory.set_len(data.len());
+            buf.pts = Timestamp::NONE;
+            buf.flags = BufferFlags::empty();
+            ctx.out(SrcPad(0)).push(buf);
+        }
+    }
+
+    impl Element for EarlySeekSource {
+        fn desc(&self) -> &'static ElementDesc {
+            &TAIL_LAST
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            if !self.sent_head {
+                Self::push_slice(ctx, &self.head);
+                self.sent_head = true;
+                ctx.wake_within(Duration::from_millis(1));
+                return Ok(Flow::Ok);
+            }
+            if self.sent_media {
+                return Ok(Flow::Eos);
+            }
+            let flushed = self.events.lock().unwrap().iter().any(|event| *event == Ev::Flush);
+            if !flushed {
+                ctx.wake_within(Duration::from_millis(1));
+                return Ok(Flow::Ok);
+            }
+            Self::push_slice(ctx, &self.media);
+            self.sent_media = true;
+            ctx.wake_within(Duration::ZERO);
+            Ok(Flow::Ok)
+        }
+    }
+
+    let head = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+    let tags = b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00";
+    let packet = [31u8 << 3, 0];
+
+    let mut bos = Vec::new();
+    write_page(&mut bos, 0x02, 0, 7, 0, &[head.len() as u8], head);
+    let mut tag_page = Vec::new();
+    write_page(&mut tag_page, 0, 0, 7, 1, &[tags.len() as u8], tags);
+    let mut media_page = Vec::new();
+    write_page(&mut media_page, 0x04, 1920, 7, 2, &[packet.len() as u8], &packet);
+
+    let media_at = (bos.len() + tag_page.len()) as u64;
+    let total_len = media_at + media_page.len() as u64;
+
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    pipeline.set_pool(4096, 16);
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let src = pipeline.add(EarlySeekSource {
+        head: bos,
+        media: media_page.clone(),
+        events: Arc::clone(&events),
+        sent_head: false,
+        sent_media: false,
+    });
+    pipeline.set_element_pool(src, 4096, 6);
+    let demux = pipeline.add(OggDemux::with_extent(Some(total_len), media_page));
+    pipeline.set_element_pool_bytes(demux, 4096, 8, 128 << 10);
+    let rec = pipeline.add(Rec { evs: Arc::clone(&events), seen: Arc::clone(&seen) });
+    pipeline.link(src.src(SrcPad(0)), demux.sink(OggDemux::IN)).expect("src -> demux");
+    pipeline.link(demux.src(OggDemux::OUT), rec.sink(SinkPad(0))).expect("demux -> rec");
+
+    let control = pipeline.control();
+    let run = pipeline.step(Arc::clone(&shared)).expect("step");
+    let seek = Seek { after: 1, to_byte: media_at, at: Timestamp(20_000_000) };
+    step(run, &clock, Some((seek, control)), &seen, 1);
+
+    let events = events.lock().unwrap();
+    assert!(events.contains(&Ev::Flush));
+    let after_flush = behind_flush(events.as_slice());
+    let media = after_flush
+        .iter()
+        .find(|event| matches!(event, Ev::Buf { bytes, .. } if bytes == &packet.to_vec()))
+        .expect("restarted media packet");
+    assert_eq!(media, &Ev::Buf { pts: Some(20_000_000), flags: 0, bytes: packet.to_vec() });
+}

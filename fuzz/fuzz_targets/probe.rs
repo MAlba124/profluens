@@ -74,6 +74,9 @@ fn typefind(file: &[u8]) {
     }
     let at = |r: std::ops::Range<usize>| prefix.get(r).unwrap_or_default();
     let behind = id3(prefix);
+    let tagged = prefix.starts_with(b"ID3");
+    // where the audio starts, a tag that states no length hides it
+    let audio = if tagged { behind.map_or(&[][..], |(_, after)| after) } else { prefix };
     let ebml = prefix.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]);
     assert_eq!(ebml, got == Ok(Kind::Mkv), "EBML and Matroska disagree");
     let fits = match got {
@@ -85,18 +88,22 @@ fn typefind(file: &[u8]) {
         Ok(Kind::Flv) => prefix.starts_with(b"FLV\x01"),
         Ok(Kind::Avi) => prefix.starts_with(b"RIFF") && at(8..12) == b"AVI ",
         Ok(Kind::Wav) => prefix.starts_with(b"RIFF") && at(8..12) == b"WAVE",
-        Ok(Kind::Ac3 | Kind::Eac3) => prefix.len() >= 6 && prefix[..2] == [0x0B, 0x77],
-        Ok(Kind::Dts) => prefix.len() >= 4,
+        Ok(Kind::Ac3 | Kind::Eac3) => audio.len() >= 6 && audio[..2] == [0x0B, 0x77],
+        Ok(Kind::Dts) => audio.len() >= 4 && matches!(audio[0], 0x7F | 0xFE | 0x1F | 0xFF),
         Ok(Kind::Ts) => prefix.contains(&0x47),
-        Ok(Kind::AdtsAac) => prefix.len() >= 2 && prefix[0] == 0xFF,
-        Ok(Kind::Flac) => prefix.starts_with(b"fLaC") || behind == Some(Kind::Flac),
-        Ok(Kind::Mp3) => prefix.starts_with(b"ID3") || prefix.first() == Some(&0xFF),
+        Ok(Kind::AdtsAac) => audio.len() >= 2 && audio[0] == 0xFF,
+        Ok(Kind::Flac) => audio.starts_with(b"fLaC"),
+        Ok(Kind::Mp3) => tagged || prefix.first() == Some(&0xFF),
     };
     assert!(fits, "{got:?} for {:02X?}", at(0..prefix.len().min(16)));
+    // an ftyp and a run of TS packets go ahead of a tag
+    if tagged && !matches!(got, Ok(Kind::Mp4 | Kind::Ts)) {
+        assert_eq!(got, Ok(behind.map_or(Kind::Mp3, |(kind, _)| kind)), "not what the tag leads");
+    }
 }
 
-/// What sits behind an ID3v2 tag, rechecked against a synchsafe size read here.
-fn id3(prefix: &[u8]) -> Option<Kind> {
+/// The kind and the bytes behind an ID3v2 tag, rechecked against a synchsafe size read here.
+fn id3(prefix: &[u8]) -> Option<(Kind, &[u8])> {
     let got = id3v2_len(prefix);
     let want = prefix.get(..10).filter(|h| {
         &h[..3] == b"ID3" && h[3] != 0xFF && h[4] != 0xFF && h[6..].iter().all(|b| b & 0x80 == 0)
@@ -110,7 +117,7 @@ fn id3(prefix: &[u8]) -> Option<Kind> {
     let after = got.and_then(|n| prefix.get(n..)).unwrap_or_default();
     let kind = behind_id3(after);
     assert_eq!(kind == Kind::Flac, after.starts_with(b"fLaC"));
-    Some(kind)
+    Some((kind, after))
 }
 
 fn mkv(file: &[u8], cut: usize) {

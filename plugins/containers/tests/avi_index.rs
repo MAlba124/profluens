@@ -952,3 +952,52 @@ fn short_first_window_waits_for_first_movi_chunk_before_settling_idx1() {
     assert_eq!(index.entries, keyframes(&film));
     assert!(index.complete);
 }
+
+/// Bitrate feedback follows the first timed video stream, matching the seek index.
+#[test]
+fn rate_feedback_follows_the_timed_video_stream() {
+    let frames = 360u32;
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&33_333u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&frames.to_le_bytes());
+    let mut bitmap = vec![0u8; 40];
+    bitmap[0..4].copy_from_slice(&40u32.to_le_bytes());
+    bitmap[4..8].copy_from_slice(&160i32.to_le_bytes());
+    bitmap[8..12].copy_from_slice(&120i32.to_le_bytes());
+    bitmap[16..20].copy_from_slice(b"XVID");
+    let make_strl = |rate: u32| {
+        list(
+            b"strl",
+            &[strh(b"vids", b"XVID", 1, rate, frames), chunk(b"strf", &bitmap)].concat(),
+        )
+    };
+    let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), make_strl(0), make_strl(30)].concat());
+    let head = [b"RIFF".to_vec(), 0u32.to_le_bytes().to_vec(), b"AVI ".to_vec(), hdrl].concat();
+    let movi_data = head.len() as u64 + 12;
+    let mut movi = Vec::new();
+    let mut chunks = Vec::new();
+    let mut idx1 = Vec::new();
+    for ordinal in 0..frames {
+        for stream in 0..2u8 {
+            let at = movi_data + movi.len() as u64;
+            let body: Vec<u8> =
+                [&[0xD0, (ordinal >> 8) as u8, ordinal as u8][..], &[ordinal as u8; 120]].concat();
+            let id = if stream == 0 { b"00dc" } else { b"01dc" };
+            movi.extend_from_slice(&chunk(id, &body));
+            let key = stream == 1 && ordinal % 30 == 0;
+            chunks.push(Laid { stream, ordinal, at, key });
+            idx1.extend_from_slice(id);
+            idx1.extend_from_slice(&(if key { 0x10u32 } else { 0 }).to_le_bytes());
+            idx1.extend_from_slice(&((at - (movi_data - 4)) as u32).to_le_bytes());
+            idx1.extend_from_slice(&123u32.to_le_bytes());
+        }
+    }
+    let mut data = [head, list(b"movi", &movi), chunk(b"idx1", &idx1)].concat();
+    let riff = (data.len() - 8) as u32;
+    data[4..8].copy_from_slice(&riff.to_le_bytes());
+    let len = data.len() as u64;
+    let film = Film { data, chunks, len };
+
+    let rates = told(&film, true, Some(film.len));
+    assert!(rates.iter().any(|bitrate| bitrate.bits_per_second > 0));
+}

@@ -1067,8 +1067,12 @@ impl Element for AviDemux {
         if self.pad_streams.is_empty() {
             return Err(Error::element_failed(ctx.element(), AviError::NoStreams));
         }
-        let video = self.pad_streams.iter().find(|ps| ps.is_video);
-        self.key = video.unwrap_or(&self.pad_streams[0]).stream_index;
+        let video = self
+            .pad_streams
+            .iter()
+            .find(|ps| ps.is_video && ps.clock.is_some_and(riff::Clock::timed));
+        let timed = self.pad_streams.iter().find(|ps| ps.clock.is_some_and(riff::Clock::timed));
+        self.key = video.or(timed).unwrap_or(&self.pad_streams[0]).stream_index;
         self.scan = match self.shared {
             Some(_) => None,
             None => index::scan_for(&header, &movi, &self.header, self.file_len),

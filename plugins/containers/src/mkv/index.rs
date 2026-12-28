@@ -59,6 +59,9 @@ fn points<'a>(v: TrackView<'a>) -> impl Iterator<Item = (u64, u64)> + 'a {
     v.times().iter().copied().zip(v.clusters().iter().copied())
 }
 
+/// An audio track's cues, its lead and how many of the cues the keys so far have passed.
+type AudioCues = (Vec<(u64, u64)>, u64, usize);
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn cue_entries(
     cues: &Cues,
@@ -93,12 +96,12 @@ pub(crate) fn cue_entries_of(
     keys.dedup_by_key(|k| k.0);
     let on = |t: &&Track| linked(t.track_number);
     let video = tracks.iter().filter(on).any(|t| is_video_family(family_for(&t.codec_id)));
-    let audio: Vec<(Vec<(u64, u64)>, u64)> = tracks
+    let mut audio: Vec<AudioCues> = tracks
         .iter()
         .filter(on)
         .filter(|t| is_audio_family(family_for(&t.codec_id)))
         .filter(|t| !video || lead_of(t).pre_roll > SHORT_PRE_ROLL)
-        .map(|t| (of(t.track_number), audio_lead(t, tick)))
+        .map(|t| (of(t.track_number), audio_lead(t, tick), 0))
         .collect();
     let mut captions: Vec<(u64, u64, u64)> = spans
         .iter()
@@ -109,19 +112,19 @@ pub(crate) fn cue_entries_of(
     // A linked caption track the Cues leave out may have a caption up at any key, so every
     // entry goes back the reach for it.
     let uncued = left_out.iter().any(|&t| linked(t));
-    let floor =
-        |list: &[(u64, u64)], ns: u64| list[..list.partition_point(|p| p.0 <= ns)].last().copied();
     // A caption up at a key, or starting before the next key, restarts at the key below its
     // block. A remux writes a bitmap block by its decode time, ahead of the key of the time it
     // shows at, so the one up at a target past the key may lie before the key's Cluster. The
     // keys are also held ascending by byte, and the captions are swept once as the keys go up.
     // Both were a scan per key, minutes on a Cues of a few hundred thousand points.
-    let mut by_byte: Vec<(u64, u64)> = keys.iter().map(|&(t, b)| (b, t)).collect();
+    // With no caption to place, as in most files, none of it is asked.
+    let swept = if captions.is_empty() { &[][..] } else { &keys[..] };
+    let mut by_byte: Vec<(u64, u64)> = swept.iter().map(|&(t, b)| (b, t)).collect();
     by_byte.sort_unstable();
     let mut text: Vec<Option<(u64, u64)>> = vec![None; keys.len()];
     let mut up: BinaryHeap<Reverse<(u64, u64, u64)>> = BinaryHeap::new();
     let mut next = 0;
-    for (i, &(time, byte)) in keys.iter().enumerate() {
+    for (i, &(time, byte)) in swept.iter().enumerate() {
         let until = keys.get(i + 1).map_or(u64::MAX, |key| key.0);
         while let Some(&(start, end, byte)) = captions.get(next).filter(|c| c.0 < until) {
             up.push(Reverse((byte, start, end)));
@@ -153,9 +156,12 @@ pub(crate) fn cue_entries_of(
         .map(|(&(time, byte), text)| {
             let mut earliest = (time, byte);
             let near = |at: &(u64, u64)| !video || byte.saturating_sub(at.1) <= PRE_ROLL_BYTES;
-            for (own, lead) in &audio {
+            for (own, lead, passed) in &mut audio {
                 let list = if own.is_empty() { &keys[..] } else { &own[..] };
-                if let Some(at) = floor(list, time.saturating_sub(*lead)).filter(near) {
+                // the keys ascend, so what the last one passed stays passed
+                let from = time.saturating_sub(*lead);
+                *passed += list[*passed..].iter().take_while(|p| p.0 <= from).count();
+                if let Some(at) = list[..*passed].last().copied().filter(near) {
                     earliest = earliest.min(at);
                 }
             }
@@ -651,6 +657,52 @@ mod tests {
             tracks[1] = track(2, codec);
             let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
             assert_ne!(restarts(&entries), keys, "{codec} keeps its pre-roll");
+        }
+    }
+
+    /// Each entry restarts where a search of the audio's cues for its lead finds it.
+    #[test]
+    fn generated_audio_cues_restart_each_entry_where_a_search_does() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let tick = 1_000_000;
+        for round in 0..200 {
+            let (mut cues, video) = (Vec::new(), round % 3 > 0);
+            for number in 1..=3 {
+                let (mut time, mut byte) = (below(S), 1_000 + below(1_000));
+                for _ in 0..below(60) {
+                    cues.push(cue(number, time, byte, None));
+                    time += below(3) * below(S / 10);
+                    byte += below(PRE_ROLL_BYTES);
+                }
+            }
+            cues.sort_by_key(|c| c.time_ns);
+            let tracks = [track(1, "V_VP9"), track(2, "A_OPUS"), track(3, "A_VORBIS")];
+            let linked = |n: u64| n > 1 || video;
+            let list = |number: u64| -> Vec<(u64, u64)> {
+                cues.iter().filter(|c| c.track == number).map(|c| (c.time_ns, c.byte)).collect()
+            };
+            let entries = cue_entries(&cues, &tracks, &linked, tick);
+            let keys: Vec<(u64, u64)> = entries.iter().map(|e| (e.time_ns, e.byte)).collect();
+            for entry in &entries {
+                let mut earliest = (entry.time_ns, entry.byte);
+                for t in &tracks[1..] {
+                    let own = Some(list(t.track_number)).filter(|own| !own.is_empty());
+                    let own = own.unwrap_or_else(|| keys.clone());
+                    let from = entry.time_ns.saturating_sub(audio_lead(t, tick));
+                    let found = own[..own.partition_point(|p| p.0 <= from)].last().copied();
+                    let near =
+                        |p: &(u64, u64)| !video || entry.byte.saturating_sub(p.1) <= PRE_ROLL_BYTES;
+                    earliest = found.filter(near).map_or(earliest, |found| earliest.min(found));
+                }
+                let want = restart_of(earliest, entry.time_ns, entry.byte);
+                assert_eq!((entry.restart_ns, entry.restart), want, "round {round}");
+            }
         }
     }
 

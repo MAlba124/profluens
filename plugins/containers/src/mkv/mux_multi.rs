@@ -52,7 +52,7 @@ pub const fn short_free(cap: u64) -> u64 {
 /// pool. A pool past them is not looked at.
 const POOLS_MAX: usize = MAX_TRACKS + 2;
 
-/// What a mux holds of one pool, `memory` one of the buffers to read it by.
+/// What a mux holds of one pool, `memory` the last buffer counted, to read it by.
 #[derive(Clone, Copy)]
 struct HeldPool<'a> {
     id: PoolId,
@@ -64,7 +64,8 @@ struct HeldPool<'a> {
 
 impl HeldPool<'_> {
     /// Whether the pool has at most [`short_free`] slots free while the mux holds half of them or
-    /// more, or no bytes for one more buffer as wide as the widest while it holds a third of those.
+    /// more, or no bytes for one more buffer as wide as the widest while it holds an eighth of
+    /// those. A demuxer fills the rest with a few large windows, so one held may be what it needs.
     fn short(&self) -> bool {
         let slots = |(out, cap): (u64, u64)| {
             self.count >= cap / 2 && cap.saturating_sub(out) <= short_free(cap)
@@ -72,7 +73,7 @@ impl HeldPool<'_> {
         // a size class is at most a quarter past the bytes asked for
         let next = self.widest + self.widest / 4;
         let sized = |(out, budget): (u64, u64)| {
-            self.bytes >= budget / 3 && budget.saturating_sub(out) < next
+            self.bytes >= budget / 8 && budget.saturating_sub(out) < next
         };
         self.memory.pool_in_use().is_some_and(slots)
             || self.memory.pool_bytes_in_use().is_some_and(sized)
@@ -86,18 +87,22 @@ pub(crate) struct HeldPools<'a> {
 }
 
 impl<'a> HeldPools<'a> {
-    /// Counts a held buffer of the pool `memory` came from.
+    /// Counts a held buffer of the pool `memory` came from. A view keeps all of its slot from the
+    /// pool, so it weighs that, and views of one slot in a row weigh it once.
     pub(crate) fn add(&mut self, memory: &'a Memory) {
         let Some(id) = memory.pool_id() else { return };
-        let len = memory.len() as u64;
+        let bytes = memory.pool_charge().max(memory.len() as u64);
         for entry in &mut self.pools {
             match entry {
                 Some(pool) if pool.id == id => {
-                    (pool.count, pool.bytes) = (pool.count + 1, pool.bytes + len);
-                    pool.widest = pool.widest.max(len);
+                    if pool.memory.slot_id() != memory.slot_id() {
+                        pool.bytes += bytes;
+                    }
+                    (pool.count, pool.memory) = (pool.count + 1, memory);
+                    pool.widest = pool.widest.max(bytes);
                 }
                 Some(_) => continue,
-                None => *entry = Some(HeldPool { id, count: 1, bytes: len, widest: len, memory }),
+                None => *entry = Some(HeldPool { id, count: 1, bytes, widest: bytes, memory }),
             }
             return;
         }
@@ -985,7 +990,7 @@ mod tests {
     use crate::mkv::element::annexb_tests::{
         H264, IDR, P_REFUSED, P_SLICE, PPS, SPS, buffer, ctx_of, length_prefixed, unit,
     };
-    use profluens_core::memory::Pool;
+    use profluens_core::memory::{Pool, PoolConfig};
 
     /// `lanes` AAC lanes past their header.
     fn aac_lanes(lanes: u32) -> (MkvMuxN, Ctx) {
@@ -1043,6 +1048,30 @@ mod tests {
 
     fn in_cluster(mux: &MkvMuxN) -> usize {
         mux.writer.as_ref().map_or(0, |writer| writer.held().count())
+    }
+
+    /// Three small views of one of four windows keep a quarter of the pool, whatever their size.
+    #[test]
+    fn a_view_weighs_the_window_it_keeps() {
+        const WINDOW: usize = 1 << 20;
+        let config = PoolConfig { bytes: 4 * WINDOW as u64, ..PoolConfig::heap(4096, 64) };
+        let pool = Pool::with_config(config);
+        let window = || pool.try_acquire_sized(WINDOW).unwrap().expect("within the budget");
+        let mut first = window();
+        first.set_len(WINDOW);
+        assert_eq!(first.pool_charge(), WINDOW as u64);
+        let views: Vec<Memory> = (0..3).map(|at| first.slice(at * 100, 100).unwrap()).collect();
+        drop(first);
+        let held = || {
+            let mut held = HeldPools::default();
+            views.iter().for_each(|view| held.add(view));
+            (held.short(), held.pools[0].map(|pool| (pool.count, pool.bytes, pool.widest)))
+        };
+        assert_eq!(held(), (false, Some((3, WINDOW as u64, WINDOW as u64))), "room for more");
+        let others = [window(), window(), window()];
+        assert!(held().0, "the views keep what the next window needs");
+        drop(others);
+        assert!(!held().0);
     }
 
     #[test]

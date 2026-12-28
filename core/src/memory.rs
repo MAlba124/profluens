@@ -2129,6 +2129,15 @@ impl Memory {
         Some(Pool { inner }.sized_in_use())
     }
 
+    /// The bytes of the pool's budget this view's slot takes, whatever part of it is viewed, zero
+    /// for a slot that takes none.
+    pub fn pool_charge(&self) -> u64 {
+        match self.region() {
+            Some(r) if matches!(r.kind, Kind::Small(_)) => r.slot_size as u64,
+            _ => 0,
+        }
+    }
+
     /// Whether this is the one view of its slot, so writing to it copies nothing.
     #[inline]
     pub fn is_unique(&self) -> bool {
@@ -2886,6 +2895,7 @@ mod tests {
         assert_eq!(first.pool_bytes_in_use(), Some((0, 256)), "slots take none of the budget");
         let sized = pool.try_acquire_sized(100).unwrap().expect("within the budget");
         assert_eq!(first.pool_bytes_in_use(), Some((128, 256)), "a class of 128");
+        assert_eq!(first.pool_charge(), 0, "a slot takes none of the budget");
         drop(sized);
         drop(pool);
         assert_eq!(first.pool_in_use(), None, "the pool is gone");

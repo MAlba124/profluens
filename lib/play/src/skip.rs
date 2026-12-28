@@ -641,10 +641,7 @@ mod tests {
         input.video_keys.ahead_reached = false;
         assert_eq!(
             plan_skip(&input, &rebuffer),
-            SkipPlan::SourceSeek {
-                target_pts: Timestamp::from_secs(45),
-                mode: SeekMode::Preview,
-            }
+            SkipPlan::SourceSeek { target_pts: Timestamp::from_secs(45), mode: SeekMode::Preview }
         );
     }
 }

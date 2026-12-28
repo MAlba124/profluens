@@ -1413,8 +1413,8 @@ fn skeleton_bos_is_skipped_before_locking_first_track() {
     file.extend(build_page(0, 0, 0x2222, 1, &[opus_tags]));
     file.extend(build_page(0x04, 1920, 0x2222, 2, &[media, media]));
 
-    let path = std::env::temp_dir()
-        .join(format!("pf_ogg_pull_skeleton_first_{}.ogg", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("pf_ogg_pull_skeleton_first_{}.ogg", std::process::id()));
     std::fs::write(&path, &file).expect("write fixture");
     let out = demux(&path, PUSH);
     let _ = std::fs::remove_file(&path);
@@ -1448,8 +1448,8 @@ fn pushed_chained_extent_reports_unknown_duration() {
         write_page(&mut file, 0x04, 48_000, serial, 2, &lacing, &audio_payload);
     }
 
-    let path = std::env::temp_dir()
-        .join(format!("pf_ogg_pull_chained_extent_{}.ogg", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("pf_ogg_pull_chained_extent_{}.ogg", std::process::id()));
     std::fs::write(&path, &file).expect("write chained fixture");
     let out = demux(&path, PUSH);
     let _ = std::fs::remove_file(&path);

@@ -1170,7 +1170,9 @@ impl VaapiPostProc {
         if !cpu {
             match self.imported(frame, kind, modifier) {
                 Ok(id) => return Ok(id),
-                Err(e) if either && modifier == profluens_video::gpuframe::DRM_FORMAT_MOD_LINEAR => {
+                Err(e)
+                    if either && modifier == profluens_video::gpuframe::DRM_FORMAT_MOD_LINEAR =>
+                {
                     log!(ctx, Level::Warn, "import_refused", layout = kind.name, err = e.name());
                     if let Some(g) = &mut self.gpu_in {
                         g.cpu = true;
@@ -1390,10 +1392,9 @@ impl Element for VaapiPostProc {
                     &[]
                 }
             };
-            let pairs = formats
-                .iter()
-                .chain(linear.iter())
-                .flat_map(|entry| entry.modifiers.iter().map(move |&modifier| (entry.fourcc, modifier)));
+            let pairs = formats.iter().chain(linear.iter()).flat_map(|entry| {
+                entry.modifiers.iter().map(move |&modifier| (entry.fourcc, modifier))
+            });
             let (combined, _) = DmabufFormat::group(pairs);
             gpuframe::with_gpu_offers(&combined, |gpu| {
                 let mut all: Vec<OfferSpec<'_>> = gpu.to_vec();

@@ -271,8 +271,8 @@ impl Av1 {
         if let Err(e) = sent {
             out.warn(Av1DecError::Unit(e));
         } else if still {
-            let drained = decoder
-                .drain(|p| last.take(p.serial(), p, |p| Self::place(held, supply, p, out)));
+            let drained =
+                decoder.drain(|p| last.take(p.serial(), p, |p| Self::place(held, supply, p, out)));
             last.flush(|p| Self::place(held, supply, p, out));
             if let Err(e) = drained {
                 out.warn(Av1DecError::Unit(e));

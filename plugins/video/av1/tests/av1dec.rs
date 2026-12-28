@@ -747,10 +747,7 @@ fn an_unknown_property_is_refused_at_the_call_site() {
     assert!(p.set(dec, "cores", Value::Int(2)).is_err());
 }
 
-fn run_pipeline_with_slot(
-    units: Vec<Vec<u8>>,
-    initial_slot: usize,
-) -> Vec<(Timestamp, Vec<u8>)> {
+fn run_pipeline_with_slot(units: Vec<Vec<u8>>, initial_slot: usize) -> Vec<(Timestamp, Vec<u8>)> {
     let frames = Arc::new(Mutex::new(Vec::new()));
     let mut pipeline = Pipeline::new();
     pipeline.set_pool(initial_slot, 8);

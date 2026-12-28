@@ -446,11 +446,13 @@ fn text_cue_after_refused_sample_keeps_discont() {
         }
     }
 
-    let read_u32 = |data: &[u8], at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+    let read_u32 =
+        |data: &[u8], at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
     let write_u32 = |data: &mut [u8], at: usize, value: u32| {
         data[at..at + 4].copy_from_slice(&value.to_be_bytes());
     };
-    let read_u64 = |data: &[u8], at: usize| u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
+    let read_u64 =
+        |data: &[u8], at: usize| u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
     let write_u64 = |data: &mut [u8], at: usize, value: u64| {
         data[at..at + 8].copy_from_slice(&value.to_be_bytes());
     };
@@ -464,8 +466,8 @@ fn text_cue_after_refused_sample_keeps_discont() {
         if moov.1 > mdat { head_of(data) } else { data[..moov.1 + moov.2].to_vec() }
     };
 
-    let input = std::env::temp_dir()
-        .join(format!("pf_mp4_keys_text_discont_{}.srt", std::process::id()));
+    let input =
+        std::env::temp_dir().join(format!("pf_mp4_keys_text_discont_{}.srt", std::process::id()));
     std::fs::write(
         &input,
         "1\n00:00:00,000 --> 00:00:01,000\nfirst\n\n2\n00:00:02,000 --> 00:00:03,000\nok\n",
@@ -555,14 +557,16 @@ fn reframe_failure_marks_next_sample_discont() {
             let mut events = self.0.lock().unwrap();
             while let Some(buf) = inputs.pop() {
                 if !buf.flags.contains(BufferFlags::HEADER) {
-                    events.push((buf.pts.nanos().unwrap(), buf.flags.contains(BufferFlags::DISCONT)));
+                    events
+                        .push((buf.pts.nanos().unwrap(), buf.flags.contains(BufferFlags::DISCONT)));
                 }
             }
             Ok(Flow::Ok)
         }
     }
 
-    let Some(mut file) = movie("h264_reframe_discont.mp4", &["-c:v", "libx264", "-g", "24", "-bf", "0"])
+    let Some(mut file) =
+        movie("h264_reframe_discont.mp4", &["-c:v", "libx264", "-g", "24", "-bf", "0"])
     else {
         return;
     };

@@ -232,8 +232,9 @@ impl Look {
                     if !known && !rows.iter().any(|(sample, _)| sample.track() == self.track) {
                         self.dts.clear();
                     }
-                    rows.into_iter()
-                        .for_each(|(sample, ticks)| self.sample(tables, (sample, i64::from(ticks))));
+                    rows.into_iter().for_each(|(sample, ticks)| {
+                        self.sample(tables, (sample, i64::from(ticks)))
+                    });
                     self.moof_body.clear();
                 }
             }

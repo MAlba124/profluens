@@ -833,17 +833,9 @@ impl Player {
     }
 
     /// Launches a caller-constructed pipeline (for network, HLS, DASH, RAOP, or AirPlay sources).
-    pub fn start_pipeline(
-        pipeline: Pipeline,
-        handles: CustomHandles,
-    ) -> Result<Self, PlayError> {
+    pub fn start_pipeline(pipeline: Pipeline, handles: CustomHandles) -> Result<Self, PlayError> {
         let drive_rebuffer = handles.video_buffer.is_some() || handles.audio_buffer.is_some();
-        Self::start_pipeline_with_scope(
-            pipeline,
-            handles,
-            BranchScope::new([], []),
-            drive_rebuffer,
-        )
+        Self::start_pipeline_with_scope(pipeline, handles, BranchScope::new([], []), drive_rebuffer)
     }
 
     /// Launches a caller-constructed pipeline with an explicit local-seek `branch_scope`
@@ -875,11 +867,7 @@ impl Player {
         push_item_buffers(
             &buffers_by_item,
             ItemId(1),
-            ItemBuffers {
-                video: handles.video_buffer,
-                audio: handles.audio_buffer,
-                branch_scope,
-            },
+            ItemBuffers { video: handles.video_buffer, audio: handles.audio_buffer, branch_scope },
         );
         let (run_thread, run_error, run_finished) = spawn_run_thread(pipeline)?;
 
@@ -1415,11 +1403,8 @@ impl Player {
                 } else {
                     SeekSnap::Accurate
                 };
-                let fallback = SeekDispatch {
-                    target: land_pts,
-                    snap: fallback_snap,
-                    kind: SeekKind::Source,
-                };
+                let fallback =
+                    SeekDispatch { target: land_pts, snap: fallback_snap, kind: SeekKind::Source };
                 return match self.dispatch_source_seek(fallback) {
                     Ok(SeekStatus::Deferred) => {
                         Ok(SmartSeekOutcome::Deferred { target_pts: land_pts })
@@ -3377,6 +3362,7 @@ fn add_start_holding_test_element(pipeline: &mut Pipeline, hold_ms: u64) -> [Ele
 )]
 mod tests {
     use super::*;
+    #[cfg(feature = "pipewire")]
     use crate::gapless::AnchorState;
     #[cfg(feature = "pipewire")]
     use std::io::Write;

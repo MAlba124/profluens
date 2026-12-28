@@ -14,10 +14,7 @@ fn expected_mapped_type(stream_type: u8) -> Option<Codec> {
 }
 
 fn private_result_is_supported(codec: Option<Codec>) -> bool {
-    matches!(
-        codec,
-        None | Some(Codec::Subpicture | Codec::Ac3 | Codec::Dts | Codec::Lpcm)
-    )
+    matches!(codec, None | Some(Codec::Subpicture | Codec::Ac3 | Codec::Dts | Codec::Lpcm))
 }
 
 /// A nonzero PSM stream_type is authoritative for a non-private stream ID.

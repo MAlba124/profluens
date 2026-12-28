@@ -392,12 +392,9 @@ fn empty_keyframe_tag_keeps_need_key() {
     let empty_key = [0x17u8, 0x01, 0, 0, 0];
     let delta = [0x27u8, 0x01, 0, 0, 0, 0, 0, 0, 1, 0x41];
     let key = [0x17u8, 0x01, 0, 0, 0, 0, 0, 0, 1, 0x65];
-    for (ts_ms, body) in [
-        (0u32, &empty_key[..]),
-        (40, &delta[..]),
-        (80, &key[..]),
-        (120, &delta[..]),
-    ] {
+    for (ts_ms, body) in
+        [(0u32, &empty_key[..]), (40, &delta[..]), (80, &key[..]), (120, &delta[..])]
+    {
         data.push(9);
         let size = body.len() as u32;
         data.extend_from_slice(&size.to_be_bytes()[1..]);

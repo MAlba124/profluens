@@ -134,6 +134,11 @@ impl Gauge {
         self.fed.stretch.store(stretch, Relaxed);
     }
 
+    /// Feeder. The stretch it stands in.
+    pub fn stretch(&self) -> u64 {
+        self.fed.stretch.load(Relaxed)
+    }
+
     /// Feeder. Nothing more comes in this stretch, so a link's marks read high.
     pub fn end(&self) {
         self.fed.ended.store(1, Relaxed);
@@ -156,6 +161,12 @@ impl Gauge {
             self.taken.stretch.store(stretch, Relaxed);
         }
         moved
+    }
+
+    /// The stretch the feeder and the taker stand in.
+    #[cfg(test)]
+    pub(crate) fn stretches(&self) -> (u64, u64) {
+        (self.fed.stretch.load(Relaxed), self.taken.stretch.load(Relaxed))
     }
 
     pub fn reset(&self) {

@@ -6,7 +6,7 @@ use crate::batch::{Batch, Inputs};
 use crate::buffer::BufferFlags;
 use crate::bus::{BusMessage, BusSender};
 use crate::clock::{Clock, Nap};
-use crate::command::{Command, Control, Cursor, Finish, PLAYING};
+use crate::command::{BranchScope, Command, Control, Cursor, Finish, PLAYING};
 use crate::counters::ElementCounters;
 use crate::ctx::{AnnouncePayload, Ctx, PadFormats, PadOffers, SeekTarget, StopReason};
 use crate::element::{Element, Flow};
@@ -200,6 +200,8 @@ impl GroupShared {
 }
 
 pub(crate) struct UpLink {
+    /// The element that feeds it.
+    pub(crate) src: ElementId,
     pub(crate) pad: SinkPad,
     pub(crate) data: Consumer<Batch>,
     pub(crate) shells: Producer<Batch>,
@@ -218,7 +220,9 @@ pub(crate) struct UpLink {
 }
 
 impl UpLink {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        src: ElementId,
         pad: SinkPad,
         data: Consumer<Batch>,
         shells: Producer<Batch>,
@@ -231,6 +235,7 @@ impl UpLink {
         let seen = (0, 0, Timestamp::NONE);
         let marked = level.marked();
         UpLink {
+            src,
             pad,
             data,
             shells,
@@ -249,10 +254,28 @@ impl UpLink {
         }
     }
 
-    fn set_in_seek_gen(&mut self, in_seek_gen: Option<u64>) {
-        self.in_seek_gen = in_seek_gen;
+    /// A flush to `seek_gen` that kept what its feeder sent before.
+    fn preserve(&mut self, seek_gen: u64) {
+        self.in_seek_gen.get_or_insert(seek_gen);
         if let Some(next) = &mut self.next {
-            next.0.set_in_seek_gen(in_seek_gen);
+            next.0.preserve(seek_gen);
+        }
+    }
+
+    /// The feeders in `scope`, all of them for `None`, started over for `seek_gen`.
+    fn revive(&mut self, seek_gen: u64, scope: Option<&BranchScope>) {
+        if scope.is_none_or(|scope| scope.contains(self.src)) {
+            (self.in_seek_gen, self.ended) = (None, false);
+            self.restarted(seek_gen);
+        }
+        if let Some(next) = &mut self.next {
+            next.0.revive(seek_gen, scope);
+        }
+    }
+
+    fn restarted(&mut self, seek_gen: u64) {
+        if self.level.restarted(seek_gen) {
+            self.end = Timestamp::NONE;
         }
     }
 }
@@ -447,6 +470,8 @@ pub(crate) struct Group {
     seek_gen: u64,
     /// Generation of the last full seek applied, a scoped flush leaves it alone.
     full_seek_gen: u64,
+    /// The generation this group last started its outputs over in.
+    restart_gen: u64,
     /// Splices applied, so a feed loop sees its links change under a batch.
     splices: u32,
     /// Joined and yet to push, the driver waits on the first batch to splice.
@@ -725,6 +750,7 @@ impl Group {
             outside: false,
             seek_gen,
             full_seek_gen: seek_gen,
+            restart_gen: seek_gen,
             splices: 0,
             prerolling: false,
             applied: cursor.get(),
@@ -962,21 +988,22 @@ impl Group {
 
     fn preserve_in_seek_gen(&mut self) {
         for up in &mut self.upstream {
-            let floor = up.in_seek_gen.unwrap_or(self.seek_gen);
-            up.set_in_seek_gen(Some(floor));
+            up.preserve(self.seek_gen);
         }
     }
 
-    /// The oldest generation a link joined at `joined_at` may still carry, None for the group's.
-    /// Its producer pushed since the join, so only a flush that reached it made that stale.
-    fn join_floor(&self, pad: SinkPad, joined_at: u64) -> Option<u64> {
+    /// Place a link joined at `joined_at` in the generation its feeder last started over in. It
+    /// pushed since the join, so only a flush that reached it made that stale.
+    fn place(&self, up: &mut UpLink, joined_at: u64) {
         let after = joined_at.max(self.full_seek_gen);
-        if after >= self.seek_gen {
-            return None;
+        let mut floor = self.seek_gen;
+        if after < floor {
+            let flushed = self.shared.control.last_flush_of(up.src, after, floor);
+            floor = flushed.unwrap_or(after);
         }
-        let (control, head) = (&self.shared.control, self.ids[0]);
-        let floor = control.last_flush_into(head, pad, after, self.seek_gen).unwrap_or(after);
-        (floor < self.seek_gen).then_some(floor)
+        // Both ends of a level must stand in the same stretch.
+        up.restarted(floor);
+        up.in_seek_gen = (floor < self.seek_gen).then_some(floor);
     }
 
     fn seek(&mut self, seek_gen: u64, to_time: Timestamp) -> Result<(), Error> {
@@ -1021,6 +1048,7 @@ impl Group {
             self.tail_counted = (0, 0);
             self.weave.restart();
             self.restart = Restart::Idle;
+            self.restart_gen = self.seek_gen;
             let tail = self.elements.len() - 1;
             for down in self.downstream.iter_mut() {
                 down.level.restart(self.seek_gen);
@@ -1314,7 +1342,7 @@ impl Group {
         let tail = self.elements.len() - 1;
         for mut d in down {
             let pad = d.pad;
-            d.level.restart(self.seek_gen);
+            d.level.restart(joined_at.max(self.restart_gen));
             self.weave.join(&d);
             let shared = self.downstream.iter().any(|o| o.pad == pad);
             self.ctxs[tail].set_pad_linked(pad, true);
@@ -1355,12 +1383,10 @@ impl Group {
                 i += 1;
                 continue;
             };
+            self.place(&mut joins[i], joined_at);
             match self.upstream.iter_mut().find(|u| u.pad == pad && !u.ended) {
                 Some(old) => {
-                    let mut up = joins.remove(i);
-                    up.level.restarted(self.seek_gen);
-                    up.set_in_seek_gen(old.in_seek_gen);
-                    queue_behind(old, up, Some(format.clone()));
+                    queue_behind(old, joins.remove(i), Some(format.clone()));
                 }
                 None => {
                     self.upstream.retain(|u| u.pad != pad);
@@ -1377,8 +1403,7 @@ impl Group {
             let pad = up.pad;
             self.cut_pads.retain(|p| *p != pad);
             self.ctxs[0].reopen_pad(pad);
-            up.level.restarted(self.seek_gen);
-            up.set_in_seek_gen(self.join_floor(pad, joined_at));
+            self.place(&mut up, joined_at);
             self.upstream.push(up);
             self.elements[0].event(&mut self.ctxs[0], &Event::SinkLinked { pad, on: true })?;
         }
@@ -1428,11 +1453,7 @@ impl Group {
         self.flush_scoped(revive, None)
     }
 
-    fn flush_scoped(
-        &mut self,
-        revive: bool,
-        scope: Option<&crate::command::BranchScope>,
-    ) -> Result<(), Error> {
+    fn flush_scoped(&mut self, revive: bool, scope: Option<&BranchScope>) -> Result<(), Error> {
         self.broadcast(&Event::FlushStart)?;
         for (c, counters) in self.ctxs.iter_mut().zip(&self.counters) {
             c.discard_buffers();
@@ -1443,8 +1464,12 @@ impl Group {
         let tail = self.elements.len() - 1;
         self.weave.restart();
         self.restart = Restart::Idle;
+        if revive {
+            self.restart_gen = self.seek_gen;
+        }
         for d in self.downstream.iter_mut() {
-            d.level.restart(self.seek_gen);
+            // Revived by a join the stream goes on, and its consumer is told of no restart.
+            d.level.restart(if revive { self.seek_gen } else { d.level.stretch() });
             d.seen = UNSEEN;
             d.reread = false;
             if let Some(mut stale) = d.staged.take() {
@@ -1463,21 +1488,12 @@ impl Group {
         for pad in &self.cut_pads {
             self.ctxs[0].set_pad_closed(*pad);
         }
-        let head_id = self.ids[0];
         for up in self.upstream.iter_mut() {
-            let allow_revive = revive
-                && scope.is_none_or(|branch| {
-                    self.shared.control.upstream_in_scope(head_id, up.pad, branch)
-                });
-            if allow_revive {
-                up.set_in_seek_gen(None);
+            if revive {
+                up.revive(self.seek_gen, scope);
             }
-            up.ended &= !allow_revive;
             if up.ended {
                 self.ctxs[0].set_pad_closed(up.pad);
-            }
-            if up.level.restarted(self.seek_gen) {
-                up.end = Timestamp::NONE;
             }
         }
         self.head_done =
@@ -2786,6 +2802,8 @@ mod tests {
     const IN: SinkPad = SinkPad(0);
     const OUT: SrcPad = SrcPad(0);
     const MUX_B: SinkPad = SinkPad(1);
+    /// What feeds the links into a rig.
+    const FEEDER: ElementId = ElementId(90);
     const TEE_Y: SrcPad = SrcPad(1);
     static GAIN: [crate::element::PropDesc; 1] = [crate::element::PropDesc {
         name: "gain",
@@ -3163,6 +3181,7 @@ mod tests {
             let (peer, room) = (Arc::new(Station::new()), Arc::new(Room::new()));
             up_peers.push(Arc::clone(&peer));
             upstream.push(UpLink::new(
+                FEEDER,
                 SinkPad(pad),
                 data,
                 shells,
@@ -6907,7 +6926,7 @@ mod tests {
         let mut rig_inst = rig(vec![probe(&SINK)], &[0], &[]);
         let sink_id = rig_inst.group.ids[0];
 
-        rig_inst.control.branch_flush(MS(75), &[], &[sink_id]).unwrap();
+        rig_inst.control.branch_flush(MS(75), &[], &[FEEDER, sink_id]).unwrap();
         rig_inst.group.apply_commands().unwrap();
 
         assert_eq!(rig_inst.group.seek_gen, 1);
@@ -6948,7 +6967,7 @@ mod tests {
         let sink_id = rig_inst.group.ids[0];
         let other = ElementId(99);
 
-        rig_inst.control.branch_flush(MS(10), &[], &[sink_id]).unwrap();
+        rig_inst.control.branch_flush(MS(10), &[], &[FEEDER, sink_id]).unwrap();
         rig_inst.control.branch_flush(MS(20), &[other], &[]).unwrap();
         rig_inst.group.apply_commands().unwrap();
 
@@ -7074,11 +7093,6 @@ mod tests {
 
         // Scope flushes src_in + join_id, leaving ended src_out outside scope (R3-9).
         let scope = BranchScope::new([src_in], [join_id]);
-        assert!(control.upstream_in_scope(join_id, SinkPad(0), &scope));
-        assert!(
-            !control.upstream_in_scope(join_id, SinkPad(1), &scope),
-            "out-of-scope producer was treated as in-scope"
-        );
         control.branch_flush_scope(MS(50), scope).unwrap();
         for _ in 0..4 {
             for group_idx in stepped.running().to_vec() {
@@ -7374,6 +7388,7 @@ mod tests {
         let (new_tx, new_rx) = spsc::<Batch>(4);
         let (new_shells_tx, _new_shells_rx) = spsc::<Batch>(4);
         let next_up = UpLink::new(
+            FEEDER,
             SinkPad(0),
             new_rx,
             new_shells_tx,
@@ -7414,8 +7429,16 @@ mod tests {
         let (data_tx, data) = spsc::<Batch>(4);
         let (shells, _) = spsc::<Batch>(4);
         let (peer, room) = (Arc::new(Station::new()), Arc::new(Room::new()));
-        let next =
-            UpLink::new(SinkPad(pad), data, shells, peer, room, Arc::default(), Arc::default());
+        let next = UpLink::new(
+            FEEDER,
+            SinkPad(pad),
+            data,
+            shells,
+            peer,
+            room,
+            Arc::default(),
+            Arc::default(),
+        );
         queue_behind(&mut rig.group.upstream[0], next, Some(audio(rate)));
         data_tx
     }
@@ -7450,5 +7473,199 @@ mod tests {
                 assert_eq!(negotiated, Some(2), "{} stale {stale}", desc.name);
             }
         }
+    }
+
+    #[test]
+    fn a_link_joins_in_the_stretch_its_feeder_last_started_over_in() {
+        let mut r = rig(vec![source(1)], &[], &[0]);
+        let feeder = r.group.ids[0];
+        let mut join = |flushed: ElementId, joined_at| {
+            r.control.branch_flush(MS(0), &[], &[flushed]).unwrap();
+            r.group.apply_commands().unwrap();
+            let down = r.group.downstream.pop().unwrap();
+            let level = Arc::clone(&down.level);
+            r.group.splice_adds(vec![down], Vec::new(), None, &[], joined_at).unwrap();
+            level.stretch()
+        };
+        assert_eq!(join(ElementId(99), 0), 0, "a flush that passed it by is no restart");
+        assert_eq!(join(feeder, 1), 2, "one that reached it is");
+        assert_eq!(join(ElementId(99), 3), 3, "it joined later than it restarted");
+    }
+
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, sides: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (mixed ^ (mixed >> 31)) % sides
+        }
+    }
+
+    /// Every link whose ends stand in unlike stretches, once both applied the whole log.
+    fn split_levels(run: &Stepped) -> Vec<(ElementId, u32, (u64, u64))> {
+        let mut split = Vec::new();
+        let head = run.control.log.head();
+        let groups = || run.seats.iter().filter_map(|seat| seat.group.as_ref());
+        if run.control.topology.changing() || groups().any(|group| group.applied != head) {
+            return split;
+        }
+        for group in groups() {
+            for first in &group.upstream {
+                let mut link = Some(first);
+                while let Some(up) = link {
+                    let (fed, taken) = up.level.stretches();
+                    // A closed link is fed no more.
+                    if fed != taken && !up.data.is_closed() {
+                        split.push((group.ids[0], up.pad.0, (fed, taken)));
+                    }
+                    link = up.next.as_ref().map(|next| &next.0);
+                }
+            }
+        }
+        split
+    }
+
+    /// Two sources into a mux, one of them and a tap swapped at random among seeks and flushes.
+    fn shaken(seed: u64) -> Result<(), String> {
+        use crate::command::BranchScope;
+        use crate::pipeline::Pipeline;
+        use crate::topology::Leave;
+
+        let mut dice = Dice(seed);
+        let mut pipe = Pipeline::new();
+        let feeder = |dice: &mut Dice| {
+            let rows = [3, 40, 400][dice.below(3) as usize];
+            Probe { pts_step: MS(10), reload: Some(rows), ..source(rows) }
+        };
+        let through = |desc, reads| Probe { reads, outs: &[0], ..probe(desc) };
+        let main = pipe.add(feeder(&mut dice));
+        let side = pipe.add(feeder(&mut dice));
+        let filter = pipe.add(through(&A_FILTER, &[]));
+        let mux = pipe.add(through(&A_MUX, &[0, 1]));
+        let sink = pipe.add(probe(&A_SINK));
+        pipe.link((main, OUT), (filter, IN)).unwrap();
+        pipe.link((filter, OUT), (mux, IN)).unwrap();
+        pipe.link((side, OUT), (mux, MUX_B)).unwrap();
+        pipe.link((mux, OUT), (sink, IN)).unwrap();
+        for el in [filter, mux, sink] {
+            pipe.set_link_limit(el, Limit::time(MS(40))).unwrap();
+        }
+        let control = pipe.control();
+        let mut run = pipe.step(Arc::new(MockClock::new())).unwrap();
+        let (mut side, mut tap) = (Some(side), None);
+        // The last change and what stood before it, which a failed one puts back.
+        let mut last = (None, side, tap);
+        let mut did = Vec::new();
+        for step in 0..60_000 {
+            // A driver that lags lets a flush in between a commit and its splice.
+            if step >= 400 || dice.below(4) == 0 {
+                run.service();
+            }
+            let ready: Vec<usize> =
+                run.running().iter().copied().filter(|group| run.ready(*group)).collect();
+            if run.running().is_empty() {
+                break;
+            }
+            if ready.is_empty() && step >= 400 {
+                return Err(format!("seed {seed}: at rest for good after {did:?}"));
+            }
+            if !ready.is_empty() {
+                let group = ready[dice.below(ready.len() as u64) as usize];
+                run.pass(group).map_err(|error| format!("seed {seed}: {error} after {did:?}"))?;
+            }
+            let split = split_levels(&run);
+            if !split.is_empty() {
+                return Err(format!("seed {seed}: {split:?} after {did:?}"));
+            }
+            if step >= 400 || dice.below(12) > 0 {
+                continue;
+            }
+            if !pipe.changing() && last.0.is_some() && pipe.failed_change() == last.0 {
+                (side, tap) = (last.1, last.2);
+                last.0 = None;
+                did.push("failed".into());
+            }
+            let before = (side, tap);
+            match dice.below(6) {
+                0 => {
+                    did.push("seek".into());
+                    let _ = control.seek_bytes(MS(0), &[(ALL, 0, MS(0))]);
+                }
+                1..=3 => {
+                    let all: Vec<ElementId> =
+                        [Some(main), side, Some(filter), Some(mux), Some(sink), tap]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    let one = all[dice.below(all.len() as u64) as usize];
+                    let scope = match dice.below(2) {
+                        0 => BranchScope::new([one], []),
+                        _ => BranchScope::new([], [one]),
+                    };
+                    did.push(format!("flush {scope:?}"));
+                    let _ = control.branch_flush_scope(MS(0), scope);
+                }
+                4 if !pipe.changing() => {
+                    let how = [Leave::Drain, Leave::Cut][dice.below(2) as usize];
+                    if let Some(old) = side.take() {
+                        pipe.remove(old, how).unwrap();
+                    }
+                    if dice.below(4) > 0 {
+                        let new = pipe.add(feeder(&mut dice));
+                        pipe.link((new, OUT), (mux, MUX_B)).unwrap();
+                        side = Some(new);
+                    }
+                    did.push(format!("side {how:?} {side:?}"));
+                    last = (pipe.commit().ok(), before.0, before.1);
+                }
+                5 if !pipe.changing() => {
+                    match tap.take() {
+                        Some(old) => pipe.remove(old, Leave::Cut).unwrap(),
+                        None => {
+                            let new = pipe.add(probe(&A_SINK));
+                            pipe.set_link_limit(new, Limit::time(MS(40))).unwrap();
+                            pipe.link((mux, OUT), (new, IN)).unwrap();
+                            tap = Some(new);
+                        }
+                    }
+                    did.push(format!("tap {tap:?}"));
+                    last = (pipe.commit().ok(), before.0, before.1);
+                }
+                _ => continue,
+            }
+            if last.0.is_none() {
+                (side, tap) = before;
+            }
+        }
+        match run.running().is_empty() {
+            true => Ok(()),
+            false => Err(format!("seed {seed}: never ends after {did:?}")),
+        }
+    }
+
+    #[test]
+    fn a_flush_that_leaves_a_feeder_alone_leaves_it_held_by_its_time_limit() {
+        for reached in [false, true] {
+            let mut r = rig(vec![Probe { reads: &[0, 1], ..probe(&MUX) }], &[0, 1], &[0]);
+            let level = Arc::clone(&r.group.upstream[1].level);
+            level.set_limit(Limit::time(MS(40)));
+            level.feed(8, MS(0), MS(40));
+            assert!(level.full());
+            let head = r.group.ids[0];
+            let flush = if reached { vec![FEEDER, head] } else { vec![head] };
+            r.control.branch_flush(MS(0), &[], &flush).unwrap();
+            r.group.apply_commands().unwrap();
+            assert_eq!(level.full(), !reached, "flushed too {reached}");
+        }
+    }
+
+    #[test]
+    fn both_ends_of_a_link_agree_where_its_level_restarts() {
+        let scale = std::env::var("PF_SEED_SCALE").ok().and_then(|scale| scale.parse().ok());
+        let seeds = 400 * scale.unwrap_or(1u64);
+        let wrong: Vec<String> = (0..seeds).filter_map(|seed| shaken(seed).err()).collect();
+        assert!(wrong.is_empty(), "{} seeds: {:#?}", wrong.len(), &wrong[..wrong.len().min(4)]);
     }
 }

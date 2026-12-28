@@ -300,7 +300,7 @@ impl BranchScope {
         &self.flush
     }
 
-    fn contains(&self, elem: ElementId) -> bool {
+    pub(crate) fn contains(&self, elem: ElementId) -> bool {
         self.pivots.contains(&elem) || self.flush.contains(&elem)
     }
 }
@@ -737,45 +737,13 @@ impl Control {
             .map(|(_, scope)| Arc::clone(scope))
     }
 
-    /// The newest scoped flush after `after`, up to `upto`, that reached what feeds `pad` of
-    /// `head`.
-    pub(crate) fn last_flush_into(
-        &self,
-        head: ElementId,
-        pad: crate::id::SinkPad,
-        after: u64,
-        upto: u64,
-    ) -> Option<u64> {
+    /// The newest scoped flush after `after`, up to `upto`, that reached `src`.
+    pub(crate) fn last_flush_of(&self, src: ElementId, after: u64, upto: u64) -> Option<u64> {
         let writer = relock(&self.writer);
         let mut flushes = writer.branch_flushes.iter().rev();
         flushes
-            .find(|(at, scope)| {
-                *at > after && *at <= upto && self.upstream_in_scope(head, pad, scope)
-            })
+            .find(|(at, scope)| *at > after && *at <= upto && scope.contains(src))
             .map(|(at, _)| *at)
-    }
-
-    pub(crate) fn upstream_in_scope(
-        &self,
-        head: ElementId,
-        pad: crate::id::SinkPad,
-        scope: &BranchScope,
-    ) -> bool {
-        let Some(view) = self.view.get() else {
-            return true;
-        };
-        view.read(|snapshot| {
-            let mut found = false;
-            for &(src, _, dst, dst_pad) in &snapshot.edges {
-                if dst == head && dst_pad == pad {
-                    found = true;
-                    if scope.contains(src) {
-                        return true;
-                    }
-                }
-            }
-            !found
-        })
     }
 
     /// Wakes the pipeline run thread without allocating.
@@ -1502,7 +1470,7 @@ mod tests {
             reread: false,
         };
         let from = Arc::new(Station::new());
-        let far = UpLink::new(SinkPad(0), data_far, shells_far, from, room, level, slot);
+        let far = UpLink::new(HEAD, SinkPad(0), data_far, shells_far, from, room, level, slot);
         let topology = &control.topology;
         let ids = [topology.number(), topology.number(), topology.number()];
         let [change, attach, splice] = ids;

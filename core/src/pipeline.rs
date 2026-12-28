@@ -3180,6 +3180,7 @@ impl Pipeline {
         (
             down,
             UpLink::new(
+                edge.src,
                 edge.sink_pad,
                 data_rx,
                 shell_tx,

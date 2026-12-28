@@ -86,7 +86,7 @@ PivotIdx(grp, scope) ==
 GroupInFlush(grp, scope) ==
     \E idx \in 1..MemberCount[grp] : <<grp, idx>> \in scope.flush
 
-\* Group::join_floor: the oldest generation the joined link may still carry.
+\* Group::place: the oldest generation the joined link may still carry.
 JoinFloor(edge, st, cmdLog) ==
     LET after == IF Mutation = "JoinFloorIgnoresSeek" \/ st.fullGen < joinedAt THEN joinedAt
                  ELSE st.fullGen

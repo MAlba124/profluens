@@ -20,6 +20,8 @@ pub enum Suite {
     Ebml,
     Boxes,
     Mpegts,
+    Ps,
+    Ogg,
     Bitstream,
 }
 
@@ -32,6 +34,8 @@ impl Suite {
             "ebml" => Some(Self::Ebml),
             "boxes" => Some(Self::Boxes),
             "mpegts" => Some(Self::Mpegts),
+            "ps" => Some(Self::Ps),
+            "ogg" => Some(Self::Ogg),
             "bitstream" => Some(Self::Bitstream),
             _ => None,
         }
@@ -84,6 +88,30 @@ const MPEGTS_TARGET: Target = Target {
     ],
 };
 
+const PS_TARGET: Target = Target {
+    label: "ps",
+    args: &[
+        "kani",
+        "-p",
+        "profluens-containers",
+        "--no-default-features",
+        "--features",
+        "ps_demux",
+    ],
+};
+
+const OGG_TARGET: Target = Target {
+    label: "ogg",
+    args: &[
+        "kani",
+        "-p",
+        "profluens-containers",
+        "--no-default-features",
+        "--features",
+        "ogg_demux",
+    ],
+};
+
 const BITSTREAM_TARGET: Target =
     Target { label: "bitstream", args: &["kani", "-p", "profluens-bitstream"] };
 
@@ -108,6 +136,8 @@ pub fn run(root: &Path, suite: Suite) -> Result<(), Error> {
             &EBML_TARGET,
             &BOXES_TARGET,
             &MPEGTS_TARGET,
+            &PS_TARGET,
+            &OGG_TARGET,
             &BITSTREAM_TARGET,
         ],
         Suite::Core => &[&CORE_TARGET],
@@ -115,6 +145,8 @@ pub fn run(root: &Path, suite: Suite) -> Result<(), Error> {
         Suite::Ebml => &[&EBML_TARGET],
         Suite::Boxes => &[&BOXES_TARGET],
         Suite::Mpegts => &[&MPEGTS_TARGET],
+        Suite::Ps => &[&PS_TARGET],
+        Suite::Ogg => &[&OGG_TARGET],
         Suite::Bitstream => &[&BITSTREAM_TARGET],
     };
 
@@ -209,6 +241,8 @@ mod tests {
         assert_eq!(Suite::parse("ebml"), Some(Suite::Ebml));
         assert_eq!(Suite::parse("boxes"), Some(Suite::Boxes));
         assert_eq!(Suite::parse("mpegts"), Some(Suite::Mpegts));
+        assert_eq!(Suite::parse("ps"), Some(Suite::Ps));
+        assert_eq!(Suite::parse("ogg"), Some(Suite::Ogg));
         assert_eq!(Suite::parse("bitstream"), Some(Suite::Bitstream));
         assert_eq!(Suite::parse("unknown"), None);
     }

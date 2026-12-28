@@ -1742,3 +1742,82 @@ fn the_last_picture_ahead_of_a_clock_break_keeps_its_time_where_the_video_joins_
     }
     assert!(wrong.is_empty(), "units back, joined at, pictures: {wrong:?}");
 }
+
+/// Removing a PID from the PMT or reassigning it to another stream type detaches the old track.
+#[test]
+fn a_pmt_pid_removal_or_codec_change_detaches_the_old_track() {
+    let audio_pid = 0x101;
+    let moved_video = 0x102;
+    let mut picture = vec![0, 0, 1, 0xB3, 0x06, 0x00, 0x60, 0x13, 0xFF, 0xFF, 0xE0, 0x18];
+    picture.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x8A, 0, 1, 0, 0]);
+    picture.extend_from_slice(&[0, 0, 1, 0, 0, 0x0F, 0xFF]);
+    picture.resize(picture.len() + 900, 0x5A);
+
+    for direct_retype in [false, true] {
+        let rows = [(0x02, VIDEO, &[][..]), (0x03, audio_pid, &[][..])];
+        let mut stream = common::start(&rows, VIDEO);
+        stream.pes(VIDEO, 0, &common::pes_bytes(0xE0, Some(90_000), None, &picture, false));
+        stream.pes(audio_pid, 0, &common::pes_bytes(0xC0, Some(90_000), None, &[0x5A; 100], true));
+
+        // Move video to a new PID to confirm later PMTs are applied.
+        stream.section(
+            0x1000,
+            &common::pmt_section(
+                1,
+                1,
+                moved_video,
+                &[],
+                &[(0x02, moved_video, &[]), (0x03, audio_pid, &[])],
+            ),
+        );
+        for _ in 0..40 {
+            stream.null();
+        }
+        stream.pes(moved_video, 0, &common::pes_bytes(0xE0, Some(180_000), None, &picture, false));
+
+        if !direct_retype {
+            stream.section(
+                0x1000,
+                &common::pmt_section(1, 2, moved_video, &[], &[(0x02, moved_video, &[])]),
+            );
+            for _ in 0..40 {
+                stream.null();
+            }
+        }
+
+        // Reuse the old audio PID as video.
+        let version = if direct_retype { 2 } else { 3 };
+        stream.section(
+            0x1000,
+            &common::pmt_section(
+                1,
+                version,
+                moved_video,
+                &[],
+                &[(0x02, moved_video, &[]), (0x02, audio_pid, &[])],
+            ),
+        );
+        for _ in 0..40 {
+            stream.null();
+        }
+        stream.pes(audio_pid, 0, &common::pes_bytes(0xE1, Some(270_000), None, &picture, false));
+        stream.pes(moved_video, 0, &common::pes_bytes(0xE0, Some(360_000), None, &picture, false));
+
+        let file = stream.out;
+        let demux = TsDemux::new(file.clone()).with_len(file.len() as u64).with_duration(4 * S);
+        let mut play = Play::with(&file, demux, false, 0, 16);
+        let pad = play.pipeline.select(play.demux, 1).unwrap();
+        let audio_seen = Seen::default();
+        let sink = play.pipeline.add(RecSink(Arc::clone(&audio_seen)));
+        play.pipeline.link(play.demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+        play.pipeline.commit().unwrap();
+
+        let (_, video) = play.end();
+        let audio_seen = audio_seen.lock().unwrap().clone();
+        let video_stamps = stamps(&video);
+        for expected in [Some(0), Some(S), Some(3 * S)] {
+            assert!(video_stamps.contains(&expected), "direct={direct_retype} {video_stamps:?}");
+        }
+        assert_eq!(stamps(&audio_seen), vec![Some(0)], "direct={direct_retype}");
+    }
+}

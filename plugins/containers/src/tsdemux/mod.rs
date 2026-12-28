@@ -1083,8 +1083,12 @@ impl TsDemux {
                         *pcr_pid = program.pcr_pid;
                         let from = moved.len();
                         follow(tracks, streams, moved);
-                        for &(from, to) in &moved[from..] {
-                            log!(&*ctx, Level::Info, "pid_moved", from = from, to = to);
+                        for &(old_pid, new_pid) in &moved[from..] {
+                            if new_pid == PID_NONE {
+                                log!(&*ctx, Level::Info, "pid_dropped", from = old_pid);
+                            } else {
+                                log!(&*ctx, Level::Info, "pid_moved", from = old_pid, to = new_pid);
+                            }
                         }
                     }
                 }
@@ -1100,12 +1104,24 @@ impl TsDemux {
             }
         }
         // From the next feed, what was read past the map in this one is lost.
-        for (from, to) in moved.drain(..) {
-            let on = tracks.iter().any(|t| t.pid == to && t.pad.is_some());
-            demux.select(from, false);
-            demux.select(to, on);
-            if let Some(key) = grown.key.as_mut().filter(|key| key.pid == from) {
-                key.pid = to;
+        if !moved.is_empty() {
+            for &(old_pid, _) in moved.iter() {
+                if old_pid != PID_NONE
+                    && !tracks.iter().any(|track| track.pid == old_pid && track.pad.is_some())
+                {
+                    demux.select(old_pid, false);
+                }
+            }
+            for (_, new_pid) in moved.drain(..) {
+                if new_pid != PID_NONE {
+                    let on = tracks.iter().any(|track| track.pid == new_pid && track.pad.is_some());
+                    demux.select(new_pid, on);
+                }
+            }
+            if let Some(key) = grown.key.as_mut()
+                && let Some(track) = tracks.iter().find(|track| track.stream == key.stream)
+            {
+                key.pid = track.pid;
             }
         }
     }
@@ -1126,7 +1142,9 @@ impl TsDemux {
         (track.need_key, track.owed) = (track.kind == StreamKind::Video, false);
         track.pages_due = on;
         track.carry.clear();
-        if let Some(demux) = self.demux.as_mut() {
+        if let Some(demux) = self.demux.as_mut()
+            && track.pid != PID_NONE
+        {
             demux.select(track.pid, on);
         }
         let gone = track.stream;
@@ -1198,26 +1216,64 @@ impl TsDemux {
     }
 }
 
-/// Each track whose PID the new map `streams` left out follows the stream of its type at its
-/// place among that type's streams, onto a PID no other track reads. `(from, to)` per move.
+/// Each track whose PID the new map `streams` left out or gave to another stream type follows
+/// the stream of its type at its place among that type's streams, onto a PID no other track reads.
+/// Tracks without a replacement are detached to `PID_NONE`. `(from, to)` per change.
 #[cfg(feature = "ts_demux")]
 fn follow(tracks: &mut [Track], streams: &[StreamInfo], moved: &mut Vec<(u16, u16)>) {
-    for at in 0..tracks.len() {
-        let t = &tracks[at];
-        if streams.iter().any(|s| s.pid == t.pid) {
+    let start = moved.len();
+    for (index, track) in tracks.iter_mut().enumerate() {
+        if track.pid == PID_NONE {
             continue;
         }
-        let of_type = streams.iter().filter(|s| s.stream_type == t.stream_type);
-        let Some(to) = of_type.map(|s| s.pid).nth(usize::from(t.nth)) else { continue };
-        if tracks.iter().any(|o| o.pid == to) {
+        let kept = streams
+            .iter()
+            .any(|stream| stream.pid == track.pid && stream.stream_type == track.stream_type);
+        if kept {
             continue;
         }
-        let t = &mut tracks[at];
-        moved.push((t.pid, to));
-        t.pid = to;
-        t.need_key = t.kind == StreamKind::Video;
-        (t.run, t.read, t.resume) = (None, None, None);
-        t.carry.clear();
+        let old_pid = track.pid;
+        track.pid = PID_NONE;
+        track.need_key = track.kind == StreamKind::Video;
+        (track.run, track.read, track.resume) = (None, None, None);
+        track.carry.clear();
+        if let Ok(slot) = u16::try_from(index) {
+            moved.push((old_pid, slot));
+        }
+    }
+    for entry in &mut moved[start..] {
+        let index = usize::from(entry.1);
+        let stream_type = tracks[index].stream_type;
+        let nth = usize::from(tracks[index].nth);
+        let replacement = streams
+            .iter()
+            .filter(|stream| stream.stream_type == stream_type)
+            .map(|stream| stream.pid)
+            .nth(nth)
+            .filter(|&pid| pid != PID_NONE && !tracks.iter().any(|other| other.pid == pid));
+        if let Some(new_pid) = replacement {
+            tracks[index].pid = new_pid;
+            entry.1 = new_pid;
+        } else {
+            entry.1 = PID_NONE;
+        }
+    }
+    for index in 0..tracks.len() {
+        if tracks[index].pid != PID_NONE {
+            continue;
+        }
+        let stream_type = tracks[index].stream_type;
+        let nth = usize::from(tracks[index].nth);
+        let replacement = streams
+            .iter()
+            .filter(|stream| stream.stream_type == stream_type)
+            .map(|stream| stream.pid)
+            .nth(nth)
+            .filter(|&pid| pid != PID_NONE && !tracks.iter().any(|other| other.pid == pid));
+        if let Some(new_pid) = replacement {
+            tracks[index].pid = new_pid;
+            moved.push((PID_NONE, new_pid));
+        }
     }
 }
 

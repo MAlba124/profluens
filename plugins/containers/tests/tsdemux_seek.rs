@@ -1821,3 +1821,40 @@ fn a_pmt_pid_removal_or_codec_change_detaches_the_old_track() {
         assert_eq!(stamps(&audio_seen), vec![Some(0)], "direct={direct_retype}");
     }
 }
+
+/// Seeking before any PES timestamp has been read anchors the first unit after the seek at the
+/// seek target time rather than zero.
+#[test]
+fn a_seek_before_first_timestamp_lands_at_target_time() {
+    let rows = [(0x02, VIDEO, &[][..])];
+    let mut stream = Ts::new();
+    stream.section(0, &common::pat_section(1, 0, &[(1, 0x1000)]));
+    stream.section(0x1000, &common::pmt_section(1, 0, VIDEO, &[], &rows));
+    for _ in 0..40 {
+        stream.null();
+    }
+    let head = stream.out.clone();
+
+    let mut picture = vec![0, 0, 1, 0, 0, 0x0F, 0xFF];
+    picture.resize(900, 0x5A);
+    stream.pes(VIDEO, 0, &common::pes_bytes(0xE0, Some(0), Some(0), &picture, false));
+    for _ in 0..8 {
+        stream.null();
+    }
+
+    let seek_byte = stream.out.len() as u64;
+    stream.pes(
+        VIDEO,
+        0,
+        &common::pes_bytes(0xE0, Some(5_400_000), Some(5_400_000), &picture, false),
+    );
+    let file = stream.out;
+
+    let demux = TsDemux::new(head).with_len(file.len() as u64);
+    let play = Play::of(&file, demux, false);
+    let target = Timestamp(60 * S);
+    play.control.seek_bytes(target, &[(ALL, seek_byte, target)]).unwrap();
+    let (_, seen) = play.end();
+
+    assert_eq!(seen.first().and_then(|unit| unit.0), Some(60 * S));
+}

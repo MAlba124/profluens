@@ -1831,6 +1831,11 @@ impl TsDemux {
                     if let Some(target) = target {
                         self.learn();
                         (self.paired, self.began) = (true, target.to_byte);
+                        if self.clock.origin.is_none()
+                            && let Some(target_ns) = target.at.nanos()
+                        {
+                            self.clock.anchor = Some(target_ns);
+                        }
                         if let Some(demux) = self.demux.as_mut() {
                             demux.set_position(target.to_byte);
                         }

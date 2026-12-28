@@ -147,34 +147,6 @@ check_mutants() {
   done
 }
 
-# A bug the Rust still has. The property must fail as the code is and hold with the fixes, so this
-# fails once the model gets them, and the property then belongs in the cfg.
-check_open_bug() {
-  local label="$1"
-  local base_cfg="$2"
-  local spec="$3"
-  local section="$4"
-  local property="$5"
-  local fixes="$6"
-  local rel_cfg=".tmp-check/open_${label}_${property}.cfg"
-  local log="$TMP/open_${label}_${property}.log"
-  awk -v sec="$section" -v prop="$property" '{print} $0 == sec {print "    " prop}' \
-    "$base_cfg" >"$DIR/$rel_cfg"
-  if run_tlc "$rel_cfg" "$spec" "$log"; then
-    echo "FAIL: ${property} holds, the bug is gone: move it into $(basename "$base_cfg")" >&2
-    exit 1
-  fi
-  assert_verification_failure "OPEN BUG ${property}" "$log" \
-    "^Error: (Invariant|Action property) ${property} is violated"
-  sed -i "s/Fixed = {}/Fixed = {${fixes}}/" "$DIR/$rel_cfg"
-  if ! run_tlc "$rel_cfg" "$spec" "$TMP/fixed_${label}_${property}.log"; then
-    echo "FAIL: ${property} does not hold with ${fixes}" >&2
-    tail -n 30 "$TMP/fixed_${label}_${property}.log" >&2
-    exit 1
-  fi
-  echo "  PASS: ${property} holds with ${fixes}"
-}
-
 check_traces() {
   local label="$1"
   local trace_cfg="$2"
@@ -323,28 +295,17 @@ fi
 if should_run "PlayerSplice"; then
 section "PlayerSplice (gapless queue, splice edit, held seek, rebase, rollback)"
 queue check_baseline "PlayerSplice" "$DIR/PlayerSplice.cfg" "$DIR/PlayerSplice.tla" \
-  QueueNext ClearNext ApplyRebase SeekBegin SeekPost HeldLands HeldSkips ItemFlush ItemEos \
+  QueueNext ClearNext ApplyRebase SeekBegin SeekPost DirectSeek HeldLands HeldSkips ItemFlush ItemEos \
   FlightEnds Finish SettleFailed SettleSpliced TellSpliced DriverHook Take BuildFails Recheck \
-  Commit Swap Cancel Fail Unmark Release
+  Commit Swap Cancel Fail
 queue check_baseline "PlayerSplice_Seeks" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla"
-queue check_baseline "PlayerSplice_Fixed" "$DIR/PlayerSpliceFixed.cfg" "$DIR/PlayerSplice.tla"
 queue check_witness "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" WitnessAllPlayed
 check_mutants "PlayerSplice" "$DIR/PlayerSplice.cfg" "$DIR/PlayerSplice.tla" \
-  NoRevive NoRetireOnSwap NoReleaseOnSplice NoReleaseOnFail BusySignalForgotten StashNotArmed NoRecheck
-queue check_open_bug "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
-  INVARIANTS SeekHitsItsItem '"HeldSeek"'
-queue check_open_bug "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
-  PROPERTIES SplicesAtTheEnd '"HeldSeek"'
-queue check_open_bug "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
-  INVARIANTS ClearedStaysOut '"Cleared"'
-queue check_open_bug "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
-  INVARIANTS QueuedIsWaitedFor '"FailLock"'
-queue check_open_bug "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
-  INVARIANTS NothingLeftWaiting '"Cleared", "FailLock"'
-queue check_open_bug "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
-  INVARIANTS ActiveOnTimeline '"Rollback", "LateRebase"'
-queue check_open_bug "PlayerSplice" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
-  INVARIANTS BasesAgree '"HeldSeek", "Rollback", "LateRebase"'
+  NoRevive NoRetireOnSwap NoReleaseOnSplice NoReleaseOnFail BusySignalForgotten StashNotArmed \
+  NoRecheck HeldOutlivesEnd HeldOutlivesFailure NotGivenBack ClearUndone ClearedCommits \
+  ForcedWhenOver NoRetry UnlocksEarly
+check_mutants "PlayerSplice_Seeks" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSplice.tla" \
+  RebaseAlone TakenArmForgotten
 queue check_traces "PlayerSplice" "$DIR/PlayerSpliceTrace.cfg" "$DIR/PlayerSpliceTrace.tla" BadTraceCommitsOverSeek
 fi
 

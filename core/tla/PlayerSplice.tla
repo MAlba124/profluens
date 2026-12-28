@@ -13,7 +13,6 @@ CONSTANTS
     MaxItem,    \* Items 1..MaxItem, the first plays from the start
     MaxSeek,    \* Seeks the app asks for
     MaxClear,   \* Calls of clear_next
-    Fixed,      \* The open bugs taken as fixed, see the properties marked OPEN
     Mutation
 
 Items == 1..MaxItem
@@ -41,6 +40,7 @@ VARIABLES
     \* SpliceState
     active, queued, stashed, inEdit, commitAnchor,
     pending,    \* pending_splices, the item each new one follows
+    under,      \* The newest seek as each item was committed
     \* Run thread
     signal, retry, pc, edit,
     \* App
@@ -51,7 +51,7 @@ VARIABLES
 coreVars == <<seekGen, held, misaimed, finished>>
 pipeVars == <<flight, untold, running, branchGen, atEnd>>
 lineVars == <<armed, ownBase, segments, ownLine>>
-queueVars == <<active, queued, stashed, inEdit, commitAnchor, pending>>
+queueVars == <<active, queued, stashed, inEdit, commitAnchor, pending, under>>
 runVars == <<signal, retry, pc, edit>>
 appVars == <<nextId, call, rebase, seeks, clears>>
 itemVars == <<fate, cleared>>
@@ -92,7 +92,9 @@ Revived(phase) ==
                   !.st = IF phase.over THEN "Ended" ELSE "Playing"]
 
 Released(phase) == IF phase.st = "Held" THEN [phase EXCEPT !.st = "Released"] ELSE phase
-Forced(phase) == [phase EXCEPT !.hasNext = ~phase.retired]
+Forced(phase) ==
+    [phase EXCEPT !.hasNext =
+        ~phase.retired /\ (phase.st \notin {"Ended", "Released"} \/ Mutation = "ForcedWhenOver")]
 Unmarked(phase) == [phase EXCEPT !.hasNext = FALSE]
 Tried(phase) ==
     [phase EXCEPT !.hasNext =
@@ -112,7 +114,7 @@ Init ==
     /\ segments = {1}
     /\ ownLine = [i \in Items |-> i = 1]
     /\ active = 1 /\ queued = None /\ stashed = None /\ inEdit = FALSE /\ commitAnchor = None
-    /\ pending = [i \in Items |-> None]
+    /\ pending = [i \in Items |-> None] /\ under = [i \in Items |-> 0]
     /\ signal = FALSE /\ retry = FALSE /\ pc = "Idle" /\ edit = NoEdit
     /\ nextId = 2 /\ call = NoCall /\ rebase = NoRebase
     /\ seeks = 0 /\ clears = 0
@@ -145,8 +147,8 @@ QueueNext ==
                  /\ queued' = IF inEdit THEN queued ELSE nextId
                  /\ stashed' = IF inEdit THEN nextId ELSE stashed
              ELSE UNCHANGED <<nextId, fate, queued, stashed>>
-    /\ UNCHANGED <<coreVars, pipeVars, lineVars, active, inEdit, commitAnchor, pending, runVars,
-                   call, rebase, seeks, clears, cleared>>
+    /\ UNCHANGED <<coreVars, pipeVars, lineVars, active, inEdit, commitAnchor, pending, under,
+                   runVars, call, rebase, seeks, clears, cleared>>
 
 ClearNext ==
     /\ AppFree
@@ -159,12 +161,12 @@ ClearNext ==
            IF i = active THEN
                IF inEdit THEN Unmarked(anchor[i]) ELSE Released(Unmarked(anchor[i]))
            ELSE IF i = commitAnchor THEN Released(Unmarked(anchor[i])) ELSE anchor[i]]
-    /\ UNCHANGED <<coreVars, pipeVars, lineVars, active, inEdit, commitAnchor, pending, signal, pc,
-                   edit, nextId, call, rebase, seeks>>
+    /\ UNCHANGED <<coreVars, pipeVars, lineVars, active, inEdit, commitAnchor, pending, under,
+                   signal, pc, edit, nextId, call, rebase, seeks>>
 
-\* GaplessTimeline::reset_to: the item is alone on the timeline, also when another plays by now.
+\* GaplessTimeline::rebase: the items before are off the timeline, one that followed since stays.
 ResetTo(item, segs) ==
-    {item} \cup (IF "LateRebase" \in Fixed THEN {i \in segs : i > item} ELSE {})
+    {item} \cup (IF Mutation = "RebaseAlone" THEN {} ELSE {i \in segs : i > item})
 
 \* commit_rebase_entry: the item is on its own stamps.
 Rebased(item) ==
@@ -175,7 +177,7 @@ Rebased(item) ==
        ELSE UNCHANGED <<segments, ownLine>>
 
 \* A seek from before took what was armed for one that never came.
-ArmTaken(item) == "Rollback" \in Fixed /\ ~armed[item]
+ArmTaken(item) == Mutation # "TakenArmForgotten" /\ ~armed[item]
 
 \* apply_pending_rebase, from poll_event and ahead of each seek.
 RebaseReady == rebase # NoRebase /\ (seekGen > rebase.pre \/ held = None)
@@ -214,13 +216,13 @@ SeekPost(plan) ==
            keepArmed == call.moved /\ plan # "Skip" /\ onLive
            \* A refusal leaves the rebase of a held seek alone.
            settles == plan # "Refused" /\ prev # NoRebase
-           commits == settles /\ landed
+           commits == settles /\ (landed \/ (~keepArmed /\ ArmTaken(prev.item)))
            disarmed == (IF settles /\ ~landed /\ ~keepArmed THEN {prev.item} ELSE {})
                        \cup (IF plan = "Skip" THEN {item} ELSE {})
                        \cup (IF plan = "Refused" /\ ~onLive THEN {item} ELSE {})
            \* The rebase of the item before, then the one of this seek.
            segs1 == IF commits /\ prev.item \in segments THEN ResetTo(prev.item, segments) ELSE segments
-           moves == call.moved /\ (plan = "Seek" \/ (plan = "Refused" /\ ArmTaken(item)))
+           moves == call.moved /\ (plan = "Seek" \/ (plan = "Refused" /\ ~onLive /\ ArmTaken(item)))
            segs2 == IF moves /\ item \in segs1 THEN ResetTo(item, segs1) ELSE segs1
            onOwn == (IF commits THEN {prev.item} ELSE {}) \cup (IF moves THEN {item} ELSE {})
        IN /\ held' = IF plan = "Held" THEN item ELSE None
@@ -235,6 +237,18 @@ SeekPost(plan) ==
     /\ call' = NoCall
     /\ UNCHANGED <<misaimed, finished, pipeVars, anchor, queueVars, runVars, nextId, seeks, clears,
                    itemVars>>
+
+\* The app seeks on its own handle of the control, which the splice lock does not keep out. Only
+\* while an edit is built, nothing guards the step from the last look to the commit against it.
+DirectSeek ==
+    /\ AppFree
+    /\ pc = "Edit"
+    /\ seeks < MaxSeek
+    /\ seeks' = seeks + 1
+    /\ seekGen' = seekGen + 1
+    /\ held' = None
+    /\ UNCHANGED <<misaimed, finished, pipeVars, anchor, lineVars, queueVars, runVars, nextId, call,
+                   rebase, clears, itemVars>>
 
 \* -------------------- Core --------------------
 
@@ -304,16 +318,20 @@ Finish ==
 
 \* -------------------- Run thread --------------------
 
-\* settle: a failed change calls its hook at once, settle_pending_change(false).
+\* settle: a failed change calls its hook at once, settle_pending_change(false). Core has dropped
+\* the seek held for the item that goes. A seek since the commit took the old item off the
+\* timeline and put the pipeline on item time, where the old one is given back.
 SettleFailed ==
     /\ pc = "Idle" /\ Unlocked
     /\ flight.st = "Failed"
     /\ LET new == flight.new
            old == pending[new]
            back == active = new
+           sought == back /\ seekGen > under[new] /\ Mutation # "NotGivenBack"
        IN /\ pending' = [pending EXCEPT ![new] = None]
-          /\ segments' = (segments \ {new})
-                 \cup (IF "Rollback" \in Fixed /\ back THEN {old} ELSE {})
+          /\ segments' = IF sought THEN {old} ELSE segments \ {new}
+          /\ ownBase' = [ownBase EXCEPT ![old] = @ \/ sought]
+          /\ ownLine' = [ownLine EXCEPT ![old] = @ \/ sought]
           /\ fate' = [i \in Items |-> IF i = new THEN "Failed"
                                       ELSE IF back /\ i = queued THEN "Dropped" ELSE fate[i]]
           /\ IF back THEN
@@ -323,10 +341,10 @@ SettleFailed ==
                  /\ anchor' = [anchor EXCEPT ![old] =
                         IF Mutation = "NoRevive" THEN @ ELSE Revived(@)]
              ELSE UNCHANGED <<retry, queued, active, anchor>>
-          /\ held' = IF "HeldSeek" \in Fixed /\ held = new THEN None ELSE held
+          /\ held' = IF held = new /\ Mutation # "HeldOutlivesFailure" THEN None ELSE held
     /\ flight' = NoFlight
-    /\ UNCHANGED <<seekGen, misaimed, finished, untold, running, branchGen, atEnd, armed, ownBase, ownLine, stashed,
-                   inEdit, commitAnchor, signal, pc, edit, appVars, cleared>>
+    /\ UNCHANGED <<seekGen, misaimed, finished, untold, running, branchGen, atEnd, armed,
+                   stashed, inEdit, commitAnchor, under, signal, pc, edit, appVars, cleared>>
 
 SettleSpliced ==
     /\ pc = "Idle"
@@ -346,7 +364,7 @@ TellSpliced(new) ==
            IF Mutation = "NoReleaseOnSplice" THEN @ ELSE Released(@)]
     /\ running' = running \ {pending[new]}
     /\ UNCHANGED <<coreVars, flight, branchGen, atEnd, lineVars, active, queued, stashed, inEdit,
-                   commitAnchor, runVars, appVars, itemVars>>
+                   commitAnchor, under, runVars, appVars, itemVars>>
 
 \* run_driver_hook. A change in flight puts the splice off.
 DriverHook ==
@@ -364,29 +382,26 @@ DriverHook ==
           /\ UNCHANGED signal
     /\ UNCHANGED <<coreVars, pipeVars, anchor, lineVars, queueVars, edit, appVars, itemVars>>
 
-\* splice_next_on_run_thread, the first lock.
+\* splice_next_on_run_thread, the first lock. A seek still held goes with the end of its item.
 Take ==
     /\ pc = "Take" /\ Unlocked
     /\ IF ~HeldUnder(anchor[active], seekGen) THEN
            /\ pc' = "Idle"
-           /\ UNCHANGED <<anchor, queued, inEdit, edit, segments, retry>>
-       ELSE IF "HeldSeek" \in Fixed /\ held # None THEN
-           /\ pc' = "Idle"
-           /\ retry' = TRUE
-           /\ UNCHANGED <<anchor, queued, inEdit, edit, segments>>
+           /\ UNCHANGED <<held, anchor, queued, inEdit, edit, segments>>
        ELSE IF queued = None THEN
            /\ pc' = "Idle"
            /\ anchor' = [anchor EXCEPT ![active] = Released(Unmarked(@))]
-           /\ UNCHANGED <<queued, inEdit, edit, segments, retry>>
+           /\ UNCHANGED <<held, queued, inEdit, edit, segments>>
        ELSE
            /\ pc' = "Edit"
            /\ edit' = [new |-> queued, old |-> active, gen |-> seekGen]
            /\ queued' = None
            /\ inEdit' = TRUE
            /\ segments' = segments \cup {queued}
-           /\ UNCHANGED <<anchor, retry>>
-    /\ UNCHANGED <<coreVars, pipeVars, armed, ownBase, ownLine, active, stashed, commitAnchor,
-                   pending, signal, appVars, itemVars>>
+           /\ held' = IF Mutation = "HeldOutlivesEnd" THEN held ELSE None
+           /\ UNCHANGED anchor
+    /\ UNCHANGED <<seekGen, misaimed, finished, pipeVars, armed, ownBase, ownLine, active, stashed,
+                   commitAnchor, pending, under, signal, retry, appVars, itemVars>>
 
 BuildFails ==
     /\ pc = "Edit"
@@ -394,11 +409,12 @@ BuildFails ==
     /\ UNCHANGED <<coreVars, pipeVars, anchor, lineVars, queueVars, signal, retry, edit, appVars,
                    itemVars>>
 
-\* The hold and the seek are looked at once more ahead of the commit.
+\* The hold, the seek and clear_next are looked at once more ahead of the commit.
 Recheck ==
     /\ pc = "Edit" /\ Unlocked
-    /\ IF Mutation # "NoRecheck"
-          /\ (~HeldUnder(anchor[edit.old], edit.gen) \/ seekGen # edit.gen) THEN
+    /\ IF \/ /\ Mutation # "NoRecheck"
+             /\ ~HeldUnder(anchor[edit.old], edit.gen) \/ seekGen # edit.gen
+          \/ Mutation # "ClearedCommits" /\ cleared[edit.new] THEN
            /\ pc' = "Cancel"
            /\ UNCHANGED <<anchor, commitAnchor>>
        ELSE
@@ -406,8 +422,8 @@ Recheck ==
            /\ commitAnchor' = edit.new
            /\ anchor' = [anchor EXCEPT ![edit.new] =
                   IF stashed # None /\ Mutation # "StashNotArmed" THEN Forced(@) ELSE @]
-    /\ UNCHANGED <<coreVars, pipeVars, lineVars, active, queued, stashed, inEdit, pending, signal,
-                   retry, edit, appVars, itemVars>>
+    /\ UNCHANGED <<coreVars, pipeVars, lineVars, active, queued, stashed, inEdit, pending, under,
+                   signal, retry, edit, appVars, itemVars>>
 
 \* commit_at, without the lock. The new item runs from here on.
 Commit(how) ==
@@ -431,6 +447,7 @@ Swap ==
                                       ![new] = IF takes THEN Forced(@) ELSE @]
           /\ active' = new
           /\ pending' = [pending EXCEPT ![new] = edit.old]
+          /\ under' = [under EXCEPT ![new] = edit.gen]
           /\ queued' = IF takes THEN stashed ELSE queued
           /\ fate' = [i \in Items |-> IF i = new THEN "Live"
                                       ELSE IF i = stashed /\ ~takes THEN "Dropped" ELSE fate[i]]
@@ -439,56 +456,48 @@ Swap ==
     /\ pc' = "Idle" /\ edit' = NoEdit
     /\ UNCHANGED <<coreVars, pipeVars, armed, ownBase, ownLine, signal, retry, appVars, cleared>>
 
-\* A seek cancelled the edit. What was stashed takes the place of its item, which else goes back in
-\* the queue. `file` is whether its file could be put back at the start.
+\* put_back_edit, a seek or clear_next cancelled the edit. What was stashed takes the place of its
+\* item, which else goes back in the queue unless it was cleared. `file` is whether its file could
+\* be put back at the start. An end still held asks for the splice again.
 Cancel(file) ==
     /\ pc = "Cancel" /\ Unlocked
     /\ LET new == edit.new
+           gone == cleared[new] /\ Mutation # "ClearUndone"
+           next == IF stashed # None THEN stashed ELSE IF gone \/ ~file THEN None ELSE new
            forced == Forced(anchor[active])
-           gone == "Cleared" \in Fixed /\ cleared[new]
-           over == "Cleared" \in Fixed /\ IsEnded(anchor[active])
-           back == stashed = None /\ ~gone /\ ~over /\ file
-           kept == IF back THEN new ELSE IF over THEN None ELSE stashed
+           kept == IF next # None /\ forced.hasNext THEN next ELSE None
+           now == IF kept = None THEN Released(Unmarked(anchor[active])) ELSE forced
        IN /\ queued' = kept
-          \* let_go_without_next
-          /\ anchor' = [anchor EXCEPT ![active] =
-                 IF kept = None THEN Released(Unmarked(@)) ELSE forced]
+          /\ anchor' = [anchor EXCEPT ![active] = now]
+          /\ retry' = (retry \/ (HeldUnder(now, seekGen) /\ Mutation # "NoRetry"))
           /\ fate' = [i \in Items |->
-                 IF i = stashed /\ over THEN "Dropped"
-                 ELSE IF i # new \/ back THEN fate[i]
-                 ELSE IF gone THEN "Cleared"
-                 ELSE IF stashed # None THEN "Replaced"
-                 ELSE IF file THEN "Dropped" ELSE "Failed"]
+                 IF i = next THEN (IF kept = None THEN "Dropped" ELSE fate[i])
+                 ELSE IF i # new THEN fate[i]
+                 ELSE IF gone THEN "Cleared" ELSE IF stashed # None THEN "Replaced" ELSE "Failed"]
     /\ stashed' = None /\ inEdit' = FALSE /\ commitAnchor' = None
     /\ segments' = segments \ {edit.new}
     /\ pc' = "Idle" /\ edit' = NoEdit
-    /\ UNCHANGED <<coreVars, pipeVars, armed, ownBase, ownLine, active, pending, signal, retry,
+    /\ UNCHANGED <<coreVars, pipeVars, armed, ownBase, ownLine, active, pending, under, signal,
                    appVars, cleared>>
 
-\* The edit failed. The item it was behind is let go of after the lock is.
+\* The edit failed. The item it was behind is let go of under the same lock.
 Fail ==
     /\ pc = "Fail" /\ Unlocked
     /\ fate' = [i \in Items |-> IF i = edit.new THEN "Failed"
                                 ELSE IF i = stashed THEN "Dropped" ELSE fate[i]]
     /\ stashed' = None /\ inEdit' = FALSE /\ commitAnchor' = None
     /\ segments' = segments \ {edit.new}
-    /\ IF "FailLock" \in Fixed THEN
-           /\ anchor' = [anchor EXCEPT ![edit.old] = Released(Unmarked(@))]
-           /\ pc' = "Idle" /\ edit' = NoEdit
-       ELSE pc' = "Unmark" /\ UNCHANGED <<anchor, edit>>
-    /\ UNCHANGED <<coreVars, pipeVars, armed, ownBase, ownLine, active, queued, pending, signal,
-                   retry, appVars, cleared>>
+    /\ IF Mutation = "UnlocksEarly" THEN pc' = "Unmark" /\ UNCHANGED <<anchor, edit>>
+       ELSE /\ anchor' = [anchor EXCEPT ![edit.old] =
+                   IF Mutation = "NoReleaseOnFail" THEN Unmarked(@) ELSE Released(Unmarked(@))]
+            /\ pc' = "Idle" /\ edit' = NoEdit
+    /\ UNCHANGED <<coreVars, pipeVars, armed, ownBase, ownLine, active, queued, pending, under,
+                   signal, retry, appVars, cleared>>
 
+\* Only in the mutant UnlocksEarly.
 Unmark ==
     /\ pc = "Unmark"
-    /\ anchor' = [anchor EXCEPT ![edit.old] = Unmarked(@)]
-    /\ pc' = "Release"
-    /\ UNCHANGED <<coreVars, pipeVars, lineVars, queueVars, signal, retry, edit, appVars, itemVars>>
-
-Release ==
-    /\ pc = "Release"
-    /\ anchor' = [anchor EXCEPT ![edit.old] =
-           IF Mutation = "NoReleaseOnFail" THEN @ ELSE Released(@)]
+    /\ anchor' = [anchor EXCEPT ![edit.old] = Released(Unmarked(@))]
     /\ pc' = "Idle" /\ edit' = NoEdit
     /\ UNCHANGED <<coreVars, pipeVars, lineVars, queueVars, signal, retry, appVars, itemVars>>
 
@@ -501,10 +510,10 @@ Cancels == \E file \in BOOLEAN : Cancel(file)
 
 RunThread ==
     \/ SettleFailed \/ SettleSpliced \/ DriverHook \/ Take \/ BuildFails \/ Recheck
-    \/ Commits \/ Swap \/ Cancels \/ Fail \/ Unmark \/ Release
+    \/ Commits \/ Swap \/ Cancels \/ Fail \/ Unmark
 
 Next ==
-    \/ QueueNext \/ ClearNext \/ ApplyRebase \/ SeekBegin \/ SeekPosts
+    \/ QueueNext \/ ClearNext \/ ApplyRebase \/ SeekBegin \/ SeekPosts \/ DirectSeek
     \/ HeldLands \/ HeldSkips
     \/ \E item \in Items : ItemFlush(item) \/ ItemEos(item) \/ TellSpliced(item)
     \/ FlightDone \/ Finish
@@ -534,8 +543,7 @@ TypeOK ==
     /\ fate \in [Items -> Fates]
     /\ running \subseteq Items /\ segments \subseteq Items /\ untold \subseteq Items
     /\ \A i \in Items : anchor[i].st \in {"Playing", "Ended", "Held", "Released"}
-    /\ pc \in {"Idle", "Take", "Edit", "Commit", "Swap", "Cancel", "Fail", "Unmark",
-               "Release"}
+    /\ pc \in {"Idle", "Take", "Edit", "Commit", "Swap", "Cancel", "Fail", "Unmark"}
 
 \* An item the app was not told of is queued, stashed or in the edit.
 WaitingIsSomewhere ==
@@ -565,31 +573,25 @@ GoesOnAtTheEnd ==
 \* Whatever is asked, the run comes to its end. A hold nobody lets go of would stop it.
 EventuallyOver == <>finished
 
-\* OPEN, HeldSeek: core plans a held seek again on what the graph is by then, and nobody looks for
-\* one ahead of a splice or takes one back with the item a failed change takes away. It lands on
-\* an item it was not asked for, or starts the item before over between the last look and commit.
+\* A seek held for an index lands on the item it was asked for or not at all, and starts no item
+\* over between the last look and the commit.
 SeekHitsItsItem == ~misaimed
 SplicesAtTheEnd ==
     [][(pc = "Commit" /\ pc' = "Swap") => anchor[edit.old].st = "Held"]_vars
 
-\* OPEN, Cleared: an edit a seek cancels puts its item back in the queue after clear_next took it
-\* out. force_has_next also takes one behind an item that is over, which then never plays.
+\* An item clear_next took out of an edit is not queued again and not committed.
 ClearedStaysOut == \A i \in Items : cleared[i] => i # queued
+ClearedIsNotCommitted == [][(pc = "Edit" /\ pc' = "Commit") => ~cleared[edit.new]]_vars
 
-\* OPEN, FailLock: a failed edit clears has_next after it let go of the lock. An item queued in
-\* between, behind a seek, is not waited for and never plays.
 QueuedIsWaitedFor == (queued # None /\ ~finished) => anchor[active].hasNext
 
-\* OPEN, Cleared and FailLock: the run ends with an item in the queue and the app is not told.
+\* The run does not end with an item in the queue the app was not told of.
 NothingLeftWaiting == finished => \A i \in Items : fate[i] # "Waiting"
 
-\* OPEN, Rollback and LateRebase: a seek of the new item takes the one before off the timeline, and
-\* a change that fails after does not put it back. A rebase poll_event sees only after the next
-\* splice takes the new item off.
+\* The item that plays is on the timeline, also one a failed change gave back.
 ActiveOnTimeline == active \in segments
 
-\* OPEN, HeldSeek, Rollback and LateRebase: once nothing is on its way, the app and the stampers have
-\* the item at the same place. A seek in the log meant for another item takes what was armed for a later one.
+\* Once nothing is on its way, the app and the stampers have the item at the same place.
 Settled ==
     /\ call = NoCall /\ rebase = NoRebase /\ held = None
     /\ branchGen[active] = seekGen

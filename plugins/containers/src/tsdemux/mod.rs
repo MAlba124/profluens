@@ -932,7 +932,13 @@ impl TsDemux {
                     let take = (7 - track.carry.len().min(7)).min(data.len());
                     track.carry.extend_from_slice(&data[..take]);
                     data = &data[take..];
-                    Adts::parse(&track.carry).map_or(0, |h| h.frame_len)
+                    if track.carry.len() < 7
+                        && track.carry[0] == 0xFF
+                        && (track.carry.len() < 2 || track.carry[1] & 0xF0 == 0xF0)
+                    {
+                        return;
+                    }
+                    Adts::parse(&track.carry).map_or(0, |header| header.frame_len)
                 }
             };
             let take = need.saturating_sub(track.carry.len()).min(data.len());

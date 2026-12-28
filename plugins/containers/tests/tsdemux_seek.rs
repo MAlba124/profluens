@@ -1858,3 +1858,52 @@ fn a_seek_before_first_timestamp_lands_at_target_time() {
 
     assert_eq!(seen.first().and_then(|unit| unit.0), Some(60 * S));
 }
+
+/// An ADTS header split across three PES packets survives until all seven header bytes arrive.
+#[test]
+fn adts_header_split_across_three_pes_packets_emits_frame() {
+    struct RawPayloadSink(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Element for RawPayloadSink {
+        fn desc(&self) -> &'static ElementDesc {
+            &SINK
+        }
+
+        fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+            while let Some(buf) = inputs.pop() {
+                if !buf.flags.contains(BufferFlags::HEADER) {
+                    let bytes = buf.memory.data()[..buf.memory.len()].to_vec();
+                    self.0.lock().unwrap().push(bytes);
+                }
+            }
+            Ok(Flow::Ok)
+        }
+    }
+
+    let mut stream = Ts::new();
+    stream.section(0, &common::pat_section(1, 0, &[(1, 0x1000)]));
+    stream.section(0x1000, &common::pmt_section(1, 0, 0x101, &[], &[(0x0F, 0x101, &[])]));
+    let pieces: [&[u8]; 3] =
+        [&[0xFF], &[0xF1], &[0x50, 0x80, 0x01, 0x3F, 0xFC, 0x11, 0x22]];
+    for piece in pieces {
+        stream.pes(0x101, 0, &common::pes_bytes(0xC0, None, None, piece, true));
+    }
+
+    let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+    let mut pipeline = Pipeline::with(DebugSpec::default(), false, clock);
+    let src = pipeline.add(MemSrc {
+        file: stream.out.clone(),
+        pull: false,
+        pos: 0,
+        read: Arc::default(),
+    });
+    let demux = pipeline.add(TsDemux::new(stream.out));
+    pipeline.link(src.src(SrcPad(0)), demux.sink(TsDemux::IN)).unwrap();
+    let pad = pipeline.preroll().unwrap().srcs[0].pad;
+    let raw = Arc::default();
+    let sink = pipeline.add(RawPayloadSink(Arc::clone(&raw)));
+    pipeline.link(demux.src(pad), sink.sink(SinkPad(0))).unwrap();
+    pipeline.run().unwrap();
+
+    assert_eq!(raw.lock().unwrap().as_slice(), &[vec![0x11, 0x22]]);
+}

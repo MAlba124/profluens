@@ -1,12 +1,18 @@
-//! Times a file through its demuxer, opened as the player opens it, on one thread with every
-//! track linked to a sink that drops what it gets. Reads are timed apart from the demuxing.
+//! Times a file through its demuxer, opened as the player opens it, with every track linked to a
+//! sink that drops what it gets. On one thread, the reads timed apart from the demuxing.
 //!     cargo run --release -p profluens-containers --example demux_bench -- FILE...
 //!     [--mode push|pull|ordered|file] [--chunk N] [--runs N] [--check]
-//! ordered pulls as from a disk that seeks. file reads through filesrc and the reactor on the
-//! threads a player has, timed whole with the CPU time of the process.
-//! --stored takes H.264 and HEVC units as stored, as the VA-API decoders do.
+//! pull, the default, is how the player reads Matroska and MP4. ordered pulls as from a disk that
+//! seeks. file reads through filesrc and the reactor on the threads a player has, so its demux
+//! time is the whole run's and its reads are not counted. Compare its CPU time, which is steadier.
+//! --stored takes H.264 and HEVC units as stored, as a VA-API decoder linked straight to the
+//! demuxer does. The player of lib/play has a PlaybackBuffer between them and gets Annex B.
 //! --hold keeps the last N buffers of each track, as a slow consumer does.
-//! --check hashes what comes out in place of timing it, to compare two builds.
+//! --check hashes what comes out in place of timing it, to compare two builds. The buffers with
+//! their side data, format changes, tags and the final index are in it. Gaps, bus messages and the
+//! order of the tracks to each other are not. A pushed run may publish another index than
+//! a pulled one, so compare one mode.
+//! The peak is the most the process held for any file so far, so compare one file a process.
 
 // A command line tool, not an element. It allocates and reads the file it is given.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -18,7 +24,7 @@ use std::os::unix::fs::FileExt;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::Buffer;
@@ -29,7 +35,7 @@ use profluens_core::element::{
 };
 use profluens_core::error::Error;
 use profluens_core::event::Event;
-use profluens_core::fetch::drive_file;
+use profluens_core::fetch::{FileError, drive_file};
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::io::IoError;
@@ -41,24 +47,23 @@ use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
 use profluens_core_elements::io::FileSrc;
 use profluens_probe::pipeline::{BuildError, Out, demuxer_from_source, route};
-use profluens_probe::{Caps, OpenAt, Opened, Want};
+use profluens_probe::{Caps, OpenAt, OpenError, Opened, Want};
 
 const USAGE: &str = "usage: demux_bench FILE... [--mode push|pull|ordered|file] [--chunk N] [--runs N] [--check] [--stored] [--hold N]";
-const SRC_SLOTS: u32 = 8;
-/// A source slot, what a pulled demuxer asks for at once fits in it.
-const SRC_SLOT: usize = 1 << 20;
-const DEMUX_SLOT: usize = 128 << 10;
-const DEMUX_SLOTS: u32 = 1024;
-const DEMUX_BYTES: u64 = 64 << 20;
+/// The pool filesrc gets, the pipeline's default. Pulled ranges come from the demuxer's own.
+const SRC_SLOTS: u32 = 64;
+const SRC_SLOT: usize = 128 << 10;
+const STALL_LOOK: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 enum BenchError {
     Usage,
     File(std::io::Error),
-    Open(String),
+    Open(FileError<OpenError>),
     Build(BuildError),
     Pipeline(Error),
-    Stalled(String),
+    /// Nothing is left to run and a group has not ended.
+    Unended,
 }
 
 impl fmt::Display for BenchError {
@@ -69,7 +74,7 @@ impl fmt::Display for BenchError {
             BenchError::Open(error) => write!(out, "open, {error}"),
             BenchError::Build(error) => write!(out, "build, {error}"),
             BenchError::Pipeline(error) => write!(out, "pipeline, {error}"),
-            BenchError::Stalled(error) => write!(out, "stalled, {error}"),
+            BenchError::Unended => out.write_str("a group did not end"),
         }
     }
 }
@@ -106,8 +111,8 @@ struct Args {
 fn parse_args(mut given: impl Iterator<Item = String>) -> Result<Args, BenchError> {
     let mut args = Args {
         paths: Vec::new(),
-        mode: Mode::Push,
-        chunk: 256 << 10,
+        mode: Mode::Pull,
+        chunk: SRC_SLOT,
         runs: 5,
         check: false,
         stored: false,
@@ -116,7 +121,7 @@ fn parse_args(mut given: impl Iterator<Item = String>) -> Result<Args, BenchErro
     while let Some(arg) = given.next() {
         let mut number = || {
             let value = given.next().and_then(|value| value.parse().ok());
-            value.filter(|n: &usize| *n > 0).ok_or(BenchError::Usage)
+            value.filter(|count: &usize| *count > 0).ok_or(BenchError::Usage)
         };
         match arg.as_str() {
             "--chunk" => args.chunk = number()?,
@@ -138,7 +143,7 @@ fn parse_args(mut given: impl Iterator<Item = String>) -> Result<Args, BenchErro
     if args.paths.is_empty() { Err(BenchError::Usage) } else { Ok(args) }
 }
 
-/// Written by the elements of one run, all on one thread.
+/// Written by the elements of one run, in file mode from several threads.
 #[derive(Default)]
 struct Tally {
     read_ns: AtomicU64,
@@ -301,6 +306,10 @@ impl Element for BenchSink {
                 let (data, flags) = (buf.memory.data(), u64::from(buf.flags.0));
                 let words = [buf.pts.0, buf.dts.0, buf.duration.0, flags, data.len() as u64];
                 self.hash = hashed(self.hash, words, data);
+                let side = buf.memory.side();
+                if !side.is_empty() {
+                    self.hash = hashed(self.hash, [side.len() as u64; 5], side);
+                }
             }
             if self.hold > 0 {
                 self.held.truncate(self.hold - 1);
@@ -313,17 +322,33 @@ impl Element for BenchSink {
     }
 
     fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
-        if matches!(event, Event::Eos) {
-            self.tally.hash.fetch_add(self.hash, Ordering::Relaxed);
+        match event {
+            Event::Eos => {
+                self.tally.hash.fetch_add(self.hash, Ordering::Relaxed);
+            }
+            Event::FormatChange(format) if self.check => {
+                let fields = format!("{:?} {:?}", format.family, format.fields());
+                self.hash = hashed(self.hash, [1; 5], fields.as_bytes());
+            }
+            Event::Tags(tags) if self.check => {
+                for (key, value) in tags.iter() {
+                    self.hash = hashed(self.hash, [2; 5], key.as_bytes());
+                    self.hash = hashed(self.hash, [3; 5], value.as_bytes());
+                }
+                for picture in tags.pictures() {
+                    self.hash = hashed(self.hash, [4; 5], picture.data.data());
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
 }
 
 /// The pad of every track, the streams the demuxer describes, then the pads it always has.
-fn outs(p: &Pipeline, demux: ElementId, opened: &Opened) -> Vec<Out> {
-    let streams = (0..p.streams(demux).len()).map(|at| Out::Stream(at as u32));
-    let fixed = opened.tracks.iter().filter_map(|track| route(p, demux, opened, track));
+fn outs(pipeline: &Pipeline, demux: ElementId, opened: &Opened) -> Vec<Out> {
+    let streams = (0..pipeline.streams(demux).len()).map(|at| Out::Stream(at as u32));
+    let fixed = opened.tracks.iter().filter_map(|track| route(pipeline, demux, opened, track));
     streams.chain(fixed.filter(|out| matches!(out, Out::Pad(_)))).collect()
 }
 
@@ -339,61 +364,71 @@ fn run(path: &str, args: &Args, tally: &Arc<Tally>) -> Result<(Timed, String), B
     let file = File::open(path).map_err(BenchError::File)?;
     let len = file.metadata().map_err(BenchError::File)?.len();
     let start = Instant::now();
-    let want = Want { index: true, ..Want::TRACKS };
-    let opened = drive_file(&mut OpenAt::new(len, want, Caps::default()), &file)
-        .map_err(|error| BenchError::Open(error.to_string()))?;
+    let opened = drive_file(&mut OpenAt::new(len, Want::PLAYBACK, Caps::default()), &file)
+        .map_err(BenchError::Open)?;
     let open_ns = start.elapsed().as_nanos() as u64;
 
     let start = Instant::now();
     let clock = MockClock::new();
     let on_clock: Arc<dyn Clock> = Arc::new(clock.clone());
-    let mut p = match args.mode {
+    let mut pipeline = match args.mode {
         Mode::File => profluens_reactor::pipeline(),
         _ => Pipeline::with(DebugSpec::default(), false, Arc::clone(&on_clock)),
     };
-    p.set_select_all(false);
+    pipeline.set_select_all(false);
     let (mode, chunk) = (args.mode, args.chunk);
     let (src, pad) = match mode {
-        Mode::File => (p.add(FileSrc::new(path)), FileSrc::OUT),
+        Mode::File => (pipeline.add(FileSrc::new(path)), FileSrc::OUT),
         _ => {
-            let src = p.add(BenchSrc { file, len, mode, chunk, at: 0, tally: Arc::clone(tally) });
-            p.set_element_pool(src, chunk.max(SRC_SLOT), SRC_SLOTS);
+            let src =
+                pipeline.add(BenchSrc { file, len, mode, chunk, at: 0, tally: Arc::clone(tally) });
+            pipeline.set_element_pool(src, chunk.max(SRC_SLOT), SRC_SLOTS);
             (src, OUT)
         }
     };
-    let demux = demuxer_from_source(&mut p, src, pad, &opened, false, EXACT_MAX)
+    let demux = demuxer_from_source(&mut pipeline, src, pad, &opened, false, EXACT_MAX)
         .map_err(BenchError::Build)?;
-    p.set_element_pool_bytes(demux, DEMUX_SLOT, DEMUX_SLOTS, DEMUX_BYTES);
-    p.preroll()?;
-    let outs = outs(&p, demux, &opened);
+    pipeline.preroll()?;
+    let outs = outs(&pipeline, demux, &opened);
     for (at, out) in outs.iter().enumerate() {
         let family = match out {
-            Out::Stream(stream) => p.streams(demux).get(*stream as usize).map(|s| s.codec),
+            Out::Stream(stream) => {
+                pipeline.streams(demux).get(*stream as usize).map(|info| info.codec)
+            }
             Out::Pad(_) => None,
         };
-        let nal = family.is_some_and(|f| STORED.iter().any(|offer| offer.family == f));
-        let pad = out.pad(&mut p, demux)?;
-        let sink = p.add(BenchSink {
+        let nal = family.is_some_and(|family| STORED.iter().any(|offer| offer.family == family));
+        let pad = out.pad(&mut pipeline, demux)?;
+        let sink = pipeline.add(BenchSink {
             tally: Arc::clone(tally),
             check: args.check,
             hash: at as u64,
             stored: args.stored && nal,
             hold: args.hold,
-            held: VecDeque::with_capacity(args.hold),
+            held: VecDeque::new(),
         });
-        p.link(demux.src(pad), sink.sink(SinkPad(0)))?;
+        pipeline.link(demux.src(pad), sink.sink(SinkPad(0)))?;
     }
     let label = format!("{} {} tracks", opened.kind.label(), outs.len());
+    let tap = pipeline.tap_handle();
+    let hash_index = || {
+        if let Some(index) = tap.index(demux).filter(|_| args.check) {
+            let text = format!("{index:?}");
+            tally.hash.fetch_add(hashed(0, [5; 5], text.as_bytes()), Ordering::Relaxed);
+        }
+    };
     if args.mode == Mode::File {
         let build_ns = start.elapsed().as_nanos() as u64;
+        pipeline.set_stall_look(Some(STALL_LOOK));
         let start = Instant::now();
-        p.run()?;
+        pipeline.run()?;
         let drive_ns = start.elapsed().as_nanos() as u64;
+        hash_index();
         // filesrc counts none of its reads here, the file is read once
         tally.read_bytes.store(len, Ordering::Relaxed);
         return Ok((Timed { open_ns, build_ns, drive_ns, read_ns: 0 }, label));
     }
-    let mut run = p.step(on_clock)?;
+    let mut run = pipeline.step(on_clock)?;
     let build_ns = start.elapsed().as_nanos() as u64;
 
     let start = Instant::now();
@@ -415,12 +450,14 @@ fn run(path: &str, args: &Args, tally: &Arc<Tally>) -> Result<(Timed, String), B
         }
     }
     let drive_ns = start.elapsed().as_nanos() as u64;
-    let stalled = run.check_stall().err().map(|error| error.to_string());
+    // kept by the run and given by finish
+    let _ = run.check_stall();
     let ended = (0..run.groups()).all(|group| run.outcome(group) == Some(Outcome::Exit));
     run.finish()?;
     if !ended {
-        return Err(BenchError::Stalled(stalled.unwrap_or_default()));
+        return Err(BenchError::Unended);
     }
+    hash_index();
     let read_ns = tally.read_ns.load(Ordering::Relaxed);
     Ok((Timed { open_ns, build_ns, drive_ns, read_ns }, label))
 }
@@ -429,7 +466,8 @@ fn run(path: &str, args: &Args, tally: &Arc<Tally>) -> Result<(Timed, String), B
 fn cpu_ms() -> u64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let after = stat.rsplit(')').next().unwrap_or_default();
-    let ticks = after.split_whitespace().skip(11).take(2).filter_map(|n| n.parse::<u64>().ok());
+    let ticks =
+        after.split_whitespace().skip(11).take(2).filter_map(|word| word.parse::<u64>().ok());
     ticks.sum::<u64>() * 10
 }
 
@@ -455,7 +493,7 @@ fn bench(path: &str, args: &Args) -> Result<(), BenchError> {
         println!("{:016x} {:>8} samples  {label}  {path}", of(&tally.hash), of(&tally.samples));
         return Ok(());
     }
-    let mut runs = Vec::with_capacity(args.runs);
+    let mut runs = Vec::new();
     let mut cpu_before = 0;
     let (mut tally, mut label) = (Arc::new(Tally::default()), String::new());
     // the first run warms the page cache and is not counted
@@ -469,14 +507,14 @@ fn bench(path: &str, args: &Args) -> Result<(), BenchError> {
         }
     }
     let count = |cell: &AtomicU64| cell.load(Ordering::Relaxed) as f64;
-    let demux_ns = median(&runs, |t| t.drive_ns - t.read_ns);
+    let demux_ns = median(&runs, |timed| timed.drive_ns - timed.read_ns);
     let name = path.rsplit('/').next().unwrap_or(path);
     println!(
         "{label:<16} open {:>8.2} ms  build {:>7.2} ms  read {:>7.1} ms  demux {:>7.1} ms  \
          {:>6.0} ns/sample  {:>6.1} GB/s  {:>8} samples {:>7.0} B avg  {:>6} reads  {:>5.1}% out  cpu {:>5} ms  peak {:>4} MB  {name}",
-        median(&runs, |t| t.open_ns) / 1e6,
-        median(&runs, |t| t.build_ns) / 1e6,
-        median(&runs, |t| t.read_ns) / 1e6,
+        median(&runs, |timed| timed.open_ns) / 1e6,
+        median(&runs, |timed| timed.build_ns) / 1e6,
+        median(&runs, |timed| timed.read_ns) / 1e6,
         demux_ns / 1e6,
         demux_ns / count(&tally.samples).max(1.0),
         count(&tally.read_bytes) / demux_ns.max(1.0),

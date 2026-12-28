@@ -515,6 +515,43 @@ fn an_open_that_never_reads_hands_its_device_probe_to_a_later_one() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_miss_of_another_open_leaves_a_device_probe_to_its_holder() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = test_dir().join(format!("pf-reactor-sibling-miss-{}.bin", std::process::id()));
+    std::fs::write(&fixture, vec![7u8; 4096]).expect("write fixture");
+    let probe_file = std::fs::File::open(&fixture).expect("open fixture");
+    let file_dev = probe_file.metadata().expect("meta").dev();
+    let storage = crate::disk::probe_storage(probe_file.as_fd(), file_dev);
+    drop(probe_file);
+    if !storage.nowait {
+        let _ = std::fs::remove_file(&fixture);
+        return;
+    }
+
+    let pool = Pool::new(4096);
+    let mut reactor = OsReactor::on(Want::Uring).expect("uring");
+    let mut seen = Vec::new();
+    let holder = open_file(&mut reactor, &mut seen, 1, &fixture, OpenMode::Random);
+    let token = reactor.slot(holder).expect("slot").device_probe;
+    assert_ne!(token, 0, "the first open holds the probe");
+    // One read in order tries inline whatever the device is, and holds no probe.
+    let sibling = open_file(&mut reactor, &mut seen, 2, &fixture, OpenMode::Read);
+    assert_eq!(reactor.slot(sibling).expect("slot").device_probe, 0);
+    reactor.faults.refuse_nowait_errno = Some(rustix::io::Errno::AGAIN);
+    for (op_id, handle, misses, lapsed) in [(3, sibling, 1, false), (4, holder, 2, true)] {
+        let read_op = Op::Read { handle, offset: 0, at: 0, len: 4096 };
+        one(&mut reactor, op_id, read_op, Some(bare(&pool)));
+        assert_eq!(wait(&mut reactor, &mut seen, op_id).result, IoResult::Ok(4096));
+        assert_eq!(reactor.punt_stats().nowait_misses, misses);
+        assert_eq!(reactor.devices.probe_lapsed(file_dev, token), lapsed, "op {op_id}");
+    }
+    let _ = std::fs::remove_file(&fixture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn invalid_read_einval_does_not_disable_nowait_on_device() {
     use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;

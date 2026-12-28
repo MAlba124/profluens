@@ -773,10 +773,9 @@ impl OsReactor {
 
     fn record_read_miss(&mut self, handle: Handle) {
         if let Ok(slot) = self.slot_mut(handle) {
-            let file_dev = slot.dev;
-            slot.device_probe = 0;
+            let (file_dev, token) = (slot.dev, std::mem::take(&mut slot.device_probe));
             slot.punt.on_miss();
-            self.devices.on_miss(file_dev);
+            self.devices.on_miss(file_dev, token);
         }
     }
 

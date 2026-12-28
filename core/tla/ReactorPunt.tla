@@ -173,7 +173,7 @@ LandNowaitMiss(h) ==
     /\ hProbeToken' = [hProbeToken EXCEPT ![h] = FALSE]
     /\ hPunt' = [hPunt EXCEPT ![h] = IF hPunt[h] = "Always" THEN "Always" ELSE "Punted"]
     /\ hWarmSent' = [hWarmSent EXCEPT ![h] = FALSE]
-    /\ IF Mutation = "FixSiblingMiss" /\ devTemp # "Warm" /\ devProbeOwner \notin {"None", h} THEN
+    /\ IF Mutation # "SiblingMissEndsProbe" /\ devTemp # "Warm" /\ devProbeOwner \notin {"None", h} THEN
            UNCHANGED <<devTemp, devProbeOwner, devUntilProbe, devInterval, devColdStreak>>
        ELSE IF devTemp = "Unknown" THEN
            /\ devTemp' = "Cold"
@@ -280,10 +280,8 @@ CloseKeepsOthersProbe ==
         (hState[h] = "Open" /\ hState'[h] = "Closed" /\ devProbeOwner \notin {"None", h})
         => devProbeOwner' = devProbeOwner]_vars
 
-\* OPEN, violated today: a probe whose read flies stands until that read ends, the device is shown
-\* warm or a slow submit punts its handle. The miss of a handle that does not hold the probe ends
-\* it too (DeviceCache::on_miss), so a later open sends a second one beside it. Holds under
-\* FixSiblingMiss, where such a miss leaves the probe alone.
+\* A probe whose read flies stands until that read ends, the device is shown warm or a slow submit
+\* punts its handle. The miss of a handle that does not hold it leaves it alone.
 FlyingProbeStands ==
     [][(ProbeFlies /\ devProbeOwner' = "None") =>
         \/ hReadState'[devProbeOwner] = "Idle"

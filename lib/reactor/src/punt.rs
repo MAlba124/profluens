@@ -471,7 +471,9 @@ impl DeviceCache {
         }
     }
 
-    pub(crate) fn on_miss(&mut self, dev: u64) {
+    /// A handle holding `token` missed, 0 for none. Only the holder's miss ends a probe, or a
+    /// second one could start beside it.
+    pub(crate) fn on_miss(&mut self, dev: u64, token: u64) {
         if dev == 0 {
             return;
         }
@@ -479,6 +481,8 @@ impl DeviceCache {
             return;
         };
         match entry.temp {
+            DeviceTemp::Unknown { probe, .. } | DeviceTemp::Cold { probe, .. }
+                if probe.token != 0 && probe.token != token => {}
             DeviceTemp::Unknown { .. } => {
                 entry.temp = DeviceTemp::cold(DEVICE_INITIAL_PROBE);
             }
@@ -640,7 +644,7 @@ mod tests {
             (ReadPunt::Punted { .. }, 0)
         ));
         // Miss puts device into Cold for DEVICE_INITIAL_PROBE opens.
-        cache.on_miss(42);
+        cache.on_miss(42, token);
         for _ in 0..DEVICE_INITIAL_PROBE {
             assert!(matches!(
                 cache.initial_punt(42, true, true, ReadPunting::Adaptive),
@@ -734,7 +738,7 @@ mod tests {
         cache.insert(55, Storage { slow: false, nowait: true, blocks_cold: false });
         let (punt, init_token) = cache.initial_punt(55, true, true, ReadPunting::Adaptive);
         assert!(matches!(punt, ReadPunt::Inline { .. }) && init_token != 0);
-        cache.on_miss(55);
+        cache.on_miss(55, init_token);
         for _ in 0..DEVICE_INITIAL_PROBE {
             assert!(matches!(
                 cache.initial_punt(55, true, true, ReadPunting::Adaptive),
@@ -771,7 +775,7 @@ mod tests {
             let mut cache = DeviceCache::new();
             cache.insert(7, Storage { slow: false, nowait: true, blocks_cold: false });
             if cold {
-                cache.on_miss(7);
+                cache.on_miss(7, 0);
                 for _ in 0..DEVICE_INITIAL_PROBE {
                     cache.initial_punt(7, true, true, ReadPunting::Adaptive);
                 }
@@ -791,6 +795,39 @@ mod tests {
             assert!(!cache.probe_lapsed(7, next), "cold {cold}");
             cache.on_hit(7);
             assert!(!cache.probe_lapsed(7, idle), "a warm device reads inline whoever asks");
+        }
+    }
+
+    #[test]
+    fn only_the_holder_of_a_probe_ends_it_by_a_miss() {
+        for cold in [false, true] {
+            let mut cache = DeviceCache::new();
+            cache.insert(7, Storage { slow: false, nowait: true, blocks_cold: false });
+            if cold {
+                cache.on_miss(7, 0);
+                for _ in 0..DEVICE_INITIAL_PROBE {
+                    cache.initial_punt(7, true, true, ReadPunting::Adaptive);
+                }
+            }
+            let (_, holder) = cache.initial_punt(7, true, true, ReadPunting::Adaptive);
+            assert_ne!(holder, 0, "cold {cold}");
+            cache.probe_read(7, holder);
+            for sibling in [0, holder + 1] {
+                cache.on_miss(7, sibling);
+                assert_eq!(cache.probe_reads(7), 1, "cold {cold}, its read still flies");
+                assert!(!cache.probe_lapsed(7, holder), "cold {cold}");
+            }
+            for _ in 0..2 * DEVICE_INITIAL_PROBE {
+                assert_eq!(cache.initial_punt(7, true, true, ReadPunting::Adaptive).1, 0);
+            }
+            cache.on_miss(7, holder);
+            assert!(cache.probe_lapsed(7, holder), "cold {cold}, its own miss ends it");
+            // A cold device backs off once, not once per sibling.
+            let wait = if cold { 2 * DEVICE_INITIAL_PROBE } else { DEVICE_INITIAL_PROBE };
+            for _ in 0..wait {
+                assert_eq!(cache.initial_punt(7, true, true, ReadPunting::Adaptive).1, 0);
+            }
+            assert_ne!(cache.initial_punt(7, true, true, ReadPunting::Adaptive).1, 0);
         }
     }
 

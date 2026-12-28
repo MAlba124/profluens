@@ -147,34 +147,6 @@ check_mutants() {
   done
 }
 
-# A bug the Rust still has. The property must fail as the code is and hold with the fix, so this
-# fails once the model gets the fix, and the property then belongs in the cfg.
-check_open_bug() {
-  local label="$1"
-  local base_cfg="$2"
-  local spec="$3"
-  local section="$4"
-  local property="$5"
-  local fix="$6"
-  local rel_cfg=".tmp-check/open_${label}.cfg"
-  local log="$TMP/open_${label}.log"
-  awk -v sec="$section" -v prop="$property" '{print} $0 == sec {print "    " prop}' \
-    "$base_cfg" >"$DIR/$rel_cfg"
-  if run_tlc "$rel_cfg" "$spec" "$log"; then
-    echo "FAIL: ${property} holds, the bug is gone: move it into $(basename "$base_cfg")" >&2
-    exit 1
-  fi
-  assert_verification_failure "OPEN BUG ${property}" "$log" \
-    "^Error: (Invariant|Action property) ${property} is violated"
-  sed -i "s/Mutation = \"None\"/Mutation = \"${fix}\"/" "$DIR/$rel_cfg"
-  if ! run_tlc "$rel_cfg" "$spec" "$TMP/fixed_${label}.log"; then
-    echo "FAIL: ${property} does not hold with ${fix}" >&2
-    tail -n 30 "$TMP/fixed_${label}.log" >&2
-    exit 1
-  fi
-  echo "  PASS: ${property} holds with ${fix}"
-}
-
 check_traces() {
   local label="$1"
   local trace_cfg="$2"
@@ -356,9 +328,7 @@ queue check_baseline "ReactorPunt" "$DIR/ReactorPunt.cfg" "$DIR/ReactorPunt.tla"
   OpenFile CloseFile StartRead LandPuntedRead LandNowaitHit LandNowaitMiss AbortNowaitProbe SlowSubmit
 queue check_witness "ReactorPunt" "$DIR/ReactorPunt.cfg" "$DIR/ReactorPunt.tla" WitnessColdBackoffAndWarmRecovery
 check_mutants "ReactorPunt" "$DIR/ReactorPunt.cfg" "$DIR/ReactorPunt.tla" \
-  AllowsDoubleProbe IdleOwnerKeepsProbe LapsedReadsInline UncheckedReleaseProbe NoReleaseProbeOnClose ReleaseProbeSkipsCold NoWarmingProbeAbort NoSiblingLatchOnSlowSubmit
-queue check_open_bug "ReactorPunt" "$DIR/ReactorPunt.cfg" "$DIR/ReactorPunt.tla" \
-  PROPERTIES FlyingProbeStands FixSiblingMiss
+  AllowsDoubleProbe SiblingMissEndsProbe IdleOwnerKeepsProbe LapsedReadsInline UncheckedReleaseProbe NoReleaseProbeOnClose ReleaseProbeSkipsCold NoWarmingProbeAbort NoSiblingLatchOnSlowSubmit
 queue check_traces "ReactorPunt" "$DIR/ReactorPuntTrace.cfg" "$DIR/ReactorPuntTrace.tla" BadTraceLeakedProbe
 fi
 

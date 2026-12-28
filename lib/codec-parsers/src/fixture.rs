@@ -171,10 +171,12 @@ pub fn field_sps(reorder: Option<u32>) -> Vec<u8> {
     sps.flag(false);
     sps.flag(reorder.is_some());
     if let Some(reorder) = reorder {
-        (0..8).for_each(|_| sps.flag(false));
+        sps.u(0, 8);
         sps.flag(true);
         sps.flag(true);
-        [0, 0, 16, 16, reorder, 2].into_iter().for_each(|value| sps.ue(value));
+        for value in [0, 0, 16, 16, reorder, 2] {
+            sps.ue(value);
+        }
     }
     sps.nal(&[0x67])
 }

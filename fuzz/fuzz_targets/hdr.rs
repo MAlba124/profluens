@@ -10,7 +10,7 @@ use profluens_codec_parsers::bits::BitReader;
 use profluens_codec_parsers::color::vui_head;
 use profluens_core::format::ValueDesc;
 use profluens_fuzz::obu::{Header, put_leb128, put_obu};
-use profluens_video::bits::BitWriter;
+use profluens_video::bits::{BitWriter, push_ebsp};
 use profluens_video::carry::{Carry, ENTRIES};
 use profluens_video::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor,
@@ -115,51 +115,48 @@ fn check_hdr10plus(h: &Hdr10Plus) {
 fn write_hdr10plus(h: &Hdr10Plus) -> Vec<u8> {
     let mut w = BitWriter::default();
     let n = usize::from(h.num_windows);
-    w.put(h.application_version.into(), 8).put(h.num_windows.into(), 2);
+    w.u(h.application_version.into(), 8).u(h.num_windows.into(), 2);
     for win in &h.windows[1..n] {
         let s = win.shape.expect("a window past the first without an ellipse");
         for v in [s.upper_left, s.lower_right, s.center_of_ellipse].iter().flatten() {
-            w.put((*v).into(), 16);
+            w.u((*v).into(), 16);
         }
-        w.put(s.rotation_angle.into(), 8);
+        w.u(s.rotation_angle.into(), 8);
         for v in [s.semimajor_axis_internal, s.semimajor_axis_external, s.semiminor_axis_external] {
-            w.put(v.into(), 16);
+            w.u(v.into(), 16);
         }
-        w.put(s.overlap_process_option.into(), 1);
+        w.u(s.overlap_process_option.into(), 1);
     }
-    w.put(h.targeted_system_display_maximum_luminance, 27);
+    w.u(h.targeted_system_display_maximum_luminance, 27);
     put_grid(&mut w, h.targeted_system_display_actual_peak_luminance);
     for win in &h.windows[..n] {
         for v in win.maxscl {
-            w.put(v, 17);
+            w.u(v, 17);
         }
         let pn = win.num_distribution_maxrgb_percentiles;
-        w.put(win.average_maxrgb, 17).put(pn.into(), 4);
+        w.u(win.average_maxrgb, 17).u(pn.into(), 4);
         for &(pct, v) in &win.distribution_maxrgb[..usize::from(pn)] {
-            w.put(pct.into(), 7).put(v, 17);
+            w.u(pct.into(), 7).u(v, 17);
         }
-        w.put(win.fraction_bright_pixels.into(), 10);
+        w.u(win.fraction_bright_pixels.into(), 10);
     }
     put_grid(&mut w, h.mastering_display_actual_peak_luminance);
     for win in &h.windows[..n] {
         match win.tone_mapping {
             Some(t) => {
                 let an = t.num_bezier_curve_anchors;
-                w.put(1, 1)
-                    .put(t.knee_point_x.into(), 12)
-                    .put(t.knee_point_y.into(), 12)
-                    .put(an.into(), 4);
+                w.u(1, 1).u(t.knee_point_x.into(), 12).u(t.knee_point_y.into(), 12).u(an.into(), 4);
                 for &a in &t.bezier_curve_anchors[..usize::from(an)] {
-                    w.put(a.into(), 10);
+                    w.u(a.into(), 10);
                 }
             }
             None => {
-                w.put(0, 1);
+                w.u(0, 1);
             }
         }
         match win.color_saturation_weight {
-            Some(s) => w.put(1, 1).put(s.into(), 6),
-            None => w.put(0, 1),
+            Some(s) => w.u(1, 1).u(s.into(), 6),
+            None => w.u(0, 1),
         };
     }
     w.into_bytes()
@@ -167,13 +164,13 @@ fn write_hdr10plus(h: &Hdr10Plus) -> Vec<u8> {
 
 fn put_grid(w: &mut BitWriter, g: Option<PeakGrid>) {
     let Some(g) = g else {
-        w.put(0, 1);
+        w.u(0, 1);
         return;
     };
-    w.put(1, 1).put(g.rows.into(), 5).put(g.cols.into(), 5);
+    w.u(1, 1).u(g.rows.into(), 5).u(g.cols.into(), 5);
     for row in &g.values[..usize::from(g.rows)] {
         for &v in &row[..usize::from(g.cols)] {
-            w.put(v.into(), 4);
+            w.u(v.into(), 4);
         }
     }
 }
@@ -318,13 +315,13 @@ fn rpu(b: &[u8]) {
     let mut nal = vec![0x19];
     nal.extend(escape(rbsp));
     let mut w = BitWriter::default();
-    w.put(EMDF_MAGIC, 27);
+    w.u(EMDF_MAGIC, 27);
     match rbsp.len() {
-        n @ 0..256 => w.put(n as u32, 8).put(0, 1),
-        n => w.put(0, 8).put(1, 1).put(n as u32 - 256, 8).put(0, 1),
+        n @ 0..256 => w.u(n as u32, 8).u(0, 1),
+        n => w.u(0, 8).u(1, 1).u(n as u32 - 256, 8).u(0, 1),
     };
     for &x in rbsp {
-        w.put(x.into(), 8);
+        w.u(x.into(), 8);
     }
     let emdf = w.into_bytes();
     let a = RpuHeader::parse(RpuForm::Nal, &nal);
@@ -337,15 +334,8 @@ fn rpu(b: &[u8]) {
 }
 
 fn escape(rbsp: &[u8]) -> Vec<u8> {
-    let (mut out, mut zeros) = (Vec::with_capacity(rbsp.len() * 3 / 2), 0);
-    for &b in rbsp {
-        if zeros >= 2 && b <= 3 {
-            out.push(3);
-            zeros = 0;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
+    let mut out = Vec::with_capacity(rbsp.len() * 3 / 2);
+    push_ebsp(rbsp, &mut out);
     out
 }
 

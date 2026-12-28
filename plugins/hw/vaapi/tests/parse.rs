@@ -3,60 +3,16 @@
 // Test setup, not an element hot path.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_vaapi::bitwriter::BitWriter;
 use profluens_vaapi::h264parse::{
     self, BitReader, PocState, SliceType, parse_pps, parse_sps, split_nals,
 };
 
-struct BitWriter {
-    bytes: Vec<u8>,
-    cur: u8,
-    nbits: u32,
-}
-impl BitWriter {
-    fn new() -> Self {
-        BitWriter { bytes: Vec::new(), cur: 0, nbits: 0 }
-    }
-    fn bit(&mut self, b: u32) {
-        self.cur = (self.cur << 1) | (b as u8 & 1);
-        self.nbits += 1;
-        if self.nbits == 8 {
-            self.bytes.push(self.cur);
-            self.cur = 0;
-            self.nbits = 0;
-        }
-    }
-    fn u(&mut self, val: u32, n: u32) {
-        for i in (0..n).rev() {
-            self.bit((val >> i) & 1);
-        }
-    }
-    fn ue(&mut self, val: u32) {
-        let code = val + 1;
-        let len = 32 - code.leading_zeros();
-        for _ in 0..(len - 1) {
-            self.bit(0);
-        }
-        for i in (0..len).rev() {
-            self.bit((code >> i) & 1);
-        }
-    }
-    fn se(&mut self, val: i32) {
-        let code = if val <= 0 { (-2 * val) as u32 } else { (2 * val - 1) as u32 };
-        self.ue(code);
-    }
-    fn flag(&mut self, b: bool) {
-        self.bit(b as u32);
-    }
-    fn finish_nal(mut self, nal_ref_idc: u8, nal_unit_type: u8) -> Vec<u8> {
-        self.bit(1); // rbsp_stop_one_bit
-        while self.nbits != 0 {
-            self.bit(0);
-        }
-        let header = ((nal_ref_idc & 3) << 5) | (nal_unit_type & 0x1f);
-        let mut out = vec![header];
-        out.extend_from_slice(&self.bytes);
-        out
-    }
+fn finish_nal(mut w: BitWriter, nal_ref_idc: u8, nal_unit_type: u8) -> Vec<u8> {
+    w.rbsp_trailing_bits();
+    let mut out = vec![((nal_ref_idc & 3) << 5) | (nal_unit_type & 0x1f)];
+    out.extend_from_slice(w.as_bytes());
+    out
 }
 
 #[test]
@@ -64,11 +20,8 @@ fn exp_golomb_ue_round_trips() {
     for v in [0u32, 1, 2, 3, 7, 8, 15, 16, 100, 255, 1000] {
         let mut w = BitWriter::new();
         w.ue(v);
-        w.bit(1); // stop
-        while w.nbits != 0 {
-            w.bit(0);
-        }
-        let mut r = BitReader::new(&w.bytes);
+        w.rbsp_trailing_bits();
+        let mut r = BitReader::new(w.as_bytes());
         assert_eq!(r.ue(), v, "ue round-trip for {v}");
     }
 }
@@ -78,11 +31,8 @@ fn exp_golomb_se_round_trips() {
     for v in [0i32, 1, -1, 2, -2, 3, -3, 10, -10, 128, -128] {
         let mut w = BitWriter::new();
         w.se(v);
-        w.bit(1);
-        while w.nbits != 0 {
-            w.bit(0);
-        }
-        let mut r = BitReader::new(&w.bytes);
+        w.rbsp_trailing_bits();
+        let mut r = BitReader::new(w.as_bytes());
         assert_eq!(r.se(), v, "se round-trip for {v}");
     }
 }
@@ -128,7 +78,7 @@ fn build_sps() -> Vec<u8> {
     w.flag(true); // direct_8x8_inference_flag
     w.flag(false); // frame_cropping_flag
     w.flag(false); // vui_parameters_present_flag
-    w.finish_nal(3, 7)
+    finish_nal(w, 3, 7)
 }
 
 #[test]
@@ -166,7 +116,7 @@ fn build_pps() -> Vec<u8> {
     w.flag(false); // deblocking_filter_control_present_flag
     w.flag(false); // constrained_intra_pred_flag
     w.flag(false); // redundant_pic_cnt_present_flag
-    w.finish_nal(3, 8)
+    finish_nal(w, 3, 8)
 }
 
 #[test]
@@ -194,7 +144,7 @@ fn slice_header_parse_idr() {
     w.flag(false);
     w.flag(false);
     w.se(0); // slice_qp_delta
-    let nal = w.finish_nal(3, 5); // nal_unit_type 5 = IDR
+    let nal = finish_nal(w, 3, 5); // nal_unit_type 5 = IDR
     let sh = h264parse::parse_slice_header(&nal, 5, 3, &sps, &pps).expect("slice header");
     assert_eq!(sh.slice_type, SliceType::I);
     assert!(sh.is_idr);
@@ -268,7 +218,7 @@ fn make_slice(
         }
     }
     w.se(0); // slice_qp_delta
-    let nal = w.finish_nal(ref_idc, unit_type);
+    let nal = finish_nal(w, ref_idc, unit_type);
     h264parse::parse_slice_header(&nal, unit_type, ref_idc, sps, _pps).expect("slice header parses")
 }
 

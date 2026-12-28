@@ -690,15 +690,7 @@ fn mastering_sei(max: u32, min: u32) -> Vec<u8> {
     rbsp.extend(min.to_be_bytes());
     rbsp.push(0x80);
     let mut nal = vec![0x06];
-    let mut zeros = 0;
-    for b in rbsp {
-        if zeros == 2 && b <= 3 {
-            nal.push(3);
-            zeros = 0;
-        }
-        nal.push(b);
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-    }
+    profluens_video::bits::push_ebsp(&rbsp, &mut nal);
     nal
 }
 

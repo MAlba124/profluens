@@ -246,16 +246,9 @@ impl Rng {
 
 /// `n` coded bytes, a zero in every `zero_in` drawn, escaped as an encoder escapes (7.4.1).
 fn escaped(rng: &mut Rng, n: usize, zero_in: u64, out: &mut Vec<u8>) {
-    let mut zeros = 0;
-    for _ in 0..n {
-        let b = if rng.below(zero_in) == 0 { 0 } else { (rng.next() >> 8) as u8 };
-        if zeros >= 2 && b <= 3 {
-            out.push(3);
-            zeros = 0;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out.push(b);
-    }
+    let rbsp: Vec<u8> =
+        (0..n).map(|_| if rng.below(zero_in) == 0 { 0 } else { (rng.next() >> 8) as u8 }).collect();
+    crate::bits::push_ebsp(&rbsp, out);
     // rbsp_trailing_bits, a NAL never ends in a zero byte
     out.push(0x80);
 }

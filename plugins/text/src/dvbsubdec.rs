@@ -1187,6 +1187,8 @@ fn be16(b: &[u8]) -> u16 {
 #[doc(hidden)]
 #[allow(clippy::disallowed_methods)] // test vectors, heap-built on purpose
 pub mod fixtures {
+    use profluens_video::bits::BitWriter;
+
     use super::{SEG_CLUT, SEG_DISPLAY, SEG_END, SEG_OBJECT, SEG_PAGE, SEG_REGION, SYNC};
 
     /// `[0x0f][type][page id 1][length][payload]`.
@@ -1295,150 +1297,125 @@ pub mod fixtures {
         segment(SEG_END, &[])
     }
 
-    /// Big-endian bit writer.
-    #[derive(Default)]
-    pub struct Bits {
-        bytes: Vec<u8>,
-        bits: usize,
-    }
-
-    impl Bits {
-        pub fn put(&mut self, v: u32, n: usize) {
-            for i in (0..n).rev() {
-                if self.bits.is_multiple_of(8) {
-                    self.bytes.push(0);
-                }
-                if (v >> i) & 1 == 1 {
-                    self.bytes[self.bits / 8] |= 1 << (7 - self.bits % 8);
-                }
-                self.bits += 1;
-            }
-        }
-
-        pub fn finish(self) -> Vec<u8> {
-            self.bytes
-        }
-    }
-
     /// A 2-bit string of `(code, length)` runs and its end, behind data type 0x10, each run in a
     /// form table 22 has for it.
     pub fn two_bit(runs: &[(u8, u32)]) -> Vec<u8> {
-        let mut b = Bits::default();
+        let mut b = BitWriter::new();
         for &(c, len) in runs {
             let c = u32::from(c & 3);
             let mut left = len;
             while left > 0 {
                 if left >= 29 {
                     let n = left.min(284);
-                    b.put(0, 4);
-                    b.put(3, 2);
-                    b.put(n - 29, 8);
-                    b.put(c, 2);
+                    b.u(0, 4);
+                    b.u(3, 2);
+                    b.u(n - 29, 8);
+                    b.u(c, 2);
                     left -= n;
                 } else if left >= 12 {
                     let n = left.min(27);
-                    b.put(0, 4);
-                    b.put(2, 2);
-                    b.put(n - 12, 4);
-                    b.put(c, 2);
+                    b.u(0, 4);
+                    b.u(2, 2);
+                    b.u(n - 12, 4);
+                    b.u(c, 2);
                     left -= n;
                 } else if left >= 3 {
                     let n = left.min(10);
-                    b.put(0, 2);
-                    b.put(1, 1);
-                    b.put(n - 3, 3);
-                    b.put(c, 2);
+                    b.u(0, 2);
+                    b.u(1, 1);
+                    b.u(n - 3, 3);
+                    b.u(c, 2);
                     left -= n;
                 } else if c != 0 {
-                    b.put(c, 2);
+                    b.u(c, 2);
                     left -= 1;
                 } else if left == 2 {
-                    b.put(0, 4);
-                    b.put(1, 2);
+                    b.u(0, 4);
+                    b.u(1, 2);
                     left = 0;
                 } else {
-                    b.put(0, 3);
-                    b.put(1, 1);
+                    b.u(0, 3);
+                    b.u(1, 1);
                     left = 0;
                 }
             }
         }
-        b.put(0, 6);
-        [vec![0x10], b.finish()].concat()
+        b.u(0, 6);
+        [vec![0x10], b.into_bytes()].concat()
     }
 
     /// A 4-bit string behind data type 0x11 (table 24).
     pub fn four_bit(runs: &[(u8, u32)]) -> Vec<u8> {
-        let mut b = Bits::default();
+        let mut b = BitWriter::new();
         for &(c, len) in runs {
             let c = u32::from(c & 15);
             let mut left = len;
             while left > 0 {
                 if left >= 25 {
                     let n = left.min(280);
-                    b.put(0, 4);
-                    b.put(3, 2);
-                    b.put(3, 2);
-                    b.put(n - 25, 8);
-                    b.put(c, 4);
+                    b.u(0, 4);
+                    b.u(3, 2);
+                    b.u(3, 2);
+                    b.u(n - 25, 8);
+                    b.u(c, 4);
                     left -= n;
                 } else if left >= 9 {
                     let n = left.min(24);
-                    b.put(0, 4);
-                    b.put(3, 2);
-                    b.put(2, 2);
-                    b.put(n - 9, 4);
-                    b.put(c, 4);
+                    b.u(0, 4);
+                    b.u(3, 2);
+                    b.u(2, 2);
+                    b.u(n - 9, 4);
+                    b.u(c, 4);
                     left -= n;
                 } else if c != 0 && left >= 4 {
                     let n = left.min(7);
-                    b.put(0, 4);
-                    b.put(2, 2);
-                    b.put(n - 4, 2);
-                    b.put(c, 4);
+                    b.u(0, 4);
+                    b.u(2, 2);
+                    b.u(n - 4, 2);
+                    b.u(c, 4);
                     left -= n;
                 } else if c == 0 && left >= 3 {
-                    b.put(0, 5);
-                    b.put(left - 2, 3);
+                    b.u(0, 5);
+                    b.u(left - 2, 3);
                     left = 0;
                 } else if c != 0 {
-                    b.put(c, 4);
+                    b.u(c, 4);
                     left -= 1;
                 } else {
-                    b.put(0, 4);
-                    b.put(3, 2);
-                    b.put(left - 1, 2);
+                    b.u(0, 4);
+                    b.u(3, 2);
+                    b.u(left - 1, 2);
                     left = 0;
                 }
             }
         }
-        b.put(0, 8);
-        [vec![0x11], b.finish()].concat()
+        b.u(0, 8);
+        [vec![0x11], b.into_bytes()].concat()
     }
 
     /// An 8-bit string behind data type 0x12 (table 26).
     pub fn eight_bit(runs: &[(u8, u32)]) -> Vec<u8> {
-        let mut b = Bits::default();
+        let mut b = BitWriter::new();
         for &(c, len) in runs {
             let mut left = len;
             while left > 0 {
                 if c != 0 && left < 3 {
-                    b.put(u32::from(c), 8);
+                    b.u(u32::from(c), 8);
                     left -= 1;
                 } else {
                     let n = left.min(127);
-                    b.put(0, 8);
-                    b.put(u32::from(c != 0), 1);
-                    b.put(n, 7);
+                    b.u(0, 8);
+                    b.u(u32::from(c != 0), 1);
+                    b.u(n, 7);
                     if c != 0 {
-                        b.put(u32::from(c), 8);
+                        b.u(u32::from(c), 8);
                     }
                     left -= n;
                 }
             }
         }
-        b.put(0, 16);
-        [vec![0x12], b.finish()].concat()
+        b.u(0, 16);
+        [vec![0x12], b.into_bytes()].concat()
     }
 
     /// The end of object line code.

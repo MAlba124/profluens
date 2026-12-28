@@ -76,7 +76,7 @@ fn bit_writer_and_reader_u_round_trip() {
     let value: u32 = kani::any();
     kani::assume(width == 32 || value < (1u64 << width) as u32);
 
-    let mut writer = BitWriter { bytes: Vec::with_capacity(16), free: 0 };
+    let mut writer = BitWriter::new();
     writer.u(prefix_val, prefix_bits);
     writer.u(value, width);
     assert!(writer.bit_len() == prefix_bits + width);
@@ -99,7 +99,7 @@ fn bit_writer_and_reader_u_round_trip() {
 fn bit_writer_and_reader_ue_round_trip() {
     let value: u32 = kani::any();
 
-    let mut writer = BitWriter { bytes: Vec::with_capacity(16), free: 0 };
+    let mut writer = BitWriter::new();
     writer.ue(value);
 
     let mut reader = BitReader::new(writer.as_bytes());
@@ -118,7 +118,7 @@ fn bit_writer_and_reader_ue_round_trip() {
 fn bit_writer_and_reader_se_round_trip() {
     let value: i32 = kani::any();
 
-    let mut writer = BitWriter { bytes: Vec::with_capacity(16), free: 0 };
+    let mut writer = BitWriter::new();
     writer.se(value);
 
     let mut reader = BitReader::new(writer.as_bytes());
@@ -177,7 +177,7 @@ fn more_rbsp_data_matches_trailing_stop_bit() {
     let raw_payload: u32 = kani::any();
     let payload = if payload_bits == 0 { 0 } else { raw_payload & ((1u32 << payload_bits) - 1) };
 
-    let mut writer = BitWriter { bytes: Vec::with_capacity(8), free: 0 };
+    let mut writer = BitWriter::new();
     writer.u(payload, payload_bits);
     writer.rbsp_trailing_bits();
     assert!(writer.bit_len().is_multiple_of(8));

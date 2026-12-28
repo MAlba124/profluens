@@ -203,20 +203,20 @@ fn grid(b: &mut Bits<'_>) -> Result<PeakGrid, Hdr10PlusError> {
 /// A one window payload, the shape encoders write for a plain frame.
 pub fn sample_payload(maxscl: [u32; 3], targeted_nits: u32) -> Vec<u8> {
     let mut w = BitWriter::default();
-    w.put(1, 8).put(1, 2); // application_version 1, one window
-    w.put(targeted_nits, 27).put(0, 1);
+    w.u(1, 8).u(1, 2); // application_version 1, one window
+    w.u(targeted_nits, 27).u(0, 1);
     for v in maxscl {
-        w.put(v, 17);
+        w.u(v, 17);
     }
-    w.put(maxscl[0] / 4, 17); // average_maxrgb
-    w.put(3, 4);
+    w.u(maxscl[0] / 4, 17); // average_maxrgb
+    w.u(3, 4);
     for (pct, v) in [(1u32, 10u32), (50, 2000), (99, maxscl[0])] {
-        w.put(pct, 7).put(v, 17);
+        w.u(pct, 7).u(v, 17);
     }
-    w.put(5, 10); // fraction_bright_pixels
-    w.put(0, 1); // mastering_display_actual_peak_luminance_flag
-    w.put(1, 1).put(2048, 12).put(1024, 12).put(2, 4).put(300, 10).put(700, 10);
-    w.put(0, 1); // color_saturation_mapping_flag
+    w.u(5, 10); // fraction_bright_pixels
+    w.u(0, 1); // mastering_display_actual_peak_luminance_flag
+    w.u(1, 1).u(2048, 12).u(1024, 12).u(2, 4).u(300, 10).u(700, 10);
+    w.u(0, 1); // color_saturation_mapping_flag
     w.into_bytes()
 }
 
@@ -254,10 +254,10 @@ mod tests {
     #[test]
     fn windows_grids_and_size_are_checked() {
         let mut w = BitWriter::default();
-        w.put(1, 8).put(0, 2);
+        w.u(1, 8).u(0, 2);
         assert_eq!(Hdr10Plus::parse(&w.into_bytes()), Err(Hdr10PlusError::Windows(0)));
         let mut w = BitWriter::default();
-        w.put(1, 8).put(1, 2).put(1000, 27).put(1, 1).put(1, 5).put(3, 5);
+        w.u(1, 8).u(1, 2).u(1000, 27).u(1, 1).u(1, 5).u(3, 5);
         assert_eq!(
             Hdr10Plus::parse(&w.into_bytes()),
             Err(Hdr10PlusError::Grid { rows: 1, cols: 3 })
@@ -271,24 +271,24 @@ mod tests {
     #[test]
     fn a_second_window_reads_its_ellipse_and_a_grid_its_values() {
         let mut w = BitWriter::default();
-        w.put(0, 8).put(2, 2);
+        w.u(0, 8).u(2, 2);
         for v in [1u32, 2, 3, 4, 5, 6] {
-            w.put(v, 16);
+            w.u(v, 16);
         }
-        w.put(45, 8).put(7, 16).put(8, 16).put(9, 16).put(1, 1);
-        w.put(1000, 27).put(1, 1).put(2, 5).put(2, 5);
+        w.u(45, 8).u(7, 16).u(8, 16).u(9, 16).u(1, 1);
+        w.u(1000, 27).u(1, 1).u(2, 5).u(2, 5);
         for v in [1u32, 2, 3, 4] {
-            w.put(v, 4);
+            w.u(v, 4);
         }
         for _ in 0..2 {
             for v in [100u32, 200, 300, 150] {
-                w.put(v, 17);
+                w.u(v, 17);
             }
-            w.put(0, 4).put(1, 10);
+            w.u(0, 4).u(1, 10);
         }
-        w.put(0, 1);
+        w.u(0, 1);
         for _ in 0..2 {
-            w.put(0, 1).put(1, 1).put(4, 6);
+            w.u(0, 1).u(1, 1).u(4, 6);
         }
         let h = Hdr10Plus::parse(&w.into_bytes()).unwrap();
         let shape = h.windows[1].shape.unwrap();

@@ -1,7 +1,7 @@
 #![deny(unsafe_code)]
 #![warn(dead_code)]
 
-use crate::bits::{BitWriter, Bits, unescape_into};
+use crate::bits::{BitWriter, Bits, push_ebsp, unescape_into};
 use crate::dovi::{DoviError, RpuForm, unwrap_emdf};
 use crate::side::SIDE_CAP;
 
@@ -449,36 +449,36 @@ impl Sample {
 
 fn sample_coef(w: &mut BitWriter, int: u32, frac: u32) {
     w.ue(int);
-    w.put(frac, 23);
+    w.u(frac, 23);
 }
 
 /// `s` from its `rpu_type` through the 0x80 behind its CRC.
 pub fn sample(s: Sample) -> Vec<u8> {
     let mut w = BitWriter::default();
-    w.put(2, 6).put(18, 11).put(1, 4).put(0, 4);
-    w.put(1, 1).put(0, 1).put(0, 2).ue(23);
-    w.put(1, 2).put(0, 1);
+    w.u(2, 6).u(18, 11).u(1, 4).u(0, 4);
+    w.u(1, 1).u(0, 1).u(0, 2).ue(23);
+    w.u(1, 2).u(0, 1);
     w.ue(2).ue(2).ue(4);
-    w.put(0, 1).put(0, 3);
-    w.put(u32::from(s.nlq.is_some()), 1).put(u32::from(s.nlq.is_none()), 1);
-    w.put(1, 1).put(0, 1);
+    w.u(0, 1).u(0, 3);
+    w.u(u32::from(s.nlq.is_some()), 1).u(u32::from(s.nlq.is_none()), 1);
+    w.u(1, 1).u(0, 1);
     w.ue(0).ue(0).ue(1);
     if s.flat {
         for _ in 0..3 {
-            w.ue(0).put(0, 10).put(1023, 10);
+            w.ue(0).u(0, 10).u(1023, 10);
         }
     } else {
-        w.ue(1).put(0, 10).put(512, 10).put(511, 10);
-        w.ue(0).put(64, 10).put(896, 10);
-        w.ue(0).put(64, 10).put(896, 10);
+        w.ue(1).u(0, 10).u(512, 10).u(511, 10);
+        w.ue(0).u(64, 10).u(896, 10);
+        w.ue(0).u(64, 10).u(896, 10);
     }
     if s.nlq.is_some() {
-        w.put(0, 3).put(0, 10).put(1023, 10);
+        w.u(0, 3).u(0, 10).u(1023, 10);
     }
     w.ue(s.partitions).ue(s.partitions);
     if s.flat {
         for _ in 0..3 {
-            w.ue(0).ue(0).put(0, 1);
+            w.ue(0).ue(0).u(0, 1);
             sample_coef(&mut w, 0, 0);
             sample_coef(&mut w, 1, 0);
         }
@@ -488,21 +488,21 @@ pub fn sample(s: Sample) -> Vec<u8> {
         sample_coef(&mut w, 0, 0x1234);
         sample_coef(&mut w, 1, 0x7F_FFFF);
         sample_coef(&mut w, 2, 1);
-        w.ue(0).ue(0).put(0, 1);
+        w.ue(0).ue(0).u(0, 1);
         sample_coef(&mut w, 4, 0);
         sample_coef(&mut w, 0, 0);
         // chroma, a first order MMR and a polynomial
-        w.ue(1).put(0, 2);
+        w.ue(1).u(0, 2);
         for i in 0..8 {
             sample_coef(&mut w, i, i << 3);
         }
-        w.ue(0).ue(0).put(0, 1);
+        w.ue(0).ue(0).u(0, 1);
         sample_coef(&mut w, 0, 0);
         sample_coef(&mut w, 1, 0);
     }
     if let Some(fel) = s.nlq {
         for _ in 0..3 {
-            w.put(if fel { 512 } else { 0 }, 10);
+            w.u(if fel { 512 } else { 0 }, 10);
             sample_coef(&mut w, 1, 0);
             sample_coef(&mut w, 0, if fel { 77 } else { 0 });
             sample_coef(&mut w, 0, 0);
@@ -511,45 +511,45 @@ pub fn sample(s: Sample) -> Vec<u8> {
     w.ue(0).ue(0).ue(1);
     if s.bt2020 {
         for v in YCC_TO_RGB {
-            w.put(u32::from(v as u16), 16);
+            w.u(u32::from(v as u16), 16);
         }
         for v in YCC_OFFSET {
-            w.put(v, 32);
+            w.u(v, 32);
         }
         for v in RGB_TO_LMS {
-            w.put(u32::from(v as u16), 16);
+            w.u(u32::from(v as u16), 16);
         }
     } else {
         for i in 0..9 {
-            w.put(1000 + i, 16);
+            w.u(1000 + i, 16);
         }
         for i in 0..3 {
-            w.put(5_000_000 + i, 32);
+            w.u(5_000_000 + i, 32);
         }
         for i in 0..9 {
-            w.put(2000 + i, 16);
+            w.u(2000 + i, 16);
         }
     }
-    w.put(0xFFFF, 16).put(1, 16).put(2, 16).put(3, 32).put(12, 5);
-    w.put(if s.bt2020 { 0 } else { 2 }, 2).put(0, 2).put(1, 2);
-    w.put(62, 12).put(3079, 12).put(42, 10);
+    w.u(0xFFFF, 16).u(1, 16).u(2, 16).u(3, 32).u(12, 5);
+    w.u(if s.bt2020 { 0 } else { 2 }, 2).u(0, 2).u(1, 2);
+    w.u(62, 12).u(3079, 12).u(42, 10);
     w.ue(1 + u32::from(s.area.is_some()));
     let mut bits = w.into_bytes();
     let mut w = BitWriter::default();
-    w.ue(5).put(1, 8).put(0, 12).put(3000, 12).put(1200, 12).put(0, 4);
+    w.ue(5).u(1, 8).u(0, 12).u(3000, 12).u(1200, 12).u(0, 4);
     if let Some(a) = s.area {
-        w.ue(7).put(5, 8);
+        w.ue(7).u(5, 8);
         for v in a {
-            w.put(v, 13);
+            w.u(v, 13);
         }
-        w.put(0, 4);
+        w.u(0, 4);
     }
     if s.second_list {
         w.ue(1);
         let mut first = w.into_bytes();
         bits.append(&mut first);
         w = BitWriter::default();
-        w.ue(2).put(254, 8).put(0, 8).put(2, 8);
+        w.ue(2).u(254, 8).u(0, 8).u(2, 8);
     }
     bits.append(&mut w.into_bytes());
     let crc = crc32(&bits);
@@ -560,15 +560,8 @@ pub fn sample(s: Sample) -> Vec<u8> {
 
 /// `rpu` as its NAL unit carries it behind the header, 0x19 in front and escaped.
 pub fn nal_form(rpu: &[u8]) -> Vec<u8> {
-    let (mut out, mut zeros) = (vec![0x19], 0);
-    for &b in rpu {
-        if zeros >= 2 && b <= 3 {
-            out.push(3);
-            zeros = 0;
-        }
-        out.push(b);
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-    }
+    let mut out = vec![0x19];
+    push_ebsp(rpu, &mut out);
     out
 }
 
@@ -583,15 +576,15 @@ mod tests {
 
     fn emdf(rpu: &[u8]) -> Vec<u8> {
         let mut w = BitWriter::default();
-        w.put(0x01be_6841, 27);
+        w.u(0x01be_6841, 27);
         if rpu.len() > 0xFF {
-            w.put((rpu.len() >> 8) as u32 - 1, 8).put(1, 1);
+            w.u((rpu.len() >> 8) as u32 - 1, 8).u(1, 1);
         }
-        w.put(rpu.len() as u32 & 0xFF, 8).put(0, 1);
+        w.u(rpu.len() as u32 & 0xFF, 8).u(0, 1);
         for &b in rpu {
-            w.put(u32::from(b), 8);
+            w.u(u32::from(b), 8);
         }
-        w.put(0x400, 17).put(0x1F, 5);
+        w.u(0x400, 17).u(0x1F, 5);
         w.into_bytes()
     }
 
@@ -695,11 +688,11 @@ mod tests {
     #[test]
     fn what_the_walk_does_not_know_is_refused_not_guessed() {
         let mut compressed = BitWriter::default();
-        compressed.put(2, 6).put(18, 11).put(1, 4).put(0, 4);
-        compressed.put(1, 1).put(0, 1).put(0, 2).ue(23);
-        compressed.put(1, 2).put(0, 1);
+        compressed.u(2, 6).u(18, 11).u(1, 4).u(0, 4);
+        compressed.u(1, 1).u(0, 1).u(0, 2).ue(23);
+        compressed.u(1, 2).u(0, 1);
         compressed.ue(2).ue(2).ue(4);
-        compressed.put(0, 1).put(1, 3).put(0, 32).put(0, 32);
+        compressed.u(0, 1).u(1, 3).u(0, 32).u(0, 32);
         let mut bytes = compressed.into_bytes();
         bytes.push(0x80);
         assert_eq!(

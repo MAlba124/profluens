@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 #![warn(dead_code)]
 
+use crate::bits::Escape;
 use crate::dovi::{DoviError, RpuForm};
 use crate::h26x::{H265_DOVI_RPU, H265_PREFIX_SEI, SEI_T35};
 use crate::hdr10plus::{Hdr10Plus, Hdr10PlusError};
@@ -159,7 +160,7 @@ pub fn h265_side(
 
 /// `u` as an Annex B NAL unit at the front of `out`, its length, `None` when it does not fit.
 pub fn write_h265(u: &Unit<'_>, out: &mut [u8]) -> Option<usize> {
-    let mut e = Ebsp { out, at: 0, zeros: 0 };
+    let mut e = Ebsp { out, at: 0, escape: Escape::default() };
     e.raw(&START)?;
     e.raw(&[u.nal_type << 1, 1])?;
     match u.body {
@@ -185,7 +186,7 @@ pub fn write_h265(u: &Unit<'_>, out: &mut [u8]) -> Option<usize> {
 struct Ebsp<'a> {
     out: &'a mut [u8],
     at: usize,
-    zeros: u8,
+    escape: Escape,
 }
 
 impl Ebsp<'_> {
@@ -199,18 +200,15 @@ impl Ebsp<'_> {
         for &b in bytes {
             self.put(b)?;
         }
-        self.zeros = 0;
+        self.escape = Escape::default();
         Some(())
     }
 
     fn byte(&mut self, b: u8) -> Option<()> {
-        if self.zeros >= 2 && b <= 3 {
+        if self.escape.guards(b) {
             self.put(3)?;
-            self.zeros = 0;
         }
-        self.put(b)?;
-        self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
-        Some(())
+        self.put(b)
     }
 
     fn sei_number(&mut self, mut v: usize) -> Option<()> {
@@ -250,21 +248,21 @@ mod tests {
 
     fn two_windows() -> Vec<u8> {
         let mut w = BitWriter::default();
-        w.put(1, 8).put(2, 2);
+        w.u(1, 8).u(2, 2);
         for v in [0u32, 0, 959, 539, 480, 270] {
-            w.put(v, 16);
+            w.u(v, 16);
         }
-        w.put(0, 8).put(100, 16).put(200, 16).put(100, 16).put(0, 1);
-        w.put(1000, 27).put(0, 1);
+        w.u(0, 8).u(100, 16).u(200, 16).u(100, 16).u(0, 1);
+        w.u(1000, 27).u(0, 1);
         for _ in 0..2 {
             for v in [100u32, 200, 300, 150] {
-                w.put(v, 17);
+                w.u(v, 17);
             }
-            w.put(0, 4).put(1, 10);
+            w.u(0, 4).u(1, 10);
         }
-        w.put(0, 1);
+        w.u(0, 1);
         for _ in 0..2 {
-            w.put(0, 1).put(0, 1);
+            w.u(0, 1).u(0, 1);
         }
         w.into_bytes()
     }
@@ -285,11 +283,11 @@ mod tests {
 
     fn av1_rpu(rpu: &[u8]) -> Vec<u8> {
         let mut w = BitWriter::default();
-        w.put(0x01be_6841, 27).put(rpu.len() as u32, 8).put(0, 1);
+        w.u(0x01be_6841, 27).u(rpu.len() as u32, 8).u(0, 1);
         for &b in rpu {
-            w.put(u32::from(b), 8);
+            w.u(u32::from(b), 8);
         }
-        w.put(0x400, 17).put(0x1F, 5);
+        w.u(0x400, 17).u(0x1F, 5);
         let mut m = vec![0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];
         m.extend(w.into_bytes());
         m

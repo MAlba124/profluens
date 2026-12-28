@@ -1,4 +1,5 @@
 use profluens_video::av1::{OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER, OBU_TILE_GROUP};
+use profluens_video::bits::BitWriter;
 
 const PRIMARY_REF_NONE: u8 = 7;
 const MAX_TILE_WIDTH: u32 = 4096;
@@ -6,45 +7,6 @@ const MAX_TILE_AREA: u32 = 4096 * 2304;
 const MAX_TILE_COLS: u32 = 64;
 const MAX_TILE_ROWS: u32 = 64;
 const SB_SIZE_LOG2: u32 = 4 + 2;
-
-#[derive(Debug, Default)]
-pub struct Bits {
-    buf: Vec<u8>,
-    len: usize,
-}
-
-impl Bits {
-    pub fn put(&mut self, v: u64, n: u32) {
-        for i in (0..n).rev() {
-            if self.len.is_multiple_of(8) {
-                self.buf.push(0);
-            }
-            if v >> i & 1 == 1 {
-                let last = self.buf.len() - 1;
-                self.buf[last] |= 0x80 >> (self.len % 8);
-            }
-            self.len += 1;
-        }
-    }
-
-    pub fn flag(&mut self, b: bool) {
-        self.put(u64::from(b), 1);
-    }
-
-    pub fn pos(&self) -> usize {
-        self.len
-    }
-
-    fn trailing(&mut self) {
-        let pad = 8 - self.len % 8;
-        self.put(1, 1);
-        self.put(0, pad as u32 - 1);
-    }
-
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sequence {
@@ -111,13 +73,19 @@ fn put_size(field: &mut [u8], mut size: usize) {
     }
 }
 
-fn obu<T>(obu_type: u8, size_len: usize, payload: impl FnOnce(&mut Bits) -> T) -> (Vec<u8>, T) {
-    let mut w = Bits::default();
+fn obu<T>(
+    obu_type: u8,
+    size_len: usize,
+    payload: impl FnOnce(&mut BitWriter) -> T,
+) -> (Vec<u8>, T) {
+    let mut w = BitWriter::new();
     // obu_forbidden_bit, obu_type, obu_extension_flag, obu_has_size_field, obu_reserved_1bit
-    w.put(u64::from(obu_type) << 3 | 0b010, 8);
-    w.put(0, 8 * size_len as u32);
+    w.u(u32::from(obu_type) << 3 | 0b010, 8);
+    (0..size_len).for_each(|_| {
+        w.u(0, 8);
+    });
     let at = payload(&mut w);
-    w.trailing();
+    w.rbsp_trailing_bits();
     let mut bytes = w.into_bytes();
     let size = bytes.len() - 1 - size_len;
     put_size(&mut bytes[1..1 + size_len], size);
@@ -126,22 +94,22 @@ fn obu<T>(obu_type: u8, size_len: usize, payload: impl FnOnce(&mut Bits) -> T) -
 
 pub fn sequence_header(s: &Sequence, size_len: usize) -> Vec<u8> {
     obu(OBU_SEQUENCE_HEADER, size_len, |w| {
-        w.put(0, 3); // seq_profile, Main
+        w.u(0, 3); // seq_profile, Main
         w.flag(false); // still_picture
         w.flag(false); // reduced_still_picture_header
         w.flag(false); // timing_info_present_flag
         w.flag(false); // initial_display_delay_present_flag
-        w.put(0, 5); // operating_points_cnt_minus_1
-        w.put(0, 12); // operating_point_idc[0]
-        w.put(u64::from(s.level_idx), 5); // seq_level_idx[0]
+        w.u(0, 5); // operating_points_cnt_minus_1
+        w.u(0, 12); // operating_point_idc[0]
+        w.u(u32::from(s.level_idx), 5); // seq_level_idx[0]
         if s.level_idx > 7 {
-            w.put(u64::from(s.tier), 1); // seq_tier[0]
+            w.u(u32::from(s.tier), 1); // seq_tier[0]
         }
         let (wb, hb) = (s.width_bits(), s.height_bits());
-        w.put(u64::from(wb - 1), 4); // frame_width_bits_minus_1
-        w.put(u64::from(hb - 1), 4); // frame_height_bits_minus_1
-        w.put(u64::from(s.width - 1), wb); // max_frame_width_minus_1
-        w.put(u64::from(s.height - 1), hb); // max_frame_height_minus_1
+        w.u(wb - 1, 4); // frame_width_bits_minus_1
+        w.u(hb - 1, 4); // frame_height_bits_minus_1
+        w.u(s.width - 1, wb); // max_frame_width_minus_1
+        w.u(s.height - 1, hb); // max_frame_height_minus_1
         w.flag(false); // frame_id_numbers_present_flag
         w.flag(false); // use_128x128_superblock
         w.flag(false); // enable_filter_intra
@@ -154,8 +122,8 @@ pub fn sequence_header(s: &Sequence, size_len: usize) -> Vec<u8> {
         w.flag(false); // enable_jnt_comp
         w.flag(false); // enable_ref_frame_mvs
         w.flag(false); // seq_choose_screen_content_tools
-        w.put(0, 1); // seq_force_screen_content_tools
-        w.put(7, 3); // order_hint_bits_minus_1
+        w.u(0, 1); // seq_force_screen_content_tools
+        w.u(7, 3); // order_hint_bits_minus_1
         w.flag(false); // enable_superres
         w.flag(s.enable_cdef); // enable_cdef
         w.flag(false); // enable_restoration
@@ -163,12 +131,12 @@ pub fn sequence_header(s: &Sequence, size_len: usize) -> Vec<u8> {
         w.flag(false); // mono_chrome
         w.flag(s.color.is_some()); // color_description_present_flag
         if let Some((p, t, m)) = s.color {
-            w.put(u64::from(p), 8);
-            w.put(u64::from(t), 8);
-            w.put(u64::from(m), 8);
+            w.u(u32::from(p), 8);
+            w.u(u32::from(t), 8);
+            w.u(u32::from(m), 8);
         }
         w.flag(s.full_range); // color_range, BT.709 primaries with sRGB and identity are no YUV
-        w.put(0, 2); // chroma_sample_position, unknown
+        w.u(0, 2); // chroma_sample_position, unknown
         w.flag(false); // separate_uv_delta_q
         w.flag(false); // film_grain_params_present
     })
@@ -205,7 +173,7 @@ impl Frame {
 pub fn frame_header(s: &Sequence, f: &Frame, t: &Tiles, size_len: usize) -> FrameHeader {
     let (bytes, (q, lf, cdef)) = obu(OBU_FRAME_HEADER, size_len, |w| {
         w.flag(false); // show_existing_frame
-        w.put(if f.key { 0 } else { 1 }, 2); // frame_type, KEY or INTER
+        w.u(if f.key { 0 } else { 1 }, 2); // frame_type, KEY or INTER
         w.flag(true); // show_frame
         if !f.key {
             // a shown key frame is error resilient without saying so
@@ -213,22 +181,22 @@ pub fn frame_header(s: &Sequence, f: &Frame, t: &Tiles, size_len: usize) -> Fram
         }
         w.flag(false); // disable_cdf_update
         w.flag(false); // frame_size_override_flag
-        w.put(u64::from(f.order_hint), 8); // order_hint
+        w.u(u32::from(f.order_hint), 8); // order_hint
         if !f.key {
-            w.put(u64::from(f.primary_ref_frame), 3); // primary_ref_frame
-            w.put(u64::from(f.refresh_frame_flags), 8); // refresh_frame_flags
+            w.u(u32::from(f.primary_ref_frame), 3); // primary_ref_frame
+            w.u(u32::from(f.refresh_frame_flags), 8); // refresh_frame_flags
         }
         if f.key {
             w.flag(false); // render_and_frame_size_different
         } else {
             w.flag(false); // frame_refs_short_signaling
             for &i in &f.ref_frame_idx {
-                w.put(u64::from(i), 3); // ref_frame_idx[i]
+                w.u(u32::from(i), 3); // ref_frame_idx[i]
             }
             w.flag(false); // render_and_frame_size_different
             w.flag(false); // allow_high_precision_mv
             w.flag(false); // is_filter_switchable
-            w.put(0, 2); // interpolation_filter, EIGHTTAP
+            w.u(0, 2); // interpolation_filter, EIGHTTAP
             w.flag(false); // is_motion_mode_switchable
         }
         w.flag(false); // disable_frame_end_update_cdf
@@ -239,8 +207,8 @@ pub fn frame_header(s: &Sequence, f: &Frame, t: &Tiles, size_len: usize) -> Fram
         if t.max_log2_rows > 0 {
             w.flag(false); // increment_tile_rows_log2
         }
-        let q = w.pos();
-        w.put(u64::from(f.base_q_idx), 8); // base_q_idx
+        let q = w.bit_len() as usize;
+        w.u(u32::from(f.base_q_idx), 8); // base_q_idx
         w.flag(false); // delta_coded, delta_q_y_dc
         w.flag(false); // delta_coded, delta_q_u_dc
         w.flag(false); // delta_coded, delta_q_u_ac
@@ -250,20 +218,20 @@ pub fn frame_header(s: &Sequence, f: &Frame, t: &Tiles, size_len: usize) -> Fram
             w.flag(false); // delta_q_present
         }
         // loop_filter_params, levels 0 leave the chroma levels out
-        let lf = w.pos();
-        w.put(0, 6); // loop_filter_level[0]
-        w.put(0, 6); // loop_filter_level[1]
-        w.put(0, 3); // loop_filter_sharpness
+        let lf = w.bit_len() as usize;
+        w.u(0, 6); // loop_filter_level[0]
+        w.u(0, 6); // loop_filter_level[1]
+        w.u(0, 3); // loop_filter_sharpness
         w.flag(false); // loop_filter_delta_enabled
         let cdef = s.enable_cdef.then(|| {
-            let at = w.pos();
-            w.put(0, 2); // cdef_damping_minus_3
-            w.put(0, 2); // cdef_bits
-            w.put(0, 4); // cdef_y_pri_strength[0]
-            w.put(0, 2); // cdef_y_sec_strength[0]
-            w.put(0, 4); // cdef_uv_pri_strength[0]
-            w.put(0, 2); // cdef_uv_sec_strength[0]
-            (at, w.pos() - at)
+            let at = w.bit_len() as usize;
+            w.u(0, 2); // cdef_damping_minus_3
+            w.u(0, 2); // cdef_bits
+            w.u(0, 4); // cdef_y_pri_strength[0]
+            w.u(0, 2); // cdef_y_sec_strength[0]
+            w.u(0, 4); // cdef_uv_pri_strength[0]
+            w.u(0, 2); // cdef_uv_sec_strength[0]
+            (at, w.bit_len() as usize - at)
         });
         w.flag(f.tx_mode_select); // tx_mode_select, SELECT or LARGEST
         if !f.key {

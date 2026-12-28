@@ -302,15 +302,8 @@ fn hdr10plus_suffix_sei(maxscl: u32) -> Vec<u8> {
     let mut body = vec![4u8, t35.len() as u8];
     body.extend(t35);
     body.push(0x80);
-    let (mut nal, mut zeros) = (vec![0, 0, 1, 40 << 1, 1], 0);
-    for b in body {
-        if zeros >= 2 && b <= 3 {
-            nal.push(3);
-            zeros = 0;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        nal.push(b);
-    }
+    let mut nal = vec![0, 0, 1, 40 << 1, 1];
+    profluens_video::bits::push_ebsp(&body, &mut nal);
     nal
 }
 

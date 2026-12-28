@@ -66,16 +66,16 @@ mod tests {
 
     #[test]
     fn a_reduced_still_picture_header_and_srgb() {
-        use crate::av1::write::Bits as W;
-        let mut w = W::default();
-        w.put(1, 3); // seq_profile
+        use profluens_video::bits::BitWriter;
+        let mut w = BitWriter::new();
+        w.u(1, 3); // seq_profile
         w.flag(true); // still_picture
         w.flag(true); // reduced_still_picture_header
-        w.put(4, 5); // seq_level_idx[0]
-        w.put(7, 4); // frame_width_bits_minus_1
-        w.put(6, 4); // frame_height_bits_minus_1
-        w.put(199, 8);
-        w.put(99, 7);
+        w.u(4, 5); // seq_level_idx[0]
+        w.u(7, 4); // frame_width_bits_minus_1
+        w.u(6, 4); // frame_height_bits_minus_1
+        w.u(199, 8);
+        w.u(99, 7);
         w.flag(false); // use_128x128_superblock
         w.flag(true); // enable_filter_intra
         w.flag(true); // enable_intra_edge_filter
@@ -84,9 +84,9 @@ mod tests {
         w.flag(false); // enable_restoration
         w.flag(false); // high_bitdepth
         w.flag(true); // color_description_present_flag
-        w.put(1, 8);
-        w.put(13, 8);
-        w.put(0, 8);
+        w.u(1, 8);
+        w.u(13, 8);
+        w.u(0, 8);
         w.flag(true); // separate_uv_delta_q
         w.flag(true); // film_grain_params_present
         let h = parse_sequence_header(&w.into_bytes()).unwrap();

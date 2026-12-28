@@ -244,23 +244,23 @@ mod tests {
     #[test]
     fn a_multi_window_record_leaves_the_static_sei_and_is_counted() {
         let mut w = profluens_video::bits::BitWriter::default();
-        w.put(1, 8).put(3, 2);
+        w.u(1, 8).u(3, 2);
         for _ in 0..2 {
             for v in [0u32, 0, 100, 100, 50, 50] {
-                w.put(v, 16);
+                w.u(v, 16);
             }
-            w.put(0, 8).put(10, 16).put(20, 16).put(10, 16).put(0, 1);
+            w.u(0, 8).u(10, 16).u(20, 16).u(10, 16).u(0, 1);
         }
-        w.put(1000, 27).put(0, 1);
+        w.u(1000, 27).u(0, 1);
         for _ in 0..3 {
             for v in [100u32, 200, 300, 150] {
-                w.put(v, 17);
+                w.u(v, 17);
             }
-            w.put(0, 4).put(1, 10);
+            w.u(0, 4).u(1, 10);
         }
-        w.put(0, 1);
+        w.u(0, 1);
         for _ in 0..3 {
-            w.put(0, 1).put(0, 1);
+            w.u(0, 1).u(0, 1);
         }
         let mut t35 = vec![0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
         t35.extend(w.into_bytes());

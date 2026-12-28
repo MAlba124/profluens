@@ -40,24 +40,24 @@ fuzz_target!(|data: &[u8]| {
 /// A sequence header at level 0 of a 1x1 picture with every tool off.
 fn sequence(reduced: bool, idc: u16) -> Vec<u8> {
     let mut w = BitWriter::default();
-    w.put(0, 3).put(u32::from(reduced), 1).put(u32::from(reduced), 1);
+    w.u(0, 3).u(u32::from(reduced), 1).u(u32::from(reduced), 1);
     if reduced {
-        w.put(0, 5);
+        w.u(0, 5);
     } else {
         // no timing info, no display delay, one operating point
-        w.put(0, 1 + 1 + 5).put(u32::from(idc), 12).put(0, 5);
+        w.u(0, 1 + 1 + 5).u(u32::from(idc), 12).u(0, 5);
     }
-    w.put(0, 4 + 4 + 1 + 1);
+    w.u(0, 4 + 4 + 1 + 1);
     if !reduced {
-        w.put(0, 1); // frame_id_numbers_present_flag
+        w.u(0, 1); // frame_id_numbers_present_flag
     }
-    w.put(0, 3);
+    w.u(0, 3);
     if !reduced {
         // no order hint, then screen content tools off
-        w.put(0, 4 + 1 + 1 + 1);
+        w.u(0, 4 + 1 + 1 + 1);
     }
     // superres to restoration, 8 bit 4:2:0 of unspecified colour, no film grain, trailing bits
-    w.put(0, 3 + 1 + 1 + 1 + 1 + 2 + 1 + 1).put(1, 1);
+    w.u(0, 3 + 1 + 1 + 1 + 1 + 2 + 1 + 1).u(1, 1);
     w.into_bytes()
 }
 

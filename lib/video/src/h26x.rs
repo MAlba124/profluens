@@ -221,6 +221,7 @@ pub fn scan_nals<'a>(
 mod tests {
     #![allow(clippy::disallowed_methods)]
     use super::*;
+    use crate::bits::push_ebsp;
     use crate::side::FrameMeta;
 
     fn hdr10_sei() -> Vec<u8> {
@@ -253,15 +254,8 @@ mod tests {
     }
 
     fn escape(rbsp: &[u8]) -> Vec<u8> {
-        let (mut out, mut zeros) = (Vec::new(), 0);
-        for &b in rbsp {
-            if zeros >= 2 && b <= 3 {
-                out.push(3);
-                zeros = 0;
-            }
-            zeros = if b == 0 { zeros + 1 } else { 0 };
-            out.push(b);
-        }
+        let mut out = Vec::new();
+        push_ebsp(rbsp, &mut out);
         out
     }
 

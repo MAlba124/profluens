@@ -112,25 +112,25 @@ mod tests {
 
     fn key_header(profile: u32, color_space: u32, full: bool) -> Vec<u8> {
         let mut w = BitWriter::default();
-        w.put(2, 2).put(profile & 1, 1).put(profile >> 1, 1);
+        w.u(2, 2).u(profile & 1, 1).u(profile >> 1, 1);
         if profile == 3 {
-            w.put(0, 1);
+            w.u(0, 1);
         }
-        w.put(0, 1).put(0, 1).put(1, 1).put(0, 1); // show_existing, key, shown, not resilient
+        w.u(0, 1).u(0, 1).u(1, 1).u(0, 1); // show_existing, key, shown, not resilient
         for s in SYNC {
-            w.put(s, 8);
+            w.u(s, 8);
         }
         if profile >= 2 {
-            w.put(0, 1);
+            w.u(0, 1);
         }
-        w.put(color_space, 3);
+        w.u(color_space, 3);
         if color_space != CS_RGB {
-            w.put(u32::from(full), 1);
+            w.u(u32::from(full), 1);
             if profile == 1 || profile == 3 {
-                w.put(1, 1).put(0, 1).put(0, 1);
+                w.u(1, 1).u(0, 1).u(0, 1);
             }
         }
-        w.put(0, 16);
+        w.u(0, 16);
         w.into_bytes()
     }
 
@@ -160,11 +160,11 @@ mod tests {
     fn an_intra_only_frame_states_its_colour_and_is_no_key() {
         let mut w = BitWriter::default();
         // profile 1, not shown, not resilient, intra only
-        w.put(2, 2).put(1, 1).put(0, 1).put(0, 1).put(1, 1).put(0, 1).put(0, 1).put(1, 1).put(0, 2);
+        w.u(2, 2).u(1, 1).u(0, 1).u(0, 1).u(1, 1).u(0, 1).u(0, 1).u(1, 1).u(0, 2);
         for s in SYNC {
-            w.put(s, 8);
+            w.u(s, 8);
         }
-        w.put(2, 3).put(0, 1).put(1, 1).put(1, 1).put(0, 16);
+        w.u(2, 3).u(0, 1).u(1, 1).u(1, 1).u(0, 16);
         let c = colour(&w.into_bytes()).unwrap();
         assert_eq!((c.key, c.color_space, c.subsampling_x), (false, 2, true));
     }
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn inter_and_broken_headers_state_nothing() {
         let mut w = BitWriter::default();
-        w.put(2, 2).put(0, 2).put(0, 1).put(1, 1).put(1, 1).put(0, 1).put(0, 16);
+        w.u(2, 2).u(0, 2).u(0, 1).u(1, 1).u(1, 1).u(0, 1).u(0, 16);
         assert_eq!(colour(&w.into_bytes()), None, "an inter frame");
         let mut bad = key_header(0, 2, false);
         bad[1] ^= 0x01;

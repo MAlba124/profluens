@@ -490,24 +490,24 @@ mod tests {
         vdr_minus8: u32,
     ) -> Vec<u8> {
         let mut w = BitWriter::default();
-        w.put(2, 6);
-        w.put(18, 11);
-        w.put(vdr_profile, 4);
-        w.put(0, 4);
-        w.put(1, 1); // vdr_seq_info_present_flag
-        w.put(0, 1); // chroma_resampling_explicit_filter_flag
-        w.put(0, 2); // coef_data_type fixed
+        w.u(2, 6);
+        w.u(18, 11);
+        w.u(vdr_profile, 4);
+        w.u(0, 4);
+        w.u(1, 1); // vdr_seq_info_present_flag
+        w.u(0, 1); // chroma_resampling_explicit_filter_flag
+        w.u(0, 2); // coef_data_type fixed
         w.ue(23); // coef_log2_denom
-        w.put(1, 2); // vdr_rpu_normalized_idc
-        w.put(u32::from(full_range), 1);
+        w.u(1, 2); // vdr_rpu_normalized_idc
+        w.u(u32::from(full_range), 1);
         w.ue(2); // bl_bit_depth_minus8
         w.ue(2); // el_bit_depth_minus8
         w.ue(vdr_minus8);
-        w.put(0, 1); // spatial_resampling_filter_flag
-        w.put(0, 3); // dm_compression
-        w.put(u32::from(el_filter), 1);
-        w.put(u32::from(disable_residual), 1);
-        w.put(0, 16);
+        w.u(0, 1); // spatial_resampling_filter_flag
+        w.u(0, 3); // dm_compression
+        w.u(u32::from(el_filter), 1);
+        w.u(u32::from(disable_residual), 1);
+        w.u(0, 16);
         w.into_bytes()
     }
 
@@ -567,13 +567,13 @@ mod tests {
     fn an_av1_emdf_rpu_is_unwrapped_off_its_bit() {
         let rpu = rpu_bits(1, false, false, true, 4);
         let mut w = BitWriter::default();
-        w.put(EMDF_MAGIC, 27);
-        w.put(rpu.len() as u32, 8);
-        w.put(0, 1); // read_more
+        w.u(EMDF_MAGIC, 27);
+        w.u(rpu.len() as u32, 8);
+        w.u(0, 1); // read_more
         for b in &rpu {
-            w.put(u32::from(*b), 8);
+            w.u(u32::from(*b), 8);
         }
-        w.put(0x400, 17); // emdf protection
+        w.u(0x400, 17); // emdf protection
         let h = RpuHeader::parse(RpuForm::Av1Emdf, &w.into_bytes()).unwrap();
         assert_eq!(h.guess_profile(), Some(8));
         assert!(matches!(RpuHeader::parse(RpuForm::Av1Emdf, &[0xFF; 16]), Err(DoviError::Emdf(_))));

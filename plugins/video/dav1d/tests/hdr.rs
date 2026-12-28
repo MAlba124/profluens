@@ -46,24 +46,15 @@ fn hdr10plus(maxscl: u32) -> Vec<u8> {
 
 fn dovi_t35() -> Vec<u8> {
     let mut rpu = BitWriter::default();
-    rpu.put(2, 6)
-        .put(18, 11)
-        .put(1, 4)
-        .put(0, 4)
-        .put(1, 1)
-        .put(0, 1)
-        .put(0, 2)
-        .ue(23)
-        .put(1, 2)
-        .put(0, 1);
-    rpu.ue(2).ue(2).ue(4).put(0, 1).put(0, 3).put(0, 1).put(1, 1).put(0, 9);
+    rpu.u(2, 6).u(18, 11).u(1, 4).u(0, 4).u(1, 1).u(0, 1).u(0, 2).ue(23).u(1, 2).u(0, 1);
+    rpu.ue(2).ue(2).ue(4).u(0, 1).u(0, 3).u(0, 1).u(1, 1).u(0, 9);
     let rpu = rpu.into_bytes();
     let mut w = BitWriter::default();
-    w.put(0x01be_6841, 27).put(rpu.len() as u32, 8).put(0, 1);
+    w.u(0x01be_6841, 27).u(rpu.len() as u32, 8).u(0, 1);
     for b in &rpu {
-        w.put(u32::from(*b), 8);
+        w.u(u32::from(*b), 8);
     }
-    w.put(0x400, 17);
+    w.u(0x400, 17);
     let mut m = vec![0xB5, 0x00, 0x3B, 0x00, 0x00, 0x08, 0x00];
     m.extend(w.into_bytes());
     m

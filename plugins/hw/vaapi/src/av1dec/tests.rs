@@ -495,17 +495,17 @@ fn a_frame_size_override_past_the_sequence_maximum_is_rejected() {
     let s = super::seq::parse_sequence_header(&enc::sequence_header(&seq(64, 64, false), 4)[5..])
         .unwrap();
     assert_eq!((s.frame_width_bits, s.frame_height_bits), (7, 7));
-    let key_with_size = |w: u64, h: u64| {
-        let mut b = enc::Bits::default();
+    let key_with_size = |w: u32, h: u32| {
+        let mut b = crate::bitwriter::BitWriter::new();
         b.flag(false); // show_existing_frame
-        b.put(0, 2); // frame_type KEY
+        b.u(0, 2); // frame_type KEY
         b.flag(true); // show_frame
         b.flag(false); // disable_cdf_update
         b.flag(true); // frame_size_override_flag
-        b.put(0, 8); // order_hint
-        b.put(w - 1, 7); // frame_width_minus_1
-        b.put(h - 1, 7); // frame_height_minus_1
-        b.put(0, 64); // render_and_frame_size_different and what follows
+        b.u(0, 8); // order_hint
+        b.u(w - 1, 7); // frame_width_minus_1
+        b.u(h - 1, 7); // frame_height_minus_1
+        b.u(0, 32).u(0, 32); // render_and_frame_size_different and what follows
         b.into_bytes()
     };
     let refs = [RefFrame::EMPTY; 8];

@@ -3,31 +3,10 @@
 
 use super::*;
 use crate::Event::{Output, Release};
+use profluens_video::bits::BitWriter;
 
-#[derive(Default)]
-struct Bits(Vec<bool>);
-
-impl Bits {
-    fn u(&mut self, v: u32, n: u32) {
-        (0..n).rev().for_each(|i| self.0.push(v >> i & 1 == 1));
-    }
-
-    fn flag(&mut self, b: bool) {
-        self.0.push(b);
-    }
-
-    fn signed(&mut self, v: i32, n: u32) {
-        self.u(v.unsigned_abs(), n);
-        self.flag(v < 0);
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        let mut b = vec![0u8; self.0.len().div_ceil(8)];
-        for (i, &x) in self.0.iter().enumerate() {
-            b[i / 8] |= (x as u8) << (7 - i % 8);
-        }
-        b
-    }
+fn signed(w: &mut BitWriter, v: i32, n: u32) {
+    w.u(v.unsigned_abs(), n).flag(v < 0);
 }
 
 type LfDeltas = ([Option<i32>; 4], [Option<i32>; 2]);
@@ -53,7 +32,7 @@ struct Tail {
     header_size: u32,
 }
 
-fn write_tail(w: &mut Bits, t: &Tail) {
+fn write_tail(w: &mut BitWriter, t: &Tail) {
     w.u(t.lf_level, 6);
     w.u(t.sharpness, 3);
     w.flag(t.lf_delta_enabled);
@@ -64,7 +43,7 @@ fn write_tail(w: &mut Bits, t: &Tail) {
         for d in refs.into_iter().chain(modes) {
             w.flag(d.is_some());
             if let Some(d) = d {
-                w.signed(d, 6);
+                signed(w, d, 6);
             }
         }
     }
@@ -72,10 +51,10 @@ fn write_tail(w: &mut Bits, t: &Tail) {
     for d in t.dq {
         w.flag(d != 0);
         if d != 0 {
-            w.signed(d, 4);
+            signed(w, d, 4);
         }
     }
-    let prob = |w: &mut Bits, p: u8| {
+    let prob = |w: &mut BitWriter, p: u8| {
         w.flag(p != 255);
         if p != 255 {
             w.u(u32::from(p), 8);
@@ -111,13 +90,13 @@ fn write_tail(w: &mut Bits, t: &Tail) {
     // one tile column, no tile rows
     w.flag(false);
     w.u(t.header_size, 16);
-    while !w.0.len().is_multiple_of(8) {
+    while !w.bit_len().is_multiple_of(8) {
         w.flag(false);
     }
 }
 
 fn key_frame(profile: u32, width: u32, height: u32, t: &Tail) -> Vec<u8> {
-    let mut w = Bits::default();
+    let mut w = BitWriter::new();
     w.u(2, 2);
     w.u(profile & 1, 1);
     w.u(profile >> 1, 1);
@@ -142,12 +121,12 @@ fn key_frame(profile: u32, width: u32, height: u32, t: &Tail) -> Vec<u8> {
     w.flag(false);
     w.u(2, 2);
     write_tail(&mut w, t);
-    w.bytes()
+    w.into_bytes()
 }
 
 /// Refreshes slot 2 from LAST 0, GOLDEN 1 and ALTREF 2, GOLDEN's size.
 fn inter_frame(error_resilient: bool, t: &Tail) -> Vec<u8> {
-    let mut w = Bits::default();
+    let mut w = BitWriter::new();
     w.u(2, 2);
     w.u(0, 2);
     // not existing, inter, shown so no intra_only bit
@@ -177,12 +156,12 @@ fn inter_frame(error_resilient: bool, t: &Tail) -> Vec<u8> {
     }
     w.u(3, 2);
     write_tail(&mut w, t);
-    w.bytes()
+    w.into_bytes()
 }
 
 /// A hidden 64x48 intra-only frame refreshing slots 0 and 7.
 fn intra_only_frame(t: &Tail) -> Vec<u8> {
-    let mut w = Bits::default();
+    let mut w = BitWriter::new();
     w.u(2, 2);
     w.u(0, 2);
     w.flag(false);
@@ -200,7 +179,7 @@ fn intra_only_frame(t: &Tail) -> Vec<u8> {
     w.flag(false);
     w.u(1, 2);
     write_tail(&mut w, t);
-    w.bytes()
+    w.into_bytes()
 }
 
 fn show_existing(idx: u8) -> Vec<u8> {

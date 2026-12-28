@@ -30,6 +30,7 @@ pub mod vp8enc;
 pub use profluens_bitstream::vp9::parse as vp9;
 pub mod vp9dec;
 pub mod vp9enc;
+mod vp9redo;
 pub mod vpp;
 
 #[cfg(test)]
@@ -40,6 +41,8 @@ mod enc_eos;
 mod export_failure;
 #[cfg(test)]
 mod fence_storage;
+#[cfg(test)]
+mod vp9_lost;
 
 pub use av1dec::VaapiAv1Dec;
 pub use av1enc::VaapiAv1Enc;

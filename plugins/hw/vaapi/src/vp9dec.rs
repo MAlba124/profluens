@@ -35,13 +35,17 @@ use crate::gpuframe::{
 use crate::probe;
 use crate::stats::Stats;
 use crate::va::{
-    Buffer as VaBuffer, Config, Context, Display, ExportedSurface, ReadbackImage, SurfaceFormat,
-    Surfaces, VaError,
+    Buffer as VaBuffer, Config, Context, Display, ExportedSurface, ReadbackImage, SettledFn,
+    SurfaceFormat, Surfaces, VaError,
 };
+use crate::vp9redo::Redo;
 use crate::vpp::Target;
 pub use profluens_bitstream::vp9::StreamState;
 use profluens_bitstream::vp9::{self as bs, NUM_SLOTS};
 use profluens_bitstream::{DpbError, Event as DpbEvent, Events, Slot};
+
+/// How often a run of pictures is handed over again before one of them is given up.
+const REDO_LIMIT: u32 = 3;
 
 const FAMILY: &str = "video/raw";
 const F_WIDTH: &str = "width";
@@ -304,7 +308,7 @@ struct VaState {
     // Field order is drop order, the context goes before its surfaces and its config.
     context: Context,
     surfaces: Surfaces,
-    _config: Config,
+    config: Config,
     format: SurfaceFormat,
     free: VecDeque<ffi::VASurfaceID>,
     coded_w: u32,
@@ -318,6 +322,13 @@ struct VaState {
 }
 
 impl VaState {
+    /// A context of its own from here on, over the same surfaces.
+    fn new_context(&mut self, display: &Display) -> Result<(), VaError> {
+        let (w, h) = (self.coded_w as i32, self.coded_h as i32);
+        self.context = Context::new(display, &self.config, w, h, &self.surfaces)?;
+        Ok(())
+    }
+
     /// The coded size of surface `id`, of a retired set or the current one.
     fn coded_of(&self, id: ffi::VASurfaceID) -> (u32, u32) {
         self.retired
@@ -350,6 +361,8 @@ pub struct VaapiVp9Dec {
     disabled: bool,
     failed: bool,
     transient: Transient,
+    redo: Redo,
+    settled: SettledFn,
     warned: Warned,
     emitted: u64,
 
@@ -374,6 +387,42 @@ impl Default for VaapiVp9Dec {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// One picture into `target`, and its scaled twin when the decoder shrinks.
+fn render(
+    display: &Display,
+    va: &VaState,
+    pic: &ffi::VADecPictureParameterBufferVP9,
+    slice: &ffi::VASliceParameterBufferVP9,
+    frame: &[u8],
+    target: ffi::VASurfaceID,
+) -> Result<(), VaError> {
+    let pic_buf =
+        VaBuffer::new_struct(display, &va.context, ffi::VAPictureParameterBufferType, pic)?;
+    let slice_buf =
+        VaBuffer::new_struct(display, &va.context, ffi::VASliceParameterBufferType, slice)?;
+    let data_buf = VaBuffer::new_data(display, &va.context, frame)?;
+    // every picture names its twin, iHD would write the last one's again
+    let mut regions = va.twins.as_ref().map(|(t, _)| {
+        let twin = t.of(&va.surfaces, target).unwrap_or(ffi::VA_INVALID_SURFACE);
+        decproc::Regions::new(t, twin)
+    });
+    let proc_buf = match regions.as_mut() {
+        Some(r) => Some(decproc::pipeline(display, &va.context, target, r)?),
+        None => None,
+    };
+    va.context.begin(target)?;
+    let rendered = va
+        .context
+        .render(&[pic_buf.id()])
+        .and_then(|()| match &proc_buf {
+            Some(p) => va.context.render(&[p.id()]),
+            None => Ok(()),
+        })
+        .and_then(|()| va.context.render(&[slice_buf.id(), data_buf.id()]));
+    // vaEndPicture runs after a failed render too, so the context is not left mid-picture.
+    rendered.and(va.context.end())
 }
 
 impl VaapiVp9Dec {
@@ -414,6 +463,8 @@ impl VaapiVp9Dec {
             disabled: false,
             failed: false,
             transient: Transient::default(),
+            redo: Redo::new(),
+            settled: crate::va::settled,
             warned: Warned::default(),
             emitted: 0,
             zerocopy,
@@ -426,6 +477,12 @@ impl VaapiVp9Dec {
             link: None,
             shrink: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settled(mut self, settled: SettledFn) -> Self {
+        self.settled = settled;
+        self
     }
 
     /// Zero-copy pictures leave scaled into `target` by the decode call itself, placed in its box
@@ -599,7 +656,7 @@ impl VaapiVp9Dec {
         let free = surfaces.ids().iter().copied().collect();
         self.row = if readback_mode { vec![0u8; coded_w as usize * 2] } else { Vec::new() };
         self.va = Some(VaState {
-            _config: config,
+            config,
             context,
             format,
             surfaces,
@@ -645,6 +702,8 @@ impl VaapiVp9Dec {
         let Some(va) = &mut self.va else {
             return false;
         };
+        // the run names surfaces that may go
+        self.redo.forget();
         let old = std::mem::replace(&mut va.surfaces, surfaces);
         va.retired.push((old, va.coded_w, va.coded_h));
         va.free = va.surfaces.ids().iter().copied().collect();
@@ -682,6 +741,7 @@ impl VaapiVp9Dec {
             ctx.count_drop();
         }
         self.in_flight.clear();
+        self.redo.forget();
         self.va = None;
     }
 
@@ -814,6 +874,7 @@ impl VaapiVp9Dec {
             return;
         };
         if let Err(e) = self.submit(&h, frame, target) {
+            self.redo.forget();
             self.picture_failed(ctx, &e, K::Submit(e));
             self.release_if_unreferenced(target);
             self.abandon(ctx, &h, pts, duration);
@@ -887,7 +948,7 @@ impl VaapiVp9Dec {
     }
 
     fn submit(
-        &self,
+        &mut self,
         h: &Vp9FrameHeader,
         frame: &[u8],
         target: ffi::VASurfaceID,
@@ -904,31 +965,53 @@ impl VaapiVp9Dec {
         let state = self.dpb.state();
         let pic = pic_param(h, state, refs);
         let slice = slice_param(h, state, frame.len());
-        let pic_buf =
-            VaBuffer::new_struct(display, &va.context, ffi::VAPictureParameterBufferType, &pic)?;
-        let slice_buf =
-            VaBuffer::new_struct(display, &va.context, ffi::VASliceParameterBufferType, &slice)?;
-        let data_buf = VaBuffer::new_data(display, &va.context, frame)?;
-        // every picture names its twin, iHD would write the last one's again
-        let mut regions = va.twins.as_ref().map(|(t, _)| {
-            let twin = t.of(&va.surfaces, target).unwrap_or(ffi::VA_INVALID_SURFACE);
-            decproc::Regions::new(t, twin)
-        });
-        let proc_buf = match regions.as_mut() {
-            Some(r) => Some(decproc::pipeline(display, &va.context, target, r)?),
-            None => None,
-        };
-        va.context.begin(target)?;
-        let rendered = va
-            .context
-            .render(&[pic_buf.id()])
-            .and_then(|()| match &proc_buf {
-                Some(p) => va.context.render(&[p.id()]),
-                None => Ok(()),
-            })
-            .and_then(|()| va.context.render(&[slice_buf.id(), data_buf.id()]));
-        // vaEndPicture runs after a failed render too, so the context is not left mid-picture.
-        rendered.and(va.context.end())
+        render(display, va, &pic, &slice, frame, target)?;
+        self.redo.push(h.frame_type == FrameType::KeyFrame, pic, slice, frame, target);
+        Ok(())
+    }
+
+    /// Learns the fate of the pictures up to the one in `surface`. When the engine was reset under
+    /// one the driver answers busy for it from then on, and what referenced it is wrong too, so
+    /// all of them are decoded again. Without `wait` it stops at a picture still being decoded.
+    fn settle(&mut self, ctx: &Ctx, surface: ffi::VASurfaceID, wait: bool) -> Result<(), VaError> {
+        let mut redone = 0;
+        while let Some(lost) = self.first_lost(surface, wait) {
+            if redone == REDO_LIMIT {
+                self.redo.forget();
+                return Err(lost);
+            }
+            redone += 1;
+            log!(ctx, Level::Info, "redo", pictures = self.redo.len(), attempt = redone);
+            let (Some(display), Some(va)) = (&self.display, &mut self.va) else {
+                return Ok(());
+            };
+            // the kernel bans a context that hung the engine a few times
+            if let Err(e) = va.new_context(display) {
+                self.redo.forget();
+                return Err(e);
+            }
+            let again = self.redo.again().try_for_each(|(sent, frame)| {
+                render(display, va, &sent.pic, &sent.slice, frame, sent.target)
+            });
+            if let Err(e) = again {
+                self.redo.forget();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// A picture the driver refused, not lost, is left to whoever reads it.
+    fn first_lost(&mut self, surface: ffi::VASurfaceID, wait: bool) -> Option<VaError> {
+        let display = self.display.as_ref()?;
+        for at in self.redo.unsure(surface) {
+            match (self.settled)(display, self.redo.target(at), wait) {
+                Ok(false) => return None,
+                Err(e) if e.is_transient() => return Some(e),
+                Ok(true) | Err(_) => self.redo.known_good(at + 1),
+            }
+        }
+        None
     }
 
     fn queue_output(
@@ -1039,6 +1122,11 @@ impl VaapiVp9Dec {
                 K::FrameSlot { layout, width, height, need, capacity },
             ));
         }
+        if let Err(e) = self.settle(ctx, out.surface, true) {
+            self.release_if_unreferenced(out.surface);
+            self.picture_failed(ctx, &e, K::Readback(e));
+            return Ok(true);
+        }
         let Some(image) = self.va.as_mut().and_then(|va| va.readback.as_mut()) else {
             return Ok(true);
         };
@@ -1084,6 +1172,12 @@ impl VaapiVp9Dec {
                 ctx.wake_within(crate::enc::POLL_WAKE);
                 return Ok(false);
             }
+        }
+        // queued, a lost picture is found a picture late, what references it comes out right
+        if let Err(e) = self.settle(ctx, out.surface, !queued) {
+            self.warn(ctx, K::Export(e));
+            self.release_if_unreferenced(out.surface);
+            return Ok(true);
         }
         let export = if queued { ExportedSurface::export_queued } else { ExportedSurface::export };
         let mut exported = match export(dpy, out.export) {
@@ -1382,6 +1476,7 @@ impl Element for VaapiVp9Dec {
         self.surfaces.clear();
         self.held.clear();
         self.first.reset();
+        self.redo.forget();
         self.va = None;
         self.display = None;
     }

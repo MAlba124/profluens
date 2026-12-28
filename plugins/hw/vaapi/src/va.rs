@@ -319,6 +319,21 @@ pub fn sync_surface(display: &Display, surface: ffi::VASurfaceID) -> VaResult<()
     check(unsafe { ffi::vaSyncSurface(display.raw(), surface) }, "vaSyncSurface")
 }
 
+/// Whether the GPU is done with `surface`, waiting for it when `wait` says so. The status is of the
+/// last picture written to it.
+pub type SettledFn = fn(&Display, ffi::VASurfaceID, wait: bool) -> VaResult<bool>;
+
+pub fn settled(display: &Display, surface: ffi::VASurfaceID, wait: bool) -> VaResult<bool> {
+    if wait {
+        return sync_surface(display, surface).map(|()| true);
+    }
+    // SAFETY: the display is live, and the caller's surface is one of its own.
+    match unsafe { ffi::vaSyncSurface2(display.raw(), surface, 0) } {
+        ffi::VA_STATUS_ERROR_TIMEDOUT => Ok(false),
+        status => check(status, "vaSyncSurface2").map(|()| true),
+    }
+}
+
 pub fn config_attribute(
     display: &Display,
     profile: ffi::VAProfile,

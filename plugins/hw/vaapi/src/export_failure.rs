@@ -17,8 +17,8 @@ use crate::gpuframe::{FrameRx, GpuFrameChannel, GpuFrameHeader};
 use crate::va::{Display, ExportedSurface, VaResult};
 use crate::{VaapiH264Dec, VaapiH265Dec};
 
-const H264: &[u8] = include_bytes!("../tests/fixtures/ipb_320x240.h264");
-const H265: &[u8] = include_bytes!("../tests/fixtures/ipb_320x240.hevc");
+pub(crate) const H264: &[u8] = include_bytes!("../tests/fixtures/ipb_320x240.h264");
+pub(crate) const H265: &[u8] = include_bytes!("../tests/fixtures/ipb_320x240.hevc");
 const H264_ORDER: [u64; 20] =
     [0, 4, 2, 1, 3, 8, 6, 5, 7, 12, 10, 9, 11, 15, 13, 14, 16, 19, 17, 18];
 const H265_ORDER: [u64; 20] =
@@ -33,7 +33,7 @@ fn export_failing_one(dpy: ffi::VADisplay, surface: ffi::VASurfaceID) -> VaResul
     ExportedSurface::export(dpy, if nth == FAILS { ffi::VA_INVALID_SURFACE } else { surface })
 }
 
-fn units(data: &[u8], h265: bool) -> Vec<&[u8]> {
+pub(crate) fn units(data: &[u8], h265: bool) -> Vec<&[u8]> {
     let opens = |at: usize| match h265 {
         true => (data[at] >> 1) & 0x3F < 32 && data[at + 2] & 0x80 != 0,
         false => matches!(data[at] & 0x1F, 1 | 5) && data[at + 1] & 0x80 != 0,

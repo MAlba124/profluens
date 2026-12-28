@@ -347,11 +347,14 @@ fn out(surface: ffi::VASurfaceID) -> PendingOut {
         duration: Timestamp::ZERO,
         width: 64,
         height: 64,
+        crop_x: 0,
+        crop_y: 0,
         coded_w: 64,
         coded_h: 64,
         format: SurfaceFormat::NV12,
         color: Color::default(),
         preview: false,
+        intra: false,
     }
 }
 
@@ -360,7 +363,7 @@ fn pic(surface: ffi::VASurfaceID, display: ffi::VASurfaceID) -> Pic {
 }
 
 fn queued(d: &VaapiAv1Dec) -> Vec<ffi::VASurfaceID> {
-    d.output_queue.iter().map(|o| o.surface).collect()
+    d.sh.queue.iter().map(|o| o.surface).collect()
 }
 
 #[test]
@@ -400,7 +403,7 @@ fn the_slots_take_the_surfaces_the_header_names() {
     assert_eq!(d.slot_of(5), Slot(2), "the row stays for the surface");
     // a reused surface keeps its row
     assert_eq!(d.slot_of(3), Slot(1));
-    d.discard_dpb();
+    d.discard();
     assert!(d.held.iter().all(|&h| !h));
     assert!(!d.surface_referenced(1) && !d.surface_referenced(3));
     assert!(d.surface_referenced(2), "a queued picture stays");

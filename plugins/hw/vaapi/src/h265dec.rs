@@ -2,560 +2,157 @@
 //! out. The host parses headers and keeps the DPB and RPS (H.265 section 8.3), the driver decodes
 //! slices.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use profluens_core::batch::Inputs;
-use profluens_core::buffer::BufferFlags;
-use profluens_core::bus::BusMessage;
+use profluens_bitstream::h265::{self as bs, RpsSet, Seq};
+use profluens_bitstream::{Events, Fate};
+use profluens_codec_parsers::prefixed::Framing;
 use profluens_core::ctx::Ctx;
-use profluens_core::element::{
-    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
-};
-use profluens_core::error::Error;
-use profluens_core::event::Event;
-use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
-use profluens_core::id::{SinkPad, SrcPad};
+use profluens_core::element::{ElementDesc, PadDesc};
+use profluens_core::format::OfferDesc;
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
 
-use crate::decproc::{self, Twins};
-use crate::error::{Transient, VaapiErrorKind as K, Verdict, Warned, failed, log_fatal};
+use crate::decproc;
+use crate::decshell::{Raw, SRCS_PLANAR, SRCS_ZEROCOPY, desc};
+use crate::error::VaapiErrorKind as K;
 use crate::ffi;
-use crate::gpuframe::Handoff;
-use crate::gpuframe::{
-    self, F_LAYOUT, F_MODIFIER, FAMILY_VIDEO_GPU, FrameToken, FrameTx, GPU_FRAME_HEADER_LEN,
-    GpuFrame, GpuFrameChannel, GpuFrameHeader,
-};
+use crate::h26xdec::{Codec, Geometry, H26xDec, Pics, Wanted};
 use crate::h265parse::{self, Nal, Pps, ScalingLists, SliceHeader, SliceType, Sps, to_raster};
-use crate::probe;
-use crate::stats::Stats;
-use crate::va::{
-    Buffer as VaBuffer, Config, Context, Display, ExportFn, ExportedSurface, MappedImage,
-    SurfaceFormat, Surfaces,
-};
-use crate::vpp::Target;
-use profluens_bitstream::h265::{self as bs, RpsSet, Seq};
-use profluens_bitstream::{Event as DpbEvent, Events, Fate, Slot};
-use profluens_codec_parsers::prefixed::Framing;
-use profluens_video::color::{self as colour, COLOR_OFFER_FIELDS, HdrStatic};
-use profluens_video::decoder::{Color, color_fields};
+use crate::va::{Buffer as VaBuffer, SurfaceFormat};
 
-const FAMILY: &str = "video/raw";
 /// MaxSliceSegmentsPerPicture of level 6.2 (A.4.1 Table A.8).
 const SLICES_MAX: u32 = 600;
-const F_WIDTH: &str = "width";
-const F_HEIGHT: &str = "height";
-const F_PIXFMT: &str = "pixfmt";
-const PIXFMT_I420: &str = "i420";
-const PIXFMT_P010: &str = "p010";
 
-static PIXFMT_VALUES: [ValueDesc; 2] = [ValueDesc::Id(PIXFMT_I420), ValueDesc::Id(PIXFMT_P010)];
-
-static SRC_FIELDS: [FieldDesc; 13] = {
-    let c = COLOR_OFFER_FIELDS;
-    [
-        FieldDesc { field: F_WIDTH, allowed: ConstraintDesc::Any, preferred: None },
-        FieldDesc { field: F_HEIGHT, allowed: ConstraintDesc::Any, preferred: None },
-        FieldDesc {
-            field: F_PIXFMT,
-            allowed: ConstraintDesc::Set(&PIXFMT_VALUES),
-            preferred: None,
-        },
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        c[9],
-    ]
-};
-static SRC_OFFERS: [OfferDesc; 1] = [OfferDesc { family: FAMILY, fields: &SRC_FIELDS }];
 // Units as stored, length prefixed and led by their configuration record, ahead of Annex B. A
 // link is made in the source's order, a source that can put out either reads this one.
 static SINK_OFFERS: [OfferDesc; 2] = [OfferDesc::any("h265/hvcc"), OfferDesc::any("h265/annexb")];
 
 static SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &SINK_OFFERS }];
-static SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
 
-// Cold: make_default boxes one element when the registry builds the default, not per-frame.
+static DESC_ZEROCOPY: ElementDesc = desc("vaapih265dec", &SINKS, &SRCS_ZEROCOPY, None);
+// Cold, boxes one element when the registry builds the default.
 #[allow(clippy::disallowed_methods)]
-pub(crate) static DESC: ElementDesc = ElementDesc {
-    name: "vaapih265dec",
-    sinks: &SINKS,
-    srcs: &SRCS,
-    props: &[],
-    sched: SchedHint::Active,
-    inputs: InputPolicy::Any,
-    latency: LatencyDesc::NONE,
-    make_default: Some(|| Box::new(VaapiH265Dec::new())),
-    io: false,
-    couplings: &[],
-};
-
-static SRCS_ZEROCOPY: [PadDesc; 1] = [PadDesc { name: "src", offers: OfferDesc::PROBED }];
-static DESC_ZEROCOPY: ElementDesc = ElementDesc {
-    name: "vaapih265dec",
-    sinks: &SINKS,
-    srcs: &SRCS_ZEROCOPY,
-    props: &[],
-    sched: SchedHint::Active,
-    inputs: InputPolicy::Any,
-    latency: LatencyDesc::NONE,
-    make_default: None,
-    io: false,
-    couplings: &[],
-};
-
-struct PendingOut {
-    surface: ffi::VASurfaceID,
-    /// What is exported, the surface or its twin, the geometry below is its.
-    export: ffi::VASurfaceID,
-    pts: Timestamp,
-    duration: Timestamp,
-    width: u32,
-    height: u32,
-    crop_x: u32,
-    crop_y: u32,
-    coded_w: u32,
-    coded_h: u32,
-    format: SurfaceFormat,
-    color: Color,
-    preview: bool,
-    /// Every slice of it is I, the source's scene change most often.
-    intra: bool,
-}
-
-struct VaState {
-    // Field order is drop order, the context goes before its surfaces and its config.
-    context: Context,
-    /// The scaled twins of the surfaces when the decoder shrinks.
-    twins: Option<Twins>,
-    /// Decoded as Main 12, the extension picture and slice parameters.
-    rext: bool,
-    surfaces: Surfaces,
-    _config: Config,
-    format: SurfaceFormat,
-    free: VecDeque<ffi::VASurfaceID>,
-    width: u32,
-    height: u32,
-    crop_x: u32,
-    crop_y: u32,
-    coded_w: u32,
-    coded_h: u32,
-    count: u32,
-}
+pub(crate) static DESC: ElementDesc =
+    desc("vaapih265dec", &SINKS, &SRCS_PLANAR, Some(|| Box::new(VaapiH265Dec::new())));
 
 /// The VA-API H.265 decode element.
-pub struct VaapiH265Dec {
-    device: Option<PathBuf>,
-    // Field order is drop order, the sessions go before the display they live on.
-    va: Option<VaState>,
-    retired: Vec<VaState>,
-    display: Option<Display>,
+pub type VaapiH265Dec = H26xDec<H265>;
 
+/// The H.265 side of `H26xDec`, its parameter sets and DPB.
+pub struct H265 {
     sps: [Option<Arc<Sps>>; 16],
     pps: [Option<Arc<Pps>>; 64],
     scratch: AuScratch,
-
     dpb: Box<bs::Dpb>,
-    /// the VA surface of each DPB slot
-    slots: Vec<ffi::VASurfaceID>,
-    /// per slot, held by the DPB
-    held: Vec<bool>,
-    /// per slot, the picture to put out when the DPB lets it go, none when it is not shown
-    outs: Vec<Option<PendingOut>>,
-    /// pictures due, in output order
-    output_queue: VecDeque<PendingOut>,
-    pending: Option<PendingOut>,
-    /// decode sessions opened, one opened mid sequence waits for an IRAP
-    sessions: u32,
-
-    shape: Option<(u32, u32, u64, u32, Color)>,
-    hdr: HdrStatic,
-    side: crate::colour::HdrCarry,
-    dims: Option<(u32, u32)>,
-    alloc_stalled: bool,
-    ended: bool,
-    disabled: bool,
-    failed: bool,
-    transient: Transient,
-    warned: Warned,
-    emitted: u64,
-
-    zerocopy: Option<Arc<GpuFrameChannel>>,
-    stats: Arc<Stats>,
-    tx: Option<FrameTx>,
-    released: Vec<FrameToken>,
-    next_token: FrameToken,
-    /// Surface id -> token for frames exported and not yet released. These stay out of the free
-    /// pool so a decode cannot tear the shown picture.
-    in_flight: std::collections::HashMap<ffi::VASurfaceID, FrameToken>,
-    /// The first picture holds the next decode until its group put out.
-    first: crate::firstout::FirstOut,
-    export: ExportFn,
-    link: Option<(u32, u64)>,
-    only: bool,
-    /// How the input is framed, by the family linked or announced.
-    framing: Framing,
-    /// Pictures leave scaled into this box by the decode call, bars around them when fixed.
-    shrink: Option<(Target, bool)>,
 }
 
-// SAFETY: an Active element runs on one scheduler thread after preroll, its display moves there
-// with it and is never used from two threads at once.
-unsafe impl Send for VaapiH265Dec {}
-
-impl Default for VaapiH265Dec {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl VaapiH265Dec {
-    pub const IN: SinkPad = SinkPad(0);
-    pub const OUT: SrcPad = SrcPad(0);
-
-    pub fn new() -> Self {
-        Self::with_zerocopy(None)
-    }
-
-    /// Zero-copy mode, decoded surfaces are exported as dma-bufs into `channel` instead of read
-    /// back.
-    pub fn new_zerocopy(channel: Arc<GpuFrameChannel>) -> Self {
-        Self::with_zerocopy(Some(channel))
-    }
-
-    /// The decoder's counters, pictures and waits for the GPU.
-    pub fn stats(&self) -> Arc<Stats> {
-        Arc::clone(&self.stats)
-    }
-
-    /// Zero-copy pictures leave scaled into `target` by the decode call itself, placed in its box
-    /// with bars when `fixed`, see [`crate::decproc`]. The driver must do decode processing for
-    /// the stream's profile.
-    pub fn with_shrink(mut self, target: Target, fixed: bool) -> Self {
-        self.shrink = Some((target, fixed));
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_export(mut self, export: ExportFn) -> Self {
-        self.export = export;
-        self
-    }
-
-    // Cold: constructor, runs once per element, DPB grows in-place afterward.
+impl Default for H265 {
+    // Cold, once per element, the DPB grows in place afterward.
     #[allow(clippy::disallowed_methods)]
-    fn with_zerocopy(zerocopy: Option<Arc<GpuFrameChannel>>) -> Self {
-        VaapiH265Dec {
-            only: false,
-            framing: Framing::AnnexB,
-            device: None,
-            display: None,
-            va: None,
-            retired: Vec::new(),
+    fn default() -> Self {
+        H265 {
             sps: std::array::from_fn(|_| None),
             pps: std::array::from_fn(|_| None),
-            dpb: Box::new(bs::Dpb::new()),
-            slots: Vec::new(),
-            held: Vec::new(),
-            outs: Vec::new(),
-            output_queue: VecDeque::new(),
-            pending: None,
-            sessions: 0,
-            shape: None,
-            hdr: HdrStatic::default(),
-            side: crate::colour::HdrCarry::new(),
-            dims: None,
-            alloc_stalled: false,
-            ended: false,
-            disabled: false,
-            failed: false,
-            transient: Transient::default(),
-            warned: Warned::default(),
-            emitted: 0,
-            zerocopy,
-            stats: Arc::default(),
-            tx: None,
-            released: Vec::new(),
-            next_token: 1,
-            in_flight: std::collections::HashMap::new(),
-            first: crate::firstout::FirstOut::new(),
-            export: ExportedSurface::export,
-            link: None,
             scratch: AuScratch::default(),
-            shrink: None,
+            dpb: Box::new(bs::Dpb::new()),
         }
     }
+}
 
-    fn warn(&mut self, ctx: &mut Ctx, kind: K) {
-        if !self.warned.note(ctx, kind) {
-            return;
-        }
-        let element = ctx.element();
-        ctx.post(BusMessage::Warning { element, error: failed(ctx, DESC.name, kind) });
+impl Codec for H265 {
+    const DESC: &'static ElementDesc = &DESC;
+    const DESC_ZEROCOPY: &'static ElementDesc = &DESC_ZEROCOPY;
+    const KIND: profluens_video::h26x::Codec = profluens_video::h26x::Codec::H265;
+    const EIGHT: Raw = Raw::I420;
+
+    fn split(&mut self, au: &[u8], head: bool, framing: &mut Framing) {
+        h265parse::split_framed_into(au, head, framing, &mut self.scratch.nals);
     }
 
-    fn picture_failed(&mut self, ctx: &mut Ctx, transient: &crate::va::VaError, kind: K) {
-        match self.transient.judge(transient) {
-            Verdict::Drop => self.warn(ctx, kind),
-            Verdict::Fail => self.fail(ctx, kind),
-        }
+    fn nals<'a>(&'a self, au: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.scratch.nals.iter().map(move |n| n.raw(au))
     }
 
-    fn fail(&mut self, ctx: &mut Ctx, kind: K) {
-        if std::mem::replace(&mut self.failed, true) {
-            return;
-        }
-        self.pending = None;
-        self.output_queue.clear();
-        log_fatal(ctx, kind);
-        let element = ctx.element();
-        ctx.post(BusMessage::Error { element, error: failed(ctx, DESC.name, kind) });
+    fn decode(
+        &mut self,
+        pics: &mut Pics,
+        ctx: &mut Ctx,
+        au: &[u8],
+        pts: Timestamp,
+        duration: Timestamp,
+    ) {
+        let mut sc = std::mem::take(&mut self.scratch);
+        self.decode_au_with(pics, ctx, au, pts, duration, &mut sc);
+        sc.clear();
+        self.scratch = sc;
     }
 
-    fn ensure_display(&mut self, ctx: &mut Ctx) -> bool {
-        if self.display.is_some() {
-            return true;
-        }
-        let Some(caps) = probe::probe() else {
-            if !self.disabled {
-                self.disabled = true;
-                self.warn(ctx, K::NoDevice);
-            }
-            return false;
-        };
-        match Display::open(&caps.device) {
-            Ok(d) => {
-                self.device = Some(caps.device.clone());
-                self.display = Some(d);
-                true
-            }
-            Err(e) => {
-                if !self.disabled {
-                    self.disabled = true;
-                    self.warn(ctx, K::DisplayOpen(e));
-                }
-                false
-            }
-        }
+    fn bump(&mut self, ev: &mut Events) -> bool {
+        self.dpb.bump_one(ev)
     }
 
-    // Cold: VA config/context/surface setup, done once per dimension at announce.
-    #[allow(clippy::disallowed_methods)]
-    fn ensure_va(&mut self, ctx: &mut Ctx, sps: &Sps, cvs: bool) -> bool {
-        let width = sps.width().max(16);
-        let height = sps.height().max(16);
-        let (crop_x, crop_y) = sps.crop_origin();
+    fn flush(&mut self, ev: &mut Events) {
+        self.dpb.flush(ev);
+    }
+
+    fn discard(&mut self, ev: &mut Events) {
+        self.dpb.discard(ev);
+    }
+
+    fn reset(&mut self) {
+        *self.dpb = bs::Dpb::new();
+    }
+}
+
+impl H265 {
+    /// What a picture of `sps` asks of the session.
+    fn wanted(sps: &Sps, cvs: bool) -> Wanted {
         // The size the SPS codes, as ffmpeg asks for. iHD vaCreateContext fails on the cropped one.
         // Rounded up to whole CTBs radeonsi left the end of each picture undecoded.
-        let coded_w = sps.pic_width_in_luma_samples.max(16);
-        let coded_h = sps.pic_height_in_luma_samples.max(16);
-        let ten_bit = sps.is_ten_bit();
+        let full = (sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples);
         let depth = sps.depth();
-        let format = match depth {
-            12 => SurfaceFormat::P012,
-            10 => SurfaceFormat::P010,
-            _ => SurfaceFormat::NV12,
-        };
         // VA decodes the format range extensions profiles as Main 12
         let rext = sps.rext || depth > 10;
-        let (refs, reorder) = (sps.ref_frames(), sps.reorder_frames());
-        let count = crate::va::decode_surface_count(refs, reorder, self.zerocopy.is_some());
-        if depth > 10 && self.zerocopy.is_none() {
-            self.fail(ctx, unsupported(sps));
-            return false;
-        }
-        // 12 bit pictures leave as P010 twins, a consumer never sees P012
-        let twelve = (Target { max_width: 0, max_height: 0, depth: 10 }, false);
-        let asked = self.shrink.or((depth > 10).then_some(twelve));
-        let shrink = match asked.filter(|_| self.zerocopy.is_some()) {
-            Some((t, fixed)) => match decproc::plan(width, height, depth.min(10), t, fixed) {
-                Some(p) => decproc::needed(p, width, height, (crop_x, crop_y), format),
-                None => {
-                    self.fail(ctx, K::ProcSize { width, height });
-                    return false;
-                }
+        let (profile, needs) = match (rext, sps.is_ten_bit()) {
+            (true, _) => (ffi::VAProfileHEVCMain12, Some(("HEVCMain12", unsupported(sps)))),
+            (false, true) => (ffi::VAProfileHEVCMain10, Some(("HEVCMain10", K::NoMain10Profile))),
+            (false, false) => (ffi::VAProfileHEVCMain, None),
+        };
+        Wanted {
+            geometry: Geometry {
+                width: sps.width().max(16),
+                height: sps.height().max(16),
+                crop: sps.crop_origin(),
+                coded: (full.0.max(16), full.1.max(16)),
+                full,
+                format: match depth {
+                    12 => SurfaceFormat::P012,
+                    10 => SurfaceFormat::P010,
+                    _ => SurfaceFormat::NV12,
+                },
+                depth,
+                rext,
             },
-            None => None,
-        };
-        if let Some(va) = &self.va {
-            if va.width == width
-                && va.height == height
-                && (va.coded_w, va.coded_h) == (coded_w, coded_h)
-                && va.format == format
-                && va.rext == rext
-                && va.twins.as_ref().map(|t| t.plan) == shrink
-                && (va.count >= count || !cvs)
-            {
-                return true;
-            }
-            log!(&*ctx, Level::Debug, "reinit", width = width, height = height, depth = depth);
-            self.retire_session();
-        }
-        if ten_bit
-            && !rext
-            && !probe::probe().is_some_and(|caps| caps.decodes_profile("HEVCMain10"))
-        {
-            self.fail(ctx, K::NoMain10Profile);
-            return false;
-        }
-        if rext && !probe::probe().is_some_and(|caps| caps.decodes_profile("HEVCMain12")) {
-            self.fail(ctx, unsupported(sps));
-            return false;
-        }
-        let Some(display) = &self.display else {
-            return false;
-        };
-        log!(&*ctx, Level::Info, "surfaces", count = count, refs = refs, reorder = reorder);
-        log!(
-            &*ctx,
-            Level::Info,
-            "session",
-            width = width,
-            height = height,
-            coded_w = coded_w,
-            depth = depth
-        );
-
-        let profile = match (rext, ten_bit) {
-            (true, _) => ffi::VAProfileHEVCMain12,
-            (false, true) => ffi::VAProfileHEVCMain10,
-            (false, false) => ffi::VAProfileHEVCMain,
-        };
-        let config = match shrink {
-            Some(_) => Config::new_decode_processing(display, profile, format),
-            None => Config::new_decode_for(display, profile, format),
-        };
-        let config = match config {
-            Ok(c) => c,
-            Err(e) => {
-                self.fail(ctx, K::SessionSetup(e));
-                return false;
-            }
-        };
-        let surfaces = match Surfaces::new(display, format, coded_w, coded_h, count) {
-            Ok(s) => s,
-            Err(e) => {
-                self.fail(ctx, K::SessionSetup(e));
-                return false;
-            }
-        };
-        let context =
-            match Context::new(display, &config, coded_w as i32, coded_h as i32, &surfaces) {
-                Ok(c) => c,
-                Err(e) => {
-                    self.fail(ctx, K::SessionSetup(e));
-                    return false;
-                }
-            };
-        // the decoded picture is the SPS's luma size, its conformance window the crop
-        let full = (sps.pic_width_in_luma_samples, sps.pic_height_in_luma_samples);
-        let crop = (crop_x, crop_y, width, height);
-        let twins = match shrink.map(|p| Twins::new(display, p, count, crop, full)).transpose() {
-            Ok(t) => t,
-            Err(e) => {
-                self.fail(ctx, e);
-                return false;
-            }
-        };
-        if let Some(t) = &twins {
-            let (w, h) = (t.plan.width, t.plan.height);
-            log!(&*ctx, Level::Info, "shrink", width = w, height = h, layout = t.kind().name);
-        }
-        let made = if twins.is_some() { count } else { 0 };
-        self.stats.made(count + made, made);
-        let free = VecDeque::from(surfaces.ids().to_vec());
-        self.va = Some(VaState {
-            _config: config,
-            context,
-            rext,
-            twins,
-            format,
-            surfaces,
-            free,
-            width,
-            height,
-            crop_x,
-            crop_y,
-            coded_w,
-            coded_h,
-            count,
-        });
-        self.sessions = self.sessions.wrapping_add(1);
-        self.dims = Some((width, height));
-        true
-    }
-
-    fn acquire_surface(&mut self) -> Option<ffi::VASurfaceID> {
-        self.va.as_mut().and_then(|va| va.free.pop_front())
-    }
-
-    fn surfaces_exhausted(&self) -> bool {
-        self.va.as_ref().is_some_and(|va| va.free.is_empty())
-    }
-
-    fn release_surface(&mut self, id: ffi::VASurfaceID) {
-        match &mut self.va {
-            Some(va) if va.surfaces.ids().contains(&id) => {
-                if !va.free.contains(&id) {
-                    va.free.push_back(id);
-                }
-            }
-            _ => self.prune_retired(),
-        }
-    }
-
-    /// Destroyed at once, a release put a dead id on the new free list and vaBeginPicture failed
-    /// with VA_STATUS_ERROR_INVALID_SURFACE. So the session lives until no holder names its
-    /// surfaces.
-    fn retire_session(&mut self) {
-        if let Some(va) = self.va.take() {
-            self.retired.push(va);
-        }
-        self.prune_retired();
-    }
-
-    fn prune_retired(&mut self) {
-        let mut at = 0;
-        while at < self.retired.len() {
-            if self.retired[at].surfaces.ids().iter().any(|&id| self.surface_referenced(id)) {
-                at += 1;
-            } else {
-                self.retired.swap_remove(at);
-            }
-        }
-    }
-
-    fn surface_referenced(&self, id: ffi::VASurfaceID) -> bool {
-        self.slots.iter().zip(&self.held).any(|(&s, &held)| held && s == id)
-            || self.output_queue.iter().any(|o| o.surface == id)
-            || self.pending.as_ref().is_some_and(|o| o.surface == id)
-            || self.in_flight.contains_key(&id)
-    }
-
-    fn release_if_unreferenced(&mut self, id: ffi::VASurfaceID) {
-        if !self.surface_referenced(id) {
-            self.release_surface(id);
+            profile,
+            needs,
+            refs: sps.ref_frames(),
+            reorder: sps.reorder_frames(),
+            starts: cvs,
         }
     }
 
     fn decode_au_with(
         &mut self,
+        pics: &mut Pics,
         ctx: &mut Ctx,
         au: &[u8],
         pts: Timestamp,
         duration: Timestamp,
         sc: &mut AuScratch,
     ) {
-        self.decode_picture(ctx, au, pts, duration, sc);
+        self.decode_picture(pics, ctx, au, pts, duration, sc);
         // the next IRAP has NoRaslOutputFlag, its C.5.2.2 puts the prior pictures out or drops them
         if sc.nals.iter().any(|n| bs::is_eos(n.nal_type)) {
             self.dpb.end_of_sequence();
@@ -564,6 +161,7 @@ impl VaapiH265Dec {
 
     fn decode_picture(
         &mut self,
+        pics: &mut Pics,
         ctx: &mut Ctx,
         au: &[u8],
         pts: Timestamp,
@@ -577,14 +175,14 @@ impl VaapiH265Dec {
                         let id = sps.sps_id as usize;
                         self.sps[id] = Some(Arc::new(sps));
                     }
-                    _ => self.warned.note_name(ctx, "sps_unparsed", 0),
+                    _ => pics.sh.warned.note_name(ctx, "sps_unparsed", 0),
                 },
                 h265parse::NAL_PPS => match h265parse::parse_pps(nal.raw(au)) {
                     Some(pps) if (pps.pps_id as usize) < 64 => {
                         let id = pps.pps_id as usize;
                         self.pps[id] = Some(Arc::new(pps));
                     }
-                    _ => self.warned.note_name(ctx, "pps_unparsed", 0),
+                    _ => pics.sh.warned.note_name(ctx, "pps_unparsed", 0),
                 },
                 _ => {}
             }
@@ -609,19 +207,19 @@ impl VaapiH265Dec {
         }
 
         let Some(pps_id) = bs::peek_pps_id(first.raw(au), is_irap) else {
-            self.warn(ctx, K::PpsIdUnreadable);
+            pics.sh.warn(ctx, K::PpsIdUnreadable);
             return;
         };
         let Some(pps) = self.pps.get(pps_id as usize).and_then(|p| p.clone()) else {
-            self.warn(ctx, K::UnknownPps);
+            pics.sh.warn(ctx, K::UnknownPps);
             return;
         };
         let Some(sps) = self.sps.get(pps.sps_id as usize).and_then(|s| s.clone()) else {
-            self.warn(ctx, K::UnknownSps);
+            pics.sh.warn(ctx, K::UnknownSps);
             return;
         };
 
-        let before = self.only || ctx.before_presentation(pts, Timestamp::ZERO);
+        let before = pics.sh.only || ctx.before_presentation(pts, Timestamp::ZERO);
         if before && h265parse::non_reference(&sc.nals, sps.max_sub_layers_minus1) {
             log!(&*ctx, Level::Trace, "skip_nonref", pts = pts);
             ctx.count_drop();
@@ -629,7 +227,7 @@ impl VaapiH265Dec {
         }
 
         if !sps.supported() || pps.other_ext {
-            self.fail(ctx, unsupported(&sps));
+            pics.sh.fail(ctx, unsupported(&sps));
             return;
         }
         // 7.4.3.3, every tile is at least one CTB wide and high.
@@ -637,14 +235,14 @@ impl VaapiH265Dec {
         if pps.tiles_enabled_flag
             && (columns > sps.pic_width_in_ctbs() || rows > sps.pic_height_in_ctbs())
         {
-            self.warn(ctx, K::PpsTiles { columns, rows });
+            pics.sh.warn(ctx, K::PpsTiles { columns, rows });
             return;
         }
 
         // Each segment codes at least one CTB, and A.4.1 bounds the count per picture.
         let most = (sps.pic_width_in_ctbs() * sps.pic_height_in_ctbs()).min(SLICES_MAX);
         if sc.slices.len() > most as usize {
-            self.warn(ctx, K::TooManySlices { slices: sc.slices.len(), most });
+            pics.sh.warn(ctx, K::TooManySlices { slices: sc.slices.len(), most });
             return;
         }
         sc.headers.clear();
@@ -653,7 +251,7 @@ impl VaapiH265Dec {
             let Some(sh) =
                 h265parse::parse_slice_header_after(n.raw(au), n.nal_type, &sps, &pps, prev)
             else {
-                self.warn(ctx, K::SliceSegment);
+                pics.sh.warn(ctx, K::SliceSegment);
                 return;
             };
             sc.headers.push(sh);
@@ -663,49 +261,38 @@ impl VaapiH265Dec {
         let inter = sc.headers.iter().any(|h| h.slice_type.is_inter());
         let mut ev = Events::new();
         let begun = self.dpb.begin(&Seq::of(&sps), &first, sh0, inter, &mut ev);
-        self.apply(&ev);
+        pics.apply(&ev);
         let mut p = match begun {
             Ok(p) if p.fate == Fate::Skip => return,
             Ok(p) => p,
             Err(e) => {
-                self.warn(ctx, K::Dpb(e));
+                pics.sh.warn(ctx, K::Dpb(e));
                 return;
             }
         };
         let cvs = p.irap && p.no_rasl_output;
-        let sessions = self.sessions;
-        if !self.ensure_va(ctx, &sps, cvs) {
-            self.abandon(&p);
+        let sessions = pics.sessions;
+        if sps.depth() > 10 && !pics.sh.zerocopy() {
+            pics.sh.fail(ctx, unsupported(&sps));
+            self.abandon(pics, &p);
             return;
         }
-        if self.sessions != sessions && !cvs {
+        if !pics.ensure(ctx, &Self::wanted(&sps, cvs)) {
+            self.abandon(pics, &p);
+            return;
+        }
+        if pics.sessions != sessions && !cvs {
             // the references are the old session's, decoding waits for the next IRAP
-            self.discard_dpb();
+            self.discard_dpb(pics);
             return;
         }
 
-        let Some(target) = self.acquire_surface() else {
-            self.warn(ctx, K::NoFreeSurface);
-            self.abandon(&p);
-            return;
-        };
-
-        let Some((export, width, height, crop_x, crop_y, coded_w, coded_h, format)) =
-            self.va.as_ref().map(|v| match &v.twins {
-                Some(t) => {
-                    let twin = t.of(&v.surfaces, target).unwrap_or(target);
-                    let (w, h) = (t.plan.width, t.plan.height);
-                    (twin, w, h, 0, 0, t.coded.0, t.coded.1, t.kind().surface())
-                }
-                None => {
-                    (target, v.width, v.height, v.crop_x, v.crop_y, v.coded_w, v.coded_h, v.format)
-                }
-            })
-        else {
-            self.abandon(&p);
+        let Some(target) = pics.target(ctx, self.dpb.refs().len()) else {
+            self.abandon(pics, &p);
             return;
         };
         if let Err(e) = self.submit_picture(
+            pics,
             &sps,
             &pps,
             &sc.headers,
@@ -716,13 +303,13 @@ impl VaapiH265Dec {
             nal_type,
             &mut sc.buffers,
         ) {
-            self.picture_failed(ctx, &e, K::Submit(e));
-            self.release_surface(target);
-            self.abandon(&p);
+            pics.sh.picture_failed(ctx, &e, K::Submit(e));
+            pics.release(target);
+            self.abandon(pics, &p);
             return;
         }
 
-        let preview = before && !self.only && sh0.pic_output_flag && ctx.take_preview();
+        let preview = before && !pics.sh.only && sh0.pic_output_flag && ctx.take_preview();
         if p.fate == Fate::Hidden && sh0.pic_output_flag {
             log!(&*ctx, Level::Trace, "before_lead", pts = pts);
             ctx.count_drop();
@@ -731,89 +318,35 @@ impl VaapiH265Dec {
             ctx.count_drop();
             p.fate = Fate::Hidden;
         }
-        let slot = self.slot_of(target);
-        let i = slot.0 as usize;
-        self.held[i] = true;
-        if p.fate == Fate::Shown {
-            self.outs[i] = Some(PendingOut {
-                surface: target,
-                export,
-                pts,
-                duration,
-                width,
-                height,
-                crop_x,
-                crop_y,
-                coded_w,
-                coded_h,
-                format,
-                color: Color { hdr: self.hdr, dovi: self.side.dovi, ..sps.colour },
-                preview,
-                intra: sc.headers.iter().all(|h| h.slice_type == SliceType::I),
-            });
-        }
+        let intra = sc.headers.iter().all(|h| h.slice_type == SliceType::I);
+        let out = match p.fate {
+            Fate::Shown => pics.picture(target, (pts, duration), sps.colour, preview, intra),
+            _ => None,
+        };
+        let slot = pics.hold(target, out);
         let mut ev = Events::new();
         match self.dpb.end(&p, slot, &mut ev) {
-            Ok(()) => self.apply(&ev),
+            Ok(()) => pics.apply(&ev),
             Err(e) => {
-                (self.held[i], self.outs[i]) = (false, None);
-                self.release_if_unreferenced(target);
-                self.warn(ctx, K::Dpb(e));
-                self.abandon(&p);
+                pics.let_go(slot);
+                pics.sh.warn(ctx, K::Dpb(e));
+                self.abandon(pics, &p);
             }
         }
     }
 
     /// A picture the DPB began that was never decoded, so the pictures after it do not decode
     /// against what it would have been.
-    fn abandon(&mut self, p: &bs::Picture) {
+    fn abandon(&mut self, pics: &mut Pics, p: &bs::Picture) {
         let mut ev = Events::new();
         self.dpb.abandon(p, &mut ev);
-        self.apply(&ev);
-    }
-
-    /// Carries out what the DPB asked, in order.
-    fn apply(&mut self, ev: &Events) {
-        for e in ev.as_slice() {
-            match *e {
-                DpbEvent::Output(slot) => {
-                    if let Some(out) = self.outs[slot.0 as usize].take() {
-                        self.output_queue.push_back(out);
-                    }
-                }
-                DpbEvent::Release(slot) => {
-                    let i = slot.0 as usize;
-                    (self.held[i], self.outs[i]) = (false, None);
-                    self.release_if_unreferenced(self.slots[i]);
-                }
-            }
-        }
-    }
-
-    /// The DPB's name of surface `id`, a slot per surface seen.
-    fn slot_of(&mut self, id: ffi::VASurfaceID) -> Slot {
-        let i = match self.slots.iter().position(|&s| s == id) {
-            Some(i) => i,
-            None => {
-                self.slots.push(id);
-                self.held.push(false);
-                self.outs.push(None);
-                self.slots.len() - 1
-            }
-        };
-        Slot(i as u16)
-    }
-
-    /// Lets go of every picture the DPB holds, those waiting for output unseen.
-    fn discard_dpb(&mut self) {
-        let mut ev = Events::new();
-        self.dpb.discard(&mut ev);
-        self.apply(&ev);
+        pics.apply(&ev);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn submit_picture(
-        &mut self,
+        &self,
+        pics: &Pics,
         sps: &Sps,
         pps: &Pps,
         headers: &[SliceHeader],
@@ -824,7 +357,7 @@ impl VaapiH265Dec {
         nal_type: u8,
         keep: &mut Vec<VaBuffer>,
     ) -> Result<(), crate::va::VaError> {
-        let (Some(display), Some(va)) = (&self.display, &self.va) else {
+        let (Some(display), Some(va)) = (&pics.sh.display, &pics.va) else {
             return Err(crate::va::VaError { status: -1, ctx: "no session" });
         };
         let context = &va.context;
@@ -849,7 +382,7 @@ impl VaapiH265Dec {
                 flags |= ffi::VA_PICTURE_HEVC_LONG_TERM_REFERENCE;
             }
             pic.ReferenceFrames[i] = ffi::VAPictureHEVC {
-                picture_id: self.slots[r.slot.0 as usize],
+                picture_id: pics.slots[r.slot.0 as usize],
                 pic_order_cnt: r.poc,
                 flags,
                 va_reserved: [0; ffi::VA_PADDING_LOW],
@@ -915,7 +448,7 @@ impl VaapiH265Dec {
         pic.num_extra_slice_header_bits = pps.num_extra_slice_header_bits as u8;
         pic.st_rps_bits = headers[0].st_rps_bits;
 
-        let pic_buf = match va.rext {
+        let pic_buf = match va.geometry.rext {
             true => {
                 let ext = pic_ext(pic, sps, pps);
                 VaBuffer::new_struct(display, context, ffi::VAPictureParameterBufferType, &ext)?
@@ -962,7 +495,7 @@ impl VaapiH265Dec {
             for (i, (sh, nal)) in headers.iter().zip(slice_nals.iter()).enumerate() {
                 let sp = self.build_slice_param(sps, sh, nal.raw(au), i == last, p);
                 let ty = ffi::VASliceParameterBufferType;
-                let sp_buf = match va.rext {
+                let sp_buf = match va.geometry.rext {
                     true => VaBuffer::new_struct(display, context, ty, &slice_ext(sp, sps, sh))?,
                     false => VaBuffer::new_struct(display, context, ty, &sp)?,
                 };
@@ -1066,560 +599,6 @@ impl VaapiH265Dec {
         };
         (list, collocated_ref_idx)
     }
-
-    fn emit_pending(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        if self.zerocopy.is_some() {
-            return self.emit_pending_zerocopy(ctx);
-        }
-        self.emit_pending_readback(ctx)
-    }
-
-    fn emit_pending_readback(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        if self.pending.is_none() {
-            self.pending = self.output_queue.pop_front();
-        }
-        let Some(out) = self.pending.take() else {
-            return Ok(true);
-        };
-
-        let width = out.width;
-        let height = out.height;
-        let (crop_x, crop_y) = (out.crop_x, out.crop_y);
-        let ten_bit = out.format == SurfaceFormat::P010;
-        let cw = width.div_ceil(2);
-        let ch = height.div_ceil(2);
-        let bps = if ten_bit { 2 } else { 1 };
-        let y_len = (width * height) as usize * bps;
-        let c_len = (cw * ch) as usize * bps;
-        let need = y_len + 2 * c_len;
-        let (pixfmt, layout) = if ten_bit { (PIXFMT_P010, "P010") } else { (PIXFMT_I420, "I420") };
-
-        let Some(mut buf) = ctx.try_alloc() else {
-            if !self.alloc_stalled {
-                self.alloc_stalled = true;
-                let s = ctx.pool_stats();
-                log!(
-                    &*ctx,
-                    Level::Debug,
-                    "alloc_stall",
-                    outstanding = s.outstanding,
-                    max_slots = s.max_slots,
-                    acquires = s.acquires,
-                    recycles = s.recycles,
-                );
-            }
-            self.pending = Some(out);
-            return Ok(false);
-        };
-        self.alloc_stalled = false;
-        if buf.memory.capacity() < need {
-            self.recycle_output_surface(out.surface);
-            let capacity = buf.memory.capacity();
-            return Err(failed(
-                ctx,
-                DESC.name,
-                K::FrameSlot { layout, width, height, need, capacity },
-            ));
-        }
-
-        let Some(display) = &self.display else {
-            return Ok(true);
-        };
-
-        let image = match MappedImage::acquire_for(
-            display,
-            out.surface,
-            out.coded_w,
-            out.coded_h,
-            out.format,
-        ) {
-            Ok(im) => im,
-            Err(e) => {
-                self.picture_failed(ctx, &e, K::Readback(e));
-                self.recycle_output_surface(out.surface);
-                return Ok(true);
-            }
-        };
-        if image.num_planes() < 2 {
-            self.warn(ctx, K::NotNv12 { planes: image.num_planes() });
-            drop(image);
-            self.recycle_output_surface(out.surface);
-            return Ok(true);
-        }
-
-        let shape = Some((width, height, 0, out.format.fourcc, out.color));
-        if self.shape != shape {
-            log!(&*ctx, Level::Debug, "announce", width = width, height = height);
-            let mut fields = [(F_WIDTH, ValueDesc::Int(width as i64)); 3 + colour::FIELDS.len()];
-            fields[1] = (F_HEIGHT, ValueDesc::Int(height as i64));
-            fields[2] = (F_PIXFMT, ValueDesc::Id(pixfmt));
-            let n = 3 + color_fields(ctx, Self::IN, out.color, &mut fields[3..]);
-            ctx.announce_format(Self::OUT, FAMILY, &fields[..n]);
-            self.shape = shape;
-        }
-
-        let cx = crop_x as usize * bps;
-        let cx_c = chroma_crop_bytes(crop_x, bps);
-        let y_row = width as usize * bps;
-        let c_row = cw as usize * 2 * bps;
-        let dst = buf.memory.as_mut_full();
-        {
-            let (y_dst, chroma_dst) = dst.split_at_mut(y_len);
-            for row in 0..height {
-                let Some(src) = image.row(0, crop_y + row, cx + y_row) else {
-                    drop(image);
-                    self.recycle_output_surface(out.surface);
-                    self.warn(ctx, K::PlaneOverrun { plane: "Y", row });
-                    return Ok(true);
-                };
-                let d = &mut y_dst[row as usize * y_row..(row as usize + 1) * y_row];
-                d.copy_from_slice(&src[cx..]);
-            }
-            let (cb_dst, cr_dst) = chroma_dst.split_at_mut(if ten_bit { 2 * c_len } else { c_len });
-            for row in 0..ch {
-                let Some(src) = image.row(1, crop_y / 2 + row, cx_c + c_row) else {
-                    drop(image);
-                    self.recycle_output_surface(out.surface);
-                    self.warn(ctx, K::PlaneOverrun { plane: "CbCr", row });
-                    return Ok(true);
-                };
-                let src = &src[cx_c..];
-                if ten_bit {
-                    let at = row as usize * c_row;
-                    cb_dst[at..at + c_row].copy_from_slice(src);
-                } else {
-                    let cb = &mut cb_dst[(row * cw) as usize..((row + 1) * cw) as usize];
-                    let cr = &mut cr_dst[(row * cw) as usize..((row + 1) * cw) as usize];
-                    for x in 0..cw as usize {
-                        cb[x] = src[2 * x];
-                        cr[x] = src[2 * x + 1];
-                    }
-                }
-            }
-        }
-        buf.memory.set_len(need);
-        buf.pts = out.pts;
-        buf.duration = out.duration;
-        if out.preview {
-            buf.flags |= BufferFlags::PREVIEW;
-        }
-        if out.intra {
-            buf.flags |= BufferFlags::INTRA;
-        }
-        drop(image);
-        log!(&*ctx, Level::Trace, "frame", pts = buf.pts);
-        self.side.attach(buf.pts.0, &mut buf.memory);
-        ctx.out(Self::OUT).push(buf);
-        self.emitted += 1;
-        self.first.sent(ctx);
-        self.transient.ok();
-
-        self.recycle_output_surface(out.surface);
-        Ok(true)
-    }
-
-    fn emit_pending_zerocopy(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        if self.surfaces_exhausted() && self.pending.is_none() && self.output_queue.is_empty() {
-            return Ok(true); // nothing to emit
-        }
-
-        if self.pending.is_none() {
-            self.pending = self.output_queue.pop_front();
-        }
-        let Some(out) = self.pending.take() else {
-            return Ok(true);
-        };
-
-        let dpy = match &self.display {
-            Some(d) => d.raw(),
-            None => return Ok(true),
-        };
-
-        // a queued handoff exports the picture as it is, the dma-buf's fence orders the consumer
-        let queued = self.zerocopy.as_ref().is_some_and(|c| c.handoff() == Handoff::Queued);
-        // a pending command, a seek's flush, cuts the wait short, the decoder runs again after it
-        if !queued {
-            let t = crate::stats::mark();
-            let done = crate::va::wait_surface(dpy, out.export, || ctx.command_pending());
-            self.stats.waited(t);
-            if !done {
-                self.pending = Some(out);
-                ctx.wake_within(crate::enc::POLL_WAKE);
-                return Ok(false);
-            }
-        }
-        let export = if queued { ExportedSurface::export_queued } else { self.export };
-        let mut exported = match export(dpy, out.export) {
-            Ok(e) => e,
-            Err(e) => {
-                // iHD fails `vaSyncSurface` now and then under rapid seeks, for one picture.
-                self.warn(ctx, K::Export(e));
-                self.recycle_output_surface(out.surface);
-                return Ok(true);
-            }
-        };
-
-        let same = self.link.filter(|(fourcc, _)| *fourcc == exported.drm_format);
-        if let Some((_, negotiated)) = same.filter(|(_, m)| *m != exported.drm_modifier) {
-            let kind = K::ModifierChanged { negotiated, exported: exported.drm_modifier };
-            self.recycle_output_surface(out.surface);
-            return Err(failed(ctx, DESC.name, kind));
-        }
-        let Some(layout) = gpuframe::layout_of(exported.drm_format) else {
-            self.warn(ctx, K::NotNv12 { planes: exported.planes.len() as u32 });
-            self.recycle_output_surface(out.surface);
-            return Ok(true);
-        };
-
-        let shape =
-            Some((out.width, out.height, exported.drm_modifier, exported.drm_format, out.color));
-        if self.shape != shape {
-            log!(&*ctx, Level::Debug, "announce_gpu", width = out.width, height = out.height);
-            let mut fields =
-                [(F_WIDTH, ValueDesc::Int(out.width as i64)); 4 + colour::FIELDS.len()];
-            fields[1] = (F_HEIGHT, ValueDesc::Int(out.height as i64));
-            fields[2] = (F_LAYOUT, ValueDesc::Id(layout));
-            fields[3] = (F_MODIFIER, ValueDesc::Int(exported.drm_modifier as i64));
-            let n = 4 + color_fields(ctx, Self::IN, out.color, &mut fields[4..]);
-            ctx.announce_format(Self::OUT, FAMILY_VIDEO_GPU, &fields[..n]);
-            self.shape = shape;
-            self.link = Some((exported.drm_format, exported.drm_modifier));
-            log!(&*ctx, Level::Info, "zero_copy", width = out.width, height = out.height);
-        }
-
-        let header = match ctx.try_alloc_sized(GPU_FRAME_HEADER_LEN) {
-            Ok(buf) => buf,
-            Err(e) => {
-                self.recycle_output_surface(out.surface);
-                return Err(failed(ctx, DESC.name, K::HeaderSlot { need: e.n, capacity: e.max }));
-            }
-        };
-        let Some(mut buf) = header else {
-            if !self.alloc_stalled {
-                self.alloc_stalled = true;
-                let s = ctx.pool_stats();
-                log!(
-                    &*ctx,
-                    Level::Debug,
-                    "alloc_stall",
-                    outstanding = s.outstanding,
-                    max_slots = s.max_slots,
-                );
-            }
-            self.pending = Some(out);
-            return Ok(false);
-        };
-        self.alloc_stalled = false;
-
-        let token = self.next_token;
-        self.next_token = self.next_token.wrapping_add(1);
-
-        let header = GpuFrameHeader {
-            token,
-            coded_w: out.coded_w,
-            coded_h: out.coded_h,
-            disp_w: out.width,
-            disp_h: out.height,
-            crop_x: out.crop_x,
-            crop_y: out.crop_y,
-        };
-        let dst = buf.memory.as_mut_full();
-        if dst.len() < GPU_FRAME_HEADER_LEN {
-            self.recycle_output_surface(out.surface);
-            let (need, capacity) = (GPU_FRAME_HEADER_LEN, dst.len());
-            return Err(failed(ctx, DESC.name, K::HeaderSlot { need, capacity }));
-        }
-        header.write_to(dst);
-        buf.memory.set_len(GPU_FRAME_HEADER_LEN);
-        buf.pts = out.pts;
-        buf.duration = out.duration;
-        if out.preview {
-            buf.flags |= BufferFlags::PREVIEW;
-        }
-        if out.intra {
-            buf.flags |= BufferFlags::INTRA;
-        }
-
-        // Pushed before the buffer so a fast sink cannot pop the token before it is marked in
-        // flight.
-        let frame = GpuFrame {
-            token,
-            fds: std::mem::take(&mut exported.fds),
-            drm_format: exported.drm_format,
-            coded_w: exported.coded_w,
-            coded_h: exported.coded_h,
-            disp_w: out.width,
-            disp_h: out.height,
-            crop_x: out.crop_x,
-            crop_y: out.crop_y,
-            planes: std::mem::take(&mut exported.planes),
-            epoch: ctx.applied_seek_gen(),
-            lease: None,
-        };
-        drop(exported);
-        self.side.attach(buf.pts.0, &mut buf.memory);
-        let sent = self.tx.as_mut().is_some_and(|tx| tx.push(frame, buf.memory.clone()));
-        if !sent {
-            self.warned.note_name(ctx, "channel_full", 0);
-            self.recycle_output_surface(out.surface);
-            return Ok(true);
-        }
-        self.in_flight.insert(out.surface, token);
-
-        log!(&*ctx, Level::Trace, "gpu_frame", pts = buf.pts, token = token);
-        ctx.out(Self::OUT).push(buf);
-        self.emitted += 1;
-        self.first.sent(ctx);
-        self.transient.ok();
-
-        Ok(true)
-    }
-
-    fn drain_presentation_releases(&mut self) {
-        let Some(tx) = self.tx.as_mut() else { return };
-        let mut released = std::mem::take(&mut self.released);
-        tx.drain_released(&mut released);
-        for token in released.drain(..) {
-            let surface = self.in_flight.iter().find(|&(_, &t)| t == token).map(|(&s, _)| s);
-            if let Some(surface) = surface {
-                self.in_flight.remove(&surface);
-                self.release_if_unreferenced(surface);
-            }
-        }
-        self.released = released;
-    }
-
-    fn drop_before_point(&mut self, ctx: &Ctx) {
-        let before = |o: &PendingOut| ctx.before_presentation(o.pts, Timestamp::ZERO);
-        if self.pending.as_ref().is_some_and(before)
-            && let Some(out) = self.pending.take()
-        {
-            ctx.count_drop();
-            self.recycle_output_surface(out.surface);
-        }
-        // pictures still in the DPB's reorder go when it lets them out
-        for out in &mut self.outs {
-            if out.as_ref().is_some_and(before) {
-                *out = None;
-                ctx.count_drop();
-            }
-        }
-        let mut at = 0;
-        while at < self.output_queue.len() {
-            if !before(&self.output_queue[at]) {
-                at += 1;
-            } else if let Some(out) = self.output_queue.remove(at) {
-                ctx.count_drop();
-                self.recycle_output_surface(out.surface);
-            }
-        }
-    }
-
-    fn recycle_output_surface(&mut self, surface: ffi::VASurfaceID) {
-        self.release_if_unreferenced(surface);
-    }
-
-    fn drain_all(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        self.drain_presentation_releases();
-        while self.pending.is_some() || !self.output_queue.is_empty() {
-            if !self.emit_pending(ctx)? {
-                ctx.hold_end();
-                return Ok(false);
-            }
-            self.drain_presentation_releases();
-        }
-        Ok(true)
-    }
-
-    fn emit_over_budget(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        let due = self.pending.is_some() || !self.output_queue.is_empty();
-        if due && !self.emit_pending(ctx)? {
-            return Ok(false);
-        }
-        Ok(true)
-    }
-}
-
-impl Element for VaapiH265Dec {
-    fn desc(&self) -> &'static ElementDesc {
-        if self.zerocopy.is_some() { &DESC_ZEROCOPY } else { &DESC }
-    }
-
-    // Cold, once at preroll.
-    #[allow(clippy::disallowed_methods)]
-    fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        if self.zerocopy.is_none() {
-            return Ok(());
-        }
-        // kept for the session, a display opened again on the element's thread is 2 to 5 ms
-        // ahead of its first picture
-        let display = if self.ensure_display(ctx) { self.display.as_ref() } else { None };
-        let formats = match display.map(gpuframe::exported_formats) {
-            Some(Ok(formats)) => formats,
-            Some(Err(e)) => {
-                self.warn(ctx, K::ExportProbe(e));
-                Vec::new()
-            }
-            None => Vec::new(),
-        };
-        gpuframe::with_gpu_offers(&formats, |offers| ctx.offer_src(Self::OUT, offers))
-    }
-
-    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        if let (Some(ch), None) = (&self.zerocopy, &self.tx) {
-            self.tx = Some(ch.take_tx().ok_or_else(|| failed(ctx, DESC.name, K::ChannelTaken))?);
-        }
-        self.link = gpuframe::link_layout(ctx, ctx.negotiated_src(Self::OUT));
-        let linked = ctx.negotiated_sink(Self::IN).and_then(|f| ctx.family_name(f.family));
-        self.framing = Framing::of(linked);
-        Ok(())
-    }
-
-    fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        let emitted = self.emitted;
-        if self.failed {
-            while inputs.pop().is_some() {
-                ctx.count_drop();
-            }
-            return Ok(Flow::Ok);
-        }
-        if !self.ensure_display(ctx) {
-            while inputs.pop().is_some() {}
-            return Ok(Flow::Ok);
-        }
-        self.drain_presentation_releases();
-        if self.ended && !self.drain_all(ctx)? {
-            return Ok(Flow::Ok);
-        }
-        loop {
-            if !self.emit_over_budget(ctx)? {
-                return Ok(Flow::Ok);
-            }
-            while self.surfaces_exhausted() {
-                if !self.in_flight.is_empty() {
-                    // The sink's app drops the frame on any thread.
-                    ctx.await_recycle();
-                    ctx.await_outside();
-                    self.drain_presentation_releases();
-                    if self.surfaces_exhausted() {
-                        return Ok(Flow::Ok);
-                    }
-                    continue;
-                }
-                if self.pending.is_none() && self.output_queue.is_empty() {
-                    // the reorder holds them, its next picture goes out ahead
-                    let mut ev = Events::new();
-                    if !self.dpb.bump_one(&mut ev) {
-                        break; // held by the DPB alone, decode_au_with's drop is the fuse
-                    }
-                    self.apply(&ev);
-                    continue;
-                }
-                if !self.emit_pending(ctx)? {
-                    return Ok(Flow::Ok);
-                }
-            }
-            // a picture put out goes downstream now, the next decode would hold it back
-            if ctx.command_pending() || self.emitted != emitted {
-                return Ok(Flow::Ok);
-            }
-            if self.first.holds(ctx) {
-                return Ok(Flow::Ok);
-            }
-            let Some(inbuf) = inputs.pop() else { break };
-            self.only = inbuf.flags.contains(BufferFlags::DECODE_ONLY);
-            let au = inbuf.memory.data();
-            let mut sc = std::mem::take(&mut self.scratch);
-            let head = inbuf.flags.contains(BufferFlags::HEADER);
-            h265parse::split_framed_into(au, head, &mut self.framing, &mut sc.nals);
-            if self.side.gather(
-                profluens_video::h26x::Codec::H265,
-                sc.nals.iter().map(|n| n.raw(au)),
-                &inbuf.memory,
-                inbuf.pts.0,
-                &mut self.hdr,
-            ) {
-                let (m, l) = (self.hdr.mastering, self.hdr.light);
-                log!(
-                    &*ctx,
-                    Level::Debug,
-                    "hdr_sei",
-                    max_nits = m.max_luminance / 10_000,
-                    max_cll = l.max_cll
-                );
-            }
-            self.decode_au_with(ctx, au, inbuf.pts, inbuf.duration, &mut sc);
-            sc.clear();
-            self.scratch = sc;
-        }
-        Ok(Flow::Ok)
-    }
-
-    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
-        match event {
-            Event::FormatChange(f) => {
-                let to = self.framing.turned(ctx.family_name(f.family));
-                if to.is_lengths() != self.framing.is_lengths() {
-                    log!(&*ctx, Level::Debug, "framing", lengths = to.is_lengths());
-                }
-                self.framing = to;
-            }
-            Event::FlushStart => {
-                let queued = self.output_queue.len() + usize::from(self.pending.is_some());
-                log!(&*ctx, Level::Debug, "flush", queued = queued, dpb = self.dpb.refs().len());
-                self.warned.summary(ctx, "flush");
-                self.side.clear();
-                let outs: Vec<_> = self
-                    .pending
-                    .take()
-                    .into_iter()
-                    .chain(self.output_queue.drain(..))
-                    .map(|o| o.surface)
-                    .collect();
-                self.drain_presentation_releases();
-                for id in outs {
-                    self.release_if_unreferenced(id);
-                }
-                // resumes at a clean random-access point, which goes out ahead of the reorder
-                self.discard_dpb();
-                self.alloc_stalled = false;
-                self.ended = false;
-                self.first.reset();
-            }
-            Event::SkippedTo { to_time } => {
-                log!(&*ctx, Level::Debug, "skip", to = *to_time);
-                self.drop_before_point(ctx);
-            }
-            Event::Eos => {
-                self.ended = true;
-                let mut ev = Events::new();
-                self.dpb.flush(&mut ev);
-                self.apply(&ev);
-                self.drain_all(ctx)?;
-                log!(&*ctx, Level::Info, "eos", emitted = self.emitted, failed = self.failed);
-                self.warned.summary(ctx, "eos");
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn stop(&mut self, _ctx: &mut Ctx) {
-        if let (Some(ch), Some(tx)) = (&self.zerocopy, self.tx.take()) {
-            ch.put_tx(tx);
-        }
-        self.in_flight.clear();
-        self.pending = None;
-        self.output_queue.clear();
-        *self.dpb = bs::Dpb::new();
-        self.slots.clear();
-        self.held.clear();
-        self.outs.clear();
-        self.retired.clear();
-        self.first.reset();
-        self.va = None;
-        self.display = None;
-    }
 }
 
 #[derive(Default)]
@@ -1637,11 +616,6 @@ impl AuScratch {
         self.headers.clear();
         self.buffers.clear();
     }
-}
-
-/// Bytes before chroma column `crop_x / 2` in an interleaved CbCr row, two samples a column.
-fn chroma_crop_bytes(crop_x: u32, bps: usize) -> usize {
-    (crop_x / 2) as usize * 2 * bps
 }
 
 fn unsupported(sps: &Sps) -> K {
@@ -1913,18 +887,6 @@ mod tests {
         }
         assert_eq!(chroma_offset(0, 1000, 6, 2048), 1000, "12 bit high precision");
         assert_eq!(chroma_offset(0, 1000, 6, 128), 127);
-    }
-
-    /// CONFWIN_A crops left, the chroma row starts at a Cb sample, not at the Cr before it.
-    #[test]
-    fn a_left_crop_starts_the_interleaved_chroma_row_at_its_cb() {
-        // 8 bit row of Cb0 Cr0 Cb1 Cr1 and on, Cb the even values, Cr the odd
-        let row: Vec<u8> = (0..32).collect();
-        let at = chroma_crop_bytes(8, 1);
-        assert_eq!((row[at], row[at + 1]), (8, 9), "Cb4 then Cr4");
-        // P010, two bytes a sample
-        assert_eq!(chroma_crop_bytes(8, 2), 16);
-        assert_eq!(chroma_crop_bytes(0, 2), 0);
     }
 
     /// The fixture's units, cut ahead of each access unit delimiter.

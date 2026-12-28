@@ -992,6 +992,7 @@ impl Mp4Demux {
                 &mut out,
                 (pad, kind),
                 Stamps { dur: dur_ns, ..stamps },
+                flags,
                 data,
                 (how, reframe_buf),
             );
@@ -1049,20 +1050,21 @@ impl Mp4Demux {
         (out.free(), emitted)
     }
 
-    /// Whether a cue was dropped.
+    /// Emits cues for a text sample. Returns true when a discontinuity still needs marking on the
+    /// next emitted cue.
     fn put_cues(
         ctx: &mut Ctx,
         out: &mut Outbox<'_>,
         (pad, kind): (SrcPad, FourCc),
         stamps: Stamps,
+        flags: BufferFlags,
         data: &[u8],
         (how, vtt): (Emit, &mut Vec<u8>),
     ) -> bool {
         let mut cues: [core::ops::Range<usize>; codec::MAX_CUES] = Default::default();
-        let n = codec::text_cues(kind, data, &mut cues);
-        let flags = BufferFlags::KEYFRAME;
-        let mut dropped = false;
-        for cue in &cues[..n] {
+        let count = codec::text_cues(kind, data, &mut cues);
+        let mut discont = flags.contains(BufferFlags::DISCONT);
+        for cue in &cues[..count] {
             let text = match &kind {
                 b"wvtt" => {
                     codec::vtt_cue(&data[cue.clone()], vtt);
@@ -1070,14 +1072,20 @@ impl Mp4Demux {
                 }
                 _ => &data[cue.clone()],
             };
-            dropped |= match how {
-                Emit::Exact => !Self::emit_exact(ctx, pad, stamps, flags, text, 0),
+            let cue_flags = if discont {
+                BufferFlags::KEYFRAME | BufferFlags::DISCONT
+            } else {
+                BufferFlags::KEYFRAME
+            };
+            let failed = match how {
+                Emit::Exact => !Self::emit_exact(ctx, pad, stamps, cue_flags, text, 0),
                 Emit::Bounded => {
-                    out.send(ctx, (pad, stamps, flags), Bytes::Lent(text)) == Sent::Dropped
+                    out.send(ctx, (pad, stamps, cue_flags), Bytes::Lent(text)) == Sent::Dropped
                 }
             };
+            discont = failed;
         }
-        dropped
+        discont
     }
 
     fn reframe_failed(

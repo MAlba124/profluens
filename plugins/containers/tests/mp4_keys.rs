@@ -422,3 +422,121 @@ fn a_pushed_restart_on_a_false_key_waits_for_the_next_random_access_point() {
     assert_eq!(out[first], (next.pts(), Keyed::Put { key: true }), "the next CRA");
     assert!(out[first + 1..].iter().all(|o| matches!(o.1, Keyed::Put { .. })));
 }
+
+/// A subtitle cue emitted after a refused oversized sample carries BufferFlags::DISCONT.
+#[test]
+fn text_cue_after_refused_sample_keeps_discont() {
+    struct FlagRecorder {
+        flags: Arc<Mutex<Vec<BufferFlags>>>,
+    }
+
+    impl Element for FlagRecorder {
+        fn desc(&self) -> &'static ElementDesc {
+            &REC
+        }
+
+        fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+            let mut flags = self.flags.lock().unwrap();
+            while let Some(buf) = inputs.pop() {
+                if !buf.flags.contains(BufferFlags::HEADER) {
+                    flags.push(buf.flags);
+                }
+            }
+            Ok(Flow::Ok)
+        }
+    }
+
+    let read_u32 = |data: &[u8], at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+    let write_u32 = |data: &mut [u8], at: usize, value: u32| {
+        data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    };
+    let read_u64 = |data: &[u8], at: usize| u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
+    let write_u64 = |data: &mut [u8], at: usize, value: u64| {
+        data[at..at + 8].copy_from_slice(&value.to_be_bytes());
+    };
+    let box_at = |data: &[u8], from: usize, to: usize, kind: &[u8; 4]| {
+        data[from..to].windows(4).position(|window| window == kind).map(|at| from + at - 4)
+    };
+    let head_bytes = |data: &[u8]| {
+        let all = atoms(data);
+        let mdat = all.iter().find(|atom| &atom.0 == b"mdat").unwrap().1;
+        let moov = all.iter().find(|atom| &atom.0 == b"moov").unwrap();
+        if moov.1 > mdat { head_of(data) } else { data[..moov.1 + moov.2].to_vec() }
+    };
+
+    let input = std::env::temp_dir()
+        .join(format!("pf_mp4_keys_text_discont_{}.srt", std::process::id()));
+    std::fs::write(
+        &input,
+        "1\n00:00:00,000 --> 00:00:01,000\nfirst\n\n2\n00:00:02,000 --> 00:00:03,000\nok\n",
+    )
+    .unwrap();
+    let made = ffmpeg(
+        "text_discont.mp4",
+        &["-i", input.to_str().unwrap(), "-map", "0:s:0", "-c:s", "mov_text"],
+    );
+    let _ = std::fs::remove_file(&input);
+    let Some(mut file) = made else { return };
+
+    let tables = Tables::resolve(&head_bytes(&file), &[], Limits::default()).unwrap();
+    let mut samples: Vec<(usize, Sample)> =
+        tables.samples().enumerate().filter(|(_, sample)| sample.size() > 2).collect();
+    samples.sort_by_key(|(_, sample)| sample.offset());
+    assert!(samples.len() >= 2);
+    let (sample_index, first) = samples[0];
+
+    let large: u32 = 512 * 1024;
+    let pad = large as usize - first.size() as usize;
+    let first_end = first.offset() as usize + first.size() as usize;
+    let all = atoms(&file);
+    let mdat = all.iter().find(|atom| &atom.0 == b"mdat").unwrap();
+    let (mdat_at, mdat_size) = (mdat.1, mdat.2);
+    let moov = all.iter().find(|atom| &atom.0 == b"moov").unwrap();
+    let moov_end = moov.1 + moov.2;
+
+    let stsz = box_at(&file, moov.1, moov_end, b"stsz").unwrap();
+    write_u32(&mut file, stsz + 20 + 4 * sample_index, large);
+    let (offsets, width) = match (
+        box_at(&file, moov.1, moov_end, b"stco"),
+        box_at(&file, moov.1, moov_end, b"co64"),
+    ) {
+        (Some(at), None) => (at, 4),
+        (None, Some(at)) => (at, 8),
+        _ => panic!("expected one chunk offset table"),
+    };
+    let count = read_u32(&file, offsets + 12) as usize;
+    for idx in 0..count {
+        let at = offsets + 16 + width * idx;
+        let old = if width == 4 { u64::from(read_u32(&file, at)) } else { read_u64(&file, at) };
+        if old >= first_end as u64 {
+            let shifted = old + pad as u64;
+            if width == 4 {
+                write_u32(&mut file, at, shifted as u32);
+            } else {
+                write_u64(&mut file, at, shifted);
+            }
+        }
+    }
+    write_u32(&mut file, mdat_at, (mdat_size + pad) as u32);
+    file.splice(first_end..first_end, std::iter::repeat_n(0u8, pad));
+
+    let mut pipeline = profluens_reactor::pipeline();
+    let src = pipeline.add(HoldSrc {
+        data: Arc::new(file.clone()),
+        hold: Arc::new(AtomicU64::new(u64::MAX)),
+        held: Vec::new(),
+    });
+    let demux = pipeline.add(Mp4Demux::new(head_bytes(&file)).exact_max(0));
+    pipeline.set_element_pool_bytes(demux, 64 << 10, 16, 256 << 10);
+    pipeline.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).unwrap();
+    let pads = pipeline.preroll().unwrap().srcs;
+    assert_eq!(pads.len(), 1);
+    let flags = Arc::new(Mutex::new(Vec::new()));
+    let sink = pipeline.add(FlagRecorder { flags: Arc::clone(&flags) });
+    pipeline.link(pads[0].element.src(pads[0].pad), sink.sink(SinkPad(0))).unwrap();
+    let (_control, _tap) = (pipeline.control(), pipeline.tap_handle());
+    std::thread::spawn(move || pipeline.run()).join().unwrap().unwrap();
+
+    let recorded = flags.lock().unwrap();
+    assert_eq!(recorded.as_slice(), &[BufferFlags::KEYFRAME | BufferFlags::DISCONT]);
+}

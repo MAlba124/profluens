@@ -344,6 +344,8 @@ pub struct Track {
     pub audio_end_ns: u64,
     /// The media ticks the first edit starts at on the movie's timeline, 0 without one.
     pub(crate) lead: i64,
+    /// True when the edit list presents more than one media segment.
+    pub(crate) multi_edit: bool,
 }
 
 impl Track {
@@ -4051,6 +4053,7 @@ fn resolve_track(
         frame_decodes,
         audio_end_ns,
         lead,
+        multi_edit: edits.as_ref().is_some_and(|list| list.edits.len() > 1),
     };
     Ok(Some((track, stbl)))
 }
@@ -4065,7 +4068,7 @@ const MAX_PADDING_NS: u64 = 1_000_000_000;
 fn gapless_end(tracks: &mut [Track], priming: u64, samples: u64) {
     let mut audio = tracks.iter_mut().filter(|track| track.kind() == TrackKind::Audio);
     let (Some(track), None) = (audio.next(), audio.next()) else { return };
-    let unedited = track.media_time == 0 && track.edit_refused.is_none();
+    let unedited = track.media_time == 0 && track.edit_refused.is_none() && !track.multi_edit;
     if track.family() != "aac" || track.audio_end_ns != 0 || !unedited {
         return;
     }
@@ -5168,5 +5171,153 @@ mod tests {
         assert_eq!(read(&[description.clone(), other]), None);
         assert_eq!(read(&[description.clone(), boxed(b"sbgp", 0, &[])]), None);
         assert_eq!(read(&[description, vec![0, 0, 0, 3, 1, 1, 1, 1]]), None, "malformed behind");
+    }
+
+    /// `iTunSMPB` gapless end applies only when at most one edit presents media, not when an edit
+    /// list inserts an empty gap between presenting segments.
+    #[test]
+    fn gapless_end_skips_tracks_with_multiple_presenting_edits() {
+        let box_bytes = |kind: &[u8; 4], body: &[u8]| {
+            let mut out = Vec::with_capacity(body.len() + 8);
+            out.extend_from_slice(&((body.len() as u32) + 8).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        };
+        let full_box = |kind: &[u8; 4], version: u8, flags: u32, body: &[u8]| {
+            let mut full = Vec::with_capacity(body.len() + 4);
+            full.push(version);
+            full.extend_from_slice(&flags.to_be_bytes()[1..]);
+            full.extend_from_slice(body);
+            box_bytes(kind, &full)
+        };
+        let put_matrix = |out: &mut Vec<u8>| {
+            for value in [0x0001_0000_u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        };
+        let build_head = |edits: &[(u32, i32)]| {
+            let mut mvhd_body = Vec::new();
+            for value in [0_u32, 0, 1000, 15_000, 0x0001_0000] {
+                mvhd_body.extend_from_slice(&value.to_be_bytes());
+            }
+            mvhd_body.extend_from_slice(&0x0100_u16.to_be_bytes());
+            mvhd_body.extend_from_slice(&[0_u8; 10]);
+            put_matrix(&mut mvhd_body);
+            mvhd_body.extend_from_slice(&[0_u8; 24]);
+            mvhd_body.extend_from_slice(&2_u32.to_be_bytes());
+            let mvhd = full_box(b"mvhd", 0, 0, &mvhd_body);
+
+            let mut tkhd_body = Vec::new();
+            for value in [0_u32, 0, 1, 0, 15_000] {
+                tkhd_body.extend_from_slice(&value.to_be_bytes());
+            }
+            tkhd_body.extend_from_slice(&[0_u8; 8]);
+            tkhd_body.extend_from_slice(&[0_u8; 4]);
+            tkhd_body.extend_from_slice(&0x0100_u16.to_be_bytes());
+            tkhd_body.extend_from_slice(&0_u16.to_be_bytes());
+            put_matrix(&mut tkhd_body);
+            tkhd_body.extend_from_slice(&[0_u8; 8]);
+            let tkhd = full_box(b"tkhd", 0, 1, &tkhd_body);
+
+            let mut mdhd_body = Vec::new();
+            for value in [0_u32, 0, 48_000, 480_000] {
+                mdhd_body.extend_from_slice(&value.to_be_bytes());
+            }
+            mdhd_body.extend_from_slice(&0x55C4_u16.to_be_bytes());
+            mdhd_body.extend_from_slice(&0_u16.to_be_bytes());
+            let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
+
+            let mut hdlr_body = vec![0_u8; 4];
+            hdlr_body.extend_from_slice(b"soun");
+            hdlr_body.extend_from_slice(&[0_u8; 12]);
+            hdlr_body.extend_from_slice(b"SoundHandler\0");
+            let hdlr = full_box(b"hdlr", 0, 0, &hdlr_body);
+
+            let mut dec_cfg = vec![0x40, 0x15, 0, 0, 0];
+            dec_cfg.extend_from_slice(&[0_u8; 8]);
+            dec_cfg.extend_from_slice(&[0x05, 0x02, 0x11, 0x90]);
+            let mut esds_desc = vec![0x03, (3 + 2 + dec_cfg.len() + 3) as u8, 0, 0, 0];
+            esds_desc.extend_from_slice(&[0x04, dec_cfg.len() as u8]);
+            esds_desc.extend_from_slice(&dec_cfg);
+            esds_desc.extend_from_slice(&[0x06, 0x01, 0x02]);
+            let esds = full_box(b"esds", 0, 0, &esds_desc);
+
+            let mut mp4a_body = vec![0_u8; 6];
+            mp4a_body.extend_from_slice(&1_u16.to_be_bytes());
+            mp4a_body.extend_from_slice(&[0_u8; 8]);
+            mp4a_body.extend_from_slice(&2_u16.to_be_bytes());
+            mp4a_body.extend_from_slice(&16_u16.to_be_bytes());
+            mp4a_body.extend_from_slice(&[0_u8; 4]);
+            mp4a_body.extend_from_slice(&(48_000_u32 << 16).to_be_bytes());
+            mp4a_body.extend_from_slice(&esds);
+            let mp4a = box_bytes(b"mp4a", &mp4a_body);
+            let mut stsd_body = 1_u32.to_be_bytes().to_vec();
+            stsd_body.extend_from_slice(&mp4a);
+            let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+
+            let mut stts_body = Vec::new();
+            for value in [1_u32, 10, 48_000] {
+                stts_body.extend_from_slice(&value.to_be_bytes());
+            }
+            let stts = full_box(b"stts", 0, 0, &stts_body);
+            let mut stsz_body = Vec::new();
+            for value in [4_u32, 10] {
+                stsz_body.extend_from_slice(&value.to_be_bytes());
+            }
+            let stsz = full_box(b"stsz", 0, 0, &stsz_body);
+            let mut stsc_body = Vec::new();
+            for value in [1_u32, 1, 10, 1] {
+                stsc_body.extend_from_slice(&value.to_be_bytes());
+            }
+            let stsc = full_box(b"stsc", 0, 0, &stsc_body);
+            let stco_at = |offset: u32| {
+                let mut stco_body = 1_u32.to_be_bytes().to_vec();
+                stco_body.extend_from_slice(&offset.to_be_bytes());
+                full_box(b"stco", 0, 0, &stco_body)
+            };
+
+            let mut elst_body = (edits.len() as u32).to_be_bytes().to_vec();
+            for &(seg_dur, media_time) in edits {
+                elst_body.extend_from_slice(&seg_dur.to_be_bytes());
+                elst_body.extend_from_slice(&media_time.to_be_bytes());
+                elst_body.extend_from_slice(&0x0001_0000_i32.to_be_bytes());
+            }
+            let edts = if edits.is_empty() {
+                Vec::new()
+            } else {
+                box_bytes(b"edts", &full_box(b"elst", 0, 0, &elst_body))
+            };
+
+            let build_moov = |offset: u32| {
+                let stco = stco_at(offset);
+                let stbl = box_bytes(b"stbl", &[stsd.clone(), stts.clone(), stsz.clone(), stsc.clone(), stco].concat());
+                let minf = box_bytes(b"minf", &stbl);
+                let mdia = box_bytes(b"mdia", &[mdhd.clone(), hdlr.clone(), minf].concat());
+                let trak = box_bytes(b"trak", &[tkhd.clone(), edts.clone(), mdia].concat());
+                box_bytes(b"moov", &[mvhd.clone(), trak].concat())
+            };
+
+            let mut ftyp_body = b"isom".to_vec();
+            ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"isomiso2mp41");
+            let ftyp = box_bytes(b"ftyp", &ftyp_body);
+            let chunk_offset = (ftyp.len() + build_moov(0).len() + 8) as u32;
+            let moov = build_moov(chunk_offset);
+            let mdat = box_bytes(b"mdat", &[0_u8; 40]);
+            [ftyp, moov, mdat].concat()
+        };
+
+        // Multiple presenting edits with an empty edit in the middle must not take iTunSMPB end.
+        let edited = build_head(&[(1000, 0), (5000, -1), (0, 48_000)]);
+        let mut tracks = Tables::tracks_of(&edited).expect("edited tracks");
+        gapless_end(&mut tracks, 0, 480_000);
+        assert_eq!(tracks[0].audio_end_ns, 0);
+
+        // A single open edit starting at media 0 (with a leading empty edit) still applies iTunSMPB.
+        let single = build_head(&[(2000, -1), (0, 0)]);
+        let mut tracks = Tables::tracks_of(&single).expect("single edit tracks");
+        gapless_end(&mut tracks, 0, 480_000);
+        assert_eq!(tracks[0].audio_end_ns, 12_000_000_000);
     }
 }

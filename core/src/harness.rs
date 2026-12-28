@@ -268,6 +268,7 @@ impl Harness {
 
     pub fn seek_to(&mut self, to_time: Timestamp, target: Option<SeekTarget>) -> Result<(), Error> {
         self.ctx.set_seek_target(self.ctx.applied_seek_gen() + 1, to_time, target);
+        self.ctx.set_still(false);
         self.push_event(Event::FlushStart)?;
         self.ctx.discard_buffers();
         Ok(())
@@ -280,6 +281,16 @@ impl Harness {
             Some(SeekTarget { to_byte, at: to_time }),
         );
         self.ctx.arm_preview();
+        self.push_event(Event::FlushStart)?;
+        self.ctx.discard_buffers();
+        Ok(())
+    }
+
+    /// A seek that shows its keyframe alone, [`SeekMode::Key`](crate::pipeline::SeekMode::Key).
+    pub fn seek_key(&mut self, to_byte: u64, to_time: Timestamp) -> Result<(), Error> {
+        let (seek_gen, at) = (self.ctx.applied_seek_gen() + 1, to_time);
+        self.ctx.set_seek_target(seek_gen, to_time, Some(SeekTarget { to_byte, at }));
+        self.ctx.set_still(true);
         self.push_event(Event::FlushStart)?;
         self.ctx.discard_buffers();
         Ok(())

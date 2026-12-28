@@ -540,7 +540,10 @@ impl VaapiH264Dec {
         // an end of sequence or stream lets every picture out
         let end =
             |n: &Nal| matches!(n.unit_type, h264parse::NAL_END_SEQ | h264parse::NAL_END_STREAM);
-        if sc.nals.iter().any(end) {
+        // so does a seek that shows its keyframe alone, nothing comes behind to end its wait in
+        // the reorder. What a demuxer sends behind it all the same keeps its order.
+        let alone = ctx.still() && self.first.fresh();
+        if alone || sc.nals.iter().any(end) {
             let mut ev = Events::new();
             self.dpb.flush(&mut ev);
             self.apply(&ev);

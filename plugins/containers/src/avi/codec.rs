@@ -2,6 +2,7 @@
 
 use profluens_audio::layout::LAYOUT_FIELD;
 use profluens_audio::{FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE, SampleFormat};
+use profluens_codec_parsers::{ac3, mpeg_audio};
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 use profluens_video::{FIELD_HEIGHT, FIELD_WIDTH};
 
@@ -153,83 +154,13 @@ pub fn reframes(family: &str, sample_size: u32) -> bool {
     sample_size == 1 && matches!(family, FAMILY_AC3 | FAMILY_MP3)
 }
 
-const AC3_KBPS: [u32; 19] =
-    [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
-const MPA_KBPS: [[u16; 15]; 5] = [
-    [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
-    [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
-    [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
-    [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
-    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
-];
-
 /// The codec frame `data` starts with, `None` without a valid frame header.
 pub fn frame_len(family: &str, data: &[u8]) -> Option<usize> {
     match family {
-        FAMILY_AC3 => ac3_frame_len(data),
-        FAMILY_MP3 => mpa_frame_len(data),
+        FAMILY_AC3 => ac3::frame_len(data).map(|len| len as usize),
+        FAMILY_MP3 => mpeg_audio::Header::parse(data)?.frame_len(),
         _ => None,
     }
-}
-
-fn ac3_frame_len(d: &[u8]) -> Option<usize> {
-    if d.len() < 6 || d[0] != 0x0b || d[1] != 0x77 {
-        return None;
-    }
-    let bsid = d[5] >> 3;
-    if bsid <= 10 {
-        let fscod = (d[4] >> 6) as usize;
-        let code = (d[4] & 0x3f) as usize;
-        let kbps = *AC3_KBPS.get(code >> 1)? as usize;
-        let words = match fscod {
-            0 => kbps * 2,
-            1 => kbps * 1536 * 1000 / 44_100 / 16 + (code & 1),
-            2 => kbps * 3,
-            _ => return None,
-        };
-        Some(words * 2)
-    } else if bsid <= 16 {
-        let words = (((d[2] & 7) as usize) << 8 | d[3] as usize) + 1;
-        Some(words * 2)
-    } else {
-        None
-    }
-}
-
-fn mpa_frame_len(d: &[u8]) -> Option<usize> {
-    if d.len() < 4 || d[0] != 0xff || d[1] & 0xe0 != 0xe0 {
-        return None;
-    }
-    let version = (d[1] >> 3) & 3;
-    let layer = (d[1] >> 1) & 3;
-    let kbps_ix = (d[2] >> 4) as usize;
-    let rate_ix = ((d[2] >> 2) & 3) as usize;
-    let pad = ((d[2] >> 1) & 1) as usize;
-    if version == 1 || layer == 0 || kbps_ix == 0 || kbps_ix == 15 || rate_ix == 3 {
-        return None;
-    }
-    let mpeg1 = version == 3;
-    let row = match (mpeg1, layer) {
-        (true, 3) => 0,
-        (true, 2) => 1,
-        (true, 1) => 2,
-        (false, 3) => 3,
-        (false, _) => 4,
-        _ => return None,
-    };
-    let base = [44_100usize, 48_000, 32_000][rate_ix];
-    let rate = match version {
-        3 => base,
-        2 => base / 2,
-        _ => base / 4,
-    };
-    let kbps = MPA_KBPS[row][kbps_ix] as usize * 1000;
-    Some(match layer {
-        3 => (12 * kbps / rate + pad) * 4,
-        2 => 144 * kbps / rate + pad,
-        _ if mpeg1 => 144 * kbps / rate + pad,
-        _ => 72 * kbps / rate + pad,
-    })
 }
 
 /// Whole codec frames out of chunks that slice a stream by bytes.
@@ -379,7 +310,7 @@ mod tests {
     }
 
     fn ac3(kbps: u32, fill: u8) -> Vec<u8> {
-        let code = super::AC3_KBPS.iter().position(|&k| k == kbps).unwrap() as u8 * 2;
+        let code = super::ac3::AC3_KBPS.iter().position(|&k| k == kbps).unwrap() as u8 * 2;
         let mut f = vec![0x0b, 0x77, 0, 0, code, 8 << 3];
         f.resize(kbps as usize * 4, fill);
         f

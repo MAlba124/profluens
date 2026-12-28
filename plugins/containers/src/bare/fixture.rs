@@ -116,7 +116,9 @@ pub fn flac_file(n: usize, last: u32, meta: &[(u8, Vec<u8>)], seektable: bool) -
 
 /// An AC-3 frame of `kbps` at `fscod` with `acmod` and the LFE on, filler to its length.
 pub fn ac3_frame(fscod: u8, kbps: u32, odd: bool, acmod: u8) -> Vec<u8> {
-    let code = crate::bare::sync::AC3_KBPS.iter().position(|&k| k == kbps).unwrap_or(0) as u8 * 2
+    let code = profluens_codec_parsers::ac3::AC3_KBPS.iter().position(|&k| k == kbps).unwrap_or(0)
+        as u8
+        * 2
         + u8::from(odd);
     // bsid 8, bsmod 0, then acmod and for 3/2 the two mix levels before lfeon
     let mut b = vec![0x0B, 0x77, 0, 0, fscod << 6 | code, 8 << 3, acmod << 5, 0];

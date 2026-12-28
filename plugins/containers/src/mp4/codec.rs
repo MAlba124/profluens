@@ -11,6 +11,7 @@ use profluens_video::color::{
 use profluens_video::dovi::DoviConfig;
 
 pub(crate) use crate::mkv::Reframer;
+use profluens_codec_parsers::flac::StreamInfo;
 use profluens_codec_parsers::record::nal_head_from_config;
 
 /// Uncompressed audio, `sample` as `audio/raw` names it and `frame` the bytes of one frame.
@@ -581,12 +582,11 @@ fn parse_audio_entry(
     match &entry.kind {
         b"fLaC" => {
             if let Some(head) = child(b"dfLa").and_then(flac_head) {
-                if let Some(rate) = streaminfo_rate(&head) {
-                    entry.sample_rate = rate;
-                }
-                // STREAMINFO's bits per sample less one, 5 bits behind the channels
-                if let Some(b) = head.get(20..22) {
-                    entry.bit_depth = u32::from((b[0] & 1) << 4 | b[1] >> 4) + 1;
+                if let Some(info) = StreamInfo::of_head(&head) {
+                    entry.bit_depth = u32::from(info.bits);
+                    if info.rate > 0 {
+                        entry.sample_rate = info.rate;
+                    }
                 }
                 entry.config_record = head.clone();
                 entry.codec_head = head;
@@ -742,12 +742,6 @@ fn flac_head(dfla: &[u8]) -> Option<Vec<u8>> {
     }
     out[last] |= 0x80;
     Some(out)
-}
-
-fn streaminfo_rate(head: &[u8]) -> Option<u32> {
-    let b = head.get(18..21)?;
-    let rate = (u32::from(b[0]) << 12) | (u32::from(b[1]) << 4) | (u32::from(b[2]) >> 4);
-    (rate != 0).then_some(rate)
 }
 
 const TAG_ES_DESCR: u8 = 0x03;

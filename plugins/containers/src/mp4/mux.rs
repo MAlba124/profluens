@@ -8,8 +8,9 @@ use crate::mkv::MkvMux;
 use crate::mkv::config::{self, SampleError};
 use crate::mkv::drain;
 use crate::mkv::writer::MuxOut;
+use profluens_codec_parsers::adts::Adts;
 use profluens_codec_parsers::config::{ConfigError, NalCodec, ParamSets};
-use profluens_codec_parsers::{flac, opus};
+use profluens_codec_parsers::{flac, mpeg_audio, opus};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -573,7 +574,9 @@ impl Mp4Mux {
                 Self::ready(lane, head, Framing::Av1, Hint::None, mode)?;
             }
             Setup::Aac => {
-                if let Some((asc, rate, channels)) = adts_config(data) {
+                if let Some(adts) = Adts::parse(data) {
+                    let (asc, rate, channels) =
+                        (adts.config().to_vec(), adts.rate(), adts.channels());
                     let rate = if lane.rate != 0 { lane.rate } else { rate };
                     let channels = if lane.channels != 0 { lane.channels } else { channels };
                     let hint = aac_hint(&asc, rate);
@@ -633,7 +636,8 @@ impl Mp4Mux {
                 return Self::ready(lane, head, Framing::Verbatim, hint, mode);
             }
             Setup::Mp3 => {
-                let (r, c) = mp3_rate_channels(data).unwrap_or((44_100, 2));
+                let (r, c) = mpeg_audio::Header::parse(data)
+                    .map_or((44_100, 2), |h| (h.sample_rate_hz, u32::from(h.channel_count())));
                 let rate = if lane.rate != 0 { lane.rate } else { r };
                 let channels = if lane.channels != 0 { lane.channels } else { c };
                 let head = Self::audio_head(lane, Entry::Mp3, rate, channels);
@@ -1424,21 +1428,6 @@ fn text_head(id: u32) -> TrackHead {
     }
 }
 
-/// ISO/IEC 13818-7 6.2. `None` for no ADTS sync word.
-// Cold path, once per track.
-#[allow(clippy::disallowed_methods)]
-fn adts_config(d: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    if d.len() < 7 || d[0] != 0xFF || d[1] & 0xF6 != 0xF0 {
-        return None;
-    }
-    let aot = (d[2] >> 6) + 1;
-    let sfi = (d[2] >> 2) & 0x0F;
-    let ch = ((d[2] & 1) << 2) | (d[3] >> 6);
-    let rate = *profluens_codec_parsers::asc::AAC_RATES.get(usize::from(sfi))?;
-    let asc = vec![(aot << 3) | (sfi >> 1), ((sfi & 1) << 7) | (ch << 3)];
-    Some((asc, rate, u32::from(ch)))
-}
-
 /// The core rate and the channels, 0 for what the ASC does not state.
 fn asc_rate_channels(asc: &[u8]) -> (u32, u32) {
     profluens_codec_parsers::asc::parse(asc).map_or((0, 0), |a| (a.rate, a.channels().unwrap_or(0)))
@@ -1464,37 +1453,9 @@ fn packet_samples(hint: Hint, d: &[u8]) -> u32 {
         Hint::None | Hint::Cue => 0,
         Hint::Fixed(n) => n,
         Hint::Opus => opus::packet_samples(d).unwrap_or(0),
-        Hint::Mp3 => mp3_samples(d),
+        Hint::Mp3 => mpeg_audio::Header::parse(d).map_or(0, |h| h.samples_per_frame()),
         Hint::Flac => flac::frame_samples(d).unwrap_or(0),
     }
-}
-
-fn mp3_samples(d: &[u8]) -> u32 {
-    if d.len() < 4 || d[0] != 0xFF || d[1] & 0xE0 != 0xE0 {
-        return 0;
-    }
-    let version = (d[1] >> 3) & 3;
-    match (d[1] >> 1) & 3 {
-        3 => 384,
-        2 => 1152,
-        1 if version == 3 => 1152,
-        1 => 576,
-        _ => 0,
-    }
-}
-
-fn mp3_rate_channels(d: &[u8]) -> Option<(u32, u32)> {
-    if d.len() < 4 || d[0] != 0xFF || d[1] & 0xE0 != 0xE0 {
-        return None;
-    }
-    let base = [44_100, 48_000, 32_000].get(usize::from((d[2] >> 2) & 3)).copied()?;
-    let rate = match (d[1] >> 3) & 3 {
-        3 => base,
-        2 => base / 2,
-        0 => base / 4,
-        _ => return None,
-    };
-    Some((rate, if d[3] >> 6 == 3 { 1 } else { 2 }))
 }
 
 #[cfg(test)]

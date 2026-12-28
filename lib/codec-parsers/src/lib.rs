@@ -11,6 +11,8 @@
 //! profluens-video's start code search re-exported, so is the bounded list, [`fixed`], and AV1 is
 //! read over the OBU walk of [`profluens_video::av1`]. Nothing here takes part in a pipeline.
 
+pub mod ac3;
+pub mod adts;
 pub mod annexb;
 pub mod asc;
 pub mod av1;

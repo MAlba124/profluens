@@ -54,12 +54,12 @@ pub(crate) fn header(c: &Codec, b: &[u8]) -> Option<Hdr> {
             let len = h.frame_len().filter(|&n| n >= 4)? as u64;
             Some(Hdr { len, skip: 0, samples: h.samples_per_frame(), sample: None })
         }
-        Codec::Adts { profile, sfi, channels } => {
-            let (p, s, ch, len, skip, samples) = adts(b)?;
-            ((p, s, ch) == (profile, sfi, channels)).then_some(Hdr {
-                len,
-                skip,
-                samples,
+        Codec::Adts { object, rate_index, channel_config } => {
+            let h = adts(b).filter(|h| h.key() == (object, rate_index, channel_config))?;
+            Some(Hdr {
+                len: h.frame_len as u64,
+                skip: h.header_len as u64,
+                samples: h.samples(),
                 sample: None,
             })
         }
@@ -1089,12 +1089,12 @@ mod tests {
     fn adts_headers() {
         // AAC LC, 48 kHz, stereo, 371 bytes, one block, no CRC
         let b = [0xFF, 0xF1, 0x4C, 0x80, 0x2E, 0x7F, 0xFC];
-        assert_eq!(adts(&b), Some((1, 3, 2, 371, 7, 1024)));
-        assert_eq!(adts(&[0xFF, 0xF1, 0x7C, 0x80, 0x2E, 0x7F, 0xFC]), None, "frequency index 15");
-        let c = Codec::Adts { profile: 1, sfi: 3, channels: 2 };
-        assert!(header(&c, &b).is_some());
+        let c = Codec::Adts { object: 2, rate_index: 3, channel_config: 2 };
+        let h = header(&c, &b).unwrap();
+        assert_eq!((h.len, h.skip, h.samples), (371, 7, 1024));
+        assert!(adts(&[0xFF, 0xF1, 0x4C, 0x80, 0x00, 0xFF, 0xFC]).is_none(), "no payload");
         assert!(
-            header(&Codec::Adts { profile: 1, sfi: 4, channels: 2 }, &b).is_none(),
+            header(&Codec::Adts { object: 2, rate_index: 4, channel_config: 2 }, &b).is_none(),
             "another stream"
         );
     }

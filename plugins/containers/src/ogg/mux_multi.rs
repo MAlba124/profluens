@@ -18,7 +18,8 @@ use profluens_core::log::Level;
 
 use crate::ogg::element::DEFAULT_SERIAL;
 use crate::ogg::ident::{
-    Mapping, flac_frame_samples, opus_packet_samples, parse_speex_head, parse_vorbis_ident,
+    Mapping, flac_frame_samples, opus_packet_samples, parse_flac_ident, parse_speex_head,
+    parse_vorbis_ident,
 };
 use crate::ogg::writer::OggWriter;
 
@@ -165,10 +166,7 @@ fn rate_of(mapping: Mapping, ident: &[u8]) -> u32 {
         Mapping::Opus => crate::ogg::duration::OPUS_GRANULE_RATE,
         Mapping::Vorbis => parse_vorbis_ident(ident).map_or(0, |h| h.sample_rate),
         Mapping::Speex => parse_speex_head(ident).map_or(0, |h| h.sample_rate),
-        // STREAMINFO's 20 bit rate from bit 80 of the body (RFC 9639 section 8.2).
-        Mapping::Flac => ident
-            .get(27..30)
-            .map_or(0, |b| u32::from(b[0]) << 12 | u32::from(b[1]) << 4 | u32::from(b[2]) >> 4),
+        Mapping::Flac => parse_flac_ident(ident).map_or(0, |info| info.rate),
         Mapping::Theora | Mapping::Skeleton | Mapping::Unknown => 0,
     }
 }

@@ -616,6 +616,7 @@ name = "profluens-libflac"
 version = "0.2.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
  "profluens-core-elements",
@@ -762,6 +763,7 @@ dependencies = [
 name = "profluens-tags"
 version = "0.3.0"
 dependencies = [
+ "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
  "profluens-probe",

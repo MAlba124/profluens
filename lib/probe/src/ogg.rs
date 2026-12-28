@@ -3,7 +3,7 @@ use std::ops::Range;
 use profluens_containers::ogg::{
     CAPTURE_PATTERN, GRANULE_NONE, GranuleClock, Mapping, OggReader, PageError, PageHeader,
     VorbisBlocks, flac_frame_samples, granule_clock, opus_packet_samples, parse_comment_body,
-    parse_opus_head, parse_speex_head, parse_theora_ident, parse_vorbis_ident,
+    parse_flac_ident, parse_opus_head, parse_speex_head, parse_theora_ident, parse_vorbis_ident,
     speex_packet_samples, stream_duration_ns,
 };
 use profluens_core::event::TagSink;
@@ -118,11 +118,8 @@ fn form(mapping: Mapping, ident: &[u8], t: &mut TrackDesc) -> bool {
             (t.channels, t.rate) = (u16::from(h.channels), h.sample_rate);
         }
         Mapping::Flac => {
-            // STREAMINFO behind the mapping header, fLaC and the block header
-            let Some(&[a, b, c, e]) = ident.get(27..31) else { return false };
-            t.rate = u32::from(a) << 12 | u32::from(b) << 4 | u32::from(c) >> 4;
-            t.channels = u16::from(c >> 1 & 7) + 1;
-            t.depth = ((c & 1) << 4 | e >> 4) + 1;
+            let Some(info) = parse_flac_ident(ident) else { return false };
+            (t.channels, t.rate, t.depth) = (u16::from(info.channels), info.rate, info.bits);
         }
         Mapping::Theora => {
             let Some(h) = parse_theora_ident(ident) else { return false };

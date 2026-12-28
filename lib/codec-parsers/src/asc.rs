@@ -25,15 +25,22 @@ pub struct Asc {
 impl Asc {
     /// The channels the decoder puts out, None where a program config element states them.
     pub fn channels(&self) -> Option<u32> {
-        let n = match self.config {
-            1 if self.ps => 2,
-            1..=6 => u32::from(self.config),
-            7 | 12 | 14 => 8,
-            11 => 7,
-            13 => 24,
-            _ => return None,
-        };
-        Some(n)
+        match self.config {
+            1 if self.ps => Some(2),
+            config => config_channels(config),
+        }
+    }
+}
+
+/// The channels of a channelConfiguration (ISO/IEC 14496-3 Table 1.19), None for 0, where a
+/// program config element states them, and the reserved values.
+pub fn config_channels(config: u8) -> Option<u32> {
+    match config {
+        1..=6 => Some(u32::from(config)),
+        7 | 12 | 14 => Some(8),
+        11 => Some(7),
+        13 => Some(24),
+        _ => None,
     }
 }
 

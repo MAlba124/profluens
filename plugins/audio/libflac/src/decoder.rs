@@ -2,6 +2,7 @@
 //! section 9.1) and libFLAC decodes each frame alone, so the output does not depend on how
 //! the input was cut. Corrupt frames are dropped, never returned as errors.
 
+use profluens_codec_parsers::flac::crc8;
 use profluens_libflac_sys as sys;
 use profluens_tags::flacmeta::{self, FlacTags, SeekPoint};
 
@@ -442,26 +443,6 @@ fn frame_header(b: &[u8]) -> Sync {
         Some(_) => Sync::No,
     }
 }
-
-fn crc8(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0, |crc, &b| CRC8[usize::from(crc ^ b)])
-}
-
-const CRC8: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u8;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 0x80 != 0 { (c << 1) ^ 0x07 } else { c << 1 };
-            k += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-};
 
 /// Turn every STREAMINFO after the first into PADDING. libFLAC would take the last, flacmeta
 /// and pf-flac the first (RFC 9639 section 8.2).

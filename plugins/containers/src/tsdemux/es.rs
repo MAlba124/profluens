@@ -1,66 +1,6 @@
-//! The little read of elementary streams, ADTS headers, the first Annex B slice or MPEG picture
-//! header, MPEG audio layer.
+//! The little read of elementary streams, the first Annex B slice or MPEG picture header.
 
-/// ISO/IEC 14496-3 Table 1.18.
-const RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-];
-
-pub const ADTS_FRAME_MAX: usize = (1 << 13) - 1;
-
-/// ISO/IEC 14496-3 1.A.2.2, same layout as ISO/IEC 13818-7 6.2.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Adts {
-    /// The audio object type, the profile field plus one.
-    pub object: u8,
-    pub rate_index: u8,
-    /// Zero when the channels are in a program config element.
-    pub channels: u8,
-    pub frame_len: usize,
-    pub header_len: usize,
-    pub blocks: u8,
-}
-
-impl Adts {
-    pub fn parse(data: &[u8]) -> Option<Adts> {
-        let h = data.get(..7)?;
-        if h[0] != 0xFF || h[1] & 0xF6 != 0xF0 {
-            return None;
-        }
-        let rate_index = (h[2] >> 2) & 0x0F;
-        let frame_len =
-            (usize::from(h[3] & 0x03) << 11) | (usize::from(h[4]) << 3) | usize::from(h[5] >> 5);
-        let header_len = if h[1] & 0x01 != 0 { 7 } else { 9 };
-        if usize::from(rate_index) >= RATES.len() || frame_len < header_len {
-            return None;
-        }
-        Some(Adts {
-            object: (h[2] >> 6) + 1,
-            rate_index,
-            channels: ((h[2] & 0x01) << 2) | (h[3] >> 6),
-            frame_len,
-            header_len,
-            blocks: (h[6] & 0x03) + 1,
-        })
-    }
-
-    pub fn rate(&self) -> u32 {
-        RATES[usize::from(self.rate_index)]
-    }
-
-    /// ISO/IEC 14496-3 1.6.2.1, object type, rate index, channels, a zero GASpecificConfig.
-    pub fn config(&self) -> [u8; 2] {
-        [
-            (self.object << 3) | (self.rate_index >> 1),
-            ((self.rate_index & 1) << 7) | (self.channels << 3),
-        ]
-    }
-
-    pub fn key(&self) -> (u8, u8, u8) {
-        (self.object, self.rate_index, self.channels)
-    }
-}
+pub use profluens_codec_parsers::adts::{ADTS_FRAME_MAX, Adts};
 
 /// H.264 IDR (type 5) or H.265 IRAP (16 to 23), Table 7-1 of each. `None` without a slice.
 pub fn starts_with_key(unit: &[u8], hevc: bool) -> Option<bool> {
@@ -123,33 +63,10 @@ pub fn sequence_is_mpeg1(unit: &[u8]) -> Option<bool> {
     Some(!(*unit.get(next)? == 0xB5 && unit.get(next + 1)? >> 4 == 1))
 }
 
-/// 1 to 3, ISO/IEC 11172-3 2.4.1.3.
-pub fn mpeg_audio_layer(data: &[u8]) -> Option<u8> {
-    let h = data.get(..2)?;
-    if h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
-        return None;
-    }
-    match (h[1] >> 1) & 0x03 {
-        0 => None,
-        bits => Some(4 - bits),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test fixtures
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_adts_header_says_what_a_decoder_is_configured_by() {
-        let frame = [0xFF, 0xF1, 0x50, 0x80, 0x01, 0x3F, 0xFC, 0xDE, 0xAD];
-        let h = Adts::parse(&frame).expect("a header");
-        assert_eq!((h.object, h.rate(), h.channels), (2, 44_100, 2));
-        assert_eq!((h.frame_len, h.header_len, h.blocks), (9, 7, 1));
-        assert_eq!(h.config(), [0x12, 0x10]);
-        assert_eq!(Adts::parse(&[0xFF, 0xFB, 0x50, 0x80, 0x01, 0x3F, 0xFC]), None);
-        assert_eq!(Adts::parse(&frame[..6]), None);
-    }
 
     #[test]
     fn the_first_slice_says_whether_a_decoder_can_start() {
@@ -190,13 +107,5 @@ mod tests {
         assert_eq!(sequence_is_mpeg1(&seq), None, "cut");
         assert_eq!(sequence_is_mpeg1(&gop), None, "no sequence header");
         assert_eq!(sequence_is_mpeg1(&[&seq[..], &ext[..4]].concat()), None, "cut in the code");
-    }
-
-    #[test]
-    fn an_mpeg_audio_frame_says_its_layer() {
-        assert_eq!(mpeg_audio_layer(&[0xFF, 0xFB]), Some(3));
-        assert_eq!(mpeg_audio_layer(&[0xFF, 0xFD]), Some(2));
-        assert_eq!(mpeg_audio_layer(&[0xFF, 0xFF]), Some(1));
-        assert_eq!(mpeg_audio_layer(&[0xFF, 0xF1]), None);
     }
 }

@@ -1,5 +1,6 @@
 //! Codec identification headers on an Ogg bos page, Opus, Vorbis, Speex and Theora.
 
+use profluens_codec_parsers::flac::StreamInfo;
 pub use profluens_codec_parsers::flac::{
     frame_number as flac_frame_number, frame_samples as flac_frame_samples,
 };
@@ -324,6 +325,12 @@ impl Mapping {
             Mapping::Skeleton | Mapping::Unknown => None,
         }
     }
+}
+
+/// The STREAMINFO of an Ogg FLAC identification packet, behind the mapping header's magic,
+/// version and header count (RFC 9639 section 10.1).
+pub fn parse_flac_ident(packet: &[u8]) -> Option<StreamInfo> {
+    StreamInfo::of_head(packet.strip_prefix(&FLAC_MAGIC)?.get(4..)?)
 }
 
 /// A setup header whose modes have the block flags `longs`, behind `lead` bits of codebooks.

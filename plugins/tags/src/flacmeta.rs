@@ -1,6 +1,7 @@
 //! FLAC metadata-block reading per RFC 9639. Tags, STREAMINFO, SEEKTABLE and audio start.
 //! Best-effort, malformed metadata stops the walk. One leading ID3v2 tag is skipped.
 
+use profluens_codec_parsers::flac;
 use profluens_core::event::TagSink;
 use std::borrow::Cow;
 
@@ -42,8 +43,6 @@ pub struct SeekPoint {
     pub byte_offset: u64,
     pub frame_samples: u16,
 }
-
-const STREAMINFO_LEN: usize = 34;
 
 const SEEKTABLE_TYPE: u8 = 3;
 
@@ -253,16 +252,13 @@ fn picture_fields(block: &[u8]) -> Option<PictureFields<'_>> {
 }
 
 fn parse_streaminfo(block: &[u8]) -> Option<StreamInfo> {
-    let b = block.get(..STREAMINFO_LEN)?;
-    // Bits 80..100: sample rate. Bytes 10, 11 and the high nibble of 12.
-    let sample_rate = (b[10] as u32) << 12 | (b[11] as u32) << 4 | (b[12] as u32) >> 4;
-    // Bits 100..103: channels - 1. Bits 103..108: bits per sample - 1 (straddling bytes 12/13).
-    let channels = ((b[12] >> 1) & 0x07) + 1;
-    let bits_per_sample = (((b[12] & 0x01) << 4) | (b[13] >> 4)) + 1;
-    // Bits 108..144: total samples, the low nibble of byte 13 then four whole bytes.
-    let total_samples =
-        ((b[13] & 0x0F) as u64) << 32 | u32::from_be_bytes([b[14], b[15], b[16], b[17]]) as u64;
-    Some(StreamInfo { sample_rate, channels, bits_per_sample, total_samples })
+    let info = flac::StreamInfo::read(block)?;
+    Some(StreamInfo {
+        sample_rate: info.rate,
+        channels: info.channels,
+        bits_per_sample: info.bits,
+        total_samples: info.total,
+    })
 }
 
 struct OwningSink<'t>(&'t mut FlacTags);
@@ -284,6 +280,7 @@ impl TagSink for OwningSink<'_> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use profluens_codec_parsers::flac::STREAMINFO_LEN;
 
     fn flac_with_comments(comments: &[&str]) -> Vec<u8> {
         let mut out = b"fLaC".to_vec();

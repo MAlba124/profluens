@@ -21,21 +21,34 @@ pub struct StreamInfo {
     pub total: u64,
 }
 
-pub fn stream_info(b: &[u8]) -> Option<StreamInfo> {
-    let b = b.get(..STREAMINFO_LEN)?;
-    let u24 = |i: usize| u32::from_be_bytes([0, b[i], b[i + 1], b[i + 2]]);
-    let packed = u64::from_be_bytes([b[10], b[11], b[12], b[13], b[14], b[15], b[16], b[17]]);
-    let s = StreamInfo {
-        min_block: u16::from_be_bytes([b[0], b[1]]),
-        max_block: u16::from_be_bytes([b[2], b[3]]),
-        min_frame: u24(4),
-        max_frame: u24(7),
-        rate: (packed >> 44) as u32,
-        channels: ((packed >> 41) & 7) as u8 + 1,
-        bits: ((packed >> 36) & 0x1F) as u8 + 1,
-        total: packed & 0xF_FFFF_FFFF,
-    };
-    (s.rate > 0 && s.max_block >= 16).then_some(s)
+impl StreamInfo {
+    /// The fields of a STREAMINFO body as they stand, None for one cut short.
+    pub fn read(body: &[u8]) -> Option<StreamInfo> {
+        let b = body.get(..STREAMINFO_LEN)?;
+        let u24 = |i: usize| u32::from_be_bytes([0, b[i], b[i + 1], b[i + 2]]);
+        let packed = u64::from_be_bytes([b[10], b[11], b[12], b[13], b[14], b[15], b[16], b[17]]);
+        Some(StreamInfo {
+            min_block: u16::from_be_bytes([b[0], b[1]]),
+            max_block: u16::from_be_bytes([b[2], b[3]]),
+            min_frame: u24(4),
+            max_frame: u24(7),
+            rate: (packed >> 44) as u32,
+            channels: ((packed >> 41) & 7) as u8 + 1,
+            bits: ((packed >> 36) & 0x1F) as u8 + 1,
+            total: packed & 0xF_FFFF_FFFF,
+        })
+    }
+
+    /// The fields in a native stream head, behind `fLaC` and the block header.
+    pub fn of_head(head: &[u8]) -> Option<StreamInfo> {
+        let body = head.strip_prefix(b"fLaC")?.get(4..)?;
+        StreamInfo::read(body)
+    }
+}
+
+/// [`StreamInfo::read`], None too for a rate of 0 and blocks shorter than a stream may have.
+pub fn stream_info(body: &[u8]) -> Option<StreamInfo> {
+    StreamInfo::read(body).filter(|s| s.rate > 0 && s.max_block >= 16)
 }
 
 /// The track head, as Matroska's CodecPrivate holds it, `fLaC` and the STREAMINFO block
@@ -287,6 +300,12 @@ mod tests {
         let h = codec_head(&b);
         assert_eq!(&h[..8], b"fLaC\x80\x00\x00\x22");
         assert_eq!(&h[8..], &b);
+        assert_eq!(StreamInfo::of_head(&h), Some(s));
+        assert_eq!(StreamInfo::of_head(&h[..41]), None, "cut");
+        assert_eq!(StreamInfo::of_head(&b), None, "no fLaC");
+        let zero = StreamInfo::read(&[0; 34]).unwrap();
+        assert_eq!((zero.rate, zero.channels, zero.bits), (0, 1, 1));
+        assert_eq!(stream_info(&[0; 34]), None);
     }
 
     #[test]

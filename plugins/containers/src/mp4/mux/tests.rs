@@ -15,11 +15,9 @@ fn opus_toc_gives_the_packet_duration() {
 }
 
 #[test]
-fn mpeg_audio_headers_give_samples_rate_and_channels() {
+fn mpeg_audio_headers_give_samples() {
     assert_eq!(packet_samples(Hint::Mp3, &[0xFF, 0xFB, 0x90, 0x44]), 1152);
-    assert_eq!(mp3_rate_channels(&[0xFF, 0xFB, 0x90, 0x44]), Some((44_100, 2)));
     assert_eq!(packet_samples(Hint::Mp3, &[0xFF, 0xF3, 0x90, 0xC4]), 576);
-    assert_eq!(mp3_rate_channels(&[0xFF, 0xF3, 0x90, 0xC4]), Some((22_050, 1)));
     assert_eq!(packet_samples(Hint::Mp3, &[0x00, 0x00, 0x00, 0x00]), 0);
 }
 
@@ -36,10 +34,10 @@ fn flac_frame_headers_give_the_block_size() {
 #[test]
 fn adts_headers_give_an_audio_specific_config() {
     let adts = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x3F, 0xFC];
-    let (asc, rate, channels) = adts_config(&adts).unwrap();
-    assert_eq!((asc, rate, channels), (vec![0x11, 0x90], 48_000, 2));
+    let h = Adts::parse(&adts).unwrap();
+    assert_eq!((h.config(), h.rate(), h.channels()), ([0x11, 0x90], 48_000, 2));
     assert_eq!(asc_rate_channels(&[0x11, 0x90]), (48_000, 2));
-    assert!(adts_config(&[0x11, 0x90]).is_none());
+    assert!(Adts::parse(&[0x11, 0x90]).is_none());
     assert_eq!(aac_hint(&[0x11, 0x90], 48_000), Hint::Fixed(1024));
     // HE-AAC signalled implicitly, a 24 kHz core in a 48 kHz timescale.
     assert_eq!(aac_hint(&[0x13, 0x10], 48_000), Hint::Fixed(2048));

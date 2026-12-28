@@ -2,7 +2,8 @@
 
 #[cfg(feature = "ogg_demux")]
 use crate::ogg::ident::{
-    TheoraIdent, parse_speex_head, parse_theora_ident, theora_frames, theora_keyframe,
+    TheoraIdent, parse_flac_ident, parse_speex_head, parse_theora_ident, theora_frames,
+    theora_keyframe,
 };
 #[cfg(feature = "ogg_demux")]
 use crate::ogg::page::{CAPTURE_PATTERN, GRANULE_NONE, PageError, PageHeader};
@@ -85,18 +86,12 @@ pub fn vorbis_duration_ns(last_granule: u64, sample_rate: u32) -> Option<u64> {
     Some(ns.min(u64::MAX as u128) as u64)
 }
 
-#[cfg(feature = "ogg_demux")]
-const OGG_FLAC_MAGIC: [u8; 5] = [0x7F, b'F', b'L', b'A', b'C'];
-
-#[cfg(feature = "ogg_demux")]
-const OGG_FLAC_STREAMINFO: usize = 9 + 4 + 4;
-
 /// The duration of the logical stream `serial` whose identification packet, the first of its bos
 /// page, is `bos`, with `tail` the last bytes of the file, nanoseconds.
 #[cfg(feature = "ogg_demux")]
 pub fn stream_duration_ns(bos: &[u8], tail: &[u8], serial: u32) -> Option<u64> {
     let clock = granule_clock(bos)?;
-    let total = flac_streaminfo(bos).map_or(0, |(_, total)| total);
+    let total = parse_flac_ident(bos).map_or(0, |info| info.total);
     let samples = if total > 0 { total } else { last_granule(tail, Some(serial))? };
     clock.ns(samples)
 }
@@ -169,19 +164,7 @@ pub fn granule_clock(bos: &[u8]) -> Option<GranuleClock> {
     if let Some(id) = parse_theora_ident(bos) {
         return Some(GranuleClock::Theora(id));
     }
-    flac_streaminfo(bos).map(|(rate, _)| GranuleClock::Rate(rate))
-}
-
-#[cfg(feature = "ogg_demux")]
-fn flac_streaminfo(bos: &[u8]) -> Option<(u32, u64)> {
-    if !bos.starts_with(&OGG_FLAC_MAGIC) || bos.get(9..13) != Some(b"fLaC") {
-        return None;
-    }
-    let b = bos.get(OGG_FLAC_STREAMINFO..OGG_FLAC_STREAMINFO + 18)?;
-    let rate = u32::from(b[10]) << 12 | u32::from(b[11]) << 4 | u32::from(b[12]) >> 4;
-    let total =
-        u64::from(b[13] & 0x0F) << 32 | u64::from(u32::from_be_bytes([b[14], b[15], b[16], b[17]]));
-    Some((rate, total))
+    parse_flac_ident(bos).map(|info| GranuleClock::Rate(info.rate))
 }
 
 #[cfg(all(test, feature = "ogg_demux"))]

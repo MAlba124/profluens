@@ -1,3 +1,5 @@
+use profluens_codec_parsers::ac3::{self, AC3_KBPS};
+
 /// The family of sync frames a stream is made of, AC-3 (A/52 5.4), E-AC-3 (A/52 Annex E) or DTS
 /// (ETSI TS 102 114 5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,9 +39,6 @@ pub struct Frame {
     pub kbps: u32,
 }
 
-/// The AC-3 bit rates by `frmsizecod >> 1`, A/52 Table 5.18.
-pub(crate) const AC3_KBPS: [u32; 19] =
-    [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
 const AC3_RATES: [u32; 3] = [48_000, 44_100, 32_000];
 const EAC3_HALF_RATES: [u32; 3] = [24_000, 22_050, 16_000];
 /// Full bandwidth channels by `acmod`, 1+1 dual mono counted as two.
@@ -84,11 +83,6 @@ fn ac3(b: &[u8]) -> Option<Frame> {
     let (fscod, code) = (usize::from(h[4] >> 6), usize::from(h[4] & 0x3F));
     let kbps = *AC3_KBPS.get(code >> 1)?;
     let rate = *AC3_RATES.get(fscod)?;
-    let words = match fscod {
-        0 => kbps * 2,
-        1 => kbps * 96_000 / 44_100 + (code & 1) as u32,
-        _ => kbps * 3,
-    };
     let acmod = usize::from(h[6] >> 5);
     // cmixlev, surmixlev and dsurmod come before lfeon as the mode has them, A/52 5.4.2
     let mut at = 51;
@@ -103,7 +97,7 @@ fn ac3(b: &[u8]) -> Option<Frame> {
     }
     let lfe = bits(h, at, 1) as u8;
     Some(Frame {
-        len: words * 2,
+        len: ac3::frame_len(h)?,
         samples: 1536,
         rate,
         channels: ACMOD_CHANNELS[acmod] + lfe,
@@ -123,7 +117,7 @@ fn eac3(b: &[u8]) -> Option<Frame> {
     if strmtyp == 3 {
         return None;
     }
-    let len = ((u32::from(h[2] & 7) << 8 | u32::from(h[3])) + 1) * 2;
+    let len = ac3::frame_len(h)?;
     let fscod = usize::from(h[4] >> 6);
     let (rate, blocks) = match fscod {
         3 => (*EAC3_HALF_RATES.get(usize::from(h[4] >> 4 & 3))?, 6),

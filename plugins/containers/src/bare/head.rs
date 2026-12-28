@@ -10,6 +10,8 @@ use crate::bare::flac::{self, MAX_HEADER, STREAMINFO_LEN, StreamInfo};
 use crate::bare::reader::header;
 use crate::bare::sync::{self, SyncKind};
 use profluens_audio::{SampleFormat, WavError};
+use profluens_codec_parsers::adts::Adts;
+use profluens_codec_parsers::asc::config_channels;
 use profluens_codec_parsers::mpeg_audio::Header as MpaHeader;
 use profluens_core::fetch::{Fetch, Need, Step};
 use std::ops::Range;
@@ -29,12 +31,6 @@ const MAX_PICTURE_BLOCK: u64 = (16 << 20) + (64 << 10);
 /// Sample frames a PCM unit holds at most, and its bytes at most.
 const PCM_FRAMES: u64 = 4096;
 const PCM_UNIT: u64 = 64 << 10;
-/// ADTS sampling frequencies by index, ISO/IEC 14496-3 1.6.3.4.
-const ADTS_RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-];
-
 /// A bare file by its extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BareKind {
@@ -57,10 +53,11 @@ pub enum Codec {
     Mpa {
         stream: MpaHeader,
     },
+    /// What [`Adts::key`] gives.
     Adts {
-        profile: u8,
-        sfi: u8,
-        channels: u8,
+        object: u8,
+        rate_index: u8,
+        channel_config: u8,
     },
     /// AC-3, E-AC-3 or DTS, primary frames matching `key`.
     Sync {
@@ -138,7 +135,10 @@ impl BareHead {
         match self.codec {
             Codec::Flac { si, .. } => si.channels,
             Codec::Mpa { stream } => stream.channel_count(),
-            Codec::Adts { channels, .. } | Codec::Sync { channels, .. } => channels,
+            Codec::Adts { channel_config, .. } => {
+                config_channels(channel_config).map_or(0, |n| n as u8)
+            }
+            Codec::Sync { channels, .. } => channels,
             Codec::Pcm { channels, .. } => channels.min(255) as u8,
         }
     }
@@ -217,19 +217,9 @@ impl RawTags {
     }
 }
 
-/// An ADTS header, profile, frequency index, channels, frame length, header length and
-/// samples, ISO/IEC 14496-3 1.A.2.2.
-pub(crate) fn adts(b: &[u8]) -> Option<(u8, u8, u8, u64, u64, u32)> {
-    let b = b.get(..7)?;
-    if b[0] != 0xFF || b[1] & 0xF6 != 0xF0 {
-        return None;
-    }
-    let skip = if b[1] & 1 == 1 { 7 } else { 9 };
-    let (profile, sfi) = (b[2] >> 6, (b[2] >> 2) & 0xF);
-    let ch = ((b[2] & 1) << 2) | (b[3] >> 6);
-    let len = (u64::from(b[3] & 3) << 11) | (u64::from(b[4]) << 3) | u64::from(b[5] >> 5);
-    let blocks = u32::from(b[6] & 3) + 1;
-    (sfi < 13 && len > skip).then_some((profile, sfi, ch, len, skip, blocks * 1024))
+/// The ADTS header at the start of `b`, None for a frame without a payload.
+pub(crate) fn adts(b: &[u8]) -> Option<Adts> {
+    Adts::parse(b).filter(|h| h.frame_len > h.header_len)
 }
 
 /// The read in flight of [`OpenAt`], or the step it runs next when it needs none.
@@ -863,12 +853,12 @@ fn open_adts(audio: &[u8], tag: u64, end: u64) -> Result<BareHead, BareError> {
         .windows(2)
         .position(|w| w[0] == 0xFF && w[1] & 0xF6 == 0xF0)
         .ok_or(BareError::NoStreams)?;
-    let (profile, sfi, channels, _, _, _) = adts(&audio[at..]).ok_or(BareError::NoStreams)?;
-    if channels == 0 {
+    let adts = adts(&audio[at..]).ok_or(BareError::NoStreams)?;
+    let (object, rate_index, channel_config) = adts.key();
+    if channel_config == 0 {
         return Err(BareError::Unsupported("aac with a PCE"));
     }
-    let codec = Codec::Adts { profile, sfi, channels };
-    let rate = ADTS_RATES[usize::from(sfi)];
+    let codec = Codec::Adts { object, rate_index, channel_config };
     // the frames the head holds give the average size
     let (mut p, mut n, mut bytes) = (at, 0u64, 0u64);
     while let Some(hd) = audio.get(p..).and_then(|b| header(&codec, b)) {
@@ -883,15 +873,13 @@ fn open_adts(audio: &[u8], tag: u64, end: u64) -> Result<BareHead, BareError> {
     let first = tag + at as u64;
     let frames = u128::from(end.saturating_sub(first)) * u128::from(n) / u128::from(bytes);
     let samples = (frames * 1024) as u64;
-    let aot = profile + 1;
-    let asc = vec![(aot << 3) | (sfi >> 1), ((sfi & 1) << 7) | (channels << 3)];
     let h = BareHead {
         codec,
         family: "aac",
-        head: asc,
+        head: adts.config().to_vec(),
         first,
         end,
-        rate,
+        rate: adts.rate(),
         spf: 1024,
         samples,
         duration_ns: 0,

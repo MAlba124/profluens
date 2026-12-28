@@ -1,6 +1,7 @@
 // App-side setup before any pipeline, the buffers of one open.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_codec_parsers::adts::Adts;
 use profluens_codec_parsers::config::{NalCodec, nal_ranges};
 use profluens_containers::bare::sync::{self, SyncKind};
 
@@ -20,7 +21,7 @@ pub(crate) fn head(family: &str, payload: &[u8]) -> Option<Vec<u8>> {
         "h265/annexb" => sets(NalCodec::H265, payload),
         "mpeg1" | "mpeg2" => sequence(payload).map(<[u8]>::to_vec),
         "mpeg4/asp" => profluens_containers::avi::vol_prefix(payload).map(<[u8]>::to_vec),
-        "aac" => adts_at(payload).map(|(_, a)| a.config().to_vec()),
+        "aac" => adts_at(payload).map(|a| a.config().to_vec()),
         _ => audio(family, payload).map(|_| Vec::new()),
     }
 }
@@ -183,17 +184,15 @@ pub(crate) fn describe_vol(head: &[u8], t: &mut TrackDesc) {
     }
 }
 
-fn adts_at(payload: &[u8]) -> Option<(usize, profluens_containers::tsdemux::es::Adts)> {
+fn adts_at(payload: &[u8]) -> Option<Adts> {
     let at = payload.windows(2).position(|w| w[0] == 0xFF && w[1] & 0xF6 == 0xF0)?;
-    profluens_containers::tsdemux::es::Adts::parse(&payload[at..])
-        .filter(|a| a.channels > 0)
-        .map(|a| (at, a))
+    Adts::parse(&payload[at..]).filter(|a| a.channel_config > 0)
 }
 
 /// The rate and channels the first frame of `family` audio in `payload` states.
 pub(crate) fn audio(family: &str, payload: &[u8]) -> Option<(u32, u16)> {
     let kind = match family {
-        "aac" => return adts_at(payload).map(|(_, a)| (a.rate(), u16::from(a.channels))),
+        "aac" => return adts_at(payload).map(|a| (a.rate(), a.channels() as u16)),
         "mp3" => {
             let h = (0..payload.len().saturating_sub(3)).find_map(|i| {
                 let h = profluens_codec_parsers::mpeg_audio::Header::parse(&payload[i..])?;

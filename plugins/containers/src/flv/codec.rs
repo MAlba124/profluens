@@ -1,6 +1,7 @@
 //! Audio and video tag headers (Annex E.4.2, E.4.3, Enhanced RTMP v1 and v2), the codecs they
 //! name and the families the decoders take. Bodies are untrusted, `None` for one that is short.
 
+use profluens_codec_parsers::{asc, mpeg_audio};
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
 use crate::flv::tag::{ENHANCED, be24};
@@ -411,52 +412,16 @@ pub fn pcm_form(flags: u8) -> (u32, u32, &'static str) {
     (rate, 1 + u32::from(flags & 1), sample)
 }
 
-const AAC_RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-];
-
-/// Rate and channels of an AudioSpecificConfig (ISO/IEC 14496-3 1.6.2.1), 0 channels for a PCE.
+/// Rate and channels of an AudioSpecificConfig, 0 channels for a PCE.
 pub fn aac_form(asc: &[u8]) -> Option<(u32, u32)> {
-    let mut word = [0u8; 8];
-    let n = asc.len().min(8);
-    word[..n].copy_from_slice(&asc[..n]);
-    let word = u64::from_be_bytes(word);
-    let mut at = 0u32;
-    let mut take = |bits: u32| {
-        at += bits;
-        (word >> (64 - at) & ((1 << bits) - 1)) as u32
-    };
-    let mut need = 13;
-    if take(5) == 31 {
-        take(6);
-        need += 6;
-    }
-    let rate = match take(4) {
-        15 => {
-            need += 24;
-            take(24)
-        }
-        i => *AAC_RATES.get(i as usize)?,
-    };
-    let channels = take(4);
-    (asc.len() * 8 >= need && rate > 0).then_some((rate, channels))
+    let asc = asc::parse(asc).filter(|asc| asc.rate > 0)?;
+    Some((asc.rate, asc.channels().unwrap_or(0)))
 }
 
-/// Rate and channels of an MPEG audio frame header (ISO/IEC 11172-3 2.4.2.3, 13818-3).
+/// Rate and channels of an MPEG audio frame header.
 pub fn mp3_form(frame: &[u8]) -> Option<(u32, u32)> {
-    let h = frame.get(..4)?;
-    let version = h[1] >> 3 & 3;
-    if h[0] != 0xFF || h[1] & 0xE0 != 0xE0 || version == 1 || h[1] >> 1 & 3 == 0 {
-        return None;
-    }
-    let base = *[44_100, 48_000, 32_000].get(usize::from(h[2] >> 2 & 3))?;
-    let rate = match version {
-        3 => base,
-        2 => base / 2,
-        _ => base / 4,
-    };
-    Some((rate, if h[3] >> 6 == 3 { 1 } else { 2 }))
+    let header = mpeg_audio::Header::parse(frame)?;
+    Some((header.sample_rate_hz, u32::from(header.channel_count())))
 }
 
 /// Whether every NAL unit of `b` has a 4 octet length, is not empty and ends inside.
@@ -554,6 +519,9 @@ mod tests {
         assert_eq!(aac_form(&[0x12, 0x10]), Some((44_100, 2)));
         assert_eq!(aac_form(&[0x11, 0x90]), Some((48_000, 2)));
         assert_eq!(aac_form(&[0x12]), None);
+        assert_eq!(aac_form(&[0x11, 0xB8]), Some((48_000, 8)), "channelConfiguration 7");
+        assert_eq!(aac_form(&[0x11, 0x80]), Some((48_000, 0)), "a PCE");
+        assert_eq!(aac_form(&[0x17, 0x80, 0, 0, 0x10]), None, "an explicit rate of 0");
         assert_eq!(
             aac_form(&[0x17, 0x80, 0x5D, 0xC0, 0x10]),
             Some((48_000, 2)),

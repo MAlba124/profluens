@@ -21,17 +21,13 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
 
+pub use profluens_codec_parsers::asc::AAC_RATES;
+
 use crate::lav::{Codec, Encoded, Encoder, LavError, Sent};
 
 const F_RATE: &str = "rate";
 const F_CHANNELS: &str = "channels";
 const F_SAMPLE: &str = "sample";
-
-/// ISO/IEC 14496-3 Table 1.18.
-pub const AAC_RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-];
 
 const SLIP_NS: i64 = 5_000_000;
 

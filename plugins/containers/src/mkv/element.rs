@@ -433,17 +433,15 @@ impl MkvMux {
 
     /// Audio params from the STREAMINFO of a native FLAC head (RFC 9639 section 8.2).
     pub(crate) fn flac_streaminfo_params(head: &[u8]) -> Result<(f64, u32, u32), MuxError> {
-        let si = head.get(8..8 + 34).ok_or(MuxError::FlacHeadShort { len: head.len() })?;
+        let body = head.get(8..).and_then(profluens_codec_parsers::flac::StreamInfo::read);
+        let info = body.ok_or(MuxError::FlacHeadShort { len: head.len() })?;
         if head[4] & 0x7f != 0 {
             return Err(MuxError::FlacNotStreamInfo { block_type: head[4] & 0x7f });
         }
-        let rate = ((si[10] as u32) << 12) | ((si[11] as u32) << 4) | ((si[12] as u32) >> 4);
-        let channels = (((si[12] >> 1) & 0x7) as u32) + 1;
-        let bits = ((((si[12] & 1) as u32) << 4) | ((si[13] as u32) >> 4)) + 1;
-        if rate == 0 {
+        if info.rate == 0 {
             return Err(MuxError::FlacZeroRate);
         }
-        Ok((rate as f64, channels, bits))
+        Ok((f64::from(info.rate), u32::from(info.channels), u32::from(info.bits)))
     }
 
     /// The spacing of buffers that carry no PTS, one frame of the codec at the track rate. Video

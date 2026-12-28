@@ -11,6 +11,7 @@ use profluens_video::av1::obus;
 
 use crate::bits::{BitReader, de_emulate};
 use crate::config::{self, ConfigError, NalCodec, NalKind};
+use crate::flac::{self, STREAMINFO_LEN};
 use crate::param_sets::{self, ParamSets, Put, avcc_extended, hevc_layer};
 use crate::record::nal_head_from_config;
 use crate::{asc, h264parse, h265parse, prefixed};
@@ -624,10 +625,8 @@ fn unlace3(raw: &[u8]) -> Option<[&[u8]; 3]> {
     Some([first, second, third])
 }
 
-const STREAMINFO: usize = 34;
-
 fn flac(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
-    let info = if raw.len() == STREAMINFO {
+    let info = if raw.len() == STREAMINFO_LEN {
         raw
     } else {
         let native = match raw.strip_prefix(b"\x7fFLAC") {
@@ -636,22 +635,16 @@ fn flac(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
         };
         let block = native.strip_prefix(b"fLaC").ok_or(HeadError::Flac)?;
         let head = block.get(..4).ok_or(HeadError::Flac)?;
-        if head[0] & 0x7F != 0 || head[1..] != [0, 0, STREAMINFO as u8] {
+        if head[0] & 0x7F != 0 || head[1..] != [0, 0, STREAMINFO_LEN as u8] {
             return Err(HeadError::Flac);
         }
-        block.get(4..4 + STREAMINFO).ok_or(HeadError::Flac)?
+        &block[4..]
     };
-    let min_block = u16::from_be_bytes([info[0], info[1]]);
-    let max_block = u16::from_be_bytes([info[2], info[3]]);
-    let rate = (u32::from(info[10]) << 12) | (u32::from(info[11]) << 4) | u32::from(info[12] >> 4);
-    if min_block < 16 || max_block < min_block || rate == 0 {
-        return Err(HeadError::Flac);
-    }
-    let mut out = Vec::with_capacity(8 + STREAMINFO);
-    out.extend_from_slice(b"fLaC");
-    out.extend_from_slice(&[0x80, 0, 0, STREAMINFO as u8]);
-    out.extend_from_slice(info);
-    Ok(out)
+    let body = info.first_chunk::<STREAMINFO_LEN>().ok_or(HeadError::Flac)?;
+    flac::stream_info(body)
+        .filter(|s| s.min_block >= 16 && s.max_block >= s.min_block)
+        .map(|_| flac::codec_head(body))
+        .ok_or(HeadError::Flac)
 }
 
 fn aac(raw: &[u8]) -> Result<Vec<u8>, HeadError> {

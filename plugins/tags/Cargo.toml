@@ -39,6 +39,7 @@ required-features = ["fixture"]
 [dependencies]
 profluens-core = { path = "../../core", version = "0.2.0" }
 profluens-reactor = { path = "../../lib/reactor", version = "0.2.0" }
+profluens-codec-parsers = { path = "../../lib/codec-parsers", version = "0.2.0" }
 # Metadata-only entry points, no decoders.
 profluens-containers = { path = "../containers", version = "0.3.0", default-features = false, features = [
     "mkv_demux",

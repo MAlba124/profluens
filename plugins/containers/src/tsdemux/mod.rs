@@ -993,7 +993,7 @@ impl TsDemux {
         let Some(h) = Adts::parse(frame) else { return };
         if !track.started || track.adts != Some(h.key()) {
             (track.started, track.adts) = (true, Some(h.key()));
-            Self::announce(ctx, park, pad, track.family, (h.rate(), u32::from(h.channels)), None);
+            Self::announce(ctx, park, pad, track.family, (h.rate(), h.channels()), None);
             let from = track.run.map(|run| run.0);
             Self::put(ctx, park, exact, pad, from, BufferFlags::HEADER, &h.config());
             if let Some(heads) = heads {
@@ -1005,7 +1005,7 @@ impl TsDemux {
         });
         let payload = frame.get(h.header_len..h.frame_len).unwrap_or(&[]);
         Self::put(ctx, park, exact, pad, stamp, flags | BufferFlags::KEYFRAME, payload);
-        track.run = track.run.map(|(base, samples)| (base, samples + u64::from(h.blocks) * 1024));
+        track.run = track.run.map(|(base, samples)| (base, samples + u64::from(h.samples())));
     }
 
     /// With `ctx` the units in progress are whole and go out, without, behind a seek, they drop.

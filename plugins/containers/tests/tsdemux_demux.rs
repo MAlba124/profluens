@@ -1309,7 +1309,7 @@ fn a_lost_key_unit_holds_video_to_the_next_key_and_marks_it() {
     let (video, audio) = shape(&run(PieceSrc::file(clean.clone(), 4096), &clean, None));
     assert_eq!(
         video,
-        (0..8).map(|unit| (400 + unit, if unit == 0 { key } else { 0 })).collect::<Vec<_>>()
+        (0..8).map(|unit| (400 + unit, if unit % 3 == 0 { key } else { 0 })).collect::<Vec<_>>()
     );
     assert_eq!(audio, vec![(100, 0); 8]);
     for lost in [Lost::Oversized, Lost::BadHeader, Lost::Scrambled] {

@@ -559,6 +559,23 @@ fn sought(file: &[u8], to: Timestamp) -> ([Units; 2], u64) {
     ([video, sound], read.load(Ordering::Relaxed))
 }
 
+/// The random access flag is optional, a segmenter left it out on the IDRs inside its parts.
+#[test]
+fn an_idr_without_the_random_access_flag_goes_out_as_a_keyframe() {
+    let mut ts = Ts::new();
+    ts.section(0, &common::pat_section(1, 0, &[(1, 0x1000)]));
+    ts.section(0x1000, &common::pmt_section(1, 0, VIDEO, &[], &[(0x1B, VIDEO, &[][..])]));
+    for at in 0..50 {
+        let mut picture = vec![0, 0, 0, 1, if at % 10 == 0 { 0x65 } else { 0x41 }, 0x88];
+        picture.resize(900, 0x5A);
+        let stamp = 90_000 + at * 90_000 / PICTURES_PER_S;
+        ts.pes(VIDEO, 0, &common::pes_bytes(0xE0, Some(stamp), None, &picture, false));
+    }
+    let (_, video) = Play::of(&ts.out, TsDemux::new(ts.out.clone()), true).end();
+    let keys: Vec<usize> = (0..video.len()).filter(|&at| key(&video[at])).collect();
+    assert_eq!((video.len(), keys), (50, vec![0, 10, 20, 30, 40]));
+}
+
 /// Parts of `group` seconds one behind the other, the clock goes on and every counter starts over,
 /// as a joined HLS download has them.
 fn joined_parts(pictures: u64, group: u64) -> Vec<u8> {

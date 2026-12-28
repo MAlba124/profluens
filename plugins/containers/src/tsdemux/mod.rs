@@ -829,22 +829,19 @@ impl TsDemux {
         let mut entry = keys;
         if track.kind == StreamKind::Video {
             track.need_key |= broke;
-            let (key, marked) = match track.codec {
+            let key = match track.codec {
+                // The first slice is read only where the flag does not say.
                 Codec::H264 | Codec::Hevc => {
-                    let marked = bits & UF_RANDOM_ACCESS != 0;
-                    // The first slice is read only where the flag does not say.
                     let hevc = track.codec == Codec::Hevc;
-                    let key = marked
+                    bits & UF_RANDOM_ACCESS != 0
                         || ((track.need_key || keys)
-                            && es::starts_with_key(unit.payload, hevc) == Some(true));
-                    (key, marked)
+                            && es::starts_with_key(unit.payload, hevc) == Some(true))
                 }
                 // The picture header leads the unit, behind at most the sequence and GOP headers,
                 // and says more than the optional flag muxers set unevenly.
                 _ => {
                     let mpeg4 = track.codec == Codec::Mpeg4Visual;
-                    let key = es::starts_intra(unit.payload, mpeg4) == Some(true);
-                    (key, key)
+                    es::starts_intra(unit.payload, mpeg4) == Some(true)
                 }
             };
             entry = keys && key;
@@ -865,7 +862,7 @@ impl TsDemux {
                 }
                 track.need_key = false;
                 flags |= BufferFlags::KEYFRAME;
-            } else if marked {
+            } else if key {
                 flags |= BufferFlags::KEYFRAME;
             }
         }

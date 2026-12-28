@@ -384,3 +384,40 @@ fn unknown_duration_and_length_leave_a_keyframe_list_open() {
     let second: Vec<u64> = first.iter().map(|time| time + 4133 * MS).collect();
     assert_eq!(keys, [first, second].concat());
 }
+
+/// An empty keyframe tag must not clear `need_key` or release following delta frames.
+#[test]
+fn empty_keyframe_tag_keeps_need_key() {
+    let mut data = b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+    let empty_key = [0x17u8, 0x01, 0, 0, 0];
+    let delta = [0x27u8, 0x01, 0, 0, 0, 0, 0, 0, 1, 0x41];
+    let key = [0x17u8, 0x01, 0, 0, 0, 0, 0, 0, 1, 0x65];
+    for (ts_ms, body) in [
+        (0u32, &empty_key[..]),
+        (40, &delta[..]),
+        (80, &key[..]),
+        (120, &delta[..]),
+    ] {
+        data.push(9);
+        let size = body.len() as u32;
+        data.extend_from_slice(&size.to_be_bytes()[1..]);
+        data.extend_from_slice(&ts_ms.to_be_bytes()[1..]);
+        data.push((ts_ms >> 24) as u8);
+        data.extend_from_slice(&[0, 0, 0]);
+        data.extend_from_slice(body);
+        data.extend_from_slice(&((11 + body.len()) as u32).to_be_bytes());
+    }
+
+    let out = run(&data, &data, 4096);
+    let (_, _, rec) = out
+        .streams
+        .into_iter()
+        .find(|(_, family, _)| *family == "h264/annexb")
+        .expect("H.264 track");
+    let got: Vec<(Option<u64>, bool)> = rec
+        .frames()
+        .into_iter()
+        .map(|(pts, _, flags)| (pts, flags & BufferFlags::KEYFRAME.0 != 0))
+        .collect();
+    assert_eq!(got, vec![(Some(80 * MS), true), (Some(120 * MS), false)]);
+}

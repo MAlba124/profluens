@@ -213,6 +213,13 @@ enum Conv {
     Nal4,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    Sent,
+    Wait,
+    Dropped,
+}
+
 /// The part of the element a tag goes through, apart from the reader that reads it.
 struct Live {
     tracks: Vec<Track>,
@@ -394,12 +401,20 @@ impl Live {
         flags: BufferFlags,
         bytes: &[u8],
         conv: Conv,
-    ) {
+    ) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
-        if park.rows.is_empty() && Self::write(ctx, exact, pad, pts, flags, bytes, conv) {
-            return;
+        if park.rows.is_empty() {
+            match Self::write(ctx, exact, pad, pts, flags, bytes, conv) {
+                Wrote::Sent => return true,
+                Wrote::Dropped => return false,
+                Wrote::Wait => {}
+            }
+        } else if !exact && !ctx.serves_sized(bytes.len()) {
+            let (element, error) = (ctx.element(), ctx.exact_refused(bytes.len()));
+            ctx.post(BusMessage::Warning { element, error });
+            return false;
         }
         let from = park.bytes.len();
         park.bytes.extend_from_slice(bytes);
@@ -407,9 +422,10 @@ impl Live {
             NAL4.reframe_in_place(&mut park.bytes[from..]);
         }
         park.rows.push_back(Parked::Unit { pad, pts, flags, from, to: park.bytes.len() });
+        true
     }
 
-    /// False when the budget is spent. A unit no pool budget serves is reported and dropped.
+    /// Wait when the budget is spent. A unit no pool budget serves is reported and dropped.
     fn write(
         ctx: &mut Ctx,
         exact: bool,
@@ -418,24 +434,24 @@ impl Live {
         flags: BufferFlags,
         bytes: &[u8],
         conv: Conv,
-    ) -> bool {
+    ) -> Wrote {
         let mut buf = match exact {
             true => match ctx.alloc_exact(bytes.len()) {
                 Some(buf) => buf,
                 None => {
                     let (element, error) = (ctx.element(), ctx.exact_refused(bytes.len()));
                     ctx.post(BusMessage::Warning { element, error });
-                    return true;
+                    return Wrote::Dropped;
                 }
             },
             false => match ctx.try_alloc_sized(bytes.len()) {
                 Ok(Some(buf)) => buf,
-                Ok(None) => return false,
-                Err(e) => {
+                Ok(None) => return Wrote::Wait,
+                Err(error) => {
                     let element = ctx.element();
-                    let error = Error::element_failed(element, e);
+                    let error = Error::element_failed(element, error);
                     ctx.post(BusMessage::Warning { element, error });
-                    return true;
+                    return Wrote::Dropped;
                 }
             },
         };
@@ -448,7 +464,7 @@ impl Live {
         buf.pts = pts.map_or(Timestamp::NONE, Timestamp);
         buf.flags = flags;
         ctx.out(pad).push(buf);
-        true
+        Wrote::Sent
     }
 
     fn say(ctx: &mut Ctx, pad: SrcPad, family: &'static str, form: Form, video: bool) {
@@ -488,7 +504,9 @@ impl Live {
             match row {
                 Parked::Unit { pad, pts, flags, from, to } => {
                     let bytes = &self.park.bytes[from..to];
-                    if !Self::write(ctx, self.exact, pad, pts, flags, bytes, Conv::Copy) {
+                    if Self::write(ctx, self.exact, pad, pts, flags, bytes, Conv::Copy)
+                        == Wrote::Wait
+                    {
                         return false;
                     }
                 }
@@ -634,32 +652,38 @@ impl Live {
         }
         let Some(pad) = t.pad else { return };
         let key = v.key();
-        if t.need_key && !key {
+        if (t.need_key && !key) || payload.is_empty() {
             return;
         }
-        t.need_key = false;
-        let pts = stamp(self.origin_ms, tag.header.ts_ms, v.cts, v.nanos);
-        let dts = stamp(self.origin_ms, tag.header.ts_ms, 0, v.nanos);
-        self.keyed(ctx, n, key, (pts, dts), tag.pos);
-        self.start_track(ctx, n, pad, pts);
-        let Live { tracks, park, exact, reframed, dropped, .. } = self;
-        let (bytes, conv) = match tracks[n].nal {
-            None => (payload, Conv::Copy),
-            Some(Reframer::Nal { length_size: 4 }) if codec::nal4_whole(payload) => {
-                (payload, Conv::Nal4)
-            }
-            Some(r) => match r.reframe_into(payload, reframed) {
-                Ok(bytes) => (bytes, Conv::Copy),
+        let nal = t.nal;
+        let conv = match nal {
+            None => Conv::Copy,
+            Some(Reframer::Nal { length_size: 4 }) if codec::nal4_whole(payload) => Conv::Nal4,
+            Some(reframer) => match reframer.reframe_into(payload, &mut self.reframed) {
+                Ok(bytes) if !bytes.is_empty() => Conv::Copy,
+                Ok(_) => return,
                 Err(_) => {
-                    let level = if *dropped == 0 { Level::Warn } else { Level::Trace };
+                    let level = if self.dropped == 0 { Level::Warn } else { Level::Trace };
                     log!(&*ctx, level, "frame_dropped", pos = tag.pos, bytes = payload.len());
-                    *dropped += 1;
+                    self.dropped += 1;
                     return;
                 }
             },
         };
+        let pts = stamp(self.origin_ms, tag.header.ts_ms, v.cts, v.nanos);
+        let dts = stamp(self.origin_ms, tag.header.ts_ms, 0, v.nanos);
+        self.start_track(ctx, n, pad, pts);
+        let Live { tracks, park, exact, reframed, .. } = self;
+        let bytes = match (nal, conv) {
+            (Some(_), Conv::Copy) => reframed.as_slice(),
+            _ => payload,
+        };
         let flags = if key { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
-        Self::put(ctx, park, *exact, pad, Some(pts), flags, bytes, conv);
+        if !Self::put(ctx, park, *exact, pad, Some(pts), flags, bytes, conv) {
+            return;
+        }
+        tracks[n].need_key = false;
+        self.keyed(ctx, n, key, (pts, dts), tag.pos);
     }
 
     fn on_audio(&mut self, ctx: &mut Ctx, tag: &Tag<'_>) {

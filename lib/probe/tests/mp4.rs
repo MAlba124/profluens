@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use profluens_audio::layout::{BL, BR, FC, FL, FR, LFE};
+use profluens_containers::mp4::{Limits, Tables};
 use profluens_probe::TrackKind;
 
 const SINE: [&str; 4] = ["-f", "lavfi", "-i", "sine=d=1:r=48000"];
@@ -225,4 +226,32 @@ fn a_default_of_an_unknown_codec_is_stated_beside_a_disabled_track_of_its_handle
     let defaults: Vec<bool> = open(&file).tracks.iter().map(|track| track.default).collect();
 
     assert_eq!(defaults, [true, false]);
+}
+
+/// A cut keeps the chapter track of the whole film, hours past the last picture. The length and
+/// the seek index's, which rates are taken from, are the picture's.
+#[test]
+fn a_movie_lasts_its_pictures_and_not_its_chapter_track() {
+    let text = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=9000000\ntitle=film\n";
+    let chapters = std::env::temp_dir().join("pf_open_chapters.txt");
+    let part = std::env::temp_dir().join(format!("pf_open_{}_chapters.txt", std::process::id()));
+    std::fs::write(&part, text).unwrap();
+    std::fs::rename(&part, &chapters).unwrap();
+    let source = ["-f", "lavfi", "-i", "testsrc2=d=3:s=160x96:r=25"];
+    let form = ["-i", chapters.to_str().unwrap(), "-map_chapters", "1", "-c:v", "libx264"];
+    let Some(mut bytes) = ffmpeg("chapters.mp4", &[&source[..], &form].concat()) else { return };
+    let lengths = |bytes: &[u8]| {
+        let tables = Tables::resolve(bytes, &[], Limits::default()).unwrap();
+        (open(bytes).duration_ns, tables.seek_index(&|_| true).duration.nanos().unwrap())
+    };
+
+    let opened = open(&bytes);
+    let other = opened.tracks.iter().find(|track| track.kind == TrackKind::Other).unwrap();
+    assert!(other.duration_ns > 8_000_000 * MS, "the chapter track's own length stays");
+    assert_eq!(lengths(&bytes), (3_000 * MS, 3_000 * MS));
+
+    let entry = find_nth(&bytes, b"avc1", 1);
+    bytes[entry..entry + 4].copy_from_slice(b"zzzz");
+    let (length, indexed) = lengths(&bytes);
+    assert!(length > 8_000_000 * MS && indexed == length, "nothing else states one");
 }

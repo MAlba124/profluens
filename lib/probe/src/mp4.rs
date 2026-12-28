@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use profluens_containers::mkv::Reframer;
 use profluens_containers::mp4::frag::{self, Tail};
+use profluens_containers::mp4::reader::length_ns;
 use profluens_containers::mp4::{Limits, Tables, Track, TrackKind as Mp4Kind, Unnamed};
 
 use crate::parts::Index;
@@ -96,7 +97,6 @@ fn first_keys(tables: &Tables, len: u64, first: usize, d: &Desc, keys: &mut Vec<
 
 fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
     let first = d.tracks.len();
-    let mut duration = 0;
     for t in tracks {
         let family = t.family();
         let kind = match t.kind() {
@@ -157,14 +157,13 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
         }
         out.duration_ns = t.duration_ns;
         out.audio_end_ns = t.audio_end_ns;
-        duration = duration.max(t.duration_ns);
         d.push(out);
     }
     if d.tracks.is_empty() {
         return Err(OpenError::NoStreams);
     }
     stated_defaults(&mut d.tracks[first..]);
-    Ok(duration)
+    Ok(length_ns(tracks))
 }
 
 /// The class a single `ftyp` brand names, ISO/IEC 14496-12 section 4.3 and the MP4 registration

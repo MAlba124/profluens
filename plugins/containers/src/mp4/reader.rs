@@ -1282,10 +1282,9 @@ impl Tables {
         walked: &[FragmentRef],
         found: Option<&Found>,
     ) -> (Index, usize) {
-        let longest = self.tracks.iter().map(|t| t.duration_ns).max().unwrap_or(0);
-        let ns = match (longest, &self.frag) {
+        let ns = match (length_ns(&self.tracks), &self.frag) {
             (0, Some(frag)) => frag.duration_ns,
-            _ => longest,
+            (longest, _) => longest,
         };
         let duration = if ns > 0 { Timestamp(ns) } else { Timestamp::NONE };
         let Some(track) = self.lead() else {
@@ -4380,6 +4379,18 @@ fn rap_group(stbl_body: &[u8]) -> Option<RapGroup<'_>> {
     Some(RapGroup { rows: rows?, entries: entries? })
 }
 
+/// The longest of the video, audio and text tracks, of the others where those state nothing. A
+/// chapter track a cut kept from the whole movie runs hours past the last picture.
+pub fn length_ns(tracks: &[Track]) -> u64 {
+    let (mut played, mut other) = (0, 0);
+    for track in tracks {
+        let plays = track.kind() != TrackKind::Other || track.is_text();
+        let longest = if plays { &mut played } else { &mut other };
+        *longest = track.duration_ns.max(*longest);
+    }
+    if played == 0 { other } else { played }
+}
+
 fn track_kind(family: &str) -> TrackKind {
     match family {
         family if codec::is_video_family(family) => TrackKind::Video,
@@ -5291,7 +5302,10 @@ mod tests {
 
             let build_moov = |offset: u32| {
                 let stco = stco_at(offset);
-                let stbl = box_bytes(b"stbl", &[stsd.clone(), stts.clone(), stsz.clone(), stsc.clone(), stco].concat());
+                let stbl = box_bytes(
+                    b"stbl",
+                    &[stsd.clone(), stts.clone(), stsz.clone(), stsc.clone(), stco].concat(),
+                );
                 let minf = box_bytes(b"minf", &stbl);
                 let mdia = box_bytes(b"mdia", &[mdhd.clone(), hdlr.clone(), minf].concat());
                 let trak = box_bytes(b"trak", &[tkhd.clone(), edts.clone(), mdia].concat());
@@ -5314,7 +5328,8 @@ mod tests {
         gapless_end(&mut tracks, 0, 480_000);
         assert_eq!(tracks[0].audio_end_ns, 0);
 
-        // A single open edit starting at media 0 (with a leading empty edit) still applies iTunSMPB.
+        // A single open edit starting at media 0 (with a leading empty edit) still applies
+        // iTunSMPB.
         let single = build_head(&[(2000, -1), (0, 0)]);
         let mut tracks = Tables::tracks_of(&single).expect("single edit tracks");
         gapless_end(&mut tracks, 0, 480_000);

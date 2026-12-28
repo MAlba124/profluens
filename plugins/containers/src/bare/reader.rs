@@ -1061,6 +1061,31 @@ mod tests {
     use profluens_core::fetch::{drive_slice, drive_slice_log};
 
     #[test]
+    fn flac_headers_parse_and_refuse_what_is_not_this_stream() {
+        let si = || flac::StreamInfo {
+            min_block: 4096,
+            max_block: 4096,
+            rate: 44_100,
+            channels: 2,
+            bits: 16,
+            ..Default::default()
+        };
+        let frame = flac::frame;
+        let h = crate::bare::fixture::flac_frame_header(&si(), 7, 4096);
+        let f = frame(&h, &si()).unwrap();
+        assert_eq!((f.sample, f.block, f.len, f.variable), (7 * 4096, 4096, h.len(), false));
+        let short = crate::bare::fixture::flac_frame_header(&si(), 9, 1000);
+        assert_eq!(frame(&short, &si()).unwrap().block, 1000, "an uncommon size, the last frame");
+        let mut bad = h.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(frame(&bad, &si()), None, "a broken CRC-8");
+        let mono = flac::StreamInfo { channels: 1, ..si() };
+        assert_eq!(frame(&h, &mono), None, "other channels");
+        let other = flac::StreamInfo { rate: 48_000, ..si() };
+        assert_eq!(frame(&h, &other), None, "another rate");
+    }
+
+    #[test]
     fn adts_headers() {
         // AAC LC, 48 kHz, stereo, 371 bytes, one block, no CRC
         let b = [0xFF, 0xF1, 0x4C, 0x80, 0x2E, 0x7F, 0xFC];

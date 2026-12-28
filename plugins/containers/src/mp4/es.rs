@@ -5,6 +5,8 @@
 use profluens_codec_parsers::config::{
     self, ConfigError, NalCodec, NalKind, ParamSets, nal_ranges,
 };
+use profluens_codec_parsers::shown::{VP9_FRAMES_MAX, vp9_frames};
+use profluens_video::vp9::{self, Vp9Colour};
 
 use crate::mp4::writer::Entry;
 
@@ -137,96 +139,24 @@ pub struct Vp9Meta {
     pub colour: [u8; 4],
 }
 
-/// Big endian bits from the front of a buffer.
-struct Bits<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl Bits<'_> {
-    fn get(&mut self, n: usize) -> Option<u32> {
-        let mut v = 0;
-        for _ in 0..n {
-            let byte = *self.b.get(self.at / 8)?;
-            v = v << 1 | u32::from(byte >> (7 - self.at % 8) & 1);
-            self.at += 1;
-        }
-        Some(v)
-    }
-}
-
-/// The frames of a VP9 block into `out`, a superframe's from its index at the end (VP9 annex B),
-/// the count returned.
-fn vp9_frames<'a>(data: &'a [u8], out: &mut [&'a [u8]; 8]) -> usize {
-    let one = |out: &mut [&'a [u8]; 8]| {
-        out[0] = data;
-        1
-    };
-    let Some(&m) = data.last() else { return 0 };
-    if m & 0xE0 != 0xC0 {
-        return one(out);
-    }
-    let n = usize::from(m & 7) + 1;
-    let mag = usize::from(m >> 3 & 3) + 1;
-    let idx = 2 + mag * n;
-    if data.len() < idx || data[data.len() - idx] != m {
-        return one(out);
-    }
-    let sizes = &data[data.len() - idx + 1..data.len() - 1];
-    let mut at = 0;
-    for (i, s) in sizes.chunks_exact(mag).enumerate() {
-        let len = s.iter().rev().fold(0usize, |v, &b| v << 8 | usize::from(b));
-        let Some(f) = data.get(at..at + len).filter(|_| at + len <= data.len() - idx) else {
-            return 0;
-        };
-        out[i] = f;
-        at += len;
-    }
-    n
-}
-
 /// The header of a VP9 keyframe, None for any other frame.
 fn vp9_key(f: &[u8]) -> Option<Vp9Head> {
-    let mut b = Bits { b: f, at: 0 };
-    if b.get(2)? != 2 {
-        return None;
-    }
-    let low = b.get(1)?;
-    let profile = (b.get(1)? << 1 | low) as u8;
-    if profile == 3 && b.get(1)? != 0 {
-        return None;
-    }
-    // show_existing_frame, then frame_type 0 for a keyframe
-    if b.get(1)? != 0 || b.get(1)? != 0 {
-        return None;
-    }
-    b.get(2)?;
-    if b.get(24)? != 0x49_8342 {
-        return None;
-    }
-    let depth = if profile >= 2 { 10 + 2 * b.get(1)? as u8 } else { 8 };
-    let space = b.get(3)? as u8;
-    let odd = profile & 1 == 1;
-    let (full, sub) = if space == 7 {
-        (true, (0, 0))
-    } else {
-        let full = b.get(1)? == 1;
-        (full, if odd { (b.get(1)?, b.get(1)?) } else { (1, 1) })
+    let c = vp9::colour(f).filter(|c| c.key)?;
+    let chroma = match (c.subsampling_x, c.subsampling_y) {
+        (true, true) => 1,
+        (true, false) => 2,
+        (false, false) => 3,
+        (false, true) => return None,
     };
-    let chroma = match sub {
-        (1, 1) => 1,
-        (1, 0) => 2,
-        (0, 0) => 3,
-        _ => return None,
-    };
+    let Vp9Colour { profile, bit_depth: depth, full_range: full, color_space: space, .. } = c;
     Some(Vp9Head { profile, depth, chroma, full, space })
 }
 
 /// The header of the first keyframe in a VP9 block, superframe or not.
 pub fn vp9_head(block: &[u8]) -> Option<Vp9Head> {
-    let mut fr: [&[u8]; 8] = [&[]; 8];
-    let n = vp9_frames(block, &mut fr);
-    fr[..n].iter().find_map(|f| vp9_key(f))
+    let mut ranges = [(0, 0); VP9_FRAMES_MAX];
+    let count = vp9_frames(block, &mut ranges);
+    ranges[..count].iter().find_map(|&(start, end)| vp9_key(&block[start..end]))
 }
 
 /// The VP9 level of a picture size and rate, FFmpeg's `get_vp9_level` table, 0 past level 6.2.

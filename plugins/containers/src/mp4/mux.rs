@@ -9,6 +9,7 @@ use crate::mkv::config::{self, SampleError};
 use crate::mkv::drain;
 use crate::mkv::writer::MuxOut;
 use profluens_codec_parsers::config::{ConfigError, NalCodec, ParamSets};
+use profluens_codec_parsers::{flac, opus};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -715,15 +716,11 @@ impl Mp4Mux {
             None => lane.next_ns,
         };
         let hint = match lane.hint {
-            Hint::None => 0,
-            Hint::Fixed(n) => n,
-            Hint::Opus => opus_samples(mem.data()),
-            Hint::Mp3 => mp3_samples(mem.data()),
-            Hint::Flac => flac_samples(mem.data()),
             Hint::Cue => buf
                 .duration
                 .nanos()
                 .map_or(0, |d| writer::ticks(d as i64, ts).clamp(0, u32::MAX as i64) as u32),
+            hint => packet_samples(hint, mem.data()),
         };
         let step = match hint {
             0 => 40_000_000,
@@ -1461,21 +1458,15 @@ fn aac_hint(asc: &[u8], timescale: u32) -> Hint {
     }
 }
 
-/// RFC 6716 3.1.
-fn opus_samples(p: &[u8]) -> u32 {
-    let Some(&toc) = p.first() else { return 0 };
-    let config = toc >> 3;
-    let frame = match config {
-        0..=11 => [480, 960, 1920, 2880][usize::from(config & 3)],
-        12..=15 => [480, 960][usize::from(config & 1)],
-        _ => [120, 240, 480, 960][usize::from(config & 3)],
-    };
-    let count = match toc & 3 {
-        0 => 1,
-        1 | 2 => 2,
-        _ => p.get(1).map_or(0, |c| u32::from(c & 0x3F)),
-    };
-    frame * count
+/// The samples of one packet by its own header, 0 for one that states none.
+fn packet_samples(hint: Hint, d: &[u8]) -> u32 {
+    match hint {
+        Hint::None | Hint::Cue => 0,
+        Hint::Fixed(n) => n,
+        Hint::Opus => opus::packet_samples(d).unwrap_or(0),
+        Hint::Mp3 => mp3_samples(d),
+        Hint::Flac => flac::frame_samples(d).unwrap_or(0),
+    }
 }
 
 fn mp3_samples(d: &[u8]) -> u32 {
@@ -1504,25 +1495,6 @@ fn mp3_rate_channels(d: &[u8]) -> Option<(u32, u32)> {
         _ => return None,
     };
     Some((rate, if d[3] >> 6 == 3 { 1 } else { 2 }))
-}
-
-/// RFC 9639 9.1.
-fn flac_samples(d: &[u8]) -> u32 {
-    if d.len() < 5 || d[0] != 0xFF || d[1] & 0xFE != 0xF8 {
-        return 0;
-    }
-    let code = d[2] >> 4;
-    // The coded number, UTF-8 style, one to seven bytes.
-    let lead = d[4].leading_ones() as usize;
-    let at = 4 + if lead == 0 { 1 } else { lead };
-    match code {
-        1 => 192,
-        2..=5 => 576 << (code - 2),
-        6 => d.get(at).map_or(0, |&b| u32::from(b) + 1),
-        7 => d.get(at..at + 2).map_or(0, |b| u32::from(u16::from_be_bytes([b[0], b[1]])) + 1),
-        8..=15 => 256 << (code - 8),
-        _ => 0,
-    }
 }
 
 #[cfg(test)]

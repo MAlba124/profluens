@@ -18,13 +18,13 @@
 
 pub mod element;
 pub mod fixture;
-pub mod flac;
 pub mod head;
 pub mod reader;
 pub mod sync;
 
 pub use element::{BareSrc, BareSrcError};
 pub use head::{BareHead, BareKind, Codec, OpenAt, RawTags};
+pub use profluens_codec_parsers::flac;
 pub use reader::{NextAt, Reader, SeekAt, Unit};
 pub use sync::SyncKind;
 

@@ -101,6 +101,36 @@ fn coded(b: &[u8]) -> Option<(u64, usize)> {
     Some((v, n))
 }
 
+/// The block size of a 4 bit code, RFC 9639 9.1.1, and the bytes of `rest`, what follows the
+/// coded number, that state it. None for the reserved code 0 and a size cut short.
+fn block_size(code: u8, rest: &[u8]) -> Option<(u32, usize)> {
+    Some(match code {
+        0 => return None,
+        1 => (192, 0),
+        2..=5 => (576 << (code - 2), 0),
+        6 => (u32::from(*rest.first()?) + 1, 1),
+        7 => (u32::from(u16::from_be_bytes([*rest.first()?, *rest.get(1)?])) + 1, 2),
+        _ => (256 << (code - 8), 0),
+    })
+}
+
+/// The samples of the frame `frame` starts with, read without its STREAMINFO or its CRC-8. For a
+/// packet a container has framed already.
+pub fn frame_samples(frame: &[u8]) -> Option<u32> {
+    if frame.len() < 5 || frame[0] != 0xFF || frame[1] & 0xFE != 0xF8 {
+        return None;
+    }
+    let (_, len) = coded(&frame[4..])?;
+    block_size(frame[2] >> 4, &frame[4 + len..]).map(|(samples, _)| samples)
+}
+
+/// The coded number of a frame (RFC 9639 9.1.5) and how far on the next one's is behind
+/// `samples`, a frame where the block size is fixed, its samples where it varies.
+pub fn frame_number(frame: &[u8], samples: u32) -> Option<(u64, u64)> {
+    let (number, _) = coded(frame.get(4..)?)?;
+    Some((number, if frame[1] & 1 == 0 { 1 } else { u64::from(samples) }))
+}
+
 /// The frame header at the start of `b` when it is one of this stream, RFC 9639 9.1. The
 /// CRC-8 must hold and the rate, channels and depth must be the STREAMINFO's.
 pub fn frame(b: &[u8], si: &StreamInfo) -> Option<Frame> {
@@ -133,20 +163,8 @@ pub fn frame(b: &[u8], si: &StreamInfo) -> Option<Frame> {
     if !variable && num >= 1 << 31 {
         return None;
     }
-    let mut at = 4 + n;
-    let block = match bs {
-        1 => 192,
-        2..=5 => 576 << (bs - 2),
-        6 => {
-            at += 1;
-            u32::from(*b.get(at - 1)?) + 1
-        }
-        7 => {
-            at += 2;
-            u32::from(u16::from_be_bytes([*b.get(at - 2)?, *b.get(at - 1)?])) + 1
-        }
-        _ => 256 << (bs - 8),
-    };
+    let (block, extra) = block_size(bs, &b[4 + n..])?;
+    let mut at = 4 + n + extra;
     let rate = match sr {
         0 => si.rate,
         1 => 88_200,
@@ -205,17 +223,6 @@ pub fn seek_points(body: &[u8]) -> Vec<(u64, u64)> {
 mod tests {
     use super::*;
 
-    fn si() -> StreamInfo {
-        StreamInfo {
-            min_block: 4096,
-            max_block: 4096,
-            rate: 44_100,
-            channels: 2,
-            bits: 16,
-            ..StreamInfo::default()
-        }
-    }
-
     #[test]
     fn crc8_matches_the_rfc_check_value() {
         // CRC-8 poly 0x07 init 0 of "123456789"
@@ -239,19 +246,33 @@ mod tests {
     }
 
     #[test]
-    fn headers_parse_and_refuse_what_is_not_this_stream() {
-        let h = crate::bare::fixture::flac_frame_header(&si(), 7, 4096);
-        let f = frame(&h, &si()).unwrap();
-        assert_eq!((f.sample, f.block, f.len, f.variable), (7 * 4096, 4096, h.len(), false));
-        let short = crate::bare::fixture::flac_frame_header(&si(), 9, 1000);
-        assert_eq!(frame(&short, &si()).unwrap().block, 1000, "an uncommon size, the last frame");
-        let mut bad = h.clone();
-        *bad.last_mut().unwrap() ^= 1;
-        assert_eq!(frame(&bad, &si()), None, "a broken CRC-8");
-        let mono = StreamInfo { channels: 1, ..si() };
-        assert_eq!(frame(&h, &mono), None, "other channels");
-        let other = StreamInfo { rate: 48_000, ..si() };
-        assert_eq!(frame(&h, &other), None, "another rate");
+    fn frame_durations() {
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0xC9, 0x18, 0x00, 0x00]), Some(4096));
+        assert_eq!(frame_samples(&[0xFF, 0xF9, 0x79, 0x18, 0xC2, 0x80, 0x01, 0x1F]), Some(288));
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0x69, 0x18, 0x05, 0x0F]), Some(16));
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0x19, 0x18, 0x00]), Some(192));
+        assert_eq!(frame_samples(b"fLaC\0\0\0"), None);
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0x09, 0x18, 0x00]), None);
+    }
+
+    #[test]
+    fn a_frame_states_its_number() {
+        let fixed = |number: &[u8]| [&[0xFF, 0xF8, 0xC9, 0x18], number, &[0; 4]].concat();
+        assert_eq!(frame_number(&fixed(&[0x7F]), 4096), Some((127, 1)));
+        assert_eq!(frame_number(&fixed(&[0xC2, 0x80]), 4096), Some((128, 1)));
+        let long = [0xFE, 0xAF, 0x9F, 0xB5, 0xA3, 0xB8, 0x80];
+        assert_eq!(frame_number(&fixed(&long), 4096), Some((51_000_000_000, 1)));
+        assert_eq!(frame_number(&fixed(&[0x80]), 4096), None);
+        assert_eq!(frame_number(&[0xFF, 0xF8, 0xC9, 0x18, 0xC2], 4096), None, "cut short");
+        assert_eq!(frame_number(&[0xFF, 0xF9, 0xC9, 0x18, 9], 4096), Some((9, 4096)));
+    }
+
+    #[test]
+    fn a_frame_with_a_broken_number_has_no_samples() {
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0xC9, 0x18, 0x80]), None, "a continuation first");
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0xC9, 0x18, 0xFF]), None);
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0xC9, 0x18, 0xC2]), None, "cut short");
+        assert_eq!(frame_samples(&[0xFF, 0xF8, 0x79, 0x18, 0x05, 0x04]), None, "half a size");
     }
 
     #[test]

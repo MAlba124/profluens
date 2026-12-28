@@ -1,5 +1,10 @@
 //! Codec identification headers on an Ogg bos page, Opus, Vorbis, Speex and Theora.
 
+pub use profluens_codec_parsers::flac::{
+    frame_number as flac_frame_number, frame_samples as flac_frame_samples,
+};
+pub use profluens_codec_parsers::opus::packet_samples as opus_packet_samples;
+
 /// The Opus identification header (RFC 7845 section 5.1), as much of it as a container needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpusHead {
@@ -321,69 +326,6 @@ impl Mapping {
     }
 }
 
-/// The samples one Opus packet decodes to at 48 kHz, from its TOC byte and frame count (RFC 6716
-/// section 3.1).
-pub fn opus_packet_samples(packet: &[u8]) -> Option<u32> {
-    let toc = *packet.first()?;
-    let config = toc >> 3;
-    // Table 2 of RFC 6716, frame sizes in 48 kHz samples.
-    let frame = match config {
-        0..=11 => [480, 960, 1920, 2880][usize::from(config & 3)],
-        12..=15 => [480, 960][usize::from(config & 1)],
-        _ => [120, 240, 480, 960][usize::from(config & 3)],
-    };
-    let frames = match toc & 3 {
-        0 => 1,
-        1 | 2 => 2,
-        _ => u32::from(*packet.get(1)? & 0x3F),
-    };
-    // A packet holds at most 120 ms (RFC 6716 section 3.2.5).
-    let samples = frame * frames;
-    (frames > 0 && samples <= 5760).then_some(samples)
-}
-
-/// The samples of one FLAC frame from its header (RFC 9639 section 9.1), the block size code in the
-/// high nibble of byte 2, the uncommon sizes behind the coded number.
-pub fn flac_frame_samples(frame: &[u8]) -> Option<u32> {
-    if frame.len() < 5 || frame[0] != 0xFF || frame[1] & 0xFE != 0xF8 {
-        return None;
-    }
-    let code = frame[2] >> 4;
-    // The coded frame or sample number is UTF-8 shaped, its length in the leading ones.
-    let lead = frame[4].leading_ones() as usize;
-    let coded = match lead {
-        0 => 1,
-        2..=7 => lead,
-        _ => return None,
-    };
-    let at = 4 + coded;
-    match code {
-        1 => Some(192),
-        2..=5 => Some(576 << (code - 2)),
-        6 => frame.get(at).map(|b| u32::from(*b) + 1),
-        7 => frame.get(at..at + 2).map(|b| u32::from(u16::from_be_bytes([b[0], b[1]])) + 1),
-        8..=15 => Some(256 << (code - 8)),
-        _ => None,
-    }
-}
-
-/// The coded number of a FLAC frame (RFC 9639 section 9.1.5) and how far on the next one's is
-/// behind `samples`, a frame where the block size is fixed, its samples where it varies.
-pub fn flac_frame_number(frame: &[u8], samples: u32) -> Option<(u64, u64)> {
-    let lead = *frame.get(4)?;
-    let coded = lead.leading_ones() as usize;
-    let number = match coded {
-        0 => u64::from(lead),
-        2..=7 => {
-            let rest = frame.get(5..4 + coded)?;
-            let top = u64::from(lead & (0x7F >> coded));
-            rest.iter().fold(top, |number, byte| number << 6 | u64::from(byte & 0x3F))
-        }
-        _ => return None,
-    };
-    Some((number, if frame[1] & 1 == 0 { 1 } else { u64::from(samples) }))
-}
-
 /// A setup header whose modes have the block flags `longs`, behind `lead` bits of codebooks.
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
@@ -496,33 +438,6 @@ mod tests {
         assert_eq!(Mapping::Flac.comment_body(b"\x84\0\0\x02ab"), Some(&b"ab"[..]));
         assert_eq!(Mapping::Flac.comment_body(b"\x81\0\0\x02ab"), None);
         assert_eq!(Mapping::Opus.comment_body(b"OpusTagsxy"), Some(&b"xy"[..]));
-    }
-
-    #[test]
-    fn opus_packet_durations() {
-        assert_eq!(opus_packet_samples(&[31 << 3]), Some(960));
-        assert_eq!(opus_packet_samples(&[(31 << 3) | 1]), Some(1920));
-        assert_eq!(opus_packet_samples(&[(31 << 3) | 3, 3]), Some(2880));
-        assert_eq!(opus_packet_samples(&[0]), Some(480));
-        assert_eq!(opus_packet_samples(&[13 << 3]), Some(960));
-        assert_eq!(opus_packet_samples(&[16 << 3]), Some(120));
-        assert_eq!(opus_packet_samples(&[]), None);
-        assert_eq!(opus_packet_samples(&[(31 << 3) | 3]), None);
-        assert_eq!(opus_packet_samples(&[(31 << 3) | 3, 0]), None);
-        assert_eq!(opus_packet_samples(&[(31 << 3) | 3, 7]), None);
-    }
-
-    #[test]
-    fn flac_frame_durations() {
-        assert_eq!(flac_frame_samples(&[0xFF, 0xF8, 0xC9, 0x18, 0x00, 0x00]), Some(4096));
-        assert_eq!(
-            flac_frame_samples(&[0xFF, 0xF9, 0x79, 0x18, 0xC2, 0x80, 0x01, 0x1F]),
-            Some(288)
-        );
-        assert_eq!(flac_frame_samples(&[0xFF, 0xF8, 0x69, 0x18, 0x05, 0x0F]), Some(16));
-        assert_eq!(flac_frame_samples(&[0xFF, 0xF8, 0x19, 0x18, 0x00]), Some(192));
-        assert_eq!(flac_frame_samples(b"fLaC\0\0\0"), None);
-        assert_eq!(flac_frame_samples(&[0xFF, 0xF8, 0x09, 0x18, 0x00]), None);
     }
 
     #[test]
@@ -655,18 +570,6 @@ mod tests {
             parse_vorbis_ident(&PAYLOAD),
             Some(VorbisIdent { channels: 2, sample_rate: 44_100 })
         );
-    }
-
-    #[test]
-    fn a_flac_frame_states_its_number() {
-        let fixed = |number: &[u8]| [&[0xFF, 0xF8, 0xC9, 0x18], number, &[0; 4]].concat();
-        assert_eq!(flac_frame_number(&fixed(&[0x7F]), 4096), Some((127, 1)));
-        assert_eq!(flac_frame_number(&fixed(&[0xC2, 0x80]), 4096), Some((128, 1)));
-        let long = [0xFE, 0xAF, 0x9F, 0xB5, 0xA3, 0xB8, 0x80];
-        assert_eq!(flac_frame_number(&fixed(&long), 4096), Some((51_000_000_000, 1)));
-        assert_eq!(flac_frame_number(&fixed(&[0x80]), 4096), None);
-        assert_eq!(flac_frame_number(&[0xFF, 0xF8, 0xC9, 0x18, 0xC2], 4096), None, "cut short");
-        assert_eq!(flac_frame_number(&[0xFF, 0xF9, 0xC9, 0x18, 9], 4096), Some((9, 4096)));
     }
 
     #[test]

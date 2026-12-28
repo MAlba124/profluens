@@ -6,28 +6,31 @@ use super::*;
 #[test]
 fn opus_toc_gives_the_packet_duration() {
     // CELT 20 ms one frame, SILK 60 ms two frames, code 3 four CELT frames of 10 ms and 2.5 ms.
-    assert_eq!(opus_samples(&[0xF8]), 960);
-    assert_eq!(opus_samples(&[0x19]), 5760);
-    assert_eq!(opus_samples(&[0xF3, 0x04]), 4 * 480);
-    assert_eq!(opus_samples(&[0xE3, 0x04]), 4 * 120);
-    assert_eq!(opus_samples(&[]), 0);
+    assert_eq!(packet_samples(Hint::Opus, &[0xF8]), 960);
+    assert_eq!(packet_samples(Hint::Opus, &[0x19]), 5760);
+    assert_eq!(packet_samples(Hint::Opus, &[0xF3, 0x04]), 4 * 480);
+    assert_eq!(packet_samples(Hint::Opus, &[0xE3, 0x04]), 4 * 120);
+    assert_eq!(packet_samples(Hint::Opus, &[]), 0);
+    assert_eq!(packet_samples(Hint::Opus, &[0xFB, 7]), 0, "140 ms, past what a packet holds");
 }
 
 #[test]
 fn mpeg_audio_headers_give_samples_rate_and_channels() {
-    assert_eq!(mp3_samples(&[0xFF, 0xFB, 0x90, 0x44]), 1152);
+    assert_eq!(packet_samples(Hint::Mp3, &[0xFF, 0xFB, 0x90, 0x44]), 1152);
     assert_eq!(mp3_rate_channels(&[0xFF, 0xFB, 0x90, 0x44]), Some((44_100, 2)));
-    assert_eq!(mp3_samples(&[0xFF, 0xF3, 0x90, 0xC4]), 576);
+    assert_eq!(packet_samples(Hint::Mp3, &[0xFF, 0xF3, 0x90, 0xC4]), 576);
     assert_eq!(mp3_rate_channels(&[0xFF, 0xF3, 0x90, 0xC4]), Some((22_050, 1)));
-    assert_eq!(mp3_samples(&[0x00, 0x00, 0x00, 0x00]), 0);
+    assert_eq!(packet_samples(Hint::Mp3, &[0x00, 0x00, 0x00, 0x00]), 0);
 }
 
 #[test]
 fn flac_frame_headers_give_the_block_size() {
-    assert_eq!(flac_samples(&[0xFF, 0xF8, 0xC9, 0x18, 0x00]), 4096);
-    assert_eq!(flac_samples(&[0xFF, 0xF8, 0x79, 0x18, 0x05, 0x04, 0x7F]), 1152);
-    assert_eq!(flac_samples(&[0xFF, 0xF8, 0x69, 0x18, 0x05, 0xFF]), 256);
-    assert_eq!(flac_samples(&[0xFF, 0xF8, 0x69]), 0, "cut short");
+    assert_eq!(packet_samples(Hint::Flac, &[0xFF, 0xF8, 0xC9, 0x18, 0x00]), 4096);
+    assert_eq!(packet_samples(Hint::Flac, &[0xFF, 0xF8, 0x79, 0x18, 0x05, 0x04, 0x7F]), 1152);
+    assert_eq!(packet_samples(Hint::Flac, &[0xFF, 0xF8, 0x69, 0x18, 0x05, 0xFF]), 256);
+    assert_eq!(packet_samples(Hint::Flac, &[0xFF, 0xF8, 0x69]), 0, "cut short");
+    assert_eq!(packet_samples(Hint::Flac, &[0xFF, 0xF8, 0xC9, 0x18, 0x80]), 0, "no number");
+    assert_eq!(packet_samples(Hint::Flac, &[0xFF, 0xF8, 0xC9, 0x18, 0xFF]), 0, "no number");
 }
 
 #[test]

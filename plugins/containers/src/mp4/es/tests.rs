@@ -99,10 +99,10 @@ fn a_superframe_finds_its_keyframe_behind_a_hidden_frame() {
     sf.extend_from_slice(&[0xC1, hidden.len() as u8, k.len() as u8, 0xC1]);
     let h = vp9_head(&sf).expect("the second frame");
     assert_eq!(h.space, 1);
-    // sizes past the data are no frames at all
+    // sizes past the data are no index, the chunk is one frame (VP9 annex B.4)
     let mut bad = k.clone();
     bad.extend_from_slice(&[0xC1, 200, 200, 0xC1]);
-    assert_eq!(vp9_head(&bad), None);
+    assert_eq!(vp9_head(&bad), vp9_head(&k));
 }
 
 #[test]

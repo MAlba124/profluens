@@ -11,6 +11,8 @@ const SYNC: [u32; 3] = [0x49, 0x83, 0x42];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Vp9Colour {
+    /// A key frame states it, not an intra only one.
+    pub key: bool,
     pub profile: u8,
     pub bit_depth: u8,
     pub color_space: u8,
@@ -51,8 +53,8 @@ pub fn colour(frame: &[u8]) -> Option<Vp9Colour> {
     let low = b.u(1)?;
     let high = b.u(1)?;
     let profile = (high << 1 | low) as u8;
-    if profile == 3 {
-        b.u(1)?; // reserved_zero
+    if profile == 3 && b.flag()? {
+        return None; // reserved_zero
     }
     if b.flag()? {
         return None; // show_existing_frame
@@ -93,6 +95,7 @@ pub fn colour(frame: &[u8]) -> Option<Vp9Colour> {
         (true, false, false)
     };
     Some(Vp9Colour {
+        key,
         profile,
         bit_depth,
         color_space: color_space as u8,
@@ -135,6 +138,11 @@ mod tests {
     fn a_key_frame_states_its_colour_space_and_range() {
         let c = colour(&key_header(2, 5, false)).unwrap();
         assert_eq!((c.profile, c.bit_depth, c.color_space, c.full_range), (2, 10, 5, false));
+        assert!(c.key);
+        let mut reserved = key_header(3, 5, false);
+        assert!(colour(&reserved).is_some());
+        reserved[0] |= 1 << 3;
+        assert_eq!(colour(&reserved), None, "profile 4 is none");
         assert_eq!(c.matrix(), Some(Matrix::Bt2020));
         assert_eq!(c.stream_color().range, Some(Range::Limited));
         let c = colour(&key_header(0, 2, true)).unwrap();
@@ -146,6 +154,19 @@ mod tests {
         );
         let rgb = colour(&key_header(1, 7, false)).unwrap();
         assert_eq!((rgb.matrix(), rgb.full_range), (Some(Matrix::Identity), true));
+    }
+
+    #[test]
+    fn an_intra_only_frame_states_its_colour_and_is_no_key() {
+        let mut w = BitWriter::default();
+        // profile 1, not shown, not resilient, intra only
+        w.put(2, 2).put(1, 1).put(0, 1).put(0, 1).put(1, 1).put(0, 1).put(0, 1).put(1, 1).put(0, 2);
+        for s in SYNC {
+            w.put(s, 8);
+        }
+        w.put(2, 3).put(0, 1).put(1, 1).put(1, 1).put(0, 16);
+        let c = colour(&w.into_bytes()).unwrap();
+        assert_eq!((c.key, c.color_space, c.subsampling_x), (false, 2, true));
     }
 
     #[test]

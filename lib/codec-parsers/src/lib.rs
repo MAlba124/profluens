@@ -21,12 +21,14 @@ pub mod fields;
 #[cfg(any(test, feature = "fixture"))]
 #[doc(hidden)]
 pub mod fixture;
+pub mod flac;
 pub mod h264parse;
 pub mod h265parse;
 pub mod head;
 pub mod leading;
 pub mod level;
 pub mod mpeg_audio;
+pub mod opus;
 mod param_sets;
 pub mod prefixed;
 pub mod rap;

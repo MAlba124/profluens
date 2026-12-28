@@ -1,6 +1,8 @@
 //! Where a seek lands in a program stream read by range, by bisecting the pack headers on their
 //! system clock reference. The landing is the last pack at or before the target.
 
+use profluens_codec_parsers::annexb::start_code;
+
 use crate::ps::pack::{self, Need, PACK};
 
 /// The bytes of a probe, some 30 DVD packs.
@@ -50,9 +52,10 @@ pub struct Bisect {
 }
 
 fn next_pack(data: &[u8], mut from: usize) -> Option<(usize, u64)> {
-    while let Some(c) = data.get(from..)?.windows(4).position(|w| w == [0, 0, 1, PACK]) {
-        let c = from + c;
-        if let (Need::Len(n), Ok(p)) = (pack::item_len(&data[c..]), pack::parse_pack(&data[c..]))
+    while let Some(c) = start_code(data, from) {
+        if data.get(c + 3) == Some(&PACK)
+            && let (Need::Len(n), Ok(p)) =
+                (pack::item_len(&data[c..]), pack::parse_pack(&data[c..]))
             && c + n <= data.len()
         {
             return Some((c, p.scr));

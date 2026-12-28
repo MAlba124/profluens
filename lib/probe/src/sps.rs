@@ -92,16 +92,7 @@ pub(crate) fn av1c_chroma(head: &[u8]) -> Chroma {
 /// SEI's HDR over the container's, and its size, chroma and pixel aspect where the container
 /// states none. A Matroska avcC states no depth, a High 10 track read as 8 bits otherwise. A
 /// Matroska file may leave the colour to the bitstream, a PQ track would then read as SDR. An AV1
-/// head that is its config record states the chroma, an MP4's record set it before. The NAL codec
-/// of a family whose heads are Annex B.
-pub(crate) fn nal_codec(family: &str) -> Option<NalCodec> {
-    match family {
-        "h264/annexb" => Some(NalCodec::H264),
-        "h265/annexb" => Some(NalCodec::H265),
-        _ => None,
-    }
-}
-
+/// head that is its config record states the chroma, an MP4's record set it before.
 pub(crate) fn fill(t: &mut TrackDesc, head: &[u8]) {
     let codec = match t.family {
         "h264/annexb" => NalCodec::H264,

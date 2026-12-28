@@ -2,6 +2,7 @@
 //! video without a map, its first bytes. And the format family it leaves under.
 
 use crate::mpegts::psi::codec_of_stream_type;
+use profluens_codec_parsers::annexb::start_codes;
 use profluens_core::ctx::StreamKind;
 
 use crate::ps::demux::key_of;
@@ -83,8 +84,8 @@ pub fn codec_of(key: u16, psm_type: u8, first: &[u8], mpeg2: bool) -> Option<Cod
 }
 
 fn codes(b: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    b.windows(3).enumerate().filter(|(_, w)| *w == [0, 0, 1]).filter_map(|(i, _)| {
-        let rest = b.get(i + 3..)?;
+    start_codes(b).filter_map(|at| {
+        let rest = b.get(at + 3..)?;
         Some((*rest.first()?, rest))
     })
 }

@@ -268,7 +268,8 @@ fn the_start_code_search_agrees_with_the_scalar_one() {
         // small bytes only, start codes everywhere
         let data: Vec<u8> = (0..len).map(|_| rng.below(4 + round as u64 % 3) as u8).collect();
         for from in 0..=len + 1 {
-            assert_eq!(start_code(&data, from), scalar_start_code(&data, from), "{data:?} {from}");
+            let scalar = scalar_start_code(&data, from).map(|(at, len)| at + len - 3);
+            assert_eq!(start_code(&data, from), scalar, "{data:?} {from}");
         }
     }
 }

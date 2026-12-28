@@ -6,9 +6,11 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
+use profluens_codec_parsers::bits::BitReader;
+use profluens_codec_parsers::color::vui_head;
 use profluens_core::format::ValueDesc;
 use profluens_fuzz::obu::{Header, put_leb128, put_obu};
-use profluens_video::bits::{BitWriter, Bits};
+use profluens_video::bits::BitWriter;
 use profluens_video::carry::{Carry, ENTRIES};
 use profluens_video::color::{
     ChromaSite, ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor,
@@ -496,11 +498,8 @@ fn vp9_colour(f: &[u8]) {
 }
 
 fn vui(b: &[u8]) {
-    let mut r = Bits::new(b);
-    let Some(c) = h26x::vui_colour(&mut r) else {
-        return;
-    };
-    assert_eq!(r.left() + r.pos(), b.len() * 8);
+    let (sar, c) = vui_head(&mut BitReader::new(b));
+    assert_eq!(sar.0 == 0, sar.1 == 0, "half a sample aspect");
     if c.primaries.is_some() || c.transfer.is_some() || c.matrix.is_some() {
         assert!(c.range.is_some(), "a colour description outside the video signal type");
     }

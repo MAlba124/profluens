@@ -17,6 +17,9 @@ memchr = "2.8"
 # Runtime dispatched AVX2 for the pack loops.
 fearless_simd = "1.1"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dev-dependencies]
 profluens-reactor = { path = "../reactor" }
 profluens-core = { path = "../../core", features = ["harness"] }

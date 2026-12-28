@@ -5,6 +5,7 @@
 use profluens_codec_parsers::config::{
     self, ConfigError, NalCodec, NalKind, ParamSets, nal_ranges,
 };
+pub use profluens_codec_parsers::head::nal_codec;
 use profluens_codec_parsers::shown::{VP9_FRAMES_MAX, vp9_frames};
 use profluens_video::vp9::{self, Vp9Colour};
 
@@ -31,15 +32,6 @@ impl std::fmt::Display for EntryError {
 }
 
 impl std::error::Error for EntryError {}
-
-/// The NAL codec of a family, None for one without NAL units.
-pub fn nal_codec(family: &str) -> Option<NalCodec> {
-    match family {
-        "h264/annexb" => Some(NalCodec::H264),
-        "h265/annexb" => Some(NalCodec::H265),
-        _ => None,
-    }
-}
 
 /// Access unit delimiters, H.264 type 9 and H.265 type 35.
 fn is_aud(codec: NalCodec, b0: u8) -> bool {

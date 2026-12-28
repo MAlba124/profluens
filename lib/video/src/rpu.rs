@@ -60,7 +60,7 @@ const fn crc_table() -> [u32; 256] {
     t
 }
 
-/// CRC-32/MPEG-2, 0 over an RPU's bytes with the CRC they end in.
+/// CRC-32/MPEG-2, 0 over an RPU's or a PSI section's bytes with the CRC they end in.
 pub fn crc32(bytes: &[u8]) -> u32 {
     bytes.iter().fold(u32::MAX, |c, &b| c << 8 ^ CRC[(c >> 24 ^ u32::from(b)) as usize])
 }

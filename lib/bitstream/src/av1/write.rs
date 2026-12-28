@@ -102,6 +102,15 @@ impl Tiles {
     }
 }
 
+/// `size` as leb128 over all of `field`, every byte but the last carrying the continuation bit.
+fn put_size(field: &mut [u8], mut size: usize) {
+    let last = field.len().saturating_sub(1);
+    for (i, byte) in field.iter_mut().enumerate() {
+        *byte = (size & 0x7F) as u8 | if i < last { 0x80 } else { 0 };
+        size >>= 7;
+    }
+}
+
 fn obu<T>(obu_type: u8, size_len: usize, payload: impl FnOnce(&mut Bits) -> T) -> (Vec<u8>, T) {
     let mut w = Bits::default();
     // obu_forbidden_bit, obu_type, obu_extension_flag, obu_has_size_field, obu_reserved_1bit
@@ -110,12 +119,8 @@ fn obu<T>(obu_type: u8, size_len: usize, payload: impl FnOnce(&mut Bits) -> T) -
     let at = payload(&mut w);
     w.trailing();
     let mut bytes = w.into_bytes();
-    let mut size = bytes.len() - 1 - size_len;
-    // leb128 at the fixed length, every byte but the last carrying the continuation bit
-    for i in 0..size_len {
-        bytes[1 + i] = (size & 0x7F) as u8 | if i + 1 < size_len { 0x80 } else { 0 };
-        size >>= 7;
-    }
+    let size = bytes.len() - 1 - size_len;
+    put_size(&mut bytes[1..1 + size_len], size);
     (bytes, at)
 }
 
@@ -285,11 +290,8 @@ pub fn frame_header(s: &Sequence, f: &Frame, t: &Tiles, size_len: usize) -> Fram
 
 pub fn tile_group(data: &[u8], size_len: usize) -> Vec<u8> {
     let mut bytes = vec![OBU_TILE_GROUP << 3 | 0b010];
-    let mut size = data.len();
-    for i in 0..size_len {
-        bytes.push((size & 0x7F) as u8 | if i + 1 < size_len { 0x80 } else { 0 });
-        size >>= 7;
-    }
+    bytes.resize(1 + size_len, 0);
+    put_size(&mut bytes[1..], data.len());
     bytes.extend_from_slice(data);
     bytes
 }

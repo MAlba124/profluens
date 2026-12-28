@@ -1,3 +1,5 @@
+use profluens_video::bits::Bits;
+
 /// The sampling frequencies an index names, ISO/IEC 14496-3 Table 1.18.
 pub const AAC_RATES: [u32; 13] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
@@ -44,73 +46,55 @@ pub fn config_channels(config: u8) -> Option<u32> {
     }
 }
 
-struct Bits<'a> {
-    b: &'a [u8],
-    at: usize,
+/// AudioObjectType, escaped past 30 (ISO/IEC 14496-3 Table 1.16).
+fn object_type(r: &mut Bits<'_>) -> Option<u8> {
+    match r.u(5)? {
+        31 => Some(32 + r.u(6)? as u8),
+        n => Some(n as u8),
+    }
 }
 
-impl Bits<'_> {
-    fn take(&mut self, n: usize) -> Option<u32> {
-        if self.left() < n {
-            return None;
-        }
-        let mut v = 0u32;
-        for i in self.at..self.at + n {
-            v = v << 1 | u32::from(self.b[i / 8] >> (7 - i % 8) & 1);
-        }
-        self.at += n;
-        Some(v)
-    }
-
-    fn left(&self) -> usize {
-        self.b.len() * 8 - self.at
-    }
-
-    fn object(&mut self) -> Option<u8> {
-        match self.take(5)? {
-            31 => Some(32 + self.take(6)? as u8),
-            n => Some(n as u8),
-        }
-    }
-
-    fn rate(&mut self) -> Option<u32> {
-        match self.take(4)? {
-            15 => self.take(24),
-            i => AAC_RATES.get(i as usize).copied(),
-        }
+/// samplingFrequency, by index or explicit (ISO/IEC 14496-3 Table 1.18).
+fn rate_of(r: &mut Bits<'_>) -> Option<u32> {
+    match r.u(4)? {
+        15 => r.u(24),
+        i => AAC_RATES.get(i as usize).copied(),
     }
 }
 
 /// The fields of `asc`, None when it ends before its channelConfiguration or names no rate. An
 /// extension that does not parse is left out, implicit SBR is not seen.
 pub fn parse(asc: &[u8]) -> Option<Asc> {
-    let mut r = Bits { b: asc, at: 0 };
-    let mut object = r.object()?;
-    let rate = r.rate()?;
-    let config = r.take(4)? as u8;
+    let mut r = Bits::new(asc);
+    let mut object = object_type(&mut r)?;
+    let rate = rate_of(&mut r)?;
+    let config = r.u(4)? as u8;
     let mut a =
         Asc { object, rate, config, out_rate: rate, sbr: false, ps: false, short_frame: false };
     let hierarchical = object == 5 || object == 29;
     if hierarchical {
         (a.sbr, a.ps) = (true, object == 29);
-        a.out_rate = r.rate().unwrap_or(rate);
-        object = r.object().unwrap_or(0);
+        a.out_rate = rate_of(&mut r).unwrap_or(rate);
+        object = object_type(&mut r).unwrap_or(0);
         a.object = object;
         if object == 22 {
-            r.take(4);
+            r.u(4);
         }
     }
     let general = matches!(object, 1..=4 | 6 | 7 | 17 | 19..=23);
     if !general || ga_config(&mut r, object, &mut a).is_none() || hierarchical {
         return Some(a);
     }
-    if r.left() >= 16 && r.take(11) == Some(0x2b7) && r.object() == Some(5) && r.take(1) == Some(1)
+    if r.left() >= 16
+        && r.u(11) == Some(0x2b7)
+        && object_type(&mut r) == Some(5)
+        && r.u(1) == Some(1)
     {
-        if let Some(out) = r.rate() {
+        if let Some(out) = rate_of(&mut r) {
             (a.sbr, a.out_rate) = (true, out);
         }
-        if r.left() >= 12 && r.take(11) == Some(0x548) {
-            a.ps = r.take(1) == Some(1);
+        if r.left() >= 12 && r.u(11) == Some(0x548) {
+            a.ps = r.u(1) == Some(1);
         }
     }
     Some(a)
@@ -118,28 +102,28 @@ pub fn parse(asc: &[u8]) -> Option<Asc> {
 
 /// GASpecificConfig and the epConfig behind it, None where an error protection config follows.
 fn ga_config(r: &mut Bits<'_>, object: u8, a: &mut Asc) -> Option<()> {
-    a.short_frame = r.take(1)? == 1;
-    if r.take(1)? == 1 {
-        r.take(14)?;
+    a.short_frame = r.u(1)? == 1;
+    if r.u(1)? == 1 {
+        r.u(14)?;
     }
-    let extension = r.take(1)? == 1;
+    let extension = r.u(1)? == 1;
     // a program config element runs to its own length, nothing behind it is read
     if a.config == 0 {
         return None;
     }
     if object == 6 || object == 20 {
-        r.take(3)?;
+        r.u(3)?;
     }
     if extension {
         if object == 22 {
-            r.take(16)?;
+            r.u(16)?;
         }
         if matches!(object, 17 | 19 | 20 | 23) {
-            r.take(3)?;
+            r.u(3)?;
         }
-        r.take(1)?;
+        r.u(1)?;
     }
-    if matches!(object, 17 | 19..=23) && r.take(2)? >= 2 {
+    if matches!(object, 17 | 19..=23) && r.u(2)? >= 2 {
         return None;
     }
     Some(())

@@ -8,30 +8,30 @@ fn asc_bits_left_never_underflows() {
     kani::assume(data_len <= data_buf.len());
     let total_bits = data_len * 8;
 
-    let mut reader = Bits { b: &data_buf[..data_len], at: 0 };
+    let mut reader = Bits::new(&data_buf[..data_len]);
     let mut saw_some = false;
     let mut saw_none = false;
 
-    let widths: [usize; 3] = kani::any();
+    let widths: [u32; 3] = kani::any();
     let mut step = 0usize;
     while step < widths.len() {
         let width = widths[step];
         kani::assume(width <= 24);
-        let before_at = reader.at;
+        let before_at = reader.pos();
         let before_left = reader.left();
         assert!(before_at + before_left == total_bits);
 
-        let value = reader.take(width);
-        if before_left < width {
+        let value = reader.u(width);
+        if before_left < width as usize {
             assert!(value.is_none());
-            assert!(reader.at == before_at);
+            assert!(reader.pos() == before_at);
             assert!(reader.left() == before_left);
             saw_none = true;
         } else {
             let bits = value.unwrap();
             assert!(bits < (1u32 << width));
-            assert!(reader.at == before_at + width);
-            assert!(reader.left() == before_left - width);
+            assert!(reader.pos() == before_at + width as usize);
+            assert!(reader.left() == before_left - width as usize);
             saw_some = true;
         }
         step += 1;
@@ -159,7 +159,7 @@ fn asc_parse_ga_config_and_hierarchical_branches() {
     kani::assume(asc_len >= 2 && asc_len <= asc_buf.len());
     let slice = &asc_buf[..asc_len];
 
-    // Exclude 24-bit explicit frequencies so every Bits::take reads at most 16 bits.
+    // Exclude 24-bit explicit frequencies so every Bits::u reads at most 16 bits.
     let raw_obj = slice[0] >> 3;
     kani::assume(raw_obj != 31);
     let first_rate = ((slice[0] & 0x07) << 1) | (slice[1] >> 7);

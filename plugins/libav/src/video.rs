@@ -10,6 +10,8 @@ use std::collections::BinaryHeap;
 use std::fmt;
 use std::sync::Arc;
 
+use profluens_codec_parsers::annexb::start_codes;
+use profluens_codec_parsers::mpeg::vol_body;
 use profluens_codec_parsers::{h264parse, h265parse};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{Element, ElementDesc, PadDesc, PropDesc};
@@ -618,27 +620,14 @@ fn check_short(supply: &Supply, out: &mut Out<'_>) {
 /// Slice NAL types per H.264 and H.265 Table 7-1, MPEG-2 picture_start_code (H.262 Table 6-1),
 /// MPEG-4 Part 2 vop_start_code (14496-2 Table 6-3).
 fn codes_picture(kind: u8, unit: &[u8]) -> bool {
-    let hevc = match kind {
-        H264 => false,
-        H265 => true,
-        MPEG2 => return unit.windows(4).any(|w| w == [0, 0, 1, 0]),
-        MPEG4 => return unit.windows(4).any(|w| w == [0, 0, 1, 0xB6]),
+    let picture = match kind {
+        H264 => |code: u8| matches!(code & 0x1F, 1..=5),
+        H265 => |code: u8| (code >> 1) & 0x3F < 32,
+        MPEG2 => |code: u8| code == 0,
+        MPEG4 => |code: u8| code == 0xB6,
         _ => return true,
     };
-    let mut i = 0;
-    while i + 3 < unit.len() {
-        if unit[i] == 0 && unit[i + 1] == 0 && unit[i + 2] == 1 {
-            let h = unit[i + 3];
-            let slice = if hevc { (h >> 1) & 0x3F < 32 } else { matches!(h & 0x1F, 1..=5) };
-            if slice {
-                return true;
-            }
-            i += 3;
-        } else {
-            i += 1;
-        }
-    }
-    false
+    start_codes(unit).filter_map(|at| unit.get(at + 3)).any(|&code| picture(code))
 }
 
 /// A unit of stream configuration alone, which libavcodec takes only as extradata. An MPEG-4
@@ -647,9 +636,7 @@ fn codes_picture(kind: u8, unit: &[u8]) -> bool {
 /// video_object_layer_start_code 0x120 to 0x12F (14496-2 Table 6-3). H.264, H.265 and MPEG-1/2
 /// keep parameter sets taken in band, VP6 in FLV is split per unit, the rest carry none.
 fn config_unit(kind: u8, unit: &[u8]) -> bool {
-    kind == MPEG4
-        && !codes_picture(kind, unit)
-        && unit.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0xF0 == 0x20)
+    kind == MPEG4 && !codes_picture(kind, unit) && vol_body(unit).is_some()
 }
 
 /// What an H.264 unit holds for the open, see [`LavVideo::ensure_open`].

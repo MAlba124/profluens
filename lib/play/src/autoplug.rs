@@ -8,6 +8,8 @@ use profluens_audio::{
 };
 #[cfg(feature = "pipewire")]
 use profluens_audio::{AudioEq, AudioGain, AudioStretch};
+#[cfg(feature = "video")]
+use profluens_codec_parsers::config::nal_ranges;
 use profluens_core::element::Element;
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
 use profluens_core::level::Limit;
@@ -236,42 +238,7 @@ fn software_video_supported(family: &str) -> bool {
 
 #[cfg(feature = "video")]
 fn find_annexb_nal(head: &[u8], predicate: impl Fn(&[u8]) -> bool) -> Option<&[u8]> {
-    let mut cursor = 0usize;
-    let len = head.len();
-    while cursor + 3 < len {
-        let start = if head[cursor] == 0 && head[cursor + 1] == 0 && head[cursor + 2] == 1 {
-            cursor + 3
-        } else if cursor + 4 <= len
-            && head[cursor] == 0
-            && head[cursor + 1] == 0
-            && head[cursor + 2] == 0
-            && head[cursor + 3] == 1
-        {
-            cursor + 4
-        } else {
-            cursor += 1;
-            continue;
-        };
-        let mut end = start;
-        while end + 3 <= len {
-            let is_three = head[end] == 0 && head[end + 1] == 0 && head[end + 2] == 1;
-            let is_four = end + 4 <= len
-                && head[end] == 0
-                && head[end + 1] == 0
-                && head[end + 2] == 0
-                && head[end + 3] == 1;
-            if is_three || is_four {
-                break;
-            }
-            end += 1;
-        }
-        let nal = &head[start..end];
-        if !nal.is_empty() && predicate(nal) {
-            return Some(nal);
-        }
-        cursor = end;
-    }
-    None
+    nal_ranges(head).map(|(start, end)| &head[start..end]).find(|nal| predicate(nal))
 }
 
 #[cfg(feature = "video")]

@@ -30,10 +30,10 @@ use crate::error::{VaapiErrorKind as K, Warned, failed};
 use crate::ffi;
 use crate::gpuframe::{self, GpuFrameChannel, GpuFrameHeader};
 use crate::gpuin::{self, GpuIn, Input};
-use crate::h264parse;
 use crate::probe;
 use crate::stats::Stats;
 use crate::va::{self, Buffer as VaBuffer, Display, SurfaceFormat};
+use profluens_codec_parsers::config::NalCodec;
 use profluens_codec_parsers::level;
 use profluens_video::color::StreamColor;
 use profluens_video::rpu::Fit;
@@ -687,7 +687,7 @@ impl VaapiH265Enc {
             self.sides.dress(f.seq, sei, &mut b.coded);
             if self.hvcc {
                 b.conv.clear();
-                annexb_to_hvcc(&b.coded, &mut b.conv);
+                encside::annexb_to_lengths(NalCodec::H265, &b.coded, &mut b.conv);
                 std::mem::swap(&mut b.coded, &mut b.conv);
             }
             self.staged.send_or_stage(&mut Self::pad(ctx), &mut b.coded, f.stamp)?;
@@ -1308,10 +1308,6 @@ fn write_slice_header(w: &mut BitWriter, is_idr: bool, poc: i32, gpb: bool, n: u
     w.rbsp_trailing_bits(); // identical bit pattern to byte_alignment()
 }
 
-fn h265_nal_type(raw: &[u8]) -> u8 {
-    (raw[0] >> 1) & 0x3F
-}
-
 // Cold, once at announce.
 #[allow(clippy::disallowed_methods)]
 fn hvcc_record(
@@ -1348,18 +1344,6 @@ fn hvcc_record(
         v.extend_from_slice(nal);
     }
     v
-}
-
-/// Appends `au` to `out` with 4-byte lengths for start codes, VPS, SPS and PPS dropped.
-fn annexb_to_hvcc(au: &[u8], out: &mut Vec<u8>) {
-    h264parse::for_each_nal(au, |nal| {
-        let raw = nal.raw(au);
-        if matches!(h265_nal_type(raw), NAL_VPS | NAL_SPS | NAL_PPS) {
-            return;
-        }
-        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
-        out.extend_from_slice(raw);
-    });
 }
 
 impl VaapiH265Enc {
@@ -1665,6 +1649,7 @@ impl Element for VaapiH265Enc {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::h264parse;
     use crate::h265parse;
 
     fn parsed_sets(refs: u32) -> (h265parse::Sps, h265parse::Pps) {
@@ -1785,13 +1770,6 @@ mod tests {
     }
 
     #[test]
-    fn h265_nal_types_read_from_two_byte_header() {
-        assert_eq!(h265_nal_type(&[32 << 1, 1]), 32);
-        assert_eq!(h265_nal_type(&[19 << 1, 1]), 19);
-        assert_eq!(h265_nal_type(&[1 << 1, 1]), 1);
-    }
-
-    #[test]
     #[allow(clippy::disallowed_methods)]
     fn a_preview_and_the_picture_after_it_are_both_keys() {
         let test = "a_preview_and_the_picture_after_it_are_both_keys";
@@ -1835,7 +1813,7 @@ mod tests {
         assert!(!key(2) && !preview(2), "then the gop runs on, {:?}", out[2].flags);
         let idr = |i: usize| {
             let au = out[i].memory.data();
-            h264parse::split_nals(au).iter().any(|n| matches!(h265_nal_type(n.raw(au)), 19 | 20))
+            h264parse::split_nals(au).iter().any(|n| matches!((n.raw(au)[0] >> 1) & 0x3F, 19 | 20))
         };
         assert!(idr(0) && idr(1) && !idr(2), "the flags match the slices");
     }

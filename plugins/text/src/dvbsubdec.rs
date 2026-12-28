@@ -14,6 +14,7 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::time::Timestamp;
+use profluens_video::bits::Bits;
 
 use crate::BITMAP_FAMILY;
 use crate::bitmap::{BITMAP_HEADER_LEN, BITMAP_RECT_LEN, BitmapBuilder};
@@ -1066,54 +1067,30 @@ fn decode_field(data: &[u8], depth: u8, non_modifying: bool, runs: &mut Vec<Run>
     f.covered
 }
 
-struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl Bits<'_> {
-    fn read(&mut self, n: usize) -> Option<u32> {
-        if self.at + n > self.data.len() * 8 {
-            return None;
-        }
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | u32::from((self.data[self.at >> 3] >> (7 - (self.at & 7))) & 1);
-            self.at += 1;
-        }
-        Some(v)
-    }
-
-    /// Bytes used, every string ends byte aligned (table 20).
-    fn bytes(&self) -> usize {
-        self.at.div_ceil(8)
-    }
-}
-
 /// Table 22, the 2-bit/pixel code string. Returns the bytes it used.
 fn decode_2bit(data: &[u8], map: Option<&[u8; 4]>, f: &mut Field<'_>) -> usize {
-    let mut b = Bits { data, at: 0 };
-    while let Some(code) = b.read(2) {
+    let mut b = Bits::new(data);
+    while let Some(code) = b.u(2) {
         let (len, c) = if code != 0 {
             (1, code)
-        } else if b.read(1) == Some(1) {
-            let (Some(l), Some(c)) = (b.read(3), b.read(2)) else {
+        } else if b.u(1) == Some(1) {
+            let (Some(l), Some(c)) = (b.u(3), b.u(2)) else {
                 break;
             };
             (l + 3, c)
-        } else if b.read(1) == Some(1) {
+        } else if b.u(1) == Some(1) {
             (1, 0)
         } else {
-            match b.read(2) {
+            match b.u(2) {
                 Some(1) => (2, 0),
                 Some(2) => {
-                    let (Some(l), Some(c)) = (b.read(4), b.read(2)) else {
+                    let (Some(l), Some(c)) = (b.u(4), b.u(2)) else {
                         break;
                     };
                     (l + 12, c)
                 }
                 Some(3) => {
-                    let (Some(l), Some(c)) = (b.read(8), b.read(2)) else {
+                    let (Some(l), Some(c)) = (b.u(8), b.u(2)) else {
                         break;
                     };
                     (l + 29, c)
@@ -1124,38 +1101,39 @@ fn decode_2bit(data: &[u8], map: Option<&[u8; 4]>, f: &mut Field<'_>) -> usize {
         };
         f.put(len, c, map.map_or(c as u8, |m| m[c as usize]));
     }
-    b.bytes()
+    // every string ends byte aligned (table 20)
+    b.pos().div_ceil(8)
 }
 
 /// Table 24, the 4-bit/pixel code string.
 fn decode_4bit(data: &[u8], map: Option<&[u8; 16]>, f: &mut Field<'_>) -> usize {
-    let mut b = Bits { data, at: 0 };
-    while let Some(code) = b.read(4) {
+    let mut b = Bits::new(data);
+    while let Some(code) = b.u(4) {
         let (len, c) = if code != 0 {
             (1, code)
-        } else if b.read(1) == Some(0) {
-            match b.read(3) {
+        } else if b.u(1) == Some(0) {
+            match b.u(3) {
                 Some(l) if l > 0 => (l + 2, 0),
                 _ => break,
             }
-        } else if b.read(1) == Some(0) {
-            let (Some(l), Some(c)) = (b.read(2), b.read(4)) else {
+        } else if b.u(1) == Some(0) {
+            let (Some(l), Some(c)) = (b.u(2), b.u(4)) else {
                 break;
             };
             (l + 4, c)
         } else {
             // Table 25.
-            match b.read(2) {
+            match b.u(2) {
                 Some(0) => (1, 0),
                 Some(1) => (2, 0),
                 Some(2) => {
-                    let (Some(l), Some(c)) = (b.read(4), b.read(4)) else {
+                    let (Some(l), Some(c)) = (b.u(4), b.u(4)) else {
                         break;
                     };
                     (l + 9, c)
                 }
                 Some(_) => {
-                    let (Some(l), Some(c)) = (b.read(8), b.read(4)) else {
+                    let (Some(l), Some(c)) = (b.u(8), b.u(4)) else {
                         break;
                     };
                     (l + 25, c)
@@ -1165,29 +1143,31 @@ fn decode_4bit(data: &[u8], map: Option<&[u8; 16]>, f: &mut Field<'_>) -> usize 
         };
         f.put(len, c, map.map_or(c as u8, |m| m[c as usize]));
     }
-    b.bytes()
+    // every string ends byte aligned (table 20)
+    b.pos().div_ceil(8)
 }
 
 /// Table 26, the 8-bit/pixel code string. It has no map table.
 fn decode_8bit(data: &[u8], f: &mut Field<'_>) -> usize {
-    let mut b = Bits { data, at: 0 };
-    while let Some(code) = b.read(8) {
+    let mut b = Bits::new(data);
+    while let Some(code) = b.u(8) {
         let (len, c) = if code != 0 {
             (1, code)
-        } else if b.read(1) == Some(0) {
-            match b.read(7) {
+        } else if b.u(1) == Some(0) {
+            match b.u(7) {
                 Some(l) if l > 0 => (l, 0),
                 _ => break,
             }
         } else {
-            let (Some(l), Some(c)) = (b.read(7), b.read(8)) else {
+            let (Some(l), Some(c)) = (b.u(7), b.u(8)) else {
                 break;
             };
             (l, c)
         };
         f.put(len, c, c as u8);
     }
-    b.bytes()
+    // every string ends byte aligned (table 20)
+    b.pos().div_ceil(8)
 }
 
 /// Y'CbCr to RGB, ITU-R BT.601-7 at limited range as section 7.2.4 names. 8-bit fixed point.

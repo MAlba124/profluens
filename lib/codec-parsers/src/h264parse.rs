@@ -1,9 +1,9 @@
 #![allow(clippy::needless_range_loop)]
 
+use crate::annexb::for_each_range;
 pub use crate::bits::{BitReader, de_emulate};
 use crate::fixed::FixedList;
 use crate::prefixed::{self, Framing};
-use profluens_video::h26x::start_code;
 
 /// A parsed NAL (7.4.1) as offsets into the access unit, header and emulation bytes included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,14 +73,7 @@ pub fn split_nals_into(au: &[u8], out: &mut Vec<Nal>) {
 /// - [`crate::annexb::nals`] keeps every trailing zero and yields empty units.
 /// - [`crate::config::nal_ranges`] strips every trailing zero and skips empty units.
 pub fn for_each_nal(au: &[u8], mut f: impl FnMut(Nal)) {
-    let Some(first) = start_code(au, 0) else { return };
-    let mut open = first + 3;
-    while let Some(i) = start_code(au, open) {
-        let end = if i > open && au[i - 1] == 0 { i - 1 } else { i };
-        push_nal(au, open, end, &mut f);
-        open = i + 3;
-    }
-    push_nal(au, open, au.len(), &mut f);
+    for_each_range(au, |start, end| push_nal(au, start, end, &mut f));
 }
 
 /// The NALs of a length prefixed sample into `out`, cleared first. See [`prefixed::for_each`].

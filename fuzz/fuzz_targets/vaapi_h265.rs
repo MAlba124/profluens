@@ -8,14 +8,14 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use profluens_vaapi::colour;
 use profluens_vaapi::h264parse::BitReader;
 use profluens_vaapi::h265parse::{
     self as p, Nal, PocState, Pps, ScalingLists, ShortTermRps, SliceHeader, Sps, ceil_log2,
     diag_scan, is_idr, is_irap, non_reference, parse_pps, parse_slice_header, parse_sps,
     split_nals, split_nals_into, tile_sizes_minus1, to_raster,
 };
-use profluens_video::color::HdrStatic;
+use profluens_video::h26x::{self, Scan};
+use profluens_video::side::{self, SIDE_CAP};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&knob, rest)) = data.split_first() else {
@@ -53,8 +53,8 @@ fn stream(au: &[u8], top: u8) {
                 }
             }
             p::NAL_PREFIX_SEI | p::NAL_SUFFIX_SEI => {
-                let mut hdr = HdrStatic::default();
-                let _ = colour::sei_hdr(&de_emulate(&raw[2..]), &mut hdr);
+                let mut records = [0u8; SIDE_CAP];
+                h26x::sei(&de_emulate(&raw[2..]), &mut Scan::new(side::Writer::new(&mut records)));
             }
             t if p::is_slice_nal(t) => {
                 let Some(q) = peek_pps_id(raw, is_irap(t)).and_then(|id| pps.get(id)?.as_ref())

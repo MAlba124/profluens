@@ -6,7 +6,8 @@ use std::fmt;
 #[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
-use profluens_codec_parsers::record::RecordError;
+use profluens_codec_parsers::prefixed::four_byte_whole;
+use profluens_codec_parsers::record::{RecordError, append_nal};
 
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::reader::Track;
@@ -571,18 +572,7 @@ fn nal_length_at(block: &[u8], at: usize) -> Option<usize> {
 }
 
 fn nal_lengths_fit(block: &[u8], length_size: usize) -> bool {
-    let mut at = 0usize;
-    while at < block.len() {
-        let Some(nal_len) = nal_length_at(block, at).filter(|len| length_size == 4 && *len > 0)
-        else {
-            return false;
-        };
-        match (at + 4).checked_add(nal_len) {
-            Some(end) if end <= block.len() => at = end,
-            _ => return false,
-        }
-    }
-    true
+    block.is_empty() || length_size == 4 && four_byte_whole(block)
 }
 
 pub(crate) fn start_codes_in_place(block: &mut [u8]) {
@@ -770,11 +760,6 @@ fn length_prefixed_to_annex_b(block: &[u8], length_size: usize) -> Result<Vec<u8
     let mut out = Vec::new();
     length_prefixed_to_annex_b_into(block, length_size, &mut out)?;
     Ok(out)
-}
-
-fn append_nal(out: &mut Vec<u8>, nal: &[u8]) {
-    out.extend_from_slice(&START_CODE);
-    out.extend_from_slice(nal);
 }
 
 /// The BlockAddID of an `S_TEXT/WEBVTT` block's cue settings and identifier, the default one

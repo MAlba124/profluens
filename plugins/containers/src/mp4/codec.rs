@@ -150,7 +150,7 @@ pub fn is_video_family(family: &str) -> bool {
 }
 
 /// `avc3`/`hev1` also length-prefix their NALs, only their parameter sets are in band.
-fn is_nal_entry(kind: &boxes::FourCc) -> bool {
+pub(crate) fn is_nal_entry(kind: &boxes::FourCc) -> bool {
     matches!(kind, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" | b"dva1" | b"dvav")
 }
 

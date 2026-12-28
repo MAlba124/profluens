@@ -1,6 +1,8 @@
 //! Access units out of the PES payloads of one stream. Video is cut at start codes, a DVD
 //! subpicture unit is gathered to the length its first two bytes give.
 
+use profluens_codec_parsers::annexb::start_code;
+
 /// A PES packet's timestamps, raw 33-bit 90 kHz.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
@@ -173,12 +175,10 @@ impl Framer {
     fn scan(&mut self, emit: &mut impl FnMut(Au<'_>)) {
         let mut i = self.scanned;
         loop {
-            let Some(j) = self.buf.get(i..).and_then(|b| b.windows(3).position(|w| w == [0, 0, 1]))
-            else {
+            let Some(j) = start_code(&self.buf, i) else {
                 i = self.buf.len().saturating_sub(2).max(i);
                 break;
             };
-            let j = i + j;
             let Some((class, key)) = classify(self.kind, &self.buf[j..]) else {
                 i = j;
                 break;

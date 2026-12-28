@@ -9,9 +9,11 @@ use std::fmt;
 
 use profluens_video::av1::obus;
 
+use crate::annexb::start_codes;
 use crate::bits::{BitReader, de_emulate};
 use crate::config::{self, ConfigError, NalCodec, NalKind};
 use crate::flac::{self, STREAMINFO_LEN};
+use crate::mpeg::vol_prefix;
 use crate::param_sets::{self, ParamSets, Put, avcc_extended, hevc_layer};
 use crate::record::nal_head_from_config;
 use crate::{asc, h264parse, h265parse, prefixed};
@@ -67,7 +69,7 @@ pub fn head(family: &str, raw: &[u8]) -> Result<Vec<u8>, HeadError> {
     }
     match family {
         "av1" => av1(raw),
-        "mpeg4/asp" => Ok(vol(raw).to_vec()),
+        "mpeg4/asp" => Ok(vol_prefix(raw).unwrap_or(&[]).to_vec()),
         "opus" => opus(raw),
         "vorbis" => vorbis(raw),
         "flac" | "flac/ogg" => flac(raw),
@@ -88,7 +90,7 @@ pub fn run_head(family: &str, bytes: &[u8]) -> Vec<u8> {
         return nal(codec, bytes).unwrap_or_default();
     }
     match family {
-        "mpeg4/asp" => vol(bytes).to_vec(),
+        "mpeg4/asp" => vol_prefix(bytes).unwrap_or(&[]).to_vec(),
         _ => Vec::new(),
     }
 }
@@ -285,8 +287,11 @@ pub fn profile_level(family: &str, head: &[u8]) -> (u8, u8) {
             _ => (0, 0),
         },
         "mpeg4/asp" => {
-            let vos = head.windows(5).find(|window| window[..4] == [0, 0, 1, 0xB0]);
-            (vos.map_or(0, |window| window[4]), 0)
+            let profile = start_codes(head).find_map(|at| match head[at + 3..] {
+                [0xB0, profile, ..] => Some(profile),
+                _ => None,
+            });
+            (profile.unwrap_or(0), 0)
         }
         "aac" => match asc::parse(head) {
             Some(asc) if asc.ps => (29, 0),
@@ -514,15 +519,6 @@ fn av1(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
 /// Whether an av1C may hold the OBUs of `data`, each with its size field (AV1 in ISOBMFF 2.3.3).
 fn obus_framed(data: &[u8]) -> bool {
     obus(data).all(|obu| obu.is_ok_and(|o| o.has_size && !o.forbidden))
-}
-
-fn vol(raw: &[u8]) -> &[u8] {
-    let end = raw.windows(4).position(|window| window == [0, 0, 1, 0xB6]).unwrap_or(raw.len());
-    let head = &raw[..end];
-    let has_vol = head
-        .windows(4)
-        .any(|window| window[..3] == [0, 0, 1] && (0x20..=0x2F).contains(&window[3]));
-    if has_vol { head } else { &[] }
 }
 
 fn opus(raw: &[u8]) -> Result<Vec<u8>, HeadError> {

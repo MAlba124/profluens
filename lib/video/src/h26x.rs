@@ -3,6 +3,12 @@
 #![deny(unsafe_code)]
 #![warn(dead_code)]
 
+#[cfg(not(kani))]
+use std::sync::LazyLock;
+
+#[cfg(not(kani))]
+use memchr::memmem::Finder;
+
 use crate::bits::unescape_into;
 use crate::color::{ContentLight, Mastering};
 use crate::side::{Kind, Writer};
@@ -84,36 +90,74 @@ pub fn sei(rbsp: &[u8], scan: &mut Scan<'_>) {
     }
 }
 
-/// Where the first `00 00 01` start code prefix at or past `from` begins (B.1.1). Steps between
-/// the 0x01 bytes by memchr, which a slice payload holds few of.
+// Built once, `memmem::find` builds a searcher per call.
+#[cfg(not(kani))]
+static START_CODE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(&[0, 0, 1]));
+
+/// Where the first `00 00 01` start code prefix at or past `from` begins (B.1.1).
+#[cfg(not(kani))]
 pub fn start_code(data: &[u8], from: usize) -> Option<usize> {
-    let mut at = from.checked_add(2)?;
-    while at < data.len() {
-        let one = at + memchr::memchr(1, &data[at..])?;
-        if data[one - 1] == 0 && data[one - 2] == 0 {
-            return Some(one - 2);
+    Some(from + START_CODE.find(data.get(from..)?)?)
+}
+
+/// Kani reads no SIMD search.
+#[cfg(kani)]
+pub fn start_code(data: &[u8], from: usize) -> Option<usize> {
+    let mut at = from;
+    while at < data.len() && data.len() - at >= 3 {
+        if data[at] == 0 && data[at + 1] == 0 && data[at + 2] == 1 {
+            return Some(at);
         }
-        at = one + 1;
+        at += 1;
     }
     None
+}
+
+/// Where each `00 00 01` start code prefix of `data` begins, in order.
+pub fn start_codes(data: &[u8]) -> impl Iterator<Item = usize> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = start_code(data, from)?;
+        from = at + 3;
+        Some(at)
+    })
+}
+
+/// The units [`nals`] yields, in order.
+pub struct Nals<'a> {
+    rest: &'a [u8],
+}
+
+/// The NAL units of `unit` as slices of it, each from a `00 00 01` start code to the next one.
+/// Bytes ahead of the first start code are skipped. Every trailing zero byte stays on its unit,
+/// the first zero of a four byte start code included, as it may lead the next start code. Two
+/// start codes back to back yield an empty unit.
+pub fn nals(unit: &[u8]) -> Nals<'_> {
+    let rest = start_code(unit, 0).map_or(&[][..], |at| &unit[at + 3..]);
+    Nals { rest }
+}
+
+impl<'a> Iterator for Nals<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let (nal, rest) = match start_code(self.rest, 0) {
+            Some(end) => (&self.rest[..end], &self.rest[end + 3..]),
+            None => (self.rest, &[][..]),
+        };
+        self.rest = rest;
+        Some(nal)
+    }
 }
 
 /// The NAL units of an Annex B access unit (Annex B.2), trailing zero bytes off each. Outside
 /// semver, for profluens-probe and the profluens-vaapi tests.
 #[doc(hidden)]
 pub fn annexb_nals(unit: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut rest = start_code(unit, 0).map_or(&[][..], |at| &unit[at + 3..]);
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let (nal, next) = match start_code(rest, 0) {
-            Some(end) => (&rest[..end], &rest[end + 3..]),
-            None => (rest, &[][..]),
-        };
-        rest = next;
-        Some(trim_zeros(nal))
-    })
+    nals(unit).map(trim_zeros)
 }
 
 fn trim_zeros(nal: &[u8]) -> &[u8] {
@@ -171,35 +215,6 @@ pub fn scan_nals<'a>(
     if el {
         scan.side.push(Kind::DoviEl, &[]);
     }
-}
-
-/// The VUI video signal type and chroma location (H.264 E.1.1, H.265 E.2.1). Outside semver,
-/// for the fuzz target.
-#[doc(hidden)]
-pub fn vui_colour(b: &mut crate::bits::Bits<'_>) -> Option<crate::color::StreamColor> {
-    use crate::color::{ChromaSite, Matrix, Primaries, Range, StreamColor, TransferFn};
-    let mut c = StreamColor::default();
-    if b.flag()? && b.u(8)? == 255 {
-        b.u(16)?;
-        b.u(16)?;
-    }
-    if b.flag()? {
-        b.flag()?; // overscan_appropriate_flag
-    }
-    if b.flag()? {
-        b.u(3)?; // video_format
-        c.range = Some(Range::from_flag(b.flag()?));
-        if b.flag()? {
-            c.primaries = Primaries::from_h273(b.u(8)? as u8);
-            c.transfer = TransferFn::from_h273(b.u(8)? as u8);
-            c.matrix = Matrix::from_h273(b.u(8)? as u8);
-        }
-    }
-    if b.flag()? {
-        c.chroma = ChromaSite::from_h26x(b.ue()?);
-        b.ue()?;
-    }
-    Some(c)
 }
 
 #[cfg(test)]
@@ -392,25 +407,5 @@ mod tests {
             sei_messages(&sei_message(5, &[0; 300])).next().map(|(k, p)| (k, p.len())),
             Some((5, 300))
         );
-    }
-
-    #[test]
-    fn the_vui_signal_type_and_chroma_location() {
-        use crate::bits::{BitWriter, Bits};
-        use crate::color::{ChromaSite, Matrix, Primaries, Range, TransferFn};
-        let mut w = BitWriter::default();
-        w.put(1, 1).put(255, 8).put(4, 16).put(3, 16); // aspect, extended SAR
-        w.put(0, 1); // overscan_info_present_flag
-        w.put(1, 1).put(5, 3).put(0, 1).put(1, 1).put(9, 8).put(16, 8).put(9, 8);
-        w.put(1, 1).ue(2).ue(2);
-        w.put(1, 8);
-        let bytes = w.into_bytes();
-        let c = vui_colour(&mut Bits::new(&bytes)).unwrap();
-        assert_eq!(
-            (c.primaries, c.transfer, c.matrix),
-            (Some(Primaries::Bt2020), Some(TransferFn::Pq), Some(Matrix::Bt2020))
-        );
-        assert_eq!(c.range, Some(Range::Limited));
-        assert_eq!(c.chroma, Some(ChromaSite::TopLeft));
     }
 }

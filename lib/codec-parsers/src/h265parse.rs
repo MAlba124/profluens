@@ -1,9 +1,9 @@
 #![allow(clippy::needless_range_loop)]
 
+use crate::annexb::for_each_range;
 use crate::bits::BitReader;
 use crate::fixed::FixedList;
 use crate::prefixed::{self, Framing};
-use profluens_video::h26x::start_code;
 
 // NAL unit types (Table 7-1). The header is 2 bytes.
 pub const NAL_TRAIL_N: u8 = 0;
@@ -104,14 +104,7 @@ pub fn split_nals_into(au: &[u8], out: &mut Vec<Nal>) {
 
 /// Visits each base layer Annex-B NAL of `au` in order without allocating.
 pub fn for_each_nal(au: &[u8], mut visit: impl FnMut(Nal)) {
-    let Some(first) = start_code(au, 0) else { return };
-    let mut open = first + 3;
-    while let Some(pos) = start_code(au, open) {
-        let end = if pos > open && au[pos - 1] == 0 { pos - 1 } else { pos };
-        emit_nal(au, open, end, &mut visit);
-        open = pos + 3;
-    }
-    emit_nal(au, open, au.len(), &mut visit);
+    for_each_range(au, |start, end| emit_nal(au, start, end, &mut visit));
 }
 
 /// The NALs of a length prefixed sample into `out`, cleared first. See [`prefixed::for_each`].

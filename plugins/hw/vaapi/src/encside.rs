@@ -1,9 +1,12 @@
+use profluens_codec_parsers::annexb::start_codes;
+use profluens_codec_parsers::config::{NalCodec, NalKind};
 use profluens_video::color::{StreamColor, TransferFn};
 use profluens_video::emit::{self, Dropped, Keep};
 use profluens_video::rpu::Fit;
 use profluens_video::side::SIDE_CAP;
 
 use crate::enc::DEPTH_MAX;
+use crate::h264parse;
 
 const FREE: u64 = u64::MAX;
 // escaping grows a record by half at most, the static SEI fits in the slack
@@ -102,20 +105,26 @@ impl Sides {
 
 /// `nal` put in Annex B `au` before its first VCL NAL, after the parameter sets.
 pub(crate) fn insert_before_slices(au: &mut Vec<u8>, nal: &[u8]) {
-    let mut i = 0;
-    while i + 3 < au.len() {
-        if au[i..i + 3] == [0, 0, 1] {
-            if (au[i + 3] >> 1) & 0x3F < 32 {
-                let at = if i > 0 && au[i - 1] == 0 { i - 1 } else { i };
-                au.splice(at..at, nal.iter().copied());
-                return;
-            }
-            i += 3;
-        } else {
-            i += 1;
+    let slice = |&at: &usize| au.get(at + 3).is_some_and(|&head| (head >> 1) & 0x3F < 32);
+    let at = match start_codes(au).find(slice) {
+        Some(at) if at > 0 && au[at - 1] == 0 => at - 1,
+        Some(at) => at,
+        None => au.len(),
+    };
+    au.splice(at..at, nal.iter().copied());
+}
+
+/// Appends Annex B `au` to `out` with four byte lengths for start codes, the parameter sets
+/// dropped.
+pub(crate) fn annexb_to_lengths(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) {
+    h264parse::for_each_nal(au, |nal| {
+        let raw = nal.raw(au);
+        if matches!(codec.kind(raw[0]), NalKind::Vps | NalKind::Sps | NalKind::Pps) {
+            return;
         }
-    }
-    au.extend_from_slice(nal);
+        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(raw);
+    });
 }
 
 #[cfg(test)]
@@ -319,5 +328,21 @@ mod tests {
         assert_eq!(keeps(&with(TransferFn::Hlg), None), Keep::default());
         assert_eq!(keeps(&with(TransferFn::Bt709), fit), Keep::default());
         assert_eq!(keeps(&StreamColor::default(), fit), Keep::default());
+    }
+
+    #[test]
+    fn lengths_replace_start_codes_and_parameter_sets_are_dropped() {
+        let mut au = Vec::new();
+        au.extend_from_slice(&[0, 0, 0, 1, 0x67, 0xAA]); // SPS (dropped)
+        au.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xBB]); // PPS (dropped)
+        au.extend_from_slice(&[0, 0, 1, 0x65, 1, 2, 3]); // IDR slice (3-byte code)
+        let mut avcc = Vec::new();
+        annexb_to_lengths(NalCodec::H264, &au, &mut avcc);
+        assert_eq!(&avcc[..4], &4u32.to_be_bytes(), "length prefix");
+        assert_eq!(&avcc[4..], &[0x65, 1, 2, 3]);
+        let au = [0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 0, 1, 0x26, 1, 9];
+        let mut hvcc = Vec::new();
+        annexb_to_lengths(NalCodec::H265, &au, &mut hvcc);
+        assert_eq!(hvcc, [0, 0, 0, 3, 0x26, 1, 9]);
     }
 }

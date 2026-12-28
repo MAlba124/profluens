@@ -2,7 +2,10 @@
 #![allow(clippy::disallowed_methods)]
 
 use profluens_codec_parsers::adts::Adts;
+use profluens_codec_parsers::annexb::{start_code, start_codes};
+use profluens_codec_parsers::bits::BitReader;
 use profluens_codec_parsers::config::{NalCodec, nal_ranges};
+use profluens_codec_parsers::mpeg::{vol_body, vol_prefix};
 use profluens_containers::bare::sync::{self, SyncKind};
 
 use crate::TrackDesc;
@@ -20,7 +23,7 @@ pub(crate) fn head(family: &str, payload: &[u8]) -> Option<Vec<u8>> {
         "h264/annexb" => sets(NalCodec::H264, payload),
         "h265/annexb" => sets(NalCodec::H265, payload),
         "mpeg1" | "mpeg2" => sequence(payload).map(<[u8]>::to_vec),
-        "mpeg4/asp" => profluens_containers::avi::vol_prefix(payload).map(<[u8]>::to_vec),
+        "mpeg4/asp" => vol_prefix(payload).map(<[u8]>::to_vec),
         "aac" => adts_at(payload).map(|a| a.config().to_vec()),
         _ => audio(family, payload).map(|_| Vec::new()),
     }
@@ -51,22 +54,12 @@ fn sets(codec: NalCodec, payload: &[u8]) -> Option<Vec<u8>> {
 /// The sequence header of MPEG-1 or MPEG-2 video and the extensions right behind it, ISO/IEC
 /// 13818-2 6.2.2.
 fn sequence(payload: &[u8]) -> Option<&[u8]> {
-    let code = |from: usize| {
-        payload.get(from..)?.windows(3).position(|w| w == [0, 0, 1]).map(|at| from + at)
-    };
-    let mut at = 0;
-    let start = loop {
-        at = code(at)?;
-        if *payload.get(at + 3)? == 0xB3 {
-            break at;
-        }
-        at += 3;
-    };
+    let start = start_codes(payload).find(|&at| payload.get(at + 3) == Some(&0xB3))?;
     // the header and its quantiser matrices, then any extension start codes
     let mut end = start + 12;
     payload.get(start..end)?;
     loop {
-        match code(end) {
+        match start_code(payload, end) {
             Some(n) if payload.get(n + 3) == Some(&0xB5) => end = n + 4,
             Some(n) => return Some(&payload[start..n]),
             None => return None,
@@ -117,65 +110,51 @@ pub(crate) fn describe_sequence(head: &[u8], t: &mut TrackDesc) {
     }
 }
 
-/// Bits of a header MSB first, 0 past its end.
-struct Bits<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-
-impl Bits<'_> {
-    fn take(&mut self, n: usize) -> u32 {
-        let (b, p) = (self.b, self.p);
-        self.p += n;
-        (p..p + n)
-            .fold(0, |v, i| v << 1 | u32::from(b.get(i / 8).map_or(0, |x| x >> (7 - i % 8) & 1)))
-    }
-}
-
 /// Pixel aspects by aspect_ratio_info, ISO/IEC 14496-2 Table 6-12.
 const VOL_PAR: [(u32, u32); 6] = [(1, 1), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33)];
 
 /// The size and frame duration of an MPEG-4 Part 2 VOL with a fixed VOP rate, ISO/IEC 14496-2
 /// 6.2.3, a rectangular shape stating its size.
 pub(crate) fn describe_vol(head: &[u8], t: &mut TrackDesc) {
-    let Some(at) = head.windows(4).position(|w| w[..3] == [0, 0, 1] && w[3] & 0xF0 == 0x20) else {
-        return;
-    };
-    let mut r = Bits { b: &head[at + 4..], p: 0 };
-    r.take(9);
-    let verid = match r.take(1) {
-        1 => r.take(7) >> 3,
+    let Some(body) = vol_body(head) else { return };
+    // zeros past its end
+    let mut r = BitReader::new(body);
+    r.u(9);
+    let verid = match r.u(1) {
+        1 => r.u(7) >> 3,
         _ => 1,
     };
-    let par = match r.take(4) {
-        15 => (r.take(8), r.take(8)),
+    let par = match r.u(4) {
+        15 => (r.u(8), r.u(8)),
         a => VOL_PAR.get(a as usize).copied().unwrap_or((1, 1)),
     };
     // vol_control_parameters, then the VBV's 79 bits
-    if r.take(1) == 1 {
-        r.take(3);
-        if r.take(1) == 1 {
-            r.take(79);
+    if r.u(1) == 1 {
+        r.u(3);
+        if r.u(1) == 1 {
+            r.u(32);
+            r.u(32);
+            r.u(15);
         }
     }
-    let shape = r.take(2);
+    let shape = r.u(2);
     if shape == 3 && verid != 1 {
-        r.take(4);
+        r.u(4);
     }
-    r.take(1);
-    let res = r.take(16);
-    r.take(1);
-    let step = match r.take(1) {
-        1 => r.take((32 - res.saturating_sub(1).leading_zeros()).max(1) as usize),
+    r.u(1);
+    let res = r.u(16);
+    r.u(1);
+    let step = match r.u(1) {
+        1 => r.u((32 - res.saturating_sub(1).leading_zeros()).max(1)),
         _ => 0,
     };
-    if shape != 0 || r.p + 29 > r.b.len() * 8 {
+    if shape != 0 || r.bit_pos() + 29 > body.len() * 8 {
         return;
     }
-    r.take(1);
-    let w = r.take(13);
-    r.take(1);
-    (t.width, t.height) = (w, r.take(13));
+    r.u(1);
+    let w = r.u(13);
+    r.u(1);
+    (t.width, t.height) = (w, r.u(13));
     if par.0 > 0 && par.1 > 0 {
         t.par = crate::ratio(u64::from(par.0), u64::from(par.1));
     }

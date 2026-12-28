@@ -424,22 +424,6 @@ pub fn mp3_form(frame: &[u8]) -> Option<(u32, u32)> {
     Some((header.sample_rate_hz, u32::from(header.channel_count())))
 }
 
-/// Whether every NAL unit of `b` has a 4 octet length, is not empty and ends inside.
-pub fn nal4_whole(b: &[u8]) -> bool {
-    let mut at = 0usize;
-    while at < b.len() {
-        let Some(n) = b.get(at..at + 4).map(|l| u32::from_be_bytes([l[0], l[1], l[2], l[3]]))
-        else {
-            return false;
-        };
-        match (at + 4).checked_add(n as usize) {
-            Some(end) if n > 0 && end <= b.len() => at = end,
-            _ => return false,
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -545,14 +529,5 @@ mod tests {
         assert_eq!(Audio::from_meta(10.0), Audio::Aac);
         assert_eq!(Audio::from_meta(1e9), Audio::Reserved);
         assert!(Video::Screen.family().is_none() && Audio::Speex.family().is_none());
-    }
-
-    #[test]
-    fn nal_lengths_are_checked_whole() {
-        assert!(nal4_whole(&[0, 0, 0, 1, 0x65, 0, 0, 0, 2, 1, 2]));
-        assert!(!nal4_whole(&[0, 0, 0, 0]), "empty");
-        assert!(!nal4_whole(&[0, 0, 0, 3, 1]), "past the end");
-        assert!(!nal4_whole(&[0, 0, 1]), "a short length");
-        assert!(nal4_whole(&[]));
     }
 }

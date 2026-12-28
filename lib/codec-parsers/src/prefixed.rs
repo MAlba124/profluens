@@ -70,6 +70,21 @@ pub fn for_each(sample: &[u8], length_size: u8, mut f: impl FnMut(usize, usize))
     }
 }
 
+/// Whether every unit of `sample` has a four octet length, is not empty and ends inside. Such a
+/// sample turns into Annex B in place.
+pub fn four_byte_whole(sample: &[u8]) -> bool {
+    let mut at = 0usize;
+    while at < sample.len() {
+        let Some(field) = sample.get(at..at + 4) else { return false };
+        let len = u32::from_be_bytes([field[0], field[1], field[2], field[3]]) as usize;
+        match (at + 4).checked_add(len) {
+            Some(end) if len > 0 && end <= sample.len() => at = end,
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn u16_at(b: &[u8], at: usize) -> Option<usize> {
     let field = b.get(at..at.checked_add(2)?)?;
     Some(usize::from(u16::from_be_bytes([field[0], field[1]])))
@@ -290,5 +305,14 @@ mod tests {
         assert_eq!(read.turned(Some("h265/annexb")), Framing::AnnexB);
         assert_eq!(Framing::AnnexB.turned(Some("h264/avcc")), due);
         assert_eq!(Framing::AnnexB.past_record(Some(2)), Framing::AnnexB);
+    }
+
+    #[test]
+    fn nal_lengths_are_checked_whole() {
+        assert!(four_byte_whole(&[0, 0, 0, 1, 0x65, 0, 0, 0, 2, 1, 2]));
+        assert!(!four_byte_whole(&[0, 0, 0, 0]), "empty");
+        assert!(!four_byte_whole(&[0, 0, 0, 3, 1]), "past the end");
+        assert!(!four_byte_whole(&[0, 0, 1]), "a short length");
+        assert!(four_byte_whole(&[]));
     }
 }

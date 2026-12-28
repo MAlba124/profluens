@@ -58,7 +58,7 @@ fn parse(t: &Tag<'_>, len: usize) {
             let Some(v) = codec::video_tag(t.body) else { return };
             assert!(v.from <= v.to && v.to <= t.body.len(), "{v:?}");
             assert!((-(1 << 23)..1 << 23).contains(&v.cts));
-            let _ = codec::nal4_whole(&t.body[v.from..v.to]);
+            let _ = profluens_codec_parsers::prefixed::four_byte_whole(&t.body[v.from..v.to]);
         }
         tag::AUDIO => {
             let Some(a) = codec::audio_tag(t.body) else { return };

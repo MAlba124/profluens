@@ -22,6 +22,7 @@ use profluens_core::pipeline::Pipeline;
 use profluens_core::time::Timestamp;
 use profluens_dav1d::dav1d;
 use profluens_dav1d::{Av1Dec, Av1DecError};
+use profluens_video::av1::{OBU_SEQUENCE_HEADER, next_obu};
 
 const FRAME_NS: u64 = 40_000_000;
 
@@ -395,23 +396,16 @@ fn with_idc(units: &[Vec<u8>], idc: u16) -> Vec<Vec<u8>> {
     for unit in &mut units {
         let mut at = 0;
         while at < unit.len() {
-            let h = unit[at];
-            let head = at + 1 + usize::from(h & 0x04 != 0);
-            let (mut size, mut n) = (0, 0);
-            while unit[head + n] & 0x80 != 0 {
-                size |= usize::from(unit[head + n] & 0x7F) << (7 * n);
-                n += 1;
-            }
-            size |= usize::from(unit[head + n]) << (7 * n);
-            let payload = head + n + 1;
-            if (h >> 3) & 0xF == 1 {
+            let (obu, len) = next_obu(&unit[at..]).unwrap();
+            let (kind, payload) = (obu.obu_type, at + len - obu.payload.len());
+            if kind == OBU_SEQUENCE_HEADER {
                 let mut bits = u32::from_be_bytes(unit[payload..payload + 4].try_into().unwrap());
                 assert_eq!(bits >> 20 & 0xDF, 0, "no reduced header, no timing, one point");
                 bits = bits & !(0xFFF << 8) | u32::from(idc) << 8;
                 unit[payload..payload + 4].copy_from_slice(&bits.to_be_bytes());
                 found += 1;
             }
-            at = payload + size;
+            at += len;
         }
     }
     assert!(found > 0, "a sequence header");

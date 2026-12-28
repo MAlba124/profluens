@@ -8,12 +8,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
-use profluens_vaapi::colour;
 use profluens_vaapi::h264parse::{
     self as p, BitReader, Nal, PocState, Pps, SliceHeader, SliceType, Sps, non_reference,
     parse_pps, parse_slice_header, parse_sps, split_nals, split_nals_into,
 };
-use profluens_video::color::HdrStatic;
+use profluens_video::h26x::{self, Scan};
+use profluens_video::side::{self, SIDE_CAP};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&knob, rest)) = data.split_first() else {
@@ -43,8 +43,8 @@ fn stream(au: &[u8]) {
             }
             p::NAL_PPS => pps = parse_pps(raw).inspect(check_pps).or(pps),
             p::NAL_SEI => {
-                let mut hdr = HdrStatic::default();
-                let _ = colour::sei_hdr(&de_emulate(&raw[1..]), &mut hdr);
+                let mut records = [0u8; SIDE_CAP];
+                h26x::sei(&de_emulate(&raw[1..]), &mut Scan::new(side::Writer::new(&mut records)));
             }
             p::NAL_SLICE_NON_IDR | p::NAL_SLICE_IDR => {
                 if let (Some(s), Some(q)) = (&sps, &pps) {
@@ -279,16 +279,17 @@ fn bits(b: &[u8]) {
             Ue(_) => {
                 let v = r.ue();
                 let used = r.bit_pos() - at;
-                assert!(v == 0 || used == 2 * (v + 1).ilog2() as usize + 1, "ue {v} in {used}");
+                let coded = 2 * (u64::from(v) + 1).ilog2() as usize + 1;
+                assert!(v == 0 || used == coded, "ue {v} in {used}");
                 used
             }
             Se(_) => {
-                let v = r.se();
-                assert!(v != i32::MIN);
+                r.se();
                 r.bit_pos() - at
             }
         };
-        assert!(step <= 64 && r.bit_pos() == at + step);
+        // ue(u32::MAX) and se(i32::MIN) take 65
+        assert!(step <= 65 && r.bit_pos() == at + step);
     }
 }
 

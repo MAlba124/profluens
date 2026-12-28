@@ -3,7 +3,7 @@
 #![deny(unsafe_code)]
 #![warn(dead_code)]
 
-/// Outside semver, for the fuzz target.
+/// Outside semver, for the workspace's own parsers.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Bits<'a> {
@@ -51,20 +51,16 @@ impl<'a> Bits<'a> {
         Some(())
     }
 
-    /// Exp-Golomb `ue(v)` (H.264 9.1), up to 32 bits of value.
+    /// Exp-Golomb `ue(v)`, at most 2^32 - 2 (H.264 9.1).
     pub fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while !self.flag()? {
             zeros += 1;
-            if zeros > 32 {
+            if zeros > 31 {
                 return None;
             }
         }
-        if zeros == 0 {
-            return Some(0);
-        }
-        let rest = u64::from(self.u(zeros)?);
-        u32::try_from((1u64 << zeros) - 1 + rest).ok()
+        Some((1u32 << zeros) - 1 + self.u(zeros)?)
     }
 }
 
@@ -141,6 +137,13 @@ mod tests {
         assert_eq!(b.ue(), Some(1));
         assert_eq!(b.ue(), Some(2));
         assert_eq!(b.ue(), Some(3));
+        let coded = |value: u32| {
+            let mut w = BitWriter::default();
+            w.ue(value);
+            w.into_bytes()
+        };
+        assert_eq!(Bits::new(&coded(u32::MAX - 1)).ue(), Some(u32::MAX - 1));
+        assert_eq!(Bits::new(&coded(u32::MAX)).ue(), None, "past the range of ue(v)");
     }
 
     #[test]

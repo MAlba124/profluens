@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::mkv::Reframer;
+use profluens_codec_parsers::prefixed;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
@@ -658,7 +659,9 @@ impl Live {
         let nal = t.nal;
         let conv = match nal {
             None => Conv::Copy,
-            Some(Reframer::Nal { length_size: 4 }) if codec::nal4_whole(payload) => Conv::Nal4,
+            Some(Reframer::Nal { length_size: 4 }) if prefixed::four_byte_whole(payload) => {
+                Conv::Nal4
+            }
             Some(reframer) => match reframer.reframe_into(payload, &mut self.reframed) {
                 Ok(bytes) if !bytes.is_empty() => Conv::Copy,
                 Ok(_) => return,

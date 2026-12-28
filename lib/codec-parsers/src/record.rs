@@ -78,7 +78,8 @@ fn parse_hvcc(data: &[u8]) -> Result<(Vec<u8>, usize), RecordError> {
     Ok((head, length_size))
 }
 
-fn append_nal(out: &mut Vec<u8>, nal: &[u8]) {
+/// `nal` onto `out` behind a four byte start code.
+pub fn append_nal(out: &mut Vec<u8>, nal: &[u8]) {
     out.extend_from_slice(&START_CODE);
     out.extend_from_slice(nal);
 }

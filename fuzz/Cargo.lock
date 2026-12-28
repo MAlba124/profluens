@@ -209,7 +209,6 @@ dependencies = [
 name = "profluens-codec-parsers"
 version = "0.2.0"
 dependencies = [
- "memchr",
  "profluens-video",
 ]
 
@@ -300,6 +299,7 @@ name = "profluens-libflac"
 version = "0.2.0"
 dependencies = [
  "profluens-audio",
+ "profluens-codec-parsers",
  "profluens-core",
  "profluens-libflac-sys",
  "profluens-registry",
@@ -383,6 +383,7 @@ dependencies = [
 name = "profluens-tags"
 version = "0.3.0"
 dependencies = [
+ "profluens-codec-parsers",
  "profluens-containers",
  "profluens-core",
  "profluens-probe",

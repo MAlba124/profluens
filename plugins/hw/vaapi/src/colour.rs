@@ -5,9 +5,7 @@ pub use profluens_codec_parsers::color::vui_signal;
 use profluens_video::color::{
     ContentLight, HdrStatic, Mastering, Matrix, Primaries, Range, StreamColor, TransferFn,
 };
-
-const SEI_MASTERING_DISPLAY: u32 = 137;
-const SEI_CONTENT_LIGHT: u32 = 144;
+use profluens_video::h26x::{SEI_CONTENT_LIGHT, SEI_MASTERING_DISPLAY};
 
 /// What an encoder's VUI states of `c`, the full range flag and the primaries, transfer and
 /// matrix as H.273, 2 where unstated. None when `c` states none of the three and no full range,
@@ -60,39 +58,6 @@ pub fn hdr_sei_rbsp(h: &HdrStatic) -> Option<Vec<u8>> {
 /// never asked keeps its metadata, an SDR VUI must not carry it.
 pub fn static_sei_rbsp(vui: &StreamColor, h: &HdrStatic) -> Option<Vec<u8>> {
     vui.transfer.is_some_and(TransferFn::is_hdr).then(|| hdr_sei_rbsp(h)).flatten()
-}
-
-/// Each message found replaces its part whole, it persists until the next of its kind (H.265
-/// D.3.28, D.3.35).
-pub fn sei_hdr(rbsp: &[u8], hdr: &mut HdrStatic) -> bool {
-    let mut found = false;
-    let mut at = 0;
-    // sei_message() (H.265 7.3.5, H.264 7.3.2.3.1). A 0x80 where the next message would start ends
-    // it.
-    while at < rbsp.len() && rbsp[at] != 0x80 {
-        let (Some(kind), Some(size)) = (sei_number(rbsp, &mut at), sei_number(rbsp, &mut at))
-        else {
-            break;
-        };
-        let Some(payload) = rbsp.get(at..at + size as usize) else {
-            break;
-        };
-        at += size as usize;
-        match kind {
-            SEI_MASTERING_DISPLAY => {
-                if let Some(m) = Mastering::from_st2086(payload) {
-                    (hdr.mastering, found) = (m, true);
-                }
-            }
-            SEI_CONTENT_LIGHT => {
-                if let Some(l) = ContentLight::from_cta861(payload) {
-                    (hdr.light, found) = (l, true);
-                }
-            }
-            _ => {}
-        }
-    }
-    found
 }
 
 pub struct HdrCarry {
@@ -186,23 +151,13 @@ fn settle(
     *hdr != before
 }
 
-fn sei_number(rbsp: &[u8], at: &mut usize) -> Option<u32> {
-    let mut v = 0u32;
-    loop {
-        let b = *rbsp.get(*at)?;
-        *at += 1;
-        v = v.checked_add(u32::from(b))?;
-        if b != 0xFF {
-            return Some(v);
-        }
-    }
-}
-
 #[cfg(test)]
 // Test fixtures.
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use profluens_video::h26x::{self, Scan};
+    use profluens_video::side::Writer;
 
     /// The SEI x265 writes for `master-display=G(13250,34500)B(7500,3000)R(34000,16000)
     /// WP(15635,16450)L(10000000,50)` and `max-cll=1000,400`, both in one NAL.
@@ -217,10 +172,17 @@ mod tests {
         p
     }
 
+    fn read(rbsp: &[u8]) -> HdrStatic {
+        let mut side = [0u8; 64];
+        let mut scan = Scan::new(Writer::new(&mut side));
+        h26x::sei(rbsp, &mut scan);
+        let (mastering, light) = (scan.mastering, scan.light);
+        HdrStatic { mastering: mastering.unwrap_or_default(), light: light.unwrap_or_default() }
+    }
+
     #[test]
     fn hdr10_sei_states_the_display_in_rgb_order_and_the_light_level() {
-        let mut hdr = HdrStatic::default();
-        assert!(sei_hdr(&hdr10_sei(), &mut hdr));
+        let hdr = read(&hdr10_sei());
         let m = hdr.mastering;
         assert_eq!(m.primaries, [[34000, 16000], [13250, 34500], [7500, 3000]]);
         assert_eq!(m.white, [15635, 16450]);
@@ -231,13 +193,11 @@ mod tests {
 
     #[test]
     fn the_written_sei_reads_back_as_it_was() {
-        let mut hdr = HdrStatic::default();
-        assert!(sei_hdr(&hdr10_sei(), &mut hdr));
+        let hdr = read(&hdr10_sei());
         assert_eq!(hdr_sei_rbsp(&hdr).as_deref(), Some(&hdr10_sei()[..]), "x265's bytes");
         let light =
             HdrStatic { light: ContentLight { max_cll: 600, max_fall: 0 }, ..HdrStatic::default() };
-        let mut back = HdrStatic::default();
-        assert!(sei_hdr(&hdr_sei_rbsp(&light).expect("a light level"), &mut back));
+        let back = read(&hdr_sei_rbsp(&light).expect("a light level"));
         assert_eq!(back, light, "the light level alone");
         assert_eq!(hdr_sei_rbsp(&HdrStatic::default()), None);
     }
@@ -274,18 +234,5 @@ mod tests {
         assert_eq!(static_sei_rbsp(&vui(TransferFn::Bt709), &hdr), None, "a tone map undone");
         assert_eq!(static_sei_rbsp(&StreamColor::default(), &hdr), None, "unstated");
         assert_eq!(static_sei_rbsp(&vui(TransferFn::Pq), &HdrStatic::default()), None);
-    }
-
-    #[test]
-    fn other_messages_and_a_cut_payload_leave_it_alone() {
-        let mut hdr = HdrStatic::default();
-        let mut p = vec![5, 0xFF, 45];
-        p.extend(std::iter::repeat_n(0xAB, 300));
-        p.push(0x80);
-        assert!(!sei_hdr(&p, &mut hdr));
-        assert!(hdr.is_empty());
-        let cut = &hdr10_sei()[..20];
-        assert!(!sei_hdr(cut, &mut hdr));
-        assert!(hdr.is_empty());
     }
 }

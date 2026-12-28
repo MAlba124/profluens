@@ -2,12 +2,11 @@
 //! muxer. Untrusted bytes, bounds checked.
 
 use std::fmt;
-use std::sync::LazyLock;
-
-use memchr::memmem::Finder;
 
 use profluens_video::av1::{OBU_SEQUENCE_HEADER, OBU_TEMPORAL_DELIMITER, ObuError, next_obu};
+use profluens_video::bits::{Bits, unescape_into};
 
+use crate::annexb::{start_code, unit_end};
 use crate::av1::{SequenceError, SequenceHeader, parse_sequence_header};
 pub use crate::param_sets::ParamSets;
 
@@ -79,14 +78,6 @@ impl NalCodec {
     }
 }
 
-// Built once, `memmem::find` builds a searcher per call.
-static START_CODE: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(&[0, 0, 1]));
-
-fn start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-    let i = from + START_CODE.find(data.get(from..)?)?;
-    Some(if i > from && data[i - 1] == 0 { (i - 1, 4) } else { (i, 3) })
-}
-
 /// The ranges [`nal_ranges`] yields, in order.
 pub struct NalRanges<'a> {
     data: &'a [u8],
@@ -103,7 +94,7 @@ pub struct NalRanges<'a> {
 /// - [`crate::h264parse::for_each_nal`] drops the one zero ahead of a start code and keeps the
 ///   rest.
 pub fn nal_ranges(data: &[u8]) -> NalRanges<'_> {
-    NalRanges { data, next: start_code(data, 0).map(|(at, len)| at + len) }
+    NalRanges { data, next: start_code(data, 0).map(|at| at + 3) }
 }
 
 impl Iterator for NalRanges<'_> {
@@ -113,7 +104,7 @@ impl Iterator for NalRanges<'_> {
         loop {
             let begin = self.next?;
             let (mut end, after) = match start_code(self.data, begin) {
-                Some((at, len)) => (at, Some(at + len)),
+                Some(at) => (at, Some(at + 3)),
                 None => (self.data.len(), None),
             };
             self.next = after;
@@ -152,7 +143,7 @@ pub fn to_length_prefixed_in_place(data: &mut [u8]) {
     let mut at = 0usize;
     while at + 4 <= data.len() {
         // Read before the write, the next start code is found from the unit's start.
-        let next = start_code(data, at + 4).map_or(data.len(), |(n, _)| n);
+        let next = start_code(data, at + 4).map_or(data.len(), |code| unit_end(data, at + 4, code));
         let len = (next - at - 4) as u32;
         data[at..at + 4].copy_from_slice(&len.to_be_bytes());
         at = next;
@@ -404,66 +395,6 @@ pub fn unreferenced(codec: NalCodec, head: &[u8], au: &[u8]) -> bool {
     vcl
 }
 
-/// Payload bytes with emulation prevention removed (H.264 section 7.4.1).
-fn unescape(nal: &[u8], out: &mut [u8]) -> usize {
-    let (mut w, mut zeros) = (0usize, 0u32);
-    for &b in nal {
-        if w == out.len() {
-            break;
-        }
-        if zeros >= 2 && b == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if b == 0 { zeros + 1 } else { 0 };
-        out[w] = b;
-        w += 1;
-    }
-    w
-}
-
-struct Bits<'a> {
-    data: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Bits<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, at: 0 }
-    }
-
-    fn bit(&mut self) -> Option<u32> {
-        let b = *self.data.get(self.at / 8)?;
-        let v = (b >> (7 - self.at % 8)) & 1;
-        self.at += 1;
-        Some(u32::from(v))
-    }
-
-    fn bits(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | self.bit()?;
-        }
-        Some(v)
-    }
-
-    fn skip(&mut self, n: usize) -> Option<()> {
-        self.at = self.at.checked_add(n)?;
-        (self.at <= self.data.len() * 8).then_some(())
-    }
-
-    fn ue(&mut self) -> Option<u32> {
-        let mut zeros = 0u32;
-        while self.bit()? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AvcSps {
     pub profile: u8,
@@ -485,13 +416,13 @@ pub struct AvcSps {
 /// decoder or anything that needs the picture size wants the parser.
 pub fn avc_sps(nal: &[u8]) -> Result<AvcSps, ConfigError> {
     let mut raw = [0u8; 64];
-    let n = unescape(nal, &mut raw);
+    let n = unescape_into(nal, &mut raw);
     let f = || -> Option<AvcSps> {
         let mut r = Bits::new(&raw[..n]);
         r.skip(8)?;
-        let profile = r.bits(8)? as u8;
-        let compat = r.bits(8)? as u8;
-        let level = r.bits(8)? as u8;
+        let profile = r.u(8)? as u8;
+        let compat = r.u(8)? as u8;
+        let level = r.u(8)? as u8;
         r.ue()?;
         let (mut chroma, mut luma_bits, mut chroma_bits) = (1u8, 0u8, 0u8);
         if matches!(
@@ -500,7 +431,7 @@ pub fn avc_sps(nal: &[u8]) -> Result<AvcSps, ConfigError> {
         ) {
             chroma = r.ue()?.min(3) as u8;
             if chroma == 3 {
-                r.bit()?;
+                r.flag()?;
             }
             luma_bits = r.ue()?.min(7) as u8;
             chroma_bits = r.ue()?.min(7) as u8;
@@ -534,20 +465,20 @@ pub struct HevcSps {
 /// A muxer writing a record wants this one, a decoder or a display size wants the parser.
 pub fn hevc_sps(nal: &[u8]) -> Result<HevcSps, ConfigError> {
     let mut raw = [0u8; 256];
-    let n = unescape(nal, &mut raw);
+    let n = unescape_into(nal, &mut raw);
     let f = || -> Option<HevcSps> {
         let mut r = Bits::new(&raw[..n]);
         r.skip(16)?;
-        r.bits(4)?;
-        let sub = r.bits(3)? as usize;
-        let nested = r.bit()? == 1;
+        r.u(4)?;
+        let sub = r.u(3)? as usize;
+        let nested = r.flag()?;
         let mut ptl = [0u8; 12];
         for b in ptl.iter_mut() {
-            *b = r.bits(8)? as u8;
+            *b = r.u(8)? as u8;
         }
         let mut present = [(false, false); 8];
         for p in present.iter_mut().take(sub) {
-            *p = (r.bit()? == 1, r.bit()? == 1);
+            *p = (r.flag()?, r.flag()?);
         }
         if sub > 0 {
             r.skip(2 * (8 - sub))?;
@@ -558,11 +489,11 @@ pub fn hevc_sps(nal: &[u8]) -> Result<HevcSps, ConfigError> {
         r.ue()?;
         let chroma = r.ue()?.min(3) as u8;
         if chroma == 3 {
-            r.bit()?;
+            r.flag()?;
         }
         let width = r.ue()?;
         let height = r.ue()?;
-        if r.bit()? == 1 {
+        if r.flag()? {
             for _ in 0..4 {
                 r.ue()?;
             }

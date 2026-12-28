@@ -163,11 +163,6 @@ struct PadTrack {
     linked: bool,
 }
 
-/// A sample entry of length prefixed NAL units led by an `avcC` or `hvcC` record.
-fn is_nal_entry(kind: &FourCc) -> bool {
-    matches!(kind, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" | b"dva1" | b"dvav")
-}
-
 /// Whether every consumer of `pad`, the track's, names the track's stored family ahead of its
 /// Annex B one. Then the samples go out untouched, neither rewritten here nor scanned for start
 /// codes there. A consumer that takes any family is one of Annex B, as it always was.
@@ -716,7 +711,7 @@ impl Mp4Demux {
         entry: &SampleEntry,
         passthrough: bool,
     ) -> Result<(&'static str, Vec<u8>, Reframer), Mp4Error> {
-        if passthrough && is_nal_entry(&entry.kind) {
+        if passthrough && codec::is_nal_entry(&entry.kind) {
             let k = &entry.kind;
             if entry.config_record.is_empty() {
                 return Err(Mp4Error::NoConfigRecord { entry: *k });
@@ -760,7 +755,7 @@ impl Mp4Demux {
     }
 
     fn can_store_entry(entry: &SampleEntry, passthrough: bool) -> bool {
-        if passthrough || !is_nal_entry(&entry.kind) || entry.config_record.is_empty() {
+        if passthrough || !codec::is_nal_entry(&entry.kind) || entry.config_record.is_empty() {
             return false;
         }
         let is_hevc = crate::mp4::codec::is_hevc_entry(&entry.kind);

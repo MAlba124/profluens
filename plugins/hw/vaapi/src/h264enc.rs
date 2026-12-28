@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use profluens_codec_parsers::config::NalCodec;
 use profluens_codec_parsers::level;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
@@ -28,11 +29,11 @@ use crate::bitwriter::{BitWriter, annexb_nal};
 use crate::colour;
 use crate::enc::{self, EncEngine, FrameBufs, InFormat, PadOut, RawPixFmt, Staged, Stamp};
 use crate::encshell;
+use crate::encside;
 use crate::error::{VaapiErrorKind as K, Warned, failed};
 use crate::ffi;
 use crate::gpuframe::{self, GpuFrameChannel, GpuFrameHeader};
 use crate::gpuin::{self, GpuIn, Input};
-use crate::h264parse;
 use crate::probe;
 use crate::stats::Stats;
 use crate::va::{self, Buffer as VaBuffer, Display, SurfaceFormat};
@@ -622,7 +623,7 @@ impl VaapiH264Enc {
             head.iter().for_each(|h| b.coded.extend_from_slice(h));
             map.append_to(&mut b.coded);
             b.conv.clear();
-            annexb_to_avcc(&b.coded, &mut b.conv);
+            encside::annexb_to_lengths(NalCodec::H264, &b.coded, &mut b.conv);
             self.staged.send_or_stage(&mut Self::pad(ctx), &mut b.conv, f.stamp)?;
         } else {
             self.staged.send_coded(&mut Self::pad(ctx), &head, &map, f.stamp)?;
@@ -1251,18 +1252,6 @@ fn avcc_record(sps_nal: &[u8], pps_nal: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Appends `au` to `out` with 4-byte lengths for start codes, SPS and PPS dropped.
-fn annexb_to_avcc(au: &[u8], out: &mut Vec<u8>) {
-    h264parse::for_each_nal(au, |nal| {
-        if matches!(nal.unit_type, h264parse::NAL_SPS | h264parse::NAL_PPS) {
-            return;
-        }
-        let raw = nal.raw(au);
-        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
-        out.extend_from_slice(raw);
-    });
-}
-
 impl Element for VaapiH264Enc {
     fn desc(&self) -> &'static ElementDesc {
         if self.gpu.is_some() { &DESC_GPU } else { &DESC }
@@ -1494,6 +1483,7 @@ impl Element for VaapiH264Enc {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::h264parse;
 
     #[test]
     fn the_avc1_bytes_are_known_from_size_and_rate() {
@@ -1661,18 +1651,6 @@ mod tests {
         let sps_len = u16::from_be_bytes([rec[6], rec[7]]) as usize;
         assert_eq!(sps_len, 6, "SPS NAL length (start code stripped)");
         assert_eq!(&rec[8..8 + sps_len], &sps[4..]);
-    }
-
-    #[test]
-    fn annexb_to_avcc_drops_parameter_sets_and_length_prefixes() {
-        let mut au = Vec::new();
-        au.extend_from_slice(&[0, 0, 0, 1, 0x67, 0xAA]); // SPS (dropped)
-        au.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xBB]); // PPS (dropped)
-        au.extend_from_slice(&[0, 0, 1, 0x65, 1, 2, 3]); // IDR slice (3-byte code)
-        let mut avcc = Vec::new();
-        annexb_to_avcc(&au, &mut avcc);
-        assert_eq!(&avcc[..4], &4u32.to_be_bytes(), "length prefix");
-        assert_eq!(&avcc[4..], &[0x65, 1, 2, 3]);
     }
 
     #[test]

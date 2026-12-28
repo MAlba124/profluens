@@ -1,6 +1,7 @@
 // App-side setup before any pipeline, the buffers of one open.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_codec_parsers::head::nal_codec;
 use profluens_containers::mpegts::{
     Codec, Config, Demux, Encryption, Event, StreamInfo, UF_SCRAMBLED, Unwrapper,
 };
@@ -216,7 +217,7 @@ impl State {
                 }
                 t.head = d.put(&head);
             }
-            let nal = sps::nal_codec(family);
+            let nal = nal_codec(family);
             if let Some(codec) = nal {
                 t.colour.hdr = sps::sei_hdr(codec, sniff);
             }

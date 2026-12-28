@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use profluens_codec_parsers::config::{NalCodec, ParamSets};
 use profluens_containers::mkv::mux_multi::HELD_BUFS;
@@ -61,6 +61,25 @@ struct Frame {
     bytes: Vec<u8>,
 }
 
+/// The sink's count as the watching source waits for it to stand still.
+#[derive(Clone, Copy)]
+struct Settling {
+    since: Instant,
+    count: usize,
+    moved: Instant,
+}
+
+impl Settling {
+    /// The sink runs when it is scheduled, so its count says what the mux let go once it rests.
+    const REST: Duration = Duration::from_millis(100);
+    /// Under the second a mux waits for a stalled pad, else that would let go what it holds.
+    const MOST: Duration = Duration::from_millis(700);
+
+    fn over(&self) -> bool {
+        self.since.elapsed() > Self::MOST || self.count > 0 && self.moved.elapsed() > Self::REST
+    }
+}
+
 struct Src {
     family: &'static str,
     fields: Vec<(&'static str, ValueDesc)>,
@@ -71,6 +90,7 @@ struct Src {
     stall: Option<(usize, Arc<AtomicBool>)>,
     done: Option<Arc<AtomicBool>>,
     watch: Option<(usize, Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+    settling: Option<Settling>,
     /// Set once frame `.0` is sent.
     signal: Option<(usize, Arc<AtomicBool>)>,
     /// Passes in a row on a dry pool before the source fails, so a stall ends the run.
@@ -115,6 +135,7 @@ impl Src {
             stall: None,
             done: None,
             watch: None,
+            settling: None,
             signal: None,
             give_up: None,
             dry: 0,
@@ -185,7 +206,16 @@ impl Element for Src {
         if let Some((i, sink, seen)) = &self.watch
             && self.at == *i
         {
-            seen.store(sink.load(Ordering::Acquire), Ordering::Release);
+            let (now, count) = (Instant::now(), sink.load(Ordering::Acquire));
+            let at = self.settling.get_or_insert(Settling { since: now, count, moved: now });
+            if at.count != count {
+                (at.count, at.moved) = (count, now);
+            }
+            if !at.over() {
+                ctx.wake_within(Duration::from_millis(1));
+                return Ok(Flow::Ok);
+            }
+            seen.store(count, Ordering::Release);
         }
         while self.kept.len() < self.keep {
             let Some(buf) = ctx.try_alloc() else {

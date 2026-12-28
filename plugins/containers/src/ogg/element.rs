@@ -924,10 +924,11 @@ impl OggDemux {
             return;
         }
         self.published = true;
+        let chained = chain::tail_is_chained(&self.tail, serial, &self.group0);
         let total = self.links.as_ref().map(Links::total_ns);
-        let duration = total
-            .or(self.known)
-            .or_else(|| crate::ogg::stream_duration_ns(bos, &self.tail, serial));
+        let duration = total.or(self.known).or_else(|| {
+            (!chained).then(|| crate::ogg::stream_duration_ns(bos, &self.tail, serial)).flatten()
+        });
         self.ends = duration;
         let tail = self.tail.len();
         self.tail = Vec::new();

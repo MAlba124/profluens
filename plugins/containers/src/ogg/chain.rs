@@ -431,5 +431,44 @@ pub fn last_page_serial(tail: &[u8]) -> Option<u32> {
     }
 }
 
+/// True when `tail` shows a chained link past the first link of `serial` (and its `group0`
+/// siblings when known).
+pub(crate) fn tail_is_chained(tail: &[u8], serial: u32, group0: &[u32]) -> bool {
+    if !group0.is_empty() {
+        return last_page_serial(tail)
+            .is_some_and(|last| last != serial && !group0.contains(&last));
+    }
+    let Some(mut at) = tail.len().checked_sub(CAPTURE_PATTERN.len()) else {
+        return false;
+    };
+    let mut spent = 0usize;
+    let mut later_bos = false;
+    loop {
+        if tail[at..].starts_with(&CAPTURE_PATTERN) {
+            match PageHeader::parse(&tail[at..]) {
+                Ok(page) => {
+                    if later_bos && (!page.is_bos() || page.is_eos()) {
+                        return true;
+                    }
+                    if page.is_bos() && page.serial() != serial {
+                        later_bos = true;
+                    }
+                }
+                Err(PageError::BadCrc { len, .. }) => {
+                    spent += len;
+                    if spent > TAIL_CRC_MAX {
+                        return false;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        let Some(prev) = at.checked_sub(1) else {
+            return false;
+        };
+        at = prev;
+    }
+}
+
 #[cfg(all(test, feature = "ogg_demux", feature = "ogg_mux"))]
 mod tests;

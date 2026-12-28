@@ -1424,3 +1424,36 @@ fn skeleton_bos_is_skipped_before_locking_first_track() {
         vec![opus_head.to_vec(), opus_tags.to_vec(), media.to_vec(), media.to_vec()]
     );
 }
+
+/// Without a link scan, a pushed chained file whose tail still holds the first link's last page
+/// must report unknown duration rather than the first link's length.
+#[test]
+fn pushed_chained_extent_reports_unknown_duration() {
+    use profluens_containers::ogg::page::write_page;
+
+    let head = b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0";
+    let tags = b"OpusTags\0\0\0\0\0\0\0\0";
+    let packet = [31u8 << 3, 0];
+    let mut audio_payload = Vec::with_capacity(100);
+    let mut lacing = Vec::with_capacity(50);
+    for _ in 0..50 {
+        lacing.push(packet.len() as u8);
+        audio_payload.extend_from_slice(&packet);
+    }
+
+    let mut file = Vec::new();
+    for serial in [1u32, 2] {
+        write_page(&mut file, 0x02, 0, serial, 0, &[head.len() as u8], head);
+        write_page(&mut file, 0, 0, serial, 1, &[tags.len() as u8], tags);
+        write_page(&mut file, 0x04, 48_000, serial, 2, &lacing, &audio_payload);
+    }
+
+    let path = std::env::temp_dir()
+        .join(format!("pf_ogg_pull_chained_extent_{}.ogg", std::process::id()));
+    std::fs::write(&path, &file).expect("write chained fixture");
+    let out = demux(&path, PUSH);
+    let _ = std::fs::remove_file(&path);
+
+    let index = out.index.as_deref().expect("published index");
+    assert_eq!(index.duration, Timestamp::NONE);
+}

@@ -230,6 +230,7 @@ impl Film<'_> {
             for ms in pictures.filter(|_| picture > 0) {
                 // a lace of fixed sizes says the frames past the first ahead of them
                 let mut data = vec![0x10; picture];
+                data[0] |= u8::from(ms % 1_000 != 0 || !(self.key)(sec));
                 if self.laced {
                     data.insert(0, 1);
                 }
@@ -792,7 +793,10 @@ fn cued_that(lasts: bool) -> (Vec<u8>, u64) {
     let mut out = Vec::new();
     writer.write_header(&mut out).unwrap();
     for ms in (0..60_000).step_by(PICTURE_MS as usize) {
-        writer.write_frame(&mut out, 1, ms * MS, &[0x10; 2 << 10], ms % 10_000 == 0).unwrap();
+        let key = ms % 10_000 == 0;
+        let mut picture = [0x10; 2 << 10];
+        picture[0] |= u8::from(!key);
+        writer.write_frame(&mut out, 1, ms * MS, &picture, key).unwrap();
     }
     writer.finalize(&mut out);
     let file = sized(&out);
@@ -1402,6 +1406,7 @@ fn long_film(secs: u64, span: u64) -> Vec<u8> {
             for (track, len, key) in [(1u8, 300, at == 0), (2, 100, true)] {
                 let mut block =
                     vec![0x80 | track, (at >> 8) as u8, at as u8, if key { 0x80 } else { 0 }];
+                block.push(0x10 | u8::from(!key));
                 block.resize(4 + len, 0x10);
                 ebml::write_binary(&mut cluster, id::SIMPLE_BLOCK, &block);
             }

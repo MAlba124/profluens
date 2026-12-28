@@ -512,6 +512,29 @@ fn false_keys_between_idrs_publish_the_index_a_bounded_number_of_times() {
     assert_eq!(times, (0..keys).step_by(2).map(time).collect::<Vec<_>>(), "only the IDRs");
 }
 
+/// Every picture of a GNOME screencast is a BlockGroup without a ReferenceBlock, so a keyframe to
+/// the container. The frame tag says which are.
+#[test]
+fn vp8_pictures_all_flagged_key_are_judged_by_their_frame_tags() {
+    let mut w = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240)]);
+    let mut out = Vec::new();
+    w.write_header(&mut out).unwrap();
+    for n in 0..100u64 {
+        let mut picture = vec![if n % 25 == 0 { 0x10 } else { 0x11 }];
+        picture.resize(2000, 0x5A);
+        w.write_frame(&mut out, 1, n * 40 * MS, &picture, true).unwrap();
+    }
+    w.finalize(&mut out);
+    let file = sized(out);
+    let keys: Vec<u64> = (0..4).map(|n| n * S).collect();
+    let ran = play(&file, &|_| true, None, &|_| false);
+    let out = ran.after_flush(0);
+    assert_eq!(out.len(), 100);
+    assert_eq!(out.iter().filter(|f| f.1).map(|f| f.0).collect::<Vec<_>>(), keys);
+    let index = ran.index.expect("a grown index");
+    assert_eq!(index.entries.iter().map(|e| e.time_ns).collect::<Vec<_>>(), keys);
+}
+
 /// Where the source was asked to read after the last flush.
 fn asks_after_flush(ran: &Ran) -> Vec<u64> {
     let from = ran.seen.iter().rposition(|(p, s)| *p == SOURCE && *s == Seen::Flush);
@@ -1783,9 +1806,7 @@ fn a_video_linked_after_start_updates_key_track_for_false_keys() {
         let added = pipeline.preroll().expect("preroll");
         let audio_sink = pipeline.add(RecSink { pad: 0, out: Arc::clone(&out) });
         let video_sink = pipeline.add(RecSink { pad: 1, out: Arc::clone(&out) });
-        pipeline
-            .link(demux.src(added.srcs[0].pad), audio_sink.sink(SinkPad(0)))
-            .expect("audio");
+        pipeline.link(demux.src(added.srcs[0].pad), audio_sink.sink(SinkPad(0))).expect("audio");
         if !link_late {
             pipeline
                 .link(demux.src(added.srcs[1].pad), video_sink.sink(SinkPad(0)))
@@ -1859,9 +1880,8 @@ fn eight_bit_flac_negotiates_with_mkv_mux() {
     head.extend_from_slice(&[0x80, 0, 0, 34]);
     head.extend_from_slice(&streaminfo);
 
-    let mut writer = MatroskaWriter::new(vec![TrackConfig::audio(
-        1, "A_FLAC", head, 44_100.0, 2, 8,
-    )]);
+    let mut writer =
+        MatroskaWriter::new(vec![TrackConfig::audio(1, "A_FLAC", head, 44_100.0, 2, 8)]);
     let mut file = Vec::new();
     writer.write_header(&mut file).expect("FLAC header");
     writer.write_frame(&mut file, 1, 0, &[0xFF, 0xF8, 0x00, 0x00], true).expect("FLAC frame");

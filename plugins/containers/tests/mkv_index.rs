@@ -42,7 +42,8 @@ fn film(ms: u64, gop: u64, audio: bool, cues: bool) -> Vec<u8> {
     w.write_header(&mut out).unwrap();
     for t in (0..ms).step_by(20) {
         if t % 40 == 0 {
-            w.write_frame(&mut out, 1, t * MS, &[1, (t / 40) as u8], t % gop == 0).unwrap();
+            let key = t % gop == 0;
+            w.write_frame(&mut out, 1, t * MS, &[u8::from(!key), (t / 40) as u8], key).unwrap();
         }
         if audio {
             w.write_frame(&mut out, 2, t * MS, &[2, (t / 20) as u8], true).unwrap();
@@ -504,7 +505,8 @@ fn pcm_beside_video(pcm: usize, every: u64) -> Vec<u8> {
     let pcm = vec![7u8; pcm];
     for t in (0..2_000).step_by(20) {
         if t % 40 == 0 {
-            w.write_frame(&mut out, 1, t * MS, &[1, (t / 40) as u8], t % 1_000 == 0).unwrap();
+            let key = t % 1_000 == 0;
+            w.write_frame(&mut out, 1, t * MS, &[u8::from(!key), (t / 40) as u8], key).unwrap();
         }
         if t % every == 0 {
             w.write_frame(&mut out, 2, t * MS, &pcm, true).unwrap();
@@ -567,7 +569,7 @@ fn a_seeks_first_read_holds_the_keyframe_of_its_cluster() {
     w.set_duration_ns(8_000 * MS);
     let mut out = Vec::new();
     w.write_header(&mut out).unwrap();
-    let key = vec![9u8; KEY];
+    let key = vec![8u8; KEY];
     for t in (0..8_000).step_by(40) {
         let first = t % 1_000 == 0;
         let frame: &[u8] = if first { &key } else { &[1, 2] };

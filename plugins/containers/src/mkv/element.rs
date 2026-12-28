@@ -800,8 +800,8 @@ struct PadTrack {
     /// `S_TEXT/WEBVTT`, its cues go in `D_WEBVTT` block form with their settings and identifier.
     webvtt: bool,
     pre_roll_ns: u64,
-    /// The NAL syntax and length size of an AVC or HEVC track, its keyframes judged by them.
-    nal: Option<(NalSyntax, u8)>,
+    /// What a track's keyframes are judged by where its pictures say it themselves.
+    keyed_by: Option<KeyedBy>,
     /// The newest stamp read of it since the last restart, put out or not.
     read_to: Option<u64>,
     /// Read past its last block, its pad ended until a restart.
@@ -877,6 +877,28 @@ enum Gate {
         left: u16,
         inside: bool,
     },
+}
+
+/// What says whether a picture is a keyframe, muxers get the container's flag wrong.
+#[cfg(feature = "mkv_demux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyedBy {
+    /// The types of its NAL units, their length size beside the syntax.
+    Nal(NalSyntax, u8),
+    /// The first bit of its frame tag (RFC 6386 section 9.1). GStreamer's muxer has written
+    /// delta pictures as BlockGroups without a ReferenceBlock, a keyframe by RFC 9559.
+    Vp8,
+}
+
+#[cfg(feature = "mkv_demux")]
+impl KeyedBy {
+    /// None where the picture does not say.
+    fn is_key(self, picture: &[u8]) -> Option<bool> {
+        match self {
+            KeyedBy::Nal(syntax, size) => random_access(syntax, size, picture),
+            KeyedBy::Vp8 => picture.first().map(|tag| tag & 1 == 0),
+        }
+    }
 }
 
 /// The cues a seek walks back past false keyframes of the key track before the video gate takes
@@ -2455,7 +2477,7 @@ impl MkvDemux {
                 }
             }
             let pt = &mut self.pad_tracks[idx];
-            if let Some(rap) = pt.nal.and_then(|(s, n)| random_access(s, n, frame.data())) {
+            if let Some(rap) = pt.keyed_by.and_then(|by| by.is_key(frame.data())) {
                 let opens = matches!(pt.gate, Gate::Keyframe { from } if frame.pts_ns.saturating_add(tick) >= from);
                 let key = Some(number) == self.key_track && frame.pts_ns != PTS_NONE;
                 if key && rap {
@@ -2578,8 +2600,8 @@ impl MkvDemux {
         let reframer = unstated.step(block);
         let framing = unstated.framing;
         // told Annex B, the key check reads start codes and not lengths
-        if let (NalFraming::AnnexB { .. }, Some((syntax, _))) = (framing, pt.nal) {
-            pt.nal = Some((syntax, 0));
+        if let (NalFraming::AnnexB { .. }, Some(KeyedBy::Nal(syntax, _))) = (framing, pt.keyed_by) {
+            pt.keyed_by = Some(KeyedBy::Nal(syntax, 0));
         }
         if framing == NalFraming::Refused && was != NalFraming::Refused {
             let (element, track) = (ctx.element(), pt.track_number);
@@ -4212,7 +4234,7 @@ fn want_frame(pads: &[PadTrack], track: u64, keyframe: bool, still: Option<u64>)
     pads.iter().any(|pt| {
         pt.linked
             && pt.track_number == track
-            && still.is_none_or(|of| of == track && (keyframe || pt.nal.is_some()))
+            && still.is_none_or(|of| of == track && (keyframe || pt.keyed_by.is_some()))
     })
 }
 
@@ -4330,26 +4352,26 @@ fn tails(cues: &Cues) -> Vec<Tail> {
     cues.tracks().map(tail).collect()
 }
 
-/// A walked block's keyframe flag by its NAL types where its bytes are read and stored plain.
+/// A walked block's keyframe flag by its picture where its bytes are read and stored plain.
 #[cfg(feature = "mkv_demux")]
 fn walked_key(pads: &[PadTrack], tracks: &[Track], p: &Planned) -> bool {
     let State::Ready(view, _) = &p.state else { return p.keyframe };
-    let nal = pads.iter().find(|pt| pt.track_number == p.track).and_then(|pt| pt.nal);
+    let by = pads.iter().find(|pt| pt.track_number == p.track).and_then(|pt| pt.keyed_by);
     let coded = tracks.iter().any(|t| t.track_number == p.track && t.coding.transforms());
-    match nal.filter(|_| !coded) {
-        Some((s, n)) => random_access(s, n, view.data()).unwrap_or(p.keyframe),
-        None => p.keyframe,
-    }
+    by.filter(|_| !coded).and_then(|by| by.is_key(view.data())).unwrap_or(p.keyframe)
 }
 
 #[cfg(feature = "mkv_demux")]
-fn nal_of(track: &Track) -> Option<(NalSyntax, u8)> {
+fn keyed_by(track: &Track, unstated: Option<Unstated>) -> Option<KeyedBy> {
     let syntax = match track.codec_id.as_str() {
         "V_MPEG4/ISO/AVC" => NalSyntax::Avc,
         "V_MPEGH/ISO/HEVC" => NalSyntax::Hevc,
+        "V_VP8" => return Some(KeyedBy::Vp8),
         _ => return None,
     };
-    Some((syntax, length_size(syntax, &track.codec_private)))
+    let size = length_size(syntax, &track.codec_private);
+    // units are read as the reframer reads them
+    Some(KeyedBy::Nal(syntax, unstated.map_or(size, |told| told.length_size as u8)))
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -4447,10 +4469,7 @@ impl Element for MkvDemux {
                 unstated,
                 webvtt: track.codec_id == "S_TEXT/WEBVTT",
                 pre_roll_ns: codec::lead_of(track).pre_roll,
-                // the key check reads units as the reframer does
-                nal: nal_of(track).map(|(syntax, size)| {
-                    (syntax, unstated.map_or(size, |told| told.length_size as u8))
-                }),
+                keyed_by: keyed_by(track, unstated),
                 read_to: None,
                 over: false,
                 gate: Gate::Open,

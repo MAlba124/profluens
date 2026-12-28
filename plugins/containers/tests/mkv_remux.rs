@@ -202,8 +202,9 @@ fn flac_remux_is_bit_exact() {
 
 #[test]
 fn vp8_remux_preserves_dims_and_keyframes() {
-    let frames: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 40 + i as usize]).collect();
     let key = [true, false, false, true, false, true, false, false];
+    let picture = |i: u8| vec![i << 1 | u8::from(!key[usize::from(i)]); 40 + usize::from(i)];
+    let frames: Vec<Vec<u8>> = (0..8u8).map(picture).collect();
 
     let mut w = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240)]);
     let mut src = Vec::new();

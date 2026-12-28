@@ -191,7 +191,8 @@ fn film(ms: u64, gop: u64, cues: bool) -> Vec<u8> {
     let mut out = Vec::new();
     w.write_header(&mut out).unwrap();
     for t in (0..ms).step_by(40) {
-        w.write_frame(&mut out, 1, t * MS, &[1; 64], t % gop == 0).unwrap();
+        let key = t % gop == 0;
+        w.write_frame(&mut out, 1, t * MS, &[u8::from(!key); 64], key).unwrap();
     }
     w.finalize(&mut out);
     sized(out)

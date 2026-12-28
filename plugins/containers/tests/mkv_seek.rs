@@ -279,11 +279,11 @@ fn run_seek_gated(
 #[test]
 fn seek_to_keyframe_cluster_resyncs_and_regates() {
     let stream = build_cued_video(&[
-        (0, true, &[1, 1, 1]),
+        (0, true, &[0, 1, 1]),
         (40_000_000, true, &[2, 2]),
         (60_000_000, false, &[3]),
         (80_000_000, true, &[4, 4, 4, 4]),
-        (120_000_000, true, &[5, 5]),
+        (120_000_000, true, &[6, 5]),
     ]);
     let index = seek_index(&stream);
     let (seek_time, seek_byte) = index[2];
@@ -298,7 +298,7 @@ fn seek_to_keyframe_cluster_resyncs_and_regates() {
     assert_eq!(post.len(), 2, "the two post-seek clusters' frames arrive");
     assert_eq!(post[0].0, vec![4, 4, 4, 4], "80 ms frame bit-exact");
     assert!(post[0].2 && !post[0].3, "first post-seek frame is KEYFRAME, not DELTA");
-    assert_eq!(post[1].0, vec![5, 5], "120 ms frame bit-exact");
+    assert_eq!(post[1].0, vec![6, 5], "120 ms frame bit-exact");
     assert!(post[1].2, "120 ms frame is a keyframe");
 
     let key80 = rec.bufs.iter().position(|b| b.1 == Some(80_000_000)).expect("80 ms present");
@@ -347,9 +347,9 @@ fn an_avc_track_whose_record_does_not_parse_stays_annex_b_past_a_seek() {
 fn seek_gate_drops_leading_delta_until_keyframe() {
     // Frame 2 is a delta past the 16-bit tick window, so it opens a cluster with a delta first.
     let stream = build_cued_video(&[
-        (0, true, &[1, 1]),
-        (40_000_000_000, false, &[2, 2, 2]), // delta, opens cluster #2 (ts overflow)
-        (40_040_000_000, true, &[3, 3]),     // keyframe in cluster #2
+        (0, true, &[0, 1]),
+        (40_000_000_000, false, &[1, 2, 2]), // delta, opens cluster #2 (ts overflow)
+        (40_040_000_000, true, &[4, 3]),     // keyframe in cluster #2
     ]);
     let first = stream.windows(4).position(|w| w == id::CLUSTER).unwrap();
     let second = first + 4 + stream[first + 4..].windows(4).position(|w| w == id::CLUSTER).unwrap();
@@ -359,7 +359,7 @@ fn seek_gate_drops_leading_delta_until_keyframe() {
 
     let post: Vec<&Buf> = rec.bufs.iter().filter(|b| b.1 == Some(40_040_000_000)).collect();
     assert_eq!(post.len(), 1, "the post-seek keyframe is emitted");
-    assert_eq!(post[0].0, vec![3, 3], "keyframe frame bit-exact");
+    assert_eq!(post[0].0, vec![4, 3], "keyframe frame bit-exact");
     assert!(post[0].2 && !post[0].3, "it is KEYFRAME");
     let kf = rec.bufs.iter().position(|b| b.1 == Some(40_040_000_000)).unwrap();
     assert!(
@@ -371,8 +371,8 @@ fn seek_gate_drops_leading_delta_until_keyframe() {
 #[test]
 fn seek_into_midblock_recovers_and_gates() {
     let stream = build_cued_video(&[
-        (0, true, &[9, 9]),
-        (40_000_000, true, &[7, 7, 7]),
+        (0, true, &[0, 9]),
+        (40_000_000, true, &[6, 7, 7]),
         (80_000_000, true, &[8, 8, 8, 8]),
     ]);
     let index = seek_index(&stream);
@@ -444,8 +444,9 @@ fn build_av(pre_roll_ns: u64) -> Vec<u8> {
     w.write_header(&mut out).unwrap();
     for ms in (0..1_600u64).step_by(20) {
         if ms % 40 == 0 {
-            w.write_frame(&mut out, 1, ms * 1_000_000, &[1, (ms / 40) as u8], ms % 400 == 0)
-                .unwrap();
+            let key = ms % 400 == 0;
+            let picture = [u8::from(!key), (ms / 40) as u8];
+            w.write_frame(&mut out, 1, ms * 1_000_000, &picture, key).unwrap();
         }
         w.write_frame(&mut out, 2, ms * 1_000_000, &[2, (ms / 20) as u8], true).unwrap();
     }
@@ -518,8 +519,9 @@ fn a_seeks_run_to_its_target_ends_the_captions_it_passes() {
     let mut stream = Vec::new();
     w.write_header(&mut stream).unwrap();
     for ms in (0..4_000u64).step_by(40) {
-        w.write_frame(&mut stream, 1, ms * 1_000_000, &[1, (ms / 40) as u8], ms % 1_000 == 0)
-            .unwrap();
+        let key = ms % 1_000 == 0;
+        let picture = [u8::from(!key), (ms / 40) as u8];
+        w.write_frame(&mut stream, 1, ms * 1_000_000, &picture, key).unwrap();
         for at in [100u64, 1_100, 2_300, 3_700].into_iter().filter(|at| at / 40 == ms / 40) {
             w.write_frame(&mut stream, 2, at * 1_000_000, &[0x16, (at / 100) as u8], true).unwrap();
         }

@@ -107,6 +107,9 @@ fn group(s: &[u8], d: &mut [u8], per: usize, bits: u8) {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test vectors
 mod tests {

@@ -64,7 +64,12 @@ profluens-sim = { path = "../../lib/sim", features = ["harness", "driver"] }
 profluens-core-elements = { path = "../../lib/core-elements" }
 profluens-libflac = { path = "../audio/libflac", features = ["encoder"] }
 profluens-libav = { path = "../libav" }
+profluens-probe = { path = "../../lib/probe", features = ["pipeline"] }
 profluens-text = { path = "../text" }
+
+[[example]]
+name = "demux_bench"
+required-features = ["avi_demux", "mkv_demux", "mp4_demux", "ogg_demux", "ts_demux"]
 
 [[example]]
 name = "avi_probe"

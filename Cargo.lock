@@ -547,6 +547,7 @@ dependencies = [
  "profluens-core-elements",
  "profluens-libav",
  "profluens-libflac",
+ "profluens-probe",
  "profluens-reactor",
  "profluens-registry",
  "profluens-sim",

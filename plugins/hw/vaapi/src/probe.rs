@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use crate::error::VaapiErrorKind;
 use crate::ffi;
 use crate::va::{Config, Display};
 
@@ -139,6 +140,12 @@ pub fn configure(config: ProbeConfig) -> Result<(), ConfigureError> {
 
 pub fn probe() -> Option<&'static VaCaps> {
     CAPS.get_or_init(probe_uncached).as_ref()
+}
+
+/// The probed device's display, opened anew.
+pub(crate) fn open_display() -> Result<Display, VaapiErrorKind> {
+    let caps = probe().ok_or(VaapiErrorKind::NoDevice)?;
+    Display::open(&caps.device).map_err(VaapiErrorKind::DisplayOpen)
 }
 
 /// The configuration, else the environment: whether to skip, and a pinned node.

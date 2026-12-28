@@ -1031,6 +1031,11 @@ impl EncEngine {
         })
     }
 
+    /// Whether the session is one for pictures of `fmt`'s size.
+    pub(crate) fn codes(&self, fmt: InFormat) -> bool {
+        (self.width, self.height) == (fmt.width, fmt.height)
+    }
+
     /// The coded width and height.
     pub(crate) fn coded(&self) -> (u32, u32) {
         (self.coded_w, self.coded_h)

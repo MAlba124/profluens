@@ -24,6 +24,7 @@ pub mod h265dec;
 pub mod h265enc;
 pub use profluens_codec_parsers::h265parse;
 mod h26xdec;
+mod h26xenc;
 pub mod probe;
 pub mod stats;
 mod tenprobe;

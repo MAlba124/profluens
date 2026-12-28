@@ -1,76 +1,40 @@
 //! `vaapivp8enc`, VA-API VP8 encode. The driver writes the whole frame, so there are
 //! no packed headers. `qp` is the quantizer index (0..127, RFC 6386 section 9.6).
 
-use std::path::PathBuf;
-
 use profluens_core::batch::Inputs;
-use profluens_core::bus::BusMessage;
-use profluens_core::couple::Coupling;
 use profluens_core::ctx::Ctx;
-use profluens_core::element::{
-    Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, PropDesc, SchedHint,
-};
+use profluens_core::element::{Element, ElementDesc, Flow, PadDesc};
 use profluens_core::error::Error;
 use profluens_core::event::Event;
-use profluens_core::format::{Constraint, ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
+use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::time::Timestamp;
 
-use crate::enc::{self, EncEngine, FrameBufs, InFormat, PadOut, Staged, Stamp};
-use crate::encshell;
-use crate::error::{VaapiErrorKind as K, Warned, failed};
+use crate::enc::{self, EncEngine, FrameBufs, InFormat, Stamp};
+use crate::encshell::{
+    self, BYTES, EIGHT_SINKS, Incoming, OUT_FIELDS, RATE_PROPS, Rate, SAME_SIZE, Shell,
+};
+use crate::error::VaapiErrorKind as K;
 use crate::ffi;
-use crate::probe;
 use crate::va::{self, Buffer as VaBuffer, Display, SurfaceFormat};
 
-static PIXFMT_VALUES: [ValueDesc; 2] = [ValueDesc::Id("nv12"), ValueDesc::Id("i420")];
-
-static SINK_FIELDS: [FieldDesc; 4] = [
-    FieldDesc { field: enc::F_WIDTH, allowed: ConstraintDesc::Any, preferred: None },
-    FieldDesc { field: enc::F_HEIGHT, allowed: ConstraintDesc::Any, preferred: None },
-    FieldDesc {
-        field: enc::F_PIXFMT,
-        allowed: ConstraintDesc::Set(&PIXFMT_VALUES),
-        preferred: None,
-    },
-    FieldDesc { field: enc::F_FPS, allowed: ConstraintDesc::Any, preferred: None },
-];
-static SINK_OFFERS: [OfferDesc; 1] = [OfferDesc { family: enc::RAW_FAMILY, fields: &SINK_FIELDS }];
-
-static OUT_FIELDS: [FieldDesc; 2] = [
-    FieldDesc { field: enc::F_WIDTH, allowed: ConstraintDesc::Any, preferred: None },
-    FieldDesc { field: enc::F_HEIGHT, allowed: ConstraintDesc::Any, preferred: None },
-];
 static SRC_OFFERS: [OfferDesc; 2] =
     [OfferDesc { family: "vp8", fields: &OUT_FIELDS }, OfferDesc::any("bytes")];
 
-static SINKS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &SINK_OFFERS }];
 static SRCS: [PadDesc; 1] = [PadDesc { name: "src", offers: &SRC_OFFERS }];
-
-static PROPS: [PropDesc; 5] = [
-    PropDesc { name: "qp", allowed: Constraint::Any, live: false },
-    PropDesc { name: "bitrate", allowed: Constraint::Any, live: true },
-    PropDesc { name: "gop", allowed: Constraint::Any, live: false },
-    PropDesc { name: "force-keyframe", allowed: Constraint::Any, live: true },
-    PropDesc { name: "hrd", allowed: Constraint::Any, live: true },
-];
 
 // Cold: make_default boxes one element when the registry builds the default, not per-frame.
 #[allow(clippy::disallowed_methods)]
 pub(crate) static DESC: ElementDesc = ElementDesc {
-    name: "vaapivp8enc",
-    sinks: &SINKS,
-    srcs: &SRCS,
-    props: &PROPS,
-    sched: SchedHint::Active,
-    inputs: InputPolicy::Any,
-    latency: LatencyDesc::NONE,
-    make_default: Some(|| Box::new(VaapiVp8Enc::new())),
-    io: false,
-    couplings: &[Coupling::same(0, 0, enc::F_WIDTH), Coupling::same(0, 0, enc::F_HEIGHT)],
+    props: &RATE_PROPS,
+    couplings: &SAME_SIZE,
+    ..encshell::desc("vaapivp8enc", &EIGHT_SINKS, &SRCS, Some(|| Box::new(VaapiVp8Enc::new())))
 };
+
+/// The largest quantizer index and the longest GOP.
+const QINDEX_MAX: u8 = 127;
+const GOP_MAX: u32 = 1024;
 
 struct Session {
     engine: EncEngine,
@@ -78,25 +42,12 @@ struct Session {
 }
 
 pub struct VaapiVp8Enc {
-    device: Option<PathBuf>,
     // Field order is drop order, the session goes before the display it lives on.
     session: Option<Session>,
-    display: Option<Display>,
-
-    qindex: u8,
-    bitrate_kbps: u32,
-    gop_len: u32,
-    hrd_ms: u32,
-    rc_dirty: bool,
-    warned_rc_mode: bool,
-
-    in_fmt: Option<InFormat>,
+    sh: Shell,
+    rate: Rate,
     bytes_out: bool,
     bufs: FrameBufs,
-    staged: Staged,
-    disabled: bool,
-    warned: Warned,
-    frames: u64,
 }
 
 // SAFETY: `SchedHint::Active` single-thread confinement, as for the other VA
@@ -132,8 +83,8 @@ fn pic_flags(is_kf: bool) -> u32 {
 
 #[cfg(test)]
 impl crate::enc_eos::Stage for VaapiVp8Enc {
-    fn staged(&mut self) -> &mut Staged {
-        &mut self.staged
+    fn staged(&mut self) -> &mut enc::Staged {
+        &mut self.sh.staged
     }
 }
 
@@ -144,224 +95,105 @@ impl Default for VaapiVp8Enc {
 }
 
 impl VaapiVp8Enc {
-    pub const IN: SinkPad = SinkPad(0);
-    pub const OUT: SrcPad = SrcPad(0);
+    pub const IN: SinkPad = encshell::IN;
+    pub const OUT: SrcPad = encshell::OUT;
 
     pub fn new() -> Self {
         VaapiVp8Enc {
-            device: None,
-            display: None,
             session: None,
-            qindex: 40,
-            bitrate_kbps: 0,
-            gop_len: 60,
-            hrd_ms: 0,
-            rc_dirty: false,
-            warned_rc_mode: false,
-            in_fmt: None,
+            sh: Shell::new(DESC.name),
+            rate: Rate::new(40, QINDEX_MAX, GOP_MAX),
             bytes_out: false,
             bufs: FrameBufs::new(),
-            staged: Staged::new(),
-            disabled: false,
-            warned: Warned::default(),
-            frames: 0,
         }
     }
 
     pub fn with_qindex(mut self, q: u8) -> Self {
-        self.qindex = q.min(127);
+        self.rate.set_qp(q);
         self
     }
 
     pub fn with_gop(mut self, gop: u32) -> Self {
-        self.gop_len = gop.clamp(1, 1024);
+        self.rate.set_gop(gop);
         self
     }
 
     pub fn with_bitrate(mut self, kbps: u32) -> Self {
-        self.bitrate_kbps = kbps;
+        self.rate.kbps = kbps;
         self
     }
 
     pub fn with_hrd_ms(mut self, ms: u32) -> Self {
-        self.hrd_ms = ms.min(10_000);
+        self.rate.set_hrd_ms(ms);
         self
-    }
-
-    fn warn(&mut self, ctx: &mut Ctx, kind: K) {
-        if !self.warned.note(ctx, kind) {
-            return;
-        }
-        let element = ctx.element();
-        ctx.post(BusMessage::Warning { element, error: failed(ctx, DESC.name, kind) });
-    }
-
-    fn ensure_display(&mut self, ctx: &mut Ctx) -> bool {
-        if self.display.is_some() {
-            return true;
-        }
-        let Some(caps) = probe::probe() else {
-            if !self.disabled {
-                self.disabled = true;
-                self.warn(ctx, K::NoDevice);
-            }
-            return false;
-        };
-        match Display::open(&caps.device) {
-            Ok(d) => {
-                self.device = Some(caps.device.clone());
-                self.display = Some(d);
-                true
-            }
-            Err(e) => {
-                if !self.disabled {
-                    self.disabled = true;
-                    self.warn(ctx, K::DisplayOpen(e));
-                }
-                false
-            }
-        }
     }
 
     fn ensure_session(&mut self, ctx: &mut Ctx, fmt: InFormat) -> bool {
         if let Some(s) = &self.session {
-            if s.engine.width == fmt.width && s.engine.height == fmt.height {
+            if s.engine.codes(fmt) {
                 return true;
             }
             log!(&*ctx, Level::Debug, "reinit", width = fmt.width, height = fmt.height);
             self.session = None;
         }
-        let Some(display) = &self.display else {
+        let Some(display) = &self.sh.display else {
             return false;
         };
-        let rc_mode = if self.bitrate_kbps > 0 { ffi::VA_RC_VBR } else { ffi::VA_RC_CQP };
-        let engine = match EncEngine::new(
+        let engine = EncEngine::new(
             display,
             ffi::VAProfileVP8Version0_3,
             ffi::VAEntrypointEncSlice,
-            rc_mode,
+            self.rate.mode(),
             SurfaceFormat::NV12,
             fmt.width,
             fmt.height,
             16, // VP8 codes whole macroblocks (RFC 6386 section 2)
-        ) {
-            Ok(e) => e,
+        );
+        match engine {
+            Ok(engine) => self.session = Some(Session { engine, gop_pos: 0 }),
             Err(e) => {
-                self.warn(ctx, K::SessionSetup(e));
+                self.sh.warn(ctx, K::SessionSetup(e));
                 return false;
             }
-        };
-        self.session = Some(Session { engine, gop_pos: 0 });
-        log!(&*ctx, Level::Info, "session", width = fmt.width, height = fmt.height);
-        let (kbps, q, gop) = (self.bitrate_kbps, self.qindex, self.gop_len);
-        log!(
-            &*ctx,
-            Level::Info,
-            "rate_control",
-            cqp = kbps == 0,
-            bitrate_kbps = kbps,
-            qindex = q,
-            gop = gop
-        );
-        if self.bytes_out {
-            ctx.announce_format(Self::OUT, "bytes", &[]);
-        } else {
-            ctx.announce_format(
-                Self::OUT,
-                "vp8",
-                &[
-                    (enc::F_WIDTH, ValueDesc::Int(fmt.width as i64)),
-                    (enc::F_HEIGHT, ValueDesc::Int(fmt.height as i64)),
-                ],
-            );
         }
+        log!(&*ctx, Level::Info, "session", width = fmt.width, height = fmt.height);
+        self.rate.log(ctx);
+        self.sh.announce(ctx, if self.bytes_out { BYTES } else { "vp8" }, fmt);
         true
     }
 
-    fn pad(ctx: &mut Ctx) -> PadOut<'_> {
-        PadOut { ctx, pad: Self::OUT, name: DESC.name }
-    }
-
-    fn drain_pending(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
-        self.staged.drain(&mut Self::pad(ctx))
-    }
-
-    fn encode_frame(
-        &mut self,
-        ctx: &mut Ctx,
-        data: &[u8],
-        pts: Timestamp,
-        duration: Timestamp,
-    ) -> Result<(), Error> {
-        let Some(fmt) = self.in_fmt else {
+    fn encode(&mut self, ctx: &mut Ctx, data: &[u8], due: Incoming<'_>) -> Result<(), Error> {
+        let (Some(fmt), Some(display), Some(s)) =
+            (self.sh.in_fmt, &self.sh.display, &mut self.session)
+        else {
             return Ok(());
         };
-        let result = {
-            let (Some(display), Some(s)) = (&self.display, &mut self.session) else {
-                return Ok(());
-            };
-            let is_kf = s.gop_pos == 0;
-            let rc = RcUpdate { dirty: self.rc_dirty, hrd_ms: self.hrd_ms };
-            let (q, kbps, gop) = (self.qindex, self.bitrate_kbps, self.gop_len);
-            encode_one(display, s, fmt, q, kbps, gop, is_kf, rc, data, &mut self.bufs)
-                .map(|coded| (is_kf, coded))
-        };
-        let (is_kf, coded) = match result {
-            Ok(v) => v,
+        let key = s.gop_pos == 0;
+        let coded = match encode_one(display, s, fmt, key, &self.rate, data, &mut self.bufs) {
+            Ok(coded) => coded,
             Err(e) => {
-                self.warn(ctx, K::Encode(e));
+                self.sh.warn(ctx, K::Encode(e));
                 return Ok(());
             }
         };
-        self.rc_dirty = false; // the RC/HRD update rode this frame's submission
-        let map = match coded.map_coded() {
-            Ok(m) => m,
-            // its buffer goes, the session makes another
-            Err(e) => {
-                self.warn(ctx, K::Encode(e));
-                return Ok(());
-            }
-        };
-        log!(&*ctx, Level::Trace, "encoded", bytes = map.len(), key = is_kf);
-        self.frames += 1;
-
-        let gop_len = self.gop_len.clamp(1, 1024);
-        let Some(s) = self.session.as_mut() else {
-            return Ok(());
-        };
-        s.engine.advance_recon();
-        s.gop_pos += 1;
-        if s.gop_pos >= gop_len {
-            s.gop_pos = 0;
-        }
-        let stamp = Stamp { pts, duration, key: is_kf, preview: false };
-        self.staged.send_coded(&mut Self::pad(ctx), &[], &map, stamp)?;
-        match map.unmap() {
-            Ok(()) => s.engine.put_coded(coded),
-            Err(e) => self.warn(ctx, K::Encode(e)),
+        self.rate.dirty = false; // the RC/HRD update rode this frame's submission
+        let stamp = Stamp { pts: due.pts, duration: due.duration, key, preview: false };
+        if self.sh.send(ctx, &mut s.engine, coded, stamp)? {
+            s.engine.advance_recon();
+            s.gop_pos = (s.gop_pos + 1) % self.rate.gop;
         }
         Ok(())
     }
 }
 
-#[derive(Clone, Copy)]
-struct RcUpdate {
-    dirty: bool,
-    hrd_ms: u32,
-}
-
 /// Codes one picture and waits for it, its coded buffer to read. The driver writes all VP8
 /// headers, the coded buffer is the whole frame.
-#[allow(clippy::too_many_arguments)]
 fn encode_one(
     display: &Display,
     s: &mut Session,
     fmt: InFormat,
-    qindex: u8,
-    bitrate_kbps: u32,
-    gop_len: u32,
     is_kf: bool,
-    rc: RcUpdate,
+    rate: &Rate,
     data: &[u8],
     bufs: &mut FrameBufs,
 ) -> va::VaResult<VaBuffer> {
@@ -369,8 +201,7 @@ fn encode_one(
 
     let coded = s.engine.take_coded(display)?;
     let engine = &s.engine;
-    let built =
-        params(display, engine, fmt, qindex, bitrate_kbps, gop_len, is_kf, rc, &coded, bufs);
+    let built = params(display, engine, fmt, is_kf, rate, &coded, bufs);
     let submitted = built.and_then(|()| bufs.submit(display, engine, input));
     bufs.hold.clear();
     if let Err(e) = submitted {
@@ -381,16 +212,12 @@ fn encode_one(
     Ok(coded)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn params(
     display: &Display,
     engine: &EncEngine,
     fmt: InFormat,
-    qindex: u8,
-    bitrate_kbps: u32,
-    gop_len: u32,
     is_kf: bool,
-    rc: RcUpdate,
+    rate: &Rate,
     coded: &VaBuffer,
     bufs: &mut FrameBufs,
 ) -> va::VaResult<()> {
@@ -403,22 +230,17 @@ fn params(
             error_resilient: 0,
             kf_auto: 0, // we force keyframes ourselves
             kf_min_dist: 0,
-            kf_max_dist: gop_len,
-            bits_per_second: bitrate_kbps.saturating_mul(1000),
-            intra_period: gop_len,
+            kf_max_dist: rate.gop,
+            bits_per_second: rate.bits_per_second(),
+            intra_period: rate.gop,
             reference_frames: [ffi::VA_INVALID_SURFACE; 4],
             va_reserved: [0; ffi::VA_PADDING_LOW],
         };
         bufs.param(display, engine, ffi::VAEncSequenceParameterBufferType, &seq)?;
     }
 
-    if bitrate_kbps > 0 && (is_kf || rc.dirty) {
-        let q = (4, 127);
-        encshell::rc_buffers_q(display, engine, bitrate_kbps, q, fmt.fps, &mut bufs.hold)?;
-        if rc.hrd_ms > 0 {
-            bufs.hold.push(encshell::hrd_buffer(display, engine, bitrate_kbps, rc.hrd_ms)?);
-        }
-    }
+    let qps = (4, QINDEX_MAX.into());
+    rate.buffers(display, engine, is_kf, qps, fmt.fps, &mut bufs.hold)?;
 
     // ref_flags bit order per va_enc_vp8.h: force_kf, no_ref_last, no_ref_gf,
     // no_ref_arf, temporal_id:8, first_ref:2, second_ref:2.
@@ -429,7 +251,7 @@ fn params(
     };
     let pic_flags = pic_flags(is_kf);
 
-    let lf = ((qindex as i32) / 2).clamp(1, 63) as i8;
+    let lf = ((rate.qp as i32) / 2).clamp(1, 63) as i8;
 
     let pic = ffi::VAEncPictureParameterBufferVP8 {
         reconstructed_frame: engine.recon_cur(),
@@ -443,14 +265,14 @@ fn params(
         ref_lf_delta: [0; 4],
         mode_lf_delta: [0; 4],
         sharpness_level: 0,
-        clamp_qindex_high: 127,
+        clamp_qindex_high: QINDEX_MAX,
         clamp_qindex_low: 0,
         va_reserved: [0; ffi::VA_PADDING_LOW],
     };
     bufs.param(display, engine, ffi::VAEncPictureParameterBufferType, &pic)?;
 
     let q = ffi::VAQMatrixBufferVP8 {
-        quantization_index: [qindex as u16; 4],
+        quantization_index: [rate.qp as u16; 4],
         quantization_index_delta: [0; 5],
         va_reserved: [0; ffi::VA_PADDING_LOW],
     };
@@ -463,142 +285,52 @@ impl Element for VaapiVp8Enc {
     }
 
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
-        if let Some(Value::Int(v)) = ctx.prop("qp") {
-            self.qindex = v.clamp(0, 127) as u8;
-        }
-        if let Some(Value::Int(v)) = ctx.prop("bitrate") {
-            self.bitrate_kbps = v.clamp(0, 500_000) as u32;
-        }
-        if let Some(Value::Int(v)) = ctx.prop("gop") {
-            self.gop_len = v.clamp(1, 1024) as u32;
-        }
-        if let Some(Value::Int(v)) = ctx.prop("hrd") {
-            self.hrd_ms = v.clamp(0, 10_000) as u32;
-        }
-        self.bytes_out = ctx
-            .negotiated_src(Self::OUT)
-            .and_then(|f| ctx.family_name(f.family))
-            .is_some_and(|name| name == "bytes");
+        self.rate.start(ctx);
+        let family = ctx.negotiated_src(Self::OUT).and_then(|f| ctx.family_name(f.family));
+        self.bytes_out = family == Some(BYTES);
         Ok(())
     }
 
     fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        if !self.staged.resume(&mut Self::pad(ctx))? {
+        if !self.sh.resume(ctx)? {
             return Ok(Flow::Ok);
         }
-        if !self.ensure_display(ctx) {
+        if !self.sh.ensure_display(ctx) {
             while inputs.pop().is_some() {}
             return Ok(Flow::Ok);
         }
-        if self.in_fmt.is_none()
-            && let Some(f) = ctx.negotiated_sink(Self::IN).cloned()
-        {
-            self.in_fmt = enc::read_in_format(ctx, &f);
-        }
+        self.sh.read_in_format(ctx);
         loop {
-            // A dry output pool must not stop input, a downstream muxer shares the pool.
-            self.drain_pending(ctx)?;
-            if self.staged.full() {
+            self.sh.drain(ctx)?;
+            if self.sh.staged.full() {
                 return Ok(Flow::Ok);
             }
             let Some(inbuf) = inputs.pop() else { break };
-            let Some(fmt) = self.in_fmt else {
-                self.warn(ctx, K::FrameBeforeFormat);
-                continue;
-            };
-            if inbuf.memory.data().len() < fmt.frame_bytes() {
-                self.warn(
-                    ctx,
-                    K::ShortFrame { len: inbuf.memory.data().len(), need: fmt.frame_bytes() },
-                );
-                continue;
+            let Some(fmt) = self.sh.raw(ctx, &inbuf) else { continue };
+            if self.ensure_session(ctx, fmt) {
+                self.encode(ctx, inbuf.memory.data(), Incoming::of(&inbuf))?;
             }
-            if !self.ensure_session(ctx, fmt) {
-                continue;
-            }
-            self.encode_frame(ctx, inbuf.memory.data(), inbuf.pts, inbuf.duration)?;
         }
-        self.drain_pending(ctx)?;
+        self.sh.drain(ctx)?;
         Ok(Flow::Ok)
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
-        match event {
-            Event::FormatChange(f) => {
-                if let Some(fmt) = enc::read_in_format(ctx, f) {
-                    log!(
-                        &*ctx,
-                        Level::Debug,
-                        "format_change",
-                        width = fmt.width,
-                        height = fmt.height
-                    );
-                    self.in_fmt = Some(fmt);
-                }
-            }
-            Event::PropChanged { name: "bitrate", value: Value::Int(v) } => {
-                let v = *v;
-                if self.session.is_some() && self.bitrate_kbps == 0 {
-                    if !self.warned_rc_mode {
-                        self.warned_rc_mode = true;
-                        self.warn(ctx, K::BitrateOnFixedQuantizer);
-                    }
-                } else if v > 0 {
-                    self.bitrate_kbps = v.clamp(1, 500_000) as u32;
-                    log!(&*ctx, Level::Debug, "bitrate", kbps = self.bitrate_kbps);
-                    self.rc_dirty = true;
-                } else {
-                    self.warn(ctx, K::BitrateZero);
-                }
-            }
-            Event::PropChanged { name: "hrd", value: Value::Int(v) } => {
-                self.hrd_ms = (*v).clamp(0, 10_000) as u32;
-                log!(&*ctx, Level::Debug, "hrd", ms = self.hrd_ms);
-                self.rc_dirty = true;
-            }
-            Event::PropChanged { name: "force-keyframe", value: Value::Int(v) } if *v != 0 => {
-                log!(
-                    &*ctx,
-                    Level::Debug,
-                    "forced_key",
-                    reason = "prop",
-                    session = self.session.is_some()
-                );
-                if let Some(s) = &mut self.session {
-                    s.gop_pos = 0; // next frame is a keyframe (refreshes all refs)
-                }
-            }
-            Event::FlushStart => {
-                log!(&*ctx, Level::Debug, "flush", pending = self.staged.len());
-                self.warned.summary(ctx, "flush");
-                self.staged.discard();
-                if let Some(s) = &mut self.session {
-                    s.gop_pos = 0; // post-seek output opens on a keyframe
-                }
-            }
-            Event::Eos => {
-                let drained = self.staged.finish(&mut Self::pad(ctx))?;
-                let pending = self.staged.len();
-                log!(
-                    &*ctx,
-                    Level::Info,
-                    "eos",
-                    frames = self.frames,
-                    pending = pending,
-                    drained = drained
-                );
-                self.warned.summary(ctx, "eos");
-            }
-            _ => {}
+        let open = self.session.is_some();
+        let restarts = matches!(event, Event::FlushStart) || encshell::forces_key(ctx, event, open);
+        if let (true, Some(s)) = (restarts, &mut self.session) {
+            s.gop_pos = 0; // a keyframe refreshes every reference
         }
-        Ok(())
+        if !restarts {
+            self.rate.event(&mut self.sh, ctx, event, open);
+        }
+        self.sh.event(ctx, event)
     }
 
     fn stop(&mut self, _ctx: &mut Ctx) {
-        self.staged.discard();
+        self.sh.stop();
         self.session = None;
-        self.display = None;
-        self.in_fmt = None;
+        self.sh.close();
     }
 }
 

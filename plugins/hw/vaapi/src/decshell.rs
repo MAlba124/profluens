@@ -322,13 +322,12 @@ impl Shell {
         if self.display.is_some() {
             return true;
         }
-        let kind = match probe::probe().map(|caps| Display::open(&caps.device)) {
-            Some(Ok(display)) => {
+        let kind = match probe::open_display() {
+            Ok(display) => {
                 self.display = Some(display);
                 return true;
             }
-            Some(Err(e)) => K::DisplayOpen(e),
-            None => K::NoDevice,
+            Err(kind) => kind,
         };
         if !std::mem::replace(&mut self.disabled, true) {
             self.warn(ctx, kind);

@@ -523,8 +523,7 @@ impl VaapiPostProc {
 
     fn display(&mut self) -> Result<&Display, K> {
         if self.display.is_none() {
-            let caps = probe::probe().ok_or(K::NoDevice)?;
-            self.display = Some(Display::open(&caps.device).map_err(K::DisplayOpen)?);
+            self.display = Some(probe::open_display()?);
         }
         self.display.as_ref().ok_or(K::NoDevice)
     }

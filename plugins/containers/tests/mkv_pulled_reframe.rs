@@ -14,6 +14,7 @@ use profluens_core::element::{
 use profluens_core::error::Error;
 use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
+use profluens_core::memory::Memory;
 use profluens_core::pull::Ask;
 use profluens_video::side::FrameMeta;
 
@@ -81,9 +82,11 @@ impl Element for ReadSrc {
 struct Kept {
     frames: Vec<Vec<u8>>,
     peaks: Vec<Option<u32>>,
+    held: Vec<Memory>,
 }
 
-struct Keep(Arc<Mutex<Kept>>);
+/// Keeps what each frame held, and the frames themselves when told to.
+struct Keep(Arc<Mutex<Kept>>, bool);
 
 impl Element for Keep {
     fn desc(&self) -> &'static ElementDesc {
@@ -100,6 +103,9 @@ impl Element for Keep {
             let mut kept = self.0.lock().unwrap();
             kept.frames.push(buf.memory.data().to_vec());
             kept.peaks.push(peak);
+            if self.1 {
+                kept.held.push(buf.memory);
+            }
         }
         Ok(Flow::Ok)
     }
@@ -110,6 +116,10 @@ fn header(file: &[u8]) -> Vec<u8> {
 }
 
 fn demux_pulled(file: Vec<u8>, slots: u32, budget: u64) -> Kept {
+    demux_kept(file, slots, budget, false)
+}
+
+fn demux_kept(file: Vec<u8>, slots: u32, budget: u64, hold: bool) -> Kept {
     let head = header(&file);
     let mut pipeline = profluens_reactor::pipeline();
     let src = pipeline.add(ReadSrc { data: Arc::new(file) });
@@ -119,7 +129,7 @@ fn demux_pulled(file: Vec<u8>, slots: u32, budget: u64) -> Kept {
     let pads = pipeline.preroll().expect("preroll").srcs;
     assert_eq!(pads.len(), 1, "one track");
     let kept = Arc::new(Mutex::new(Kept::default()));
-    let sink = pipeline.add(Keep(Arc::clone(&kept)));
+    let sink = pipeline.add(Keep(Arc::clone(&kept), hold));
     pipeline.link(pads[0].element.src(pads[0].pad), sink.sink(SinkPad(0))).expect("pad ! keep");
     pipeline.run().expect("run");
     drop(pipeline);
@@ -251,6 +261,28 @@ fn pulled_avc_frames_come_out_as_annex_b_byte_for_byte() {
     let units = access_units(&SIZES, &[0x65], &[0x41], 2);
     let track = TrackConfig::video(1, "V_MPEG4/ISO/AVC", avcc(&sps, &pps), 320, 240);
     assert_annex_b(&demux_pulled(written(track, &units), POOL_SLOTS, DEMUX_BYTES), &units);
+}
+
+/// Of frames that need no rewrite the large ones share the slot of their window, a small one has
+/// a slot of its own and keeps no window.
+#[test]
+fn large_frames_as_stored_are_views_of_their_window_and_small_ones_copies() {
+    let blocks: Vec<Vec<u8>> =
+        (0..60u32).map(|n| nal(&[], if n % 3 == 1 { 300 } else { 20_000 }, n)).collect();
+    let mut writer = MatroskaWriter::new(vec![TrackConfig::video(1, "V_VP9", vec![], 640, 360)]);
+    let mut file = Vec::new();
+    writer.write_header(&mut file).expect("header");
+    for (at, block) in blocks.iter().enumerate() {
+        writer.write_frame(&mut file, 1, at as u64 * 40_000_000, block, at == 0).expect("frame");
+    }
+    writer.finalize(&mut file);
+    let kept = demux_kept(file, POOL_SLOTS, DEMUX_BYTES, true);
+    assert!(kept.frames == blocks, "every frame out as stored");
+    let slots: Vec<_> = kept.held.iter().map(|m| m.slot_id().expect("pooled")).collect();
+    let beside = |at: usize| slots.iter().filter(|slot| **slot == slots[at]).count() - 1;
+    let shared = (0..blocks.len()).filter(|at| beside(*at) > 0).count();
+    assert!(shared >= 20, "{shared} of 40 large frames share a window");
+    assert!((0..blocks.len()).filter(|at| at % 3 == 1).all(|at| beside(at) == 0));
 }
 
 fn master(out: &mut Vec<u8>, element_id: &[u8], fill: impl FnOnce(&mut Vec<u8>)) {

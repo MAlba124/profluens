@@ -1332,6 +1332,11 @@ enum Read {
 #[cfg(feature = "mkv_demux")]
 const MAX_PARK_FREE: usize = 8;
 
+/// A frame from this size leaves the window it shares as a view, a smaller one as a copy. A view
+/// keeps its whole window until the consumer lets go of it.
+#[cfg(feature = "mkv_demux")]
+const VIEW_MIN: usize = 16 << 10;
+
 #[cfg(feature = "mkv_demux")]
 const GROWN_SLOTS: u64 = 1024;
 
@@ -2633,7 +2638,14 @@ impl MkvDemux {
                 let n = view.len();
                 reframer.reframe_in_place(&mut view.as_mut_full()[..n])
             }
-            Bytes::View(_, false) | Bytes::Owned(_) => false,
+            // as stored, with no side data to write beside it
+            Bytes::View(view, false) => {
+                matches!(reframer, Reframer::Passthrough)
+                    && side_len == 0
+                    && !webvtt
+                    && view.len() >= VIEW_MIN
+            }
+            Bytes::Owned(_) => false,
         };
         let mut reframe_buf = std::mem::take(&mut self.reframe_buf);
         let data = match &bytes {
@@ -3316,9 +3328,8 @@ impl MkvDemux {
     /// Duration and Cues the entries alone place a seek, those read are then kept.
     fn follow_linked(&mut self, start: bool) {
         let linked = || self.pad_tracks.iter().filter(|pad_track| pad_track.linked);
-        let key = linked()
-            .find(|pad_track| pad_track.track.pixel_width > 0)
-            .or_else(|| linked().next());
+        let key =
+            linked().find(|pad_track| pad_track.track.pixel_width > 0).or_else(|| linked().next());
         self.key_track = key.map(|pad_track| pad_track.track_number);
         let seek = &mut self.seek;
         let mut videos = self.pad_tracks.iter().filter(|pt| pt.linked && pt.kind == Kind::Video);

@@ -187,7 +187,13 @@ impl CounterSnapshot {
     }
 }
 
+/// Adds to a cell only the calling thread writes. A `fetch_add` is a full barrier on x86.
+fn bump(cell: &AtomicU64, by: u64) {
+    cell.store(cell.load(Ordering::Relaxed).wrapping_add(by), Ordering::Relaxed);
+}
+
 /// A lock-free power-of-two latency histogram, bucket `i` counts `[2^i, 2^(i+1))` ns.
+/// One thread records, any thread reads.
 #[derive(Default)]
 pub struct LatencyHistogram {
     buckets: [AtomicU64; Self::BUCKETS],
@@ -199,12 +205,12 @@ pub struct LatencyHistogram {
 impl LatencyHistogram {
     pub const BUCKETS: usize = 32;
 
-    pub fn record(&self, ns: u64) {
+    pub(crate) fn record(&self, ns: u64) {
         let bucket = (63 - (ns | 1).leading_zeros() as usize).min(Self::BUCKETS - 1);
-        self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
-        self.max_ns.fetch_max(ns, Ordering::Relaxed);
+        bump(&self.buckets[bucket], 1);
+        bump(&self.count, 1);
+        bump(&self.sum_ns, ns);
+        self.max_ns.store(self.max_ns.load(Ordering::Relaxed).max(ns), Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> LatencySnapshot {
@@ -251,7 +257,8 @@ impl LatencySnapshot {
     }
 }
 
-/// Live per-element counters, updated by the scheduler once per batch.
+/// Live per-element counters, updated by the scheduler once per batch. Only the thread that runs
+/// the element records, any thread reads.
 #[derive(Default)]
 pub struct ElementCounters {
     buffers_in: AtomicU64,
@@ -308,32 +315,33 @@ impl IndexSlot {
 }
 
 impl ElementCounters {
-    pub fn record_in(&self, buffers: u64, bytes: u64) {
-        self.batches_in.fetch_add(1, Ordering::Relaxed);
-        self.buffers_in.fetch_add(buffers, Ordering::Relaxed);
-        self.bytes_in.fetch_add(bytes, Ordering::Relaxed);
+    pub(crate) fn record_in(&self, buffers: u64, bytes: u64) {
+        bump(&self.batches_in, 1);
+        bump(&self.buffers_in, buffers);
+        bump(&self.bytes_in, bytes);
     }
 
     pub fn buffers_out(&self) -> u64 {
         self.buffers_out.load(Ordering::Relaxed)
     }
 
-    pub fn record_out(&self, buffers: u64, bytes: u64) {
-        self.batches_out.fetch_add(1, Ordering::Relaxed);
-        self.buffers_out.fetch_add(buffers, Ordering::Relaxed);
-        self.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+    pub(crate) fn record_out(&self, buffers: u64, bytes: u64) {
+        bump(&self.batches_out, 1);
+        bump(&self.buffers_out, buffers);
+        bump(&self.bytes_out, bytes);
     }
 
-    pub fn record_queue_fill(&self, fill: u32) {
-        self.queue_high_water.fetch_max(fill, Ordering::Relaxed);
+    pub(crate) fn record_queue_fill(&self, fill: u32) {
+        let high = self.queue_high_water.load(Ordering::Relaxed).max(fill);
+        self.queue_high_water.store(high, Ordering::Relaxed);
     }
 
-    pub fn record_drops(&self, buffers: u64) {
-        self.drops.fetch_add(buffers, Ordering::Relaxed);
+    pub(crate) fn record_drops(&self, buffers: u64) {
+        bump(&self.drops, buffers);
     }
 
     /// Record the newest pts of a batch produced on src pad `pad`, `NONE` records nothing.
-    pub fn record_pts_out(&self, pad: usize, pts: Timestamp) {
+    pub(crate) fn record_pts_out(&self, pad: usize, pts: Timestamp) {
         let slot = &self.pad_pts_plus_one[pad.min(POSITION_PADS - 1)];
         slot.store(slot.load(Ordering::Relaxed).max(pts.0.wrapping_add(1)), Ordering::Relaxed);
     }
@@ -656,6 +664,8 @@ mod tests {
         c.record_out(6, 1500);
         c.record_queue_fill(3);
         c.record_queue_fill(1);
+        c.record_drops(2);
+        c.record_drops(3);
         let s = c.snapshot();
         assert_eq!(s.buffers_in, 6);
         assert_eq!(s.bytes_in, 1500);
@@ -664,6 +674,42 @@ mod tests {
         assert_eq!(s.bytes_out, 1500);
         assert_eq!(s.batches_out, 1);
         assert_eq!(s.queue_high_water, 3);
+        assert_eq!(s.drops, 5);
+    }
+
+    #[test]
+    fn a_histogram_buckets_by_power_of_two_and_keeps_the_max() {
+        let histogram = LatencyHistogram::default();
+        for ns in [0, 1, 2, 3, 1024, 7, u64::from(u32::MAX) + 1] {
+            histogram.record(ns);
+        }
+        let s = histogram.snapshot();
+        let mut buckets = [0; LatencyHistogram::BUCKETS];
+        (buckets[0], buckets[1], buckets[2], buckets[10]) = (2, 2, 1, 1);
+        buckets[LatencyHistogram::BUCKETS - 1] = 1;
+        assert_eq!(s.buckets, buckets);
+        assert_eq!((s.count, s.max_ns), (7, 1 << 32));
+        assert_eq!(s.sum_ns, 1037 + (1 << 32));
+    }
+
+    #[test]
+    fn a_reader_beside_the_recording_thread_sees_counts_only_grow() {
+        const BATCHES: u64 = 100_000;
+        let c = ElementCounters::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| (0..BATCHES).for_each(|_| c.record_out(2, 10)));
+            let mut last = 0;
+            while last < BATCHES {
+                let now = c.snapshot().batches_out;
+                assert!(now >= last, "{now} after {last}");
+                last = now;
+            }
+        });
+        let s = c.snapshot();
+        assert_eq!(
+            (s.batches_out, s.buffers_out, s.bytes_out),
+            (BATCHES, 2 * BATCHES, 10 * BATCHES)
+        );
     }
 
     #[test]

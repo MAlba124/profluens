@@ -1369,3 +1369,58 @@ fn a_seek_lands_in_fewer_probes_than_a_bisection() {
     assert!(most_probes(&long, true) <= 2, "the end known");
     assert!(most_probes(&long, false) <= 4, "the end unknown");
 }
+
+/// Without a pre-parsed head, a leading Ogg Skeleton BOS page is skipped so the first real
+/// media stream becomes the active track.
+#[test]
+fn skeleton_bos_is_skipped_before_locking_first_track() {
+    let build_page = |flags: u8, granule: u64, serial: u32, sequence: u32, packets: &[&[u8]]| {
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        page.push(flags);
+        page.extend_from_slice(&granule.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&sequence.to_le_bytes());
+        page.extend_from_slice(&[0u8; 4]);
+        page.push(packets.len() as u8);
+        for packet in packets {
+            page.push(packet.len() as u8);
+        }
+        for packet in packets {
+            page.extend_from_slice(packet);
+        }
+        let mut crc = 0u32;
+        for &byte in &page {
+            crc ^= u32::from(byte) << 24;
+            for _ in 0..8 {
+                crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+            }
+        }
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    };
+
+    let mut skeleton = vec![0u8; 64];
+    skeleton[..8].copy_from_slice(b"fishead\0");
+    let opus_head: &[u8] = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+    let opus_tags: &[u8] = b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+    let media: &[u8] = &[31 << 3, 0];
+
+    let mut file = Vec::new();
+    file.extend(build_page(0x02, 0, 0x1111, 0, &[skeleton.as_slice()]));
+    file.extend(build_page(0x02, 0, 0x2222, 0, &[opus_head]));
+    file.extend(build_page(0, 0, 0x2222, 1, &[opus_tags]));
+    file.extend(build_page(0x04, 1920, 0x2222, 2, &[media, media]));
+
+    let path = std::env::temp_dir()
+        .join(format!("pf_ogg_pull_skeleton_first_{}.ogg", std::process::id()));
+    std::fs::write(&path, &file).expect("write fixture");
+    let out = demux(&path, PUSH);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(
+        bytes_of(&out.evs),
+        vec![opus_head.to_vec(), opus_tags.to_vec(), media.to_vec(), media.to_vec()]
+    );
+}

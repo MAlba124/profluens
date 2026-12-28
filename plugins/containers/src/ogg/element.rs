@@ -780,17 +780,21 @@ impl OggDemux {
     }
 
     fn route(&mut self, ctx: &Ctx, serial: u32, bos: bool, data: &[u8]) -> Option<usize> {
-        if let Some(at) = self.tracks.iter().position(|t| t.serial == Some(serial)) {
+        if let Some(at) = self.tracks.iter().position(|track| track.serial == Some(serial)) {
             self.tracks[at].renewed |= bos;
             return Some(at);
         }
-        if let Some(first) = self.tracks.first_mut().filter(|t| !self.streams && t.serial.is_none())
+        if Mapping::identify(data) == Mapping::Skeleton {
+            return None;
+        }
+        if let Some(first) =
+            self.tracks.first_mut().filter(|track| !self.streams && track.serial.is_none())
         {
             (first.serial, first.first) = (Some(serial), Some(serial));
             self.key = Some(serial);
             return Some(0);
         }
-        if !bos || Mapping::identify(data) == Mapping::Skeleton {
+        if !bos {
             return None;
         }
         self.link_to(ctx, serial, data)

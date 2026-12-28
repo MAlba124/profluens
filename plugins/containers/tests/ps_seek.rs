@@ -1813,3 +1813,66 @@ fn a_pushed_discont_drops_carried_partial_pes() {
     let actual = seen.lock().expect("seen").clone();
     assert_eq!(actual, vec![vec![0xAA, 0xBB, 0xCC]]);
 }
+
+/// Dropping an oversized key picture leaves `need_key` set so delta pictures wait for the next
+/// key picture.
+#[test]
+fn dropped_oversized_key_picture_keeps_need_key() {
+    let make_picture = |is_key: bool, len: usize| {
+        let mut picture = if is_key {
+            let mut picture = vec![0, 0, 1, 0xB3, 0x06, 0x00, 0x60, 0x13, 0xFF, 0xFF, 0xE0, 0x18];
+            picture.extend_from_slice(&[0, 0, 1, 0xB5, 0x14, 0x8A, 0, 1, 0, 0]);
+            picture.extend_from_slice(&[0, 0, 1, 0, 0, 0x0F, 0xFF]);
+            picture
+        } else {
+            vec![0, 0, 1, 0, 0, 0x17, 0xFF]
+        };
+        picture.resize(len, 0x5A);
+        picture
+    };
+
+    let mut bytes = Vec::new();
+    for (ordinal, (is_key, len)) in [
+        (true, 5 << 20),
+        (false, 900),
+        (false, 900),
+        (true, 900),
+        (false, 900),
+        (false, 900),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stamp = 90_000 + ordinal as u64 * 18_000;
+        bytes.extend_from_slice(&pack(stamp - 45_000));
+        let picture = make_picture(is_key, len);
+        for (chunk_idx, chunk) in picture.chunks(60_000).enumerate() {
+            let pts = (chunk_idx == 0).then_some(stamp);
+            bytes.extend_from_slice(&ts::pes_bytes(0xE0, pts, None, chunk, true));
+        }
+    }
+    let file: Arc<[u8]> = Arc::from(bytes);
+
+    let mut pipeline = Pipeline::new();
+    let src = pipeline.add(MemSrc {
+        file: Arc::clone(&file),
+        pull: false,
+        pos: 0,
+        withheld: None,
+        served: Arc::default(),
+    });
+    let demux = pipeline.add(PsDemux::new(file.to_vec()));
+    pipeline.set_element_pool_bytes(demux, 16 << 20, 16, 4 << 20);
+    pipeline.link(src.src(SrcPad(0)), demux.sink(PsDemux::IN)).expect("src -> demux");
+    pipeline.set_select_all(false);
+    pipeline.preroll().expect("preroll");
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let pad = pipeline.select(demux, 0).expect("video pad");
+    let sink = pipeline.add(RecSink { seen: Arc::clone(&seen) });
+    pipeline.link(demux.src(pad), sink.sink(SinkPad(0))).expect("demux -> sink");
+    pipeline.run().expect("run ends");
+
+    let seen = seen.lock().expect("seen");
+    let first = seen.first().expect("next keyframe emitted");
+    assert!(key(first) && first.0 == Some(600_000_000), "first={first:?}");
+}

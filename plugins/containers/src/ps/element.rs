@@ -568,16 +568,27 @@ impl Emit<'_> {
     }
 
     /// With something parked already everything parks behind it, so the order holds.
-    fn put(&mut self, pad: SrcPad, pts: Option<u64>, flags: BufferFlags, bytes: &[u8]) {
+    /// Returns false if the unit was empty or dropped by an allocation limit.
+    fn put(&mut self, pad: SrcPad, pts: Option<u64>, flags: BufferFlags, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
-            return;
+            return false;
         }
-        if self.park.rows.is_empty() && write(self.ctx, self.exact, pad, pts, flags, bytes) {
-            return;
+        if self.park.rows.is_empty() {
+            match write(self.ctx, self.exact, pad, pts, flags, bytes) {
+                Wrote::Sent => return true,
+                Wrote::Dropped => return false,
+                Wrote::Wait => {}
+            }
+        } else if !self.exact && !self.ctx.serves_sized(bytes.len()) {
+            let element = self.ctx.element();
+            let error = self.ctx.exact_refused(bytes.len());
+            self.ctx.post(BusMessage::Warning { element, error });
+            return false;
         }
         let from = self.park.bytes.len();
         self.park.bytes.extend_from_slice(bytes);
         self.park.rows.push_back(Parked::Unit { pad, pts, flags, from, to: self.park.bytes.len() });
+        true
     }
 
     fn announce(&mut self, pad: SrcPad, family: &'static str, lpcm: Option<Lpcm>) {
@@ -622,11 +633,18 @@ impl Emit<'_> {
             true => BufferFlags::DISCONT,
             false => BufferFlags::empty(),
         };
+        if video && au.key {
+            flags |= BufferFlags::KEYFRAME;
+        }
+        if !lane.started {
+            lane.started = true;
+            self.announce(pad, lane.family, lane.lpcm);
+        }
+        if !self.put(pad, stamps.map(|s| s.1), flags, au.bytes) {
+            return;
+        }
         if video {
             lane.need_key = false;
-            if au.key {
-                flags |= BufferFlags::KEYFRAME;
-            }
         }
         let keyed = self.grown.key.is_some_and(|key| key.pid == lane.key);
         if let Some((_, present)) = stamps.filter(|_| keyed) {
@@ -641,11 +659,6 @@ impl Emit<'_> {
             let rate = self.measured.rate();
             self.teller.tell_at(self.ctx, PsDemux::IN, Timestamp(present), |_| rate);
         }
-        if !lane.started {
-            lane.started = true;
-            self.announce(pad, lane.family, lane.lpcm);
-        }
-        self.put(pad, stamps.map(|s| s.1), flags, au.bytes);
     }
 
     fn lpcm(&mut self, lane: &mut Lane, pcm: &mut Pcm, u: &Unit<'_>, stamp: Option<Stamp>) {
@@ -683,7 +696,14 @@ impl Emit<'_> {
     }
 }
 
-/// False when the budget is spent. A unit no pool budget serves is reported and dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    Sent,
+    Wait,
+    Dropped,
+}
+
+/// Wait when the budget is spent. A unit no pool budget serves is reported and dropped.
 fn write(
     ctx: &mut Ctx,
     exact: bool,
@@ -691,23 +711,26 @@ fn write(
     pts: Option<u64>,
     flags: BufferFlags,
     bytes: &[u8],
-) -> bool {
+) -> Wrote {
     let mut buf = match exact {
         true => match ctx.alloc_exact(bytes.len()) {
             Some(buf) => buf,
             None => {
                 let (element, error) = (ctx.element(), ctx.exact_refused(bytes.len()));
                 ctx.post(BusMessage::Warning { element, error });
-                return true;
+                return Wrote::Dropped;
             }
         },
         false => match ctx.try_alloc_sized(bytes.len()) {
             Ok(Some(buf)) => buf,
-            Ok(None) => return false,
-            Err(e) => {
+            Ok(None) => return Wrote::Wait,
+            Err(error) => {
                 let element = ctx.element();
-                ctx.post(BusMessage::Warning { element, error: Error::element_failed(element, e) });
-                return true;
+                ctx.post(BusMessage::Warning {
+                    element,
+                    error: Error::element_failed(element, error),
+                });
+                return Wrote::Dropped;
             }
         },
     };
@@ -716,7 +739,7 @@ fn write(
     buf.pts = pts.map_or(Timestamp::NONE, Timestamp);
     buf.flags = flags;
     ctx.out(pad).push(buf);
-    true
+    Wrote::Sent
 }
 
 fn announce(ctx: &mut Ctx, pad: SrcPad, family: &'static str, lpcm: Option<Lpcm>) {
@@ -1014,7 +1037,8 @@ impl PsDemux {
         while let Some(row) = self.park.rows.front() {
             match *row {
                 Parked::Unit { pad, pts, flags, from, to } => {
-                    if !write(ctx, exact, pad, pts, flags, &self.park.bytes[from..to]) {
+                    if write(ctx, exact, pad, pts, flags, &self.park.bytes[from..to]) == Wrote::Wait
+                    {
                         return false;
                     }
                 }

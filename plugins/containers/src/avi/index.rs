@@ -62,6 +62,9 @@ pub struct Scan {
     tracks: Vec<Track>,
     slot: [u8; MAX_STREAMS],
     video: Option<usize>,
+    /// The clock of the video at the end its header states, none for an OpenDML file, whose first
+    /// RIFF may state its own part.
+    video_end: Option<u64>,
     movi_base: u64,
     /// Where the chunks `idx1` names may end, see [`riff::movi_bound`].
     end: u64,
@@ -114,6 +117,7 @@ impl Scan {
         let n = tracks.len();
         Scan {
             video: (video < n && tracks[video].clock.timed()).then_some(video),
+            video_end: None,
             clocks: tracks.iter().map(|t| t.start).collect(),
             tracks,
             slot,
@@ -147,6 +151,13 @@ impl Scan {
         for b in body.as_chunks::<IDX1_ENTRY>().0 {
             self.entry(riff::idx1_entry(b));
         }
+    }
+
+    /// Whether the entries read hold every picture the header states, so what follows the first
+    /// RIFF is a tag or padding and no more of the film.
+    pub fn holds_every_picture(&self) -> bool {
+        let read = self.video.map(|video| self.clocks[video]);
+        self.video_end.zip(read).is_some_and(|(end, read)| read >= end)
     }
 
     /// The OpenDML standard index chunks `ix`, each whole from its header, one after another.
@@ -414,7 +425,11 @@ pub(crate) fn scan_for(
         .zip(&tracks)
         .position(|(s, t)| s.kind == StreamKind::Video && t.clock.timed())?;
     let first = riff::first_chunk(prefix, movi.movi_data_start);
-    Some(Scan::new(tracks, video, movi, first, len))
+    let mut scan = Scan::new(tracks, video, movi, first, len);
+    let stated = &header.streams[video];
+    scan.video_end = (stated.length > 0 && stated.super_index.is_empty())
+        .then(|| u64::from(stated.start) + u64::from(stated.length));
+    Some(scan)
 }
 
 /// The `idx1` entries of a file, read once and handed to each [`crate::avi::AviDemux`] over it
@@ -429,8 +444,8 @@ impl AviIndex {
     /// The index of a file of `len` bytes from its `header` through `movi` and the index
     /// [`crate::avi::Idx1At`] read, an empty one for a file without. The OpenDML standard indexes
     /// when it read them, else `idx1`, which covers the first RIFF only, the index is then not
-    /// whole when more follow. None for a header that does not parse or has no timed video, a
-    /// demuxer reads no `idx1` for it.
+    /// whole when more of the film follows. None for a header that does not parse or has no timed
+    /// video, a demuxer reads no `idx1` for it.
     pub fn build(header: &[u8], idx1: Option<&Idx1Body>, len: Option<u64>) -> Option<AviIndex> {
         let (avi, movi) = riff::probe_header(header).ok()?;
         let movi = movi?;
@@ -445,7 +460,8 @@ impl AviIndex {
             scan.settle(relative);
         }
         scan.push(idx1.map_or(&[][..], |i| &i.body));
-        let whole = idx1.is_some_and(|i| i.whole) && !riff::segmented(header, &movi, len);
+        let whole = idx1.is_some_and(|i| i.whole)
+            && (scan.holds_every_picture() || !riff::segmented(header, &movi, len));
         Some(AviIndex { scan, whole })
     }
 }

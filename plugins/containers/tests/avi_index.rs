@@ -880,6 +880,26 @@ fn an_idx1_with_riff_segments_behind_it_is_partial() {
     assert!(!profluens_containers::avi::riff::segmented(&one.data, &movi, Some(one.len)));
 }
 
+/// Padding or a tag behind the only RIFF is no more of the film, a seek past the last keyframe
+/// lands on it instead of on an estimate.
+#[test]
+fn an_idx1_with_padding_or_a_tag_behind_its_riff_is_whole() {
+    for tail in [chunk(b"JUNK", &[0; 1_434]), chunk(b"IDVX", &[b'x'; 128])] {
+        let film = film(4, 0, Tail::Idx1);
+        let size = (film.data.len() as u32 - 8).to_le_bytes();
+        let mut file = film.data;
+        file[4..8].copy_from_slice(&size);
+        file.extend_from_slice(&tail);
+        let (index, _, _) = index_of(&file, false);
+        assert!(index.whole);
+        let path = write("padded.avi", &file);
+        let (_, published) = play(&path, &file[..4096], file.len() as u64, false);
+        assert!(published.complete);
+        let (_, at) = published.resolve(Timestamp(3_900 * MS)).expect("a target");
+        assert_eq!(at, Timestamp(3_000 * MS), "the last keyframe");
+    }
+}
+
 /// The OpenDML standard indexes cover every RIFF, read in place of `idx1`.
 #[test]
 fn the_opendml_standard_indexes_index_every_riff() {
@@ -966,10 +986,7 @@ fn rate_feedback_follows_the_timed_video_stream() {
     bitmap[8..12].copy_from_slice(&120i32.to_le_bytes());
     bitmap[16..20].copy_from_slice(b"XVID");
     let make_strl = |rate: u32| {
-        list(
-            b"strl",
-            &[strh(b"vids", b"XVID", 1, rate, frames), chunk(b"strf", &bitmap)].concat(),
-        )
+        list(b"strl", &[strh(b"vids", b"XVID", 1, rate, frames), chunk(b"strf", &bitmap)].concat())
     };
     let hdrl = list(b"hdrl", &[chunk(b"avih", &avih), make_strl(0), make_strl(30)].concat());
     let head = [b"RIFF".to_vec(), 0u32.to_le_bytes().to_vec(), b"AVI ".to_vec(), hdrl].concat();

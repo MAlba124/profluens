@@ -317,7 +317,7 @@ pub struct AviDemux {
     /// The index read once for the file, so this run reads no `idx1`.
     shared: Option<Arc<AviIndex>>,
     whole: bool,
-    /// OpenDML RIFF segments follow the first, `idx1` is never whole.
+    /// Something follows the first RIFF, `idx1` is whole only where it holds every picture.
     segmented: bool,
     piece: u32,
     rated: Index,
@@ -947,7 +947,8 @@ impl AviDemux {
 
     fn idx1_over(&mut self, ctx: &Ctx, whole: bool) {
         self.first_piece = None;
-        let whole = whole && !self.segmented;
+        let every = self.scan.as_ref().is_some_and(Scan::holds_every_picture);
+        let whole = whole && (every || !self.segmented);
         (self.read, self.whole) = (Idx1Read::Off, whole);
         if let Some(scan) = &self.scan {
             log!(

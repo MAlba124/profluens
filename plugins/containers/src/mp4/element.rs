@@ -1015,7 +1015,10 @@ impl Mp4Demux {
         let stamp = (pad, stamps, flags);
         if !as_is && (copy || !matches!(reframer, Reframer::Passthrough)) {
             return match reframer.reframe_into(payload.data(), reframe_buf) {
-                Ok([]) => (out.free(), false),
+                Ok([]) => {
+                    pt.discont |= flags.contains(BufferFlags::DISCONT);
+                    (out.free(), false)
+                }
                 Ok(bytes) if how == Emit::Exact => {
                     let ok = Self::emit_exact(ctx, pad, stamps, flags, bytes, 0);
                     pt.discont |= !ok;
@@ -1026,7 +1029,10 @@ impl Mp4Demux {
                     pt.discont |= sent == Sent::Dropped;
                     (out.free(), sent != Sent::Dropped)
                 }
-                Err(e) => (Self::reframe_failed(ctx, dropped, idx, e, how), false),
+                Err(cause) => {
+                    pt.discont = true;
+                    (Self::reframe_failed(ctx, dropped, idx, cause, how), false)
+                }
             };
         }
         let emitted = match payload {

@@ -540,3 +540,81 @@ fn text_cue_after_refused_sample_keeps_discont() {
     let recorded = flags.lock().unwrap();
     assert_eq!(recorded.as_slice(), &[BufferFlags::KEYFRAME | BufferFlags::DISCONT]);
 }
+
+/// A sample dropped because NAL reframing fails marks the next emitted sample with DISCONT.
+#[test]
+fn reframe_failure_marks_next_sample_discont() {
+    struct DiscontRec(Arc<Mutex<Vec<(u64, bool)>>>);
+
+    impl Element for DiscontRec {
+        fn desc(&self) -> &'static ElementDesc {
+            &REC
+        }
+
+        fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+            let mut events = self.0.lock().unwrap();
+            while let Some(buf) = inputs.pop() {
+                if !buf.flags.contains(BufferFlags::HEADER) {
+                    events.push((buf.pts.nanos().unwrap(), buf.flags.contains(BufferFlags::DISCONT)));
+                }
+            }
+            Ok(Flow::Ok)
+        }
+    }
+
+    let Some(mut file) = movie("h264_reframe_discont.mp4", &["-c:v", "libx264", "-g", "24", "-bf", "0"])
+    else {
+        return;
+    };
+    let video = Video::of(&file);
+    let (bad_idx, bad_sample) = video
+        .samples
+        .iter()
+        .enumerate()
+        .find(|&(idx, (_, sample))| {
+            idx > 0
+                && !sample.sync()
+                && sample.size() > 4
+                && idx + 1 < video.samples.len()
+                && video.samples[idx + 1].1.size() > 0
+        })
+        .map(|(idx, (_, sample))| (idx, sample))
+        .expect("non-sync sample with successor");
+    let (bad_pts, next_pts) = (video.ns(bad_sample), video.ns(&video.samples[bad_idx + 1].1));
+
+    let start = bad_sample.offset() as usize;
+    let end = start + bad_sample.size() as usize;
+    let nal_len = u32::from_be_bytes(file[start..start + 4].try_into().unwrap()) as usize;
+    assert!(nal_len > 0 && nal_len <= end - start - 4);
+    file[start..start + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+
+    let mut pipeline = profluens_reactor::pipeline();
+    let src = pipeline.add(HoldSrc {
+        data: Arc::new(file.clone()),
+        hold: Arc::new(AtomicU64::new(u64::MAX)),
+        held: Vec::new(),
+    });
+    let demux = pipeline.add(Mp4Demux::new(head_of(&file)));
+    pipeline.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).unwrap();
+    let pads = pipeline.preroll().unwrap().srcs;
+    assert_eq!(pads.len(), 2);
+
+    let video_events: Arc<Mutex<Vec<(u64, bool)>>> = Arc::default();
+    let audio_events: Arc<Mutex<Vec<Ev>>> = Arc::default();
+    let video_sink = pipeline.add(DiscontRec(Arc::clone(&video_events)));
+    let audio_sink = pipeline.add(Rec(Arc::clone(&audio_events)));
+    pipeline.link(pads[0].element.src(pads[0].pad), video_sink.sink(SinkPad(0))).unwrap();
+    pipeline.link(pads[1].element.src(pads[1].pad), audio_sink.sink(SinkPad(0))).unwrap();
+
+    let (_control, _tap) = (pipeline.control(), pipeline.tap_handle());
+    std::thread::spawn(move || pipeline.run()).join().unwrap().unwrap();
+
+    let emitted = video_events.lock().unwrap();
+    assert!(emitted.iter().all(|entry| entry.0 != bad_pts));
+    let next_discont = emitted
+        .iter()
+        .find(|entry| entry.0 == next_pts)
+        .map(|entry| entry.1)
+        .expect("sample after dropped sample emitted");
+    assert!(next_discont);
+}

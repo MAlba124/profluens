@@ -2978,11 +2978,11 @@ impl Mp4Reader {
                 && (a.entry.sample_rate, a.entry.channels)
                     == (b.entry.sample_rate, b.entry.channels)
         });
-        let same = same && self.tables.frag.as_ref().is_some_and(|f| f.trex == trex);
-        walk.next_dts.iter_mut().for_each(|next| *next = 0);
+        let same = same && self.tables.frag.as_ref().is_some_and(|frag| frag.trex == trex);
         if same {
             return;
         }
+        walk.next_dts.iter_mut().for_each(|next| *next = 0);
         if walk.marked {
             let later = late_ns(&movie.tracks).saturating_sub(late_ns(old));
             walk.shift = walk.shift.saturating_add(later);
@@ -5319,5 +5319,113 @@ mod tests {
         let mut tracks = Tables::tracks_of(&single).expect("single edit tracks");
         gapless_end(&mut tracks, 0, 480_000);
         assert_eq!(tracks[0].audio_end_ns, 12_000_000_000);
+    }
+
+    /// Repeating an identical init segment leaves `next_dts` untouched so a later fragment
+    /// without `tfdt` continues the timeline; a changed init segment still resets `next_dts`.
+    #[test]
+    fn identical_init_segment_preserves_next_dts() {
+        let box_bytes = |kind: &[u8; 4], body: &[u8]| {
+            let mut out = Vec::with_capacity(body.len() + 8);
+            out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        };
+        let full_box = |kind: &[u8; 4], version: u8, flags: u32, body: &[u8]| {
+            let mut full = Vec::with_capacity(body.len() + 4);
+            full.push(version);
+            full.extend_from_slice(&flags.to_be_bytes()[1..]);
+            full.extend_from_slice(body);
+            box_bytes(kind, &full)
+        };
+        let build_init = |timescale: u32| {
+            let sps = [
+                0x67, 0x42, 0xC0, 0x1F, 0xD9, 0x00, 0xA0, 0x2F, 0x96, 0x10, 0x00, 0x00, 0x03, 0x00,
+                0x10, 0x00, 0x00, 0x03, 0x03, 0x20, 0xF1, 0x22, 0x6A,
+            ];
+            let pps = [0x68, 0xCE, 0x06, 0xE2];
+            let mut avcc_body = vec![1, 0x42, 0xC0, 0x1F, 0xFF, 0xE1];
+            avcc_body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+            avcc_body.extend_from_slice(&sps);
+            avcc_body.push(1);
+            avcc_body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+            avcc_body.extend_from_slice(&pps);
+            let avcc = box_bytes(b"avcC", &avcc_body);
+
+            let mut avc1_body = vec![0u8; 78];
+            avc1_body[6..8].copy_from_slice(&1u16.to_be_bytes());
+            avc1_body[24..26].copy_from_slice(&16u16.to_be_bytes());
+            avc1_body[26..28].copy_from_slice(&16u16.to_be_bytes());
+            avc1_body[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+            avc1_body[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+            avc1_body[40..42].copy_from_slice(&1u16.to_be_bytes());
+            avc1_body[74..76].copy_from_slice(&0x0018u16.to_be_bytes());
+            avc1_body[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+            avc1_body.extend_from_slice(&avcc);
+            let avc1 = box_bytes(b"avc1", &avc1_body);
+
+            let mut stsd_body = 1u32.to_be_bytes().to_vec();
+            stsd_body.extend_from_slice(&avc1);
+            let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+            let minf = box_bytes(b"minf", &box_bytes(b"stbl", &stsd));
+
+            let mut mdhd_body = Vec::new();
+            for value in [0u32, 0, timescale, 0] {
+                mdhd_body.extend_from_slice(&value.to_be_bytes());
+            }
+            mdhd_body.extend_from_slice(&[0u8; 4]);
+            let mdhd = full_box(b"mdhd", 0, 0, &mdhd_body);
+            let trak = box_bytes(b"trak", &box_bytes(b"mdia", &[mdhd, minf].concat()));
+
+            let mut trex_body = Vec::new();
+            for value in [1u32, 1, 100, 1, 0] {
+                trex_body.extend_from_slice(&value.to_be_bytes());
+            }
+            let mvex = box_bytes(b"mvex", &full_box(b"trex", 0, 0, &trex_body));
+            let moov = box_bytes(b"moov", &[trak, mvex].concat());
+
+            let mut ftyp_body = b"isom".to_vec();
+            ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+            ftyp_body.extend_from_slice(b"isomiso2avc1");
+            [box_bytes(b"ftyp", &ftyp_body), moov].concat()
+        };
+        let build_fragment = |sequence: u32, decode_time: Option<u64>| {
+            let build_moof = |data_offset: i32| {
+                let mfhd = full_box(b"mfhd", 0, 0, &sequence.to_be_bytes());
+                let tfhd = full_box(b"tfhd", 0, 0x02_0000, &1u32.to_be_bytes());
+                let mut traf_body = tfhd;
+                if let Some(time) = decode_time {
+                    traf_body.extend_from_slice(&full_box(b"tfdt", 1, 0, &time.to_be_bytes()));
+                }
+                let mut trun_body = Vec::new();
+                trun_body.extend_from_slice(&1u32.to_be_bytes());
+                trun_body.extend_from_slice(&data_offset.to_be_bytes());
+                trun_body.extend_from_slice(&100u32.to_be_bytes());
+                trun_body.extend_from_slice(&1u32.to_be_bytes());
+                traf_body.extend_from_slice(&full_box(b"trun", 0, 0x00_0301, &trun_body));
+                box_bytes(b"moof", &[mfhd, box_bytes(b"traf", &traf_body)].concat())
+            };
+            let offset = (build_moof(0).len() + 8) as i32;
+            [build_moof(offset), box_bytes(b"mdat", &[0u8])].concat()
+        };
+
+        let init = build_init(1000);
+        let mut reader = Mp4Reader::new(&init).expect("init resolves");
+        reader.push_bytes(&init);
+        reader.push_bytes(&build_fragment(1, Some(1000)));
+        assert_eq!(reader.next_sample().expect("first sample").dts, 1000);
+
+        // Identical init keeps next_dts = 1100.
+        reader.push_bytes(&init);
+        reader.push_bytes(&build_fragment(2, None));
+        assert_eq!(reader.next_sample().expect("second sample").dts, 1100);
+        assert_eq!(reader.init_epoch(), 0);
+
+        // A changed init (new timescale) resets next_dts to 0.
+        reader.push_bytes(&build_init(2000));
+        reader.push_bytes(&build_fragment(3, None));
+        assert_eq!(reader.next_sample().expect("third sample").dts, 0);
+        assert_eq!(reader.init_epoch(), 1);
     }
 }

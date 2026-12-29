@@ -614,28 +614,72 @@ fn a_pool_smaller_than_the_hold_never_stalls_mkvmux() {
     assert!(failures.is_empty(), "{} runs failed\n{}", failures.len(), failures.join("\n"));
 }
 
-/// One pushed demuxer on the default pool, its file stored 1.5 s of each track at a time. The
-/// audio copied out of the pool leads the pictures by more than `LEAD_NS`, and held back in its
-/// link it kept the demuxer from the pictures for a `STALL_NS` each time.
+/// One pushed demuxer, its file stored over a second of each track at a time. Held back in its
+/// link the track that comes first kept the demuxer from the other for a `STALL_NS` each time.
+/// Sound at or past a keyframe is stored behind it.
 #[test]
 fn tracks_stored_over_a_second_apart_wait_for_no_clock() {
     let (video, audio) = (pictures(), sounds(188));
-    let mut script = Vec::new();
-    for part in 0..4u64 {
-        let within = |frame: &&Frame| frame.pts / 1_500_000_000 == part;
-        script.extend(audio.iter().filter(within).map(|frame| (1, frame.clone())));
-        script.extend(video.iter().filter(within).map(|frame| (0, frame.clone())));
+    for (chunk_ms, first) in
+        [(1_500u64, 0), (1_500, 1), (2_500, 0), (2_500, 1), (4_000, 0), (4_000, 1)]
+    {
+        let mut script = Vec::new();
+        for part in 0..5_000 / chunk_ms + 1 {
+            let within = |frame: &&Frame| frame.pts / 1_000_000 / chunk_ms == part;
+            let sound = audio.iter().filter(within).map(|frame| (1, frame.clone()));
+            let pictures = video.iter().filter(within).map(|frame| (0, frame.clone()));
+            match first {
+                0 => script.extend(pictures.chain(sound)),
+                _ => script.extend(sound.chain(pictures)),
+            }
+        }
+        let packets = script.len();
+        assert_eq!(packets, video.len() + audio.len());
+        for (slots, downstream_first) in
+            [(1, true), (16, false), (16, true), (64, false), (64, true)]
+        {
+            let at = format!("{chunk_ms} ms, {first} first, {slots} slots, {downstream_first}");
+            let src = Src::new(vec![video_track(), audio_track()], script.clone());
+            let feeds = vec![Feed { src, slots, hold: 0 }];
+            let mux = mux_of(Lanes::Interleaved);
+            let run = run_stepped(feeds, mux, 128 * packets, downstream_first);
+            assert!(run.ended, "{at}: stalled after {} passes", run.passes);
+            assert!(run.elapsed < mux_multi::STALL_NS, "{at}: {} ns on the clock", run.elapsed);
+            let mut reader = MatroskaReader::new();
+            reader.push(&run.file).expect("the output parses as Matroska");
+            let (mut sound, mut counts) = (0, [0; 2]);
+            while let Some(frame) = reader.next_frame() {
+                counts[frame.track_number as usize - 1] += 1;
+                if frame.track_number == 2 {
+                    sound = sound.max(frame.pts_ns);
+                } else if frame.keyframe && frame.pts_ns > 0 {
+                    assert!(sound < frame.pts_ns, "{at}: a seek to {} misses sound", frame.pts_ns);
+                }
+            }
+            assert_eq!(counts, [video.len(), audio.len()], "{at}");
+        }
     }
-    let packets = script.len();
-    assert_eq!(packets, video.len() + audio.len());
+}
+
+/// Pictures wait in their queue for a track that went silent, and the source for a buffer they
+/// left no bytes for. They are copied out of the pool after [`WAIT_NS`], not at `STALL_NS`.
+#[test]
+fn a_queue_a_large_frame_waits_on_is_copied_out_of_the_pool() {
+    let video = pictures_before_a_large_one(7_500_000);
     for downstream_first in [false, true] {
-        let src = Src::new(vec![video_track(), audio_track()], script.clone());
-        let feeds = vec![Feed { src, slots: 64, hold: 0 }];
-        let run = run_stepped(feeds, mux_of(Lanes::Interleaved), 128 * packets, downstream_first);
+        let done = Arc::new(AtomicBool::new(false));
+        let mut pictures = one_track(video_track(), video.clone());
+        pictures.done = Some(Arc::clone(&done));
+        let mut silent = one_track(audio_track(), sounds(2));
+        silent.stall = Some((1, done));
+        let feed = |src| Feed { src, slots: ROOMY, hold: 0 };
+        let feeds = vec![feed(pictures), feed(silent)];
+        let run = run_stepped(feeds, Box::new(MkvMux::multi(2)), 10_000, downstream_first);
         assert!(run.ended, "stalled after {} passes", run.passes);
-        assert!(run.elapsed < mux_multi::STALL_NS, "{} ns on the clock", run.elapsed);
+        assert!(run.elapsed < mux_multi::STALL_NS / 2, "{} ns on the clock", run.elapsed);
         let got = read_tracks(&run.file, 2);
-        assert_eq!((got[0].len(), got[1].len()), (video.len(), audio.len()));
+        assert!(got[0].iter().map(|frame| &frame.0).eq(video.iter().map(|frame| &frame.bytes)));
+        assert_eq!(got[1].len(), 2);
     }
 }
 

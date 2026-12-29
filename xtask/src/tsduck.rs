@@ -57,7 +57,7 @@ const DVB_PMT_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <registration_descriptor format_identifier="0x48444D56"/>
     <component elementary_PID="0x0100" stream_type="0x24">
       <registration_descriptor format_identifier="0x48455643"/>
-      <HEVC_video_descriptor profile_space="0" tier_flag="false" profile_idc="2" profile_compatibility_indication="0x20000000" progressive_source_flag="true" interlaced_source_flag="false" non_packed_constraint_flag="true" frame_only_constraint_flag="true" level_idc="93" HEVC_still_present_flag="false" HEVC_24hr_picture_present_flag="false" sub_pic_hrd_params_not_present="true" HDR_WCG_idc="2"/>
+      <HEVC_video_descriptor profile_space="0" tier_flag="false" profile_idc="1" profile_compatibility_indication="0x60000000" progressive_source_flag="true" interlaced_source_flag="false" non_packed_constraint_flag="true" frame_only_constraint_flag="true" level_idc="93" HEVC_still_present_flag="false" HEVC_24hr_picture_present_flag="false" sub_pic_hrd_params_not_present="true" HDR_WCG_idc="2"/>
       <generic_descriptor tag="0xB0">01 00 10 35 10</generic_descriptor>
     </component>
     <component elementary_PID="0x0101" stream_type="0x06">
@@ -227,6 +227,8 @@ fn encode_h264_aac(video_spec: &str, audio_spec: &str, output_path: &Path) -> Re
     command
         .args(["-f", "lavfi", "-i", video_spec, "-f", "lavfi", "-i", audio_spec])
         .args([
+            "-threads",
+            "1",
             "-c:v",
             "libx264",
             "-profile:v",
@@ -259,10 +261,12 @@ fn encode_h264_aac(video_spec: &str, audio_spec: &str, output_path: &Path) -> Re
 fn encode_hevc_ac3(output_path: &Path, dvb_eac3: bool) -> Result<(), Error> {
     let mut command = ffmpeg();
     command.args(["-f", "lavfi", "-i", VIDEO_2S, "-f", "lavfi", "-i", TONE_2S]).args([
+        "-threads",
+        "1",
         "-c:v",
         "libx265",
         "-x265-params",
-        "log-level=error:keyint=15:bframes=0:crf=30",
+        "log-level=error:keyint=15:bframes=0:crf=30:frame-threads=1",
         "-pix_fmt",
         "yuv420p",
     ]);
@@ -493,6 +497,8 @@ fn build_framing_and_descriptor_fixtures(
     m2ts_enc
         .args(["-f", "lavfi", "-i", VIDEO_2S, "-f", "lavfi", "-i", TONE_2S])
         .args([
+            "-threads",
+            "1",
             "-c:v",
             "libx264",
             "-profile:v",
@@ -843,17 +849,36 @@ fn write_oracles(out_dir: &Path, stem: &str, ext: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn capture_version_line(tool: &str, command: &mut Command) -> Result<String, Error> {
+    let output =
+        command.output().map_err(|source| Error::Spawn { tool: tool.to_string(), source })?;
+    if !output.status.success() {
+        return Err(Error::Tool {
+            tool: tool.to_string(),
+            status: output.status,
+            stderr: util::tail(&output.stderr),
+        });
+    }
+    let primary = String::from_utf8_lossy(&output.stdout);
+    let fallback = String::from_utf8_lossy(&output.stderr);
+    let line = primary
+        .lines()
+        .chain(fallback.lines())
+        .map(str::trim)
+        .find(|entry| !entry.is_empty())
+        .ok_or_else(|| Error::Parse(format!("{tool} --version produced empty output")))?;
+    Ok(line.to_string())
+}
+
 fn write_versions(out_dir: &Path) -> Result<(), Error> {
-    let tsp_ver = util::capture("tsp", tsduck_cmd("tsp").arg("--version"))?;
+    let tsp_line = capture_version_line("tsp", tsduck_cmd("tsp").arg("--version"))?;
     let mut ffmpeg_cmd = Command::new("ffmpeg");
     ffmpeg_cmd.env_remove("LD_LIBRARY_PATH").arg("-version");
-    let ffmpeg_ver = util::capture("ffmpeg", &mut ffmpeg_cmd)?;
+    let ffmpeg_line = capture_version_line("ffmpeg", &mut ffmpeg_cmd)?;
 
     let mut text = String::new();
-    let _ = writeln!(text, "tsduck {}", String::from_utf8_lossy(&tsp_ver).trim());
-    if let Some(first_line) = String::from_utf8_lossy(&ffmpeg_ver).lines().next() {
-        let _ = writeln!(text, "{first_line}");
-    }
+    let _ = writeln!(text, "{tsp_line}");
+    let _ = writeln!(text, "{ffmpeg_line}");
     util::write(&out_dir.join("VERSIONS"), text.as_bytes())
 }
 

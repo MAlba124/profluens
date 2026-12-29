@@ -22,7 +22,7 @@ use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
 use profluens_core::bus::BusMessage;
 use profluens_core::clock::MockClock;
-use profluens_core::ctx::{Ctx, StreamKind};
+use profluens_core::ctx::{Ctx, SeekTarget, StreamKind};
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
@@ -31,7 +31,9 @@ use profluens_core::event::Event;
 use profluens_core::fetch::drive_slice;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value};
 use profluens_core::id::{ElementId, SinkPad, SrcPad};
-use profluens_core::pipeline::Pipeline;
+use profluens_core::log::DebugSpec;
+use profluens_core::pipeline::{Pipeline, SeekMode, SeekPlan, Serves};
+use profluens_core::sched::Outcome;
 use profluens_core::time::Timestamp;
 use profluens_core_elements::flow::Queue;
 use profluens_libav::{LibavAudioDec, LibavH264Dec, LibavH265Dec};
@@ -91,9 +93,7 @@ fn read_text(stem: &str, ext: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
 }
 
-// ---------------------------------------------------------------------------
-// Minimal hand-written JSON reader for `tsanalyze --json` oracles
-// ---------------------------------------------------------------------------
+// Minimal hand-written JSON reader for tsanalyze --json oracles.
 
 #[derive(Debug, Clone, PartialEq)]
 enum JsonValue {
@@ -249,35 +249,37 @@ impl<'a> JsonParser<'a> {
 
     fn parse_string(&mut self) -> String {
         self.expect_byte(b'"');
-        let mut out = String::new();
+        let mut out = Vec::new();
         while let Some(&byte) = self.bytes.get(self.pos) {
             self.pos += 1;
             if byte == b'"' {
-                return out;
+                return String::from_utf8(out).expect("valid utf8 json string");
             }
             if byte == b'\\' {
                 let esc = *self.bytes.get(self.pos).expect("json escape");
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0C'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
                     b'u' => {
                         let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
                             .expect("utf8 hex");
                         self.pos += 4;
                         let code = u32::from_str_radix(hex, 16).expect("unicode escape");
-                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        let scalar = char::from_u32(code).unwrap_or('\u{FFFD}');
+                        let mut encoded = [0u8; 4];
+                        out.extend_from_slice(scalar.encode_utf8(&mut encoded).as_bytes());
                     }
                     other => panic!("unknown json escape {other:#x}"),
                 }
             } else {
-                out.push(byte as char);
+                out.push(byte);
             }
         }
         panic!("unterminated json string");
@@ -328,6 +330,12 @@ struct TsduckPid {
     scrambled: u64,
     discontinuities: u64,
     duplicated: u64,
+    pcr_count: u64,
+    pes_count: Option<u64>,
+    first_pcr: Option<u64>,
+    last_pcr: Option<u64>,
+    first_pts: Option<u64>,
+    last_pts: Option<u64>,
     language: Option<String>,
 }
 
@@ -370,6 +378,12 @@ fn load_tsduck_oracle(stem: &str) -> TsduckOracle {
                 scrambled: packets.field("scrambled").as_u64(),
                 discontinuities: packets.field("discontinuities").as_u64(),
                 duplicated: packets.field("duplicated").as_u64(),
+                pcr_count: packets.field("pcr").as_u64(),
+                pes_count: entry.opt_field("pes").map(JsonValue::as_u64),
+                first_pcr: entry.opt_field("first-pcr").map(JsonValue::as_u64),
+                last_pcr: entry.opt_field("last-pcr").map(JsonValue::as_u64),
+                first_pts: entry.opt_field("first-pts").map(JsonValue::as_u64),
+                last_pts: entry.opt_field("last-pts").map(JsonValue::as_u64),
                 language: entry.opt_field("language").map(|val| val.as_str().to_string()),
             }
         })
@@ -391,9 +405,7 @@ fn load_tsduck_oracle(stem: &str) -> TsduckOracle {
     TsduckOracle { tsid, total_packets, services, pids, table_versions }
 }
 
-// ---------------------------------------------------------------------------
-// FFprobe oracle parser
-// ---------------------------------------------------------------------------
+// FFprobe oracle parser.
 
 #[derive(Debug, Clone)]
 struct ProbeStream {
@@ -509,9 +521,7 @@ fn run_chunked_demux(config: Config, data: &[u8], chunk_size: usize) -> (Vec<Own
     (events, demux)
 }
 
-// ---------------------------------------------------------------------------
-// Pipeline helpers for TsDemux + profluens-libav decode tests
-// ---------------------------------------------------------------------------
+// Pipeline helpers for TsDemux and profluens-libav decode tests.
 
 static BYTES_OFFER: [OfferDesc; 1] = [OfferDesc::any("bytes")];
 static SRC_PADS: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES_OFFER }];
@@ -532,13 +542,18 @@ struct SliceSrc {
     data: Vec<u8>,
     chunk: usize,
     offset: usize,
+    pull: bool,
 }
 
 impl SliceSrc {
     const OUT: SrcPad = SrcPad(0);
 
     fn new(data: Vec<u8>, chunk: usize) -> Self {
-        Self { data, chunk, offset: 0 }
+        Self { data, chunk, offset: 0, pull: false }
+    }
+
+    fn pulled(data: Vec<u8>) -> Self {
+        Self { data, chunk: 4096, offset: 0, pull: true }
     }
 }
 
@@ -547,7 +562,33 @@ impl Element for SliceSrc {
         &SRC_DESC
     }
 
+    fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        if self.pull {
+            ctx.publish_serves(Serves::FILE);
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        if self.pull {
+            ctx.offer_ranges(Self::OUT);
+        }
+        Ok(())
+    }
+
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if ctx.pulled(Self::OUT) {
+            while let Some(ask) = ctx.next_ask(Self::OUT) {
+                let mut buffer = ask.buf;
+                let from = (ask.offset as usize).min(self.data.len());
+                let take =
+                    (ask.len as usize).min(self.data.len() - from).min(buffer.memory.capacity());
+                buffer.memory.as_mut_full()[..take].copy_from_slice(&self.data[from..from + take]);
+                buffer.memory.set_len(take);
+                ctx.serve(Self::OUT, ask.tag, buffer);
+            }
+            return Ok(if ctx.asks_over(Self::OUT) { Flow::Eos } else { Flow::Ok });
+        }
         if self.offset >= self.data.len() {
             return Ok(Flow::Eos);
         }
@@ -564,7 +605,9 @@ impl Element for SliceSrc {
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
-        if let (Event::FlushStart, Some(target)) = (event, ctx.seek_target()) {
+        if matches!(event, Event::FlushStart) && !ctx.pulled(Self::OUT) {
+            let target =
+                ctx.seek_target().unwrap_or(SeekTarget { to_byte: 0, at: Timestamp::ZERO });
             self.offset = (target.to_byte as usize).min(self.data.len());
         }
         Ok(())
@@ -606,17 +649,38 @@ static REC_DESC: ElementDesc = ElementDesc {
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 struct Recorded {
     units: Vec<(Option<u64>, usize, u32)>,
+    hashes: Vec<u64>,
+    luma_extrema: Vec<(u8, u8)>,
+    nonzero_frames: usize,
     bytes: Vec<u8>,
     dovi: Option<i64>,
     family: Option<String>,
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 struct RecSink {
     recorded: Arc<Mutex<Recorded>>,
+    clear_on_flush: bool,
 }
 
 impl RecSink {
     const IN: SinkPad = SinkPad(0);
+
+    fn keeping(recorded: Arc<Mutex<Recorded>>) -> Self {
+        Self { recorded, clear_on_flush: false }
+    }
+
+    fn clearing_on_flush(recorded: Arc<Mutex<Recorded>>) -> Self {
+        Self { recorded, clear_on_flush: true }
+    }
 }
 
 impl Element for RecSink {
@@ -634,6 +698,11 @@ impl Element for RecSink {
     }
 
     fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) && self.clear_on_flush {
+            let mut guard = self.recorded.lock().unwrap();
+            guard.units.clear();
+            guard.bytes.clear();
+        }
         if let Event::FormatChange(format) = event {
             let mut guard = self.recorded.lock().unwrap();
             guard.family = ctx.family_name(format.family).map(str::to_string);
@@ -664,10 +733,19 @@ static RAW_DESC: ElementDesc = ElementDesc {
 
 struct RawSink {
     recorded: Arc<Mutex<Recorded>>,
+    y_plane_len: usize,
 }
 
 impl RawSink {
     const IN: SinkPad = SinkPad(0);
+
+    fn video(recorded: Arc<Mutex<Recorded>>, y_plane_len: usize) -> Self {
+        Self { recorded, y_plane_len }
+    }
+
+    fn audio(recorded: Arc<Mutex<Recorded>>) -> Self {
+        Self { recorded, y_plane_len: 0 }
+    }
 }
 
 impl Element for RawSink {
@@ -678,7 +756,18 @@ impl Element for RawSink {
     fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
         let mut guard = self.recorded.lock().unwrap();
         while let Some(buffer) = inputs.pop() {
-            guard.units.push((buffer.pts.nanos(), buffer.memory.len(), buffer.flags.0));
+            let payload = buffer.memory.data();
+            guard.hashes.push(fnv1a_64(payload));
+            if self.y_plane_len > 0 && payload.len() >= self.y_plane_len {
+                let y_plane = &payload[..self.y_plane_len];
+                let min_luma = y_plane.iter().copied().min().unwrap_or(0);
+                let max_luma = y_plane.iter().copied().max().unwrap_or(0);
+                guard.luma_extrema.push((min_luma, max_luma));
+            }
+            if payload.iter().any(|&byte| byte != 0) {
+                guard.nonzero_frames += 1;
+            }
+            guard.units.push((buffer.pts.nanos(), payload.len(), buffer.flags.0));
         }
         Ok(Flow::Ok)
     }
@@ -705,7 +794,7 @@ fn run_tsdemux(
     let mut sinks = Vec::new();
     for (idx, pad_ref) in added.iter().enumerate() {
         let recorded = Arc::new(Mutex::new(Recorded::default()));
-        let sink = pipeline.add(RecSink { recorded: Arc::clone(&recorded) });
+        let sink = pipeline.add(RecSink::keeping(Arc::clone(&recorded)));
         pipeline
             .link(pad_ref.element.src(pad_ref.pad), sink.sink(RecSink::IN))
             .expect("link demux to recsink");
@@ -759,7 +848,7 @@ fn run_libav_decode(
                 other => panic!("unsupported video codec {other}"),
             };
             let queue = pipeline.add(Queue::new());
-            let sink = pipeline.add(RawSink { recorded: Arc::clone(&video_rec) });
+            let sink = pipeline.add(RawSink::video(Arc::clone(&video_rec), 128 * 96));
             pipeline.link(demux.src(pad), queue.sink(Queue::IN)).expect("link video queue");
             pipeline.link(queue.src(Queue::OUT), dec_id.sink(dec_in)).expect("link video dec");
             pipeline.link(dec_id.src(dec_out), sink.sink(RawSink::IN)).expect("link video sink");
@@ -774,7 +863,7 @@ fn run_libav_decode(
             };
             let queue = pipeline.add(Queue::new());
             let dec_id = pipeline.add(dec);
-            let sink = pipeline.add(RawSink { recorded: Arc::clone(&audio_rec) });
+            let sink = pipeline.add(RawSink::audio(Arc::clone(&audio_rec)));
             pipeline.link(demux.src(pad), queue.sink(Queue::IN)).expect("link audio queue");
             pipeline
                 .link(queue.src(Queue::OUT), dec_id.sink(LibavAudioDec::IN))
@@ -806,17 +895,17 @@ fn ticks_to_ns(ticks: i64, origin: i64) -> u64 {
     (i128::from(ticks) * 100_000 / 9 - i128::from(origin) * 100_000 / 9).max(0) as u64
 }
 
-// ---------------------------------------------------------------------------
-// 1. JSON reader self-test and `mpegts::Demux` vs `tsanalyze --json` oracle
-// ---------------------------------------------------------------------------
+// Section 1 JSON reader self-test and mpegts Demux vs tsanalyze JSON oracle.
 
 #[test]
 fn json_reader_parses_nested_tsanalyze_shapes() {
-    let sample = r#"{"a": [1, -2, true, false, null, "hi\"x"], "b": {"c": 3.5}}"#;
+    let sample = r#"{"a": [1, -2, true, false, null, "hi\"x"], "b": {"c": 3.5}, "u": "caf\u00e9", "raw": "café 日本語"}"#;
     let parsed = parse_json(sample);
     assert_eq!(parsed.field("a").as_array()[0].as_u64(), 1);
     assert_eq!(parsed.field("a").as_array()[5].as_str(), "hi\"x");
     assert_eq!(parsed.field("b").field("c"), &JsonValue::Float(3.5));
+    assert_eq!(parsed.field("u").as_str(), "café");
+    assert_eq!(parsed.field("raw").as_str(), "café 日本語");
 }
 
 #[test]
@@ -880,10 +969,21 @@ fn every_tsduck_fixture_matches_tsanalyze_json_oracle() {
             }
         }
 
-        // Verify PMT table versions reported by tsanalyze match Event::Pmt versions.
+        // Verify PAT and PMT table versions reported by tsanalyze match Demux events.
         let demux_pmts = pmts(&events);
         for &(pid, tid, ref expected_versions) in &oracle.table_versions {
-            if tid == 2 {
+            if tid == 0 {
+                let mut observed: Vec<u8> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Owned::Pat { version, .. } => Some(*version),
+                        _ => None,
+                    })
+                    .collect();
+                observed.sort_unstable();
+                observed.dedup();
+                assert_eq!(observed, *expected_versions, "{} PAT versions", case.stem);
+            } else if tid == 2 {
                 let mut observed: Vec<u8> = demux_pmts
                     .iter()
                     .filter(|(prog, _)| prog.pmt_pid == pid)
@@ -896,6 +996,74 @@ fn every_tsduck_fixture_matches_tsanalyze_json_oracle() {
                     "{} PMT versions on pid {pid:#x}",
                     case.stem
                 );
+            }
+        }
+
+        // Verify per-PID PCR and PES counts and boundary timestamps on clean fixtures.
+        if case.clean {
+            for pid_info in &oracle.pids {
+                let pcrs: Vec<u64> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Owned::Pcr { pid, pcr, .. } if *pid == pid_info.id => Some(*pcr),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    pcrs.len() as u64,
+                    pid_info.pcr_count,
+                    "{} pid {:#x} PCR count",
+                    case.stem,
+                    pid_info.id
+                );
+                if let Some(expected_first) = pid_info.first_pcr {
+                    assert_eq!(
+                        pcrs.first().copied(),
+                        Some(expected_first),
+                        "{} pid {:#x} first PCR",
+                        case.stem,
+                        pid_info.id
+                    );
+                }
+                if let Some(expected_last) = pid_info.last_pcr {
+                    assert_eq!(
+                        pcrs.last().copied(),
+                        Some(expected_last),
+                        "{} pid {:#x} last PCR",
+                        case.stem,
+                        pid_info.id
+                    );
+                }
+
+                if let Some(expected_pes) = pid_info.pes_count {
+                    let pid_units = units_of(&events, pid_info.id);
+                    assert_eq!(
+                        pid_units.len() as u64,
+                        expected_pes,
+                        "{} pid {:#x} PES count",
+                        case.stem,
+                        pid_info.id
+                    );
+                    let pts_list: Vec<u64> = pid_units.iter().filter_map(|unit| unit.pts).collect();
+                    if let Some(expected_first) = pid_info.first_pts {
+                        assert_eq!(
+                            pts_list.first().copied(),
+                            Some(expected_first),
+                            "{} pid {:#x} first PTS",
+                            case.stem,
+                            pid_info.id
+                        );
+                    }
+                    if let Some(expected_last) = pid_info.last_pts {
+                        assert_eq!(
+                            pts_list.last().copied(),
+                            Some(expected_last),
+                            "{} pid {:#x} last PTS",
+                            case.stem,
+                            pid_info.id
+                        );
+                    }
+                }
             }
         }
 
@@ -990,9 +1158,7 @@ fn dvb_descriptors_fixture_exposes_all_broadcast_metadata() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. `mpegts::Demux` and `TsDemux` vs `ffprobe` oracle + chunking invariance
-// ---------------------------------------------------------------------------
+// Section 2 mpegts Demux and TsDemux vs ffprobe oracle and chunking invariance.
 
 #[test]
 fn clean_tsduck_fixtures_match_ffprobe_oracle() {
@@ -1002,7 +1168,9 @@ fn clean_tsduck_fixtures_match_ffprobe_oracle() {
         ("m2ts_h264_aac", "m2ts", PacketSize::M2ts192),
         ("fec204_h264_aac", "ts", PacketSize::Fec204),
         ("dvb_descriptors", "ts", PacketSize::Ts188),
+        ("pmt_remap", "ts", PacketSize::Ts188),
         ("pcr_wrap", "ts", PacketSize::Ts188),
+        ("clock_reset", "ts", PacketSize::Ts188),
     ];
 
     for (stem, ext, packet_size) in clean_stems {
@@ -1014,13 +1182,17 @@ fn clean_tsduck_fixtures_match_ffprobe_oracle() {
         let oracle_packets = parse_ffprobe_packets(&read_text(stem, "packets.csv"));
         let maps = pmts(&events);
 
-        let all_streams: Vec<_> = maps.iter().flat_map(|(_, list)| list.iter().copied()).collect();
-        assert_eq!(all_streams.len(), oracle_streams.len(), "{stem} stream count");
+        let mut streams_by_pid = BTreeMap::new();
+        for (_, list) in &maps {
+            for &stream_info in *list {
+                streams_by_pid.insert(stream_info.pid, stream_info);
+            }
+        }
+        assert_eq!(streams_by_pid.len(), oracle_streams.len(), "{stem} stream count");
 
         for oracle_stream in &oracle_streams {
-            let info = all_streams
-                .iter()
-                .find(|item| item.pid == oracle_stream.pid)
+            let info = streams_by_pid
+                .get(&oracle_stream.pid)
                 .unwrap_or_else(|| panic!("{stem} missing pid {:#x}", oracle_stream.pid));
             assert_eq!(info.codec, expected_codec(&oracle_stream.codec), "{stem} codec");
             assert_eq!(
@@ -1063,7 +1235,9 @@ fn clean_tsduck_fixtures_match_ffprobe_oracle() {
                     assert_eq!(run_len, 1, "{ctx} single access unit");
                     assert_eq!(unit.flags & UF_RANDOM_ACCESS != 0, first.key, "{ctx} key flag");
                 }
-                let allowed_flags = if stem == "mpts_other_pcr_jump" && oracle_stream.pid == 0x0301
+                let allowed_flags = if (stem == "mpts_other_pcr_jump"
+                    && oracle_stream.pid == 0x0301)
+                    || (stem == "clock_reset" && oracle_stream.pid == 0x0100)
                 {
                     UF_RANDOM_ACCESS | UF_DATA_ALIGNED | UF_DISCONTINUITY
                 } else {
@@ -1262,7 +1436,7 @@ fn clock_reset_stays_monotonic_and_seeks_cleanly() {
         for stream_idx in [0u32, 1] {
             let pad = pipe.select(demux, stream_idx).expect("select");
             let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
-            let sink = pipe.add(RecSink { recorded: rec });
+            let sink = pipe.add(RecSink::keeping(rec));
             pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
         }
         (demux, video_rec)
@@ -1327,6 +1501,158 @@ fn clock_reset_stays_monotonic_and_seeks_cleanly() {
     }
 }
 
+fn run_pulled_seek(
+    data: &[u8],
+    duration_ns: u64,
+    play_before_seek: usize,
+    target_ns: u64,
+    mode: SeekMode,
+) -> (Recorded, Recorded) {
+    let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+    let mut pipe = Pipeline::with(DebugSpec::default(), false, clock.clone());
+    let src = pipe.add(SliceSrc::pulled(data.to_vec()));
+    let demux = pipe
+        .add(TsDemux::new(data.to_vec()).with_len(data.len() as u64).with_duration(duration_ns));
+    pipe.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
+    pipe.link(src.src(SliceSrc::OUT), demux.sink(TsDemux::IN)).expect("link pulled src");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    let audio_rec = Arc::new(Mutex::new(Recorded::default()));
+    for (stream_idx, target_rec) in [(0u32, Arc::clone(&video_rec)), (1u32, Arc::clone(&audio_rec))]
+    {
+        let pad = pipe.select(demux, stream_idx).expect("select stream");
+        let sink = pipe.add(RecSink::clearing_on_flush(target_rec));
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+
+    let control = pipe.control();
+    let mut stepped = pipe.step(clock).expect("step pulled");
+    while video_rec.lock().unwrap().units.len() < play_before_seek {
+        stepped.service();
+        let ready: Vec<usize> =
+            (0..stepped.groups()).filter(|group| stepped.ready(*group)).collect();
+        assert!(!ready.is_empty(), "stalled before reaching {play_before_seek} frames");
+        for group in ready {
+            stepped.pass(group).expect("pre-seek pass");
+        }
+    }
+
+    let plan = control.seek_when_ready(Timestamp(target_ns), mode);
+    assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "expected seek plan, got {plan:?}");
+
+    loop {
+        stepped.service();
+        let ready: Vec<usize> =
+            (0..stepped.groups()).filter(|group| stepped.ready(*group)).collect();
+        if ready.is_empty() {
+            break;
+        }
+        for group in ready {
+            stepped.pass(group).expect("post-seek pass");
+        }
+    }
+    assert!(
+        (0..stepped.groups()).all(|group| stepped.outcome(group) == Some(Outcome::Exit)),
+        "pulled seek run reached exit"
+    );
+    stepped.finish().expect("finish pulled seek");
+
+    let video_out = video_rec.lock().unwrap().clone();
+    let audio_out = audio_rec.lock().unwrap().clone();
+    (video_out, audio_out)
+}
+
+#[test]
+fn pulled_mode_seeks_match_linear_stamps_across_tsduck_fixtures() {
+    let to_stamps = |units: &[(Option<u64>, usize, u32)]| -> Vec<(Option<u64>, usize)> {
+        units.iter().map(|entry| (entry.0, entry.1)).collect()
+    };
+
+    for (stem, ext, play_before, target_ns) in [
+        ("pcr_wrap", "ts", 4usize, 1_200_000_000u64),
+        ("pcr_wrap", "ts", 20usize, 300_000_000u64),
+        ("m2ts_h264_aac", "m2ts", 4usize, 1_200_000_000u64),
+        ("m2ts_h264_aac", "m2ts", 20usize, 300_000_000u64),
+        ("fec204_h264_aac", "ts", 4usize, 1_200_000_000u64),
+        ("fec204_h264_aac", "ts", 20usize, 300_000_000u64),
+        ("pmt_remap", "ts", 4usize, 1_200_000_000u64),
+        ("pmt_remap", "ts", 20usize, 300_000_000u64),
+        // clock_reset before Part 2 is visited and after Part 2 is visited.
+        ("clock_reset", "ts", 2usize, 1_200_000_000u64),
+        ("clock_reset", "ts", 22usize, 1_200_000_000u64),
+        ("clock_reset", "ts", 22usize, 300_000_000u64),
+    ] {
+        let data = read_bytes(stem, ext);
+        let linear = run_tsdemux(&data, 4096, None);
+        let linear_video = &linear[0].2.units;
+        let linear_stamps = to_stamps(linear_video);
+
+        for mode in [SeekMode::Keyframe, SeekMode::Accurate] {
+            let (post_video, post_audio) =
+                run_pulled_seek(&data, 2 * SECOND_NS, play_before, target_ns, mode);
+            assert!(
+                !post_video.units.is_empty(),
+                "{stem} {mode:?} play_before={play_before} target={target_ns} yielded no video"
+            );
+            let lead = post_video.units[0];
+            assert!(
+                lead.2 & BufferFlags::KEYFRAME.0 != 0,
+                "{stem} {mode:?} seek must land on keyframe, got {lead:?}"
+            );
+            assert!(
+                !post_audio.units.is_empty(),
+                "{stem} {mode:?} play_before={play_before} target={target_ns} yielded no audio"
+            );
+
+            let post_stamps = to_stamps(&post_video.units);
+            if stem == "clock_reset" && play_before == 2 {
+                // Before Part 2 is visited, stamps must remain monotonic without 26.5h wrap.
+                let video_pts: Vec<u64> =
+                    post_video.units.iter().filter_map(|unit| unit.0).collect();
+                assert!(
+                    video_pts.len() >= 15,
+                    "clock_reset unvisited {mode:?} must play Part 2, got {}",
+                    video_pts.len()
+                );
+                assert!(
+                    video_pts.windows(2).all(|pair| pair[0] <= pair[1]),
+                    "clock_reset unvisited {mode:?} pts must be monotonic: {video_pts:?}"
+                );
+                assert!(
+                    video_pts.iter().all(|&pts| pts < 10 * SECOND_NS),
+                    "clock_reset unvisited {mode:?} pts must not wrap: {video_pts:?}"
+                );
+                assert_eq!(
+                    post_video.units.last().unwrap().1,
+                    linear_video.last().unwrap().1,
+                    "clock_reset unvisited {mode:?} reached clip end"
+                );
+            } else {
+                let start_idx = linear_video
+                    .iter()
+                    .position(|unit| {
+                        unit.0 == lead.0
+                            && unit.1 == lead.1
+                            && (unit.2 & BufferFlags::KEYFRAME.0 != 0)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{stem} {mode:?} play_before={play_before} target={target_ns} \
+                             lead {lead:?} missing from linear"
+                        )
+                    });
+                assert_eq!(
+                    post_stamps,
+                    linear_stamps[start_idx..],
+                    "{stem} {mode:?} play_before={play_before} target={target_ns} stamp parity"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn impaired_loss_dup_and_scrambled_burst_recover_cleanly() {
     // Check impaired_loss_dup duplicate packet causes zero payload corruption and audio stays
@@ -1347,6 +1673,29 @@ fn impaired_loss_dup_and_scrambled_burst_recover_cleanly() {
     // Video recovers at the next keyframe with valid frames through the end of the clip.
     assert!(imp_tracks[0].2.units.len() >= 15, "recovered video frames after packet loss");
 
+    let (imp_video, imp_audio, _imp_warnings) = run_libav_decode(&impaired, None, 4096);
+    assert!(imp_video.units.len() >= 15, "impaired_loss_dup decoded video count");
+    assert!(
+        imp_video.units.iter().all(|unit| unit.1 == 128 * 96 * 3 / 2),
+        "impaired_loss_dup decoded video frame sizes"
+    );
+    let imp_video_pts: Vec<u64> = imp_video.units.iter().filter_map(|unit| unit.0).collect();
+    assert!(
+        imp_video_pts.windows(2).all(|pair| pair[0] < pair[1]),
+        "impaired_loss_dup decoded video PTS monotonic"
+    );
+    assert!(
+        imp_video.luma_extrema.iter().all(|&(lo, hi)| lo < hi),
+        "impaired_loss_dup decoded luma varied"
+    );
+    let imp_audio_pts: Vec<u64> = imp_audio.units.iter().filter_map(|unit| unit.0).collect();
+    assert!(imp_audio.units.len() >= 20, "impaired_loss_dup decoded audio count");
+    assert!(
+        imp_audio_pts.windows(2).all(|pair| pair[0] < pair[1]),
+        "impaired_loss_dup decoded audio PTS monotonic"
+    );
+    assert!(imp_audio.nonzero_frames > 0, "impaired_loss_dup non-zero PCM");
+
     // Check scrambled_burst clear GOP 0 -> scrambled GOP 1 -> clear GOP 2 recovery.
     let scrambled = read_bytes("scrambled_burst", "ts");
     let (scr_events, scr_stats) = run(Config::default(), &scrambled);
@@ -1362,19 +1711,36 @@ fn impaired_loss_dup_and_scrambled_burst_recover_cleanly() {
         video_units.iter().all(|unit| unit.flags & UF_SCRAMBLED == 0),
         "clear GOP units should not be flagged scrambled"
     );
-    // Both clear GOPs (GOP 0 + GOP 2) decode through libav without error.
+    // Both clear GOPs (GOP 0 and GOP 2) decode through libav with valid frames and monotonic PTS.
     let (decoded_video, decoded_audio, _warnings) = run_libav_decode(&scrambled, None, 4096);
     assert!(
         decoded_video.units.len() >= 28,
         "expected both clear GOPs (30 frames) to decode, got {}",
         decoded_video.units.len()
     );
+    assert!(
+        decoded_video.units.iter().all(|unit| unit.1 == 128 * 96 * 3 / 2),
+        "scrambled_burst decoded video frame sizes"
+    );
+    let scr_video_pts: Vec<u64> = decoded_video.units.iter().filter_map(|unit| unit.0).collect();
+    assert!(
+        scr_video_pts.windows(2).all(|pair| pair[0] < pair[1]),
+        "scrambled_burst decoded video PTS monotonic"
+    );
+    assert!(
+        decoded_video.luma_extrema.iter().all(|&(lo, hi)| lo < hi),
+        "scrambled_burst decoded luma varied"
+    );
+    let scr_audio_pts: Vec<u64> = decoded_audio.units.iter().filter_map(|unit| unit.0).collect();
     assert!(decoded_audio.units.len() >= 20, "expected clear audio to decode");
+    assert!(
+        scr_audio_pts.windows(2).all(|pair| pair[0] < pair[1]),
+        "scrambled_burst decoded audio PTS monotonic"
+    );
+    assert!(decoded_audio.nonzero_frames > 0, "scrambled_burst non-zero PCM");
 }
 
-// ---------------------------------------------------------------------------
-// 3. End-to-end `profluens-libav` decode verification
-// ---------------------------------------------------------------------------
+// Section 3 end-to-end profluens-libav decode verification.
 
 #[test]
 fn clean_tsduck_fixtures_decode_end_to_end_via_libav() {
@@ -1389,6 +1755,9 @@ fn clean_tsduck_fixtures_decode_end_to_end_via_libav() {
         ("pmt_remap", "ts", None, 30),
         ("clock_reset", "ts", None, 30),
     ];
+
+    type DecodedHashes = (Vec<u64>, Vec<u64>);
+    let mut decoded_hashes: BTreeMap<(&str, Option<u16>), DecodedHashes> = BTreeMap::new();
 
     for &(stem, ext, program, expected_frames) in cases {
         let data = read_bytes(stem, ext);
@@ -1406,6 +1775,11 @@ fn clean_tsduck_fixtures_decode_end_to_end_via_libav() {
             video.units.iter().all(|unit| unit.1 == 128 * 96 * 3 / 2),
             "{stem} prog {program:?} expected 128x96 YUV420 frames"
         );
+        assert_eq!(video.luma_extrema.len(), expected_frames);
+        assert!(
+            video.luma_extrema.iter().all(|&(lo, hi)| lo < hi),
+            "{stem} prog {program:?} decoded video luma must not be constant"
+        );
         let video_stamps: Vec<u64> = video.units.iter().filter_map(|unit| unit.0).collect();
         assert_eq!(video_stamps.len(), expected_frames);
         let monotonic = if stem == "clock_reset" {
@@ -1421,12 +1795,33 @@ fn clean_tsduck_fixtures_decode_end_to_end_via_libav() {
             "{stem} prog {program:?} expected decoded audio buffers, got {} ({audio_bytes} bytes)",
             audio.units.len()
         );
+        assert!(
+            audio.nonzero_frames > 0,
+            "{stem} prog {program:?} expected non-zero decoded PCM samples"
+        );
+        decoded_hashes.insert((stem, program), (video.hashes, audio.hashes));
+    }
+
+    // Shared-bitstream fixtures must decode to bit-identical YUV and PCM frame hashes.
+    let reference = &decoded_hashes[&("fec204_h264_aac", None)];
+    for key in [
+        ("pcr_wrap", None),
+        ("pmt_remap", None),
+        ("mpts", Some(101)),
+        ("mpts_other_pcr_jump", Some(101)),
+    ] {
+        assert_eq!(
+            decoded_hashes[&key].0, reference.0,
+            "{key:?} decoded video hashes must match fec204_h264_aac"
+        );
+        assert_eq!(
+            decoded_hashes[&key].1, reference.1,
+            "{key:?} decoded audio hashes must match fec204_h264_aac"
+        );
     }
 }
 
-// ---------------------------------------------------------------------------
-// 4. `profluens-probe` vs `TsDemux` and oracle agreement
-// ---------------------------------------------------------------------------
+// Section 4 profluens-probe vs TsDemux and oracle agreement.
 
 #[test]
 fn profluens_probe_agrees_with_tsdemux_and_oracles() {
@@ -1481,13 +1876,53 @@ fn profluens_probe_agrees_with_tsdemux_and_oracles() {
                 .expect("dvb_descriptors subtitle track in probe");
             assert_eq!(sub_track.family, "subtitle/dvb");
             assert_eq!(opened.text(sub_track.language), "nor");
+
+            let dovi_cfg = video_track
+                .colour
+                .dovi
+                .expect("dvb_descriptors probe surfaces PMT Dolby Vision config");
+            assert_eq!(
+                (
+                    dovi_cfg.profile,
+                    dovi_cfg.level,
+                    dovi_cfg.rpu,
+                    dovi_cfg.el,
+                    dovi_cfg.bl,
+                    dovi_cfg.compat_id
+                ),
+                (8, 6, true, false, true, 1)
+            );
         }
 
-        // Duration should be close to 2s on all 2s fixtures (including M2TS, FEC204, wrap, reset).
+        // Duration should stay tightly around 2s on all 2s fixtures.
         assert!(
-            (1_500_000_000..=2_500_000_000).contains(&opened.duration_ns),
+            (1_850_000_000..=2_150_000_000).contains(&opened.duration_ns),
             "{stem}.{ext} duration_ns={} outside expected ~2s range",
             opened.duration_ns
         );
+    }
+
+    // Impaired and scrambled fixtures must still probe cleanly as TS with valid tracks.
+    for stem in ["impaired_loss_dup", "scrambled_burst"] {
+        let data = read_bytes(stem, "ts");
+        let opened =
+            drive_slice(&mut OpenAt::new(data.len() as u64, Want::ALL, Caps::default()), &data)
+                .unwrap_or_else(|err| panic!("profluens-probe failed on {stem}.ts: {err}"));
+        assert_eq!(opened.kind, Kind::Ts, "{stem}.ts sniffed as Kind::Ts");
+        let video_track = opened
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Video)
+            .unwrap_or_else(|| panic!("{stem}.ts missing video track"));
+        assert_eq!(video_track.family, "h264/annexb", "{stem} video family");
+        assert_eq!((video_track.width, video_track.height), (128, 96), "{stem} video dimensions");
+        let audio_track = opened
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .unwrap_or_else(|| panic!("{stem}.ts missing audio track"));
+        assert_eq!(audio_track.family, "aac", "{stem} audio family");
+        assert_eq!(opened.text(audio_track.language), "eng", "{stem} audio language");
+        assert_eq!((audio_track.rate, audio_track.channels), (48_000, 2), "{stem} audio format");
     }
 }

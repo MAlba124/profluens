@@ -436,3 +436,215 @@ fn spans_note_preserves_sorted_order_and_replaces() {
         "append after last span"
     );
 }
+
+/// Up to four spans in byte order told apart by their ticks, each on any shift, and a copy.
+fn any_spans() -> (Spans, [Span; 4], usize) {
+    let count: usize = kani::any();
+    kani::assume(count <= 4);
+
+    let mut prior = [Span { byte: 0, from: 0, ticks: 0, shift_ns: 0 }; 4];
+    let mut entries = Vec::with_capacity(4);
+    let mut idx = 0usize;
+    while idx < count {
+        let span = Span { byte: kani::any(), from: 0, ticks: idx as i64, shift_ns: kani::any() };
+        if idx > 0 {
+            kani::assume(span.byte > prior[idx - 1].byte);
+        }
+        prior[idx] = span;
+        entries.push(span);
+        idx += 1;
+    }
+    (Spans { spans: entries }, prior, count)
+}
+
+/// Those kept stand unchanged and in order, `gone` is the least byte dropped or `None`.
+fn assert_dropped(
+    spans: &Spans,
+    prior: &[Span],
+    gone: Option<u64>,
+    drops: impl Fn(usize, &Span) -> bool,
+) {
+    let mut kept = 0usize;
+    let mut least: Option<u64> = None;
+    let mut idx = 0usize;
+    while idx < prior.len() {
+        let byte = prior[idx].byte;
+        if drops(idx, &prior[idx]) {
+            least = Some(least.map_or(byte, |low| low.min(byte)));
+        } else {
+            assert!(kept < spans.spans.len(), "one to keep went");
+            assert!(spans.spans[kept] == prior[idx], "one to drop stayed");
+            kept += 1;
+        }
+        idx += 1;
+    }
+    assert!(spans.len() == kept, "one to drop stayed at the end");
+    assert!(gone == least, "not the least byte dropped");
+    assert_spans_sorted(spans);
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn spans_prune_after_keeps_the_first_and_those_up_to_the_byte() {
+    let (mut spans, prior, count) = any_spans();
+    let byte: u64 = kani::any();
+    let gone = spans.prune_after(byte);
+
+    assert_dropped(&spans, &prior[..count], gone, |idx, span| idx > 0 && span.byte > byte);
+    assert!(spans.is_empty() == (count == 0));
+    assert!(count == 0 || spans.spans[0] == prior[0]);
+    assert!(gone.is_none_or(|at| at > byte));
+
+    let kept = spans.len();
+    kani::cover!(count == 0, "empty table");
+    kani::cover!(count == 4 && kept == 1 && byte < prior[0].byte, "first kept past the byte");
+    kani::cover!(count == 4 && kept == 2 && byte == prior[1].byte, "one at the byte is kept");
+    kani::cover!(count == 4 && kept == 3 && gone == Some(u64::MAX), "last dropped");
+    kani::cover!(count == 4 && kept == 4 && byte == u64::MAX, "nothing dropped at u64 max");
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn spans_drop_passed_removes_those_in_the_stretch_on_another_shift() {
+    let (mut spans, prior, count) = any_spans();
+    let from: u64 = kani::any();
+    let to: u64 = kani::any();
+    let shift_ns: i64 = kani::any();
+    let gone = spans.drop_passed(from, to, shift_ns);
+
+    // The first is no exception, one past `from` on another shift goes too.
+    assert_dropped(&spans, &prior[..count], gone, |_, span| {
+        from < span.byte && span.byte <= to && span.shift_ns != shift_ns
+    });
+    if count > 0 && prior[0].byte <= from {
+        assert!(spans.at(from).is_some() && spans.spans[0] == prior[0]);
+    }
+
+    let kept = spans.len();
+    kani::cover!(count == 0, "empty table");
+    kani::cover!(count == 4 && to < from && kept == 4, "backward stretch drops nothing");
+    kani::cover!(count == 4 && kept == 0 && gone == Some(prior[0].byte), "first dropped too");
+    kani::cover!(
+        kept == 3 && gone == Some(prior[2].byte) && from < prior[1].byte,
+        "one of the same shift stays ahead of one dropped"
+    );
+    kani::cover!(
+        count == 4 && kept == 2 && from == prior[1].byte && to == prior[3].byte,
+        "from is kept and to is dropped"
+    );
+    kani::cover!(count == 4 && kept == 4 && from == 0 && to == u64::MAX, "all on the shift");
+}
+
+/// Up to three spans in byte order with everything else free.
+fn any_free_spans() -> (Spans, usize) {
+    let count: usize = kani::any();
+    kani::assume(count <= 3);
+
+    let mut entries: Vec<Span> = Vec::with_capacity(3);
+    let mut idx = 0usize;
+    while idx < count {
+        let span = Span {
+            byte: kani::any(),
+            from: kani::any(),
+            ticks: kani::any(),
+            shift_ns: kani::any(),
+        };
+        if idx > 0 {
+            kani::assume(span.byte > entries[idx - 1].byte);
+        }
+        entries.push(span);
+        idx += 1;
+    }
+    (Spans { spans: entries }, count)
+}
+
+#[kani::proof]
+fn span_times_never_overflow() {
+    let span =
+        Span { byte: kani::any(), from: kani::any(), ticks: kani::any(), shift_ns: kani::any() };
+    let (start, time) = (span.start(), span.time(kani::any()));
+    let since = span.since(kani::any());
+
+    kani::cover!(start == i64::MIN && time == i64::MIN, "start and time saturate low");
+    kani::cover!(start == i64::MAX && time == i64::MAX, "start and time saturate high");
+    kani::cover!(since == i64::MIN, "since saturates low");
+    kani::cover!(since == i64::MAX, "since saturates high");
+}
+
+/// Any stream time, the real ones saturate to an `i64`.
+fn any_start(_span: &Span) -> i64 {
+    kani::any()
+}
+
+fn any_time(_span: &Span, _raw: u64) -> i64 {
+    kani::any()
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+#[kani::stub(Span::start, any_start)]
+#[kani::stub(Span::time, any_time)]
+fn spans_line_takes_the_span_at_the_byte_or_the_next() {
+    let (spans, count) = any_free_spans();
+    let byte: u64 = kani::any();
+    let dts: u64 = kani::any();
+    let found = spans.line(byte, dts);
+
+    let mut behind = 0usize;
+    while behind < count && spans.spans[behind].byte <= byte {
+        behind += 1;
+    }
+    assert!(found.is_some() == (behind > 0));
+    if let Some(span) = found {
+        let next = behind < count && span == spans.spans[behind];
+        assert!(span == spans.spans[behind - 1] || next);
+        if next {
+            assert!(span.near(dts) && byte > span.from);
+        }
+        kani::cover!(count == 3 && behind == 2 && next, "next span taken");
+        kani::cover!(count == 3 && behind == 3 && byte == u64::MAX, "last span at u64 max");
+    }
+    kani::cover!(count == 3 && behind == 0, "byte ahead of the first span");
+}
+
+/// The span at the byte or the next, by a bit of `dts` that no residue reads.
+fn either_line(spans: &Spans, byte: u64, dts: u64) -> Option<Span> {
+    let at = spans.spans.partition_point(|span| span.byte <= byte).checked_sub(1)?;
+    let next = spans.spans.get(at + 1).filter(|_| dts >> 63 == 1);
+    Some(*next.unwrap_or(&spans.spans[at]))
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+#[kani::stub(Spans::line, either_line)]
+fn spans_break_at_refuses_the_active_and_the_initial_span() {
+    let (spans, count) = any_free_spans();
+    let byte: u64 = kani::any();
+    let dts: u64 = kani::any();
+    let current_shift: Option<i64> = kani::any();
+    let line = spans.line(byte, dts);
+    let found = spans.break_at(byte, dts, current_shift);
+
+    let Some(span) = line else {
+        assert!(found.is_none());
+        kani::cover!(count == 0, "empty table");
+        kani::cover!(count == 3, "byte ahead of the first span");
+        return;
+    };
+    let active = current_shift == Some(span.shift_ns);
+    let initial = span.byte == spans.spans[0].byte;
+    let far = span.byte.abs_diff(byte) > BREAK_WINDOW_BYTES;
+    let near = span.near(dts);
+    if let Some(taken) = found {
+        assert!(taken == span);
+        assert!(taken.byte == byte || current_shift != Some(taken.shift_ns));
+    }
+    assert!(found.is_some() == (near && (span.byte == byte || !(active || initial || far))));
+
+    kani::cover!(found.is_some() && active && initial, "active initial span at its own byte");
+    kani::cover!(found.is_some() && span.byte < byte, "span behind the byte");
+    kani::cover!(found.is_some() && span.byte > byte, "span ahead of the byte");
+    kani::cover!(near && active && !initial && !far && found.is_none(), "active span refused");
+    kani::cover!(near && initial && !active && !far && found.is_none(), "initial span refused");
+    kani::cover!(near && far && !active && !initial && byte == u64::MAX, "far span refused");
+}

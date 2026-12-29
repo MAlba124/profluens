@@ -73,10 +73,6 @@ Unwanted(src, made, upto) ==
     \E idx \in (made + 1)..upto :
         log[idx].kind = "Seek" \/ (log[idx].kind = "Flush" /\ src \in log[idx].meant)
 
-\* A flush that started `src` over and left the consumer out.
-Missed(src) == \E idx \in DOMAIN log :
-    log[idx].kind = "Flush" /\ src \in log[idx].scope /\ SINK \notin log[idx].scope
-
 OnlyFormats(input) == SelectSeq(input, LAMBDA item : item.kind = "Format")
 Rows(input) == Len(SelectSeq(input, LAMBDA item : item.kind = "Row"))
 Format(src) == [kind |-> "Format", src |-> src]
@@ -233,19 +229,24 @@ EmitSeek ==
 Feeding == {src \in Mains : link[src] \in {"Waiting", "Linked"}}
 
 \* Control::branch_flush_scope from `from`, what is above the pad, the consumer or one producer.
-\* The scope grows along the published graph, which has forgotten a producer that leaves.
+\* The scope grows along the published links and those changes took away until the consumer let go
+\* of them (View::running). No commit lands between the read and the log.
 EmitFlush(from) ==
     LET meant == CASE from = ABOVE -> Feeding \cup {SINK}
                    [] from = SINK -> {SINK}
                    [] OTHER -> {from, SINK}
-        seen == CASE from = ABOVE -> {book, SINK}
+        \* What a mutant that forgets links knows the consumer to be fed by.
+        known == IF Mutation = "ScopeForgetsAtSplice" /\ staged # 0
+                 THEN {book, prev[staged]} ELSE {book}
+        seen == CASE from = ABOVE -> known \cup {SINK}
                   [] from = SINK -> {SINK}
-                  [] OTHER -> {from} \cup (IF from \in {0, book} THEN {SINK} ELSE {})
+                  [] OTHER -> {from} \cup (IF from \in {0} \cup known THEN {SINK} ELSE {})
+        forgets == Mutation \in {"ScopeForgetsAtCommit", "ScopeForgetsAtSplice"}
     IN /\ ~finished
        /\ globalGen < MaxGen
        /\ globalGen' = globalGen + 1
        /\ log' = Append(log, [kind |-> "Flush", gen |-> globalGen + 1, meant |-> meant,
-                              scope |-> IF "LeavingInScope" \in Fixed THEN meant ELSE seen])
+                              scope |-> IF forgets THEN seen ELSE meant])
        /\ rung' = TRUE
        /\ UNCHANGED <<finished, book, staged, joinedAt, how, prev, prod, ring, link, sink, applied,
                       passVars, wrong>>
@@ -383,7 +384,7 @@ Lost(st, upto) ==
             \A next \in Spliced(upto) : ~(prev[next] = src /\ how[next] = "Cut")}
     IN IF spared = {} THEN {}
        ELSE IF \E src \in Linked(st) : how[src] = "Cut" THEN {"Cut"}
-       ELSE IF \A src \in spared : Missed(src) THEN {"Leak"} ELSE {"Drop"}
+       ELSE {"Drop"}
 
 \* Group::hand_over_dead.
 RECURSIVE HandOverDead(_)
@@ -589,13 +590,10 @@ Split ==
            /\ prod[src].phase # "Gone"
            /\ at.stretch # prod[src].stretch}
 
-LevelsAgree == \A src \in Split : Missed(src)
+LevelsAgree == Split = {}
 
-\* Open: a flush of a producer that leaves misses the consumer.
-LevelsAlwaysAgree == Split = {}
-
-\* Open: a flush from above the pad misses a producer that leaves, one of that producer misses the
-\* consumer. What it made before the flush is played behind it, or its end taken for the new one.
+\* A flush from above the pad reaches a producer that leaves, one of that producer the consumer.
+\* Else what it made before the flush is played behind it, or its end taken for the new one.
 FlushReachesTheLeaving == "Leak" \notin wrong
 
 \* Open: a cut of a producer that is still queued takes along the one ahead of it that drains.

@@ -7,13 +7,14 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use profluens_core::batch::Inputs;
+use profluens_core::buffer::BufferFlags;
 use profluens_core::clock::{Clock, MockClock};
 use profluens_core::command::ALL;
-use profluens_core::ctx::{Ctx, SeekTarget};
+use profluens_core::ctx::{Ctx, SeekTarget, StreamKind};
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
@@ -166,7 +167,13 @@ pub struct Ran {
     pub grew: usize,
 }
 
-fn say() -> bool {
+/// What `PF_FUZZ_LOG` has the pipeline log to stderr, `debug` for a crash looked into.
+fn logged() -> Option<&'static str> {
+    static LOGGED: OnceLock<Option<String>> = OnceLock::new();
+    LOGGED.get_or_init(|| std::env::var("PF_FUZZ_LOG").ok()).as_deref()
+}
+
+pub(crate) fn say() -> bool {
     static SAY: OnceLock<bool> = OnceLock::new();
     *SAY.get_or_init(|| std::env::var_os("PF_FUZZ_SAY").is_some())
 }
@@ -296,9 +303,46 @@ impl Element for MemSrc {
     }
 }
 
+/// One buffer a pad put out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// The place of the pad among the demuxer's.
+    pub pad: usize,
+    /// The flushes the pad saw before it.
+    pub run: usize,
+    pub pts: Timestamp,
+    pub dts: Timestamp,
+    pub duration: Timestamp,
+    pub flags: BufferFlags,
+    pub len: usize,
+    pub hash: u64,
+}
+
+/// What a play put out.
+#[derive(Clone, Debug, Default)]
+pub struct Played {
+    /// Of every pad, each pad's in order.
+    pub rows: Vec<Row>,
+    /// The pad of each flush and where the seek behind it presents from.
+    pub flushes: Vec<(usize, Option<Timestamp>)>,
+    /// What each pad carries, by its place.
+    pub kinds: Vec<StreamKind>,
+}
+
+type Rows = Arc<Mutex<Played>>;
+
+fn fnv(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 struct CountSink {
+    pad: usize,
+    run: usize,
     buffers: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
+    rows: Option<Rows>,
 }
 
 impl Element for CountSink {
@@ -309,12 +353,34 @@ impl Element for CountSink {
     fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
         while let Some(buf) = inputs.pop() {
             let data = buf.memory.data();
-            let sum = data.iter().fold(0u8, |h, b| h.wrapping_add(*b));
-            std::hint::black_box(sum);
+            let hash = std::hint::black_box(fnv(data));
+            if let Some(rows) = &self.rows {
+                rows.lock().unwrap_or_else(PoisonError::into_inner).rows.push(Row {
+                    pad: self.pad,
+                    run: self.run,
+                    pts: buf.pts,
+                    dts: buf.dts,
+                    duration: buf.duration,
+                    flags: buf.flags,
+                    len: data.len(),
+                    hash,
+                });
+            }
             self.buffers.fetch_add(1, Ordering::Relaxed);
             self.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
         Ok(Flow::Ok)
+    }
+
+    fn event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if matches!(event, Event::FlushStart) {
+            self.run += 1;
+            if let Some(rows) = &self.rows {
+                let flush = (self.pad, ctx.presentation_point());
+                rows.lock().unwrap_or_else(PoisonError::into_inner).flushes.push(flush);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -330,6 +396,18 @@ pub fn fuzz(input: &[u8], target: &Target) {
 }
 
 pub fn run(plan: &Plan, file: &[u8], target: &Target) -> Result<Ran, Broke> {
+    play(plan, file, target, None)
+}
+
+/// [`run`] and what the pads put out.
+pub fn run_rows(plan: &Plan, file: &[u8], target: &Target) -> Result<(Ran, Played), Broke> {
+    let rows = Rows::default();
+    let ran = play(plan, file, target, Some(&rows))?;
+    let rows = std::mem::take(&mut *rows.lock().unwrap_or_else(PoisonError::into_inner));
+    Ok((ran, rows))
+}
+
+fn play(plan: &Plan, file: &[u8], target: &Target, rows: Option<&Rows>) -> Result<Ran, Broke> {
     let mark = heap_mark();
     let mut ran = Ran::default();
     let bounds = target.bounds;
@@ -341,7 +419,14 @@ pub fn run(plan: &Plan, file: &[u8], target: &Target) -> Result<Ran, Broke> {
 
     let clock = MockClock::new();
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
-    let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
+    let mut p = Pipeline::with(
+        logged().map_or_else(DebugSpec::default, DebugSpec::parse),
+        false,
+        Arc::clone(&shared),
+    );
+    if logged().is_some() {
+        p.log_to_stderr(profluens_core::log::Level::Debug);
+    }
     let src = p.add(MemSrc {
         file: Arc::from(file),
         pull: plan.pull,
@@ -366,6 +451,10 @@ pub fn run(plan: &Plan, file: &[u8], target: &Target) -> Result<Ran, Broke> {
     if pads.is_empty() {
         return Ok(ran);
     }
+    if let Some(rows) = rows {
+        let kinds = p.streams(demux).iter().map(|stream| stream.kind).collect();
+        rows.lock().unwrap_or_else(PoisonError::into_inner).kinds = kinds;
+    }
     let (buffers, bytes) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let mut linked = 0;
     for (i, pad) in pads.iter().enumerate() {
@@ -375,7 +464,13 @@ pub fn run(plan: &Plan, file: &[u8], target: &Target) -> Result<Ran, Broke> {
         if !picked {
             continue;
         }
-        let sink = p.add(CountSink { buffers: Arc::clone(&buffers), bytes: Arc::clone(&bytes) });
+        let sink = p.add(CountSink {
+            pad: i,
+            run: 0,
+            buffers: Arc::clone(&buffers),
+            bytes: Arc::clone(&bytes),
+            rows: rows.cloned(),
+        });
         if p.link(demux.src(*pad), sink.sink(SinkPad(0))).is_ok() {
             linked += 1;
         }
@@ -459,6 +554,7 @@ pub fn run(plan: &Plan, file: &[u8], target: &Target) -> Result<Ran, Broke> {
         + bounds.heap_fixed
         + pools
         + 8 * CLASS_REGION_COST
+        + 2 * size_of::<Row>() * rows.map_or(0, |_| ran.buffers as usize)
         + PIPELINE_SLACK;
     if ran.grew > heap_limit {
         return Err(Broke::Heap { grew: ran.grew, limit: heap_limit });

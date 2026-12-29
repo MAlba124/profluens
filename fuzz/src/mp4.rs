@@ -3,7 +3,10 @@
 // Head copied once per input.
 #![allow(clippy::disallowed_methods)]
 
-use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
+use std::sync::Arc;
+
+use profluens_containers::mp4::frag;
+use profluens_containers::mp4::{Limits, Mp4Demux, Mp4Reader, Tables};
 use profluens_core::element::Element;
 
 use crate::rig::{Bounds, Made, Target};
@@ -14,7 +17,8 @@ pub const TARGET: Target = Target {
         heap_per_byte: 136,
         heap_per_head: 258,
         heap_fixed: 0,
-        out_per_byte: 3,
+        // four tracks may lie on an octet, three out for one is what an Annex B rewrite comes to
+        out_per_byte: 12,
         out_per_head: 3,
     },
 };
@@ -73,12 +77,23 @@ pub fn head(file: &[u8]) -> Option<Vec<u8>> {
 fn mfra(file: &[u8]) -> &[u8] {
     let len = file.len() as u64;
     let tail = &file[file.len().saturating_sub(16)..];
-    let size = profluens_containers::mp4::frag::mfra_size(tail)
-        .filter(|size| (16..=MAX_MFRA.min(len)).contains(size));
+    let size = frag::mfra_size(tail).filter(|size| (16..=MAX_MFRA.min(len)).contains(size));
     size.map_or(&[], |size| &file[(len - size) as usize..])
 }
 
-/// Variants 0 and 1 resolve the tables first, the player's path. 2 is `new`, 3 `passthrough`.
+/// The tables of a fragmented file as `profluens_probe` opens one, by the tail too.
+fn opened(head: &[u8], file: &[u8]) -> Option<Mp4Reader> {
+    let len = file.len() as u64;
+    let mut at = frag::TailAt::new(len, frag::sidx_chain(head));
+    let tail = profluens_core::fetch::drive_slice(&mut at, file).ok()?;
+    let limits = Limits { file_len: Some(len), ..Limits::default() };
+    let mut tables = Tables::resolve(head, &tail.mfra, limits).ok()?;
+    tables.last_fragment(&tail.moof);
+    tables.sidx_chain(&tail, len);
+    Some(Mp4Reader::shared(Arc::new(tables)))
+}
+
+/// Variants 0 and 1 resolve the tables first, 1 as the player does. 2 is `new`, 3 `passthrough`.
 fn make(file: &[u8], variant: u8) -> Option<Made> {
     let head = head(file)?;
     let head_len = head.len();
@@ -88,7 +103,10 @@ fn make(file: &[u8], variant: u8) -> Option<Made> {
         _ => {
             let mut reader = Mp4Reader::new(&head).ok()?;
             if reader.is_fragmented() {
-                reader = Mp4Reader::indexed(&head, mfra(file)).ok()?;
+                reader = match variant {
+                    1 => opened(&head, file)?,
+                    _ => Mp4Reader::indexed(&head, mfra(file)).ok()?,
+                };
             }
             Box::new(Mp4Demux::resolved(reader))
         }
@@ -99,6 +117,21 @@ fn make(file: &[u8], variant: u8) -> Option<Made> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dictionary_names_every_box() {
+        let source = include_str!("../../plugins/containers/src/mp4/boxes.rs");
+        let dict = include_str!("../dict/mp4.dict");
+        let kinds: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("pub const ")?.split("fourcc(b").nth(1))
+            .filter_map(|rest| rest.split(')').next())
+            .collect();
+        assert!(kinds.len() > 30, "{} boxes found", kinds.len());
+        for kind in kinds {
+            assert!(dict.contains(&format!("={kind}")), "{kind} is not in dict/mp4.dict");
+        }
+    }
 
     #[test]
     fn the_mp4_head_appends_a_moov_behind_the_mdat() {

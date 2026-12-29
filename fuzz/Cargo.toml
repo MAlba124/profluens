@@ -11,24 +11,37 @@ cargo-fuzz = true
 name = "profluens_fuzz"
 path = "src/lib.rs"
 
+[features]
+default = ["native"]
+# The targets over codec libraries built from C. The container targets build without them,
+# `cargo fuzz build --no-default-features mkv_demux`.
+native = [
+    "dep:profluens-dav1d",
+    "dep:profluens-libav",
+    "dep:profluens-libflac",
+    "dep:profluens-opus",
+]
+
 [dependencies]
 libfuzzer-sys = "0.4"
+# The independent decoder `inflate` is held to.
+miniz_oxide = "0.8"
 profluens-core = { path = "../core", features = ["harness"] }
 profluens-containers = { path = "../plugins/containers" }
 profluens-text = { path = "../plugins/text" }
 profluens-subparse = { path = "../plugins/subparse" }
 profluens-tags = { path = "../plugins/tags", features = ["fixture"] }
-profluens-libflac = { path = "../plugins/audio/libflac", features = ["encoder"] }
+profluens-libflac = { path = "../plugins/audio/libflac", features = ["encoder"], optional = true }
 profluens-codec-parsers = { path = "../lib/codec-parsers" }
 profluens-video = { path = "../lib/video" }
 profluens-audio = { path = "../lib/audio" }
 profluens-sim = { path = "../lib/sim" }
 profluens-vaapi = { path = "../plugins/hw/vaapi" }
 profluens-bitstream = { path = "../lib/bitstream" }
-profluens-opus = { path = "../plugins/audio/opus" }
+profluens-opus = { path = "../plugins/audio/opus", optional = true }
 profluens-probe = { path = "../lib/probe" }
-profluens-libav = { path = "../plugins/libav" }
-profluens-dav1d = { path = "../plugins/video/dav1d" }
+profluens-libav = { path = "../plugins/libav", optional = true }
+profluens-dav1d = { path = "../plugins/video/dav1d", optional = true }
 
 # Own workspace, so the root one neither builds nor excludes it.
 [workspace]
@@ -47,6 +60,55 @@ bench = false
 [[bin]]
 name = "mp4_demux"
 path = "fuzz_targets/mp4_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mkv_cuts"
+path = "fuzz_targets/mkv_cuts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "inflate"
+path = "fuzz_targets/inflate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mkv_alike"
+path = "fuzz_targets/mkv_alike.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mp4_cuts"
+path = "fuzz_targets/mp4_cuts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mp4_alike"
+path = "fuzz_targets/mp4_alike.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mkv_meta"
+path = "fuzz_targets/mkv_meta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mp4_meta"
+path = "fuzz_targets/mp4_meta.rs"
 test = false
 doc = false
 bench = false
@@ -152,6 +214,7 @@ bench = false
 [[bin]]
 name = "flac"
 path = "fuzz_targets/flac.rs"
+required-features = ["native"]
 test = false
 doc = false
 bench = false
@@ -187,6 +250,7 @@ bench = false
 [[bin]]
 name = "av1_unit"
 path = "fuzz_targets/av1_unit.rs"
+required-features = ["native"]
 test = false
 doc = false
 bench = false
@@ -208,6 +272,7 @@ bench = false
 [[bin]]
 name = "libav_dec"
 path = "fuzz_targets/libav_dec.rs"
+required-features = ["native"]
 test = false
 doc = false
 bench = false
@@ -215,6 +280,7 @@ bench = false
 [[bin]]
 name = "opus_dec"
 path = "fuzz_targets/opus_dec.rs"
+required-features = ["native"]
 test = false
 doc = false
 bench = false

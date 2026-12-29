@@ -1,5 +1,5 @@
-//! profluens-probe typefind and the head readers over a file held in memory. Input is a knob byte then
-//! the file. Knob bits 0-2 pick the window `Mp4HeadAt` is handed (0, 8, 16, 100, 1024, 4096,
+//! profluens-probe typefind and the head readers over a file held in memory. Input is a knob byte
+//! then the file. Knob bits 0-2 pick the window `Mp4HeadAt` is handed (0, 8, 16, 100, 1024, 4096,
 //! 65536 bytes or all of it), bits 3-4 how its reads are answered (0 exact, 1 with nothing, 2
 //! half of what is asked, 3 refused), bits 5-7 where the file is cut for the prefix checks, at
 //! `len * k / 7`. A head is the file's own bytes, what a box walk over the whole file gives
@@ -10,12 +10,12 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use libfuzzer_sys::fuzz_target;
+use profluens_core::fetch::{Fetch, Need, Step};
 use profluens_probe::sniff::head::{
     AviHeadAt, AviHeadError, HeadError, MAX_MOOV, MkvHeadAt, Mp4HeadAt, Mp4HeadError, Mp4MfraAt,
     avi_head_from, mfra_size, mkv_header_from,
 };
 use profluens_probe::sniff::{Kind, PREFIX_LEN, behind_id3, id3v2_len, probe};
-use profluens_core::fetch::{Fetch, Need, Step};
 
 const WINDOWS: [usize; 8] = [0, 8, 16, 100, 1024, 4096, 65536, usize::MAX];
 const MAX_BOXES: usize = 256;
@@ -137,8 +137,13 @@ fn mkv(file: &[u8], cut: usize) {
         assert!(file.starts_with(&h.head), "a read head that is not the file's start");
         behind = h.behind.len();
     }
-    let past = |n: &Need| n.len > 12.max(behind) && n.at != 0;
-    assert!(!log.iter().any(past), "a read past the heads {log:?}");
+    // past damage the file is read on from what was, the next element may lie anywhere
+    let mut read_to = 0;
+    for need in &log {
+        let past = need.len > 12.max(behind) && need.at > read_to;
+        assert!(!past, "a read past the heads {log:?}");
+        read_to = if need.at <= read_to { read_to.max(need.at + need.len as u64) } else { read_to };
+    }
     assert_eq!(read, drive(&mut m, file, Reads::Exact, &mut log), "a head read twice differs");
 }
 

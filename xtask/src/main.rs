@@ -36,6 +36,8 @@ commands:
                             (nix and ffmpeg)
   seeds <out>               demuxer fuzz seed corpora into <out>/<format>_demux
                             (ffmpeg on PATH, else only the committed fixtures)
+  samples <out>             odd Matroska and MP4 files of FFmpeg's FATE suite into
+                            <out>/raw, a later `seeds <out>` takes them up (curl)
   layout <vaapi-av1|vaapi-dav1d>
                             regenerate a struct layout .rs file from its C generator
   libav-config <target>     sys/libav-sys/config/<target> from the FFmpeg submodule
@@ -56,6 +58,7 @@ enum Cmd {
     FixturesFlv(PathBuf),
     FixturesAv1,
     Seeds(PathBuf),
+    Samples(PathBuf),
     Layout(Layout),
     LibavConfig(String),
     PlayGuards,
@@ -95,6 +98,7 @@ fn parse(args: &[OsString]) -> Result<Cmd, Error> {
         "fixtures-ps" => Ok(Cmd::FixturesPs(one(cmd, rest)?.into())),
         "fixtures-flv" => Ok(Cmd::FixturesFlv(one(cmd, rest)?.into())),
         "seeds" => Ok(Cmd::Seeds(one(cmd, rest)?.into())),
+        "samples" => Ok(Cmd::Samples(one(cmd, rest)?.into())),
         "layout" => {
             let which = one(cmd, rest)?;
             let name = which.to_string_lossy();
@@ -136,6 +140,7 @@ fn run(cmd: Cmd) -> Result<(), Error> {
         Cmd::FixturesFlv(out) => streams::flv(&out),
         Cmd::FixturesAv1 => av1::fixtures(&root),
         Cmd::Seeds(out) => seeds::seeds(&root, &out),
+        Cmd::Samples(out) => seeds::samples::fetch(&out),
         Cmd::Layout(which) => layout::generate(&root, which),
         Cmd::LibavConfig(target) => libav::config(&root, &target),
         Cmd::PlayGuards => play_guards::check(&root),
@@ -177,6 +182,7 @@ mod tests {
     fn commands_take_their_arguments() {
         assert_eq!(parse(&args(&["fixtures"])).ok(), Some(Cmd::Fixtures));
         assert_eq!(parse(&args(&["seeds", "out"])).ok(), Some(Cmd::Seeds("out".into())));
+        assert_eq!(parse(&args(&["samples", "out"])).ok(), Some(Cmd::Samples("out".into())));
         assert_eq!(parse(&args(&["fixtures-ts", "/t"])).ok(), Some(Cmd::FixturesTs("/t".into())));
         assert_eq!(parse(&args(&["fixtures-ps", "/p"])).ok(), Some(Cmd::FixturesPs("/p".into())));
         assert_eq!(parse(&args(&["fixtures-flv", "/f"])).ok(), Some(Cmd::FixturesFlv("/f".into())));

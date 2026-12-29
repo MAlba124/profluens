@@ -9,7 +9,10 @@ use crate::error::Error;
 use crate::util;
 
 mod codec;
+mod fragments;
 mod made;
+mod meta;
+pub mod samples;
 
 const FORMATS: [&str; 7] = ["mkv", "mp4", "ts", "avi", "ogg", "flv", "ps"];
 
@@ -76,6 +79,17 @@ const VARIANT_CONTROLS: [Control; 3] = [
 
 const MAX_RAW: u64 = 1024 * 1024 - 16;
 
+/// The largest file a target that plays it twice or more is given, a run a second is lost on more.
+const MAX_COMPARED: u64 = 100 << 10;
+
+/// Pulled, pushed with a keyframe seek, pulled with an accurate one, and pulled slowly with both.
+const ALIKE_CONTROLS: [Control; 4] = [
+    [0x11, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+    [0x10, 3, 0, 1, 5, 0, 0, 0x90, 0, 0, 0, 0, 2, 0, 0, 0],
+    [0x11, 5, 0, 2, 5, 0, 0, 0x60, 0, 0, 0, 0, 3, 0, 0, 0],
+    [0x09, 0x1c, 0, 0x09, 3, 0, 0, 0x30, 9, 0, 0, 0xc0, 4, 0, 0, 0],
+];
+
 fn extra_controls(format: &str) -> &'static [Control] {
     match format {
         "mkv" => &[],
@@ -97,6 +111,26 @@ fn put(dir: &Path, format: &str, raw: &Path) -> Result<(), Error> {
         let path = dir.join(format!("{name}.{}", n + 1));
         let mut file = File::create(&path).map_err(|e| util::io_err(&path, e))?;
         frame(control, &body, &mut file).map_err(|e| util::io_err(&path, e))?;
+    }
+    Ok(())
+}
+
+/// Seeds of `<format>_cuts`, a knob octet then the file, and of `<format>_alike`.
+fn compared(out: &Path, format: &str, raw: &Path) -> Result<(), Error> {
+    let (cuts, alike) = (out.join(format!("{format}_cuts")), out.join(format!("{format}_alike")));
+    util::mkdir_p(&cuts)?;
+    util::mkdir_p(&alike)?;
+    for (nth, path) in util::glob(raw, "").iter().enumerate() {
+        if !fs::metadata(path).is_ok_and(|m| m.len() <= MAX_COMPARED) {
+            continue;
+        }
+        let body = util::read(path)?;
+        let name = util::file_name(path).to_string_lossy();
+        util::write(&cuts.join(&*name), &[&[nth as u8 & 7], body.as_slice()].concat())?;
+        for (n, control) in ALIKE_CONTROLS.iter().enumerate() {
+            let input = [control.as_slice(), &body].concat();
+            util::write(&alike.join(format!("{name}.{}", n + 1)), &input)?;
+        }
     }
     Ok(())
 }
@@ -521,6 +555,96 @@ const CLIPS: &[Clip] = &[
             "aac",
             "-c:s",
             "mov_text",
+        ],
+    ),
+    av(
+        "mp4",
+        "frag_tx3g.mp4",
+        &[
+            "-i",
+            "@srt",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "5",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "mov_text",
+            "-movflags",
+            "frag_keyframe+empty_moov",
+        ],
+    ),
+    av(
+        "mp4",
+        "frag_ttml.mp4",
+        &[
+            "-i",
+            "@srt",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "5",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "ttml",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-strict",
+            "-2",
+        ],
+    ),
+    av(
+        "mp4",
+        "frag_separate.mp4",
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "10",
+            "-bf",
+            "2",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "frag_keyframe+empty_moov+separate_moof+omit_tfhd_offset+negative_cts_offsets",
+        ],
+    ),
+    av(
+        "mp4",
+        "frag_chain.mp4",
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "5",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+dash+skip_trailer",
+            "-frag_duration",
+            "200000",
         ],
     ),
     av(
@@ -972,6 +1096,8 @@ pub fn seeds(root: &Path, out: &Path) -> Result<(), Error> {
     }
     committed(root, &raw)?;
     made::mkv(root, &raw)?;
+    meta::made(&raw)?;
+    fragments::mp4(&raw)?;
     if let Some(ffmpeg) = util::which("ffmpeg".as_ref()) {
         corpus(root, &ffmpeg, &raw)?;
         clips(&raw)?;
@@ -982,6 +1108,10 @@ pub fn seeds(root: &Path, out: &Path) -> Result<(), Error> {
             if fs::metadata(&f).is_ok_and(|m| m.len() <= MAX_RAW) {
                 put(&dir, t, &f)?;
             }
+        }
+        if matches!(t, "mkv" | "mp4") {
+            compared(out, t, &raw.join(t))?;
+            meta::seeds(out, t, &raw.join(t))?;
         }
         let files = util::list(&raw.join(t))?.len();
         let inputs = util::list(&dir)?.len();
@@ -1033,6 +1163,6 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CLIPS.len());
-        assert_eq!(CLIPS.len(), 83);
+        assert_eq!(CLIPS.len(), 87);
     }
 }

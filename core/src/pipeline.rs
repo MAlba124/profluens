@@ -2748,9 +2748,11 @@ impl Pipeline {
         for (i, k) in at.iter().zip(&ks) {
             t.negotiated[*k].offers = self.offers[*i].clone();
         }
+        let sink_kin = ids.iter().map(|id| self.sink_kin(*id)).collect();
         let elements = at.iter().filter_map(|i| self.elements[*i].take());
         GroupSetup {
             linked_pads: ks.iter().map(|k| t.linked_pads[*k].clone()).collect(),
+            sink_kin,
             path_latencies: ks.iter().map(|k| t.path_latency[*k]).collect(),
             pad_counts: ks.iter().map(|k| t.pad_counts[*k]).collect(),
             shared: shared.clone(),
@@ -2773,6 +2775,39 @@ impl Pipeline {
             elements: elements.collect(),
             ids,
         }
+    }
+
+    /// For each sink pad of `el` the lowest one that shares an element upstream with it, itself
+    /// when none does. Empty below two pads. Once per run and per change.
+    #[allow(clippy::disallowed_methods)]
+    fn sink_kin(&self, el: ElementId) -> Vec<u32> {
+        let (_, sinks) = self.pad_count(el);
+        if sinks < 2 {
+            return Vec::new();
+        }
+        let mut kin: Vec<u32> = (0..sinks as u32).collect();
+        let mut above: Vec<Vec<ElementId>> = vec![Vec::new(); sinks];
+        for pad in 0..sinks {
+            let fed = |e: &&Edge| e.sink == el && e.sink_pad.0 as usize == pad;
+            let mut seen: Vec<ElementId> = self.links().filter(fed).map(|e| e.src).collect();
+            let mut next = 0;
+            while let Some(&at) = seen.get(next) {
+                next += 1;
+                for up in self.links().filter(|e| e.sink == at).map(|e| e.src) {
+                    if !seen.contains(&up) {
+                        seen.push(up);
+                    }
+                }
+            }
+            for lower in 0..pad {
+                if above[lower].iter().any(|up| seen.contains(up)) {
+                    let (old, new) = (kin[pad].max(kin[lower]), kin[pad].min(kin[lower]));
+                    kin.iter_mut().filter(|group| **group == old).for_each(|group| *group = new);
+                }
+            }
+            above[pad] = seen;
+        }
+        kin
     }
 
     fn vocabulary(&self) -> Arc<Vocabulary> {
@@ -3756,6 +3791,7 @@ impl Pipeline {
                     let i = e.slots[1] as usize;
                     p.edits.extend(grown(e.sink).map(|edit| (e.sink, edit)));
                     p.edits.push((e.sink, PadEdit::SinkFormat(e.sink_pad, e.format.clone())));
+                    p.edits.push((e.sink, PadEdit::SinkKin(self.sink_kin(e.sink))));
                     let own = self.offers[i].iter().find(|o| o.key == (false, e.sink_pad.0));
                     p.edits.extend(own.map(|own| (e.sink, PadEdit::SinkOffers(own.clone()))));
                     if matches!(from, Place::New(_)) {

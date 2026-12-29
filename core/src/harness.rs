@@ -531,6 +531,11 @@ pub fn set_sink_format(ctx: &mut Ctx, pad: SinkPad, format: FixedFormat) {
     ctx.set_negotiated_sink(pad, format);
 }
 
+/// Records the lowest sink pad each sink pad shares an upstream element with, as a run does.
+pub fn set_sink_kin(ctx: &mut Ctx, kin: Vec<u32>) {
+    ctx.set_sink_kin(kin);
+}
+
 /// Hands `ctx` the names it resolves announcements and ids by, as a run does at its start.
 pub fn set_vocabulary(ctx: &mut Ctx, vocabulary: Arc<Vocabulary>) {
     ctx.set_vocabulary(vocabulary);

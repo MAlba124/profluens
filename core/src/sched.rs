@@ -312,6 +312,7 @@ pub(crate) struct DownLink {
 // Field order is drop order. Rings drop before logs, elements last.
 pub(crate) struct GroupSetup {
     pub(crate) linked_pads: Vec<Vec<bool>>,
+    pub(crate) sink_kin: Vec<Vec<u32>>,
     pub(crate) path_latencies: Vec<Timestamp>,
     pub(crate) pad_counts: Vec<(usize, usize)>,
     pub(crate) shared: GroupShared,
@@ -632,6 +633,9 @@ fn build_ctxs(setup: &mut GroupSetup) -> Vec<Ctx> {
     }
     let latencies = std::mem::take(&mut setup.path_latencies);
     let linked = std::mem::take(&mut setup.linked_pads);
+    for (ctx, kin) in ctxs.iter_mut().zip(std::mem::take(&mut setup.sink_kin)) {
+        ctx.set_sink_kin(kin);
+    }
     for (ctx, pads) in ctxs.iter_mut().zip(std::mem::take(&mut setup.stream_pads)) {
         pads.into_iter().for_each(|(stream, pad)| ctx.set_stream_pad(stream, pad));
     }
@@ -1353,6 +1357,7 @@ impl Group {
                 PadEdit::SinkFormat(pad, format) => ctx.set_negotiated_sink(pad, format),
                 PadEdit::SinkOffers(offers) => ctx.add_offers(offers),
                 PadEdit::Latency(latency) => ctx.set_path_latency(latency),
+                PadEdit::SinkKin(kin) => ctx.set_sink_kin(kin),
                 PadEdit::SrcPeers(pad, menus) => ctx.feeds(pad, menus),
                 PadEdit::SrcFormat(pad, format) => match ctx.negotiated_src(pad).cloned() {
                     None => ctx.set_negotiated_src(pad, format),
@@ -3310,6 +3315,7 @@ mod tests {
         let setup = GroupSetup {
             linked_pads: pad_counts.iter().map(|&(nsrcs, _)| vec![true; nsrcs]).collect(),
             path_latencies: vec![Timestamp::ZERO; m],
+            sink_kin: Vec::new(),
             pad_counts,
             shared: GroupShared {
                 vocabulary: vocabulary(),

@@ -110,3 +110,9 @@ mod stress_pool;
 #[cfg(feature = "harness")]
 #[path = "stall.rs"]
 mod stall;
+
+// Test fixtures and assertions allocate freely.
+#[allow(clippy::disallowed_methods)]
+#[cfg(feature = "harness")]
+#[path = "share_source.rs"]
+mod share_source;

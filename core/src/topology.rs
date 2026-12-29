@@ -61,6 +61,7 @@ impl Part {
 
 pub(crate) enum PadEdit {
     Pads(usize, usize),
+    SinkKin(Vec<u32>),
     StreamPad(u32, SrcPad),
     SrcFormat(SrcPad, FixedFormat),
     /// The menus of the pads a src pad feeds once the change is made.

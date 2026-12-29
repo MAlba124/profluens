@@ -223,6 +223,8 @@ pub struct Ctx {
     paused: bool,
     offset: i64,
     linked_src_pads: Vec<bool>,
+    /// The lowest sink pad fed from a source each sink pad is fed from too.
+    sink_kin: Vec<u32>,
     streams: Vec<Stream>,
     stream_pads: Vec<(u32, SrcPad)>,
     seek_target: Option<SeekTarget>,
@@ -321,6 +323,7 @@ impl Ctx {
             paused: false,
             offset: 0,
             linked_src_pads: Vec::new(),
+            sink_kin: Vec::new(),
             streams: Vec::new(),
             stream_pads: Vec::new(),
             wake_at: Timestamp::NONE,
@@ -491,6 +494,18 @@ impl Ctx {
 
     pub(crate) fn set_linked_pads(&mut self, linked: Vec<bool>) {
         self.linked_src_pads = linked;
+    }
+
+    pub(crate) fn set_sink_kin(&mut self, kin: Vec<u32>) {
+        self.sink_kin = kin;
+    }
+
+    /// Whether one element is upstream of both sink pads, as a demuxer is of its tracks. Input left
+    /// in the link of one may then be what keeps the other's from coming. As of the last link made
+    /// to this element, `false` outside a run.
+    pub fn share_source(&self, one: SinkPad, other: SinkPad) -> bool {
+        let kin = |pad: SinkPad| self.sink_kin.get(pad.0 as usize);
+        kin(one).is_some() && kin(one) == kin(other)
     }
 
     /// The src pad that feeds the next member of a group inline, the one linked pad of a member

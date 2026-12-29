@@ -237,23 +237,25 @@ impl Spans {
     }
 
     /// Drops spans recorded past `byte` while keeping the initial span, clearing tentative
-    /// entries learned beyond the contiguous prefix before a fresh seek.
-    pub fn prune_after(&mut self, byte: u64) {
-        if self.spans.len() <= 1 {
-            return;
-        }
+    /// entries learned beyond the contiguous prefix before a fresh seek. The byte of the first
+    /// that went.
+    pub fn prune_after(&mut self, byte: u64) -> Option<u64> {
         let keep = self.spans.partition_point(|span| span.byte <= byte).max(1);
+        let gone = self.spans.get(keep)?.byte;
         self.spans.truncate(keep);
+        Some(gone)
     }
 
-    /// Drops those starting past `from` up to `to`, a stretch read over without one.
-    pub fn drop_passed(&mut self, from: u64, to: u64) {
-        if to <= from || self.spans.last().is_none_or(|last| last.byte <= from) {
-            return;
+    /// Drops those starting past `from` up to `to`, a stretch read over on `shift_ns` without
+    /// one. Those of the same shift stay. The byte of the first that went.
+    pub fn drop_passed(&mut self, from: u64, to: u64, shift_ns: i64) -> Option<u64> {
+        if to <= from || self.spans.last()?.byte <= from {
+            return None;
         }
-        let first = self.spans.partition_point(|span| span.byte <= from);
-        let end = self.spans.partition_point(|span| span.byte <= to);
-        self.spans.drain(first..end);
+        let wrong = |span: &Span| from < span.byte && span.byte <= to && span.shift_ns != shift_ns;
+        let gone = self.spans.iter().find(|span| wrong(span))?.byte;
+        self.spans.retain(|span| !wrong(span));
+        Some(gone)
     }
 
     /// One starting at the same byte is replaced. Past [`SPANS_MAX`] nothing new is kept.
@@ -662,19 +664,22 @@ mod tests {
         let mut pruned = Spans::default();
         pruned.note(start_span);
         pruned.note(recorded);
-        pruned.prune_after(0);
+        assert_eq!(pruned.prune_after(0), Some(21_244));
         assert_eq!(pruned.len(), 1);
         assert_eq!(pruned.at(376), Some(start_span));
         pruned.note(recorded);
-        pruned.prune_after(21_244);
+        assert_eq!(pruned.prune_after(21_244), None);
         assert_eq!(pruned.len(), 2);
 
-        // Passed over only from behind the one the read is on, up to the unit read.
-        pruned.drop_passed(21_244, 90_000);
-        pruned.drop_passed(376, 21_243);
-        pruned.drop_passed(21_244, 376);
+        // Passed over only from behind the one the read is on, up to the unit read, and only
+        // where that is on another line.
+        let line = start_span.shift_ns;
+        assert_eq!(pruned.drop_passed(21_244, 90_000, line), None);
+        assert_eq!(pruned.drop_passed(376, 21_243, line), None);
+        assert_eq!(pruned.drop_passed(21_244, 376, line), None);
+        assert_eq!(pruned.drop_passed(376, 21_244, recorded.shift_ns), None);
         assert_eq!(pruned.len(), 2);
-        pruned.drop_passed(376, 21_244);
+        assert_eq!(pruned.drop_passed(376, 21_244, line), Some(21_244));
         assert_eq!((pruned.len(), pruned.at(90_000)), (1, Some(start_span)));
     }
 }

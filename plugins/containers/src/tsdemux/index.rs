@@ -62,6 +62,12 @@ pub(crate) struct Grown {
     pub complete: bool,
     /// The widest gap between neighbouring keyframes up to [`SPACING_SEEN_MAX`], 0 before two.
     pub spacing: u64,
+    /// How far the key stream was read on behind the last entry, its decode time in ns, and
+    /// whether the reader is on that stretch.
+    #[cfg_attr(not(feature = "ts_demux"), allow(dead_code))]
+    tail: u64,
+    #[cfg_attr(not(feature = "ts_demux"), allow(dead_code))]
+    on_tail: bool,
 }
 
 impl Grown {
@@ -80,6 +86,8 @@ impl Grown {
             reached: 0,
             complete: false,
             spacing: 0,
+            tail: 0,
+            on_tail: false,
         }
     }
 
@@ -97,6 +105,28 @@ impl Grown {
         self.reached = self.reached.max(at);
         self.gapless &= to.is_some_and(|to| to <= self.reached);
         self.unread.jump(to);
+        self.on_tail = false;
+    }
+
+    /// A unit of the key stream decoded at `ns` was read, and stored behind its keyframe.
+    #[cfg(feature = "ts_demux")]
+    pub fn read_on(&mut self, ns: u64) {
+        if self.on_tail {
+            self.tail = self.tail.max(ns);
+        }
+    }
+
+    /// The keyframe at or before `target_ns`, its byte and time, where all up to the next one or
+    /// to the target was read. The index out may lag behind it.
+    #[cfg(feature = "ts_demux")]
+    pub fn read_key(&self, target_ns: u64) -> Option<(u64, u64)> {
+        let at = self.entries.partition_point(|e| e.time_ns <= target_ns);
+        let floor = self.entries.get(at.checked_sub(1)?)?;
+        let read = match self.entries.get(at) {
+            Some(next) => !self.unread.before(next),
+            None => self.complete || target_ns < self.tail,
+        };
+        read.then_some((floor.byte, floor.time_ns))
     }
 
     /// At the end of the input, true when the index is due again.
@@ -125,6 +155,7 @@ impl Grown {
             (self.gapless, self.complete, self.spacing) = (false, false, 0);
             self.entries.clear();
             self.unread.clear();
+            (self.tail, self.on_tail) = (0, false);
         }
     }
 
@@ -139,12 +170,14 @@ impl Grown {
         let next = self.entries.get(at);
         if next.is_some_and(|e| (e.time_ns, e.byte) == (time_ns, byte)) {
             self.unread.read(&self.entries, at, time_ns, byte);
+            self.on_tail = at + 1 == self.entries.len();
             return false;
         }
         let prev = at.checked_sub(1).map(|n| &self.entries[n]);
         // Out of order with the bytes, a keyframe left out.
         if next.is_some_and(|e| e.byte <= byte) || prev.is_some_and(|e| e.byte >= byte) {
             self.unread.jump(None);
+            self.on_tail = false;
             return false;
         }
         let near = next.is_some_and(|e| e.time_ns - time_ns < spacing.max(1))
@@ -155,10 +188,13 @@ impl Grown {
         if self.entries.len() >= MAX_GROWN {
             self.gapless = false;
             self.unread.jump(None);
+            self.on_tail = false;
             return false;
         }
         self.unread.read(&self.entries, at, time_ns, byte);
         self.entries.insert(at, IndexEntry::key(time_ns, byte));
+        self.on_tail = at + 1 == self.entries.len();
+        self.tail = if self.on_tail { time_ns } else { self.tail };
         let near = |gap: u64| (gap <= SPACING_SEEN_MAX).then_some(gap);
         let before = at.checked_sub(1).and_then(|n| near(time_ns - self.entries[n].time_ns));
         let after = self.entries.get(at + 1).and_then(|e| near(e.time_ns - time_ns));
@@ -198,6 +234,28 @@ impl Grown {
         let lo = lo.checked_sub(1).map_or(0, |n| self.entries[n].byte);
         let hi = self.entries.get(hi).map_or(len, |e| e.byte);
         (lo, hi.max(lo))
+    }
+
+    /// The keyframes from `byte` on were read on a time base that is not theirs. True when some go.
+    #[cfg(feature = "ts_demux")]
+    pub fn forget(&mut self, byte: u64) -> bool {
+        // entries ascend in bytes too
+        let keep = self.entries.partition_point(|entry| entry.byte < byte);
+        let Some(first) = self.entries.get(keep).map(|entry| entry.time_ns) else { return false };
+        self.entries.truncate(keep);
+        self.unread.forget(first);
+        (self.complete, self.tail, self.on_tail) = (false, 0, false);
+        true
+    }
+
+    /// The keyframe at `time_ns` and `byte` was read on from the start. One further on in the file
+    /// that is no later was a guess and goes with those behind it, true when some do.
+    #[cfg(feature = "ts_demux")]
+    pub fn settle(&mut self, time_ns: u64, byte: u64) -> bool {
+        let next = self.entries.partition_point(|entry| entry.byte <= byte);
+        let wrong = self.entries.get(next).filter(|entry| entry.time_ns <= time_ns);
+        let from = wrong.map(|entry| entry.byte);
+        from.is_some_and(|from| self.forget(from))
     }
 
     pub fn unpublished(&self) -> bool {
@@ -415,5 +473,50 @@ mod tests {
         g.keyframe(0, 0);
         g.rekey(Some(Key { pid: 257, stream: 1, video: false }));
         assert!(g.entries.is_empty() && !g.unpublished());
+    }
+
+    #[test]
+    fn a_keyframe_read_from_the_start_outdoes_a_guess_ahead_that_is_no_later() {
+        let mut grown = video();
+        grown.open();
+        (0..3).for_each(|second| _ = grown.keyframe(second * S, second * 100));
+        grown.jump(250, Some(900));
+        grown.keyframe(3 * S, 900);
+        grown.keyframe(4 * S, 1000);
+        grown.jump(1050, Some(200));
+        assert!(!grown.settle(2 * S, 200), "all ahead of it are later");
+        assert!(grown.settle(3 * S, 300));
+        assert!(!grown.settle(3 * S, 300));
+        grown.keyframe(3 * S, 300);
+        let bytes: Vec<u64> = grown.entries.iter().map(|entry| entry.byte).collect();
+        assert_eq!(bytes, [0, 100, 200, 300]);
+        assert!(!grown.unread.before(&grown.entries[3]), "read on to it");
+    }
+
+    #[test]
+    fn a_keyframe_read_is_known_up_to_the_next_one_or_as_far_as_was_read_on() {
+        let mut g = video();
+        g.open();
+        assert_eq!(g.read_key(0), None);
+        for second in 0..4 {
+            g.keyframe(second * S, second * 100);
+            g.read_on(second * S + S / 2);
+        }
+        assert_eq!(g.read_key(2 * S + 1), Some((200, 2 * S)));
+        assert_eq!(g.read_key(3 * S + S / 2 - 1), Some((300, 3 * S)));
+        assert_eq!(g.read_key(3 * S + S / 2), None, "one may come at the unit after");
+        g.jump(350, Some(900));
+        g.read_on(9 * S);
+        assert_eq!(g.read_key(4 * S), None, "read somewhere else");
+        g.keyframe(9 * S, 900);
+        g.read_on(9 * S + S / 2);
+        assert_eq!((g.read_key(9 * S + 1), g.read_key(4 * S)), (Some((900, 9 * S)), None));
+        g.jump(950, Some(100));
+        g.keyframe(S, 100);
+        g.read_on(11 * S);
+        assert_eq!((g.read_key(10 * S), g.read_key(S)), (None, Some((100, S))));
+        assert_eq!(g.read_key(9 * S + 1), Some((900, 9 * S)), "read before");
+        g.rekey(Some(Key { pid: 257, stream: 1, video: true }));
+        assert_eq!(g.read_key(S), None);
     }
 }

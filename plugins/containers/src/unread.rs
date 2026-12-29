@@ -29,6 +29,12 @@ impl Unread {
         (self.from, self.closed) = (None, false);
     }
 
+    /// The entries from `time_ns` on went.
+    #[cfg(feature = "ts_demux")]
+    pub(crate) fn forget(&mut self, time_ns: u64) {
+        self.times.truncate(self.times.partition_point(|&time| time < time_ns));
+    }
+
     /// The keyframe at `time_ns` and `byte` is read as entry `at` of `entries` or goes in there.
     pub(crate) fn read(&mut self, entries: &[IndexEntry], at: usize, time_ns: u64, byte: u64) {
         let from = *self.from.get_or_insert(byte);

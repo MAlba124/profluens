@@ -258,6 +258,13 @@ impl Spans {
         Some(gone)
     }
 
+    /// Drops the one starting at `byte`, that byte if there was one.
+    pub fn remove(&mut self, byte: u64) -> Option<u64> {
+        let at = self.spans.iter().rposition(|span| span.byte == byte)?;
+        self.spans.remove(at);
+        Some(byte)
+    }
+
     /// One starting at the same byte is replaced. Past [`SPANS_MAX`] nothing new is kept.
     pub fn note(&mut self, span: Span) {
         let at = self.spans.partition_point(|s| s.byte < span.byte);

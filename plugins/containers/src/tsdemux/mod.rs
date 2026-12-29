@@ -294,6 +294,17 @@ struct Park {
     rows: VecDeque<Parked>,
 }
 
+/// The line left for a time base that so far only the units of `pid` from `byte` on are on, the
+/// last unit placed there and its first.
+#[cfg(feature = "ts_demux")]
+#[derive(Clone, Copy)]
+struct Left {
+    pid: u16,
+    byte: u64,
+    last: Mark,
+    first: Option<Mark>,
+}
+
 /// A file's earliest decode time is zero across seeks. A segment mark with a `pts` anchors the next
 /// decode time there. A new time base (PCR discontinuity, a 10 s step, DTS going back) resumes,
 /// and a seek takes up the one read at its byte.
@@ -305,6 +316,9 @@ struct Clock {
     spans: Spans,
     /// A stream time waiting for the first decode time behind a mark or a break.
     anchor: Option<u64>,
+    /// The byte behind the program map. The first read of a file knows no unit that began ahead
+    /// of it, one behind a seek is left out too.
+    opens: u64,
     /// The first decode time of a file in ticks, kept across seeks.
     origin: Option<i64>,
     sought: bool,
@@ -317,6 +331,7 @@ struct Clock {
     broke: bool,
     /// The byte of a marked break, a unit that began ahead of it is on the time base before.
     breaks_at: Option<u64>,
+    left: Option<Left>,
     marked: bool,
     /// The last unit placed, those handed out late aside, and the first of its line.
     placed: Option<Mark>,
@@ -415,6 +430,25 @@ impl Clock {
             .then_some(shared.ticks)
     }
 
+    /// Whether a unit of another track shows the time base last begun to be the stray stamp of one
+    /// track. It began behind that and goes on where its track was, so the line left never ended.
+    fn regain(&mut self, unit: &PesUnit<'_>, dts: u64, last_dts: (u32, i64)) {
+        let other = |left: &mut Left| left.pid != unit.pid && left.byte < unit.offset;
+        let Some(left) = self.left.take_if(other) else { return };
+        let mut own = Unwrapper::for_timestamps();
+        own.prime(last_dts.1);
+        let goes_on = matches!(own.unwrap(dts).step, Step::Forward | Step::Rollover);
+        let off = { self.unwrap }.unwrap(dts).step == Step::Discontinuity;
+        if !(off && goes_on && last_dts.0 == left.last.stretch) {
+            return;
+        }
+        self.unwrap.prime(left.last.ticks);
+        (self.last_ns, self.shift, self.stretch) =
+            (left.last.ns, left.last.shift_ns, left.last.stretch);
+        (self.placed, self.first) = (Some(left.last), left.first);
+        self.forget(|spans, _| spans.remove(left.byte));
+    }
+
     /// The first unit behind a landing is at `byte`. On from the start again, what was read past
     /// the prefix was a guess and is read anew.
     fn landed(&mut self, byte: u64) {
@@ -450,6 +484,7 @@ impl Clock {
     ) -> Option<(u64, u64)> {
         let pts = unit.pts?;
         let dts = unit.dts.unwrap_or(pts);
+        self.regain(unit, dts, *last_dts);
         if let Some(passed) = self.passed.filter(|_| file) {
             self.follow(unit.offset, dts, passed, *last_dts);
         }
@@ -535,7 +570,8 @@ impl Clock {
         let behind = *last_dts != (0, 0)
             && last_dts.0 == self.stretch
             && placed.ticks.saturating_add(REORDER_SLACK) < last_dts.1;
-        let broke = std::mem::take(&mut self.broke) || placed.step == Step::Discontinuity || behind;
+        let told = std::mem::take(&mut self.broke);
+        let broke = told || placed.step == Step::Discontinuity || behind;
         if broke && self.anchor.is_none() {
             if let Some(span) = (file && unit.offset <= self.contiguous_end)
                 .then(|| self.spans.break_at(unit.offset, dts, Some(self.shift)))
@@ -546,6 +582,13 @@ impl Clock {
                 self.shift = span.shift_ns;
                 self.bump();
             } else {
+                let jumped = placed.step == Step::Discontinuity && !told;
+                self.left = self.placed.filter(|_| jumped).map(|last| Left {
+                    pid: unit.pid,
+                    byte: unit.offset,
+                    last,
+                    first: self.first,
+                });
                 // Another track met the break first and may have taken it for a step back.
                 let own = Some(last_dts.1).filter(|_| last_dts.0 == self.stretch);
                 let own = own.map_or(0, |ticks| ticks_ns(ticks).saturating_sub(self.shift));
@@ -644,7 +687,7 @@ impl Clock {
         self.passed = self.placed.filter(ahead).or(self.passed);
         self.known = self.passed.map(|passed| passed.byte);
         // Same time base, so the track read again is not behind itself.
-        (self.sought, self.broke, self.breaks_at) = (true, false, None);
+        (self.sought, self.broke, self.breaks_at, self.left) = (true, false, None, None);
         (self.seek_ns, self.seek_byte, self.aim) = (None, None, None);
         self.bump();
     }
@@ -714,6 +757,7 @@ impl TsDemux {
                 shift: 0,
                 spans: Spans::default(),
                 anchor: None,
+                opens: 0,
                 origin: None,
                 sought: false,
                 last_ns: 0,
@@ -722,6 +766,7 @@ impl TsDemux {
                 lone: 0,
                 broke: false,
                 breaks_at: None,
+                left: None,
                 marked: false,
                 placed: None,
                 first: None,
@@ -927,6 +972,10 @@ impl TsDemux {
         if hunt.as_ref().is_some_and(Hunt::missed) {
             return;
         }
+        let file = grown.placed == Placed::File;
+        if file && unit.offset < clock.opens {
+            return;
+        }
         tracks.iter_mut().for_each(|track| track.began = track.began.or(clock.mark()));
         let Some(track) = tracks.iter_mut().find(|track| track.pid == unit.pid) else { return };
         let Some(pad) = track.pad else { return };
@@ -934,7 +983,6 @@ impl TsDemux {
         if std::mem::take(&mut track.quiet) {
             bits &= !UF_DISCONTINUITY;
         }
-        let file = grown.placed == Placed::File;
         if clock.sought && file && unit.pts.is_some() {
             clock.landed(unit.offset);
         }
@@ -1540,11 +1588,16 @@ impl Element for TsDemux {
         let mut probe = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
         let mut found = Found::default();
         let (mut fed, want) = (0, self.program);
+        self.clock.opens = 0;
         for piece in self.head.chunks(PIECE) {
             fed += piece.len();
             let mut rest = piece;
             while let Some(event) = probe.poll(&mut rest) {
+                let mapped = found.mapped;
                 found.event(&event, want, fed);
+                if found.mapped && !mapped {
+                    self.clock.opens = probe.position();
+                }
             }
         }
         probe.finish();
@@ -1701,7 +1754,7 @@ impl Element for TsDemux {
         }
         (self.clock.sought, self.clock.last_ns, self.clock.broke, self.clock.marked) =
             (false, 0, false, false);
-        self.clock.breaks_at = None;
+        (self.clock.breaks_at, self.clock.left) = (None, None);
         (self.clock.placed, self.clock.passed, self.clock.known) = (None, None, None);
         (
             self.clock.contiguous_end,
@@ -1803,6 +1856,7 @@ impl TsDemux {
                             (self.clock.anchor, self.clock.sought, self.clock.broke) =
                                 (Some(stream), false, false);
                             (self.clock.marked, self.clock.breaks_at) = (true, None);
+                            self.clock.left = None;
                         }
                     }
                     (buf.memory, 0)
@@ -1922,7 +1976,10 @@ impl TsDemux {
         let size = self.demux.as_ref()?.packet_size()?;
         let (lo, hi) = self.grown.bracket(hunt.aim(), hunt.target(), len);
         let (span, next) = self.clock.spans.around(hunt.aim())?;
-        let bounds = (lo.max(span.byte), hi.min(next.unwrap_or(len)).min(most));
+        let lo = lo.max(span.byte);
+        // Aimed at the start it lands there, more than the first unit may share its stamp.
+        let hi = if hunt.aim() == 0 { lo } else { hi.min(next.unwrap_or(len)).min(most) };
+        let bounds = (lo, hi);
         let base = Base { origin: span.ticks, slack: ORIGIN_SLACK };
         Some(Bisect::new(base, pid, size, span.since(hunt.aim()), bounds, len))
     }
@@ -2052,7 +2109,7 @@ impl TsDemux {
                 self.park.bytes.clear();
                 // Same time base, so no stream is behind itself.
                 (self.clock.sought, self.clock.broke, self.clock.first) = (true, false, None);
-                self.clock.breaks_at = None;
+                (self.clock.breaks_at, self.clock.left) = (None, None);
                 (self.clock.placed, self.clock.passed, self.clock.known) = (None, None, None);
                 self.clock.bump();
             }

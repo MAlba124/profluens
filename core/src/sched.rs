@@ -1186,6 +1186,7 @@ impl Group {
             close(cut);
         }
         if self.downstream.iter().any(|d| d.pad == pad) {
+            self.ctxs[tail].link_seen();
             return Ok(());
         }
         self.ctxs[tail].told(pad, Upstream::default());
@@ -1371,8 +1372,8 @@ impl Group {
             if !shared {
                 let on = Event::SrcLinked { pad, on: true, restart };
                 self.elements[tail].event(&mut self.ctxs[tail], &on)?;
-                self.ctxs[tail].link_seen();
             }
+            self.ctxs[tail].link_seen();
         }
         self.fan_out = fans_out(&self.downstream);
         let mut joins = up;

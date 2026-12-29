@@ -121,6 +121,9 @@ pub(crate) fn add_stats(
     acc
 }
 
+/// A link by its ends.
+pub(crate) type Linked = (ElementId, SrcPad, ElementId, SinkPad);
+
 pub(crate) struct View {
     pub(crate) rows: Chunks<Row>,
     pub(crate) slots: Arc<Vec<(u32, u32)>>,
@@ -130,7 +133,11 @@ pub(crate) struct View {
     pub(crate) pools: Arc<Vec<(u32, crate::memory::Pool)>>,
     pub(crate) retired: crate::memory::PoolStats,
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) edges: Vec<(ElementId, SrcPad, ElementId, SinkPad)>,
+    /// The links of the last commit, ahead of a run those built. An edit is seen once committed.
+    pub(crate) edges: Arc<Vec<Linked>>,
+    /// The links from before the change in flight. They run until its splice, and are back where
+    /// it fails.
+    pub(crate) before: Option<Arc<Vec<Linked>>>,
     pub(crate) stream_pads: Chunks<Vec<(u32, SrcPad)>>,
 }
 
@@ -139,8 +146,9 @@ impl View {
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn empty(clock: Arc<dyn Clock>) -> View {
         let (pools, retired) = (Arc::new(Vec::new()), crate::memory::PoolStats::default());
-        let (slots, edges, stream_pads) = (Arc::new(Vec::new()), Vec::new(), Chunks::empty());
-        View { rows: Chunks::empty(), slots, count: 0, pools, retired, clock, edges, stream_pads }
+        let (slots, edges, stream_pads) = (Arc::default(), Arc::default(), Chunks::empty());
+        let (rows, before) = (Chunks::empty(), None);
+        View { rows, slots, count: 0, pools, retired, clock, edges, before, stream_pads }
     }
 
     pub(crate) fn row(&self, el: ElementId) -> Option<&Row> {

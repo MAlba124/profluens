@@ -203,7 +203,7 @@ fn any_view() -> View {
         (ElementId(up), SrcPad(0), ElementId(down), SinkPad(0))
     };
     let mut view = View::empty(std::sync::Arc::new(MockClock::new()));
-    view.edges = Vec::from([edge(), edge(), edge()]);
+    view.edges = std::sync::Arc::new(Vec::from([edge(), edge(), edge()]));
     view
 }
 

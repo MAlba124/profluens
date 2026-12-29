@@ -9,7 +9,8 @@ use crate::bus::{Bus, BusMessage, BusSender};
 use crate::clock::{Clock, InstantClock};
 use crate::command::{Control, Cursor, Target};
 use crate::counters::{
-    CHUNK, Chunks, CounterSnapshot, ElementCounters, LatencyReport, Roster, Row, TapHandle, View,
+    CHUNK, Chunks, CounterSnapshot, ElementCounters, LatencyReport, Linked, Roster, Row, TapHandle,
+    View,
 };
 use crate::couple::{Coupling, Rule};
 use crate::ctx::{AddedPad as DynPad, Ctx, PadFormats, PadOffers, PeerMenu, SeekTarget, Stream};
@@ -118,6 +119,15 @@ static VACANT: ElementDesc = ElementDesc {
 
 type Published =
     (Chunks<Row>, Chunks<Vec<(u32, SrcPad)>>, Arc<Vec<(u32, u32)>>, Arc<Vec<(u32, Pool)>>);
+
+/// The links seeks are planned on, see [`View::edges`] and [`View::before`].
+#[derive(Default)]
+struct Graph {
+    edges: Arc<Vec<Linked>>,
+    before: Option<Arc<Vec<Linked>>>,
+    /// Links were made or taken since `edges` was.
+    moved: bool,
+}
 
 #[derive(Clone, Copy, Default)]
 struct Tune {
@@ -681,6 +691,7 @@ pub struct Pipeline {
     streams: Vec<Vec<Stream>>,
     stream_pads: Vec<Vec<(u32, SrcPad)>>,
     published: Published,
+    graph: Graph,
     dirty: (Vec<usize>, Vec<usize>, bool, bool),
     select_all: bool,
     rows: Vec<Row>,
@@ -764,6 +775,7 @@ impl Pipeline {
                 Arc::new(Vec::new()),
                 Arc::new(Vec::new()),
             ),
+            graph: Graph::default(),
             dirty: (Vec::new(), Vec::new(), false, false),
             select_all: true,
             rows: Vec::new(),
@@ -862,10 +874,39 @@ impl Pipeline {
         }
         let (rows, stream_pads) = (self.published.0.clone(), self.published.1.clone());
         let (slots, pools) = (Arc::clone(&self.published.2), Arc::clone(&self.published.3));
-        let edges = self.live().iter().map(|e| (e.src, e.src_pad, e.sink, e.sink_pad)).collect();
+        // In a run what is built is an edit, which a commit takes.
+        if self.graph.moved && self.live_run.is_none() {
+            self.graph.edges = self.linked();
+            self.graph.moved = false;
+        }
+        let (edges, before) = (Arc::clone(&self.graph.edges), self.graph.before.clone());
         let (clock, retired, count) =
             (Arc::clone(&self.clock), self.retired, self.slots.next() as usize);
-        self.view.publish(View { rows, slots, count, pools, retired, clock, edges, stream_pads });
+        self.view.publish(View {
+            rows,
+            slots,
+            count,
+            pools,
+            retired,
+            clock,
+            edges,
+            before,
+            stream_pads,
+        });
+    }
+
+    // Once per edit ahead of a run and per change.
+    #[allow(clippy::disallowed_methods)]
+    fn linked(&self) -> Arc<Vec<Linked>> {
+        let ends = |edge: &&Edge| (edge.src, edge.src_pad, edge.sink, edge.sink_pad);
+        Arc::new(self.live().iter().map(ends).collect())
+    }
+
+    /// Publish a link made or taken ahead of a run. In one it is an edit and moves nothing yet.
+    fn publish_built(&mut self) {
+        if self.live_run.is_none() {
+            self.publish();
+        }
     }
 
     #[cfg(test)]
@@ -1237,8 +1278,8 @@ impl Pipeline {
         if let Some(run) = &mut self.live_run {
             run.journal.push(Undo::Unlink(id));
         }
-        self.relinked(src.0);
-        self.publish();
+        self.edited(src.0);
+        self.publish_built();
         Ok(id)
     }
 
@@ -1832,6 +1873,7 @@ impl Pipeline {
     }
 
     fn put_edge(&mut self, link: LinkId, edge: Option<Edge>) {
+        self.graph.moved = true;
         match (self.edge_ids.binary_search(&link.0), edge) {
             (Ok(k), Some(e)) => self.edges[k] = e,
             (Err(k), Some(e)) => {
@@ -1848,6 +1890,7 @@ impl Pipeline {
 
     fn take_edge(&mut self, link: LinkId) -> Option<Edge> {
         let k = self.edge_at(link)?;
+        self.graph.moved = true;
         self.edge_ids.remove(k);
         Some(self.edges.remove(k))
     }
@@ -1872,20 +1915,47 @@ impl Pipeline {
         if let Some(run) = &mut self.live_run {
             run.journal.push(Undo::Restore(link, edge));
         }
-        self.publish();
-        self.relinked(src);
+        self.publish_built();
+        self.edited(src);
         Ok(())
     }
 
     /// A link of `el` changed. The restarts of an index it published follow what is linked, so
-    /// planning on it waits until the element saw the change, see [`Ctx::link_seen`].
-    fn relinked(&mut self, el: ElementId) {
+    /// planning on it waits until the element saw the change, see [`Ctx::link_seen`]. Whether it
+    /// did not wait yet.
+    fn relinked(&self, el: ElementId) -> bool {
         let counters = &self.rows[self.ix(el)].counters;
-        if counters.index.get().is_some()
-            && !counters.set_relinked(true)
-            && let Some(run) = &mut self.live_run
-        {
-            run.journal.push(Undo::Relinked(el));
+        counters.index.get().is_some() && !counters.set_relinked(true)
+    }
+
+    /// In a run the element sees a changed link only once it is committed.
+    fn edited(&self, el: ElementId) {
+        if self.live_run.is_none() {
+            self.relinked(el);
+        }
+    }
+
+    /// The edits in the journal are committed, their elements will see them.
+    fn relinked_all(&mut self) {
+        let Some(mut journal) = self.live_run.as_mut().map(|run| std::mem::take(&mut run.journal))
+        else {
+            return;
+        };
+        for at in 0..journal.len() {
+            let src = match &journal[at] {
+                Undo::Unlink(link) => self.edge(*link).map(|edge| edge.src),
+                // One moved to another sink pad is there, and its src pad stays linked.
+                Undo::Restore(link, edge) if edge.live && self.edge(*link).is_none() => {
+                    Some(edge.src)
+                }
+                _ => None,
+            };
+            if let Some(src) = src.filter(|src| self.relinked(*src)) {
+                journal.push(Undo::Relinked(src));
+            }
+        }
+        if let Some(run) = &mut self.live_run {
+            run.journal = journal;
         }
     }
 
@@ -1905,7 +1975,7 @@ impl Pipeline {
             self.put_edge(link, Some(old));
             return Err(e);
         }
-        self.publish();
+        self.publish_built();
         Ok(())
     }
 
@@ -1921,11 +1991,15 @@ impl Pipeline {
         }
         match &mut self.live_run {
             Some(run) if self.elements[i].is_none() => run.leaving.push((el, how)),
-            _ => self.forget(el),
+            _ => {
+                self.forget(el);
+                self.publish();
+            }
         }
         Ok(())
     }
 
+    /// The caller publishes, once what it forgets is whole.
     // Empty tables allocate nothing.
     #[allow(clippy::disallowed_methods)]
     fn forget(&mut self, el: ElementId) {
@@ -1944,7 +2018,6 @@ impl Pipeline {
         }
         self.dirty.2 = true;
         self.touched(i);
-        self.publish();
     }
 
     /// How many elements were ever added, which is the next element's id.
@@ -2313,6 +2386,8 @@ impl Pipeline {
         self.settle();
         self.reap(true);
         self.live_run = None;
+        // An edit no commit took is part of what the next run is built from.
+        self.publish();
         self.last_report = Some(report);
         result
     }
@@ -2344,6 +2419,7 @@ impl Pipeline {
         self.need_reactor(&order)?;
         self.solve_run(true)?;
         let clock = self.select_clock(&order);
+        self.graph = Graph { edges: self.linked(), ..Graph::default() };
         // Clock before base, so a tap never pairs the new base with the old clock.
         self.publish();
         self.base_shared.store(crate::time::base_from_clock(clock.now()), Ordering::Release);
@@ -3230,6 +3306,7 @@ impl Pipeline {
             run.leaving.clear();
             let journal = std::mem::take(&mut run.journal);
             self.revert(journal);
+            self.publish();
         }
     }
 
@@ -3299,13 +3376,12 @@ impl Pipeline {
             };
             gone = journal.iter().filter_map(made).collect();
             self.revert(journal);
-        } else if !levels.is_empty() {
+        } else {
             for (el, pad, level) in &levels {
                 if let Some(slot) = self.slot(*el) {
                     note_level((&mut self.rows, &mut self.dirty.0), slot, *pad, level);
                 }
             }
-            self.publish();
         }
         for el in gone {
             self.forget(el);
@@ -3322,6 +3398,15 @@ impl Pipeline {
                 None => pool.retire(),
             }
         }
+        let control = Arc::clone(&self.control);
+        control.between_seeks(|| {
+            if let Some(before) = self.graph.before.take().filter(|_| how.is_err()) {
+                self.graph.edges = before;
+            }
+            self.publish();
+        });
+        // A seek held for the side that is gone goes, and no pass may be left to look at it.
+        control.retry_held();
         if how.is_ok() {
             if self.change_hook.is_some() {
                 self.pending_change_hooks.push((change, true));
@@ -3367,8 +3452,6 @@ impl Pipeline {
                 }
             }
         }
-        self.publish();
-        self.control.retry_held();
     }
 
     // Once per change, off the media path.
@@ -3669,16 +3752,9 @@ impl Pipeline {
         let terminal: Vec<bool> = down.iter().map(Vec::is_empty).collect();
         let makes = |el: &&ElementId| self.rows[self.ix(**el)].desc.inputs == InputPolicy::None;
         let sources: Vec<ElementId> = added.iter().filter(makes).copied().collect();
-        let gone = |el: u32| self.slots.get(el).is_none();
-        let sinks = (self.sinks(), n);
         // One that runs may have a seek to apply yet, its restart comes with the splice.
         let joined = targets.iter().filter(|(el, ..)| added.contains(el));
         let joined: Vec<Target> = joined.copied().collect();
-        let (cursors, seek_gen, paused, rate, position) =
-            self.control.join(&stations, &terminal, sinks, &joined, &sources, gone);
-        attach.iter_mut().chain(splice.iter_mut()).for_each(|p| p.seek_gen = seek_gen);
-        let to_time = if to_time.is_some() { to_time } else { position };
-        let joining = Joining::new();
         let mut ids: Vec<u32> = added.iter().map(|el| el.0).collect();
         ids.sort_unstable();
         let all = self.pools_worst(&runs);
@@ -3691,7 +3767,20 @@ impl Pipeline {
         }
         self.dirty.3 = true;
         self.fold_pools();
-        self.publish();
+        let (edges, sinks, control) = (self.linked(), (self.sinks(), n), Arc::clone(&self.control));
+        // A seek between the two would send a source that joins to a byte of the old index.
+        let (cursors, seek_gen, paused, rate, position) = control.between_seeks(|| {
+            let gone = |el: u32| self.slots.get(el).is_none();
+            let joined = control.join(&stations, &terminal, sinks, &joined, &sources, gone);
+            self.relinked_all();
+            let before = Some(std::mem::replace(&mut self.graph.edges, edges));
+            (self.graph.before, self.graph.moved) = (before, false);
+            self.publish();
+            joined
+        });
+        attach.iter_mut().chain(splice.iter_mut()).for_each(|p| p.seek_gen = seek_gen);
+        let to_time = if to_time.is_some() { to_time } else { position };
+        let joining = Joining::new();
         let Some(run) = self.live_run.as_ref() else {
             return refuse(TopologyError::NotRunning);
         };

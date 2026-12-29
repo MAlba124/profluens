@@ -2,7 +2,7 @@
 //! indexes.
 
 use crate::command::{ALL, Target};
-use crate::counters::{Row, View};
+use crate::counters::{Linked, Row, View};
 use crate::id::{ElementId, SrcPad};
 use crate::pipeline::{Addressed, Index, Reach, SeekMode, SeekPlan, Seekable, Serves};
 use crate::time::Timestamp;
@@ -29,8 +29,16 @@ impl Scratch {
 
     /// Whether any of them is still linked. A seek is not for what took their place.
     pub(crate) fn holds_on(&self, view: &View) -> bool {
-        let linked = |el: ElementId| view.edges.iter().any(|edge| edge.0 == el);
-        self.held_for.iter().any(|el| linked(*el))
+        self.held_by(&view.edges)
+    }
+
+    /// Whether the change in flight takes them out. They are linked again where it fails.
+    pub(crate) fn may_hold_again(&self, view: &View) -> bool {
+        view.before.as_ref().is_some_and(|before| self.held_by(before))
+    }
+
+    fn held_by(&self, edges: &[Linked]) -> bool {
+        self.held_for.iter().any(|el| edges.iter().any(|edge| edge.0 == *el))
     }
 }
 
@@ -236,7 +244,35 @@ pub(crate) fn plan(
     if stuck {
         return SeekPlan::Unseekable;
     }
-    join(to, s)
+    let plan = join(to, s);
+    if let Some(before) = &view.before {
+        spare_leaving(view, before, &mut s.targets);
+    }
+    plan
+}
+
+/// A byte for every element is none for a source the change in flight takes out, it is of
+/// another index. That source runs until the splice and is back where the change fails, so it
+/// and what it feeds restart at its start.
+fn spare_leaving(view: &View, before: &[Linked], targets: &mut Vec<Target>) {
+    if !matches!(targets[..], [(ALL, 1.., _)]) {
+        return;
+    }
+    let stays = |el: ElementId| view.edges.iter().any(|edge| edge.0 == el || edge.2 == el);
+    let spare = |targets: &mut Vec<Target>, el: ElementId| {
+        if !stays(el) && targets.iter().all(|target| target.0 != el) {
+            targets.push((el, 0, Timestamp::ZERO));
+        }
+    };
+    let sources = before.iter().map(|edge| edge.0);
+    for el in sources.filter(|el| before.iter().all(|edge| edge.2 != *el)) {
+        spare(targets, el);
+    }
+    let mut at = 1;
+    while let Some(&(from, ..)) = targets.get(at) {
+        before.iter().filter(|edge| edge.0 == from).for_each(|edge| spare(targets, edge.2));
+        at += 1;
+    }
 }
 
 /// The one seek of every path in `s`, its targets left there.
@@ -821,6 +857,7 @@ mod tests {
             let [_, next, _] = announcing(&mut p, false);
             p.commit().expect("commits");
             change_through(&mut p, &mut run);
+            assert_eq!(control.pending(), None, "{how:?}, once the change is settled");
             p.publish_index(next, gops(true));
             assert_eq!((control.pending(), control.seek_gen()), (None, 0), "{how:?}");
             assert!(matches!(
@@ -872,6 +909,307 @@ mod tests {
         assert_eq!((control.pending(), control.seek_gen()), (None, 0), "taken back");
         control.stop();
         drop(run);
+    }
+
+    /// The index of another file, its keyframes at the times of `gops` and at other bytes.
+    fn other_gops() -> Index {
+        let mut index = gops(true);
+        index.entries.iter_mut().for_each(|entry| {
+            (entry.byte, entry.restart) = (entry.byte + 500_000, entry.restart + 500_000)
+        });
+        index.file_len = Some(517_000);
+        index
+    }
+
+    /// The byte the newest seek sends `el` to.
+    fn told(p: &Pipeline, el: ElementId) -> Option<u64> {
+        let control = p.control();
+        control.target(el, control.seek_gen()).map(|target| target.to_byte)
+    }
+
+    fn take_out(p: &mut Pipeline, chain: [ElementId; 3], how: Leave) {
+        chain.into_iter().for_each(|el| p.remove(el, how).expect("leaves"));
+    }
+
+    const TO: Timestamp = Timestamp(5_000_000_000);
+
+    #[test]
+    fn a_seek_in_an_edit_is_planned_on_the_chain_that_runs() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        p.publish_index(old[1], gops(true));
+        let run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        let on_old = Ok(seek(3_000, 4_000, 5_000));
+        assert_eq!(control.seek(TO, SeekMode::Accurate), on_old);
+        take_out(&mut p, old, Leave::Drain);
+        assert_eq!(control.seekable(), Seekable::Byte, "the old chain still runs");
+        assert_eq!(control.seek(TO, SeekMode::Accurate), on_old, "the old one is out");
+        let next = announcing(&mut p, false);
+        p.publish_index(next[1], other_gops());
+        assert_eq!(control.seek(TO, SeekMode::Accurate), on_old, "the new one is in");
+        p.abandon();
+        assert_eq!((control.seek_gen(), told(&p, old[0])), (3, Some(3_000)));
+        assert_eq!(control.seek(TO, SeekMode::Accurate), on_old, "taken back");
+        control.stop();
+        drop(run);
+    }
+
+    #[test]
+    fn a_held_seek_outlives_an_edit_that_is_abandoned() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        let run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        let held = Some((TO, SeekMode::Accurate));
+        assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(SeekPlan::Deferred));
+        take_out(&mut p, old, Leave::Drain);
+        control.retry_held();
+        assert_eq!(control.pending(), held, "a pass in the edit");
+        let next = announcing(&mut p, false);
+        p.publish_index(next[1], other_gops());
+        assert_eq!((control.pending(), control.seek_gen()), (held, 0), "the index of another");
+        p.abandon();
+        assert_eq!(control.pending(), held, "taken back");
+        p.publish_index(old[1], gops(true));
+        assert_eq!((control.pending(), told(&p, old[0])), (None, Some(3_000)));
+        control.stop();
+        drop(run);
+    }
+
+    #[test]
+    fn a_held_seek_outlives_a_change_that_fails() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(SeekPlan::Deferred));
+        take_out(&mut p, old, Leave::Drain);
+        let next = announcing(&mut p, true);
+        p.commit().expect("commits");
+        p.publish_index(next[1], other_gops());
+        assert_eq!(control.pending(), Some((TO, SeekMode::Accurate)), "its source may be back");
+        change_through(&mut p, &mut run);
+        assert!(p.failed_change().is_some());
+        assert_eq!((control.pending(), control.seek_gen()), (Some((TO, SeekMode::Accurate)), 0));
+        p.publish_index(old[1], gops(true));
+        assert_eq!((control.pending(), told(&p, old[0])), (None, Some(3_000)));
+        control.stop();
+        drop(run);
+    }
+
+    /// A seek behind the commit is for the new chain. The old one runs until the splice, and is
+    /// back where the change fails.
+    #[test]
+    fn a_seek_of_a_change_in_flight_sends_the_old_source_to_no_byte_of_the_new() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        p.publish_index(old[1], gops(true));
+        let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        take_out(&mut p, old, Leave::Drain);
+        let next = announcing(&mut p, true);
+        p.commit().expect("commits");
+        p.publish_index(next[1], other_gops());
+        assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(seek(503_000, 4_000, 5_000)));
+        assert_eq!(next.map(|el| told(&p, el)), [Some(503_000); 3]);
+        assert_eq!(old.map(|el| told(&p, el)), [Some(0); 3], "from its start");
+        change_through(&mut p, &mut run);
+        assert!(p.failed_change().is_some());
+        assert_eq!(old.map(|el| told(&p, el)), [Some(0); 3]);
+        assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(seek(3_000, 4_000, 5_000)));
+        assert_eq!(old.map(|el| told(&p, el)), [Some(3_000); 3], "back on its own index");
+        control.stop();
+        drop(run);
+    }
+
+    #[test]
+    fn a_change_that_fails_under_an_edit_leaves_the_edit_unseen() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        p.publish_index(old[1], gops(true));
+        let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        announcing(&mut p, true);
+        p.commit().expect("commits");
+        take_out(&mut p, old, Leave::Drain);
+        change_through(&mut p, &mut run);
+        assert!(p.failed_change().is_some());
+        let on_old = Ok(seek(3_000, 4_000, 5_000));
+        assert_eq!(control.seek(TO, SeekMode::Accurate), on_old, "taken out by the edit alone");
+        p.abandon();
+        assert_eq!(control.seek(TO, SeekMode::Accurate), on_old);
+        control.stop();
+        drop(run);
+    }
+
+    /// Planned on the old chain and in the log ahead of the commit, or planned on the new one.
+    #[cfg(not(loom))]
+    #[test]
+    fn a_commit_waits_for_a_seek_on_its_way_to_the_log() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        p.publish_index(old[1], gops(true));
+        let run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        take_out(&mut p, old, Leave::Drain);
+        let next = announcing(&mut p, false);
+        p.publish_index(next[1], other_gops());
+        let p = Arc::new(std::sync::Mutex::new(p));
+        let (editing, (tx, rx)) = (Arc::clone(&p), std::sync::mpsc::channel());
+        crate::command::tests::at_next_seek(move || {
+            let commit = move || editing.lock().expect("no panic").commit().map(drop);
+            let committing = std::thread::spawn(commit);
+            let started = std::time::Instant::now();
+            while !committing.is_finished() && started.elapsed().as_millis() < 100 {
+                std::thread::yield_now();
+            }
+            tx.send(committing).expect("the test waits");
+        });
+        assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(seek(3_000, 4_000, 5_000)));
+        rx.recv().expect("a commit").join().expect("no panic").expect("commits");
+        let p = p.lock().expect("no panic");
+        assert_eq!((told(&p, old[0]), told(&p, next[0])), (Some(3_000), Some(0)));
+        control.stop();
+        drop(run);
+    }
+
+    /// Plans a seek as it is dropped, which a revert does in its middle.
+    struct Spy(Arc<crate::command::Control>, Arc<std::sync::Mutex<Vec<SeekPlan>>>);
+
+    impl Element for Spy {
+        fn desc(&self) -> &'static ElementDesc {
+            &SINK
+        }
+
+        fn process(&mut self, _ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            Ok(Flow::Eos)
+        }
+    }
+
+    impl Drop for Spy {
+        fn drop(&mut self) {
+            let plan = self.0.plan_from(Timestamp::NONE, TO, SeekMode::Accurate);
+            self.1.lock().expect("no panic").push(plan);
+        }
+    }
+
+    #[test]
+    fn a_revert_shows_no_half_of_itself() {
+        let (on_old, on_new) = (seek(3_000, 4_000, 5_000), seek(503_000, 4_000, 5_000));
+        for commits in [false, true] {
+            let mut p = Pipeline::new();
+            let old = announcing(&mut p, false);
+            p.publish_index(old[1], gops(true));
+            let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+            let (control, saw) = (p.control(), Arc::default());
+            take_out(&mut p, old, Leave::Drain);
+            p.add(Spy(Arc::clone(&control), Arc::clone(&saw)));
+            let next = announcing(&mut p, commits);
+            p.publish_index(next[1], other_gops());
+            match commits {
+                true => {
+                    p.commit().expect("commits");
+                    change_through(&mut p, &mut run);
+                    assert!(p.failed_change().is_some());
+                }
+                false => p.abandon(),
+            }
+            let want = if commits { on_new } else { on_old };
+            assert_eq!(*saw.lock().expect("no panic"), [want], "commits {commits}");
+            assert_eq!(control.plan(TO, SeekMode::Accurate), on_old, "commits {commits}");
+            control.stop();
+            drop(run);
+        }
+    }
+
+    fn pass_all(run: &mut crate::sched::Stepped) {
+        for group in run.running().to_vec() {
+            let _ = run.pass(group);
+        }
+    }
+
+    /// Pad 1 is told of its link, pad 0 has one and shares it.
+    #[test]
+    fn a_link_holds_seeks_from_its_commit_until_the_publisher_saw_it() {
+        for pad in [1, 0] {
+            let mut p = Pipeline::new();
+            let old = announcing(&mut p, false);
+            p.publish_index(old[1], gops(true));
+            let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+            let control = p.control();
+            let on_old = Ok(seek(3_000, 4_000, 5_000));
+            let side = p.add(Announces { desc: &SINK, fails: false });
+            link(&mut p, (old[1], pad), (side, 0));
+            assert_eq!(control.seek(TO, SeekMode::Accurate), on_old, "pad {pad}, not committed");
+            p.commit().expect("commits");
+            assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(SeekPlan::Deferred), "pad {pad}");
+            change_through(&mut p, &mut run);
+            pass_all(&mut run);
+            assert_eq!((control.pending(), control.seek_gen()), (None, 2), "pad {pad}, sent");
+            p.remove(side, Leave::Cut).expect("leaves");
+            assert_eq!(control.seek(TO, SeekMode::Accurate), on_old, "pad {pad}, still linked");
+            p.commit().expect("commits");
+            assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(SeekPlan::Deferred), "pad {pad}");
+            change_through(&mut p, &mut run);
+            pass_all(&mut run);
+            assert_eq!((control.pending(), control.seek_gen()), (None, 4), "pad {pad}, unlinked");
+            control.stop();
+            drop(run);
+        }
+    }
+
+    /// As a converter that is tried and does not fit, the publisher will see nothing of it.
+    #[test]
+    fn a_link_made_and_taken_in_one_edit_holds_no_seek() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        p.publish_index(old[1], gops(true));
+        let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        let tried = p.add(El(&SINK));
+        link(&mut p, (old[1], 1), (tried, 0));
+        p.remove(tried, Leave::Cut).expect("leaves");
+        let beside = announcing(&mut p, false);
+        p.publish_index(beside[1], gops(true));
+        p.commit().expect("commits");
+        change_through(&mut p, &mut run);
+        pass_all(&mut run);
+        assert_eq!(control.seek(TO, SeekMode::Accurate), Ok(seek(3_000, 4_000, 5_000)));
+        control.stop();
+        drop(run);
+    }
+
+    #[test]
+    fn a_scoped_flush_in_an_edit_reaches_what_runs_below_it() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        let run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        take_out(&mut p, old, Leave::Drain);
+        control.branch_flush(TO, &old[..1], &[]).expect("flushes");
+        let scope = control.branch_scope_of(control.seek_gen()).expect("a scope");
+        assert_eq!(scope.flush(), &old[1..]);
+        control.stop();
+        drop(run);
+    }
+
+    /// An edit no commit took is part of the next run, so it is planned on once this one ended.
+    #[test]
+    fn the_end_of_a_run_leaves_what_is_built_to_plan_on() {
+        let mut p = Pipeline::new();
+        let old = chain(&mut p, &FILE);
+        p.publish_index(old[1], gops(true));
+        let mut edited = false;
+        p.set_driver_hook(move |p| {
+            if !std::mem::replace(&mut edited, true) {
+                take_out(p, old, Leave::Drain);
+                let [_, next, _] = chain(p, &FILE);
+                p.publish_index(next, other_gops());
+            }
+        });
+        p.run().expect("runs");
+        assert_eq!(planned(&p, MS(0), TO).0, seek(503_000, 4_000, 5_000));
     }
 
     #[test]

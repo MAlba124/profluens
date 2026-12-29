@@ -485,6 +485,8 @@ impl Control {
             s.hold();
         }
         self.holding.store(held.is_some(), Ordering::Release);
+        #[cfg(all(test, not(loom)))]
+        tests::amid_seek();
         self.carry(plan, &s.targets, mode)?;
         Ok(plan)
     }
@@ -557,8 +559,15 @@ impl Control {
         }
     }
 
+    /// Run `step` with no seek between its plan and the log, as a step that moves the graph
+    /// seeks are planned on needs. A seek is on one side of it whole.
+    pub(crate) fn between_seeks<T>(&self, step: impl FnOnce() -> T) -> T {
+        let _planner = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        step()
+    }
+
     /// Plan the held seek again on what was just published, and send it once no longer held. It
-    /// is dropped once nothing it was held for is linked.
+    /// is dropped once nothing it was held for is linked, a change in flight waited for.
     pub(crate) fn resolve_pending(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let (held, s) = &mut *pending;
@@ -572,6 +581,9 @@ impl Control {
         }
         let position = from.unwrap_or_else(|| self.position());
         let Some(plan) = self.planned_if(s, position, to, mode, |s, v| s.holds_on(v)) else {
+            if self.view.get().is_some_and(|view| view.read(|v| s.may_hold_again(v))) {
+                return;
+            }
             *held = None;
             self.holding.store(false, Ordering::Release);
             return;
@@ -737,7 +749,7 @@ impl Control {
             while cursor < frontier.len() {
                 let current = frontier[cursor];
                 cursor += 1;
-                for &(src, _, dst, _) in &snapshot.edges {
+                for &(src, _, dst, _) in snapshot.edges.iter() {
                     if src == current && !scope.pivots.contains(&dst) && !flush_list.contains(&dst)
                     {
                         flush_list.push(dst);
@@ -1285,7 +1297,7 @@ mod kani_proofs;
 
 #[cfg(all(test, not(loom)))]
 #[allow(clippy::disallowed_methods)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::clock::MockClock;
     use std::time::Duration;
@@ -1348,6 +1360,22 @@ mod tests {
     thread_local! {
         static AMID_ENTER_RUN: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        static AMID_SEEK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Has the next seek of this thread run `step` between its plan and the log.
+    pub(crate) fn at_next_seek(step: impl FnOnce() + 'static) {
+        AMID_SEEK.set(Some(Box::new(step)));
+    }
+
+    pub(super) fn amid_seek() {
+        if let Some(step) = AMID_SEEK.take() {
+            step();
+        }
     }
 
     pub(super) fn amid_enter_run() {

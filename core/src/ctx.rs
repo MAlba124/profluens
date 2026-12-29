@@ -1623,6 +1623,15 @@ impl Ctx {
         }
     }
 
+    /// [`Batch::keep_ahead`] of the input on `pad`.
+    pub(crate) fn keep_input_ahead(&mut self, pad: Option<SinkPad>, own: u64) -> bool {
+        let input = match pad {
+            None => Some(&mut self.input),
+            Some(pad) => self.pad_inputs.get_mut(pad.0 as usize),
+        };
+        input.is_some_and(|input| input.keep_ahead(own))
+    }
+
     pub(crate) fn move_input(&mut self, pad: SinkPad, to_pad: bool) {
         if to_pad {
             let mut input = self.take_input();

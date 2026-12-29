@@ -238,6 +238,24 @@ impl Batch {
         n
     }
 
+    /// Drop the last `own` rows and the events from the format told for them on. With no row ahead
+    /// of them it drops nothing and gives false.
+    pub(crate) fn keep_ahead(&mut self, own: u64) -> bool {
+        let ahead = (self.len() as u64).saturating_sub(own) as usize;
+        if ahead == 0 {
+            return false;
+        }
+        let end = self.head + ahead;
+        self.bytes -= self.rows.drain(end..).map(|row| row.memory.len() as u64).sum::<u64>();
+        self.newest = self.rows().iter().map(|row| row.pts).fold(Timestamp::NONE, later);
+        let theirs = |(pos, event): &(u32, Event)| {
+            let at = *pos as usize;
+            at > end || at == end && matches!(event, Event::FormatChange(_))
+        };
+        self.events.truncate(self.events.iter().position(theirs).unwrap_or(self.events.len()));
+        true
+    }
+
     pub(crate) fn share_into(&self, other: &mut Batch) {
         let (base, h) = (other.rows.len() as u32, self.head as u32);
         other.bytes += self.bytes;
@@ -923,6 +941,38 @@ mod tests {
                 }
             }
             assert!(by_pop.is_inert() && by_forward.is_inert());
+        }
+    }
+
+    #[test]
+    fn keep_ahead_drops_the_last_rows_with_their_format_and_events() {
+        let pool = Pool::bounded(64, 8);
+        for (own, taken, left) in [(2, 0, &[1, 2][..]), (2, 1, &[2]), (0, 1, &[2]), (2, 2, &[])] {
+            let mut b = Batch::new(FormatId(0));
+            b.push(buf(&pool, 1, 4));
+            b.push(buf(&pool, 2, 4));
+            b.push_event(tags("ahead"));
+            b.push_event(format(2));
+            // Stamps that start over, so the newest row kept is not the newest ever pushed.
+            for fill in 11..11 + own as u8 {
+                b.push(buf(&pool, fill, 4));
+                b.push_event(tags("own"));
+            }
+            (0..taken).for_each(|_| drop(b.pop_front()));
+            let kept = b.keep_ahead(own);
+            assert_eq!(kept, !left.is_empty(), "{own} {taken}");
+            if !kept {
+                assert_eq!(b.len() as u64, own, "nothing waits ahead, nothing is dropped");
+                continue;
+            }
+            assert_eq!(b.rows().iter().map(|row| row.pts.0).collect::<Vec<_>>(), left);
+            assert_eq!(
+                (b.total_bytes(), b.newest()),
+                (4 * left.len() as u64, Timestamp::from_nanos(2))
+            );
+            assert_eq!(pool.stats().outstanding, left.len() as u64, "{own} {taken}");
+            (0..left.len()).for_each(|_| drop(b.pop_front()));
+            assert_eq!(drain_due(&mut b), "tahead ", "{own} {taken}");
         }
     }
 

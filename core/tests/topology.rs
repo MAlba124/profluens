@@ -2549,6 +2549,45 @@ fn a_queued_producer_cut_for_no_other_lets_the_one_ahead_play_out() {
     }
 }
 
+/// Six rows that a paced sink holds while the source of them has drained, and the one of `total`
+/// rows that took its place is removed as `how` says, for one of four rows if `replaced`.
+fn cut_once_handed_over(how: Leave, total: u64, replaced: bool) -> Vec<What> {
+    let mut r = Rig::new();
+    let sink = r.p.add(Node { paced: true, ..r.node(&RATED_SINK, Role::Sink) });
+    r.p.set_queue_capacity(sink, 32);
+    let first = queued_source(&mut r, 6);
+    r.link(first.src(OUT), sink.sink(IN));
+    let mut run = r.step();
+    // The sink has yet to run, so the end of the first is still in the ring at the splice.
+    for _ in 0..50 {
+        run.service();
+        let source = (0..run.groups()).find(|group| run.elements(*group).contains(&first));
+        if let Some(source) = source.filter(|group| run.ready(*group)) {
+            run.pass(source).expect("pass");
+        }
+    }
+    let next = swap_queued(&mut r, &mut run, (first, Leave::Drain), sink, Some(total));
+    let gone = (next.expect("queued"), how);
+    swap_queued(&mut r, &mut run, gone, sink, replaced.then_some(4));
+    assert!(r.run(&mut run, &mut Rng(0), None), "the run ends, {:?}", outcomes(&run));
+    run.finish().expect("finish");
+    assert_eq!(r.count(sink, What::Eos), 1);
+    r.of(sink).into_iter().filter(|what| matches!(what, What::Row(..) | What::Format(..))).collect()
+}
+
+#[test]
+fn a_cut_leaves_the_rows_the_sink_holds_of_the_producer_before() {
+    // One row and its end fit the input of the sink, of thirty only the first two do.
+    for total in [1, 30] {
+        for (how, replaced) in [(Leave::Cut, true), (Leave::Cut, false), (Leave::Drain, false)] {
+            let mut want: Vec<What> = handed_over(6).skip(1).collect();
+            want.extend(replaced.then(|| handed_over(4)).into_iter().flatten());
+            let saw = cut_once_handed_over(how, total, replaced);
+            assert_eq!(saw, want, "{how:?} {total} replaced {replaced}");
+        }
+    }
+}
+
 #[test]
 fn a_failed_cut_of_a_queued_producer_leaves_it_queued() {
     let (mut r, mut run, sink, queued) = queued_behind_a_drain(false);

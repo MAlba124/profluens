@@ -24,7 +24,7 @@ use crate::pipeline::{BYTES, SeekMode};
 use crate::pipeline::{RunEnd, RunReport};
 use crate::props::PropTable;
 use crate::pull::{Mode, START};
-use crate::ring::{Consumer, Leaky, Producer};
+use crate::ring::{Consumer, Leaky, Producer, spsc};
 use crate::station::{Rested, Room, Station, Wake};
 use crate::time::{Rate, Timestamp};
 use crate::topology::{Join, Joining, Leave, PadEdit, Part};
@@ -492,7 +492,7 @@ pub(crate) struct Group {
     undone: bool,
     cut_head: bool,
     cut_pads: Vec<SinkPad>,
-    /// Pads cut behind a producer that drains, closed once it played out.
+    /// Pads cut behind a producer that drains or its last rows, closed once those played out.
     cuts_due: Vec<SinkPad>,
     fan_out: bool,
     io_woke: bool,
@@ -1180,20 +1180,27 @@ impl Group {
         }
         for pad in up.into_iter().filter(|_| leave != Some(Leave::Drain)) {
             let replaced = up_add.iter().any(|u| u.pad == pad);
+            let input = self.fan_in.then_some(pad);
             if let Some(at) = self.upstream.iter().position(|u| u.pad == pad) {
-                let queued = unqueue_last(&mut self.upstream[at]);
-                let plays_out = queued.is_some();
-                let up = queued.unwrap_or_else(|| self.upstream.remove(at));
+                let head = &mut self.upstream[at];
+                let queued = unqueue_last(head);
+                let up = queued.as_ref().unwrap_or(head);
                 while up.data.try_pop().is_some() {}
                 if up.room.take() {
                     up.peer.signal();
                 }
-                if plays_out {
+                let plays_out = queued.is_some();
+                if plays_out || self.ctxs[0].keep_input_ahead(input, head.rows_in) {
+                    if !plays_out {
+                        // It stands in on a dead ring until the rows ahead of its own are taken.
+                        (head.data, head.marked) = (spsc(1).1, false);
+                    }
                     self.cuts_due.extend((!replaced).then_some(pad));
                     continue;
                 }
+                self.upstream.remove(at);
             }
-            self.ctxs[0].discard_input(self.fan_in.then_some(pad));
+            self.ctxs[0].discard_input(input);
             if !replaced {
                 self.close_cut_pad(pad)?;
             }
@@ -7606,6 +7613,124 @@ mod tests {
         for seed in 0..200 {
             followed(seed, false);
             followed(seed, true);
+        }
+    }
+
+    /// Feeders that drain or are cut in turn, among flushes of the head. Its rows are taken here
+    /// one by one and must be those of each feeder in turn, behind its format, but for those of a
+    /// cut one.
+    fn cut_in_turn(seed: u64, fan_in: bool) {
+        let shut = Some(Arc::new(AtomicBool::new(false)));
+        let (desc, ups) = if fan_in { (&MUX, &[0, 1][..]) } else { (&SINK, &[0][..]) };
+        let mut rig = rig(vec![Probe { gate: shut, ..probe(desc) }], ups, &[]);
+        let (head, on) = (rig.group.ids[0], fan_in.then_some(IN));
+        let waiting = |group: &Group| match fan_in {
+            true => group.ctxs[0].input_len_on(IN),
+            false => group.ctxs[0].input_len(),
+        };
+        let level = Arc::clone(&rig.group.upstream[0].level);
+        // The last feeder, `None` once it was cut for no other, and the generation it joined in.
+        let mut last = Some((rig.up.remove(0).0, level, 0));
+        // The next row of the last feeder, and the feeder and place of all rows not yet taken.
+        let (mut feeder, mut fed, mut left) =
+            (0, 0, std::collections::VecDeque::<(u64, u64)>::new());
+        let mut dice = Dice(seed);
+        for step in 0..300 {
+            let at = format!("seed {seed} step {step} fan-in {fan_in}");
+            let turn = dice.below(12);
+            match (turn, &last) {
+                (0..=3, Some((data, level, seek_gen))) if data.len() < 3 && left.len() < 40 => {
+                    let count = dice.below(4);
+                    let mut out = timed(&rig.pool, 1_000 * (100 - feeder) + fed, count);
+                    out.seek_gen = *seek_gen;
+                    let (bytes, from, to) = out.span();
+                    level.feed(bytes, from, to);
+                    assert!(data.try_push(out).is_ok());
+                    left.extend((fed..fed + count).map(|row| (feeder, row)));
+                    fed += count;
+                }
+                // Drained or cut, for another or for none.
+                (4..=6, _) if feeder < 99 => {
+                    let cut = turn > 4 && last.is_some();
+                    let before = last.take();
+                    if let Some((data, _, seek_gen)) = before.as_ref().filter(|_| !cut) {
+                        let mut end = Batch::new(BYTES);
+                        (end.eos, end.seek_gen) = (true, *seek_gen);
+                        assert!(data.try_push(end).is_ok());
+                    }
+                    let (data, consumer) = spsc::<Batch>(4);
+                    let (shells, _) = spsc::<Batch>(4);
+                    let level: Arc<Gauge> = Arc::default();
+                    let (peer, room) = (Arc::new(Station::new()), Arc::new(Room::new()));
+                    let (told, slot) = (Arc::clone(&level), Arc::default());
+                    let next = UpLink::new(FEEDER, IN, consumer, shells, peer, room, told, slot);
+                    let mut joins = vec![next];
+                    if cut {
+                        left.retain(|(of, _)| *of != feeder);
+                        joins.truncate(dice.below(3) as usize);
+                        rig.group.splice_cuts(vec![], vec![IN], &joins, None).unwrap();
+                        // One that is relinked feeds the link until its own group is told.
+                        let _ = before.unwrap().0.try_push(timed(&rig.pool, 0, 1));
+                    }
+                    if !joins.is_empty() {
+                        (feeder, fed) = (feeder + 1, 0);
+                        let format = audio(feeder as i64);
+                        let ahead = rig.group.upstream.iter().any(|up| up.pad == IN);
+                        let formats = [(IN, format.clone())];
+                        let (seek_gen, handed) = (rig.group.seek_gen, &formats[..ahead as usize]);
+                        level.restart(seek_gen);
+                        rig.group.splice_adds(vec![], joins, None, handed, seek_gen).unwrap();
+                        if !ahead {
+                            rig.group.tell_format(IN, format);
+                        }
+                        last = Some((data, level, seek_gen));
+                    }
+                    rig.group.splice_verdict(true).unwrap();
+                }
+                (7, _) if dice.below(4) == 0 => {
+                    left.drain(..waiting(&rig.group));
+                    rig.control.branch_flush(MS(0), &[], &[head]).unwrap();
+                    rig.group.apply_commands().unwrap();
+                }
+                _ => {
+                    let ctx = &mut rig.group.ctxs[0];
+                    let mut input = if fan_in { Batch::new(BYTES) } else { ctx.take_input() };
+                    let taken = if fan_in { ctx.pop_input_on(IN) } else { input.pop_front() };
+                    if !fan_in {
+                        ctx.set_input(input);
+                    }
+                    if let Some(row) = taken {
+                        let place = row.pts.0 / MS(10).0;
+                        let of = 100 - place / 1_000;
+                        assert_eq!(Some((of, place % 1_000)), left.pop_front(), "{at}");
+                        let told = rig.group.ctxs[0].negotiated_sink(IN).map(rate_of);
+                        assert_eq!(told.unwrap_or(0), of as i64, "{at}: behind its format");
+                    }
+                }
+            }
+            rig.group.pass().unwrap();
+            assert_eq!(rig.pool.stats().outstanding, left.len() as u64, "{at}: the rest is freed");
+            let bytes = rig.group.ctxs[0].input_left(on).0;
+            assert_eq!(bytes, 8 * waiting(&rig.group) as u64, "{at}");
+            if rig.group.cut_pads.contains(&IN) {
+                assert!(left.is_empty(), "{at}: closed behind the last row");
+            }
+            if rig.group.phase != Phase::Running {
+                assert!(last.is_none() && left.is_empty(), "{at}: ended");
+                return;
+            }
+            if let Some((_, level, _)) = &last {
+                let own = left.iter().filter(|(of, _)| *of == feeder).count() as u64;
+                assert_eq!(level.held(), Held { bytes: 8 * own, time: MS(10 * own) }, "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_takes_the_rows_of_its_own_feeder_out_of_the_input_and_no_other() {
+        for seed in 0..300 {
+            cut_in_turn(seed, false);
+            cut_in_turn(seed, true);
         }
     }
 

@@ -49,7 +49,8 @@ VARIABLES
     prod,       \* The group of each producer
     ring,
     link,       \* The consumer's end of each ring, "None" | "Waiting" | "Linked" | "Dropped"
-    sink,       \* What a command changes in the consumer's group
+    sink,       \* What a command changes in the consumer's group, and as a ghost whether a cut
+                \* `spilled` rows of another producer out of its input
     applied,    \* Commands it has applied
     feeding,    \* Its pass is past the top and takes from the rings
     progressed,
@@ -120,15 +121,23 @@ SpliceSink(st, src) ==
         \* A cut takes only the link of its own producer, the last one, and spares those ahead.
         behind == how[src] = "Cut" /\ Len(chain) > 1 /\ Mutation # "CutTakesTheChain"
         joined == Place(src, st)
-        \* A cut empties the pad's input, and tells the format only where it differs.
-        waiting == IF how[src] = "Cut" THEN <<>> ELSE st.input["Main"]
+        input == st.input["Main"]
+        \* A cut takes what its own producer put in the input. Rows ahead stay, and the format is
+        \* told behind them. With none it empties the input, and tells the format only where it
+        \* differs.
+        ahead == SelectSeq(input, LAMBDA item : item.src # chain[Len(chain)].src)
+        waiting == IF how[src] = "Drain" THEN input
+                   ELSE IF Rows(ahead) = 0 \/ Mutation = "CutEmptiesInput" THEN <<>> ELSE ahead
         silent == \/ how[src] = "Cut" /\ Mutation = "CutTellsNothing"
                   \/ how[src] = "Drain" /\ Mutation = "EndedHandoverTellsNothing"
     IN IF queued THEN [st EXCEPT !.chain["Main"] = Append(@, joined)]
        ELSE IF behind THEN [st EXCEPT !.chain["Main"] = [chain EXCEPT ![Len(chain)] = joined]]
        ELSE [st EXCEPT
                 !.chain["Main"] = <<joined>>,
-                !.input["Main"] = IF silent THEN waiting ELSE Append(waiting, Format(src)),
+                !.input["Main"] = IF silent THEN waiting
+                                  ELSE IF Mutation = "CutTellsAhead" THEN <<Format(src)>> \o waiting
+                                  ELSE Append(waiting, Format(src)),
+                !.spilled = @ \/ Rows(waiting) < Rows(ahead),
                 !.ended["Main"] = FALSE,
                 \* Ended, it runs again (flush_as(false)), and its input is empty by then.
                 !.phase = "Running"]
@@ -202,7 +211,8 @@ Init ==
                chain |-> [pad \in Pads |->
                     <<[src |-> IF pad = "Main" THEN 1 ELSE 0, floor |-> 0, stretch |-> 0]>>],
                ended |-> [pad \in Pads |-> FALSE],
-               input |-> [pad \in Pads |-> <<>>]]
+               input |-> [pad \in Pads |-> <<>>],
+               spilled |-> FALSE]
     /\ applied = 0
     /\ feeding = FALSE
     /\ progressed = FALSE
@@ -417,7 +427,9 @@ SinkTop ==
     /\ rung' = FALSE
     /\ UNCHANGED <<appVars, told, holds>>
 
-InputRoom(pad) == Rows(sink.input[pad]) < 1
+\* INLINE_INPUT_CAP, where a cfg does not say otherwise.
+InputCap == 1
+InputRoom(pad) == Rows(sink.input[pad]) < InputCap
 
 \* pop and ingest of one batch. One newer than the group has it apply the log first.
 SinkPop(pad) ==
@@ -596,8 +608,9 @@ LevelsAgree == Split = {}
 \* Else what it made before the flush is played behind it, or its end taken for the new one.
 FlushReachesTheLeaving == "Leak" \notin wrong
 
-\* A cut of a producer that is still queued leaves the one ahead of it to drain.
-CutTakesOnlyItsOwn == "Cut" \notin wrong
+\* A cut of a producer that is still queued leaves the one ahead of it to drain, and one of a
+\* producer handed over to leaves the rows of the last one that wait in the input.
+CutTakesOnlyItsOwn == "Cut" \notin wrong /\ ~sink.spilled
 
 EventuallyFinishes == <>finished
 
@@ -626,6 +639,7 @@ WitnessStagedAcrossFlush ==
 \* -------------------- Concrete instances --------------------
 
 NoRows == [src \in Producers |-> 0]
+TwoRows == 2
 OneRow == [src \in Producers |-> IF src = 0 THEN 0 ELSE 1]
 \* The end of a later producer stands for its data.
 FirstRow == [src \in Producers |-> IF src = 1 THEN 1 ELSE 0]

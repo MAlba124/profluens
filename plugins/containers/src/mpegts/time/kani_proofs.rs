@@ -488,7 +488,7 @@ fn assert_dropped(
 fn spans_prune_after_keeps_the_first_and_those_up_to_the_byte() {
     let (mut spans, prior, count) = any_spans();
     let byte: u64 = kani::any();
-    let gone = spans.prune_after(byte);
+    let gone = spans.prune_after(byte).map(|span| span.byte);
 
     assert_dropped(&spans, &prior[..count], gone, |idx, span| idx > 0 && span.byte > byte);
     assert!(spans.is_empty() == (count == 0));
@@ -510,7 +510,7 @@ fn spans_drop_passed_removes_those_in_the_stretch_on_another_shift() {
     let from: u64 = kani::any();
     let to: u64 = kani::any();
     let shift_ns: i64 = kani::any();
-    let gone = spans.drop_passed(from, to, shift_ns);
+    let gone = spans.drop_passed(from, to, shift_ns).map(|span| span.byte);
 
     // The first is no exception, one past `from` on another shift goes too.
     assert_dropped(&spans, &prior[..count], gone, |_, span| {
@@ -584,7 +584,7 @@ fn any_time(_span: &Span, _raw: u64) -> i64 {
 #[kani::unwind(5)]
 #[kani::stub(Span::start, any_start)]
 #[kani::stub(Span::time, any_time)]
-fn spans_line_takes_the_span_at_the_byte_or_the_next() {
+fn spans_line_takes_the_span_at_the_byte_or_one_beside_it() {
     let (spans, count) = any_free_spans();
     let byte: u64 = kani::any();
     let dts: u64 = kani::any();
@@ -597,21 +597,33 @@ fn spans_line_takes_the_span_at_the_byte_or_the_next() {
     assert!(found.is_some() == (behind > 0));
     if let Some(span) = found {
         let next = behind < count && span == spans.spans[behind];
-        assert!(span == spans.spans[behind - 1] || next);
+        let own = spans.spans[behind - 1];
+        // One that came ahead of the first there and does not fit it is on the line before.
+        let early = byte > own.byte && byte <= own.from && !own.near(dts);
+        let before = early && behind > 1 && span == spans.spans[behind - 2];
+        assert!(span == own || next || before);
         if next {
             assert!(span.near(dts) && byte > span.from);
         }
+        if early && behind > 1 {
+            assert!(before);
+        }
+        kani::cover!(count == 3 && behind == 2 && before, "span before taken");
         kani::cover!(count == 3 && behind == 2 && next, "next span taken");
         kani::cover!(count == 3 && behind == 3 && byte == u64::MAX, "last span at u64 max");
     }
     kani::cover!(count == 3 && behind == 0, "byte ahead of the first span");
 }
 
-/// The span at the byte or the next, by a bit of `dts` that no residue reads.
+/// The span at the byte or one beside it, by two bits of `dts` that no residue reads.
 fn either_line(spans: &Spans, byte: u64, dts: u64) -> Option<Span> {
     let at = spans.spans.partition_point(|span| span.byte <= byte).checked_sub(1)?;
-    let next = spans.spans.get(at + 1).filter(|_| dts >> 63 == 1);
-    Some(*next.unwrap_or(&spans.spans[at]))
+    let beside = match dts >> 62 {
+        0 => None,
+        1 => at.checked_sub(1),
+        _ => Some(at + 1),
+    };
+    beside.and_then(|beside| spans.spans.get(beside)).or(spans.spans.get(at)).copied()
 }
 
 #[kani::proof]

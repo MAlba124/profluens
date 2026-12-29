@@ -564,6 +564,187 @@ fn a_sound_that_comes_to_a_break_behind_the_pictures_keeps_its_time_when_read_ag
     }
 }
 
+/// A film of 90 s in three parts whose clocks start at `parts` seconds, 5 pictures and 10 sounds a
+/// second.
+struct Apart {
+    /// Where the parts begin, in hundredths of a second.
+    begins: [i64; 3],
+    parts: [u64; 3],
+    /// How far a sound lies ahead of the picture of its time, in hundredths of a second.
+    lead: i64,
+    /// Whether the units of the pictures and of the sound say how long they are.
+    lengths: [bool; 2],
+    /// A PCR ahead of the first unit of each part marks the break.
+    flagged: bool,
+}
+
+/// Where three parts of 30 s begin.
+const THIRDS: [i64; 3] = [0, 3_000, 6_000];
+
+impl Apart {
+    fn film(&self) -> Vec<u8> {
+        let rows = [(0x02, VIDEO, &[][..]), (0x03, SOUND, &[][..])];
+        let mut ts = common::start(&rows, VIDEO);
+        let mut part = 0;
+        for place in (0..9_000).step_by(5) {
+            let heard = place + self.lead;
+            let shown = Some(place).filter(|at| at % 20 == 0);
+            let heard = Some(heard).filter(|at| at % 10 == 0 && (0..9_000).contains(at));
+            for (track, at) in [(0, shown), (1, heard)] {
+                let Some(at) = at else { continue };
+                let on = self.begins.iter().rposition(|begin| at >= *begin).unwrap();
+                let raw = self.parts[on] * 90_000 + (at - self.begins[on]) as u64 * 900;
+                if on > part {
+                    part = on;
+                    let pcr = Some((raw - 45_000) * 300);
+                    let mark =
+                        common::build_packet(VIDEO, false, 0, 0x80, pcr, &[], Fill::Adaptation);
+                    ts.out.extend(if self.flagged { &mark[..] } else { &[] });
+                }
+                let (pid, id, size) = [(VIDEO, 0xE0, 900), (SOUND, 0xC0, 100)][track];
+                let mut data = vec![0x5A; size];
+                if track == 0 {
+                    let coding = if at % 200 == 0 { 0x0F } else { 0x17 };
+                    data[..7].copy_from_slice(&[0, 0, 1, 0, 0, coding, 0xFF]);
+                }
+                let long = self.lengths[track];
+                ts.pes(pid, 0, &common::pes_bytes(id, Some(raw), None, &data, long));
+            }
+        }
+        ts.out
+    }
+
+    /// How far a seek to `to_ms` made once `read` pictures came lies off the read from the start,
+    /// at most, in seconds.
+    fn off(&self, read: usize, to_ms: u64) -> f64 {
+        let file = self.film();
+        let whole = played_of(&file, true);
+        let got = behind(&file, true, read, Some(Timestamp(to_ms * 1_000_000)));
+        let mut most = 0.0;
+        for (whole, got) in whole.iter().zip(&got) {
+            assert!(!got.is_empty() && got.len() <= whole.len(), "{} units", got.len());
+            let ends = &whole[whole.len() - got.len()..];
+            most =
+                ends.iter().zip(got).map(|(whole, got)| (whole - got).abs()).fold(most, f64::max);
+        }
+        most
+    }
+}
+
+/// A sound begins right behind the mark of a break and is still on the clock before, a picture that
+/// began ahead of it comes out later. What follows is on the clock of the picture.
+#[test]
+fn a_unit_behind_the_mark_of_a_break_and_ahead_of_it_leaves_no_time_base() {
+    for parts in [[1, 1_000, 5_000], [5_000, 1_000, 1]] {
+        let film = Apart { begins: THIRDS, parts, lead: -15, lengths: [false; 2], flagged: true };
+        for to_ms in [45_300, 80_300] {
+            for read in [2, 200, 440] {
+                let off = film.off(read, to_ms);
+                assert!(off < 0.5, "clocks {parts:?}, {read} read, to {to_ms} ms, {off} s off");
+            }
+        }
+    }
+}
+
+/// The sound comes to each marked break half a second ahead of the pictures. A seek behind one not
+/// read yet looks for its landing past the last pictures of the clock before.
+#[test]
+fn a_seek_past_a_break_the_pictures_come_to_late_keeps_the_time_behind_it() {
+    for parts in [[1, 1_000, 5_000], [5_000, 1_000, 1]] {
+        for sound in [false, true] {
+            let film =
+                Apart { begins: THIRDS, parts, lead: 50, lengths: [false, sound], flagged: true };
+            for to_ms in [33_300, 51_200, 80_300] {
+                let off = film.off(2, to_ms);
+                assert!(off < 0.01, "clocks {parts:?}, {sound}, to {to_ms} ms, {off} s off");
+            }
+        }
+    }
+}
+
+/// The same with half a second of another film between two parts of one, over before the pictures
+/// come to it.
+#[test]
+fn a_seek_over_a_short_part_the_pictures_come_to_late_keeps_the_time_behind_it() {
+    let begins = [0, 2_000, 2_050];
+    for sound in [false, true] {
+        let lengths = [false, sound];
+        let film = Apart { begins, parts: [1, 900, 21], lead: 50, lengths, flagged: false };
+        for to_ms in [19_900, 21_300] {
+            let off = film.off(120, to_ms);
+            assert!(off < 1.0, "{sound}, to {to_ms} ms, {off} s off");
+        }
+    }
+}
+
+/// The seek lands ahead of a break and once more further back for a keyframe. The pictures read
+/// again are on the clock before the break, the sound went on to the one behind it.
+#[test]
+fn pictures_read_again_up_to_a_break_the_sound_is_past_stay_on_their_clock() {
+    for parts in [[1, 1_000, 5_000], [5_000, 1_000, 1]] {
+        let film = Apart { begins: THIRDS, parts, lead: 70, lengths: [false; 2], flagged: false };
+        let off = film.off(200, 61_100);
+        assert!(off < 1.0, "clocks {parts:?}, {off} s off");
+    }
+}
+
+/// The sound comes to a break with no mark ahead of the pictures, so it jumps and is taken back by
+/// each picture until they come to it. Read behind a seek or from the start it is as far ahead.
+#[test]
+fn a_track_ahead_of_the_others_at_a_break_keeps_its_time_behind_a_seek() {
+    for parts in [[1, 1_000, 5_000], [5_000, 1_000, 1]] {
+        for sound in [false, true] {
+            let film =
+                Apart { begins: THIRDS, parts, lead: 50, lengths: [false, sound], flagged: false };
+            for (read, to_ms) in [(2, 33_300), (2, 80_300), (200, 80_300)] {
+                let off = film.off(read, to_ms);
+                let case = format!("clocks {parts:?}, {sound}, {read} read, to {to_ms} ms");
+                // a sound more or less at the landing
+                assert!(off < 0.11, "{case}, {off} s off");
+            }
+        }
+    }
+}
+
+/// Units of a sound that come out where they end are stamped astray. The next is as it should be
+/// and the pictures never left, so the clock ends as it was.
+#[test]
+fn stray_stamps_of_a_sound_with_a_length_leave_the_clock_as_it_was() {
+    for (odd, astray) in [(1, 900), (2, 900), (5, 900), (1, 47_000)] {
+        for lengths in [[false; 2], [false, true], [true; 2]] {
+            let rows = [(0x02, VIDEO, &[][..]), (0x03, SOUND, &[][..])];
+            let mut ts = common::start(&rows, VIDEO);
+            for at in 0..400 {
+                let raw = 1_000 * 90_000 + at * 9_000;
+                if at % 2 == 0 {
+                    let coding = if at % 10 == 0 { 0x0F } else { 0x17 };
+                    let mut picture = vec![0, 0, 1, 0, 0, coding, 0xFF];
+                    picture.resize(900, 0x5A);
+                    let pes = common::pes_bytes(0xE0, Some(raw), None, &picture, lengths[0]);
+                    ts.pes(VIDEO, 0, &pes);
+                }
+                let stray = (at % 100).checked_sub(50).filter(|nth| at > 100 && *nth < odd);
+                let raw = stray.map_or(raw, |nth| astray * 90_000 + nth * 9_000);
+                let pes = common::pes_bytes(0xC0, Some(raw), None, &[0x5A; 100], lengths[1]);
+                ts.pes(SOUND, 0, &pes);
+            }
+            for pull in [false, true] {
+                let case = format!("{odd} at {astray} s, lengths {lengths:?}, pulled {pull}");
+                let read = played_of(&ts.out, pull);
+                for (seen, every) in read.iter().zip([0.2, 0.1]) {
+                    let off = |nth: usize| (seen[nth] - nth as f64 * every).abs();
+                    assert!(off(seen.len() - 1) < 1e-6, "{case}, {} s off", off(seen.len() - 1));
+                    let most = (0..seen.len()).map(off).fold(0.0, f64::max);
+                    // beside the odd ones
+                    assert!(most < 0.35, "{case}, {most} s off");
+                }
+                let [video, sound] = behind(&ts.out, pull, 190, Some(Timestamp(30 * S)));
+                assert!(read[0].ends_with(&video) && read[1].ends_with(&sound), "{case}, sought");
+            }
+        }
+    }
+}
+
 /// The last picture stamped as the first is no place to start for a time close to the start.
 #[test]
 fn a_seek_near_the_start_starts_at_the_keyframe_of_pictures_that_share_its_stamp() {
@@ -2687,6 +2868,30 @@ fn a_seek_ahead_made_again_from_the_start_keeps_its_time() {
     let [video, _] = after_seeks(&file, &[(30, 30_200), (60, 0), (10, 30_200)]);
     let ends = [&whole, &video].map(|units| seconds(units).last().copied());
     assert!(stamps(&whole).ends_with(&stamps(&video)), "last picture at {ends:?}");
+}
+
+/// The first picture behind the break is stored ahead of the sound that shows it and comes out
+/// behind that. With the time base dropped again its keyframe is no place to land at.
+#[test]
+fn a_keyframe_stored_ahead_of_the_unit_a_break_shows_at_goes_with_its_time_base() {
+    let mut wrong = Vec::new();
+    for over in [45, 200, 600] {
+        let file = uneven_parts([30, 30], over, 0, 0);
+        let [whole, _] = after_seeks(&file, &[]);
+        for ahead in [29_000, 30_100, 31_000, 33_000] {
+            for back in [100, 1_000, 5_000] {
+                for again in [30_100, 30_900, 31_500] {
+                    let [video, sound] = after_seeks(&file, &[(30, ahead), (30, back), (3, again)]);
+                    let same = stamps(&whole).ends_with(&stamps(&video));
+                    let first = seconds(&video)[0];
+                    if !same || !seconds(&sound).is_sorted() {
+                        wrong.push((over, ahead, back, again, first));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:?}", wrong.len());
 }
 
 /// The landing is the last unit

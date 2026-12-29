@@ -1023,13 +1023,15 @@ fn check_span_ops(data: &[u8], spans: &mut Spans) {
         let &[kind, low, high, back, ticks, start, probe, stamp] = op;
         let byte = place(low, high);
         if kind & 7 == 0 {
-            assert_eq!(spans.prune_after(byte), model.prune_after(byte));
+            let gone = spans.prune_after(byte).map(|span| span.byte);
+            assert_eq!(gone, model.prune_after(byte));
         } else if kind & 7 == 1 {
             let from = place(back, start);
             let shift = model.at(place(probe, high >> 2)).map_or(0, |span| span.shift_ns);
             let stays =
                 |span: &Span| span.byte <= from || span.byte > byte || span.shift_ns == shift;
-            assert_eq!(spans.drop_passed(from, byte, shift), model.keep(stays));
+            let gone = spans.drop_passed(from, byte, shift).map(|span| span.byte);
+            assert_eq!(gone, model.keep(stays));
         } else {
             let wraps = i64::from(kind >> 3 & 1) * TS_MODULUS as i64;
             let ticks = ticks_of(ticks) + wraps;

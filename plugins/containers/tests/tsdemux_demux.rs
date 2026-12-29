@@ -2400,19 +2400,22 @@ fn an_unmarked_break_read_before_is_one_to_a_sound_not_heard_since_a_seek() {
     }
 }
 
-/// A step back not read before can not be told from a late sound, the pictures show it. They go
-/// on from their own last one and the time bases behind it are not moved back for good.
+/// A step back not read before looks like a late sound, but the sound was read further than that
+/// ahead of the keyframe. All goes on as read from the start, there again too.
 #[test]
-fn an_unmarked_step_back_first_met_on_the_sound_moves_no_picture_back() {
+fn an_unmarked_step_back_first_met_on_the_sound_is_held_to_the_sound_read_before() {
     let file = spliced_sound_ahead(&[0, 8, 5, 5], false);
-    let linear = drive(&file, &[]).remove(0);
+    let [linear, linear_sound] = drive_both(&file, &[]).remove(0);
     let key = video_keyframe_offsets(&file, 0x100)[3];
     let back = Op::Seek { byte: key, time_ns: linear[45].0 };
-    let played = drive(&file, &[Op::Play(46), back]).remove(1);
-    assert!(never_steps_back(&played), "{played:?}");
-    let off = |(unit, was): (&(u64, usize), &(u64, usize))| unit.0.abs_diff(was.0);
-    let most = played.iter().zip(&linear[45..]).map(off).max();
-    assert!(most < Some(100_000_000), "{most:?} ns off the read from the start");
+    let start = Op::Seek { byte: 0, time_ns: 0 };
+    let mut runs = drive_both(&file, &[Op::Play(46), back, Op::Play(60), start]);
+    let [again, again_sound] = runs.remove(2);
+    let [played, heard] = runs.remove(1);
+    assert_eq!(played, linear[45..45 + played.len()]);
+    let heard = sound(&heard);
+    assert!(linear_sound.windows(heard.len()).any(|read| read == heard), "{heard:?}");
+    assert_eq!((again, again_sound), (linear, linear_sound));
 }
 
 /// As above where the sound would even lie ahead of the start of the stream. That tells it.

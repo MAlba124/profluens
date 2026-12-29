@@ -164,7 +164,8 @@ impl Way {
     }
 
     /// The unread stretch whose time is furthest off what its bytes are due, by a step of the
-    /// clock and a third of it, else one wider than one of `shares` of the way.
+    /// clock and a third of it, else one wider than one of `shares` of the way. Then one longer
+    /// than a step with no start in most of it, stuffing between two parts may be as long as due.
     fn uneven(&self, shares: i128) -> Option<(Seen, Seen)> {
         let (first, last) = (self.starts().first()?, self.starts().last()?);
         let bytes = i128::from(last.at.checked_sub(first.at).filter(|bytes| *bytes > 0)?);
@@ -177,7 +178,13 @@ impl Way {
         };
         let wide = |pair: &&[Seen]| i128::from(pair[1].from - pair[0].at) > bytes / shares;
         let worst = unread().filter(|pair| off(pair).is_some()).max_by_key(|pair| off(pair));
-        worst.or_else(|| unread().find(wide)).map(|pair| (pair[0], pair[1]))
+        let hollow = |pair: &&[Seen]| {
+            let left = pair[1].from - pair[0].at;
+            breaks(pair[0].ticks, pair[1].ticks)
+                && left <= (pair[1].at - pair[1].from).min(u64::from(PROBE_LEN_MAX))
+        };
+        let next = worst.or_else(|| unread().find(wide)).or_else(|| unread().find(hollow));
+        next.map(|pair| (pair[0], pair[1]))
     }
 }
 
@@ -214,7 +221,8 @@ struct ReadOn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bisect {
     base: Base,
-    /// The lower bound it started from, where a target ahead of every unit in bounds lands.
+    /// The lower bound it started from or a byte ahead of it, where a target ahead of every unit
+    /// in bounds lands.
     floor: u64,
     pid: u16,
     size: PacketSize,
@@ -244,6 +252,13 @@ impl Bisect {
         let (best, probes, read_on) = (None, 0, None);
         let check = None;
         Bisect { base, floor: lo, pid, size, target, len, lo, hi, best, probes, read_on, check }
+    }
+
+    /// A target ahead of every unit in bounds lands at `floor`, no further than the lower bound.
+    #[must_use]
+    pub fn landing_from(mut self, floor: u64) -> Self {
+        self.floor = floor.min(self.lo);
+        self
     }
 
     /// Looks for a clock break on the way to the landing. It reads the lower bound first.
@@ -850,6 +865,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Stuffing between two parts takes the bytes the step of the clock is due, so no stretch is
+    /// uneven.
+    #[test]
+    fn a_checked_bisection_reads_the_stuffing_ahead_of_a_break_as_long_as_due() {
+        let mut wrong = Vec::new();
+        for (units, stuffed) in [45, 100, 400]
+            .into_iter()
+            .flat_map(|units| (600..1_800).step_by(100).map(move |stuffed| (units, stuffed)))
+        {
+            let mut film = file(units, 0, PacketSize::Ts188);
+            let ticks = (units as i64 - 1) * 3600;
+            let last = Landing { at: (units - 1) * 564, ticks };
+            film.extend(packet(0x1FFF, None).repeat(stuffed));
+            let next = film.len() as u64;
+            film.extend(file(units, ticks as u64 + 951_000, PacketSize::Ts188));
+            for at in [22, 30, 44] {
+                let (step, probes) = checked(&film, ticks + 951_000 + at * 3600);
+                if step != (Step::Break { last, next }) || probes > 60 {
+                    wrong.push((units, stuffed, at, step, probes));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:?}", wrong.len());
     }
 
     /// A film without a break costs few probes more, also where its rate varies.

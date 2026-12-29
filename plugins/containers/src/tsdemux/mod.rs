@@ -354,6 +354,11 @@ struct Clock {
     /// The byte of a marked break, a unit that began ahead of it is on the time base before.
     breaks_at: Option<u64>,
     left: Option<Left>,
+    /// The line the same track left before that and came back to since.
+    older: Option<Left>,
+    /// The track whose jump did not hold and the time of its last unit there. It jumps again where
+    /// it is ahead of the others.
+    strayed: Option<(u16, u64)>,
     marked: bool,
     /// The last unit placed, those handed out late aside, and the first of its line.
     placed: Option<Mark>,
@@ -376,8 +381,6 @@ struct Clock {
     landed: bool,
     /// The byte of the first time base dropped since the index was told.
     forgot: Option<u64>,
-    /// The same since the last unit, no track goes on from a line that is no more.
-    gone: Option<u64>,
     /// Raw presentation stamp of the first key stream unit behind the seek, the one at that time.
     aim: Option<u64>,
 }
@@ -417,6 +420,9 @@ impl Clock {
         began: Option<Mark>,
     ) -> Option<(u64, u64)> {
         let pts = unit.pts?;
+        let jumped = self.left.is_some() || self.older.is_some();
+        let healed = jumped && self.heal(unit, unit.dts.unwrap_or(pts), *last_dts);
+        let began = began.filter(|_| !healed);
         let now = self.placed.filter(|now| unit.offset < now.byte)?;
         let stamps = (unit.dts.unwrap_or(pts), pts);
         // Read before the reader went back and ahead of both marks, on the line noted there. It
@@ -476,11 +482,61 @@ impl Clock {
         if !(off && goes_on && on) {
             return;
         }
+        let stray = self.placed;
         self.unwrap.prime(left.last.ticks);
         (self.last_ns, self.shift, self.stretch) =
             (left.last.ns, left.last.shift_ns, left.last.stretch);
         (self.placed, self.first, self.again) = (Some(left.last), left.first, left.again);
-        self.forget(|spans, _| spans.remove(left.byte));
+        let noted = self.spans.remove(left.byte);
+        // what was read ahead of it was on the line that goes on
+        self.forget(|_, _| noted.map(|span| Span { from: span.byte, ..span }));
+        // The line left was dropped where the stray unit began ahead of it.
+        let on = |span: Option<Span>| span.is_some_and(|span| span.shift_ns == left.last.shift_ns);
+        let gone = noted.is_some() && !on(self.spans.at(left.last.byte));
+        let begun = left.first.filter(|first| gone && first.shift_ns == left.last.shift_ns);
+        if let Some(Mark { byte, ticks, shift_ns, .. }) = begun {
+            self.spans.note(Span { byte, from: byte, ticks, shift_ns });
+        }
+        // Or that of a track still ahead of a break the others are past.
+        if let Some(stray) = stray {
+            let at = ticks_ns(stray.ticks).saturating_sub(stray.shift_ns).max(0) as u64;
+            self.strayed = Some((left.pid, at));
+            self.spans.lagged(stray.byte, stray.ticks.rem_euclid(TS_MODULUS as i64) as u64);
+        }
+    }
+
+    /// Whether a unit of another track shows that a line one track left and came back to never
+    /// ended, what that track was on since is this line then. Its last unit is placed on it anew.
+    fn heal(&mut self, unit: &PesUnit<'_>, dts: u64, last_dts: (u32, i64)) -> bool {
+        let other = |left: &mut Left| left.pid != unit.pid && left.byte < unit.offset;
+        let mut own = Unwrapper::for_timestamps();
+        own.prime(last_dts.1);
+        let goes_on = matches!(own.unwrap(dts).step, Step::Forward | Step::Rollover);
+        if !goes_on {
+            // it left the line too
+            self.left.take_if(other);
+        }
+        let on = |left: &Left| {
+            last_dts.0 == left.last.stretch || (left.again != 0 && last_dts.0 == left.again)
+        };
+        let older = self.older.take_if(other).filter(|left| goes_on && on(left));
+        let Some((Left { byte, last, first, again, .. }, placed)) = older.zip(self.placed) else {
+            return false;
+        };
+        self.unwrap.prime(last.ticks);
+        let ticks = self.unwrap.unwrap(placed.ticks.rem_euclid(TS_MODULUS as i64) as u64).ticks;
+        let time = |ticks, shift_ns| ticks_ns(ticks).saturating_sub(shift_ns);
+        let late = time(placed.ticks, placed.shift_ns).saturating_sub(time(ticks, last.shift_ns));
+        let ns = placed.ns.saturating_add_signed(late.saturating_neg());
+        (self.last_ns, self.shift, self.stretch) = (ns, last.shift_ns, last.stretch);
+        self.placed = Some(Mark { byte: placed.byte, ticks, ns, ..last });
+        (self.first, self.again, self.left) = (first, again, None);
+        let from = byte.saturating_sub(1);
+        self.forget(|spans, shift| {
+            let gone = spans.drop_passed(from, placed.byte, shift);
+            gone.map(|span| Span { from: span.byte, ..span })
+        });
+        true
     }
 
     /// The first unit behind a landing is at `byte`. On from the start again, what was read past
@@ -518,7 +574,9 @@ impl Clock {
     ) -> Option<(u64, u64)> {
         let pts = unit.pts?;
         let dts = unit.dts.unwrap_or(pts);
-        self.regain(unit, dts, *last_dts);
+        if self.older.is_none() || !self.heal(unit, dts, *last_dts) {
+            self.regain(unit, dts, *last_dts);
+        }
         if let Some(passed) = self.passed.filter(|_| file) {
             self.follow(unit.offset, dts, passed, *last_dts);
         }
@@ -610,16 +668,24 @@ impl Clock {
         }
         let mut placed = self.unwrap.unwrap(dts);
         let late = placed.ticks.saturating_add(REORDER_SLACK);
-        // One not heard since a seek is held to the start of the stream.
-        let ahead =
-            || file && unit.offset > self.contiguous_end && ticks_ns(placed.ticks) < self.shift;
+        // One not heard since a seek is held to the start of the stream, and past the prefix to
+        // its last unit there.
+        let ahead = || {
+            let last = if self.contiguous { *prefix_ns as i64 } else { 0 };
+            file && unit.offset > self.contiguous_end
+                && (ticks_ns(placed.ticks) < self.shift
+                    || ticks_ns(late).saturating_sub(self.shift) < last)
+        };
         let on = self.goes_on_in(last_dts.0);
         let behind = *last_dts != (0, 0) && if on { late < last_dts.1 } else { ahead() };
         let told = std::mem::take(&mut self.broke);
         let broke = told || placed.step == Step::Discontinuity || behind;
         if broke && self.anchor.is_none() {
+            // The line before is over, its last units come as they did.
+            let begun = self.spans.at(unit.offset).map_or(0, |span| span.byte);
+            let begins = |span: &Span| span.byte >= begun;
             if let Some(span) = (file && unit.offset <= self.contiguous_end)
-                .then(|| self.spans.break_at(unit.offset, dts, Some(self.shift)))
+                .then(|| self.spans.break_at(unit.offset, dts, Some(self.shift)).filter(begins))
                 .and_then(|found| found.or(noted))
             {
                 self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
@@ -628,6 +694,12 @@ impl Clock {
                 self.bump();
             } else {
                 let jumped = placed.step == Step::Discontinuity && !told;
+                let back = |left: &Left| {
+                    let mut line = Unwrapper::for_timestamps();
+                    line.prime(left.last.ticks);
+                    left.pid == unit.pid && line.unwrap(dts).step != Step::Discontinuity
+                };
+                self.older = self.left.filter(|left| jumped && back(left));
                 self.left = self.placed.filter(|_| jumped).map(|last| Left {
                     pid: unit.pid,
                     byte: unit.offset,
@@ -643,7 +715,8 @@ impl Clock {
                 } else if goes_on {
                     *prefix_ns
                 } else {
-                    0
+                    let own = self.strayed.filter(|strayed| strayed.0 == unit.pid);
+                    own.map_or(0, |strayed| strayed.1)
                 };
                 self.anchor = Some(self.last_ns.max(own));
             }
@@ -679,6 +752,11 @@ impl Clock {
         let stamp = |ns: i64| ns.saturating_sub(self.shift).max(0) as u64;
         let (decode, present) = (stamp(decode), stamp(present));
         self.last_ns = present;
+        // One that came sooner from behind it was the last of the line before.
+        let sooner = self.placed.filter(|sooner| file && broke && unit.offset < sooner.byte);
+        if let Some(sooner) = sooner {
+            self.forget(|spans, shift| spans.drop_passed(unit.offset, sooner.byte, shift));
+        }
         let mark = Mark {
             byte: unit.offset,
             ticks: placed.ticks,
@@ -694,19 +772,20 @@ impl Clock {
         Some((decode, present))
     }
 
-    /// Drops time bases by `of`, the keyframes read on them are to go too.
-    fn forget(&mut self, of: impl FnOnce(&mut Spans, i64) -> Option<u64>) {
-        let gone = of(&mut self.spans, self.shift);
-        self.forgot = gone.into_iter().chain(self.forgot).min();
-        self.gone = gone.into_iter().chain(self.gone).min();
+    /// Drops time bases by `of`, the keyframes read on them are to go too. One stored ahead of the
+    /// unit a time base was noted at is among them.
+    fn forget(&mut self, of: impl FnOnce(&mut Spans, i64) -> Option<Span>) {
+        let Some(gone) = of(&mut self.spans, self.shift) else { return };
+        let first = gone.byte.min(gone.from.saturating_add(1));
+        self.forgot = Some(self.forgot.map_or(first, |byte| byte.min(first)));
     }
 
     /// Takes up the time base noted for a unit read again, or behind them the one the read was on.
     fn follow(&mut self, byte: u64, dts: u64, passed: Mark, last_dts: (u32, i64)) {
         if byte > passed.byte {
             self.unwrap.prime(passed.ticks);
-            // a step back right behind it is seen against the units of then
-            self.again = self.stretch;
+            // a step back right behind it is seen against the units of then, if on this line
+            self.again = if self.shift == passed.shift_ns { self.stretch } else { 0 };
             (self.last_ns, self.shift, self.stretch) = (passed.ns, passed.shift_ns, passed.stretch);
             (self.passed, self.sought) = (None, false);
             return;
@@ -739,7 +818,7 @@ impl Clock {
     fn afresh(&mut self) {
         // Same time base, so no stream is behind itself.
         (self.sought, self.broke, self.first) = (true, false, None);
-        (self.breaks_at, self.left) = (None, None);
+        (self.breaks_at, self.left, self.older, self.strayed) = (None, None, None, None);
         (self.placed, self.passed, self.known) = (None, None, None);
         self.bump();
     }
@@ -751,7 +830,8 @@ impl Clock {
         self.passed = self.placed.filter(ahead).or(self.passed);
         self.known = self.passed.map(|passed| passed.byte);
         // Same time base, so the track read again is not behind itself.
-        (self.sought, self.broke, self.breaks_at, self.left) = (true, false, None, None);
+        (self.sought, self.broke, self.breaks_at) = (true, false, None);
+        (self.left, self.older, self.strayed) = (None, None, None);
         (self.seek_ns, self.seek_byte, self.aim, self.landed) = (None, None, None, false);
         self.bump();
     }
@@ -847,6 +927,8 @@ impl TsDemux {
                 broke: false,
                 breaks_at: None,
                 left: None,
+                older: None,
+                strayed: None,
                 marked: false,
                 placed: None,
                 first: None,
@@ -859,7 +941,6 @@ impl TsDemux {
                 seek_byte: None,
                 landed: false,
                 forgot: None,
-                gone: None,
                 aim: None,
             },
             park: Park::default(),
@@ -1057,9 +1138,6 @@ impl TsDemux {
             return;
         }
         let file = grown.placed == Placed::File;
-        if let Some(byte) = clock.gone.take() {
-            tracks.iter_mut().for_each(|track| _ = track.began.take_if(|mark| mark.byte >= byte));
-        }
         tracks.iter_mut().for_each(|track| track.began = track.began.or(clock.mark()));
         let Some(track) = tracks.iter_mut().find(|track| track.pid == unit.pid) else { return };
         let Some(pad) = track.pad else { return };
@@ -1847,6 +1925,7 @@ impl Element for TsDemux {
         (self.clock.sought, self.clock.last_ns, self.clock.broke, self.clock.marked) =
             (false, 0, false, false);
         (self.clock.breaks_at, self.clock.left) = (None, None);
+        (self.clock.older, self.clock.strayed) = (None, None);
         (self.clock.placed, self.clock.passed, self.clock.known) = (None, None, None);
         (
             self.clock.contiguous_end,
@@ -1948,7 +2027,8 @@ impl TsDemux {
                             (self.clock.anchor, self.clock.sought, self.clock.broke) =
                                 (Some(stream), false, false);
                             (self.clock.marked, self.clock.breaks_at) = (true, None);
-                            self.clock.left = None;
+                            (self.clock.left, self.clock.older) = (None, None);
+                            self.clock.strayed = None;
                         }
                     }
                     (buf.memory, 0)
@@ -2084,12 +2164,15 @@ impl TsDemux {
         let size = self.demux.as_ref()?.packet_size()?;
         let (lo, hi) = self.grown.bracket(hunt.aim(), hunt.target(), len);
         let (span, next) = self.clock.spans.around(hunt.aim())?;
-        let lo = lo.max(span.byte);
+        let floor = lo.max(span.byte);
+        // Up to there the units of this track may be on the line before.
+        let lo = floor.max(span.from);
         // Aimed at the start it lands there, more than the first unit may share its stamp.
-        let hi = if hunt.aim() == 0 { lo } else { hi.min(next.unwrap_or(len)).min(most) };
-        let bounds = (lo, hi);
+        let hi = if hunt.aim() == 0 { floor } else { hi.min(next.unwrap_or(len)).min(most) };
+        let bounds = (if lo < hi { lo } else { floor }, hi);
         let base = Base { origin: span.ticks, slack: ORIGIN_SLACK };
-        Some(Bisect::new(base, pid, size, span.since(hunt.aim()), bounds, len))
+        let target = span.since(hunt.aim());
+        Some(Bisect::new(base, pid, size, target, bounds, len).landing_from(floor))
     }
 
     /// The hunt missed. It lands further back, else the read goes on for the next keyframe.

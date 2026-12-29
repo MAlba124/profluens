@@ -117,8 +117,8 @@ FlushSink(st, gen, reached) ==
 SpliceSink(st, src) ==
     LET chain == st.chain["Main"]
         queued == how[src] = "Drain" /\ ~st.ended["Main"] /\ Mutation # "DrainDoesNotQueue"
-        \* The fix, where a cut takes only the link of the producer it was asked for.
-        behind == how[src] = "Cut" /\ Len(chain) > 1 /\ "CutOwnLink" \in Fixed
+        \* A cut takes only the link of its own producer, the last one, and spares those ahead.
+        behind == how[src] = "Cut" /\ Len(chain) > 1 /\ Mutation # "CutTakesTheChain"
         joined == Place(src, st)
         \* A cut empties the pad's input, and tells the format only where it differs.
         waiting == IF how[src] = "Cut" THEN <<>> ELSE st.input["Main"]
@@ -596,7 +596,7 @@ LevelsAgree == Split = {}
 \* Else what it made before the flush is played behind it, or its end taken for the new one.
 FlushReachesTheLeaving == "Leak" \notin wrong
 
-\* Open: a cut of a producer that is still queued takes along the one ahead of it that drains.
+\* A cut of a producer that is still queued leaves the one ahead of it to drain.
 CutTakesOnlyItsOwn == "Cut" \notin wrong
 
 EventuallyFinishes == <>finished

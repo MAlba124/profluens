@@ -293,8 +293,7 @@ check_mutants "FlushHandover" "$DIR/FlushHandover.cfg" "$DIR/FlushHandover.tla" 
   QueuedTakesOldFloor QueuedTakesGroupGen GroupWideFloor LevelRestartsAll ReviveSkipsQueued \
   FlushDropsFormats FlushKeepsStaged DrainDoesNotQueue CutTellsNothing EndedHandoverTellsNothing \
   DeadHandoverTellsNothing HandoverBeforeFeed ScopeForgetsAtCommit ScopeForgetsAtSplice
-queue check_open_bug "FlushHandover" "$DIR/FlushHandoverChain.cfg" "$DIR/FlushHandover.tla" \
-  INVARIANTS CutTakesOnlyItsOwn '"CutOwnLink"'
+check_mutants "FlushHandover" "$DIR/FlushHandoverChain.cfg" "$DIR/FlushHandover.tla" CutTakesTheChain
 queue check_traces "FlushHandover" "$DIR/FlushHandoverTrace.cfg" "$DIR/FlushHandoverTrace.tla" BadTraceQueuedRowDropped
 fi
 

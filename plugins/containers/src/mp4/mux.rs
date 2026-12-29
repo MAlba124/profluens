@@ -37,7 +37,7 @@ pub const MAX_TRACKS: usize = 8;
 pub const CHUNK_NS: u64 = 500_000_000;
 pub const CHUNK_BYTES: usize = 1 << 20;
 use crate::mkv::mux_multi::{
-    HELD_BUFS, HELD_BYTES, HeldPools, LEAD_NS, PRECONFIG_MAX_BUFS, PRECONFIG_MAX_BYTES,
+    HELD_BUFS, HELD_BYTES, HeldPools, HeldWaits, LEAD_NS, PRECONFIG_MAX_BUFS, PRECONFIG_MAX_BYTES,
 };
 pub const FRAG_NS: u64 = 2_000_000_000;
 pub const FRAG_AUDIO_NS: u64 = 1_000_000_000;
@@ -356,6 +356,7 @@ pub struct Mp4Mux {
     spill: Option<Pool>,
     /// A pool held from runs short this pass, so the step writes as if pressed.
     short: bool,
+    waits: HeldWaits,
 }
 
 impl Mp4Mux {
@@ -399,6 +400,7 @@ impl Mp4Mux {
             sync: Vec::new(),
             spill: None,
             short: false,
+            waits: HeldWaits::default(),
         }
     }
 
@@ -763,17 +765,17 @@ impl Mp4Mux {
     /// while some are still free. Slots out elsewhere, a sink's writes or a tee's other branch,
     /// come back alone. Each sample counts by its own pool, an Annex B copy beside samples
     /// rewritten in place hides no slot.
-    fn short(&self) -> bool {
+    fn short(&mut self, ctx: &mut Ctx) -> bool {
         let mut pools = HeldPools::default();
         let held = self.lanes.iter().flat_map(|lane| lane.queue.iter());
         // A slice of a shared slot counts once per sample, which only errs toward writing.
         held.filter_map(|sample| sample.mem.as_ref()).for_each(|memory| pools.add(memory));
-        pools.short()
+        pools.lets_go(ctx, &mut self.waits)
     }
 
     /// The step of a pass, written as if pressed when a held pool runs short.
     fn step_pass(&mut self, ctx: &mut Ctx) -> Result<(), MuxError> {
-        self.short = self.short();
+        self.short = self.short(ctx);
         let stepped = self.step(ctx, false);
         self.short = false;
         stepped
@@ -1358,6 +1360,7 @@ impl Element for Mp4Mux {
         (self.started, self.done, self.held_bufs, self.held_bytes, self.sequence) =
             (false, false, 0, 0, 0);
         (self.spill, self.short) = (None, false);
+        self.waits = HeldWaits::default();
         self.out.clear();
         self.out_off = 0;
         self.out_fmt = ctx.out_format();

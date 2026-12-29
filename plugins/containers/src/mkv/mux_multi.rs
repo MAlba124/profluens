@@ -42,6 +42,10 @@ pub const STALL_NS: u64 = 1_000_000_000;
 /// muxer holds may be what its upstream waits on.
 pub const HELD_BUFS: usize = 48;
 pub(crate) const HELD_BYTES: usize = 4 << 20;
+/// How long a mux holds on while a group waits for a buffer of a pool it holds of and none comes
+/// back, ns. Buffers a sink still writes come back within it. A mux that let go at once would
+/// write a Cluster a frame ahead of slow storage.
+pub const WAIT_NS: u64 = 20_000_000;
 
 /// Free slots of a pool of `cap` at or below which a mux writes what it holds, a quarter and at
 /// least one. What it holds keeps its slots, so a pool smaller than its wait would send no more.
@@ -81,6 +85,20 @@ impl HeldPool<'_> {
     }
 }
 
+/// A wait for a buffer of `pool`, and when the mux first saw it.
+#[derive(Clone, Copy)]
+struct HeldWait {
+    pool: PoolId,
+    wait: u64,
+    since: u64,
+}
+
+/// The waits a mux saw on the pools it held of, at its last pass.
+#[derive(Default)]
+pub(crate) struct HeldWaits {
+    waits: [Option<HeldWait>; POOLS_MAX],
+}
+
 /// The pools a mux holds buffers of this pass.
 #[derive(Default)]
 pub(crate) struct HeldPools<'a> {
@@ -117,6 +135,29 @@ impl<'a> HeldPools<'a> {
     /// the same frames.
     pub(crate) fn short(&self) -> bool {
         self.pools.iter().flatten().any(HeldPool::short)
+    }
+
+    /// Whether the mux writes what it holds now, for a pool that runs [`short`](Self::short) or a
+    /// wait on one that outlasts [`WAIT_NS`]. What is held says nothing of the size asked for
+    /// next, a large frame behind small ones waits on a pool that looks roomy. Asks for a pass as a
+    /// wait begins and as it lasts too long.
+    pub(crate) fn lets_go(&self, ctx: &mut Ctx, seen: &mut HeldWaits) -> bool {
+        let now = ctx.steady();
+        let last = std::mem::take(seen).waits;
+        let mut over = false;
+        for (entry, pool) in seen.waits.iter_mut().zip(self.pools.iter().flatten()) {
+            let Some(wait) = ctx.pool_wait(pool.memory) else { continue };
+            let same = |held: &&HeldWait| (held.pool, held.wait) == (pool.id, wait);
+            let since = last.iter().flatten().find(same).map_or(now, |held| held.since);
+            let spent = now.saturating_sub(since) >= WAIT_NS;
+            over |= spent;
+            // A mux may let go of a part, so the time starts over for the rest.
+            let since = if spent { now } else { since };
+            let left = WAIT_NS - now.saturating_sub(since);
+            ctx.wake_within(std::time::Duration::from_nanos(left));
+            *entry = Some(HeldWait { pool: pool.id, wait, since });
+        }
+        over || self.short()
     }
 }
 
@@ -285,6 +326,7 @@ pub struct MkvMuxN {
     lost: u64,
     /// Holds the copies of what waits for the header, made on the first and let go with it.
     spill: Option<Pool>,
+    waits: HeldWaits,
 }
 
 impl MkvMux {
@@ -334,6 +376,7 @@ impl MkvMuxN {
             end_ns: 0,
             lost: 0,
             spill: None,
+            waits: HeldWaits::default(),
         }
     }
 
@@ -574,11 +617,11 @@ impl MkvMuxN {
         }
     }
 
-    /// Whether a pool the mux holds of, in its lanes or its open Cluster, runs short. Each frame
+    /// Whether a pool the mux holds of, in its lanes or its open Cluster, needs it back. Each frame
     /// counts by its own pool, an Annex B copy beside frames rewritten in place hides no slot.
     /// Before the header nothing can be written and `spill_held` keeps no slot, so nothing is
     /// looked at.
-    fn short(&self) -> bool {
+    fn short(&mut self, ctx: &mut Ctx) -> bool {
         let Some(writer) = &self.writer else { return false };
         let mut held = HeldPools::default();
         let queued =
@@ -586,7 +629,7 @@ impl MkvMuxN {
         for memory in queued.chain(writer.held()) {
             held.add(memory);
         }
-        held.short()
+        held.lets_go(ctx, &mut self.waits)
     }
 
     /// Feed queued frames to the writer in global timestamp order, ties to the earliest lane. An
@@ -652,7 +695,7 @@ impl MkvMuxN {
 
     /// The merge of a pass. A short pool gets what is held now, queued or in the open Cluster.
     fn merge_pass(&mut self, ctx: &mut Ctx) {
-        let short = self.short();
+        let short = self.short(ctx);
         self.merge(ctx, false, short);
         if short && let Some(writer) = self.writer.as_mut() {
             writer.cut_cluster_scatter(&mut self.out);
@@ -932,6 +975,7 @@ impl Element for MkvMuxN {
         self.held_bufs = 0;
         self.held_bytes = 0;
         (self.end_ns, self.lost, self.spill) = (0, 0, None);
+        self.waits = HeldWaits::default();
         self.out.clear();
         self.out_off = 0;
         self.out_fmt = ctx.out_format();

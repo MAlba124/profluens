@@ -60,7 +60,7 @@ use crate::mkv::index::{
     cue_entries_of, key_track, overlaps, placed, up_at,
 };
 #[cfg(feature = "mkv_mux")]
-use crate::mkv::mux_multi::HeldPools;
+use crate::mkv::mux_multi::{HeldPools, HeldWaits};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::parsed::Parsed;
 #[cfg(feature = "mkv_demux")]
@@ -310,6 +310,7 @@ pub struct MkvMux {
     guard: Guard,
     /// Frames the writer refused, lost from the file.
     lost: u64,
+    waits: HeldWaits,
 }
 
 #[cfg(feature = "mkv_mux")]
@@ -352,6 +353,7 @@ impl MkvMux {
             framing: Framing::Verbatim,
             guard: Guard::default(),
             lost: 0,
+            waits: HeldWaits::default(),
         }
     }
 
@@ -372,6 +374,7 @@ impl MkvMux {
             framing: Framing::Verbatim,
             guard: Guard::default(),
             lost: 0,
+            waits: HeldWaits::default(),
         }
     }
 
@@ -561,6 +564,7 @@ impl Element for MkvMux {
         self.done = false;
         self.header_done = false;
         (self.next_ts_ns, self.end_ns, self.lost) = (0, 0, 0);
+        self.waits = HeldWaits::default();
         self.out.clear();
         self.out_off = 0;
         self.out_fmt = ctx.out_format();
@@ -699,7 +703,7 @@ impl Element for MkvMux {
             for memory in writer.held() {
                 held.add(memory);
             }
-            if held.short() {
+            if held.lets_go(ctx, &mut self.waits) {
                 writer.cut_cluster_scatter(&mut self.out);
                 self.drain_out(ctx);
             }

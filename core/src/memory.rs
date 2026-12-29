@@ -662,6 +662,16 @@ fn want(starved: &Starved, station: &Arc<Station>, raise: impl FnOnce()) {
     handshake(Ordering::SeqCst);
 }
 
+/// The wait that goes on, else `station` is signaled as the next one begins.
+fn hear(starved: &Starved, holders: &Starved, station: Option<&Arc<Station>>) -> Option<u64> {
+    if let (None, Some(station)) = (starved.wait(), station) {
+        holders.enlist(station);
+        // Dekker with `want`, join the holders then look for a wait.
+        handshake(Ordering::SeqCst);
+    }
+    starved.wait()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Keep {
     /// The first of its class stays, a later one goes while class bytes are past the budget.
@@ -1164,6 +1174,8 @@ struct PoolInner {
     map_failures: AtomicU64,
     drained: [Word; 3],
     starved: Starved,
+    /// Groups that hold buffers back, signaled as a wait for one begins.
+    holders: Starved,
 }
 
 // SAFETY: the region pointers are used under the lock, and a region is `Sync`.
@@ -1279,6 +1291,9 @@ impl PoolInner {
         });
         self.fold_drained(counts);
         regions.since_take = 0;
+        drop(regions);
+        // Past the fence in `want`, so a holder is on the list here or sees the wait.
+        self.holders.wake();
     }
 
     /// Closes every region, returning the ones to unmap once the lock is gone.
@@ -1356,6 +1371,7 @@ impl Pool {
                 map_failures: AtomicU64::new(0),
                 drained: std::array::from_fn(|_| Word::new(0)),
                 starved: Starved::new(),
+                holders: Starved::new(),
             }),
         }
     }
@@ -1503,6 +1519,7 @@ impl Pool {
 
     pub(crate) fn reserve_starved(&self, groups: usize) {
         self.inner.starved.reserve(groups);
+        self.inner.holders.reserve(groups);
     }
 
     pub(crate) fn retire(&self) {
@@ -2127,6 +2144,11 @@ impl Memory {
     pub fn pool_bytes_in_use(&self) -> Option<(u64, u64)> {
         let inner = self.region()?.pool.upgrade()?;
         Some(Pool { inner }.sized_in_use())
+    }
+
+    pub(crate) fn hear_wait(&self, station: Option<&Arc<Station>>) -> Option<u64> {
+        let inner = self.region()?.pool.upgrade()?;
+        hear(&inner.starved, &inner.holders, station)
     }
 
     /// The bytes of the pool's budget this view's slot takes, whatever part of it is viewed, zero
@@ -3353,6 +3375,30 @@ mod tests {
         assert_ne!(station.epoch(), seen, "the release signals the station");
     }
 
+    #[test]
+    fn a_holder_is_signaled_as_a_wait_begins_and_reads_when_it_is_over() {
+        let pool = Pool::with_config(PoolConfig { bytes: 1024, ..PoolConfig::heap(64, 4) });
+        let (waiter, holder) = (Arc::new(Station::new()), Arc::new(Station::new()));
+        let small = pool.try_acquire_sized(100).unwrap().unwrap();
+        let other = pool.try_acquire_sized(100).unwrap().unwrap();
+        assert_eq!(small.hear_wait(Some(&holder)), None, "nobody waits");
+        let refused = || pool.try_acquire_sized_or_enlist(1000, Some(&waiter)).unwrap().is_none();
+        assert!(refused(), "the held bytes leave no room");
+        assert_eq!(holder.epoch(), 1, "signaled as the wait begins");
+        let wait = small.hear_wait(Some(&holder));
+        assert!(wait.is_some());
+        assert!(refused());
+        assert_eq!(small.hear_wait(Some(&holder)), wait, "nothing came back since");
+        assert_eq!(holder.epoch(), 1, "a holder that sees the wait is told of no other");
+        drop(other);
+        assert_eq!(small.hear_wait(Some(&holder)), None, "a buffer came back");
+        assert!(refused());
+        assert_eq!(holder.epoch(), 2);
+        assert_ne!(small.hear_wait(Some(&holder)), wait, "another wait");
+        drop(small);
+        assert!(!refused());
+    }
+
     /// One slot to a region, so a second buffer of the class has to map.
     const ONE_SLOT: usize = CLASS_REGION_BYTES;
 
@@ -3960,6 +4006,37 @@ mod loom_tests {
             let f = freer(&shared, 0);
             acquire_until(&st, &shared, 1);
             f.join().unwrap();
+        });
+    }
+
+    /// The one buffer is held back and nothing else wakes either side.
+    #[test]
+    fn loom_pool_a_holder_hears_the_wait_and_lets_go() {
+        loom::model(|| {
+            let st = Arc::new(Station::new());
+            let shared = shared();
+            let holders = Arc::new(Starved::new());
+            let holder = {
+                let (shared, holders) = (Arc::clone(&shared), Arc::clone(&holders));
+                loom::thread::spawn(move || {
+                    let own = Arc::new(Station::new());
+                    let (starved, head, next) = &*shared;
+                    park_until(&own, || hear(starved, &holders, Some(&own)).is_some());
+                    if let Give::Wanted = give_back(head, &next[0], 0, false, || {}) {
+                        starved.wake();
+                    }
+                })
+            };
+            let (starved, head, _) = &*shared;
+            park_until(&st, || {
+                let mut got = take(head, if starved.wanted() { WANT } else { 0 }) >> 33;
+                if got == 0 {
+                    want(starved, &st, || got = raise(head) >> 33);
+                    holders.wake();
+                }
+                got & 0x7FFF > 0
+            });
+            holder.join().unwrap();
         });
     }
 

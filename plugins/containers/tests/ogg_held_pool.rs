@@ -230,3 +230,19 @@ fn a_lead_past_the_bounds_ends_on_a_small_pool() {
         assert_eq!(demux_all(&file).len(), script.len(), "{slots} slots");
     }
 }
+
+/// What the mux holds says nothing of the packet asked for next. One of 6 MB fits the budget and
+/// not what the 4 MB held of the other pad leave of it, with slots and bytes to spare for one
+/// more of those.
+#[test]
+fn a_large_packet_behind_small_ones_is_let_in() {
+    let mut script = script(40, 40, 100_000);
+    let first_of_the_other = script.len() - 40;
+    script[first_of_the_other].1.resize(6_000_000, 7);
+    let roomy = muxed(&script, 4 * ROOMY, true).expect("a roomy run ends");
+    assert!(demux_all(&roomy).iter().any(|packet| packet.data.len() == 6_000_000));
+    for downstream_first in [true, false] {
+        let file = muxed(&script, ROOMY, downstream_first).expect("the run ends");
+        assert!(file == roomy, "another file");
+    }
+}

@@ -17,7 +17,7 @@ use profluens_core::log;
 use profluens_core::log::Level;
 use profluens_core::memory::Pool;
 
-use crate::mkv::mux_multi::HeldPools;
+use crate::mkv::mux_multi::{HeldPools, HeldWaits};
 use crate::ogg::element::DEFAULT_SERIAL;
 use crate::ogg::ident::{
     Mapping, flac_frame_samples, opus_packet_samples, parse_flac_ident, parse_speex_head,
@@ -215,6 +215,7 @@ pub struct OggMuxN {
     head_wait_bytes: usize,
     /// Holds the copies of those packets, made on the first and let go with the header pages.
     spill: Option<Pool>,
+    waits: HeldWaits,
     scratch: Vec<u8>,
 }
 
@@ -251,6 +252,7 @@ impl OggMuxN {
             held: 0,
             head_wait_bytes: 0,
             spill: None,
+            waits: HeldWaits::default(),
             scratch: Vec::new(),
         }
     }
@@ -355,16 +357,16 @@ impl OggMuxN {
         self.emit(ctx);
     }
 
-    /// Whether a pool the queued packets came from runs short. An open page keeps no slot, the
+    /// Whether a pool the queued packets came from needs them back. An open page keeps no slot, the
     /// writer copies.
-    fn short(&self) -> bool {
+    fn short(&mut self, ctx: &mut Ctx) -> bool {
         let mut pools = HeldPools::default();
         for (_, _, packet) in self.lanes.iter().flat_map(|lane| lane.queue.iter()) {
             if let Packet::Pooled(buf) = packet {
                 pools.add(&buf.memory);
             }
         }
-        pools.short()
+        pools.lets_go(ctx, &mut self.waits)
     }
 
     fn merge(&mut self, ctx: &mut Ctx, at_eos: bool) {
@@ -425,7 +427,7 @@ impl OggMuxN {
         }
         if at_eos {
             self.phase = Phase::Done;
-        } else if self.short() {
+        } else if self.short(ctx) {
             self.lanes.iter_mut().for_each(Lane::let_go);
         }
         self.emit(ctx);
@@ -468,6 +470,7 @@ impl Element for OggMuxN {
         }
         (self.phase, self.held) = (Phase::Heads, 0);
         (self.head_wait_bytes, self.spill) = (0, None);
+        self.waits = HeldWaits::default();
         self.scratch.clear();
         log!(&*ctx, Level::Debug, "lanes", count = self.lanes.len());
         Ok(())

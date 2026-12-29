@@ -256,7 +256,8 @@ impl Room {
 }
 
 pub(crate) struct Starved {
-    any: AtomicBool,
+    /// Odd while a station is enlisted, one up as the first enlists and as they are signaled.
+    turn: AtomicU64,
     list: Mutex<Vec<Arc<Station>>>,
 }
 
@@ -264,7 +265,7 @@ impl Starved {
     // One empty list per pool, at pool construction.
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn new() -> Starved {
-        Starved { any: AtomicBool::new(false), list: Mutex::new(Vec::new()) }
+        Starved { turn: AtomicU64::new(0), list: Mutex::new(Vec::new()) }
     }
 
     pub(crate) fn reserve(&self, groups: usize) {
@@ -276,19 +277,27 @@ impl Starved {
         if !list.iter().any(|s| Arc::ptr_eq(s, station)) {
             list.push(Arc::clone(station));
         }
-        self.any.store(true, Ordering::SeqCst);
+        // Written under the list lock alone, and stored each time for the Dekker with `wake`.
+        self.turn.store(self.turn.load(Ordering::Relaxed) | 1, Ordering::SeqCst);
     }
 
     pub(crate) fn wanted(&self) -> bool {
-        self.any.load(Ordering::Relaxed)
+        self.turn.load(Ordering::Relaxed) & 1 != 0
+    }
+
+    /// The wait that goes on, another number once its stations were signaled.
+    pub(crate) fn wait(&self) -> Option<u64> {
+        let turn = self.turn.load(Ordering::SeqCst);
+        (turn & 1 != 0).then_some(turn)
     }
 
     pub(crate) fn wake(&self) {
-        if !self.any.load(Ordering::SeqCst) {
+        if self.turn.load(Ordering::SeqCst) & 1 == 0 {
             return;
         }
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        self.any.store(false, Ordering::SeqCst);
+        let turn = self.turn.load(Ordering::Relaxed);
+        self.turn.store(turn + (turn & 1), Ordering::SeqCst);
         for station in list.drain(..) {
             station.signal();
         }
@@ -356,6 +365,24 @@ mod tests {
         starved.wake();
         starved.wake();
         assert_eq!((a.epoch(), b.epoch()), (1, 1));
+    }
+
+    #[test]
+    fn a_wait_keeps_its_number_until_it_is_signaled() {
+        let starved = Starved::new();
+        let (a, b) = (Arc::new(Station::new()), Arc::new(Station::new()));
+        assert_eq!(starved.wait(), None);
+        starved.enlist(&a);
+        let first = starved.wait();
+        assert!(first.is_some() && starved.wanted());
+        starved.enlist(&a);
+        starved.enlist(&b);
+        assert_eq!(starved.wait(), first, "refused again with nothing back is the same wait");
+        starved.wake();
+        starved.wake();
+        assert!(starved.wait().is_none() && !starved.wanted());
+        starved.enlist(&a);
+        assert!(starved.wait().is_some() && starved.wait() != first);
     }
 }
 

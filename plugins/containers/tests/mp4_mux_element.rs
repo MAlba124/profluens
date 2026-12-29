@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use profluens_codec_parsers::config::{NalCodec, ParamSets};
-use profluens_containers::mkv::mux_multi::HELD_BUFS;
+use profluens_containers::mkv::mux_multi::{HELD_BUFS, WAIT_NS};
 use profluens_containers::mkv::{MatroskaReader, MkvMux, MkvMuxN};
 use profluens_containers::mp4::Mp4Reader;
 use profluens_containers::mp4::mux::{Mode, Mp4Mux, short_free};
@@ -50,6 +50,9 @@ static SRC_DESC: ElementDesc = ElementDesc {
     io: false,
     couplings: &[],
 };
+
+/// The slot of a stepped source's pool, a frame past it takes its bytes of the budget.
+const SLOT: usize = 8192;
 
 #[derive(Clone)]
 struct Frame {
@@ -153,7 +156,11 @@ impl Src {
     }
 
     fn emit(ctx: &mut Ctx, bytes: &[u8], f: Option<&Frame>) -> bool {
-        let Some(mut buf) = ctx.try_alloc() else {
+        let taken = match bytes.len() > SLOT {
+            true => ctx.try_alloc_sized(bytes.len()).expect("a frame within the budget"),
+            false => ctx.try_alloc(),
+        };
+        let Some(mut buf) = taken else {
             return false;
         };
         buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
@@ -793,7 +800,7 @@ fn run_stepped(
     let mut sources = Vec::new();
     for (lane, feed) in feeds.into_iter().enumerate() {
         let source = pipeline.add(feed.src);
-        pipeline.set_element_pool(source, 8192, feed.slots);
+        pipeline.set_element_pool(source, SLOT, feed.slots);
         let into = muxer.sink(Mp4Mux::INS[lane]);
         if feed.hold == 0 {
             pipeline.link(source.src(Src::OUT), into).expect("src -> mux");
@@ -1047,6 +1054,32 @@ fn late_first_packet(mode: Mode) {
     assert_eq!(got[1].len(), a.len(), "every audio frame");
     for (i, (g, f)) in got[1].iter().zip(&a).enumerate() {
         assert_eq!(g.0, f.bytes, "audio {i} bytes");
+    }
+}
+
+/// Small pictures held for a chunk or a fragment left the pool looking roomy while the source
+/// waited for a frame that fits its budget and not what they left of it, and the run hung. The
+/// mux hears the wait and lets go once nothing came back for a while.
+#[test]
+fn a_large_frame_behind_small_ones_never_stalls_mp4mux() {
+    // Under the bytes a chunk is cut at, so the wait alone moves the mux on.
+    let sizes = std::iter::repeat_n(100_000, 8).chain([8 << 20]).chain([1000; 5]);
+    let mut frames = video(14);
+    for (frame, len) in frames.iter_mut().zip(sizes) {
+        frame.bytes.resize(len, 0xA5);
+    }
+    let want = vec![frames.iter().map(|frame| length_prefixed(&frame.bytes)).collect::<Vec<_>>()];
+    for mode in [Mode::Progressive, Mode::Fragmented] {
+        for downstream_first in [false, true] {
+            let mut src = video_src(frames.clone());
+            src.poll = false;
+            let feeds = vec![Feed { src, slots: 1024, hold: 0 }];
+            let run = run_stepped(feeds, Mp4Mux::tracks(mode, 1), 10_000, downstream_first, 0);
+            let at = format!("{mode:?}, downstream first {downstream_first}");
+            assert!(run.ended, "{at}: stalled after {} passes", run.passes);
+            assert!(run.elapsed <= 4 * WAIT_NS, "{at}: {} ns on the clock", run.elapsed);
+            assert_samples(&at, &run.file, mode, Lanes::AnnexB, &want);
+        }
     }
 }
 

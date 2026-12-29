@@ -862,6 +862,13 @@ impl Ctx {
         self.starved = true;
     }
 
+    /// The wait of a group for a buffer of the pool `held` came from, a number that changes once
+    /// one came back. `None` while none waits, and this element then runs as the next wait begins,
+    /// so one that holds buffers back can let go of them.
+    pub fn pool_wait(&self, held: &crate::memory::Memory) -> Option<u64> {
+        held.hear_wait(self.station.as_ref())
+    }
+
     /// Holds the end of the stream for this pass while output remains.
     pub fn hold_end(&mut self) {
         self.end_held = true;

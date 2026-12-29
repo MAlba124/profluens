@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use profluens_containers::mkv::mux_multi::{self, short_free};
+use profluens_containers::mkv::mux_multi::{self, WAIT_NS, short_free};
 use profluens_containers::mkv::{MatroskaReader, MkvMux};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
@@ -61,6 +61,9 @@ const fn src_desc(name: &'static str, srcs: &'static [PadDesc]) -> ElementDesc {
 static SRC_DESC: ElementDesc = src_desc("tracksrc", &ONE_PAD);
 static DEMUX_DESC: ElementDesc = src_desc("pusheddemux", &TWO_PADS);
 
+/// The slot of each source's pool, a frame past it takes its bytes of the budget.
+const SLOT: usize = 8192;
+
 #[derive(Clone)]
 struct Frame {
     pts: u64,
@@ -109,7 +112,11 @@ impl Src {
     }
 
     fn emit(ctx: &mut Ctx, pad: usize, bytes: &[u8], frame: Option<&Frame>) -> bool {
-        let Some(mut buf) = ctx.try_alloc() else {
+        let taken = match bytes.len() > SLOT {
+            true => ctx.try_alloc_sized(bytes.len()).expect("a frame within the budget"),
+            false => ctx.try_alloc(),
+        };
+        let Some(mut buf) = taken else {
             return false;
         };
         buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
@@ -301,7 +308,7 @@ fn run_stepped(
     for feed in feeds {
         let pads = feed.src.tracks.len() as u32;
         let source = pipeline.add(feed.src);
-        pipeline.set_element_pool(source, 8192, feed.slots);
+        pipeline.set_element_pool(source, SLOT, feed.slots);
         for pad in 0..pads {
             let into = muxer.sink(SinkPad(lane));
             lane += 1;
@@ -646,6 +653,92 @@ fn a_head_later_than_the_pool_is_deep_never_stalls_mkvmuxn() {
                 }
             }
         }
+    }
+}
+
+/// Slots enough that none runs short, with them 8 MiB for the frames past [`SLOT`].
+const ROOMY: u32 = 1024;
+
+/// 20 pictures of 200 kB at 25 fps, one of `large` bytes and 5 small ones.
+fn pictures_before_a_large_one(large: usize) -> Vec<Frame> {
+    let sizes = std::iter::repeat_n(200_000, 20).chain([large]).chain([1000; 5]);
+    let picture = |(index, len): (usize, usize)| {
+        let mut bytes = (len as u32 - 4).to_be_bytes().to_vec();
+        bytes.resize(len, 0x41 + index as u8);
+        Frame { pts: index as u64 * 40_000_000, key: index == 0, bytes }
+    };
+    sizes.enumerate().map(picture).collect()
+}
+
+/// What a mux holds says nothing of the frame asked for next. Small frames in an open Cluster left
+/// the pool looking roomy while the source waited for a frame that fits the budget and not what
+/// they left of it, and the run hung. The mux hears the wait, with no input, on either of its
+/// pools, and lets go once nothing came back for [`WAIT_NS`].
+#[test]
+fn a_large_frame_behind_small_ones_never_stalls_mkvmux() {
+    for large in [2_000_000, 4_500_000, 6_000_000, 8 << 20] {
+        let video = pictures_before_a_large_one(large);
+        let audio = sounds(48);
+        for (name, tracks) in [("mkvmux", 1), ("mkvmuxn", 1), ("mkvmuxn", 2)] {
+            for downstream_first in [false, true] {
+                let at = format!("{name}, {tracks} tracks, {large}, {downstream_first}");
+                let feed = |src| Feed { src, slots: ROOMY, hold: 0 };
+                let mut feeds = vec![feed(one_track(video_track(), video.clone()))];
+                if tracks == 2 {
+                    feeds.push(feed(one_track(audio_track(), audio.clone())));
+                }
+                let mux: Box<dyn Element> = match name {
+                    "mkvmux" => Box::new(MkvMux::from_caps()),
+                    _ => Box::new(MkvMux::multi(tracks)),
+                };
+                let run = run_stepped(feeds, mux, 10_000, downstream_first);
+                assert!(run.ended, "{at}: stalled after {} passes", run.passes);
+                assert!(run.elapsed <= 2 * WAIT_NS, "{at}: {} ns on the clock", run.elapsed);
+                let got = read_tracks(&run.file, tracks);
+                assert!(got[0].iter().map(|frame| &frame.0).eq(video.iter().map(|f| &f.bytes)));
+                if tracks == 2 {
+                    assert_eq!(got[1].len(), audio.len(), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// Two muxes hold of one pool and neither holds enough to be what the large frame waits for, so
+/// both must let go.
+#[test]
+fn a_large_frame_is_let_in_by_every_mux_that_holds_of_the_pool() {
+    let mut script = Vec::new();
+    for (index, frame) in pictures_before_a_large_one(8 << 20).into_iter().enumerate() {
+        script.push((index % 2, frame));
+    }
+    let mut pipeline = Pipeline::new();
+    let source = pipeline.add(Src::new(vec![video_track(), video_track()], script.clone()));
+    pipeline.set_element_pool(source, SLOT, ROOMY);
+    let files: [Arc<Mutex<Vec<u8>>>; 2] = Default::default();
+    for (pad, bytes) in files.iter().enumerate() {
+        let mux = pipeline.add(MkvMux::multi(1));
+        let sink = pipeline.add(Collect { bytes: Arc::clone(bytes) });
+        pipeline.link(source.src(SrcPad(pad as u32)), mux.sink(SinkPad(0))).expect("src -> mux");
+        pipeline.link(mux.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("mux -> sink");
+    }
+    let clock = MockClock::new();
+    let mut run = pipeline.step(Arc::new(clock.clone())).expect("step");
+    while !run.running().is_empty() {
+        run.service();
+        if let Some(group) = (0..run.groups()).find(|group| run.ready(*group)) {
+            run.pass(group).expect("pass");
+            continue;
+        }
+        let due = run.next_deadline().expect("a mux hears the wait");
+        clock.advance(Timestamp(due.0.saturating_sub(clock.now().0).max(1)));
+    }
+    run.finish().expect("the run ends clean");
+    assert!(clock.now().0 <= 2 * WAIT_NS, "{} ns on the clock", clock.now().0);
+    for (pad, bytes) in files.iter().enumerate() {
+        let got = read_tracks(&bytes.lock().unwrap(), 1);
+        let sent = script.iter().filter(|(to, _)| *to == pad).map(|(_, frame)| &frame.bytes);
+        assert!(got[0].iter().map(|frame| &frame.0).eq(sent), "mux {pad}");
     }
 }
 

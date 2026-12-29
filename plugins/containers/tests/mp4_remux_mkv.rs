@@ -234,8 +234,6 @@ fn av_mp4_remuxes_to_two_track_mkv() {
 
     let got = Arc::new(Mutex::new(Vec::new()));
     let mut p = Pipeline::new();
-    // the mux writes what it holds, out of order across tracks, where a pool runs short
-    p.set_pool(128 << 10, 1024);
     let src = p.add(ByteSrc { data: file, chunk: 1000, pos: 0 });
     let demux = p.add(Mp4Demux::passthrough(head));
     p.link(src.src(ByteSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");

@@ -97,6 +97,8 @@ struct HeldWait {
 #[derive(Default)]
 pub(crate) struct HeldWaits {
     waits: [Option<HeldWait>; POOLS_MAX],
+    /// Whether a wait outlasted [`WAIT_NS`] at the last pass.
+    over: bool,
 }
 
 /// The pools a mux holds buffers of this pass.
@@ -157,6 +159,7 @@ impl<'a> HeldPools<'a> {
             ctx.wake_within(std::time::Duration::from_nanos(left));
             *entry = Some(HeldWait { pool: pool.id, wait, since });
         }
+        seen.over = over;
         over || self.short()
     }
 }
@@ -693,11 +696,34 @@ impl MkvMuxN {
         }
     }
 
-    /// The merge of a pass. A short pool gets what is held now, queued or in the open Cluster.
+    /// Whether the queued frames alone keep a pool short, the open Cluster left out.
+    fn queue_short(&self) -> bool {
+        let mut held = HeldPools::default();
+        for (_, buf) in self.lanes.iter().flat_map(|lane| lane.queue.iter()) {
+            held.add(&buf.memory);
+        }
+        held.short()
+    }
+
+    /// The merge of a pass. A short pool gets the open Cluster first, which keeps the order across
+    /// tracks. The queues follow out of order where they alone keep it short, or a wait on it
+    /// lasts too long.
     fn merge_pass(&mut self, ctx: &mut Ctx) {
         let short = self.short(ctx);
-        self.merge(ctx, false, short);
-        if short && let Some(writer) = self.writer.as_mut() {
+        let over = short && self.waits.over;
+        self.merge(ctx, false, over);
+        if !short {
+            return;
+        }
+        self.cut_cluster(ctx);
+        if !over && self.queue_short() {
+            self.merge(ctx, false, true);
+            self.cut_cluster(ctx);
+        }
+    }
+
+    fn cut_cluster(&mut self, ctx: &mut Ctx) {
+        if let Some(writer) = self.writer.as_mut() {
             writer.cut_cluster_scatter(&mut self.out);
             self.drain_out(ctx);
         }
@@ -1165,6 +1191,31 @@ mod tests {
         frames_upto(&mut mux, &mut ctx, &upstream, 19, 20);
         assert_eq!(mux.held_bufs, 0, "at 8 held, half of 16, the wait ends");
         drop(writes);
+    }
+
+    /// The open Cluster holds most of a short pool, so closing it is enough. Frames ahead of what
+    /// the empty lane may still bring stay queued, in order.
+    #[test]
+    fn a_short_pool_takes_the_cluster_before_the_order() {
+        const SLOTS: u32 = 16;
+        let upstream = Pool::bounded(4096, SLOTS);
+        let (mut mux, mut ctx) = aac_lanes(2);
+        for index in 0..8 {
+            feed(&mut mux, &mut ctx, upstream.try_acquire().unwrap(), index);
+        }
+        let other = buffer(&mut ctx, &[0x21, 7, 0x5A], 7 * 1024 * 1_000_000_000 / 48_000);
+        mux.accept(&mut ctx, 1, other).unwrap();
+        mux.merge_pass(&mut ctx);
+        let (queued, written) = (mux.held_bufs, in_cluster(&mux));
+        assert!(written >= 7 && queued <= 2, "{written} in the Cluster, {queued} queued");
+        for index in 8..12 {
+            feed(&mut mux, &mut ctx, upstream.try_acquire().unwrap(), index);
+        }
+        assert_eq!(upstream.free_slots(), 4, "at the short mark");
+        mux.merge_pass(&mut ctx);
+        assert_eq!(in_cluster(&mux), 0, "the Cluster is closed");
+        assert!(mux.held_bufs >= 4, "{} still wait for the empty lane", mux.held_bufs);
+        assert!(upstream.free_slots() > 8, "{} slots free", upstream.free_slots());
     }
 
     /// One lane is never waited for, what it holds sits in the open Cluster.

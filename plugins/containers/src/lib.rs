@@ -46,11 +46,11 @@ pub mod mp3;
 pub mod mp4;
 #[cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 pub mod mpegts;
-#[cfg(any(feature = "ogg_demux", feature = "ogg_mux"))]
+#[cfg(any(feature = "mkv_demux", feature = "ogg_demux", feature = "ogg_mux"))]
 pub mod ogg;
 #[cfg(feature = "ps_demux")]
 pub mod ps;
-#[cfg(any(feature = "avi_demux", feature = "mkv_demux"))]
+#[cfg(any(feature = "avi_demux", feature = "mkv_demux", feature = "mp4_demux"))]
 pub mod retime;
 #[cfg(any(feature = "mkv_mux", feature = "ogg_mux"))]
 mod spill;

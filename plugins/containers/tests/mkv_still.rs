@@ -395,10 +395,10 @@ fn a_still_without_cues_shows_the_first_keyframe_from_its_target_on() {
 }
 
 #[test]
-fn a_still_past_the_last_keyframe_shows_one_before_it_and_the_run_goes_on() {
+fn a_still_past_the_last_keyframe_shows_it_and_the_run_goes_on() {
     for cues in [None, Some((1, 50))] {
         let mut play = Play::of(&build(Film { cues, ..FILM }), true, &[VIDEO, SOUND]);
-        assert_eq!(play.still(39_900), [vec![38_000], NONE, NONE], "{cues:?}");
+        assert_eq!(play.still(39_900), [vec![39_000], NONE, NONE], "{cues:?}");
         assert_eq!(play.still(30_900)[0], [31_000], "{cues:?}");
     }
 }

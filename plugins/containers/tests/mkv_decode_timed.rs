@@ -381,6 +381,57 @@ fn a_seek_leaves_each_picture_its_time() {
     }
 }
 
+/// An open group of an AVI starts without parameter sets, those of the first chunk lead it. So
+/// does one of the same chunks in Matroska.
+#[test]
+fn a_seek_past_the_only_parameter_sets_shows_pictures() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mkv_decode_timed");
+    let name = format!("{}_open.mkv", std::process::id());
+    let open = "libx264 -bf 3 -g 10 -b_strategy 0 -x264-params open-gop=1:b-pyramid=normal";
+    let Some((_, mut frames)) = encoded(&name, open) else { return };
+    let avi = dir.join(&name).with_extension("avi");
+    let made = Command::new("ffmpeg")
+        .env_remove("LD_LIBRARY_PATH")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(dir.join(&name))
+        .args(["-c", "copy", "-bsf:v", "h264_mp4toannexb", "-vtag", "H264"])
+        .arg(&avi)
+        .status();
+    assert!(made.is_ok_and(|status| status.success()));
+    let whole = std::fs::read(&avi).unwrap();
+    let movi = whole.windows(4).position(|octets| octets == b"movi").unwrap();
+    // without those ffmpeg puts in the strf too
+    let mut bare = whole.clone();
+    for at in 0..movi {
+        if matches!(whole[at..at + 5], [0, 0, 0, 1, 0x67 | 0x68]) {
+            bare[at + 4] = 0x0C;
+        }
+    }
+    let mut chunks = Vec::new();
+    let mut at = movi + 4;
+    while whole[at..at + 4] == *b"00dc" {
+        let size = u32::from_le_bytes(whole[at + 4..at + 8].try_into().unwrap()) as usize;
+        chunks.push(&whole[at + 8..at + 8 + size]);
+        at += 8 + size.next_multiple_of(2);
+    }
+    let sps = |chunk: &[u8]| chunk.windows(5).any(|octets| octets == [0, 0, 0, 1, 0x67]);
+    assert!(sps(chunks[0]) && !chunks[1..].iter().any(|chunk| sps(chunk)), "in the first alone");
+    // an empty one holds the place of a picture
+    chunks.retain(|chunk| !chunk.is_empty());
+    assert_eq!(chunks.len(), PICTURES);
+    frames.iter_mut().zip(&chunks).for_each(|(frame, chunk)| frame.data = chunk.to_vec());
+    let decoded: Vec<u64> = (0..PICTURES as u64).map(|at| at * FRAME).collect();
+    let mkv = muxed("V_MS/VFW/FOURCC", bitmap(b"H264", &[]), &frames, &decoded);
+    for film in [whole, bare, mkv] {
+        let through = play(&film, true, Some(H264()), None);
+        let sought = play(&film, true, Some(H264()), Some((30 * FRAME, SeekMode::Accurate)));
+        assert_eq!(through.len(), PICTURES);
+        // the seek is sent while the head plays, what was out ahead of it stays
+        let from = sought.iter().position(|one| one.pts >= Some(30 * FRAME)).expect("a picture");
+        assert!(sought[from..] == through[30..], "{} pictures", sought.len() - from);
+    }
+}
+
 /// The families the muxers here take.
 fn muxable() -> impl Iterator<Item = Films> {
     films(&WITH_B_FRAMES).filter(|film| film.what.starts_with("libx26"))

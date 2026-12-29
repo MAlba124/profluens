@@ -195,6 +195,8 @@ struct Film<'a> {
     laced: bool,
     /// The seconds a keyframe heads.
     key: &'a dyn Fn(u64) -> bool,
+    /// How far apart the keyframes of such a second are in ms.
+    apart: u64,
     /// The bytes of each picture in a second, none in one of 0.
     picture: &'a dyn Fn(u64) -> usize,
     /// `(start, duration)` in ms.
@@ -212,6 +214,7 @@ const FILM: Film<'static> = Film {
     states: &|s| s,
     laced: false,
     key: &|_| true,
+    apart: 1_000,
     picture: &|_| 2 << 10,
     captions: &[],
     open: false,
@@ -239,7 +242,7 @@ impl Film<'_> {
             for ms in pictures.filter(|_| picture > 0) {
                 // a lace of fixed sizes says the frames past the first ahead of them
                 let mut data = vec![0x10; picture];
-                data[0] |= u8::from(ms % 1_000 != 0 || !(self.key)(sec));
+                data[0] |= u8::from(ms % 1_000 % self.apart != 0 || !(self.key)(sec));
                 if self.laced {
                     data.insert(0, 1);
                 }
@@ -256,7 +259,7 @@ impl Film<'_> {
             let mut cluster = Vec::new();
             ebml::write_uint(&mut cluster, id::TIMESTAMP, (self.states)(sec) * 1_000);
             for (at, track, data) in blocks {
-                let key = track != 1 || (at == 0 && (self.key)(sec));
+                let key = track != 1 || (at % self.apart == 0 && (self.key)(sec));
                 let lace = if self.laced && track == 1 { 0x04 } else { 0 };
                 let flags = lace | if key && track != 3 { 0x80 } else { 0 };
                 let mut block = vec![0x80 | track, (at >> 8) as u8, at as u8, flags];
@@ -665,6 +668,29 @@ fn a_key_seek_starts_at_the_last_key_read_before_its_target_and_shows_the_first_
     play.until(|play| play.came(VIDEO, 1));
     assert_eq!(play.taken(VIDEO), [(140_000, true)]);
     assert_eq!(play.first_asked(), clusters[139]);
+}
+
+/// The bytes are at the back, so the one estimated for the target lies behind the last keyframe,
+/// and in the other film ahead of a Cluster with five.
+#[test]
+fn a_key_seek_with_no_key_from_its_target_on_shows_the_last_one_before_it() {
+    let picture = |s| if s < 50 { 200 } else { 6 << 10 };
+    let tail = Film { secs: 60, key: &|s| s % 10 == 0, picture: &picture, ..FILM };
+    let five = Film { secs: 60, key: &|s| s == 58, apart: 200, ..FILM };
+    for (film, to_ms, due) in [
+        (&tail, 59_500, 50_000),
+        (&tail, 65_000, 50_000),
+        (&five, 59_500, 58_800),
+        (&five, 65_000, 58_800),
+    ] {
+        let mut play = Play::of(&film.build(), &[VIDEO]);
+        play.until(|play| play.came(VIDEO, 3));
+        let plan = play.pipeline.control().seek(Timestamp(to_ms * MS), SeekMode::Key);
+        assert!(matches!(plan, Ok(SeekPlan::Seek { .. })), "{plan:?}");
+        play.seeks += 1;
+        play.until(|play| play.came(VIDEO, 1));
+        assert_eq!(play.taken(VIDEO), [(due, true)], "to {to_ms}");
+    }
 }
 
 #[test]
@@ -1149,6 +1175,20 @@ fn no_seek_waits_for_a_key_behind_a_source_that_has_nothing_more_or_pushes() {
         assert_eq!(plan, Ok(SeekPlan::Deferred), "{serves:?}");
         play.until(|_| false);
         assert_eq!(control.pending(), None, "{serves:?}");
+    }
+}
+
+#[test]
+fn a_seek_waits_for_a_first_key_where_the_cues_named_were_cut_off() {
+    let (file, cues) = cued_that(false);
+    let cut = &file[..cues as usize];
+    for held in [true, false] {
+        let set = |demux| if held { MkvDemux::with_held_start(demux) } else { demux };
+        let mut play = Play::with(Serving::Ranges, None, cut, &[VIDEO], set);
+        play.seek(35_000);
+        play.until(|_| false);
+        let video = play.taken(VIDEO);
+        assert_eq!((video[0], hole(&video, PICTURE_MS)), ((30_000, true), None), "held {held}");
     }
 }
 

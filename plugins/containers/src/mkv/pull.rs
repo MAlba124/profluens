@@ -130,6 +130,15 @@ fn followed(
     }
 }
 
+/// What a Cluster past the end of its Segment tells.
+pub(crate) const SHORT_SEGMENT: ReadError = ReadError::Malformed("a Cluster runs past its Segment");
+
+/// Whether the Cluster at `at` shows the Segment's size too small, as a writer leaves it that did
+/// not come back to it. FFmpeg's matroska_resync takes the Segment for one of no size then.
+pub(crate) fn past_segment(at: u64, cluster_end: Option<u64>, segment_end: Option<u64>) -> bool {
+    segment_end.is_some_and(|end| at >= end || cluster_end.is_some_and(|cluster| cluster > end))
+}
+
 /// Whether a Cluster led by its Timestamp lies in `body`, what an element not known holds of at
 /// most [`UNKNOWN_MAX`]. Its ID is then a damaged one, as a rule that of the Cluster before.
 pub(crate) fn holds_cluster(body: &[u8]) -> bool {
@@ -303,8 +312,8 @@ impl Walk {
     pub(crate) fn restart(&mut self, pos: u64, resync: bool) {
         (self.pos, self.resync, self.cluster_base_tick, self.window) = (pos, resync, 0, WINDOW);
         (self.cluster_at, self.cluster_end, self.vetted) = (None, None, None);
-        // from the start of the file its header says
-        self.end = self.head_end.filter(|_| pos > 0);
+        // from the start of the file its header says, past it another Segment does
+        self.end = self.head_end.filter(|&end| pos > 0 && pos < end);
         (self.claim, self.doubt, self.doubts, self.behind) = (None, None, 0, false);
         self.scale_stated.go(&mut self.scale, pos);
     }
@@ -433,6 +442,10 @@ impl Walk {
             (self.cluster_base_tick, self.cluster_at) = (0, Some(self.pos));
             (self.cluster, self.cluster_data) = (self.pos, data_start);
             self.cluster_end = header.size.map(|size| data_start.saturating_add(size));
+            if past_segment(self.pos, self.cluster_end, self.end) {
+                self.end = None;
+                (self.damage, self.damage_at) = (Some(SHORT_SEGMENT), self.pos);
+            }
             return Step::Skip { to: data_start };
         }
         let Some(size) = header.size else {
@@ -1505,6 +1518,19 @@ mod tests {
         assert!(grouped && run.blocks() == 5, "{} blocks", run.blocks());
     }
 
+    /// A restart in a file joined behind the first Segment is past no end of its own.
+    #[test]
+    fn a_restart_behind_the_first_segment_knows_no_end() {
+        let pool = Pool::new(1 << 16);
+        let mut file = vec![0; 100];
+        element(&mut file, id::CLUSTER, &[0xE7, 0x81, 0]);
+        let mut walk = Walk { head_end: Some(90), ..Walk::new() };
+        walk.restart(100, false);
+        let win = window(&pool, &file, 100, 64);
+        assert!(matches!(walk.next(Some(&win), &[]), Step::Skip { to: 105 }));
+        assert_eq!(walk.damage, None);
+    }
+
     /// Tracks of `numbers`.
     fn tracks_of(numbers: &[u64]) -> Vec<Track> {
         let mut body = Vec::new();
@@ -1513,7 +1539,7 @@ mod tests {
             ebml::write_uint(&mut entry, id::TRACK_NUMBER, number);
             element(&mut body, id::TRACK_ENTRY, &entry);
         }
-        crate::mkv::reader::parse_tracks(&body, &mut 0).expect("tracks")
+        crate::mkv::reader::parse_tracks(&body, &mut 0).expect("tracks").0
     }
 
     /// The Cluster's and the Segment's ends when known.

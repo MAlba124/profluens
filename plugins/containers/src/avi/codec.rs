@@ -3,6 +3,7 @@
 use profluens_audio::layout::LAYOUT_FIELD;
 use profluens_audio::{FIELD_CHANNELS, FIELD_RATE, FIELD_SAMPLE, SampleFormat};
 use profluens_codec_parsers::annexb::starts_with_key;
+use profluens_codec_parsers::config::{NalCodec, NalKind, annexb_param_sets, nal_ranges};
 use profluens_codec_parsers::mpeg::starts_intra;
 pub use profluens_codec_parsers::mpeg::vol_prefix;
 use profluens_codec_parsers::{ac3, mpeg_audio};
@@ -92,6 +93,36 @@ fn fourcc_upper(cc: crate::avi::riff::FourCc) -> crate::avi::riff::FourCc {
         cc[2].to_ascii_uppercase(),
         cc[3].to_ascii_uppercase(),
     ]
+}
+
+/// The head a decoder opens with in the extradata of a `strf`, an MPEG-4 VOL or H.264 parameter
+/// sets. Empty for one without and for other families, their units carry what they need.
+// Cold path, once per stream.
+#[allow(clippy::disallowed_methods)]
+pub fn head_in(family: &str, extradata: &[u8]) -> Vec<u8> {
+    let mut head = Vec::new();
+    match family {
+        FAMILY_MPEG4_ASP => head.extend_from_slice(vol_prefix(extradata).unwrap_or_default()),
+        FAMILY_H264_ANNEXB => {
+            let sps = |(at, _)| NalCodec::H264.kind(extradata[at]) == NalKind::Sps;
+            if nal_ranges(extradata).any(sps) {
+                annexb_param_sets(NalCodec::H264, extradata, &mut head);
+            }
+        }
+        _ => {}
+    }
+    head
+}
+
+/// The same ahead of the picture of a chunk, which may be cut behind it.
+pub fn head_ahead(family: &str, chunk: &[u8]) -> Vec<u8> {
+    let sets = match family {
+        FAMILY_H264_ANNEXB => nal_ranges(chunk)
+            .find(|&(at, _)| NalCodec::H264.kind(chunk[at]) == NalKind::Vcl)
+            .map_or(0, |(picture, _)| picture),
+        _ => chunk.len(),
+    };
+    head_in(family, &chunk[..sets])
 }
 
 /// Whether a video chunk is a picture a decode may start at.
@@ -514,4 +545,24 @@ mod tests {
 
     #[allow(dead_code)]
     fn _touch(_: FourCc) {}
+
+    #[test]
+    fn a_head_is_what_lies_ahead_of_the_picture_whole() {
+        let sets =
+            [&[0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x0A][..], &[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]];
+        let picture = [0, 0, 1, 0x65, 0x88, 0x84];
+        let chunk = [&[0, 0, 0, 1, 0x09, 0x10][..], &sets.concat(), &picture].concat();
+        let of = |chunk: &[u8]| head_ahead(FAMILY_H264_ANNEXB, chunk);
+        assert_eq!(of(&chunk), sets.concat(), "no delimiter and no picture");
+        assert_eq!(of(&chunk[..chunk.len() - 2]), sets.concat(), "cut in the picture");
+        // a PPS the end cuts reads as one of its own
+        for len in 0..chunk.len() - 2 {
+            assert!(of(&chunk[..len]).is_empty(), "cut at {len}");
+        }
+        assert!(of(&picture).is_empty());
+        assert!(of(&[sets[1], &picture].concat()).is_empty(), "no SPS");
+        assert_eq!(head_in(FAMILY_H264_ANNEXB, &sets.concat()), sets.concat(), "extradata whole");
+        assert!(head_in(FAMILY_H264_ANNEXB, &[1, 0x42, 0xC0, 0x0A]).is_empty(), "an avcC");
+        assert!(head_in(FAMILY_FLV1, &sets.concat()).is_empty());
+    }
 }

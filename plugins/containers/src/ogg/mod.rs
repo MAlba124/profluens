@@ -8,6 +8,7 @@ pub mod chain;
 pub mod comment;
 pub mod crc;
 pub mod duration;
+#[cfg(any(feature = "ogg_demux", feature = "ogg_mux"))]
 pub mod element;
 pub mod ident;
 #[cfg(feature = "ogg_mux")]
@@ -36,6 +37,7 @@ pub use duration::{
     GranuleClock, OGG_TAIL_FIRST, OGG_TAIL_LEN, granule_clock, last_granule, opus_duration_ns,
     stream_duration_ns, vorbis_duration_ns,
 };
+#[cfg(any(feature = "ogg_demux", feature = "ogg_mux"))]
 pub use element::DEFAULT_SERIAL;
 #[cfg(feature = "ogg_mux")]
 pub use element::OggMux;

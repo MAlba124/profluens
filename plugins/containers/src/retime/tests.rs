@@ -237,21 +237,32 @@ fn ue(bits: &mut BitWriter, value: u32) {
     bits.u(value + 1, width);
 }
 
-/// Pictures of a Baseline stream, order type 0 and no VUI, which E.2.1 lets reorder as deep as
-/// its 16 references.
-#[test]
-fn a_baseline_stream_waits_for_nothing() {
-    let start = [0, 0, 0, 1];
+const START: [u8; 4] = [0, 0, 0, 1];
+
+/// Sets of ids 0 with a frame_num of 4 bits, an order count of 8, 16 references and a picture of 4
+/// by 3 macroblocks. `reorder` is the depth a VUI states, `fields` lets a picture be a field.
+fn avc_sets(profile: u32, reorder: Option<u32>, fields: bool) -> Vec<u8> {
     let mut sps = BitWriter::new();
     sps.u(0x67, 8);
-    sps.u(66, 8);
+    sps.u(profile, 8);
     sps.u(0, 8);
     sps.u(10, 8);
-    // id, frame_num and order count of 4 bits, 16 references, 4 by 3 macroblocks
-    [0, 0, 0, 0, 16].into_iter().for_each(|value| ue(&mut sps, value));
+    [0, 0, 0, 4, 16].into_iter().for_each(|value| ue(&mut sps, value));
     sps.flag(false);
     [3, 2].into_iter().for_each(|value| ue(&mut sps, value));
-    sps.u(0b11000, 5);
+    sps.flag(!fields);
+    if fields {
+        sps.flag(false);
+    }
+    // direct_8x8_inference_flag, no cropping
+    sps.u(0b10, 2);
+    sps.flag(reorder.is_some());
+    if let Some(depth) = reorder {
+        // a VUI of its bitstream_restriction alone
+        sps.u(0, 8);
+        sps.u(0b11, 2);
+        [0, 0, 0, 0, depth, 16].into_iter().for_each(|value| ue(&mut sps, value));
+    }
     sps.flag(true);
     let mut pps = BitWriter::new();
     pps.u(0x68, 8);
@@ -262,26 +273,266 @@ fn a_baseline_stream_waits_for_nothing() {
     [0, 0, 0].into_iter().for_each(|value| ue(&mut pps, value));
     pps.u(0, 3);
     pps.flag(true);
-    let head = [&start[..], sps.as_bytes(), &start, pps.as_bytes()].concat();
-    let mut retime = Retime::new(Order::Poc, STEP, &head);
+    [&START[..], sps.as_bytes(), &START, pps.as_bytes()].concat()
+}
+
+/// A picture of one slice, an IDR where `key`, at order count `count`, a `field` true where it
+/// is the bottom one, None for a stream of frames alone.
+fn avc_picture(key: bool, num: u32, count: u32, field: Option<bool>) -> Vec<u8> {
+    let mut slice = BitWriter::new();
+    slice.u(if key { 0x65 } else { 0x41 }, 8);
+    [0, if key { 7 } else { 5 }, 0].into_iter().for_each(|value| ue(&mut slice, value));
+    slice.u(num % 16, 4);
+    if let Some(bottom) = field {
+        slice.flag(true);
+        slice.flag(bottom);
+    }
+    if key {
+        ue(&mut slice, 0);
+    }
+    // a zero octet at most, none to escape
+    slice.u(count, 8);
+    slice.u(0, 3);
+    slice.u(0xA5A5, 16);
+    [&START[..], slice.as_bytes()].concat()
+}
+
+/// The stamps of `units` in decode order, each unit with its time.
+fn stamped(retime: &mut Retime, units: &[(Vec<u8>, u64)]) -> Vec<u64> {
+    let (mut stamps, mut acts) = (Vec::new(), Vec::new());
+    for (unit, slot) in units {
+        retime.chunk(unit, *slot, &mut acts);
+        stamps.extend(std::iter::from_fn(|| retime.take()));
+    }
+    retime.finish(&mut acts);
+    stamps.extend(std::iter::from_fn(|| retime.take()));
+    assert_eq!(retime.held(), 0);
+    stamps
+}
+
+/// `units` a step apart, each stamp as the place its unit shows at.
+fn places(retime: &mut Retime, units: Vec<Vec<u8>>) -> Vec<u64> {
+    let timed: Vec<_> = units.into_iter().zip((0..).map(|nth| nth * STEP)).collect();
+    stamped(retime, &timed).into_iter().map(|stamp| stamp / STEP).collect()
+}
+
+/// Order type 0 and no VUI, which E.2.1 lets reorder as deep as its 16 references.
+#[test]
+fn a_baseline_stream_waits_for_nothing() {
+    let mut retime = Retime::new(Order::Poc, STEP, &avc_sets(66, None, false));
     assert_eq!(retime.sps.len(), 1);
     let mut acts = Vec::new();
     for nth in 0..12u32 {
-        let key = nth == 0;
-        let mut slice = BitWriter::new();
-        slice.u(if key { 0x65 } else { 0x41 }, 8);
-        [0, if key { 7 } else { 5 }, 0].into_iter().for_each(|value| ue(&mut slice, value));
-        slice.u(nth, 4);
-        if key {
-            ue(&mut slice, 0);
-        }
-        slice.u(2 * nth % 16, 4);
-        slice.u(0, 8);
-        slice.u(0xA5A5, 16);
-        let unit = [&start[..], slice.as_bytes()].concat();
+        let unit = avc_picture(nth == 0, nth, 2 * nth, None);
         retime.chunk(&unit, u64::from(nth) * STEP, &mut acts);
         assert_eq!(retime.take(), Some(u64::from(nth) * STEP), "{nth}");
     }
+}
+
+/// The reorder depth is of frames. Counted by units a frame of two fields used it up twice and
+/// its pictures showed ahead of the B ones behind them.
+#[test]
+fn a_field_is_half_a_frame_of_the_reorder_depth() {
+    // an IDR, then a P, a B referred to and two more, twice
+    let frames = [0, 4, 2, 1, 3, 8, 6, 5, 7];
+    let whole = |nth: usize| avc_picture(nth == 0, nth as u32, 2 * frames[nth], None);
+    let mut retime = Retime::new(Order::Poc, STEP, &avc_sets(77, Some(2), false));
+    let by_frame = places(&mut retime, (0..frames.len()).map(whole).collect());
+    assert_eq!(by_frame, frames.map(u64::from));
+    for bottom_first in [false, true] {
+        let fields = (0..frames.len()).flat_map(|nth| {
+            [false, true].map(|second| {
+                let count = 2 * frames[nth] + u32::from(second);
+                let bottom = second != bottom_first;
+                avc_picture(nth == 0 && !second, nth as u32, count, Some(bottom))
+            })
+        });
+        let mut retime = Retime::new(Order::Poc, STEP, &avc_sets(77, Some(2), true));
+        let by_field = places(&mut retime, fields.collect());
+        let want: Vec<u64> = by_frame.iter().flat_map(|place| [2 * place, 2 * place + 1]).collect();
+        assert_eq!(by_field, want, "bottom first {bottom_first}");
+    }
+}
+
+/// Fields of the deepest reorder there is are not cut off by the bound on what is held.
+#[test]
+fn a_reorder_of_16_frames_of_fields_is_held() {
+    let mut retime = Retime::new(Order::Poc, STEP, &avc_sets(77, None, true));
+    assert_eq!(retime.sps[0].num_reorder_frames(), 16);
+    // the frame behind the IDR shows last, behind 16 more
+    let field = |frame: u32, count: u32, bottom: bool| {
+        avc_picture(frame == 0 && !bottom, frame, 2 * count + u32::from(bottom), Some(bottom))
+    };
+    let counts = [0, 17].into_iter().chain(1..17);
+    let units = (0..)
+        .zip(counts.clone())
+        .flat_map(|(frame, count)| [false, true].map(|bottom| field(frame, count, bottom)));
+    let want: Vec<u64> =
+        counts.flat_map(|count| [2 * count, 2 * count + 1]).map(u64::from).collect();
+    assert_eq!(places(&mut retime, units.collect()), want);
+}
+
+/// MPEG-2 pictures that are fields, the second of an I frame is a P one.
+#[test]
+fn both_fields_of_an_mpeg2_frame_wait_for_the_next() {
+    let picture = |kind: u8, num: u8, structure: u8| {
+        let mut unit = vec![0, 0, 1, 0, num >> 2, num << 6 | kind << 3, 0, 0];
+        unit.extend([0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF0 | structure, 0x80, 0, 0, 0, 1, 1, 0x55]);
+        unit
+    };
+    let (i, p, b) = (1, 2, 3);
+    let frames = [(i, 0), (p, 3), (b, 1), (b, 2), (p, 6), (b, 4), (b, 5)];
+    let whole = frames.map(|(kind, num)| picture(kind, num, 3)).to_vec();
+    let mut retime = Retime::new(Order::Picture, STEP, &[]);
+    let by_frame = places(&mut retime, whole);
+    assert_eq!(by_frame, [0, 3, 1, 2, 6, 4, 5]);
+    for (first, second) in [(1, 2), (2, 1)] {
+        let fields = frames.iter().flat_map(|&(kind, num)| {
+            let other = if kind == i { p } else { kind };
+            [picture(kind, num, first), picture(other, num, second)]
+        });
+        let mut retime = Retime::new(Order::Picture, STEP, &[]);
+        let by_field = places(&mut retime, fields.collect());
+        let want: Vec<u64> = by_frame.iter().flat_map(|place| [2 * place, 2 * place + 1]).collect();
+        assert_eq!(by_field, want);
+    }
+}
+
+/// x265's sets of a 96 by 64 stream with three B-frames.
+const HEVC_SETS: [&[u8]; 3] = [
+    b"\x40\x01\x0c\x01\xff\xff\x01\x60\0\0\x03\0\x90\0\0\x03\0\0\x03\0\x1e\x95\x98\x09",
+    b"\x42\x01\x01\x01\x60\0\0\x03\0\x90\0\0\x03\0\0\x03\0\x1e\xa0\x30\x81\x05\x96\x56\x69\
+      \x24\xca\xf0\x16\x80\x80\0\0\x03\0\x80\0\0\x0c\x84",
+    b"\x44\x01\xc1\x72\xb4\x22\x40",
+];
+const TRAIL_N: u8 = 0;
+const TRAIL_R: u8 = 1;
+const BLA_N_LP: u8 = 18;
+const IDR: u8 = 20;
+const CRA: u8 = 21;
+
+fn hevc_head() -> Vec<u8> {
+    HEVC_SETS.iter().flat_map(|set| [&START[..], set].concat()).collect()
+}
+
+/// A picture of one I slice, `lsb` its order count of 8 bits.
+fn hevc_picture(kind: u8, lsb: u32) -> Vec<u8> {
+    let mut slice = BitWriter::new();
+    slice.flag(true);
+    if h265parse::is_irap(kind) {
+        slice.flag(false);
+    }
+    [0, 2].into_iter().for_each(|value| ue(&mut slice, value));
+    if !h265parse::is_idr(kind) {
+        slice.u(lsb, 8);
+        // a reference picture set of its own, empty
+        slice.flag(false);
+        [0, 0].into_iter().for_each(|value| ue(&mut slice, value));
+    }
+    slice.u(0xA5A5, 16);
+    slice.u(0xA5A5, 16);
+    [&START[..], &[kind << 1, 1], slice.as_bytes()].concat()
+}
+
+/// A sequence starts over at an IDR or BLA picture and at a CRA one behind an end of sequence.
+/// Its order counts do not compare with those before, whose pictures all show first.
+#[test]
+fn hevc_pictures_behind_a_new_start_show_behind_those_before() {
+    let before = [(IDR, 0), (TRAIL_R, 4), (TRAIL_R, 2)];
+    let run = |start: u8, ended: bool| {
+        let mut units: Vec<_> = before.iter().map(|&(kind, lsb)| hevc_picture(kind, lsb)).collect();
+        if ended {
+            units[2].extend([0, 0, 1, h265parse::NAL_EOS << 1, 1]);
+        }
+        units.extend([(start, 1), (TRAIL_R, 3)].map(|(kind, lsb)| hevc_picture(kind, lsb)));
+        places(&mut Retime::new(Order::HevcPoc, STEP, &hevc_head()), units)
+    };
+    for (start, ended) in [(IDR, false), (BLA_N_LP, false), (CRA, true)] {
+        assert_eq!(run(start, ended), [0, 2, 1, 3, 4], "type {start}");
+    }
+    // one that starts nothing counts on, here as the second of all
+    assert_eq!(run(CRA, false), [0, 4, 2, 1, 3]);
+}
+
+/// The sets a stream has in band alone order it.
+#[test]
+fn hevc_sets_in_band_order_the_pictures() {
+    let pictures = [(IDR, 0), (TRAIL_R, 4), (TRAIL_R, 2), (TRAIL_N, 1), (TRAIL_N, 3)];
+    let mut units: Vec<_> = pictures.iter().map(|&(kind, lsb)| hevc_picture(kind, lsb)).collect();
+    units[0].splice(..0, hevc_head());
+    let mut retime = Retime::new(Order::HevcPoc, STEP, &[]);
+    assert_eq!(places(&mut retime, units), [0, 4, 2, 1, 3]);
+}
+
+/// A run behind a seek counts from its own pictures, not from the last ones before the seek.
+#[test]
+fn a_reset_forgets_the_order_counts() {
+    // a key, one half the count's range on, and then two no later picture counts from
+    let hevc = [(IDR, 0), (TRAIL_R, 100), (TRAIL_R, 140)];
+    let hevc = hevc.map(|(kind, lsb)| hevc_picture(kind, lsb)).to_vec();
+    let avc = [(true, 0), (false, 100), (false, 140)];
+    let avc = avc.map(|(key, count)| avc_picture(key, count / 2, count, None)).to_vec();
+    let apart = [14, 10].map(|count| {
+        let mut picture = avc_picture(false, 5, count, None);
+        picture[START.len()] = 0x01;
+        picture
+    });
+    // the first field of a frame, and then both of another of its number
+    let lone = vec![avc_picture(true, 3, 0, Some(false))];
+    let field = |num, count, bottom| avc_picture(false, num, count, Some(bottom));
+    let pairs = [(3, 28), (4, 20), (5, 36), (6, 32)];
+    let pairs = pairs.map(|(num, count)| [field(num, count, true), field(num, count + 1, false)]);
+    let hevc_apart = [14, 10].map(|lsb| hevc_picture(TRAIL_N, lsb)).to_vec();
+    let cases = [
+        (Order::HevcPoc, hevc_head(), hevc, hevc_apart),
+        (Order::Poc, avc_sets(77, Some(2), false), avc, apart.to_vec()),
+        (Order::Poc, avc_sets(77, Some(1), true), lone, pairs.concat()),
+    ];
+    for (order, head, before, behind) in cases {
+        let what = format!("{order:?}, {} units", behind.len());
+        let mut retime = Retime::new(order, STEP, &head);
+        let fresh = places(&mut Retime::new(order, STEP, &head), behind.clone());
+        // nothing behind the last tells it is whole
+        let mut acts = Vec::new();
+        for (unit, nth) in before.iter().zip(0..) {
+            retime.chunk(unit, nth * STEP, &mut acts);
+        }
+        retime.reset();
+        assert_eq!(places(&mut retime, behind), fresh, "{what}");
+        assert!(!fresh.is_sorted(), "{what}, {fresh:?}");
+    }
+}
+
+/// Times that start over with a new sequence, as in a file joined from two, are not given to the
+/// pictures still waiting before it.
+#[test]
+fn a_new_sequence_leaves_the_pictures_before_it_their_times() {
+    let hevc = [(IDR, 0), (TRAIL_R, 4), (TRAIL_R, 2)].map(|(kind, lsb)| hevc_picture(kind, lsb));
+    let avc = [(true, 0), (false, 4), (false, 2)]
+        .map(|(key, count)| avc_picture(key, count / 2, count, None));
+    let heads = [hevc_head(), avc_sets(77, Some(2), false)];
+    for (order, head, units) in [(Order::HevcPoc, &heads[0], hevc), (Order::Poc, &heads[1], avc)] {
+        let times = [10, 11, 12, 0, 1, 2].map(|nth| nth * STEP);
+        let timed: Vec<_> = units.iter().chain(&units).cloned().zip(times).collect();
+        let stamps = stamped(&mut Retime::new(order, STEP, head), &timed);
+        assert_eq!(stamps, [10, 12, 11, 0, 2, 1].map(|nth| nth * STEP), "{order:?}");
+    }
+}
+
+/// A stashed B-VOP keeps its bytes once every unit before it is out.
+#[test]
+fn a_stash_outlives_the_units_before_it() {
+    let mut reorder = Reorder::new(Retime::new(Order::Vop, STEP, &vol()), BufferFlags::DELTA);
+    let (first, second) = (vop(1, true, 8), vop(2, true, 4));
+    reorder.push(&[&first[..], &second].concat(), Some(0), BufferFlags::KEYFRAME, None);
+    reorder.show_front();
+    assert_eq!(reorder.front().unwrap().1.bytes, first);
+    reorder.pop();
+    assert!(reorder.front().is_none());
+    // the byte DivX holds its place with
+    reorder.push(&[0x7F], Some(STEP), BufferFlags::DELTA, None);
+    assert_eq!(reorder.front().unwrap().1.bytes, second);
+    assert_eq!(reorder.front().unwrap().0, STEP);
 }
 
 /// Large units that never show, as a hostile file has them, go out by their octets.

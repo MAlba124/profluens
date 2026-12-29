@@ -133,6 +133,7 @@ const fn sink_desc(name: &'static str, sinks: &'static [PadDesc]) -> ElementDesc
 struct Recorded {
     buffers: Vec<Vec<u8>>,
     flags: Vec<BufferFlags>,
+    stamps: Vec<Option<u64>>,
     /// The family of each format the pad was told.
     families: Vec<String>,
     /// The warnings on the bus.
@@ -157,6 +158,7 @@ impl Element for RecSink {
         while let Some(buf) = inputs.pop() {
             rec.buffers.push(buf.memory.data().to_vec());
             rec.flags.push(buf.flags);
+            rec.stamps.push(buf.pts.nanos());
         }
         Ok(Flow::Ok)
     }
@@ -351,8 +353,9 @@ fn malformed_avcc_degrades_without_panic() {
     w.write_frame(&mut stream, 1, 0, f0, true).unwrap();
     w.finalize(&mut stream);
 
-    let bufs = run(stream, 500);
-    assert!(bufs.is_empty(), "no record and no SPS in band, nothing told and nothing sent");
+    let got = run_into(stream, 500, &SINK_DESC);
+    assert!(got.buffers.is_empty(), "no record and no SPS in band, nothing told and nothing sent");
+    assert_eq!(got.warnings.len(), 1, "but said at the end: {:?}", got.warnings);
 }
 
 const SPS: [u8; 6] = [0x67, 0x42, 0x00, 0x0A, 0x11, 0x22];
@@ -448,6 +451,29 @@ fn a_record_that_does_not_parse_leaves_nothing_as_stored() {
     assert_eq!(told(&got), Some("h264/annexb"));
 }
 
+/// Pictures timed by decode order are put out reframed, never as stored.
+#[test]
+fn a_track_of_an_avi_with_a_record_leaves_nothing_as_stored() {
+    let [key, delta] = pictures(false).map(|nals| length_prefixed(&nals));
+    let extra = record(false);
+    let track = vfw_track(b"avc1", &extra);
+    let mut writer = MatroskaWriter::new(vec![track]);
+    let mut stream = Vec::new();
+    writer.write_header(&mut stream).unwrap();
+    writer.write_frame(&mut stream, 1, 0, &key, true).unwrap();
+    writer.write_frame(&mut stream, 1, 40_000_000, &delta, false).unwrap();
+    writer.finalize(&mut stream);
+    let got = run_into(stream, 500, &STORED_DESC);
+    assert_eq!(got.buffers, reframed(false, 2));
+    assert_eq!(told(&got), Some("h264/annexb"));
+}
+
+fn vfw_track(fourcc: &[u8; 4], extra: &[u8]) -> TrackConfig {
+    let sizes = [40 + extra.len() as u32, 320, 240, 0x18_0001];
+    let bitmap = [&sizes.map(u32::to_le_bytes).concat()[..], fourcc, &[0; 20], extra].concat();
+    TrackConfig::video(1, "V_MS/VFW/FOURCC", bitmap, 320, 240)
+}
+
 /// The HEVC stream played into a sink of `first`, which a sink of `second` takes over from while
 /// it runs. What each took.
 fn relinked(first: &'static ElementDesc, second: &'static ElementDesc) -> [Recorded; 2] {
@@ -456,7 +482,15 @@ fn relinked(first: &'static ElementDesc, second: &'static ElementDesc) -> [Recor
 
 /// [`relinked`], or with `cut` off the second sink beside the first on the one pad.
 fn spliced(first: &'static ElementDesc, second: &'static ElementDesc, cut: bool) -> [Recorded; 2] {
-    let stream = nal_stream(true, record(true), 120);
+    spliced_over(nal_stream(true, record(true), 120), first, second, cut)
+}
+
+fn spliced_over(
+    stream: Vec<u8>,
+    first: &'static ElementDesc,
+    second: &'static ElementDesc,
+    cut: bool,
+) -> [Recorded; 2] {
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let mut p = Pipeline::with(DebugSpec::parse("debug"), false, Arc::new(clock.clone()));
     p.set_debug(DebugSpec::default());
@@ -500,6 +534,65 @@ fn spliced(first: &'static ElementDesc, second: &'static ElementDesc, cut: bool)
     run.finish().expect("finish");
     drop(p);
     recs.map(|r| std::mem::take(&mut *r.lock().unwrap()))
+}
+
+/// A decoder that takes over opens with the sets the first block of the file alone has.
+#[test]
+fn sets_in_the_first_block_alone_lead_the_consumer_that_takes_over() {
+    for (hevc, codec_id) in [(false, "V_MPEG4/ISO/AVC"), (true, "V_MPEGH/ISO/HEVC")] {
+        let sets: Vec<&[u8]> = if hevc { HEVC_SETS.to_vec() } else { vec![&SPS, &PPS] };
+        for frame in [length_prefixed as fn(&[&[u8]]) -> Vec<u8>, annex_b] {
+            let [key, delta] = pictures(hevc);
+            let track = TrackConfig::video(1, codec_id, Vec::new(), 320, 240);
+            let mut writer = MatroskaWriter::new(vec![track]);
+            let mut stream = Vec::new();
+            writer.write_header(&mut stream).unwrap();
+            for at in 0..120u64 {
+                let nals = if at.is_multiple_of(10) { &key } else { &delta };
+                let block = match at {
+                    0 => frame(&[&sets[..], nals].concat()),
+                    _ => frame(nals),
+                };
+                let pts = at * 40_000_000;
+                writer.write_frame(&mut stream, 1, pts, &block, at.is_multiple_of(10)).unwrap();
+            }
+            writer.finalize(&mut stream);
+            let [first, second] = spliced_over(stream, &SINK_DESC, &SINK_DESC, true);
+            assert_eq!(first.buffers[0], annex_b(&[&sets[..], &key].concat()), "{codec_id}");
+            assert!(tail_of(&second, &reframed(hevc, 120)), "{codec_id} from a key on");
+            assert_eq!(second.buffers[0], annex_b(&sets), "{codec_id}, led by the sets");
+            assert!(second.flags[0].contains(BufferFlags::HEADER));
+        }
+    }
+}
+
+/// Pictures held for their order when another consumer takes over are none of its own, it has
+/// each from its first key on by the time it shows at.
+#[test]
+fn a_relink_among_pictures_held_for_their_order_leaves_each_its_time() {
+    const FRAME: u64 = 40_000_000;
+    // I P B B P B B P B B in decode order, a number leads each
+    let place = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8];
+    let mut writer = MatroskaWriter::new(vec![vfw_track(b"MPG2", &[])]);
+    let mut stream = Vec::new();
+    writer.write_header(&mut stream).unwrap();
+    for at in 0..120u8 {
+        let kind = [1, 2, 3, 3, 2, 3, 3, 2, 3, 3][usize::from(at % 10)];
+        let picture = [at, 0xFF, 0, 0, 1, 0, 0, kind << 3, 0xFF];
+        writer.write_frame(&mut stream, 1, u64::from(at) * FRAME, &picture, kind == 1).unwrap();
+    }
+    writer.finalize(&mut stream);
+    let [first, second] = spliced_over(stream, &ANY_DESC, &ANY_DESC, true);
+    for (who, got) in [("first", &first), ("second", &second)] {
+        for (picture, stamp) in got.buffers.iter().zip(&got.stamps) {
+            let (group, at) = (u64::from(picture[0] / 10), usize::from(picture[0] % 10));
+            assert_eq!(*stamp, Some((group * 10 + place[at]) * FRAME), "{who} {}", picture[0]);
+        }
+    }
+    let numbers: Vec<u8> = second.buffers.iter().map(|picture| picture[0]).collect();
+    assert_eq!(numbers[0] % 10, 0, "from a key on");
+    assert!(numbers.is_sorted_by(|one, next| one + 1 == *next), "{numbers:?}");
+    assert_eq!(numbers.last(), Some(&119));
 }
 
 /// The frames of `rec` past its head, which are the stream's from some key picture on.

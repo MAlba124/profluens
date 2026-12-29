@@ -5,11 +5,12 @@
 // Test fixtures and a test rig, not an element.
 #![allow(clippy::disallowed_methods)]
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use profluens_codec_parsers::record::nal_head_from_config;
-use profluens_containers::mkv::ebml::{self, id};
+use profluens_containers::mkv::ebml::{self, ReadError, id};
 use profluens_containers::mkv::{MatroskaReader, MkvDemux, Parsed};
 use profluens_containers::mp4::Mp4Reader;
 use profluens_core::batch::Inputs;
@@ -73,6 +74,8 @@ struct MemSrc {
     pos: usize,
     stamp: Timestamp,
     chunk: usize,
+    /// The first read from here is never answered.
+    withholds: Range<u64>,
 }
 
 impl Element for MemSrc {
@@ -102,6 +105,10 @@ impl Element for MemSrc {
                 buf.memory.as_mut_full()[..n].copy_from_slice(&self.file[from..from + n]);
                 buf.memory.set_len(n);
                 self.asked.lock().unwrap().push(offset);
+                if self.withholds.contains(&offset) {
+                    self.withholds = 0..0;
+                    continue;
+                }
                 self.most.fetch_max(len, Ordering::Relaxed);
                 ctx.serve(OUT, tag, buf);
             }
@@ -145,6 +152,7 @@ struct Rec {
 
 struct RecSink {
     out: Arc<Mutex<Vec<Rec>>>,
+    heads: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl Element for RecSink {
@@ -155,6 +163,7 @@ impl Element for RecSink {
     fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
         while let Some(buf) = inputs.pop() {
             if buf.flags.contains(BufferFlags::HEADER) {
+                self.heads.lock().unwrap().push(buf.memory.data().to_vec());
                 continue;
             }
             self.out.lock().unwrap().push(Rec {
@@ -174,12 +183,23 @@ impl Element for RecSink {
 
 enum Seek {
     None,
-    Bytes { to_byte: u64, at: Timestamp },
-    Time { to: Timestamp, mode: SeekMode },
+    Bytes {
+        to_byte: u64,
+        at: Timestamp,
+    },
+    Time {
+        to: Timestamp,
+        mode: SeekMode,
+    },
+    /// To the key ahead of here, and again as the first read of the first Cluster gets no answer.
+    Twice {
+        to: Timestamp,
+    },
 }
 
 struct Ran {
     frames: Vec<Rec>,
+    heads: Vec<Vec<u8>>,
     /// Where each read of a pull starts.
     asked: Vec<u64>,
     most: u32,
@@ -198,10 +218,13 @@ fn play(file: &[u8], pull: bool, chunk: usize, seek: Seek) -> Ran {
     play_to(file, pull, chunk, 0, seek)
 }
 
-/// [`play`] with the seek sent once `shown` frames are out.
+/// [`play`] with the seek sent once `shown` frames are out, or [`AHEAD`] of the first.
 fn play_to(file: &[u8], pull: bool, chunk: usize, shown: usize, seek: Seek) -> Ran {
     play_known(file, None, (pull, chunk), shown, seek)
 }
+
+/// Everything ahead of the sinks done, which have had no pass yet.
+const AHEAD: usize = usize::MAX;
 
 /// [`play_to`] of a file known to be `len` octets long.
 fn play_known(file: &[u8], len: Option<u64>, how: (bool, usize), shown: usize, seek: Seek) -> Ran {
@@ -234,10 +257,18 @@ fn play_by(
     demux: MkvDemux,
     file: &[u8],
     (pull, chunk): (bool, usize),
-    shown: usize,
+    mut shown: usize,
     seek: Seek,
     only: Option<&[usize]>,
 ) -> Ran {
+    let withholds = match seek {
+        Seek::Twice { .. } => {
+            let cluster = file.windows(4).position(|octets| octets == id::CLUSTER).unwrap() as u64;
+            cluster..cluster + 1
+        }
+        _ if shown == AHEAD => file.len() as u64..u64::MAX,
+        _ => 0..0,
+    };
     let clock = MockClock::new();
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut p = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
@@ -250,6 +281,7 @@ fn play_by(
         pos: 0,
         stamp: Timestamp::NONE,
         chunk,
+        withholds,
     });
     let demux = p.add(demux);
     p.set_element_pool(src, 1 << 20, 8);
@@ -257,17 +289,18 @@ fn play_by(
     p.link(src.src(OUT), demux.sink(MkvDemux::IN)).unwrap();
     let added = p.preroll().unwrap();
     let out = Arc::new(Mutex::new(Vec::new()));
+    let heads = Arc::new(Mutex::new(Vec::new()));
     let linked = |pad: usize| only.is_none_or(|only| only.contains(&pad));
     for (_, a) in added.srcs.iter().enumerate().filter(|(pad, _)| linked(*pad)) {
-        let sink = p.add(RecSink { out: Arc::clone(&out) });
+        let sink = p.add(RecSink { out: Arc::clone(&out), heads: Arc::clone(&heads) });
         p.link(demux.src(a.pad), sink.sink(SinkPad(0))).unwrap();
     }
     let mut run = p.step(Arc::clone(&shared)).unwrap();
     let control = p.control();
     let mut seek = Some(seek);
-    let mut failed = false;
+    let (mut failed, mut idle) = (false, false);
     for passes in 0u64.. {
-        if out.lock().unwrap().len() >= shown {
+        if idle || out.lock().unwrap().len() >= shown {
             match seek.take() {
                 Some(Seek::Bytes { to_byte, at }) => {
                     control.seek_bytes(at, &[(ALL, to_byte, at)]).unwrap();
@@ -275,15 +308,23 @@ fn play_by(
                 Some(Seek::Time { to, mode }) => {
                     control.seek(to, mode).unwrap();
                 }
+                Some(Seek::Twice { to }) => {
+                    control.seek(to, SeekMode::Keyframe).unwrap();
+                    seek = Some(Seek::Time { to, mode: SeekMode::Keyframe });
+                    shown = AHEAD;
+                }
                 Some(Seek::None) | None => {}
             }
         }
         assert!(passes < 2_000_000, "the run did not end");
-        let ready: Vec<usize> = (0..run.groups()).filter(|g| run.ready(*g)).collect();
+        let holds = shown == AHEAD && seek.is_some();
+        let groups = run.groups() - usize::from(holds);
+        let ready: Vec<usize> = (0..groups).filter(|g| run.ready(*g)).collect();
         if ready.is_empty() {
             match run.next_deadline() {
                 Some(at) if at > clock.now() => clock.advance(Timestamp(at.0 - clock.now().0)),
                 Some(_) => {}
+                None if seek.is_some() => idle = true,
                 None => break,
             }
             continue;
@@ -306,7 +347,8 @@ fn play_by(
     let frames = Arc::try_unwrap(out).unwrap().into_inner().unwrap();
     let asked = asked.lock().unwrap().clone();
     let most = most.load(Ordering::Relaxed);
-    Ran { frames, asked, most, failed, warnings }
+    let heads = heads.lock().unwrap().clone();
+    Ran { frames, heads, asked, most, failed, warnings }
 }
 
 fn el(out: &mut Vec<u8>, eid: &[u8], body: &[u8]) {
@@ -646,6 +688,11 @@ fn a_file_cut_short_says_so_once() {
         let seek = Seek::Time { to: Timestamp(5 * S), mode: SeekMode::Keyframe };
         let said = play_known(&whole[..cuts[1]], Some(cuts[1] as u64), mode, 14, seek).warnings;
         assert_eq!(said.len(), 1, "{how} with a seek: {said:?}");
+        // to the end again behind a seek the sink has seen nothing of it yet
+        let seek = Seek::Time { to: Timestamp(5 * S), mode: SeekMode::Keyframe };
+        let ran = play_known(&whole[..cuts[1]], Some(cuts[1] as u64), mode, AHEAD, seek);
+        assert_eq!(ran.warnings.len(), 1, "{how}, read to the end twice: {:?}", ran.warnings);
+        assert!(!ran.frames.is_empty());
         assert_eq!(known(&whole, whole.len()), [""; 0], "{how} whole");
         assert_eq!(known(&live, live.len()), [""; 0], "{how} live");
         assert_eq!(known(&live[..live.len() - 20], live.len() - 20), [""; 0], "{how} live cut");
@@ -725,7 +772,17 @@ fn discard_padding_reaches_the_decoder_of_every_sound_that_times_itself() {
     ac3.resize(1792, 0);
     // 1 ms of 24, 32 and 21.333 ms, and 48 of 480 frames
     type Case<'a> = (&'a str, &'a [u8], &'a [u8], u64, usize);
-    let cases: [Case; 4] = [
+    let info = [16, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0x0B, 0xB8, 0x02, 0xF0, 0, 0, 0, 0];
+    let flac = [&b"fLaC\x80\0\0\x22"[..], &info, &[0; 16]].concat();
+    let mut alac = [0; 24];
+    (alac[2], alac[22], alac[23]) = (16, 0xBB, 0x80);
+    let dts = [0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x7D, 0xB2, 0x74, 0];
+    let cases: [Case; 8] = [
+        // 1 ms of 85.333 ms twice, 10.667 and 0.833 ms
+        ("A_FLAC", &flac, &[0xFF, 0xF8, 0xC0, 0x18, 0, 0, 0, 0], 84_333_333, 8),
+        ("A_ALAC", &alac, &[0x20, 0, 0], 84_333_333, 3),
+        ("A_DTS", &[], &dts, 9_666_666, 10),
+        ("A_TRUEHD", &[], &[0xF0, 0x02, 0, 0], 0, 4),
         ("A_MPEG/L3", &[], &[0xFF, 0xFB, 0x94, 0], 23_000_000, 4),
         ("A_AC3", &[], &ac3, 31_000_000, 1792),
         ("A_AAC", &[0x11, 0x90], &[0x21, 0x10], 20_333_333, 2),
@@ -827,6 +884,30 @@ fn seek_head(target: &[u8], pos: u64) -> Vec<u8> {
         &[binary(id::SEEK_ID, target), binary(id::SEEK_POSITION, &pos.to_be_bytes())],
     );
     master(id::SEEK_HEAD, &[entry])
+}
+
+/// `clusters` a second apart, each cued.
+fn cued_file(track: Vec<u8>, clusters: &[Vec<u8>]) -> Vec<u8> {
+    let mut info = uint(id::TIMESTAMP_SCALE, MS);
+    ebml::write_f64(&mut info, id::DURATION, clusters.len() as f64 * 1000.0);
+    let head_len = seek_head(id::CUES, 0).len();
+    let mut body = vec![0u8; head_len];
+    body.extend(master(id::INFO, &[info]));
+    body.extend(master(id::TRACKS, &[track]));
+    let mut points = Vec::new();
+    for (second, cluster) in (0..).zip(clusters) {
+        let at = binary(id::CUE_CLUSTER_POSITION, &(body.len() as u64).to_be_bytes());
+        let track = master(id::CUE_TRACK_POSITIONS, &[uint(id::CUE_TRACK, 1), at]);
+        points.push(master(id::CUE_POINT, &[uint(id::CUE_TIME, second * 1000), track]));
+        body.extend(cluster);
+    }
+    let cues_at = body.len() as u64;
+    body.extend(master(id::CUES, &points));
+    body.splice(..head_len, seek_head(id::CUES, cues_at));
+    let mut film =
+        master(id::EBML, &[text(id::DOC_TYPE, "matroska"), uint(id::DOC_TYPE_VERSION, 4)]);
+    el(&mut film, id::SEGMENT, &body);
+    film
 }
 
 /// Its front SeekHead names only a second one at the end, which names the Cues. The first
@@ -1178,13 +1259,14 @@ fn a_cluster_in_an_element_not_known_is_played() {
     }
 }
 
-/// A size too small for its Segment, as a writer leaves that never came back to it. The Cluster
-/// it ends in is lost and the rest played.
+/// A size too small for its Segment, as a writer leaves that never came back to it. It is told and
+/// all is played, the rest of the Cluster it ends in was lost.
 #[test]
 fn clusters_past_the_end_a_segment_states_are_played() {
     let film = file(MS, Some(8000.0), &[vp8_track()], &vp8_clusters(2000, 4));
     let segment = film.windows(4).position(|four| four == id::SEGMENT).unwrap();
     let second = cluster_offsets(&film)[1];
+    let want = play(&film, true, 0, Seek::None).pts();
     let header = ebml::read_element_header(&film, segment).unwrap();
     let mut short = film[..segment].to_vec();
     ebml::write_id(&mut short, id::SEGMENT);
@@ -1193,8 +1275,8 @@ fn clusters_past_the_end_a_segment_states_are_played() {
     for (pull, chunk) in MODES {
         let ran = play(&short, pull, chunk, Seek::None);
         assert!(!ran.failed);
-        assert_eq!(clusters_seen(&ran), [0, 2, 3], "pull {pull} chunk {chunk}");
-        assert!(!ran.warnings.is_empty(), "told");
+        assert_eq!(ran.pts(), want, "pull {pull} chunk {chunk}");
+        assert!(ran.warnings.iter().any(|told| told.contains("past its Segment")), "told");
     }
 }
 
@@ -1510,6 +1592,101 @@ fn a_picture_on_a_track_of_start_codes_is_never_read_by_lengths() {
     }
 }
 
+/// H.264 of an AVI has its parameter sets in the first picture alone as a rule. A seek sent ahead
+/// of it dropped every picture behind and said nothing, for nothing told how they are framed.
+#[test]
+fn a_seek_past_the_only_parameter_sets_takes_them_from_the_first_block() {
+    let prefixed = |nals: &[&[u8]]| -> Vec<u8> {
+        nals.iter().flat_map(|nal| [&(nal.len() as u32).to_be_bytes(), *nal].concat()).collect()
+    };
+    let started = |nals: &[&[u8]]| -> Vec<u8> {
+        nals.iter().flat_map(|nal| [&[0, 0, 0, 1], *nal].concat()).collect()
+    };
+    // Baseline of 64 by 48, which shows as it is decoded
+    let sets: [&[u8]; 2] =
+        [&[0x67, 0x42, 0xC0, 0x0A, 0xDA, 0x11, 0x3E, 0x40], &[0x68, 0xCE, 0x3C, 0x80]];
+    // units past what is read at first, and past all that is read
+    for (long, told) in [(20, true), (200 << 10, true), (5 << 20, false)] {
+        let sei = [&[6, 5][..], &vec![0x55; long]].concat();
+        let own = master(
+            id::TRACK_ENTRY,
+            &[
+                uint(id::TRACK_NUMBER, 1),
+                uint(id::TRACK_TYPE, 1),
+                text(id::CODEC_ID, "V_MPEG4/ISO/AVC"),
+                master(id::VIDEO, &[uint(id::PIXEL_WIDTH, 64), uint(id::PIXEL_HEIGHT, 48)]),
+            ],
+        );
+        type Framing<'a> = (Vec<u8>, &'a dyn Fn(&[&[u8]]) -> Vec<u8>);
+        let framings: [Framing; 3] =
+            [(vfw_track(b"H264"), &started), (own.clone(), &started), (own, &prefixed)];
+        for (track, frame) in framings {
+            let clusters: Vec<Vec<u8>> = (0..8u8)
+                .map(|at| {
+                    let slice: &[u8] = &[0x65, 0x88, 0x84, 0x20 + at];
+                    let key = match at {
+                        0 => frame(&[&sei, sets[0], sets[1], slice]),
+                        _ => frame(&[&[9, 0xF0], slice]),
+                    };
+                    let blocks = [
+                        simple_block(1, 0, 0x80, &key),
+                        simple_block(1, 40, 0, &frame(&[&[0x41, 0x9A, 0x20 + at]])),
+                    ];
+                    cluster(u64::from(at) * 1000, &blocks)
+                })
+                .collect();
+            let film = cued_file(track, &clusters);
+            let whole = play(&film, true, 0, Seek::None);
+            assert_eq!((whole.frames.len(), whole.heads.len()), (16, 0));
+            let seek = Seek::Time { to: Timestamp(5 * S), mode: SeekMode::Keyframe };
+            let ran = play(&film, true, 0, seek);
+            assert!(!ran.failed);
+            if !told {
+                assert!(ran.frames.is_empty());
+                assert_eq!(ran.warnings.len(), 1, "said once: {:?}", ran.warnings);
+                continue;
+            }
+            let from = 5000..=7000;
+            let want = from.step_by(1000).flat_map(|at| [Some(at * MS), Some((at + 40) * MS)]);
+            assert_eq!(ran.pts(), want.collect::<Vec<_>>(), "{long}");
+            assert!(ran.frames.iter().step_by(2).all(|frame| frame.key));
+            assert_eq!(ran.heads, [started(&sets)], "the sets lead");
+            assert_eq!(ran.warnings, [""; 0]);
+            let again = play(&film, true, 0, Seek::Twice { to: Timestamp(5 * S) });
+            assert_eq!(again.pts(), ran.pts(), "the seek again while the sets are read");
+            assert_eq!(again.heads, ran.heads);
+            // sent later the first block told both
+            let later = Seek::Time { to: Timestamp(5 * S), mode: SeekMode::Keyframe };
+            let ran = play_to(&film, true, 0, 1, later);
+            assert_eq!(ran.heads, [started(&sets)]);
+            assert_eq!(ran.pts().last(), Some(&Some(7040 * MS)));
+        }
+    }
+}
+
+/// The blocks read for parameter sets alone are none of the run's, which gives a track up behind
+/// 256 it cannot use.
+#[test]
+fn blocks_read_for_their_sets_alone_leave_a_track_its_chance() {
+    let started = |nals: &[&[u8]]| -> Vec<u8> {
+        nals.iter().flat_map(|nal| [&[0, 0, 0, 1], *nal].concat()).collect()
+    };
+    let slices = |count: i16| (0..count).map(|at| (at, started(&[&[0x41, 0x9A, 0x20]])));
+    let block = |(at, unit): (i16, Vec<u8>)| simple_block(1, at, 0, &unit);
+    let mut first: Vec<Vec<u8>> = slices(200).map(block).collect();
+    first.push(simple_block(1, 300, 0, &started(&[&[&[6, 5][..], &vec![0x55; 5 << 20]].concat()])));
+    let mut second: Vec<Vec<u8>> = slices(100).map(block).collect();
+    let sets: [&[u8]; 2] =
+        [&[0x67, 0x42, 0xC0, 0x0A, 0xDA, 0x11, 0x3E, 0x40], &[0x68, 0xCE, 0x3C, 0x80]];
+    let key = started(&[sets[0], sets[1], &[0x65, 0x88, 0x84, 0x20]]);
+    second.push(simple_block(1, 500, 0x80, &key));
+    let film = cued_file(vfw_track(b"H264"), &[cluster(0, &first), cluster(1000, &second)]);
+    let seek = Seek::Time { to: Timestamp(S), mode: SeekMode::Keyframe };
+    let ran = play(&film, true, 0, seek);
+    assert!(!ran.failed);
+    assert_eq!(ran.pts(), [Some(1500 * MS)]);
+}
+
 /// `groups` of ten MPEG-2 pictures I P B B P B B P B B in decode order, a Cluster each, by a
 /// fourcc and by the times of decode order. A picture starts with its number, `shown_at` says
 /// when it shows.
@@ -1572,6 +1749,31 @@ fn a_seek_drops_the_pictures_that_wait_for_their_order() {
                 assert_eq!(numbers.last(), Some(&199), "{how}");
             }
         }
+    }
+}
+
+/// Pictures laced in one Block follow it by the track's frame time, each its place in the order.
+#[test]
+fn laced_pictures_of_an_avi_are_stamped_by_the_order_they_show_in() {
+    let picture = |number: u8, kind: u8| [number, 0xFF, 0, 0, 1, 0, 0, kind << 3, 0xFF];
+    let kinds = [1, 2, 3, 3, 2, 3, 3, 2, 3, 3];
+    let blocks: Vec<Vec<u8>> = (0..5u8)
+        .map(|at| {
+            let two = [2 * at, 2 * at + 1].map(|n| picture(n, kinds[usize::from(n)])).concat();
+            // two frames of one size
+            let flags = if at == 0 { 0x84 } else { 0x04 };
+            simple_block(1, i16::from(at) * 80, flags, &[&[1], &two[..]].concat())
+        })
+        .collect();
+    let mut entry = vfw_track(b"MPG2");
+    let lasts = uint(id::DEFAULT_DURATION, 40 * MS);
+    entry = [&entry[..1], &[entry[1] + lasts.len() as u8], &entry[2..], &lasts].concat();
+    let film = file(MS, None, &[entry], &[cluster(0, &blocks)]);
+    for (pull, chunk) in MODES {
+        let ran = play(&film, pull, chunk, Seek::None);
+        let numbers: Vec<u8> = ran.frames.iter().map(|frame| frame.first).collect();
+        assert_eq!(numbers, (0..10).collect::<Vec<u8>>(), "pull {pull}");
+        assert!(ran.frames.iter().all(|frame| frame.pts == shown_at(frame.first)), "{pull}");
     }
 }
 
@@ -1767,6 +1969,73 @@ fn noise_ahead_of_the_clusters_costs_nothing_and_all_who_read_the_head_agree() {
     }
 }
 
+/// What a reader makes of `film` cut into pushes of `piece` octets.
+#[derive(Debug, PartialEq)]
+struct ReadBy {
+    failed: bool,
+    tracks: String,
+    scale: u64,
+    duration: Option<u64>,
+    damage: Option<(u64, ReadError)>,
+    frames: Vec<(u64, u64, Vec<u8>)>,
+}
+
+fn read_by(film: &[u8], piece: usize) -> ReadBy {
+    let mut reader = MatroskaReader::new();
+    let failed = film.chunks(piece).any(|part| reader.push(part).is_err());
+    let failed = failed || reader.finish().is_err();
+    let damage_at = reader.damage_at();
+    ReadBy {
+        failed,
+        tracks: format!("{:?}", reader.tracks()),
+        scale: reader.timestamp_scale(),
+        duration: reader.duration_ns(),
+        damage: reader.take_damage().map(|cause| (damage_at, cause)),
+        frames: std::iter::from_fn(|| reader.next_frame())
+            .map(|frame| (frame.track_number, frame.pts_ns, frame.data))
+            .collect(),
+    }
+}
+
+/// An element that claims a little more than the walk of the head skips was skipped as it came
+/// and not held, the search past damage then had none of it to look through. A file pushed at
+/// once gave the tracks in it and one pushed by the octet none.
+#[test]
+fn a_damaged_head_reads_the_same_however_its_file_is_cut() {
+    const SMALL: u64 = 64 << 10;
+    let claims = [0, 40, SMALL - 4, SMALL, SMALL + 1, SMALL + 9, 2 * SMALL - 40, 3 * SMALL];
+    let names = [&[0x5B][..], &[0x55, 0x44], id::VOID, id::TAGS, id::ATTACHMENTS, id::SEEK_HEAD];
+    let (mut heads, mut found) = (0, 0);
+    let mut alike = |film: &[u8], what: &dyn std::fmt::Display| {
+        let whole = read_by(film, film.len());
+        for piece in 1..film.len() {
+            assert_eq!(read_by(film, piece), whole, "{what}, cut by {piece}");
+        }
+        (heads, found) = (heads + 1, found + usize::from(whole.frames.len() == 6));
+    };
+    for sized in [false, true] {
+        let (film, starts) = headed_film(sized, &[]);
+        for (which, &at) in starts.iter().enumerate() {
+            for (name, claim) in names.iter().flat_map(|name| claims.map(|claim| (name, claim))) {
+                // alone and behind one not known
+                for ahead in [&[][..], &[0x55, 0x45, 0x81, 0]] {
+                    let mut broken = [&film[..at], ahead, name].concat();
+                    ebml::write_size(&mut broken, claim);
+                    broken.extend_from_slice(&film[at..]);
+                    let what = format!("{name:02X?} of {claim} ahead of {which}, sized {sized}");
+                    alike(&broken, &what);
+                }
+            }
+            for (seed, len) in [(1, 1), (2, 2), (3, 5), (4, 9), (5, 20), (6, 60), (7, 134)] {
+                let damage = noise(seed ^ (at as u64) << 32, len);
+                let broken = [&film[..at], &damage, &film[at..]].concat();
+                alike(&broken, &format!("{len} octets of noise ahead of {which}, sized {sized}"));
+            }
+        }
+    }
+    assert!(found * 4 > heads * 3, "{found} of {heads} heads read whole");
+}
+
 /// Text ahead of the Tracks whose octets read as an element that holds them, and an Info that
 /// claims more than one holds, none or 80 MB.
 #[test]
@@ -1806,15 +2075,50 @@ fn an_element_no_one_knows_ahead_of_the_clusters_is_skipped_by_its_size() {
         for at in &starts[1..] {
             for body in [&[][..], &held] {
                 let unknown = binary(&[0x55, 0x44], body);
-                let more = [&film[..*at], &unknown, &film[*at..]].concat();
+                let mut more = [&film[..*at], &unknown, &film[*at..]].concat();
                 for (got, told) in three_ways(&more) {
-                    // a sized Segment it was not written with ends early
+                    // a sized Segment it was not written with ends ahead of its last Cluster
+                    assert_eq!((got, told && !sized), (want.clone(), false), "at {at}");
+                }
+                if sized {
+                    let size = (more.len() - starts[1]) as u64;
+                    let mut stated = Vec::new();
+                    ebml::write_size_fixed(&mut stated, size, starts[1] - starts[0] - 4);
+                    more[starts[0] + 4..starts[1]].copy_from_slice(&stated);
+                }
+                for (got, told) in three_ways(&more) {
                     assert_eq!((got, told), (want.clone(), false), "at {at} sized {sized}");
                 }
                 assert_eq!(opened(&more).unwrap().tracks[0].track_number, 1);
             }
         }
     }
+}
+
+/// The Void mkvmerge leaves ahead of the first Cluster, or an element no one knows in the head,
+/// dropped the end of the Segment, and a download cut short was played with nothing told.
+#[test]
+fn filler_in_the_head_leaves_a_cut_file_told() {
+    let (film, starts) = headed_film(true, &[]);
+    let cluster = starts[5];
+    let filler = [Vec::new(), binary(id::VOID, &[0; 90]), binary(&[0x55, 0x44], &[7; 9])];
+    let cases = filler.iter().flat_map(|between| starts[1..].iter().map(move |at| (between, *at)));
+    for (between, at) in cases {
+        let laid = [&film[..at], between, &film[at..]].concat();
+        let cut = &laid[..laid.len() - between.len() - 20];
+        let parsed = opened(cut).expect("it opens");
+        assert_eq!(parsed.segment_end, Some(film.len() as u64), "{between:02X?} at {at}");
+        assert_eq!(parsed.damage, None, "{between:02X?}");
+        for pull in [false, true] {
+            let demux = MkvDemux::with_parsed(Arc::new(parsed.clone())).with_len(cut.len() as u64);
+            let ran = play_by(demux, cut, (pull, 512), 0, Seek::None, None);
+            let told = ran.warnings.iter().any(|told| told.contains("cut short"));
+            assert!(told, "{between:02X?} pull {pull}, {:?}", ran.warnings);
+        }
+    }
+    // octets of no element there are none the size counts
+    let broken = [&film[..cluster], &[0; 9], &film[cluster..]].concat();
+    assert_eq!(Parsed::of(&broken).unwrap().segment_end, None);
 }
 
 /// Damage ahead of the Info was told, unless filler ended the head. The end of the head was then
@@ -1829,6 +2133,234 @@ fn filler_at_the_end_of_a_head_hides_no_damage_ahead_of_it() {
         let broken = [&film[..info], &[0; 40], &film[info..cluster], &filler].concat();
         let damage = Parsed::of(&broken).unwrap().damage;
         assert_eq!(damage.map(|(at, _)| at), Some(info as u64), "{filler:02X?}");
+    }
+}
+
+/// The film with `runs` laid ahead of the parts they name, in a Segment of the size that takes.
+fn laid(film: &[u8], starts: &[usize], runs: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut body = film[starts[1]..].to_vec();
+    for (which, run) in runs.iter().rev() {
+        let at = starts[*which] - starts[1];
+        body.splice(at..at, run.iter().copied());
+    }
+    let mut more = film[..starts[0] + 4].to_vec();
+    ebml::write_size_fixed(&mut more, body.len() as u64, 8);
+    [more, body].concat()
+}
+
+/// A Void of more than the walk skips at its word, anywhere in the head and behind filler or an
+/// element not known too, is no damage when the next element starts at its end.
+#[test]
+fn a_large_void_in_the_head_is_no_damage() {
+    let (film, starts) = headed_film(true, &[]);
+    let want = three_ways(&film)[0].0.clone();
+    let small = binary(id::VOID, &[0; 90]);
+    let unknown = binary(&[0x55, 0x44], &[7; 9]);
+    let large = binary(id::VOID, &vec![0; 100 << 10]);
+    let many = binary(id::VOID, &vec![0; 60 << 10]).repeat(3);
+    let (filled, behind) = ([&small[..], &large].concat(), [&unknown[..], &large].concat());
+    // the scan behind a refused one looks for a master, ahead of a second Void it finds none there
+    let mut cases = vec![vec![(5, &many[..])], vec![(4, &unknown[..]), (5, &large)]];
+    // the last of three is refused, then small from the Info on
+    let (middle, last) = (binary(id::VOID, &vec![0; 60 << 10]), binary(id::VOID, &[0; 20 << 10]));
+    let two = [&middle[..], &last].concat();
+    let ahead = [&unknown[..], &middle].concat();
+    cases.push(vec![(3, &ahead), (4, &two)]);
+    for which in [1, 3, 4, 5] {
+        cases.extend([&large, &filled, &behind].map(|run| vec![(which, &run[..])]));
+    }
+    for (nth, runs) in cases.iter().enumerate() {
+        let more = laid(&film, &starts, runs);
+        for (got, told) in three_ways(&more) {
+            assert_eq!((got, told), (want.clone(), false), "case {nth}");
+        }
+        let parsed = opened(&more).unwrap();
+        assert_eq!((parsed.damage, parsed.segment_end), (None, Some(more.len() as u64)), "{nth}");
+        assert_eq!(read_by(&more, 512).damage, None, "case {nth}");
+    }
+}
+
+/// One of a wrong size is told where it starts. Behind the Tracks it may hold anything.
+#[test]
+fn a_large_void_of_a_wrong_size_ahead_of_the_tracks_is_told() {
+    let (film, starts) = headed_film(false, &[]);
+    let want = three_ways(&film)[0].0.clone();
+    let mut claim = id::VOID.to_vec();
+    ebml::write_size(&mut claim, 100 << 10);
+    let film = [&film[..], &binary(id::VOID, &vec![0; 200 << 10])].concat();
+    for at in &starts[1..5] {
+        let broken = [&film[..*at], &claim, &film[*at..]].concat();
+        for (got, told) in three_ways(&broken) {
+            assert_eq!((got, told), (want.clone(), true), "at {at}");
+        }
+        assert_eq!(opened(&broken).unwrap().damage.map(|(at, _)| at), Some(*at as u64));
+        for piece in [61, 512, broken.len()] {
+            let damage = read_by(&broken, piece).damage;
+            assert_eq!(damage.map(|(at, _)| at), Some(*at as u64), "cut by {piece}");
+        }
+    }
+}
+
+/// A CRC-32 is of 4 octets. One of more is damage, by its size it would skip the first Cluster.
+#[test]
+fn a_crc_of_a_wrong_size_skips_no_cluster() {
+    let (film, starts) = headed_film(false, &[]);
+    let want = three_ways(&film)[0].0.clone();
+    let (cluster, next) = (starts[5], cluster_offsets(&film)[1]);
+    let mut claim = id::CRC_32.to_vec();
+    ebml::write_size(&mut claim, (next - cluster) as u64);
+    let broken = [&film[..cluster], &claim, &film[cluster..]].concat();
+    for (got, told) in three_ways(&broken) {
+        assert_eq!((got, told), (want.clone(), true));
+    }
+}
+
+/// An element not known that ends where the second Cluster starts was damage when the first one
+/// lies in it. That is played, and told.
+#[test]
+fn an_element_that_hides_the_first_cluster_is_told() {
+    let (film, starts) = headed_film(false, &[]);
+    let want = three_ways(&film)[0].0.clone();
+    let (cluster, next) = (starts[5], cluster_offsets(&film)[1]);
+    let mut claim = vec![0x55, 0x44];
+    ebml::write_size(&mut claim, (next - cluster) as u64);
+    let broken = [&film[..cluster], &claim, &film[cluster..]].concat();
+    for (got, told) in three_ways(&broken) {
+        assert_eq!((got, told), (want.clone(), true));
+    }
+}
+
+/// Tags that claim more than a sized Segment holds are damage, what they claim is not skipped.
+#[test]
+fn metadata_claiming_past_its_segment_skips_nothing() {
+    let (film, starts) = headed_film(true, &[]);
+    let want = three_ways(&film)[0].0.clone();
+    let mut claim = id::TAGS.to_vec();
+    ebml::write_size(&mut claim, 1 << 30);
+    for at in [starts[3], starts[5]] {
+        let broken = [&film[..at], &claim, &film[at..]].concat();
+        for (got, told) in three_ways(&broken) {
+            assert_eq!((got, told), (want.clone(), true), "at {at}");
+        }
+    }
+}
+
+/// A SeekHead or an Info whose size ends it in the Tracks. The Tracks are looked for from its
+/// start on and not from its end.
+#[test]
+fn a_master_that_ends_in_the_tracks_hides_none_of_them() {
+    let (film, starts) = headed_film(false, &[]);
+    let want = three_ways(&film)[0].0.clone();
+    for which in [1, 3] {
+        let size_at = starts[which] + 4;
+        let reach = starts[4] + 9 - (size_at + 1);
+        assert!(reach < 0x7F);
+        let mut broken = film.clone();
+        broken[size_at] = 0x80 | reach as u8;
+        for (got, _) in three_ways(&broken) {
+            assert_eq!(got.len(), want.len(), "element {which}");
+        }
+    }
+}
+
+/// The ID of the Tracks in a damaged SeekHead reads as Tracks of some size. They hold no track,
+/// the file is not refused for them and none are taken for read, which would end the head at its
+/// Attachments ahead of the real ones.
+#[test]
+fn a_tracks_id_in_a_damaged_seek_head_is_no_tracks() {
+    let (film, starts) = headed_film(false, &[]);
+    let want = three_ways(&film)[0].0.clone();
+    let fake = [id::TRACKS, id::SEEK_POSITION, &[0x82, 1, 2]].concat();
+    let junk = [&[0x55, 0x44, 0x81, 0][..], &fake].concat();
+    let attached = binary(id::ATTACHMENTS, &[0; 9000]);
+    let (seek, tracks) = (starts[1], starts[4]);
+    let broken =
+        [&film[..seek], &junk, &film[starts[3]..tracks], &attached, &film[tracks..]].concat();
+    for (got, _) in three_ways(&broken) {
+        assert_eq!(got, want);
+    }
+}
+
+/// An Info of no size is read child by child, a Duration that is none is not one there either.
+#[test]
+fn an_info_of_no_size_states_only_a_duration_that_is_one() {
+    for (ticks, want) in [(5000.0, Some(5 * S)), (-1.0, None), (0.0, None), (f64::NAN, None)] {
+        let mut film = file(MS, Some(ticks), &[vp8_track()], &vp8_clusters(2000, 2));
+        let info = film.windows(4).position(|four| four == id::INFO).unwrap();
+        film[info + 4] = 0xFF;
+        let mut reader = MatroskaReader::new();
+        reader.push(&film).unwrap();
+        assert_eq!(reader.duration_ns(), want, "{ticks}");
+        assert_eq!(std::iter::from_fn(|| reader.next_frame()).count(), 6, "{ticks}");
+    }
+}
+
+/// One octet of damage in the Tracks refused the whole file. It costs the track or the child it
+/// lies in, the others play and it is told.
+#[test]
+fn damage_in_one_track_leaves_the_others() {
+    let sound = |number: u8| {
+        let mut track = audio_track("A_AC3");
+        let at = track.windows(3).position(|three| three == [0xD7, 0x81, 1]).unwrap();
+        track[at + 2] = number;
+        track
+    };
+    let film = |entries: &[u8]| {
+        let mut film = master(id::EBML, &[text(id::DOC_TYPE, "matroska")]);
+        ebml::write_id(&mut film, id::SEGMENT);
+        ebml::write_unknown_size(&mut film);
+        film.extend(master(id::INFO, &[uint(id::TIMESTAMP_SCALE, MS)]));
+        film.extend(binary(id::TRACKS, entries));
+        let blocks = [1, 2, 3].map(|number| simple_block(number, 0, 0x80, &[number; 8]));
+        film.extend(cluster(0, &blocks));
+        film
+    };
+    let three = [sound(1), sound(2), sound(3)];
+    let (first, second) = (three[0].len(), three[1].len());
+    let sized = |claim: usize| {
+        let mut entries = three.concat();
+        assert!(claim < 0x7F);
+        entries[first + 1] = 0x80 | claim as u8;
+        entries
+    };
+    let mut bad_audio = three.concat();
+    let audio = [id::AUDIO, &[0x87, 0x9F]].concat();
+    let audio = bad_audio.windows(3).rposition(|three| three == audio).unwrap();
+    bad_audio[audio + 3] = 0x8F;
+    let mut coded = three[1].clone();
+    coded.extend(binary(id::CONTENT_ENCODINGS, &[0x62, 0x40]));
+    coded[1] = 0x80 | (coded.len() - 2) as u8;
+    let mut hidden = three[1].clone();
+    hidden.extend([&[0][..], &binary(id::CONTENT_ENCODINGS, &[])].concat());
+    hidden[1] = 0x80 | (hidden.len() - 2) as u8;
+    let own = second - 2;
+    let cases: [(&str, Vec<u8>, &[u64]); 9] = [
+        ("a child of the Audio too long", bad_audio, &[1, 2, 3]),
+        ("an entry over the next by four", sized(own + 4), &[1, 2, 3]),
+        ("an entry over all of the next", sized(own + three[2].len()), &[1, 2, 3]),
+        ("an entry past the Tracks", sized(own + three[2].len() + 9), &[1, 2, 3]),
+        ("junk ahead of the second", [&three[0], &[0; 5][..], &three[1], &three[2]].concat(), {
+            &[1, 2, 3]
+        }),
+        ("a number of 0", [sound(1), sound(0), sound(3)].concat(), &[1, 3]),
+        ("encodings that do not parse", [&three[0], &coded, &three[2]].map(|e| &e[..]).concat(), {
+            &[1, 3]
+        }),
+        // how to undo its frames lies behind the damage
+        ("damage ahead of encodings", [&three[0][..], &hidden, &three[2]].concat(), &[1, 3]),
+        ("the last cut", three.concat()[..first + second + 6].to_vec(), &[1, 2]),
+    ];
+    for (name, entries, want) in cases {
+        let film = film(&entries);
+        let parsed = opened(&film).unwrap_or_else(|| panic!("{name} opens"));
+        let numbers: Vec<u64> = parsed.tracks.iter().map(|track| track.track_number).collect();
+        assert_eq!(numbers, want, "{name}");
+        assert!(parsed.damage.is_some(), "{name} is told");
+        for piece in [1, film.len()] {
+            let got = read_by(&film, piece);
+            assert!(!got.failed && got.damage.is_some(), "{name}, cut by {piece}");
+            assert_eq!(got.frames.len(), 3, "{name}, cut by {piece}");
+        }
     }
 }
 
@@ -1915,6 +2447,38 @@ fn a_segment_claiming_more_than_the_one_around_it_ends_with_it() {
         let ran = play(&laid, pull, chunk, Seek::None);
         assert!(!ran.failed);
         assert_eq!(clusters_seen(&ran), [0, 1, 2, 3], "pull {pull} chunk {chunk}");
+    }
+}
+
+/// The same with the Segment behind a Cluster of the one around it, where the head is over, and
+/// with a Segment of its own size joined behind one of a size too small.
+#[test]
+fn a_segment_behind_a_cluster_ends_where_it_or_the_one_around_it_says() {
+    let clusters = vp8_clusters(2000, 4);
+    let mut void = id::VOID.to_vec();
+    ebml::write_size(&mut void, 60);
+    void.extend_from_slice(&[0; 9]);
+    let mut inner = id::SEGMENT.to_vec();
+    ebml::write_size(&mut inner, 1 << 20);
+    inner.extend([&clusters[1][..], &void].concat());
+    let nested = file(MS, Some(8000.0), &[vp8_track()], &[clusters[0].clone(), inner]);
+    let mut short = file(MS, Some(8000.0), &[vp8_track()], &clusters[..1]);
+    let size_at = short.windows(4).position(|four| four == id::SEGMENT).unwrap() + 4;
+    let header = ebml::read_element_header(&short, size_at - 4).unwrap();
+    let (data, claimed) = (header.data_start, header.size.unwrap() - 60);
+    short.splice(size_at..data, {
+        let mut size = Vec::new();
+        ebml::write_size(&mut size, claimed);
+        size
+    });
+    let second = file(MS, Some(8000.0), &[vp8_track()], &[clusters[1].clone(), void]);
+    for (name, film) in [("nested", nested), ("joined", [short, second].concat())] {
+        let film = [&film[..], &clusters[2..].concat()].concat();
+        for (pull, chunk) in MODES {
+            let ran = play(&film, pull, chunk, Seek::None);
+            assert!(!ran.failed);
+            assert_eq!(clusters_seen(&ran), [0, 1, 2, 3], "{name}, pull {pull} chunk {chunk}");
+        }
     }
 }
 
@@ -2150,4 +2714,30 @@ fn attachments_are_read_by_what_the_file_holds_of_them() {
     let ran = play(&file, true, 4096, Seek::None);
     assert_eq!(ran.frames.len(), 60);
     assert!((300_000..=1 << 20).contains(&ran.most), "{} octets in one read", ran.most);
+}
+
+/// The first keyframe lies past the target, so the walk starts over once it was read. The lace held
+/// for the sound to start with was read a second time and went out twice.
+#[test]
+fn a_walk_that_starts_over_hands_out_no_sound_twice() {
+    let sound = [uint(id::TRACK_NUMBER, 2), uint(id::TRACK_TYPE, 2), text(id::CODEC_ID, "A_AC3")];
+    let lace = |rel: i16, first: u8| {
+        let frames = (first..first + 4).flat_map(|frame| [frame; 8]);
+        simple_block(2, rel, 0x84, &[3].into_iter().chain(frames).collect::<Vec<u8>>())
+    };
+    let clusters: Vec<Vec<u8>> = (0..10u8)
+        .map(|sec| {
+            let picture = simple_block(1, 83, 0x80, &[0; 4000]);
+            let blocks = [lace(0, 100 + sec * 8), picture, lace(500, 104 + sec * 8)];
+            cluster(u64::from(sec) * 1000, &blocks)
+        })
+        .collect();
+    let film = file(MS, Some(10_000.0), &[vp8_track(), master(id::TRACK_ENTRY, &sound)], &clusters);
+    for (to, from) in [(82, 100), (1_082, 108)] {
+        let to = Timestamp(to * MS);
+        let ran = play(&film, true, 4096, Seek::Time { to, mode: SeekMode::Accurate });
+        let heard: Vec<u8> = ran.frames.iter().map(|f| f.first).filter(|f| *f >= 100).collect();
+        assert_eq!(heard[0], from);
+        assert!(heard.windows(2).all(|pair| pair[1] == pair[0] + 1), "{heard:?}");
+    }
 }

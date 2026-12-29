@@ -73,11 +73,11 @@ pub(crate) fn cue_entries(
 ) -> Vec<IndexEntry> {
     let (spans, left_out) = captions(cues, tracks);
     let key = key_track(cues, tracks, linked);
-    cue_entries_of(cues, tracks, (&spans, &left_out), key, linked, tick)
+    cue_entries_of(cues, tracks, (&spans, &left_out), key, linked, (tick, u64::MAX))
 }
 
 /// [`cue_entries`] from the [`captions`] of `cues`, which the linked tracks leave as they are,
-/// and the [`key_track`].
+/// the [`key_track`] and where the first Cluster is, `start`.
 // Cold path, once per linked set.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn cue_entries_of(
@@ -86,7 +86,7 @@ pub(crate) fn cue_entries_of(
     (spans, left_out): (&[CaptionSpan], &[u64]),
     key: Option<u64>,
     linked: &dyn Fn(u64) -> bool,
-    tick: u64,
+    (tick, start): (u64, u64),
 ) -> Vec<IndexEntry> {
     let of = |track: u64| -> Vec<(u64, u64)> {
         cues.track(track).map(|v| points(v).collect()).unwrap_or_default()
@@ -122,6 +122,9 @@ pub(crate) fn cue_entries_of(
     // With no caption to place, as in most files, none of it is asked.
     let swept = if captions.is_empty() { &[][..] } else { &keys[..] };
     let mut by_byte: Vec<(u64, u64)> = swept.iter().map(|&(time, byte)| (byte, time)).collect();
+    // a film may start with its sound and captions, ahead of the first keyframe
+    let first = keys.first().filter(|key| start < key.1).map(|key| (key.0, (0, start)));
+    by_byte.extend(first.filter(|_| !captions.is_empty()).map(|_| (start, 0)));
     by_byte.sort_unstable();
     let mut text: Vec<Option<(u64, u64)>> = vec![None; keys.len()];
     let mut up: BinaryHeap<Reverse<(u64, u64, u64)>> = BinaryHeap::new();
@@ -142,7 +145,7 @@ pub(crate) fn cue_entries_of(
         let far = |block: u64| {
             video && below(block).is_some_and(|at| byte.saturating_sub(at.1) > CAPTION_BYTES)
         };
-        // Gone, out of reach, before the first key or too far stays so, the keys only move forward.
+        // Gone, out of reach, ahead of the film or too far stays so, the keys only move forward.
         while let Some(Reverse((block, start, end))) = up.peek()
             && (*start < reach || *end <= time || below(*block).is_none() || far(*block))
         {
@@ -152,6 +155,14 @@ pub(crate) fn cue_entries_of(
     }
     if uncued {
         uncued_back(&keys, video, &mut text);
+        let back = |key: &(u64, u64)| !video || key.1.saturating_sub(start) <= CAPTION_BYTES;
+        for (slot, key) in text.iter_mut().zip(&keys) {
+            if let Some(first) = first.filter(|f| key.0.saturating_sub(CAPTION_REACH) < f.0)
+                && back(key)
+            {
+                *slot = Some(first.1);
+            }
+        }
     }
     keys.iter()
         .zip(text)
@@ -163,7 +174,9 @@ pub(crate) fn cue_entries_of(
                 // the keys ascend, so what the last one passed stays passed
                 let from = time.saturating_sub(*lead);
                 *passed += list[*passed..].iter().take_while(|cue| cue.0 <= from).count();
-                if let Some(at) = list[..*passed].last().copied().filter(near) {
+                let ahead = list[..*passed].last().copied().filter(near);
+                let first = first.map(|first| first.1).filter(|_| *passed == 0).filter(near);
+                if let Some(at) = ahead.or(first) {
                     earliest = earliest.min(at);
                 }
             }
@@ -1214,7 +1227,7 @@ mod tests {
                 let key = key_track(&cues, &tracks, &linked);
                 uncued_runs += usize::from(left_out.iter().any(|&t| linked(t)));
                 let args = (&spans[..], &left_out[..]);
-                let got = cue_entries_of(&cues, &tracks, args, key, &linked, 1_000_000);
+                let got = cue_entries_of(&cues, &tracks, args, key, &linked, (1_000_000, u64::MAX));
                 let want = cue_entries_before(&cues, &tracks, args, key, &linked, 1_000_000);
                 assert_eq!(got, want, "seed {seed} named {named:b} linked {mask:b}");
             }
@@ -1492,8 +1505,14 @@ mod tests {
         let spans: [CaptionSpan; 2] = [(2, 0, reach, 50), (3, 0, reach, 150)];
         let left_out: [u64; 0] = [];
 
-        let entries =
-            cue_entries_of(&cues, &[], (&spans, &left_out), Some(1), &|_| true, 1_000_000);
+        let entries = cue_entries_of(
+            &cues,
+            &[],
+            (&spans, &left_out),
+            Some(1),
+            &|_| true,
+            (1_000_000, u64::MAX),
+        );
         let second =
             entries.iter().find(|entry| entry.time_ns == reach / 2).expect("second video cue");
         assert_eq!((second.restart_ns, second.restart), (0, 100));

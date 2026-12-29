@@ -375,7 +375,7 @@ impl MkvHeadAt {
             Scan::Wait(at) => (at as u64, false),
         };
         let whole = self.walk.whole();
-        if found && whole && self.walk.led_to(at) {
+        if found && whole && (self.walk.led_to(at) || self.walk.voided(at)) {
             self.damaged = false;
             return self.finish(Some((at, at)), at);
         }

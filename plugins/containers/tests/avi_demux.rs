@@ -736,6 +736,57 @@ fn a_coded_streams_sizes_reach_a_sink_that_names_none_of_them() {
     assert_eq!(got[1].sizes, [Some(48_000), Some(6), None, None]);
 }
 
+/// H.264 has its parameter sets in the `strf`, in the first chunk alone or in the head an opener
+/// gives, and wherever they are they lead the video.
+#[test]
+fn the_parameter_sets_go_ahead_of_the_video_from_wherever_they_are() {
+    let sets = [&[0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x0A][..], &[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]];
+    let sets = sets.concat();
+    let picture = [0, 0, 1, 0x65, 0x88, 0x84, 0x20, 0x20];
+    let file = |extra: &[u8], first: &[u8]| {
+        let mut bitmap = vec![0u8; 40];
+        bitmap[0] = 40 + extra.len() as u8;
+        bitmap[16..20].copy_from_slice(b"H264");
+        bitmap.extend_from_slice(extra);
+        let head = [strh(b"vids", b"H264", 1, 25, 2, 0), chunk(b"strf", &bitmap)].concat();
+        let hdrl = [chunk(b"avih", &[0; 56]), list(b"strl", &head)].concat();
+        let movi = [chunk(b"00dc", &[first, &picture].concat()), chunk(b"00dc", &picture)];
+        let lists = [b"AVI ".to_vec(), list(b"hdrl", &hdrl), list(b"movi", &movi.concat())];
+        chunk(b"RIFF", &lists.concat())
+    };
+    let none: &[u8] = &[];
+    for (name, strf, first, given) in [
+        ("strf", &sets[..], none, none),
+        ("chunk", none, &sets[..], none),
+        ("given", none, none, &sets[..]),
+        ("nowhere", none, none, none),
+    ] {
+        let data = file(strf, first);
+        let movi = riff::probe_header(&data).unwrap().1.unwrap().movi_data_start as usize;
+        // what the header reaches of the movi tells nothing here
+        let demux = AviDemux::new(data[..movi].to_vec()).with_codec_head(0, given.to_vec());
+        let path =
+            format!("{}/sets_{name}_{}.avi", env!("CARGO_TARGET_TMPDIR"), std::process::id());
+        std::fs::write(&path, &data).unwrap();
+        let mut pipeline = profluens_reactor::pipeline();
+        pipeline.set_pool(1024 * 1024, 32);
+        let src = pipeline.add(FileSrc::new(&path));
+        let demux = pipeline.add(demux);
+        pipeline.link(src.src(FileSrc::OUT), demux.sink(AviDemux::IN)).expect("src ! demux");
+        let pad = pipeline.preroll().expect("preroll").srcs.remove(0);
+        let cap = Arc::new(Mutex::new(Capture::default()));
+        let sink =
+            pipeline.add(CaptureSink { cap: Arc::clone(&cap), pace: std::time::Duration::ZERO });
+        pipeline.link(pad.element.src(pad.pad), sink.sink(CaptureSink::IN)).expect("demux ! sink");
+        pipeline.run().expect("run");
+        let _ = std::fs::remove_file(&path);
+        let cap = cap.lock().unwrap();
+        let want: Vec<_> = (name != "nowhere").then(|| (0, sets.clone())).into_iter().collect();
+        assert_eq!(cap.heads, want, "{name}");
+        assert_eq!(cap.buffers.len(), 2, "{name}");
+    }
+}
+
 /// `dwStart` delays a stream by its ticks, the duration counts them.
 #[test]
 fn a_streams_start_offsets_its_stamps() {

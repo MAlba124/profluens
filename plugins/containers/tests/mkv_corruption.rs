@@ -935,6 +935,21 @@ fn a_block_declared_past_the_send_cap_is_damage_not_a_buffer() {
     assert_eq!(reader.next_frame().map(|f| f.data), Some(vec![0x42]));
 }
 
+/// Elements not known that add up to more than is held for a search back in them are damage, the
+/// head held all of a run of them.
+#[test]
+fn a_run_of_elements_no_one_knows_is_not_held() {
+    let run = element(&[0x55, 0x44], &[0; 60_000]).repeat(40);
+    let info = element(id::INFO, &uint(id::TIMESTAMP_SCALE, 1_000_000));
+    let film = [&STREAM_HEAD[..5], &info, &STREAM_HEAD[5..15], &run, &open_cluster(0, 1)].concat();
+    let mark = heap_mark();
+    let mut reader = MatroskaReader::new();
+    film.chunks(4096).for_each(|part| reader.push(part).unwrap());
+    let grown = heap_growth(mark);
+    assert!(grown < 1 << 20, "{grown} octets held of {}", film.len());
+    assert_eq!(reader.next_frame().map(|frame| frame.data), Some(vec![1]));
+}
+
 #[test]
 fn an_element_running_past_its_sized_segment_is_damage() {
     let mut file = vec![0x18, 0x53, 0x80, 0x67, 0x80 | 17]; // Segment ending at octet 22

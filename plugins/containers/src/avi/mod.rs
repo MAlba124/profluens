@@ -9,7 +9,7 @@ pub mod index;
 pub mod riff;
 
 pub use crate::retime;
-pub use codec::{EMITS, family_for, offers_for, vol_prefix};
+pub use codec::{EMITS, family_for, head_ahead, head_in, offers_for, vol_prefix};
 pub use element::AviDemux;
 pub use idx1::{Idx1At, Idx1Body};
 pub use index::AviIndex;

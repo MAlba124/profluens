@@ -6,9 +6,6 @@ use crate::mkv::ebml::{self, ReadError, id};
 use crate::mkv::pull::UNKNOWN_MAX;
 use crate::mkv::reader::{MAX_INFO, MAX_TRACKS_LEN, Scan, cluster_led, next_cluster};
 
-/// The elements not known in a row a head is walked over by their sizes.
-const MAX_HOPS: u32 = 16;
-
 /// The octets a walk goes back over in all. Sizes that each lead to the same damage would have it
 /// read the same ones again for each of them.
 pub(crate) const BACK_MAX: u64 = 32 * UNKNOWN_MAX;
@@ -69,13 +66,18 @@ pub struct HeadWalk {
     from: u64,
     /// Where the last known element ends.
     known: u64,
-    /// Elements passed since that are not known.
-    hops: u32,
+    /// Elements were passed since that are not known.
+    hops: bool,
     /// One of them no Void, it may have been damage that led past the Info, the Tracks or the
     /// first Cluster. `from` stays until none of them can lie in it.
     doubt: bool,
     /// The Cluster they led to, 0 for none. One in them is the first when they were damage.
     led_to: u64,
+    /// The master the first of them since `from` led to.
+    landed: u64,
+    /// The Void last told of as damage, from its start to its end. It is none when the next
+    /// element starts there.
+    void: Option<(u64, u64)>,
     /// The octets gone back over, see [`BACK_MAX`].
     back: u64,
     segment_end: Option<u64>,
@@ -99,9 +101,11 @@ impl HeadWalk {
         HeadWalk {
             from: 0,
             known: 0,
-            hops: 0,
+            hops: false,
             doubt: false,
             led_to: 0,
+            landed: 0,
+            void: None,
             back: 0,
             segment_end: None,
             entered: false,
@@ -128,7 +132,7 @@ impl HeadWalk {
 
     /// Whether elements not known were passed that nothing yet proved sound.
     pub fn unsure(&self) -> bool {
-        self.hops > 0 || self.doubt
+        self.hops || self.doubt
     }
 
     /// Whether the first Cluster at `at` is another than the one elements not known led to, they
@@ -142,6 +146,16 @@ impl HeadWalk {
         self.led_to != 0 && at == self.led_to
     }
 
+    /// The start of a Void told of as damage that nothing yet proved sound or wrong.
+    pub(crate) fn void(&self) -> Option<u64> {
+        self.void.map(|(at, _)| at)
+    }
+
+    /// Whether that Void ends at `at`, it is no damage then.
+    pub fn voided(&self, at: u64) -> bool {
+        self.void.is_some_and(|(_, end)| at == end)
+    }
+
     /// Where a search past damage starts, nothing ahead of it is looked at again.
     pub fn from(&self) -> u64 {
         self.from
@@ -151,13 +165,13 @@ impl HeadWalk {
         self.in_info
     }
 
-    /// The end of a sized Segment, None once damage or an element past it shows it wrong.
+    /// The end of a sized Segment, None once damage or a master past it shows it wrong.
     pub(crate) fn segment_end(&self) -> Option<u64> {
         self.segment_end
     }
 
     fn trust(&mut self, from: u64, end: u64) {
-        (self.from, self.known, self.hops) = (from, end, 0);
+        (self.from, self.known, self.hops) = (from, end, false);
     }
 
     /// The Info whose body starts at `data` has no size to read it by, its children have.
@@ -178,7 +192,7 @@ impl HeadWalk {
         }
         if name == id::SIMPLE_BLOCK || name == id::BLOCK_GROUP {
             // blocks in no Cluster, behind an Info and Tracks damage that looks like one
-            return match self.hops == 0 && self.tracks.is_some() && self.info.is_none() {
+            return match !self.hops && self.tracks.is_some() && self.info.is_none() {
                 true => Top::Cluster,
                 false => Top::Damage,
             };
@@ -208,6 +222,9 @@ impl HeadWalk {
             self.segment_end = None;
         }
         let whole = self.whole();
+        if self.hops && self.landed <= self.from {
+            self.landed = at;
+        }
         if name == id::INFO {
             self.info = Some(at);
         }
@@ -215,7 +232,7 @@ impl HeadWalk {
             self.tracks = Some(at);
         }
         let both = self.info.is_some() && self.tracks.is_some();
-        let led = self.hops == 0 && both && !whole;
+        let led = !self.hops && both && !whole;
         self.doubt &= !led && end - self.from <= 2 * UNKNOWN_MAX;
         let from = match name != id::TRACKS && end - at <= UNKNOWN_MAX {
             _ if self.doubt => self.from,
@@ -234,23 +251,28 @@ impl HeadWalk {
             self.trust(at + 1, end);
             return Top::Element { end };
         }
-        if size > UNKNOWN_MAX {
+        // all of it is held for a search back in it
+        let far = size > UNKNOWN_MAX || end.saturating_sub(self.from) > 2 * UNKNOWN_MAX;
+        if far && name == id::VOID {
             // what an editor left of fonts it took out
-            if name == id::VOID && self.whole() && !self.unsure() {
+            if self.whole() && !self.doubt {
                 self.trust(end, end);
+                self.void = None;
                 return Top::Element { end };
             }
+            self.void = Some((at, end));
             return Top::Damage;
         }
-        self.hops += 1;
-        let far = end.saturating_sub(self.from) > 2 * UNKNOWN_MAX;
-        if self.hops > MAX_HOPS || far || (name == id::CRC_32 && size != 4) {
+        if size > UNKNOWN_MAX {
             return Top::Damage;
         }
-        // damage that adds up to an element leaves the Segment longer than its size
-        if name != id::VOID && name != id::CRC_32 {
-            (self.segment_end, self.doubt) = (None, true);
+        // one refused on the way here before
+        self.void = self.void.filter(|&(start, _)| start != at);
+        self.hops = true;
+        if far || (name == id::CRC_32 && size != 4) {
+            return Top::Damage;
         }
+        self.doubt |= name != id::VOID && name != id::CRC_32;
         Top::Element { end }
     }
 
@@ -296,8 +318,12 @@ impl HeadWalk {
     pub fn scanned(&mut self, at: u64, found: bool) {
         self.from = at;
         if found {
-            // none of the sizes up to here can be relied on
-            (self.segment_end, self.known, self.hops) = (None, at, 0);
+            // none of the sizes up to here can be relied on, unless they led here themselves
+            let led = self.led_to(at) || at == self.landed || self.voided(at);
+            self.segment_end = self.segment_end.filter(|_| led);
+            (self.known, self.hops) = (at, false);
+            // the walk comes to it again from an element ahead of it
+            self.void = self.void.filter(|&(start, _)| at < start);
             (self.doubt, self.in_info) = (false, false);
         }
     }
@@ -401,12 +427,11 @@ impl<'a> Heads<'a> {
             Scan::Found(at) => (at, true),
             Scan::Wait(at) => (at, false),
         };
+        self.walk.scanned(at as u64, found);
         if whole {
-            self.walk.segment_end = None;
             self.cluster = found.then_some(at);
             return false;
         }
-        self.walk.scanned(at as u64, found);
         self.at = at;
         found
     }
@@ -448,6 +473,32 @@ impl<'a> Iterator for Heads<'a> {
 mod tests {
     use super::*;
 
+    /// What the walk makes of elements of `(name, size)` behind each other in a Segment of no size.
+    fn walked(elements: &[(&[u8], Option<u64>)]) -> Vec<Top> {
+        let (mut walk, mut at) = (HeadWalk::new(), 12);
+        assert_eq!(walk.take(id::SEGMENT, None, 0, at), Top::Within);
+        let take = |&(name, size): &(&[u8], Option<u64>)| {
+            let top = walk.take(name, size, at, at + 8);
+            at = if let Top::Element { end } = top { end } else { at + 8 };
+            top
+        };
+        elements.iter().map(take).collect()
+    }
+
+    /// Children of an Info entered are known, the Cluster behind them is taken at once.
+    #[test]
+    fn the_children_of_an_info_of_no_size_leave_no_doubt() {
+        let title = &[0x7B, 0xA9][..];
+        let tops = walked(&[
+            (id::INFO, None),
+            (title, Some(9)),
+            (id::MUXING_APP, Some(9)),
+            (id::TRACKS, Some(90)),
+            (id::CLUSTER, None),
+        ]);
+        assert_eq!((tops[0], tops[4]), (Top::Within, Top::Cluster), "{tops:?}");
+    }
+
     /// Tiny Tags whose sizes all lead to one place. From there a run of elements not known leads to
     /// damage, or the body of each spans the rest. Each had all of it read again.
     #[test]
@@ -480,6 +531,22 @@ mod tests {
             assert!(names.contains(&id::TRACKS), "{what}, the Tracks are found");
             let most = BACK_MAX as usize + 3 * film.len();
             assert!(read < most, "{what}, {read} octets read of {}", film.len());
+        }
+    }
+
+    /// Doubt ends once an Info and Tracks follow each other or much of the file lies between.
+    #[test]
+    fn doubt_ends_with_the_info_and_the_tracks_or_far_behind() {
+        let unknown = (&[0x55, 0x44][..], Some(9));
+        let (info, tracks) = ((id::INFO, Some(90)), (id::TRACKS, Some(90)));
+        let cluster = (id::CLUSTER, None);
+        let tags = (id::TAGS, Some(3 * UNKNOWN_MAX));
+        for (elements, want) in [
+            (&[unknown, info, tracks, cluster][..], Top::Cluster),
+            (&[info, unknown, tags, cluster], Top::Cluster),
+            (&[info, tracks, unknown, cluster], Top::Damage),
+        ] {
+            assert_eq!(walked(elements).last(), Some(&want), "{elements:?}");
         }
     }
 }

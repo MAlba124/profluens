@@ -1,4 +1,5 @@
 use profluens_codec_parsers::ac3::{self, AC3_KBPS};
+use profluens_codec_parsers::dts::RATES as DTS_RATES;
 
 /// The family of sync frames a stream is made of, AC-3 (A/52 5.4), E-AC-3 (A/52 Annex E) or DTS
 /// (ETSI TS 102 114 5.3).
@@ -43,8 +44,6 @@ const AC3_RATES: [u32; 3] = [48_000, 44_100, 32_000];
 const EAC3_HALF_RATES: [u32; 3] = [24_000, 22_050, 16_000];
 /// Full bandwidth channels by `acmod`, 1+1 dual mono counted as two.
 const ACMOD_CHANNELS: [u8; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
-const DTS_RATES: [u32; 16] =
-    [0, 8_000, 16_000, 32_000, 0, 0, 11_025, 22_050, 44_100, 0, 0, 12_000, 24_000, 48_000, 0, 0];
 const DTS_CHANNELS: [u8; 16] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5, 6, 6, 6, 7, 8, 8];
 /// Source resolution by PCMR, Table 5-13, 0 for the reserved codes.
 const DTS_DEPTH: [u8; 8] = [16, 16, 20, 20, 0, 24, 24, 0];

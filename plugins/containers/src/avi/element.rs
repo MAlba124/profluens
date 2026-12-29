@@ -279,8 +279,9 @@ impl AviDemux {
         self
     }
 
-    /// The codec head of stream `stream_index`, what an opener read past the header, an MPEG-4
-    /// VOL from the first key chunk. Sent as a HEADER buffer at each start of the stream.
+    /// The codec head of stream `stream_index`, what an opener read past the header, the
+    /// MPEG-4 VOL or H.264 parameter sets of the first key chunk. Sent as a HEADER buffer at each
+    /// start of the stream.
     pub fn with_codec_head(mut self, stream_index: usize, head: Vec<u8>) -> Self {
         self.heads.retain(|(i, _)| *i != stream_index);
         if !head.is_empty() {
@@ -454,11 +455,8 @@ impl AviDemux {
         if held {
             return None;
         }
-        if ps.head.is_empty()
-            && ps.family == codec::FAMILY_MPEG4_ASP
-            && let Some(vol) = codec::vol_prefix(data)
-        {
-            ps.head.extend_from_slice(vol);
+        if ps.head.is_empty() && ps.is_video {
+            ps.head = codec::head_ahead(ps.family, data);
         }
         let fresh = !ps.started;
         if fresh {
@@ -489,24 +487,23 @@ impl AviDemux {
     }
 
     /// The configuration of `stream` sent ahead of its chunks, the head given for it, else the
-    /// MPEG-4 VOL of its `strf` or of its first chunk when the header bytes reach it. Empty for
-    /// other families, their units carry what they need.
+    /// MPEG-4 VOL or H.264 parameter sets of its `strf` or of its first chunk when the header
+    /// bytes reach it. Empty for other families, their units carry what they need.
     // Cold path, once per stream at preroll.
     #[allow(clippy::disallowed_methods)]
     fn head_of(&self, stream: &Stream, family: &str, movi_data_start: u64) -> Vec<u8> {
         if let Some((_, h)) = self.heads.iter().find(|(i, _)| *i == stream.index) {
             return h.clone();
         }
-        if family != codec::FAMILY_MPEG4_ASP {
-            return Vec::new();
+        let own = codec::head_in(family, stream.codec_head());
+        if !own.is_empty() {
+            return own;
         }
         let in_movi = usize::try_from(movi_data_start)
             .ok()
             .and_then(|at| self.header.get(at..))
             .and_then(|movi| riff::first_chunk_of(movi, stream.index));
-        codec::vol_prefix(stream.codec_head())
-            .or_else(|| in_movi.and_then(codec::vol_prefix))
-            .map_or_else(Vec::new, <[u8]>::to_vec)
+        codec::head_ahead(family, in_movi.unwrap_or_default())
     }
 
     /// The walker's and framers' first resync at warn, later ones at trace.
@@ -1179,5 +1176,27 @@ impl AviDemux {
         self.walker = MoviWalker::new();
         self.carry = None;
         self.posted_duration = false;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+
+    /// A seek sent ahead of the first chunk drops it, its VOL is taken from what the header
+    /// bytes hold of it.
+    #[test]
+    fn the_head_is_in_the_first_chunk_the_header_reaches() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/avi/tiny.avi");
+        let mut file = std::fs::read(path).unwrap();
+        let (header, movi) = riff::probe_header(&file).unwrap();
+        let start = movi.unwrap().movi_data_start;
+        let head = |file: &[u8]| {
+            AviDemux::new(file.to_vec()).head_of(&header.streams[0], codec::FAMILY_MPEG4_ASP, start)
+        };
+        assert!(head(&file).starts_with(&[0, 0, 1, 0xB0]));
+        file.truncate(start as usize);
+        assert!(head(&file).is_empty());
     }
 }

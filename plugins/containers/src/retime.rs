@@ -65,8 +65,39 @@ enum Vop {
 const MOST_VOPS: usize = 3;
 
 /// Units held at most, past it the oldest shows at once. A real stream holds a B-frame run and
-/// a reorder depth, a corrupt one could hold the first unit for good.
-pub const MOST_HELD: usize = 32;
+/// a reorder depth of 16 frames each, a unit a field. A corrupt one could hold the first unit
+/// for good.
+pub const MOST_HELD: usize = 64;
+
+/// A picture not shown.
+#[derive(Clone, Copy)]
+struct Waiting {
+    /// Its IDR epoch and POC, it shows by them.
+    epoch: u32,
+    poc: i32,
+    /// Its decode index and that of the first field of its frame, itself where it is that or a
+    /// frame.
+    idx: u64,
+    frame: u64,
+}
+
+/// A field a unit was, the next unit may be the other one of its frame.
+#[derive(Clone, Copy)]
+struct Field {
+    /// The frame_num, for MPEG-2 the temporal_reference, both fields have the same.
+    num: u32,
+    bottom: bool,
+}
+
+/// A picture ordered by its POC.
+struct Coded {
+    epoch: u32,
+    poc: i32,
+    /// The reorder depth, in frames.
+    reorder: usize,
+    /// The second field of the frame the unit before began.
+    second: bool,
+}
 
 /// The stamps of one video stream's units.
 pub struct Retime {
@@ -88,11 +119,13 @@ pub struct Retime {
     stated: bool,
     /// Bits of vop_time_increment, from the last VOL.
     time_bits: Option<u32>,
-    /// The I, P or S VOP waiting for the next one.
-    pending: Option<u64>,
     stashed: bool,
-    /// Pictures not shown, IDR epoch, POC and decode index.
-    waiting: Vec<(u32, i32, u64)>,
+    /// Pictures not shown, the next to show first. Without a POC it is the last I, P or S one,
+    /// both its fields where they are units of their own.
+    waiting: Vec<Waiting>,
+    /// The last picture's field when it was the first of its frame, and that frame.
+    field: Option<Field>,
+    frame: u64,
     epoch: u32,
     /// A memory_management_control_operation 5 ended the epoch, the next picture starts one.
     mmco5: bool,
@@ -110,7 +143,7 @@ struct Hevc {
     sps: Vec<h265parse::Sps>,
     pps: Vec<h265parse::Pps>,
     nals: Vec<h265parse::Nal>,
-    /// No picture since the start or an end of sequence.
+    /// No picture since an end of sequence, the next is ordered behind all before it.
     fresh: bool,
 }
 
@@ -131,24 +164,32 @@ impl Retime {
             step,
             stated: step > 0,
             time_bits: None,
-            pending: None,
             stashed: false,
-            waiting: Vec::with_capacity(17),
+            waiting: Vec::with_capacity(MOST_HELD + 4),
+            field: None,
+            frame: 0,
             epoch: 0,
             mmco5: false,
             poc: PocState::new(),
             sps: Vec::new(),
             pps: Vec::new(),
             nals: Vec::with_capacity(16),
-            hevc: Hevc { fresh: true, ..Hevc::default() },
+            hevc: Hevc::default(),
         };
         match order {
             Order::Vop => r.time_bits = starts(head).2.and_then(|at| vol_time_bits(head, at)),
-            Order::Picture => {}
-            Order::Poc => r.param_sets(head),
-            Order::HevcPoc => r.hevc_param_sets(head),
+            _ => r.take_sets(head),
         }
         r
+    }
+
+    /// Parameter sets found apart from the units, as in band ones.
+    pub fn take_sets(&mut self, sets: &[u8]) {
+        match self.order {
+            Order::Vop | Order::Picture => {}
+            Order::Poc => self.param_sets(sets),
+            Order::HevcPoc => self.hevc_param_sets(sets),
+        }
     }
 
     /// Forgets the units of the run before a seek, the parameter sets and the VOL stay.
@@ -156,12 +197,12 @@ impl Retime {
         self.stamps.clear();
         self.slots.clear();
         (self.base, self.next, self.last, self.last_in) = (0, 0, None, None);
-        (self.pending, self.stashed) = (None, false);
+        self.stashed = false;
         self.waiting.clear();
+        (self.field, self.frame) = (None, 0);
         (self.epoch, self.mmco5) = (0, false);
         self.poc.reset();
         self.hevc.poc.reset();
-        self.hevc.fresh = true;
     }
 
     /// Units given and not yet out.
@@ -176,7 +217,9 @@ impl Retime {
             Order::Picture => {
                 acts.push(Act::Unit { from: 0, to: data.len() });
                 // no picture to order by, it shows as decoded
-                self.decoded(slot, Some(picture_kind(data).unwrap_or(Vop::B)));
+                let (kind, field) = picture_kind(data).unwrap_or((Vop::B, None));
+                let second = self.second_field(field);
+                self.decoded(slot, Some(kind), second);
             }
             Order::Poc | Order::HevcPoc => self.poc_chunk(data, slot, acts),
         }
@@ -191,10 +234,7 @@ impl Retime {
             return;
         }
         let idx = self.base;
-        if self.pending == Some(idx) {
-            self.pending = None;
-        }
-        self.waiting.retain(|w| w.2 != idx);
+        self.waiting.retain(|waits| waits.idx != idx);
         self.show(idx);
     }
 
@@ -218,9 +258,6 @@ impl Retime {
 
     /// Every unit not yet out shows now.
     fn show_all(&mut self) {
-        if let Some(before) = self.pending.take() {
-            self.show(before);
-        }
         self.show_waiting(0);
     }
 
@@ -229,7 +266,7 @@ impl Retime {
         if std::mem::take(&mut self.stashed) {
             acts.push(Act::Unstash);
             let slot = self.follows();
-            self.decoded(slot, Some(Vop::B));
+            self.decoded(slot, Some(Vop::B), false);
         }
         self.show_all();
     }
@@ -250,19 +287,19 @@ impl Retime {
             0 if self.stashed => {
                 self.stashed = false;
                 acts.push(Act::Unstash);
-                self.decoded(slot, Some(Vop::B));
+                self.decoded(slot, Some(Vop::B), false);
             }
             0 if data.len() <= 1 => {}
             // no VOP to order by, it goes as it came and shows as decoded
             0 => {
                 acts.push(Act::Unit { from: 0, to: data.len() });
-                self.decoded(slot, Some(Vop::B));
+                self.decoded(slot, Some(Vop::B), false);
             }
             1 => {
                 let coded = self.coded(data, vops[0]);
                 if self.stashed {
                     acts.push(Act::Unstash);
-                    self.decoded(slot, Some(Vop::B));
+                    self.decoded(slot, Some(Vop::B), false);
                     // a packed stream's next B-VOP waits a chunk in turn, an N-VOP ends it
                     match coded {
                         true => acts.push(Act::Stash { from: 0, to: data.len() }),
@@ -276,7 +313,7 @@ impl Retime {
                 }
                 let k = kind(vops[0]);
                 acts.push(Act::Unit { from: 0, to: data.len() });
-                self.decoded(slot, Some(k));
+                self.decoded(slot, Some(k), false);
             }
             _ => {
                 if self.stashed {
@@ -284,7 +321,7 @@ impl Retime {
                 }
                 let k = kind(vops[0]);
                 acts.push(Act::Unit { from: 0, to: vops[1] });
-                self.decoded(slot, Some(k));
+                self.decoded(slot, Some(k), false);
                 acts.push(Act::Stash { from: vops[1], to: data.len() });
                 self.stashed = true;
             }
@@ -318,7 +355,7 @@ impl Retime {
             Order::HevcPoc => self.hevc_picture(data),
             _ => self.avc_picture(data),
         };
-        let Some((epoch, poc, reorder)) = picture else {
+        let Some(Coded { epoch, poc, reorder, second }) = picture else {
             // no picture to order, it keeps its time and those that wait wait on
             self.unordered(slot);
             return;
@@ -328,14 +365,24 @@ impl Retime {
             self.show_waiting(0);
             self.epoch = epoch;
         }
-        let idx = self.decoded(slot, None);
-        let at = self.waiting.partition_point(|&(e, p, _)| (e, p) <= (epoch, poc));
-        self.waiting.insert(at, (epoch, poc, idx));
+        let idx = self.decoded(slot, None, second);
+        let at = self.waiting.partition_point(|waits| (waits.epoch, waits.poc) <= (epoch, poc));
+        self.waiting.insert(at, Waiting { epoch, poc, idx, frame: self.frame });
         self.show_waiting(reorder);
     }
 
-    /// The epoch, POC and reorder depth of the unit's picture, its parameter sets taken in.
-    fn avc_picture(&mut self, data: &[u8]) -> Option<(u32, i32, usize)> {
+    /// Whether the unit's `field` is the second of the frame the picture before began.
+    fn second_field(&mut self, field: Option<Field>) -> bool {
+        let first = self.field.take();
+        let second = first
+            .zip(field)
+            .is_some_and(|(first, own)| first.num == own.num && first.bottom != own.bottom);
+        self.field = field.filter(|_| !second);
+        second
+    }
+
+    /// The unit's picture, its parameter sets taken in.
+    fn avc_picture(&mut self, data: &[u8]) -> Option<Coded> {
         let mut nals = std::mem::take(&mut self.nals);
         h264parse::split_nals_into(data, &mut nals);
         let mut picture = None;
@@ -353,7 +400,7 @@ impl Retime {
     }
 
     /// [`avc_picture`](Self::avc_picture) of HEVC.
-    fn hevc_picture(&mut self, data: &[u8]) -> Option<(u32, i32, usize)> {
+    fn hevc_picture(&mut self, data: &[u8]) -> Option<Coded> {
         let mut nals = std::mem::take(&mut self.hevc.nals);
         h265parse::split_nals_into(data, &mut nals);
         let mut picture = None;
@@ -371,9 +418,9 @@ impl Retime {
         picture.flatten()
     }
 
-    /// The epoch, POC and reorder depth of the slice segment `nal`, None when its sets are
-    /// unknown. An IRAP picture with NoRaslOutputFlag starts an epoch (8.1.3, C.5.2.2).
-    fn hevc_order(&mut self, nal: &h265parse::Nal, data: &[u8]) -> Option<(u32, i32, usize)> {
+    /// The picture of the slice segment `nal`, None when its sets are unknown. An IRAP picture with
+    /// NoRaslOutputFlag starts an epoch (8.1.3, C.5.2.2). A field is a picture of its own here.
+    fn hevc_order(&mut self, nal: &h265parse::Nal, data: &[u8]) -> Option<Coded> {
         let (raw, kind) = (nal.raw(data), nal.nal_type);
         let mut prefix = [0u8; 8];
         let len = de_emulate(raw.get(2..)?, &mut prefix);
@@ -390,7 +437,8 @@ impl Retime {
         let starts = h265parse::is_irap(kind)
             && (fresh || h265parse::is_idr(kind) || h265parse::is_bla(kind));
         let poc = hevc.poc.compute(sps, &sh, kind, starts, nal.temporal_id);
-        Some((self.epoch + u32::from(starts), poc, sps.reorder_frames() as usize))
+        let reorder = sps.reorder_frames() as usize;
+        Some(Coded { epoch: self.epoch + u32::from(starts), poc, reorder, second: false })
     }
 
     fn hevc_param_sets(&mut self, head: &[u8]) {
@@ -402,9 +450,9 @@ impl Retime {
         self.hevc.nals = nals;
     }
 
-    /// The epoch, POC and reorder depth of the slice `n`, None when its sets are unknown. An
-    /// IDR or a memory_management_control_operation 5 starts an epoch.
-    fn picture_order(&mut self, n: &Nal, data: &[u8]) -> Option<(u32, i32, usize)> {
+    /// The picture of the slice `n`, None when its sets are unknown. An IDR or a
+    /// memory_management_control_operation 5 starts an epoch.
+    fn picture_order(&mut self, n: &Nal, data: &[u8]) -> Option<Coded> {
         let raw = n.raw(data);
         let mut prefix = [0u8; 24];
         let len = de_emulate(raw.get(1..)?, &mut prefix);
@@ -425,7 +473,10 @@ impl Retime {
         // Baseline has no B slices and order type 2 is that of decoding (8.2.1.3)
         let as_decoded = sps.profile_idc == 66 || sps.pic_order_cnt_type == 2;
         let reorder = if as_decoded { 0 } else { sps.num_reorder_frames() as usize };
-        Some((epoch, top.min(bottom), reorder))
+        // the second field of an IDR frame is none itself (3.30, complementary reference pair)
+        let field = Field { num: sh.frame_num, bottom: sh.bottom_field_flag };
+        let second = self.second_field(sh.field_pic_flag.then_some(field)) && !idr;
+        Some(Coded { epoch, poc: top.min(bottom), reorder, second })
     }
 
     fn param_sets(&mut self, head: &[u8]) {
@@ -465,15 +516,18 @@ impl Retime {
         self.last_in = Some(slot);
     }
 
-    /// A unit at `slot` in decode order, shown at once or later by its kind. Its index.
-    fn decoded(&mut self, slot: u64, kind: Option<Vop>) -> u64 {
-        let refers = kind.is_some_and(|kind| kind != Vop::B);
+    /// A unit at `slot` in decode order, shown at once or later by its kind, the `second` field of
+    /// a frame with its first. Its index.
+    fn decoded(&mut self, slot: u64, kind: Option<Vop>, second: bool) -> u64 {
         // ahead of the new slot, the times may start over there
-        if let Some(before) = self.pending.take_if(|_| refers) {
-            self.show(before);
+        if !second && kind.is_some_and(|kind| kind != Vop::B) {
+            self.show_waiting(0);
         }
         let idx = self.next;
         self.next += 1;
+        if !second {
+            self.frame = idx;
+        }
         self.stamps.push_back(None);
         let at = self.slots.iter().rposition(|held| *held <= slot).map_or(0, |at| at + 1);
         self.slots.insert(at, slot);
@@ -486,17 +540,21 @@ impl Retime {
         self.last_in = Some(slot);
         match kind {
             Some(Vop::B) => self.show(idx),
-            Some(_) => self.pending = Some(idx),
+            Some(_) => self.waiting.push(Waiting { epoch: 0, poc: 0, idx, frame: self.frame }),
             None => {}
         }
         idx
     }
 
-    /// The pictures waiting past `keep`, lowest first.
+    /// The frames waiting past `keep`, lowest first, a field alone counts as its frame.
     fn show_waiting(&mut self, keep: usize) {
-        while self.waiting.len() > keep {
-            let (_, _, idx) = self.waiting.remove(0);
-            self.show(idx);
+        let frames = self.waiting.chunk_by(|one, next| one.frame == next.frame).count();
+        for _ in keep..frames {
+            let first = self.waiting.first().map(|waits| waits.frame);
+            while self.waiting.first().is_some_and(|waits| Some(waits.frame) == first) {
+                let Waiting { idx, .. } = self.waiting.remove(0);
+                self.show(idx);
+            }
         }
     }
 
@@ -579,6 +637,11 @@ impl Reorder {
             acts: Vec::with_capacity(8),
             unpacked,
         }
+    }
+
+    /// [`Retime::take_sets`].
+    pub fn take_sets(&mut self, sets: &[u8]) {
+        self.rt.take_sets(sets);
     }
 
     pub fn reset(&mut self) {
@@ -674,20 +737,36 @@ impl Reorder {
 }
 
 /// The picture_coding_type of the first picture of an MPEG-1 or MPEG-2 unit (ISO/IEC 13818-2
-/// Table 6-12), a D picture shows as decoded.
-fn picture_kind(data: &[u8]) -> Option<Vop> {
+/// Table 6-12), a D picture shows as decoded, and the field it is by its picture_structure
+/// (Table 6-14).
+fn picture_kind(data: &[u8]) -> Option<(Vop, Option<Field>)> {
     let mut at = 0usize;
+    let mut picture = None;
     while let Some(code) = start_code(data, at) {
-        if data.get(code + 3) == Some(&0) {
-            return Some(match data.get(code + 5)? >> 3 & 7 {
-                1 => Vop::I,
-                2 => Vop::P,
-                _ => Vop::B,
-            });
+        let body = data.get(code + 4..).unwrap_or_default();
+        match (data.get(code + 3), picture) {
+            (Some(0), None) => {
+                let &[high, low, ..] = body else { return None };
+                let kind = match low >> 3 & 7 {
+                    1 => Vop::I,
+                    2 => Vop::P,
+                    _ => Vop::B,
+                };
+                picture = Some((kind, u32::from(high) << 2 | u32::from(low >> 6)));
+            }
+            // picture_coding_extension
+            (Some(0xB5), Some((kind, num))) if body.first().is_some_and(|id| id >> 4 == 8) => {
+                let structure = body.get(2).map_or(3, |octet| octet & 3);
+                let field = matches!(structure, 1 | 2);
+                return Some((kind, field.then_some(Field { num, bottom: structure == 2 })));
+            }
+            // the first slice, an MPEG-1 picture has no extension
+            (Some(1..=0xAF), Some(_)) => break,
+            _ => {}
         }
         at = code + 3;
     }
-    None
+    picture.map(|(kind, _)| (kind, None))
 }
 
 /// The VOP start codes of `data`, up to `MOST_VOPS` of them and how many, and where a VOL

@@ -3,9 +3,10 @@
 
 use profluens_codec_parsers::head::nal_codec;
 use profluens_containers::mpegts::{
-    Codec, Config, Demux, Encryption, Event, StreamInfo, UF_SCRAMBLED, Unwrapper,
+    Codec, Config, Demux, Encryption, Event, StreamInfo, UF_SCRAMBLED, Unwrapper, ticks_ns,
 };
 use profluens_containers::ps::seek::{Line, Rate};
+use profluens_containers::tsdemux::pick::Pick;
 
 use crate::{Desc, OpenError, SkipWhy, TrackDesc, TrackKind, es, plus, sps};
 
@@ -43,9 +44,12 @@ struct Seen {
     settled: bool,
 }
 
-/// What the packets of a transport stream state as they are read, the first program map, each
-/// stream's head and first stamp as `tsdemux` reads them at preroll, and the last stamps.
+/// What the packets of a transport stream state as they are read, the map of the program played,
+/// each stream's head and first stamp as `tsdemux` reads them at preroll, and the last stamps.
 pub(crate) struct Scan {
+    /// Until the program is known, `demux` reads the head from its start then.
+    pick: Option<Pick>,
+    head_len: u64,
     demux: Demux,
     st: State,
 }
@@ -62,6 +66,10 @@ struct State {
     mpeg12: Vec<(u16, Codec)>,
     last: [u64; LAST],
     lasts: usize,
+    /// Of those, the ones ahead of the tail, and whether bytes between head and tail were not
+    /// read.
+    head_lasts: usize,
+    gap: bool,
     tail: bool,
     /// The stream whose stamps tell the time bases, the first video else the first audio, and
     /// them in the head and in the tail.
@@ -75,6 +83,7 @@ struct State {
 
 impl Scan {
     pub(crate) fn new() -> Result<Scan, OpenError> {
+        let pick = Pick::new().map_err(|_| OpenError::Malformed { at: 0 })?;
         let config = Config { limits: profluens_containers::tsdemux::limits(), select_all: true };
         let demux = Demux::new(config).map_err(|_| OpenError::Malformed { at: 0 })?;
         let st = State {
@@ -87,6 +96,8 @@ impl Scan {
             mpeg12: Vec::new(),
             last: [0; LAST],
             lasts: 0,
+            head_lasts: 0,
+            gap: false,
             tail: false,
             key: None,
             line: Line::default(),
@@ -94,11 +105,33 @@ impl Scan {
             rate: Rate::default(),
             len: None,
         };
-        Ok(Scan { demux, st })
+        Ok(Scan { pick: Some(pick), head_len: 0, demux, st })
     }
 
-    /// The next bytes of the file.
-    pub(crate) fn push(&mut self, mut b: &[u8]) {
+    /// The head read so far, new from byte `from` on.
+    pub(crate) fn push(&mut self, head: &[u8], from: usize) {
+        let new = head.get(from..).unwrap_or(&[]);
+        let Some(pick) = self.pick.as_mut() else { return self.read(new) };
+        if let Some(number) = pick.push(new) {
+            self.play(number, head);
+        }
+    }
+
+    /// No more of the head follows.
+    pub(crate) fn settle(&mut self, head: &[u8]) {
+        self.head_len = head.len() as u64;
+        if let Some(number) = self.pick.take().and_then(Pick::finish) {
+            self.play(number, head);
+        }
+    }
+
+    fn play(&mut self, number: u16, head: &[u8]) {
+        self.pick = None;
+        self.demux.only(number);
+        self.read(head);
+    }
+
+    fn read(&mut self, mut b: &[u8]) {
         while let Some(e) = self.demux.poll(&mut b) {
             self.st.event(e);
         }
@@ -112,18 +145,19 @@ impl Scan {
     /// The end of the file from `at`, for its last stamps only.
     pub(crate) fn tail(&mut self, at: u64, b: &[u8]) {
         self.st.tail = true;
+        (self.st.head_lasts, self.st.gap) = (self.st.lasts, at > self.head_len);
         self.st.rate.restart();
         self.st.len = Some(at + b.len() as u64);
         self.demux.discontinuity();
         self.demux.set_position(at);
-        self.push(b);
+        self.read(b);
     }
 
     /// The streams of the program described, and how long the file lasts, 0 when it does not
     /// tell. With `hdr10plus` each video stream's first payloads are looked in for HDR10+.
     pub(crate) fn finish(&mut self, d: &mut Desc, hdr10plus: bool) -> Result<u64, OpenError> {
         self.demux.finish();
-        self.push(&[]);
+        self.read(&[]);
         self.st.describe(d, hdr10plus)
     }
 }
@@ -249,7 +283,12 @@ impl State {
         let mut end = self.end.clone();
         if self.tail && end.runs().is_empty() {
             // no unit of the key stream in the tail, the others' last stamps in their order
-            let n = self.lasts.min(LAST);
+            let ahead = if self.gap { self.head_lasts } else { 0 };
+            let n = (self.lasts - ahead).min(LAST);
+            // one program's few units can miss the tail of a multiplex, its head is not its end
+            if n == 0 && self.gap {
+                return Ok(lasts.map_or(0, |ticks| ticks_ns(ticks.max(0)) as u64));
+            }
             (self.lasts - n..self.lasts)
                 .for_each(|i| end.note(self.last[i % LAST], self.last[i % LAST]));
         }
@@ -326,9 +365,15 @@ mod tests {
 
     /// The duration of `head` then `tail` as the opener reads them.
     fn lasts(head: &[u8], tail: &[u8]) -> u64 {
+        lasts_at(head, head.len(), tail)
+    }
+
+    /// The same with the tail from byte `at` on.
+    fn lasts_at(head: &[u8], at: usize, tail: &[u8]) -> u64 {
         let mut scan = Scan::new().expect("scan");
-        scan.push(head);
-        scan.tail(head.len() as u64, tail);
+        scan.push(head, 0);
+        scan.settle(head);
+        scan.tail(at as u64, tail);
         scan.finish(&mut Desc::default(), false).expect("described")
     }
 
@@ -350,6 +395,24 @@ mod tests {
         assert!(summed.abs_diff(2 * whole) < 100_000_000, "{summed} for twice {whole}");
     }
 
+    /// The end of a large multiplex can hold no unit of the program played, the file then lasts
+    /// what its program clock's rate says, not the head's length.
+    #[test]
+    fn a_tail_without_a_stamp_of_the_program_is_not_taken_for_the_heads_end() {
+        let path =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/containers/tests/fixtures/mpegts");
+        let data = std::fs::read(format!("{path}/h264_aac.ts")).expect("fixture");
+        let mut null = [0xFF_u8; 188];
+        null[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+        let tail = null.repeat(8);
+        let whole = lasts(&data, &tail);
+        assert!((1_850_000_000..2_100_000_000).contains(&whole), "nothing missed, {whole}");
+        let long = lasts_at(&data, 5 * data.len(), &tail);
+        assert!((9_000_000_000..11_500_000_000).contains(&long), "five times the head, {long}");
+        let short = data.len() / 4 / 188 * 188;
+        assert_eq!(lasts_at(&data[..short], 5 * data.len(), &tail), 0, "no rate measured");
+    }
+
     #[test]
     fn dovi_descriptor_in_pmt_reaches_track_colour() {
         let path = concat!(
@@ -358,7 +421,8 @@ mod tests {
         );
         let data = std::fs::read(path).expect("dvb_descriptors fixture");
         let mut scan = Scan::new().expect("scan");
-        scan.push(&data);
+        scan.push(&data, 0);
+        scan.settle(&data);
         let mut desc = Desc::default();
         let _ = scan.finish(&mut desc, false).expect("describe");
         let video =

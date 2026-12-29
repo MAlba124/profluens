@@ -8,6 +8,8 @@
 pub mod es;
 pub mod index;
 #[cfg(feature = "ts_demux")]
+pub mod pick;
+#[cfg(feature = "ts_demux")]
 pub mod seek;
 
 #[cfg(feature = "ts_demux")]
@@ -21,6 +23,8 @@ use std::sync::Arc;
 use crate::hunt::{Hunt, Rejoin, Taken};
 #[cfg(feature = "ts_demux")]
 use crate::mpegts::packet::PACKET_LEN;
+#[cfg(feature = "ts_demux")]
+use crate::mpegts::psi::PSI_SECTION_MAX;
 #[cfg(feature = "ts_demux")]
 use crate::mpegts::time::{DEFAULT_MAX_STEP, TS_MODULUS};
 #[cfg(feature = "ts_demux")]
@@ -698,7 +702,7 @@ impl Clock {
 pub struct TsDemux {
     /// Read at preroll for the program map and kept up to it, for a seek ahead of the first read.
     head: Vec<u8>,
-    /// The program to play. `None` is the first one mapped.
+    /// The program to play. `None` is the one [`pick::Pick`] finds.
     program: Option<u16>,
     limits: Limits,
     demux: Option<Demux>,
@@ -1527,7 +1531,6 @@ struct Found {
     seen: Vec<(u16, i64)>,
     clock: Option<Unwrapper>,
     opening: Option<(i64, i64)>,
-    program: u16,
     pcr_pid: u16,
     /// MPEG-1 or MPEG-2 video by the first sequence header, under either stream type.
     mpeg12: Vec<(u16, Codec)>,
@@ -1535,17 +1538,15 @@ struct Found {
 
 #[cfg(feature = "ts_demux")]
 impl Found {
-    /// Takes what the head says of program `want` or else the first mapped, `fed` bytes in.
+    /// Takes what the head says of the program played, `fed` bytes in.
     #[allow(clippy::disallowed_methods)] // once per element
-    fn event(&mut self, event: &crate::mpegts::Event<'_>, want: Option<u16>, fed: usize) {
+    fn event(&mut self, event: &crate::mpegts::Event<'_>, fed: usize) {
         match event {
             crate::mpegts::Event::Pmt { program, streams } if !self.mapped => {
-                if want.is_none_or(|number| number == program.number) {
-                    (self.mapped, self.program) = (true, program.number);
-                    self.pcr_pid = program.pcr_pid;
-                    self.mapped_by = fed;
-                    self.streams = streams.to_vec();
-                }
+                self.mapped = true;
+                self.pcr_pid = program.pcr_pid;
+                self.mapped_by = fed;
+                self.streams = streams.to_vec();
             }
             crate::mpegts::Event::Pes(unit) => {
                 let at = self.streams.iter().position(|s| s.pid == unit.pid);
@@ -1584,17 +1585,22 @@ impl Element for TsDemux {
 
     #[allow(clippy::disallowed_methods)] // once per element
     fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        let number = self
+            .program
+            .or_else(|| pick::program_of(&self.head))
+            .ok_or_else(|| Self::failed(ctx, TsError::NoProgram))?;
         let config = Config { limits: self.limits, select_all: true };
         let mut probe = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
+        probe.only(number);
         let mut found = Found::default();
-        let (mut fed, want) = (0, self.program);
+        let mut fed = 0;
         self.clock.opens = 0;
         for piece in self.head.chunks(PIECE) {
             fed += piece.len();
             let mut rest = piece;
             while let Some(event) = probe.poll(&mut rest) {
                 let mapped = found.mapped;
-                found.event(&event, want, fed);
+                found.event(&event, fed);
                 if found.mapped && !mapped {
                     self.clock.opens = probe.position();
                 }
@@ -1602,22 +1608,16 @@ impl Element for TsDemux {
         }
         probe.finish();
         while let Some(event) = probe.poll(&mut &[][..]) {
-            found.event(&event, want, fed);
+            found.event(&event, fed);
         }
         if !found.mapped {
-            return Err(Self::failed(
-                ctx,
-                match want {
-                    Some(number) => TsError::NoSuchProgram { number },
-                    None => TsError::NoProgram,
-                },
-            ));
+            return Err(Self::failed(ctx, TsError::NoSuchProgram { number }));
         }
         self.head.truncate(found.mapped_by);
         self.head.shrink_to_fit();
         ctx.will_index();
         self.opening = found.opening;
-        self.number = found.program;
+        self.number = number;
         self.pcr_pid = found.pcr_pid;
         self.tracks.clear();
         for (at, info) in found.streams.iter().enumerate() {
@@ -1719,7 +1719,7 @@ impl Element for TsDemux {
             &*ctx,
             Level::Info,
             "opened",
-            program = found.program,
+            program = number,
             streams = found.streams.len(),
             tracks = self.tracks.len(),
             timed = found.opening.is_some(),
@@ -1733,6 +1733,7 @@ impl Element for TsDemux {
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         let config = Config { limits: self.limits, select_all: false };
         let mut demux = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
+        demux.only(self.number);
         for track in &mut self.tracks {
             track.pid = track.label;
             track.pad = ctx.stream_pad(track.stream).filter(|pad| ctx.pad_linked(*pad));
@@ -2120,11 +2121,15 @@ impl TsDemux {
     }
 }
 
-/// What the demuxer and an opener of the same file read the head with, so both find the same
-/// program and streams.
+/// The most programs one PAT section lists.
+#[cfg(feature = "ts_demux")]
+const PROGRAMS_MAX: u16 = ((PSI_SECTION_MAX - 12) / 4) as u16;
+
+/// What the demuxer and an opener of the same file read the program [`pick::Pick`] found with,
+/// told to the [`Demux`] by [`Demux::only`].
 #[cfg(feature = "ts_demux")]
 pub fn limits() -> Limits {
-    Limits { max_programs: 16, max_streams_per_program: 32, max_pes_pids: 16, ..Limits::default() }
+    Limits { max_programs: 1, max_streams_per_program: 32, max_pes_pids: 16, ..Limits::default() }
 }
 
 /// Each ADTS stream's AudioSpecificConfig in `head` by pad name `src_<pid>`, from its first frame.
@@ -2134,6 +2139,8 @@ pub fn aac_configs(head: &[u8]) -> Vec<(Box<str>, [u8; 2])> {
     let Ok(mut probe) = Demux::new(Config { limits: limits(), select_all: true }) else {
         return Vec::new();
     };
+    let Some(number) = pick::program_of(head) else { return Vec::new() };
+    probe.only(number);
     let (mut aac, mut found): (Vec<u16>, Vec<(u16, [u8; 2])>) = (Vec::new(), Vec::new());
     probe.finish();
     let mut rest = head;

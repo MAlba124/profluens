@@ -29,8 +29,11 @@ pub struct Base {
 
 impl Base {
     pub fn ticks(&self, raw: u64) -> i64 {
-        let floor = self.origin - self.slack;
-        floor + (raw as i64 - floor).rem_euclid(MODULUS) - self.origin
+        let origin = i128::from(self.origin);
+        let floor = origin - i128::from(self.slack);
+        let raw_mod = i128::from(raw % (MODULUS as u64));
+        let offset = (raw_mod - floor).rem_euclid(i128::from(MODULUS));
+        (floor + offset - origin).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
 
@@ -104,9 +107,12 @@ impl Bisect {
         }
         let probe = u64::from(PROBE_LEN);
         let (at, len) = match self.read_on {
-            Some(on) => (on.at, u64::from(on.len).min(self.hi - on.at + self.over())),
+            Some(on) => (
+                on.at,
+                u64::from(on.len).min(self.hi.saturating_sub(on.at).saturating_add(self.over())),
+            ),
             None if self.hi - self.lo <= probe => {
-                (self.lo, (self.hi - self.lo + self.over()).min(probe))
+                (self.lo, (self.hi - self.lo).saturating_add(self.over()).min(probe))
             }
             None => (self.lo + (self.hi - self.lo) / 2, probe),
         };
@@ -124,20 +130,25 @@ impl Bisect {
     /// The window behind the one of `len` bytes at `at` that held no start, the packets that
     /// confirm a sync read again. None at the upper bound or [`READ_ON_MAX`] behind `from`.
     fn behind(&self, from: u64, at: u64, len: usize) -> Option<ReadOn> {
-        let next = (at + len as u64).saturating_sub(self.over());
-        let grown = (len as u32).saturating_mul(2).clamp(PROBE_LEN, PROBE_LEN_MAX);
-        let reads_on = next > at && next < self.hi && next - from < READ_ON_MAX;
+        let next = at.saturating_add(len as u64).saturating_sub(self.over());
+        let grown = u32::try_from(len)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(2)
+            .clamp(PROBE_LEN, PROBE_LEN_MAX);
+        let reads_on = next > at && next < self.hi && next.saturating_sub(from) < READ_ON_MAX;
         reads_on.then_some(ReadOn { from, at: next, len: grown })
     }
 
     /// The probe at byte `at` came back as `data`.
     pub fn served(&mut self, at: u64, data: &[u8]) {
-        self.probes += 1;
+        self.probes = self.probes.saturating_add(1);
         let from = self.read_on.take().map_or(at, |on| on.from);
         let mut found = false;
         let mut starts = Starts::new(data, self.size, self.pid);
         while let Some((pos, raw)) = starts.next() {
-            let start = at + pos as u64;
+            let Some(start) = at.checked_add(pos as u64) else {
+                break;
+            };
             if start >= self.hi {
                 break;
             }
@@ -151,7 +162,7 @@ impl Bisect {
             }
             found = true;
             self.best = Some(Landing { at: start, ticks });
-            self.lo = start + 1;
+            self.lo = start.saturating_add(1);
         }
         if found {
             return;
@@ -415,5 +426,35 @@ mod tests {
         assert_eq!(base.ticks(100), 900_100);
         let (l, _) = land(&f, base, size, 1_500_000, (0, f.len() as u64));
         assert_eq!(l.map(|l| l.at), Some(416 * 3 * 188));
+    }
+
+    #[test]
+    fn extreme_base_and_bounds_never_overflow() {
+        let min_origin = Base { origin: i64::MIN, slack: i64::MAX };
+        let _ = min_origin.ticks(u64::MAX);
+        let _ = min_origin.ticks(0);
+        let max_origin = Base { origin: i64::MAX, slack: i64::MIN };
+        let _ = max_origin.ticks(u64::MAX);
+        let _ = max_origin.ticks(0);
+
+        let sample = file(10, 0, PacketSize::Ts188);
+        let mut bisect = Bisect::new(
+            min_origin,
+            PID,
+            PacketSize::Ts188,
+            i64::MAX,
+            (u64::MAX - 4096, u64::MAX),
+            u64::MAX,
+        );
+        for _ in 0..=PROBES_MAX {
+            match bisect.step() {
+                Step::Probe { at, len } => {
+                    assert!(len > 0);
+                    bisect.served(at, &sample);
+                }
+                Step::Land(_) => return,
+            }
+        }
+        panic!("extreme bisect did not land");
     }
 }

@@ -423,3 +423,61 @@ fn select_during_finish_does_not_emit_on_subsequent_empty_poll() {
     }
     assert!(demux.poll(&mut empty).is_none());
 }
+
+#[test]
+fn select_before_trailing_partial_bytes_is_chunk_invariant() {
+    let mut ts = Ts::new();
+    ts.section(0, &pat_section(1, 0, &[(1, 0x1000)]));
+    ts.section(
+        0x1000,
+        &pmt_section(1, 0, 0x0100, &[], &[(0x1B, 0x0100, &[]), (0x1B, 0x1000, &[])]),
+    );
+    for _ in 0..3 {
+        ts.null();
+    }
+    // Partial trailing packet inside the initial lock window (< 1024 bytes total).
+    ts.out.extend_from_slice(&[0x47, 0x01, 0x00, 0x10, 0xAA, 0xBB, 0xCC]);
+
+    let run_chunked = |chunk_size: usize| {
+        let mut demux = Demux::new(Config { select_all: false, ..Config::default() }).unwrap();
+        let mut events = Vec::new();
+        for chunk in ts.out.chunks(chunk_size) {
+            let mut slice = chunk;
+            while let Some(event) = demux.poll(&mut slice) {
+                let is_pmt = matches!(event, Event::Pmt { .. });
+                events.push(own(event));
+                if is_pmt {
+                    demux.select(0x0100, true);
+                }
+            }
+        }
+        demux.finish();
+        let mut empty = &[][..];
+        while let Some(event) = demux.poll(&mut empty) {
+            events.push(own(event));
+        }
+        // Feed a follow-up burst to verify table_debt did not diverge across chunking.
+        let mut follow = Ts::new();
+        for version in 1..40u8 {
+            follow.section(0, &pat_section(u16::from(version), version & 0x1F, &[(1, 0x1000)]));
+            follow.section(
+                0x1000,
+                &pmt_section(1, version & 0x1F, 0x0100, &[], &[(0x1B, 0x0100, &[])]),
+            );
+        }
+        let mut slice = follow.out.as_slice();
+        while let Some(event) = demux.poll(&mut slice) {
+            events.push(own(event));
+        }
+        demux.finish();
+        while let Some(event) = demux.poll(&mut empty) {
+            events.push(own(event));
+        }
+        (events, *demux.stats())
+    };
+
+    let whole = run_chunked(ts.out.len());
+    for chunk_size in [1, 7, 188] {
+        assert_eq!(run_chunked(chunk_size), whole, "chunk size {chunk_size}");
+    }
+}

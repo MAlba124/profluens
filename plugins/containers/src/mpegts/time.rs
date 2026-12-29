@@ -221,6 +221,10 @@ impl Heard {
 /// Bounds what hostile input with a break in every packet keeps.
 pub const SPANS_MAX: usize = 4096;
 
+/// Maximum byte distance from a recorded break start where a different track's first packet
+/// may still belong to that same break.
+const BREAK_WINDOW_BYTES: u64 = 256 * 1024;
+
 /// The time bases read so far by file byte, so a seek resumes on the one it lands in.
 #[derive(Clone, Debug, Default)]
 pub struct Spans {
@@ -308,7 +312,11 @@ impl Spans {
         if candidate.byte == byte {
             return Some(candidate);
         }
-        if candidate.byte == 0 {
+        // Refuse the initial span recorded at stream start even when its byte is non-zero.
+        if self.spans.first().is_some_and(|first| first.byte == candidate.byte) {
+            return None;
+        }
+        if byte.abs_diff(candidate.byte) > BREAK_WINDOW_BYTES {
             return None;
         }
         if current_shift.is_some_and(|shift| shift == candidate.shift_ns) {
@@ -620,5 +628,14 @@ mod tests {
         assert_eq!(spans.break_at(25_000, 150_000, Some(recorded.shift_ns)), None);
         // Unrelated timestamp at a later byte does not match recorded break.
         assert_eq!(spans.break_at(25_000, 3_000_000, None), None);
+        // Distant byte beyond the interleaving window does not alias the earlier break.
+        assert_eq!(spans.break_at(21_244 + BREAK_WINDOW_BYTES + 188, 127_920, None), None);
+
+        // Non-zero initial span (after PAT and PMT) is still refused as a break match.
+        let mut nonzero_start = Spans::default();
+        let start_span = Span { byte: 376, from: 376, ticks: 90_000, shift_ns: 1_000_000_000 };
+        nonzero_start.note(start_span);
+        assert_eq!(nonzero_start.break_at(376, 90_000, None), Some(start_span));
+        assert_eq!(nonzero_start.break_at(564, 90_000, None), None);
     }
 }

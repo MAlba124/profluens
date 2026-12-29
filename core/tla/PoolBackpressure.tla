@@ -564,6 +564,9 @@ Hear(grp) ==
               /\ Goto(grp, "HearAgain", {})
               /\ UNCHANGED <<knows, timer>>
           ELSE IF ~HoldsBack(grp) THEN forgets
+          ELSE IF waits /\ ~again /\ Mutation = "ReadsTheWaitTwice" THEN
+              /\ Goto(grp, "HearAgain", {})
+              /\ UNCHANGED hearVars
           ELSE IF waits THEN
               /\ knows' = [knows EXCEPT ![grp] = TRUE]
               /\ timer' = [timer EXCEPT ![grp] = IF Mutation = "NoTimer" THEN "Off" ELSE "Armed"]

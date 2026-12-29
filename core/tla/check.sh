@@ -439,7 +439,7 @@ check_mutants "PoolBackpressure_Joined" "${POOL}Joined.cfg" "$POOL.tla" HandsBac
 check_mutants "PoolBackpressure_Bytes" "${POOL}Bytes.cfg" "$POOL.tla" WeighsViews
 check_mutants "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" \
   NeverHears TellsNoHolder NoTimer
-check_mutants "PoolBackpressure_Two" "${POOL}Two.cfg" "$POOL.tla" NoLookPastJoin
+check_mutants "PoolBackpressure_Two" "${POOL}Two.cfg" "$POOL.tla" NoLookPastJoin ReadsTheWaitTwice
 check_mutants "PoolBackpressure_Hold" "${POOL}Hold.cfg" "$POOL.tla" KeepsOneMore
 check_mutants "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" NoGrowBehind NoMeasure
 check_mutants "PoolBackpressure_Look" "${POOL}Look.cfg" "$POOL.tla" LookOnce

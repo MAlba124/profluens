@@ -147,6 +147,36 @@ check_mutants() {
   done
 }
 
+# A bug the Rust still has. The property must fail as the code is and hold with the fixes, so this
+# fails once the model gets them, and the property then belongs in the cfg.
+check_open_bug() {
+  local label="$1"
+  local base_cfg="$2"
+  local spec="$3"
+  local section="$4"
+  local property="$5"
+  local fixes="$6"
+  local rel_cfg=".tmp-check/open_${label}_${property}.cfg"
+  local log="$TMP/open_${label}_${property}.log"
+  local violated="^Error: (Invariant|Action property) ${property} is violated"
+  [ "$section" != PROPERTIES ] || violated="${violated}|^Error: Temporal properties were violated"
+  awk -v sec="$section" -v prop="$property" '{print} $0 == sec {print "    " prop}' \
+    "$base_cfg" >"$DIR/$rel_cfg"
+  if run_tlc "$rel_cfg" "$spec" "$log"; then
+    echo "FAIL: ${property} holds, the bug is gone: move it into $(basename "$base_cfg")" >&2
+    exit 1
+  fi
+  assert_verification_failure "OPEN BUG ${property}" "$log" \
+    "$violated"
+  sed -i "s/Fixed = {}/Fixed = {${fixes}}/" "$DIR/$rel_cfg"
+  if ! run_tlc "$rel_cfg" "$spec" "$TMP/fixed_${label}_${property}.log"; then
+    echo "FAIL: ${property} does not hold with ${fixes}" >&2
+    tail -n 30 "$TMP/fixed_${label}_${property}.log" >&2
+    exit 1
+  fi
+  echo "  PASS: ${property} holds with ${fixes}"
+}
+
 check_traces() {
   local label="$1"
   local trace_cfg="$2"
@@ -249,6 +279,29 @@ check_mutants "HandoverDrain" "$DIR/HandoverDrain.cfg" "$DIR/HandoverDrain.tla" 
 queue check_traces "HandoverDrain" "$DIR/HandoverDrainTrace.cfg" "$DIR/HandoverDrainTrace.tla" BadTraceParkedOnDeadRing
 fi
 
+if should_run "FlushHandover"; then
+section "FlushHandover (upstream handover, drained or cut, among scoped flushes and seeks)"
+queue check_baseline "FlushHandover" "$DIR/FlushHandover.cfg" "$DIR/FlushHandover.tla" \
+  EmitSeek EmitAnyFlush Commit Post Fail ProducerApply ProducerRow ProducerEnd PushStaged ProducerExit \
+  SinkTop SinkPop SinkRest Finish
+queue check_baseline "FlushHandover_Max2" "$DIR/FlushHandoverMax2.cfg" "$DIR/FlushHandover.tla"
+queue check_baseline "FlushHandover_Side" "$DIR/FlushHandoverSide.cfg" "$DIR/FlushHandover.tla"
+queue check_baseline "FlushHandover_Chain" "$DIR/FlushHandoverChain.cfg" "$DIR/FlushHandover.tla"
+queue check_witness "FlushHandover" "$DIR/FlushHandoverMax2.cfg" "$DIR/FlushHandover.tla" WitnessFlushesAroundHandover
+queue check_witness "FlushHandover" "$DIR/FlushHandover.cfg" "$DIR/FlushHandover.tla" WitnessStagedAcrossFlush
+check_mutants "FlushHandover" "$DIR/FlushHandover.cfg" "$DIR/FlushHandover.tla" \
+  QueuedTakesOldFloor QueuedTakesGroupGen GroupWideFloor LevelRestartsAll ReviveSkipsQueued \
+  FlushDropsFormats FlushKeepsStaged DrainDoesNotQueue CutTellsNothing EndedHandoverTellsNothing \
+  DeadHandoverTellsNothing HandoverBeforeFeed
+queue check_open_bug "FlushHandover" "$DIR/FlushHandover.cfg" "$DIR/FlushHandover.tla" \
+  INVARIANTS FlushReachesTheLeaving '"LeavingInScope"'
+queue check_open_bug "FlushHandover" "$DIR/FlushHandover.cfg" "$DIR/FlushHandover.tla" \
+  INVARIANTS LevelsAlwaysAgree '"LeavingInScope"'
+queue check_open_bug "FlushHandover" "$DIR/FlushHandoverChain.cfg" "$DIR/FlushHandover.tla" \
+  INVARIANTS CutTakesOnlyItsOwn '"CutOwnLink"'
+queue check_traces "FlushHandover" "$DIR/FlushHandoverTrace.cfg" "$DIR/FlushHandoverTrace.tla" BadTraceQueuedRowDropped
+fi
+
 if should_run "MemoryPoolRegion"; then
 section "MemoryPoolRegion (lock-free return stack, close-vs-drain unmap, Starved wake)"
 queue check_baseline "MemoryPoolRegion" "$DIR/MemoryPoolRegion.cfg" "$DIR/MemoryPoolRegion.tla" \
@@ -309,6 +362,20 @@ check_mutants "PlayerSplice_Seeks" "$DIR/PlayerSpliceSeeks.cfg" "$DIR/PlayerSpli
 queue check_traces "PlayerSplice" "$DIR/PlayerSpliceTrace.cfg" "$DIR/PlayerSpliceTrace.tla" BadTraceCommitsOverSeek
 fi
 
+if should_run "EditSeek"; then
+section "EditSeek (seeks planned while a pipeline is edited, held seeks over a change)"
+queue check_baseline "EditSeek" "$DIR/EditSeek.cfg" "$DIR/EditSeek.tla" \
+  PlanSeek Retry Carry Lands Remove Build Touch Untouch Commit Abandon RevertStep \
+  AbandonEnds Splices Fails SettleSpliced SettleFailed FailureEnds
+queue check_baseline "EditSeek_Seeks" "$DIR/EditSeekSeeks.cfg" "$DIR/EditSeek.tla"
+queue check_witness "EditSeek" "$DIR/EditSeekSeeks.cfg" "$DIR/EditSeek.tla" WitnessHeldOverFailure
+check_mutants "EditSeek" "$DIR/EditSeekSeeks.cfg" "$DIR/EditSeek.tla" \
+  AsItWas StagedInView RevertInView AllInFlight DropsInFlight CommitAmidSeek MarksAtEdit \
+  SharedLinkUnseen HeldForAnyone FailureReadsBooks
+check_mutants "EditSeek_Ends" "$DIR/EditSeek.cfg" "$DIR/EditSeek.tla" NoLookAtSettle
+queue check_traces "EditSeek" "$DIR/EditSeekTrace.cfg" "$DIR/EditSeekTrace.tla" BadTraceSeeksTheEdit
+fi
+
 if should_run "FilePoolLanes"; then
 section "FilePoolLanes (Slot/Path lane serialization, rescue worker, deferred fds)"
 queue check_baseline "FilePoolLanes" "$DIR/FilePoolLanes.cfg" "$DIR/FilePoolLanes.tla" \
@@ -347,6 +414,37 @@ queue check_witness "ReactorPunt" "$DIR/ReactorPunt.cfg" "$DIR/ReactorPunt.tla" 
 check_mutants "ReactorPunt" "$DIR/ReactorPunt.cfg" "$DIR/ReactorPunt.tla" \
   AllowsDoubleProbe SiblingMissEndsProbe IdleOwnerKeepsProbe LapsedReadsInline UncheckedReleaseProbe NoReleaseProbeOnClose ReleaseProbeSkipsCold NoWarmingProbeAbort NoSiblingLatchOnSlowSubmit
 queue check_traces "ReactorPunt" "$DIR/ReactorPuntTrace.cfg" "$DIR/ReactorPuntTrace.tla" BadTraceLeakedProbe
+fi
+
+if should_run "PoolBackpressure"; then
+section "PoolBackpressure (one pool, full links, held views, Starved + Room, weave, stall look)"
+POOL="$DIR/PoolBackpressure"
+queue check_baseline "PoolBackpressure" "$POOL.cfg" "$POOL.tla" \
+  Sample PushStaged Pop TakeRoom RestOnRing Route Settle Park Resume GiveBack Wake \
+  Demux EndProcess Take Enlist Refused Mux
+queue check_baseline "PoolBackpressure_Pulled" "${POOL}Pulled.cfg" "$POOL.tla" AskAhead Serve Take Enlist Refused Mux
+queue check_baseline "PoolBackpressure_Bytes" "${POOL}Bytes.cfg" "$POOL.tla" Take Enlist Refused Mux
+queue check_baseline "PoolBackpressure_Hold" "${POOL}Hold.cfg" "$POOL.tla" PushStaged Take Enlist Relay Holder
+queue check_baseline "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" \
+  LookLevel Take Enlist Refused Tell TellRoom SinkA SinkB
+queue check_baseline "PoolBackpressure_Level" "${POOL}Level.cfg" "$POOL.tla" LookLevel LookLevelAgain RestOnRing TellRoom
+queue check_baseline "PoolBackpressure_Stall" "${POOL}Stall.cfg" "$POOL.tla" RunOut LookStart LookPark LookRest
+queue check_baseline "PoolBackpressure_Look" "${POOL}Look.cfg" "$POOL.tla" RunOut LookStart LookPark LookRest
+queue check_baseline "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" Take Enlist Refused Mux
+queue check_baseline "PoolBackpressure_Joined" "${POOL}Joined.cfg" "$POOL.tla" Take Enlist Refused
+queue check_witness "PoolBackpressure" "$POOL.cfg" "$POOL.tla" WitnessWaitsForBoth
+queue check_witness "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" WitnessGrownAndDone
+queue check_witness "PoolBackpressure_Stall" "${POOL}Stall.cfg" "$POOL.tla" WitnessReported
+queue check_open_bug "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" INVARIANTS NoHang '"HolderHearsWait"'
+queue check_open_bug "PoolBackpressure_Joined" "${POOL}Joined.cfg" "$POOL.tla" PROPERTIES HangIsReported '"WeighsBoth"'
+check_mutants "PoolBackpressure" "$POOL.cfg" "$POOL.tla" \
+  NoLookPastRaise PopTellsNoRoom NoTakePastEnlist NeverEnlists ReturnWakesNobody NeverWeighs AppGrowsCap
+check_mutants "PoolBackpressure_Pulled" "${POOL}Pulled.cfg" "$POOL.tla" NoMakeRoom GrowThenRest
+check_mutants "PoolBackpressure_Bytes" "${POOL}Bytes.cfg" "$POOL.tla" WeighsViews
+check_mutants "PoolBackpressure_Hold" "${POOL}Hold.cfg" "$POOL.tla" KeepsOneMore
+check_mutants "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" NoGrowBehind NoMeasure
+check_mutants "PoolBackpressure_Look" "${POOL}Look.cfg" "$POOL.tla" LookOnce
+queue check_traces "PoolBackpressure" "${POOL}Trace.cfg" "${POOL}Trace.tla" BadTraceParksPastWake
 fi
 
 [ "$SPECS" -gt 0 ] || { echo "FAIL: no spec matches ${FILTER}" >&2; exit 1; }

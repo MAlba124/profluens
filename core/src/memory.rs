@@ -664,11 +664,12 @@ fn want(starved: &Starved, station: &Arc<Station>, raise: impl FnOnce()) {
 
 /// The wait that goes on, else `station` is signaled as the next one begins.
 fn hear(starved: &Starved, holders: &Starved, station: Option<&Arc<Station>>) -> Option<u64> {
-    if let (None, Some(station)) = (starved.wait(), station) {
-        holders.enlist(station);
-        // Dekker with `want`, join the holders then look for a wait.
-        handshake(Ordering::SeqCst);
-    }
+    // Looked at once, a wait that ends here would leave a station told of none off the list.
+    let seen = starved.wait();
+    let (None, Some(station)) = (seen, station) else { return seen };
+    holders.enlist(station);
+    // Dekker with `want`, join the holders then look for a wait.
+    handshake(Ordering::SeqCst);
     starved.wait()
 }
 
@@ -4006,6 +4007,42 @@ mod loom_tests {
             let f = freer(&shared, 0);
             acquire_until(&st, &shared, 1);
             f.join().unwrap();
+        });
+    }
+
+    /// Another buffer comes back while the holder looks, and the acquirer needs both.
+    #[test]
+    fn loom_pool_a_return_beside_the_look_of_a_holder_hides_no_wait() {
+        let mut model = loom::model::Builder::new();
+        model.preemption_bound = Some(3);
+        model.check(|| {
+            let st = Arc::new(Station::new());
+            let shared = shared();
+            let holders = Arc::new(Starved::new());
+            let other = freer(&shared, 1);
+            let holder = {
+                let (shared, holders) = (Arc::clone(&shared), Arc::clone(&holders));
+                loom::thread::spawn(move || {
+                    let own = Arc::new(Station::new());
+                    let (starved, head, next) = &*shared;
+                    park_until(&own, || hear(starved, &holders, Some(&own)).is_some());
+                    if let Give::Wanted = give_back(head, &next[0], 0, false, || {}) {
+                        starved.wake();
+                    }
+                })
+            };
+            let (starved, head, _) = &*shared;
+            let mut got = 0;
+            park_until(&st, || {
+                got += (take(head, if starved.wanted() { WANT } else { 0 }) >> 33) & 0x7FFF;
+                if got < 2 {
+                    want(starved, &st, || got += (raise(head) >> 33) & 0x7FFF);
+                    holders.wake();
+                }
+                got >= 2
+            });
+            holder.join().unwrap();
+            other.join().unwrap();
         });
     }
 

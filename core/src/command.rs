@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::clock::Clock;
-use crate::counters::{Roster, View};
+use crate::counters::{Roster, View, draining};
 use crate::ctx::SeekTarget;
 use crate::id::ElementId;
 use crate::pipeline::{Pipeline, SchedulerStats, SeekMode, SeekPlan, Seekable};
@@ -737,9 +737,10 @@ impl Control {
             return scope;
         };
         let extra = view.read(|snapshot| {
-            let needs_expand = snapshot
-                .running()
-                .any(|&(src, _, dst, _)| scope.contains(src) && !scope.contains(dst));
+            let parted = draining(&snapshot.parted, &snapshot.edges);
+            let running = || snapshot.edges.iter().chain(parted.iter().map(|(link, _)| link));
+            let needs_expand =
+                running().any(|&(src, _, dst, _)| scope.contains(src) && !scope.contains(dst));
             if !needs_expand {
                 return None;
             }
@@ -752,7 +753,7 @@ impl Control {
             while cursor < frontier.len() {
                 let current = frontier[cursor];
                 cursor += 1;
-                for &(src, _, dst, _) in snapshot.running() {
+                for &(src, _, dst, _) in running() {
                     if src == current && !scope.pivots.contains(&dst) && !flush_list.contains(&dst)
                     {
                         flush_list.push(dst);

@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64 as Tally;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::error::RestOn;
@@ -258,7 +258,8 @@ impl Room {
 pub(crate) struct Starved {
     /// Odd while a station is enlisted, one up as the first enlists and as they are signaled.
     turn: AtomicU64,
-    list: Mutex<Vec<Arc<Station>>>,
+    /// Weak, a group that ended is dropped as the next one joins.
+    list: Mutex<Vec<Weak<Station>>>,
 }
 
 impl Starved {
@@ -274,8 +275,9 @@ impl Starved {
 
     pub(crate) fn enlist(&self, station: &Arc<Station>) {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        if !list.iter().any(|s| Arc::ptr_eq(s, station)) {
-            list.push(Arc::clone(station));
+        list.retain(|listed| listed.strong_count() > 0);
+        if !list.iter().any(|listed| std::ptr::eq(listed.as_ptr(), Arc::as_ptr(station))) {
+            list.push(Arc::downgrade(station));
         }
         // Written under the list lock alone, and stored each time for the Dekker with `wake`.
         self.turn.store(self.turn.load(Ordering::Relaxed) | 1, Ordering::SeqCst);
@@ -298,7 +300,7 @@ impl Starved {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turn.load(Ordering::Relaxed);
         self.turn.store(turn + (turn & 1), Ordering::SeqCst);
-        for station in list.drain(..) {
+        for station in list.drain(..).filter_map(|listed| listed.upgrade()) {
             station.signal();
         }
     }
@@ -365,6 +367,22 @@ mod tests {
         starved.wake();
         starved.wake();
         assert_eq!((a.epoch(), b.epoch()), (1, 1));
+    }
+
+    /// A pool that never runs short wakes no holder, those of groups that ended must not pile up.
+    #[test]
+    fn a_station_that_is_gone_is_neither_kept_nor_listed() {
+        let (starved, stays) = (Starved::new(), Arc::new(Station::new()));
+        starved.enlist(&stays);
+        for _ in 0..8 {
+            let gone = Arc::new(Station::new());
+            starved.enlist(&gone);
+            assert_eq!(Arc::strong_count(&gone), 1);
+            drop(gone);
+            assert_eq!(starved.list.lock().unwrap().len(), 2);
+        }
+        starved.wake();
+        assert_eq!((stays.epoch(), starved.list.lock().unwrap().len()), (1, 0));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::clock::{Clock, InstantClock};
 use crate::command::{Control, Cursor, Target};
 use crate::counters::{
     CHUNK, Chunks, CounterSnapshot, ElementCounters, LatencyReport, Life, Linked, Roster, Row,
-    TapHandle, View,
+    TapHandle, View, draining,
 };
 use crate::couple::{Coupling, Rule};
 use crate::ctx::{AddedPad as DynPad, Ctx, PadFormats, PadOffers, PeerMenu, SeekTarget, Stream};
@@ -3830,10 +3830,11 @@ impl Pipeline {
         }
         self.dirty.3 = true;
         self.fold_pools();
-        let draining = self.graph.parted.iter().filter(|(_, life)| life.strong_count() > 0);
+        // Read without the new cuts, what they take out puts no rows of a feeder it had before.
+        let kept = draining(&self.graph.parted, &[]);
         let ends = |edge: &Edge| (edge.src, edge.src_pad, edge.sink, edge.sink_pad);
         let cut = cuts.iter().map(|(_, edge)| (ends(edge), edge.life.clone()));
-        let parted = Arc::new(draining.cloned().chain(cut).collect());
+        let parted = Arc::new(kept.into_iter().chain(cut).collect());
         let (edges, sinks, control) = (self.linked(), (self.sinks(), n), Arc::clone(&self.control));
         // A seek between the two would send a source that joins to a byte of the old index.
         let (cursors, seek_gen, paused, rate, position) = control.between_seeks(|| {

@@ -888,6 +888,8 @@ impl Group {
         if self.staged_pad().is_none() || !self.fan_in {
             self.feed(&mut progressed)?;
         }
+        // What was fed may all be stale, then no member runs and nothing else brings a pass.
+        progressed |= self.close_played_out()?;
         if self.leaving.is_some() {
             self.end_dead_inputs();
         }
@@ -1179,7 +1181,7 @@ impl Group {
             }
         }
         for pad in up.into_iter().filter(|_| leave != Some(Leave::Drain)) {
-            let replaced = up_add.iter().any(|u| u.pad == pad);
+            let replaced = up_add.iter().any(|added| added.pad == pad);
             let input = self.fan_in.then_some(pad);
             if let Some(at) = self.upstream.iter().position(|u| u.pad == pad) {
                 let head = &mut self.upstream[at];
@@ -1216,7 +1218,9 @@ impl Group {
     }
 
     /// Close each pad of `cuts_due` whose last producer is over and has its rows and events taken.
-    fn close_played_out(&mut self) -> Result<(), Error> {
+    /// True if one was.
+    fn close_played_out(&mut self) -> Result<bool, Error> {
+        let due = self.cuts_due.len();
         for at in (0..self.cuts_due.len()).rev() {
             let pad = self.cuts_due[at];
             let spent = self.ctxs[0].input_spent(self.fan_in.then_some(pad));
@@ -1231,7 +1235,7 @@ impl Group {
             self.recount_inputs();
             self.splice_verdict(false)?;
         }
-        Ok(())
+        Ok(self.cuts_due.len() < due)
     }
 
     fn cut_down(&mut self, at: usize) -> Result<(), Error> {

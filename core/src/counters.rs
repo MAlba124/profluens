@@ -127,6 +127,28 @@ pub(crate) type Linked = (ElementId, SrcPad, ElementId, SinkPad);
 /// What still takes from a link, the consumer's end of its ring or the group that has both ends.
 pub(crate) type Life = Weak<dyn std::any::Any + Send + Sync>;
 
+/// The links of `parted` that rows run on yet. One whose consumer left does as long as that one's
+/// own rows do, unless it stayed and `edges` feed it.
+// Off the media path, at a commit and a scoped flush.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn draining(parted: &[(Linked, Life)], edges: &[Linked]) -> Vec<(Linked, Life)> {
+    let mut runs: Vec<bool> = parted.iter().map(|(_, life)| life.strong_count() > 0).collect();
+    let mut grew = true;
+    while std::mem::take(&mut grew) {
+        for at in 0..parted.len() {
+            let consumer = parted[at].0.2;
+            let puts = |(next, runs): (&(Linked, Life), &bool)| *runs && next.0.0 == consumer;
+            if !runs[at]
+                && parted.iter().zip(&runs).any(puts)
+                && edges.iter().all(|edge| edge.2 != consumer)
+            {
+                (runs[at], grew) = (true, true);
+            }
+        }
+    }
+    parted.iter().zip(runs).filter(|(_, runs)| *runs).map(|(link, _)| link.clone()).collect()
+}
+
 pub(crate) struct View {
     pub(crate) rows: Chunks<Row>,
     pub(crate) slots: Arc<Vec<(u32, u32)>>,
@@ -154,12 +176,6 @@ impl View {
         let (slots, edges, stream_pads) = (Arc::default(), Arc::default(), Chunks::empty());
         let (rows, before, parted) = (Chunks::empty(), None, Arc::default());
         View { rows, slots, count: 0, pools, retired, clock, edges, before, parted, stream_pads }
-    }
-
-    /// The links data runs on, those that drain behind a change too.
-    pub(crate) fn running(&self) -> impl Iterator<Item = &Linked> {
-        let held = self.parted.iter().filter(|(_, life)| life.strong_count() > 0);
-        self.edges.iter().chain(held.map(|(link, _)| link))
     }
 
     pub(crate) fn row(&self, el: ElementId) -> Option<&Row> {

@@ -2603,6 +2603,33 @@ fn a_flush_of_a_cut_producer_leaves_the_rows_the_sink_holds_of_the_one_before() 
     }
 }
 
+/// The ring ahead of a pad cut for no other holds only what a seek or a flush made stale.
+#[test]
+fn a_seek_over_a_pad_cut_behind_a_drain_ends_the_run() {
+    for flushed in [None, Some(false), Some(true)] {
+        let mut r = Rig::new();
+        let sink = r.p.add(Node { paced: true, ..r.node(&RATED_SINK, Role::Sink) });
+        r.p.set_queue_capacity(sink, 32);
+        let first = queued_source(&mut r, 20);
+        r.link(first.src(OUT), sink.sink(IN));
+        let mut run = r.step();
+        quiesce(&mut run);
+        let queued = swap_queued(&mut r, &mut run, (first, Leave::Drain), sink, Some(3));
+        swap_queued(&mut r, &mut run, (queued.expect("queued"), Leave::Cut), sink, None);
+        let control = run.control();
+        match flushed {
+            None => control.seek_bytes(Timestamp::ZERO, &[(ALL, 0, Timestamp::ZERO)]).map(|_| ()),
+            Some(above) => {
+                let scope = BranchScope::new([], [if above { first } else { sink }]);
+                control.branch_flush_scope(Timestamp::ZERO, scope).map(|_| ())
+            }
+        }
+        .expect("asked");
+        assert!(r.run(&mut run, &mut Rng(0), Some(50_000)), "{flushed:?}, {:?}", outcomes(&run));
+        run.finish().expect("finish");
+    }
+}
+
 #[test]
 fn a_failed_cut_of_a_queued_producer_leaves_it_queued() {
     let (mut r, mut run, sink, queued) = queued_behind_a_drain(false);
@@ -3595,6 +3622,86 @@ fn behind_the_flush(r: &Rig, el: ElementId) -> Vec<What> {
     let of = r.of(el);
     let at = of.iter().position(|what| *what == What::Flush).expect("flushed");
     of[at + 1..].iter().copied().filter(|what| matches!(what, What::Row(..))).collect()
+}
+
+/// Passes of every group but the one of `resting`.
+fn pass_beside(run: &mut Stepped, resting: ElementId) {
+    for _ in 0..50 {
+        run.service();
+        for group in 0..run.groups() {
+            if run.ready(group) && !run.elements(group).contains(&resting) {
+                run.pass(group).expect("pass");
+            }
+        }
+    }
+}
+
+/// The old producer is gone and its rows are in the ring yet.
+#[test]
+fn a_flush_from_above_reaches_what_a_producer_that_left_put_in_the_ring() {
+    for length in [1, 2] {
+        let mut r = Rig::new();
+        let (src, sink) = (r.add(&SRC, Role::Source), r.add(&SINK, Role::Sink));
+        r.p.set_queue_capacity(sink, 16);
+        let chain = |r: &mut Rig| -> Vec<ElementId> {
+            let made: Vec<ElementId> = (0..length).map(|_| r.add(&FWD, Role::Forward)).collect();
+            r.link(src.src(OUT), made[0].sink(IN));
+            for pair in made.windows(2) {
+                r.link(pair[0].src(OUT), pair[1].sink(IN));
+            }
+            r.link(made[length - 1].src(OUT), sink.sink(IN));
+            made
+        };
+        let old = chain(&mut r);
+        let mut run = r.step();
+        for _ in 0..8 {
+            (0..run.groups()).for_each(|group| {
+                if run.ready(group) && !run.elements(group).contains(&sink) {
+                    run.pass(group).expect("pass");
+                }
+            });
+        }
+        old.iter().for_each(|el| r.p.remove(*el, Leave::Drain).expect("remove"));
+        chain(&mut r);
+        r.p.commit().expect("commit");
+        pass_beside(&mut run, sink);
+        assert!(!r.p.changing() && r.count(old[length - 1], What::Stop) == 1, "it left");
+        let scope = BranchScope::new([], [src]);
+        run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+        assert!(r.run(&mut run, &mut Rng(0), None), "the run ends");
+        run.finish().expect("finish");
+        let whole: Vec<What> = (0..400).map(|seq| What::Row(0, seq)).collect();
+        assert_eq!(behind_the_flush(&r, sink), whole, "a chain of {length}");
+    }
+}
+
+/// The old sink takes what the forwarder gave it, which has another source by now.
+#[test]
+fn a_flush_leaves_an_element_that_another_producer_feeds_now() {
+    let mut r = Rig::new();
+    let (src, fwd) = (r.add(&SRC, Role::Source), r.add(&FWD, Role::Forward));
+    let old = r.add(&SINK, Role::Sink);
+    let fed = r.link(src.src(OUT), fwd.sink(IN));
+    r.link(fwd.src(OUT), old.sink(IN));
+    let mut run = r.step();
+    pass_beside(&mut run, old);
+    r.p.remove(old, Leave::Drain).expect("remove");
+    r.p.unlink(fed).expect("unlink");
+    let (next, sink, aside) =
+        (r.add(&SRC, Role::Source), r.add(&SINK, Role::Sink), r.add(&SINK, Role::Sink));
+    r.link(src.src(OUT), aside.sink(IN));
+    r.link(next.src(OUT), fwd.sink(IN));
+    r.link(fwd.src(OUT), sink.sink(IN));
+    r.p.commit().expect("commit");
+    pass_beside(&mut run, old);
+    assert!(!r.p.changing() && r.count(old, What::Stop) == 0, "spliced and still at it");
+    let scope = BranchScope::new([], [src]);
+    run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+    assert!(r.run(&mut run, &mut Rng(0), None), "the run ends");
+    run.finish().expect("finish");
+    let flushed = [aside, fwd, sink].map(|el| r.count(el, What::Flush));
+    assert_eq!(flushed, [2, 0, 1], "each new sink has one as it joins");
+    assert_eq!(r.rows(sink), (0..400).collect::<Vec<_>>());
 }
 
 #[test]

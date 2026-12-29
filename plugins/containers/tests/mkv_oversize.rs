@@ -24,7 +24,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log::DebugSpec;
 use profluens_core::memory::SIZED_TOP;
-use profluens_core::pipeline::Pipeline;
+use profluens_core::pipeline::{Pipeline, SeekMode};
 use profluens_core::pull::Ask;
 use profluens_core::sched::{Outcome, Stepped};
 use profluens_core::time::Timestamp;
@@ -196,6 +196,8 @@ enum Take {
     All,
     /// Takes every buffer and keeps the first past the small budget to the end.
     HoldFirstLarge,
+    /// Takes every buffer and keeps those this long to the end.
+    Keep(u32),
     /// Takes nothing.
     Nothing,
 }
@@ -203,6 +205,7 @@ enum Take {
 struct Sink {
     take: Take,
     held: Option<Buffer>,
+    kept: Vec<Buffer>,
     took: Arc<Mutex<Vec<Taken>>>,
 }
 
@@ -224,6 +227,8 @@ impl Element for Sink {
             let large = buf.memory.len() > BUDGET as usize;
             if self.take == Take::HoldFirstLarge && large && self.held.is_none() {
                 self.held = Some(buf);
+            } else if self.take == Take::Keep(buf.memory.len() as u32) {
+                self.kept.push(buf);
             }
         }
         Ok(Flow::Ok)
@@ -234,6 +239,8 @@ struct Played {
     took: Vec<Taken>,
     /// Every group exited.
     ended: bool,
+    /// Passes ran on to the last turn with neither an end nor a rest.
+    spun: bool,
     /// Buffers the demuxer put out, its codec head among them.
     out: u64,
     /// The warnings of a sample refused for its size.
@@ -249,6 +256,17 @@ fn play(
     pool: (usize, u32, u64),
     take: Take,
 ) -> Played {
+    play_seeking(file, demux, pulled, (pool, take), None)
+}
+
+/// [`play`] with a seek to a time before the pass of a number.
+fn play_seeking(
+    file: &Arc<Vec<u8>>,
+    demux: MkvDemux,
+    pulled: bool,
+    (pool, take): ((usize, u32, u64), Take),
+    seek: Option<(usize, Timestamp)>,
+) -> Played {
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
@@ -262,13 +280,14 @@ fn play(
     let added = pipeline.preroll().expect("preroll").srcs;
     assert_eq!(added.len(), 1);
     let took = Arc::new(Mutex::new(Vec::new()));
-    let sink = pipeline.add(Sink { take, held: None, took: Arc::clone(&took) });
+    let sink = pipeline.add(Sink { take, held: None, kept: Vec::new(), took: Arc::clone(&took) });
     pipeline
         .link(added[0].element.src(added[0].pad), sink.sink(SinkPad(0)))
         .expect("demux -> sink");
     let mut run = pipeline.step(Arc::clone(&shared)).expect("step");
     let tap = pipeline.tap_handle();
-    let ended = drive(&mut run, &clock);
+    let spun = !drive(&mut run, &clock, seek);
+    let ended = (0..run.groups()).all(|at| matches!(run.outcome(at), Some(Outcome::Exit)));
     let out = tap.snapshot(demux).map_or(0, |snapshot| snapshot.buffers_out);
     run.control().stop();
     let mut warnings = Vec::new();
@@ -280,12 +299,16 @@ fn play(
         }
     }
     let took = std::mem::take(&mut *took.lock().unwrap());
-    Played { took, ended, out, warnings, largest: largest.load(Ordering::Relaxed) }
+    Played { took, ended, spun, out, warnings, largest: largest.load(Ordering::Relaxed) }
 }
 
-/// Passes the groups of `run` in turn until nothing is left to do. Whether every group exited.
-fn drive(run: &mut Stepped, clock: &MockClock) -> bool {
+/// Passes the groups of `run` in turn until nothing is left to do. False when they ran on to the
+/// last turn.
+fn drive(run: &mut Stepped, clock: &MockClock, seek: Option<(usize, Timestamp)>) -> bool {
     for turn in 0..200_000 {
+        if let Some((_, to)) = seek.filter(|(at, _)| *at == turn) {
+            run.control().seek(to, SeekMode::Keyframe).expect("a seek");
+        }
         run.service();
         let groups = run.groups();
         if let Some(group) =
@@ -294,10 +317,10 @@ fn drive(run: &mut Stepped, clock: &MockClock) -> bool {
             run.pass(group).expect("pass");
             continue;
         }
-        let Some(to) = run.next_deadline() else { break };
+        let Some(to) = run.next_deadline() else { return true };
         clock.advance(Timestamp(to.0.saturating_sub(clock.now().0).max(1)));
     }
-    (0..run.groups()).all(|at| matches!(run.outcome(at), Some(Outcome::Exit)))
+    false
 }
 
 fn lens(took: &[Taken]) -> Vec<usize> {
@@ -629,4 +652,134 @@ fn a_large_block_a_prev_size_follows_goes_out() {
     ebml::write_size_fixed(&mut file, body.len() as u64, 8);
     file.extend_from_slice(&body);
     pulled_lens(file, &[SMALL, PAST_TOP, SMALL]);
+}
+
+/// How a picture lies in its Cluster. All but a SimpleBlock are read whole.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stored {
+    Simple,
+    /// A Xiph lace of one frame.
+    Laced,
+    Group,
+}
+
+/// Pictures of `sizes` in one Cluster of unknown size, `large` as `stored` and the rest as
+/// SimpleBlocks.
+fn film(sizes: &[u32], large: usize, stored: Stored) -> Arc<Vec<u8>> {
+    let mut file = head();
+    file.extend_from_slice(id::CLUSTER);
+    ebml::write_unknown_size(&mut file);
+    ebml::write_uint(&mut file, id::TIMESTAMP, 0);
+    for (number, &size) in sizes.iter().enumerate() {
+        if number != large || stored == Stored::Simple {
+            simple_block(&mut file, (number, size), None);
+            continue;
+        }
+        let mut block = vec![0x81];
+        block.extend_from_slice(&(number as i16 * 40).to_be_bytes());
+        let flags: &[u8] = if stored == Stored::Laced { &[0x82, 0] } else { &[0] };
+        block.extend_from_slice(flags);
+        block.extend_from_slice(&picture(number, size));
+        if stored == Stored::Laced {
+            ebml::write_binary(&mut file, id::SIMPLE_BLOCK, &block);
+            continue;
+        }
+        let mut group = Vec::new();
+        ebml::write_binary(&mut group, id::BLOCK, &block);
+        ebml::write_binary(&mut file, id::BLOCK_GROUP, &group);
+    }
+    Arc::new(file)
+}
+
+/// A picture of every sixteenth of the budget up to a quarter past it, behind `before` others.
+/// Out as with room, and never a spin.
+fn every_share(pool: (usize, u32, u64), stored: Stored, before: &[u32]) {
+    for share in 1..=20 {
+        let large = pool.2 as u32 / 16 * share;
+        let sizes = [before, &[large, SMALL, large, SMALL]].concat();
+        let file = film(&sizes, before.len(), stored);
+        let played = play(&file, demuxer(&file), true, pool, Take::All);
+        assert!(!played.spun, "{large} {stored:?} behind {} spins", before.len());
+        assert!(played.ended, "{large} {stored:?} behind {} rests", before.len());
+        let want: Vec<usize> = sizes.iter().map(|size| *size as usize).collect();
+        assert_eq!(lens(&played.took), want, "{stored:?}");
+        for (number, (_, _, data)) in played.took.iter().enumerate() {
+            let stored = picture(number, sizes[number]);
+            assert!(data[4..] == stored[4..], "picture {number} of {large} as stored");
+        }
+        assert!(played.warnings.is_empty(), "{:?}", played.warnings);
+    }
+}
+
+/// A picture the walk has the start of was read into two buffers of its size, joined in one. With
+/// both past the budget the first went back, woke the demuxer and was taken again without end.
+#[test]
+fn a_frame_of_any_share_of_the_default_budget_goes_out_pulled() {
+    every_share(DEFAULT_POOL, Stored::Simple, &[]);
+    every_share(DEFAULT_POOL, Stored::Simple, &[600 << 10; 5]);
+}
+
+/// The first picture's codec head waited for the buffer the picture behind it held.
+#[test]
+fn a_frame_of_any_share_of_a_small_budget_goes_out_pulled() {
+    for before in [0, 1, 12] {
+        every_share(SMALL_POOL, Stored::Simple, &vec![20 << 10; before]);
+    }
+}
+
+/// A block read whole waited beside the windows of the chain that held its start.
+#[test]
+fn a_block_read_whole_of_any_share_of_the_budget_goes_out_pulled() {
+    for stored in [Stored::Laced, Stored::Group] {
+        for before in [0, 1, 12] {
+            every_share(SMALL_POOL, stored, &vec![20 << 10; before]);
+        }
+        every_share(DEFAULT_POOL, stored, &[]);
+    }
+}
+
+/// A picture the pool has one buffer for and not two, beside what the consumer keeps to the end.
+#[test]
+fn a_frame_goes_out_through_the_last_buffer_the_consumer_leaves() {
+    // the windows walked and ahead take three of the 64
+    for kept in 56..=60 {
+        let mut sizes = vec![SMALL; kept];
+        sizes.extend([1 << 20, 200, 200]);
+        let file = film(&sizes, kept, Stored::Simple);
+        let played = play(&file, demuxer(&file), true, DEFAULT_POOL, Take::Keep(SMALL));
+        assert!(!played.spun, "{kept} kept spins");
+        assert!(played.ended, "{kept} kept, took {}", played.took.len());
+        assert_eq!(played.took.len(), sizes.len(), "{kept} kept");
+    }
+}
+
+/// The walk gave a window of the chain back for a picture the consumer's keep left no room for,
+/// then read it ahead again, over and over. It rests on the pool, where a stall is seen.
+#[test]
+fn a_frame_with_no_room_beside_what_the_consumer_keeps_rests() {
+    const KEPT: u32 = 12 << 10;
+    for share in 1..=16 {
+        let mut sizes = vec![KEPT; 8];
+        sizes.extend([BUDGET as u32 / 16 * share, SMALL, SMALL]);
+        let file = film(&sizes, 8, Stored::Simple);
+        let played = play(&file, demuxer(&file), true, SMALL_POOL, Take::Keep(KEPT));
+        assert!(!played.spun, "{} spins", sizes[8]);
+    }
+}
+
+/// A seek before each pass of a run with two large keyframes, onto the first and past them. What
+/// was asked and joined for them is let go, and the run goes on from the keyframe.
+#[test]
+fn a_seek_while_a_large_frame_is_read_plays_on() {
+    let mut sizes = vec![SMALL; 34];
+    (sizes[10], sizes[11], sizes[20]) = (9 << 19, 9 << 19, 7 << 20);
+    let file = Arc::new(movie_with(&sizes, None, Some(ONE_CLUSTER)));
+    for (key, before) in (1..24).flat_map(|before| [(10, before), (30, before)]) {
+        let seek = Some((before, Timestamp(key as u64 * FRAME_NS)));
+        let of = (DEFAULT_POOL, Take::All);
+        let played = play_seeking(&file, demuxer(&file), true, of, seek);
+        assert!(!played.spun && played.ended, "to {key} before pass {before}");
+        let want: Vec<usize> = sizes[key..].iter().map(|size| *size as usize).collect();
+        assert!(lens(&played.took).ends_with(&want), "to {key} before pass {before}");
+    }
 }

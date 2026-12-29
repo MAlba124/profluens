@@ -1069,6 +1069,8 @@ struct Pulled {
     pool: (u64, u64),
     lace: Vec<usize>,
     stash: Option<Step>,
+    /// The pool had no buffer for the step stashed.
+    dry: bool,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -1507,6 +1509,7 @@ impl MkvDemux {
                 pool: (0, 0),
                 lace: Vec::new(),
                 stash: None,
+                dry: false,
             },
             rated: None,
             teller: rate::Teller::default(),
@@ -2275,9 +2278,12 @@ impl MkvDemux {
             return false;
         };
         let n = (c.payload().0.len() - c.off) as u64;
+        // a view behind it keeps its buffer until it is out
+        let views = self.pending.iter().filter_map(|carry| carry.view.as_ref());
+        let parked: u64 = views.map(|view| view.capacity() as u64).sum();
         // a buffer's class is at most a quarter over its length, or 128 octets
         let over = |p: &Plan, (budget, slots): (u64, u64)| {
-            let (held, ranges) = (p.held + n, u64::from(p.ranges));
+            let (held, ranges) = (p.held + parked + n, u64::from(p.ranges));
             held + held / 4 + 128 * (ranges + 1) > budget || ranges >= slots
         };
         // the pool's buffers only grow, so one not over the start's is not over now
@@ -2291,7 +2297,7 @@ impl MkvDemux {
             while over(plan, (budget, slots)) && plan.give_back(0) {}
             return true;
         }
-        if plan.held + n <= budget && u64::from(plan.ranges) < slots {
+        if plan.held + parked + n <= budget && u64::from(plan.ranges) < slots {
             return false;
         }
         let Some(c) = self.pending.pop_front() else {
@@ -3856,8 +3862,11 @@ impl MkvDemux {
     /// junk is a spoilt element every few octets, a message each would flood the bus. True when
     /// the walk waits on room under the caps, see [`crate::mkv::pull::Plan::room`].
     fn walk_on(&mut self, ctx: &mut Ctx) -> Result<bool, Error> {
+        self.pull.dry = false;
         let walked = self.walk_steps(ctx);
-        if self.still_track(ctx).is_none() {
+        // a window asked now would take what the stashed read waits for, go back for it and be
+        // asked again, without end
+        if self.still_track(ctx).is_none() && !self.pull.dry {
             Self::ask_ahead(&mut self.pull, ctx);
         }
         if let Some(cause) = self.pull.walk.damage.take() {
@@ -4009,6 +4018,7 @@ impl MkvDemux {
                     let Ok(Some(buf)) = ctx.try_alloc_sized(PROBE as usize) else {
                         pull.stash = Some(step);
                         if grow_pool(ctx).is_none() {
+                            pull.dry = true;
                             return Ok(false);
                         }
                         continue;
@@ -4070,14 +4080,27 @@ impl MkvDemux {
                         }
                         Room::Over => {}
                     }
+                    if rest > 0 && ctx.asks_left(Self::IN) == 0 {
+                        pull.stash = Some(step);
+                        return Ok(false);
+                    }
                     let max = self.exact_max;
-                    let bufs = walk_buf(ctx, at > offset, len, max)
-                        .and_then(|f| Ok((f, walk_buf(ctx, rest > 0, rest, max)?)));
-                    let (frame, read) = match bufs {
+                    // One buffer there and not both, the frame is read whole into it. Handed back
+                    // to wait for both it would wake the demuxer to take it again, without end.
+                    let bufs = walk_buf(ctx, at > offset, len, max).and_then(|frame| {
+                        match (walk_buf(ctx, rest > 0, rest, max), frame) {
+                            (Err(NoBuf::Starved), Some(whole)) => {
+                                Ok((None, Some(whole), offset, len))
+                            }
+                            (read, frame) => Ok((frame, read?, at, rest)),
+                        }
+                    });
+                    let (frame, read, at, rest) = match bufs {
                         Ok(bufs) => bufs,
                         Err(NoBuf::Starved) => {
                             pull.stash = Some(step);
                             if grow_pool(ctx).is_none() {
+                                pull.dry = true;
                                 return Ok(false);
                             }
                             continue;
@@ -4178,7 +4201,15 @@ impl MkvDemux {
                     };
                     pull.win = None;
                     pull.plan.leave_window();
-                    let room = pull.plan.room(len, caps, most, offset + u64::from(len));
+                    // what the chain holds of an element read whole serves nothing after it
+                    let from = match whole {
+                        Some(to) => {
+                            pull.plan.joined(to);
+                            offset
+                        }
+                        None => offset + u64::from(len),
+                    };
+                    let room = pull.plan.room(len, caps, most, from);
                     let buf = match (room != Room::Wait).then(|| ctx.try_alloc_sized(len as usize))
                     {
                         Some(Ok(Some(buf))) => buf,
@@ -4189,6 +4220,7 @@ impl MkvDemux {
                         Some(Ok(None)) => {
                             pull.stash = Some(step);
                             if grow_pool(ctx).is_none() {
+                                pull.dry = true;
                                 return Ok(false);
                             }
                             continue;

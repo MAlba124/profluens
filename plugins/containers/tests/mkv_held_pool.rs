@@ -527,7 +527,7 @@ fn mux_of(lanes: Lanes) -> Box<dyn Element> {
 /// `mkvmuxn` waits on an open pad with nothing queued while it holds under 48 frames and 4 MiB
 /// and leads it by a second or less, and both muxers hold an open Cluster's frames until 32.
 /// Each holds its upstream's slots, so a pool too small for that wait sent nothing more and the
-/// run hung. A pool held from that runs short makes the mux write what it holds at once, so
+/// run hung. A pool held from that runs short gets its slots back at once, by a copy or a write, so
 /// every pool size ends with no timed wait, also with slots kept out of the mux's sight, and a
 /// pool the hold never makes short gives the same bytes as a large one.
 #[test]
@@ -591,10 +591,10 @@ fn a_pool_smaller_than_the_hold_never_stalls_mkvmux() {
                         }
                     }
                     // The default pool runs short under the demuxer's second of audio, so the mux
-                    // writes ahead of the pictures where it once wrote the large pool's bytes.
+                    // closes Clusters early where it once wrote the large pool's bytes.
                     let default = between == Between::Nothing && slots == 64;
                     if matches!(lanes, Lanes::Interleaved) && default {
-                        assert!(run.file != reference.file, "{at}: the default pool writes ahead");
+                        assert!(run.file != reference.file, "{at}: the default pool cuts early");
                     }
                     let roomy = reference_peak < u64::from(slots) - short_free(u64::from(slots));
                     if between == Between::Nothing && roomy {
@@ -612,6 +612,31 @@ fn a_pool_smaller_than_the_hold_never_stalls_mkvmux() {
         }
     }
     assert!(failures.is_empty(), "{} runs failed\n{}", failures.len(), failures.join("\n"));
+}
+
+/// One pushed demuxer on the default pool, its file stored 1.5 s of each track at a time. The
+/// audio copied out of the pool leads the pictures by more than `LEAD_NS`, and held back in its
+/// link it kept the demuxer from the pictures for a `STALL_NS` each time.
+#[test]
+fn tracks_stored_over_a_second_apart_wait_for_no_clock() {
+    let (video, audio) = (pictures(), sounds(188));
+    let mut script = Vec::new();
+    for part in 0..4u64 {
+        let within = |frame: &&Frame| frame.pts / 1_500_000_000 == part;
+        script.extend(audio.iter().filter(within).map(|frame| (1, frame.clone())));
+        script.extend(video.iter().filter(within).map(|frame| (0, frame.clone())));
+    }
+    let packets = script.len();
+    assert_eq!(packets, video.len() + audio.len());
+    for downstream_first in [false, true] {
+        let src = Src::new(vec![video_track(), audio_track()], script.clone());
+        let feeds = vec![Feed { src, slots: 64, hold: 0 }];
+        let run = run_stepped(feeds, mux_of(Lanes::Interleaved), 128 * packets, downstream_first);
+        assert!(run.ended, "stalled after {} passes", run.passes);
+        assert!(run.elapsed < mux_multi::STALL_NS, "{} ns on the clock", run.elapsed);
+        let got = read_tracks(&run.file, 2);
+        assert_eq!((got[0].len(), got[1].len()), (video.len(), audio.len()));
+    }
 }
 
 /// One pushed demuxer whose audio head comes only behind `lead` pictures, more than its pool has

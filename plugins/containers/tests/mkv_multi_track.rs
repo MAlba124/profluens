@@ -681,8 +681,6 @@ fn a_slow_track_beside_a_fast_one_interleaves_and_the_duration_is_patched() {
     let last_audio = audio.last().unwrap().0;
     let out = Arc::new(Mutex::new(Vec::new()));
     let mut p = Pipeline::new();
-    // the mux writes what it holds, further out of order, where a pool runs short
-    p.set_pool(128 << 10, 1024);
     let vfields = vec![("width", ValueDesc::Int(320)), ("height", ValueDesc::Int(240))];
     let v = p.add(PacedSrc {
         inner: AnnSrc::new("h264/avcc", vfields, avcc_record(), video),
@@ -702,20 +700,29 @@ fn a_slow_track_beside_a_fast_one_interleaves_and_the_duration_is_patched() {
     let mut r = MatroskaReader::new();
     r.push(&bytes).expect("output parses as Matroska");
     let (mut picture, mut worst, mut n) = (0u64, 0u64, [0usize; 2]);
+    let mut sound = 0u64;
     while let Some(f) = r.next_frame() {
         n[f.track_number as usize - 1] += 1;
         match f.track_number {
-            1 => picture = picture.max(f.pts_ns),
-            _ => worst = worst.max(f.pts_ns.saturating_sub(picture)),
+            1 => {
+                let missed = f.keyframe && f.pts_ns > 0 && sound >= f.pts_ns;
+                assert!(
+                    !missed,
+                    "a seek to {} ms misses sound up to {} ms",
+                    f.pts_ns / MS,
+                    sound / MS
+                );
+                picture = picture.max(f.pts_ns);
+            }
+            _ => {
+                sound = sound.max(f.pts_ns);
+                worst = worst.max(f.pts_ns.saturating_sub(picture));
+            }
         }
     }
     assert_eq!(n, [75, 141], "every frame of both tracks");
-    let slack = 200 * MS;
-    assert!(
-        worst <= mux_multi::LEAD_NS + slack,
-        "audio {} ms ahead of the pictures before it",
-        worst / MS
-    );
+    // a pool of the default 64 slots runs short, which keeps the order still
+    assert!(worst <= 100 * MS, "audio {} ms ahead of the pictures before it", worst / MS);
     let step = 1024 * 1_000_000_000 / 48_000;
     assert_eq!(r.duration_ns(), Some(last_audio + step), "the last audio frame ends the stream");
 }

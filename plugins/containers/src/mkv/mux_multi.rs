@@ -609,15 +609,17 @@ impl MkvMuxN {
         self.spill = None;
     }
 
-    /// Copies what waits for the header out of the upstream's pool, so the wait ends at the bound
-    /// in `accept` and not at a dry pool. After the pass's intake, heads that come together cost
-    /// no copy.
-    fn spill_held(&mut self, ctx: &Ctx) {
+    /// Copies what is queued out of the upstream's pool, false where a copy was refused. Before the
+    /// header the wait then ends at the bound in `accept` and not at a dry pool. After the pass's
+    /// intake, heads that come together cost no copy.
+    fn spill_held(&mut self, ctx: &Ctx) -> bool {
+        let mut whole = true;
         for lane in &mut self.lanes {
-            spill(ctx, &mut self.spill, &mut lane.queue, &mut lane.spilled, |held| {
+            whole &= spill(ctx, &mut self.spill, &mut lane.queue, &mut lane.spilled, |held| {
                 Some(&mut held.1.memory)
             });
         }
+        whole
     }
 
     /// Whether a pool the mux holds of, in its lanes or its open Cluster, needs it back. Each frame
@@ -672,6 +674,7 @@ impl MkvMuxN {
                 return;
             };
             let (_, buf) = self.lanes[i].queue.pop_front().expect("head just seen");
+            self.lanes[i].spilled = self.lanes[i].spilled.saturating_sub(1);
             if let Some(prev) = self.lanes[i].last.filter(|p| ts > *p) {
                 self.lanes[i].step = ts - prev;
             }
@@ -706,17 +709,18 @@ impl MkvMuxN {
     }
 
     /// The merge of a pass. A short pool gets the open Cluster first, which keeps the order across
-    /// tracks. The queues follow out of order where they alone keep it short, or a wait on it
-    /// lasts too long.
+    /// tracks, so a seek to a keyframe misses no sound written ahead of it. Where the queues alone
+    /// keep it short, or a wait on it lasts too long, they are copied out of it, and past
+    /// [`HELD_BYTES`] they go out of order.
     fn merge_pass(&mut self, ctx: &mut Ctx) {
         let short = self.short(ctx);
-        let over = short && self.waits.over;
-        self.merge(ctx, false, over);
+        self.merge(ctx, false, false);
         if !short {
             return;
         }
         self.cut_cluster(ctx);
-        if !over && self.queue_short() {
+        let keeps = self.waits.over || self.queue_short();
+        if keeps && (self.held_bytes > HELD_BYTES || !self.spill_held(ctx)) {
             self.merge(ctx, false, true);
             self.cut_cluster(ctx);
         }
@@ -784,8 +788,12 @@ impl MkvMuxN {
     }
 
     fn leads(&self, i: usize, waited: Option<u64>) -> bool {
-        let back = self.lanes[i].queue.back().map(|(ts, _)| *ts);
-        waited.zip(back).is_some_and(|(w, b)| b > w.saturating_add(LEAD_NS))
+        let lane = &self.lanes[i];
+        let back = lane.queue.back().map(|(ts, _)| *ts);
+        // A lane copied out of a short pool leads further, the pad waited for may be fed by the
+        // same demuxer, past what this lane leaves in its link.
+        let most = if lane.spilled > 0 { 2 * LEAD_NS } else { LEAD_NS };
+        waited.zip(back).is_some_and(|(w, b)| b > w.saturating_add(most))
     }
 
     fn wake_at_stall(&self, ctx: &mut Ctx, now: u64) {
@@ -1135,8 +1143,7 @@ mod tests {
             assert_eq!(copy.pool_id().is_some(), pooled, "a copy of {copy_len} bytes");
             feed(&mut mux, &mut ctx, copy, 12);
             mux.merge_pass(&mut ctx);
-            assert_eq!(mux.held_bufs, 0, "{copy_len} byte copy: the 12 upstream frames count");
-            assert_eq!(upstream.free_slots(), SLOTS);
+            assert_eq!(upstream.free_slots(), SLOTS, "{copy_len} byte copy: the 12 frames count");
         }
     }
 
@@ -1179,18 +1186,48 @@ mod tests {
         assert_eq!(upstream.free_slots(), 5, "one past the short mark");
         assert_eq!(mux.held_bufs, 11, "the empty lane is still waited for");
         frames_upto(&mut mux, &mut ctx, &upstream, 11, 12);
-        assert_eq!(mux.held_bufs, 0, "at 4 free of 16 and 12 held the wait ends");
+        assert_eq!(upstream.free_slots(), SLOTS, "at 4 free of 16 and 12 held every slot is back");
+        assert_eq!(mux.held_bufs, 12, "the frames are copies, still in order");
         assert_eq!(in_cluster(&mux), 0, "and the Cluster is closed");
-        assert_eq!(upstream.free_slots(), SLOTS, "every slot back, the small frames copied out");
 
         // Slots out elsewhere, a sink's writes in flight, make the pool short with no stall near.
         let writes: Vec<Memory> = (0..6).map(|_| upstream.try_acquire().unwrap()).collect();
         frames_upto(&mut mux, &mut ctx, &upstream, 12, 19);
         assert_eq!(upstream.free_slots(), 3, "past the short mark");
-        assert_eq!(mux.held_bufs, 7, "7 held, under half of 16, the wait goes on");
+        assert_eq!(mux.lanes[0].spilled, 12, "7 held, under half of 16, none is copied");
         frames_upto(&mut mux, &mut ctx, &upstream, 19, 20);
-        assert_eq!(mux.held_bufs, 0, "at 8 held, half of 16, the wait ends");
+        assert_eq!(mux.lanes[0].spilled, 20, "at 8 held, half of 16, all are");
+        assert_eq!(upstream.free_slots(), SLOTS - 6);
+
+        // The lane waited for brings its frame, what is before it goes out uncopied since.
+        let other = buffer(&mut ctx, &[0x21, 7, 0x5A], 15 * 1024 * 1_000_000_000 / 48_000);
+        mux.accept(&mut ctx, 1, other).unwrap();
+        mux.merge_pass(&mut ctx);
+        assert_eq!(mux.lanes[0].spilled, mux.lanes[0].queue.len(), "each popped copy is counted");
+        assert!(mux.held_bufs < 20);
         drop(writes);
+    }
+
+    /// Copies are bounded, frames past [`HELD_BYTES`] go out of order.
+    #[test]
+    fn a_short_pool_of_large_frames_is_written_and_not_copied() {
+        const SLOTS: u32 = 16;
+        const LEN: usize = 512 << 10;
+        let upstream = Pool::bounded(LEN, SLOTS);
+        let (mut mux, mut ctx) = aac_lanes(2);
+        for index in 0..12 {
+            let mut memory = upstream.try_acquire().unwrap();
+            memory.set_len(LEN);
+            let mut buf = ctx.buffer_of(memory);
+            buf.pts = Timestamp::from_nanos(index * 1024 * 1_000_000_000 / 48_000);
+            mux.accept(&mut ctx, 0, buf).unwrap();
+        }
+        assert!(mux.held_bytes > HELD_BYTES);
+        mux.merge_pass(&mut ctx);
+        // The mux's own pool ends a pass, the rest goes at the next.
+        assert!(mux.held_bufs < 12, "written with lane 1 still empty");
+        assert_eq!(in_cluster(&mux), 0, "and the Cluster closed");
+        assert!(mux.spill.is_none(), "with no copy");
     }
 
     /// The open Cluster holds most of a short pool, so closing it is enough. Frames ahead of what

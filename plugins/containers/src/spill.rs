@@ -10,13 +10,15 @@ use profluens_core::memory::{Memory, Pool, SIZED_TOP};
 
 /// Moves what `queue` holds from entry `spilled` on out of its upstream's pools into `pool`, made
 /// on the first copy. Its classes serve every size below its slot. The caller bounds the bytes.
+/// False where a copy was refused, that entry keeps its slot.
 pub(crate) fn spill<Held>(
     ctx: &Ctx,
     pool: &mut Option<Pool>,
     queue: &mut VecDeque<Held>,
     spilled: &mut usize,
     memory_of: impl Fn(&mut Held) -> Option<&mut Memory>,
-) {
+) -> bool {
+    let mut whole = true;
     for held in queue.range_mut(*spilled..) {
         // An exact heap buffer keeps no slot.
         let Some(memory) = memory_of(held).filter(|memory| memory.pool_id().is_some()) else {
@@ -30,10 +32,14 @@ pub(crate) fn spill<Held>(
                 *memory = copy;
             }
             // Held as it came.
-            None => log!(ctx, Level::Warn, "spill_refused", bytes = memory.len()),
+            None => {
+                whole = false;
+                log!(ctx, Level::Warn, "spill_refused", bytes = memory.len());
+            }
         }
     }
     *spilled = queue.len();
+    whole
 }
 
 #[cfg(test)]

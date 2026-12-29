@@ -34,19 +34,18 @@ pub const MAX_TRACKS: usize = 8;
 pub(crate) const PRECONFIG_MAX_BYTES: usize = 64 << 20;
 pub const PRECONFIG_MAX_BUFS: usize = 4096;
 
-/// How far the others may lead an empty pad before it is no longer waited for, ns.
+/// How far the others may lead an empty pad before it is no longer waited for, and before their
+/// input stays in its link, ns.
 pub const LEAD_NS: u64 = 1_000_000_000;
-/// How far a pad may lead one waited for before its input stays in its link, ns.
-const INTAKE_LEAD_NS: u64 = 2 * LEAD_NS;
 /// Wall time a pad may go without delivering and still be waited for, ns.
 pub const STALL_NS: u64 = 1_000_000_000;
 /// Frames held across the pads past which no stalled pad is waited for, since what a
 /// muxer holds may be what its upstream waits on.
 pub const HELD_BUFS: usize = 48;
 pub(crate) const HELD_BYTES: usize = 4 << 20;
-/// Frames copied out of a short pool past which the queues go out of order. Stamps that stand
-/// still never reach the lead limit, and every pass looks at each frame held.
-const COPIED_BUFS: usize = 1024;
+/// Frames queued past which a short pool gets them out of order. Stamps that stand still never
+/// reach the lead limit, and tiny frames never [`HELD_BYTES`].
+const QUEUED_BUFS: usize = PRECONFIG_MAX_BUFS;
 /// How long a mux holds on while a group waits for a buffer of a pool it holds of and none comes
 /// back, ns. Buffers a sink still writes come back within it. A mux that let go at once would
 /// write a Cluster a frame ahead of slow storage.
@@ -277,8 +276,6 @@ struct Lane {
     queue: VecDeque<(u64, Buffer)>,
     /// Frames at the front of `queue` already copied out of the upstream's pool.
     spilled: usize,
-    /// The pool the last buffer came from.
-    source: Option<PoolId>,
     next_ts_ns: u64,
     frame_dur_ns: u64,
     colour: Option<crate::mkv::writer::ColourConfig>,
@@ -294,6 +291,11 @@ struct Lane {
 impl Lane {
     fn alive(&self, now: u64) -> bool {
         self.fed.is_some_and(|t| now.saturating_sub(t) < STALL_NS)
+    }
+
+    /// What may still hold a slot upstream, the copies ahead of it never do.
+    fn uncopied(&self) -> impl Iterator<Item = &Memory> {
+        self.queue.range(self.spilled..).map(|(_, buf)| &buf.memory)
     }
 
     fn known(&self) -> u64 {
@@ -636,9 +638,7 @@ impl MkvMuxN {
     fn short(&mut self, ctx: &mut Ctx) -> bool {
         let Some(writer) = &self.writer else { return false };
         let mut held = HeldPools::default();
-        let queued =
-            self.lanes.iter().flat_map(|lane| lane.queue.iter().map(|(_, buf)| &buf.memory));
-        for memory in queued.chain(writer.held()) {
+        for memory in self.lanes.iter().flat_map(Lane::uncopied).chain(writer.held()) {
             held.add(memory);
         }
         held.lets_go(ctx, &mut self.waits)
@@ -709,8 +709,8 @@ impl MkvMuxN {
     /// Whether the queued frames alone keep a pool short, the open Cluster left out.
     fn queue_short(&self) -> bool {
         let mut held = HeldPools::default();
-        for (_, buf) in self.lanes.iter().flat_map(|lane| lane.queue.iter()) {
-            held.add(&buf.memory);
+        for memory in self.lanes.iter().flat_map(Lane::uncopied) {
+            held.add(memory);
         }
         held.short()
     }
@@ -718,7 +718,7 @@ impl MkvMuxN {
     /// The merge of a pass. A short pool gets the open Cluster first, which keeps the order across
     /// tracks, so a seek to a keyframe misses no sound written ahead of it. Where the queues alone
     /// keep it short, or a wait on it lasts too long, they are copied out of it, and past
-    /// [`HELD_BYTES`] or [`COPIED_BUFS`] they go out of order.
+    /// [`HELD_BYTES`] or [`QUEUED_BUFS`] they go out of order.
     fn merge_pass(&mut self, ctx: &mut Ctx) {
         let short = self.short(ctx);
         self.merge(ctx, false, false);
@@ -727,7 +727,7 @@ impl MkvMuxN {
         }
         self.cut_cluster(ctx);
         let keeps = self.waits.over || self.queue_short();
-        let full = self.held_bytes > HELD_BYTES || self.held_bufs > COPIED_BUFS;
+        let full = self.held_bytes > HELD_BYTES || self.held_bufs > QUEUED_BUFS;
         if keeps && (full || !self.spill_held(ctx)) {
             self.merge(ctx, false, true);
             self.cut_cluster(ctx);
@@ -784,25 +784,22 @@ impl MkvMuxN {
         }
     }
 
-    /// The least time known of the pads waited for that hold lane `i` back. One whose buffers come
-    /// from the same pool is fed by the same demuxer, which only reads on to it past this lane's.
-    fn waited(&self, ctx: &Ctx, i: usize, now: u64) -> Option<u64> {
-        if !self.header_done || self.done {
-            return None;
-        }
-        let source = self.lanes[i].source;
-        let shared = |l: &Lane| source.is_some() && l.source == source;
-        let waited = self.lanes.iter().filter(|l| {
-            l.queue.is_empty() && !ctx.is_pad_closed(l.pad) && l.alive(now) && !shared(l)
-        });
-        waited.map(Lane::known).min()
-    }
-
+    /// Whether lane `i` is so far ahead of a pad waited for that its input stays in its link. One
+    /// that shares a source with it is not counted, held back the source never gets on to it.
     fn leads(&self, ctx: &Ctx, i: usize, now: u64) -> bool {
+        if !self.header_done || self.done {
+            return false;
+        }
         let lane = &self.lanes[i];
+        let waited = self.lanes.iter().filter(|l| {
+            l.queue.is_empty()
+                && !ctx.is_pad_closed(l.pad)
+                && l.alive(now)
+                && !ctx.share_source(l.pad, lane.pad)
+        });
         let back = lane.queue.back().map(|(ts, _)| *ts);
-        let waited = self.waited(ctx, i, now);
-        waited.zip(back).is_some_and(|(w, b)| b > w.saturating_add(INTAKE_LEAD_NS))
+        let known = waited.map(Lane::known).min();
+        known.zip(back).is_some_and(|(known, back)| back > known.saturating_add(LEAD_NS))
     }
 
     fn wake_at_stall(&self, ctx: &mut Ctx, now: u64) {
@@ -986,7 +983,6 @@ impl Element for MkvMuxN {
                     state: LaneState::AwaitCaps,
                     queue: VecDeque::new(),
                     spilled: 0,
-                    source: None,
                     next_ts_ns: 0,
                     gap: 0,
                     frame_dur_ns: 0,
@@ -1047,7 +1043,6 @@ impl Element for MkvMuxN {
                 self.lanes[i].fed = Some(now);
             }
             while let Some(buf) = batch.pop_front() {
-                self.lanes[i].source = buf.memory.pool_id();
                 self.accept(ctx, i, buf).map_err(|e| muxn_failed(ctx, e))?;
             }
             ctx.recycle_input(batch);
@@ -1250,7 +1245,7 @@ mod tests {
         let (mut mux, mut ctx) = aac_lanes(2);
         mux.lanes[1].fed = Some(ctx.steady());
         let mut most = 0;
-        for _ in 0..5_000 {
+        for _ in 0..3 * QUEUED_BUFS {
             let mut memory = upstream.try_acquire().expect("the mux gives slots back");
             memory.set_len(3);
             let mut buf = ctx.buffer_of(memory);
@@ -1261,7 +1256,7 @@ mod tests {
             most = most.max(mux.held_bufs);
         }
         assert!(most > SLOTS as usize, "{most} held, copied at first");
-        assert!(most <= COPIED_BUFS + SLOTS as usize, "{most} held");
+        assert!(most <= QUEUED_BUFS + SLOTS as usize, "{most} held");
     }
 
     /// A copy the heap refused before the header is made once it serves again.
@@ -1296,22 +1291,21 @@ mod tests {
         assert!(mux.held_bufs < 12, "{} held", mux.held_bufs);
     }
 
-    /// A lane leads one of another source by [`INTAKE_LEAD_NS`], one of its own pool freely.
+    /// A lane leads one of another source by [`LEAD_NS`], one of its own freely.
     #[test]
     fn a_lane_is_held_back_only_for_another_source() {
+        use profluens_core::harness::set_sink_kin;
         let (mut mux, mut ctx) = aac_lanes(2);
-        let (own, other) = (Pool::bounded(4096, 4), Pool::bounded(4096, 4));
         let now = ctx.steady();
         mux.lanes[1].fed = Some(now);
-        mux.lanes[0].source = own.try_acquire().unwrap().pool_id();
-        for (ms, held_back) in [(2_000u64, false), (2_001, true)] {
+        for (ms, held_back) in [(1_000u64, false), (1_001, true)] {
             let buf = buffer(&mut ctx, &[0x21, 1, 0x5A], ms * 1_000_000);
             mux.accept(&mut ctx, 0, buf).unwrap();
-            mux.lanes[1].source = None;
+            set_sink_kin(&mut ctx, Vec::new());
             assert_eq!(mux.leads(&ctx, 0, now), held_back, "{ms} ms, source not known");
-            mux.lanes[1].source = other.try_acquire().unwrap().pool_id();
+            set_sink_kin(&mut ctx, vec![0, 1]);
             assert_eq!(mux.leads(&ctx, 0, now), held_back, "{ms} ms, another source");
-            mux.lanes[1].source = mux.lanes[0].source;
+            set_sink_kin(&mut ctx, vec![0, 0]);
             assert!(!mux.leads(&ctx, 0, now), "{ms} ms, the same source");
         }
     }

@@ -427,10 +427,10 @@ fn silent_linked_pad_is_a_loud_error() {
     p.link(src.src(FloodSrc::A), mux.sink(MkvMuxN::INS[0])).expect("a -> mux.sink_0");
     p.link(src.src(FloodSrc::B), mux.sink(MkvMuxN::INS[1])).expect("b -> mux.sink_1");
     p.link(mux.src(MkvMuxN::OUT), sink.sink(CollectSink::IN)).expect("mux -> sink");
-    // Queued frames pin the source's pool slots, so the pool must exceed the count bound for it to
-    // fire first.
-    p.set_element_pool(src, 256, (mux_multi::PRECONFIG_MAX_BUFS + 256) as u32);
-    let err = p.run().expect_err("silent pad must fail loudly, not hang");
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || ended.send(p.run().map(|_| ())));
+    let end = end.recv_timeout(std::time::Duration::from_secs(60));
+    let err = end.expect("the run ends").expect_err("silent pad must fail loudly, not hang");
     match mkv_error(&err) {
         MkvError::MuxN(MuxError::PrebufferFull { buffers, waiting, .. }) => {
             assert!(waiting.contains(1) && waiting.len() == 1, "the silent pad is named: {err}");

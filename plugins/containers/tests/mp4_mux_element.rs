@@ -1001,8 +1001,15 @@ fn a_pool_smaller_than_the_wait_never_stalls_mp4mux() {
 /// A fragmented init waits on a lane whose first packet comes only after the other lane has sent
 /// more than its pool holds, as one demuxer feeding a video encoder and a late audio branch. What
 /// the mux holds before its init is its own, so the source runs on and the late lane arrives.
+/// A progressive file has its tracks at the end, so a short pool ends its wait for the late lane.
 #[test]
 fn a_late_first_packet_never_holds_the_other_lanes_pool_before_init() {
+    for mode in [Mode::Progressive, Mode::Fragmented] {
+        late_first_packet(mode);
+    }
+}
+
+fn late_first_packet(mode: Mode) {
     const SLOTS: u32 = 64;
     const LATE_AT: usize = 100;
     let flag = Arc::new(AtomicBool::new(false));
@@ -1021,16 +1028,18 @@ fn a_late_first_packet_never_holds_the_other_lanes_pool_before_init() {
     audio.stall = Some((0, flag));
     let (file, _) = run(
         vec![video, audio],
-        Box::new(Mp4Mux::tracks(Mode::Fragmented, 2)),
+        Box::new(Mp4Mux::tracks(mode, 2)),
         Mp4Mux::INS,
         Mp4Mux::OUT,
         Some(SLOTS),
     );
     assert_eq!(&file[4..8], b"ftyp");
-    let moov = u32::from_be_bytes(file[0..4].try_into().unwrap()) as usize;
-    assert_eq!(&file[moov + 4..moov + 8], b"moov", "the init leads");
-    let (r, got) = read(&file, true);
-    assert_eq!(r.tracks().len(), 2, "both tracks in the init");
+    if mode == Mode::Fragmented {
+        let moov = u32::from_be_bytes(file[0..4].try_into().unwrap()) as usize;
+        assert_eq!(&file[moov + 4..moov + 8], b"moov", "the init leads");
+    }
+    let (r, got) = read(&file, mode == Mode::Fragmented);
+    assert_eq!(r.tracks().len(), 2, "{mode:?}: both tracks");
     assert_eq!(got[0].len(), v.len(), "every picture");
     for (i, (g, f)) in got[0].iter().zip(&v).enumerate() {
         assert_eq!(g.0, length_prefixed(&f.bytes), "picture {i} bytes");

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use profluens_containers::ogg::mux_multi::{HEAD_WAIT_BUFS, HEAD_WAIT_BYTES};
 use profluens_containers::ogg::{
     Mapping, OggMuxN, PageHeader, demux_all, flac_frame_samples, header_flags, opus_packet_samples,
 };
@@ -368,6 +369,50 @@ fn a_stalled_stream_holds_the_other_back_by_a_bound() {
                 w.serial
             );
         }
+    }
+}
+
+/// An Opus head, tags and `count` packets of `len` bytes, 20 ms each.
+fn opus_packets(count: usize, len: usize) -> Vec<Vec<u8>> {
+    let head = b"OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00".to_vec();
+    let tags = b"OpusTags\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    let packet = |index: usize| {
+        let mut bytes = vec![index as u8; len];
+        (bytes[0], bytes[1]) = (0xF8, (index >> 8) as u8);
+        bytes
+    };
+    [head, tags].into_iter().chain((0..count).map(packet)).collect()
+}
+
+/// The streams out when the second one's head comes only once the first sent all of `packets`,
+/// from a pool of 64 slots.
+fn behind_all_of(packets: &[Vec<u8>], late: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+    let done = Arc::new(AtomicBool::new(false));
+    let mut first = PacketSrc::new(packets.to_vec());
+    first.done = Some(Arc::clone(&done));
+    let mut second = PacketSrc::new(late.to_vec());
+    second.stall = Some((0, done));
+    let (out, _) = mux(vec![first, second], None);
+    let bytes = |stream: Logical| stream.packets.into_iter().map(|packet| packet.0).collect();
+    logical(&out).into_iter().map(bytes).collect()
+}
+
+/// What waits for the header pages is the mux's own, so a head later than the other stream's pool
+/// is deep loses nothing.
+#[test]
+fn a_head_later_than_the_pool_is_deep_keeps_both_streams() {
+    let (first, late) = (opus_packets(500, 40), opus_packets(5, 40));
+    assert!(behind_all_of(&first, &late) == [first, late]);
+}
+
+/// Past the count or the bytes the mux holds itself, the stream that said nothing is dropped.
+#[test]
+fn a_head_past_the_wait_bounds_is_not_waited_for() {
+    let by_count = opus_packets(HEAD_WAIT_BUFS + 100, 4);
+    let by_bytes = opus_packets(HEAD_WAIT_BYTES / 32_000 + 100, 32_000);
+    assert!(by_bytes.len() < HEAD_WAIT_BUFS);
+    for first in [by_count, by_bytes] {
+        assert!(behind_all_of(&first, &opus_packets(5, 40)) == [first]);
     }
 }
 

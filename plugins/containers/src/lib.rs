@@ -44,6 +44,8 @@ pub mod mpegts;
 pub mod ogg;
 #[cfg(feature = "ps_demux")]
 pub mod ps;
+#[cfg(any(feature = "mkv_mux", feature = "ogg_mux"))]
+mod spill;
 #[cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 pub mod tsdemux;
 #[cfg(any(feature = "flv_demux", feature = "ps_demux", feature = "ts_demux"))]

@@ -15,6 +15,7 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
+use profluens_core::memory::Pool;
 
 use crate::mkv::mux_multi::HeldPools;
 use crate::ogg::element::DEFAULT_SERIAL;
@@ -23,6 +24,7 @@ use crate::ogg::ident::{
     parse_vorbis_ident,
 };
 use crate::ogg::writer::OggWriter;
+use crate::spill::spill;
 
 /// The most inputs one `OggMuxN` muxes.
 pub const MAX_STREAMS: usize = 8;
@@ -33,6 +35,8 @@ pub const LEAD_NS: u64 = 1_000_000_000;
 pub const HELD_BUFS: usize = 48;
 /// Packets held before the header pages past which a pad that said nothing is dropped.
 pub const HEAD_WAIT_BUFS: usize = 4096;
+/// Bytes of them past which the same goes, they are the muxer's own copies.
+pub const HEAD_WAIT_BYTES: usize = 64 << 20;
 /// The time a data page spans at most before it is put out, nanoseconds.
 pub const PAGE_NS: u64 = 500_000_000;
 
@@ -114,6 +118,8 @@ struct Lane {
     /// The bytes of the queue's `Packet::Kept` in order, those before `kept_from` written.
     kept: Vec<u8>,
     kept_from: usize,
+    /// Packets at the front of `queue` already copied out of the upstream's pool.
+    spilled: usize,
     gap: u64,
     last: Option<u64>,
     page_from: Option<u64>,
@@ -205,6 +211,10 @@ pub struct OggMuxN {
     lanes: Vec<Lane>,
     phase: Phase,
     held: usize,
+    /// Bytes of the packets held for the header pages.
+    head_wait_bytes: usize,
+    /// Holds the copies of those packets, made on the first and let go with the header pages.
+    spill: Option<Pool>,
     scratch: Vec<u8>,
 }
 
@@ -234,7 +244,15 @@ impl OggMuxN {
     // Cold, one-time constructor.
     #[allow(clippy::disallowed_methods)]
     pub fn with_serial(base: u32) -> Self {
-        Self { base, lanes: Vec::new(), phase: Phase::Heads, held: 0, scratch: Vec::new() }
+        Self {
+            base,
+            lanes: Vec::new(),
+            phase: Phase::Heads,
+            held: 0,
+            head_wait_bytes: 0,
+            spill: None,
+            scratch: Vec::new(),
+        }
     }
 
     fn emit(&mut self, ctx: &mut Ctx) {
@@ -267,6 +285,9 @@ impl OggMuxN {
             return;
         }
         let (at, granule) = lane.stamp(&buf);
+        if self.phase == Phase::Heads {
+            self.head_wait_bytes += buf.memory.len();
+        }
         lane.queue.push_back((at, granule, Packet::Pooled(buf)));
         self.held += 1;
     }
@@ -275,10 +296,20 @@ impl OggMuxN {
         if self.phase != Phase::Heads {
             return;
         }
-        let pressed = at_eos || self.held >= HEAD_WAIT_BUFS;
+        let pressed =
+            at_eos || self.held >= HEAD_WAIT_BUFS || self.head_wait_bytes >= HEAD_WAIT_BYTES;
         let waiting = |l: &Lane| !l.over && !l.heads_done();
         let closed_silent = |l: &Lane| ctx.is_pad_closed(l.pad) && l.mapping.is_none();
         if self.lanes.iter().any(|l| waiting(l) && !closed_silent(l)) && !pressed {
+            // The wait ends at the bounds above and not at the upstream's dry pool.
+            for l in &mut self.lanes {
+                spill(ctx, &mut self.spill, &mut l.queue, &mut l.spilled, |held| {
+                    match &mut held.2 {
+                        Packet::Pooled(buf) => Some(&mut buf.memory),
+                        Packet::Kept(_) => None,
+                    }
+                });
+            }
             return;
         }
         for l in &mut self.lanes {
@@ -319,6 +350,8 @@ impl OggMuxN {
             drop(std::mem::take(&mut l.heads));
         }
         self.phase = Phase::Data;
+        // The copies still held unmap at their last release.
+        self.spill = None;
         self.emit(ctx);
     }
 
@@ -423,6 +456,7 @@ impl Element for OggMuxN {
                 queue: VecDeque::new(),
                 kept: Vec::new(),
                 kept_from: 0,
+                spilled: 0,
                 gap: 0,
                 last: None,
                 page_from: None,
@@ -433,6 +467,7 @@ impl Element for OggMuxN {
             return Err(Error::element_failed(ctx.element(), MuxError::NoSinkLinked));
         }
         (self.phase, self.held) = (Phase::Heads, 0);
+        (self.head_wait_bytes, self.spill) = (0, None);
         self.scratch.clear();
         log!(&*ctx, Level::Debug, "lanes", count = self.lanes.len());
         Ok(())

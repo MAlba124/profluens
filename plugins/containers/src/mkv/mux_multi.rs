@@ -16,7 +16,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, FixedFormat, OfferDesc, 
 use profluens_core::id::{FormatId, SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
-use profluens_core::memory::{Memory, PoolId};
+use profluens_core::memory::{Memory, Pool, PoolId};
 use profluens_core::time::Timestamp;
 
 use crate::mkv::config::SampleError;
@@ -24,6 +24,7 @@ use crate::mkv::element::{BuiltVideo, Framing, MkvMux};
 use crate::mkv::error::{HeaderChange, MkvError, MuxError, SinkPads};
 use crate::mkv::restate::{Guard, Restated, Stated};
 use crate::mkv::writer::{MatroskaWriter, MuxOut, TrackConfig};
+use crate::spill::spill;
 use profluens_codec_parsers::config::ParamSets;
 
 /// The sink pad menu size, the most input tracks one `MkvMuxN` muxes.
@@ -225,6 +226,8 @@ struct Lane {
     track: u64,
     state: LaneState,
     queue: VecDeque<(u64, Buffer)>,
+    /// Frames at the front of `queue` already copied out of the upstream's pool.
+    spilled: usize,
     next_ts_ns: u64,
     frame_dur_ns: u64,
     colour: Option<crate::mkv::writer::ColourConfig>,
@@ -280,6 +283,8 @@ pub struct MkvMuxN {
     end_ns: u64,
     /// Frames the writer refused, lost from the file.
     lost: u64,
+    /// Holds the copies of what waits for the header, made on the first and let go with it.
+    spill: Option<Pool>,
 }
 
 impl MkvMux {
@@ -328,6 +333,7 @@ impl MkvMuxN {
             held_bytes: 0,
             end_ns: 0,
             lost: 0,
+            spill: None,
         }
     }
 
@@ -553,11 +559,25 @@ impl MkvMuxN {
         let _ = writer.write_header_scatter(&mut self.out);
         self.header_done = true;
         self.writer = Some(writer);
+        // The copies still held unmap at their last release.
+        self.spill = None;
+    }
+
+    /// Copies what waits for the header out of the upstream's pool, so the wait ends at the bound
+    /// in `accept` and not at a dry pool. After the pass's intake, heads that come together cost
+    /// no copy.
+    fn spill_held(&mut self, ctx: &Ctx) {
+        for lane in &mut self.lanes {
+            spill(ctx, &mut self.spill, &mut lane.queue, &mut lane.spilled, |held| {
+                Some(&mut held.1.memory)
+            });
+        }
     }
 
     /// Whether a pool the mux holds of, in its lanes or its open Cluster, runs short. Each frame
     /// counts by its own pool, an Annex B copy beside frames rewritten in place hides no slot.
-    /// Before the header nothing can be written, so nothing is looked at.
+    /// Before the header nothing can be written and `spill_held` keeps no slot, so nothing is
+    /// looked at.
     fn short(&self) -> bool {
         let Some(writer) = &self.writer else { return false };
         let mut held = HeldPools::default();
@@ -879,6 +899,7 @@ impl Element for MkvMuxN {
                     track: self.lanes.len() as u64 + 1,
                     state: LaneState::AwaitCaps,
                     queue: VecDeque::new(),
+                    spilled: 0,
                     next_ts_ns: 0,
                     gap: 0,
                     frame_dur_ns: 0,
@@ -910,7 +931,7 @@ impl Element for MkvMuxN {
         self.prebuf_bufs = 0;
         self.held_bufs = 0;
         self.held_bytes = 0;
-        (self.end_ns, self.lost) = (0, 0);
+        (self.end_ns, self.lost, self.spill) = (0, 0, None);
         self.out.clear();
         self.out_off = 0;
         self.out_fmt = ctx.out_format();
@@ -947,6 +968,9 @@ impl Element for MkvMuxN {
         self.maybe_write_header(ctx);
         if !was && self.header_done {
             log!(&*ctx, Level::Info, "header", tracks = self.lanes.len());
+        }
+        if !self.header_done {
+            self.spill_held(ctx);
         }
         self.merge_pass(ctx);
         self.wake_at_stall(ctx, now);

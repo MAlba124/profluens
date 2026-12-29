@@ -83,6 +83,8 @@ struct Src {
     script: Vec<(usize, Frame)>,
     at: usize,
     heads: usize,
+    /// Frames sent ahead of every head past the first pad's.
+    late_heads: usize,
     /// Frame `.0` waits for the flag, looked at each ms, as a live sparse track.
     stall: Option<(usize, Arc<AtomicBool>)>,
     done: Option<Arc<AtomicBool>>,
@@ -93,7 +95,17 @@ struct Src {
 
 impl Src {
     fn new(tracks: Vec<Track>, script: Vec<(usize, Frame)>) -> Self {
-        Self { tracks, script, at: 0, heads: 0, stall: None, done: None, keep: 0, kept: Vec::new() }
+        Self {
+            tracks,
+            script,
+            at: 0,
+            heads: 0,
+            late_heads: 0,
+            stall: None,
+            done: None,
+            keep: 0,
+            kept: Vec::new(),
+        }
     }
 
     fn emit(ctx: &mut Ctx, pad: usize, bytes: &[u8], frame: Option<&Frame>) -> bool {
@@ -122,7 +134,7 @@ impl Element for Src {
         Ok(())
     }
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
-        while self.heads < self.tracks.len() {
+        while self.heads < self.tracks.len() && (self.heads == 0 || self.at >= self.late_heads) {
             let head = self.tracks[self.heads].head.clone();
             if !Self::emit(ctx, self.heads, &head, None) {
                 return Ok(Flow::Ok);
@@ -593,6 +605,48 @@ fn a_pool_smaller_than_the_hold_never_stalls_mkvmux() {
         }
     }
     assert!(failures.is_empty(), "{} runs failed\n{}", failures.len(), failures.join("\n"));
+}
+
+/// One pushed demuxer whose audio head comes only behind `lead` pictures, more than its pool has
+/// slots. What waits for the header is the mux's own, so the demuxer reads on to the head and the
+/// file has both tracks whole. Audio ahead of the first Annex B picture waits the same way.
+#[test]
+fn a_head_later_than_the_pool_is_deep_never_stalls_mkvmuxn() {
+    let (video, audio) = (pictures(), sounds(188));
+    let bytes = |frames: &[Frame]| frames.iter().map(|frame| frame.bytes.clone()).collect();
+    let on = |pad, frames: &[Frame]| -> Vec<(usize, Frame)> {
+        frames.iter().map(|frame| (pad, frame.clone())).collect()
+    };
+    let late_head = |lead: usize| {
+        let script = [on(0, &video[..lead]), on(1, &audio), on(0, &video[lead..])].concat();
+        let mut src = Src::new(vec![video_track(), audio_track()], script);
+        src.late_heads = lead;
+        src
+    };
+    let late_picture = || {
+        let (track, coded) = annexb(&video);
+        Src::new(vec![track, audio_track()], [on(1, &audio), on(0, &coded)].concat())
+    };
+    let want: Vec<Vec<Vec<u8>>> = vec![bytes(&video), bytes(&audio)];
+    for downstream_first in [false, true] {
+        for slots in [1, 2, 8, 16, 64, 128] {
+            let leads = [50, 80, 125].map(|lead| (format!("head behind {lead}"), late_head(lead)));
+            let rows = leads.into_iter().chain([("picture behind audio".into(), late_picture())]);
+            for (row, src) in rows {
+                let at = format!("{row}, {slots} slots, downstream first {downstream_first}");
+                let feeds = vec![Feed { src, slots, hold: 0 }];
+                let mux = Box::new(MkvMux::multi(2));
+                let run = run_stepped(feeds, mux, 128 * 313, downstream_first);
+                assert!(run.ended, "{at}: stalled after {} passes, {:?} out", run.passes, run.peak);
+                for (track, (got, sent)) in read_tracks(&run.file, 2).iter().zip(&want).enumerate()
+                {
+                    let got: Vec<&Vec<u8>> = got.iter().map(|frame| &frame.0).collect();
+                    assert_eq!(got.len(), sent.len(), "{at}: track {track} frames");
+                    assert!(got.iter().zip(sent).all(|(got, sent)| *got == sent), "{at}: {track}");
+                }
+            }
+        }
+    }
 }
 
 fn which(tool: &str) -> Option<std::path::PathBuf> {

@@ -113,7 +113,8 @@ impl Element for MemSrc {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Seen {
-    Frame(u64),
+    /// Its stamp and how long it lasts.
+    Frame(u64, Option<u64>),
     Flush,
 }
 
@@ -132,7 +133,7 @@ impl Element for RecSink {
     fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
         while let Some(buf) = inputs.pop() {
             if let (false, Some(pts)) = (buf.flags.contains(BufferFlags::HEADER), buf.pts.nanos()) {
-                self.out.lock().unwrap().push((self.pad, Seen::Frame(pts)));
+                self.out.lock().unwrap().push((self.pad, Seen::Frame(pts, buf.duration.nanos())));
             }
         }
         Ok(Flow::Ok)
@@ -185,6 +186,18 @@ fn film_of(captions: &[(u32, u32)], ahead: bool) -> Vec<u8> {
 
 /// [`film_of`] with `hole` bytes of nothing ahead of the first picture.
 fn film_apart(captions: &[(u32, u32)], ahead: bool, hole: usize) -> Vec<u8> {
+    film_edited(captions, ahead, hole, &[])
+}
+
+/// [`film_apart`], both tracks with the `edits`, a length and a media time in seconds each.
+fn film_edited(captions: &[(u32, u32)], ahead: bool, hole: usize, edits: &[(u32, u32)]) -> Vec<u8> {
+    let edts = {
+        let mut elst = be32(&[edits.len() as u32]);
+        for (len, media) in edits {
+            elst.extend(be32(&[len * 1000, media * 1000, 1 << 16]));
+        }
+        if edits.is_empty() { Vec::new() } else { boxed(b"edts", &full(b"elst", &elst)) }
+    };
     let mut vp09 = vec![0u8; 78];
     vp09[7] = 1;
     vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
@@ -239,7 +252,7 @@ fn film_apart(captions: &[(u32, u32)], ahead: bool, hole: usize) -> Vec<u8> {
         tkhd.extend(be32(&[id, 0, PICTURES * 1000]));
         tkhd.extend([0u8; 52]);
         tkhd.extend(be32(&[dims[0] << 16, dims[1] << 16]));
-        boxed(b"trak", &[full(b"tkhd", &tkhd), boxed(b"mdia", &mdia)].concat())
+        boxed(b"trak", &[full(b"tkhd", &tkhd), edts.clone(), boxed(b"mdia", &mdia)].concat())
     };
     let build = |base: u32| {
         let (mut video_at, mut text_at, mut data) = (Vec::new(), Vec::new(), Vec::new());
@@ -319,7 +332,7 @@ impl Ran {
 impl Seen {
     fn stamp(&self) -> Option<u64> {
         match self {
-            Seen::Frame(pts) => Some(*pts),
+            Seen::Frame(pts, _) => Some(*pts),
             Seen::Flush => None,
         }
     }
@@ -491,6 +504,25 @@ fn a_pulled_seek_with_a_text_track_on_reads_only_the_caption_up_before_the_key()
     let entry = index.entries.iter().find(|e| e.time_ns == 40 * S).expect("an entry");
     assert_eq!((entry.byte, entry.restart), (key, caption.0));
     assert_eq!(key - caption.0, 9 * PICTURE as u64 + 11, "what a pushed restart reads");
+}
+
+/// The edits start two seconds into the second caption and one into the first. Each is up from
+/// there, also behind a seek, which goes back for it as for one shown from its own start.
+#[test]
+fn a_seek_behind_an_edit_that_starts_within_a_caption_shows_the_rest_of_it() {
+    for ahead in [false, true] {
+        let file = film_edited(&CAPTIONS, ahead, 0, &[(10, 32), (10, 3)]);
+        for (seek_ms, pushed, want) in [
+            (None, false, &[0, 10 * S][..]),
+            (None, true, &[0]),
+            (Some(5_500), false, &[0, 10 * S]),
+            (Some(5_500), true, &[0]),
+            (Some(11_500), false, &[10 * S]),
+        ] {
+            let ran = run(&file, pushed, Some(0), seek_ms);
+            assert_eq!(ran.after_flush(1), want, "ahead {ahead} pushed {pushed} to {seek_ms:?}");
+        }
+    }
 }
 
 /// A text track whose samples all lie ahead of the pictures. The seek asks the caption up and
@@ -671,6 +703,8 @@ struct Shape<'a> {
     hybrid: bool,
     /// It lies behind them, as AVFoundation records.
     behind: bool,
+    /// The seconds of the media an edit of each text track cuts at the start.
+    edit: u32,
 }
 
 /// The octets of the `ftyp`.
@@ -690,8 +724,8 @@ fn fragmented(every: u32, text: Option<&[(u32, u32, &str)]>, listed: Listed) -> 
 }
 
 fn shaped(shape: &Shape<'_>) -> Fragmented {
-    let &Shape { every, text, listed, ahead, texts, pad, parted, apart, timeless, hybrid, behind } =
-        shape;
+    let &Shape { every, text, listed, ahead, texts, pad, parted, apart, timeless, .. } = shape;
+    let &Shape { hybrid, behind, edit, .. } = shape;
     let texts = if text.is_some() { 2..2 + texts } else { 2..2 };
     let mut vp09 = vec![0u8; 78];
     vp09[7] = 1;
@@ -725,7 +759,12 @@ fn shaped(shape: &Shape<'_>) -> Fragmented {
             let before = pictures.iter().chain(cues.iter().filter(|_| id == 3));
             let behind = at + before.map(|row| row.1).sum::<u32>();
             let tx3g = stbl(&boxed(b"tx3g", &entry), cues, behind);
-            moov.extend(trak_of(id, Some(b"text"), [0, 0], ms, &tx3g));
+            let mut trak = trak_of(id, Some(b"text"), [0, 0], ms, &tx3g);
+            if edit > 0 {
+                let elst = full(b"elst", &be32(&[1, 0, edit * 1000, 1 << 16]));
+                trak = boxed(b"trak", &[&trak[8..], &boxed(b"edts", &elst)].concat());
+            }
+            moov.extend(trak);
             mvex.extend(full(b"trex", &be32(&[id, 1, 0, 0, 0])));
         }
         moov.extend(boxed(b"mvex", &mvex));
@@ -858,6 +897,35 @@ fn a_seek_in_a_fragmented_movie_reads_the_caption_up_from_an_earlier_fragment() 
         assert_eq!(ran.after_flush(0).first(), Some(&(40 * S)), "{listed:?}");
         let text = ran.after_flush(1);
         assert_eq!(text, [30 * S, 50 * S], "{listed:?}, the one up and the one behind it");
+    }
+}
+
+/// The edit of the text track starts a second into a caption, or behind one, which is not shown.
+#[test]
+fn a_fragmented_movie_shows_the_rest_of_the_caption_up_where_its_edit_starts() {
+    let (two, three) = ((30 * S, 15 * S), (50 * S, 4 * S));
+    for (edit, first) in [(3, Some((0, 2 * S))), (6, None)] {
+        let shape = Shape { every: 2, text: Some(&WORDS), texts: 1, edit, ..Shape::default() };
+        let film = shaped(&shape);
+        let later = [two, three].map(|(at, lasts)| (at - u64::from(edit) * S, lasts));
+        let want: Vec<(u64, u64)> = first.into_iter().chain(later).collect();
+        for (pushed, seek) in
+            [(false, None), (true, None), (false, Some((1_000, SeekMode::Accurate)))]
+        {
+            let demux = Mp4Demux::resolved(film.reader());
+            let ran = run_to(&film.file, demux, pushed, Some(0), seek);
+            let own = ran.seen.iter().filter(|(pad, _)| *pad == 1).map(|(_, seen)| seen);
+            let from = own.clone().rev().position(|seen| *seen == Seen::Flush);
+            let shown: Vec<_> = own.clone().skip(from.map_or(0, |at| own.count() - at)).collect();
+            let shown: Vec<(u64, u64)> = shown
+                .iter()
+                .filter_map(|seen| match seen {
+                    Seen::Frame(at, lasts) => Some((*at, lasts.expect("a length"))),
+                    Seen::Flush => None,
+                })
+                .collect();
+            assert_eq!(shown, want, "edit at {edit} pushed {pushed} {seek:?}");
+        }
     }
 }
 
@@ -1518,9 +1586,9 @@ impl Element for Joined {
             let Some(pts) = picture.pts.nanos() else { continue };
             let mut out = self.out.lock().unwrap();
             for cue in self.cues.extract_if(.., |cue| cue.pts.nanos().unwrap() <= pts) {
-                out.push((1, Seen::Frame(cue.pts.nanos().unwrap())));
+                out.push((1, Seen::Frame(cue.pts.nanos().unwrap(), None)));
             }
-            out.push((0, Seen::Frame(pts)));
+            out.push((0, Seen::Frame(pts, None)));
         }
         Ok(Flow::Ok)
     }

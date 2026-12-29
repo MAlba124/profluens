@@ -3,6 +3,8 @@
 use profluens_containers::mkv::{MatroskaWriter, TrackConfig};
 use profluens_containers::mp4::writer::{self, Entry, Run, Sample, Table, TrackHead, TrackMoov};
 
+use crate::oracle::edited;
+
 const MS: u64 = 1_000_000;
 /// A Baseline record, 128 by 96.
 const AVCC: [u8; 39] = [
@@ -22,6 +24,12 @@ const GROUP: u64 = 20;
 const SECONDS: u64 = 5;
 /// Captions as they start and how long they are up, in ms.
 const LINES: [(u64, u64); 4] = [(300, 500), (1_050, 2_500), (3_600, 150), (4_100, 700)];
+
+/// Parts of the movie out of turn in ms, from within a group and one shown twice, cut between
+/// pictures and between packets.
+const BACK: [(u32, i64); 4] = [(1_600, 2_880), (1_280, 1_280), (1_280, 1_280), (1_920, 0)];
+/// As [`BACK`], cut between captions.
+const BACK_TEXT: [(u32, i64); 4] = [(1_600, 3_550), (1_280, 1_050), (1_280, 1_050), (1_920, 0)];
 
 /// One unit in the order it is stored.
 struct Stored {
@@ -70,6 +78,11 @@ fn story() -> Vec<Stored> {
 }
 
 pub fn matroska(cued: bool, sound: &TrackConfig, text: Option<&str>) -> Vec<u8> {
+    shown_from(0, cued, sound, text)
+}
+
+/// A film whose pictures before `from` are left out.
+fn shown_from(from: u64, cued: bool, sound: &TrackConfig, text: Option<&str>) -> Vec<u8> {
     let video = TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 128, 96);
     let mut tracks = vec![video, sound.clone()];
     tracks.extend(text.map(|codec| TrackConfig::audio(3, codec, Vec::new(), 0.0, 0, 0)));
@@ -81,7 +94,8 @@ pub fn matroska(cued: bool, sound: &TrackConfig, text: Option<&str>) -> Vec<u8> 
     }
     let mut out = Vec::new();
     writer.write_header(&mut out).unwrap();
-    for unit in story().iter().filter(|unit| unit.track < count) {
+    let shows = |unit: &&Stored| unit.track != VIDEO || unit.pts >= from;
+    for unit in story().iter().filter(|unit| unit.track < count).filter(shows) {
         let track = unit.track as u64 + 1;
         writer.write_frame(&mut out, track, unit.pts, &unit.data, unit.key).unwrap();
     }
@@ -199,22 +213,53 @@ fn recorded(hybrid: &[u8]) -> Vec<u8> {
     [&hybrid[..moov], &hybrid[mdat..past], &head, &hybrid[past..]].concat()
 }
 
-/// The movie in fragments of `pictures`, a key not first in one where they cut a group. `listed`
-/// ends in an `mfra` and has no captions.
-pub fn fragments(pictures: usize, listed: bool) -> Vec<u8> {
+/// How a movie is cut into fragments.
+#[derive(Clone, Copy)]
+struct Cut {
+    /// The pictures of each, a key not first in one where they cut a group.
+    pictures: usize,
+    /// How many of the tracks it has.
+    tracks: usize,
+    /// Ends in an `mfra`.
+    listed: bool,
+    /// Which store their data ahead of their `moof`, as QuickTime records.
+    ahead: fn(usize) -> bool,
+    /// How many tracks the `mfra` names, and those fragments alone that hold a key, where none
+    /// states its decode times.
+    bare: Option<usize>,
+}
+
+const FRAGMENTED: Cut =
+    Cut { pictures: GROUP as usize, tracks: 3, listed: false, ahead: |_| false, bare: None };
+
+/// A `moof` and the `mdat` behind it turned round.
+fn turned(moof: &mut [u8], mdat: &[u8]) -> Vec<u8> {
+    let back = (moof.len() + mdat.len()) as u32;
+    let runs: Vec<usize> = moof
+        .windows(4)
+        .enumerate()
+        .filter(|(_, kind)| *kind == b"trun")
+        .map(|(at, _)| at)
+        .collect();
+    for at in runs {
+        let place: &mut [u8; 4] = (&mut moof[at + 12..at + 16]).try_into().unwrap();
+        *place = u32::from_be_bytes(*place).wrapping_sub(back).to_be_bytes();
+    }
+    [mdat, moof].concat()
+}
+
+fn fragments(Cut { pictures, tracks: count, listed, ahead, bare }: Cut) -> Vec<u8> {
     let heads = heads();
-    // a list that leaves a track out of a fragment sends a seek further back
-    let count = if listed { TEXT } else { 3 };
     let mut file = Vec::new();
     writer::ftyp(&mut file, true);
-    let bare = |head| TrackMoov {
+    let empty = |head| TrackMoov {
         head,
         edit: writer::Edit::default(),
         table: None,
         dts: &[],
         media_duration: 0,
     };
-    let tracks: Vec<TrackMoov<'_>> = heads[..count].iter().map(bare).collect();
+    let tracks: Vec<TrackMoov<'_>> = heads[..count].iter().map(empty).collect();
     writer::moov(&mut file, &tracks, true);
     let mut samples = samples(&heads);
     samples.retain(|sample| sample.0 < count);
@@ -259,12 +304,23 @@ pub fn fragments(pictures: usize, listed: bool) -> Vec<u8> {
                 sync,
             })
             .collect();
-        for track in 0..count {
-            let first = held.iter().find(|sample| sample.0 == track);
-            rows.extend(first.map(|first| (track, first.1.pts as u64, file.len() as u64)));
+        let mut moof = Vec::new();
+        writer::moof(&mut moof, number as u32 + 1, &runs);
+        let mut mdat = moof.split_off(moof.len() - 8);
+        while let Some(at) = moof.windows(4).position(|kind| bare.is_some() && kind == b"tfdt") {
+            moof[at..at + 4].copy_from_slice(b"free");
         }
-        writer::moof(&mut file, number as u32 + 1, &runs);
-        file.extend(data);
+        mdat.extend(data);
+        let ahead = ahead(number);
+        let at = file.len() + if ahead { mdat.len() } else { 0 };
+        let keyed = held.iter().any(|sample| sample.0 == VIDEO && sample.1.sync);
+        for track in 0..bare.map_or(count, |named| if keyed { named } else { 0 }) {
+            // by its key, FFmpeg names a fragment by what it shows first
+            let named = |sample: &Sample| bare.is_none() || sample.sync;
+            let first = held.iter().find(|sample| sample.0 == track && named(&sample.1));
+            rows.extend(first.map(|first| (track, first.1.pts as u64, at as u64)));
+        }
+        file.extend(if ahead { turned(&mut moof, &mdat) } else { [moof, mdat].concat() });
     }
     if listed {
         file.extend(listing(&rows));
@@ -312,6 +368,19 @@ pub fn films() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("cued_srt.mkv", matroska(true, &aac, Some("S_TEXT/UTF8"))),
         ("uncued_srt.mkv", matroska(false, &aac, Some("S_TEXT/UTF8"))),
+        ("uncued.mkv", matroska(false, &aac, None)),
+        (
+            "sound_ahead.mkv",
+            partly_cued(shown_from(800 * MS, true, &aac, None), |track, _| track == 2),
+        ),
+        // a caption is up at the first keyframe
+        ("text_ahead.mkv", shown_from(1_600 * MS, true, &aac, Some("S_TEXT/UTF8"))),
+        (
+            "text_ahead_not_cued.mkv",
+            partly_cued(shown_from(1_600 * MS, true, &aac, Some("S_TEXT/UTF8")), |track, _| {
+                track == 3
+            }),
+        ),
         ("cued_pgs.mkv", matroska(true, &opus, Some("S_HDMV/PGS"))),
         (
             "every_other_key_cued.mkv",
@@ -325,10 +394,53 @@ pub fn films() -> Vec<(&'static str, Vec<u8>)> {
         ),
         ("movie.mp4", movie(false)),
         ("sound_ahead.mp4", movie(true)),
-        ("fragment_a_group.mp4", fragments(GROUP as usize, false)),
-        ("fragments_cut_groups.mp4", fragments(7, false)),
+        ("edits_back.mp4", edited(&movie(false), &[&BACK, &BACK, &BACK_TEXT])),
+        ("edits_back_sound_ahead.mp4", edited(&movie(true), &[&BACK, &BACK, &[]])),
+        ("edits_back_unlike.mp4", edited(&movie(false), &[&BACK, &[], &BACK_TEXT[..2]])),
+        ("fragment_a_group.mp4", fragments(FRAGMENTED)),
+        ("fragments_cut_groups.mp4", fragments(Cut { pictures: 7, ..FRAGMENTED })),
         // the last one, which the open reads, has a key, so nothing says that others have none
-        ("fragments_listed_without_keys.mp4", fragments(5, true)),
+        // a list that leaves a track out of a fragment sends a seek further back
+        (
+            "fragments_listed_without_keys.mp4",
+            fragments(Cut { pictures: 5, tracks: TEXT, listed: true, ..FRAGMENTED }),
+        ),
+        ("mdat_ahead.mp4", fragments(Cut { listed: true, ahead: |_| true, ..FRAGMENTED })),
+        // the head holds the first `moof`, only the last tells
+        (
+            "mdats_ahead_later.mp4",
+            fragments(Cut { listed: true, ahead: |number| number > 0, ..FRAGMENTED }),
+        ),
+        // the last has its data behind, only the head tells of the first
+        (
+            "some_mdats_ahead.mp4",
+            fragments(Cut {
+                listed: true,
+                ahead: |number| number == 0 || number == 3,
+                ..FRAGMENTED
+            }),
+        ),
+        (
+            "mdats_ahead_untimed.mp4",
+            fragments(Cut {
+                pictures: 7,
+                bare: Some(1),
+                listed: true,
+                ahead: |_| true,
+                ..FRAGMENTED
+            }),
+        ),
+        // the list times the fragments it names, and one named is passed over
+        (
+            "mdats_ahead_timed_by_the_list.mp4",
+            fragments(Cut {
+                pictures: 5,
+                tracks: TEXT,
+                bare: Some(TEXT),
+                listed: true,
+                ahead: |_| true,
+            }),
+        ),
         ("recorded.mov", recorded(include_bytes!("../../fixtures/mp4/frag/frag_hybrid.mp4"))),
     ]
 }

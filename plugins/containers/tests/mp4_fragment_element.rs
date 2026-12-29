@@ -130,6 +130,8 @@ enum Laid {
     Ahead,
     /// Each run in an `mdat` of its own.
     Apart,
+    /// Those ahead of the `moof`.
+    ApartAhead,
 }
 
 fn stored(runs: &[Run], laid: Laid) -> Vec<u8> {
@@ -137,7 +139,7 @@ fn stored(runs: &[Run], laid: Laid) -> Vec<u8> {
         .iter()
         .map(|run| run.rows.iter().flat_map(|row| row.2.iter().copied()).collect())
         .collect();
-    let gap = if laid == Laid::Apart { 8 } else { 0 };
+    let gap = if matches!(laid, Laid::Apart | Laid::ApartAhead) { 8 } else { 0 };
     let made = |mut from: i32| {
         let mut body = full(b"mfhd", &be32(&[1]));
         for (run, data) in runs.iter().zip(&data) {
@@ -165,6 +167,10 @@ fn stored(runs: &[Run], laid: Laid) -> Vec<u8> {
         Laid::Apart => {
             let boxes: Vec<u8> = data.iter().flat_map(|data| boxed(b"mdat", data)).collect();
             [made(behind), boxes].concat()
+        }
+        Laid::ApartAhead => {
+            let boxes: Vec<u8> = data.iter().flat_map(|data| boxed(b"mdat", data)).collect();
+            [&boxes[..], &made(8 - boxes.len() as i32)].concat()
         }
     }
 }
@@ -197,7 +203,15 @@ type Parts = Vec<(Option<u32>, Vec<u8>)>;
 const FRAGMENTS: u32 = 24;
 
 fn even(laid: Laid) -> Parts {
-    (0..FRAGMENTS).map(|n| (Some(n * LASTS), stored(&runs(n), laid))).collect()
+    let of = |n: u32| {
+        let mut own = runs(n);
+        // the caption lies in the first of several, a look back keeps more than the last
+        if laid == Laid::ApartAhead {
+            own.reverse();
+        }
+        (Some(n * LASTS), stored(&own, laid))
+    };
+    (0..FRAGMENTS).map(of).collect()
 }
 
 /// `parts` behind `head`, listed in an `mfra` where `listed`.
@@ -603,6 +617,7 @@ fn odd_films() -> Vec<Odd> {
         Odd::new("even", even(Laid::Behind)),
         Odd::new("mdat ahead", even(Laid::Ahead)),
         Odd::new("several mdats", even(Laid::Apart)),
+        Odd::new("several mdats ahead", even(Laid::ApartAhead)),
         Odd::new("a small size", between(Laid::Behind, &[5, 14], &small)),
         Odd::new("a small size, mdat ahead", between(Laid::Ahead, &[5, 14], &small)).damaged(),
         Odd::new("no name", between(Laid::Behind, &[5, 14], &unnamed)),

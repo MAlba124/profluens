@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use profluens_core::pipeline::SeekMode;
 use profluens_probe::TrackKind;
 
+use oracle::play::NOT_CODED;
 use seek::due::{Asked, faults, is_key, lands, ms};
 use seek::play::{Film, Form, Jump, Ran, Stop, Track, Unit};
 
@@ -234,13 +235,28 @@ fn truth(path: &Path, film: &Film, lines: &[Vec<Unit>], straight: &[&str], seen:
         let read = read.map(|packet| (packet.pts.map(|pts| (pts + on).max(0) as u64), packet.key));
         let sound = track.kind == TrackKind::Audio;
         let played = line.iter().map(|unit| (unit.pts, is_key(unit) || sound));
-        let other = read.map(|(pts, key)| (pts, key || sound)).zip(played.clone()).position(
-            |(read, played)| {
-                let near = |read: u64| played.0.is_some_and(|pts| pts.abs_diff(read) <= 1);
-                read.0.is_some_and(|pts| !near(pts) || read.1 != played.1)
-            },
-        );
-        if other.is_some() || lane.packets.iter().filter(|p| p.size > 0).count() != line.len() {
+        let mut read: Vec<_> = read.map(|(pts, key)| (pts, key || sound)).collect();
+        let mut played: Vec<_> = played.collect();
+        if lane.retimed {
+            // each picture has the time of another, together they have them all
+            read.sort_unstable();
+            played.sort_unstable();
+            // a VOP not coded is not put out, its time goes with it but for one behind packed ones
+            let bare = |packet: &&oracle::Packet| (1..=NOT_CODED).contains(&packet.size);
+            let bare = lane.packets.iter().filter(bare).count();
+            if lane.codec == "mpeg4/asp"
+                && (1..=bare).contains(&read.len().saturating_sub(played.len()))
+            {
+                let shows = |at: Option<u64>| played.binary_search_by_key(&at, |one| one.0).is_ok();
+                read.retain(|one| shows(one.0));
+            }
+            read.iter_mut().zip(&played).for_each(|(read, played)| read.1 = played.1);
+        }
+        let other = read.iter().zip(&played).position(|(read, played)| {
+            let near = |read: u64| played.0.is_some_and(|pts| pts.abs_diff(read) <= 1);
+            read.0.is_some_and(|pts| !near(pts) || read.1 != played.1)
+        });
+        if other.is_some() || read.len() != line.len() {
             let how = format!("from unit {other:?} of {}", line.len());
             note(seen, format!("straight {} {at} unlike the reader", name(track.kind)), how);
         }
@@ -276,10 +292,20 @@ fn differences(path: &Path, breadth: Breadth, probed: Option<Vec<&str>>) -> Seen
     if lines.iter().all(Vec::is_empty) {
         return seen;
     }
+    // what a list shows again only a source that goes back plays
+    let back = film.form == Form::Mp4
+        && oracle::mp4_reader(&film.file).is_ok_and(|reader| oracle::goes_back(&reader));
+    let again = back.then(|| film.play(true, &all, &[]));
+    let again: Option<Vec<Vec<Unit>>> = match again.transpose() {
+        Ok(ran) => ran.map(|ran| ran.pads.into_iter().map(|heard| heard.units).collect()),
+        Err(stop) => {
+            note(&mut seen, format!("straight pulled {stop}"), String::new());
+            return seen;
+        }
+    };
     if let Some(straight) = probed {
-        truth(path, &film, &lines, &straight, &mut seen);
+        truth(path, &film, again.as_ref().unwrap_or(&lines), &straight, &mut seen);
     }
-    let targets = targets(&film, &lines, breadth);
     // what plays beside a video has other restarts than what plays alone
     let is_video = |track: &&Track| track.kind == TrackKind::Video;
     let videos = film.tracks.iter().filter(is_video).count();
@@ -291,10 +317,12 @@ fn differences(path: &Path, breadth: Breadth, probed: Option<Vec<&str>>) -> Seen
         .map(|at| (vec![*at], format!("{} alone", name(film.tracks[*at].kind))))
         .collect();
     for pull in [false, true] {
+        let lines = again.as_ref().filter(|_| pull).unwrap_or(&lines);
+        let targets = targets(&film, lines, breadth);
         let way = Way { pull, links: &all, linked: "all" };
         for (nth, &to) in targets.iter().enumerate() {
             let mut jump = |after, mode| {
-                sought(&film, &lines, &way, &[Jump { after, to, mode }], &mut seen);
+                sought(&film, lines, &way, &[Jump { after, to, mode }], &mut seen);
             };
             jump(3, SeekMode::Accurate);
             jump(3, SeekMode::Keyframe);
@@ -314,14 +342,14 @@ fn differences(path: &Path, breadth: Breadth, probed: Option<Vec<&str>>) -> Seen
                 let first = Jump { after: 3, to, mode: SeekMode::Accurate };
                 let to = pairs[(nth + on) % pairs.len()];
                 let mode = if nth % 2 == 0 { SeekMode::Accurate } else { SeekMode::Keyframe };
-                sought(&film, &lines, &way, &[first, Jump { after, to, mode }], &mut seen);
+                sought(&film, lines, &way, &[first, Jump { after, to, mode }], &mut seen);
             }
         }
         for (links, linked) in &alone {
             let way = Way { pull, links, linked };
             for to in thinned(&targets, 2 * breadth.keys) {
                 let jump = Jump { after: 1, to, mode: SeekMode::Accurate };
-                sought(&film, &lines, &way, &[jump], &mut seen);
+                sought(&film, lines, &way, &[jump], &mut seen);
             }
         }
     }
@@ -481,6 +509,15 @@ fn films_ffmpeg_writes_are_sought_as_they_play() {
         match oracle::ffmpeg(&line) {
             Ok(_) => paths.push(path),
             Err(error) => eprintln!("skipped {name}, {}", error.lines().next().unwrap_or("")),
+        }
+    }
+    if let Some(path) = paths.iter().find(|path| path.ends_with("text.mp4")).cloned() {
+        let file = oracle::decode_timed(&std::fs::read(path).unwrap());
+        let twice: &[(u32, i64)] = &[(3_840, 0), (3_840, 0)];
+        let back = oracle::edited(&file, &[twice, twice, twice]);
+        for (name, file) in [("decode_timed.mp4", file), ("decode_timed_twice.mp4", back)] {
+            paths.push(dir.join(name));
+            std::fs::write(dir.join(name), file).unwrap();
         }
     }
     hold(&paths, FEW);

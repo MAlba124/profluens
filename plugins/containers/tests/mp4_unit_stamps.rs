@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::mp4::cmaf::{self, Rows, Scratch};
+use profluens_containers::mp4::edit::EditRefusal;
 use profluens_containers::mp4::reader::Limits;
 use profluens_containers::mp4::writer::{self, Edit, Entry, Sample, Table, TrackMoov};
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
@@ -265,8 +266,22 @@ fn a_file_cut_short_says_so_once() {
     }
 }
 
-/// A picture whose size runs past the end of the file costs itself and the track's own behind it,
-/// which it lies over, not the sound. A push waited for its octets and put out no more.
+/// A last `mdat` of size 0 goes on to the end of the file (14496-12 4.2), which cuts nothing of it.
+#[test]
+fn a_box_to_the_end_of_the_file_is_not_cut_short() {
+    let mut file = audio_movie(aac(), 0, 1024, 1024, 10);
+    let mdat = file.windows(4).rposition(|kind| kind == b"mdat").unwrap();
+    file[mdat - 4..mdat].fill(0);
+    for pull in [false, true] {
+        for len in [None, Some(file.len() as u64)] {
+            let (out, said) = played(&file, len, pull);
+            assert_eq!((out[0].units.len(), said), (10, Vec::new()), "pulled {pull}, {len:?}");
+        }
+    }
+}
+
+/// A picture whose size runs past the end of the file costs itself, not the pictures and the sound
+/// it lies over, and is said once. A push waited for its octets and put out no more.
 #[test]
 fn a_size_past_the_end_of_the_file_does_not_end_the_other_track() {
     let whole = fixture("tiny_av.mp4");
@@ -288,12 +303,34 @@ fn a_size_past_the_end_of_the_file_does_not_end_the_other_track() {
     hybrid[mdat - 3] = 0x20;
     for (file, pull) in [(&file, false), (&file, true), (&hybrid, false), (&hybrid, true)] {
         let (whole, cut) = (every_out(&whole, pull), every_out(file, pull));
-        assert_eq!(cut[0].units, whole[0].units[..5], "pulled {pull}");
+        let others = [&whole[0].units[..5], &whole[0].units[6..]].concat();
+        assert_eq!(cut[0].units, others, "pulled {pull}");
         assert_eq!(cut[1].units, whole[1].units, "pulled {pull}");
         assert!(cut[1].media == whole[1].media, "pulled {pull}");
         let known = played(file, Some(file.len() as u64), pull).0;
         assert_eq!(known[1].units, whole[1].units, "of a known length, pulled {pull}");
         assert_eq!(known[0].units.len(), whole[0].units.len() - 1, "pulled {pull}");
+    }
+}
+
+/// The last picture has only sound behind it, which its size runs over. One of no known length
+/// passes it, a push says so where sound came behind it.
+#[test]
+fn a_last_picture_past_the_end_of_the_file_is_said_pushed_too() {
+    let whole = fixture("tiny_av.mp4");
+    let mut file = whole.clone();
+    let sizes = file.windows(4).position(|kind| kind == b"stsz").expect("an stsz") + 16;
+    let last = sizes + 4 * (every_out(&whole, false)[0].units.len() - 1);
+    file[last..last + 4].copy_from_slice(&(1u32 << 20).to_be_bytes());
+    for (len, pull) in
+        [None, Some(file.len() as u64)].into_iter().flat_map(|len| [(len, false), (len, true)])
+    {
+        let (cut, said) = played(&file, len, pull);
+        let what = format!("of length {len:?}, pulled {pull}");
+        assert_eq!(cut[1].units, every_out(&whole, pull)[1].units, "{what}");
+        assert_eq!(cut[0].units.len(), every_out(&whole, pull)[0].units.len() - 1, "{what}");
+        let cuts = said.iter().filter(|said| said.contains("cut short")).count();
+        assert_eq!((cuts, said.len()), (usize::from(len.is_some() || !pull), cuts), "{what}");
     }
 }
 
@@ -678,17 +715,21 @@ fn an_opus_pad_leads_with_its_head() {
 }
 
 /// No decoder comes behind PCM, so what the edit cuts of the sample it splits is cut here and the
-/// sound starts at its first frame (14496-12 8.6.6). Behind an edit that presents nothing all of
-/// it plays.
+/// sound starts at its first frame (14496-12 8.6.6), behind an empty edit as well. Behind an edit
+/// that presents nothing all of it plays.
 #[test]
 fn pcm_starts_at_the_frame_its_edit_starts_at() {
     // 8 octets a sample are two frames of 16 bit stereo
     for (frames, fragment) in [(10, 0), (4, 6), (0, 10)] {
-        for (media_time, from) in [(0, 0), (2, 2), (3, 3), (5, 5), (100, 0)] {
+        for (empty, media_time, from) in
+            [(0, 0, 0), (0, 2, 2), (0, 3, 3), (0, 5, 5), (0, 100, 0), (500, 0, 0), (500, 2, 2)]
+                .into_iter()
+                .chain([(500, 3, 3), (500, 5, 5), (500, 100, 0)])
+        {
             if media_time == 100 && fragment != 0 {
                 continue;
             }
-            let edit = Edit { empty: 0, media_time, duration: 0 };
+            let edit = Edit { empty, media_time, duration: 0 };
             let mut file = edited_movie(Entry::Mp3, 48_000, edit, (frames, fragment), (2, 2));
             let entry = file.windows(4).position(|w| w == b"mp4a" || w == b".mp3").unwrap();
             file[entry..entry + 4].copy_from_slice(b"sowt");
@@ -703,16 +744,150 @@ fn pcm_starts_at_the_frame_its_edit_starts_at() {
             }
             assert_eq!(want.len(), 80);
             for pull in [false, true] {
-                let what = format!("{frames} and {fragment}, edit at {media_time}, pulled {pull}");
+                let what = format!(
+                    "{frames} and {fragment}, {empty} ms and edit at {media_time}, pulled {pull}"
+                );
                 let out = &every_out(&file, pull)[0];
                 assert_eq!(out.media, want[from * 4..], "{what}");
-                let start = if media_time == 100 { None } else { Some(0) };
-                assert!(start.is_none() || out.units[0].pts == start, "{what}");
-                let second = (from as u64 / 2 * 2 + 2 - from as u64) * 1_000_000_000 / 48_000;
-                assert!(start.is_none() || out.units[1].pts == Some(second), "{what}");
+                if media_time == 100 {
+                    continue;
+                }
+                let start = empty * 48;
+                // the first unit is what the edit leaves of its sample, the second a whole one
+                let left = 2 - from as u64 % 2;
+                let at = |ticks: u64| Some((u128::from(ticks) * 1_000_000_000 / 48_000) as u64);
+                let first = Unit { pts: at(start), dts: at(start), dur: at(left) };
+                let second = Unit { pts: at(start + left), dts: at(start + left), dur: at(2) };
+                assert_eq!(out.units[..2], [first, second], "{what}");
             }
         }
     }
+}
+
+/// `file` of one track with the edits `list`, their lengths and media times in ms and ticks.
+fn listed(file: &[u8], list: &[(u32, u32)]) -> Vec<u8> {
+    let find = |kind: &[u8; 4]| file.windows(4).position(|name| name == kind).unwrap() - 4;
+    let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let rows = list.iter().flat_map(|&(lasts, media)| [lasts, media, 0x1_0000]);
+    let rows: Vec<u8> =
+        [0, list.len() as u32].into_iter().chain(rows).flat_map(u32::to_be_bytes).collect();
+    let size = rows.len() as u32 + 16;
+    let edts =
+        [&size.to_be_bytes()[..], b"edts", &(size - 8).to_be_bytes(), b"elst", &rows].concat();
+    let (moov, trak, tkhd) = (find(b"moov"), find(b"trak"), find(b"tkhd"));
+    let mut moved = file[moov..moov + word(moov) as usize].to_vec();
+    for at in [0, trak - moov] {
+        let grown = u32::from_be_bytes(moved[at..at + 4].try_into().unwrap()) + size;
+        moved[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    let lasts: u32 = list.iter().map(|edit| edit.0).sum();
+    let behind = tkhd - moov + word(tkhd) as usize;
+    moved[tkhd - moov + 28..tkhd - moov + 32].copy_from_slice(&lasts.to_be_bytes());
+    moved.splice(behind..behind, edts);
+    // the tables stay ahead of the fragments
+    let mut out = [&file[..moov], &file[moov + word(moov) as usize..]].concat();
+    let fragment = out.windows(4).position(|name| name == b"moof").map_or(out.len(), |at| at - 4);
+    let gap = word(moov) as usize;
+    out.splice(fragment..fragment, moved);
+    let hole = [&(gap as u32).to_be_bytes()[..], b"free", &vec![0; gap - 8]].concat();
+    out.splice(moov..moov, hole);
+    out
+}
+
+/// The sound each edit behind a step back splits is heard from where the edit starts, a packet
+/// from ahead of it for the decoder to cut and PCM from its frame, up to that of the next edit.
+#[test]
+fn sound_an_edit_behind_a_step_back_splits_is_kept() {
+    let plain = Edit { empty: 0, media_time: 0, duration: 0 };
+    // packets of 24 ms, the second edit starts 12 ms into one, the last in one shown already
+    let file = edited_movie(Entry::Mp3, 48_000, plain, (10, 0), (1152, 1152));
+    let file = listed(&file, &[(48, 5 * 1152), (48, 1728), (24, 1200), (24, 7 * 1152 - 48)]);
+    let mut reader = Mp4Reader::new(&file).expect("resolves");
+    reader.pace(true);
+    let stamps: Vec<i64> =
+        std::iter::from_fn(|| reader.next_wanted()).map(|(_, one)| one.pts()).collect();
+    let first = [0, 1152];
+    let second = [2304 - 576, 2304 + 576, 2304 + 1728];
+    let third = [4608 - 48, 4608 + 1104];
+    let fourth = [5760 - 1104, 5760 + 48];
+    assert_eq!(stamps[stamps.len() - 9..], [&first[..], &second, &third, &fourth].concat());
+
+    // two frames of 16 bit stereo a sample, a frame a ms
+    let mut file = edited_movie(Entry::Mp3, 1000, plain, (10, 0), (2, 2));
+    let entry = file.windows(4).position(|name| name == b"mp4a" || name == b".mp3").unwrap();
+    file[entry..entry + 4].copy_from_slice(b"sowt");
+    let data = file.windows(4).position(|name| name == b"mdat").unwrap() + 4;
+    (0..80).for_each(|at| file[data + at] = at as u8);
+    let out = &every_out(&listed(&file, &[(6, 8), (6, 3), (4, 7)]), true)[0];
+    let frames = [8..14u8, 3..9, 7..12].into_iter().flatten();
+    assert_eq!(out.media, frames.flat_map(|frame| frame * 4..frame * 4 + 4).collect::<Vec<_>>());
+    let starts: Vec<u64> = out.units.iter().map(|unit| unit.pts.unwrap() / MS as u64).collect();
+    assert_eq!(starts, [0, 2, 4, 6, 7, 9, 11, 12, 13, 15]);
+}
+
+/// A fragmented movie plays its samples in turn, so no edit says where its sound ends once one
+/// goes back.
+#[test]
+fn a_fragmented_movie_whose_edits_go_back_states_no_end_of_its_sound() {
+    let plain = Edit { empty: 0, media_time: 0, duration: 0 };
+    let file = edited_movie(Entry::Mp3, 48_000, plain, (0, 10), (1152, 1152));
+    let track = |list: &[(u32, u32)]| {
+        let reader = Mp4Reader::new(&listed(&file, list)).expect("resolves");
+        (reader.tracks()[0].edit_refused, reader.tracks()[0].audio_end_ns)
+    };
+    assert_eq!(track(&[(48, 0), (48, 2304)]), (None, 96_000_000));
+    assert_eq!(track(&[(48, 2304), (48, 0)]), (Some(EditRefusal::Backwards), 0));
+}
+
+/// PCM of two entries, the edit splits a sample of the second. The frame it is cut to is that of
+/// its own entry, two octets where the first has four.
+#[test]
+fn pcm_is_cut_to_a_frame_of_the_entry_its_sample_names() {
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        [&(8 + body.len() as u32).to_be_bytes()[..], kind, body].concat()
+    };
+    let be32 = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+    let full = |kind: &[u8; 4], values: &[u32]| boxed(kind, &be32(&[&[0], values].concat()));
+    let sowt = |channels: u8| {
+        let mut body = vec![0u8; 28];
+        (body[7], body[17], body[19]) = (1, channels, 16);
+        body[24..26].copy_from_slice(&8_000u16.to_be_bytes());
+        boxed(b"sowt", &body)
+    };
+    // two samples of two frames each in stereo, then eight of four in mono
+    let head = |at: u32, edits: &[u32]| {
+        let stsd = [be32(&[0, 2]), sowt(2), sowt(1)].concat();
+        let stbl = [
+            boxed(b"stsd", &stsd),
+            full(b"stts", &[2, 2, 2, 8, 4]),
+            full(b"stsz", &[8, 10]),
+            full(b"stsc", &[2, 1, 2, 1, 2, 8, 2]),
+            full(b"stco", &[2, at, at + 16]),
+        ];
+        let hdlr = [&[0u8; 8][..], b"soun", &[0; 13]].concat();
+        let minf = boxed(b"minf", &boxed(b"stbl", &stbl.concat()));
+        let mdhd = full(b"mdhd", &[0, 0, 8_000, 36, 0]);
+        let mdia = boxed(b"mdia", &[mdhd, boxed(b"hdlr", &hdlr), minf].concat());
+        let tkhd = full(b"tkhd", &[&[0, 0, 1][..], &[0; 17]].concat());
+        let edts = boxed(b"edts", &full(b"elst", edits));
+        let mvhd = full(b"mvhd", &[&[0, 0, 1_000][..], &[0; 21]].concat());
+        let moov = [mvhd, boxed(b"trak", &[tkhd, edts, mdia].concat())].concat();
+        [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"moov", &moov)].concat()
+    };
+    let media: Vec<u8> = (0..80).collect();
+    let made = |edits: &[u32]| {
+        [head(head(0, edits).len() as u32 + 8, edits), boxed(b"mdat", &media)].concat()
+    };
+    // from one frame into the fourth sample on
+    let file = made(&[1, 0, 9, 1 << 16]);
+    for pull in [false, true] {
+        let out = &every_out(&file, pull)[0];
+        assert_eq!(out.media, media[24 + 2..], "pulled {pull}");
+        assert_eq!((out.units[0].pts, out.units[0].dur), (Some(0), Some(375_000)));
+    }
+    // two samples in mono, then back to one frame into the first in stereo
+    let out = &every_out(&made(&[2, 1, 20, 1 << 16, 1, 1, 1 << 16]), true)[0];
+    assert_eq!(out.media, [&media[48..64], &media[4..32]].concat());
 }
 
 #[test]

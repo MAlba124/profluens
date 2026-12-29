@@ -41,8 +41,10 @@ type Found = (Sample, i64, u16);
 pub(crate) struct Look {
     pub(crate) track: usize,
     point: u64,
-    /// What lies from here on is looked through, or read by the walk.
+    /// What lies from here on is looked through.
     until: u64,
+    /// The walk puts out what lies from here on.
+    from: u64,
     /// A sample at or before the point was found, no fragment before it is looked through.
     decided: bool,
     left: u32,
@@ -65,17 +67,18 @@ pub(crate) struct Look {
 }
 
 impl Look {
-    /// For the captions of track `track` up at `point`, ahead of a walk from byte `until`. With
-    /// `ahead` that is the first fragment listed whose data the walk reads.
+    /// For the captions of track `track` up at `point`, ahead of a walk from byte `from`. With
+    /// `ahead` it passes over data of the fragments before `until`.
     // An empty Vec allocates nothing.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn new(track: usize, point: u64, until: u64, ahead: bool) -> Look {
+    pub(crate) fn new(track: usize, point: u64, (from, until): (u64, u64), ahead: bool) -> Look {
         let (left, step) = (HEADS, Step::Back);
         let (dts, moof_body, found) = (Vec::new(), Vec::new(), Vec::new());
         Look {
             track,
             point,
             until,
+            from,
             decided: false,
             left,
             step,
@@ -249,7 +252,9 @@ impl Look {
                 let body = std::mem::take(&mut self.moof_body);
                 let matched = own.or(self.moof_at.take().map(|start| (start, body.as_slice())));
                 let mdat = (here + header, here + size);
-                self.kept = Some((here, mdat));
+                // with those before it, the `moof` may lie behind more than one
+                let first = self.kept.map_or((here, mdat.0), |(at, kept)| (at, kept.0));
+                self.kept = Some((first.0, (first.1, mdat.1)));
                 if let Some((start, held)) = matched {
                     let place =
                         frag::Place { moof: start, mdat, on: self.mdats > 0, from: u64::MAX };
@@ -322,7 +327,8 @@ impl Look {
         };
         let start = track.stamp_ns(s.pts());
         let ended = ticks > 0 && track.stamp_ns(s.pts().saturating_add(ticks)) <= self.point;
-        let up = !ended && self.point.saturating_sub(start) <= CAPTION_REACH_NS;
+        let near = self.point.saturating_sub(start) <= CAPTION_REACH_NS;
+        let up = !ended && near && s.offset() < self.from;
         let shown =
             (up && !is_gap(&track.entry_at(entry).kind, s.size())).then_some((s, ticks, entry));
         if start <= self.point {
@@ -470,7 +476,7 @@ mod tests {
     #[test]
     fn a_caption_stated_to_last_nothing_is_served_so() {
         let tables = text_tables();
-        let mut look = Look::new(0, 1_000, 4096, false);
+        let mut look = Look::new(0, 1_000, (4096, 4096), false);
         let caption = Sample::new(0, 64, 5, 0, 0, true).expect("a sample");
         look.sample(&tables, (caption, 0, 0));
         look.settle();
@@ -512,7 +518,7 @@ mod tests {
             FragmentRef { time_ns: point - 1, offset: 0 },
             FragmentRef { time_ns: point, offset: 40_000 },
         ];
-        let mut look = Look::new(0, point, 40_000, false);
+        let mut look = Look::new(0, point, (40_000, 40_000), false);
 
         assert_eq!(look.want(&tables, &walked), Some((0, HEAD)));
         look.head(&tables, None, &file[..32_768]);

@@ -116,7 +116,7 @@ library is a dependency of any kind.
   before it ended (§8.8.8).
 - **Where the samples lie.** A run lies in the `mdat` it starts in. A `moof` is read with up to
   32 `mdat` boxes behind it, some muxers write one a track. QuickTime records the `mdat` ahead
-  of its `moof`, so one behind no `moof` and with no sample of the tables is kept, up to
+  of its `moof`, so those behind no `moof` and with no sample of the tables are kept, up to
   256 MiB, and read with the next `moof` too. A fragment that stores a track's samples out of
   their order goes out by decode time where its `mdat` is no larger than that, else as stored.
   Pushed or pulled, a larger `mdat` ahead of its `moof` is not kept and its samples are lost.
@@ -128,7 +128,8 @@ library is a dependency of any kind.
   starts, and hidden but for the one its `trun` duration keeps up past it (§8.6.6). Every one
   is kept, also the groups no shown picture needs. A sync sample is one whose flags leave
   `sample_is_non_sync_sample` clear and do not say it depends on others, a `sample_depends_on`
-  of 1 (§8.8.3.1, §8.6.4.3). A caption lasts as long as its row states.
+  of 1 (§8.8.3.1, §8.6.4.3). A caption lasts as long as its row states,
+  less what the edit cuts of it.
 - **Media shown twice.** §8.7 lets chunks lie on the same octets, QuickTime movies cut from
   others have them. The walk goes on in the file and a pushed one cannot turn back, so a chunk
   over another of its track is left out where that one has the lower number, ffmpeg plays it
@@ -217,7 +218,10 @@ library is a dependency of any kind.
   text track such a movie is read from its first fragment there. So is one without a list on any
   source, MP4Box stores captions tens of seconds ahead of the pictures of their time.
 - **Data ahead of its `moof`.** An `mfra` names the `moof`, so where the last one listed has its
-  data ahead of it a restart goes to the one listed before and passes over that.
+  data ahead of it a restart goes to the one listed before and passes over that. So it does where
+  the head holds an `mdat` with more than its header before any `moof` and the `moov` states no
+  sample, until a walk finds the data of the first `moof` behind it. The one before is read for
+  its decode times, so where fragments state none it is one whose times are known.
 - **Not read.** `saio`/`saiz` and `senc` (encrypted samples) and `sbgp`/`sgpd` in a fragment.
 
 ## Sample descriptions (§8.5.2, §8.7.4)
@@ -255,6 +259,13 @@ to the next key. The NAL types say which they are, RASL in HEVC, in H.264 all of
 point that is no IDR. No other codec's are flagged. An edit that starts at such a picture
 is decoded from the point before.
 
+## H.264 without composition offsets
+
+A track without a `ctts` whose SPS states a `max_num_reorder_frames` above 0 has the times its
+pictures decode at alone. The demuxer orders them by picture order count and stamps the k-th
+picture shown with the k-th time (`src/retime.rs`, as for AVI). Not in a fragmented movie, in
+remux mode, for a track of several sample entries or one whose edits start inside the media.
+
 ## Edit lists (`elst`, §8.6.6)
 
 The demuxer follows a progressive track's whole edit list (`src/mp4/edit.rs`). The list is read
@@ -267,10 +278,24 @@ stays inside it, the starts summed in movie ticks so they do not drift.
   (`media_time` -1) presents nothing for its duration, so a leading one starts the track
   later. A dwell (`media_rate` 0) presents nothing new for its duration, and a video sink
   keeps the picture shown before it. A segment duration of zero runs to the end of the
-  media. The media ranges have to ascend. An edit at another rate, one that goes back in
-  media time or shows a part of it again and those after either are not followed, nor any
-  past the 1024th, and the track warns on the bus (`Mp4Error::EditList`).
-- **What plays of such a list.** The edits ahead of the one not followed, each where the list
+  media. An edit at another rate and those after it are not followed, nor any past the
+  1024th, and the track warns on the bus (`Mp4Error::EditList`).
+- **Edits that go back** in media time or show a part of it again. A list is cut into runs
+  that go forward, the legs of the track (`src/mp4/stbl.rs`). A source that reads ranges
+  plays one leg behind the other, video from the sync sample ahead of each. A sample's place
+  is its file offset in the low 46 bits and its leg above them, so the walk, the seek index
+  and the restarts order it as any other. A pushed file is read once, it plays the first leg
+  and warns. So does a fragmented movie. What the legs show again is bounded, in octets by
+  what `Limits` has left of its share of the file, in samples by 4 times the track's own and
+  4096, all tracks out of one share in the order of movie time. Where it runs out every track is
+  cut at that movie time, but for what it shows ahead of its first step back. So is a leg whose
+  own chunks share octets refused.
+- **The length a track states** bounds edits that go back. They are followed to the `tkhd`
+  duration and a tick of the movie timescale, and the track warns of the rest. FFmpeg follows
+  them all. A duration of 0 or all ones bounds nothing.
+- **Sound a later leg's edit splits** is kept, stamped ahead of the edit by what the edit cuts of
+  the packet, which the decoder drops. PCM is cut to the frame.
+- **What plays of a list not followed.** The edits ahead of the one not followed, each where the list
   puts it, and nothing behind them. The last picture stays up and the sound falls silent. The
   track still lasts what its whole list spans. Each track goes by its own list, so tracks
   with the same list stop together and one that goes back alone stops while the others play
@@ -296,6 +321,13 @@ stays inside it, the starts summed in movie ticks so they do not drift.
 - **Audio across edits.** An audio decoder stamps by counting samples on from its first,
   so the audio of two edits back to back plays back to back, and a gap or a dwell between
   two edits of an audio track is not heard as silence.
+- **Captions.** The caption up where an edit starts is shown from there for the rest of it, once in
+  a run of edits. FFmpeg discards it. Of a fragmented movie the demuxer cuts it to the first edit.
+- **Media in another file.** The samples of an entry whose data reference is an alias to another
+  file are left out and their time kept (§8.7.2). The demuxer says so once a track. An edit that
+  shows none but those is taken for an empty one, so the edits behind it do not count as going
+  back. A track whose entries all lie elsewhere is not resolved. A fragment's samples are not
+  looked at for it.
 - **Duration.** A track lasts what its edit list spans where that differs from `mdhd` by
   more than one movie tick.
 - **A list that presents nothing** (every edit past the media) is not followed. Only the
@@ -378,7 +410,7 @@ what a frame takes. Such entries are read in groups, as FFmpeg's `mov_build_inde
 
 ## Not yet (v1 scope)
 
-- **Edits at a rate other than 1 or 0**, and edits that go back in media time (above).
+- **Edits at a rate other than 1 or 0**, and edits that go back in a fragmented movie (above).
 - **Common encryption** (CENC). An `encv`/`enca` track is a `bytes` pad.
 - **Codec-init via caps** — like `MkvDemux`, the head bytes are a constructor argument
   while codec-init negotiation is built; the sample entry's `avcC`/`hvcC` is emitted as an

@@ -225,12 +225,18 @@ fn a_seek_in_trimmed_pcm_restarts_within_a_group_of_its_point() {
     assert_eq!(tables.tracks()[0].split_ticks(), 40_000 - 39 * 1024);
 }
 
-/// An empty second, then the media from 0.5 s. Nothing the edit cuts is presented, the group it
-/// splits included, so the audio starts with the first group wholly inside the edit.
+/// An empty second, then the media from 0.5 s. The group the edit splits is kept for its rest, as
+/// without the empty edit. What is cut of it is no delay, that cuts ahead of 0 alone.
 #[test]
-fn pcm_cut_by_an_edit_behind_an_empty_edit_is_not_presented() {
-    let (out, delay) = presented(&grouped(80_000, &[(1_000, -1), (5_000, 4_000)]));
-    assert_eq!((delay, out[0]), (0, (4096 + 4096, 1_012_000_000)), "{:?}", &out[..3]);
+fn pcm_cut_by_an_edit_behind_an_empty_edit_keeps_the_group_it_splits() {
+    for (form, head) in [
+        ("grouped", grouped(80_000, &[(1_000, -1), (5_000, 4_000)])),
+        ("per sample", per_sample(80 * 1024, &[(1_000, -1), (5_000, 4_000)])),
+    ] {
+        let (out, delay) = presented(&head);
+        let want = [(4096 + 3072, 884_000_000), (4096 + 4096, 1_012_000_000)];
+        assert_eq!((delay, &out[..2]), (0, &want[..]), "{form}");
+    }
 }
 
 /// Eight samples of 1024 octets at 0 1024 2048 2560 3072 4096 5120 6144, from three `stts` runs.
@@ -571,6 +577,17 @@ fn a_pcm_size_its_chunks_have_no_room_for_is_read_as_frames() {
     let mut got = packets(&stereo, 8, 2, &apart);
     got.sort_by_key(|sample| sample[2]);
     assert_eq!(got, whole);
+}
+
+/// Parts of a chunk listed again behind it are left out, the chunk is not cut for them. A group of
+/// it is one sample for the reader, no size is wrong for holding more than one of theirs.
+#[test]
+fn parts_of_a_pcm_chunk_shown_again_leave_it_whole() {
+    let again = [(8192, 300), (8292, 40), (8392, 40), (8472, 8)];
+    // the size stated for a frame may be any
+    for size in [1, 200] {
+        assert_eq!(packets(&twos(), size, 1, &again), [[8192, 300, 0]], "a size of {size}");
+    }
 }
 
 /// The size a table states for each frame says nothing of the octets it takes.

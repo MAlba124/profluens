@@ -61,7 +61,6 @@ pub enum Handler {
     Text,
 }
 
-#[cfg(feature = "mp4_mux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     Avc(Vec<u8>),

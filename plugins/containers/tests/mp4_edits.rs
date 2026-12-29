@@ -6,16 +6,22 @@
 
 use std::sync::{Arc, Mutex};
 
+use profluens_containers::mp4::edit::EditRefusal;
+use profluens_containers::mp4::reader::{Limits, Tables, Track};
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
+use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
 };
 use profluens_core::error::Error;
+use profluens_core::event::Event;
+use profluens_core::feedback::Feedback;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, ValueDesc};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
+use profluens_core::pull::Ask;
 use profluens_libav::LibavH264Dec as H264Dec;
 
 const SCALE: i64 = 15_360;
@@ -70,7 +76,14 @@ fn rebuild(kind: &[u8; 4], body: &[u8], edts: &[u8], shift: i64) -> Vec<u8> {
                 match &child {
                     b"edts" if kind == b"trak" => {}
                     b"tkhd" => {
+                        let from = out.len();
                         out.extend_from_slice(&body[start..end]);
+                        // the track lasts as long as its edits (8.3.2)
+                        let rows = edts.get(24..).unwrap_or_default().chunks(12);
+                        let lasts =
+                            rows.map(|row| u32::from_be_bytes(row[..4].try_into().unwrap()));
+                        out[from + 28..from + 32]
+                            .copy_from_slice(&lasts.sum::<u32>().to_be_bytes());
                         out.extend_from_slice(edts);
                     }
                     _ => out.extend(rebuild(&child, inner, edts, shift)),
@@ -136,17 +149,33 @@ static SRC_DESC: ElementDesc = ElementDesc {
 struct ByteSrc {
     data: Vec<u8>,
     pos: usize,
+    pull: bool,
+    /// The bit rates told of the file.
+    told: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Element for ByteSrc {
     fn desc(&self) -> &'static ElementDesc {
         &SRC_DESC
     }
-    fn start(&mut self, _ctx: &mut Ctx) -> Result<(), Error> {
+    fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         self.pos = 0;
+        if self.pull {
+            ctx.offer_ranges(SrcPad(0));
+        }
         Ok(())
     }
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if ctx.pulled(SrcPad(0)) {
+            while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(SrcPad(0)) {
+                let from = (offset as usize).min(self.data.len());
+                let part = &self.data[from..(from + len as usize).min(self.data.len())];
+                buf.memory.as_mut_full()[..part.len()].copy_from_slice(part);
+                buf.memory.set_len(part.len());
+                ctx.serve(SrcPad(0), tag, buf);
+            }
+            return Ok(if ctx.asks_over(SrcPad(0)) { Flow::Eos } else { Flow::Ok });
+        }
         if self.pos >= self.data.len() {
             return Ok(Flow::Eos);
         }
@@ -159,6 +188,12 @@ impl Element for ByteSrc {
         ctx.out(SrcPad(0)).push(buf);
         self.pos += n;
         Ok(Flow::Ok)
+    }
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        if let Event::Feedback { feedback: Feedback::Bitrate(rate), .. } = event {
+            self.told.lock().unwrap().push(rate.bits_per_second);
+        }
+        Ok(())
     }
 }
 
@@ -198,9 +233,21 @@ impl Element for Record {
 }
 
 fn decoded(file: Vec<u8>) -> Vec<u64> {
+    played(file, false).0
+}
+
+/// The stamps of the pictures shown and how often it was said that an edit is not followed.
+fn played(file: Vec<u8>, pull: bool) -> (Vec<u64>, usize) {
+    let (shown, said, _) = told(file, pull);
+    (shown, said.iter().filter(|said| said.contains("goes back")).count())
+}
+
+/// The stamps of the pictures shown, what the demuxer warns of and the bit rates it tells.
+fn told(file: Vec<u8>, pull: bool) -> (Vec<u64>, Vec<String>, Vec<u64>) {
     let mut p = Pipeline::new();
     let head = file.clone();
-    let src = p.add(ByteSrc { data: file, pos: 0 });
+    let rates = Arc::new(Mutex::new(Vec::new()));
+    let src = p.add(ByteSrc { data: file, pos: 0, pull, told: Arc::clone(&rates) });
     let demux = p.add(Mp4Demux::new(head));
     p.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).expect("link");
     let added = p.preroll().expect("preroll").srcs;
@@ -211,7 +258,237 @@ fn decoded(file: Vec<u8>) -> Vec<u64> {
     p.link(dec.src(H264Dec::OUT), sink.sink(SinkPad(0))).expect("link");
     p.run().expect("run");
 
-    shown.lock().unwrap().clone()
+    let mut said = Vec::new();
+    while let Some(message) = p.bus().try_recv() {
+        if let BusMessage::Warning { error, .. } = message {
+            said.push(error.to_string());
+        }
+    }
+    let (shown, rates) = (shown.lock().unwrap().clone(), rates.lock().unwrap().clone());
+    (shown, said, rates)
+}
+
+/// `with_edits` as a source that reads ranges in any order asks for it, the pictures by their
+/// places in the file and when they show.
+fn asked(file: &[u8]) -> Vec<(usize, f64, bool)> {
+    let mut reader = Mp4Reader::new(file).expect("the movie resolves");
+    let places = places_of(file);
+    reader.pace(true);
+    let next = std::iter::from_fn(|| reader.next_wanted());
+    next.map(|(_, one)| {
+        let place = places.binary_search(&one.offset()).expect("a picture");
+        (place, one.pts() as f64 / PICTURE as f64, one.hidden())
+    })
+    .collect()
+}
+
+/// Where the pictures of `file` lie, whatever its edits show.
+fn places_of(file: &[u8]) -> Vec<u64> {
+    let at = file.windows(4).position(|name| name == b"edts").expect("an edit list");
+    let file = [&file[..at], b"free", &file[at + 4..]].concat();
+    Mp4Reader::new(&file).expect("resolves").samples().map(|one| one.offset()).collect()
+}
+
+/// Three edits, the second from within the group and back, the third all of it again.
+#[test]
+fn a_source_that_goes_back_plays_each_edit_in_turn() {
+    let file = with_edits(&[(200, 9 * PICTURE as i32), (200, 4 * PICTURE as i32), (1000, 0)]);
+    let run = |edit: (usize, usize), from: f64| {
+        let ahead = (0..edit.0).map(move |place| (place, from, true));
+        ahead.chain((edit.0..edit.1).map(move |at| (at, from + (at - edit.0) as f64, false)))
+    };
+    let want: Vec<_> = run((9, 12), 0.0).chain(run((4, 7), 3.0)).chain(run((0, 15), 6.0)).collect();
+    assert_eq!(asked(&file), want);
+    let reader = Mp4Reader::new(&file).unwrap();
+    assert_eq!(reader.tracks()[0].duration_ns, 1_400_000_000);
+    let times: Vec<u64> = (0..21).map(stamp).collect();
+    assert_eq!(played(file.clone(), true), (times.clone(), 0));
+    assert_eq!(played(file, false), (times[..3].to_vec(), 1), "pushed it cannot go back");
+}
+
+/// `file` whose first track states a length of `ticks` of the movie.
+fn lasting(file: Vec<u8>, ticks: u32) -> Vec<u8> {
+    patched(file, b"tkhd", |body| body[20..24].copy_from_slice(&ticks.to_be_bytes()))
+}
+
+/// Edits that go back end with the track as its `tkhd` has it, a tick more is rounding. Files
+/// state the whole media once per edit in a track of one length. One that states none bounds
+/// nothing.
+#[test]
+fn edits_that_go_back_end_with_the_length_the_track_states() {
+    let twice = with_edits(&[(1000, 0), (1000, 0)]);
+    let long = 2_000_000_000;
+    for (ticks, pictures, lasts) in [
+        (1000, 15, 1_000_000_000),
+        (1500, 23, 1_500_000_000),
+        (1998, 30, 1_998_000_000),
+        (1999, 30, long),
+        (2000, 30, long),
+        (2001, 30, long),
+        (0, 30, long),
+        (u32::MAX, 30, long),
+    ] {
+        let file = lasting(twice.clone(), ticks);
+        assert_eq!(asked(&file).len(), pictures, "{ticks}");
+        assert_eq!(Mp4Reader::new(&file).unwrap().tracks()[0].duration_ns, lasts, "{ticks}");
+        let (shown, said, _) = told(file, true);
+        assert_eq!(shown.len(), pictures, "{ticks}");
+        let past = said.iter().filter(|said| said.contains("past the length")).count();
+        assert_eq!((past, said.len()), (usize::from(lasts != long), usize::from(lasts != long)));
+    }
+    // open to the end of the media, which the track may have room for
+    let open = with_edits(&[(1000, 0), (0, 0)]);
+    for (ticks, pictures, past) in
+        [(1500, 23, 1), (1998, 30, 1), (1999, 30, 0), (2000, 30, 0), (3000, 30, 0)]
+    {
+        let (shown, said, _) = told(lasting(open.clone(), ticks), true);
+        assert_eq!((shown.len(), said.len()), (pictures, past), "open, {ticks}");
+    }
+    // composition offsets show the last picture past the length of the media, a length rounded
+    // down to that of the media cuts none of it
+    let late = edited("bframes_h264.mp4", &[(1000, 2 * PICTURE as i32), (0, 2 * PICTURE as i32)]);
+    let (shown, said, _) = told(lasting(late, 1933), true);
+    assert_eq!((shown.len(), said.len()), (30, 0));
+    // what goes forward is shown, whatever the track says
+    let forward = with_edits(&[(200, 0), (400, 9 * PICTURE as i32)]);
+    assert_eq!(asked(&lasting(forward.clone(), 100)), asked(&forward));
+}
+
+/// Told of without its tables folded a track says the same of its edits as the one played.
+#[test]
+fn a_track_that_is_only_described_has_the_same_edits() {
+    let goes_back = [(200, 9 * PICTURE as i32), (1000, 0)];
+    for entries in [&goes_back[..], &[(1000, 0), (1000, 0)], &[(1000, 0)], &[(1000, 0), (0, 0)]] {
+        for name in ["tiny_h264.mp4", "tiny_av.mp4"] {
+            let mut file = edited(name, entries);
+            // each track as long as an open edit makes it, `edited` counts that as nothing
+            let lasts = entries.iter().map(|edit| if edit.0 == 0 { 1000 } else { edit.0 });
+            let lasts = lasts.sum::<u32>().to_be_bytes();
+            let tkhds = file.windows(4).enumerate().filter(|(_, name)| name == b"tkhd");
+            for at in tkhds.map(|(at, _)| at + 24).collect::<Vec<_>>() {
+                file[at..at + 4].copy_from_slice(&lasts);
+            }
+            let said = |track: &Track| {
+                let ends = (track.audio_end_ns, track.duration_ns, track.ends_early);
+                (track.edit_refused, ends, track.delay_ticks())
+            };
+            let described = Tables::tracks_of(&file).unwrap();
+            let played = Mp4Reader::new(&file).unwrap();
+            let played: Vec<_> = played.tracks().iter().map(said).collect();
+            assert_eq!(
+                described.iter().map(said).collect::<Vec<_>>(),
+                played,
+                "{name} {entries:?}"
+            );
+            assert!(played.iter().all(|track| track.0.is_none()));
+        }
+    }
+}
+
+/// Where the file does not bound all the edits show again the tracks end at one time. The sound
+/// is of more samples and of fewer octets than the pictures.
+#[test]
+fn tracks_the_file_bounds_end_at_one_time() {
+    let whole = vec![(1000, 0, NORMAL); 12];
+    let halves: Vec<_> = (0..24).map(|at| (500, 300 * (at % 2), NORMAL)).collect();
+    let parts: Vec<_> = (0..18).map(|_| (700, 100, NORMAL)).collect();
+    let lists = [&whole, &halves, &parts];
+    for (video, sound) in lists.into_iter().flat_map(|one| lists.map(|other| (one, other))) {
+        let file = beside_file([video, sound]);
+        let limits = Limits { file_len: Some(file.len() as u64), ..Limits::default() };
+        let mut reader = Mp4Reader::bounded(&file, &[], limits).unwrap();
+        reader.pace(true);
+        let wanted: Vec<_> = std::iter::from_fn(|| reader.next_wanted()).map(|one| one.1).collect();
+        let (mut ends, mut octets) = ([0.0f64; 2], 0);
+        for one in &wanted {
+            let scale = f64::from(reader.tracks()[one.track()].timescale);
+            let lasts = if one.track() == 0 { PICTURE } else { 1024 };
+            if !one.hidden() {
+                let end = (one.pts() + lasts) as f64 / scale;
+                ends[one.track()] = ends[one.track()].max(end);
+            }
+            octets += one.size() as usize;
+        }
+        assert!(octets < 4 * file.len(), "{octets} of {}", file.len());
+        let end = reader.tracks()[1].audio_end_ns as f64 / 1e9;
+        assert!((2.0..12.0).contains(&end), "{end}");
+        // within a picture and a frame
+        assert!((ends[0] - end).abs() < 0.067, "{ends:?} {end}");
+        assert!((0.0..0.022).contains(&(ends[1] - end)), "{ends:?} {end}");
+        for track in reader.tracks() {
+            assert_eq!(track.edit_refused, Some(EditRefusal::Backwards));
+        }
+    }
+    // an open edit that is over ahead of where the sound has to end was played whole
+    let open = vec![(1000, 0, NORMAL), (0, 0, NORMAL)];
+    let file = lasting(beside_file([&open, &whole]), 2000);
+    let limits = Limits { file_len: Some(file.len() as u64), ..Limits::default() };
+    let reader = Mp4Reader::bounded(&file, &[], limits).unwrap();
+    let refused = reader.tracks().iter().map(|track| track.edit_refused).collect::<Vec<_>>();
+    assert_eq!(refused, [None, Some(EditRefusal::Backwards)]);
+    // sound that shows nothing again plays on
+    let once = vec![(300, 0, NORMAL), (700, 300, NORMAL)];
+    let file = beside_file([&whole, &once]);
+    let mut reader = Mp4Reader::new(&file).unwrap();
+    assert_eq!(reader.tracks()[1].edit_refused, None);
+    reader.pace(true);
+    let sound = std::iter::from_fn(|| reader.next_wanted()).filter(|one| one.1.track() == 1);
+    assert_eq!(sound.count(), 48);
+}
+
+/// The places of what is shown again are no octets of the file, no rate is read over them.
+#[test]
+fn no_bit_rate_is_told_over_a_step_back() {
+    let file = with_edits(&[(1000, 0), (1000, PICTURE as i32), (1000, 0)]);
+    let most = file.len() as u64 * 8;
+    let (shown, _, rates) = told(file, true);
+    assert_eq!(shown.len(), 44);
+    assert!(rates.iter().all(|rate| *rate <= most), "{rates:?}");
+}
+
+/// The edits show no more of the file again than its samples pay for, and a long list costs what
+/// its octets do.
+#[test]
+fn edits_that_go_back_show_no_more_than_a_share_of_the_file() {
+    let many: Vec<(u32, i32)> = vec![(1000, 0); 1000];
+    let file = with_edits(&many);
+    let reader = Mp4Reader::new(&file).unwrap();
+    let track = &reader.tracks()[0];
+    assert_eq!((track.goes_back, track.edit_refused), (true, Some(EditRefusal::Backwards)));
+    let shown = asked(&file).len();
+    assert!((2 * 15..=5 * 15).contains(&shown), "{shown} of 15000");
+    let moov = file.len() - fixture("tiny_h264.mp4").len();
+    assert!(reader.tables().bytes() < 8 * moov, "{} octets", reader.tables().bytes());
+}
+
+/// A track without a `ctts` whose pictures show out of the order they decode in puts out the
+/// times they show at, and the edits that go back put them where they lead.
+#[test]
+fn pictures_without_composition_offsets_show_in_their_order() {
+    let unstated = |entries: &[(u32, i32)]| {
+        let mut file = edited("bframes_h264.mp4", entries);
+        let at = file.windows(4).position(|name| name == b"ctts").expect("a ctts");
+        file[at..at + 4].copy_from_slice(b"free");
+        file
+    };
+    let times = |count| (0..count).map(stamp).collect::<Vec<_>>();
+    for (entries, count) in [(&[(1000, 0)][..], 15), (&[(1000, 0), (1000, 0)], 30)] {
+        let file = unstated(entries);
+        assert!(Mp4Reader::new(&file).unwrap().tracks()[0].decode_timed);
+        // a decoder puts pictures out in the order they show, each with the stamp of its own
+        assert_eq!(played(file.clone(), true).0, times(count));
+        assert_eq!(played(file, false).0, times(15));
+    }
+    for file in [edited("bframes_h264.mp4", &[(1000, 0)]), with_edits(&[(1000, 0)])] {
+        assert!(!Mp4Reader::new(&file).unwrap().tracks()[0].decode_timed);
+    }
+    // an edit from within hides pictures by the times they decode at, and the config of a second
+    // entry is not looked at
+    let within = unstated(&[(600, 6 * PICTURE as i32)]);
+    let twice = described_twice(&unstated(&[(1000, 0)]));
+    for file in [within, twice] {
+        assert!(!Mp4Reader::new(&file).unwrap().tracks()[0].decode_timed);
+    }
 }
 
 #[test]
@@ -291,16 +568,11 @@ fn the_edits_set_the_duration_and_what_is_not_followed_is_said() {
     assert_eq!(reader.tracks()[0].duration_ns, 600_000_000);
     assert_eq!(reader.tracks()[0].edit_refused, None);
     let back = Mp4Reader::new(&with_edits(&[(200, 9 * PICTURE as i32), (200, 0)])).unwrap();
-    assert_eq!(
-        back.tracks()[0].edit_refused,
-        Some(profluens_containers::mp4::edit::EditRefusal::Backwards)
-    );
-    assert_eq!(back.samples().filter(|s| !s.hidden()).count(), 3, "the first edit plays");
+    assert_eq!((back.tracks()[0].edit_refused, back.tracks()[0].goes_back), (None, true));
+    assert_eq!(back.tracks()[0].duration_ns, 400_000_000);
+    assert_eq!(back.samples().filter(|s| !s.hidden()).count(), 3, "in file order the first plays");
     let past = Mp4Reader::new(&with_edits(&[(200, 100 * PICTURE as i32)])).unwrap();
-    assert_eq!(
-        past.tracks()[0].edit_refused,
-        Some(profluens_containers::mp4::edit::EditRefusal::NothingPresented)
-    );
+    assert_eq!(past.tracks()[0].edit_refused, Some(EditRefusal::NothingPresented));
     assert_eq!(past.samples().len(), 15, "nothing is dropped");
 }
 
@@ -388,9 +660,51 @@ fn a_sound_keeps_the_length_it_states() {
     assert_eq!(lengths, [stamp(15), 500_000_000]);
 }
 
-/// The stamps in ms of the pictures and the sound shown when the tracks of `tiny_av.mp4` have
-/// these edits, media times in ms, and what the two last and refuse.
+/// `file` of one track with a second entry, wider than its first, which the last chunk names.
+fn described_twice(file: &[u8]) -> Vec<u8> {
+    fn grown(kind: &[u8; 4], body: &[u8], shift: u32) -> Vec<u8> {
+        let word = |at: usize| u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+        let made = match kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                let inner = boxes(body).into_iter();
+                inner.flat_map(|(kind, at, end)| grown(&kind, &body[at + 8..end], shift)).collect()
+            }
+            b"stsd" => {
+                let mut wider = body[8..].to_vec();
+                wider[33] += 16;
+                [&[0, 0, 0, 0, 0, 0, 0, 2], &body[8..], &wider].concat()
+            }
+            // a chunk a sample, the last of the second entry
+            b"stsc" => [0, 2, 1, 1, 1, 15, 1, 2].map(u32::to_be_bytes).concat(),
+            b"stco" => {
+                let at = word(8) + shift;
+                [&[0, 15][..], &[at; 15]].concat().into_iter().flat_map(u32::to_be_bytes).collect()
+            }
+            _ => body.to_vec(),
+        };
+        boxed(kind, &made)
+    }
+    let &(_, start, end) = boxes(file).iter().find(|top| &top.0 == b"moov").expect("a moov");
+    let body = &file[start + 8..end];
+    let shift = grown(b"moov", body, 0).len() - (end - start);
+    [&file[..start], &grown(b"moov", body, shift as u32), &file[end..]].concat()
+}
+
+/// The stamps in ms of the pictures and the sound of `tiny_av.mp4` shown in file order when its
+/// tracks have these edits, media times in ms, what the two last and whether an edit is not
+/// followed so.
 fn beside(edits: [&[(u32, i32, u32)]; 2]) -> [(Vec<i64>, u64, bool); 2] {
+    let reader = Mp4Reader::new(&beside_file(edits)).expect("resolves");
+    [0, 1].map(|track| {
+        let own = &reader.tracks()[track];
+        let shown = reader.samples().filter(|one| one.track() == track && !one.hidden());
+        let stamps = shown.map(|one| one.pts() * 1000 / i64::from(own.timescale)).collect();
+        (stamps, own.duration_ns / 1_000_000, own.edit_refused.is_some() || own.goes_back)
+    })
+}
+
+/// `tiny_av.mp4` with these edits, media times in ms.
+fn beside_file(edits: [&[(u32, i32, u32)]; 2]) -> Vec<u8> {
     let file = fixture("tiny_av.mp4");
     let tops = boxes(&file);
     let &(_, start, end) = tops.iter().find(|top| &top.0 == b"moov").expect("a moov");
@@ -410,19 +724,13 @@ fn beside(edits: [&[(u32, i32, u32)]; 2]) -> [(Vec<i64>, u64, bool); 2] {
         boxed(b"moov", &children.collect::<Vec<u8>>())
     };
     let moov = moov(moov(0).len() as i64 - (end - start) as i64);
-    let reader = Mp4Reader::new(&[&file[..start], &moov, &file[end..]].concat()).expect("resolves");
-    [0, 1].map(|track| {
-        let own = &reader.tracks()[track];
-        let shown = reader.samples().filter(|one| one.track() == track && !one.hidden());
-        let stamps = shown.map(|one| one.pts() * 1000 / i64::from(own.timescale)).collect();
-        (stamps, own.duration_ns / 1_000_000, own.edit_refused.is_some())
-    })
+    [&file[..start], &moov, &file[end..]].concat()
 }
 
 const NORMAL: u32 = 0x1_0000;
 
-/// The edits ahead of one that goes back play and nothing behind them does. A track that goes back
-/// alone ends there and the other plays on, each where its own edits put it.
+/// In file order the edits ahead of one that goes back play and nothing behind them does. A track
+/// that goes back alone ends there and the other plays on, each where its own edits put it.
 #[test]
 fn tracks_that_go_back_in_the_media_stay_in_step() {
     let back = &[(200, 400, NORMAL), (400, 0, NORMAL)][..];

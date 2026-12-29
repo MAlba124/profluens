@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::mkv::{self, MatroskaReader, MkvDemux, PTS_NONE, Parsed};
-use profluens_containers::mp4::{Mp4Demux, SamplePayload};
+use profluens_containers::mp4::{self, Mp4Demux};
 use profluens_containers::retime::Order;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
@@ -23,7 +23,7 @@ use profluens_core::time::Timestamp;
 use profluens_probe::sniff::head::{MkvHead, MkvHeadAt};
 use profluens_probe::{Caps, OpenAt, Want};
 
-use super::{Form, form, mp4_reader};
+use super::{Form, Read, form, goes_back, mp4_reader, read_back, read_on};
 
 /// One buffer, or one packet as the buffer it has to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,15 +189,16 @@ pub fn told_rate(file: &[u8], number: u64) -> Result<u32, String> {
 struct Line {
     family: String,
     text: bool,
-    /// Its blocks have the times of decode order and leave with those the pictures show at.
+    /// Its blocks or samples have the times of decode order and leave with those the pictures show
+    /// at.
     retimed: bool,
     units: Vec<Unit>,
 }
 
-fn read(file: &[u8]) -> Result<Vec<Line>, String> {
+fn read(file: &[u8], pull: bool) -> Result<Vec<Line>, String> {
     match form(file) {
         Form::Mkv => read_mkv(file),
-        Form::Mp4 => read_mp4(file),
+        Form::Mp4 => read_mp4(file, pull),
     }
 }
 
@@ -232,29 +233,28 @@ fn read_mkv(file: &[u8]) -> Result<Vec<Line>, String> {
     Ok(lines)
 }
 
-fn read_mp4(file: &[u8]) -> Result<Vec<Line>, String> {
+fn read_mp4(file: &[u8], pull: bool) -> Result<Vec<Line>, String> {
     let mut reader = mp4_reader(file)?;
-    let line = |family: &str| Line {
-        family: family.to_owned(),
-        text: family.starts_with("subtitle/"),
-        retimed: false,
+    let line = |track: &mp4::Track| Line {
+        family: track.family().to_owned(),
+        text: track.family().starts_with("subtitle/"),
+        retimed: track.decode_timed,
         units: Vec::new(),
     };
-    let mut lines: Vec<Line> = reader.tracks().iter().map(|track| line(track.family())).collect();
-    reader.push_bytes(file);
-    reader.finish();
-    while let Some(sample) = reader.next_sample() {
-        let track = &reader.tracks()[sample.track_index];
-        let data = match &sample.payload {
-            SamplePayload::Slice(memory) => memory.data().to_vec(),
-            SamplePayload::Copied(data) => data.to_vec(),
-        };
-        lines[sample.track_index].units.push(Unit {
-            pts: Some(track.stamp_ns(sample.pts)),
+    let mut lines: Vec<Line> = reader.tracks().iter().map(line).collect();
+    let tables = reader.tables();
+    let mut keep = |sample: &Read<'_>| {
+        lines[sample.track].units.push(Unit {
+            pts: Some(tables.tracks()[sample.track].stamp_ns(sample.pts)),
             key: sample.sync,
             hidden: sample.hidden,
-            data,
+            data: sample.data.to_vec(),
         });
+    };
+    match pull && goes_back(&reader) {
+        true => read_back(&mut reader, file, &mut keep),
+        // what an element makes of an error is told by its own run
+        false => drop(read_on(&mut reader, file, file.len(), &mut keep)),
     }
     Ok(lines)
 }
@@ -339,9 +339,11 @@ fn misplaced(path: &Path, pad: usize, sent: &[Unit]) -> Result<Option<String>, S
     Ok(other.map(|nth| format!("pad {pad} shows another picture at place {nth}, {:?}", ours[nth])))
 }
 
+/// The most octets an MPEG-4 VOP not coded has, which no element puts out.
+pub const NOT_CODED: usize = 16;
+
 /// Whether `sent` is all that `held` has in its order, less the blocks of a VOP not coded.
 fn unpacked(sent: &[Unit], held: &[&Unit]) -> bool {
-    const NOT_CODED: usize = 16;
     let sent: Vec<u8> = sent.iter().flat_map(|unit| unit.data.iter().copied()).collect();
     let mut rest = &sent[..];
     for unit in held {
@@ -356,14 +358,15 @@ fn unpacked(sent: &[Unit], held: &[&Unit]) -> bool {
 
 /// Where a play differs from the reader, one line each.
 pub fn diffs(path: &Path, file: &[u8]) -> Result<Vec<String>, String> {
-    let lines = read(file)?;
+    let kept = [read(file, false)?, read(file, true)?];
     let mut out = Vec::new();
     // text is read by itself too, a player loads the lines of one track so
-    let texts = lines.iter().enumerate().filter(|(_, line)| line.text);
+    let texts = kept[1].iter().enumerate().filter(|(_, line)| line.text);
     let alone = texts.map(|(pad, _)| ("pulled alone", true, Some(pad)));
     for (how, pull, only) in
         [("pushed", false, None), ("pulled", true, None)].into_iter().chain(alone)
     {
+        let lines = &kept[usize::from(pull)];
         let rows = run(file, lines.len(), pull, only).map_err(|error| format!("{how} {error}"))?;
         for (pad, line) in
             lines.iter().enumerate().filter(|(pad, _)| only.is_none_or(|o| o == *pad))

@@ -3,6 +3,9 @@
 # built by the test
 fragments_listed_without_keys.mp4 | lands | limit, a place listed that was not read may hold no key, a seek lands there and is read from the key before
 every_other_key_cued.mkv | lands | the last key the Cues name, they need not name every one (RFC 9559 22)
+edits_back.mp4 | ffprobe track 0 pts | ffmpeg counts an edit from the decode time of its first packet, a key behind a B-frame run comes 80 ms early, 14496-12 8.6.6 sums the durations
+edits_back_sound_ahead.mp4 | ffprobe track 0 pts | ffmpeg, as above
+edits_back_unlike.mp4 | ffprobe track 0 pts | ffmpeg, as above
 #
 # written by ffmpeg
 two_videos.mkv | video 1 late | limit, a seek goes to a key of the first video linked, another beside it waits for its own next one
@@ -22,3 +25,23 @@ moof_untimed.mp4 | at once sound 1 foreign | limit, no tfdt or list says when it
 # FFmpeg's sample collection, with PF_SEEK_DIR
 discont-frag.mp4 | lands | limit, as fragments_listed_without_keys.mp4
 bbc1sample.mp4 | lands | limit, its first sync sample is no random access point and the index names it until it was read
+vorbis-audio-switch.mkv | sound early | a sound starts a tick ahead of its line and a lace starts whole, here of nine short packets
+dv420_misdetected_as_411.mkv | video 0 early | a Cluster holds many keys, a seek reads from its first
+hellsing-h264-blocking.mkv | video 0 early | as above
+ffmpeg.broken.clip.mkv | video 0 early | as above
+green_start.mkv | lands | as every_other_key_cued.mkv
+green_start.mkv | video 0 early | as every_other_key_cued.mkv
+DominikNeuMatroska-Rududu.mkv | lands | its Cues name every picture, a key is one in 300 (RFC 9559 22.1)
+DominikNeuMatroska-Rududu.mkv | video 0 late | as above, the pictures up to the next key cannot be decoded
+DominikNeuMatroska-Rududu.mkv | video 0 lost | as above, there is no next key
+DominikNeuMatroska-Rududu.mkv | sound 1 early | as vorbis-audio-switch.mkv
+20110805-112659-ch0.mkv | lands | its Cues name every picture and its blocks say each is a key, the parameter sets lead one in four
+20110805-112659-ch0.mkv | video 0 late | as above, a walk goes back two cues and then takes the block's word
+20110805-112659-ch0.mkv | video 0 lost | as above
+20110805-112659-ch0.mkv | pulled video 0 flags | as above
+20110805-112659-ch0.mkv | pulled video 0 foreign | as above, straight play leaves out what comes before the first key
+20110805-112659-ch0.mkv | straight video 0 unlike the reader | as above
+matroska_test_file.mkv | lands | cut at half, its Cues name keys past the cut
+matroska_test_file.mkv | video 0 lost | as above
+SSA_15subtitles.mkv | ffprobe track 1 pts | a Vorbis packet of one octet says no length, ffmpeg gives what follows it in a lace the time by the DefaultDuration
+multiple_sub_sample.mkv | straight video 0 unlike the reader | cut behind a block of two packed pictures, the second has a time a block behind the cut would state

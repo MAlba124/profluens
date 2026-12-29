@@ -13,8 +13,6 @@ fate_frag-recording-negative-cts.mov | track 0 pts | ffmpeg adds that offset to 
 fate_displaymatrix.mov | track 0 aspect | ffmpeg states the shape of the turned pixel, ours is of the stored one, which the turn then lays down (14496-12 8.3.2)
 fate_tts10.mkv | track 0 pts | limit, as track_scale.mkv
 fate_tts10.mkv | track 0 lasts | limit, as track_scale.mkv
-fate_multi-stsd-edits.mov | track 0 count | limit, an edit that goes back in the media is not followed
-fate_multi-stsd-edits.mov | track 0 payload | limit, as above
 fate_displaymatrix.mov | track 0 count | ffmpeg puts out what is left of the packet the file ends in
 fate_displaymatrix.mov | track 0 payload | ffmpeg, as above
 fate_white_zombie_scrunch-part.mov | track 0 count | ffmpeg, as above
@@ -47,3 +45,9 @@ fate_zero_length_block.mks | pushed | limit, as above
 fate_zero_length_block.mks | pulled | limit, as above
 fate_440hz-10ms.m4a | track 0 language | ffmpeg, as chapters.mp4
 fate_alac.mov | track 0 language | ffmpeg does not read elng
+#
+# FFmpeg's samples, with PF_ORACLE_DIR
+M_error.mp4 | track 0 count | choice, edits that go back end with the length the tkhd states. ffmpeg plays the film twice, the second time without sound
+M_error.mp4 | track 0 payload | choice, as above
+M_error.mp4 | track 0 language | ffmpeg, as chapters.mp4
+M_error.mp4 | track 1 language | ffmpeg, as chapters.mp4

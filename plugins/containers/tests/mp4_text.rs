@@ -389,6 +389,68 @@ fn quicktime_text_comes_out_as_subrip() {
     assert_eq!(got, [cue(200, 700), cue(900, 500)]);
 }
 
+/// Puts `more` at the end of `trak` number `index`, a chunk a track.
+fn put_in_trak(file: &mut Vec<u8>, index: usize, more: &[u8]) {
+    let grow = |file: &mut [u8], at: usize| {
+        let size = u32::from_be_bytes(file[at..].first_chunk().copied().expect("a size"));
+        file[at..at + 4].copy_from_slice(&(size + more.len() as u32).to_be_bytes());
+        size
+    };
+    for table in 0..file.len() - 4 {
+        if &file[table..table + 4] == b"stco" {
+            grow(file, table + 12);
+        }
+    }
+    let of = |file: &[u8], kind: &[u8; 4], n: usize| {
+        let mut places = (4..file.len() - 4).filter(|at| &file[*at..at + 4] == kind);
+        places.nth(n).expect("a box") - 4
+    };
+    let (moov, trak) = (of(file, b"moov", 0), of(file, b"trak", index));
+    grow(file, moov);
+    let end = trak + grow(file, trak) as usize;
+    file.splice(end..end, more.iter().copied());
+}
+
+/// An edit that starts within a cue shows the rest of it from there, one that is up already
+/// goes out no second time.
+#[test]
+fn a_cue_up_where_an_edit_starts_is_shown_for_the_rest_of_it() {
+    let text = [(4_000, tx3g("one")), (1_000, tx3g("")), (3_000, tx3g("two"))];
+    type Case<'a> = (&'a [(u32, i32)], usize, &'a [(u64, u64, &'a str)]);
+    let cases: [Case<'_>; 5] = [
+        (&[(2_000, 1_500), (3_000, 4_500)], 2, &[(0, 2_000, "one"), (2_500, 2_500, "two")]),
+        (&[(1_000, 500), (1_000, 2_000)], 1, &[(0, 2_000, "one")]),
+        (&[(500, -1), (5_000, 3_000)], 2, &[(500, 1_000, "one"), (2_500, 3_000, "two")]),
+        // the second and the third go back, a pushed source plays the first alone
+        (
+            &[(1_000, 7_000), (1_000, 3_500), (1_000, 1_000)],
+            1,
+            &[(0, 1_000, "two"), (1_000, 500, "one"), (2_000, 1_000, "one")],
+        ),
+        // a cue ends where the edit starts
+        (&[(4_000, 4_000)], 1, &[(1_000, 3_000, "two")]),
+    ];
+    for (edits, pushed, want) in cases {
+        let rows: Vec<u8> = edits
+            .iter()
+            .flat_map(|(len, media)| [&be32(&[*len, *media as u32])[..], &[0, 1, 0, 0]].concat())
+            .collect();
+        let elst = full(b"elst", &[be32(&[edits.len() as u32]), rows].concat());
+        let mut file = movie_beside_video(&text, 8);
+        put_in_trak(&mut file, 1, &boxed(b"edts", &elst));
+        for pull in [false, true] {
+            let got: Vec<_> = std::mem::take(&mut every_pad(file.clone(), pull)[1]);
+            let got: Vec<_> = got.iter().map(|cue| (cue.0 / MS, &cue.2[..])).collect();
+            let count = if pull { want.len() } else { pushed };
+            let stamps: Vec<_> = want[..count].iter().map(|cue| (cue.0, cue.2)).collect();
+            assert_eq!(got, stamps, "{edits:?} pulled {pull}");
+        }
+        let lasts =
+            every_pad(file, true)[1].iter().map(|cue| cue.1.unwrap() / MS).collect::<Vec<_>>();
+        assert_eq!(lasts, want.iter().map(|cue| cue.1).collect::<Vec<_>>(), "{edits:?}");
+    }
+}
+
 /// Titles a `chap` reference names are no captions, whatever they outlast.
 #[test]
 fn quicktime_text_of_chapters_is_no_caption() {
@@ -400,25 +462,7 @@ fn quicktime_text_of_chapters_is_no_caption() {
         (reader.tracks()[1].family(), length_ns(reader.tracks()) / MS)
     };
     assert_eq!(family(&file), ("subtitle/srt", 9_000));
-    let tref = boxed(b"tref", &boxed(b"chap", &be32(&[2])));
-    let grow = |file: &mut [u8], at: usize| {
-        let size = u32::from_be_bytes(file[at..].first_chunk().copied().expect("a size"));
-        file[at..at + 4].copy_from_slice(&(size + tref.len() as u32).to_be_bytes());
-        size
-    };
-    for table in 0..file.len() - 4 {
-        if &file[table..table + 4] == b"stco" {
-            grow(&mut file, table + 12);
-        }
-    }
-    for kind in [b"moov", b"trak"] {
-        let at = file.windows(4).position(|name| name == kind).expect("a box") - 4;
-        let size = grow(&mut file, at);
-        if kind == b"trak" {
-            let end = at + size as usize;
-            file.splice(end..end, tref.iter().copied());
-        }
-    }
+    put_in_trak(&mut file, 0, &boxed(b"tref", &boxed(b"chap", &be32(&[2]))));
     assert_eq!(family(&file), ("bytes", 6_000));
     let titles = &every_pad(file, true)[1];
     assert!(titles[0].2.ends_with("\u{5}Intro"), "as it is stored, {titles:?}");

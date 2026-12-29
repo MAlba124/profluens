@@ -810,6 +810,31 @@ fn a_seek_reaches_sound_stored_with_earlier_pictures() {
     }
 }
 
+/// The first fragment lies past the head behind media of the `moov`. The last one tells what the
+/// `mfra` states of the sound then, the times of the list went unused.
+#[test]
+fn the_last_fragment_vouches_for_the_list_where_the_first_lies_past_the_head() {
+    let mut film = Film::even(60, 5, 5, Listed::Mfra);
+    for cut in film.cuts.iter_mut().skip(1) {
+        cut.packets = cut.packets.start + 30..cut.packets.end + 30;
+    }
+    film.cuts[0].packets.end += 30;
+    let made = film.made();
+    let head = &made.file[..made.head];
+    let mut at = TailAt::new(made.file.len() as u64, None);
+    let tail = profluens_core::fetch::drive_slice(&mut at, &made.file).unwrap();
+    let mut tables = Tables::resolve(head, &tail.mfra, Limits::default()).expect("resolves");
+    let restarts = |tables: &Tables| -> Vec<u64> {
+        let points = [700, 2_100, 3_950, 5_200].map(|ms| ms * MS);
+        points.map(|point| tables.restart(point, point, &|_| true).to_byte).to_vec()
+    };
+    let unread = restarts(&tables);
+    tables.last_fragment(&tail.moof);
+    let due = restarts(&made.tables());
+    assert_ne!(unread, due, "the list has to matter");
+    assert_eq!(restarts(&tables), due);
+}
+
 /// The sound of a stretch comes in a fragment of its own, ahead of that of its pictures.
 #[test]
 fn a_seek_reaches_sound_in_a_fragment_ahead_of_its_pictures() {

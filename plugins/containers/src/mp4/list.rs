@@ -120,7 +120,7 @@ pub(crate) struct Rows {
     stated: Stated,
     /// How far ahead of the samples on the edit list's timeline the ticks are.
     bias: i64,
-    /// The first fragment told both.
+    /// The first fragment told both, or the last.
     weighed: bool,
     at: Vec<(u64, i64)>,
 }
@@ -156,6 +156,10 @@ impl Rows {
 
     pub(crate) fn is_tfra(&self) -> bool {
         self.stated != Stated::Earliest
+    }
+
+    pub(crate) fn is_weighed(&self) -> bool {
+        self.weighed
     }
 
     /// When the samples of `row` are shown, by the edit list.
@@ -198,7 +202,7 @@ impl Rows {
         Some(if shift.unsigned_abs() > LIST_TICK { shift } else { 0 })
     }
 
-    /// The first fragment, at `at`, says with what it states of `track` which time its list means.
+    /// The fragment at `at` says with what it states of `track` which time its list means.
     pub(crate) fn weigh(&mut self, at: u64, track: &Track, brief: &Brief) {
         let (Some(row), Some(key)) = (self.row(at), brief.key.or(brief.first)) else { return };
         if self.stated != Stated::Key {
@@ -243,6 +247,16 @@ struct Clocks {
     dts: Vec<u64>,
 }
 
+/// Whether a `moof` listed has its data ahead of it, so a restart goes to the one before.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Ahead {
+    #[default]
+    No,
+    /// An `mdat` lies before the first, which is not read yet.
+    Maybe,
+    Yes,
+}
+
 /// What reading a file's fragments shows that its lists do not say.
 #[derive(Clone, Default)]
 pub(crate) struct Found {
@@ -256,8 +270,7 @@ pub(crate) struct Found {
     /// The most ns the sound stored from a fragment on starts behind its pictures, so much of it
     /// lies before the fragment. In whole [`SKEW_STEP`]s.
     skew: u64,
-    /// A `moof` listed has its data ahead of it, so a restart goes to the one before.
-    ahead: bool,
+    ahead: Ahead,
     /// A place listed holds no key at the time stated, so one not read may hold none.
     keyless: bool,
     /// The places listed that were read, ascending, and whether each holds its key.
@@ -277,11 +290,23 @@ impl Found {
 
     /// A `moof` is listed at itself and its data lies ahead of it.
     pub(crate) fn ahead(&mut self) {
-        (self.ahead, self.fresh) = (true, self.fresh || !self.ahead);
+        (self.ahead, self.fresh) = (Ahead::Yes, self.fresh || !self.is_ahead());
+    }
+
+    /// The first `moof` listed may be one.
+    pub(crate) fn maybe_ahead(&mut self) {
+        self.ahead = Ahead::Maybe;
+    }
+
+    /// It has its data behind it.
+    pub(crate) fn behind(&mut self) {
+        if self.ahead == Ahead::Maybe {
+            (self.ahead, self.fresh) = (Ahead::No, true);
+        }
     }
 
     pub(crate) fn is_ahead(&self) -> bool {
-        self.ahead
+        self.ahead != Ahead::No
     }
 
     /// Whether some fragments state no decode time.
@@ -564,16 +589,19 @@ impl Places<'_> {
         if self.walked.binary_search_by_key(&at, |fragment| fragment.offset).is_ok() {
             return at;
         }
-        let known = self.timed.as_ref().map_or(at, |timed| {
+        // the one before is read for its times alone, so those are what has to be known
+        let at = match self.ahead {
+            true => {
+                let before = self.fragments.partition_point(|fragment| fragment.offset < at);
+                before.checked_sub(1).map_or(self.start, |last| self.fragments[last].offset)
+            }
+            false => at,
+        };
+        self.timed.as_ref().map_or(at, |timed| {
             let past = timed.partition_point(|place| *place <= at);
             let from = past.checked_sub(1).map_or(self.start, |last| timed[last]);
             if at.saturating_sub(from) > self.back { at } else { from }
-        });
-        if !self.ahead {
-            return known;
-        }
-        let before = self.fragments.partition_point(|fragment| fragment.offset < known);
-        before.checked_sub(1).map_or(self.start, |last| self.fragments[last].offset)
+        })
     }
 
     /// Where pictures from the key at or before `video_from` on are read from.

@@ -212,6 +212,8 @@ pub struct Tkhd {
     pub height: u32,
     pub enabled: bool,
     pub alternate_group: i16,
+    /// In movie ticks, None for one that is not known (8.3.2).
+    pub duration: Option<u64>,
     /// The `a b c d` of the matrix.
     pub matrix: [i32; 4],
 }
@@ -256,20 +258,19 @@ pub(crate) fn rotation_of([a, b, c, d]: [i32; 4]) -> u16 {
 pub fn parse_tkhd(body: &[u8]) -> Result<Tkhd, BoxError> {
     let mut r = Cursor::new(body);
     let head = read_full_box_head(&mut r)?;
-    let track_id = match head.version {
+    let (track_id, duration) = match head.version {
         0 => {
             r.skip(8, "tkhd v0 creation/modification time")?;
             let id = r.u32("tkhd v0 track_ID")?;
             r.skip(4, "tkhd v0 reserved")?;
-            r.skip(4, "tkhd v0 duration")?;
-            id
+            let duration = r.u32("tkhd v0 duration")?;
+            (id, (duration != u32::MAX).then_some(u64::from(duration)))
         }
         1 => {
             r.skip(16, "tkhd v1 creation/modification time")?;
             let id = r.u32("tkhd v1 track_ID")?;
             r.skip(4, "tkhd v1 reserved")?;
-            r.skip(8, "tkhd v1 duration")?;
-            id
+            (id, Some(r.u64("tkhd v1 duration")?).filter(|duration| *duration != u64::MAX))
         }
         _ => return Err(BoxError::Malformed("unsupported tkhd version")),
     };
@@ -284,7 +285,8 @@ pub fn parse_tkhd(body: &[u8]) -> Result<Tkhd, BoxError> {
     let matrix = [m[0], m[1], m[3], m[4]];
     let width = r.u32("tkhd width")? >> 16; // 16.16 fixed-point to integer pixels
     let height = r.u32("tkhd height")? >> 16;
-    Ok(Tkhd { track_id, width, height, enabled: head.flags & 1 != 0, alternate_group, matrix })
+    let (enabled, duration) = (head.flags & 1 != 0, duration.filter(|duration| *duration != 0));
+    Ok(Tkhd { track_id, width, height, enabled, alternate_group, duration, matrix })
 }
 
 #[cfg(feature = "mp4_demux")]
@@ -668,6 +670,7 @@ mod tests {
                 height: 360,
                 enabled: true,
                 alternate_group: 2,
+                duration: None,
                 matrix: [0; 4]
             }
         );

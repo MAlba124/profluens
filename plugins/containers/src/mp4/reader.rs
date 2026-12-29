@@ -3,9 +3,11 @@
 //! is pushed and each sample is sliced out of the retained input chunks by absolute offset.
 //! Fragmented movies walk `moof`/`mdat` instead.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 
+use profluens_codec_parsers::h264parse;
 use profluens_codec_parsers::rap::{self, NalSyntax};
 use profluens_core::ctx::Disposition;
 use profluens_core::memory::{Demand, IO_DEPTH_BYTES, Known, Memory};
@@ -18,12 +20,14 @@ use crate::mkv::ReframeError;
 use crate::mp4::boxes::{self, BoxError, BoxHeader};
 use crate::mp4::cmov;
 use crate::mp4::codec::{self, Reframer, SampleEntry};
-use crate::mp4::edit::{self, EditList, EditRefusal};
+use crate::mp4::edit::{self, EditList, EditRefusal, MAX_EDITS};
 use crate::mp4::frag::{self, Brief, FragmentRef, MAX_FRAGMENT_HEAD, OUTSIDE, Rest, Sidx, Trex};
 use crate::mp4::list::{self, Found, Places, Rows};
 use crate::mp4::look::Look;
 pub use crate::mp4::stbl::SampleId;
-use crate::mp4::stbl::{Cursor, Group, Keys, Seeker, TrackIter, TrackTable};
+use crate::mp4::stbl::{
+    Again, Cursor, Ends, Group, Keys, Seeker, TrackIter, TrackTable, stsc_rows,
+};
 use stein_arena::ArenaError;
 
 /// The most a pushed restart steps back of the keyframe for a caption that is not up yet. It is
@@ -71,6 +75,10 @@ pub enum Mp4Error {
     OtherCodec {
         track: u32,
         entry: boxes::FourCc,
+    },
+    /// Samples of the track lie in another file its data references name.
+    Elsewhere {
+        track: u32,
     },
     /// The `dcom` of a compressed movie names what is not read.
     Compression {
@@ -200,6 +208,10 @@ impl std::fmt::Display for Mp4Error {
                  out",
                 entry.escape_ascii()
             ),
+            Mp4Error::Elsewhere { track } => write!(
+                f,
+                "mp4demux: samples of track {track} are in another file, they are left out"
+            ),
             Mp4Error::Compression { named } => {
                 write!(f, "mp4demux: cannot read a moov compressed as '{}'", named.escape_ascii())
             }
@@ -219,8 +231,8 @@ impl From<BoxError> for Mp4Error {
 /// 24 octets, a sample as the tables give it. Only a fragment's run holds them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
-    /// The file offset above the track index in the low octet, a track index is below
-    /// [`MAX_TRACKS`]. Ascending is file order, then track.
+    /// The leg of the edit list it is of, the file offset and in the low octet the track index,
+    /// below [`MAX_TRACKS`]. Ascending is file order, then track, each leg behind the one before.
     pub(crate) place: u64,
     pub(crate) dts: i64,
     /// `pts - dts`, the composition offset.
@@ -237,7 +249,10 @@ impl Sample {
     /// The sizes held, as FFmpeg's index entry holds them.
     pub const MAX_SIZE: u32 = (1 << 30) - 1;
     /// The offsets held.
-    pub const MAX_OFFSET: u64 = (1 << (64 - Self::TRACK_BITS)) - 1;
+    pub const MAX_OFFSET: u64 = (1 << Self::OFFSET_BITS) - 1;
+    pub(crate) const OFFSET_BITS: u32 = 64 - Self::TRACK_BITS - Self::LEG_BITS;
+    /// What tells the legs of an edit list apart, see [`crate::mp4::stbl`].
+    pub(crate) const LEG_BITS: u32 = MAX_EDITS.ilog2();
     const SYNC: u32 = 1 << 30;
     const HIDDEN: u32 = 1 << 31;
 
@@ -256,7 +271,7 @@ impl Sample {
             return Err(Mp4Error::Inconsistent("a sample of 1 GiB or more"));
         }
         if offset > Self::MAX_OFFSET {
-            return Err(Mp4Error::Inconsistent("a sample offset past 2^56"));
+            return Err(Mp4Error::Inconsistent("a sample offset past 2^46"));
         }
         if usize::from(track_index) >= MAX_TRACKS {
             return Err(Mp4Error::Inconsistent("a sample of a track past the most resolved"));
@@ -276,7 +291,16 @@ impl Sample {
     }
 
     pub fn offset(&self) -> u64 {
+        self.at() & Self::MAX_OFFSET
+    }
+
+    /// Its place in the walk of the tables, the file offset but for one shown again.
+    pub(crate) fn at(&self) -> u64 {
         self.place >> Self::TRACK_BITS
+    }
+
+    pub(crate) fn put_in(&mut self, leg: u16) {
+        self.place |= u64::from(leg) << (Self::OFFSET_BITS + Self::TRACK_BITS);
     }
 
     pub fn size(&self) -> u32 {
@@ -355,6 +379,16 @@ pub struct Track {
     /// fragment's samples have it taken off and the empty edits ahead of the edit added.
     pub media_time: i64,
     pub edit_refused: Option<EditRefusal>,
+    /// Some of its samples are in another file and left out, their time stays.
+    pub elsewhere: bool,
+    /// Its edits go back in media time and show samples again, which a source that reads any
+    /// range gives. A pushed one gives those up to the first that goes back.
+    pub goes_back: bool,
+    /// Those that lie past the length its `tkhd` states are left out.
+    pub ends_early: bool,
+    /// Its samples have the times they decode at alone, no `ctts`, and its SPS states pictures out
+    /// of that order. The demuxer puts out the times they show at.
+    pub decode_timed: bool,
     /// The entry of the track's first samples.
     pub entry: SampleEntry,
     /// None for a track of a known family, of another handler and for a chapter's images.
@@ -442,7 +476,7 @@ impl Track {
     /// The delay an audio track declares, in media ticks, and zero for any other. Audio is
     /// stamped in media time with the priming declared as delay, like Matroska's `CodecDelay`
     /// (RFC 9559 5.1.4.1.25), and the decoder cuts what falls before zero. Audio of a family
-    /// without priming keeps only the sample its first edit splits, none behind an empty edit,
+    /// without priming keeps only the sample its first edit splits, behind an empty edit only PCM,
     /// and declares what the edit cuts of it, less than that sample. [`Tables::tracks_of`] finds
     /// that sample by decode time among every sample the tables state, so it declares what the
     /// folded tables do but for a track of a sample an entry whose `ctts` offsets are not all 0
@@ -487,6 +521,16 @@ impl Track {
     /// less the empty edits before it.
     pub(crate) fn ahead(&self) -> i64 {
         self.media_time.saturating_sub(self.lead)
+    }
+
+    /// When the first edit of PCM or captions is shown, what lies ahead of it is cut. 0 where the
+    /// list is not followed, which cuts no caption.
+    pub(crate) fn cut_from(&self) -> i64 {
+        match self.edit_refused {
+            None => self.lead,
+            Some(_) if self.is_text() => i64::MIN,
+            Some(_) => 0,
+        }
     }
 
     /// When the first edit is shown where it cuts priming off audio behind an empty edit. The
@@ -625,7 +669,7 @@ impl std::fmt::Debug for Tables {
 
 /// The octets the samples of a file may state for each octet of it they lie on. Movies show media
 /// twice and give one track's to another, more would be output the input does not bound.
-const MAX_SHARE: u64 = 4;
+pub(crate) const MAX_SHARE: u64 = 4;
 
 /// The file octets left for samples, [`MAX_SHARE`] times its length.
 #[derive(Clone, Copy)]
@@ -867,6 +911,12 @@ impl Tables {
                 _ => moov.end as u64,
             };
             let mut known = Found::default();
+            // the head goes on up to the first `mdat`, one ahead of every `moof` may be a
+            // fragment's where the `moov` holds no sample and it is more than a header
+            let held = |row: &FragmentRef| row.offset > head.len() as u64 + 8;
+            if first.is_none() && first_moof.is_none() && fragments.first().is_some_and(held) {
+                known.maybe_ahead();
+            }
             if let Some((at, briefs)) = &first_moof {
                 known.untimed = briefs.iter().any(|brief| brief.held && !brief.timed);
                 for ((rows, track), brief) in rows.iter_mut().zip(&movie.tracks).zip(briefs) {
@@ -909,7 +959,8 @@ impl Tables {
     }
 
     /// The tracks of a head through `moov` with no sample folded, for a caller that only
-    /// describes them. A table the fold refuses is not seen here.
+    /// describes them. A table the fold refuses is not seen here, nor how far the edits that go
+    /// back are followed, they count as played to their end.
     pub fn tracks_of(head: &[u8]) -> Result<Vec<Track>, Mp4Error> {
         let moov = find_moov(head)?.ok_or(Mp4Error::Missing("moov"))?;
         let mut movie = resolve_moov(moov.body(head), is_quicktime(head), None)?;
@@ -1064,7 +1115,7 @@ impl Tables {
             return places.restart(point, video_from, sound_lead(&self.rules));
         }
         let mut gates = [0u64; MAX_TRACKS];
-        self.gates(Some(point), video_from, 0, on, &[], &mut gates)
+        self.gates((Some(point), video_from), (0, false), on, &[], &mut gates)
     }
 
     /// `track` is a caption track the restart goes back for.
@@ -1080,16 +1131,17 @@ impl Tables {
     }
 
     /// Where caption track `track` joining at `point` reads from wherever it is stored, its
-    /// sample up there, else its first behind the point. None for any other track.
-    fn caption_from(&self, track: usize, point: u64) -> Option<u64> {
+    /// sample up there, else its first behind the point. None for any other track. Over what a
+    /// source that goes `back` plays, as all that take it.
+    fn caption_from(&self, track: usize, point: u64, back: bool) -> Option<u64> {
         let rule = self.rules.get(track).filter(|_| self.caption(track, &|_| true))?;
         let bound = ticks_at_or_before(point, rule.timescale);
         let mut up = None;
-        for (_, s) in self.of_track(track) {
+        for (_, s) in self.of_track(track).every(back) {
             if s.pts().saturating_add(rule.delay_ticks).max(0) > bound {
-                return up.or(Some(s.offset()));
+                return up.or(Some(s.at()));
             }
-            up = self.caption_up(track, point, s.pts()).then_some(s.offset());
+            up = self.caption_up(track, point, s.pts()).then_some(s.at());
         }
         up
     }
@@ -1104,9 +1156,11 @@ impl Tables {
         false_keys: &[SampleId],
         known: Option<Prior>,
     ) -> Option<(SampleId, Sample)> {
-        for number in self.stbl.get(track)?.keys_before(from.number()) {
+        let table = self.stbl.get(track)?;
+        let least = table.starts_at(from.leg());
+        for number in table.keys_before(from.number()).take_while(|number| *number >= least) {
             index_steps(1);
-            let own = self.of_track(track).at_sample(number).next();
+            let own = self.of_track(track).every(true).beside(from, number).next();
             let Some((id, sample)) = own else { continue };
             if id.number() != number || id >= from || !sample.sync() {
                 continue;
@@ -1167,11 +1221,15 @@ impl Tables {
     /// The ticks text sample `id` is up, to its track's next sample. None for another kind
     /// and for a track's last.
     pub fn span(&self, id: SampleId) -> Option<i64> {
+        self.up(id, false)
+    }
+
+    fn up(&self, id: SampleId, back: bool) -> Option<i64> {
         let track = self.tracks.get(id.track())?;
         if !track.is_text() {
             return None;
         }
-        let mut own = self.of_track(id.track()).at_sample(id.number());
+        let mut own = self.of_track(id.track()).every(back).beside(id, id.number());
         let (at, s) = own.next()?;
         let (_, next) = own.next().filter(|_| at == id)?;
         Some(next.pts().saturating_sub(s.pts()))
@@ -1192,8 +1250,8 @@ impl Tables {
     }
 
     /// What [`ResolvedSample::span`] holds for sample `id`.
-    fn span_of(&self, id: SampleId) -> Option<i64> {
-        self.span(id).or_else(|| self.lasts(id))
+    fn span_of(&self, id: SampleId, back: bool) -> Option<i64> {
+        self.up(id, back).or_else(|| self.lasts(id))
     }
 
     /// A time in ns no sound or picture of the movie is shown before, sound less its
@@ -1270,7 +1328,8 @@ impl Tables {
         let mut briefs = vec![Brief::default(); self.tracks.len()];
         let mut deltas = vec![Tally::NEW; self.tracks.len()];
         let movie = frag::Movie { tracks: &self.tracks, trex: &frag.trex };
-        if let Some(at) = frag.rows.iter().filter_map(Rows::last_moof).max() {
+        let last = frag.rows.iter().filter_map(Rows::last_moof).max();
+        if let Some(at) = last {
             // whether a run lies ahead of it, as QuickTime records
             let place = frag::Place { moof: at, mdat: (at, at), on: true, from: 0 };
             let (mut dts, mut none) = (vec![0; self.tracks.len()], Vec::new());
@@ -1280,6 +1339,14 @@ impl Tables {
         }
         if frag::summarize(h.body(moof), &movie, &mut briefs, &mut deltas).is_err() {
             return;
+        }
+        // the first fragment lies past the head where samples of the moov lead it
+        if let Some(at) = last.filter(|_| !frag.rows.iter().any(Rows::is_weighed)) {
+            for ((rows, track), brief) in frag.rows.iter_mut().zip(&self.tracks).zip(&briefs) {
+                if brief.timed {
+                    rows.weigh(at, track, brief);
+                }
+            }
         }
         if let Some(lead) = lead_of(&self.tracks) {
             frag.known.skew_in(&briefs, &self.tracks, lead, true);
@@ -1406,7 +1473,7 @@ impl Tables {
     /// per indexed fragment. An entry restarts ahead for audio pre-roll and for the sample up
     /// on a caption track `on`, else its next within [`NEXT_CAPTION_BYTES`].
     pub fn seek_index(&self, on: &dyn Fn(usize) -> bool) -> Index {
-        self.index_without(on, &[], true, &[], None).0
+        self.index_without(on, &[], (true, false), &[], None).0
     }
 
     /// The track the seek index takes its entries from, the first video track else the first
@@ -1433,14 +1500,14 @@ impl Tables {
         let (Some(own_track), true, None) = (self.tracks.get(track), video, &self.frag) else {
             return false;
         };
-        let own = self.of_track(track).at_sample(key.number()).next();
+        let own = self.of_track(track).every(true).beside(key, key.number()).next();
         let Some((_, sample)) = own.filter(|(id, _)| *id == key) else { return false };
         index_steps(1);
         let time_ns = own_track.stamp_ns(sample.pts());
         let from = index.entries.partition_point(|entry| entry.time_ns < time_ns);
         if self.lead() == Some(track) {
             let at = index.entries.get(from);
-            if at.is_none_or(|entry| (entry.time_ns, entry.byte) != (time_ns, key.offset())) {
+            if at.is_none_or(|entry| (entry.time_ns, entry.byte) != (time_ns, key.at())) {
                 return false;
             }
             index.entries.remove(from);
@@ -1451,11 +1518,11 @@ impl Tables {
         *prior = Some(Prior { of: key, key: before });
         let Some((_, before)) = before else { return false };
         // The restarts from the false key up to the next sync sample took it.
-        let next = Keys::new(self.table(track), track, key.offset())
+        let next = Keys::new(self.table(track), track, key.at(), true)
             .inspect(|_| index_steps(1))
             .find(|(id, _)| *id > key && !false_key(false_keys, *id));
         let until = next.map_or(u64::MAX, |(_, after)| own_track.stamp_ns(after.pts()));
-        let (byte, ns) = (before.offset(), own_track.stamp_ns(before.pts()));
+        let (byte, ns) = (before.at(), own_track.stamp_ns(before.pts()));
         let mut changed = false;
         for entry in index.entries[from..].iter_mut().take_while(|entry| entry.time_ns < until) {
             index_steps(1);
@@ -1468,14 +1535,15 @@ impl Tables {
 
     /// [`Self::seek_index`] without the sync samples `false_keys` names, see
     /// [`Mp4Reader::keyed`], and without captions unless `captions`. With the count of the lead
-    /// track's sync samples it took its entries of.
+    /// track's sync samples it took its entries of. For a source that goes `back` it names what
+    /// is shown again at its places, see [`Sample::at`].
     // Cold path, once per open, link change and thinned index worn down.
     #[allow(clippy::disallowed_methods)]
     fn index_without(
         &self,
         on: &dyn Fn(usize) -> bool,
         false_keys: &[SampleId],
-        captions: bool,
+        (captions, back): (bool, bool),
         walked: &[FragmentRef],
         found: Option<&Found>,
     ) -> (Index, usize) {
@@ -1489,7 +1557,7 @@ impl Tables {
         };
         let (stream, grouped) = (Some(track as u32), self.tracks[track].kind() == TrackKind::Video);
         // captions are named for a pushed source, a pulled one reads the next caption alone
-        let (pushed, back) = (captions, if captions { NEXT_CAPTION_BYTES } else { u64::MAX });
+        let (pushed, reach) = (captions, if captions { NEXT_CAPTION_BYTES } else { u64::MAX });
         let (captions, uncued) = if captions { self.captions() } else { Default::default() };
         let mut entries: Vec<IndexEntry> = Vec::new();
         let ascends = |entries: &[IndexEntry], time_ns: u64, byte: u64| {
@@ -1544,14 +1612,16 @@ impl Tables {
         }
         let keys = || {
             let true_key = |(id, _): &(SampleId, Sample)| !false_key(false_keys, *id);
-            Keys::new(self.table(track), track, 0).filter(true_key)
+            Keys::new(self.table(track), track, 0, back).filter(true_key)
         };
         // With every sample a key and none left out, their count is known and a step over
         // them is a step of the walk's place. When `stss` itself fits in MAX_INDEX_ENTRIES,
         // stride is 1 and we count keys in the single index pass.
-        let listed = Keys::new(self.table(track), track, 0).len().filter(|_| false_keys.is_empty());
+        let table = self.table(track);
+        let listed = Keys::new(table, track, 0, back).len().filter(|_| false_keys.is_empty());
+        let once = !back || table.last_leg() == 0;
         let fits_unthinned =
-            self.table(track).sync_upper_bound().is_some_and(|bound| bound <= MAX_INDEX_ENTRIES);
+            once && table.sync_upper_bound().is_some_and(|bound| bound <= MAX_INDEX_ENTRIES);
         let known_count = match (listed, fits_unthinned) {
             (Some(total), _) => Some(total),
             (None, true) => None,
@@ -1563,11 +1633,11 @@ impl Tables {
         };
         let stride = known_count.map_or(1, |total| total.div_ceil(MAX_INDEX_ENTRIES).max(1));
         let seeker = |(i, rule): (usize, &Rule)| {
-            Seeker::new(self.table(i), i, rule.kind == TrackKind::Video, 0)
+            Seeker::new(self.table(i), i, rule.kind == TrackKind::Video, 0, back)
         };
         let cursors = self.rules.iter().enumerate().map(seeker).collect();
         let mut sweep = Sweep { tables: self, cursors, false_keys };
-        let every = listed.map(|_| Keys::new(self.table(track), track, 0).step_by(stride));
+        let every = listed.map(|_| Keys::new(table, track, 0, back).step_by(stride));
         let thinned = listed.is_none().then(|| keys().step_by(stride));
         let mut seen = 0usize;
         let mut lead = Vec::new();
@@ -1577,8 +1647,8 @@ impl Tables {
             seen += 1;
             index_steps(1);
             let time_ns = ticks_to_ns(s.pts().saturating_add(delay_ticks), timescale);
-            if ascends(&entries, time_ns, s.offset()) {
-                let least = s.offset().saturating_sub(back);
+            if ascends(&entries, time_ns, s.at()) {
+                let least = s.at().saturating_sub(reach);
                 if entries.is_empty() {
                     let step = LEAD_STEP_NS.max(time_ns.div_ceil(MAX_LEAD));
                     let ahead = (0..time_ns).step_by(step as usize);
@@ -1587,7 +1657,7 @@ impl Tables {
                 let r = sweep.restart(time_ns, least, on);
                 entries.push(IndexEntry {
                     time_ns,
-                    byte: s.offset(),
+                    byte: s.at(),
                     restart: r.to_byte,
                     restart_ns: r.at_ns,
                 });
@@ -1650,7 +1720,7 @@ impl Tables {
             return places.restart(point, point, sound_lead(&self.rules));
         }
         let mut gates = [0u64; MAX_TRACKS];
-        self.gates(Some(point), point, 0, on, &[], &mut gates);
+        self.gates((Some(point), point), (0, false), on, &[], &mut gates);
         let to_byte = gates.get(track).copied().unwrap_or(0);
         let sample = self.of_track(track).at_byte(to_byte).next();
         let stamp = sample.zip(self.tracks.get(track)).map(|((_, s), t)| t.stamp_ns(s.pts()));
@@ -1664,9 +1734,8 @@ impl Tables {
     /// The restart goes back for the caption up at `point`, else for the first behind it.
     fn gates(
         &self,
-        point: Option<u64>,
-        video_from: u64,
-        floor: u64,
+        (point, video_from): (Option<u64>, u64),
+        (floor, back): (u64, bool),
         on: &dyn Fn(usize) -> bool,
         false_keys: &[SampleId],
         gates: &mut [u64; MAX_TRACKS],
@@ -1681,11 +1750,12 @@ impl Tables {
                 _ => continue,
             };
             let bound = ticks_at_or_before(bound_ns, rule.timescale);
-            let mut seeker = Seeker::new(self.table(i), i, rule.kind == TrackKind::Video, floor);
+            let keys = rule.kind == TrackKind::Video;
+            let mut seeker = Seeker::new(self.table(i), i, keys, floor, back);
             // A stamp before zero is stamped zero.
             let past = |pts: i64| pts.saturating_add(rule.delay_ticks).max(0) > bound;
             seeker.advance(&past, &|id| false_key(false_keys, id));
-            let place = |(_, s): (SampleId, Sample)| (s.offset(), s.pts());
+            let place = |(_, s): (SampleId, Sample)| (s.at(), s.pts());
             pick.first = seeker.first.map_or(NONE, place);
             pick.best = seeker.best.map_or(NONE, place);
             if rule.kind == TrackKind::Other {
@@ -1743,7 +1813,7 @@ impl Sweep<'_> {
             // A stamp before zero is stamped zero.
             let past = |pts: i64| pts.saturating_add(rule.delay_ticks).max(0) > bound;
             cursor.advance(&past, &|id| false_key(self.false_keys, id));
-            let place = |(_, s): (SampleId, Sample)| (s.offset(), s.pts());
+            let place = |(_, s): (SampleId, Sample)| (s.at(), s.pts());
             let (best, first) = (cursor.best.map(place), cursor.first.map(place));
             // The caption up, else the next, which may be stored ahead of the keyframe
             let pick = match rule.kind {
@@ -2071,11 +2141,21 @@ impl Chunk {
     }
 }
 
+/// Copies as much of `data` into `piece` as it has room for, the rest is given back.
+fn fill<'data>(piece: &mut Vec<u8>, data: &'data [u8]) -> &'data [u8] {
+    let (fits, rest) = data.split_at(data.len().min(piece.capacity() - piece.len()));
+    piece.extend_from_slice(fits);
+    rest
+}
+
 /// Smaller input chunks are copied instead of retained. Retaining pins the whole pool
 /// slot, so a source dribbling tiny buffers would starve its pool.
 const RETAIN_MIN: usize = 4096;
 
 const OWNED_CHUNK_CAP: usize = 64 * 1024;
+
+/// What is copied out of the pool is held in pieces of so many bytes.
+const PIECE: usize = 1 << 20;
 
 impl Mp4Reader {
     /// Resolve a movie from its head, which covers `ftyp` and the whole `moov`. A `moov`
@@ -2165,12 +2245,14 @@ impl Mp4Reader {
     }
 
     /// Paces the walk of the tables by [`PACE_NS`], for a source that reads ranges in any
-    /// order. A pushed file comes in the order it is stored and is walked so. Outside
-    /// semver, for the tests, the demuxer paces its own reader.
+    /// order, which goes back for what the edits show again. A pushed file comes in the order it
+    /// is stored and is walked so. Outside semver, for the tests, the demuxer paces its own
+    /// reader.
     #[doc(hidden)]
     pub fn pace(&mut self, on: bool) {
         if self.paced != on && self.walk.is_none() {
             self.paced = on;
+            self.cursor.go_back(&self.tables.stbl, on);
             self.repace();
         }
     }
@@ -2186,6 +2268,11 @@ impl Mp4Reader {
             }
             _ => (0, false),
         });
+    }
+
+    /// Whether a track's edits show samples again and the walk goes back for them.
+    pub(crate) fn goes_back(&self) -> bool {
+        self.paced && self.tables.tracks.iter().any(|track| track.goes_back)
     }
 
     /// Whether `track` is selected, every track is until deselected.
@@ -2217,7 +2304,7 @@ impl Mp4Reader {
         let any = !video || self.tables.table(track).keyless();
         let next = |(id, s): &(SampleId, Sample)| (s.sync() && !false_key(keys, *id)) || any;
         let from = self.cursor.rest(&self.tables.stbl, track).and_then(|mut rest| rest.find(next));
-        self.gates[track] = if on { from.map_or(SHUT, |(_, s)| s.offset()) } else { SHUT };
+        self.gates[track] = if on { from.map_or(SHUT, |(_, s)| s.at()) } else { SHUT };
     }
 
     /// `track`'s next sample out is read for a random access point, where its samples can say.
@@ -2285,13 +2372,14 @@ impl Mp4Reader {
         }
         // a paced walk stands at no one place, the others go on where they are
         if !self.paced {
-            let resume = self.cursor.peek().map_or(SHUT, |(_, s)| s.offset());
+            let resume = self.cursor.peek().map_or(SHUT, |(_, s)| s.at());
             self.gates.iter_mut().for_each(|gate| *gate = (*gate).max(resume));
         }
         let mut fresh = [0u64; MAX_TRACKS];
         let off = self.off;
         let keys = &self.false_keys;
-        self.tables.gates(Some(point), point, to_byte, &|i| !off[i], keys, &mut fresh);
+        let from = (to_byte, self.paced);
+        self.tables.gates((Some(point), point), from, &|i| !off[i], keys, &mut fresh);
         (self.gates[track], self.off[track]) = (fresh[track], false);
         self.land(track, true);
         self.chunks.clear();
@@ -2313,14 +2401,14 @@ impl Mp4Reader {
         if self.walk.is_some() || track >= MAX_TRACKS || self.off[track] {
             return;
         }
-        let Some(from) = self.tables.caption_from(track, point) else { return };
+        let Some(from) = self.tables.caption_from(track, point, self.paced) else { return };
         if from < self.gates[track] {
             self.gates[track] = from;
             if self.paced {
-                if self.cursor.front(track).is_none_or(|(_, next)| from <= next.offset()) {
+                if self.cursor.front(track).is_none_or(|(_, next)| from <= next.at()) {
                     self.cursor.seek_track(&self.tables.stbl, track, from);
                 }
-            } else if self.cursor.peek().is_none_or(|(_, s)| from <= s.offset()) {
+            } else if self.cursor.peek().is_none_or(|(_, s)| from <= s.at()) {
                 self.cursor.seek_byte(&self.tables.stbl, from);
             }
         }
@@ -2360,8 +2448,8 @@ impl Mp4Reader {
         }
         let off = self.off;
         let keys = &self.false_keys;
-        let restart =
-            self.tables.gates(point, video_from, to_byte, &|i| !off[i], keys, &mut self.gates);
+        let (at, from) = ((point, video_from), (to_byte, self.paced));
+        let restart = self.tables.gates(at, from, &|i| !off[i], keys, &mut self.gates);
         for (gate, off) in self.gates.iter_mut().zip(self.off) {
             *gate = if off { SHUT } else { *gate };
         }
@@ -2383,15 +2471,15 @@ impl Mp4Reader {
         look.served(&self.tables, self.walk.as_ref().map(|walk| &walk.found), mem)
     }
 
-    /// The looks back a seek to `point` from byte `until` takes, one a caption track that is on.
-    pub(crate) fn looks(&self, point: u64, until: u64) -> impl Iterator<Item = Look> + '_ {
+    /// The looks back a seek to `point` from byte `from` takes, one a caption track that is on.
+    pub(crate) fn looks(&self, point: u64, from: u64) -> impl Iterator<Item = Look> + '_ {
         let listed = self.tables.fragments();
         let ahead = self.walk.as_ref().is_some_and(|walk| walk.found.is_ahead());
-        let at = listed.binary_search_by_key(&until, |fragment| fragment.offset).ok();
+        let at = listed.binary_search_by_key(&from, |fragment| fragment.offset).ok();
         // the walk passes over the data of a `moof` it restarts at
         let next = at.filter(|_| ahead).and_then(|at| listed.get(at + 1));
-        let until = next.map_or(until, |next| next.offset);
-        self.captions_on().map(move |track| Look::new(track, point, until, ahead))
+        let until = next.map_or(from, |next| next.offset);
+        self.captions_on().map(move |track| Look::new(track, point, (from, until), ahead))
     }
 
     /// The caption tracks that are on, the only ones whose link moves a restart of the index.
@@ -2407,7 +2495,8 @@ impl Mp4Reader {
             return 0;
         }
         let before = |&track: &usize| {
-            self.is_on(track) && self.tables.caption_from(track, point).is_some_and(|at| at < from)
+            let caption = || self.tables.caption_from(track, point, false);
+            self.is_on(track) && caption().is_some_and(|at| at < from)
         };
         (0..self.tables.tracks.len()).filter(before).count()
     }
@@ -2520,9 +2609,13 @@ impl Mp4Reader {
             return;
         }
         self.buffered += data.len() as u64;
-        match self.chunks.back_mut() {
-            Some(Chunk::Owned(v)) if v.len() < OWNED_CHUNK_CAP => v.extend_from_slice(data),
-            _ => self.chunks.push_back(Chunk::Owned(data.to_vec())),
+        let rest = match self.chunks.back_mut() {
+            Some(Chunk::Owned(v)) if v.len() < OWNED_CHUNK_CAP => return v.extend_from_slice(data),
+            Some(Chunk::Owned(v)) => fill(v, data),
+            _ => data,
+        };
+        if !rest.is_empty() {
+            self.chunks.push_back(Chunk::Owned(rest.to_vec()));
         }
     }
 
@@ -2566,18 +2659,31 @@ impl Mp4Reader {
     /// The next sample a gate lets out, the walk left at it.
     fn wanted(&mut self) -> Option<(SampleId, Sample)> {
         let Self { tables, cursor, gates, .. } = self;
-        while cursor.peek().is_some_and(|(_, s)| s.offset() < gates[s.track()]) {
+        while cursor.peek().is_some_and(|(_, s)| s.at() < gates[s.track()]) {
             cursor.advance(&tables.stbl);
         }
         cursor.peek()
     }
 
-    pub(crate) fn span_at(&self, id: SampleId) -> Option<i64> {
-        self.tables.span_of(id)
+    /// What [`ResolvedSample::span`] holds for sample `id`. Outside semver, for the tests.
+    #[doc(hidden)]
+    pub fn span_at(&self, id: SampleId) -> Option<i64> {
+        self.tables.span_of(id, self.paced)
     }
 
     pub(crate) fn entry_at(&self, id: SampleId) -> u16 {
         self.tables.entry_of(id)
+    }
+
+    /// Whether edits that go back show samples of `track` again.
+    #[inline]
+    pub(crate) fn steps_back(&self, track: usize) -> bool {
+        self.tables.stbl.get(track).is_some_and(TrackTable::steps_back)
+    }
+
+    /// Between which stamps the PCM `id` is heard where edits that go back cut it.
+    pub(crate) fn heard(&self, id: SampleId) -> (Option<i64>, Option<i64>) {
+        self.tables.stbl.get(id.track()).map_or((None, None), |table| table.heard(id))
     }
 
     /// The sample [`Self::next_sample`] gave last, None for a fragment's.
@@ -2687,13 +2793,13 @@ impl Mp4Reader {
         // a paced walk takes the track back alone, the others go back to what was not read
         // with the plan
         if self.paced {
-            self.gates[track] = s.offset();
+            self.gates[track] = s.at();
             self.cursor.rewind(&self.tables.stbl, std::iter::once(id));
             return true;
         }
-        let past = from.offset().saturating_add(1);
+        let past = from.at().saturating_add(1);
         self.gates.iter_mut().for_each(|gate| *gate = (*gate).max(past));
-        self.gates[track] = s.offset();
+        self.gates[track] = s.at();
         self.cursor.seek_id(&self.tables.stbl, id);
         true
     }
@@ -2729,7 +2835,7 @@ impl Mp4Reader {
             (&walk.walked, Some(&walk.found))
         });
         let (index, keys) =
-            self.tables.index_without(on, &self.false_keys, captions, walked, found);
+            self.tables.index_without(on, &self.false_keys, (captions, self.paced), walked, found);
         self.found.clear();
         let entries = index.entries.len() as u64;
         self.built = Built { keys: keys as u64, entries, ..Built::default() };
@@ -2801,29 +2907,47 @@ impl Mp4Reader {
     }
 
     /// The sample at `start` waits for bytes past the window. Once it spans two chunks they
-    /// are copied out so a sample larger than the source's pool does not pin every slot.
+    /// are copied out so a sample larger than the source's pool does not pin every slot, into
+    /// pieces that stay where they are. Only the last has room left.
     // Per input chunk of a sample wider than the window, every such sample in push mode.
     #[allow(clippy::disallowed_methods)]
     fn gather_from(&mut self, start: u64) {
         let start = start.min(self.floor);
-        let retained = self.chunks.iter().any(|c| matches!(c, Chunk::Retained(_)));
-        if self.chunks.len() < 2 || !retained || start < self.stream_base {
+        let retained = self.chunks.iter().position(|c| matches!(c, Chunk::Retained(_)));
+        let Some(mut at) = retained.filter(|_| self.chunks.len() > 1 && start >= self.stream_base)
+        else {
             return;
-        }
-        let skip = (start - self.stream_base) as usize;
-        let mut owned = match self.chunks.pop_front() {
-            Some(Chunk::Owned(mut v)) => {
-                v.drain(..skip.min(v.len()));
-                v
-            }
-            Some(Chunk::Retained(m)) => m.data().get(skip..).unwrap_or_default().to_vec(),
-            None => return,
         };
-        for chunk in self.chunks.drain(..) {
-            owned.extend_from_slice(chunk.data());
+        while at < self.chunks.len() {
+            let empty = Chunk::Owned(Vec::new());
+            let chunk = std::mem::replace(&mut self.chunks[at], empty);
+            let mut data = chunk.data();
+            if at == 0 {
+                data = data.get((start - self.stream_base) as usize..).unwrap_or_default();
+                let gone = (chunk.len() - data.len()) as u64;
+                (self.stream_base, self.buffered) = (self.stream_base + gone, self.buffered - gone);
+            } else if let Some(Chunk::Owned(piece)) = self.chunks.get_mut(at - 1) {
+                data = fill(piece, data);
+            }
+            if data.is_empty() {
+                self.chunks.remove(at);
+                continue;
+            }
+            let left = data.len();
+            self.chunks[at] = Chunk::Owned(match chunk {
+                Chunk::Owned(mut own) => {
+                    own.drain(..own.len() - left);
+                    own
+                }
+                Chunk::Retained(_) => {
+                    let mut piece =
+                        Vec::with_capacity(left.max((self.buffered as usize).min(PIECE)));
+                    piece.extend_from_slice(data);
+                    piece
+                }
+            });
+            at += 1;
         }
-        (self.stream_base, self.buffered) = (start, owned.len() as u64);
-        self.chunks.push_back(Chunk::Owned(owned));
     }
 
     fn peek(&self, at: u64, out: &mut [u8]) -> bool {
@@ -3008,17 +3132,17 @@ impl Mp4Reader {
     }
 
     /// Past the sample of the tables the walk waits for, once the stream is over ahead of its end.
-    /// The samples behind it may be in, a broken size runs over them. False when it waits for none.
-    pub(crate) fn skip_cut(&mut self) -> bool {
+    /// The samples behind it may be in, a broken size runs over them. Where the stream ended, None
+    /// when it waits for none.
+    pub(crate) fn skip_cut(&mut self) -> Option<u64> {
         let waits = match self.walk.as_ref().map(|walk| walk.step) {
             None => self.wanted(),
             Some(Step::Tables { end }) => self.wanted_within(end),
             Some(_) => None,
         };
-        if waits.is_some() {
-            self.cursor.advance(&self.tables.stbl);
-        }
-        waits.is_some()
+        waits?;
+        self.cursor.advance(&self.tables.stbl);
+        Some(self.stream_base + self.buffered)
     }
 
     fn next_fragment_sample(&mut self) -> Option<ResolvedSample> {
@@ -3281,10 +3405,11 @@ impl Mp4Reader {
         if self.cursor.peek().is_some_and(|(_, sample)| sample.offset() < end) {
             return self.enter_tables(body, end);
         }
-        (walk.kept, walk.at, self.floor) = match end - at <= KEPT_MAX {
-            true => (Some(Kept { at, mdat }), end, body),
-            false => (None, end, SHUT),
-        };
+        // with those kept before it, the `moof` may lie behind more than one
+        let first = walk.kept.take().map(|kept| Kept { mdat: (kept.mdat.0, end), ..kept });
+        let mut held = first.into_iter().chain([Kept { at, mdat }]);
+        walk.kept = held.find(|kept| end - kept.at <= KEPT_MAX);
+        (walk.at, self.floor) = (end, walk.kept.as_ref().map_or(SHUT, |kept| kept.mdat.0));
     }
 
     /// The samples of the `moof` in hand that lie in `mdat` are out next, the walk goes on at `end`
@@ -3316,6 +3441,10 @@ impl Mp4Reader {
             walk.found.ahead();
         }
         if missed {
+            // a restart may lie at it, those behind go on from its times
+            if !read.independent && walk.unknown.contains(&true) {
+                walk.times_passed(moof.at, tables, &tables_frag.rows, place);
+            }
             read.broken.take().into_iter().for_each(|error| _ = walk.error.get_or_insert(error));
             walk.keep_unknown();
             return false;
@@ -3351,6 +3480,10 @@ impl Mp4Reader {
         }
         if !read.independent && !none {
             walk.found.bare();
+        }
+        if !none && kept.is_none() && tables.fragments().first().is_some_and(|row| row.offset == at)
+        {
+            walk.found.behind();
         }
         let timed = walk.timed(at, read.independent, tables);
         let lead = tables.lead();
@@ -3830,6 +3963,8 @@ pub(crate) fn flat_of(head: &[u8], limits: Limits) -> Result<Vec<Sample>, Mp4Err
 /// What [`fold_tables`] makes of each track's tables.
 #[derive(Default)]
 pub(crate) struct Folded {
+    /// What the samples left of the file, see [`Room`].
+    pub(crate) room: Room,
     /// Empty ones for a track without or a `broken` one.
     pub(crate) stbl: Vec<TrackTable>,
     /// The samples they hold.
@@ -3869,7 +4004,7 @@ pub(crate) fn fold_tables(stbls: &[Option<Stbl<'_>>], limits: Limits) -> Result<
         }
     }
     if let Some(count) = crate::mp4::stbl::disjoint(&stbl) {
-        return Ok(Folded { stbl, count, unpresented, broken });
+        return Ok(Folded { room, stbl, count, unpresented, broken });
     }
     stbl.iter_mut().for_each(TrackTable::unshare);
     // Tracks may share octets up to [`MAX_SHARE`], held at each place of the walk, as a reader of a
@@ -3892,11 +4027,29 @@ pub(crate) fn fold_tables(stbls: &[Option<Stbl<'_>>], limits: Limits) -> Result<
     }
     for (track_index, _) in counts.iter().enumerate().filter(|(_, count)| count.is_none()) {
         stbl[track_index] = TrackTable::default();
-        unpresented.retain(|track| *track != track_index);
         broken.push((track_index, Mp4Error::Inconsistent("samples overlap in the file")));
     }
     let count = counts.iter().flatten().sum();
-    Ok(Folded { stbl, count, unpresented, broken })
+    Ok(Folded { room, stbl, count, unpresented, broken })
+}
+
+/// See [`Track::decode_timed`]. Where the SPS states no depth the order is taken for that of the
+/// times, and an edit that hides pictures hides them by the times they decode at.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn decode_timed(track: &Track, stbl: &Stbl<'_>) -> bool {
+    let later = stbl.ctts.is_some_and(|rows| rows.get(4..8).is_some_and(|count| count != [0; 4]));
+    let edits = stbl.edits.iter().flat_map(|list| list.edits.iter().chain(&list.again));
+    if later || track.family() != "h264/annexb" || !track.others.is_empty() {
+        return false;
+    }
+    let head = track.codec_head();
+    let states = |nal: &h264parse::Nal| {
+        let sps =
+            (nal.unit_type == h264parse::NAL_SPS).then(|| h264parse::parse_sps(nal.raw(head)));
+        sps.flatten().is_some_and(|sps| sps.max_num_reorder_frames > Some(0))
+    };
+    edits.into_iter().all(|edit| edit.media == 0) && h264parse::split_nals(head).iter().any(states)
 }
 
 /// `None` resolves the tracks and leaves the sample tables unfolded.
@@ -3932,6 +4085,8 @@ fn resolve_moov(
     let (mut stbl, mut count) =
         (tracks.iter().map(|_| TrackTable::default()).collect::<Vec<_>>(), 0);
     let mut left_out = Vec::new();
+    // whether each track's edits that go back are followed, a fragmented movie is read in order
+    let mut again = vec![Went::Not; tracks.len()];
     if let Some(limits) = limits {
         let folded = fold_tables(&stbls, limits)?;
         (stbl, count) = (folded.stbl, folded.count);
@@ -3940,6 +4095,9 @@ fn resolve_moov(
         }
         for (track, table) in tracks.iter_mut().zip(&stbl) {
             track.cut_delay = table.cut_delay().unwrap_or(track.cut_delay);
+        }
+        for (track, stbl) in tracks.iter_mut().zip(&stbls).filter(|_| mvex.is_none()) {
+            track.decode_timed = stbl.as_ref().is_some_and(|stbl| decode_timed(track, stbl));
         }
         // such a track is left out like one that does not resolve
         let mut lost = folded.broken;
@@ -3954,8 +4112,15 @@ fn resolve_moov(
             stbls.remove(*track_index);
         }
         broken = broken.or(lost.into_iter().next().map(|(_, e)| e));
+        if mvex.is_none() {
+            show_again(&mut stbl, &stbls, folded.room, (&tracks, movie_scale), &mut again);
+        }
     } else {
         let fragmented = mvex.is_some();
+        // no table is folded to say how far, which is all the way in most files
+        if !fragmented {
+            again.fill(Went::All);
+        }
         for (track, stbl) in tracks.iter_mut().zip(&stbls) {
             track.cut_delay = match stbl.as_ref().map(crate::mp4::stbl::split_delay_of) {
                 Some(Ok(crate::mp4::stbl::EditCut::Delay(delay))) => delay,
@@ -3967,6 +4132,21 @@ fn resolve_moov(
                 _ => track.cut_delay,
             };
         }
+    }
+
+    for (track, went) in tracks.iter_mut().zip(again).filter(|(track, _)| track.goes_back) {
+        // every sample of a fragmented movie is played
+        let end = match went {
+            Went::All => continue,
+            Went::Until(at) if track.kind() == TrackKind::Audio => {
+                ticks_to_ns(at.min(i64::MAX as u64) as i64, movie_scale)
+            }
+            Went::Until(_) | Went::Not => 0,
+        };
+        (track.edit_refused, track.audio_end_ns) = (Some(EditRefusal::Backwards), end);
+    }
+    for (track, table) in tracks.iter_mut().zip(&stbl) {
+        track.goes_back = table.last_leg() > 0;
     }
 
     let Some(mvex) = mvex else {
@@ -4015,6 +4195,56 @@ fn resolve_moov(
     let ends = stbls.iter().map(|stbl| ends(stbl).unwrap_or(0)).collect();
     let trex = Some(trex);
     Ok(Movie { tracks, stbl, count, trex, ends, duration_ns, left_out, skipped, broken, unread })
+}
+
+/// How far a track's edits that go back in media time are followed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Went {
+    All,
+    /// To a movie tick.
+    Until(u64),
+    Not,
+}
+
+/// Follows the edits that go back in media time out of the `room` left, in the order the movie
+/// shows them. Where that does not reach they end at one time in every track, or the pictures go
+/// on without their sound. What a track shows ahead of its first step back is not cut.
+// Cold path, once per movie.
+#[allow(clippy::disallowed_methods)]
+fn show_again(
+    tables: &mut [TrackTable],
+    stbls: &[Option<Stbl<'_>>],
+    mut room: Room,
+    (tracks, movie_scale): (&[Track], u32),
+    went: &mut [Went],
+) {
+    let lists =
+        stbls.iter().map(|stbl| stbl.as_ref().and_then(|s| Some((s.kind, s.edits.as_ref()?))));
+    let again = tables.iter().zip(lists);
+    let mut again: Vec<Option<Again<'_>>> = again
+        .map(|(table, list)| list.and_then(|(kind, list)| table.again(kind, list, &room)))
+        .collect();
+    let next = |(track, again): (usize, &Option<Again<'_>>)| {
+        again.as_ref().and_then(Again::next_at).map(|at| Reverse((at, track)))
+    };
+    let mut order: BinaryHeap<_> = again.iter().enumerate().filter_map(next).collect();
+    let mut end = u64::MAX;
+    while let Some(Reverse((at, track))) = order.pop() {
+        let Some(one) = &mut again[track] else { continue };
+        match tables[track].follow_run(one, &mut room) {
+            Ok(()) => order.extend(one.next_at().map(|at| Reverse((at, track)))),
+            Err(Ends::Shared) => {}
+            Err(Ends::Spent) => {
+                end = at;
+                break;
+            }
+        }
+    }
+    for (track, one) in again.into_iter().enumerate() {
+        let Some(one) = one else { continue };
+        let scales = (tracks[track].timescale, movie_scale);
+        went[track] = tables[track].play_again(one, end, scales).map_or(Went::All, Went::Until);
+    }
 }
 
 // Cold path, once per movie.
@@ -4400,6 +4630,28 @@ impl Walk {
         if lacks {
             self.error.get_or_insert(OUTSIDE);
         }
+    }
+
+    /// The clocks behind the fragment at `at` in hand, which is passed over, for the tracks whose
+    /// times there are not known since a restart but by the walk or a list.
+    fn times_passed(&mut self, at: u64, tables: &Tables, rows: &[Rows], place: frag::Place) {
+        let Self { head, unknown, before, next_dts, run, found, .. } = self;
+        let trex = tables.frag.as_ref().map_or(&[][..], |frag| &frag.trex);
+        let movie = frag::Movie { tracks: &tables.tracks, trex };
+        // a list tells the time of a sample, so they are read wherever they lie
+        let anywhere = frag::Place { mdat: (0, u64::MAX), ..place };
+        next_dts.clone_from(before);
+        frag::expand(head, &movie, anywhere, next_dts, run);
+        let lists = (rows, tables.tracks.as_slice());
+        for (track, unknown) in unknown.iter_mut().enumerate().filter(|(_, unknown)| **unknown) {
+            if let Some(dts) = list::decode_time(track, at, run, lists, found) {
+                (before[track], *unknown) = (dts, false);
+            }
+        }
+        next_dts.clone_from(before);
+        run.clear();
+        frag::expand(head, &movie, place, next_dts, run);
+        run.clear();
     }
 
     /// A clock not known is not either behind a fragment none of was read.
@@ -4824,28 +5076,74 @@ fn last_alike(stsd: &[u8]) -> u32 {
     last
 }
 
-/// Whether the first sample entry's data reference is an alias to another file (QTFF, 14496-12
-/// 8.7.2). Octets at its offsets in this one are not its samples. A `url ` that does not state
-/// the file as its own is often one of a careless muxer, and an alias too short names nothing.
-fn is_elsewhere(minf_body: &[u8], stsd_body: &[u8]) -> bool {
+/// Whether the media of each entry of the `stsd` is in another file, one its data reference names
+/// by an alias (QTFF, 14496-12 8.7.2). Octets at its offsets in this one are not its samples. A
+/// `url ` that does not state the file as its own is often one of a careless muxer, and an alias
+/// too short names nothing. Empty where no reference is such an alias.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn elsewhere(minf_body: &[u8], stsd_body: &[u8]) -> Vec<bool> {
     const ALIAS_LEAST: usize = 142;
-    let Some(dinf) = optional(minf_body, boxes::fourcc(b"dinf")) else { return false };
-    let Some(dref) = optional(dinf.body(minf_body), boxes::fourcc(b"dref")) else { return false };
-    // counts, the entry's header and six reserved octets ahead of the index
-    let Some(&[high, low]) = stsd_body.get(22..24) else { return false };
+    let Some(dinf) = optional(minf_body, boxes::fourcc(b"dinf")) else { return Vec::new() };
+    let Some(dref) = optional(dinf.body(minf_body), boxes::fourcc(b"dref")) else {
+        return Vec::new();
+    };
     let dref = dref.body(dinf.body(minf_body)).get(8..).unwrap_or_default();
-    let mut left = u16::from_be_bytes([high, low]);
     let mut at = 0usize;
-    while let Ok(entry) = boxes::read_box_header(dref, at) {
-        left = left.saturating_sub(1);
-        if left == 0 {
-            let body = entry.body(dref);
-            let own = body.get(3).is_none_or(|flags| flags & 1 != 0);
-            return entry.kind == boxes::fourcc(b"alis") && !own && body.len() > ALIAS_LEAST;
-        }
+    let files = std::iter::from_fn(|| {
+        let entry = boxes::read_box_header(dref, at).ok()?;
+        at = entry.end;
+        let body = entry.body(dref);
+        let own = body.get(3).is_none_or(|flags| flags & 1 != 0);
+        Some(entry.kind == boxes::fourcc(b"alis") && !own && body.len() > ALIAS_LEAST)
+    });
+    let mut files = files.take(usize::from(u16::MAX)).peekable();
+    let mut own = 0usize;
+    while files.next_if(|away| !away).is_some() {
+        own += 1;
+    }
+    if files.peek().is_none() {
+        return Vec::new();
+    }
+    let files: Vec<bool> = std::iter::repeat_n(false, own).chain(files).collect();
+    let (mut away, mut at) = (Vec::new(), 0usize);
+    let stsd = stsd_body.get(8..).unwrap_or_default();
+    while away.len() < codec::MAX_ENTRIES
+        && let Ok(entry) = boxes::read_box_header(stsd, at)
+    {
+        // six reserved octets ahead of the index, which counts from 1
+        let index = entry.body(stsd).get(6..8).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+        away.push(files.get(usize::from(index.max(1)) - 1) == Some(&true));
         at = entry.end;
     }
-    false
+    away
+}
+
+/// Whether each row of the `stsc` names an entry `away`, a row that names none the one of the row
+/// before. Empty where none with samples does. An error where all do, or of tables without a
+/// sample the first entry.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn rows_away(stsc: Option<&[u8]>, away: &[bool]) -> Result<Vec<bool>, Mp4Error> {
+    if !away.contains(&true) {
+        return Ok(Vec::new());
+    }
+    let rows = stsc.and_then(|stsc| stsc_rows(stsc).ok()).unwrap_or_default();
+    let word = |at: &[u8]| at.first_chunk().map_or(0, |b| u32::from_be_bytes(*b)) as usize;
+    let first = away[0];
+    let (mut last, mut here, mut gone, mut out) = (first, false, false, Vec::new());
+    for row in rows {
+        let named = word(&row[8..]).checked_sub(1).and_then(|index| away.get(index));
+        last = named.copied().unwrap_or(last);
+        let holds = word(&row[4..]) > 0;
+        (here, gone) = (here || (holds && !last), gone || (holds && last));
+        out.push(last && holds);
+    }
+    match (here, gone) {
+        (false, gone) if gone || first => Err(Mp4Error::Unsupported("media in another file")),
+        (_, true) => Ok(out),
+        _ => Ok(Vec::new()),
+    }
 }
 
 // Cold path, once per track.
@@ -4916,16 +5214,15 @@ fn resolve_track<'a>(
     let stsc_body = stsc.map(|h| h.body(stbl_body));
     let track_id = tkhd.map_or(track_index as u32 + 1, |tkhd| tkhd.track_id);
     let stsd_body = stsd.body(stbl_body);
-    if is_elsewhere(minf_body, stsd_body) {
-        return Err(Mp4Error::Unsupported("media in another file"));
-    }
+    let elsewhere = elsewhere(minf_body, stsd_body);
+    let away = rows_away(stsc_body, &elsewhere)?;
     let default = fragments.map(|defaults| {
         defaults.iter().find(|(id, _)| *id == track_id).map_or(1, |(_, entry)| *entry)
     });
     let naming = default.and_then(|default| naming(stsd_body, stsc_body, default));
-    let stsc_rows = naming.as_ref().map(|(stsc, _)| stsc.as_slice()).or(stsc_body);
+    let named_rows = naming.as_ref().map(|(stsc, _)| stsc.as_slice()).or(stsc_body);
     let codec::Described { entries, rows: mut entry_rows } =
-        codec::described(stsd_body, stsc_rows, mdhd.timescale)?;
+        codec::described(stsd_body, named_rows, mdhd.timescale, &elsewhere)?;
     let own = naming.map_or(entry_rows.len(), |(_, own)| own.min(entry_rows.len()));
     // the row of the default is no entry's
     let named = entry_rows.split_off(own);
@@ -4949,8 +5246,17 @@ fn resolve_track<'a>(
     let chunk_offsets_box = optional(stbl_body, boxes::boxtype::STCO)
         .or_else(|| optional(stbl_body, boxes::boxtype::CO64));
 
-    let edits = edit_list(trak_body, mdhd.timescale, movie_scale)?;
-    let media_time = edits.as_ref().map_or(0, EditList::first_media);
+    let mut listed = edit_list(trak_body)?;
+    let stated = tkhd.and_then(|tkhd| tkhd.duration);
+    let stated = stated.filter(|_| fragments.is_none() && movie_scale != 0);
+    let followed = |listed: &[boxes::ElstEntry]| {
+        let mut list = edit::follow(listed, mdhd.timescale, movie_scale)?;
+        if let Some(stated) = stated {
+            list.end_at(stated, mdhd.duration, (mdhd.timescale, movie_scale));
+        }
+        Some(EditList { divides: entry.pcm.is_some(), ..list })
+    };
+    let mut edits = followed(&listed);
     let kind = track_kind(entry.family);
     let unnamed = match crate::mp4::ilst::handler_type(mdia_body).as_ref() {
         _ if kind != TrackKind::Other => None,
@@ -5010,7 +5316,7 @@ fn resolve_track<'a>(
             hidden.then_some(&[0; 8][..])
         }
     };
-    let stbl = match (stts, sizes_box, stsc, chunk_offsets_box) {
+    let mut stbl = match (stts, sizes_box, stsc, chunk_offsets_box) {
         (Some(stts), Some(sizes_box), Some(stsc), Some(chunk_offsets_box)) => {
             let stz2 = sizes_box.kind == boxes::boxtype::STZ2;
             let sizes = sizes_box.body(stbl_body);
@@ -5036,11 +5342,23 @@ fn resolve_track<'a>(
                 kind,
                 primed: primes(entry.family),
                 entry_rows,
+                text: entry.family.starts_with("subtitle/"),
+                away,
             })
         }
         _ if fragments.is_some() => None,
         _ => return Ok(None),
     };
+    let elsewhere = stbl.as_ref().is_some_and(|stbl| !stbl.away.is_empty());
+    if let Some(stbl) = stbl.as_mut().filter(|_| elsewhere) {
+        let scales = (mdhd.timescale, movie_scale);
+        // tables that do not hold together say so where they are folded
+        if crate::mp4::stbl::empty_away(stbl, &mut listed, scales).unwrap_or(false) {
+            edits = followed(&listed);
+            stbl.edits.clone_from(&edits);
+        }
+    }
+    let media_time = edits.as_ref().map_or(0, EditList::first_media);
 
     let (tk_w, tk_h) = tkhd.map_or((0, 0), |t| (t.width, t.height));
     // the entry's is the coded size, the tkhd's the shown one a `pasp` stretches
@@ -5057,7 +5375,7 @@ fn resolve_track<'a>(
         }
     } else if kind == TrackKind::Video && duration_ns != 0 {
         // the composition offsets and the empty edits show the pictures later than decoded
-        let late = edits.as_ref().and_then(|list| list.edits.last());
+        let late = edits.as_ref().and_then(|list| list.again.last().or(list.edits.last()));
         let late = late.map_or(0, |edit| edit.start.saturating_sub(edit.media));
         let end = stbl.as_ref().and_then(crate::mp4::stbl::pictures_end).unwrap_or(0);
         duration_ns = duration_ns.max(ticks_to_ns(end.saturating_add(late), mdhd.timescale));
@@ -5085,6 +5403,10 @@ fn resolve_track<'a>(
         duration_ns,
         media_time,
         edit_refused: edits.as_ref().and_then(|l| l.refused),
+        elsewhere,
+        goes_back: edits.as_ref().is_some_and(|list| !list.again.is_empty()),
+        ends_early: edits.as_ref().is_some_and(|list| list.past_end),
+        decode_timed: false,
         entry,
         unnamed,
         others,
@@ -5105,7 +5427,7 @@ fn resolve_track<'a>(
         frame_decodes,
         audio_end_ns,
         lead,
-        multi_edit: edits.as_ref().is_some_and(|list| list.edits.len() > 1),
+        multi_edit: edits.as_ref().is_some_and(|list| list.edits.len() + list.again.len() > 1),
     };
     Ok(Some((track, stbl)))
 }
@@ -5391,6 +5713,10 @@ pub(crate) struct Stbl<'a> {
     pub(crate) primed: bool,
     /// The place of each `stsc` row's sample entry, empty where all are the first.
     pub(crate) entry_rows: Vec<u16>,
+    /// Captions, one is up from an edit that starts within it.
+    pub(crate) text: bool,
+    /// Whether the samples of each `stsc` row are in another file, empty where none are.
+    pub(crate) away: Vec<bool>,
 }
 
 /// The `rap ` sample group of an `stbl`, the samples a decoder may start at that are no sync
@@ -5520,19 +5846,14 @@ fn declared_count(body: &[u8], stz2: bool) -> Result<usize, Mp4Error> {
 
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
-fn edit_list(
-    trak_body: &[u8],
-    media_scale: u32,
-    movie_scale: u32,
-) -> Result<Option<EditList>, Mp4Error> {
+fn edit_list(trak_body: &[u8]) -> Result<Vec<boxes::ElstEntry>, Mp4Error> {
     let Some(edts) = optional(trak_body, boxes::boxtype::EDTS) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let Some(elst) = optional(edts.body(trak_body), boxes::boxtype::ELST) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let entries = boxes::parse_elst(elst.body(edts.body(trak_body)))?;
-    Ok(edit::follow(&entries, media_scale, movie_scale))
+    Ok(boxes::parse_elst(elst.body(edts.body(trak_body)))?)
 }
 
 /// Uncompressed audio frames per sample, the samples of one chunk grouped as FFmpeg's mov does.
@@ -6231,6 +6552,108 @@ mod tests {
         reader.reset_stream();
         walk_all(&mut reader, &file);
         assert_eq!(reader.seek_index(&on, false).entries, listed.entries, "from the start");
+    }
+
+    /// An `mdat` ahead of the first `moof` may be its data until that is read. One without an octet
+    /// is not, and none is behind a walk that found the data of the first behind it.
+    // Test code.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn an_mdat_no_fragment_has_costs_a_restart_nothing_once_the_first_is_read() {
+        let file = frag_av();
+        let on = |_: usize| true;
+        let size = frag::mfra_size(&file).unwrap() as usize;
+        let mfra = &file[file.len() - size..];
+        let listed = Mp4Reader::indexed(&file, mfra).unwrap().seek_index(&on, false);
+        let first = listed.entries[0].byte as usize;
+        for stray in [0usize, 5000] {
+            let mdat =
+                [&(8 + stray as u32).to_be_bytes()[..], b"mdat", &vec![0x5A; stray]].concat();
+            let mut behind = file[first..].to_vec();
+            for entry in &listed.entries {
+                let place = (entry.byte as u32).to_be_bytes();
+                let moved = (entry.byte as u32 + mdat.len() as u32).to_be_bytes();
+                // each track lists it, and each run counts from it
+                while let Some(at) = behind.windows(4).position(|word| word == place) {
+                    behind[at..at + 4].copy_from_slice(&moved);
+                }
+            }
+            let (head, mfra) = (&file[..first], &behind[behind.len() - size..]);
+            let whole = [head, &mdat[..], &behind[..]].concat();
+            let mut reader = Mp4Reader::indexed(head, mfra).unwrap();
+            // how far past the first `moof` each restarts, the first may from the `moov` on
+            let restarts = |index: &Index, first: usize| -> Vec<u64> {
+                let past = |entry: &IndexEntry| entry.restart.saturating_sub(first as u64);
+                index.entries.iter().map(past).collect()
+            };
+            let (want, first_at) = (restarts(&listed, first), first + mdat.len());
+            let before = restarts(&reader.seek_index(&on, false), first_at);
+            assert_eq!(before == want, stray == 0, "{stray} octets, {before:?} {want:?}");
+            walk_all(&mut reader, &whole[..first_at + 40_000]);
+            assert_eq!(
+                restarts(&reader.seek_index(&on, false), first_at),
+                want,
+                "{stray} octets, read"
+            );
+        }
+    }
+
+    /// Two `mdat` ahead of their `moof` are kept as one up to the bound, past it the last alone,
+    /// and none that is larger itself. The sizes are only stated here.
+    #[test]
+    fn an_mdat_past_the_bound_with_the_one_before_is_kept_alone() {
+        const HALF: u64 = KEPT_MAX / 2;
+        // the header of each counts, the walk is past the head
+        for (sizes, want) in [
+            ([HALF, HALF], Some(0)),
+            ([HALF, HALF + 1], Some(1)),
+            ([HALF, KEPT_MAX], Some(1)),
+            ([HALF, KEPT_MAX + 1], None),
+        ] {
+            let mut reader = Mp4Reader::new(&frag_av()).unwrap();
+            let first = 1 << 20;
+            let places = [first, first + sizes[0]];
+            for (at, size) in places.into_iter().zip(sizes) {
+                reader.enter_mdat(at, (at + 8, at + size));
+            }
+            let kept = reader.walk.as_ref().unwrap().kept.as_ref();
+            let held = kept.map(|kept| (kept.at, kept.mdat));
+            let end = places[1] + sizes[1];
+            let want = want.map(|nth: usize| (places[nth], (places[nth] + 8, end)));
+            assert_eq!(held, want, "{sizes:?}");
+            assert_eq!(reader.floor, want.map_or(SHUT, |(_, mdat)| mdat.0), "{sizes:?}");
+        }
+    }
+
+    /// What is copied out of small chunks lies in pieces that double up to 1 MiB, full but the
+    /// last.
+    // Test code.
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn small_chunks_are_gathered_in_full_pieces() {
+        const PUSHED: usize = RETAIN_MIN;
+        const MIB: usize = 1 << 20;
+        let mut reader = Mp4Reader::new(&frag_av()).unwrap();
+        reader.floor = 0;
+        let mut expected = Vec::new();
+        for n in 0..7 * MIB / 2 / PUSHED {
+            let data = vec![n as u8; PUSHED];
+            reader.push(profluens_sim::corrupt::harness::input_buffer(&data).memory);
+            reader.gather_from(0);
+            expected.extend(data);
+        }
+        let sizes: Vec<usize> = reader.chunks.iter().map(Chunk::len).collect();
+        // the first is of two chunks
+        let doubled = [2, 3, 6, 12, 24, 48, 96, 192].map(|chunks| chunks * PUSHED);
+        assert_eq!(sizes, [&doubled[..], &[MIB, MIB, PUSHED]].concat());
+        let room = |chunk: &Chunk| match chunk {
+            Chunk::Owned(piece) => piece.capacity(),
+            Chunk::Retained(_) => 0,
+        };
+        let held: usize = reader.chunks.iter().map(room).sum();
+        assert!(held <= expected.len() + MIB, "{held} octets for {}", expected.len());
+        let whole: Vec<u8> = reader.chunks.iter().flat_map(|chunk| chunk.data().to_vec()).collect();
+        assert!(whole == expected, "the octets in turn");
     }
 
     /// The walk from the start knows the decode times its fragments leave out, one behind a

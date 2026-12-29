@@ -1191,29 +1191,32 @@ fn empty_sync_sample_does_not_complete_mp4_still_seek_without_a_picture() {
     let _ = run.finish();
 }
 
-/// Two VP9 tracks of ten pictures each in one fragment, the second stored whole ahead of the
-/// first. The first has keys at pictures 0 and 5, the second at 0 and 3.
-fn two_videos() -> (Vec<u8>, Vec<u8>) {
+/// A VP9 track in ms with what `edits` holds and the sample `tables` behind its `stsd`.
+fn vp09_trak(id: u32, edits: &[u8], tables: &[u8]) -> Vec<u8> {
     let mut vp09 = vec![0u8; 78];
     vp09[7] = 1;
     vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
-    let trak = |id: u32| {
-        let mut tkhd = vec![0u8; 8];
-        tkhd.extend(be32(&[id, 0, 0]));
-        tkhd.extend([0u8; 52]);
-        tkhd.extend(be32(&[64 << 16, 48 << 16]));
-        let mdhd = [vec![0u8; 8], be32(&[1_000, 0, 0])].concat();
-        let stbl = [
-            full(b"stsd", &[be32(&[1]), boxed(b"vp09", &vp09)].concat()),
-            full(b"stts", &be32(&[0])),
-            full(b"stsz", &be32(&[0, 0])),
-            full(b"stsc", &be32(&[0])),
-            full(b"stco", &be32(&[0])),
-        ];
-        let minf = boxed(b"minf", &boxed(b"stbl", &stbl.concat()));
-        let mdia = boxed(b"mdia", &[full(b"mdhd", &mdhd), minf].concat());
-        boxed(b"trak", &[full(b"tkhd", &tkhd), mdia].concat())
-    };
+    let mut tkhd = vec![0u8; 8];
+    tkhd.extend(be32(&[id, 0, 0]));
+    tkhd.extend([0u8; 52]);
+    tkhd.extend(be32(&[64 << 16, 48 << 16]));
+    let mdhd = [vec![0u8; 8], be32(&[1_000, 0, 0])].concat();
+    let stsd = full(b"stsd", &[be32(&[1]), boxed(b"vp09", &vp09)].concat());
+    let minf = boxed(b"minf", &boxed(b"stbl", &[&stsd, tables].concat()));
+    let mdia = boxed(b"mdia", &[full(b"mdhd", &mdhd), minf].concat());
+    boxed(b"trak", &[&full(b"tkhd", &tkhd), edits, &mdia].concat())
+}
+
+/// Two VP9 tracks of ten pictures each in one fragment, the second stored whole ahead of the
+/// first. The first has keys at pictures 0 and 5, the second at 0 and 3.
+fn two_videos() -> (Vec<u8>, Vec<u8>) {
+    let none = [
+        full(b"stts", &be32(&[0])),
+        full(b"stsz", &be32(&[0, 0])),
+        full(b"stsc", &be32(&[0])),
+        full(b"stco", &be32(&[0])),
+    ];
+    let trak = |id: u32| vp09_trak(id, &[], &none.concat());
     let trex = |id: u32| full(b"trex", &be32(&[id, 1, 40, SAMPLE as u32, 0]));
     let mvex = boxed(b"mvex", &[trex(1), trex(2)].concat());
     let moov = boxed(b"moov", &[trak(1), trak(2), mvex].concat());
@@ -1276,6 +1279,69 @@ fn a_still_is_of_the_first_video_linked_and_not_the_one_stored_first() {
     }
 }
 
+/// A seek ahead of the first picture of one video gives another its pictures from the point on.
+/// They started at its last key before the first one of the other.
+#[test]
+fn a_seek_ahead_of_one_video_starts_the_other_at_the_point() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    // ten pictures each 40 ms apart with keys at 0, 3 and 6, the first track shown from 400 ms
+    let trak = |id: u32, edits: &[u8], at: u32| {
+        let tables = [
+            full(b"stts", &be32(&[1, 10, 40])),
+            full(b"stss", &be32(&[3, 1, 4, 7])),
+            full(b"stsz", &be32(&[SAMPLE as u32, 10])),
+            full(b"stsc", &be32(&[1, 1, 10, 1])),
+            full(b"stco", &be32(&[1, at])),
+        ];
+        vp09_trak(id, edits, &tables.concat())
+    };
+    let mvhd = full(b"mvhd", &[be32(&[0, 0, 1_000, 800]), vec![0u8; 80]].concat());
+    let late = full(b"elst", &be32(&[2, 400, u32::MAX, 1 << 16, 400, 0, 1 << 16]));
+    let late = boxed(b"edts", &late);
+    let head = |at: u32| {
+        let second = trak(2, &[], at);
+        let first = trak(1, &late, at + 10 * SAMPLE as u32);
+        let moov = boxed(b"moov", &[mvhd.clone(), first, second].concat());
+        [boxed(b"ftyp", b"isom\0\0\0\0isom"), moov].concat()
+    };
+    let head = head(head(0).len() as u32 + 8);
+    let samples = |track| (0..10).flat_map(move |n| sample(track, n));
+    let body: Vec<u8> = samples(b'W').chain(samples(b'V')).collect();
+    let file = [head.clone(), boxed(b"mdat", &body)].concat();
+    for pulled in [true, false] {
+        for (to, first) in [(0, 0), (100, 0), (200, 3)] {
+            let clock = MockClock::starting_at(Timestamp::from_secs(1));
+            let debug = profluens_core::log::DebugSpec::default();
+            let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+            let src = match pulled {
+                true => pipeline.add(PullAskSrc { data: file.clone(), asks: Arc::default() }),
+                false => pipeline.add(PushAllMp4Src { data: file.clone(), pos: 0 }),
+            };
+            let demux = pipeline.add(Mp4Demux::new(head.clone()));
+            pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+            let pads = pipeline.preroll().expect("preroll").srcs;
+            let recs = [Arc::default(), Arc::<Mutex<Recorded>>::default()];
+            for (pad, rec) in pads.iter().zip(&recs) {
+                let sink = pipeline.add(RecSink { rec: Arc::clone(rec) });
+                pipeline.link(pad.element.src(pad.pad), sink.sink(RecSink::IN)).expect("a video");
+            }
+            let control = pipeline.control();
+            let mut run = pipeline.step(Arc::new(clock)).expect("step");
+            control.seek(MS(to), SeekMode::Accurate).expect("a seek");
+            step_through(&mut run);
+            for (rec, track, first) in [(&recs[0], b'V', 0), (&recs[1], b'W', first)] {
+                let took: Vec<Vec<u8>> =
+                    rec.lock().unwrap().bufs.iter().map(|out| out.bytes.clone()).collect();
+                let want: Vec<Vec<u8>> = (first..10).map(|n| sample(track, n)).collect();
+                assert_eq!(took, want, "pulled {pulled}, track {} to {to}", track as char);
+            }
+            let _ = run.finish();
+        }
+    }
+}
+
 /// The head and the whole of a movie of H.264 `samples` 40 ms apart, the sync samples `stss`
 /// names and the partial ones `stps` does.
 fn avc_movie(samples: &[&[u8]], stss: &[u32], stps: &[u32]) -> (Vec<u8>, Vec<u8>) {
@@ -1334,8 +1400,8 @@ const NON_IDR: [u8; 8] = [0, 0, 0, 4, 0x41, 0x9A, 0x01, 0x02];
 const OPEN_I: [u8; 8] = [0, 0, 0, 4, 0x41, 0x88, 0x84, 0x21];
 
 /// A partial sync sample that is an I picture is a restart point for the index and for the
-/// demuxer, one the `stss` alone names stays none. It was indexed as a key and then refused, so a
-/// pushed seek to it put no picture out.
+/// demuxer, one the `stss` alone names stays none. So is a pair of fields whose second refers to
+/// the first. It was indexed as a key and then refused, so a pushed seek to it put no picture out.
 #[test]
 fn a_seek_restarts_at_the_i_picture_a_partial_sync_table_names() {
     use profluens_core::clock::MockClock;
@@ -1343,8 +1409,13 @@ fn a_seek_restarts_at_the_i_picture_a_partial_sync_table_names() {
 
     // the sixth sample, its bytes and the table that names it, then where a seek past it starts
     // pulled and pushed
-    let cases: [(&[u8], bool, u64, Option<u64>); 3] =
-        [(&OPEN_I, true, 200, Some(200)), (&OPEN_I, false, 0, None), (&NON_IDR, true, 0, None)];
+    let pair = [OPEN_I, NON_IDR].concat();
+    let cases: [(&[u8], bool, u64, Option<u64>); 4] = [
+        (&OPEN_I, true, 200, Some(200)),
+        (&pair, true, 200, Some(200)),
+        (&OPEN_I, false, 0, None),
+        (&NON_IDR, true, 0, None),
+    ];
     for (sixth, partial, from, pushed_from) in cases {
         let mut samples = vec![&NON_IDR[..]; 10];
         (samples[0], samples[5]) = (&IDR[..], sixth);
@@ -1369,7 +1440,8 @@ fn a_seek_restarts_at_the_i_picture_a_partial_sync_table_names() {
             control.seek(MS(280), SeekMode::Keyframe).expect("a seek");
             assert!(step_through(&mut run), "pulled {pulled}, the run ends");
             let video = video.lock().unwrap();
-            let bufs = video.bufs.iter().filter(|out| out.bytes.len() == NON_IDR.len());
+            let samples = [NON_IDR.len(), pair.len()];
+            let bufs = video.bufs.iter().filter(|out| samples.contains(&out.bytes.len()));
             let took: Vec<(u64, bool)> =
                 bufs.map(|out| (out.pts.unwrap() / 1_000_000, out.key)).collect();
             let want: Vec<(u64, bool)> = from

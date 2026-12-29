@@ -13,8 +13,8 @@
 //!   good, the Cluster of a key may hold it, and any where nothing indexes the file.
 //! - A sound starts at its last packet at or before P less what its decoder warms up on. Of one
 //!   that ended before P nothing is due. Raw sound warms up on nothing. Beside video Matroska goes
-//!   back for that only within `SHORT_PRE_ROLL` and `PRE_ROLL_BYTES`, and may start a packet behind
-//!   P.
+//!   back for that only within `SHORT_PRE_ROLL` and `PRE_ROLL_BYTES`, and may start a packet or a
+//!   lace behind P.
 //! - Captions come from P on, and before them those up at P that began at most `CAPTION_REACH` ago.
 //!   Older ones may come too. One that states no end may be given its next's start. An MP4 sample
 //!   is up until the next at most.
@@ -228,7 +228,9 @@ fn run(asked: &Asked, track: &Track, line: &[Unit], heard: &[Unit], say: Say<'_>
     } else if start > due && video {
         say(What::Late, from());
     } else if start > due {
-        let packet = line.get(start + 1).and_then(|next| next.pts).map_or(0, |next| next - at);
+        // the packets of a lace behind its first may state no time
+        let next = line[start + 1..].iter().find_map(|next| next.pts);
+        let packet = next.map_or(0, |next| next.saturating_sub(at));
         let spared = asked.form == Form::Mkv && asked.beside_video;
         let allowed = if spared { asked.point + packet } else { limit };
         if at > allowed + TICK {

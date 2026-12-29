@@ -266,11 +266,13 @@ fn alike(one: &SampleEntry, other: &SampleEntry) -> bool {
 /// The entries of the `stsd` payload `body` that rows of the `stsc` payload `stsc` with samples
 /// name, the first entry where there are none. A row that names an entry there is none of, one
 /// that does not parse or one past [`MAX_ENTRIES`] keeps the entry of the row before. One with a
-/// head past [`MAX_TURNED`] leaves all rows to the first.
+/// head past [`MAX_TURNED`] leaves all rows to the first. Nor is one read that is `away`, whose
+/// samples are left out.
 pub(crate) fn described(
     body: &[u8],
     stsc: Option<&[u8]>,
     timescale: u32,
+    away: &[bool],
 ) -> Result<Described, BoxError> {
     let word = |bytes: &[u8]| bytes.first_chunk().map_or(0, |bytes| u32::from_be_bytes(*bytes));
     let count = word(body.get(4..).unwrap_or_default());
@@ -296,7 +298,8 @@ pub(crate) fn described(
     let (mut slots, mut slot) = (Vec::with_capacity(rows.len()), 0u16);
     for row in rows {
         let index = (named(row) as usize).checked_sub(1);
-        let samples = word(&row[4..]) > 0;
+        let here = index.is_none_or(|index| away.get(index) != Some(&true));
+        let samples = word(&row[4..]) > 0 && here;
         if let Some((entry, known)) = index.and_then(|index| boxes.get_mut(index))
             && samples
         {
@@ -2161,7 +2164,7 @@ mod tests {
             [&[0u8; 4][..], &count.to_be_bytes(), &rows].concat()
         };
         let read = |stsd: &[u8], stsc: &[u8]| {
-            let found = described(stsd, Some(stsc), 0).unwrap();
+            let found = described(stsd, Some(stsc), 0, &[]).unwrap();
             let rates: Vec<u32> = found.entries.iter().map(|entry| entry.sample_rate).collect();
             (rates, found.rows)
         };

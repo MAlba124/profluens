@@ -17,7 +17,6 @@ pub mod codec;
 pub mod edit;
 #[cfg(feature = "mp4_demux")]
 pub mod element;
-#[cfg(feature = "mp4_mux")]
 pub mod es;
 #[cfg(all(test, feature = "mp4_demux"))]
 mod flat;

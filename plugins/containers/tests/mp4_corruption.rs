@@ -926,6 +926,59 @@ fn a_reader_over_a_fragmented_moov_holds_none_of_its_samples() {
     drop((reader, again));
 }
 
+/// The media of a `moof` stored ahead of it is held until that came, at its own size however long
+/// the pushes are and how many come at once.
+#[test]
+fn an_mdat_kept_for_its_moof_costs_its_size() {
+    const EACH: usize = 100_000;
+    const COUNT: usize = 320;
+    let tables = [b"stts", b"stsc", b"stco"].map(|kind| full(kind, 0, &be32(&[0]))).concat();
+    let moov = one_track_movie(&[tables, full(b"stsz", 0, &be32(&[0, 0]))].concat());
+    let mvex = boxed(b"mvex", &full(b"trex", 0, &be32(&[1, 1, 1, EACH as u32, 0])));
+    let head = boxed(b"moov", &[&moov[8..], &mvex[..]].concat());
+    let media: Vec<u8> = (0..COUNT * EACH).map(|at| (at / EACH) as u8).collect();
+    let tfhd = [vec![0, 2, 0, 0], be32(&[1])].concat();
+    let trun =
+        [vec![0, 0, 0, 1], be32(&[COUNT as u32]), (-(media.len() as i32)).to_be_bytes().into()];
+    let traf = [boxed(b"tfhd", &tfhd), boxed(b"trun", &trun.concat())].concat();
+    let moof = boxed(b"moof", &[full(b"mfhd", 0, &be32(&[1])), boxed(b"traf", &traf)].concat());
+    let mdat = boxed(b"mdat", &media);
+    // the lengths pushes take by turns, and how many come before the next sample is asked for
+    for (lens, batch) in [
+        (&[128 << 10][..], 1),
+        (&[32 << 10, 1000], 1),
+        (&[1000, 5000], 1),
+        (&[8192, 100, 8192], 3),
+        (&[8192, 100], 7),
+        (&[1000], 1),
+    ] {
+        let mut reader = Mp4Reader::new(&head).expect("resolves");
+        reader.push_bytes(&head);
+        let mark = heap_mark();
+        let mut rest = &mdat[..];
+        for (turn, len) in lens.iter().cycle().enumerate() {
+            let (chunk, behind) = rest.split_at(rest.len().min(*len));
+            reader.push(input_buffer(chunk).memory);
+            rest = behind;
+            if turn % batch == 0 || rest.is_empty() {
+                assert!(reader.next_sample().is_none());
+            }
+            if rest.is_empty() {
+                break;
+            }
+        }
+        let grew = heap_growth(mark);
+        assert!(grew < media.len() + (2 << 20), "{grew} heap octets kept in pushes of {lens:?}");
+        reader.push_bytes(&moof);
+        for at in 0..COUNT {
+            let sample = reader.next_sample().expect("a sample");
+            assert!(sample.payload.data().iter().all(|octet| *octet == at as u8), "sample {at}");
+            assert_eq!(sample.payload.data().len(), EACH);
+        }
+        assert!(reader.next_sample().is_none() && reader.take_error().is_none());
+    }
+}
+
 /// Several samples naming the same bytes made output unbounded in the input.
 #[test]
 fn a_sample_over_the_bytes_of_another_is_left_out() {

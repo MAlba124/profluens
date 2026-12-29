@@ -12,6 +12,7 @@ use std::process::Command;
 use profluens_containers::mkv::ebml::id;
 use profluens_containers::mkv::{self, MatroskaReader, PTS_NONE};
 use profluens_containers::mp4::{self, Mp4Reader, TrackKind};
+use profluens_containers::retime::Order;
 use profluens_video::color::{Range, StreamColor};
 
 const NS: i128 = 1_000_000_000;
@@ -84,6 +85,8 @@ pub struct Lane {
     pub pcm: bool,
     /// A Video for Windows track.
     pub vfw: bool,
+    /// Its packets have the times they decode at and an element puts out those they show at.
+    pub retimed: bool,
     pub packets: Vec<Packet>,
 }
 
@@ -270,40 +273,176 @@ fn ours_mp4(file: &[u8]) -> Result<Vec<Lane>, String> {
             tick: tick(1),
             pcm: entry.pcm.is_some(),
             vfw: false,
+            retimed: track.decode_timed,
             packets: Vec::new(),
         });
     }
     let scales: Vec<i128> =
         reader.tracks().iter().map(|t| i128::from(t.timescale.max(1))).collect();
-    // cut as a file read in chunks is
-    for chunk in file.chunks(64 << 10) {
-        reader.push_bytes(chunk);
-        take_mp4(&mut reader, &mut lanes, &scales);
-    }
-    reader.finish();
-    take_mp4(&mut reader, &mut lanes, &scales);
-    if let Some(error) = reader.take_error() {
-        return Err(format!("mid file {error}"));
-    }
-    Ok(lanes)
-}
-
-fn take_mp4(reader: &mut Mp4Reader, lanes: &mut [Lane], scales: &[i128]) {
-    while let Some(sample) = reader.next_sample() {
-        let (lane, scale) = (&mut lanes[sample.track_index], scales[sample.track_index]);
-        let data = sample.payload.data();
+    let mut keep = |sample: &Read<'_>| {
+        let (lane, scale) = (&mut lanes[sample.track], scales[sample.track]);
         lane.packets.push(Packet {
             pts: Some(scaled(sample.pts, 1, scale)),
             dts: Some(scaled(sample.dts, 1, scale)),
             lasts: sample.span.map(|ticks| scaled(ticks, 1, scale)),
-            size: data.len(),
-            crc: crc32(data),
+            size: sample.data.len(),
+            crc: crc32(sample.data),
             at: None,
             key: sample.sync,
             hidden: sample.hidden,
             discard: 0,
         });
+    };
+    match goes_back(&reader) {
+        true => read_back(&mut reader, file, &mut keep),
+        // cut as a file read in chunks is
+        false => read_on(&mut reader, file, 64 << 10, &mut keep)?,
     }
+    Ok(lanes)
+}
+
+/// A sample a reader gave.
+pub struct Read<'a> {
+    pub track: usize,
+    pub pts: i64,
+    pub dts: i64,
+    pub span: Option<i64>,
+    pub sync: bool,
+    pub hidden: bool,
+    pub data: &'a [u8],
+}
+
+/// Whether edits show samples again, which only a source that reads ranges goes back for.
+pub fn goes_back(reader: &Mp4Reader) -> bool {
+    reader.tracks().iter().any(|track| track.goes_back)
+}
+
+/// The samples of `file` pushed in chunks of `size`.
+pub fn read_on(
+    reader: &mut Mp4Reader,
+    file: &[u8],
+    size: usize,
+    keep: &mut dyn FnMut(&Read<'_>),
+) -> Result<(), String> {
+    let mut take = |reader: &mut Mp4Reader| {
+        while let Some(sample) = reader.next_sample() {
+            keep(&Read {
+                track: sample.track_index,
+                pts: sample.pts,
+                dts: sample.dts,
+                span: sample.span,
+                sync: sample.sync,
+                hidden: sample.hidden,
+                data: sample.payload.data(),
+            });
+        }
+    };
+    for chunk in file.chunks(size.max(1)) {
+        reader.push_bytes(chunk);
+        take(reader);
+    }
+    reader.finish();
+    take(reader);
+    reader.take_error().map_or(Ok(()), |error| Err(format!("mid file {error}")))
+}
+
+/// The samples of `file` as one that reads ranges asks for them, those the file ends in left out.
+pub fn read_back(reader: &mut Mp4Reader, file: &[u8], keep: &mut dyn FnMut(&Read<'_>)) {
+    reader.pace(true);
+    while let Some((id, sample)) = reader.next_wanted() {
+        let from = sample.offset() as usize;
+        let Some(data) = file.get(from..from + sample.size() as usize) else { continue };
+        keep(&Read {
+            track: sample.track(),
+            pts: sample.pts(),
+            dts: sample.dts(),
+            span: reader.span_at(id),
+            sync: sample.sync(),
+            hidden: sample.hidden(),
+            data,
+        });
+    }
+}
+
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    [&(8 + body.len() as u32).to_be_bytes()[..], kind, body].concat()
+}
+
+/// The boxes of `data` as their kinds and bodies.
+fn boxes(mut data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    while data.len() >= 8 {
+        let (head, rest) = data.split_at(8);
+        let size = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize - 8;
+        out.push((head[4..].try_into().unwrap(), &rest[..size]));
+        data = &rest[size..];
+    }
+    out
+}
+
+/// `file` with the times of its samples those they decode at, no `ctts`, and each track shown from
+/// its first sample on.
+pub fn decode_timed(file: &[u8]) -> Vec<u8> {
+    let mut out = file.to_vec();
+    let names = |kind: &[u8; 4]| {
+        let at = file.windows(4).enumerate().filter(move |(_, name)| *name == *kind);
+        at.map(|(at, _)| at).collect::<Vec<_>>()
+    };
+    names(b"ctts").iter().for_each(|at| out[*at..at + 4].copy_from_slice(b"free"));
+    names(b"elst").iter().for_each(|at| out[at + 16..at + 20].fill(0));
+    out
+}
+
+fn body<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
+    path.iter().try_fold(data, |data, kind| {
+        boxes(data).into_iter().find(|one| one.0 == **kind).map(|one| one.1)
+    })
+}
+
+fn word(data: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(data[at..at + 4].try_into().unwrap())
+}
+
+/// `file` with the edit lists of its tracks in place of theirs, each edit its length and media time
+/// in ms, a media time below 0 an empty one and any other from where the track's own list starts.
+/// A track with no list here keeps its own, one with a list lasts as long as it. The `moov` goes to
+/// the end, so no offset moves.
+pub fn edited(file: &[u8], lists: &[&[(u32, i64)]]) -> Vec<u8> {
+    let at = file.windows(4).position(|kind| kind == b"moov").expect("a moov") - 4;
+    let moov = &file[at + 8..at + word(file, at) as usize];
+    let movie = u64::from(word(body(moov, &[b"mvhd"]).unwrap(), 12));
+    let (mut lists, mut made) = (lists.iter(), Vec::new());
+    for (kind, trak) in boxes(moov) {
+        let list =
+            if &kind == b"trak" { lists.next().filter(|list| !list.is_empty()) } else { None };
+        let Some(list) = list else {
+            made.extend(boxed(&kind, trak));
+            continue;
+        };
+        let media = i64::from(word(body(trak, &[b"mdia", b"mdhd"]).unwrap(), 12));
+        let own = body(trak, &[b"edts", b"elst"]).map_or(0, |elst| i64::from(word(elst, 12)));
+        let mut elst = [0u32, list.len() as u32].map(u32::to_be_bytes).concat();
+        for &(lasts, from) in *list {
+            let from = if from < 0 { -1 } else { own + from * media / 1000 };
+            let words = [(u64::from(lasts) * movie / 1000) as u32, from as u32, 0x1_0000];
+            elst.extend(words.map(u32::to_be_bytes).concat());
+        }
+        let mut out = Vec::new();
+        for (kind, inner) in boxes(trak).into_iter().filter(|one| &one.0 != b"edts") {
+            let from = out.len();
+            out.extend(boxed(&kind, inner));
+            if &kind == b"tkhd" {
+                let lasts: u32 = list.iter().map(|edit| edit.0).sum();
+                let lasts = (u64::from(lasts) * movie / 1000) as u32;
+                out[from + 28..from + 32].copy_from_slice(&lasts.to_be_bytes());
+                out.extend(boxed(b"edts", &boxed(b"elst", &elst)));
+            }
+        }
+        made.extend(boxed(b"trak", &out));
+    }
+    let mut out = [file, &boxed(b"moov", &made)].concat();
+    out[at + 4..at + 8].copy_from_slice(b"free");
+    out
 }
 
 fn ours_mkv(file: &[u8]) -> Result<Vec<Lane>, String> {
@@ -375,6 +514,7 @@ fn ours_mkv(file: &[u8]) -> Result<Vec<Lane>, String> {
             tick: reader.timestamp_scale() as i64,
             pcm: false,
             vfw: track.codec_id == "V_MS/VFW/FOURCC",
+            retimed: track.codec_id == "V_MS/VFW/FOURCC" && Order::of(family).is_some(),
             packets: Vec::new(),
         });
     }
@@ -592,6 +732,7 @@ pub fn theirs(path: &Path) -> Result<Vec<Lane>, String> {
             tick: scaled(1, base.0, base.1),
             pcm: name.starts_with("pcm_"),
             vfw: false,
+            retimed: false,
             packets: Vec::new(),
         });
     }
@@ -809,11 +950,25 @@ fn packet_diffs(diffs: &mut Diffs, form: Form, at: usize, own: &Lane, lane: &Lan
     if own.pcm || lane.pcm {
         return pcm_diffs(diffs, at, own, lane);
     }
-    let ours = shown(form, own, false);
+    let mut ours = shown(form, own, false);
     let mut theirs = shown(form, lane, own.fragmented);
     if own.vfw {
         // ffmpeg takes the one time a Block of such a track has for a dts, the reader for a pts
         theirs.iter_mut().for_each(|packet| packet.pts = packet.pts.or(packet.dts));
+    }
+    if own.kind == Kind::Text && form == Form::Mp4 {
+        // ffmpeg discards the text up where an edit starts, 8.6.6 shows its media from there on
+        let same = |one: &Packet, other: &Packet| {
+            let (from, lasts) = (other.pts.unwrap_or(i64::MAX), other.lasts.unwrap_or(0));
+            let up = one.pts.is_some_and(|pts| (from..=from.saturating_add(lasts)).contains(&pts));
+            other.hidden && up && (one.size, one.crc) == (other.size, other.crc)
+        };
+        let theirs: Vec<usize> = paired(&ours, &theirs).iter().filter_map(|two| two.1).collect();
+        let mut place = 0..;
+        ours.retain(|one| {
+            let known = place.next().is_some_and(|at| theirs.contains(&at));
+            known || !lane.packets.iter().any(|other| same(one, other))
+        });
     }
     // sound a decoder primes with stays ahead of the first edit
     let primes = own.kind == Kind::Audio && own.codec != "alac" && form == Form::Mp4;

@@ -269,6 +269,10 @@ struct Film {
     raps: bool,
     /// The media time in ms of the one edit of the video.
     edit: Option<u32>,
+    /// The edits of the video in place of that, a length and a media time in ms.
+    edits: Vec<(u32, u32)>,
+    /// The samples of a second entry are in another file.
+    elsewhere: bool,
 }
 
 impl Film {
@@ -287,6 +291,8 @@ impl Film {
             stss: true,
             raps: false,
             edit: None,
+            edits: Vec::new(),
+            elsewhere: false,
         }
     }
 
@@ -332,18 +338,33 @@ impl Film {
         let base = self.head(&[], &[]).len() as u32 + 8;
         let (mut data, mut offsets) = (Vec::new(), [Vec::new(), Vec::new()]);
         let mut frames = 0..self.frames.len() as u32;
+        // in a file of its own a place past the end of this one is as good as any
+        let place = |at: usize, entry: u32| {
+            let away = self.elsewhere && entry == 2;
+            if away { 1 << 30 } else { base + at as u32 }
+        };
         for (number, one) in self.pictures.iter().enumerate() {
-            offsets[0].push(base + data.len() as u32);
+            offsets[0].push(place(data.len(), one.entry));
             data.extend(picture(one.kind, number as u32));
             let until = (number as u32 + 1) * 4800;
             let last = number + 1 == self.pictures.len();
             while !frames.is_empty() && (last || frames.start * 1024 < until) {
-                offsets[1].push(base + data.len() as u32);
+                offsets[1].push(place(data.len(), self.frames[frames.start as usize]));
                 data.extend([0x21, frames.start as u8, 0x55, 0x55, 0x55, 0x55]);
                 frames.next();
             }
         }
         [self.head(&offsets[0], &offsets[1]), boxed(b"mdat", &data)].concat()
+    }
+
+    /// References to the file itself and to another by an alias, as QuickTime writes both.
+    fn dinf(&self) -> Vec<u8> {
+        if !self.elsewhere {
+            return Vec::new();
+        }
+        let refs = [full(b"alis", &[]), boxed(b"alis", &[0; 314])];
+        let own = [&refs[0][..11], &[1]].concat();
+        boxed(b"dinf", &full(b"dref", &[&be32(&[2])[..], &own, &refs[1]].concat()))
     }
 
     fn head(&self, video_at: &[u32], sound_at: &[u32]) -> Vec<u8> {
@@ -404,10 +425,12 @@ impl Film {
         let mut mvhd = vec![0u8; 8];
         mvhd.extend(be32(&[1000, count * 100]));
         mvhd.extend([0u8; 80]);
+        let one = self.edit.map(|media| (count * 100 - media, media));
+        let edits: Vec<_> = one.into_iter().chain(self.edits.iter().copied()).collect();
         let moov = [
             full(b"mvhd", &mvhd),
-            trak(1, b"vide", (1000, count * 100), self.edit, &video),
-            trak(2, b"soun", (48_000, frames as u32 * 1024), None, &sound),
+            trak(1, b"vide", (1000, count * 100), &edits, (&self.dinf(), &video)),
+            trak(2, b"soun", (48_000, frames as u32 * 1024), &[], (&self.dinf(), &sound)),
         ]
         .concat();
         [boxed(b"ftyp", b"isom\0\0\0\0isom"), boxed(b"moov", &moov)].concat()
@@ -449,19 +472,19 @@ fn trak(
     id: u32,
     handler: &[u8; 4],
     (scale, ticks): (u32, u32),
-    edit: Option<u32>,
-    stbl: &[u8],
+    edits: &[(u32, u32)],
+    (dinf, stbl): (&[u8], &[u8]),
 ) -> Vec<u8> {
     let mdhd = [vec![0u8; 8], be32(&[scale, ticks, 0x55c4_0000])].concat();
     let hdlr = [&[0u8; 4][..], handler, &[0u8; 13]].concat();
-    let minf = boxed(b"minf", &boxed(b"stbl", stbl));
+    let minf = boxed(b"minf", &[dinf, &boxed(b"stbl", stbl)].concat());
     let mdia = [full(b"mdhd", &mdhd), full(b"hdlr", &hdlr), minf].concat();
     let mut tkhd = vec![0u8; 8];
     tkhd.extend(be32(&[id, 0, 4000]));
     tkhd.extend([0u8; 60]);
-    let edts = edit.map_or(Vec::new(), |media| {
-        boxed(b"edts", &full(b"elst", &be32(&[1, ticks - media, media, 1 << 16])))
-    });
+    let rows: Vec<u32> = edits.iter().flat_map(|(len, media)| [*len, *media, 1 << 16]).collect();
+    let elst = full(b"elst", &be32(&[&[edits.len() as u32][..], &rows].concat()));
+    let edts = if edits.is_empty() { Vec::new() } else { boxed(b"edts", &elst) };
     boxed(b"trak", &[full(b"tkhd", &tkhd), edts, boxed(b"mdia", &mdia)].concat())
 }
 
@@ -681,6 +704,87 @@ fn samples_of_another_codec_are_left_out_and_told_once() {
         assert_eq!(stamps(&ran.seen[1]).len(), 188, "{way:?}");
         let [warned] = &ran.warned[..] else { panic!("{way:?} {:?}", ran.warned) };
         assert!(warned.contains("'encv'"), "{warned}");
+    }
+}
+
+/// [`Film::plain`] whose pictures `away` and sound from frame 94 to 140 are of an entry in another
+/// file.
+fn parted(away: std::ops::Range<usize>, edits: &[(u32, u32)]) -> Vec<u8> {
+    let mut film = Film::plain();
+    let (mut video, mut sound) = (avc1(96, 0x21), mp4a(44_100, [0x12, 0x10]));
+    (video[15], sound[15]) = (2, 2);
+    film.video.push(video);
+    film.sound.push(sound);
+    film.pictures[away].iter_mut().for_each(|one| one.entry = 2);
+    film.frames[94..141].fill(2);
+    (film.edits, film.elsewhere) = (edits.to_vec(), true);
+    film.file()
+}
+
+/// The octets at their places in this file are of something else. What follows stays where it is,
+/// no entry is turned to and the file is not said to be cut short.
+#[test]
+fn samples_of_an_entry_in_another_file_are_left_out_and_told_once() {
+    for (away, here) in [
+        (10..20, [TENTHS(0..10), TENTHS(20..40)].concat()),
+        (0..15, TENTHS(15..40)),
+        (20..40, TENTHS(0..20)),
+    ] {
+        let file = parted(away.clone(), &[]);
+        for way in WAYS {
+            let ran = run(&file, way, None);
+            assert_eq!(stamps(&ran.seen[0]), here, "{away:?} {way:?}");
+            assert_eq!(heads(&ran.seen[0]), [(avc_head(0x20), here[0])], "{away:?} {way:?}");
+            let sound = stamps(&ran.seen[1]);
+            assert_eq!((sound.len(), sound[93], sound[94]), (188 - 47, 1984, 3008), "{way:?}");
+            let told = ran.warned.iter().filter(|said| said.contains("in another file")).count();
+            assert_eq!((told, ran.warned.len()), (2, 2), "{way:?} {:?}", ran.warned);
+        }
+    }
+    // from within what is not here a seek starts at the key before it
+    let file = parted(10..20, &[]);
+    for way in WAYS {
+        let ran = run(&file, way, Some((300, 1700, SeekMode::Accurate)));
+        let landed = stamps(ran.landed(0));
+        assert_eq!(landed, [TENTHS(5..10), TENTHS(20..40)].concat(), "{way:?}");
+    }
+}
+
+/// An edit that shows what is not here alone is an empty one, one behind it is no step back. A
+/// step back over what is left out decodes from a key that is here.
+#[test]
+fn edits_of_samples_in_another_file_keep_their_time() {
+    let late = |first: u64, count: u64| TENTHS(first..first + count);
+    for (away, edits, pulled, pushed) in [
+        (30..40, &[(1000, 3000), (1000, 0)][..], late(10, 10), late(10, 10)),
+        (
+            30..40,
+            &[(500, 0), (1000, 3000), (700, 500)],
+            [late(0, 5), late(15, 7)].concat(),
+            [late(0, 5), late(15, 7)].concat(),
+        ),
+        (10..20, &[(500, 3000), (1000, 700)], [late(0, 5), late(5, 3)].concat(), late(0, 5)),
+        (
+            13..17,
+            &[(500, 3000), (600, 1200)],
+            [late(0, 5), late(5, 1), late(10, 1)].concat(),
+            late(0, 5),
+        ),
+    ] {
+        let file = parted(away, edits);
+        for way in WAYS {
+            let ran = run(&file, way, None);
+            let shown = |one: &Seen| match one {
+                Seen::Sample { ms, shown: true, .. } => Some(*ms),
+                _ => None,
+            };
+            let shown: Vec<u64> = ran.seen[0].iter().filter_map(shown).collect();
+            let want = if way.is_none() { &pulled } else { &pushed };
+            assert_eq!(&shown, want, "{edits:?} {way:?}");
+            // each run starts at a key, one that goes back too
+            let first = ran.seen[0].iter().find(|one| matches!(one, Seen::Sample { .. }));
+            assert!(matches!(first, Some(Seen::Sample { key: true, .. })), "{edits:?} {way:?}");
+        }
     }
 }
 

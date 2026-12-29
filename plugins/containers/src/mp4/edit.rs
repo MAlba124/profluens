@@ -1,7 +1,7 @@
 //! Edit lists (`elst`, ISO/IEC 14496-12 8.6.6) folded onto each sample's times at resolution.
 //! Samples outside every edit that a video edit needs are kept hidden, audio priming is kept as
 //! delay, hidden behind an empty edit where the delay cuts none of it. Audio without priming
-//! keeps only the sample its first edit splits, none behind an empty edit.
+//! keeps only the sample its first edit splits, behind an empty edit only PCM.
 
 use crate::mp4::boxes::ElstEntry;
 use crate::mp4::reader::{Sample, TrackKind};
@@ -18,6 +18,7 @@ pub enum EditRefusal {
     Backwards,
     NothingPresented,
     TooMany,
+    PastEnd,
 }
 
 impl std::fmt::Display for EditRefusal {
@@ -31,6 +32,9 @@ impl std::fmt::Display for EditRefusal {
             }
             EditRefusal::NothingPresented => {
                 "the edits present no sample, only the first media time is taken off"
+            }
+            EditRefusal::PastEnd => {
+                "the edits that go back past the length the track states are not followed"
             }
             EditRefusal::TooMany => "the edits past the most the reader follows are not followed",
         })
@@ -57,18 +61,88 @@ impl Edit {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EditList {
     pub edits: Vec<Edit>,
+    /// The edits from the first that goes back in media time on, which only a source that goes
+    /// back plays, see [`runs`].
+    pub again: Vec<Edit>,
+    /// The movie ticks each of those starts at.
+    pub again_at: Vec<u64>,
+    /// The track ends ahead of the end of those, see [`EditList::end_at`].
+    pub past_end: bool,
     pub refused: Option<EditRefusal>,
     /// The movie ticks the list spans, 0 where it states no length, as empty edits alone or an
     /// edit open to the end of the media, the form a fragmented movie uses.
     pub movie_len: u64,
     /// The movie ticks to the end of the last edit presenting media, 0 where `movie_len` is.
     pub shown_end: u64,
+    /// The media is PCM, a sample of it is cut anywhere.
+    pub divides: bool,
 }
 
 impl EditList {
     pub fn first_media(&self) -> i64 {
         self.edits.first().map_or(0, |e| e.media)
     }
+
+    /// Whether the first edit leaves a sample it splits its rest. A delay cuts ahead of 0 alone,
+    /// so behind an empty edit only a sample that divides has one.
+    pub fn splits(&self) -> bool {
+        let divides = self.divides && self.refused.is_none();
+        self.edits.first().is_some_and(|first| first.start == 0 || divides)
+    }
+
+    /// Ends the edits that go back with the track, which its `tkhd` says lasts `stated` movie
+    /// ticks (8.3.2), one more is rounding. Some state the whole media once per edit. An edit open
+    /// to the end of the media ends with its `media_len` ticks, 0 for not known.
+    pub fn end_at(&mut self, stated: u64, media_len: u64, scales: (u32, u32)) {
+        let Some((last, at)) = self.again.last().zip(self.again_at.last()) else { return };
+        let open = last.len == i64::MAX;
+        let end = match open {
+            true if media_len == 0 => u64::MAX,
+            true => {
+                let rest = media_len.saturating_sub(last.media.max(0) as u64);
+                at.saturating_add(to_movie(rest, scales))
+            }
+            false => self.shown_end,
+        };
+        self.past_end = end > stated.saturating_add(1);
+        if self.past_end {
+            self.again = until((&self.again, &self.again_at), stated, scales);
+            self.again_at.truncate(self.again.len());
+        }
+        if self.past_end || open {
+            (self.movie_len, self.shown_end) = (stated, stated);
+        }
+    }
+}
+
+/// Those of `edits`, which start at the movie ticks `at`, ahead of the tick `end`, the last cut
+/// there. `scales` are the timescales of the media and the movie.
+// Cold path, once per track with edits that go back.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn until(
+    (edits, at): (&[Edit], &[u64]),
+    end: u64,
+    (media, movie): (u32, u32),
+) -> Vec<Edit> {
+    let ahead = edits.iter().zip(at).take_while(|(_, at)| **at < end);
+    let cut = |(edit, at): (&Edit, &u64)| Edit {
+        len: edit.len.min(to_media(end - at, media, movie)),
+        ..*edit
+    };
+    ahead.map(cut).collect()
+}
+
+/// The media ticks `edit` presents, to the end of the media for one that states no length.
+pub(crate) fn media_len(edit: &ElstEntry, media: u32, movie: u32) -> i64 {
+    // a segment of zero is the form a fragmented movie uses
+    let open = edit.segment_duration == 0 || movie == 0;
+    if open { i64::MAX } else { to_media(edit.segment_duration, media, movie) }
+}
+
+/// The movie ticks `ticks` of the media last, rounded down.
+fn to_movie(ticks: u64, (media, movie): (u32, u32)) -> u64 {
+    let ticks = u128::from(ticks) * u128::from(movie) / u128::from(media.max(1));
+    u64::try_from(ticks).unwrap_or(u64::MAX)
 }
 
 /// Rounded up, so a sample inside a segment rounded down into the coarse movie timescale stays
@@ -93,6 +167,7 @@ pub(crate) fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<Ed
     for (n, e) in entries.iter().enumerate() {
         let seg = e.segment_duration;
         let start = if movie == 0 { 0 } else { to_media(at, media, movie) };
+        let start_at = at;
         at = at.saturating_add(seg);
         if e.media_time == -1 || e.media_rate == 0 {
             continue;
@@ -114,22 +189,31 @@ pub(crate) fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<Ed
             }
             continue;
         }
-        // A segment of zero runs to the end of the media, the form a fragmented movie uses.
-        let len = if seg == 0 || movie == 0 { i64::MAX } else { to_media(seg, media, movie) };
+        let again = !list.again.is_empty();
+        let last = if again { list.again.last_mut() } else { list.edits.last_mut() };
+        // one behind the rest of the media has no time of its own
+        if e.media_time < 0 || last.as_ref().is_some_and(|last| last.len == i64::MAX) {
+            list.refused = Some(EditRefusal::Backwards);
+            continue;
+        }
+        let len = media_len(e, media, movie);
         let edit = Edit { start, media: e.media_time, len };
         // Lengths are in movie ticks, so the edit before may be rounded up past this one's start
-        if let Some(last) = list.edits.last_mut().filter(|last| last.len != i64::MAX) {
+        let mut back = again;
+        if let Some(last) = last {
             let over = last.end_media().saturating_sub(edit.media);
             if (1..=to_media(1, media, movie)).contains(&over) && edit.media > last.media {
                 last.len = edit.media - last.media;
             }
-        }
-        if e.media_time < 0 || list.edits.last().is_some_and(|last| edit.media < last.end_media()) {
-            list.refused = Some(EditRefusal::Backwards);
-            continue;
+            back |= edit.media < last.end_media();
         }
         open |= len == i64::MAX;
-        list.edits.push(edit);
+        if back {
+            list.again.push(edit);
+            list.again_at.push(start_at);
+        } else {
+            list.edits.push(edit);
+        }
         list.shown_end = at;
     }
     list.movie_len = if open || list.edits.is_empty() { 0 } else { at };
@@ -137,7 +221,12 @@ pub(crate) fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<Ed
     Some(list)
 }
 
-/// What an audio track keeps of the media before its first edit.
+/// The runs of `edits` that each go forward in media time.
+pub(crate) fn runs(edits: &[Edit]) -> impl Iterator<Item = &[Edit]> {
+    edits.chunk_by(|last, next| next.media >= last.end_media())
+}
+
+/// What an audio or a caption track keeps of the media before its first edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lead {
     Nothing,
@@ -148,13 +237,17 @@ pub(crate) enum Lead {
     Late(i64),
     /// The samples from this media time on, the one the edit splits.
     Split(i64),
+    /// Of captions the one up where an edit starts, from there on. None of the others.
+    Up,
+    /// Behind a step back the sound each edit splits, from ahead of its start as [`Lead::Split`].
+    Each,
 }
 
 impl Lead {
     /// Whether a sample at media time `media` before the first edit is kept.
     pub(crate) fn keeps(self, media: i64) -> bool {
         match self {
-            Lead::Nothing => false,
+            Lead::Nothing | Lead::Up | Lead::Each => false,
             Lead::Priming | Lead::Late(_) => true,
             Lead::Split(from) => media >= from,
         }
@@ -172,6 +265,12 @@ pub(crate) fn edit_of(edits: &[Edit], m: i64) -> Option<usize> {
     (m < edits[k].end_media()).then_some(k)
 }
 
+/// When a sample at media time `m` is shown that the edit behind it splits, ahead of its start.
+pub(crate) fn split_stamp(edits: &[Edit], m: i64) -> i64 {
+    let next = edits.get(edits.partition_point(|edit| edit.media <= m));
+    next.map_or(m, |next| next.start.saturating_sub(next.media.saturating_sub(m)))
+}
+
 /// The start of the first edit presenting media past `m`, or the end of the last edit.
 pub(crate) fn hidden_stamp(edits: &[Edit], m: i64) -> i64 {
     let after = edits.partition_point(|e| e.media <= m);
@@ -185,20 +284,30 @@ pub(crate) fn hidden_stamp(edits: &[Edit], m: i64) -> i64 {
 #[allow(clippy::disallowed_methods)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply(samples: &mut [Sample], kind: TrackKind, list: &EditList) -> Option<usize> {
-    apply_lead(samples, kind, true, list)
+    apply_lead(samples, &[], (kind, true, false), list)
 }
 
 /// [`apply`], audio keeping what lies before its first edit as priming when `primed`, else only
-/// the sample the edit splits, none behind an empty edit.
+/// the sample the edit splits, see [`EditList::splits`]. A caption of a `text` track up where an
+/// edit starts is shown from there, as sound with `text` set is, which one behind a step back
+/// splits, from ahead of it. `ends` holds when each sample does, none for right at the next.
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn apply_lead(
     samples: &mut [Sample],
-    kind: TrackKind,
-    primed: bool,
+    ends: &[i64],
+    (kind, primed, text): (TrackKind, bool, bool),
     list: &EditList,
 ) -> Option<usize> {
     let edits = &list.edits;
+    let reaches = |i: usize, media: i64| ends.get(i).is_none_or(|&end| end > media);
+    let mut needed: Vec<(usize, usize)> = Vec::new();
+    for (i, s) in samples.iter().enumerate().filter(|_| text) {
+        let up = |edit: &Edit| s.pts() < edit.media && reaches(i, edit.media);
+        if edit_of(edits, s.pts()).is_none() && edits.iter().any(up) {
+            needed.push((i, i));
+        }
+    }
     let mut shown = vec![(usize::MAX, 0usize); edits.len()];
     let mut any = false;
     for (i, s) in samples.iter().enumerate() {
@@ -207,10 +316,9 @@ pub(crate) fn apply_lead(
             (*first, *last, any) = ((*first).min(i), (*last).max(i), true);
         }
     }
-    if !any {
+    if !any && needed.is_empty() {
         return None;
     }
-    let mut needed: Vec<(usize, usize)> = Vec::new();
     if kind == TrackKind::Video {
         let mut firsts: Vec<(usize, usize, Edit)> = (shown.iter().zip(edits))
             .filter(|(range, _)| range.0 != usize::MAX)
@@ -246,14 +354,17 @@ pub(crate) fn apply_lead(
     }
     let first = edits[0];
     let split = || {
-        let before = samples.iter().map(Sample::pts).filter(|&pts| pts < first.media).max();
+        let early = samples.iter().enumerate().filter(|(_, sample)| sample.pts() < first.media);
+        // the first of those at the latest time
+        let before = early.rev().max_by_key(|(_, sample)| sample.pts());
         let at_edit = samples.iter().any(|sample| sample.pts() == first.media);
-        before.filter(|_| !at_edit)
+        before.filter(|(i, _)| !at_edit && reaches(*i, first.media)).map(|(_, one)| one.pts())
     };
     let lead = match (kind, primed, first.start) {
+        _ if text => Lead::Nothing,
         (TrackKind::Audio, true, 0) => Lead::Priming,
         (TrackKind::Audio, true, _) => Lead::Late(split().unwrap_or(first.media)),
-        (TrackKind::Audio, false, 0) => split().map_or(Lead::Nothing, Lead::Split),
+        (TrackKind::Audio, false, _) if list.splits() => split().map_or(Lead::Nothing, Lead::Split),
         _ => Lead::Nothing,
     };
     let (mut kept, mut range) = (0usize, 0usize);
@@ -266,8 +377,11 @@ pub(crate) fn apply_lead(
         let pts = match edit_of(edits, m) {
             Some(k) => Some(edits[k].start.saturating_add(m - edits[k].media)),
             None if needed.get(range).is_some_and(|r| r.0 <= i) => {
-                s.hide();
-                Some(hidden_stamp(edits, m))
+                if !text {
+                    s.hide();
+                }
+                let sound = kind == TrackKind::Audio;
+                Some(if sound { split_stamp(edits, m) } else { hidden_stamp(edits, m) })
             }
             None if m < first.media && lead.keeps(m) => {
                 if lead.hides(m) {
@@ -319,8 +433,6 @@ mod tests {
         let fast = ElstEntry { media_rate: 2 * RATE_ONE, ..entry(100, 500) };
         let list = follow(&[entry(100, 0), fast, entry(100, 900)], 1000, 1000).unwrap();
         assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Rate)));
-        let list = follow(&[entry(100, 500), entry(100, 0)], 1000, 1000).unwrap();
-        assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Backwards)));
         // as the first one it says when the track starts
         let list = follow(&[entry(200, -1), fast, entry(100, 900)], 1000, 1000).unwrap();
         assert_eq!(list.edits, [Edit { start: 200, media: 500, len: i64::MAX }]);
@@ -344,17 +456,35 @@ mod tests {
             ]
         );
         // a tick is 74 of the media here, the first edit ends at 76646
-        let refused = |media_time: i64| {
+        let back = |media_time: i64| {
             let entries = [entry(1029, 1014), entry(1800, media_time)];
-            follow(&entries, 44_100, 600).unwrap().refused
+            follow(&entries, 44_100, 600).unwrap().again.len()
         };
-        assert_eq!(refused(76_572), None);
-        assert_eq!(refused(76_571), Some(EditRefusal::Backwards));
+        assert_eq!((back(76_572), back(76_571)), (0, 1));
         // no overlap reaches back to where the edit before starts, nor into one that is open
         let list = follow(&[entry(1, 1000), entry(100, 1000)], 44_100, 600).unwrap();
-        assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Backwards)));
+        assert_eq!((list.edits.len(), list.again.len(), list.refused), (1, 1, None));
         let list = follow(&[entry(0, 0), entry(100, 5000)], 44_100, 0).unwrap();
         assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Backwards)));
+    }
+
+    #[test]
+    fn what_goes_back_is_kept_apart_in_runs_that_go_forward() {
+        let entries = [(100, 500), (50, 0), (50, 80), (30, -1), (100, 500), (100, 550), (0, 0)];
+        let entries = entries.map(|(len, media)| entry(len, media));
+        let list = follow(&entries, 1000, 1000).unwrap();
+        assert_eq!(list.edits, [Edit { start: 0, media: 500, len: 100 }]);
+        let starts = |run: &[Edit]| run.iter().map(|e| (e.start, e.media)).collect::<Vec<_>>();
+        let of: Vec<_> = runs(&list.again).map(starts).collect();
+        let want = [vec![(100, 0), (150, 80), (230, 500)], vec![(330, 550)], vec![(430, 0)]];
+        assert_eq!((of, list.refused, list.shown_end), (Vec::from(want), None, 0));
+        // nothing is told apart from the rest of the media, and no edit starts before it
+        for last in [entry(100, 0), entry(100, -7)] {
+            let list = follow(&[entries.as_slice(), &[last]].concat(), 1000, 1000).unwrap();
+            assert_eq!((list.again.len(), list.refused), (5, Some(EditRefusal::Backwards)));
+        }
+        let list = follow(&[entry(100, 500), entry(70, 0), entry(9, -1)], 1000, 1000).unwrap();
+        assert_eq!((list.movie_len, list.shown_end), (179, 170));
     }
 
     #[test]

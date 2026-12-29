@@ -17,8 +17,7 @@ av1_opus.mp4 | 2 opus | Shape | ffmpeg, as above
 fate_dovi-p7.mp4 | | picture 9 at | ffmpeg moves the second of two pictures at one time
 fate_mov_editlist_reorder_delay.mp4 | 1 h264 | picture 58 at | ffmpeg, as above
 fate_frag-recording-negative-cts.mov | 1 h264 | picture 10 at | ffmpeg adds the least composition offset to the pts of a fragment
-fate_multi-stsd-edits.mov | 1 h264 | 2 pictures, theirs 4 | limit, an edit that goes back is not followed. ffmpeg decodes the samples of the second entry with the config of the first
-fate_multi-stsd-edits.mov | said | element | limit, as above
+fate_multi-stsd-edits.mov | 1 h264 | luma of picture 0 | ffmpeg decodes the samples of the second entry, which are shown first, with the config of the first
 fate_mov-frag-encrypted.mp4 | 1 h264 | 24 pictures, theirs 48 | limit, the encrypted entry is not read
 fate_mov-frag-encrypted.mp4 | said | element | limit, as above
 fate_mixed_two_mdats.mp4 | 1 aac | ffmpeg gives nothing | ffmpeg does not take samples across two mdat boxes

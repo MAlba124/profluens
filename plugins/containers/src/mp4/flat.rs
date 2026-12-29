@@ -55,6 +55,10 @@ struct SampleIndex {
     grow: Option<Grow<Sample>>,
     peak: usize,
     room: Room,
+    /// The `stsc` rows of the track that folds whose samples are in another file.
+    away: Vec<bool>,
+    /// When each sample of it ends.
+    ends: Vec<i64>,
 }
 
 impl SampleIndex {
@@ -187,6 +191,7 @@ fn fold_track(track_index: u16, s: &Stbl<'_>, out: &mut SampleIndex) -> Result<b
     let stss = s.stss.map(boxes::parse_stss).transpose()?;
     let stss = stss.filter(|stss| !stss.is_empty() || s.kind != TrackKind::Audio);
     let from = out.len();
+    (out.away, out.ends) = (s.away.clone(), Vec::new());
     build_samples(
         track_index,
         sizes.count(),
@@ -200,10 +205,11 @@ fn fold_track(track_index: u16, s: &Stbl<'_>, out: &mut SampleIndex) -> Result<b
         (s.group.frames, s.group.octets),
         out,
     )?;
+    let ends = std::mem::take(&mut out.ends);
     let Some(list) = s.edits.as_ref().filter(|_| out.len() > from) else {
         return Ok(true);
     };
-    match edit::apply_lead(&mut out[from..], s.kind, s.primed, list) {
+    match edit::apply_lead(&mut out[from..], &ends, (s.kind, s.primed, s.text), list) {
         Some(kept) => {
             out.truncate(from + kept);
             Ok(true)
@@ -246,6 +252,7 @@ fn build_samples(
         return Err(Mp4Error::Inconsistent("no chunk offsets"));
     }
     let mut samples_per_chunk = vec![0u32; chunk_count];
+    let mut elsewhere = vec![false; chunk_count];
     if stsc.is_empty() {
         return Err(Mp4Error::Inconsistent("empty stsc"));
     }
@@ -270,6 +277,7 @@ fn build_samples(
             }
             None => chunk_count,
         };
+        elsewhere[start..end].fill(out.away.get(i).is_some_and(|away| *away));
         for spc in samples_per_chunk.iter_mut().take(end).skip(start) {
             let samples = run.samples_per_chunk;
             *spc = samples - samples.checked_rem(packet).unwrap_or(0);
@@ -293,6 +301,11 @@ fn build_samples(
 
     'chunks: for (chunk_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
         let spc = samples_per_chunk[chunk_idx];
+        if elsewhere[chunk_idx] {
+            dts_raw = skip_past_end(&mut stts_iter, &mut ctts_iter, spc, dts_raw)?;
+            sample_no += spc as usize;
+            continue;
+        }
         let mut offset = chunk_off;
         if let Some(whole) = PCM_GROUP.checked_div(packet) {
             let mut left = spc;
@@ -315,6 +328,7 @@ fn build_samples(
                 let dts = (dts_raw as i128 - media_time_shift as i128)
                     .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 out.push(Sample::new(track_index, offset, size, dts, dts, true)?)?;
+                out.ends.push(dts.saturating_add_unsigned(span));
                 dts_raw = dts_raw
                     .checked_add(span)
                     .ok_or(Mp4Error::Inconsistent("cumulative dts overflow"))?;
@@ -351,6 +365,7 @@ fn build_samples(
             let sync = sync_lookup.is_sync(sample_no);
 
             out.push(Sample::new(track_index, offset, size, dts, pts, sync)?)?;
+            out.ends.push(pts.saturating_add(i64::from(delta)));
 
             dts_raw = dts_raw
                 .checked_add(delta as u64)
@@ -806,10 +821,10 @@ mod tests {
         assert!(matches!(got, Err(Mp4Error::Inconsistent(_))), "{got:?}");
         let sizes = SampleSizes::Table(vec![4, 4]);
         let mut out = SampleIndex::reserve(2).unwrap();
-        let far = [(1 << 56) - 4];
+        let far = [Sample::MAX_OFFSET - 3];
         let got = build_samples(0, 2, &sizes, &stts, &[], &stsc, &far, None, 0, SINGLE, &mut out);
         assert!(matches!(got, Err(Mp4Error::Inconsistent(_))), "{got:?}");
-        assert_eq!(out.len(), 1, "the one below 2^56 was held");
+        assert_eq!(out.len(), 1, "the one below was held");
     }
 
     /// A composition offset is 32 bits in either version of the box, so every one is held.

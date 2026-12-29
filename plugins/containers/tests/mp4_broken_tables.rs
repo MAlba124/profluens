@@ -311,6 +311,65 @@ fn a_chunk_over_the_octets_of_another_costs_that_chunk() {
     }
 }
 
+/// A sample whose size runs over the chunks behind it is wrong, not each of those.
+#[test]
+fn a_size_over_the_chunks_behind_costs_that_sample() {
+    let first = [(100, 1, 0), (101, 2, 10)];
+    let last = [(300, 5, 40), (305, 6, 50)];
+    for (sizes, want) in [
+        (&[0, 6, 1, 2, 3, 400, 5, 6], [&first[..], &[(200, 3, 20)], &last].concat()),
+        (&[0, 6, 400, 2, 3, 4, 5, 6], [&[(200, 3, 20), (203, 4, 30)][..], &last].concat()),
+        // over one chunk and into the next
+        (&[0, 6, 1, 202, 3, 4, 5, 6], [&first[..1], &[(200, 3, 20), (203, 4, 30)], &last].concat()),
+    ] {
+        let tables = Tables { stsz: sizes, ..WHOLE };
+        assert_eq!(samples(&movie(&[trak(&tables, &[])])), Ok(want), "{sizes:?}");
+    }
+    // two that start where one of a lower number does are not run over
+    let tables = Tables {
+        stsz: &[0, 3, 10, 4, 5],
+        stsc: &[2, 1, 1, 1, 2, 2, 1],
+        stco: &[2, 100, 100],
+        ..WHOLE
+    };
+    assert_eq!(samples(&movie(&[trak(&tables, &[])])), Ok(vec![(100, 10, 0)]));
+}
+
+/// Offsets that fall back, as those past 4 GB do in 32 bits, are wrong and not the sizes of what
+/// they point into. The chunks that lead back are left out, however many samples they hold.
+#[test]
+fn chunks_that_lead_back_into_a_sample_leave_it_whole() {
+    let one_each = |sizes: &[u32], places: &[u32]| {
+        let count = sizes.len() as u32;
+        let (stts, stsz) = ([1, count, 10], [&[0, count][..], sizes].concat());
+        let stco = [&[count][..], places].concat();
+        let tables = Tables { stts: &stts, stsz: &stsz, stsc: &[1, 1, 1, 1], stco: &stco };
+        let samples = samples(&movie(&[trak(&tables, &[])])).expect("resolves");
+        samples.into_iter().map(|sample| sample.0).collect::<Vec<_>>()
+    };
+    let back = one_each(&[900, 50, 50, 9, 9, 9], &[100, 1000, 1050, 200, 300, 1100]);
+    assert_eq!(back, [100, 1000, 1050, 1100]);
+    // the same places in turn are run over by the first
+    let over = one_each(&[900, 9, 9, 50, 50], &[100, 200, 300, 1000, 1050]);
+    assert_eq!(over, [200, 300, 1000, 1050]);
+    // as many as it costs do not say so, beside a size that is wrong
+    let even = one_each(&[900, 50, 50, 900, 9, 9], &[100, 200, 1000, 2000, 2100, 2200]);
+    assert_eq!(even, [100, 1000, 2100, 2200]);
+    // two that share octets are one of them
+    let shared = one_each(&[900, 50, 50, 50], &[100, 200, 220, 1000]);
+    assert_eq!(shared, [100, 1000]);
+    // nor where the last of them runs over more than was saved
+    let more = Tables {
+        stts: &[1, 8, 10],
+        stsz: &[0, 8, 300, 20, 300, 10, 10, 10, 10, 10],
+        stsc: &[2, 1, 1, 1, 4, 5, 1],
+        stco: &[4, 100, 150, 200, 450],
+    };
+    let kept: Vec<u64> =
+        samples(&movie(&[trak(&more, &[])])).unwrap().iter().map(|sample| sample.0).collect();
+    assert_eq!(kept, [100, 450, 460, 470, 480, 490]);
+}
+
 /// Tracks over the same media each put it out, pushed and read at its place, up to four of them.
 #[test]
 fn tracks_may_share_media() {

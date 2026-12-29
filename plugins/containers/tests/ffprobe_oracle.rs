@@ -246,6 +246,7 @@ const ONE: u32 = 0x1_0000;
 /// Copies of fixtures with one thing changed.
 fn mp4s() -> Vec<(&'static str, Vec<u8>)> {
     let movie = std::fs::read(fixture("mp4/moov_last.mp4")).unwrap();
+    let pictures = std::fs::read(fixture("mp4/bframes_h264.mp4")).unwrap();
     let with = |path: &[(&[u8; 4], usize)], fields: &[(usize, u32)]| {
         let mut file = movie.clone();
         let at = place(&file, path);
@@ -294,6 +295,19 @@ fn mp4s() -> Vec<(&'static str, Vec<u8>)> {
         ("pcm_of_two.mov", old_sound(b"twos", 2, [1, 4], 256)),
         ("pcm_of_eight.mov", old_sound(b"sowt", 8, [1, 4], 256)),
         ("fragments_overlap.mp4", overlapped()),
+        // parts out of turn, from within a group and one shown twice, each cut between samples
+        (
+            "edits_back.mp4",
+            oracle::edited(
+                &movie,
+                &[
+                    &[(400, 400), (200, 200), (200, 200), (400, 0)],
+                    &[(384, 384), (192, 192), (192, 192), (384, 0)],
+                ],
+            ),
+        ),
+        ("decode_timed.mp4", oracle::decode_timed(&pictures)),
+        ("edits_back_sound.mp4", oracle::edited(&movie, &[&[], &[(256, 320), (320, 0)]])),
     ]
 }
 

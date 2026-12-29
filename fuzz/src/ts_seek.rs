@@ -313,9 +313,7 @@ fn alike(unit: &Unit, was: &Unit) -> bool {
 }
 
 /// Time never steps back and a seek plays on to the end. What was read on from the start is
-/// stamped as then, and what a seek ahead of that stamped right stays right. A seek ahead that
-/// lands on a wrong guess leaves its time base behind until one lands in what was read on from the
-/// start, so up to there nothing ahead is held to it.
+/// stamped as then, and what a seek ahead of that stamped right stays right.
 pub fn run(plan: &Plan) -> Result<(), Broke> {
     let (file, keys) = splice(plan);
     let file: Arc<[u8]> = Arc::from(file);
@@ -333,7 +331,7 @@ pub fn run(plan: &Plan) -> Result<(), Broke> {
         .collect();
     let phases = drive(&file, plan.chunk, &seeks)?;
     let mut reached = phases.first().map_or(0, Vec::len);
-    let (mut ahead, mut guessed) = (0..0, false);
+    let mut ahead = 0..0;
     for (seek, (units, jump)) in phases.iter().skip(1).zip(&plan.seeks).enumerate() {
         if let Some(unit) = stepped_back(units) {
             return Err(Broke::SteppedBack { seek: Some(seek), unit });
@@ -352,12 +350,11 @@ pub fn run(plan: &Plan) -> Result<(), Broke> {
             return Err(Broke::Restamped { seek, unit, got: units[unit], want: read[unit] });
         }
         if start < reached {
-            (reached, ahead, guessed) = (reached.max(end), 0..0, false);
+            (reached, ahead) = (reached.max(end), 0..0);
         } else if ahead.contains(&start) {
             ahead.end = ahead.end.max(end);
         } else {
-            guessed |= differs.is_some();
-            ahead = if guessed { 0..0 } else { start..end };
+            ahead = if differs.is_none() { start..end } else { 0..0 };
         }
     }
     Ok(())

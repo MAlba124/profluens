@@ -478,6 +478,10 @@ impl Clock {
                 }
             }
         }
+        // A tentative time base read over is a guess that was wrong, a break here is noted anew.
+        if let Some(placed) = self.placed.filter(|_| file) {
+            self.spans.drop_passed(placed.byte.max(self.contiguous_end), unit.offset);
+        }
         if let Some(ticks) = self.goes_on(dts, *last_dts) {
             if self.unwrap.last().is_some_and(|last| ticks < last) {
                 *last_dts = (self.stretch, ticks);

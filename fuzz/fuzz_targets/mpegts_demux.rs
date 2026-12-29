@@ -955,10 +955,14 @@ impl SpanModel {
 
     fn prune_after(&mut self, byte: u64) {
         let Some(first) = self.first() else { return };
+        self.keep(|span| span.byte <= byte || span.byte == first.byte);
+    }
+
+    fn keep(&mut self, stays: impl Fn(&Span) -> bool) {
         let mut kept = 0;
         for index in 0..self.len {
             let span = self.noted[index];
-            if span.byte <= byte || span.byte == first.byte {
+            if stays(&span) {
                 self.noted[kept] = span;
                 kept += 1;
             }
@@ -1018,6 +1022,10 @@ fn check_span_ops(data: &[u8], spans: &mut Spans) {
         if kind & 7 == 0 {
             spans.prune_after(byte);
             model.prune_after(byte);
+        } else if kind & 7 == 1 {
+            let from = place(back, start);
+            spans.drop_passed(from, byte);
+            model.keep(|span| span.byte <= from || span.byte > byte);
         } else {
             let wraps = i64::from(kind >> 3 & 1) * TS_MODULUS as i64;
             let ticks = ticks_of(ticks) + wraps;

@@ -246,6 +246,16 @@ impl Spans {
         self.spans.truncate(keep);
     }
 
+    /// Drops those starting past `from` up to `to`, a stretch read over without one.
+    pub fn drop_passed(&mut self, from: u64, to: u64) {
+        if to <= from || self.spans.last().is_none_or(|last| last.byte <= from) {
+            return;
+        }
+        let first = self.spans.partition_point(|span| span.byte <= from);
+        let end = self.spans.partition_point(|span| span.byte <= to);
+        self.spans.drain(first..end);
+    }
+
     /// One starting at the same byte is replaced. Past [`SPANS_MAX`] nothing new is kept.
     pub fn note(&mut self, span: Span) {
         let at = self.spans.partition_point(|s| s.byte < span.byte);
@@ -658,5 +668,13 @@ mod tests {
         pruned.note(recorded);
         pruned.prune_after(21_244);
         assert_eq!(pruned.len(), 2);
+
+        // Passed over only from behind the one the read is on, up to the unit read.
+        pruned.drop_passed(21_244, 90_000);
+        pruned.drop_passed(376, 21_243);
+        pruned.drop_passed(21_244, 376);
+        assert_eq!(pruned.len(), 2);
+        pruned.drop_passed(376, 21_244);
+        assert_eq!((pruned.len(), pruned.at(90_000)), (1, Some(start_span)));
     }
 }

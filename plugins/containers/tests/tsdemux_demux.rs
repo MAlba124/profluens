@@ -2260,6 +2260,22 @@ fn a_rewind_keeps_a_break_crossed_behind_a_seek_ahead() {
     }
 }
 
+/// A seek ahead into the middle of a part guesses its time base. A read that passes there
+/// without a break shows the guess wrong, so a seek back there takes the base of that read.
+#[test]
+fn a_guessed_time_base_goes_once_the_read_passes_it() {
+    for jumped in [3630, 54, 5] {
+        let (file, _) = spliced(&[30, 32, jumped]);
+        let linear = drive(&file, &[]).remove(0);
+        let keys = video_keyframe_offsets(&file, 0x100);
+        let to_key = |key: usize| Op::Seek { byte: keys[key], time_ns: linear[key * 15].0 };
+        let ops = [Op::Play(1), to_key(5), Op::Play(6), to_key(4), Op::Play(27), to_key(5)];
+        let played = drive(&file, &ops);
+        assert_eq!(played[2], linear[60..60 + played[2].len()], "clock at {jumped} s, passed");
+        assert_eq!(played[3], linear[75..], "clock at {jumped} s, sought again");
+    }
+}
+
 /// Random splices and seeks to keyframes. What was read on from the start is stamped as then,
 /// and no seek makes time step back.
 #[test]

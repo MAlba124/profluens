@@ -554,14 +554,33 @@ fn a_segment_cut_short_is_said_and_the_next_one_plays() {
     assert!(out.len() < 30);
 }
 
+/// Octets that are no box are said, the stream goes on at its next fragment with no mark.
 #[test]
-fn a_stream_that_stops_making_sense_is_lost_until_a_mark() {
+fn a_stream_that_stops_making_sense_goes_on_at_its_next_fragment() {
     let init = fixture("dash_init-stream0.m4s");
     let mut reader = Mp4Reader::new(&init).expect("resolves");
     reader.push_bytes(&[0, 0, 0, 3, b'j', b'u', b'n', b'k', 1, 2, 3, 4]);
     assert!(reader.next_sample().is_none());
     assert!(matches!(reader.take_error(), Some(Mp4Error::Box(_))));
+    assert!(!reader.is_lost());
+    reader.push_bytes(&fixture("dash_stream0-00001.m4s"));
+    let mut out = Vec::new();
+    drain(&mut reader, &mut out);
+    assert_eq!(out.len(), 15);
+    assert_eq!(reader.take_error(), None);
+}
+
+/// Behind a `moov` of other tracks nothing is of the movie, until the source marks a segment.
+#[test]
+fn a_stream_that_turns_into_another_movie_is_lost_until_a_mark() {
+    let init = fixture("dash_init-stream0.m4s");
+    let mut reader = Mp4Reader::new(&init).expect("resolves");
+    reader.push_bytes(head_of(&fixture("frag_av.mp4")));
+    assert!(reader.next_sample().is_none());
+    assert_eq!(reader.take_error(), Some(Mp4Error::InitChanged));
     assert!(reader.is_lost(), "no source marks the segments of a file");
+    reader.push_bytes(&fixture("dash_stream0-00001.m4s"));
+    assert!(reader.next_sample().is_none());
     reader.mark(false, Some(0), None);
     assert!(!reader.is_lost());
     reader.push_bytes(&fixture("dash_stream0-00001.m4s"));
@@ -765,23 +784,36 @@ fn a_fragment_that_does_not_hold_together_is_a_warning_and_the_rest_plays() {
     assert_eq!(second.len(), 15);
 }
 
+/// One damaged box costs its fragment and is a warning, the element plays on.
 #[test]
-fn a_file_that_stops_making_sense_fails_the_element_with_its_reason() {
-    let file = fixture("frag_sidx.mp4");
-    let mut broken = file.clone();
-    let moof = file.windows(4).position(|w| w == b"moof").unwrap() - 4;
-    broken[moof..moof + 4].copy_from_slice(&4u32.to_be_bytes());
-    let mut p = Pipeline::new();
-    let src = p.add(SegmentSrc { segments: vec![(None, broken)], chunk: 4096, at: (0, 0) });
-    let demux = p.add(Mp4Demux::new(file));
-    p.link(src.src(SegmentSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src to demux");
-    let added = p.preroll().expect("preroll").srcs;
-    let dec = p.add(H264Dec::new());
-    let sink = p.add(PictureSink { shared: Arc::default() });
-    p.link(added[0].element.src(added[0].pad), dec.sink(H264Dec::IN)).expect("demux to decoder");
-    p.link(dec.src(H264Dec::OUT), sink.sink(PictureSink::IN)).expect("decoder to sink");
-    let error = p.run().expect_err("the stream is lost").to_string();
-    assert!(error.contains("box size smaller than its own header"), "{error}");
+fn a_file_with_a_damaged_box_plays_its_other_fragments() {
+    let mut file = fixture("frag_sidx.mp4");
+    let moofs: Vec<usize> =
+        (4..file.len() - 4).filter(|at| &file[*at..*at + 4] == b"moof").map(|at| at - 4).collect();
+    let (whole, _) = play(&file, vec![(None, file.clone())], 4096);
+    file[moofs[1]..moofs[1] + 4].copy_from_slice(&4u32.to_be_bytes());
+    let (pictures, warnings) = play(&file, vec![(None, file.clone())], 4096);
+    let lost = whole.frames.len() - pictures.frames.len();
+    assert_eq!((moofs.len(), whole.frames.len(), lost), (3, 45, 15));
+    assert!(warnings[0].contains("box size smaller than its own header"), "{warnings:?}");
+    assert_eq!(warnings.len(), 1);
+}
+
+/// What the last fragment lacks is known at the end of the stream and told there.
+#[test]
+fn a_fragment_that_lacks_its_last_mdat_is_a_warning_at_the_end() {
+    let init = fixture("dash_init-stream0.m4s");
+    let run = |at: u32| boxed(b"trun", &be32(&[1, 1, at]));
+    let moof = |at: u32| {
+        let tfhd = boxed(b"tfhd", &be32(&[0x0002_0010, 1, 4]));
+        boxed(b"moof", &boxed(b"traf", &[tfhd, run(at), run(at + 4096)].concat()))
+    };
+    let at = moof(0).len() as u32 + 8;
+    let last = [moof(at), boxed(b"mdat", &[7u8; 4])].concat();
+    let segments = vec![(Some(FIRST), fixture("dash_stream0-00001.m4s")), (Some(NEXT), last)];
+    let (_, warnings) = play(&init, segments, 4096);
+    let told = warnings.iter().filter(|warning| warning.contains("a sample outside its mdat"));
+    assert_eq!(told.count(), 1, "{warnings:?}");
 }
 
 #[test]

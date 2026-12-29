@@ -42,7 +42,7 @@ use crate::mkv::codec::{self, NalFraming, Reframer, Unstated};
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::config::{self, SampleError};
 #[cfg(feature = "mkv_demux")]
-use crate::mkv::cued::{Cued, CuedFrame};
+use crate::mkv::cued::{BLOCK_FIRST, Below, Cued, CuedFrame, Passed, Ref};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::cues::Cues;
 #[cfg(feature = "mkv_demux")]
@@ -56,9 +56,11 @@ use crate::mkv::extras::{Extras, MkvExtras, parse_attachments, parse_chapters};
 use crate::mkv::false_keys::{FalseCues, near};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::index::{
-    CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, UP_MAX, cue_end, cue_ends,
-    cue_entries_of, key_track, overlaps, placed, up_at,
+    CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, UP_MAX, audio_lead, cue_end,
+    cue_ends, cue_entries_of, is_caption, key_track, overlaps, placed, up_at, warm_up,
 };
+#[cfg(feature = "mkv_demux")]
+use crate::mkv::lasts::Lasts;
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::mux_multi::{HeldPools, HeldWaits};
 #[cfg(feature = "mkv_demux")]
@@ -67,7 +69,8 @@ use crate::mkv::parsed::Parsed;
 use crate::mkv::pull::{Need, PROBE, Plan, Planned, Room, Span, State, Step, Walk, Window};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::reader::{
-    Frame, MatroskaReader, PTS_NONE, Track, block_addition, cues_typical, seek_head_pos,
+    Frame, MatroskaReader, PTS_NONE, Track, block_addition, block_pts_ns, cues_typical,
+    parse_block_header, seek_head_pos,
 };
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::restate::{Guard, Restated, Stated};
@@ -75,6 +78,8 @@ use crate::mkv::restate::{Guard, Restated, Stated};
 use crate::mkv::sought::Sought;
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::writer::{MatroskaWriter, MuxOut, TrackConfig};
+#[cfg(feature = "mkv_demux")]
+use crate::retime::{Order, Reorder, Retime};
 #[cfg(feature = "mkv_mux")]
 use profluens_codec_parsers::config::{ConfigError, NalCodec, ParamSets};
 
@@ -770,6 +775,18 @@ pub(crate) static DEMUX_DESC: ElementDesc = ElementDesc {
     couplings: &[],
 };
 
+/// The octets of a PCM block of `len` ahead of `discard_ns` of padding, in whole frames of `stride`
+/// octets.
+#[cfg(feature = "mkv_demux")]
+fn unpadded((rate, stride): (f64, u64), len: usize, discard_ns: u64) -> usize {
+    // a file may state any rate, two u64 multiply within a u128
+    let rate = u128::from(rate.max(0.0) as u64);
+    let frames = (u128::from(discard_ns) * rate + 500_000_000) / 1_000_000_000;
+    len.saturating_sub(
+        usize::try_from(frames.saturating_mul(u128::from(stride))).unwrap_or(usize::MAX),
+    )
+}
+
 #[cfg(feature = "mkv_demux")]
 struct PadTrack {
     track_number: u64,
@@ -793,8 +810,8 @@ struct PadTrack {
     track: Track,
     started: bool,
     kind: Kind,
-    /// Its packets are timed by their TOC, so a DiscardPadding reaches the decoder.
-    opus: bool,
+    /// What times its frames, so a DiscardPadding reaches the decoder.
+    lasts: Lasts,
     /// No decoder comes behind it that leaves out what is not to be heard.
     pcm: bool,
     /// An AVC or HEVC track whose record does not parse, its blocks' framing as told so far.
@@ -811,10 +828,15 @@ struct PadTrack {
     gate: Gate,
     held: Vec<Out>,
     gap: Option<u64>,
+    /// A track of captions, see `is_caption`.
+    caption: bool,
     /// A caption without a duration, waiting for its track's next block to end it.
     cue: Option<Out>,
     /// A frame of the track was dropped, the next one out is marked a discontinuity.
     discont: bool,
+    /// Its blocks are timed in decode order and it may show out of it, its frames held until
+    /// their presentation stamps are known. All but the stamps put out goes by the block times.
+    reorder: Option<Box<Reorder>>,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -1061,6 +1083,16 @@ impl Out {
     }
 }
 
+/// The octet behind the length the file was known to have, read where the Segment states more. A
+/// file that holds it is written yet.
+#[cfg(feature = "mkv_demux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Past {
+    Unread,
+    Asked { tag: u64 },
+    Read,
+}
+
 #[cfg(feature = "mkv_demux")]
 struct Pulled {
     walk: Walk,
@@ -1073,6 +1105,7 @@ struct Pulled {
     pool: (u64, u64),
     lace: Vec<usize>,
     stash: Option<Step>,
+    past: Past,
     /// The pool had no buffer for the step stashed.
     dry: bool,
 }
@@ -1095,6 +1128,8 @@ const MAX_CUES: u64 = 32 << 20;
 
 #[cfg(feature = "mkv_demux")]
 const SIDE_FIRST: u32 = 64 << 10;
+#[cfg(feature = "mkv_demux")]
+const SIDE_STEP: u64 = 8;
 
 #[cfg(feature = "mkv_demux")]
 const MAX_ATTACHED: u64 = 64 << 20;
@@ -1156,7 +1191,7 @@ struct Seek {
     read: CuesRead,
     /// Shared with the other runs over the file when the open read them.
     cues: std::sync::Arc<Cues>,
-    /// The Cues name a video but none of the linked, they are optional for each. They only tell
+    /// The Cues name none of the linked videos, they are optional for each track. They only tell
     /// the bytes of a pulled run then, its keyframes are looked for as without Cues. A pushed one
     /// cannot go back for a keyframe and starts at the cue before its target.
     unkeyed: bool,
@@ -1180,6 +1215,8 @@ struct Seek {
     reserve: Option<u64>,
     /// The read under way is of a SeekHead past the header, to find the Cues in.
     hop: bool,
+    /// The lead of a sound alone the index was published for.
+    lead: u64,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -1187,6 +1224,12 @@ impl Seek {
     /// Whether the keyframes of the video are noted as they are read.
     fn grows(&self) -> bool {
         self.cues.is_empty() || self.unkeyed
+    }
+
+    /// Where the Segment states its end and where the file ends ahead of that. None for one that
+    /// states none, a live or an unfinished one, and for a file of no known length.
+    fn cut(&self) -> Option<(u64, u64)> {
+        self.parsed.segment_end.zip(self.source_len).filter(|(stated, len)| stated > len)
     }
 }
 
@@ -1284,8 +1327,10 @@ pub struct MkvDemux {
     up: Option<Cued>,
     /// A cue placed its block wrong, restarts go back for the captions again.
     up_off: bool,
-    /// The input was pushed, nothing is read aside.
-    pushed: bool,
+    input: Input,
+    below: Below,
+    /// The cued read is over and what is joined behind the Segment is walked.
+    cued_over: bool,
     walk_from: u64,
     /// The Cluster of the last frame walked past.
     cluster_at: u64,
@@ -1315,9 +1360,20 @@ pub struct MkvDemux {
     /// False-key timestamps seen during a still seek, marked once a fallback RAP emits.
     held_false_keys: [Option<u64>; 8],
     sought: Option<Sought>,
+    led: Option<Led>,
     /// The target of a seek past the keyframes known. The walk puts nothing out until it is past
     /// it, then starts over at the last keyframe before it.
     reach: Option<u64>,
+}
+
+/// Where the Cues put the last pulled seek, until the walk landed there.
+#[cfg(feature = "mkv_demux")]
+#[derive(Clone, Copy)]
+struct Led {
+    byte: u64,
+    time: u64,
+    /// The time of the keyframe the video starts at, later than `time` when that is a pre-roll's.
+    key: u64,
 }
 
 /// A pulled start that a seek follows reads nothing until that seek but the Cues it was not given,
@@ -1352,7 +1408,19 @@ const LEAD_SLACK: u32 = 64 << 10;
 enum Read {
     Walk,
     Wait,
+    /// The walk for the captions below zero ahead of the cued read.
+    Below,
     Cued,
+}
+
+/// How the last run read, known at its first pass. Until then the index goes back for the
+/// captions as a pushed run needs, which reads nothing aside.
+#[cfg(feature = "mkv_demux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Input {
+    Unknown,
+    Pulled,
+    Pushed,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -1513,6 +1581,7 @@ impl MkvDemux {
                 pool: (0, 0),
                 lace: Vec::new(),
                 stash: None,
+                past: Past::Unread,
                 dry: false,
             },
             rated: None,
@@ -1540,6 +1609,7 @@ impl MkvDemux {
                 false_cues: FalseCues::default(),
                 reserve: None,
                 hop: false,
+                lead: 0,
             },
             side: Side { read: [CuesRead::Done; 2], now: Extras::default(), publisher, handle },
             cued: None,
@@ -1547,7 +1617,9 @@ impl MkvDemux {
             cued_from: 0,
             up: None,
             up_off: false,
-            pushed: false,
+            input: Input::Unknown,
+            below: Below::Unread,
+            cued_over: false,
             walk_from: 0,
             cluster_at: 0,
             lost: 0,
@@ -1563,6 +1635,7 @@ impl MkvDemux {
             still_done: false,
             held_false_keys: [None; 8],
             sought: None,
+            led: None,
             reach: None,
         }
     }
@@ -1670,11 +1743,11 @@ impl MkvDemux {
             .filter(|h| h.id == Side::IDS[kind])
             .and_then(|h| h.size.map(|size| size.saturating_add(h.data_start as u64)));
         match end {
-            Some(end)
-                if end > data.len() as u64 && data.len() == len as usize && len == SIDE_FIRST =>
-            {
+            Some(end) if end > data.len() as u64 && data.len() == len as usize => {
                 if end <= Side::MAX[kind] {
-                    self.side.read[kind] = CuesRead::Want { at, len: end as u32 };
+                    // no more at once than SIDE_STEP times what the file was seen to hold
+                    let len = end.min(u64::from(len) * SIDE_STEP) as u32;
+                    self.side.read[kind] = CuesRead::Want { at, len };
                     return true;
                 }
                 log!(ctx, Level::Debug, "side_too_large", at = at, bytes = end);
@@ -1777,7 +1850,7 @@ impl MkvDemux {
         let (seek, pads) = (&mut self.seek, &self.pad_tracks);
         let linked = || pads.iter().filter(|pt| pt.linked).map(|pt| pt.track_number);
         let of = &mut seek.of_cues;
-        let now = !self.pushed && !self.up_off;
+        let now = self.input == Input::Pulled && !self.up_off;
         if of.aside_on != now {
             of.aside_on = now;
             of.sets.clear();
@@ -1863,7 +1936,11 @@ impl MkvDemux {
             unread,
             lead: Vec::new(),
         };
-        let index = index.led_from(self.seek.parsed.first_cluster);
+        let mut index = index.led_from(self.seek.parsed.first_cluster);
+        self.seek.lead = self.sound_lead();
+        if self.seek.lead > 0 && self.seek.cues.is_empty() {
+            warm_up(&mut index, self.seek.lead);
+        }
         self.rated = Some(index.clone());
         ctx.publish_index(index);
     }
@@ -2097,6 +2174,7 @@ impl MkvDemux {
         }
     }
 
+    #[inline]
     fn push_stamped(ctx: &mut Ctx, mut buf: Buffer, stamp: Stamp, len: usize, side: &[u8]) {
         buf.memory.set_len(len);
         buf.pts = Timestamp::from_nanos(stamp.pts_ns);
@@ -2475,8 +2553,8 @@ impl MkvDemux {
                     self.restart_ns = self.restart_ns.max(frame.pts_ns);
                 }
                 if self.read_to.is_none_or(|at| frame.pts_ns > at) {
-                    self.read_to = Some(frame.pts_ns);
                     let (at, from, tails) = (frame.pts_ns, self.restart_ns, &self.seek.tails[..]);
+                    self.read_to = Some(at);
                     if self.pad_tracks.iter().any(|pt| over_now(pt, at, from, tails)) {
                         // the ended pad's end goes out before anything read past it
                         self.front.push_front(frame);
@@ -2494,6 +2572,8 @@ impl MkvDemux {
                 let mut taken = false;
                 if frame.keyframe && !rap && key {
                     let verdict = match (opens, self.key_backs < MAX_KEY_BACKS, still.is_some()) {
+                        // a search without Cues goes further back itself, its tries are bounded
+                        _ if self.sought.is_some() => FalseKey::Delta,
                         (true, true, _) => FalseKey::Held,
                         (true, false, true) => FalseKey::Delta,
                         (true, false, false) => FalseKey::Taken,
@@ -2548,7 +2628,10 @@ impl MkvDemux {
     fn cue_out(&mut self, idx: usize, mut frame: Out, point: u64) -> Option<(usize, Out)> {
         let pts = frame.pts_ns;
         if pts == PTS_NONE {
-            return Some((idx, frame));
+            // it follows the held one in its lace
+            let Some(cue) = self.pad_tracks[idx].cue.take() else { return Some((idx, frame)) };
+            self.front.push_front(frame);
+            return Some((idx, cue));
         }
         let past = |c: &Out| pts > c.pts_ns.saturating_add(CUE_WAIT_NS).max(point);
         let due = |(i, pt): (usize, &PadTrack)| i != idx && pt.cue.as_ref().is_some_and(past);
@@ -2557,7 +2640,7 @@ impl MkvDemux {
             return self.pad_tracks[late].cue.take().map(|cue| (late, cue));
         }
         let pt = &mut self.pad_tracks[idx];
-        if pt.kind != Kind::Other {
+        if !pt.caption {
             return Some((idx, frame));
         }
         if frame.duration_ns.is_none() {
@@ -2641,11 +2724,23 @@ impl MkvDemux {
             discard_ns,
             cluster,
         } = frame;
-        // A picture stands on past zero, of the sound what is before it is not heard.
+        // A picture stands on past zero. A block of sound that starts before it is not played,
+        // the part behind zero neither (RFC 9559 section 11.2).
         let early = early && self.pad_tracks[idx].kind == Kind::Audio;
         if early && self.pad_tracks[idx].pcm {
             self.drop_unframed(bytes, t35);
             return false;
+        }
+        if discard_ns > 0 && self.pad_tracks[idx].pcm {
+            // no decoder comes behind it that cuts the padding
+            let track = &self.pad_tracks[idx].track;
+            let stride = u64::from(track.channels) * u64::from(track.bit_depth.div_ceil(8));
+            let shape = (track.sampling_frequency, stride);
+            let keep = |len| unpadded(shape, len, discard_ns);
+            match &mut bytes {
+                Bytes::Owned(data) => data.truncate(keep(data.len())),
+                Bytes::View(view, _) => view.set_len(keep(view.len())),
+            }
         }
         if !self.pad_tracks[idx].started {
             // ahead of the frame the pad starts with, which the answer frames
@@ -2655,8 +2750,8 @@ impl MkvDemux {
             self.drop_unframed(bytes, t35);
             return false;
         };
-        let opus = self.pad_tracks[idx].opus;
-        let webvtt = self.pad_tracks[idx].webvtt;
+        let pt = &self.pad_tracks[idx];
+        let (webvtt, reordered) = (pt.webvtt, pt.reorder.is_some());
         let mut side = std::mem::take(&mut self.side_buf);
         let side_len = if webvtt { 0 } else { side_records(&t35, &mut side) };
         if (side_len > 0 || webvtt)
@@ -2665,6 +2760,7 @@ impl MkvDemux {
             *own = false;
         }
         let as_is = match &mut bytes {
+            _ if reordered => false,
             Bytes::View(view, true) => {
                 let n = view.len();
                 reframer.reframe_in_place(&mut view.as_mut_full()[..n])
@@ -2683,13 +2779,16 @@ impl MkvDemux {
             Bytes::Owned(data) => &data[..],
             Bytes::View(view, _) => view.data(),
         };
-        let in_pool = !as_is && !webvtt && how == Emit::Bounded && reframer.rewrites_in_place(data);
-        // An Opus packet times itself, less the Block's DiscardPadding, so the decoder cuts the
-        // padding off the end.
-        let duration_ns = match opus {
-            true => codec::opus_ns(data).map(|ns| ns.saturating_sub(discard_ns)).or(duration_ns),
-            false => duration_ns,
-        };
+        let in_pool = !as_is
+            && !webvtt
+            && !reordered
+            && how == Emit::Bounded
+            && reframer.rewrites_in_place(data);
+        // A frame that times itself lasts that long less the Block's DiscardPadding, so the
+        // decoder cuts the padding off the end (RFC 9559 5.1.3.5.7).
+        let whole_ns = self.pad_tracks[idx].lasts.frame(data, discard_ns > 0);
+        let padded = discard_ns > 0 && whole_ns.is_some();
+        let duration_ns = whole_ns.map(|ns| ns.saturating_sub(discard_ns)).or(duration_ns);
         let reframed = if webvtt {
             let addition = match &t35 {
                 Bytes::Owned(v) => &v[..],
@@ -2717,15 +2816,19 @@ impl MkvDemux {
                 pt.last_cluster = cluster;
                 // An untagged buffer reads as unknown, which a muxer takes for a keyframe.
                 let mut flags = if keyframe { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
-                if std::mem::take(&mut self.pad_tracks[idx].discont) {
+                if std::mem::take(&mut pt.discont) {
                     flags |= BufferFlags::DISCONT;
                 }
                 if early {
                     flags |= BufferFlags::DECODE_ONLY;
                 }
-                let pad = self.pad_tracks[idx].pad;
-                let stamp = Stamp { pad, pts_ns, duration_ns, flags };
-                let sent = if in_pool {
+                if padded {
+                    flags |= BufferFlags::PADDED;
+                }
+                let stamp = Stamp { pad: pt.pad, pts_ns, duration_ns, flags };
+                let sent = if reordered {
+                    self.send_reordered(ctx, idx, stamp, reframed, how)
+                } else if in_pool {
                     self.send_rewritten(ctx, stamp, data, &side[..side_len])
                 } else if !as_is {
                     self.send(ctx, stamp, reframed, how, &side[..side_len])
@@ -2761,6 +2864,48 @@ impl MkvDemux {
             self.reader.recycle(data);
         }
         emitted
+    }
+
+    /// Holds `bytes` until its presentation stamp is known, `stamp` has its block's time, and
+    /// sends the frames stamped by it. A still shows its one picture at once.
+    fn send_reordered(
+        &mut self,
+        ctx: &mut Ctx,
+        idx: usize,
+        stamp: Stamp,
+        bytes: &[u8],
+        how: Emit,
+    ) -> bool {
+        let pt = &mut self.pad_tracks[idx];
+        let Some(reorder) = pt.reorder.as_mut().filter(|_| !bytes.is_empty()) else {
+            return false;
+        };
+        let slot = Some(stamp.pts_ns).filter(|&at| at != PTS_NONE);
+        let took = reorder.push(bytes, slot, stamp.flags, stamp.duration_ns);
+        if ctx.still() {
+            reorder.show_front();
+        }
+        self.send_stamped(ctx, idx, how);
+        // a still goes on to the next key past a VOP not coded
+        took || !ctx.still()
+    }
+
+    fn send_stamped(&mut self, ctx: &mut Ctx, idx: usize, how: Emit) {
+        let pad = self.pad_tracks[idx].pad;
+        let Some(mut reorder) = self.pad_tracks[idx].reorder.take() else { return };
+        while let Some((pts_ns, unit)) = reorder.front() {
+            let stamp = Stamp { pad, pts_ns, duration_ns: unit.duration_ns, flags: unit.flags };
+            self.send(ctx, stamp, unit.bytes, how, &[]);
+            reorder.pop();
+        }
+        self.pad_tracks[idx].reorder = Some(reorder);
+    }
+
+    /// The track ended, the frames still held show in the order known.
+    fn finish_reordered(&mut self, ctx: &mut Ctx, idx: usize) {
+        let Some(reorder) = self.pad_tracks[idx].reorder.as_mut() else { return };
+        reorder.finish();
+        self.send_stamped(ctx, idx, Emit::Exact);
     }
 
     fn say_gaps(&mut self, ctx: &mut Ctx, idx: usize, pts_ns: u64) {
@@ -2870,9 +3015,14 @@ impl MkvDemux {
     /// True when one ended.
     fn end_over(&mut self, ctx: &mut Ctx) -> bool {
         let Some(at) = self.read_to else { return false };
-        let (from, tails) = (self.restart_ns, &self.seek.tails[..]);
+        let from = self.restart_ns;
         let mut ended = false;
-        for pt in self.pad_tracks.iter_mut().filter(|pt| over_now(pt, at, from, tails)) {
+        for idx in 0..self.pad_tracks.len() {
+            if !over_now(&self.pad_tracks[idx], at, from, &self.seek.tails) {
+                continue;
+            }
+            self.finish_reordered(ctx, idx);
+            let pt = &mut self.pad_tracks[idx];
             pt.over = true;
             ended = true;
             let (track, last) = (pt.track_number, pt.read_to.unwrap_or(from));
@@ -2960,7 +3110,70 @@ impl MkvDemux {
     fn landed(&mut self, ctx: &Ctx) -> bool {
         let walk = &self.pull.walk;
         let at = (walk.cluster_base_tick.max(0) as u64).saturating_mul(walk.scale);
-        self.lands(ctx, walk.cluster, at)
+        let cluster = walk.cluster;
+        // asked for each block, the Cues lead to the first alone
+        (self.led.is_some() && self.misled(ctx, Some((cluster, at))))
+            || self.lands(ctx, cluster, at)
+    }
+
+    /// Whether the Cues put the seek where no Cluster of its time is, as those of a file changed or
+    /// cut since they were written do. It goes by estimate then, as without Cues, and the walk
+    /// starts over. A Cluster later than the cue has not the block the cue names. The Cues stay,
+    /// one Cluster damaged says nothing of the others.
+    fn misled(&mut self, ctx: &Ctx, landed: Option<(u64, u64)>) -> bool {
+        let Some(Led { byte, time, key }) = self.led.take() else { return false };
+        // a block may lie ahead of its Cluster's time by a few pictures
+        let fits = |(cluster, at): (u64, u64)| {
+            at <= time.saturating_add(if cluster == byte { crate::mkv::index::REORDER } else { 0 })
+        };
+        if landed.is_some_and(fits) {
+            return false;
+        }
+        if landed.is_none() && self.cut_before(byte) {
+            return false;
+        }
+        let (sought, at) = self.estimated(key);
+        log!(ctx, Level::Warn, "cue_misplaced", cued = byte, pts = time, at = at);
+        self.sought = Some(sought);
+        self.step_back(at, 0);
+        true
+    }
+
+    /// The search for the keyframe of a seek to `target` and where it starts by the file's length
+    /// and Duration alone.
+    fn estimated(&self, target: u64) -> (Sought, u64) {
+        let first = self.seek.parsed.first_cluster;
+        let sought = Sought::new(target, self.seek.grown.back(), first);
+        let at = match (self.seek.file_len, self.seek.duration.nanos()) {
+            (Some(len), Some(whole)) if whole > 0 => {
+                let want = u128::from(sought.want());
+                (want * u128::from(len) / u128::from(whole)).min(len.into()) as u64
+            }
+            _ => first,
+        };
+        (sought, at.max(first))
+    }
+
+    /// An estimate between the Cues of another track found nothing but the end. In a file that is
+    /// whole those lie and it goes by the length. False past the cut of one cut short.
+    fn past_the_end(&mut self, ctx: &Ctx, target: u64) -> bool {
+        let from = self.walk_from;
+        let (sought, at) = self.estimated(target);
+        if self.seek.cues.is_empty() || at >= from || self.cut_before(from) {
+            return false;
+        }
+        log!(ctx, Level::Warn, "cue_misplaced", cued = from, pts = target, at = at);
+        self.sought = Some(sought);
+        self.step_back(at, 0);
+        true
+    }
+
+    /// Whether the walk ended in a file cut short with `byte` past the cut. What a cue there names
+    /// is gone, no estimate finds it.
+    fn cut_before(&self, byte: u64) -> bool {
+        let read = self.pull.win.as_ref().map(|win| win.base + win.mem.len() as u64);
+        let len = read.unwrap_or(u64::MAX).min(self.seek.source_len.unwrap_or(u64::MAX));
+        byte >= len && self.seek.parsed.segment_end.is_some_and(|end| len < end)
     }
 
     fn lands(&mut self, ctx: &Ctx, cluster: u64, at: u64) -> bool {
@@ -3111,6 +3324,7 @@ impl MkvDemux {
             self.emit_all(ctx, pulled, point, None);
             // A track's last caption has no next block to end it.
             for idx in 0..self.pad_tracks.len() {
+                self.finish_reordered(ctx, idx);
                 if let Some(cue) = self.pad_tracks[idx].cue.take() {
                     self.emit_frame(ctx, idx, cue, Emit::Exact);
                 }
@@ -3149,6 +3363,7 @@ impl MkvDemux {
         }
         for pt in &mut self.pad_tracks {
             pt.held.drain(..).chain(pt.cue.take()).for_each(|f| Self::recycle(&mut self.reader, f));
+            pt.reorder.iter_mut().for_each(|reorder| reorder.reset());
         }
         self.resync();
     }
@@ -3171,6 +3386,7 @@ impl MkvDemux {
         for pt in &mut self.pad_tracks {
             (pt.started, pt.last, pt.gap, pt.read_to, pt.over) = (false, None, None, None, false);
             pt.walked = None;
+            pt.lasts.restart();
             pt.gate = match (pt.kind, point) {
                 (Kind::Video, _) => Gate::Keyframe { from: still },
                 (Kind::Audio, Some(point)) => {
@@ -3237,6 +3453,7 @@ impl MkvDemux {
             last_out = last,
         );
         pt.held.drain(..).chain(pt.cue.take()).for_each(|f| Self::recycle(&mut self.reader, f));
+        pt.reorder.iter_mut().for_each(|reorder| reorder.reset());
         (pt.pad, pt.linked, pt.started, pt.last, pt.gap) = (pad, on, false, None, None);
         (pt.read_to, pt.over, pt.walked) = (None, false, None);
         let from = restart.and_then(|target| target.at.nanos());
@@ -3249,9 +3466,10 @@ impl MkvDemux {
         };
     }
 
-    /// `stamp` is the stream time of the byte the source restarted at, not a media timestamp.
-    fn hold_video(&mut self, from: u64, stamp: Timestamp) {
-        if !stamp.nanos().is_some_and(|read_from| read_from < from) {
+    /// `stamp` is the stream time of the byte the source restarted at, not a media timestamp. A
+    /// key past `point` is the first cued, one the Cues leave out may come before it.
+    fn hold_video(&mut self, from: u64, stamp: Timestamp, point: u64) {
+        if from > point || !stamp.nanos().is_some_and(|read_from| read_from < from) {
             return;
         }
         self.held_video_from = Some(from);
@@ -3338,7 +3556,8 @@ impl MkvDemux {
             (Some(end), Some(len)) => Some(end.min(len)),
             (end, len) => end.or(len),
         };
-        self.pull.walk.end = parsed.segment_end;
+        self.pull.walk.head_end = parsed.segment_end;
+        self.pull.walk.head_len = parsed.first_cluster;
         seek.segment_data_start = parsed.segment_data_start();
         let (cues_at, head_at) = (parsed.cues_pos(), parsed.next_head());
         // A front SeekHead may name only another SeekHead, the one hop followed for Cues.
@@ -3367,8 +3586,8 @@ impl MkvDemux {
         let first = videos.clone().next().map(|pt| pt.track_number);
         let cued =
             |pt: &PadTrack| pt.kind == Kind::Video && seek.cues.track(pt.track_number).is_some();
-        let other = !videos.clone().any(cued) && self.pad_tracks.iter().any(cued);
-        let unkeyed = !self.pushed && first.is_some() && other;
+        let other = !videos.clone().any(cued) && !seek.cues.is_empty();
+        let unkeyed = self.input != Input::Pushed && first.is_some() && other;
         if unkeyed && !seek.unkeyed {
             // what was read under the Cues grew nothing
             seek.grown.jump(start);
@@ -3393,6 +3612,16 @@ impl MkvDemux {
         byte != 0 && byte != self.seek.segment_data_start
     }
 
+    /// How far ahead of its target a sound alone is read for its decoder, 0 beside video.
+    fn sound_lead(&self) -> u64 {
+        let linked = || self.pad_tracks.iter().filter(|pt| pt.linked);
+        if linked().any(|pt| pt.kind == Kind::Video) {
+            return 0;
+        }
+        let sounds = linked().filter(|pt| pt.kind == Kind::Audio);
+        sounds.map(|pt| audio_lead(&pt.track, self.seek.tick)).max().unwrap_or(0)
+    }
+
     /// Where the walk restarts for `from`, its time when that is an estimate. A cue-less file's
     /// estimated byte lands on the first keyframe after it, so it aims the keyframe spacing ahead
     /// of the target for one before it, no further back than the last one read before it.
@@ -3406,7 +3635,7 @@ impl MkvDemux {
         };
         let aim = at.saturating_sub(grown.back());
         let aimed = index.resolve(Timestamp(aim)).map_or(byte, |(aimed, _)| aimed.min(byte));
-        match grown.before(at).filter(|key| key.0 >= aimed) {
+        match grown.before(at.saturating_sub(self.sound_lead())).filter(|key| key.0 >= aimed) {
             Some((key, time)) => (key, Some(time)),
             None => (aimed, Some(aim)),
         }
@@ -3418,8 +3647,15 @@ impl MkvDemux {
     fn last_read(&self, from: SeekTarget) -> SeekTarget {
         let grown = &self.seek.grown;
         let keyed = self.seek.cues.is_empty() && grown.keyed(from.to_byte);
-        let seeks = keyed && self.video_from.map(Timestamp) == Some(from.at);
-        match grown.before(self.cued_from).filter(|key| seeks && key.0 > from.to_byte) {
+        // the key it was planned on, which a sound alone is read from ahead of
+        let planned = self.rated.as_ref().zip(self.video_from).is_some_and(|(index, key)| {
+            let entry = index.keyframe(Timestamp(key)).filter(|entry| entry.time_ns == key);
+            entry
+                .is_some_and(|entry| (entry.restart, entry.restart_ns) == (from.to_byte, from.at.0))
+        });
+        let seeks = keyed && planned;
+        let until = self.cued_from.saturating_sub(self.sound_lead());
+        match grown.before(until).filter(|key| seeks && key.0 > from.to_byte) {
             Some((to_byte, time)) => SeekTarget { to_byte, at: Timestamp(time) },
             None => from,
         }
@@ -3513,14 +3749,33 @@ impl MkvDemux {
         if let Some(c) = self.cued.as_mut() {
             c.restart(self.cued_from);
         }
+        self.below.leave();
+        if std::mem::take(&mut self.cued_over) {
+            self.cued_off = false;
+        }
         let from = self.last_read(from);
         let (aimed, aim) = self.aimed(from);
-        let kept = self.not_past_the_video(aimed);
+        // a cue may name a byte past what a file offset holds
+        let kept = self.not_past_the_video(aimed).min(i64::MAX as u64);
         let uncued = self.seek.grows() && self.seek.read == CuesRead::Done;
         let byte = if uncued && !ctx.still() { self.with_captions(kept) } else { kept };
         let target = from.at.nanos().filter(|_| uncued && !ctx.still() && aim.is_some());
+        let video = self.pad_tracks.iter().any(|pt| pt.linked && pt.kind == Kind::Video);
+        // gone back for captions with no video to wait for, it lands ahead of the reach
+        let target = match target {
+            Some(_) if byte < kept && !video => Some(self.cued_from.saturating_sub(CAPTION_REACH)),
+            target => target,
+        };
         let first = self.seek.parsed.first_cluster;
         self.sought = target.map(|target| Sought::new(target, self.seek.grown.back(), first));
+        let cued = !self.seek.grows() && !ctx.still() && kept == aimed.min(i64::MAX as u64);
+        let key = self.video_from.unwrap_or(0);
+        self.led = match from.at.nanos() {
+            Some(time) if cued && self.mid_segment(byte) => {
+                Some(Led { byte, time, key: key.max(time) })
+            }
+            _ => None,
+        };
         self.walk_at(byte);
         self.still_done = false;
         self.held_false_keys = [None; 8];
@@ -3534,6 +3789,9 @@ impl MkvDemux {
         let pull = &mut self.pull;
         pull.plan.reset();
         (pull.win, pull.stash) = (None, None);
+        if matches!(pull.past, Past::Asked { .. }) {
+            pull.past = Past::Unread;
+        }
         pull.walk.restart(byte, resync);
         pull.walk.lead = lead;
         if uncued && !ctx.still() {
@@ -3547,7 +3805,7 @@ impl MkvDemux {
         if let Some(video_from) = self.video_from.take() {
             // the index may have learned a keyframe since the seek was planned
             let key = self.seek.grown.before(video_from).filter(|_| uncued);
-            self.hold_video(key.map_or(video_from, |key| key.1), from.at);
+            self.hold_video(key.map_or(video_from, |key| key.1), from.at, self.cued_from);
         }
         if byte < kept {
             // read for the captions, the pictures there are not
@@ -3616,6 +3874,13 @@ impl MkvDemux {
                 c.served(tag, buf.memory);
                 continue;
             }
+            if self.pull.past == (Past::Asked { tag }) {
+                self.pull.past = Past::Read;
+                if buf.memory.is_empty() {
+                    self.cut_short(ctx);
+                }
+                continue;
+            }
             if self.pull.plan.probe.take_if(|probe| *probe == tag).is_some() {
                 self.pull.walk.probed(buf.memory.data(), &self.seek.parsed.tracks);
                 continue;
@@ -3662,6 +3927,15 @@ impl MkvDemux {
         self.ask_up(ctx);
         match self.read_mode(ctx) {
             Read::Wait => return Ok(Flow::Ok),
+            Read::Below => {
+                self.pull.dry = false;
+                self.walk_steps(ctx)?;
+                if self.below.reading() {
+                    return Ok(Flow::Ok);
+                }
+                self.read_mode(ctx);
+                return Ok(self.pull_cued(ctx));
+            }
             Read::Cued => {
                 let flow = self.pull_cued(ctx);
                 if self.cued.is_some() {
@@ -3710,8 +3984,8 @@ impl MkvDemux {
         Ok(Flow::Ok)
     }
 
-    /// Sparse tracks alone are read by their Cues when those place every block. Anything else is
-    /// walked.
+    /// Captions alone are read by their Cues when those place every block and the muxer is known
+    /// to cue each. Anything else is walked.
     // Cold path, once a run and per link change.
     #[allow(clippy::disallowed_methods)]
     fn read_mode(&mut self, ctx: &Ctx) -> Read {
@@ -3720,6 +3994,9 @@ impl MkvDemux {
         }
         if self.cued_off {
             return Read::Walk;
+        }
+        if self.below.reading() {
+            return Read::Below;
         }
         let linked: Vec<&PadTrack> = self.pad_tracks.iter().filter(|pt| pt.linked).collect();
         if linked.is_empty() || linked.iter().any(|pt| pt.kind != Kind::Other) {
@@ -3730,7 +4007,17 @@ impl MkvDemux {
             return Read::Wait;
         }
         let numbers: Vec<u64> = linked.iter().map(|pt| pt.track_number).collect();
-        match Cued::refs(&self.seek.cues, &numbers).filter(|r| !r.is_empty() && self.seek.whole) {
+        let every =
+            self.seek.whole && self.seek.parsed.cues_captions && linked.iter().all(|pt| pt.caption);
+        let below = self.below.found();
+        let refs = if every { Cued::refs(&self.seek.cues, &numbers, below) } else { None };
+        match refs.filter(|refs| !refs.is_empty()) {
+            Some(_) if matches!(self.below, Below::Unread) && self.cued_from < CAPTION_REACH => {
+                self.below = Below::Reading { found: Vec::new(), seen: false };
+                self.pull.walk.restart(self.seek.parsed.first_cluster, false);
+                self.pull.walk.window = BLOCK_FIRST;
+                Read::Below
+            }
             Some(refs) => {
                 log!(ctx, Level::Debug, "cued", blocks = refs.len() as u64, from = self.cued_from);
                 self.up = None;
@@ -3771,7 +4058,23 @@ impl MkvDemux {
             log!(&*ctx, Level::Warn, "cued_dropped", blocks = u64::from(c.dropped));
             c.dropped = 0;
         }
-        if c.done() && !self.pull.plan.asked_all {
+        let ended = c.done() && !self.pull.plan.asked_all;
+        // the Cues of the first file name nothing of one joined behind it
+        let len = self.seek.source_len.unwrap_or(u64::MAX);
+        let last = c.last_cluster();
+        // the end of a Segment of unknown size is behind its Cues, as a rule its last element
+        let parsed = &self.seek.parsed;
+        let end = parsed.segment_end.or(parsed.cued_at).or(parsed.cues_pos());
+        if let Some(end) = end.filter(|&end| ended && last < end && end < len) {
+            (self.cued, self.cued_off, self.cued_over) = (None, true, true);
+            (self.led, self.sought) = (None, None);
+            self.pull.plan.reset();
+            (self.pull.win, self.pull.stash) = (None, None);
+            self.pull.walk.restart_behind(end);
+            self.pull.walk.window = BLOCK_FIRST;
+            return Flow::Ok;
+        }
+        if ended {
             self.pull.plan.asked_all = true;
             ctx.end_asks(Self::IN);
         }
@@ -3852,7 +4155,13 @@ impl MkvDemux {
     }
 
     fn leave_cued(&mut self) {
-        self.cued_off = false;
+        self.cued_off = self.cued_over;
+        if self.below.reading() {
+            self.below.leave();
+            self.pull.plan.reset();
+            (self.pull.win, self.pull.stash) = (None, None);
+            self.pull.walk.restart(self.walk_from, self.mid_segment(self.walk_from));
+        }
         let Some(c) = self.cued.take() else { return };
         if let Some((byte, at)) = c.resume_byte().zip(c.resume_time()) {
             self.cued_from = at;
@@ -3860,6 +4169,50 @@ impl MkvDemux {
             (self.pull.win, self.pull.stash) = (None, None);
             self.pull.walk.restart(byte, false);
         }
+    }
+
+    /// Walks past a block or the end looking for the captions below zero, None for another step.
+    /// False once they are known, the cued read then starts.
+    fn below_past(&mut self, step: Step) -> Option<bool> {
+        let walk = &mut self.pull.walk;
+        let (track, time_ns, early, to) = match step {
+            Step::Frame { track, pts_ns, early, to, .. } => (track, pts_ns, early, to),
+            Step::Block { from, to, next, .. } => {
+                let win = self.pull.win.as_ref()?;
+                let body = win.mem.data().get((from - win.base) as usize..(to - win.base) as usize);
+                let Some((track, rel, _, _)) = body.and_then(|body| parse_block_header(body).ok())
+                else {
+                    walk.pos = next;
+                    return Some(true);
+                };
+                let (time_ns, before) = block_pts_ns(walk.cluster_base_tick, rel, walk.scale);
+                (track, time_ns, before > 0, next)
+            }
+            Step::End => {
+                self.below.end();
+                self.pull.plan.reset();
+                self.pull.win = None;
+                return Some(false);
+            }
+            Step::Window { .. } | Step::Skip { .. } | Step::Probe { .. } => return None,
+        };
+        let kind =
+            |kind| self.pad_tracks.iter().any(|pt| pt.track_number == track && pt.kind == kind);
+        let relative = walk.pos.saturating_sub(walk.cluster_data);
+        let place = Ref { track, time_ns, cluster: walk.cluster, relative, duration_ns: None };
+        let (caption, video) = (kind(Kind::Other), kind(Kind::Video));
+        let on = self.below.passed(Passed { place, early, caption, video });
+        if matches!(step, Step::Frame { .. }) {
+            self.pull.win = None;
+            self.pull.plan.leave_window();
+        }
+        walk.pos = to;
+        if !on {
+            self.below.end();
+            self.pull.plan.reset();
+            self.pull.win = None;
+        }
+        Some(on)
     }
 
     /// One Warning per drive names the last damage walked past, as the push path does. A run of
@@ -3882,6 +4235,10 @@ impl MkvDemux {
     /// Keeps [`crate::mkv::pull::AHEAD`] windows of the chain asked while the bytes allow, never
     /// waiting on room the walk itself needs.
     fn ask_ahead(pull: &mut Pulled, ctx: &mut Ctx) {
+        // as a rule nothing follows there
+        if pull.walk.behind {
+            return;
+        }
         let (bytes, ranges) = pull.caps;
         while let Some((offset, len)) = pull.plan.ahead(&pull.walk) {
             let room = pull.plan.ranges < ranges && pull.plan.held + u64::from(len) <= bytes;
@@ -3896,6 +4253,16 @@ impl MkvDemux {
                 return;
             }
             pull.plan.linked(&mut pull.walk, offset, len);
+        }
+    }
+
+    /// Says once that the file, read to its end, ends ahead of its Segment.
+    fn cut_short(&mut self, ctx: &mut Ctx) {
+        let Some((stated, len)) = self.seek.cut() else { return };
+        if !std::mem::replace(&mut self.pull.plan.warned, true) {
+            let element = ctx.element();
+            let error = demux_failed(ctx, DemuxError::CutShort { stated, len });
+            ctx.post(BusMessage::Warning { element, error });
         }
     }
 
@@ -3915,7 +4282,13 @@ impl MkvDemux {
             if let Some(byte) = pull.walk.cluster_at.take().filter(|_| grow) {
                 seek.grown.cluster(byte);
             }
-            if matches!(step, Step::Block { .. } | Step::Frame { .. }) && self.landed(ctx) {
+            if self.below.reading() {
+                match self.below_past(step) {
+                    Some(true) => continue,
+                    Some(false) => return Ok(false),
+                    None => {}
+                }
+            } else if matches!(step, Step::Block { .. } | Step::Frame { .. }) && self.landed(ctx) {
                 continue;
             }
             let (pull, seek, reach) = (&mut self.pull, &mut self.seek, self.reach);
@@ -3969,6 +4342,9 @@ impl MkvDemux {
                     }
                 }
                 Step::End if reach.is_some() => self.reached(ctx),
+                Step::End if self.led.is_some() => {
+                    self.misled(ctx, None);
+                }
                 // the frames read may still find the keyframe sought, the end finds none
                 Step::End if self.sought.is_some() => {
                     if !pull.plan.items.is_empty() {
@@ -3983,7 +4359,11 @@ impl MkvDemux {
                     let read = pull.win.as_ref().map_or(0, |w| w.base + w.mem.len() as u64);
                     let target = self.sought.as_ref().map_or(0, |sought| sought.target);
                     let end = seek.duration.nanos().unwrap_or(u64::MAX).max(target + 1);
-                    if read <= self.walk_from || !self.lands(ctx, u64::MAX, end) {
+                    let found = match read <= self.walk_from {
+                        true => self.past_the_end(ctx, target),
+                        false => self.lands(ctx, u64::MAX, end),
+                    };
+                    if !found {
                         self.sought = None;
                     }
                 }
@@ -4005,6 +4385,26 @@ impl MkvDemux {
                 // be to ask
                 Step::End if self.up.is_some() => {
                     while pull.plan.give_back(0) {}
+                    return Ok(false);
+                }
+                Step::End
+                    if seek.cut().is_some() && !pull.plan.warned && pull.past != Past::Read =>
+                {
+                    while pull.plan.give_back(0) {}
+                    if pull.past != Past::Unread {
+                        return Ok(false);
+                    }
+                    let Ok(Some(buf)) = ctx.try_alloc_sized(1) else {
+                        if grow_pool(ctx).is_none() {
+                            pull.dry = true;
+                            return Ok(false);
+                        }
+                        continue;
+                    };
+                    let (offset, tag) = (seek.source_len.unwrap_or(0), pull.plan.next_tag);
+                    if ctx.ask(Self::IN, Ask { offset, len: 1, tag, buf }).is_ok() {
+                        (pull.plan.next_tag, pull.past) = (tag + 1, Past::Asked { tag });
+                    }
                     return Ok(false);
                 }
                 Step::End => {
@@ -4194,7 +4594,7 @@ impl MkvDemux {
                         Need::Front => match pull.plan.enter_front() {
                             Some(win) => {
                                 pull.win = Some(win);
-                                if still.is_none() {
+                                if still.is_none() && !self.below.reading() {
                                     Self::ask_ahead(pull, ctx);
                                 }
                                 continue;
@@ -4396,15 +4796,19 @@ fn walked_key(pads: &[PadTrack], tracks: &[Track], p: &Planned) -> bool {
 }
 
 #[cfg(feature = "mkv_demux")]
-fn keyed_by(track: &Track, unstated: Option<Unstated>) -> Option<KeyedBy> {
+fn keyed_by(track: &Track, reframer: Reframer, unstated: Option<Unstated>) -> Option<KeyedBy> {
     let syntax = match track.codec_id.as_str() {
         "V_MPEG4/ISO/AVC" => NalSyntax::Avc,
         "V_MPEGH/ISO/HEVC" => NalSyntax::Hevc,
         "V_VP8" => return Some(KeyedBy::Vp8),
         _ => return None,
     };
-    let size = length_size(syntax, &track.codec_private);
     // units are read as the reframer reads them
+    let size = match reframer {
+        // the sets of its CodecPrivate are Annex B, so are its blocks
+        Reframer::Passthrough => 0,
+        _ => length_size(syntax, &track.codec_private),
+    };
     Some(KeyedBy::Nal(syntax, unstated.map_or(size, |told| told.length_size as u8)))
 }
 
@@ -4453,8 +4857,16 @@ impl Element for MkvDemux {
                 let number = track.track_number;
                 log!(&*ctx, Level::Warn, "codec_private_bad", track = number, family = family);
             }
-            // A record that does not parse leaves no head to lead the stored units.
-            let can_store = !codec_head.is_empty() && matches!(reframer, Reframer::Nal { .. });
+            let step = track.default_duration_ns.unwrap_or(0);
+            let reorder = Order::of(family).filter(|_| track.decode_timed).map(|order| {
+                let retime = Retime::new(order, step, &codec_head);
+                Box::new(Reorder::new(retime, BufferFlags::DELTA))
+            });
+            // A record that does not parse leaves no head to lead the stored units, and pictures
+            // are ordered by their Annex B ones.
+            let can_store = reorder.is_none()
+                && !codec_head.is_empty()
+                && matches!(reframer, Reframer::Nal { .. });
             let name = format!("src_track{}", track.track_number);
             let kind = match family {
                 f if codec::is_video_family(f) => Kind::Video,
@@ -4498,18 +4910,20 @@ impl Element for MkvDemux {
                 track: track.clone(),
                 started: false,
                 kind,
-                opus: family == "opus",
+                lasts: Lasts::of(family, &track.codec_private),
                 pcm: matches!(family, "audio/raw" | "pcm"),
                 unstated,
                 webvtt: track.codec_id == "S_TEXT/WEBVTT",
                 pre_roll_ns: codec::lead_of(track).pre_roll,
-                keyed_by: keyed_by(track, unstated),
+                keyed_by: keyed_by(track, reframer, unstated),
                 read_to: None,
                 over: false,
                 gate: Gate::Open,
                 held: Vec::new(),
+                caption: is_caption(track),
                 cue: None,
                 discont: false,
+                reorder,
             });
         }
         self.index_head(ctx);
@@ -4539,7 +4953,12 @@ impl Element for MkvDemux {
         self.reader = MatroskaReader::new();
         // A seek landing before the header was pushed still knows the tracks and scale.
         let duration = self.seek.duration.nanos();
-        self.reader.seed(&self.seek.parsed.tracks, self.seek.tick, duration);
+        let parsed = &self.seek.parsed;
+        self.reader.seed(&parsed.tracks, self.seek.tick, duration);
+        self.reader.pass_head(parsed.first_cluster, parsed.segment_end);
+        if let Some((at, cause)) = parsed.damage.clone() {
+            damaged(ctx, at, cause);
+        }
         if let CuesRead::Asked { at, len, .. } = self.seek.read {
             self.seek.read = CuesRead::Want { at, len };
         }
@@ -4569,6 +4988,8 @@ impl Element for MkvDemux {
         self.pull.pool = (stats.bytes_budget, stats.max_slots);
         self.pull.walk.set_cap((stats.bytes_budget / 4).clamp(256, u32::MAX as u64) as u32);
         (self.cued, self.cued_off, self.cued_from, self.walk_from) = (None, false, 0, 0);
+        self.cued_over = false;
+        self.below.leave();
         self.up = None;
         (self.read_to, self.restart_ns, self.false_key, self.reach) = (None, 0, None, None);
         (self.rap_read, self.key_backs) = (None, 0);
@@ -4621,6 +5042,8 @@ impl MkvDemux {
                 scan = scan,
                 held = self.hold == Hold::Holding
             );
+            let known = self.input == Input::Pulled;
+            let from = if known { from } else { self.now_pulled(ctx, from) };
             // once a restart, the walk that starts at the key it found reaches for none
             self.reach = self.reaches(ctx);
             self.restart_pull(ctx, from);
@@ -4628,14 +5051,9 @@ impl MkvDemux {
         if ctx.pulls(Self::IN) {
             return self.pull(ctx, inputs);
         }
-        if !self.pushed {
-            // nothing is read aside of a pushed stream, its restarts go back for the captions
-            self.pushed = true;
-            let aside = self.seek.of_cues.aside_on && !self.seek.of_cues.aside.is_empty();
-            if aside || self.seek.unkeyed {
-                self.seek.unkeyed = false;
-                self.publish(ctx);
-            }
+        let before = std::mem::replace(&mut self.input, Input::Pushed);
+        if std::mem::take(&mut self.seek.unkeyed) || before == Input::Pulled {
+            self.publish(ctx);
         }
         if let CuesRead::Want { .. } = self.seek.read {
             self.seek.read = CuesRead::Done;
@@ -4654,7 +5072,7 @@ impl MkvDemux {
         while let Some(buf) = inputs.pop() {
             self.taken += buf.memory.len() as u64;
             if let Some(from) = self.video_from.take() {
-                self.hold_video(from, buf.pts);
+                self.hold_video(from, buf.pts, Self::point(ctx));
                 if let Some(held) = self.held_video_from.take() {
                     log!(&*ctx, Level::Debug, "hold_video", from = held, read_from = buf.pts);
                 }
@@ -4686,10 +5104,39 @@ impl MkvDemux {
         Ok(Flow::Ok)
     }
 
+    /// The run turned out to be pulled. A seek sent before was planned on a pushed run's index,
+    /// it starts where this run's puts the same key.
+    // Cold path, once a run.
+    fn now_pulled(&mut self, ctx: &Ctx, from: SeekTarget) -> SeekTarget {
+        self.input = Input::Pulled;
+        if self.seek.cues.is_empty() {
+            return from;
+        }
+        let point = Timestamp(self.cued_from);
+        let start = |index: Option<&Index>| {
+            let entry = index?.keyframe(point)?;
+            Some(SeekTarget { to_byte: entry.restart, at: Timestamp(entry.restart_ns) })
+        };
+        let planned = start(self.rated.as_ref()).is_some_and(|planned| planned == from);
+        self.follow_linked(true);
+        self.publish(ctx);
+        start(self.rated.as_ref()).filter(|_| planned).unwrap_or(from)
+    }
+
     fn on_event(&mut self, ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
         match event {
             Event::Eos => {
+                let read = match ctx.pulls(Self::IN) {
+                    true => Ok(()),
+                    false => self.reader.finish(),
+                };
+                self.grow_pushed();
                 self.flush_exact(ctx);
+                if !ctx.pulls(Self::IN) && self.reader.read_to() == self.seek.source_len {
+                    self.cut_short(ctx);
+                }
+                self.warn_undecoded(ctx);
+                read.map_err(|e| demux_failed(ctx, DemuxError::Parse(e)))?;
                 if self.seek.cues.is_empty() && self.seek.grown.unpublished() {
                     self.publish(ctx);
                 }
@@ -4723,7 +5170,8 @@ impl MkvDemux {
                 }
                 self.relink(ctx, *pad, *on, *restart);
                 self.follow_linked(false);
-                if !self.seek.cues.is_empty() {
+                let warms = self.seek.lead != self.sound_lead();
+                if !self.seek.cues.is_empty() || warms && !self.seek.grown.entries.is_empty() {
                     self.publish(ctx);
                 }
             }
@@ -4789,6 +5237,19 @@ mod tests {
     fn run(mut gate: Gate, kind: Kind, frames: &[(u64, bool)]) -> (Vec<Pass>, Gate) {
         let verdicts = frames.iter().map(|&f| pass(&mut gate, kind, f, (None, 0), MS)).collect();
         (verdicts, gate)
+    }
+
+    /// A rate no sound has cuts the whole block and overflows nothing.
+    #[test]
+    fn padding_at_any_stated_rate_cuts_no_more_than_the_block() {
+        for (rate, stride, discard_ns, want) in [
+            (48_000.0, 4, 1_000_000, 1920 - 192),
+            (0.0, 4, 1_000_000, 1920),
+            (1e39, 4, 1_000_000, 0),
+            (f64::MAX, u64::MAX, u64::MAX, 0),
+        ] {
+            assert_eq!(unpadded((rate, stride), 1920, discard_ns), want, "{rate} Hz");
+        }
     }
 
     #[test]

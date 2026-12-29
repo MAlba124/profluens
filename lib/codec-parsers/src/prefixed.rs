@@ -70,6 +70,14 @@ pub fn for_each(sample: &[u8], length_size: u8, mut f: impl FnMut(usize, usize))
     }
 }
 
+/// Whether what is left at `at` of a sample of `sample_len` octets, behind a unit, is too short
+/// for a length. Such octets are no unit and are left out, refusing them lost the viewer the
+/// whole picture ahead of them. libavcodec leaves them out too (h2645_parse.c
+/// ff_h2645_packet_split).
+pub fn is_stray(sample_len: usize, at: usize, length_size: usize) -> bool {
+    at > 0 && at <= sample_len && sample_len - at < length_size
+}
+
 /// Whether every unit of `sample` has a four octet length, is not empty and ends inside. Such a
 /// sample turns into Annex B in place.
 pub fn four_byte_whole(sample: &[u8]) -> bool {

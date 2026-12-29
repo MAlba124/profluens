@@ -105,18 +105,47 @@ library is a dependency of any kind.
   duration, a size, flags and a composition offset, unsigned in version 0 and signed
   from version 1). `sidx` and `mfra`/`tfra`/`mfro` for the seek index. `styp`, `emsg`,
   `prft`, `free` and whatever the reader does not know are stepped over (§4.2).
+- **Sample entries.** The samples of a `traf` are of the entry its `tfhd` names, else its `trex`
+  (§8.8.3, §8.8.7), the first where there is none of that number. The track is of the default
+  entry, or of the first one known where that is not, so the clear start of an encrypted movie
+  plays.
 - **Offsets.** A `tfhd` base offset is an offset in the stream as it is fed. With
   `default-base-is-moof`, or with neither in a `moof`'s first `traf`, it is the first
   octet of the `moof`. With neither in a later `traf` it is where the data of the
   `traf` before ended (§8.8.7). A `trun` with no data offset goes on where the run
   before it ended (§8.8.8).
+- **Where the samples lie.** A run lies in the `mdat` it starts in. A `moof` is read with up to
+  32 `mdat` boxes behind it, some muxers write one a track. QuickTime records the `mdat` ahead
+  of its `moof`, so one behind no `moof` and with no sample of the tables is kept, up to
+  256 MiB, and read with the next `moof` too. A fragment that stores a track's samples out of
+  their order goes out by decode time where its `mdat` is no larger than that, else as stored.
+  Pushed or pulled, a larger `mdat` ahead of its `moof` is not kept and its samples are lost.
 - **Times.** A sample's decode time is its `tfdt` plus the durations before it, and with
-  no `tfdt` the track goes on where its last fragment ended. Of the edit list only the
+  no `tfdt` the track goes on where its last fragment ended, the first one where the samples
+  of the `moov` end. Of the edit list only the
   first edit's media time comes off and the empty edits ahead of it are added, all a
   fragmented movie writes. Pictures before that media time are stamped where the edit
   starts, and hidden but for the one its `trun` duration keeps up past it (§8.6.6). Every one
   is kept, also the groups no shown picture needs. A sync sample is one whose flags leave
-  `sample_is_non_sync_sample` clear (§8.8.3.1).
+  `sample_is_non_sync_sample` clear and do not say it depends on others, a `sample_depends_on`
+  of 1 (§8.8.3.1, §8.6.4.3). A caption lasts as long as its row states.
+- **Media shown twice.** §8.7 lets chunks lie on the same octets, QuickTime movies cut from
+  others have them. The walk goes on in the file and a pushed one cannot turn back, so a chunk
+  over another of its track is left out where that one has the lower number, ffmpeg plays it
+  again. Tracks over the same octets each put them out, as long as that stays within four times
+  the octets walked, the track that passes it is left out.
+- **Boxes cut short.** A `moov` that runs past the end of the file behind its media holds what
+  is there of it, so do its `trak` boxes and a `udta` in it. Any other box past the end of its
+  parent is not read, and a track that needs it is left out.
+- **Compressed movies.** QTFF puts the movie in a `cmov`, a `dcom` that names the compression
+  and a `cmvd` with its size and data. `zlib` is read, inflated to at most the stated size and
+  64 MiB, and another one is `Mp4Error::Compression`. The chunk offsets in it are of the file. A
+  reference movie (`rmra`) names other files and is not read, `Mp4Error::Unsupported`.
+- **Fragments that overlap.** §8.8.12 does not say which wins where a `tfdt` lies inside the
+  track's last fragment. What went out stays, a pushed stream cannot take it back, and the
+  samples of the later one that decode by the start of its last are decoded and not shown, as
+  ffmpeg does. A fragment that does not start inside the last one and end past it is a source that starts
+  over, and plays whole.
 - **One timeline across segments.** A source of segments flags the first buffer of each
   (`BufferFlags::SEGMENT`). With a `pts` the segment starts a stretch of the timeline at
   that stream time, and its `dts`, when set, is the media time that lands there. With no
@@ -127,19 +156,24 @@ library is a dependency of any kind.
 - **An init segment in the stream** (a `moov` behind the first) replaces the tracks when
   it describes as many, of the same kinds, and the pads send their codec head and their
   format again. One that repeats the last changes nothing. Any other is
-  `Mp4Error::InitChanged`.
+  `Mp4Error::InitChanged`. In a file a seek starts at its first byte again, by its first `moov`.
 - **Untrusted input.** A `moof` is gathered whole, up to 16 MiB, and read only once its
-  `mdat` is known. A sample has to lie inside that `mdat` and overlap no other, so a
-  fragment holds no more samples than its `mdat` has octets, and no more than 2^20. A
-  sample of no octets is not carried. A fragment that breaks a rule is cut where it does
-  and said (`Mp4Reader::take_error`). A box whose size is smaller than its header loses
-  the stream. Behind a source of segments the walk starts over at the next one, and a
-  file fails the element.
+  `mdat` is known. A sample has to lie inside that `mdat`. Samples may share octets, all of
+  them hold no more than the `mdat` does, so a fragment holds no more samples than its `mdat`
+  has octets, and no more than 2^20. A sample of no octets is not carried. A `traf` that breaks
+  a rule is cut where it does and said (`Mp4Reader::take_error`), the others are read. Where no
+  box starts, by a size smaller than its header, a type that is no text or a `moof` too large,
+  that is said and the walk goes on at the next `moof` that starts with an `mfhd` (§8.8.5). So it
+  does at one inside a box that is not known or behind the samples of an `mdat`, whose size is
+  damaged then. `free`, `skip` and `wide` are stepped over whole, editors leave old ones there. Zeroes
+  are passed over the same way and not said. A `moov` of other tracks loses the stream. Behind
+  a source of segments the walk starts over at the next one, and a file fails the element.
 - **Length.** The `mehd`, else the end of the last fragment the `mfra` names
   (`Tables::last_fragment`), else the end of the last `sidx` of the chain behind the head,
   followed a read a fragment by the sizes each names (`frag::TailAt`,
   `Tables::sidx_chain`) up to `frag::MAX_SIDX_READS` reads, past which the length reached
-  is scaled by bytes. An empty edit states no length.
+  is scaled by bytes. An empty edit states no length. A `sidx` that references others is followed
+  into the first, each of those ends where the next starts.
 - **Seeking.** `Tables::fragments` is the index, from a `sidx` in the head and the chain behind it
   or from the `mfra` handed to `Mp4Reader::indexed`. Their times are presentation times with the
   edit list applied (§8.8.10, §8.16.3), so its media time is not taken off again. A reference of a
@@ -182,9 +216,9 @@ library is a dependency of any kind.
   near the track that is timed. A pushed source cannot look back for the caption up, so with a
   text track such a movie is read from its first fragment there. So is one without a list on any
   source, MP4Box stores captions tens of seconds ahead of the pictures of their time.
-- **Not read.** A `sidx` that refers to another `sidx` is stepped over. `saio`/`saiz`
-  and `senc` (encrypted samples), `sbgp`/`sgpd` in a fragment, and the sample description
-  a `tfhd` or `trex` names, every sample of a fragment is taken to be of the first.
+- **Data ahead of its `moof`.** An `mfra` names the `moof`, so where the last one listed has its
+  data ahead of it a restart goes to the one listed before and passes over that.
+- **Not read.** `saio`/`saiz` and `senc` (encrypted samples) and `sbgp`/`sgpd` in a fragment.
 
 ## Sample descriptions (§8.5.2, §8.7.4)
 
@@ -204,6 +238,9 @@ The points a seek may land on are the samples of the `stss` and those of the `ra
 (`sgpd` and `sbgp` in the `stbl`), which holds the open points a writer leaves out of the `stss`.
 The version 2 default entry of an `sgpd`, a compact `csgp` and `num_leading_samples` are not
 read. A group of more than 2^20 samples is left out.
+Where the `stbl` ends in octets that are no box and name an `stss`, which pictures are keys is not
+known and none is called one. Such octets that name none are passed over, every picture is a key
+then as in any file without an `stss`.
 
 A sync sample of H.264 or H.265 is checked against its NAL types once read, a file without an
 `stss` and one that flags every sample of a fragment call all of theirs keys. Behind a seek a
@@ -231,8 +268,15 @@ stays inside it, the starts summed in movie ticks so they do not drift.
   later. A dwell (`media_rate` 0) presents nothing new for its duration, and a video sink
   keeps the picture shown before it. A segment duration of zero runs to the end of the
   media. The media ranges have to ascend. An edit at another rate, one that goes back in
-  media time and those after either are not followed, nor any past the 1024th, and the
-  track warns on the bus (`Mp4Error::EditList`).
+  media time or shows a part of it again and those after either are not followed, nor any
+  past the 1024th, and the track warns on the bus (`Mp4Error::EditList`).
+- **What plays of such a list.** The edits ahead of the one not followed, each where the list
+  puts it, and nothing behind them. The last picture stays up and the sound falls silent. The
+  track still lasts what its whole list spans. Each track goes by its own list, so tracks
+  with the same list stop together and one that goes back alone stops while the others play
+  on, in step either way. An edit at another rate that is the first of its track plays the
+  media from its start on at the normal rate, from where the list puts it to the end of the
+  media.
 - **Samples.** A sample whose presentation time (`dts + ctts`) lies in an edit is stamped
   where the edit puts it, its decode time moved by as much. Video keeps, for each edit,
   every sample from the sync sample at or before its first picture to its last picture in
@@ -288,14 +332,23 @@ scanner path allocates nothing.
   AudioSpecificConfig (ISO/IEC 14496-1 section 7.2.6.6), and MPEG audio by 0x6B
   (ISO/IEC 11172-3) or 0x69 (ISO/IEC 13818-3), announced `mp3`, whose `esds` carries no
   DecoderSpecificInfo. A Layer II stream is announced `mp3` too, the MPEG audio decoders
-  read the layer off each frame header.
+  read the layer off each frame header. The registered types 0xA5 and 0xA6 are AC-3 and
+  E-AC-3, 0xA9 is DTS and 0xDD is Vorbis, as FFmpeg writes it, its three headers Xiph laced
+  in the DecoderSpecificInfo, or each behind its 16 bit length. Vorbis without them stays `bytes`.
+- **`mlpa`** is Dolby TrueHD. Its samplerate is 32 bits whole and not 16.16, the rate and the
+  channels are taken from the format_info of its `dmlp`.
+- **QuickTime's own names** for codecs decoded here are mapped as FFmpeg maps them
+  (`isom_tags.c`, `riff.c`), pictures in MPEG-1, MPEG-2 (HDV, IMX and XDCAM too), MPEG-4 ASP
+  and VP8, sound in AC-3, DTS, MPEG audio and PCM. Motion JPEG, `ima4`, MACE, u-law, GSM and
+  others no decoder here takes are `bytes`, their packets cut right all the same (below).
 - **`fLaC`** is FLAC in ISOBMFF (the encapsulation the xiph flac repository publishes).
   Its `dfLa` is a FullBox of version 0 holding the native metadata
   blocks, STREAMINFO first. The demuxer rebuilds `fLaC` and those blocks into a native
   stream head, the last block flagged as such, which `flacdec` starts on and which is
   Matroska's `A_FLAC` CodecPrivate. A sample is one FLAC frame.
-- **`alac`** is announced `alac` with its ALACSpecificConfig kept, which no decoder here
-  takes, so a player drops it by name.
+- **`alac`** is announced `alac` with its ALACSpecificConfig kept.
+- **`text`** is QuickTime's, a `tx3g` sample but of Mac OS Roman where it is no UTF-8. That of a
+  track a `chap` reference names holds titles and stays `bytes`.
 - **`tx3g`** is 3GPP Timed Text (3GPP TS 26.245), what ffmpeg writes as
   `mov_text`. A sample is a 16-bit length and that much UTF-8 text, then style boxes,
   which are not read. It is announced `subtitle/srt` and the text goes out as the cue.
@@ -309,6 +362,20 @@ scanner path allocates nothing.
 - **`stpp`** is TTML (ISO/IEC 14496-30), announced `subtitle/ttml`, which nothing
   here parses.
 
+## Sound counted in frames
+
+QuickTime counts sound in frames, one tick and one `stsz` entry each, with a size that need not be
+what a frame takes. Such entries are read in groups, as FFmpeg's `mov_build_index` reads them.
+
+- **PCM.** A size up to a frame's octets that all entries share is a frame, 1 being the usual
+  one. A larger one is a frame where the timescale is the rate and every entry lasts a tick or
+  where a chunk of such entries runs into the next, else a sample of its own.
+- **Compressed sound** with one tick an entry has the packets its version 1 or 2 description
+  states, or `ima4` and MACE by definition. A sample is the whole packets of up to 1024 frames.
+  The ticks alone tell, a packet of MACE 6:1 is as large as the usual size of 1. Nothing here
+  decodes these, their packets keep such a track from taking the file with it.
+- A track of several PCM entries is grouped by the frame of the first.
+
 ## Not yet (v1 scope)
 
 - **Edits at a rate other than 1 or 0**, and edits that go back in media time (above).
@@ -321,4 +388,3 @@ scanner path allocates nothing.
   `moov`, `mfra` and `sidx`. The Dolby codecs have no sample entry here. `vp09` has one in
   `writer.rs` but `mp4mux` offers no VP9 family, so it is unreachable.
 - **TTML** (`stpp`) is announced as `subtitle/ttml`, which no parser here reads.
-- **ALAC** is announced as `alac`, which no decoder here takes.

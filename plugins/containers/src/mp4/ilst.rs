@@ -1,12 +1,15 @@
-//! iTunes-style `ilst` metadata and no-decode props from a `moov`, allocation-free.
-//! Box grammar per ISO/IEC 14496-12, the item scheme per Apple's QTFF Metadata chapter.
+//! iTunes-style `ilst` metadata, QuickTime's keyed one and its user data texts, and no-decode
+//! props from a `moov`, allocation-free but for the scratch. Box grammar per ISO/IEC 14496-12,
+//! the item scheme per Apple's QTFF Metadata chapter, the texts per its User Data one.
 
 use core::fmt::Write as _;
+use std::borrow::Cow;
 
 use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
 
-use crate::mp4::boxes::{self, FourCc, boxtype};
+use crate::mp4::boxes::{self, BoxError, FourCc, boxtype};
+use crate::mp4::cmov;
 use crate::mp4::codec::parse_stsd_at;
 
 const UDTA: FourCc = boxes::fourcc(b"udta");
@@ -16,6 +19,8 @@ const ILST: FourCc = boxes::fourcc(b"ilst");
 const DATA: FourCc = boxes::fourcc(b"data");
 const NAME: FourCc = boxes::fourcc(b"name");
 const GNRE: FourCc = boxes::fourcc(b"gnre");
+const KEYS: FourCc = boxes::fourcc(b"keys");
+const MDTA: FourCc = boxes::fourcc(b"mdta");
 
 /// The Mac OS Roman copyright octet prefixing Apple's QuickTime keys. One octet, so the
 /// four-CC stays four octets (QTFF Metadata).
@@ -24,12 +29,52 @@ const COPYRIGHT: u8 = 0xA9;
 // Well-known `data` type indicators (QTFF Metadata).
 const TYPE_IMPLICIT: u32 = 0;
 const TYPE_UTF8: u32 = 1;
+const TYPE_UTF16: u32 = 2;
 const TYPE_JPEG: u32 = 13;
 const TYPE_PNG: u32 = 14;
 const TYPE_BE_SIGNED_INT: u32 = 21;
+const TYPE_BE_UNSIGNED_INT: u32 = 22;
+const TYPE_BMP: u32 = 27;
 
 /// Caps the uppercased key so a crafted `name` box cannot force a large arena allocation.
 const MAX_FREEFORM_KEY: usize = 128;
+
+/// Entries of a `keys` read, items of the ones past them are left out.
+const MAX_KEYS: usize = 256;
+
+/// The language codes of a user data text that are Macintosh ones, the last for unspecified. The
+/// others are packed ISO 639-2/T and say Unicode (QTFF, Language Code Values).
+const MAC_LANGUAGES: core::ops::Range<u16> = 0..0x400;
+const MAC_UNSPECIFIED: u16 = 0x7FFF;
+
+/// Mac OS Roman from 0x80 on.
+const MAC_ROMAN: [u16; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4, 0x00E3,
+    0x00E5, 0x00E7, 0x00E9, 0x00E8, 0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC, 0x2020, 0x00B0, 0x00A2, 0x00A3,
+    0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA,
+    0x00BA, 0x03A9, 0x00E6, 0x00F8, 0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153, 0x2013, 0x2014, 0x201C, 0x201D,
+    0x2018, 0x2019, 0x00F7, 0x25CA, 0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE,
+    0x00CF, 0x00CC, 0x00D3, 0x00D4, 0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+];
+
+/// The keys a user data text gives only when no item did.
+const CANONICAL: [&str; 10] = [
+    "TITLE",
+    "ARTIST",
+    "ALBUM",
+    "ALBUMARTIST",
+    "DATE",
+    "GENRE",
+    "COMPOSER",
+    "COMMENT",
+    "TRACKNUMBER",
+    "DISCNUMBER",
+];
 
 /// Where the `moov` box is, relative to a prefix the caller has already read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +94,7 @@ pub enum MoovExtent {
 }
 
 /// Walks the top-level boxes of `prefix` (14496-12 4.2). `file_len` resolves `size == 0`
-/// boxes and rejects a box running past the file.
+/// boxes and rejects a box running past the file, but for a `moov` cut short with it.
 pub fn locate_moov(prefix: &[u8], file_len: u64) -> MoovExtent {
     let mut at = 0u64;
     while at < file_len {
@@ -59,10 +104,14 @@ pub fn locate_moov(prefix: &[u8], file_len: u64) -> MoovExtent {
         match probe_box(prefix, pos, file_len) {
             Probe::Found(kind, total) => {
                 // `total >= 8`, so `at` strictly increases and the loop cannot spin.
-                let end = at.saturating_add(total);
-                if end > file_len {
-                    return MoovExtent::NotFound; // runs past the file: give up, don't guess
+                let mut end = at.saturating_add(total);
+                if end > file_len && kind == boxtype::MOOV {
+                    end = file_len;
                 }
+                if end > file_len {
+                    return MoovExtent::NotFound;
+                }
+                let total = end - at;
                 if kind == boxtype::MOOV {
                     return if end <= prefix.len() as u64 {
                         MoovExtent::InPrefix { offset: pos, len: total as usize }
@@ -120,45 +169,75 @@ fn probe_box(prefix: &[u8], at: usize, file_len: u64) -> Probe {
     Probe::Found(kind, total)
 }
 
-/// Parses iTunes metadata in a complete `moov` box, header included, into `sink`. The `gnre`
-/// genre is emitted last and only when no item gave a `GENRE`.
+/// Parses the metadata in a complete `moov` box, header included, into `sink`, the `ilst` items
+/// by their own name or the one the `keys` beside them states. A second `ilst`, the `gnre` genre
+/// and QuickTime's user data texts follow, each only for keys not given before it.
 pub fn parse_moov_tags(moov: &[u8], scratch: &Arena, sink: &mut impl TagSink) {
     let Some(body) = moov_body(moov) else { return };
-    let Some(ilst) = moov_ilst(body) else {
-        return;
-    };
-
-    let mut sink = GenreSeen { sink, seen: false };
+    let body = &*body;
+    let mut sink = Seen { sink, given: 0, before: 0 };
     let mut gnre = None;
-    let _ = boxes::for_each_child(ilst, |item| {
-        if item.kind == GNRE {
-            gnre = gnre.or(Some(item.body(ilst)));
-        } else {
-            parse_item(item.kind, item.body(ilst), scratch, &mut sink);
-        }
-        Ok(())
-    });
-    if !sink.seen
+    for Items { ilst, keys } in moov_ilsts(body).into_iter().flatten() {
+        sink.before = sink.given;
+        let keyed = keyed_names(keys);
+        let _ = boxes::for_each_child(ilst, |h| {
+            let item = h.body(ilst);
+            // a four-CC read as an index is past any table
+            let index = (u32::from_be_bytes(h.kind) as usize).wrapping_sub(1);
+            match keyed.get(index).copied().flatten() {
+                Some(Keyed::Text(key)) => text_item(item, key, scratch, &mut sink),
+                Some(Keyed::Cover) => cover(item, &mut sink),
+                None if h.kind == GNRE => gnre = gnre.or(Some(item)),
+                None => parse_item(h.kind, item, scratch, &mut sink),
+            }
+            Ok(())
+        });
+    }
+    if !sink.has("GENRE")
         && let Some(genre) = gnre.and_then(legacy_genre)
     {
-        sink.sink.text("GENRE", genre);
+        sink.text("GENRE", genre);
+    }
+    if let Ok(Some(h)) = boxes::find_child(body, UDTA) {
+        user_data_texts(h.body(body), scratch, &mut sink);
     }
 }
 
-/// Forwards to `sink`, noting whether a `GENRE` went through.
-struct GenreSeen<'s, S> {
+/// The bit of a picture, past those of [`CANONICAL`].
+const PICTURE_BIT: u16 = 1 << CANONICAL.len();
+
+/// Forwards to `sink` what the lists before this one did not give, a bit for each of
+/// [`CANONICAL`] and one for the pictures.
+struct Seen<'s, S> {
     sink: &'s mut S,
-    seen: bool,
+    given: u16,
+    before: u16,
 }
 
-impl<S: TagSink> TagSink for GenreSeen<'_, S> {
+impl<S> Seen<'_, S> {
+    fn has(&self, key: &str) -> bool {
+        self.given & key_bit(key) != 0
+    }
+}
+
+fn key_bit(key: &str) -> u16 {
+    CANONICAL.iter().position(|&known| known == key).map_or(0, |at| 1 << at)
+}
+
+impl<S: TagSink> TagSink for Seen<'_, S> {
     fn text(&mut self, key: &str, value: &str) {
-        self.seen |= key == "GENRE";
-        self.sink.text(key, value);
+        let bit = key_bit(key);
+        if self.before & bit == 0 {
+            self.given |= bit;
+            self.sink.text(key, value);
+        }
     }
 
     fn picture(&mut self, mime: &str, data: &[u8]) {
-        self.sink.picture(mime, data);
+        if self.before & PICTURE_BIT == 0 {
+            self.given |= PICTURE_BIT;
+            self.sink.picture(mime, data);
+        }
     }
 }
 
@@ -170,28 +249,177 @@ fn legacy_genre(item: &[u8]) -> Option<&'static str> {
     crate::mp3::id3::v1_genre(u8::try_from(n.checked_sub(1)?).ok()?)
 }
 
-/// The items of the `ilst` in `udta/meta` of a `moov` body, else in its own `meta`.
-fn moov_ilst(body: &[u8]) -> Option<&[u8]> {
-    let via_udta = boxes::find_child(body, UDTA).ok().flatten().and_then(|u| {
-        let udta = u.body(body);
-        boxes::find_child(udta, META).ok().flatten().map(|m| m.body(udta))
+/// An `ilst` and the `keys` beside it, empty for none.
+struct Items<'a> {
+    ilst: &'a [u8],
+    keys: &'a [u8],
+}
+
+/// The `ilst` in `udta/meta` of a `moov` body, then the one in its own `meta`.
+fn moov_ilsts(body: &[u8]) -> [Option<Items<'_>>; 2] {
+    let meta_items = |body| {
+        let meta = boxes::find_child(body, META).ok().flatten()?;
+        ilst_children(meta.body(body))
+    };
+    let udta = boxes::find_child(body, UDTA).ok().flatten().map(|h| h.body(body));
+    [udta.and_then(meta_items), meta_items(body)]
+}
+
+/// What an item is by the name its key states.
+#[derive(Clone, Copy)]
+enum Keyed {
+    Text(&'static str),
+    Cover,
+}
+
+/// The names of a `keys` body by index less one, a count then boxes of the namespace around the
+/// name (QTFF, Metadata Item Keys Atom). Ones of no canonical key are None.
+fn keyed_names(keys: &[u8]) -> [Option<Keyed>; MAX_KEYS] {
+    let mut names = [None; MAX_KEYS];
+    let mut slots = names.iter_mut();
+    let _ = boxes::for_each_child(keys.get(8..).unwrap_or_default(), |h| {
+        let slot = slots.next().ok_or(BoxError::Malformed("more keys than are read"))?;
+        if h.kind == MDTA {
+            *slot = keyed(h.body(&keys[8..]));
+        }
+        Ok(())
     });
-    let meta =
-        via_udta.or_else(|| boxes::find_child(body, META).ok().flatten().map(|m| m.body(body)));
-    ilst_children(meta?)
+    names
+}
+
+/// Apple's names are behind a reverse domain, ffmpeg writes its own bare.
+fn keyed(name: &[u8]) -> Option<Keyed> {
+    Some(Keyed::Text(match name.strip_prefix(b"com.apple.quicktime.").unwrap_or(name) {
+        b"title" => "TITLE",
+        b"artist" => "ARTIST",
+        b"album" => "ALBUM",
+        b"album_artist" => "ALBUMARTIST",
+        b"creationdate" | b"date" | b"year" => "DATE",
+        b"genre" => "GENRE",
+        b"composer" => "COMPOSER",
+        b"comment" => "COMMENT",
+        b"track" => "TRACKNUMBER",
+        b"disc" => "DISCNUMBER",
+        b"artwork" => return Some(Keyed::Cover),
+        _ => return None,
+    }))
+}
+
+/// The texts of a `udta` body whose kind has a key no item gave.
+fn user_data_texts<S: TagSink>(udta: &[u8], scratch: &Arena, sink: &mut Seen<'_, S>) {
+    let _ = boxes::for_each_child(udta, |h| {
+        if h.kind[0] == COPYRIGHT
+            && let Some(key) = text_key(h.kind).filter(|key| !sink.has(key))
+            && let Some(text) = user_data_text(h.body(udta), scratch)
+        {
+            sink.text(key, text);
+        }
+        Ok(())
+    });
+}
+
+/// The first text that holds one, each led by its length and its language. A body whose first
+/// length runs past it is taken as a bare text, as ffmpeg does. Some lengths count their own head.
+fn user_data_text<'a>(body: &'a [u8], scratch: &'a Arena) -> Option<&'a str> {
+    let mut rest = body;
+    while let Some((&[l0, l1, c0, c1], texts)) = rest.split_first_chunk::<4>() {
+        let len = usize::from(u16::from_be_bytes([l0, l1]));
+        if len > rest.len() {
+            return (rest.len() == body.len()).then(|| mac_text(body, scratch)).flatten();
+        }
+        let (text, next) = texts.split_at(len.min(texts.len()));
+        let language = u16::from_be_bytes([c0, c1]);
+        let text = match language {
+            MAC_UNSPECIFIED => mac_text(text, scratch),
+            _ if MAC_LANGUAGES.contains(&language) => mac_text(text, scratch),
+            _ => unicode_text(text, scratch),
+        };
+        if text.is_some() {
+            return text;
+        }
+        rest = next;
+    }
+    None
+}
+
+/// The value ends at its first NUL, None for an empty one.
+fn before_nul(text: &str) -> Option<&str> {
+    text.split('\0').next().filter(|text| !text.is_empty())
+}
+
+/// UTF-16 behind a byte order mark, else UTF-8. Invalid UTF-8 is dropped rather than replaced.
+fn unicode_text<'a>(text: &'a [u8], scratch: &'a Arena) -> Option<&'a str> {
+    match text {
+        [0xFE, 0xFF, ..] | [0xFF, 0xFE, ..] => utf16_text(text, scratch),
+        _ => before_nul(core::str::from_utf8(text).ok()?),
+    }
+}
+
+/// UTF-16, big endian unless a byte order mark says otherwise, a lone surrogate replaced.
+fn utf16_text<'a>(text: &[u8], scratch: &'a Arena) -> Option<&'a str> {
+    let (units, little) = match text {
+        [0xFF, 0xFE, units @ ..] => (units, true),
+        [0xFE, 0xFF, units @ ..] => (units, false),
+        units => (units, false),
+    };
+    let unit = |&pair: &[u8; 2]| match little {
+        true => u16::from_le_bytes(pair),
+        false => u16::from_be_bytes(pair),
+    };
+    let units = units.as_chunks::<2>().0;
+    let chars = char::decode_utf16(units.iter().map(unit));
+    into_scratch(chars.map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)), units.len(), scratch)
+}
+
+/// Mac OS Roman, or the UTF-8 many writers put under a Macintosh language.
+fn mac_text<'a>(text: &'a [u8], scratch: &'a Arena) -> Option<&'a str> {
+    if let Ok(text) = core::str::from_utf8(text) {
+        return before_nul(text);
+    }
+    into_scratch(text.iter().map(roman), text.len(), scratch)
+}
+
+/// The character of a Mac OS Roman octet.
+fn roman(&octet: &u8) -> char {
+    match octet {
+        0..0x80 => char::from(octet),
+        _ => char::from_u32(MAC_ROMAN[usize::from(octet - 0x80)].into())
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+    }
+}
+
+/// `text` of Mac OS Roman as the UTF-8 `out` then holds.
+pub(crate) fn roman_into(text: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(text.len() * 3);
+    let mut utf8 = [0u8; 4];
+    for octet in text {
+        out.extend_from_slice(roman(octet).encode_utf8(&mut utf8).as_bytes());
+    }
+}
+
+/// `chars` of `units` units at most, a unit three octets of UTF-8 at most.
+fn into_scratch(chars: impl Iterator<Item = char>, units: usize, scratch: &Arena) -> Option<&str> {
+    let out = scratch.alloc_bytes(units.checked_mul(3)?).ok()?;
+    let mut len = 0usize;
+    for c in chars.take_while(|&c| c != '\0') {
+        len += c.encode_utf8(out.get_mut(len..)?).len();
+    }
+    core::str::from_utf8(&out[..len]).ok().filter(|text| !text.is_empty())
 }
 
 /// The priming and the sample count of the `iTunSMPB` item in a `moov` body, the second and
 /// fourth of the hex words iTunes writes, its first reserved and its third the padding.
 pub(crate) fn itunsmpb(moov_body: &[u8]) -> Option<(u64, u64)> {
-    let ilst = moov_ilst(moov_body)?;
     let mut found = None;
-    let _ = boxes::for_each_child(ilst, |item| {
-        if item.kind == *b"----" && found.is_none() {
-            found = smpb_item(item.body(ilst));
-        }
-        Ok(())
-    });
+    for Items { ilst, .. } in moov_ilsts(moov_body).into_iter().flatten() {
+        let _ = boxes::for_each_child(ilst, |item| {
+            if item.kind == *b"----" && found.is_none() {
+                found = smpb_item(item.body(ilst));
+            }
+            Ok(())
+        });
+    }
     found
 }
 
@@ -220,17 +448,23 @@ fn smpb_words(text: &[u8]) -> Option<(u64, u64)> {
     (samples != 0).then_some((priming, samples))
 }
 
-fn moov_body(moov: &[u8]) -> Option<&[u8]> {
-    let h = boxes::read_box_header(moov, 0).ok()?;
-    (h.kind == boxtype::MOOV).then(|| h.body(moov))
+/// What a whole `moov` box holds, of a compressed movie the inflated one's.
+fn moov_body(moov: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let (h, _) = boxes::read_cut_header(moov, 0).ok()?;
+    if h.kind != boxtype::MOOV {
+        return None;
+    }
+    cmov::movie(h.body(moov)).ok()
 }
 
 /// `meta` is a FullBox (8.11.1), so its children start four octets in. QuickTime-heritage
 /// files omit the version and flags, so offset 0 is the fallback.
-fn ilst_children(meta: &[u8]) -> Option<&[u8]> {
+fn ilst_children(meta: &[u8]) -> Option<Items<'_>> {
     for children in [meta.get(4..)?, meta] {
         if let Ok(Some(h)) = boxes::find_child(children, ILST) {
-            return Some(h.body(children));
+            let keys = boxes::find_child(children, KEYS).ok().flatten();
+            let keys = keys.map_or(&[][..], |keys| keys.body(children));
+            return Some(Items { ilst: h.body(children), keys });
         }
     }
     None
@@ -244,7 +478,7 @@ fn parse_item(kind: FourCc, item: &[u8], scratch: &Arena, sink: &mut impl TagSin
         b"----" => freeform(item, scratch, sink),
         _ => {
             if let Some(key) = text_key(kind) {
-                text_item(item, key, sink);
+                text_item(item, key, scratch, sink);
             }
         }
     }
@@ -266,7 +500,7 @@ fn text_key(kind: FourCc) -> Option<&'static str> {
 
 /// A `data` atom has a 4 octet type indicator and a 4 octet locale before the value (QTFF
 /// Metadata).
-fn for_each_data<F: FnMut(u32, &[u8])>(item: &[u8], mut f: F) {
+fn for_each_data<'a, F: FnMut(u32, &'a [u8])>(item: &'a [u8], mut f: F) {
     let _ = boxes::for_each_child(item, |h| {
         if h.kind == DATA {
             let d = h.body(item);
@@ -281,24 +515,31 @@ fn for_each_data<F: FnMut(u32, &[u8])>(item: &[u8], mut f: F) {
     });
 }
 
-/// Invalid UTF-8 is dropped rather than replaced.
-fn text_item(item: &[u8], key: &'static str, sink: &mut impl TagSink) {
-    for_each_data(item, |ty, payload| match ty {
-        TYPE_UTF8 => {
-            if let Ok(s) = core::str::from_utf8(payload) {
-                sink.text(key, s);
+/// The text of a value typed as one, None for an empty one.
+fn typed_text<'a>(ty: u32, payload: &'a [u8], scratch: &'a Arena) -> Option<&'a str> {
+    match ty {
+        TYPE_UTF8 => unicode_text(payload, scratch),
+        TYPE_UTF16 => utf16_text(payload, scratch),
+        _ => None,
+    }
+}
+
+fn text_item(item: &[u8], key: &'static str, scratch: &Arena, sink: &mut impl TagSink) {
+    for_each_data(item, |ty, payload| {
+        let mut number = FixedStr::<24>::new();
+        let text = match ty {
+            // some writers leave the type of a text at 0
+            TYPE_IMPLICIT => unicode_text(payload, scratch),
+            TYPE_BE_SIGNED_INT | TYPE_BE_UNSIGNED_INT => {
+                let Some(n) = be_int(payload, ty == TYPE_BE_SIGNED_INT) else { return };
+                let _ = write!(number, "{n}");
+                number.as_str()
             }
+            _ => typed_text(ty, payload, scratch),
+        };
+        if let Some(text) = text {
+            sink.text(key, text);
         }
-        TYPE_BE_SIGNED_INT => {
-            if let Some(n) = be_signed_int(payload) {
-                let mut s = FixedStr::<24>::new();
-                let _ = write!(s, "{n}");
-                if let Some(v) = s.as_str() {
-                    sink.text(key, v);
-                }
-            }
-        }
-        _ => {}
     });
 }
 
@@ -324,17 +565,16 @@ fn number_pair(item: &[u8], key: &'static str, sink: &mut impl TagSink) {
     });
 }
 
-/// Implicit-typed pictures are sniffed by magic, JPEG `FF D8` (T.81 B.1.1.3) or PNG `89 50 4E 47`.
+/// A picture's magic wins over its type, writers mark one as the other. JPEG `FF D8` (T.81
+/// B.1.1.3) or PNG `89 50 4E 47`.
 fn cover(item: &[u8], sink: &mut impl TagSink) {
     for_each_data(item, |ty, payload| {
-        let mime = match ty {
-            TYPE_JPEG => "image/jpeg",
-            TYPE_PNG => "image/png",
-            TYPE_IMPLICIT => match payload {
-                [0xFF, 0xD8, ..] => "image/jpeg",
-                [0x89, 0x50, 0x4E, 0x47, ..] => "image/png",
-                _ => return,
-            },
+        let mime = match (ty, payload) {
+            (TYPE_BMP, _) => "image/bmp",
+            (TYPE_IMPLICIT | TYPE_JPEG | TYPE_PNG, [0xFF, 0xD8, ..]) => "image/jpeg",
+            (TYPE_IMPLICIT | TYPE_JPEG | TYPE_PNG, [0x89, 0x50, 0x4E, 0x47, ..]) => "image/png",
+            (TYPE_JPEG, _) => "image/jpeg",
+            (TYPE_PNG, _) => "image/png",
             _ => return,
         };
         if !payload.is_empty() {
@@ -349,7 +589,7 @@ fn freeform(item: &[u8], scratch: &Arena, sink: &mut impl TagSink) {
     let Some(h) = boxes::find_child(item, NAME).ok().flatten() else {
         return;
     };
-    let Some(name) = h.body(item).get(4..) else {
+    let Some(name) = h.body(item).get(4..).and_then(|name| name.split(|b| *b == 0).next()) else {
         return;
     };
     if name.is_empty() || name.len() > MAX_FREEFORM_KEY {
@@ -364,23 +604,21 @@ fn freeform(item: &[u8], scratch: &Arena, sink: &mut impl TagSink) {
         return;
     };
     for_each_data(item, |ty, payload| {
-        if ty == TYPE_UTF8
-            && let Ok(v) = core::str::from_utf8(payload)
-        {
+        if let Some(v) = typed_text(ty, payload, scratch) {
             sink.text(key, v);
         }
     });
 }
 
-/// Apple writes type 21 as 1, 2, 4 or 8 octets, and the payload length is the width.
-fn be_signed_int(payload: &[u8]) -> Option<i64> {
-    Some(match payload.len() {
-        1 => payload[0] as i8 as i64,
-        2 => i16::from_be_bytes([payload[0], payload[1]]) as i64,
-        4 => i32::from_be_bytes(payload.try_into().ok()?) as i64,
-        8 => i64::from_be_bytes(payload.try_into().ok()?),
+/// The payload length is the width, 1 to 4 octets or 8 (QTFF, Well-Known Types).
+fn be_int(payload: &[u8], signed: bool) -> Option<i128> {
+    let bits = match payload.len() {
+        width @ (1..=4 | 8) => 8 * width as u32,
         _ => return None,
-    })
+    };
+    let value = payload.iter().fold(0i128, |value, &octet| value << 8 | i128::from(octet));
+    let negative = signed && value >> (bits - 1) != 0;
+    Some(if negative { value - (1 << bits) } else { value })
 }
 
 /// Fixed-capacity alloc-free `write!` sink. Overflow is sticky, so a half-written number is
@@ -437,6 +675,7 @@ pub fn props_from_moov(moov: &[u8]) -> Mp4Props {
     let Some(body) = moov_body(moov) else {
         return props;
     };
+    let body = &*body;
 
     let mvhd = boxes::find_child(body, boxtype::MVHD)
         .ok()
@@ -1002,6 +1241,10 @@ mod tests {
         let mut huge = u32::MAX.to_be_bytes().to_vec();
         huge.extend_from_slice(b"free");
         assert_eq!(locate_moov(&huge, huge.len() as u64), MoovExtent::NotFound);
+        // a moov the file ends in is what there is of it
+        huge[4..].copy_from_slice(b"moov");
+        assert_eq!(locate_moov(&huge, 8), MoovExtent::InPrefix { offset: 0, len: 8 });
+        assert_eq!(locate_moov(&huge, 90), MoovExtent::Beyond { offset: 0, len: 90 });
     }
 
     fn mdhd_body(version: u8, timescale: u32, duration: u64) -> Vec<u8> {
@@ -1423,5 +1666,130 @@ mod tests {
         assert_eq!(s.as_str(), Some("12"));
         assert!(write!(s, "34567").is_err());
         assert_eq!(s.as_str(), None, "an overflowed buffer yields nothing at all");
+    }
+
+    #[test]
+    fn a_text_ends_at_its_first_nul_and_an_empty_one_is_left_out() {
+        let name = [full_bx(b"mean", b"com.apple.iTunes"), full_bx(b"name", b"LABEL\0")];
+        let label = [name.concat(), data_box(TYPE_UTF8, b"Warp\0\0")].concat();
+        let t = tags_of(&moov_with_items(&[
+            item(b"\xA9nam", TYPE_UTF8, b"Song\0junk"),
+            item(b"\xA9alb", TYPE_UTF8, b""),
+            item(b"\xA9ART", TYPE_UTF8, b"\0"),
+            bx(b"----", &label),
+        ]));
+        let got: Vec<_> = t.text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(got, [("TITLE", "Song"), ("LABEL", "Warp")]);
+    }
+
+    #[test]
+    fn texts_of_other_types_are_read() {
+        let utf16: Vec<u8> = "Titel é".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let marked: Vec<u8> = "\u{FEFF}Zoë".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let t = tags_of(&moov_with_items(&[
+            item(b"\xA9nam", TYPE_UTF16, &utf16),
+            item(b"\xA9ART", TYPE_UTF16, &marked),
+            item(b"\xA9alb", TYPE_IMPLICIT, b"Album"),
+            item(b"\xA9day", TYPE_BE_SIGNED_INT, &[0, 7, 0xE5]),
+            item(b"\xA9cmt", TYPE_BE_UNSIGNED_INT, &[0xFF]),
+        ]));
+        assert_eq!(t.get("TITLE"), Some("Titel é"));
+        assert_eq!(t.get("ARTIST"), Some("Zoë"));
+        assert_eq!(t.get("ALBUM"), Some("Album"));
+        assert_eq!(t.get("DATE"), Some("2021"));
+        assert_eq!(t.get("COMMENT"), Some("255"));
+    }
+
+    #[test]
+    fn a_covers_magic_wins_over_its_type() {
+        let png = [0x89, 0x50, 0x4E, 0x47, 1];
+        let t = tags_of(&moov_with_items(&[
+            item(b"covr", TYPE_JPEG, &png),
+            item(b"covr", TYPE_PNG, &[0xFF, 0xD8, 1]),
+            item(b"covr", TYPE_BMP, b"BM"),
+        ]));
+        let mimes: Vec<_> = t.pics.iter().map(|(mime, _)| mime.as_str()).collect();
+        assert_eq!(mimes, ["image/png", "image/jpeg", "image/bmp"]);
+    }
+
+    /// A user data text, led by its length and its language.
+    fn user_text(kind: &[u8; 4], language: u16, text: &[u8]) -> Vec<u8> {
+        let len = (text.len() as u16).to_be_bytes();
+        bx(kind, &[&len[..], &language.to_be_bytes(), text].concat())
+    }
+
+    #[test]
+    fn quicktime_user_data_texts_are_read_in_their_languages_encoding() {
+        let udta = [
+            user_text(b"\xA9nam", 0, b"Caf\x8E"),
+            user_text(b"\xA9ART", 0x55C4, "Zoë".as_bytes()),
+            user_text(b"\xA9day", 0x7FFF, b"2020"),
+        ];
+        let t = tags_of(&bx(b"moov", &bx(b"udta", &udta.concat())));
+        assert_eq!(t.get("TITLE"), Some("Café"));
+        assert_eq!(t.get("ARTIST"), Some("Zoë"));
+        assert_eq!(t.get("DATE"), Some("2020"));
+        // an item wins over the text of its key
+        let ilst = bx(b"ilst", &item(b"\xA9nam", TYPE_UTF8, b"Item"));
+        let both = [udta.concat(), full_bx(b"meta", &ilst)].concat();
+        let t = tags_of(&bx(b"moov", &bx(b"udta", &both)));
+        let titles: Vec<_> = t.text.iter().filter(|(key, _)| key == "TITLE").collect();
+        assert_eq!(titles, [&("TITLE".to_string(), "Item".to_string())]);
+        assert_eq!(t.get("DATE"), Some("2020"));
+    }
+
+    #[test]
+    fn items_named_by_index_take_their_key_from_the_keys_beside_them() {
+        let names = [
+            bx(b"mdta", b"com.apple.quicktime.make"),
+            bx(b"mdta", b"com.apple.quicktime.title"),
+            bx(b"mdta", b"artist"),
+        ];
+        let keys = full_bx(b"keys", &[&3u32.to_be_bytes()[..], &names.concat()].concat());
+        let items = [
+            item(&1u32.to_be_bytes(), TYPE_UTF8, b"Maker"),
+            item(&2u32.to_be_bytes(), TYPE_UTF8, b"Keyed"),
+            item(&3u32.to_be_bytes(), TYPE_UTF8, b"Who"),
+            item(&4u32.to_be_bytes(), TYPE_UTF8, b"past the keys"),
+            item(&0u32.to_be_bytes(), TYPE_UTF8, b"no key"),
+        ];
+        let meta = bx(b"meta", &[keys, bx(b"ilst", &items.concat())].concat());
+        // in the moov itself, a udta without items beside it
+        let moov = bx(b"moov", &[bx(b"udta", &full_bx(b"meta", b"")), meta].concat());
+        let t = tags_of(&moov);
+        let got: Vec<_> = t.text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(got, [("TITLE", "Keyed"), ("ARTIST", "Who")]);
+    }
+
+    #[test]
+    fn a_second_item_list_gives_the_keys_the_first_did_not() {
+        let keys = full_bx(
+            b"keys",
+            &[&1u32.to_be_bytes()[..], &bx(b"mdta", b"com.apple.quicktime.title")].concat(),
+        );
+        let second = [
+            item(&1u32.to_be_bytes(), TYPE_UTF8, b"Keyed"),
+            item(b"\xA9ART", TYPE_UTF8, b"Other"),
+            item(b"covr", TYPE_PNG, b"\x89PNG2"),
+        ];
+        let meta = bx(b"meta", &[keys, bx(b"ilst", &second.concat())].concat());
+        let first = [
+            item(b"\xA9ART", TYPE_UTF8, b"One"),
+            item(b"\xA9ART", TYPE_UTF8, b"Two"),
+            item(b"covr", TYPE_PNG, b"\x89PNG1"),
+        ];
+        let udta = bx(b"udta", &full_bx(b"meta", &bx(b"ilst", &first.concat())));
+        let t = tags_of(&bx(b"moov", &[udta, meta].concat()));
+        let got: Vec<_> =
+            t.text.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
+        assert_eq!(got, [("ARTIST", "One"), ("ARTIST", "Two"), ("TITLE", "Keyed")]);
+        assert_eq!(t.pics.len(), 1);
+    }
+
+    #[test]
+    fn a_user_data_length_may_count_its_own_head() {
+        let text = bx(b"\xA9nam", b"\x00\x09\x55\xC4Title");
+        let t = tags_of(&bx(b"moov", &bx(b"udta", &text)));
+        assert_eq!(t.get("TITLE"), Some("Title"));
     }
 }

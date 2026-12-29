@@ -429,7 +429,12 @@ impl OpenAt {
 
     fn mkv_head(&mut self, h: MkvHead) -> Result<Option<Need>, OpenError> {
         self.begin_end = h.first_end;
-        let passed = mkv::Passed { tags: h.tags, attachments: h.attachments, chapters: h.chapters };
+        let passed = mkv::Passed {
+            tags: h.tags,
+            attachments: h.attachments,
+            chapters: h.chapters,
+            damaged: h.damaged,
+        };
         self.mkv_described(Arc::from(h.head), &h.behind, h.first_cluster, passed)
     }
 
@@ -444,6 +449,9 @@ impl OpenAt {
     ) -> Result<Option<Need>, OpenError> {
         let mut parsed = mkv::parse(&head, behind)?;
         parsed.first_cluster = first_cluster;
+        if walked.damaged {
+            parsed.behind_damage(head.len() as u64);
+        }
         if let Some(ix) = parsed.index.as_mut() {
             ix.tags = ix.tags.or(walked.tags);
             ix.attachments = ix.attachments.or(walked.attachments);
@@ -606,13 +614,16 @@ impl OpenAt {
         if head.len() as u64 > self.caps.max_head {
             return Err(OpenError::TooLarge);
         }
-        self.head = head;
+        self.head = match profluens_containers::mp4::plain_head(&head).map_err(OpenError::mp4)? {
+            Some(plain) => Arc::from(plain),
+            None => head,
+        };
         if profluens_containers::mp4::frag::length_stated(&self.head) == Some(false) {
             let sidx_at = profluens_containers::mp4::frag::sidx_chain(&self.head);
             // the fragments are the index's, the length alone needs the last one
             let tail = TailAt::new(self.len, sidx_at);
             let tail = if self.want.index {
-                tail
+                tail.keyed(profluens_containers::mp4::Tables::keyed_track(&self.head))
             } else {
                 tail.with_sidx_tracks(profluens_containers::mp4::frag::sidx_tracks(&self.head))
                     .with_movie_tracks(profluens_containers::mp4::frag::movie_tracks(&self.head))

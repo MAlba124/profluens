@@ -156,11 +156,14 @@ fn atoms(entry: &[u8], edition: usize, out: &mut Vec<Chapter>) {
             i if i == id::CHAPTER_TIME_START => c.start_ns = read_uint(v),
             i if i == id::CHAPTER_TIME_END => c.end_ns = Some(read_uint(v)),
             i if i == id::CHAPTER_FLAG_HIDDEN => c.hidden = read_uint(v) != 0,
-            i if i == id::CHAPTER_FLAG_ENABLED => c.enabled = read_uint(v) != 0,
+            // empty is the default, 1
+            i if i == id::CHAPTER_FLAG_ENABLED => c.enabled = v.is_empty() || read_uint(v) != 0,
             i if i == ebml::id::CHAPTER_DISPLAY => c.titles.push(title(v)),
             i if i == CHAPTER_SEGMENT_UUID => c.linked = !v.is_empty(),
             _ => {}
         });
+        // it MUST NOT be before the start (RFC 9559 section 5.1.7.1.4.4)
+        c.end_ns = c.end_ns.filter(|&end| end >= c.start_ns);
         out.push(c);
         if n < MAX_NEST as usize {
             open[n] = (atom, 0, Some(out.len() - 1));
@@ -228,6 +231,8 @@ fn tag_title(simple: &[u8]) -> Option<ChapterTitle> {
     for_each_child(simple, |h, v| match h.id {
         i if i == id::TAG_NAME => named = ebml::read_string(v).eq_ignore_ascii_case(b"TITLE"),
         i if i == id::TAG_STRING => t.text = ebml::read_text(v),
+        // an empty one leaves the default
+        _ if ebml::read_string(v).is_empty() => {}
         i if i == id::TAG_LANGUAGE_BCP47 => (t.language, bcp47) = (ebml::read_text(v), true),
         i if i == id::TAG_LANGUAGE && !bcp47 => t.language = ebml::read_text(v),
         _ => {}
@@ -242,6 +247,8 @@ fn title(display: &[u8]) -> ChapterTitle {
     let (mut bcp47, mut first) = (false, true);
     for_each_child(display, |h, v| match h.id {
         i if i == id::CHAP_STRING => t.text = ebml::read_text(v),
+        // an empty one leaves the default
+        _ if ebml::read_string(v).is_empty() => {}
         i if i == id::CHAP_LANGUAGE_BCP47 => (t.language, bcp47) = (ebml::read_text(v), true),
         i if i == id::CHAP_LANGUAGE && !bcp47 && first => {
             (t.language, first) = (ebml::read_text(v), false)
@@ -502,5 +509,41 @@ mod tests {
         assert!(other.settled());
         assert_eq!(other.attachments().len(), 2);
         assert_eq!(handle.fonts(), [font]);
+    }
+
+    #[test]
+    fn a_chapter_that_ends_before_its_start_has_no_end() {
+        let atoms = [
+            atom(1, 500, Some(400), &[]),
+            atom(2, 500, Some(500), &[]),
+            atom(3, 500, Some(600), &[]),
+        ];
+        let chapters = master(id::CHAPTERS, &[master(id::EDITION_ENTRY, &atoms)]);
+        let ends: Vec<_> = parse_chapters(&chapters).chapters.iter().map(|c| c.end_ns).collect();
+        assert_eq!(ends, [None, Some(500), Some(600)]);
+    }
+
+    #[test]
+    fn empty_elements_take_their_defaults() {
+        let shown = master(
+            id::CHAPTER_DISPLAY,
+            &[
+                utf8(id::CHAP_STRING, "One"),
+                utf8(id::CHAP_LANGUAGE_BCP47, ""),
+                utf8(id::CHAP_LANGUAGE, "ger"),
+            ],
+        );
+        let bare = display("Two", "");
+        let mut enabled = Vec::new();
+        write_binary(&mut enabled, id::CHAPTER_FLAG_ENABLED, b"");
+        let one = atom(1, 0, None, &[enabled, shown, bare]);
+        let chapters = master(id::CHAPTERS, &[master(id::EDITION_ENTRY, &[one])]);
+        let got = parse_chapters(&chapters).chapters.remove(0);
+        assert!(got.enabled);
+        let languages: Vec<_> = got.titles.iter().map(|t| t.language.as_str()).collect();
+        assert_eq!(languages, ["ger", "eng"]);
+        let tag = simple("TITLE", "x", Some(""));
+        let body = master_body(&tag, id::SIMPLE_TAG).unwrap();
+        assert_eq!(tag_title(body).unwrap().language, "und");
     }
 }

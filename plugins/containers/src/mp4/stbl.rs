@@ -119,13 +119,13 @@ impl Sizes {
         body: &[u8],
         stz2: bool,
         stats_hint: Option<SizeStats>,
-    ) -> Result<(Sizes, usize, u32, SizeStats), BoxError> {
+    ) -> Result<(Sizes, usize, SizeStats), BoxError> {
         if stz2 {
             let parsed = boxes::parse_stz2(body)?;
             let count = parsed.count();
             let SampleSizes::Table(table) = parsed else {
                 let empty = SizeStats { total: 0, max: 0, has_zero: false };
-                return Ok((Sizes::Constant(0), 0, 0, empty));
+                return Ok((Sizes::Constant(0), 0, empty));
             };
             let stats = stats_hint.unwrap_or_else(|| {
                 let (mut total, mut max_val, mut min_val) = (0u64, 0u32, u32::MAX);
@@ -141,7 +141,7 @@ impl Sizes {
             } else {
                 Sizes::Wide(table.into_boxed_slice())
             };
-            return Ok((sizes, count, 0, stats));
+            return Ok((sizes, count, stats));
         }
         let head = body.get(4..12).ok_or(BoxError::Truncated("stsz sample_count"))?;
         let sample_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
@@ -152,7 +152,7 @@ impl Sizes {
                 max: sample_size,
                 has_zero: false,
             };
-            return Ok((Sizes::Constant(sample_size), sample_count, sample_size, stats));
+            return Ok((Sizes::Constant(sample_size), sample_count, stats));
         }
         let data = &body[12..];
         let need = sample_count.checked_mul(4).ok_or(BoxError::Truncated("stsz entry_size"))?;
@@ -166,13 +166,13 @@ impl Sizes {
                 for chunk in chunks {
                     narrow.push(u32::from_be_bytes(*chunk) as u16);
                 }
-                return Ok((Sizes::Narrow(narrow.into_boxed_slice()), sample_count, 0, stats));
+                return Ok((Sizes::Narrow(narrow.into_boxed_slice()), sample_count, stats));
             }
             let mut wide = Vec::with_capacity(sample_count);
             for chunk in chunks {
                 wide.push(u32::from_be_bytes(*chunk));
             }
-            return Ok((Sizes::Wide(wide.into_boxed_slice()), sample_count, 0, stats));
+            return Ok((Sizes::Wide(wide.into_boxed_slice()), sample_count, stats));
         }
         let mut wide = Vec::with_capacity(sample_count);
         let (mut total, mut max_val, mut min_val) = (0u64, 0u32, u32::MAX);
@@ -189,7 +189,7 @@ impl Sizes {
         } else {
             Sizes::Wide(wide.into_boxed_slice())
         };
-        Ok((sizes, sample_count, 0, stats))
+        Ok((sizes, sample_count, stats))
     }
 
     fn sum_range(&self, start: usize, len: usize) -> u64 {
@@ -282,7 +282,145 @@ fn extent_of_wide(window: &[u32], base: u64) -> Option<(u64, u64)> {
     start.map(|first| (first, end))
 }
 
-/// An `stsc` run with the entries before it. An entry is a sample, a frame of grouped PCM.
+/// How a track whose sizes count frames lies in the file (QTFF Sound Sample Descriptions), a sample
+/// the entries of up to `packets` whole packets of a chunk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Group {
+    /// The entries a packet decodes to, 0 for a track of a sample an entry.
+    pub(crate) frames: u32,
+    /// The octets a packet.
+    pub(crate) octets: u32,
+    packets: u32,
+}
+
+impl Group {
+    pub(crate) const NONE: Group = Group { frames: 0, octets: 0, packets: 0 };
+
+    /// Packets of `frames` entries in `octets` octets, as many a sample as [`PCM_GROUP`] entries
+    /// hold and one at least, as FFmpeg's mov has them. None where they say no size.
+    pub(crate) fn of(frames: u32, octets: u32) -> Group {
+        let Some(packets) = PCM_GROUP.checked_div(frames).map(|packets| packets.max(1)) else {
+            return Self::NONE;
+        };
+        let fits = packets.checked_mul(octets).is_some_and(|size| size <= Sample::MAX_SIZE);
+        if octets == 0 || !fits {
+            return Self::NONE;
+        }
+        Group { frames, octets, packets }
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.frames == 0
+    }
+
+    /// The entries of `per` in whole packets, all of a track of a sample an entry.
+    fn whole(self, per: u32) -> u32 {
+        per - per.checked_rem(self.frames).unwrap_or(0)
+    }
+
+    /// The samples of a chunk of `per` entries.
+    fn samples(self, per: u32) -> u32 {
+        per.checked_div(self.frames).map_or(per, |packets| packets.div_ceil(self.packets))
+    }
+
+    /// The entries a sample holds that is not cut by the end of its chunk.
+    fn span(self) -> u32 {
+        (self.packets * self.frames).max(1)
+    }
+
+    /// How the chunks of a run of `per` entries each split, whole packets of them, behind `first`
+    /// samples.
+    fn split(self, first: u32, per: u32) -> Split {
+        let samples = self.samples(per);
+        let before = samples.saturating_sub(1) * self.packets;
+        let packets = per.checked_div(self.frames).unwrap_or(0);
+        Split {
+            first,
+            samples,
+            span: self.span(),
+            each: self.packets * self.octets,
+            last: (packets - before) * self.octets,
+        }
+    }
+
+    /// The octets `count` entries of a track take.
+    pub(crate) fn total(self, count: u64) -> u64 {
+        (count / u64::from(self.frames.max(1))).saturating_mul(u64::from(self.octets))
+    }
+
+    /// The most samples `count` entries in `chunks` chunks make.
+    pub(crate) fn most(self, count: usize, chunks: usize) -> usize {
+        match self.is_none() {
+            true => count,
+            // each chunk splits into at most one sample more than its entries fill
+            false => count.min(count.div_ceil(self.span() as usize) + chunks),
+        }
+    }
+}
+
+/// Whether samples of `size` octets run a chunk into the next where that lies behind it, so that
+/// they are not as large (FFmpeg `mov_build_index`).
+pub(crate) fn runs_over(size: u32, stsc: &[u8], offsets: &[u8], co64: bool) -> bool {
+    let word = |body: &[u8], at: usize| {
+        body.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let Ok(rows) = stsc_rows(stsc) else { return false };
+    let place = |chunk: u32| match co64 {
+        true => {
+            let at = 8 + 8 * chunk as usize;
+            u64::from(word(offsets, at)) << 32 | u64::from(word(offsets, at + 4))
+        }
+        false => u64::from(word(offsets, 8 + 4 * chunk as usize)),
+    };
+    let held = offsets.len().saturating_sub(8) / if co64 { 8 } else { 4 };
+    let last = word(offsets, 4).min(held.min(u32::MAX as usize) as u32).saturating_sub(1);
+    // each chunk once whatever the rows state
+    let mut row = 0;
+    (0..last).any(|chunk| {
+        while rows.get(row + 1).is_some_and(|next| word(next, 0) <= chunk + 1) {
+            row += 1;
+        }
+        let run = rows.get(row).filter(|row| word(&row[..], 0) <= chunk + 1);
+        let octets = run.map_or(0, |row| u64::from(word(row, 4)) * u64::from(size));
+        let room = place(chunk + 1).saturating_sub(place(chunk));
+        room > 0 && octets > room
+    })
+}
+
+/// How each chunk of a run of a grouped track splits into samples, told once so that a walk
+/// divides by nothing.
+#[derive(Clone, Copy)]
+struct Split {
+    /// The samples before the run.
+    first: u32,
+    /// The samples of a chunk.
+    samples: u32,
+    /// The entries a sample holds that is not cut by the end of its chunk.
+    span: u32,
+    /// The octets of a sample, and of the last of a chunk.
+    each: u32,
+    last: u32,
+}
+
+impl Split {
+    /// The octets of sample `k` of a chunk.
+    fn size(&self, k: u32) -> u32 {
+        if k + 1 == self.samples { self.last } else { self.each }
+    }
+
+    /// The octets of the first `count` samples of a chunk.
+    fn octets(&self, count: u32) -> u64 {
+        match count < self.samples {
+            true => u64::from(count) * u64::from(self.each),
+            false => {
+                u64::from(self.samples.saturating_sub(1)) * u64::from(self.each)
+                    + u64::from(self.last)
+            }
+        }
+    }
+}
+
+/// An `stsc` run with the entries before it. An entry is a sample, a frame of a grouped track.
 #[derive(Clone, Copy)]
 struct ChunkRun {
     first_chunk: u32,
@@ -330,21 +468,21 @@ pub(crate) struct TrackTable {
     by_offset: Option<Box<[u32]>>,
     /// Never empty for a track with samples, the first starts at chunk 0.
     runs: Box<[ChunkRun]>,
-    /// The groups before each run of a grouped PCM track, else empty.
-    groups: Box<[u32]>,
+    /// How the chunks of each run split of a grouped track, else empty.
+    splits: Box<[Split]>,
     sizes: Sizes,
-    /// The bytes a frame of grouped PCM, 0 for a sample an entry.
-    group: u32,
     times: Box<[TimeRun]>,
     /// Empty for no `ctts`, else to the last sample.
     offsets: Box<[OffsetRun]>,
     /// The sync samples numbered from 1, None when every one is.
     sync: Option<Box<[u32]>>,
+    /// Those of them a `stps` or a `rap ` group names and no `stss`.
+    open: Box<[u32]>,
     /// The first sample of each run of one sample entry and its place in the track's, empty for
     /// a track of one entry.
     entries: Box<[(u32, u16)]>,
-    /// The chunks before `live` the file's end cuts, with the samples of each inside it,
-    /// by chunk.
+    /// The chunks before `live` the file's end cuts, with the samples of each inside it, by
+    /// chunk, and those of [`TrackTable::unshare`] with none.
     cuts: Box<[(u32, u32)]>,
     /// Past the last chunk with a sample inside the file.
     live: u32,
@@ -354,6 +492,8 @@ pub(crate) struct TrackTable {
     total: u32,
     prefix: bool,
     has_zero: bool,
+    /// The tables state samples past the end of the file.
+    past_end: bool,
 }
 
 impl Default for TrackTable {
@@ -362,12 +502,12 @@ impl Default for TrackTable {
             chunks: Offsets::Narrow(Box::default()),
             by_offset: None,
             runs: Box::default(),
-            groups: Box::default(),
+            splits: Box::default(),
             sizes: Sizes::Constant(0),
-            group: 0,
             times: Box::default(),
             offsets: Box::default(),
             sync: None,
+            open: Box::default(),
             entries: Box::default(),
             cuts: Box::default(),
             live: 0,
@@ -375,6 +515,7 @@ impl Default for TrackTable {
             total: 0,
             prefix: true,
             has_zero: false,
+            past_end: false,
         }
     }
 }
@@ -410,6 +551,19 @@ fn bisect(len: usize, before: impl Fn(usize) -> bool) -> usize {
     lo
 }
 
+/// [`bisect`] by doubling steps from the front, two probes for an answer of one.
+fn gallop(len: usize, before: impl Fn(usize) -> bool) -> usize {
+    let mut lo = 0;
+    while lo < len {
+        let at = lo + lo.max(1).min(len - lo) - 1;
+        if !before(at) {
+            return lo + bisect(at - lo, |i| before(lo + i));
+        }
+        lo = at + 1;
+    }
+    len
+}
+
 fn dts_in(times: &[TimeRun], entry: u32) -> i64 {
     let idx = times.partition_point(|run| run.first <= entry);
     let Some(run) = idx.checked_sub(1).map(|i| times[i]) else { return 0 };
@@ -432,12 +586,12 @@ fn delay_of(edits: &[Edit], lead: Lead) -> i64 {
 }
 
 /// Where the samples of a track presented in decode order start, read off its runs. A sample
-/// is an entry, or of grouped PCM up to `span` entries of one chunk.
+/// is an entry, or of a grouped track the entries of one chunk its run's split says.
 #[derive(Clone, Copy)]
 struct Starts<'a> {
     times: &'a [TimeRun],
     runs: &'a [ChunkRun],
-    span: u32,
+    splits: &'a [Split],
     entries: u32,
 }
 
@@ -451,15 +605,16 @@ impl Starts<'_> {
             return (None, (self.entries > 0).then_some(0));
         };
         let run = self.runs.partition_point(|run| run.first_entry <= last).checked_sub(1);
-        let (chunk, per) = match run.map(|index| self.runs[index]) {
-            Some(run) if self.span > 1 && run.per_chunk > 0 => {
+        let split = run.and_then(|index| Some((self.runs[index], self.splits.get(index)?.span)));
+        let (chunk, per, span) = match split {
+            Some((run, span)) if run.per_chunk > 0 => {
                 let into = last - run.first_entry;
-                (run.first_entry + into / run.per_chunk * run.per_chunk, run.per_chunk)
+                (run.first_entry + into / run.per_chunk * run.per_chunk, run.per_chunk, span)
             }
-            _ => (last, 1),
+            _ => (last, 1, 1),
         };
-        let start = chunk + (last - chunk) / self.span * self.span;
-        let next = start.saturating_add(self.span).min(chunk.saturating_add(per));
+        let start = chunk + (last - chunk) / span * span;
+        let next = start.saturating_add(span).min(chunk.saturating_add(per));
         (Some(start), (next < self.entries).then_some(next))
     }
 
@@ -481,51 +636,66 @@ impl Starts<'_> {
     }
 }
 
-/// Tables that do not state the samples [`split_delay_of`] reads a split off.
+/// Tables that do not state the samples [`split_delay_of`] reads an edit cut off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Unstated;
+
+/// What the first edit cuts of a track as [`split_delay_of`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditCut {
+    /// No edit list, or a track other than audio without priming.
+    Unedited,
+    /// The edits show no sample of the media, which ends at `ends`.
+    Unshown {
+        ends: i64,
+    },
+    Delay(i64),
+}
 
 /// What [`TrackTable::cut_delay`] gives for audio without priming once `stbl` is folded, read
 /// off its `stts` and `stsc` runs alone. Decode times, so a `ctts` of a track of a sample an
 /// entry is not read, and every sample the tables state, so not where the file's end cuts them.
-/// None where the fold follows no edit and for any other track. [`Unstated`] where the tables
-/// state no sample, fewer times than samples, or for grouped PCM chunks that do not map every
-/// entry, as a head rebuilt without its tables states them.
+/// [`EditCut::Unshown`] where the fold follows no edit. [`Unstated`] where the tables
+/// state no sample, no time or, for a grouped track, no chunk that holds one, as a head rebuilt
+/// without its tables states them.
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn split_delay_of(stbl: &Stbl<'_>) -> Result<Option<i64>, Unstated> {
+pub(crate) fn split_delay_of(stbl: &Stbl<'_>) -> Result<EditCut, Unstated> {
     let audio = stbl.kind == TrackKind::Audio && !stbl.primed;
-    let Some(list) = stbl.edits.as_ref().filter(|_| audio) else { return Ok(None) };
+    let Some(list) = stbl.edits.as_ref().filter(|_| audio) else { return Ok(EditCut::Unedited) };
     let be32 = |body: &[u8], at: usize| {
         let word = body.get(at..at + 4).ok_or(Unstated)?;
         Ok(u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
     };
-    let (entries, chunks) = (be32(stbl.sizes, 8)?, be32(stbl.offsets, 4)?);
+    let (mut entries, chunks) = (be32(stbl.sizes, 8)?, be32(stbl.offsets, 4)?);
     let (rows, stated) = stts_rows(stbl.stts).map_err(|_| Unstated)?;
-    if entries == 0 || stated < u64::from(entries) {
+    let map = stsc_rows(stbl.stsc).ok();
+    let map = map.and_then(|rows| build_stsc_runs(rows, chunks as usize, stbl.group).ok());
+    let map = map.filter(|map| map.mapped != 0);
+    // a sparse head leaves the chunks out, which only a group is timed by
+    if !stbl.group.is_none() && map.is_none() {
+        return Err(Unstated);
+    }
+    let mapped = map.as_ref().map_or(u64::MAX, |map| map.mapped);
+    entries = mapped.min(u64::from(entries)) as u32;
+    if entries == 0 || stated == 0 {
         return Err(Unstated);
     }
     let times = build_time_runs(rows, u64::from(entries)).map_err(|_| Unstated)?;
-    let group = crate::mp4::reader::pcm_group(stbl.sizes, stbl.stz2, stbl.pcm_frame);
-    let runs = match group {
-        0 => Box::default(),
-        _ => {
-            let rows = stsc_rows(stbl.stsc).map_err(|_| Unstated)?;
-            let stsc = build_stsc_runs(rows, chunks as usize, 0).map_err(|_| Unstated)?;
-            (stsc.mapped == u64::from(entries)).then_some(stsc.runs).ok_or(Unstated)?
-        }
+    let (runs, splits) = match &map {
+        Some(map) => (&*map.runs, &*map.splits),
+        None => (&[][..], &[][..]),
     };
-    let span = if group == 0 { 1 } else { PCM_GROUP };
-    let starts = Starts { times: &times, runs: &runs, span, entries };
+    let starts = Starts { times: &times, runs, splits, entries };
     let edits = &list.edits;
     if !starts.shown(edits) {
-        return Ok(None);
+        return Ok(EditCut::Unshown { ends: dts_in(&times, entries) });
     }
     let split = match edits.first() {
         Some(first) if cuts(stbl.kind, stbl.primed, edits) => starts.split(first.media),
         _ => None,
     };
-    Ok(Some(delay_of(edits, split.map_or(Lead::Nothing, |(_, at)| Lead::Split(at)))))
+    Ok(EditCut::Delay(delay_of(edits, split.map_or(Lead::Nothing, |(_, at)| Lead::Split(at)))))
 }
 
 /// The samples from the end of a video track [`pictures_end`] looks at. A picture is shown after
@@ -569,7 +739,10 @@ fn from_last(rows: &[[u8; 8]]) -> impl Iterator<Item = u32> + '_ {
 
 #[cfg(test)]
 fn cut_delay_of(stbl: &Stbl<'_>) -> Option<i64> {
-    split_delay_of(stbl).ok().flatten()
+    match split_delay_of(stbl) {
+        Ok(EditCut::Delay(delay)) => Some(delay),
+        _ => None,
+    }
 }
 
 /// When a sample numbered `n` that the media presents at `m` is presented by `edits`, and
@@ -605,8 +778,6 @@ struct ChunkAt {
     first: u32,
     /// The number of its first entry, a frame of grouped PCM.
     entry: u32,
-    /// The entries the tables give it.
-    per: u32,
     /// Its samples inside the file.
     count: u32,
     offset: u64,
@@ -656,6 +827,8 @@ fn stts_rows(body: &[u8]) -> Result<(&[[u8; 8]], u64), BoxError> {
 fn build_time_runs(rows: &[[u8; 8]], entries: u64) -> Result<Box<[TimeRun]>, Mp4Error> {
     let mut times: Vec<TimeRun> = Vec::with_capacity(rows.len().min(entries as usize));
     let (mut first, mut dts) = (0u64, 0u64);
+    // the ticks given past those the table states, times never fall
+    let mut ahead = 0u64;
     for row in rows {
         let run_count = u32::from_be_bytes([row[0], row[1], row[2], row[3]]);
         if run_count == 0 {
@@ -664,16 +837,36 @@ fn build_time_runs(rows: &[[u8; 8]], entries: u64) -> Result<Box<[TimeRun]>, Mp4
         if first >= entries {
             break;
         }
-        let delta = u32::from_be_bytes([row[4], row[5], row[6], row[7]]);
-        times.push(TimeRun { first: first as u32, delta, dts });
+        let mut delta = u32::from_be_bytes([row[4], row[5], row[6], row[7]]);
         let count = u64::from(run_count).min(entries - first);
+        if delta > NEGATIVE_DELTA {
+            let back = u64::from(delta.wrapping_neg());
+            (ahead, delta) = (ahead.saturating_add(count.saturating_mul(back + 1)), 1);
+        } else if ahead > 0 {
+            let less = (ahead / count).min(u64::from(delta.saturating_sub(1)));
+            (ahead, delta) = (ahead - less * count, delta - less as u32);
+        }
+        times.push(TimeRun { first: first as u32, delta, dts });
         first += count;
         dts = count
             .checked_mul(u64::from(delta))
             .and_then(|span| dts.checked_add(span))
             .ok_or(Mp4Error::Inconsistent("cumulative dts overflow"))?;
     }
+    // the last delta goes on past the samples stated
+    let last = times.last().map_or(0, |run| u64::from(run.delta));
+    let rest = last.checked_mul(entries.saturating_sub(first));
+    rest.and_then(|rest| dts.checked_add(rest))
+        .ok_or(Mp4Error::Inconsistent("cumulative dts overflow"))?;
     Ok(times.into_boxed_slice())
+}
+
+/// The ticks the `count` entries of a track last by the `stts` payload `body`, on the clock of its
+/// tables. 0 for one that is cut short.
+pub(crate) fn decoded_ticks(body: &[u8], count: usize) -> u64 {
+    let Ok((rows, _)) = stts_rows(body) else { return 0 };
+    let ends = u32::try_from(count).unwrap_or(u32::MAX);
+    build_time_runs(rows, u64::from(ends)).map_or(i64::MAX, |times| dts_in(&times, ends)) as u64
 }
 
 fn stsc_rows(body: &[u8]) -> Result<&[[u8; 12]], BoxError> {
@@ -690,9 +883,42 @@ fn stsc_rows(body: &[u8]) -> Result<&[[u8; 12]], BoxError> {
 
 struct StscRuns {
     runs: Box<[ChunkRun]>,
-    groups: Box<[u32]>,
+    /// The runs ahead of the first row's, of the chunks before it.
+    ahead: usize,
+    splits: Box<[Split]>,
     mapped: u64,
     grouped: u64,
+}
+
+impl StscRuns {
+    /// Ends the runs of `group` behind `entries` frames, one at least and fewer than are mapped, so
+    /// that the chunk they end in splits by the frames it has.
+    // Cold path, once per track.
+    #[allow(clippy::disallowed_methods)]
+    fn end_at(&mut self, entries: u64, chunk_count: usize, group: Group) {
+        let at = self.runs.partition_point(|run| u64::from(run.first_entry) < entries) - 1;
+        let (run, split) = (self.runs[at], self.splits[at]);
+        let left = (entries - u64::from(run.first_entry)) as u32;
+        let whole = left.checked_div(run.per_chunk).unwrap_or(0);
+        let tail = group.whole(left - whole * run.per_chunk);
+        let mut runs = self.runs[..at + usize::from(whole > 0)].to_vec();
+        let mut splits = self.splits[..runs.len()].to_vec();
+        let mut put = |first_chunk: u32, per_chunk: u32, first_entry: u32, first: u32| {
+            if (first_chunk as usize) < chunk_count {
+                runs.push(ChunkRun { first_chunk, per_chunk, first_entry });
+                splits.push(group.split(first, per_chunk));
+            }
+        };
+        let chunk = run.first_chunk + whole;
+        let first = split.first + whole * split.samples;
+        if tail > 0 {
+            put(chunk, tail, run.first_entry + whole * run.per_chunk, first);
+        }
+        let end = first + group.samples(tail);
+        put(chunk + u32::from(tail > 0), 0, entries as u32, end);
+        (self.runs, self.splits) = (runs.into_boxed_slice(), splits.into_boxed_slice());
+        (self.mapped, self.grouped) = (entries, u64::from(end));
+    }
 }
 
 // Cold path, once per track.
@@ -700,7 +926,7 @@ struct StscRuns {
 fn build_stsc_runs(
     rows: &[[u8; 12]],
     chunk_count: usize,
-    group: u32,
+    group: Group,
 ) -> Result<StscRuns, Mp4Error> {
     if rows.is_empty() {
         return Err(Mp4Error::Inconsistent("empty stsc"));
@@ -708,23 +934,24 @@ fn build_stsc_runs(
     let starts_at_first = u32::from_be_bytes([rows[0][0], rows[0][1], rows[0][2], rows[0][3]]) == 1;
     let cap = rows.len() + usize::from(!starts_at_first);
     let mut runs = Vec::with_capacity(cap);
-    let mut groups = if group == 0 { Vec::new() } else { Vec::with_capacity(cap) };
+    let mut splits = if group.is_none() { Vec::new() } else { Vec::with_capacity(cap) };
     if !starts_at_first {
         runs.push(ChunkRun { first_chunk: 0, per_chunk: 0, first_entry: 0 });
-        if group != 0 {
-            groups.push(0u32);
+        if !group.is_none() {
+            splits.push(group.split(0, 0));
         }
     }
     let (mut mapped, mut grouped) = (0u64, 0u64);
     for (idx, row) in rows.iter().enumerate() {
         let first_chunk = u32::from_be_bytes([row[0], row[1], row[2], row[3]]);
-        let samples_per_chunk = u32::from_be_bytes([row[4], row[5], row[6], row[7]]);
+        // what is behind the last whole packet of a chunk decodes to nothing
+        let samples_per_chunk = group.whole(u32::from_be_bytes([row[4], row[5], row[6], row[7]]));
         if first_chunk == 0 {
             return Err(Mp4Error::Inconsistent("stsc first_chunk == 0"));
         }
         let start = (first_chunk - 1) as usize;
         if start >= chunk_count {
-            return Err(Mp4Error::Inconsistent("stsc first_chunk past chunk count"));
+            break; // it and those after it hold no chunk
         }
         let end = match rows.get(idx + 1) {
             Some(next) => {
@@ -739,37 +966,34 @@ fn build_stsc_runs(
         let (first_entry, first_group) = (mapped, grouped);
         let chunks = (end - start) as u64;
         mapped = mapped.saturating_add(chunks * u64::from(samples_per_chunk));
-        if group != 0 {
-            grouped =
-                grouped.saturating_add(chunks * u64::from(samples_per_chunk.div_ceil(PCM_GROUP)));
-        }
+        grouped = grouped.saturating_add(chunks * u64::from(group.samples(samples_per_chunk)));
         runs.push(ChunkRun {
             first_chunk: start as u32,
             per_chunk: samples_per_chunk,
             first_entry: first_entry.min(u64::from(u32::MAX)) as u32,
         });
-        if group != 0 {
-            groups.push(first_group.min(u64::from(u32::MAX)) as u32);
+        if !group.is_none() {
+            let first = first_group.min(u64::from(u32::MAX)) as u32;
+            splits.push(group.split(first, samples_per_chunk));
         }
     }
     Ok(StscRuns {
         runs: runs.into_boxed_slice(),
-        groups: groups.into_boxed_slice(),
+        ahead: usize::from(!starts_at_first),
+        splits: splits.into_boxed_slice(),
         mapped,
         grouped,
     })
 }
 
-/// The runs of samples of one entry by the place `rows` gives each `stsc` row, the samples before
-/// each of `runs` in `groups` for grouped PCM. Empty where `rows` is.
+/// The runs of samples of one entry by the place `rows` gives each `stsc` row. Empty where `rows`
+/// is.
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
-fn entry_runs(runs: &[ChunkRun], groups: Option<&[u32]>, rows: &[u16]) -> Box<[(u32, u16)]> {
+fn entry_runs(stsc: &StscRuns, rows: &[u16]) -> Box<[(u32, u16)]> {
     let mut out: Vec<(u32, u16)> = Vec::new();
-    // chunks ahead of the first row's are a run of their own
-    let ahead = runs.len().saturating_sub(rows.len());
-    for (at, (run, &entry)) in runs.iter().skip(ahead).zip(rows).enumerate() {
-        let first = groups.map_or(run.first_entry, |groups| groups[ahead + at]);
+    for (at, (run, &entry)) in (stsc.ahead..).zip(stsc.runs.iter().skip(stsc.ahead).zip(rows)) {
+        let first = stsc.splits.get(at).map_or(run.first_entry, |split| split.first);
         if run.per_chunk > 0 && out.last().is_none_or(|last| last.1 != entry) {
             out.push((first, entry));
         }
@@ -833,8 +1057,16 @@ fn parse_sync_table(body: &[u8]) -> Result<Box<[u32]>, BoxError> {
     if !out.is_sorted() {
         out.sort_unstable();
     }
+    // some writers number from 0, a 0 ahead of a 1 names none
+    if out.first() == Some(&0) && !out.contains(&1) {
+        out.iter_mut().for_each(|number| *number = number.saturating_add(1));
+    }
     Ok(out.into_boxed_slice())
 }
+
+/// `stts` deltas from here on are negative ones some writers state to take back a delay, or
+/// damage, told apart where FFmpeg does.
+const NEGATIVE_DELTA: u32 = u32::MAX - 480_000;
 
 /// The most samples of a `rap ` group read, a group of more is left out.
 const MAX_RAPS: usize = 1 << 20;
@@ -860,6 +1092,13 @@ fn join_raps(sync: &mut Box<[u32]>, raps: RapGroup<'_>, samples: usize) -> Vec<u
             break;
         }
     }
+    join_open(sync, open)
+}
+
+/// Joins the samples `open` to the sync samples `sync` and gives those that were none of them.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn join_open(sync: &mut Box<[u32]>, mut open: Vec<u32>) -> Vec<u32> {
     open.retain(|number| sync.binary_search(number).is_err());
     if !open.is_empty() {
         let mut all = Vec::with_capacity(sync.len() + open.len());
@@ -918,12 +1157,13 @@ const CHUNK_BATCH: usize = 256;
 struct ChunkCheck<'a> {
     track: u16,
     runs: &'a [ChunkRun],
-    groups: &'a [u32],
+    splits: &'a [Split],
     chunks: &'a Offsets,
     sizes: &'a Sizes,
-    group: u32,
+    /// The samples both the sizes and the chunks state.
     entries: usize,
-    stated: u64,
+    /// The sizes state as many samples as the chunks.
+    agree: bool,
     stats: SizeStats,
 }
 
@@ -972,8 +1212,8 @@ struct ValidatedChunks {
 // Cold path, once per track.
 #[allow(clippy::disallowed_methods)]
 fn validate_chunks(check: &ChunkCheck<'_>, room: &mut Room) -> Result<ValidatedChunks, Mp4Error> {
-    let fast_ok = check.group == 0
-        && check.stated >= check.entries as u64
+    let fast_ok = check.splits.is_empty()
+        && check.agree
         && usize::from(check.track) < MAX_TRACKS
         && check.stats.max <= Sample::MAX_SIZE
         && check.stats.total <= room.left();
@@ -990,65 +1230,102 @@ fn validate_chunks(check: &ChunkCheck<'_>, room: &mut Room) -> Result<ValidatedC
         }
     }
     let chunk_count = check.chunks.len();
-    let short = Mp4Error::Inconsistent("stts describes fewer samples than stsz");
     let mut cuts: Vec<(u32, u32)> = Vec::new();
     let (mut live, mut inside) = (0u32, 0u64);
     for (run_idx, run) in check.runs.iter().enumerate() {
         let end = check.runs.get(run_idx + 1).map_or(chunk_count as u32, |next| next.first_chunk);
-        let samples =
-            if check.group == 0 { run.per_chunk } else { run.per_chunk.div_ceil(PCM_GROUP) };
+        let split = check.splits.get(run_idx);
+        let samples = split.map_or(run.per_chunk, |split| split.samples);
         for chunk in run.first_chunk..end {
-            let mut offset = check.chunks.get(chunk);
-            let entry = u64::from(run.first_entry)
-                + u64::from(chunk - run.first_chunk) * u64::from(run.per_chunk);
-            let first = match check.group {
-                0 => entry,
-                _ => {
-                    u64::from(check.groups[run_idx])
-                        + u64::from(chunk - run.first_chunk) * u64::from(samples)
+            let into = u64::from(chunk - run.first_chunk);
+            let entry = u64::from(run.first_entry) + into * u64::from(run.per_chunk);
+            // the runs of a grouped track end where its entries do
+            let (first, stated) = match split {
+                Some(split) => (u64::from(split.first) + into * u64::from(samples), samples),
+                None => {
+                    let left = (check.entries as u64).saturating_sub(entry);
+                    (entry, left.min(u64::from(samples)) as u32)
                 }
             };
-            let mut kept = samples;
-            for idx in 0..samples {
-                let (size, at) = match check.group {
-                    0 => {
-                        let sample_idx = entry as usize + idx as usize;
-                        let size = (sample_idx < check.entries)
-                            .then(|| check.sizes.get(sample_idx as u32));
-                        (size, entry + u64::from(idx))
-                    }
-                    group => {
-                        let frames = (run.per_chunk - idx * PCM_GROUP).min(PCM_GROUP);
-                        let size = frames
-                            .checked_mul(group)
-                            .ok_or(Mp4Error::Inconsistent("pcm group size overflow"))?;
-                        (Some(size), entry + u64::from(idx) * u64::from(PCM_GROUP))
-                    }
-                };
-                let size = size.ok_or(Mp4Error::Inconsistent("sample index past size table"))?;
-                if !room.admits(offset, size)? {
-                    cuts.push((chunk, idx));
-                    kept = idx;
-                    break;
+            let offset = check.chunks.get(chunk);
+            let kept = match check.sizes {
+                Sizes::Constant(size) => {
+                    // the last of a grouped chunk is short
+                    let sizes = split.map_or((*size, *size), |split| (split.each, split.last));
+                    even_kept(offset, stated, sizes, room)?
                 }
-                if at >= check.stated {
-                    return Err(short);
-                }
-                Sample::new(check.track, offset, size, 0, 0, true)?;
-                offset = offset
-                    .checked_add(u64::from(size))
-                    .ok_or(Mp4Error::Inconsistent("chunk offset overflow"))?;
+                _ => listed_kept(offset, check.sizes, (entry as usize, stated), room)?,
+            };
+            if kept < samples {
+                cuts.push((chunk, kept));
             }
             if kept > 0 {
                 (live, inside) = (chunk + 1, first + u64::from(kept));
             }
+            if kept == stated && stated < samples {
+                return Ok(ended(check, cuts, live, inside));
+            }
         }
     }
-    if check.stated < check.entries as u64 {
-        return Err(short);
-    }
+    Ok(ended(check, cuts, live, inside))
+}
+
+fn ended(check: &ChunkCheck<'_>, cuts: Vec<(u32, u32)>, live: u32, inside: u64) -> ValidatedChunks {
     let ascends = (1..live).all(|chunk| check.chunks.get(chunk - 1) <= check.chunks.get(chunk));
-    Ok(ValidatedChunks { cuts, live, inside, ascends })
+    ValidatedChunks { cuts, live, inside, ascends }
+}
+
+/// How many of `count` samples at `offset` lie inside the file, each of them of the first of
+/// `sizes` and the last of the second, all charged to `room`. Not a sample at a time, a chunk may
+/// state any number.
+fn even_kept(
+    offset: u64,
+    count: u32,
+    (each, last): (u32, u32),
+    room: &mut Room,
+) -> Result<u32, Mp4Error> {
+    let Some(before) = count.checked_sub(1) else { return Ok(0) };
+    let left = room.end().saturating_sub(offset);
+    let all = u64::from(before) * u64::from(each) + u64::from(last);
+    let (kept, octets) = match all <= left {
+        true => (count, all),
+        false => {
+            let kept = (left / u64::from(each.max(1))).min(u64::from(before)) as u32;
+            (kept, u64::from(kept) * u64::from(each))
+        }
+    };
+    if kept == 0 {
+        return Ok(0);
+    }
+    room.spend(octets)?;
+    let (behind, size) = match kept == count {
+        true => (all - u64::from(last), if count == 1 { last } else { each.max(last) }),
+        false => (octets - u64::from(each), each),
+    };
+    let farthest = offset.checked_add(behind);
+    let farthest = farthest.ok_or(Mp4Error::Inconsistent("chunk offset overflow"))?;
+    Sample::new(0, farthest, size, 0, 0, true)?;
+    Ok(kept)
+}
+
+/// [`even_kept`] of the `count` samples from `first` on that `sizes` lists.
+fn listed_kept(
+    mut offset: u64,
+    sizes: &Sizes,
+    (first, count): (usize, u32),
+    room: &mut Room,
+) -> Result<u32, Mp4Error> {
+    for at in 0..count {
+        let size = sizes.get((first + at as usize) as u32);
+        if !room.admits(offset, size)? {
+            return Ok(at);
+        }
+        Sample::new(0, offset, size, 0, 0, true)?;
+        offset = offset
+            .checked_add(u64::from(size))
+            .ok_or(Mp4Error::Inconsistent("chunk offset overflow"))?;
+    }
+    Ok(count)
 }
 
 fn count_below(pts_start: i64, delta: i64, run_len: u32, bound: i64) -> u32 {
@@ -1072,7 +1349,7 @@ impl TrackTable {
         room: &mut Room,
     ) -> Result<(TrackTable, bool), Mp4Error> {
         let (stts_slice, stated) = stts_rows(s.stts)?;
-        let (sizes, entries, const_size, stats) = Sizes::parse(s.sizes, s.stz2, s.size_stats)?;
+        let (sizes, entries, stats) = Sizes::parse(s.sizes, s.stz2, s.size_stats)?;
         let stsc_slice = stsc_rows(s.stsc)?;
         let chunks = Offsets::parse(s.offsets, s.co64)?;
         let offsets = match s.ctts {
@@ -1080,40 +1357,53 @@ impl TrackTable {
             None => Box::default(),
         };
         let mut sync = s.stss.map(parse_sync_table).transpose()?;
-        let open = match (&mut sync, s.raps) {
+        let mut open = match (&mut sync, s.raps) {
             (Some(sync), Some(raps)) => join_raps(sync, raps, entries),
             _ => Vec::new(),
         };
-        let group = match const_size {
-            1 => s.pcm_frame,
-            size if size != 0 && size == s.pcm_frame => size,
-            _ => 0,
-        };
+        if let (Some(sync), Some(stps)) = (&mut sync, s.stps) {
+            let partial = join_open(sync, parse_sync_table(stps)?.into_vec());
+            open.extend(partial);
+            open.sort_unstable();
+        }
+        // an empty table says that none is, as no sound a decoder is told of is
+        sync = sync.filter(|sync| !sync.is_empty() || s.kind != TrackKind::Audio);
+        let group = s.group;
         if entries == 0 {
             return Ok((TrackTable::default(), true));
         }
-        if group == 0 && entries > MAX_SAMPLES {
+        if group.is_none() && entries > MAX_SAMPLES {
             return Err(Mp4Error::TooManySamples { limit: MAX_SAMPLES });
         }
         let chunk_count = chunks.len();
         if chunk_count == 0 {
             return Err(Mp4Error::Inconsistent("no chunk offsets"));
         }
-        let StscRuns { runs, groups, mapped, grouped } =
-            build_stsc_runs(stsc_slice, chunk_count, group)?;
-        // The chunk map must describe exactly the entries, else reject.
-        if mapped != entries as u64 {
-            return Err(Mp4Error::Inconsistent("stsc/stco sample total != stsz sample count"));
+        let mut stsc = build_stsc_runs(stsc_slice, chunk_count, group)?;
+        // A time or a place for fewer samples than the sizes state is what a cut or repaired file
+        // holds. The last delta goes on, a sample without a chunk is left out.
+        if stated == 0 {
+            return Err(Mp4Error::Inconsistent("stts describes no sample"));
         }
+        let agree = stsc.mapped == entries as u64;
+        let entries = stsc.mapped.min(entries as u64) as usize;
+        if entries == 0 {
+            return Err(Mp4Error::Inconsistent("no chunk holds a sample"));
+        }
+        // read by the rows of the `stsc`, which the runs are not once they end early
+        let entry_runs = entry_runs(&stsc, &s.entry_rows);
+        if !group.is_none() && stsc.mapped > entries as u64 {
+            stsc.end_at(entries as u64, chunk_count, group);
+        }
+        let StscRuns { runs, splits, grouped, .. } = stsc;
         let check = ChunkCheck {
             track,
             runs: &runs,
-            groups: &groups,
+            splits: &splits,
             chunks: &chunks,
             sizes: &sizes,
-            group,
             entries,
-            stated,
+            agree,
             stats,
         };
         let ValidatedChunks { mut cuts, live, inside, ascends } = validate_chunks(&check, room)?;
@@ -1121,21 +1411,19 @@ impl TrackTable {
         // cut than of that last chunk, the samples inside are the numbers below `inside`.
         cuts.retain(|cut| cut.0 < live);
         let prefix = cuts.iter().all(|cut| cut.0 + 1 == live);
-        let stated_samples = if group == 0 { entries as u64 } else { grouped };
+        let stated_samples = if group.is_none() { entries as u64 } else { grouped };
         let total = if prefix { inside } else { stated_samples }.min(u64::from(u32::MAX)) as u32;
         let times = build_time_runs(stts_slice, entries as u64)?;
-        let firsts = if group == 0 { None } else { Some(&groups[..]) };
-        let entry_runs = entry_runs(&runs, firsts, &s.entry_rows);
         let mut table = TrackTable {
             chunks,
             by_offset: None,
             runs,
-            groups,
+            splits,
             sizes,
-            group,
             times,
             offsets,
             sync,
+            open: Box::default(),
             entries: entry_runs,
             cuts: cuts.into_boxed_slice(),
             live,
@@ -1143,6 +1431,7 @@ impl TrackTable {
             total,
             prefix,
             has_zero: stats.has_zero,
+            past_end: !prefix || inside < stated_samples,
         };
         // The edits go by the track's order, read before the chunks are put in the file's.
         let presented = match &s.edits {
@@ -1152,6 +1441,7 @@ impl TrackTable {
             }
             _ => true,
         };
+        table.open = open.into_boxed_slice();
         if !ascends {
             let chunks_ref = &table.chunks;
             // only the chunks with a sample inside the file
@@ -1163,6 +1453,53 @@ impl TrackTable {
             table.by_offset = Some(by.into_iter().map(|(_, chunk)| chunk).collect());
         }
         Ok((table, presented))
+    }
+
+    /// Leaves out each chunk whose samples share octets with those of one of a lower number, as a
+    /// track that shows media again names it, so the samples kept rise in the file.
+    // Cold path, once per track of a movie whose samples overlap.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn unshare(&mut self) {
+        // what an edit leaves out shares with none
+        let mut end = 0u64;
+        let apart = TrackIter::new(self, 0).filter(|(_, s)| s.size() != 0).all(|(_, s)| {
+            let clear = s.offset() >= end;
+            end = s.offset().saturating_add(u64::from(s.size()));
+            clear
+        });
+        if apart {
+            return;
+        }
+        let (mut hint, mut covered, mut holder) = (0, 0u64, 0u32);
+        let mut cuts: Vec<(u32, u32)> = Vec::new();
+        for ord in 0..self.ords() as u32 {
+            let Some(at) = self.chunk(self.chunk_of(ord), &mut hint) else { continue };
+            let octets = match self.split(hint) {
+                None => self.sizes.sum_range(at.first as usize, at.count as usize),
+                Some(split) => split.octets(at.count),
+            };
+            if octets == 0 {
+                continue;
+            }
+            if at.offset >= covered || at.chunk < holder {
+                if at.offset < covered {
+                    cuts.push((holder, 0));
+                }
+                (covered, holder) = (at.offset.saturating_add(octets), at.chunk);
+            } else {
+                cuts.push((at.chunk, 0));
+            }
+        }
+        cuts.sort_unstable();
+        let left_out = |chunk: u32| cuts.binary_search(&(chunk, 0)).is_ok();
+        let cut: Vec<(u32, u32)> =
+            self.cuts.iter().copied().filter(|cut| !left_out(cut.0)).collect();
+        if let Some(by) = &mut self.by_offset {
+            *by = by.iter().copied().filter(|chunk| !left_out(*chunk)).collect();
+        }
+        cuts.extend(cut);
+        cuts.sort_unstable();
+        (self.cuts, self.prefix) = (cuts.into_boxed_slice(), false);
     }
 
     /// Takes the edit list `list` as [`edit::apply`] does. False when it presents no sample,
@@ -1184,7 +1521,7 @@ impl TrackTable {
         let late = priming && edits.first().is_some_and(|first| first.start != 0);
         let splits = cut || late;
         // times that rise with the entries give the split off the runs, else the walk does
-        let by_runs = self.prefix && (self.group != 0 || self.offsets.is_empty());
+        let by_runs = self.prefix && (self.grouped() || self.offsets.is_empty());
         let walk_split = splits && !by_runs;
         let mut shown = vec![(u32::MAX, 0u32); edits.len()];
         // the samples an edit or the priming keeps, the first, the last and how many
@@ -1207,7 +1544,7 @@ impl TrackTable {
             at_edit |= first_media == Some(m);
         };
         // With every sample in the file and one an entry, the times are read off the runs.
-        let direct = self.group == 0 && self.prefix && !(splits && !self.offsets.is_empty());
+        let direct = !self.grouped() && self.prefix && !(splits && !self.offsets.is_empty());
         if direct && self.offsets.is_empty() {
             self.follow_monotone(edits, priming, &mut shown, &mut kept);
         } else if direct {
@@ -1244,18 +1581,28 @@ impl TrackTable {
         };
         let mut needed: Vec<(u32, u32)> = Vec::new();
         if kind == TrackKind::Video {
-            let mut firsts: Vec<(u32, u32, i64)> = (shown.iter().zip(edits))
+            let mut firsts: Vec<(u32, u32, Edit)> = (shown.iter().zip(edits))
                 .filter(|(range, _)| range.0 != u32::MAX)
-                .map(|(range, edit)| (range.0, range.1, edit.media))
+                .map(|(range, edit)| (range.0, range.1, *edit))
                 .collect();
-            firsts.sort_unstable();
-            // what an edit shows of the pictures that lead an open point refers to before it
-            let leads = |key: u32, pts: i64, media: i64| {
-                pts > media && open.binary_search(&(key + 1)).is_ok()
+            firsts.sort_unstable_by_key(|&(first, last, edit)| (first, last, edit.media));
+            // what an edit shows of the pictures that lead an open point refers to before it, one
+            // the `rap ` group names or one a picture decoded after it is shown ahead of
+            let shown_at = |n: u32| self.dts_at(n).saturating_add(i64::from(self.cts(n, &mut 0)));
+            let leads = |key: u32, pts: i64, edit: Edit| {
+                let end = edit.media.saturating_add(edit.len).min(pts);
+                let behind =
+                    key.saturating_add(1)..entries.min(key.saturating_add(REORDERED as u32 + 1));
+                pts > edit.media
+                    && (open.binary_search(&(key + 1)).is_ok()
+                        || behind
+                            .filter(|&n| !self.is_sync(n, &mut 0))
+                            .map(shown_at)
+                            .any(|at| (edit.media..end).contains(&at)))
             };
             match direct {
                 // the sync sample at or before each first, the track's first sample without one
-                true => needed.extend(firsts.iter().map(|&(first, last, media)| {
+                true => needed.extend(firsts.iter().map(|&(first, last, edit)| {
                     let key = match &self.sync {
                         None => first,
                         Some(sync) => {
@@ -1264,8 +1611,8 @@ impl TrackTable {
                                 upto.checked_sub(1).map_or(0, |i| sync[i].saturating_sub(1))
                             };
                             let key = at(upto);
-                            let pts = self.dts_at(key) + i64::from(self.cts(key, &mut 0));
-                            if leads(key, pts, media) { at(upto - 1) } else { key }
+                            let led = upto > 1 && leads(key, shown_at(key), edit);
+                            if led { at(upto - 1) } else { key }
                         }
                     };
                     (key, last)
@@ -1300,6 +1647,8 @@ impl TrackTable {
             }
             needed = merged;
         }
+        // samples of several entries are counted by the walk, but for one the edit splits
+        let whole = self.grouped() && self.prefix && split.is_none();
         // Video keeps what its edits decode, another track what they or the priming show.
         let run = match (kind, &needed[..]) {
             (TrackKind::Video, &[(from, to)]) => Some((from, to + 1)),
@@ -1310,15 +1659,19 @@ impl TrackTable {
             edits: edits.clone().into_boxed_slice(),
             needed: needed.into_boxed_slice(),
             lead,
-            kept: run.filter(|_| direct),
+            kept: run.filter(|_| direct || whole),
         };
         true
     }
 
     /// Where the track's samples start, of its `entries`.
     fn starts(&self, entries: u32) -> Starts<'_> {
-        let span = if self.group == 0 { 1 } else { PCM_GROUP };
-        Starts { times: &self.times, runs: &self.runs, span, entries }
+        Starts { times: &self.times, runs: &self.runs, splits: &self.splits, entries }
+    }
+
+    /// Whether the file ends ahead of samples the tables state.
+    pub(crate) fn past_end(&self) -> bool {
+        self.past_end
     }
 
     /// The delay of audio without priming, what its first edit cuts of the sample it splits.
@@ -1328,6 +1681,12 @@ impl TrackTable {
             Edits::Followed { edits, lead, .. } => Some(delay_of(edits, *lead)),
             _ => None,
         }
+    }
+
+    /// The media time the last sample ends at.
+    pub(crate) fn ends(&self) -> i64 {
+        let last = self.total.checked_sub(1).and_then(|last| self.entries_of(last));
+        last.map_or(0, |(first, count)| self.dts_at(first.saturating_add(count)))
     }
 
     fn dts_at(&self, entry: u32) -> i64 {
@@ -1529,17 +1888,29 @@ impl TrackTable {
         self.chunks.bytes()
             + self.by_offset.as_ref().map_or(0, |by| size_of_val(&**by))
             + size_of_val(&*self.runs)
-            + size_of_val(&*self.groups)
+            + size_of_val(&*self.splits)
             + self.sizes.bytes()
             + size_of_val(&*self.times)
             + size_of_val(&*self.offsets)
             + self.sync.as_ref().map_or(0, |sync| size_of_val(&**sync))
+            + size_of_val(&*self.open)
             + size_of_val(&*self.entries)
             + size_of_val(&*self.cuts)
             + edits
     }
 
-    /// Chunk `chunk` of the track.
+    /// Whether a sample holds more than its entry.
+    fn grouped(&self) -> bool {
+        !self.splits.is_empty()
+    }
+
+    /// The split of the run [`TrackTable::chunk`] left `hint` behind, None of a track of a sample
+    /// an entry.
+    fn split(&self, hint: u32) -> Option<&Split> {
+        self.splits.get((hint as usize).wrapping_sub(1))
+    }
+
+    /// Chunk `chunk` of the track, `hint` left behind its run.
     fn chunk(&self, chunk: u32, hint: &mut u32) -> Option<ChunkAt> {
         if chunk >= self.live {
             return None;
@@ -1549,11 +1920,10 @@ impl TrackTable {
         let into = chunk - run.first_chunk;
         // Inside the entries the tables state, so inside `u32`.
         let entry = run.first_entry.wrapping_add(into.wrapping_mul(run.per_chunk));
-        let (first, stated) = match self.group {
-            0 => (entry, run.per_chunk),
-            _ => {
-                let each = run.per_chunk.div_ceil(PCM_GROUP);
-                (self.groups[r].wrapping_add(into.wrapping_mul(each)), each)
+        let (first, stated) = match self.splits.get(r) {
+            None => (entry, run.per_chunk),
+            Some(split) => {
+                (split.first.wrapping_add(into.wrapping_mul(split.samples)), split.samples)
             }
         };
         let cut = self.cuts.binary_search_by_key(&chunk, |c| c.0).ok().map(|at| self.cuts[at].1);
@@ -1563,15 +1933,17 @@ impl TrackTable {
             (0, Some(next)) => next.first_chunk,
             _ => chunk + 1,
         };
-        Some(ChunkAt {
-            chunk,
-            first,
-            entry,
-            per: run.per_chunk,
-            count,
-            offset: self.chunks.get(chunk),
-            next,
-        })
+        Some(ChunkAt { chunk, first, entry, count, offset: self.chunks.get(chunk), next })
+    }
+
+    /// The samples before run `run`.
+    fn first_of(&self, run: usize) -> u32 {
+        self.splits.get(run).map_or_else(|| self.runs[run].first_entry, |split| split.first)
+    }
+
+    /// The samples of each chunk of run `run`.
+    fn samples_of(&self, run: usize) -> u32 {
+        self.splits.get(run).map_or_else(|| self.runs[run].per_chunk, |split| split.samples)
     }
 
     /// The chunks by offset a walk passes.
@@ -1615,9 +1987,9 @@ impl TrackTable {
 
     /// The size of the sample `h` is at.
     fn size(&self, h: &Head) -> u32 {
-        match self.group {
-            0 => self.sizes.get(h.at.first + h.k),
-            group => (h.at.per - h.k * PCM_GROUP).min(PCM_GROUP).wrapping_mul(group),
+        match self.split(h.run) {
+            None => self.sizes.get(h.at.first + h.k),
+            Some(split) => split.size(h.k),
         }
     }
 
@@ -1637,11 +2009,11 @@ impl TrackTable {
 
     /// `h` to sample `k` of the chunk it is in, by the sizes between.
     fn within(&self, h: &mut Head, k: u32) {
-        let constant = match (self.group, &self.sizes) {
-            (0, Sizes::Constant(size)) => Some(u64::from(*size)),
-            (0, _) => None,
-            // every group before a chunk's last is whole
-            (group, _) => Some(u64::from(PCM_GROUP) * u64::from(group)),
+        let constant = match (self.split(h.run), &self.sizes) {
+            // every sample before a chunk's last is whole
+            (Some(split), _) => Some(u64::from(split.each)),
+            (None, Sizes::Constant(size)) => Some(u64::from(*size)),
+            (None, _) => None,
         };
         if let Some(size) = constant {
             (h.k, h.offset) = (k, h.at.offset + u64::from(k) * size);
@@ -1690,16 +2062,12 @@ impl TrackTable {
 
     /// `h` at sample number `n` of the track, the next inside the file when the end cut it.
     pub(crate) fn to_sample(&self, h: &mut Head, n: u32) {
-        let first = |i: usize| match self.group {
-            0 => self.runs[i].first_entry,
-            _ => self.groups[i],
-        };
+        let first = |i: usize| self.first_of(i);
         let mut hint = h.run;
         let Some(r) = upto(self.runs.len(), first, n, &mut hint).checked_sub(1) else {
             return self.enter(h, 0);
         };
-        let run = self.runs[r];
-        let each = if self.group == 0 { run.per_chunk } else { run.per_chunk.div_ceil(PCM_GROUP) };
+        let (run, each) = (self.runs[r], self.samples_of(r));
         if each == 0 {
             (h.k, h.done) = (0, true);
             return;
@@ -1740,6 +2108,18 @@ impl TrackTable {
         i.checked_sub(1).map_or(0, |i| self.offsets[i].offset)
     }
 
+    /// No sample is a sync sample, so a restart lands on any, a track without a landing is shut.
+    pub(crate) fn keyless(&self) -> bool {
+        let Some(sync) = &self.sync else { return false };
+        let first = sync.partition_point(|&number| number == 0);
+        sync.get(first).is_none_or(|&number| number > self.total)
+    }
+
+    /// Whether the tables name sample `n` an open random access point beside the sync samples.
+    pub(crate) fn names_open(&self, n: u32) -> bool {
+        self.open.binary_search(&(n + 1)).is_ok()
+    }
+
     fn is_sync(&self, n: u32, hint: &mut u32) -> bool {
         let Some(sync) = &self.sync else { return true };
         let i = upto(sync.len(), |i| sync[i], n + 1, hint);
@@ -1749,9 +2129,9 @@ impl TrackTable {
     /// The sample `h` is at with its edit taken, None for one the edit list leaves out.
     fn resolve(&self, track: u16, h: &mut Head) -> Option<Sample> {
         let n = h.at.first + h.k;
-        let (size, entry, cts, sync) = match self.group {
-            0 => (self.sizes.get(n), n, self.cts(n, &mut h.cts), self.is_sync(n, &mut h.sync)),
-            _ => (self.size(h), h.at.entry + h.k * PCM_GROUP, 0, true),
+        let (size, entry, cts, sync) = match self.split(h.run) {
+            None => (self.sizes.get(n), n, self.cts(n, &mut h.cts), self.is_sync(n, &mut h.sync)),
+            Some(split) => (split.size(h.k), h.at.entry + h.k * split.span, 0, true),
         };
         let raw = self.dts(entry, &mut h.time);
         let dts = raw.min(i64::MAX as u64) as i64;
@@ -1833,20 +2213,19 @@ impl TrackTable {
         self.span().filter(|_| shown && self.offsets.is_empty())
     }
 
-    /// The first entry of sample `n` and the entries it holds, more than one for grouped PCM.
+    /// The first entry of sample `n` and the entries it holds, more than one for a grouped track.
     /// None for a group number past the runs.
     fn entries_of(&self, n: u32) -> Option<(u32, u32)> {
-        if self.group == 0 {
+        if !self.grouped() {
             return Some((n, 1));
         }
-        let groups = &self.groups;
-        let r = upto(groups.len(), |i| groups[i], n, &mut 0).checked_sub(1)?;
-        let (run, into) = (self.runs[r], n - groups[r]);
-        let each = run.per_chunk.div_ceil(PCM_GROUP).max(1);
+        let r = self.splits.partition_point(|split| split.first <= n).checked_sub(1)?;
+        let (run, split) = (self.runs[r], self.splits[r]);
+        let (into, each) = (n - split.first, split.samples.max(1));
         let frames = (into / each).wrapping_mul(run.per_chunk);
-        let k = into % each * PCM_GROUP;
+        let k = into % each * split.span;
         let first = run.first_entry.wrapping_add(frames).wrapping_add(k);
-        Some((first, run.per_chunk.saturating_sub(k).min(PCM_GROUP)))
+        Some((first, run.per_chunk.saturating_sub(k).min(split.span)))
     }
 
     /// The ticks sample `n` lasts by its `stts` deltas, the last sample's included. None for a
@@ -1884,7 +2263,7 @@ impl TrackTable {
     /// The sizes of the samples in the file's order without their walk, None for a track
     /// only the walk tells of.
     pub(crate) fn sizes(&self) -> Option<impl Iterator<Item = u32> + '_> {
-        let (from, to) = self.span().filter(|_| self.group == 0)?;
+        let (from, to) = self.span().filter(|_| !self.grouped())?;
         Some((from..to).map(|n| self.sizes.get(n)))
     }
 
@@ -1905,15 +2284,16 @@ impl TrackTable {
         if after < ords && start(after) < to {
             return true;
         }
-        let Some(at) =
-            after.checked_sub(1).and_then(|ord| self.chunk(self.chunk_of(ord as u32), &mut 0))
+        let (mut hint, before) = (0, after.checked_sub(1));
+        let Some(at) = before.and_then(|ord| self.chunk(self.chunk_of(ord as u32), &mut hint))
         else {
             return false;
         };
-        let end = match (self.group, &self.sizes) {
+        let end = match (self.split(hint), &self.sizes) {
             _ if at.count == 0 => return true,
-            (0, Sizes::Constant(size)) => at.offset + u64::from(at.count) * u64::from(*size),
-            (0, _) => {
+            (Some(split), _) => at.offset + split.octets(at.count),
+            (None, Sizes::Constant(size)) => at.offset + u64::from(at.count) * u64::from(*size),
+            (None, _) => {
                 let mut sum = match *summed {
                     Some(sum) if sum.chunk == at.chunk => sum,
                     _ => Summed { chunk: at.chunk, k: 0, end: at.offset },
@@ -1928,10 +2308,6 @@ impl TrackTable {
                     return true;
                 }
                 sum.end
-            }
-            (group, _) => {
-                let frames = at.count.saturating_mul(PCM_GROUP).min(at.per);
-                at.offset + u64::from(frames) * u64::from(group)
             }
         };
         end > from
@@ -1980,14 +2356,10 @@ impl<'a> Extents<'a> {
                 next: None,
             }
         } else {
-            let first_of = |idx: usize| match table.group {
-                0 => table.runs[idx].first_entry,
-                _ => table.groups[idx],
-            };
+            let first_of = |idx: usize| table.first_of(idx);
             let run_idx = bisect(table.runs.len(), |idx| first_of(idx) <= from).saturating_sub(1);
             let run = table.runs[run_idx];
-            let each =
-                if table.group == 0 { run.per_chunk } else { run.per_chunk.div_ceil(PCM_GROUP) };
+            let each = table.samples_of(run_idx);
             let into = from - first_of(run_idx);
             let (chunk, entry) = match into.checked_div(each) {
                 Some(chunk_step) => (
@@ -2016,19 +2388,15 @@ impl<'a> Extents<'a> {
             while self.run_idx + 1 < runs.len() && runs[self.run_idx + 1].first_chunk <= self.chunk
             {
                 self.run_idx += 1;
-                self.entry = if table.group == 0 {
-                    runs[self.run_idx].first_entry
-                } else {
-                    table.groups[self.run_idx]
-                };
+                self.entry = table.first_of(self.run_idx);
             }
             let run = runs[self.run_idx];
             if run.per_chunk == 0 {
                 self.chunk = runs.get(self.run_idx + 1).map_or(table.live, |next| next.first_chunk);
                 continue;
             }
-            let each =
-                if table.group == 0 { run.per_chunk } else { run.per_chunk.div_ceil(PCM_GROUP) };
+            let split = table.splits.get(self.run_idx);
+            let each = split.map_or(run.per_chunk, |split| split.samples);
             let count = if cuts.get(self.cut_idx).is_some_and(|cut| cut.0 == self.chunk) {
                 let cut_count = cuts[self.cut_idx].1;
                 self.cut_idx += 1;
@@ -2045,7 +2413,11 @@ impl<'a> Extents<'a> {
             if lo >= hi {
                 continue;
             }
-            let extent = if table.group == 0 {
+            let extent = if let Some(split) = split {
+                let (from, to) = (split.octets(lo - chunk_entry), split.octets(hi - chunk_entry));
+                let upto = |octets: u64| chunk_offset.saturating_add(octets);
+                (to > from).then(|| (upto(from), upto(to)))
+            } else {
                 let base = if lo == chunk_entry {
                     chunk_offset
                 } else {
@@ -2054,18 +2426,6 @@ impl<'a> Extents<'a> {
                     )
                 };
                 table.sizes.extent_range(lo as usize, (hi - lo) as usize, base)
-            } else {
-                let start_groups = lo - chunk_entry;
-                let end_groups = hi - chunk_entry;
-                let base = chunk_offset.saturating_add(
-                    u64::from(start_groups) * u64::from(PCM_GROUP) * u64::from(table.group),
-                );
-                let end_frames = end_groups.saturating_mul(PCM_GROUP).min(run.per_chunk);
-                let start_frames = start_groups.saturating_mul(PCM_GROUP);
-                let frames = end_frames.saturating_sub(start_frames);
-                (frames > 0).then(|| {
-                    (base, base.saturating_add(u64::from(frames) * u64::from(table.group)))
-                })
             };
             if extent.is_some() {
                 self.next = extent;
@@ -2089,7 +2449,7 @@ struct ChunkBatcher<'a> {
 impl<'a> ChunkBatcher<'a> {
     fn can_batch(table: &TrackTable, from: u32) -> bool {
         table.by_offset.is_none()
-            && table.group == 0
+            && !table.grouped()
             && table.cuts.is_empty()
             && !table.has_zero
             && from == 0
@@ -2144,18 +2504,18 @@ fn drain_tail(
     mut idx: usize,
     mut len: usize,
     mut covered: u64,
-) -> Result<(), Mp4Error> {
+) -> bool {
     loop {
         for &(start, end) in &buf[idx..len] {
             if start < covered {
-                return Err(Mp4Error::Inconsistent("samples overlap in the file"));
+                return false;
             }
             covered = end;
         }
         len = batcher.fill(buf);
         idx = 0;
         if len == 0 {
-            return Ok(());
+            return true;
         }
     }
 }
@@ -2179,7 +2539,7 @@ fn disjoint_two_batched(
     second_table: &TrackTable,
     second_to: u32,
     count: usize,
-) -> Result<usize, Mp4Error> {
+) -> Option<usize> {
     let mut batch_a = ChunkBatcher::new(first_table, first_to);
     let mut batch_b = ChunkBatcher::new(second_table, second_to);
     let mut buf_a = [(0u64, 0u64); DISJOINT_BATCH];
@@ -2213,7 +2573,7 @@ fn disjoint_two_batched(
             let take_a = ext_a.0 <= ext_b.0;
             let (start, end) = if take_a { ext_a } else { ext_b };
             if start < covered {
-                return Err(Mp4Error::Inconsistent("samples overlap in the file"));
+                return None;
             }
             covered = end;
             idx_a += usize::from(take_a);
@@ -2228,22 +2588,20 @@ fn disjoint_two_batched(
             idx_b = 0;
         }
         if len_a == 0 {
-            drain_tail(&mut batch_b, &mut buf_b, idx_b, len_b, covered)?;
-            return Ok(count);
+            return drain_tail(&mut batch_b, &mut buf_b, idx_b, len_b, covered).then_some(count);
         }
         if len_b == 0 {
-            drain_tail(&mut batch_a, &mut buf_a, idx_a, len_a, covered)?;
-            return Ok(count);
+            return drain_tail(&mut batch_a, &mut buf_a, idx_a, len_a, covered).then_some(count);
         }
     }
 }
 
-/// The samples of `tables` when no two of some bytes share a byte, an error when two do. By
-/// the chunks, for tracks that each give a run of their samples in order. None when one does
-/// not, or stores its chunks so that only the walk of every sample tells.
+/// How many samples `tables` hold when no two of some bytes share a byte. By the chunks, for
+/// tracks that each give a run of their samples in order. None when two do, when a track gives no
+/// such run and when one stores its chunks so that only the walk of every sample tells.
 // Cold path, once per movie.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn disjoint(tables: &[TrackTable]) -> Option<Result<usize, Mp4Error>> {
+pub(crate) fn disjoint(tables: &[TrackTable]) -> Option<usize> {
     if let [first, second] = tables {
         let (first_from, first_to) = first.span()?;
         let (second_from, second_to) = second.span()?;
@@ -2251,7 +2609,7 @@ pub(crate) fn disjoint(tables: &[TrackTable]) -> Option<Result<usize, Mp4Error>>
             && ChunkBatcher::can_batch(second, second_from)
         {
             let count = (first_to - first_from) as usize + (second_to - second_from) as usize;
-            return Some(disjoint_two_batched(first, first_to, second, second_to, count));
+            return disjoint_two_batched(first, first_to, second, second_to, count);
         }
     }
     let mut count = 0usize;
@@ -2275,10 +2633,10 @@ pub(crate) fn disjoint(tables: &[TrackTable]) -> Option<Result<usize, Mp4Error>>
                     (Some(_), Some(second_ext)) => (false, second_ext),
                     (Some(first_ext), None) => (true, first_ext),
                     (None, Some(second_ext)) => (false, second_ext),
-                    (None, None) => return Some(Ok(count)),
+                    (None, None) => return Some(count),
                 };
             if start < covered {
-                return Some(Err(Mp4Error::Inconsistent("samples overlap in the file")));
+                return None;
             }
             covered = end;
             let chosen = if pick_first { &mut *first_run } else { &mut *second_run };
@@ -2293,10 +2651,10 @@ pub(crate) fn disjoint(tables: &[TrackTable]) -> Option<Result<usize, Mp4Error>>
             .iter_mut()
             .filter(|run| run.next_extent().is_some())
             .min_by_key(|run| run.next_extent());
-        let Some(run) = least else { return Some(Ok(count)) };
+        let Some(run) = least else { return Some(count) };
         let (start, end) = run.next_extent()?;
         if start < covered {
-            return Some(Err(Mp4Error::Inconsistent("samples overlap in the file")));
+            return None;
         }
         covered = end;
         run.read();
@@ -2444,6 +2802,7 @@ pub(crate) struct Seeker<'a> {
 impl<'a> Seeker<'a> {
     /// From the track's first sample at or past `floor`, only its sync samples when `keys`.
     pub(crate) fn new(table: &'a TrackTable, track: usize, keys: bool, floor: u64) -> Self {
+        let keys = keys && !table.keyless();
         let mut head = table.first();
         table.to_byte(&mut head, floor);
         let rising = table.rising().filter(|_| !keys && !head.done);
@@ -2492,7 +2851,7 @@ impl<'a> Seeker<'a> {
                 if self.first.is_none() && left > 0 {
                     self.first = at(*next);
                 }
-                let taken = bisect(left as usize, |j| !past(table.pts_of(*next + j as u32))) as u32;
+                let taken = gallop(left as usize, |j| !past(table.pts_of(*next + j as u32))) as u32;
                 if taken > 0 {
                     *next += taken;
                     self.best = at(*next - 1);
@@ -2742,7 +3101,7 @@ mod tests {
     use super::*;
     use crate::mp4::boxes::ElstEntry;
     use crate::mp4::flat;
-    use crate::mp4::reader::{Limits, Tables, flat_of, fold_tables};
+    use crate::mp4::reader::{Folded, Limits, Tables, flat_of, fold_tables};
 
     #[test]
     fn a_hint_finds_what_a_search_finds() {
@@ -2759,6 +3118,48 @@ mod tests {
         assert_eq!(upto(0, |_| 0, 7, &mut hint), 0);
         assert_eq!(bisect(0, |_| true), 0);
         assert_eq!(bisect(5, |i| i < 3), 3);
+        for len in 0..40 {
+            for want in 0..=len {
+                assert_eq!(gallop(len, |i| i < want), want, "of {len}");
+            }
+        }
+    }
+
+    /// A sweep that moves a sample at a time looks at the sample it takes and the one behind, a
+    /// seek past many still searches.
+    #[test]
+    fn a_sweep_of_a_rising_track_looks_at_two_samples_a_step() {
+        let sound = Boxes {
+            count: 10_000,
+            stts: be32(&[1, 10_000, 10]),
+            sizes: be32(&[10, 10_000]),
+            stsc: be32(&[1, 1, 10_000, 1]),
+            offsets: be32(&[1, 100]),
+            co64: false,
+            group: Group::NONE,
+            ctts: None,
+            stss: None,
+            edits: None,
+            kind: TrackKind::Audio,
+            primed: true,
+        };
+        let (stbl, ..) = fold_all(&[Some(sound.stbl())], Limits::default()).expect("a track");
+        let probes = std::cell::Cell::new(0u32);
+        let to = |seeker: &mut Seeker<'_>, bound: i64| {
+            let past = |pts: i64| {
+                probes.set(probes.get() + 1);
+                pts > bound
+            };
+            seeker.advance(&past, &|_| false);
+            seeker.best.map(|(id, _)| i64::from(id.number()))
+        };
+        let mut seeker = Seeker::new(&stbl[0], 0, false, 0);
+        for step in 0..10_000 {
+            assert_eq!(to(&mut seeker, step * 10), Some(step));
+        }
+        assert!(probes.replace(0) <= 20_000);
+        assert_eq!(to(&mut Seeker::new(&stbl[0], 0, false, 0), 90_005), Some(9_000));
+        assert!(probes.get() <= 28);
     }
 
     struct Rng(u64);
@@ -2790,7 +3191,7 @@ mod tests {
         stsc: Vec<u8>,
         offsets: Vec<u8>,
         co64: bool,
-        pcm_frame: u32,
+        group: Group,
         ctts: Option<Vec<u8>>,
         stss: Option<Vec<u8>>,
         edits: Option<EditList>,
@@ -2813,10 +3214,11 @@ mod tests {
                 stsc: &self.stsc,
                 offsets: &self.offsets,
                 co64: self.co64,
-                pcm_frame: self.pcm_frame,
+                group: self.group,
                 ctts: self.ctts.as_deref(),
                 stss: self.stss.as_deref(),
                 raps: None,
+                stps: None,
                 edits: self.edits.clone(),
                 kind: self.kind,
                 primed: self.primed,
@@ -2832,7 +3234,7 @@ mod tests {
         per: Vec<u32>,
         /// A size per entry, or one for all.
         sizes: Result<Vec<u32>, u32>,
-        pcm_frame: u32,
+        group: Group,
         /// The order its chunks lie in the file.
         laid: Vec<usize>,
     }
@@ -2844,8 +3246,10 @@ mod tests {
                 Ok(sizes) => {
                     sizes[first..first + self.per[chunk] as usize].iter().map(|&s| s as u64).sum()
                 }
-                Err(size) => {
-                    u64::from(*size) * u64::from(self.per[chunk]) * u64::from(self.pcm_frame.max(1))
+                Err(size) if self.group.is_none() => u64::from(*size) * u64::from(self.per[chunk]),
+                Err(_) => {
+                    let Group { frames, octets, .. } = self.group;
+                    u64::from(self.per[chunk] / frames) * u64::from(octets)
                 }
             }
         }
@@ -2882,7 +3286,9 @@ mod tests {
                 laid.swap(i, rng.below(i as u64 + 1) as usize);
             }
         }
-        Plan { kind, per, sizes, pcm_frame: if pcm { 1 + rng.below(6) as u32 } else { 0 }, laid }
+        let frames = [1, 1, 6, 64, 1152][rng.below(5) as usize];
+        let group = if pcm { Group::of(frames, 1 + rng.below(6) as u32) } else { Group::NONE };
+        Plan { kind, per, sizes, group, laid }
     }
 
     /// The edit list of a track of `ticks` media ticks, sometimes one that shows nothing.
@@ -2981,10 +3387,7 @@ mod tests {
                         (1..=entries as u32).filter(|&n| n == 1 || rng.one_in(5)).collect();
                     be32(&[&[keys.len() as u32][..], &keys].concat())
                 });
-                let count = match p.pcm_frame {
-                    0 => entries,
-                    _ => entries.min(entries.div_ceil(PCM_GROUP as usize) + p.per.len()),
-                };
+                let count = p.group.most(entries, p.per.len());
                 Boxes {
                     count,
                     stts: be32(&[&[(stts.len() / 2) as u32][..], &stts].concat()),
@@ -2992,7 +3395,7 @@ mod tests {
                     stsc: be32(&[&[(stsc.len() / 3) as u32][..], &stsc].concat()),
                     offsets: chunk_offsets,
                     co64,
-                    pcm_frame: p.pcm_frame,
+                    group: p.group,
                     ctts,
                     stss,
                     edits: if rng.one_in(2) { edits(rng, ticks) } else { None },
@@ -3014,6 +3417,18 @@ mod tests {
         all
     }
 
+    /// [`fold_tables`] with every track's tables sound, else what is wrong with one.
+    fn fold_all(
+        stbls: &[Option<Stbl<'_>>],
+        limits: Limits,
+    ) -> Result<(Vec<TrackTable>, usize, Vec<usize>), Mp4Error> {
+        let Folded { stbl, count, unpresented, mut broken } = fold_tables(stbls, limits)?;
+        match broken.is_empty() {
+            true => Ok((stbl, count, unpresented)),
+            false => Err(broken.swap_remove(0).1),
+        }
+    }
+
     /// The tables hold what the flat index held, in its order, from any place. Of a movie
     /// with a chunk moved onto another, `collide`, only that both refuse it or hold the same.
     fn same(
@@ -3022,12 +3437,24 @@ mod tests {
         rng: &mut Rng,
         (seed, collide): (u64, bool),
     ) -> usize {
-        let (flat, refused) = match (flat::fold(stbls, limits), fold_tables(stbls, limits)) {
+        let (flat, refused) = match (flat::fold(stbls, limits), fold_all(stbls, limits)) {
             (Err(want), Err(got)) => {
                 assert_eq!(std::mem::discriminant(&want), std::mem::discriminant(&got), "{seed}");
                 return 0;
             }
             (Ok(_), Err(e)) => panic!("seed {seed}, only the tables refuse, {e}"),
+            // the flat index refuses a movie that shares octets, the tables hold each track's once
+            (Err(Mp4Error::Inconsistent("samples overlap in the file")), Ok((stbl, count, _))) => {
+                let all = walked(&stbl, &mut Cursor::new(&stbl));
+                assert_eq!(all.len(), count, "seed {seed}");
+                assert!(all.is_sorted_by_key(|a| a.1.offset()), "seed {seed}");
+                let mut ends = vec![0u64; stbl.len()];
+                for (_, s) in all.iter().filter(|a| a.1.size() != 0) {
+                    assert!(s.offset() >= ends[s.track()], "seed {seed}, a track over itself");
+                    ends[s.track()] = s.offset() + u64::from(s.size());
+                }
+                return 0;
+            }
             (Err(e), Ok(_)) => panic!("seed {seed}, only the flat index refuses, {e}"),
             (Ok(flat), Ok((stbl, count, unpresented))) => {
                 let refused: Vec<usize> = flat.1.iter().map(|r| r.0).collect();
@@ -3041,9 +3468,10 @@ mod tests {
         let all = walked(&stbl, &mut cursor);
         let samples: Vec<Sample> = all.iter().map(|a| a.1).collect();
         // Samples of no bytes at one offset went by their decode times, which an edit list
-        // may turn. The tables keep the order they are stored in.
-        let mut by_time = samples.clone();
-        by_time.sort_by_key(|s| (s.place, s.dts));
+        // may turn or make one. The tables keep the order they are stored in.
+        let (mut by_time, mut flat) = (samples.clone(), flat);
+        by_time.sort_by_key(|s| (s.place, s.dts, s.size()));
+        flat.sort_by_key(|s| (s.place, s.dts, s.size()));
         assert!(by_time == flat, "seed {seed}\n got {samples:?}\nwant {flat:?}");
         let flat = samples;
         if collide {
@@ -3159,7 +3587,7 @@ mod tests {
             stsc: be32(&[1, 1, N, 1]),
             offsets: be32(&[1, at]),
             co64: false,
-            pcm_frame: 0,
+            group: Group::NONE,
             ctts: None,
             stss: None,
             edits: None,
@@ -3168,7 +3596,7 @@ mod tests {
         };
         let boxes = [track(100), track(100 + 10 * N)];
         let stbls: Vec<Option<Stbl<'_>>> = boxes.iter().map(|boxed| Some(boxed.stbl())).collect();
-        let (stbl, ..) = fold_tables(&stbls, Limits::default()).expect("two tracks");
+        let (stbl, ..) = fold_all(&stbls, Limits::default()).expect("two tracks");
         let mut cursor = Cursor::new(&stbl);
         cursor.pace(|_| (1, true));
         let order = walked(&stbl, &mut cursor);
@@ -3230,7 +3658,7 @@ mod tests {
                 stsc: be32(&[1, 1, 1, 1]),
                 offsets: be32(&[&[10][..], &chunks].concat()),
                 co64: false,
-                pcm_frame: 0,
+                group: Group::NONE,
                 ctts: Some(be32(&[&[10][..], &late].concat())),
                 stss: Some(be32(&[1, 1])),
                 edits: edit::follow(&[entry], 1, 1),
@@ -3239,12 +3667,88 @@ mod tests {
             };
             let raps = Some(RapGroup { rows: &rows, entries: 1 });
             let limits = Limits { file_len: Some(5_000), ..Limits::default() };
-            let folded = fold_tables(&[Some(Stbl { raps, ..video.stbl() })], limits);
+            let folded = fold_all(&[Some(Stbl { raps, ..video.stbl() })], limits);
             let (stbl, ..) = folded.expect("a track");
             let first = TrackIter::new(&stbl[0], 0).next().expect("a sample");
             assert_eq!(first.0.number(), from, "{media} {cut}");
             assert!(first.1.sync());
         }
+    }
+
+    /// Ten pictures 10 ticks and 10 octets apart from octet 100 on, shown in the order `shown`.
+    fn pictures(shown: [i32; 10], stss: &[u32], from: Option<i64>) -> Boxes {
+        let late: Vec<u32> =
+            (0..).zip(shown).flat_map(|(n, at)| [1, ((at - n) * 10) as u32]).collect();
+        let edit = |media_time| ElstEntry { segment_duration: 0, media_time, media_rate: 0x1_0000 };
+        Boxes {
+            count: 10,
+            stts: be32(&[1, 10, 10]),
+            sizes: be32(&[10, 10]),
+            stsc: be32(&[1, 1, 10, 1]),
+            offsets: be32(&[1, 100]),
+            co64: false,
+            group: Group::NONE,
+            ctts: Some(be32(&[&[10][..], &late].concat())),
+            stss: Some(be32(&[&[stss.len() as u32][..], stss].concat())),
+            edits: from.and_then(|media| edit::follow(&[edit(media)], 1, 1)),
+            kind: TrackKind::Video,
+            primed: true,
+        }
+    }
+
+    /// Without a `rap ` group a picture shown ahead of the key before it tells that the point is
+    /// open. An edit at such a one starts at the key before, as [`flat`] has it too.
+    #[test]
+    fn an_edit_at_a_picture_shown_ahead_of_its_key_starts_at_the_key_before() {
+        let shown = [0i32, 1, 4, 2, 3, 5, 6, 9, 7, 8];
+        for (media, from) in [(20, 0), (40, 2), (70, 2), (90, 7)] {
+            let stbls = [Some(pictures(shown, &[1, 3, 8], Some(media)))];
+            let stbls: Vec<_> = stbls.iter().map(|b| b.as_ref().map(Boxes::stbl)).collect();
+            assert!(same(&stbls, Limits::default(), &mut Rng(1), (media as u64, false)) > 0);
+            let (stbl, ..) = fold_all(&stbls, Limits::default()).expect("a track");
+            let first = TrackIter::new(&stbl[0], 0).next().expect("a sample");
+            assert_eq!(first.0.number(), from, "{media}");
+        }
+    }
+
+    /// The `stps` of QuickTime names the open points `stss` leaves out.
+    #[test]
+    fn the_partial_sync_samples_of_quicktime_are_random_access_points() {
+        let video = pictures([0, 1, 4, 2, 3, 5, 6, 9, 7, 8], &[1], Some(70));
+        let stps = be32(&[2, 3, 8]);
+        let stbl = Stbl { stps: Some(&stps), ..video.stbl() };
+        let (stbl, ..) = fold_all(&[Some(stbl)], Limits::default()).expect("a track");
+        let keys: Vec<u32> = Keys::new(&stbl[0], 0, 0).map(|(id, _)| id.number()).collect();
+        assert_eq!(keys, [2, 7]);
+    }
+
+    /// An `stss` that names no sample leaves no landing, so a seek takes the sample at its point.
+    #[test]
+    fn a_seek_in_a_video_track_without_a_sync_sample_lands_on_any() {
+        for stss in [&[][..], &[0], &[11, 12]] {
+            let video = pictures([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], stss, None);
+            let numbered_from_0 = stss == [0];
+            let (stbl, ..) = fold_all(&[Some(video.stbl())], Limits::default()).expect("a track");
+            assert_eq!(stbl[0].keyless(), !numbered_from_0, "{stss:?}");
+            let mut seeker = Seeker::new(&stbl[0], 0, true, 0);
+            seeker.advance(&|pts| pts > 55, &|_| false);
+            let best = seeker.best.map(|(id, _)| id.number());
+            assert_eq!(best, Some(if numbered_from_0 { 0 } else { 5 }), "{stss:?}");
+        }
+    }
+
+    /// Negative deltas correct a drift, FFmpeg gives such a sample one tick and takes the ticks
+    /// off the next that has them. Read unsigned one is a jump of hours.
+    #[test]
+    fn a_negative_stts_delta_is_one_tick_the_next_makes_up_for() {
+        let video = Boxes {
+            stts: be32(&[3, 4, 10, 1, -5i32 as u32, 5, 10]),
+            ..pictures([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[1], None)
+        };
+        let video = Boxes { ctts: None, ..video };
+        let (stbl, ..) = fold_all(&[Some(video.stbl())], Limits::default()).expect("a track");
+        let dts: Vec<i64> = TrackIter::new(&stbl[0], 0).map(|(_, s)| s.dts()).collect();
+        assert_eq!(dts, [0, 10, 20, 30, 40, 41, 50, 59, 68, 77]);
     }
 
     /// Sync samples are numbered from 1, a 0 in `stss` names no sample.
@@ -3257,14 +3761,14 @@ mod tests {
             stsc: be32(&[1, 1, 8, 1]),
             offsets: be32(&[1, 100]),
             co64: false,
-            pcm_frame: 0,
+            group: Group::NONE,
             ctts: None,
             stss: Some(be32(&[3, 0, 1, 5])),
             edits: None,
             kind: TrackKind::Video,
             primed: true,
         };
-        let (stbl, ..) = fold_tables(&[Some(video.stbl())], Limits::default()).expect("a track");
+        let (stbl, ..) = fold_all(&[Some(video.stbl())], Limits::default()).expect("a track");
         assert_eq!(stbl[0].keys_before(5).collect::<Vec<_>>(), [4, 0]);
     }
 
@@ -3283,7 +3787,7 @@ mod tests {
             stsc: be32(&[1, 1, N, 1]),
             offsets: be32(&[1, 100]),
             co64: false,
-            pcm_frame: 0,
+            group: Group::NONE,
             ctts: None,
             stss: None,
             edits: None,
@@ -3299,7 +3803,7 @@ mod tests {
             stsc: be32(&[1, 1, 1, 1]),
             offsets: be32(&[&[N][..], &chunks].concat()),
             co64: false,
-            pcm_frame: 0,
+            group: Group::NONE,
             ctts: None,
             stss: None,
             edits: None,
@@ -3308,7 +3812,7 @@ mod tests {
         };
         let boxes = [audio, video];
         let stbls: Vec<Option<Stbl<'_>>> = boxes.iter().map(|boxed| Some(boxed.stbl())).collect();
-        let (stbl, count, _) = fold_tables(&stbls, Limits::default()).expect("two tracks");
+        let (stbl, count, _) = fold_all(&stbls, Limits::default()).expect("two tracks");
         assert_eq!(count, 2 * N as usize);
         let mut cursor = Cursor::new(&stbl);
         cursor.pace(|_| (50, true));
@@ -3416,8 +3920,7 @@ mod tests {
             let n_stats = same(&stbls_stats, limits, &mut rng, (seed, collide));
             assert_eq!(n_none, n_stats, "seed {seed} stats vs recomputed mismatch");
             (total, refused) = (total + n_stats, refused + usize::from(n_stats == 0));
-            if let Some((stbl, ..)) = fold_tables(&stbls_stats, limits).ok().filter(|_| n_stats > 0)
-            {
+            if let Some((stbl, ..)) = fold_all(&stbls_stats, limits).ok().filter(|_| n_stats > 0) {
                 rising += stbl.iter().filter(|t| t.rising().is_some() && t.total > 0).count();
                 listed += stbl.iter().filter(|t| t.sync.is_some() && t.by_offset.is_none()).count();
             }
@@ -3442,13 +3945,13 @@ mod tests {
                 let Ok((table, _)) = TrackTable::fold(0, &stbl, &mut Room::of(None)) else {
                     continue;
                 };
-                if table.group == 0 && table.offsets.iter().any(|run| run.offset != 0) {
+                if !table.grouped() && table.offsets.iter().any(|run| run.offset != 0) {
                     continue;
                 }
                 let folded = table.cut_delay();
                 assert_eq!(cut_delay_of(&stbl), folded, "seed {seed}");
                 compared += 1;
-                split[usize::from(table.group != 0)] += usize::from(folded.unwrap_or(0) > 0);
+                split[usize::from(table.grouped())] += usize::from(folded.unwrap_or(0) > 0);
             }
         }
         let grouped_too = split.iter().all(|&tracks| tracks > 80);
@@ -3470,7 +3973,7 @@ mod tests {
             stsc: be32(&[1, 1, N, 1]),
             offsets: be32(&[1, at as u32]),
             co64: false,
-            pcm_frame: 0,
+            group: Group::NONE,
             ctts: None,
             stss: None,
             edits: None,
@@ -3479,7 +3982,7 @@ mod tests {
         };
         let boxes = [track(100), track(100 + bytes)];
         let stbls: Vec<Option<Stbl<'_>>> = boxes.iter().map(|b| Some(b.stbl())).collect();
-        let (stbl, count, _) = fold_tables(&stbls, Limits::default()).expect("two tracks");
+        let (stbl, count, _) = fold_all(&stbls, Limits::default()).expect("two tracks");
         assert_eq!(count, 2 * N as usize);
         let start = std::time::Instant::now();
         let mut cursor = Cursor::new(&stbl);
@@ -3591,7 +4094,7 @@ mod tests {
             stsc: be32(&stsc_words),
             offsets: be32(&off_words),
             co64: false,
-            pcm_frame: 0,
+            group: Group::NONE,
             ctts,
             stss: None,
             edits,
@@ -3645,7 +4148,7 @@ mod tests {
             ];
             let limits = Limits::default();
             let (want, _) = crate::mp4::flat::fold(&stbls, limits).expect("disjoint flat fold");
-            let (tables, count, _) = fold_tables(&stbls, limits).expect("disjoint table fold");
+            let (tables, count, _) = fold_all(&stbls, limits).expect("disjoint table fold");
             assert!(ChunkBatcher::can_batch(&tables[0], 0));
             assert!(ChunkBatcher::can_batch(&tables[1], 0));
             assert_eq!(count, want.len());
@@ -3682,8 +4185,9 @@ mod tests {
             ];
             let limits = Limits::default();
             let expected = Mp4Error::Inconsistent("samples overlap in the file");
-            assert_eq!(crate::mp4::flat::fold(&stbls, limits).err(), Some(expected.clone()));
-            assert_eq!(fold_tables(&stbls, limits).err(), Some(expected));
+            assert_eq!(crate::mp4::flat::fold(&stbls, limits).err(), Some(expected));
+            let (tables, _, _) = fold_all(&stbls, limits).expect("tracks may share");
+            assert_eq!(disjoint(&tables), None);
         };
 
         // Strict A-first lockstep across multiple batches.
@@ -3718,7 +4222,7 @@ mod tests {
             ),
         ];
         let (want_swapped, _) = crate::mp4::flat::fold(&swapped, Limits::default()).unwrap();
-        let (tables_swapped, count_swapped, _) = fold_tables(&swapped, Limits::default()).unwrap();
+        let (tables_swapped, count_swapped, _) = fold_all(&swapped, Limits::default()).unwrap();
         assert!(ChunkBatcher::can_batch(&tables_swapped[0], 0));
         assert!(ChunkBatcher::can_batch(&tables_swapped[1], 0));
         assert_eq!(count_swapped, want_swapped.len());
@@ -3786,7 +4290,7 @@ mod tests {
             let stbls = [Some(track_box.stbl())];
             let (want, want_unpresented) =
                 crate::mp4::flat::fold(&stbls, Limits::default()).unwrap();
-            let (tables, count, got_unpresented) = fold_tables(&stbls, Limits::default()).unwrap();
+            let (tables, count, got_unpresented) = fold_all(&stbls, Limits::default()).unwrap();
             let want_tracks: Vec<usize> = want_unpresented.iter().map(|&(idx, _)| idx).collect();
             assert_eq!(got_unpresented, want_tracks);
             assert_eq!(count, want.len());
@@ -3814,7 +4318,7 @@ mod tests {
             stsc: be32(&[1, 1, HUGE_SAMPLES, 1]),
             offsets: be32(&[1, 64]),
             co64: false,
-            pcm_frame: 0,
+            group: Group::NONE,
             ctts: Some({
                 let mut body = vec![1u8, 0, 0, 0];
                 body.extend_from_slice(&1u32.to_be_bytes());
@@ -3920,7 +4424,7 @@ mod tests {
             let stbls = [Some(track_box.stbl())];
             let (want, want_unpresented) =
                 crate::mp4::flat::fold(&stbls, Limits::default()).unwrap();
-            let (tables, count, got_unpresented) = fold_tables(&stbls, Limits::default()).unwrap();
+            let (tables, count, got_unpresented) = fold_all(&stbls, Limits::default()).unwrap();
             let want_tracks: Vec<usize> = want_unpresented.iter().map(|&(idx, _)| idx).collect();
             assert_eq!(got_unpresented, want_tracks);
             assert_eq!(count, want.len());
@@ -3945,10 +4449,10 @@ mod tests {
         // stsc with first_chunk == 0 or non-increasing must fail.
         let zero_chunk = be32(&[1, 0, 1, 1]);
         let rows = stsc_rows(&zero_chunk).unwrap();
-        assert!(build_stsc_runs(rows, 2, 0).is_err());
+        assert!(build_stsc_runs(rows, 2, Group::NONE).is_err());
         let non_inc = be32(&[2, 2, 1, 1, 2, 1, 1]);
         let rows_non_inc = stsc_rows(&non_inc).unwrap();
-        assert!(build_stsc_runs(rows_non_inc, 3, 0).is_err());
+        assert!(build_stsc_runs(rows_non_inc, 3, Group::NONE).is_err());
 
         // Non-ascending trailing empty chunk after `live` must still keep `by_offset == None`,
         // while a non-ascending empty chunk before `live` must set `by_offset == Some(...)`.
@@ -3962,7 +4466,7 @@ mod tests {
             None,
         );
         let (tables_trailing, _, _) =
-            fold_tables(&[Some(trailing_empty.stbl())], Limits::default()).unwrap();
+            fold_all(&[Some(trailing_empty.stbl())], Limits::default()).unwrap();
         assert!(tables_trailing[0].by_offset.is_none());
 
         let middle_empty = make_track_boxes(
@@ -3975,7 +4479,7 @@ mod tests {
             None,
         );
         let (tables_middle, _, _) =
-            fold_tables(&[Some(middle_empty.stbl())], Limits::default()).unwrap();
+            fold_all(&[Some(middle_empty.stbl())], Limits::default()).unwrap();
         assert!(tables_middle[0].by_offset.is_some());
     }
 
@@ -4020,7 +4524,7 @@ mod tests {
             None,
             None,
         );
-        let (tables, _, _) = fold_tables(&[Some(boxes.stbl())], Limits::default()).unwrap();
+        let (tables, _, _) = fold_all(&[Some(boxes.stbl())], Limits::default()).unwrap();
         for to in [1, 3, 4, CHUNK_BATCH as u32 * 3, threes * 3 + 2, samples - 1, samples] {
             let mut want = Vec::new();
             let mut extents = Extents::new(&tables[0], 0, to);
@@ -4052,7 +4556,7 @@ mod tests {
             None,
             None,
         );
-        let (tables, _, _) = fold_tables(&[Some(boxes.stbl())], Limits::default()).unwrap();
+        let (tables, _, _) = fold_all(&[Some(boxes.stbl())], Limits::default()).unwrap();
         assert_eq!(tables[0].by_offset.as_deref(), Some(&[1, 2, 0][..]));
     }
 }

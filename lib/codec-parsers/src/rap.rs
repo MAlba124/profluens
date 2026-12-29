@@ -1,6 +1,7 @@
 use crate::annexb;
 use crate::bits::{BitReader, de_emulate};
 use crate::h265parse::is_irap;
+use crate::prefixed::is_stray;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NalSyntax {
@@ -20,7 +21,8 @@ pub fn length_size(syntax: NalSyntax, config: &[u8]) -> u8 {
 /// Whether a sample opens at a random access point. IDR, CRA and BLA pictures are one, so is
 /// an H.264 picture a recovery point SEI leads, an I slice of a trailing picture is not.
 /// None when its NAL units do not parse or hold no picture. Length prefixed units are tried
-/// first, Annex B start codes when the lengths do not tile the sample.
+/// first, Annex B start codes when the lengths do not tile the sample but for octets too few for
+/// one more, as the units are taken to a decoder. A `len_size` of 0 is Annex B alone.
 pub fn random_access(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> Option<bool> {
     if tiles(len_size, sample) {
         return classify(syntax, Prefixed { rest: sample, len: usize::from(len_size) });
@@ -97,11 +99,11 @@ fn tiles(len_size: u8, sample: &[u8]) -> bool {
         return false;
     }
     let mut at = 0usize;
-    while at < sample.len() {
+    while at < sample.len() && !is_stray(sample.len(), at, len) {
         let Some(n) = prefix(&sample[at..], len) else { return false };
         at = at.saturating_add(len).saturating_add(n);
     }
-    at == sample.len()
+    at <= sample.len()
 }
 
 fn prefix(b: &[u8], len: usize) -> Option<usize> {
@@ -248,6 +250,24 @@ mod tests {
         assert_eq!(at(&[AVC_SEI_RECOVERY, AVC_I]), Some(true));
         assert_eq!(at(&[AVC_SEI_OTHER, AVC_I]), Some(false));
         assert_eq!(at(&[AVC_SPS]), None);
+    }
+
+    /// A length of 257 to 511 opens as a start code does, and stray octets behind the last unit
+    /// had the lengths given up, so the low octet of a P picture's length read as an IDR.
+    #[test]
+    fn stray_octets_do_not_turn_lengths_into_start_codes() {
+        let mut inter = [0x9a; 0x125];
+        inter[0] = 0x41;
+        let mut sample = prefixed(4, &[&inter]);
+        assert!(sample.starts_with(&[0, 0, 1, 0x25]));
+        for stray in 0..4 {
+            assert_eq!(random_access(NalSyntax::Avc, 4, &sample), Some(false), "{stray}");
+            sample.push(0);
+        }
+        // the same octets on a track of start codes are an IDR
+        assert_eq!(random_access(NalSyntax::Avc, 0, &sample), Some(true));
+        let annex_b = [&[0, 0, 0, 1][..], AVC_SPS, &[0, 0, 1], AVC_IDR].concat();
+        assert_eq!(random_access(NalSyntax::Avc, 4, &annex_b), Some(true), "Annex B all the same");
     }
 
     #[test]

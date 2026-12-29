@@ -39,9 +39,27 @@ pub(crate) enum State {
     /// `true` when the buffer is the sample's own and may be reframed in place.
     Ready(Memory, bool),
     Empty,
+    /// Past the end of the file or what an exact buffer holds, its track's next sample is marked
+    /// a discontinuity.
     Dropped,
-    /// Past what an exact buffer holds, its track's next sample is marked a discontinuity.
-    Refused,
+}
+
+/// Whether the file holds the last octet of a sample past the pool's sized budget, which is read
+/// ahead of a buffer that large. A table may state any size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum End {
+    /// To be asked by [`Plan::probe`].
+    Unknown,
+    Held,
+    Past,
+}
+
+#[derive(Clone, Copy)]
+struct Probe {
+    end: u64,
+    tag: u64,
+    /// None while its read is out.
+    held: Option<bool>,
 }
 
 pub(crate) struct Planned {
@@ -64,12 +82,15 @@ pub(crate) struct Plan {
     pub(crate) warned: bool,
     /// The pool charge of the ranges asked since the last reset.
     asked: u64,
+    /// The last end probed.
+    probed: Option<Probe>,
 }
 
 impl Plan {
     /// Forgets the plan, the samples it held given back in the order planned.
     pub(crate) fn reset(&mut self) -> impl Iterator<Item = SampleId> + '_ {
         (self.held, self.ranges, self.asked_all, self.asked) = (0, 0, false, 0);
+        self.probed = self.probed.filter(|probed| probed.held.is_some());
         self.items.drain(..).map(|planned| planned.index)
     }
 
@@ -141,15 +162,39 @@ impl Plan {
         self.items.drain(from..).map(|planned| planned.index)
     }
 
+    /// What is known of the octet before `end`.
+    pub(crate) fn end(&self, end: u64) -> End {
+        match self.probed {
+            Some(Probe { end: at, held: Some(true), .. }) if end <= at => End::Held,
+            Some(Probe { end: at, held: Some(false), .. }) if end >= at => End::Past,
+            _ => End::Unknown,
+        }
+    }
+
+    /// Whether a probe is out.
+    pub(crate) fn probing(&self) -> bool {
+        self.probed.is_some_and(|probed| probed.held.is_none())
+    }
+
+    /// The octet before `end` is asked as the next tag.
+    pub(crate) fn probe(&mut self, end: u64) {
+        self.probed = Some(Probe { end, tag: self.next_tag, held: None });
+        self.next_tag += 1;
+    }
+
     /// The range not asked is refused, its samples dropped.
     pub(crate) fn drop_range(&mut self) {
         for p in self.items.iter_mut().rev().take_while(|p| p.tag == self.next_tag) {
-            p.state = State::Refused;
+            p.state = State::Dropped;
         }
         self.next_tag += 1;
     }
 
     pub(crate) fn served(&mut self, tag: u64, buf: Memory) -> Result<(), RangeError> {
+        if let Some(probed) = self.probed.as_mut().filter(|probed| probed.tag == tag) {
+            probed.held = Some(!buf.is_empty());
+            return Ok(());
+        }
         let from = self.items.partition_point(|p| p.tag < tag);
         let count = self.items.range(from..).take_while(|p| p.tag == tag).count();
         let Some(last) = count.checked_sub(1).map(|k| &self.items[from + k]) else {
@@ -381,6 +426,28 @@ mod tests {
             plan.asked(len);
             assert!(plan.full(), "size {size}");
         }
+    }
+
+    #[test]
+    fn a_probe_tells_of_every_end_before_or_past_it() {
+        let pool = Pool::new(4096);
+        let mut plan = Plan::default();
+        assert_eq!(plan.end(100), End::Unknown);
+        plan.probe(100);
+        assert!(plan.probing());
+        plan.served(0, filled(&pool, b"x")).expect("no range");
+        assert!(!plan.probing());
+        assert_eq!([99, 100, 101].map(|end| plan.end(end)), [End::Held, End::Held, End::Unknown]);
+        plan.reset().for_each(drop);
+        assert_eq!(plan.end(100), End::Held, "the file is no other after a restart");
+        plan.probe(200);
+        plan.served(1, filled(&pool, b"")).expect("no range");
+        assert_eq!([199, 200, 201].map(|end| plan.end(end)), [End::Unknown, End::Past, End::Past]);
+        plan.probe(150);
+        plan.reset().for_each(drop);
+        assert!(!plan.probing(), "a restart drops the read of a probe");
+        plan.served(2, filled(&pool, b"x")).expect("a late probe is no error");
+        assert_eq!(plan.end(150), End::Unknown);
     }
 
     #[test]

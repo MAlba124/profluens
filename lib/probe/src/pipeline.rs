@@ -155,8 +155,10 @@ fn add_container_demuxer(
             (pipeline.add(built), MkvDemux::IN)
         }
         (Kind::Mp4, Index::Mp4(tables)) => {
-            let mut built =
-                Mp4Demux::resolved(Mp4Reader::shared(Arc::clone(tables))).exact_max(exact_max);
+            let limits = Limits { file_len: Some(opened.len), ..Limits::default() };
+            let mut built = Mp4Demux::resolved(Mp4Reader::shared(Arc::clone(tables)))
+                .limits(limits)
+                .exact_max(exact_max);
             if held {
                 built = built.with_held_start();
             }

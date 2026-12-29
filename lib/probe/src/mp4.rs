@@ -50,6 +50,7 @@ pub(crate) fn describe(
     }
     let mut tables = Tables::resolve(head, &tail.mfra, limits).map_err(OpenError::mp4)?;
     tables.last_fragment(&tail.moof);
+    tables.second_fragment(tail.second_at, &tail.second);
     tables.sidx_chain(tail, len);
     let first = d.tracks.len();
     let duration = tracks_into(tables.tracks(), d)?.max(tables.fragmented_duration_ns());
@@ -154,8 +155,10 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
         } else if let Some(idc) = e.chroma_format_idc {
             out.chroma = Chroma::from_idc(u32::from(idc));
         }
-        if let Reframer::Nal { length_size } = e.reframer {
-            out.nal_length = length_size.min(255) as u8;
+        match e.reframer {
+            Reframer::Nal { length_size } => out.nal_length = length_size.min(255) as u8,
+            Reframer::Untold => out.nal_length = 4,
+            _ => {}
         }
         out.duration_ns = t.duration_ns;
         out.audio_end_ns = t.audio_end_ns;

@@ -3,6 +3,7 @@ use std::convert::Infallible;
 use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::mp4::boxes::{self, BoxError, boxtype, fourcc, read_box_header};
+use crate::mp4::cmov;
 
 /// Samples of a chapter track kept, the rest are left out.
 pub const MAX_SAMPLES: usize = 1024;
@@ -23,7 +24,8 @@ pub struct ChplEntry<'a> {
 }
 
 /// The Nero chapters of a whole `moov` box, `udta/chpl`, in file order. A truncated list keeps
-/// the entries before the cut.
+/// the entries before the cut. The titles are of `moov` itself, a compressed movie goes through
+/// [`cmov::plain_moov`] first.
 // Cold path, once per item.
 #[allow(clippy::disallowed_methods)]
 pub fn chpl(moov: &[u8]) -> Vec<ChplEntry<'_>> {
@@ -87,7 +89,7 @@ impl ChapterTrack {
 }
 
 fn body_of(boxed: &[u8]) -> Option<&[u8]> {
-    let h = read_box_header(boxed, 0).ok()?;
+    let (h, _) = boxes::read_cut_header(boxed, 0).ok()?;
     Some(h.body(boxed))
 }
 
@@ -147,7 +149,7 @@ pub(crate) fn chapter_ids(moov: &[u8]) -> impl Iterator<Item = u32> {
 /// are tried, each against the first trak of that id. None when there is none or its tables
 /// do not parse.
 pub fn chapter_track(moov: &[u8]) -> Option<ChapterTrack> {
-    let body = body_of(moov)?;
+    let body = &*cmov::movie(body_of(moov)?).ok()?;
     let chap = traks(body).map(chap_ids).find(|c| !c.is_empty())?;
     let chap = chap.as_chunks::<4>().0;
     let wanted = &chap[..chap.len().min(MAX_CHAP_IDS)];
@@ -190,7 +192,11 @@ fn text_track(trak: &[u8], track_id: u32) -> Result<Option<ChapterTrack>, BoxErr
         Some(b) => boxes::parse_chunk_offsets(b, false)?,
         None => boxes::parse_chunk_offsets(need(boxtype::CO64)?, true)?,
     };
-    let ns = |t: u64| (u128::from(t) * 1_000_000_000 / u128::from(mdhd.timescale)) as u64;
+    // saturated, a wrapped end would lie before its start
+    let ns = |t: u64| {
+        let ns = u128::from(t) * 1_000_000_000 / u128::from(mdhd.timescale);
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    };
     let mut samples = Vec::with_capacity(sizes.count().min(MAX_SAMPLES));
     let (mut run, mut left, mut t) = (0usize, stts.first().map_or(0, |e| e.count), 0u64);
     let mut entry = 0usize;
@@ -281,7 +287,11 @@ impl Fetch for TextAt {
         }
     }
 
-    fn filled(&mut self, _n: usize) {}
+    fn filled(&mut self, n: usize) {
+        if let Some(past_end) = self.buf().get_mut(n..) {
+            past_end.fill(0);
+        }
+    }
 }
 
 #[cfg(test)]

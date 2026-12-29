@@ -116,6 +116,10 @@ fn the_chapter_track_is_the_text_track_chap_names() {
             (3_250_000_000, 5_000_000_000, 115, 9)
         ]
     );
+    // the file ends in the moov, its tags are read as well
+    let mut cut = moov.clone();
+    cut[..4].copy_from_slice(&(moov.len() as u32 + 1).to_be_bytes());
+    assert_eq!(chapter_track(&cut).as_ref(), Some(&t), "a cut moov");
     assert_eq!(chapter_track(&boxed(b"moov", &audio_trak(&[9]))), None, "no such track");
     let none = boxed(b"moov", &[audio_trak(&[3]), text_trak(3, b"vide", &[], &[1], &[0])].concat());
     assert_eq!(chapter_track(&none), None, "an image track alone");
@@ -212,4 +216,30 @@ fn hostile_tables_are_capped_and_never_panic() {
         let _ = chapter_track(&garbage);
         let _ = chpl(&garbage);
     }
+}
+
+#[test]
+fn a_time_past_the_range_is_held_at_its_end() {
+    let mut trak = text_trak(2, b"text", &[&[40, u32::MAX]], &[1; 40], &[0]);
+    let mdhd = trak.windows(4).position(|kind| kind == b"mdhd").unwrap();
+    // version, flags and two dates ahead of the timescale
+    trak[mdhd + 16..mdhd + 20].copy_from_slice(&1u32.to_be_bytes());
+    let moov = boxed(b"moov", &[audio_trak(&[2]), trak].concat());
+    let track = chapter_track(&moov).unwrap();
+    assert!(track.samples.iter().all(|s| s.end_ns >= s.start_ns));
+    assert!(track.samples.is_sorted_by_key(|s| s.start_ns));
+    assert_eq!(track.samples[39].end_ns, u64::MAX);
+}
+
+#[test]
+fn a_sample_the_file_ends_in_holds_no_octets_of_the_buffer() {
+    let trak = text_trak(2, b"text", &[&[1, 10]], &[8], &[0]);
+    let moov = boxed(b"moov", &[audio_trak(&[2]), trak].concat());
+    let mut text = TextAt::new(chapter_track(&moov).unwrap());
+    assert!(matches!(text.poll(), Ok(Step::Need(_))));
+    text.buf().fill(0xA5);
+    text.buf()[..3].copy_from_slice(b"\0\x06E");
+    text.filled(3);
+    let Ok(Step::Done(track)) = text.poll() else { panic!("one read") };
+    assert_eq!(track.bytes, b"\0\x06E\0\0\0\0\0");
 }

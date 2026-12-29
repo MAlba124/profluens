@@ -5,17 +5,17 @@
 use std::collections::VecDeque;
 
 #[cfg(feature = "mkv_demux")]
+use crate::inflate::InflateError;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::cues::Cues;
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::ebml::{self, ReadError, id};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::encoding::{self, Coding};
 #[cfg(feature = "mkv_demux")]
-use crate::mkv::inflate::InflateError;
+use crate::mkv::pull::{PASSED, UNKNOWN_MAX, holds_cluster, known_after};
 #[cfg(feature = "mkv_demux")]
-use crate::mkv::pull::{PASSED, UNKNOWN_MAX, known_after};
-#[cfg(feature = "mkv_demux")]
-use crate::mkv::tags::next_child;
+use crate::mkv::top::{BACK_MAX, HeadWalk, Heads, Top};
 #[cfg(feature = "mkv_demux")]
 use profluens_core::ctx::Disposition;
 #[cfg(feature = "mkv_demux")]
@@ -41,6 +41,7 @@ pub struct Track {
     pub flag_default: bool,
     pub flag_forced: bool,
     pub disposition: Disposition,
+    /// 0 for a track that states a rate of 0 where its frames tell theirs.
     pub sampling_frequency: f64,
     /// `OutputSamplingFrequency`, the rate decoded when it differs, an HE-AAC track's twice its
     /// core rate (RFC 9559 section 5.1.4.1.29.2). 0 where absent.
@@ -52,8 +53,9 @@ pub struct Track {
     /// `PixelCropLeft` and its three, cut off the picture before it is resized to the display
     /// size (RFC 9559 section 15.1). None where they leave nothing.
     pub crop: profluens_video::Crop,
-    /// `DisplayWidth` and `DisplayHeight` in `display_unit`, 0 where absent, their default is
-    /// then the cropped pixel size (RFC 9559 section 5.1.4.1.28.12).
+    /// `DisplayWidth` and `DisplayHeight` in `display_unit`. One alone in pixels leaves the other
+    /// its default, the cropped size (RFC 9559 sections 5.1.4.1.28.12 and 13). 0 where neither
+    /// is stated or the unit is unknown.
     pub display_width: u32,
     pub display_height: u32,
     /// `DisplayUnit`, 0 pixels, 3 an aspect ratio.
@@ -79,6 +81,9 @@ pub struct Track {
     /// settings and identifier for that codec.
     pub t35_add_id: u64,
     pub default_duration_ns: Option<u64>,
+    /// Its Blocks are timed in decode order, a `V_MS/VFW/FOURCC` track's, which come from an AVI.
+    /// ffmpeg takes them for a dts too (matroskadec.c `ms_compat`).
+    pub decode_timed: bool,
     pub coding: Coding,
 }
 
@@ -112,7 +117,8 @@ pub struct Frame {
 #[cfg(feature = "mkv_demux")]
 struct Queued {
     frame: Frame,
-    coded: bool,
+    /// Its place in [`MatroskaReader::codings`], None for one stored as it is.
+    coding: Option<u32>,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -124,8 +130,19 @@ enum Phase {
     Resyncing,
 }
 
+/// The head of the file, which has its own rule for what a size may skip.
 #[cfg(feature = "mkv_demux")]
-const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ahead {
+    /// No element read yet.
+    Unread,
+    Walking(HeadWalk),
+    /// The first Cluster was met, or the stream was joined behind it.
+    Passed,
+}
+
+#[cfg(feature = "mkv_demux")]
+pub(crate) const DEFAULT_TIMESTAMP_SCALE: u64 = 1_000_000;
 
 /// Largest element buffered whole. A declared size is untrusted.
 #[cfg(feature = "mkv_demux")]
@@ -149,12 +166,15 @@ pub(crate) const MAX_INFO: u64 = 1 << 20;
 #[cfg(feature = "mkv_demux")]
 pub(crate) const MAX_TRACKS_LEN: u64 = 16 << 20;
 
-/// The most a parsed element other than a block holds. A Timestamp is a uint of 8 octets at most
-/// (RFC 9559 section 5.1.3.1), a larger one is damage and not buffered for.
+/// The most an element other than a block holds, of the ones its kind bounds. A Timestamp, a
+/// Position and a PrevSize are uints of 8 octets at most (RFC 8794 section 7.2) and a CRC-32 is 4
+/// (section 11.3.1), a larger one is damage and neither buffered for nor skipped by.
 #[cfg(feature = "mkv_demux")]
 pub(crate) fn parsed_max(id: &[u8]) -> Option<u64> {
-    if id == id::TIMESTAMP {
+    if id == id::TIMESTAMP || id == id::POSITION || id == id::PREV_SIZE {
         Some(8)
+    } else if id == id::CRC_32 {
+        Some(4)
     } else if id == id::INFO {
         Some(MAX_INFO)
     } else if id == id::TRACKS {
@@ -255,14 +275,83 @@ impl FreePool {
     }
 }
 
+/// The most values [`Stated`] keeps of other places, and the octets they take. No file joined of
+/// more is read back into. A CodecPrivate is a few KB, one inflated may be 16 MiB.
+#[cfg(feature = "mkv_demux")]
+const STATED_MAX: usize = 64;
+#[cfg(feature = "mkv_demux")]
+const STATED_BYTES: usize = 1 << 20;
+
+/// Where the value of a header element in force was stated and what others stated elsewhere, for
+/// files joined end to end. A seek takes up what linear play has there.
+#[cfg(feature = "mkv_demux")]
+pub(crate) struct Stated<T> {
+    at: u64,
+    elsewhere: Vec<(u64, T)>,
+}
+
+#[cfg(feature = "mkv_demux")]
+impl<T: PartialEq> Stated<T> {
+    // Cold path, `Vec::new` does not allocate.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) const fn new() -> Self {
+        Stated { at: 0, elsewhere: Vec::new() }
+    }
+
+    /// `value` read at `at` replaces `now`, `bytes` tells the octets one takes.
+    // Cold path, once per header element.
+    pub(crate) fn read(&mut self, now: &mut T, at: u64, value: T, bytes: impl Fn(&T) -> usize) {
+        let between = |other: &(u64, T)| (self.at..=at).contains(&other.0);
+        if *now == value && at >= self.at && !self.elsewhere.iter().any(between) {
+            return;
+        }
+        self.elsewhere.retain(|other| other.0 != at);
+        let before = (std::mem::replace(&mut self.at, at), std::mem::replace(now, value));
+        let taken: usize = self.elsewhere.iter().map(|other| bytes(&other.1)).sum();
+        let room = taken.saturating_add(bytes(&before.1)) <= STATED_BYTES;
+        if before.0 != at && room && self.elsewhere.len() < STATED_MAX {
+            self.elsewhere.push(before);
+        }
+    }
+
+    /// Sets `now` to the value in force at `at`, true when that is another.
+    pub(crate) fn go(&mut self, now: &mut T, at: u64) -> bool {
+        let ahead = self.elsewhere.iter_mut().filter(|other| other.0 <= at);
+        let Some(last) = ahead.max_by_key(|other| other.0) else { return false };
+        if (last.0..=at).contains(&self.at) {
+            return false;
+        }
+        std::mem::swap(&mut self.at, &mut last.0);
+        std::mem::swap(now, &mut last.1);
+        true
+    }
+}
+
+/// About the heap `tracks` holds, their strings and codec heads.
+#[cfg(feature = "mkv_demux")]
+pub(crate) fn tracks_bytes(tracks: &[Track]) -> usize {
+    let of = |track: &Track| {
+        let text = track.codec_id.len() + track.language.len() + track.name.len();
+        size_of::<Track>() + text + track.codec_private.len()
+    };
+    tracks.iter().map(of).sum()
+}
+
 #[cfg(feature = "mkv_demux")]
 pub struct MatroskaReader {
     buf: Vec<u8>,
     pos: usize,
     phase: Phase,
+    ahead: Ahead,
+    /// Where a head read by a probe ends and its Segment, it is not read again.
+    head: Option<(u64, Option<u64>)>,
     timestamp_scale: u64,
+    scale_stated: Stated<u64>,
     tracks: Vec<Track>,
+    tracks_stated: Stated<Vec<Track>>,
     tracks_ready: bool,
+    /// A Segment was entered, so this is Matroska whatever comes.
+    entered: bool,
     duration_ns: Option<u64>,
     cluster_base_tick: i64,
     pending: VecDeque<Queued>,
@@ -271,8 +360,14 @@ pub struct MatroskaReader {
     free: FreePool,
     lace_sizes: Vec<usize>,
     coding_scratch: Vec<u8>,
+    /// The frame steps of each track, those of `tracks` from `codings_from` on. Before them the
+    /// ones of replaced Tracks, kept until the frames queued under them have left.
+    codings: Vec<Vec<encoding::Step>>,
+    codings_from: usize,
     undecoded: Option<(u64, InflateError)>,
     skip: u64,
+    /// Where the element skipped starts.
+    skip_from: u64,
     base: Option<u64>,
     marked: Option<u64>,
     cluster_at: Option<u64>,
@@ -286,6 +381,10 @@ pub struct MatroskaReader {
     damage: Option<ReadError>,
     /// Stream offset of the last damage.
     damage_at: u64,
+    /// The octets of refused bodies looked through again, see [`BACK_MAX`].
+    back: u64,
+    /// The CodecPrivate octets undone in the head, whose Tracks may be read more than once.
+    undone: usize,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -304,9 +403,14 @@ impl MatroskaReader {
             buf: Vec::new(),
             pos: 0,
             phase: Phase::Walking,
+            ahead: Ahead::Unread,
+            head: None,
             timestamp_scale: DEFAULT_TIMESTAMP_SCALE,
+            scale_stated: Stated::new(),
             tracks: Vec::new(),
+            tracks_stated: Stated::new(),
             tracks_ready: false,
+            entered: false,
             duration_ns: None,
             cluster_base_tick: 0,
             pending: VecDeque::new(),
@@ -314,8 +418,11 @@ impl MatroskaReader {
             free: FreePool::new(),
             lace_sizes: Vec::new(),
             coding_scratch: Vec::new(),
+            codings: Vec::new(),
+            codings_from: 0,
             undecoded: None,
             skip: 0,
+            skip_from: 0,
             base: Some(0),
             marked: None,
             cluster_at: None,
@@ -325,6 +432,8 @@ impl MatroskaReader {
             segment_end: None,
             damage: None,
             damage_at: 0,
+            back: 0,
+            undone: 0,
         }
     }
 
@@ -332,8 +441,42 @@ impl MatroskaReader {
     // Cold path, once a run.
     #[allow(clippy::disallowed_methods)]
     pub fn seed(&mut self, tracks: &[Track], timestamp_scale: u64, duration_ns: Option<u64>) {
-        (self.tracks, self.tracks_ready) = (tracks.to_vec(), !tracks.is_empty());
+        self.take_tracks(0, tracks.to_vec());
         (self.timestamp_scale, self.duration_ns) = (timestamp_scale.max(1), duration_ns);
+    }
+
+    /// The head [`MatroskaReader::seed`] was read from ends at `end`, a stream from the start of
+    /// the file is read from there on.
+    pub fn pass_head(&mut self, end: u64, segment_end: Option<u64>) {
+        self.head = Some((end, segment_end));
+    }
+
+    // Cold path, once a Tracks element.
+    #[allow(clippy::disallowed_methods)]
+    fn take_tracks(&mut self, at: u64, tracks: Vec<Track>) {
+        self.tracks_stated.read(&mut self.tracks, at, tracks, |tracks| tracks_bytes(tracks));
+        self.tracks_ready = !self.tracks.is_empty();
+        self.take_codings();
+    }
+
+    // Cold path, once per replaced Tracks.
+    #[allow(clippy::disallowed_methods)]
+    fn take_codings(&mut self) {
+        self.codings_from = self.codings.len();
+        self.drop_past_codings();
+        let steps = |track: &Track| match track.coding.transforms() {
+            true => track.coding.frames.clone(),
+            false => Vec::new(),
+        };
+        self.codings.extend(self.tracks.iter().map(steps));
+    }
+
+    /// With no frame queued none was read under a replaced Tracks.
+    fn drop_past_codings(&mut self) {
+        if self.codings_from > 0 && self.pending.is_empty() {
+            self.codings.drain(..self.codings_from);
+            self.codings_from = 0;
+        }
     }
 
     pub fn mark(&mut self, track: Option<u64>) {
@@ -344,8 +487,18 @@ impl MatroskaReader {
         self.marks.drain(..)
     }
 
+    /// The next push is of `byte`. The start of the file is walked and not scanned, a Cluster in
+    /// an attachment is none of the file's.
     pub fn restart_at(&mut self, byte: Option<u64>) {
         self.base = byte;
+        if byte == Some(0) {
+            (self.phase, self.ahead) = (Phase::Walking, Ahead::Unread);
+        }
+    }
+
+    /// Where the octets pushed end, None where a restart left that unknown.
+    pub(crate) fn read_to(&self) -> Option<u64> {
+        self.base.map(|base| base + self.buf.len() as u64)
     }
 
     fn advance(&mut self, n: usize) {
@@ -370,7 +523,10 @@ impl MatroskaReader {
     }
 
     pub fn recycle(&mut self, buf: Vec<u8>) {
-        self.free.put(buf, self.free_budget());
+        // most frames come with an empty one, of no T.35 record
+        if buf.capacity() > 0 {
+            self.free.put(buf, self.free_budget());
+        }
     }
 
     /// The reader's input buffer capacity, clamped to [`MIN_FREE_BYTES`]..=[`MAX_FREE_BYTES`].
@@ -405,7 +561,18 @@ impl MatroskaReader {
             }
         }
         self.buf.extend_from_slice(data);
-        self.parse()
+        self.parse(false)
+    }
+
+    /// The stream ended, so nothing waits on more of it. What it was cut in is its end, unless a
+    /// Cluster lies in what that claims, then it is damage and read past. An element skipped of
+    /// more than [`UNKNOWN_MAX`] is gone by then and only told of.
+    pub fn finish(&mut self) -> Result<(), ReadError> {
+        if self.skip > 0 {
+            let past = ReadError::Malformed("element runs past the end of the stream");
+            (self.damage, self.damage_at, self.skip) = (Some(past), self.skip_from, 0);
+        }
+        self.parse(true)
     }
 
     pub fn take_undecoded(&mut self) -> Option<(u64, InflateError)> {
@@ -421,6 +588,11 @@ impl MatroskaReader {
     /// offset into what was pushed.
     pub fn damage_at(&self) -> u64 {
         self.damage_at
+    }
+
+    /// Where the header element at `pos` states its value, `last` when its file offset is unknown.
+    fn stated_at(&self, last: u64) -> u64 {
+        self.base.map_or(last, |base| base + self.pos as u64)
     }
 
     fn offset(&self, pos: usize) -> u64 {
@@ -466,14 +638,13 @@ impl MatroskaReader {
     /// that track, so inflating its frames is work thrown away.
     pub fn next_frame_of(&mut self, takes: impl Fn(u64) -> bool) -> Option<Frame> {
         let budget = self.free_budget();
-        while let Some(Queued { mut frame, coded }) = self.pending.pop_front() {
+        while let Some(Queued { mut frame, coding }) = self.pending.pop_front() {
             self.queued -= frame.data.len();
-            if !coded {
+            let Some(coding) = coding else {
                 return Some(frame);
-            }
+            };
             let number = frame.track_number;
-            let track = self.tracks.iter().find(|t| t.track_number == number && takes(number));
-            let Some(steps) = track.map(|t| &t.coding.frames) else {
+            let Some(steps) = self.codings.get(coding as usize).filter(|_| takes(number)) else {
                 self.free.put(frame.data, budget);
                 self.free.put(frame.t35, budget);
                 continue;
@@ -494,35 +665,200 @@ impl MatroskaReader {
                 }
             }
         }
+        self.drop_past_codings();
         None
     }
 
     pub fn unread(&mut self, frame: Frame) {
         self.queued += frame.data.len();
-        self.pending.push_front(Queued { frame, coded: false });
+        self.pending.push_front(Queued { frame, coding: None });
     }
 
     fn compact(&mut self) {
-        if self.pos > 0 && (self.pos * 2 >= self.buf.len() || self.pos == self.buf.len()) {
-            self.buf.drain(..self.pos);
-            self.advance(self.pos);
-            self.pos = 0;
+        // in the head up to where a search past damage starts
+        let done = match &self.ahead {
+            Ahead::Walking(walk) => self.pos.min(self.local(walk.from())),
+            _ => self.pos,
+        };
+        if done > 0 && (done * 2 >= self.buf.len() || done == self.buf.len()) {
+            self.buf.drain(..done);
+            self.advance(done);
+            self.pos -= done;
         }
     }
 
-    fn parse(&mut self) -> Result<(), ReadError> {
+    /// The stream offset `at` in `buf`, its end for one not there yet.
+    fn local(&self, at: u64) -> usize {
+        let at = usize::try_from(at.saturating_sub(self.gone)).unwrap_or(usize::MAX);
+        at.min(self.buf.len())
+    }
+
+    fn parse(&mut self, eof: bool) -> Result<(), ReadError> {
         loop {
-            match self.step() {
+            match self.step(eof) {
                 Ok(true) => self.compact(),
+                Ok(false) | Err(ReadError::Incomplete) if eof && self.head_unsure() => {
+                    self.broken(ReadError::Malformed("element runs past the end of the stream"));
+                }
+                Err(ReadError::Incomplete) if eof && self.claims_cluster() => {
+                    self.lost(ReadError::Malformed("element runs past the end of the stream"));
+                }
                 Ok(false) | Err(ReadError::Incomplete) => {
+                    if eof {
+                        self.pos = self.buf.len();
+                    }
                     self.compact();
                     return Ok(());
                 }
                 // Once the tracks are known damage is skipped and the next Cluster sought.
                 Err(e) if self.tracks_ready => self.lost(e),
+                // Ahead of them the next element of a head is. Damage in the Tracks is told.
+                Err(e) if self.entered && !self.buf[self.pos..].starts_with(id::TRACKS) => {
+                    self.lost(e)
+                }
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// Whether the stream ended in the head with the last sizes unproven.
+    fn head_unsure(&self) -> bool {
+        let Ahead::Walking(walk) = &self.ahead else { return false };
+        // one that ended behind a whole element lacks nothing once Info and Tracks are read
+        let cut = self.pos < self.buf.len() || !walk.whole() || walk.unsure();
+        cut && self.phase == Phase::Walking && self.local(walk.from()) < self.buf.len()
+    }
+
+    /// Damage in the head, the next element is looked for behind the last one known.
+    fn broken(&mut self, error: ReadError) {
+        let (at, offset) = (self.gone + self.pos as u64, self.offset(self.pos));
+        if let Ahead::Walking(walk) = &mut self.ahead {
+            // of a Cluster it is told once another one is found ahead of it
+            if !walk.led_to(at) {
+                (self.damage, self.damage_at) = (Some(error), offset);
+            }
+            walk.damaged(at);
+            let from = walk.from();
+            (self.phase, self.pos) = (Phase::Resyncing, self.local(from));
+        }
+    }
+
+    /// Skips the head a probe read. What a joined file states further on is not in force here.
+    fn head_passed(&mut self) -> bool {
+        let Some((end, segment_end)) = self.head else { return false };
+        let start = self.gone + self.pos as u64;
+        (self.ahead, self.entered) = (Ahead::Passed, true);
+        self.segment_end = segment_end.map(|segment_end| start + segment_end);
+        self.scale_stated.go(&mut self.timestamp_scale, 0);
+        if self.tracks_stated.go(&mut self.tracks, 0) {
+            self.take_codings();
+        }
+        let held = (self.buf.len() - self.pos) as u64;
+        self.skip = end.saturating_sub(held);
+        self.skip_from = self.offset(self.pos);
+        self.pos += held.min(end) as usize;
+        true
+    }
+
+    /// An element ahead of the first Cluster.
+    fn step_head(&mut self, eof: bool) -> Result<bool, ReadError> {
+        let header = match ebml::read_element_header(&self.buf, self.pos) {
+            Err(ReadError::Incomplete) => return Err(ReadError::Incomplete),
+            Err(error) => {
+                self.broken(error);
+                return Ok(true);
+            }
+            Ok(header) => header,
+        };
+        let Ahead::Walking(mut walk) = self.ahead else { return Ok(false) };
+        let (at, start) = (self.gone + self.pos as u64, header.data_start);
+        let end = match walk.take(header.id, header.size, at, self.gone + start as u64) {
+            Top::Cluster => {
+                if walk.misled(at) {
+                    let error = ReadError::Malformed("no Matroska element at this level");
+                    (self.damage, self.damage_at) = (Some(error), self.offset(self.pos));
+                }
+                (self.segment_end, self.ahead) = (walk.segment_end(), Ahead::Passed);
+                return Ok(true);
+            }
+            Top::Within => {
+                (self.entered, self.pos, self.ahead) = (true, start, Ahead::Walking(walk));
+                return Ok(true);
+            }
+            Top::Damage => {
+                self.ahead = Ahead::Walking(walk);
+                self.broken(ReadError::Malformed("no Matroska element at this level"));
+                return Ok(true);
+            }
+            Top::Element { end } => end,
+        };
+        let in_info = walk.in_info();
+        let parsed = header.id == id::INFO || header.id == id::TRACKS;
+        if end > self.gone + self.buf.len() as u64 {
+            // held whole, the walk may go back into it
+            if parsed || end - at <= UNKNOWN_MAX {
+                if eof {
+                    self.ahead = Ahead::Walking(walk);
+                    self.broken(ReadError::Malformed("element runs past the end of the stream"));
+                    return Ok(true);
+                }
+                return Err(ReadError::Incomplete);
+            }
+            self.ahead = Ahead::Walking(walk);
+            self.skip = end - self.gone - self.buf.len() as u64;
+            self.skip_from = self.offset(self.pos);
+            self.pos = self.buf.len();
+            return Ok(true);
+        }
+        self.ahead = Ahead::Walking(walk);
+        let mut name = [0u8; 4];
+        let len = header.id.len();
+        name[..len].copy_from_slice(header.id);
+        let (name, end) = (&name[..len], self.local(end));
+        let read = match in_info {
+            true => self.info_child(name, start, end),
+            // that of a Cluster is none here
+            false if name == id::TIMESTAMP => Ok(()),
+            false => self.body(name, start, end),
+        };
+        if let Err(mut error) = read {
+            // the body is all here, so it never waits on more input
+            if error == ReadError::Incomplete {
+                error = ReadError::Malformed("child runs past its master");
+            }
+            // one the walk may have come to by damage is no Tracks
+            if name == id::TRACKS && walk.unsure() {
+                self.broken(error);
+                return Ok(true);
+            }
+            // damage in the Tracks is told
+            if name == id::TRACKS && !self.tracks_ready {
+                return Err(error);
+            }
+            (self.damage, self.damage_at) = (Some(error), self.offset(self.pos));
+        }
+        self.pos = end;
+        Ok(true)
+    }
+
+    /// A child of an Info that is not read whole.
+    fn info_child(&mut self, name: &[u8], start: usize, end: usize) -> Result<(), ReadError> {
+        let body = &self.buf[start..end];
+        if name == id::TIMESTAMP_SCALE {
+            let scale = Some(read_uint(body)).filter(|&scale| scale != 0);
+            let at = self.stated_at(self.scale_stated.at);
+            let scale = scale.unwrap_or(DEFAULT_TIMESTAMP_SCALE);
+            self.scale_stated.read(&mut self.timestamp_scale, at, scale, |_| size_of::<u64>());
+        } else if name == id::DURATION {
+            let ticks = Some(read_float(body)?).filter(|ticks| ticks.is_finite() && *ticks > 0.0);
+            self.duration_ns = ticks.map(|t| (t * self.timestamp_scale as f64).round() as u64);
+        }
+        Ok(())
+    }
+
+    /// Whether a Cluster lies behind the start of the element the stream was cut in.
+    fn claims_cluster(&self) -> bool {
+        self.tracks_ready && matches!(next_cluster(&self.buf, self.pos + 1, true), Scan::Found(_))
     }
 
     fn lost(&mut self, e: ReadError) {
@@ -531,12 +867,25 @@ impl MatroskaReader {
         (self.phase, self.cluster_end) = (Phase::Resyncing, None);
     }
 
-    fn step(&mut self) -> Result<bool, ReadError> {
+    fn step(&mut self, eof: bool) -> Result<bool, ReadError> {
         if self.phase == Phase::Resyncing {
-            return self.step_resync();
+            return self.step_resync(eof);
         }
         if self.pos >= self.buf.len() {
             return Ok(false);
+        }
+        if self.ahead == Ahead::Unread {
+            (self.back, self.undone) = (0, 0);
+            let begins = |four: &[u8]| self.buf[self.pos..].starts_with(four);
+            self.ahead = match begins(id::EBML) || begins(id::SEGMENT) {
+                true if self.head.is_some() => return Ok(self.head_passed()),
+                true => Ahead::Walking(HeadWalk::new()),
+                false if self.buf.len() - self.pos < 4 && !eof => return Ok(false),
+                false => Ahead::Passed,
+            };
+        }
+        if matches!(self.ahead, Ahead::Walking(_)) {
+            return self.step_head(eof);
         }
         let at = self.gone + self.pos as u64;
         if self.cluster_end.is_some_and(|end| at >= end) {
@@ -554,10 +903,16 @@ impl MatroskaReader {
         let id = &id_buf[..id_len];
         let hdr_end = header.data_start;
 
+        // The head of another file behind this one, whatever the sizes before it still claim.
+        if id == id::EBML {
+            (self.cluster_end, self.segment_end) = (None, None);
+        }
         if id == id::SEGMENT {
             let data = self.gone + hdr_end as u64;
-            self.segment_end = header.size.map(|size| data.saturating_add(size));
-            self.pos = hdr_end;
+            // one read inside a sized Segment ends with it
+            let sized = || header.size.map(|size| data.saturating_add(size));
+            self.segment_end = self.segment_end.filter(|&end| at < end).or_else(sized);
+            (self.pos, self.cluster_end, self.entered) = (hdr_end, None, true);
             return Ok(true);
         }
         if id == id::CLUSTER {
@@ -586,7 +941,7 @@ impl MatroskaReader {
         if block && header.size.is_some_and(|size| size > MAX_BLOCK) {
             return Err(ReadError::Malformed("block larger than any the reader sends on"));
         }
-        let max = parsed_max(id);
+        let max = if block { None } else { parsed_max(id) };
         if max.is_some_and(|max| header.size.is_some_and(|size| size > max)) {
             return Err(ReadError::Malformed("element larger than its kind holds"));
         }
@@ -599,19 +954,38 @@ impl MatroskaReader {
             let small = header.size.is_some_and(|size| size <= UNKNOWN_MAX);
             let after = self.buf.get(data_end..).unwrap_or_default();
             let bounds = (None, self.segment_end);
-            let follows = |cut| small && known_after(after, cut, elem_end, bounds, &self.tracks);
-            if !follows(false) {
+            // anything may follow the last element of a sized Segment once its last octet is there
+            let whole = data_end <= self.buf.len();
+            let last = self.segment_end == Some(elem_end);
+            let follows = |cut| {
+                small
+                    && match last {
+                        true => whole || cut,
+                        false => known_after(after, cut, elem_end, bounds, &self.tracks),
+                    }
+            };
+            // an element the stream was cut in is not known to be one
+            let cut = eof && whole;
+            if !follows(cut) {
                 // the octets that say may be still to come
-                return Err(match follows(true) {
+                return Err(match !eof && follows(true) {
                     true => ReadError::Incomplete,
                     false => ReadError::Malformed("no Matroska element at this level"),
                 });
             }
+            // once, on the way past it, what is not there yet is not waited for
+            let end = data_end.min(self.buf.len());
+            if holds_cluster(self.buf.get(hdr_end..end).unwrap_or_default()) {
+                return Err(ReadError::Malformed("a Cluster in an element not known"));
+            }
         }
         if data_end > self.buf.len() {
-            if !parsed {
+            // a small one is waited for, the stream may end in it and a Cluster lie in its claim
+            let small = header.size.is_some_and(|size| size <= UNKNOWN_MAX);
+            if !parsed && !(small && self.tracks_ready) {
                 // Opaque, discarded as it arrives so its declared size costs no memory.
                 self.skip = (data_end - self.buf.len()) as u64;
+                self.skip_from = self.offset(self.pos);
                 self.pos = self.buf.len();
                 return Ok(true);
             }
@@ -627,10 +1001,14 @@ impl MatroskaReader {
             if e == ReadError::Incomplete {
                 e = ReadError::Malformed("child runs past its master");
             }
+            // ahead of the Tracks what it holds is looked through, for one in each other too
             if !self.tracks_ready {
-                return Err(e);
+                self.back = self.back.saturating_add((de - ds) as u64);
+                if id == id::TRACKS || !self.entered || self.back <= BACK_MAX {
+                    return Err(e);
+                }
             }
-            (self.damage, self.damage_at) = (Some(e), at);
+            (self.damage, self.damage_at) = (Some(e), self.offset(self.pos));
         }
         self.pos = de;
         Ok(true)
@@ -638,21 +1016,29 @@ impl MatroskaReader {
 
     fn body(&mut self, id: &[u8], ds: usize, de: usize) -> Result<(), ReadError> {
         if id == id::INFO {
-            let (scale, duration_ticks) = parse_info(&self.buf[ds..de])?;
-            if let Some(scale) = scale {
-                self.timestamp_scale = scale;
+            let (scale, duration_ticks, read) = info_parts(&self.buf[ds..de]);
+            if scale.is_none() {
+                read.clone()?;
             }
+            // absent it is the default, not what the Info of a file ahead of this one says
+            let scale = scale.unwrap_or(DEFAULT_TIMESTAMP_SCALE);
+            let at = self.stated_at(self.scale_stated.at);
+            self.scale_stated.read(&mut self.timestamp_scale, at, scale, |_| size_of::<u64>());
             self.duration_ns =
                 duration_ticks.map(|t| (t * self.timestamp_scale as f64).round() as u64);
+            read?;
         } else if id == id::TRACKS {
-            let tracks = parse_tracks(&self.buf[ds..de])?;
+            if !matches!(self.ahead, Ahead::Walking(_)) {
+                self.undone = 0;
+            }
+            let tracks = parse_tracks(&self.buf[ds..de], &mut self.undone)?;
             if tracks.is_empty() {
                 // Tracks holds at least one TrackEntry (RFC 9559 section 5.1.4), none would
                 // preroll with no pads.
                 return Err(ReadError::Malformed("Tracks with no TrackEntry"));
             }
             // A later Tracks, a chained Segment or a resent header, replaces the last.
-            (self.tracks, self.tracks_ready) = (tracks, true);
+            self.take_tracks(self.stated_at(self.tracks_stated.at), tracks);
         } else if id == id::TAGS {
             crate::mkv::tags::bitrates_in(&self.buf[ds..de], &mut self.tracks);
         } else if id == id::TIMESTAMP {
@@ -666,6 +1052,7 @@ impl MatroskaReader {
                 free: &mut self.free,
                 lace: &mut self.lace_sizes,
                 tracks: &self.tracks,
+                codings_from: self.codings_from,
             };
             match id == id::SIMPLE_BLOCK {
                 true => decode_simple_block(&self.buf[ds..de], base, scale, &mut q)?,
@@ -676,49 +1063,40 @@ impl MatroskaReader {
         Ok(())
     }
 
-    /// Scan for the next Cluster ID after a seek. A false positive with no valid size resumes the
-    /// scan.
-    fn step_resync(&mut self) -> Result<bool, ReadError> {
-        const CID: &[u8] = id::CLUSTER; // [0x1F, 0x43, 0xB6, 0x75]
-        let mut search_from = self.pos;
-        loop {
-            let hay = &self.buf[search_from..];
-            let Some(rel) = find_subslice(hay, CID) else {
-                break;
-            };
-            let cand = search_from + rel;
-            let led =
-                ebml::read_element_header(&self.buf, cand).map(|_| cluster_led(&self.buf, cand));
-            match led {
-                Ok(Some(false)) => search_from = cand + 1,
-                Ok(Some(true)) => {
-                    self.pos = cand;
-                    self.phase = Phase::Walking;
-                    self.cluster_base_tick = 0;
-                    self.compact();
-                    return Ok(true);
-                }
-                Ok(None) | Err(ReadError::Incomplete) => {
-                    self.buf.drain(..cand);
-                    self.advance(cand);
-                    self.pos = 0;
-                    return Ok(false);
-                }
-                Err(_) => {
-                    search_from = cand + 1;
+    /// Scan for the next Cluster ID after a seek or damage, in a head for its next element.
+    fn step_resync(&mut self, eof: bool) -> Result<bool, ReadError> {
+        let scan = match &self.ahead {
+            Ahead::Walking(walk) => walk.scan(&self.buf, self.gone, eof),
+            _ if self.tracks_ready => next_cluster(&self.buf, self.pos, eof),
+            // no Tracks ahead of the Clusters, one may follow
+            _ => {
+                let mut walk = HeadWalk::new();
+                walk.scanned(self.gone + self.pos as u64, false);
+                walk.scan(&self.buf, self.gone, eof)
+            }
+        };
+        let (found, at) = match scan {
+            Scan::Found(at) => (true, at),
+            Scan::Wait(at) => (false, at),
+        };
+        self.pos = at;
+        if let Ahead::Walking(walk) = &mut self.ahead {
+            let at = self.gone + at as u64;
+            walk.scanned(at, found);
+        }
+        if found {
+            (self.phase, self.cluster_base_tick) = (Phase::Walking, 0);
+            // the size of a Segment is wrong that ends ahead of its Clusters
+            let cluster = self.gone + at as u64;
+            self.segment_end = self.segment_end.filter(|&end| cluster < end);
+            if let Some(cluster) = self.base.map(|base| base + at as u64) {
+                self.scale_stated.go(&mut self.timestamp_scale, cluster);
+                if self.tracks_stated.go(&mut self.tracks, cluster) {
+                    self.take_codings();
                 }
             }
         }
-        // Keep the last 3 bytes, a Cluster ID may be split across pushes.
-        let keep = CID.len() - 1;
-        let end = self.buf.len();
-        let drop_to = end.saturating_sub(keep);
-        if drop_to > 0 {
-            self.buf.drain(..drop_to);
-            self.advance(drop_to);
-        }
-        self.pos = 0;
-        Ok(false)
+        Ok(found)
     }
 
     /// Mid-Segment resume after a seek. Keeps tracks and scale, the source does not resend the
@@ -732,10 +1110,15 @@ impl MatroskaReader {
         self.queued = 0;
         while let Some(q) = self.pending.pop_front() {
             self.free.put(q.frame.data, budget);
+            self.free.put(q.frame.t35, budget);
         }
+        self.drop_past_codings();
         self.cluster_base_tick = 0;
         (self.base, self.cluster_at, self.cluster_end, self.segment_end) = (None, None, None, None);
-        self.phase = if self.tracks_ready { Phase::Resyncing } else { Phase::Walking };
+        (self.phase, self.ahead) = match self.tracks_ready {
+            true => (Phase::Resyncing, Ahead::Passed),
+            false => (Phase::Walking, Ahead::Unread),
+        };
     }
 }
 
@@ -743,32 +1126,40 @@ impl MatroskaReader {
 
 #[cfg(feature = "mkv_demux")]
 pub(crate) fn parse_info(data: &[u8]) -> Result<(Option<u64>, Option<f64>), ReadError> {
-    let mut at = 0;
-    let mut scale = None;
-    let mut duration_ticks = None;
-    while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Info"))? {
+    let (scale, duration_ticks, read) = info_parts(data);
+    read.map(|()| (scale, duration_ticks))
+}
+
+/// What an Info states ahead of a damaged child, no time is right without the scale.
+#[cfg(feature = "mkv_demux")]
+fn info_parts(data: &[u8]) -> (Option<u64>, Option<f64>, Result<(), ReadError>) {
+    let (mut scale, mut duration_ticks, mut at) = (None, None, 0);
+    loop {
+        let (id, body) = match ebml::child(data, &mut at, ebml::damage!("Info")) {
+            Ok(Some(child)) => child,
+            Ok(None) => return (scale, duration_ticks, Ok(())),
+            Err(error) => return (scale, duration_ticks, Err(error)),
+        };
         if id == id::TIMESTAMP_SCALE {
-            let v = read_uint(body);
-            if v != 0 {
-                scale = Some(v);
-            }
+            scale = Some(read_uint(body)).filter(|&stated| stated != 0).or(scale);
         } else if id == id::DURATION {
-            let v = read_float(body)?;
-            if v.is_finite() && v > 0.0 {
-                duration_ticks = Some(v);
+            match read_float(body) {
+                Ok(ticks) if ticks.is_finite() && ticks > 0.0 => duration_ticks = Some(ticks),
+                Ok(_) => {}
+                Err(error) => return (scale, duration_ticks, Err(error)),
             }
         }
     }
-    Ok((scale, duration_ticks))
 }
 
+/// The tracks of a Tracks body. `undone` counts the CodecPrivate octets undone so far, a bound on
+/// what zlib bombs cost.
 // Cold path, once per stream.
 #[cfg(feature = "mkv_demux")]
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
+pub(crate) fn parse_tracks(data: &[u8], undone: &mut usize) -> Result<Vec<Track>, ReadError> {
     let mut tracks: Vec<Track> = Vec::new();
-    // Undone CodecPrivate octets so far, a bound on what a header of zlib bombs costs.
-    let (mut undone, mut entries) = (0usize, 0usize);
+    let mut entries = 0usize;
     let mut at = 0;
     while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Tracks"))? {
         if id == id::TRACK_ENTRY {
@@ -777,7 +1168,7 @@ pub(crate) fn parse_tracks(data: &[u8]) -> Result<Vec<Track>, ReadError> {
                 return Err(ReadError::Malformed("more tracks than the reader accepts"));
             }
             entries += 1;
-            let track = parse_track_entry(body, &mut undone)?;
+            let track = parse_track_entry(body, undone)?;
             // The first entry of a number is the track, a repeat would split one stream in two
             // and leave the second pad silent.
             if !tracks.iter().any(|t| t.track_number == track.track_number) {
@@ -825,12 +1216,18 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
         dovi: None,
         t35_add_id: T35_ADD_ID,
         default_duration_ns: None,
+        decode_timed: false,
         coding: Coding::default(),
     };
-    let mut bcp47 = false;
+    let (mut bcp47, mut sound) = (false, false);
     let mut private_steps = Vec::new();
     let mut at = 0;
     while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("TrackEntry"))? {
+        // an empty element is its default, which the track holds (RFC 8794 section 6.1), and an
+        // empty Audio sets its children's
+        if body.is_empty() && id != id::AUDIO {
+            continue;
+        }
         if id == id::TRACK_NUMBER {
             track.track_number = read_uint(body);
         } else if id == id::TRACK_UID {
@@ -871,6 +1268,7 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
             (track.coding, private_steps) = encoding::parse(body)?;
         } else if id == id::AUDIO {
             parse_audio(body, &mut track)?;
+            sound = true;
         } else if id == id::VIDEO {
             parse_video(body, &mut track)?;
         } else if id == id::BLOCK_ADDITION_MAPPING {
@@ -879,6 +1277,10 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
     }
     if track.codec_id == "S_TEXT/WEBVTT" {
         track.t35_add_id = crate::mkv::codec::WEBVTT_ADD_ID;
+    }
+    // a rate of 0 is none, the default stands unless the frames or a WAVEFORMATEX tell
+    if sound && track.sampling_frequency == 0.0 && !crate::mkv::codec::tells_rate(&track.codec_id) {
+        track.sampling_frequency = 8_000.0;
     }
     if track.track_number == 0 {
         // TrackNumber MUST NOT be 0 (RFC 9559 section 5.1.4.1.1).
@@ -891,8 +1293,10 @@ fn parse_track_entry(data: &[u8], undone: &mut usize) -> Result<Track, ReadError
         let limit = encoding::MAX_PRIVATE.min(encoding::MAX_PRIVATE_TOTAL - *undone);
         let decoded =
             encoding::decode(&private_steps, &track.codec_private, &mut out, &mut scratch, limit);
+        let out_len = out.len().max(scratch.len()).min(limit);
         track.codec_private = if decoded.is_ok() { out } else { Vec::new() };
-        *undone += track.codec_private.len();
+        // one that fails was inflated up to where it did
+        *undone += out_len;
     }
     Ok(track)
 }
@@ -939,7 +1343,7 @@ pub fn block_addition(data: &[u8], want: u64) -> Option<std::ops::Range<usize>> 
         let (mut add_id, mut bytes) = (1u64, None);
         let mut inner = 0;
         while let Some((id, body)) = ebml::child(more, &mut inner, ebml::UNSAID).ok()? {
-            if id == id::BLOCK_ADD_ID {
+            if id == id::BLOCK_ADD_ID && !body.is_empty() {
                 add_id = read_uint(body);
             } else if id == id::BLOCK_ADDITIONAL {
                 bytes = Some(start + inner - body.len()..start + inner);
@@ -959,12 +1363,14 @@ fn parse_audio(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     (track.sampling_frequency, track.channels) = (8_000.0, 1);
     let mut at = 0;
     while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Audio"))? {
+        // its default, as in the TrackEntry
+        if body.is_empty() {
+            continue;
+        }
         if id == id::SAMPLING_FREQUENCY {
-            // NaN, zero or negative would ride the format as an Int rate, the default stands.
+            // NaN, zero or negative states none, see `parse_track_entry`
             let v = read_float(body)?;
-            if v.is_finite() && v > 0.0 {
-                track.sampling_frequency = v;
-            }
+            track.sampling_frequency = if v.is_finite() && v > 0.0 { v } else { 0.0 };
         } else if id == id::OUTPUT_SAMPLING_FREQUENCY {
             let v = read_float(body)?;
             if v.is_finite() && v > 0.0 {
@@ -984,6 +1390,10 @@ fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let pixels = |body: &[u8]| read_uint(body).min(u64::from(u32::MAX)) as u32;
     let mut at = 0;
     while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Video"))? {
+        // its default, as in the TrackEntry
+        if body.is_empty() {
+            continue;
+        }
         if id == id::PIXEL_WIDTH {
             track.pixel_width = read_uint(body) as u32;
         } else if id == id::PIXEL_HEIGHT {
@@ -1009,8 +1419,16 @@ fn parse_video(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
             parse_colour(body, track)?;
         }
     }
-    if track.crop.of(track.pixel_width, track.pixel_height).is_none() {
+    let cropped = track.crop.of(track.pixel_width, track.pixel_height);
+    if cropped.is_none() {
         track.crop = Default::default();
+    }
+    let (width, height) = cropped.unwrap_or((track.pixel_width, track.pixel_height));
+    match (track.display_unit, track.display_width, track.display_height) {
+        (0, 0, 1..) => track.display_width = width,
+        (0, 1.., 0) => track.display_height = height,
+        (4.., ..) => (track.display_width, track.display_height) = (0, 0),
+        _ => {}
     }
     Ok(())
 }
@@ -1045,6 +1463,10 @@ fn projection_turn(data: &[u8]) -> Result<u16, ReadError> {
 fn parse_colour(data: &[u8], track: &mut Track) -> Result<(), ReadError> {
     let mut at = 0;
     while let Some((id, body)) = ebml::child(data, &mut at, ebml::damage!("Colour"))? {
+        // its default, as in the TrackEntry
+        if body.is_empty() {
+            continue;
+        }
         if id == id::MATRIX_COEFFICIENTS {
             track.colour_matrix = read_uint(body) as u8;
         } else if id == id::COLOUR_RANGE {
@@ -1124,6 +1546,7 @@ struct Queue<'a> {
     free: &'a mut FreePool,
     lace: &'a mut Vec<usize>,
     tracks: &'a [Track],
+    codings_from: usize,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -1149,7 +1572,8 @@ pub(crate) fn block_group_parts(data: &[u8], scale: u64) -> Result<GroupParts, R
         } else if id == id::REFERENCE_BLOCK {
             has_reference = true;
         } else if id == id::BLOCK_DURATION {
-            duration_ticks = Some(read_uint(body));
+            // FFmpeg to 4.4 wrote 0 for one it did not know and reads it as none
+            duration_ticks = Some(read_uint(body)).filter(|&ticks| ticks > 0);
         } else if id == id::BLOCK_ADDITIONS {
             additions = Some((at - body.len(), at));
         } else if id == id::DISCARD_PADDING {
@@ -1181,9 +1605,16 @@ fn decode_block(
     additions: &[u8],
     q: &mut Queue<'_>,
 ) -> Result<(), ReadError> {
-    let Queue { out, queued, free, lace, tracks } = q;
+    let Queue { out, queued, free, lace, tracks, codings_from } = q;
+    let mut own: (Option<&Track>, Option<u32>) = (None, None);
     block_frames(data, cluster_base_tick, scale, lace, &mut |track, at, k, n, r| {
-        let t = tracks.iter().find(|t| t.track_number == track);
+        // looked up once a block, a lace of empty frames is an octet each
+        if k == 0 {
+            let nth = tracks.iter().position(|t| t.track_number == track);
+            let coded = nth.filter(|&nth| tracks[nth].coding.transforms());
+            own = (nth.map(|nth| &tracks[nth]), coded.map(|nth| (*codings_from + nth) as u32));
+        }
+        let (t, coding) = own;
         let (pts_ns, early, duration_ns) =
             lace_stamp(at, k, n, duration_ns, t.and_then(|t| t.default_duration_ns));
         let t35 = match (k, t) {
@@ -1192,11 +1623,10 @@ fn decode_block(
             }
             _ => None,
         };
-        let coded = t.is_some_and(|t| t.coding.transforms());
         let discard_ns = if k + 1 == n { discard_ns } else { 0 };
         let stamp = Stamp { pts_ns, early, duration_ns, keyframe, discard_ns };
         **queued += r.len();
-        push_frame(out, free, track, stamp, &data[r], t35, coded);
+        push_frame(out, free, track, stamp, &data[r], t35, coding);
     })
 }
 
@@ -1385,7 +1815,7 @@ fn push_frame(
     Stamp { pts_ns, early, duration_ns, keyframe, discard_ns }: Stamp,
     data: &[u8],
     t35: Option<&[u8]>,
-    coded: bool,
+    coding: Option<u32>,
 ) {
     // `Vec::new` does not allocate, so empty laced frames cost no pooled octets.
     #[allow(clippy::disallowed_methods)]
@@ -1396,7 +1826,7 @@ fn push_frame(
     let track_number = track;
     let frame =
         Frame { track_number, pts_ns, duration_ns, keyframe, data: buf, t35, discard_ns, early };
-    out.push_back(Queued { frame, coded });
+    out.push_back(Queued { frame, coding });
 }
 
 /// Xiph lacing sizes (RFC 9559 section 10.3.2).
@@ -1523,6 +1953,33 @@ pub(crate) fn cluster_led(data: &[u8], at: usize) -> Option<bool> {
     Some(false)
 }
 
+/// Where a scan for a Cluster stands.
+#[cfg(feature = "mkv_demux")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scan {
+    /// A Cluster starts here.
+    Found(usize),
+    /// None before here, where one may start once more octets come.
+    Wait(usize),
+}
+
+/// The next Cluster in `data` from `from` on, a Cluster ID [`cluster_led`] refuses passed over,
+/// and one it can not tell of too when the stream ends with `data`.
+#[cfg(feature = "mkv_demux")]
+pub(crate) fn next_cluster(data: &[u8], mut from: usize, eof: bool) -> Scan {
+    while let Some(rel) = data.get(from..).and_then(|hay| find_subslice(hay, id::CLUSTER)) {
+        let at = from + rel;
+        match cluster_led(data, at) {
+            Some(true) => return Scan::Found(at),
+            None if !eof => return Scan::Wait(at),
+            _ => from = at + 1,
+        }
+    }
+    // The last three octets may begin a Cluster ID the next push completes.
+    Scan::Wait(from.max(data.len().saturating_sub(id::CLUSTER.len() - 1)))
+}
+
 #[cfg(feature = "mkv_demux")]
 pub(crate) fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
@@ -1547,36 +2004,24 @@ pub struct SeekHeadInfo {
 /// found.
 #[cfg(feature = "mkv_demux")]
 pub fn parse_seek_head(header: &[u8]) -> Option<SeekHeadInfo> {
-    let mut at = 0usize;
-    let segment_data_start = loop {
-        let h = ebml::read_element_header(header, at).ok()?;
-        if h.id == id::SEGMENT {
-            break h.data_start as u64;
-        }
-        let end = h.data_end().ok()??;
-        if end <= at || end > header.len() {
-            return None; // truncated before the Segment, or a malformed size
-        }
-        at = end;
-    };
-
+    let mut heads = Heads::new(header);
+    let segment_data_start = heads.find(|head| head.id == id::SEGMENT)?.data_start as u64;
     let (mut cues_pos, mut next_head) = (None, None);
     let mut timestamp_scale = DEFAULT_TIMESTAMP_SCALE;
-    let mut at = segment_data_start as usize;
-    while let Some((h, body, end)) = next_child(header, at) {
-        if h.id == id::CLUSTER {
-            break; // frames begin, nothing more of interest in the header
-        }
-        if h.id == id::SEEK_HEAD {
+    for head in heads {
+        let Some(body) = head.body else { continue };
+        if head.id == id::SEEK_HEAD {
             cues_pos = seek_head_pos(body, id::CUES).or(cues_pos);
             let beyond = |p: &u64| segment_data_start.saturating_add(*p) >= header.len() as u64;
             next_head = seek_head_pos(body, id::SEEK_HEAD).filter(beyond).or(next_head);
-        } else if h.id == id::INFO
-            && let Ok((Some(scale), _)) = parse_info(body)
+        } else if head.id == id::INFO
+            && let (Some(scale), ..) = info_parts(body)
         {
             timestamp_scale = scale;
+        } else if head.id == id::TIMESTAMP_SCALE && read_uint(body) != 0 {
+            // of an Info entered
+            timestamp_scale = read_uint(body);
         }
-        at = end;
     }
 
     let next_head = next_head.filter(|_| cues_pos.is_none());
@@ -1915,7 +2360,7 @@ fn cue_track_position(data: &[u8], segment_data_start: u64, scale: u64) -> Optio
         } else if h.id == id::CUE_CLUSTER_POSITION {
             pos = Some(value);
         } else if h.id == id::CUE_DURATION {
-            duration_ns = Some(value.saturating_mul(scale));
+            duration_ns = Some(value.saturating_mul(scale)).filter(|&ns| ns > 0);
         } else if h.id == id::CUE_RELATIVE_POSITION {
             relative = Some(value);
         }
@@ -2006,6 +2451,33 @@ mod tests {
     use super::*;
     use crate::mkv::writer::{MatroskaWriter, TrackConfig};
 
+    /// The Tracks of joined files are kept for a seek back while they are small. 64 of up to
+    /// 16 MiB each were.
+    #[test]
+    fn tracks_stated_elsewhere_are_kept_by_their_octets() {
+        let kept = |private: usize| {
+            let mut reader = MatroskaReader::new();
+            for fill in 0..40u8 {
+                let (mut entry, mut entries, mut tracks) = (Vec::new(), Vec::new(), Vec::new());
+                ebml::write_uint(&mut entry, id::TRACK_NUMBER, 1);
+                ebml::write_uint(&mut entry, id::TRACK_TYPE, 1);
+                ebml::write_string(&mut entry, id::CODEC_ID, "V_VP8");
+                ebml::write_binary(&mut entry, id::CODEC_PRIVATE, &vec![fill; private]);
+                ebml::write_binary(&mut entries, id::TRACK_ENTRY, &entry);
+                ebml::write_binary(&mut tracks, id::TRACKS, &entries);
+                reader.push(&tracks).unwrap();
+                assert_eq!(reader.tracks()[0].codec_private[0], fill, "the last in force");
+            }
+            let elsewhere = &reader.tracks_stated.elsewhere;
+            let bytes: usize = elsewhere.iter().map(|other| tracks_bytes(&other.1)).sum();
+            (elsewhere.len(), bytes)
+        };
+        assert_eq!(kept(1 << 10).0, 39, "small ones");
+        let (count, bytes) = kept(256 << 10);
+        assert!(count > 0 && bytes <= STATED_BYTES, "{bytes} octets of {count}");
+        assert_eq!(kept(2 << 20), (0, 0), "one past the bound alone");
+    }
+
     #[test]
     fn a_track_entry_says_what_the_track_is_for() {
         let one = |id: &[u8], v: u8| [id, &[0x81, v]].concat();
@@ -2031,6 +2503,25 @@ mod tests {
         assert_eq!(track.disposition, all);
         let plain = parse_track_entry(&one(&[0xD7], 1), &mut 0).unwrap();
         assert_eq!(plain.disposition, Disposition::MAIN);
+    }
+
+    #[test]
+    fn a_tracks_sent_again_and_again_keeps_no_coding_of_the_last() {
+        let (mut entry, mut tracks) = (Vec::new(), Vec::new());
+        ebml::write_uint(&mut entry, id::TRACK_NUMBER, 1);
+        ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &entry);
+        let mut part = Vec::new();
+        ebml::write_binary(&mut part, id::SIMPLE_BLOCK, &[0x81, 0, 0, 0x80, 7]);
+        ebml::write_binary(&mut part, id::TRACKS, &tracks);
+        let mut reader = MatroskaReader::new();
+        reader.push(&part[7..]).unwrap();
+        for _ in 0..8 {
+            reader.push(&part).unwrap();
+            reader.push(&part).unwrap();
+            assert_eq!(reader.codings.len(), 3, "two replaced under a frame still queued");
+            while reader.next_frame().is_some() {}
+            assert_eq!((reader.codings.len(), reader.codings_from), (1, 0));
+        }
     }
 
     /// A video TrackEntry of number 1 and uid 77 whose Video holds `video`.
@@ -2086,6 +2577,69 @@ mod tests {
         ebml::write_binary(&mut bad, id::PROJECTION, &[0x76, 0x75, 0x83, 1, 2, 3]);
         let t = parse_track_entry(&video_entry(&bad), &mut 0).unwrap();
         assert_eq!(t.rotation, 0, "a 3 octet float is no turn and no refusal");
+    }
+
+    #[test]
+    fn a_display_size_stated_alone_leaves_the_other_its_default() {
+        let shown = |stated: &[(&[u8], u64)]| {
+            let mut video = Vec::new();
+            let coded: [(&[u8], u64); 3] =
+                [(id::PIXEL_WIDTH, 1440), (id::PIXEL_HEIGHT, 1088), (id::PIXEL_CROP_BOTTOM, 8)];
+            for (id, value) in coded.iter().chain(stated) {
+                ebml::write_uint(&mut video, id, *value);
+            }
+            let t = parse_track_entry(&video_entry(&video), &mut 0).unwrap();
+            (t.display_width, t.display_height)
+        };
+        let (width, height, unit) = (id::DISPLAY_WIDTH, id::DISPLAY_HEIGHT, id::DISPLAY_UNIT);
+        assert_eq!(shown(&[(width, 1920)]), (1920, 1080), "the cropped height");
+        assert_eq!(shown(&[(height, 810)]), (1440, 810));
+        assert_eq!(shown(&[(unit, 3), (width, 16)]), (16, 0), "no default but in pixels");
+        assert_eq!(shown(&[(unit, 3), (width, 16), (height, 9)]), (16, 9));
+        assert_eq!(shown(&[(width, 16), (height, 9), (unit, 4)]), (0, 0), "unknown is no shape");
+    }
+
+    #[test]
+    fn an_empty_element_of_a_track_is_its_default() {
+        let empty = |ids: &[&[u8]]| {
+            let mut out = Vec::new();
+            ids.iter().for_each(|id| ebml::write_binary(&mut out, id, &[]));
+            out
+        };
+        let mut video = empty(&[id::DISPLAY_WIDTH, id::DISPLAY_UNIT, id::PIXEL_CROP_LEFT]);
+        let colour = [id::MATRIX_COEFFICIENTS, id::TRANSFER_CHARACTERISTICS, id::PRIMARIES];
+        ebml::write_binary(&mut video, id::COLOUR, &empty(&colour));
+        let sound = empty(&[id::SAMPLING_FREQUENCY, id::CHANNELS]);
+        let mut entry = video_entry(&video);
+        entry.extend(empty(&[id::LANGUAGE, id::LANGUAGE_BCP47, id::FLAG_DEFAULT]));
+        entry.extend(empty(&[id::FLAG_ENABLED, id::FLAG_FORCED]));
+        ebml::write_binary(&mut entry, id::AUDIO, &sound);
+        let mut zlib = empty(&[id::CONTENT_ENCODING_SCOPE]);
+        ebml::write_binary(&mut zlib, id::CONTENT_COMPRESSION, &empty(&[id::CONTENT_COMP_ALGO]));
+        let (mut coding, mut codings) = (Vec::new(), Vec::new());
+        ebml::write_binary(&mut coding, id::CONTENT_ENCODING, &zlib);
+        ebml::write_binary(&mut codings, id::CONTENT_ENCODINGS, &coding);
+        entry.extend(codings);
+
+        let t = parse_track_entry(&entry, &mut 0).unwrap();
+        assert_eq!(t.language, "eng");
+        assert!(t.flag_default && t.disposition.enabled && !t.flag_forced);
+        assert_eq!((t.sampling_frequency, t.channels), (8_000.0, 1));
+        assert_eq!((t.colour_matrix, t.colour_transfer, t.colour_primaries), (2, 2, 2));
+        assert_eq!((t.display_width, t.display_height, t.crop), (0, 0, Default::default()));
+        assert_eq!(t.coding.frames, [encoding::Step::Zlib], "the scope is the frames");
+
+        entry.truncate(video_entry(&video).len());
+        ebml::write_binary(&mut entry, id::AUDIO, &[]);
+        let t = parse_track_entry(&entry, &mut 0).unwrap();
+        assert_eq!((t.sampling_frequency, t.channels), (8_000.0, 1), "an empty Audio");
+
+        let mut more = empty(&[id::BLOCK_ADD_ID]);
+        ebml::write_binary(&mut more, id::BLOCK_ADDITIONAL, b"cue");
+        let mut additions = Vec::new();
+        ebml::write_binary(&mut additions, id::BLOCK_MORE, &more);
+        let of = block_addition(&additions, 1).map(|range| &additions[range]);
+        assert_eq!(of, Some(&b"cue"[..]), "its BlockAddID is 1");
     }
 
     #[test]
@@ -2837,6 +3391,30 @@ mod tests {
         assert_eq!((t.sampling_frequency, t.channels), (0.0, 0), "no Audio master states nothing");
     }
 
+    /// Muxers write a rate of 0 for AC-3, whose frames tell it. 8 kHz would be made up there, for
+    /// PCM it is what the element defaults to.
+    #[test]
+    fn a_rate_of_zero_is_unstated_where_the_frames_tell_it() {
+        for (codec_id, rate) in [
+            ("A_AC3", 0.0),
+            ("A_EAC3", 0.0),
+            ("A_DTS/LOSSLESS", 0.0),
+            ("A_MPEG/L3", 0.0),
+            ("A_MS/ACM", 0.0),
+            ("A_PCM/INT/LIT", 8_000.0),
+            ("A_FLAC", 8_000.0),
+            ("A_AAC", 8_000.0),
+        ] {
+            let mut audio = Vec::new();
+            ebml::write_f64(&mut audio, id::SAMPLING_FREQUENCY, 0.0);
+            let mut entry = vec![0xD7, 0x81, 1];
+            ebml::write_binary(&mut entry, id::AUDIO, &audio);
+            ebml::write_string(&mut entry, id::CODEC_ID, codec_id);
+            let track = parse_track_entry(&entry, &mut 0).unwrap();
+            assert_eq!(track.sampling_frequency, rate, "{codec_id}");
+        }
+    }
+
     #[test]
     fn an_output_sampling_frequency_is_kept_beside_the_core_rate() {
         let mut audio = Vec::new();
@@ -2920,7 +3498,8 @@ mod tests {
         assert!(bomb.len() < 8_000, "a few KB inflate past the per-track cap");
         let mut undone = 0;
         let t = parse_track_entry(&bomb, &mut undone).unwrap();
-        assert!(t.codec_private.is_empty() && undone == 0, "dropped, the track stays");
+        assert!(t.codec_private.is_empty(), "dropped, the track stays");
+        assert_eq!(undone, encoding::MAX_PRIVATE, "what it took is counted");
         let near = zlib_zeros(encoding::MAX_PRIVATE);
         let mut undone = encoding::MAX_PRIVATE_TOTAL - encoding::MAX_PRIVATE + 1;
         let t = parse_track_entry(&zlib_private_entry(1, &near), &mut undone).unwrap();
@@ -2929,9 +3508,60 @@ mod tests {
         for n in 0..=(encoding::MAX_PRIVATE_TOTAL / encoding::MAX_PRIVATE) as u8 {
             ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &zlib_private_entry(n + 1, &near));
         }
-        let parsed = parse_tracks(&tracks).unwrap();
+        let parsed = parse_tracks(&tracks, &mut 0).unwrap();
         let kept = parsed.iter().filter(|t| !t.codec_private.is_empty()).count();
         assert_eq!(kept, encoding::MAX_PRIVATE_TOTAL / encoding::MAX_PRIVATE, "budget spent");
+    }
+
+    /// Tiny Tags that all lead to one Tracks of bombs in doubt, which is read again for each.
+    #[test]
+    fn a_tracks_of_bombs_read_again_and_again_undoes_no_more_than_one() {
+        let bomb = zlib_private_entry(1, &zlib_zeros(encoding::MAX_PRIVATE + 1));
+        let mut tracks = Vec::new();
+        for _ in 0..7 {
+            ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &bomb);
+        }
+        let mut film = Vec::new();
+        ebml::write_binary(&mut film, id::EBML, &[]);
+        film.extend([id::SEGMENT, &[0xFF]].concat());
+        let behind = film.len() + 60 * 11;
+        while film.len() < behind {
+            let size = (behind - film.len() - 8) as u32 | 0x1000_0000;
+            film.extend([id::TAGS, &size.to_be_bytes(), id::TAG, &[0x80]].concat());
+        }
+        film.extend([0x55, 0x44, 0x81, 0]);
+        ebml::write_binary(&mut film, id::TRACKS, &tracks);
+        film.push(0);
+        let mut reader = MatroskaReader::new();
+        let _ = reader.push(&film);
+        let _ = reader.finish();
+        assert_eq!(reader.undone, encoding::MAX_PRIVATE_TOTAL);
+    }
+
+    /// Infos in each other behind a Cluster with no Tracks ahead of it, each refused for its last
+    /// child. All of each was read, then the next one looked for in it.
+    #[test]
+    fn infos_in_each_other_are_not_each_read_whole() {
+        const LEN: usize = 200_000;
+        let mut film = Vec::new();
+        ebml::write_binary(&mut film, id::EBML, &[]);
+        film.extend([id::SEGMENT, &[0xFF], id::CLUSTER, &[0x83, 0xE7, 0x81, 0]].concat());
+        // a Title in each holds the header of the next, the octet at the end is no child
+        let end = film.len() + LEN / 11 * 11;
+        while film.len() < end {
+            let size = (end - film.len() - 8) as u32 | 0x1000_0000;
+            film.extend([id::INFO, &size.to_be_bytes(), &[0x7B, 0xA9, 0x88]].concat());
+        }
+        film.truncate(end - 3);
+        film.resize(end, 0);
+        let one = [0x86, 0xD7, 0x81, 1, 0x83, 0x81, 1];
+        film.extend([id::TRACKS, &[0x88], id::TRACK_ENTRY, &one[..]].concat());
+        let mut reader = MatroskaReader::new();
+        let _ = reader.push(&film);
+        let _ = reader.finish();
+        assert!(reader.back > BACK_MAX, "the infos were read");
+        assert!(reader.back < BACK_MAX + 2 * LEN as u64, "{} octets read again", reader.back);
+        assert_eq!(reader.tracks().len(), 1, "what comes behind them is found");
     }
 
     #[test]
@@ -2940,7 +3570,7 @@ mod tests {
         ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &[0xD7, 0x81, 1, 0xE1, 0x80]);
         ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &[0xD7, 0x81, 1]);
         ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &[0xD7, 0x81, 2]);
-        let parsed = parse_tracks(&tracks).unwrap();
+        let parsed = parse_tracks(&tracks, &mut 0).unwrap();
         let numbers: Vec<u64> = parsed.iter().map(|t| t.track_number).collect();
         assert_eq!(numbers, [1, 2], "the first entry of a number is the track");
         assert_eq!(parsed[0].channels, 1, "the first entry's fields");
@@ -2973,10 +3603,10 @@ mod tests {
             ebml::write_uint(&mut entry, id::TRACK_NUMBER, n);
             ebml::write_binary(&mut tracks, id::TRACK_ENTRY, &entry);
         }
-        assert_eq!(parse_tracks(&tracks).unwrap().len(), MAX_TRACKS);
+        assert_eq!(parse_tracks(&tracks, &mut 0).unwrap().len(), MAX_TRACKS);
         // One past the cap, an entry too short to parse, which the cap refuses first.
         tracks.extend_from_slice(&[0xAE, 0x81, 0xD7]);
-        assert!(matches!(parse_tracks(&tracks), Err(ReadError::Malformed(_))));
+        assert!(matches!(parse_tracks(&tracks, &mut 0), Err(ReadError::Malformed(_))));
     }
 
     /// A sound TrackEntry of number 1, then `rest` in it.
@@ -3040,7 +3670,7 @@ mod tests {
             in_tracks(&entry_with(&child))
         };
         let sound = entry_with(&[]);
-        let cases: [(&str, Vec<u8>); 10] = [
+        let cases: [(&str, Vec<u8>); 8] = [
             ("a Tracks body of AE 81 D7", master(id::TRACKS, &[0xAE, 0x81, 0xD7])),
             ("a TrackEntry sized past Tracks", master(id::TRACKS, &[0xAE, 0x85, 0xD7, 0x81, 1])),
             ("an ID cut in half at the end of Tracks", {
@@ -3050,7 +3680,6 @@ mod tests {
                 master(id::TRACKS, &tracks)
             }),
             ("a TrackEntry child with no size", in_tracks(&[sound.as_slice(), &[0x86]].concat())),
-            ("an Info child cut", master(id::INFO, &[0x2A, 0xD7])),
             ("a ContentEncodings child cut", in_entry(id::CONTENT_ENCODINGS, &[0x62, 0x40])),
             (
                 "a ContentEncoding child cut",
@@ -3058,8 +3687,21 @@ mod tests {
             ),
             ("a Video child cut", in_entry(id::VIDEO, &[0xB0])),
             ("an Audio child cut", in_entry(id::AUDIO, &[0xB5, 0x88, 0x40])),
-            ("an empty SimpleBlock before the Tracks", vec![0xA3, 0x80]),
         ];
+        // ahead of the Tracks the head is read on
+        for bad in [master(id::INFO, &[0x2A, 0xD7]), vec![0xA3, 0x80]] {
+            let (stream, _) = stream_after(&bad);
+            let mut reader = MatroskaReader::new();
+            let (mut frames, mut most) = (0, 0);
+            for piece in stream.chunks(1024) {
+                reader.push(piece).unwrap();
+                most = most.max(reader.held());
+                frames += std::iter::from_fn(|| reader.next_frame()).count();
+            }
+            assert!(matches!(reader.take_damage(), Some(ReadError::Malformed(_))), "{bad:?}");
+            assert_eq!(frames, 64, "{bad:?}");
+            assert!(most <= 3 * 1024, "{bad:?} held {most}");
+        }
         for (what, bad) in cases {
             let (stream, head_len) = stream_after(&bad);
             let (pushed, most, reader) = pushed_in_pieces(&stream);

@@ -28,12 +28,11 @@ pub mod extras;
 mod false_keys;
 #[cfg(feature = "mkv_demux")]
 pub mod index;
-/// Outside semver, for the tests.
 #[cfg(feature = "mkv_demux")]
-#[doc(hidden)]
-pub mod inflate;
+mod lasts;
 #[cfg(feature = "mkv_mux")]
 pub mod mux_multi;
+mod native;
 #[cfg(feature = "mkv_demux")]
 pub mod parsed;
 #[cfg(feature = "mkv_demux")]
@@ -46,6 +45,10 @@ mod restate;
 mod sought;
 #[cfg(feature = "mkv_demux")]
 pub mod tags;
+/// Outside semver, for the probe.
+#[cfg(feature = "mkv_demux")]
+#[doc(hidden)]
+pub mod top;
 #[cfg(feature = "mkv_demux")]
 pub mod walk;
 #[cfg(any(feature = "mkv_demux", feature = "mkv_mux", feature = "mp4_demux"))]
@@ -69,6 +72,8 @@ pub fn track_colour(track: &Track) -> profluens_video::color::StreamColor {
     color_map::colour_of(track)
 }
 #[cfg(feature = "mkv_demux")]
+pub use crate::inflate::InflateError;
+#[cfg(feature = "mkv_demux")]
 pub use encoding::{Coding, Refusal};
 #[cfg(feature = "mkv_demux")]
 pub use error::DemuxError;
@@ -81,8 +86,6 @@ pub use extras::{
     Attachment, Chapter, ChapterTagTitle, ChapterTitle, Chapters, Edition, Extras, MkvExtras,
     chapter_tag_titles, parse_attachments, parse_chapters,
 };
-#[cfg(feature = "mkv_demux")]
-pub use inflate::InflateError;
 #[cfg(feature = "mkv_mux")]
 pub use mux_multi::MkvMuxN;
 #[cfg(feature = "mkv_demux")]
@@ -93,7 +96,7 @@ pub use reader::{
 };
 #[cfg(feature = "mkv_demux")]
 #[doc(hidden)]
-pub use reader::{cluster_timestamp, parse_cue_tracks, parse_cues};
+pub use reader::{Scan, cluster_timestamp, parse_cue_tracks, parse_cues};
 #[cfg(any(feature = "mkv_demux", feature = "mkv_mux", feature = "mp4_demux"))]
 pub use writer::CLUSTER_BYTES_MAX;
 #[cfg(any(feature = "mkv_demux", feature = "mkv_mux"))]

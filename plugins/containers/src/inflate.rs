@@ -1,5 +1,6 @@
-//! Inflate (RFC 1951) inside zlib (RFC 1950) for `ContentCompAlgo` 0, after Mark Adler's `puff`.
-//! Each frame decompresses alone (RFC 9559 section 5.1.4.1.31.5), so the window is the output.
+//! Inflate (RFC 1951) inside zlib (RFC 1950) for Matroska's `ContentCompAlgo` 0 and QuickTime's
+//! `cmov`, after Mark Adler's `puff`. Each frame decompresses alone (RFC 9559 section
+//! 5.1.4.1.31.5), so the window is the output.
 //! Input is untrusted. Output is capped by the caller's limit and the Adler-32 is checked.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,30 +93,35 @@ struct Huffman {
 }
 
 impl Huffman {
-    fn build(lengths: &[u8]) -> (Self, i32) {
+    /// The code of these lengths, with the codes left over, below 0 where there are too many.
+    const fn build(lengths: &[u8]) -> (Self, i32) {
         let mut h = Huffman { count: [0; MAX_BITS + 1], symbol: [0; FIX_LCODES] };
-        for &l in lengths {
-            h.count[l as usize] += 1;
+        let mut at = 0;
+        while at < lengths.len() {
+            h.count[lengths[at] as usize] += 1;
+            at += 1;
         }
         if h.count[0] as usize == lengths.len() {
             return (h, 0);
         }
-        let mut left = 1i32;
-        for len in 1..=MAX_BITS {
-            left = (left << 1) - i32::from(h.count[len]);
+        let (mut left, mut len) = (1i32, 1);
+        let mut offs = [0u16; MAX_BITS + 2];
+        while len <= MAX_BITS {
+            left = (left << 1) - h.count[len] as i32;
             if left < 0 {
                 return (h, left);
             }
-        }
-        let mut offs = [0u16; MAX_BITS + 1];
-        for len in 1..MAX_BITS {
             offs[len + 1] = offs[len] + h.count[len];
+            len += 1;
         }
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l != 0 {
-                h.symbol[offs[l as usize] as usize] = sym as u16;
-                offs[l as usize] += 1;
+        let mut sym = 0;
+        while sym < lengths.len() {
+            let len = lengths[sym] as usize;
+            if len != 0 {
+                h.symbol[offs[len] as usize] = sym as u16;
+                offs[len] += 1;
             }
+            sym += 1;
         }
         (h, left)
     }
@@ -136,11 +142,8 @@ impl Huffman {
     }
 }
 
-pub(crate) fn zlib_inflate(
-    src: &[u8],
-    out: &mut Vec<u8>,
-    limit: usize,
-) -> Result<(), InflateError> {
+/// Appends to `out`, at most `limit` octets. Outside semver, for the fuzz target.
+pub fn zlib_inflate(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), InflateError> {
     let (cmf, flg) = match src {
         [cmf, flg, ..] => (*cmf, *flg),
         _ => return Err(InflateError::Truncated),
@@ -159,6 +162,20 @@ pub(crate) fn zlib_inflate(
         return Err(InflateError::Checksum);
     }
     Ok(())
+}
+
+/// The codes of block type 1 (RFC 1951 section 3.2.6), built once as a block of ten bits uses them.
+static FIXED_LCODE: Huffman = Huffman::build(&fixed_lengths()).0;
+static FIXED_DCODE: Huffman = Huffman::build(&[5; MAX_DCODES]).0;
+
+const fn fixed_lengths() -> [u8; FIX_LCODES] {
+    let mut lengths = [8; FIX_LCODES];
+    let mut at = 144;
+    while at < 280 {
+        lengths[at] = if at < 256 { 9 } else { 7 };
+        at += 1;
+    }
+    lengths
 }
 
 pub fn adler32(data: &[u8]) -> u32 {
@@ -185,17 +202,7 @@ fn inflate(
         let last = bits.need(1)? == 1;
         match bits.need(2)? {
             0 => stored(bits, out, start, limit)?,
-            1 => {
-                let mut lengths = [0u8; FIX_LCODES + MAX_DCODES];
-                lengths[..144].fill(8);
-                lengths[144..256].fill(9);
-                lengths[256..280].fill(7);
-                lengths[280..FIX_LCODES].fill(8);
-                lengths[FIX_LCODES..].fill(5);
-                let (lcode, _) = Huffman::build(&lengths[..FIX_LCODES]);
-                let (dcode, _) = Huffman::build(&lengths[FIX_LCODES..]);
-                codes(bits, out, start, limit, &lcode, &dcode)?;
-            }
+            1 => codes(bits, out, start, limit, &FIXED_LCODE, &FIXED_DCODE)?,
             2 => dynamic(bits, out, start, limit)?,
             _ => return Err(InflateError::BlockType),
         }

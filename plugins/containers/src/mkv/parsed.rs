@@ -3,9 +3,12 @@
 use std::sync::Arc;
 
 use crate::mkv::cues::Cues;
-use crate::mkv::ebml::id;
+use crate::mkv::ebml::{ReadError, id};
 use crate::mkv::error::DemuxError;
-use crate::mkv::reader::{MatroskaReader, SeekHeadInfo, Track, parse_seek_head, seek_head_pos};
+use crate::mkv::native;
+use crate::mkv::reader::{
+    MatroskaReader, SeekHeadInfo, Track, parse_seek_head, seek_head_pos, tracks_bytes,
+};
 use crate::mkv::tags::{SegmentIndex, index_second, index_segment, second_seek_head};
 
 /// The reader takes the head in pieces, so an element it skips, attached fonts as a rule, is
@@ -17,6 +20,7 @@ const PIECE: usize = 64 << 10;
 /// again or holds a copy of it.
 #[derive(Clone, Debug, Default)]
 pub struct Parsed {
+    /// By the CodecID and head their codec has of its own, whatever way the file names it.
     pub tracks: Vec<Track>,
     /// Nanoseconds a tick, the TimestampScale.
     pub tick: u64,
@@ -27,12 +31,16 @@ pub struct Parsed {
     pub index: Option<SegmentIndex>,
     /// The Segment's end, None for an unknown size.
     pub segment_end: Option<u64>,
+    /// Damage in the head that was read past, the last and where it was.
+    pub damage: Option<(u64, ReadError)>,
     /// The head's length unless whoever read the head walked to the Cluster past a cut.
     pub first_cluster: u64,
     /// Every track's CuePoints, empty when not read or absent.
     pub cues: Arc<Cues>,
     /// Where the Cues were read, None for none.
     pub cued_at: Option<u64>,
+    /// The muxer is one known to cue every caption, see `cues_every_caption` in index.rs.
+    pub cues_captions: bool,
 }
 
 impl Parsed {
@@ -48,9 +56,15 @@ impl Parsed {
     #[allow(clippy::disallowed_methods)]
     pub fn of_parts(head: &[u8], behind: &[u8]) -> Result<Parsed, DemuxError> {
         let mut r = MatroskaReader::new();
-        for piece in head.chunks(PIECE).chain(behind.chunks(PIECE)) {
+        for piece in head.chunks(PIECE) {
             r.push(piece).map_err(DemuxError::Header)?;
         }
+        // what the end of the head is told as takes its place
+        let ahead = r.take_damage().map(|cause| (r.damage_at(), cause));
+        for piece in behind.chunks(PIECE) {
+            r.push(piece).map_err(DemuxError::Header)?;
+        }
+        r.finish().map_err(DemuxError::Header)?;
         if !r.tracks_ready() {
             return Err(DemuxError::TracksIncomplete);
         }
@@ -65,17 +79,33 @@ impl Parsed {
         if let Some(index) = index.as_mut() {
             index_second(behind, index);
         }
+        let (first_cluster, segment_end) = crate::mkv::index::head_bounds(head);
+        let damage_at = r.damage_at();
+        let damage = r.take_damage().filter(|_| damage_at < head.len() as u64);
+        let damage = damage.map(|cause| (damage_at, cause)).or(ahead);
         Ok(Parsed {
-            tracks: r.tracks().to_vec(),
+            tracks: r.tracks().iter().map(native::own).collect(),
             tick,
             duration_ns: r.duration_ns(),
             seek_head,
             index,
-            segment_end: crate::mkv::index::segment_end(head),
-            first_cluster: head.len() as u64,
+            segment_end,
+            damage,
+            first_cluster,
             cues: Arc::default(),
             cued_at: None,
+            cues_captions: crate::mkv::index::cues_every_caption(head),
         })
+    }
+
+    /// The head ended at `at` with damage and not with its first Cluster, no size ahead of there is
+    /// relied on.
+    pub fn behind_damage(&mut self, at: u64) {
+        self.segment_end = None;
+        // the walk meets that of a first Cluster not found
+        if self.first_cluster > at {
+            self.damage = Some((at, ReadError::Malformed("no Matroska element at this level")));
+        }
     }
 
     /// Absolute, a Segment Position of the front SeekHead.
@@ -100,13 +130,6 @@ impl Parsed {
 
     /// About the heap it holds, the Cues and the tracks' strings and codec heads.
     pub fn bytes(&self) -> usize {
-        let track = |t: &Track| {
-            size_of::<Track>()
-                + t.codec_id.len()
-                + t.codec_private.len()
-                + t.language.len()
-                + t.name.len()
-        };
-        self.cues.bytes() + self.tracks.iter().map(track).sum::<usize>()
+        self.cues.bytes() + tracks_bytes(&self.tracks)
     }
 }

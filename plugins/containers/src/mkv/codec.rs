@@ -6,16 +6,17 @@ use std::fmt;
 #[cfg(any(feature = "mkv_demux", feature = "flv_demux"))]
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 
-use profluens_codec_parsers::prefixed::four_byte_whole;
+use profluens_codec_parsers::prefixed::{four_byte_whole, is_stray};
 use profluens_codec_parsers::record::{RecordError, append_nal};
 
+use crate::mkv::native;
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::reader::Track;
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::restate::Head;
 
 /// The announce family of each CodecID (RFC 9559 section 12), matching the decoders' sink offers.
-pub(crate) static CODEC_IDS: [(&str, &str); 35] = [
+pub(crate) static CODEC_IDS: [(&str, &str); 36] = [
     ("A_FLAC", "flac"),
     ("A_AAC", "aac"),
     ("A_AC3", "ac3"),
@@ -40,6 +41,7 @@ pub(crate) static CODEC_IDS: [(&str, &str); 35] = [
     ("V_MPEG4/ISO/SP", "mpeg4/asp"),
     ("V_MPEG4/ISO/ASP", "mpeg4/asp"),
     ("V_MPEG4/ISO/AP", "mpeg4/asp"),
+    ("V_MPEG1", "mpeg1"),
     ("V_MPEG2", "mpeg2"),
     ("V_MS/VFW/FOURCC", "vfw"),
     ("S_TEXT/UTF8", "subtitle/srt"),
@@ -56,6 +58,7 @@ pub(crate) static CODEC_IDS: [(&str, &str); 35] = [
 
 /// The announce family for a track's CodecID, `bytes` for one the CodecID table leaves out.
 pub fn family_for(codec_id: &str) -> &'static str {
+    let codec_id = native::named(codec_id);
     CODEC_IDS.iter().find(|e| e.0 == codec_id).map_or("bytes", |e| e.1)
 }
 
@@ -82,6 +85,7 @@ pub static EMITS: &[&str] = &[
     "h264/avcc",
     "h265/hvcc",
     "mpeg4/asp",
+    "mpeg1",
     "mpeg2",
     "vfw",
     "vp6",
@@ -116,13 +120,15 @@ pub fn is_audio_family(family: &str) -> bool {
     )
 }
 
-/// [`family_for`] refined by the track, for a refused encoding, a VFW fourcc or an unnamed PCM
-/// depth.
+/// [`family_for`] refined by the track, for a refused encoding, the codec a WAVEFORMATEX or a VFW
+/// fourcc names or an unnamed PCM depth.
 #[cfg(feature = "mkv_demux")]
 pub fn track_family(track: &Track) -> &'static str {
     if let Some(why) = track.coding.refused {
         return why.family();
     }
+    let own = native::settled(track);
+    let track = own.as_ref().unwrap_or(track);
     match family_for(&track.codec_id) {
         "vfw" => vfw_family(&track.codec_private),
         "audio/raw" if pcm_sample(track).is_none() => "pcm",
@@ -132,6 +138,8 @@ pub fn track_family(track: &Track) -> &'static str {
 
 #[cfg(feature = "mkv_demux")]
 pub fn track_offers(track: &Track) -> &'static [OfferDesc] {
+    let own = native::settled(track);
+    let track = own.as_ref().unwrap_or(track);
     static ENCRYPTED: [OfferDesc; 2] = [OfferDesc::any("encrypted"), OfferDesc::any("bytes")];
     static COMPRESSED: [OfferDesc; 2] = [OfferDesc::any("compressed"), OfferDesc::any("bytes")];
     static PCM: [OfferDesc; 2] = [OfferDesc::any("pcm"), OfferDesc::any("bytes")];
@@ -167,10 +175,8 @@ pub fn track_offers(track: &Track) -> &'static [OfferDesc] {
         "encrypted" => &ENCRYPTED,
         "compressed" => &COMPRESSED,
         "pcm" => &PCM,
-        "mpeg4/asp" => offers_for("V_MPEG4/ISO/ASP"),
-        "h264/annexb" if track.codec_id == "V_MPEG4/ISO/AVC" && stores(false) => &H264,
+        "h264/annexb" if stores(false) => &H264,
         "h265/annexb" if stores(true) => &H265,
-        "h264/annexb" => offers_for("V_MPEG4/ISO/AVC"),
         "vp6" => &VP6,
         "vp7" => &VP7,
         "flv1" => &FLV1,
@@ -191,33 +197,32 @@ pub fn stored_family(family: &str) -> Option<&'static str> {
 /// The family of a VFW track from the BITMAPINFOHEADER `biCompression` fourcc at offset 16.
 #[cfg(feature = "mkv_demux")]
 pub(crate) fn vfw_family(bitmapinfoheader: &[u8]) -> &'static str {
+    if let Some(id) = native::vfw_id(bitmapinfoheader) {
+        return family_for(id);
+    }
     let Some(cc) = bitmapinfoheader.get(16..20) else {
         return "vfw";
     };
     match [cc[0], cc[1], cc[2], cc[3]].map(|b| b.to_ascii_uppercase()) {
-        [b'X', b'V', b'I', b'D']
-        | [b'D', b'X', b'5', b'0']
-        | [b'D', b'I', b'V', b'X']
-        | [b'D', b'X', b'4', b'0'] => "mpeg4/asp",
-        [b'F', b'M', b'P', b'4'] | [b'M', b'P', b'4', b'V'] => "mpeg4/asp",
-        [b'H', b'2', b'6', b'4'] | [b'A', b'V', b'C', b'1'] | [b'X', b'2', b'6', b'4'] => {
-            "h264/annexb"
-        }
         // FFmpeg `riff.c`. VP6F and VP6A are left out, their FLV framing is not VFW's.
-        [b'V', b'P', b'6', b'0' | b'1' | b'2'] => "vp6",
+        [b'V', b'P', b'6', b'0'..=b'2'] => "vp6",
         [b'V', b'P', b'7', b'0' | b'1'] => "vp7",
         [b'F', b'L', b'V', b'1'] | [b'S', b'2', b'6', b'3'] => "flv1",
         _ => "vfw",
     }
 }
 
+/// The codec head behind the 40 octets of a BITMAPINFOHEADER. Its `biSize` counts the head in
+/// where ffmpeg wrote it, the octet that pads an odd one aside, and does not where others did.
 #[cfg(feature = "mkv_demux")]
 pub(crate) fn vfw_extradata(bitmapinfoheader: &[u8]) -> &[u8] {
-    let Some(size) = bitmapinfoheader.get(..4) else {
+    let Some(size) = bitmapinfoheader.first_chunk::<4>() else {
         return &[];
     };
-    let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
-    bitmapinfoheader.get(size.max(40)..).unwrap_or(&[])
+    let size = u32::from_le_bytes(*size) as usize;
+    let padded = !size.is_multiple_of(2) && bitmapinfoheader.len() - 1 == size;
+    let end = if padded { size } else { bitmapinfoheader.len() };
+    bitmapinfoheader.get(40..end).unwrap_or(&[])
 }
 
 /// The `audio/raw` sample name of a PCM track. Integer samples are signed but for 8 bits.
@@ -337,6 +342,7 @@ pub(crate) fn offers_for(codec_id: &str) -> &'static [OfferDesc] {
     static H264: [OfferDesc; 3] = video("h264/annexb");
     static H265: [OfferDesc; 3] = video("h265/annexb");
     static MPEG4: [OfferDesc; 3] = video("mpeg4/asp");
+    static MPEG1: [OfferDesc; 3] = video("mpeg1");
     static MPEG2: [OfferDesc; 3] = video("mpeg2");
     static VFW: [OfferDesc; 3] = video("vfw");
     static SRT: [OfferDesc; 2] = [OfferDesc::any("subtitle/srt"), OfferDesc::any("bytes")];
@@ -346,7 +352,7 @@ pub(crate) fn offers_for(codec_id: &str) -> &'static [OfferDesc] {
     static VOBSUB: [OfferDesc; 2] = [OfferDesc::any("subtitle/vobsub"), OfferDesc::any("bytes")];
     static DVBSUB: [OfferDesc; 2] = [OfferDesc::any("subtitle/dvb"), OfferDesc::any("bytes")];
     static BYTES: [OfferDesc; 1] = [OfferDesc::any("bytes")];
-    match codec_id {
+    match native::named(codec_id) {
         "A_FLAC" => &FLAC,
         "A_AAC" => &AAC,
         "A_AC3" => &AC3,
@@ -365,6 +371,7 @@ pub(crate) fn offers_for(codec_id: &str) -> &'static [OfferDesc] {
         "V_MPEG4/ISO/AVC" => &H264,
         "V_MPEGH/ISO/HEVC" => &H265,
         "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/AP" => &MPEG4,
+        "V_MPEG1" => &MPEG1,
         "V_MPEG2" => &MPEG2,
         "V_MS/VFW/FOURCC" => &VFW,
         "S_TEXT/UTF8" => &SRT,
@@ -388,6 +395,7 @@ pub fn is_video_family(family: &str) -> bool {
             | "h264/avcc"
             | "h265/hvcc"
             | "mpeg4/asp"
+            | "mpeg1"
             | "mpeg2"
             | "vfw"
             | "vp6"
@@ -426,6 +434,12 @@ pub fn lead_of(track: &Track) -> Lead {
     let family = family_for(&track.codec_id);
     let packet = if family == "flac" { flac_block(&track.codec_private) } else { None };
     profluens_audio::lead_of(family, track_rate(track), track.seek_pre_roll_ns, packet)
+}
+
+/// Whether each frame of the codec tells its rate, or the WAVEFORMATEX of the track does.
+#[cfg(feature = "mkv_demux")]
+pub(crate) fn tells_rate(codec_id: &str) -> bool {
+    codec_id == "A_MS/ACM" || matches!(family_for(codec_id), "ac3" | "eac3" | "dts" | "mp3")
 }
 
 /// A missing or nonsense rate has the default of 8000 (RFC 9559 section 5.1.4.1.29.1).
@@ -476,9 +490,12 @@ impl From<RecordError> for ReframeError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reframer {
     Passthrough,
+    /// Units behind lengths, a block of units behind start codes as it is.
     Nal {
         length_size: usize,
     },
+    /// Of a track with no record, as one that states lengths of four octets.
+    Untold,
     Swap {
         width: u8,
     },
@@ -510,9 +527,18 @@ impl Reframer {
     ) -> Result<&'a [u8], ReframeError> {
         match self {
             Reframer::Passthrough => Ok(block),
-            Reframer::Nal { length_size } => {
-                length_prefixed_to_annex_b_into(block, *length_size, out)?;
-                Ok(out)
+            Reframer::Nal { .. } | Reframer::Untold => {
+                let length_size = match self {
+                    Reframer::Nal { length_size } => *length_size,
+                    _ => 4,
+                };
+                match length_prefixed_to_annex_b_into(block, length_size, out) {
+                    // muxers write a record over units behind start codes too
+                    Err(_) if block.starts_with(&START_CODE) || block.starts_with(&[0, 0, 1]) => {
+                        Ok(block)
+                    }
+                    framed => framed.map(|()| &out[..]),
+                }
             }
             Reframer::Narrow { big } => {
                 let (samples, []) = block.as_chunks::<8>() else {
@@ -543,7 +569,11 @@ impl Reframer {
     }
 
     pub fn rewrites_in_place(&self, block: &[u8]) -> bool {
-        matches!(self, Reframer::Nal { length_size } if nal_lengths_fit(block, *length_size))
+        match self {
+            Reframer::Nal { length_size } => nal_lengths_fit(block, *length_size),
+            Reframer::Untold => nal_lengths_fit(block, 4),
+            _ => false,
+        }
     }
 
     /// Reframes `block` in place when lengths are four octets and no NAL is empty, else returns
@@ -554,10 +584,11 @@ impl Reframer {
             Reframer::Narrow { .. } => return false,
             Reframer::Flip { width, big } => return to_little(block, *width, *big, 0x80),
             Reframer::Swap { width } => return to_little(block, *width, true, 0),
-            Reframer::Nal { length_size } => length_size,
+            Reframer::Nal { length_size } => *length_size,
+            Reframer::Untold => 4,
         };
         // Checked whole before a byte changes, so a block that fails is left for the copy.
-        if !nal_lengths_fit(block, *length_size) {
+        if !nal_lengths_fit(block, length_size) {
             return false;
         }
         start_codes_in_place(block);
@@ -594,15 +625,18 @@ fn unit_header(nal: &[u8], hevc: bool) -> Option<bool> {
     }
 }
 
-/// `block` read as units behind lengths of `length_size` octets, None unless they tile it
-/// exactly with sound headers, else whether one is a sequence parameter set.
+/// `block` read as units behind lengths of `length_size` octets, None unless they tile it with
+/// sound headers, else whether one is a sequence parameter set. Stray octets behind the last are
+/// left out once the track is `told`, but `00 00 00 01 65 88 84` stays Annex B and is no unit of
+/// one octet.
 #[cfg(feature = "mkv_demux")]
-fn prefixed_units(block: &[u8], length_size: usize, hevc: bool) -> Option<bool> {
+fn prefixed_units(block: &[u8], length_size: usize, hevc: bool, told: bool) -> Option<bool> {
     if !(1..=4).contains(&length_size) || block.is_empty() {
         return None;
     }
     let (mut at, mut sps) = (0usize, false);
-    while at < block.len() {
+    let told = told && !block.starts_with(&START_CODE);
+    while at < block.len() && !(told && is_stray(block.len(), at, length_size)) {
         let field = block.get(at..at + length_size)?;
         let nal_len = field.iter().fold(0usize, |len, &octet| (len << 8) | usize::from(octet));
         let start = at + length_size;
@@ -645,6 +679,17 @@ pub(crate) fn stated_length_size(codec_private: &[u8], hevc: bool) -> usize {
     }
 }
 
+/// The parameter sets of an AVC or HEVC CodecPrivate that is no record and the size of the unit
+/// lengths in the blocks, 0 for Annex B, as the demuxer takes them. With no sets they are in the
+/// first blocks, whose framing the size is then the likely one of.
+#[cfg(feature = "mkv_demux")]
+pub fn unrecorded_head(codec_private: &[u8], hevc: bool) -> (&[u8], usize) {
+    match opens_annex_b(codec_private) {
+        true => (codec_private, 0),
+        false => (&[], stated_length_size(codec_private, hevc)),
+    }
+}
+
 /// Blocks a track with no usable record drops before it is given up on, untold or no longer
 /// matching what it was told. Blocks ahead of the first parameter set do not decode anyway.
 #[cfg(feature = "mkv_demux")]
@@ -684,7 +729,8 @@ impl Unstated {
 
     /// What turns `block` into Annex B, None to drop it.
     pub(crate) fn step(&mut self, block: &[u8]) -> Option<Reframer> {
-        let prefixed = prefixed_units(block, self.length_size, self.hevc);
+        let told = matches!(self.framing, NalFraming::Prefixed { .. });
+        let prefixed = prefixed_units(block, self.length_size, self.hevc, told);
         let annex_b = annex_b_units(block, self.hevc);
         let nal = Reframer::Nal { length_size: self.length_size };
         let (framing, reframer) = match (self.framing, prefixed, annex_b) {
@@ -730,7 +776,7 @@ fn length_prefixed_to_annex_b_into(
     out.clear();
     out.reserve(block.len() + START_CODE.len());
     let mut at = 0usize;
-    while at < block.len() {
+    while at < block.len() && !is_stray(block.len(), at, length_size) {
         let end = at
             .checked_add(length_size)
             .ok_or(ReframeError::Malformed("NAL length offset overflow"))?;
@@ -1222,6 +1268,10 @@ mod tests {
         assert!(damaged.starts_with(&[0, 0, 1, 2]));
         assert_eq!(told.step(&damaged), None);
         assert_eq!(told.framing, NalFraming::Prefixed { missed: 2 });
+        for stray in 1..4 {
+            let strayed = [&picture[..], &vec![0; stray]].concat();
+            assert_eq!(told.step(&strayed), Some(Reframer::Nal { length_size: 4 }), "{stray}");
+        }
         let mut annex_b = Unstated::new(&[], false);
         assert_eq!(annex_b.step(&damaged), None, "neither reading carries an SPS");
         let key = behind_start_codes(&[AVC_SPS, AVC_IDR]);
@@ -1235,7 +1285,7 @@ mod tests {
         // octet length of 258 with a sound header
         let mut block = vec![0, 0, 1, 0x02, 0x01];
         block.resize(262, 0x11);
-        assert_eq!(prefixed_units(&block, 4, true), Some(false));
+        assert_eq!(prefixed_units(&block, 4, true, false), Some(false));
         assert_eq!(annex_b_units(&block, true), Some(false));
         let mut told = Unstated::new(&[], true);
         assert_eq!(told.step(&block), None);
@@ -1288,6 +1338,27 @@ mod tests {
         assert_eq!(stated_length_size(&hevc, true), 4, "reserved bits clear");
     }
 
+    /// The picture goes out without the octets, a viewer told of them lost all of it. A tail that
+    /// holds a whole length still states a unit, one that is not there.
+    #[test]
+    fn octets_too_few_for_a_length_behind_the_last_unit_are_left_out() {
+        for length_size in [2usize, 3, 4] {
+            let unit = [&vec![0; length_size - 1][..], &[3, 0x65, 0x11, 0x22]].concat();
+            let want = [&START_CODE[..], &[0x65, 0x11, 0x22]].concat();
+            for stray in 1..length_size {
+                let block = [&unit[..], &vec![0xAA; stray]].concat();
+                let framed = length_prefixed_to_annex_b(&block, length_size);
+                assert_eq!(framed.as_ref(), Ok(&want), "{stray} behind, {length_size}");
+                let mut own = block.clone();
+                assert!(!Reframer::Nal { length_size }.reframe_in_place(&mut own));
+                assert_eq!(own, block, "left for the copy");
+                assert!(length_prefixed_to_annex_b(&block[unit.len()..], length_size).is_err());
+            }
+            let cut = [&unit[..], &unit[..length_size]].concat();
+            assert!(length_prefixed_to_annex_b(&cut, length_size).is_err());
+        }
+    }
+
     #[test]
     fn malformed_blocks_error_not_panic() {
         let block = vec![0x00, 0x00, 0x00, 0xFF, 0x41];
@@ -1295,5 +1366,15 @@ mod tests {
         let block = vec![0x00, 0x00];
         assert!(length_prefixed_to_annex_b(&block, 4).is_err());
         assert_eq!(length_prefixed_to_annex_b(&[], 4).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn a_vfw_head_starts_behind_the_40_octets_whatever_the_size_counts() {
+        let header = |size: u32, rest: &[u8]| [&size.to_le_bytes()[..], &[0; 36], rest].concat();
+        assert_eq!(vfw_extradata(&header(40, b"abc")), b"abc");
+        assert_eq!(vfw_extradata(&header(44, b"abcd")), b"abcd", "counted in, as ffmpeg writes");
+        assert_eq!(vfw_extradata(&header(43, b"abc\0")), b"abc", "padded to an even size");
+        assert_eq!(vfw_extradata(&header(40, b"")), b"");
+        assert_eq!(vfw_extradata(&[40, 0, 0]), b"");
     }
 }

@@ -5,12 +5,14 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub(crate) use profluens_core::pipeline::CAPTION_REACH;
-use profluens_core::pipeline::IndexEntry;
+use profluens_core::pipeline::{Index, IndexEntry};
+use profluens_core::time::Timestamp;
 
 use crate::mkv::codec::{family_for, is_audio_family, is_video_family, lead_of};
 use crate::mkv::cued::{Ref, in_order};
 use crate::mkv::cues::{Cues, TrackView};
 use crate::mkv::reader::Track;
+use crate::mkv::top::Heads;
 
 /// A caption track's cue as `(track, start, end, byte)`.
 pub(crate) type CaptionSpan = (u64, u64, u64, u64);
@@ -174,6 +176,20 @@ pub(crate) fn cue_entries_of(
         .collect()
 }
 
+/// Restarts each entry of an `index` read so far where `lead` ahead of it is, by the entry or the
+/// estimate there, for a sound alone whose decoder warms up on the way.
+// Cold path, once per publication.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn warm_up(index: &mut Index, lead: u64) {
+    let ahead = |entry: &IndexEntry| index.resolve(Timestamp(entry.time_ns.saturating_sub(lead)));
+    let starts: Vec<Option<(u64, Timestamp)>> = index.entries.iter().map(ahead).collect();
+    for (entry, start) in index.entries.iter_mut().zip(starts) {
+        if let Some((byte, at)) = start.filter(|start| start.0 < entry.byte) {
+            (entry.restart, entry.restart_ns) = (byte, at.0);
+        }
+    }
+}
+
 /// The stamp and byte a key at `time` and `byte` restarts at for the `earliest` its tracks ask.
 /// Cues out of byte order may put that byte past the key's, which is then read from the key's
 /// Cluster on.
@@ -231,8 +247,9 @@ fn uncued_step() {
     UNCUED_STEPS.with(|steps| steps.set(steps.get() + 1));
 }
 
-fn is_caption(t: &Track) -> bool {
-    !is_audio_family(family_for(&t.codec_id)) && !is_video_family(family_for(&t.codec_id))
+/// Whether the CodecID is one of captions, known or not. A sound no codec is known for is none.
+pub(crate) fn is_caption(track: &Track) -> bool {
+    track.codec_id.starts_with("S_") || track.codec_id.starts_with("D_WEBVTT")
 }
 
 /// Whether captions of `track` show beside each other, a text. A bitmap composition replaces
@@ -355,15 +372,71 @@ pub(crate) fn cue_end(ends: &[CueEnd], track: u64, pts: u64) -> Option<u64> {
     end.filter(|&end| t == track && start == pts && end > pts)
 }
 
-pub(crate) fn segment_end(header: &[u8]) -> Option<u64> {
-    let mut at = 0usize;
-    loop {
-        let h = crate::mkv::ebml::read_element_header(header, at).ok()?;
-        if h.id == crate::mkv::ebml::id::SEGMENT {
-            return h.size.and_then(|size| size.checked_add(h.data_start as u64));
-        }
-        at = h.data_end().ok()??.max(at + 1);
+/// Where the first Cluster lies in `header`, its end without one, and the end of the Segment.
+pub(crate) fn head_bounds(header: &[u8]) -> (u64, Option<u64>) {
+    let mut heads = Heads::new(header);
+    heads.by_ref().for_each(drop);
+    (heads.cluster().unwrap_or(header.len()) as u64, heads.walk().segment_end())
+}
+
+/// The Lavf releases that cue every caption, `mkv_write_packet_internal` of matroskaenc.c takes any
+/// subtitle for a keyframe in each FFmpeg release from 2.8 to 9.0.
+const LAVF_CUES: std::ops::RangeInclusive<(u32, u32)> = (56, 40)..=(63, 1);
+/// The first mkvmerge whose cues of captions are right. 6.0 began to write them, two of one time
+/// had a wrong position before 7.0. `--cues` turns them off for a track whole.
+const MKVMERGE_CUES: u32 = 7;
+/// The MuxingApp of our own writer, `APP_NAME` in writer.rs.
+const OURS: &[u8] = b"profluens-mkv";
+
+/// Whether the Info in `head` names a muxer known to cue every block of a caption track it cues.
+/// That is only recommended (RFC 9559 section 22.1), and nothing in the file says a block goes
+/// without a cue. WritingApp may name a tool over another muxer, so it counts for mkvmerge alone
+/// and beside the library mkvmerge writes with. Files of any other muxer are walked.
+pub(crate) fn cues_every_caption(head: &[u8]) -> bool {
+    use crate::mkv::ebml::id;
+    let Some(app) = info_string(head, id::MUXING_APP) else { return false };
+    if app == OURS {
+        return true;
     }
+    if app.starts_with(b"libebml v") {
+        let tool = info_string(head, id::WRITING_APP).and_then(|t| t.strip_prefix(b"mkvmerge v"));
+        return tool.and_then(release).is_some_and(|(major, _)| major >= MKVMERGE_CUES);
+    }
+    app.strip_prefix(b"Lavf").and_then(release).is_some_and(|lavf| LAVF_CUES.contains(&lavf))
+}
+
+/// The first two numbers of a version.
+fn release(version: &[u8]) -> Option<(u32, u32)> {
+    let until = |stop: fn(&u8) -> bool, text: &[u8]| text.iter().position(stop);
+    let dot = until(|octet| *octet == b'.', version)?;
+    let (major, minor) = (&version[..dot], &version[dot + 1..]);
+    let minor = &minor[..until(|octet| !octet.is_ascii_digit(), minor).unwrap_or(minor.len())];
+    let number = |digits: &[u8]| std::str::from_utf8(digits).ok()?.parse::<u32>().ok();
+    Some((number(major)?, number(minor)?))
+}
+
+/// A string of the first Info in `head`.
+fn info_string<'head>(head: &'head [u8], name: &[u8]) -> Option<&'head [u8]> {
+    use crate::mkv::ebml::{UNSAID, child, id};
+    let text = |body: &'head [u8]| {
+        // a string may be padded with zeros
+        let len = body.iter().position(|&octet| octet == 0).unwrap_or(body.len());
+        &body[..len]
+    };
+    for head in Heads::new(head) {
+        if head.id == name {
+            return head.body.map(text); // of an Info entered
+        }
+        let Some(info) = head.body.filter(|_| head.id == id::INFO) else { continue };
+        let mut at = 0;
+        while let Ok(Some((id, body))) = child(info, &mut at, UNSAID) {
+            if id == name {
+                return Some(text(body));
+            }
+        }
+        return None;
+    }
+    None
 }
 
 pub const MAX_GROWN: usize = 1 << 18;
@@ -556,6 +629,62 @@ mod tests {
 
     const S: u64 = 1_000_000_000;
 
+    #[test]
+    fn a_track_of_an_unknown_codec_is_a_caption_by_its_id_alone() {
+        for (codec, caption) in [
+            ("S_NOBODY/KNOWS", true),
+            ("D_WEBVTT/SUBTITLES", true),
+            ("A_NOBODY/KNOWS", false),
+            ("V_NOBODY/KNOWS", false),
+        ] {
+            assert_eq!(is_caption(&track(1, codec)), caption, "{codec}");
+        }
+    }
+
+    #[test]
+    fn only_a_muxer_shown_to_cue_every_caption_is_taken_at_its_cues() {
+        use crate::mkv::ebml::{self, id};
+        let head = |app: &str, writing: &str| {
+            let (mut info, mut segment) = (Vec::new(), Vec::new());
+            ebml::write_string(&mut info, id::WRITING_APP, writing);
+            ebml::write_string(&mut info, id::MUXING_APP, app);
+            ebml::write_binary(&mut segment, id::INFO, &info);
+            let mut head = Vec::new();
+            ebml::write_binary(&mut head, id::EBML, &[]);
+            ebml::write_id(&mut head, id::SEGMENT);
+            ebml::write_unknown_size(&mut head);
+            [head, segment].concat()
+        };
+        for app in ["profluens-mkv", "Lavf56.40.101", "Lavf62.12.102", "Lavf63.1.102\0\0"] {
+            assert!(cues_every_caption(&head(app, "")), "{app}");
+        }
+        let library = "libebml v1.4.5 + libmatroska v1.7.1";
+        for tool in ["mkvmerge v7.0.0 ('Where We Going') 64bit", "mkvmerge v102.0 ('A') 64-bit"] {
+            assert!(cues_every_caption(&head(library, tool)), "{tool}");
+            assert!(!cues_every_caption(&head("another", tool)), "{tool}");
+        }
+        for tool in ["", "mkvmerge v6.9.1 ('B') 64bit", "mkvmerge v", "mkvmerge v7", "tool v9.0"] {
+            assert!(!cues_every_caption(&head(library, tool)), "{tool}");
+        }
+        let others = [
+            "",
+            "Lavf",
+            "Lavf63",
+            "Lavf56.39.100",
+            "Lavf55.99.100",
+            "Lavf63.2.100",
+            "Lavf163.1.100",
+            "libebml v1.4.5 + libmatroska v1.7.1",
+        ];
+        for app in others {
+            assert!(!cues_every_caption(&head(app, "Lavf63.1.102")), "{app}");
+        }
+        let whole = head("Lavf63.1.102", "");
+        assert!((0..whole.len()).all(|cut| !cues_every_caption(&whole[..cut])));
+        #[cfg(feature = "mkv_mux")]
+        assert_eq!(OURS, crate::mkv::writer::APP_NAME.as_bytes());
+    }
+
     fn cue_entries(
         cues: &[Cue],
         tracks: &[Track],
@@ -599,6 +728,7 @@ mod tests {
             dovi: None,
             t35_add_id: 4,
             default_duration_ns: None,
+            decode_timed: false,
             coding: Default::default(),
         }
     }

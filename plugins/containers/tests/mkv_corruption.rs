@@ -948,6 +948,169 @@ fn an_element_running_past_its_sized_segment_is_damage() {
     assert!(reader.next_frame().is_none(), "nothing past the Segment is a frame");
 }
 
+/// A Cluster of unknown size at tick `at` with one block of the octet `tag`.
+fn open_cluster(at: u64, tag: u8) -> Vec<u8> {
+    let mut out = STREAM_HEAD[15..].to_vec();
+    out.extend(uint(id::TIMESTAMP, at));
+    out.extend([0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, tag]);
+    out
+}
+
+/// The tags read of `file`, pushed `piece` octets at a time and ended, and the last damage.
+fn ended(file: &[u8], piece: usize) -> (Vec<u8>, Option<(u64, ebml::ReadError)>) {
+    let mut reader = MatroskaReader::new();
+    for part in file.chunks(piece) {
+        reader.push(part).expect("the head parses");
+    }
+    reader.finish().expect("the end is no error");
+    let tags = std::iter::from_fn(|| reader.next_frame()).map(|f| f.data[0]).collect();
+    assert_eq!(reader.held(), 0, "octets wait past the end of the stream");
+    (tags, reader.take_damage().map(|cause| (reader.damage_at(), cause)))
+}
+
+#[test]
+fn the_end_of_the_stream_settles_what_waited_on_more_of_it() {
+    let head = [STREAM_HEAD.to_vec(), open_cluster(0, 1)].concat();
+    let at = head.len() as u64;
+    let last = open_cluster(1, 2);
+    let cut = |octets: &[u8]| octets.to_vec();
+    let cases: [(&str, Vec<u8>, &[u8], bool); 9] = [
+        ("nothing", cut(&[]), &[1], false),
+        ("a header cut", cut(&[0xA3]), &[1], false),
+        ("a block cut", cut(&[0xA3, 0x85, 0x81, 0x00, 0x00]), &[1], false),
+        ("a Cluster cut in its Timestamp", cut(&last[..6]), &[1], false),
+        ("an element not known that ends with it", cut(&[0xCF, 0x82, 1, 2]), &[1], false),
+        ("an element not known cut", cut(&[0xCF, 0x82, 1]), &[1], true),
+        ("a junk octet", [&[0x50], &last[..]].concat(), &[1, 2], true),
+        ("a block claiming a Cluster", [&[0xA3, 0x50, 0], &last[..]].concat(), &[1, 2], true),
+        ("damage, then a Cluster cut", [&[0x00], &last[..6]].concat(), &[1], true),
+    ];
+    for (what, tail, want, damaged) in cases {
+        let file = [&head[..], &tail].concat();
+        for piece in [1, 3, file.len()] {
+            let (tags, damage) = ended(&file, piece);
+            assert_eq!(tags, want, "{what}, cut by {piece}");
+            assert_eq!(damage.is_some(), damaged, "{what}, cut by {piece}, {damage:?}");
+            assert!(damage.as_ref().is_none_or(|(place, _)| *place == at), "{what}, {damage:?}");
+        }
+    }
+}
+
+/// A Segment of its true size.
+fn sized_segment(body: &[Vec<u8>]) -> Vec<u8> {
+    element(id::SEGMENT, &body.concat())
+}
+
+#[test]
+fn a_file_behind_a_sized_segment_is_read_as_its_own() {
+    let doc = element(id::EBML, &text(id::DOC_TYPE, "matroska"));
+    let tracks = STREAM_HEAD[5..15].to_vec();
+    let scale = |ns| element(id::INFO, &uint(id::TIMESTAMP_SCALE, ns));
+    let first = |unread| {
+        let size = uint(id::TIMESTAMP_SCALE, 5_000_000);
+        let body = [element(id::INFO, &size), tracks.clone(), open_cluster(1, 1), unread];
+        [doc.clone(), sized_segment(&body)].concat()
+    };
+    let whole = first(Vec::new());
+    let ends_unknown = first(vec![0xCF, 0x81, 0]);
+    // cut in the Cluster its Segment and a Cluster of its own size still claim more of
+    let mut claims = first(element(id::CLUSTER, &[uint(id::TIMESTAMP, 9), vec![0; 90]].concat()));
+    claims.truncate(claims.len() - 90);
+    let bare = element(id::INFO, &text(id::MUXING_APP, "x"));
+    for (what, file) in
+        [("whole", whole), ("ending in an element not known", ends_unknown), ("cut", claims)]
+    {
+        for (info, at) in [(scale(2_000_000), 14_000_000), (bare.clone(), 7_000_000)] {
+            let second = sized_segment(&[info, tracks.clone(), open_cluster(7, 2)]);
+            let file = [&file[..], &doc, &second].concat();
+            for piece in [1, file.len()] {
+                let mut reader = MatroskaReader::new();
+                file.chunks(piece).for_each(|part| reader.push(part).expect("it reads"));
+                reader.finish().expect("it ends");
+                let frames: Vec<(u64, u8)> = std::iter::from_fn(|| reader.next_frame())
+                    .map(|frame| (frame.pts_ns, frame.data[0]))
+                    .collect();
+                assert_eq!(frames, [(5_000_000, 1), (at, 2)], "{what}, cut by {piece}");
+                if what != "cut" {
+                    assert_eq!(reader.take_damage(), None, "{what}, cut by {piece}");
+                }
+            }
+        }
+    }
+}
+
+/// Its Segment's end where its own is proves nothing of the octets between.
+#[test]
+fn an_element_not_known_claiming_the_rest_of_a_cut_segment_hides_no_cluster() {
+    let last = open_cluster(1, 2);
+    let claimed = 0x36;
+    let mut file = STREAM_HEAD.to_vec();
+    file.extend(open_cluster(0, 1));
+    let body = file.len() - 5 + 3 + claimed;
+    file[4] = 0x80 | body as u8;
+    file.extend([0x5C, 0x43, 0x80 | claimed as u8]);
+    file.extend(&last);
+    for piece in [1, file.len()] {
+        let (tags, damage) = ended(&file, piece);
+        assert_eq!((tags, damage.is_some()), (vec![1, 2], true), "cut by {piece}");
+    }
+}
+
+#[test]
+fn a_segment_read_inside_a_sized_one_ends_with_it() {
+    let open = STREAM_HEAD[..5].to_vec();
+    let body = [open, STREAM_HEAD[5..15].to_vec(), open_cluster(0, 1)].concat();
+    let mut file = element(id::SEGMENT, &body);
+    // a block that starts in both and ends past them
+    let size_at = 4;
+    file[size_at] += 2;
+    file.extend([0xA3, 0x85, 0x81, 0x00, 0x00, 0x80, 2]);
+    assert_eq!(ended(&file, file.len()).0, [1]);
+}
+
+#[test]
+fn a_damaged_size_of_a_cluster_child_no_larger_than_a_word_skips_nothing() {
+    for (what, eid) in
+        [("CRC-32", id::CRC_32), ("Position", id::POSITION), ("PrevSize", id::PREV_SIZE)]
+    {
+        // one flipped size bit, a child of 4 octets claims 2^21 more
+        let child = [eid, &[0x10, 0x20, 0x00, 0x04, 1, 2, 3, 4]].concat();
+        let file = [STREAM_HEAD.to_vec(), open_cluster(0, 1), child, open_cluster(1, 2)].concat();
+        for piece in [1, file.len()] {
+            let (tags, damage) = ended(&file, piece);
+            assert_eq!(tags, [1, 2], "{what}, cut by {piece}");
+            assert!(damage.is_some(), "{what}, cut by {piece}");
+        }
+    }
+}
+
+#[test]
+fn a_restart_at_the_start_walks_past_a_cluster_in_an_attachment() {
+    let attached = element(id::ATTACHMENTS, &open_cluster(9, 9));
+    let file =
+        [STREAM_HEAD[..15].to_vec(), attached, open_cluster(0, 1), open_cluster(1, 2)].concat();
+    let mut reader = MatroskaReader::new();
+    reader.push(&file).expect("it reads");
+    reader.resync_streaming();
+    reader.restart_at(Some(0));
+    reader.push(&file).expect("it reads again");
+    let tags: Vec<u8> = std::iter::from_fn(|| reader.next_frame()).map(|f| f.data[0]).collect();
+    assert_eq!(tags, [1, 2], "what the first play gave");
+}
+
+#[test]
+fn damage_in_a_body_is_named_by_its_place_in_the_file_after_a_seek() {
+    let bad = [0xA3, 0x85, 0x81, 0x00, 0x00, 0x04, 0xFF];
+    let mut reader = streaming_reader();
+    reader.push(&[0; 64]).expect("damage");
+    reader.resync_streaming();
+    reader.restart_at(Some(1000));
+    let cluster = open_cluster(0, 1);
+    reader.push(&[&cluster[..], &bad].concat()).expect("the lace costs its block");
+    assert!(reader.take_damage().is_some());
+    assert_eq!(reader.damage_at(), 1000 + cluster.len() as u64);
+}
+
 #[test]
 fn an_opaque_element_with_a_huge_declared_size_is_skipped_unbuffered() {
     let void = [0xEC, 0x01, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00];

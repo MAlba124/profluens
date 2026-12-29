@@ -1,6 +1,5 @@
 //! `AviDemux`, the element over the [`crate::avi::riff`] parser with one src pad per stream.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use profluens_audio::{AudioFormat, announce_raw};
@@ -24,8 +23,8 @@ use profluens_core::time::Timestamp;
 
 use crate::avi::codec;
 use crate::avi::index::{self, AviIndex, Scan};
-use crate::avi::retime::{Act, Order, Retime};
 use crate::avi::riff::{self, AviError, ChunkHead, Clock, FourCc, MoviWalker, Stream, StreamKind};
+use crate::retime::{Order, Reorder, Retime};
 
 /// Most of `idx1` asked for at a time, its 8 octet header in the first piece.
 pub const IDX1_PIECE: u32 = 64 << 10;
@@ -97,145 +96,46 @@ struct PadStream {
     reorder: Option<Reorder>,
 }
 
-/// A video stream's units on their way out, held in decode order until their presentation
-/// stamps are known (`Retime`), a packed B-VOP stashed for the chunk after it. Held as copies
-/// outside the pool, a pool buffer pinned while it waits would starve a small pool, the next
-/// chunk could never be taken to free it.
-struct Reorder {
-    rt: Retime,
-    /// The held units' bytes, `Span`s of it, compacted once its dead front outgrows the rest.
-    arena: Vec<u8>,
-    held: VecDeque<Span>,
-    stash: Option<Span>,
-    acts: Vec<Act>,
-}
-
-#[derive(Clone, Copy)]
-struct Span {
-    at: usize,
-    len: usize,
-    flags: BufferFlags,
-}
-
-impl Reorder {
-    // Cold path, once per stream at preroll.
-    #[allow(clippy::disallowed_methods)]
-    fn new(rt: Retime) -> Self {
-        Self {
-            rt,
-            arena: Vec::new(),
-            held: VecDeque::with_capacity(crate::avi::retime::MOST_HELD + 4),
-            stash: None,
-            acts: Vec::with_capacity(8),
-        }
-    }
-
-    fn reset(&mut self) {
-        self.rt.reset();
-        self.arena.clear();
-        self.held.clear();
-        self.stash = None;
-    }
-
-    /// Takes the chunk `data` at `slot` ns, its key flag in `flags`.
-    fn push(&mut self, data: &[u8], slot: u64, flags: BufferFlags) {
-        self.acts.clear();
-        self.rt.chunk(data, slot, &mut self.acts);
-        let Self { arena, held, stash, acts, .. } = self;
-        let mut keep = |from: usize, to: usize, flags: BufferFlags| {
-            let at = arena.len();
-            arena.extend_from_slice(data.get(from..to).unwrap_or_default());
-            Span { at, len: arena.len() - at, flags }
-        };
-        for act in acts.iter() {
-            match *act {
-                Act::Unit { from, to, key } => {
-                    let flags = match key {
-                        Some(true) => BufferFlags::KEYFRAME,
-                        Some(false) => BufferFlags::empty(),
-                        None => flags,
-                    };
-                    held.push_back(keep(from, to, flags));
+/// The stamped units of `reorder` out on `pad` in decode order, false when the pool ran dry
+/// first. An `exact` one takes buffers past the pool, at the end.
+fn stamped_out(
+    reorder: &mut Reorder,
+    ctx: &mut Ctx,
+    pad: SrcPad,
+    exact: bool,
+    head: &[u8],
+    greet: &mut bool,
+) -> bool {
+    while let Some((pts, unit)) = reorder.front() {
+        let bytes = unit.bytes;
+        let buf = match exact {
+            true => ctx.alloc_exact(bytes.len()),
+            false => match ctx.try_alloc_sized(bytes.len()) {
+                Ok(Some(buf)) => Some(buf),
+                Ok(None) => return false,
+                Err(e) => {
+                    let element = ctx.element();
+                    ctx.post(BusMessage::Warning {
+                        element,
+                        error: Error::element_failed(element, e),
+                    });
+                    None
                 }
-                Act::Unstash => held.extend(stash.take()),
-                Act::Stash { from, to } => *stash = Some(keep(from, to, BufferFlags::empty())),
-                Act::Drop => *stash = None,
-            }
-        }
-    }
-
-    /// Whether a stamped unit waits for the pool.
-    fn backed_up(&self) -> bool {
-        self.rt.peek().is_some()
-    }
-
-    /// The stream ended, every unit is stamped.
-    fn finish(&mut self) {
-        self.acts.clear();
-        self.rt.finish(&mut self.acts);
-        if self.acts.contains(&Act::Unstash) {
-            self.held.extend(self.stash.take());
-        }
-    }
-
-    /// The stamped units out on `pad` in decode order, false when the pool ran dry first. An
-    /// `exact` one takes buffers past the pool, at the end.
-    fn out(
-        &mut self,
-        ctx: &mut Ctx,
-        pad: SrcPad,
-        exact: bool,
-        head: &[u8],
-        greet: &mut bool,
-    ) -> bool {
-        while let Some(pts) = self.rt.peek() {
-            let Some(span) = self.held.front().copied() else { break };
-            let bytes = self.arena.get(span.at..span.at + span.len).unwrap_or_default();
-            let buf = match exact {
-                true => ctx.alloc_exact(bytes.len()),
-                false => match ctx.try_alloc_sized(bytes.len()) {
-                    Ok(Some(buf)) => Some(buf),
-                    Ok(None) => return false,
-                    Err(e) => {
-                        let element = ctx.element();
-                        ctx.post(BusMessage::Warning {
-                            element,
-                            error: Error::element_failed(element, e),
-                        });
-                        None
-                    }
-                },
-            };
-            if let Some(mut buf) = buf {
-                if std::mem::take(greet) && !head.is_empty() {
-                    AviDemux::emit_exact(ctx, (pad, None), Some(pts), BufferFlags::HEADER, head, 0);
-                }
-                buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
-                buf.memory.set_len(bytes.len());
-                buf.pts = Timestamp::from_nanos(pts);
-                buf.flags = span.flags;
-                ctx.out(pad).push(buf);
-            }
-            self.rt.take();
-            self.held.pop_front();
-        }
-        self.compact();
-        true
-    }
-
-    fn compact(&mut self) {
-        let live =
-            self.held.front().map(|s| s.at).into_iter().chain(self.stash.map(|s| s.at)).min();
-        let Some(live) = live else {
-            self.arena.clear();
-            return;
+            },
         };
-        if live > 0 && live >= self.arena.len() / 2 {
-            self.arena.copy_within(live.., 0);
-            self.arena.truncate(self.arena.len() - live);
-            self.held.iter_mut().chain(self.stash.as_mut()).for_each(|s| s.at -= live);
+        if let Some(mut buf) = buf {
+            if std::mem::take(greet) && !head.is_empty() {
+                AviDemux::emit_exact(ctx, (pad, None), Some(pts), BufferFlags::HEADER, head, 0);
+            }
+            buf.memory.as_mut_full()[..bytes.len()].copy_from_slice(bytes);
+            buf.memory.set_len(bytes.len());
+            buf.pts = Timestamp::from_nanos(pts);
+            buf.flags = unit.flags;
+            ctx.out(pad).push(buf);
         }
+        reorder.pop();
     }
+    true
 }
 
 impl PadStream {
@@ -422,8 +322,8 @@ impl AviDemux {
         }
         if let Some(ps) = pad_stream {
             if let (Some(reorder), Some(slot)) = (ps.reorder.as_mut(), pts_ns) {
-                reorder.push(rest, slot, flags);
-                reorder.out(ctx, pad, false, &ps.head, &mut ps.greet);
+                reorder.push(rest, Some(slot), flags, None);
+                stamped_out(reorder, ctx, pad, false, &ps.head, &mut ps.greet);
                 return bytes.len();
             }
             let mut buf = match ctx.try_alloc_sized(rest.len()) {
@@ -483,8 +383,8 @@ impl AviDemux {
         }
         if let Some(ps) = pad_stream {
             if let (Some(reorder), Some(slot)) = (ps.reorder.as_mut(), pts_ns) {
-                reorder.push(rest, slot, flags);
-                reorder.out(ctx, pad, true, &ps.head, &mut ps.greet);
+                reorder.push(rest, Some(slot), flags, None);
+                stamped_out(reorder, ctx, pad, true, &ps.head, &mut ps.greet);
                 return;
             }
             if std::mem::take(&mut ps.greet) && !ps.head.is_empty() {
@@ -504,7 +404,7 @@ impl AviDemux {
     fn drain_pending(&mut self, ctx: &mut Ctx) -> bool {
         for ps in &mut self.pad_streams {
             if let Some(reorder) = &mut ps.reorder
-                && !reorder.out(ctx, ps.pad, false, &ps.head, &mut ps.greet)
+                && !stamped_out(reorder, ctx, ps.pad, false, &ps.head, &mut ps.greet)
             {
                 return false;
             }
@@ -676,7 +576,7 @@ impl AviDemux {
         for ps in &mut self.pad_streams {
             if let Some(reorder) = &mut ps.reorder {
                 reorder.finish();
-                reorder.out(ctx, ps.pad, true, &ps.head, &mut ps.greet);
+                stamped_out(reorder, ctx, ps.pad, true, &ps.head, &mut ps.greet);
                 reorder.reset();
             }
         }
@@ -1042,9 +942,10 @@ impl Element for AviDemux {
             log_stream(ctx, stream, family);
             let head = self.head_of(stream, family, movi.movi_data_start);
             let framer = codec::reframes(family, stream.sample_size).then(codec::Framer::default);
-            let reorder = Order::of(family)
-                .zip(stream.sample_duration_ns())
-                .map(|(order, step)| Reorder::new(Retime::new(order, step, &head)));
+            let reorder =
+                Order::of(family).zip(stream.sample_duration_ns()).map(|(order, step)| {
+                    Reorder::new(Retime::new(order, step, &head), BufferFlags::empty())
+                });
             self.framers.push(framer);
             self.pad_streams.push(PadStream {
                 stream_index: stream.index,

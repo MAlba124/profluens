@@ -49,6 +49,9 @@ use profluens_core_elements::io::FileSrc;
 use profluens_probe::pipeline::{BuildError, Out, demuxer_from_source, route};
 use profluens_probe::{Caps, OpenAt, OpenError, Opened, Want};
 
+#[path = "common/damage.rs"]
+mod damage;
+
 const USAGE: &str = "usage: demux_bench FILE... [--mode push|pull|ordered|file] [--chunk N] [--runs N] [--check] [--stored] [--hold N]";
 /// The pool filesrc gets, the pipeline's default. Pulled ranges come from the demuxer's own.
 const SRC_SLOTS: u32 = 64;
@@ -57,6 +60,7 @@ const STALL_LOOK: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 enum BenchError {
+    Run(damage::RunError),
     Usage,
     File(std::io::Error),
     Open(FileError<OpenError>),
@@ -69,6 +73,7 @@ enum BenchError {
 impl fmt::Display for BenchError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BenchError::Run(error) => write!(out, "{error}"),
             BenchError::Usage => out.write_str(USAGE),
             BenchError::File(error) => write!(out, "file, {error}"),
             BenchError::Open(error) => write!(out, "open, {error}"),
@@ -80,6 +85,12 @@ impl fmt::Display for BenchError {
 }
 
 impl std::error::Error for BenchError {}
+
+impl From<damage::RunError> for BenchError {
+    fn from(error: damage::RunError) -> BenchError {
+        BenchError::Run(error)
+    }
+}
 
 impl From<Error> for BenchError {
     fn from(error: Error) -> BenchError {
@@ -421,8 +432,9 @@ fn run(path: &str, args: &Args, tally: &Arc<Tally>) -> Result<(Timed, String), B
         let build_ns = start.elapsed().as_nanos() as u64;
         pipeline.set_stall_look(Some(STALL_LOOK));
         let start = Instant::now();
-        pipeline.run()?;
+        let ran = pipeline.run();
         let drive_ns = start.elapsed().as_nanos() as u64;
+        damage::outcome(ran, pipeline.bus())?;
         hash_index();
         // filesrc counts none of its reads here, the file is read once
         tally.read_bytes.store(len, Ordering::Relaxed);
@@ -453,7 +465,8 @@ fn run(path: &str, args: &Args, tally: &Arc<Tally>) -> Result<(Timed, String), B
     // kept by the run and given by finish
     let _ = run.check_stall();
     let ended = (0..run.groups()).all(|group| run.outcome(group) == Some(Outcome::Exit));
-    run.finish()?;
+    let ran = run.finish();
+    damage::outcome(ran.map(|_| ()), pipeline.bus())?;
     if !ended {
         return Err(BenchError::Unended);
     }

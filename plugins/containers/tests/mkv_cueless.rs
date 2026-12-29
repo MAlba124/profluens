@@ -72,6 +72,9 @@ struct MemSrc {
     asked: Asked,
     /// How it hands its file out.
     serves: Serving,
+    /// The film was pushed since the start or the last flush. A source is run again after its
+    /// end while the demuxer drains, and a film pushed on each would never let it.
+    pushed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -98,10 +101,11 @@ impl Element for MemSrc {
     }
 
     fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
-        if self.serves == Serving::Nothing {
+        if self.serves == Serving::Nothing || self.pushed {
             return Ok(Flow::Eos);
         }
         if self.serves == Serving::Pushed {
+            self.pushed = true;
             let mut buf = ctx.alloc_exact(self.file.len()).expect("a film within the exact cap");
             buf.memory.as_mut_full()[..self.file.len()].copy_from_slice(&self.file);
             buf.memory.set_len(self.file.len());
@@ -121,6 +125,11 @@ impl Element for MemSrc {
             ctx.serve(OUT, tag, buf);
         }
         Ok(if ctx.asks_over(OUT) { Flow::Eos } else { Flow::Ok })
+    }
+
+    fn event(&mut self, _ctx: &mut Ctx, event: &Event) -> Result<(), Error> {
+        self.pushed &= !matches!(event, Event::FlushStart);
+        Ok(())
     }
 }
 
@@ -338,6 +347,7 @@ impl Play {
             lets_go: Arc::clone(&lets_go),
             asked: Arc::clone(&asked),
             serves,
+            pushed: false,
         });
         let head = file[..clusters(file)[0] as usize].to_vec();
         let demux = p.add(set(MkvDemux::new(head)));
@@ -1716,5 +1726,52 @@ fn every_caption_up_at_a_seek_is_sent_however_many_there_are() {
             assert_eq!((texts.len(), play.taken(VIDEO)[0]), (want.len(), (10_000, true)));
             assert_eq!(texts, want, "{count} up, {streams:?}");
         }
+    }
+}
+
+/// A sound alone is read from ahead of its target for the decoder to warm up, 5 ms of AC-3, by
+/// the Clusters read whether they are in the index yet or an estimate names the target. One left
+/// alone by its video too.
+#[test]
+fn a_seek_of_a_sound_alone_starts_ahead_of_its_target() {
+    for (lasts, video) in [(true, false), (false, false), (true, true), (false, true)] {
+        let file = Film { lasts, secs: 20, ..FILM }.build();
+        let streams: &[u32] = if video { &[VIDEO, SOUND] } else { &[SOUND] };
+        // the index grows by doubling, what was read since is not in it
+        for (played, target) in (3..12).flat_map(|sec| [(sec, sec), (sec, sec - 1), (sec, 2)]) {
+            let mut play = Play::of(&file, streams);
+            let past =
+                |ms| move |play: &Play| play.taken(SOUND).last().is_some_and(|last| last.0 >= ms);
+            play.until(past(played * 1_000 - 500));
+            if video {
+                play.pipeline.remove(play.sinks[0], Leave::Cut).unwrap();
+                play.pipeline.commit().unwrap();
+            }
+            play.until(past(played * 1_000 + 300));
+            let target = target * 1_000 + 10;
+            play.seek(target);
+            play.until(|play| play.came(SOUND, 1));
+            let first = play.taken(SOUND)[0].0;
+            let how = format!("{target} ms at {played} s, lasts {lasts}, left by a video {video}");
+            assert!(first <= target - 6 && first + SOUND_MS >= target - 6, "{how}, from {first}");
+            // by the last key read, the one published may lie minutes before
+            let back =
+                clusters(&file)[(target / 1_000) as usize - 1].checked_sub(play.first_asked());
+            assert!(back.is_none_or(|back| back == 0), "{how}, {back:?} octets more read");
+        }
+    }
+}
+
+/// The Clusters get heavier past 40 s, so an estimate of 20 s before the target lands behind it.
+#[test]
+fn a_seek_of_captions_alone_lands_ahead_of_one_long_up_where_the_rate_jumps() {
+    let picture = |sec| if sec < 40 { 200 } else { 8 << 10 };
+    let film = Film { secs: 60, picture: &picture, captions: &[(12_000, 19_500)], ..FILM };
+    let file = film.build();
+    for streams in [&[TEXT][..], &[SOUND, TEXT]] {
+        let mut play = Play::of(&file, streams);
+        play.seek(30_000);
+        play.until(|_| false);
+        assert_eq!(play.taken(TEXT), [(12_000, true)], "{streams:?}");
     }
 }

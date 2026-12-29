@@ -58,8 +58,9 @@ impl Kind {
     }
 }
 
-/// Prefix bytes [`probe`] reads. Every magic sits in the first 12, TS needs five packets and a
-/// bare MPEG audio stream the headers of three frames of up to 1729 bytes.
+/// Prefix bytes [`probe`] reads. Every magic sits in the first 12, TS needs five packets, a
+/// bare MPEG audio stream the headers of three frames of up to 1729 bytes and a QuickTime file
+/// its first boxes.
 pub const PREFIX_LEN: usize = 4096;
 
 /// Frames from byte 0 a bare MPEG audio sync is checked over.
@@ -101,8 +102,8 @@ pub fn probe(prefix: &[u8]) -> Result<Kind, ProbeError> {
     if prefix.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return Ok(Kind::Mkv);
     }
-    // A leading ftyp box, ISO/IEC 14496-12 section 4.3.
-    if prefix.get(4..8) == Some(b"ftyp") {
+    // A leading ftyp box, ISO/IEC 14496-12 section 4.3, or the boxes of a QuickTime file.
+    if prefix.get(4..8) == Some(b"ftyp") || is_quicktime(prefix) {
         return Ok(Kind::Mp4);
     }
     if prefix.starts_with(b"OggS") {
@@ -147,6 +148,54 @@ pub fn probe(prefix: &[u8]) -> Result<Kind, ProbeError> {
     let len = prefix.len().min(8);
     lead[..len].copy_from_slice(&prefix[..len]);
     Err(ProbeError { lead, len: len as u8 })
+}
+
+/// Boxes read ahead of the one that tells a QuickTime file.
+const MOV_LEAD: usize = 8;
+/// More than a filler box or a preview at the front holds. Four letters of text make a larger size.
+const MOV_LEAD_MAX: u64 = 1 << 24;
+
+/// A file older than `ftyp`, by its first boxes. A `moov` with a child QuickTime puts first or an
+/// `mdat` tells it, behind any `wide`, `free`, `skip` or `pnot` with its `PICT`. Those are words
+/// too, so what follows one in the prefix has to be a box of a movie as well. A size of 0 is an
+/// `mdat` to the file's end, 1 is a 64 bit size, ISO/IEC 14496-12 section 4.2.
+fn is_quicktime(prefix: &[u8]) -> bool {
+    let mut at = 0usize;
+    for lead in 0..MOV_LEAD {
+        let Some(hdr) = prefix.get(at..).and_then(|rest| rest.first_chunk::<8>()) else {
+            return lead > 0;
+        };
+        let [size @ .., _, _, _, _] = hdr;
+        let size = u64::from(u32::from_be_bytes([size[0], size[1], size[2], size[3]]));
+        let body = prefix.get(at + 8..).unwrap_or_default();
+        let large = body.first_chunk::<8>().map(|large| u64::from_be_bytes(*large));
+        let sized = match size {
+            1 => large.is_some_and(|large| large >= 16),
+            size => size >= 8,
+        };
+        match &hdr[4..8] {
+            b"mdat" => return sized || size == 0,
+            b"moov" => return sized && moov_child(if size == 1 { &body[8..] } else { body }),
+            // an ftyp behind the filler, the leading one was looked for before
+            b"ftyp" => return sized && lead > 0,
+            b"wide" | b"free" | b"skip" | b"pnot" | b"PICT"
+                if (8..MOV_LEAD_MAX).contains(&size) => {}
+            _ => return false,
+        }
+        at += size as usize;
+    }
+    true
+}
+
+/// Whether `body` starts with a box a `moov` starts with, the header, a compressed one, the list
+/// of a reference movie, a track or what lies beside them.
+fn moov_child(body: &[u8]) -> bool {
+    let Some([a, b, c, d, kind @ ..]) = body.first_chunk::<8>() else { return false };
+    let known = [
+        *b"mvhd", *b"cmov", *b"rmra", *b"trak", *b"udta", *b"iods", *b"meta", *b"mvex", *b"clip",
+        *b"ctab", *b"prfl", *b"free", *b"skip", *b"wide", *b"uuid", *b"pssh",
+    ];
+    known.contains(kind) && u32::from_be_bytes([*a, *b, *c, *d]) != 0
 }
 
 /// FLAC, AC-3, E-AC-3 and DTS by the magic or sync word at byte 0.
@@ -274,6 +323,71 @@ mod tests {
         ];
         for (name, bytes, want) in cases {
             assert_eq!(probe(&prefix(bytes)), Ok(*want), "case {name}");
+        }
+    }
+
+    /// `boxes` one behind the other, each its size, its type and what its body starts with.
+    fn mov(boxes: &[(u32, &[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut file = Vec::new();
+        for (size, kind, lead) in boxes {
+            let at = file.len();
+            file.extend_from_slice(&size.to_be_bytes());
+            file.extend_from_slice(*kind);
+            file.extend_from_slice(lead);
+            let end = (at + *size as usize).min(PREFIX_LEN);
+            file.resize(end.max(file.len()), 0);
+        }
+        file
+    }
+
+    #[test]
+    fn a_quicktime_file_is_told_by_its_first_boxes() {
+        let mvhd = b"\x00\x00\x00\x6Cmvhd";
+        let cmov = b"\x00\x00\x04\x00cmov";
+        let rmra = b"\x00\x00\x01\x00rmra";
+        let large = &(5u64 << 32).to_be_bytes();
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("moov", mov(&[(900, b"moov", mvhd), (8, b"free", b"")])),
+            ("moov past the prefix", mov(&[(90_000, b"moov", mvhd)])),
+            ("compressed moov", mov(&[(900, b"moov", cmov)])),
+            ("reference movie", mov(&[(900, b"moov", rmra)])),
+            ("mdat", mov(&[(90_000, b"mdat", b"")])),
+            ("mdat to the end", mov(&[(0, b"mdat", b"\x12\x34")])),
+            ("mdat of 64 bits", mov(&[(1, b"mdat", large)])),
+            ("small mdat, moov", mov(&[(40, b"mdat", b""), (900, b"moov", mvhd)])),
+            ("wide mdat", mov(&[(8, b"wide", b""), (90_000, b"mdat", b"")])),
+            ("free free wide", mov(&[(783, b"free", b""), (8, b"wide", b""), (1, b"mdat", large)])),
+            ("skip past the prefix", mov(&[(5298, b"skip", b"")])),
+            ("skip mdat", mov(&[(36, b"skip", b""), (90_000, b"mdat", b"")])),
+            ("preview", mov(&[(20, b"pnot", b""), (5652, b"PICT", b"")])),
+            ("ftyp behind filler", mov(&[(8, b"free", b""), (24, b"ftyp", b"qt  ")])),
+        ];
+        for (name, file) in cases {
+            assert_eq!(probe(file), Ok(Kind::Mp4), "{name}");
+        }
+    }
+
+    /// The words of a box at the fourth byte are not one, nor are other files made of boxes.
+    #[test]
+    fn what_only_looks_like_a_box_is_no_quicktime() {
+        let mvhd = b"\x00\x00\x00\x6Cmvhd";
+        let signature = b"\x0D\x0A\x87\x0A";
+        let cases: &[(&str, Vec<u8>)] = &[
+            ("zeroes", vec![0; PREFIX_LEN]),
+            ("a word in a text", b"the free encyclopedia that anyone can edit".repeat(9)),
+            ("another word", b"\x00\x00 skip this one".repeat(99)),
+            ("filler, then nothing known", mov(&[(16, b"free", b""), (64, b"abcd", b"")])),
+            ("filler, then zeroes", prefix(b"\x00\x00\x00\x08wide").to_vec()),
+            ("moov with no child", mov(&[(900, b"moov", b"")])),
+            ("moov in a text", b"the moovies are out tonight".repeat(9)),
+            ("moov shorter than its header", mov(&[(4, b"moov", mvhd)])),
+            ("mdat of 64 bits shorter than its header", mov(&[(1, b"mdat", &[0; 8])])),
+            ("JPEG 2000", mov(&[(12, b"jP  ", signature), (20, b"ftyp", b"jp2 ")])),
+            ("JPEG XL", mov(&[(12, b"JXL ", signature), (20, b"ftyp", b"jxl ")])),
+            ("a segment without its movie", mov(&[(24, b"styp", b"msdh"), (99, b"moof", b"")])),
+        ];
+        for (name, file) in cases {
+            assert!(probe(file).is_err(), "{name}");
         }
     }
 
@@ -525,6 +639,8 @@ mod tests {
             let _ = probe(&[0xFFu8; 12][..n]);
             let _ = probe(&b"RIFF\x00\x00\x00\x00AVI "[..n]);
             let _ = probe(&[0x0B, 0x77, 0, 0, 0, 0][..n.min(6)]);
+            let _ = probe(&b"\x00\x00\x00\x01mdat\x00\x00\x00\x00"[..n]);
+            let _ = probe(&b"\x00\x00\x00\x01moov\x00\x00\x00\x00"[..n]);
         }
     }
 

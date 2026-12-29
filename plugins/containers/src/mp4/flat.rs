@@ -10,7 +10,7 @@ use stein_arena::Grow;
 
 use crate::mp4::boxes;
 use crate::mp4::edit::{self, EditRefusal};
-use crate::mp4::reader::{Limits, MAX_SAMPLES, Mp4Error, PCM_GROUP, Room, Sample, Stbl};
+use crate::mp4::reader::{Limits, MAX_SAMPLES, Mp4Error, PCM_GROUP, Room, Sample, Stbl, TrackKind};
 
 /// The samples in file order, and the tracks whose edit list presented nothing.
 pub(crate) type Folded = (Vec<Sample>, Vec<(usize, EditRefusal)>);
@@ -185,13 +185,7 @@ fn fold_track(track_index: u16, s: &Stbl<'_>, out: &mut SampleIndex) -> Result<b
     };
     // Absent, every sample is sync (8.6.2).
     let stss = s.stss.map(boxes::parse_stss).transpose()?;
-    let group = match sizes {
-        boxes::SampleSizes::Constant { sample_size: 1, .. } => s.pcm_frame,
-        boxes::SampleSizes::Constant { sample_size, .. } if sample_size == s.pcm_frame => {
-            sample_size
-        }
-        _ => 0,
-    };
+    let stss = stss.filter(|stss| !stss.is_empty() || s.kind != TrackKind::Audio);
     let from = out.len();
     build_samples(
         track_index,
@@ -203,7 +197,7 @@ fn fold_track(track_index: u16, s: &Stbl<'_>, out: &mut SampleIndex) -> Result<b
         &chunk_offsets,
         stss.as_deref(),
         0,
-        group,
+        (s.group.frames, s.group.octets),
         out,
     )?;
     let Some(list) = s.edits.as_ref().filter(|_| out.len() > from) else {
@@ -238,13 +232,13 @@ fn build_samples(
     chunk_offsets: &[u64],
     stss: Option<&[u32]>,
     media_time_shift: i64,
-    group: u32,
+    (packet, octets): (u32, u32),
     out: &mut SampleIndex,
 ) -> Result<(), Mp4Error> {
     if sample_count == 0 {
         return Ok(());
     }
-    if group == 0 && sample_count > MAX_SAMPLES {
+    if packet == 0 && sample_count > MAX_SAMPLES {
         return Err(Mp4Error::TooManySamples { limit: MAX_SAMPLES });
     }
     let chunk_count = chunk_offsets.len();
@@ -255,6 +249,9 @@ fn build_samples(
     if stsc.is_empty() {
         return Err(Mp4Error::Inconsistent("empty stsc"));
     }
+    if stts.iter().all(|run| run.count == 0) {
+        return Err(Mp4Error::Inconsistent("stts describes no sample"));
+    }
     for (i, run) in stsc.iter().enumerate() {
         // first_chunk is 1-based. 0 or past chunk_count is malformed.
         if run.first_chunk == 0 {
@@ -262,7 +259,7 @@ fn build_samples(
         }
         let start = (run.first_chunk - 1) as usize;
         if start >= chunk_count {
-            return Err(Mp4Error::Inconsistent("stsc first_chunk past chunk count"));
+            break;
         }
         let end = match stsc.get(i + 1) {
             Some(next) => {
@@ -274,14 +271,16 @@ fn build_samples(
             None => chunk_count,
         };
         for spc in samples_per_chunk.iter_mut().take(end).skip(start) {
-            *spc = run.samples_per_chunk;
+            let samples = run.samples_per_chunk;
+            *spc = samples - samples.checked_rem(packet).unwrap_or(0);
         }
     }
 
-    // The chunk map must describe exactly sample_count samples, else reject.
+    // the samples both the sizes and the chunks state
     let mapped: u64 = samples_per_chunk.iter().map(|&n| n as u64).sum();
-    if mapped != sample_count as u64 {
-        return Err(Mp4Error::Inconsistent("stsc/stco sample total != stsz sample count"));
+    let sample_count = mapped.min(sample_count as u64) as usize;
+    if sample_count == 0 {
+        return Err(Mp4Error::Inconsistent("no chunk holds a sample"));
     }
 
     let mut stts_iter = RunLengthTimes::new(stts);
@@ -292,15 +291,18 @@ fn build_samples(
     let mut sample_no = 0usize; // 0-based across the whole track
     let mut dts_raw: u64 = 0;
 
-    for (chunk_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
+    'chunks: for (chunk_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
         let spc = samples_per_chunk[chunk_idx];
         let mut offset = chunk_off;
-        if group != 0 {
+        if let Some(whole) = PCM_GROUP.checked_div(packet) {
             let mut left = spc;
             while left > 0 {
-                let n = left.min(PCM_GROUP);
-                let size = n
-                    .checked_mul(group)
+                let n = left.min(whole.max(1) * packet);
+                if sample_no + n as usize > sample_count {
+                    break 'chunks;
+                }
+                let size = (n / packet)
+                    .checked_mul(octets)
                     .ok_or(Mp4Error::Inconsistent("pcm group size overflow"))?;
                 if !out.room.admits(offset, size)? {
                     // Offsets rise through a chunk, so the rest of it is past the end too.
@@ -309,9 +311,7 @@ fn build_samples(
                     break;
                 }
                 // Summed run by run, a track of billions of frames costs its groups.
-                let span = stts_iter
-                    .take(n)
-                    .ok_or(Mp4Error::Inconsistent("stts describes fewer samples than stsz"))?;
+                let span = stts_iter.take(n);
                 let dts = (dts_raw as i128 - media_time_shift as i128)
                     .clamp(i64::MIN as i128, i64::MAX as i128) as i64;
                 out.push(Sample::new(track_index, offset, size, dts, dts, true)?)?;
@@ -328,7 +328,7 @@ fn build_samples(
         }
         for k in 0..spc {
             if sample_no >= sample_count {
-                return Err(Mp4Error::Inconsistent("more chunk samples than sizes"));
+                break 'chunks;
             }
             let size = sizes
                 .get(sample_no)
@@ -339,9 +339,7 @@ fn build_samples(
                 sample_no += (spc - k) as usize;
                 break;
             }
-            let delta = stts_iter
-                .next_delta()
-                .ok_or(Mp4Error::Inconsistent("stts describes fewer samples than stsz"))?;
+            let delta = stts_iter.next_delta();
             let ctts_off = ctts_iter.next_offset();
 
             // The edit shift comes off both dts and pts (the ffmpeg convention).
@@ -363,10 +361,6 @@ fn build_samples(
             sample_no += 1;
         }
     }
-
-    if sample_no != sample_count {
-        return Err(Mp4Error::Inconsistent("chunk map produced wrong sample count"));
-    }
     Ok(())
 }
 
@@ -378,9 +372,7 @@ fn skip_past_end(
     dts_raw: u64,
 ) -> Result<u64, Mp4Error> {
     ctts.skip(n);
-    stts.take(n)
-        .and_then(|span| dts_raw.checked_add(span))
-        .ok_or(Mp4Error::Inconsistent("stts describes fewer samples than stsz"))
+    dts_raw.checked_add(stts.take(n)).ok_or(Mp4Error::Inconsistent("cumulative dts overflow"))
 }
 
 struct RunLengthTimes<'a> {
@@ -394,30 +386,43 @@ impl<'a> RunLengthTimes<'a> {
         Self { runs, run: 0, left: runs.first().map(|e| e.count).unwrap_or(0) }
     }
 
-    fn next_delta(&mut self) -> Option<u32> {
+    /// Steps to the next run that has samples left, false past the last.
+    fn enter(&mut self) -> bool {
         while self.left == 0 {
             self.run += 1;
-            self.left = self.runs.get(self.run)?.count;
+            let Some(run) = self.runs.get(self.run) else { return false };
+            self.left = run.count;
         }
-        self.left -= 1;
-        Some(self.runs[self.run].delta)
+        true
     }
 
-    /// The sum of the next `n` deltas, consumed a run at a time, `None` short of `n`.
-    fn take(&mut self, n: u32) -> Option<u64> {
+    /// The last delta stated goes on past the table.
+    fn last(&self) -> u32 {
+        self.runs.iter().rev().find(|run| run.count > 0).map_or(0, |run| run.delta)
+    }
+
+    fn next_delta(&mut self) -> u32 {
+        if !self.enter() {
+            return self.last();
+        }
+        self.left -= 1;
+        self.runs[self.run].delta
+    }
+
+    /// The sum of the next `n` deltas, consumed a run at a time.
+    fn take(&mut self, n: u32) -> u64 {
         let mut want = n;
         let mut sum = 0u64;
         while want > 0 {
-            while self.left == 0 {
-                self.run += 1;
-                self.left = self.runs.get(self.run)?.count;
+            if !self.enter() {
+                return sum.saturating_add(u64::from(want) * u64::from(self.last()));
             }
             let got = self.left.min(want);
             sum = sum.saturating_add(u64::from(got) * u64::from(self.runs[self.run].delta));
             self.left -= got;
             want -= got;
         }
-        Some(sum)
+        sum
     }
 }
 
@@ -477,6 +482,9 @@ impl<'a> SyncLookup<'a> {
 }
 
 mod tests {
+    /// No packet, a sample an entry.
+    const SINGLE: (u32, u32) = (0, 0);
+
     use super::*;
     use crate::mp4::boxes::{CttsEntry, SampleSizes, StscEntry, SttsEntry};
     use crate::mp4::reader::MAX_TRACKS;
@@ -485,10 +493,7 @@ mod tests {
     fn run_length_times_walks_deltas() {
         let stts = [SttsEntry { count: 2, delta: 100 }, SttsEntry { count: 1, delta: 40 }];
         let mut it = RunLengthTimes::new(&stts);
-        assert_eq!(it.next_delta(), Some(100));
-        assert_eq!(it.next_delta(), Some(100));
-        assert_eq!(it.next_delta(), Some(40));
-        assert_eq!(it.next_delta(), None);
+        assert_eq!([(); 5].map(|()| it.next_delta()), [100, 100, 40, 40, 40], "the last goes on");
     }
 
     #[test]
@@ -522,7 +527,7 @@ mod tests {
             [StscEntry { first_chunk: 1, samples_per_chunk: 2, sample_description_index: 1 }];
         let chunk_offsets = [1000u64, 5000];
         let mut out = SampleIndex::reserve(4).unwrap();
-        build_samples(0, 4, &sizes, &stts, &ctts, &stsc, &chunk_offsets, None, 0, 0, &mut out)
+        build_samples(0, 4, &sizes, &stts, &ctts, &stsc, &chunk_offsets, None, 0, SINGLE, &mut out)
             .unwrap();
         assert_eq!(out.len(), 4);
         assert_eq!((out[0].offset(), out[0].size(), out[0].dts, out[0].pts()), (1000, 10, 0, 0));
@@ -544,8 +549,20 @@ mod tests {
             [StscEntry { first_chunk: 1, samples_per_chunk: 3, sample_description_index: 1 }];
         let chunk_offsets = [100u64];
         let mut out = SampleIndex::reserve(3).unwrap();
-        build_samples(0, 3, &sizes, &stts, &ctts, &stsc, &chunk_offsets, None, 200, 0, &mut out)
-            .unwrap();
+        build_samples(
+            0,
+            3,
+            &sizes,
+            &stts,
+            &ctts,
+            &stsc,
+            &chunk_offsets,
+            None,
+            200,
+            SINGLE,
+            &mut out,
+        )
+        .unwrap();
         // dts_raw 0, dts -200, pts 0+200-200 = 0.
         assert_eq!((out[0].dts, out[0].pts()), (-200, 0));
         assert_eq!((out[1].dts, out[1].pts()), (-100, -100));
@@ -553,16 +570,18 @@ mod tests {
     }
 
     #[test]
-    fn build_samples_rejects_inconsistent_tables() {
+    fn build_samples_takes_what_both_sizes_and_chunks_state() {
         let sizes = SampleSizes::Constant { sample_size: 5, sample_count: 4 };
         let stts = [SttsEntry { count: 4, delta: 100 }];
         let stsc =
             [StscEntry { first_chunk: 1, samples_per_chunk: 2, sample_description_index: 1 }];
         let chunk_offsets = [100u64];
         let mut out = SampleIndex::reserve(4).unwrap();
+        build_samples(0, 4, &sizes, &stts, &[], &stsc, &chunk_offsets, None, 0, SINGLE, &mut out)
+            .unwrap();
+        assert_eq!(out.iter().map(Sample::offset).collect::<Vec<_>>(), [100, 105]);
         assert!(
-            build_samples(0, 4, &sizes, &stts, &[], &stsc, &chunk_offsets, None, 0, 0, &mut out)
-                .is_err()
+            build_samples(0, 4, &sizes, &stts, &[], &stsc, &[], None, 0, SINGLE, &mut out).is_err()
         );
     }
 
@@ -574,28 +593,29 @@ mod tests {
         let a = SampleSizes::Constant { sample_size: 4, sample_count: 2 };
         let b = SampleSizes::Table(vec![8, 8]);
         let mut out = SampleIndex::reserve(4).unwrap();
-        build_samples(0, 2, &a, &stts, &[], &stsc, &[100], None, 0, 0, &mut out).unwrap();
-        build_samples(1, 2, &b, &stts, &[], &stsc, &[0], None, 0, 0, &mut out).unwrap();
+        build_samples(0, 2, &a, &stts, &[], &stsc, &[100], None, 0, SINGLE, &mut out).unwrap();
+        build_samples(1, 2, &b, &stts, &[], &stsc, &[0], None, 0, SINGLE, &mut out).unwrap();
         out.sort_by_key(|s| s.offset());
         let order: Vec<_> = out.iter().map(|s| (s.track_index(), s.offset())).collect();
         assert_eq!(order, [(1, 0), (1, 8), (0, 100), (0, 104)]);
         let mut none = SampleIndex::reserve(0).unwrap();
         assert!(none.is_empty());
-        assert!(build_samples(0, 2, &a, &stts, &[], &stsc, &[100], None, 0, 0, &mut none).is_err());
+        assert!(
+            build_samples(0, 2, &a, &stts, &[], &stsc, &[100], None, 0, SINGLE, &mut none).is_err()
+        );
     }
 
     #[test]
     fn run_length_times_take_sums_a_run_at_a_time() {
         let stts = [SttsEntry { count: 3, delta: 10 }, SttsEntry { count: 2, delta: 7 }];
         let mut it = RunLengthTimes::new(&stts);
-        assert_eq!(it.take(2), Some(20));
-        assert_eq!(it.take(2), Some(17), "one of each run");
-        assert_eq!(it.take(1), Some(7));
-        assert_eq!(it.take(1), None, "short of the table");
+        assert_eq!(it.take(2), 20);
+        assert_eq!(it.take(2), 17, "one of each run");
+        assert_eq!(it.take(1), 7);
+        assert_eq!(it.take(3), 21, "the last goes on");
         let huge = [SttsEntry { count: u32::MAX, delta: u32::MAX }];
         let mut it = RunLengthTimes::new(&huge);
-        assert_eq!(it.take(u32::MAX), Some(u64::from(u32::MAX) * u64::from(u32::MAX)));
-        assert_eq!(it.take(1), None);
+        assert_eq!(it.take(u32::MAX), u64::from(u32::MAX) * u64::from(u32::MAX));
     }
 
     #[test]
@@ -611,8 +631,20 @@ mod tests {
         let groups = (FRAMES / PCM_GROUP) as usize;
         let mut out = SampleIndex::reserve(groups).unwrap();
         let started = std::time::Instant::now();
-        build_samples(0, FRAMES as usize, &sizes, &stts, &[], &stsc, &[64], None, 0, 2, &mut out)
-            .unwrap();
+        build_samples(
+            0,
+            FRAMES as usize,
+            &sizes,
+            &stts,
+            &[],
+            &stsc,
+            &[64],
+            None,
+            0,
+            (1, 2),
+            &mut out,
+        )
+        .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(8), "walked per frame");
         assert_eq!(out.len(), groups);
         assert_eq!((out[0].offset(), out[0].size(), out[0].dts), (64, 2048, 0));
@@ -622,17 +654,18 @@ mod tests {
     }
 
     #[test]
-    fn a_sample_past_the_file_octets_is_an_overlap_refused_as_it_is_reached() {
-        let sizes = SampleSizes::Constant { sample_size: 1, sample_count: 64 };
-        let stts = [SttsEntry { count: 64, delta: 1 }];
+    fn samples_past_four_times_the_file_octets_are_an_overlap_refused_as_it_is_reached() {
+        let sizes = SampleSizes::Constant { sample_size: 1, sample_count: 96 };
+        let stts = [SttsEntry { count: 96, delta: 1 }];
         let stsc =
             [StscEntry { first_chunk: 1, samples_per_chunk: 16, sample_description_index: 1 }];
-        let mut out = SampleIndex::reserve(64).unwrap();
+        let mut out = SampleIndex::reserve(96).unwrap();
         out.room = Room::of(Some(16));
-        let chunks = [0, 0, 0, 0];
-        let got = build_samples(0, 64, &sizes, &stts, &[], &stsc, &chunks, None, 0, 0, &mut out);
+        let chunks = [0; 6];
+        let got =
+            build_samples(0, 96, &sizes, &stts, &[], &stsc, &chunks, None, 0, SINGLE, &mut out);
         assert!(matches!(got, Err(Mp4Error::Inconsistent(_))));
-        assert_eq!(out.len(), 16, "the index stops at the file's octets");
+        assert_eq!(out.len(), 64, "the index stops at four times the file's octets");
     }
 
     #[test]
@@ -648,7 +681,7 @@ mod tests {
             [StscEntry { first_chunk: 1, samples_per_chunk: 4, sample_description_index: 1 }];
         let mut out = SampleIndex::reserve(12).unwrap();
         out.room = Room::of(Some(50));
-        build_samples(0, 12, &sizes, &stts, &ctts, &stsc, &[0, 49, 10], None, 0, 0, &mut out)
+        build_samples(0, 12, &sizes, &stts, &ctts, &stsc, &[0, 49, 10], None, 0, SINGLE, &mut out)
             .unwrap();
         let got: Vec<_> = out.iter().map(|s| (s.offset(), s.dts, s.pts())).collect();
         let want = [(0, 0, 0), (2, 1, 1), (4, 2, 2), (6, 3, 3)];
@@ -769,12 +802,12 @@ mod tests {
         let stsc =
             [StscEntry { first_chunk: 1, samples_per_chunk: 2, sample_description_index: 1 }];
         let mut out = SampleIndex::reserve(2).unwrap();
-        let got = build_samples(0, 2, &sizes, &stts, &[], &stsc, &[64], None, 0, 0, &mut out);
+        let got = build_samples(0, 2, &sizes, &stts, &[], &stsc, &[64], None, 0, SINGLE, &mut out);
         assert!(matches!(got, Err(Mp4Error::Inconsistent(_))), "{got:?}");
         let sizes = SampleSizes::Table(vec![4, 4]);
         let mut out = SampleIndex::reserve(2).unwrap();
         let far = [(1 << 56) - 4];
-        let got = build_samples(0, 2, &sizes, &stts, &[], &stsc, &far, None, 0, 0, &mut out);
+        let got = build_samples(0, 2, &sizes, &stts, &[], &stsc, &far, None, 0, SINGLE, &mut out);
         assert!(matches!(got, Err(Mp4Error::Inconsistent(_))), "{got:?}");
         assert_eq!(out.len(), 1, "the one below 2^56 was held");
     }
@@ -792,7 +825,7 @@ mod tests {
         let stsc =
             [StscEntry { first_chunk: 1, samples_per_chunk: 3, sample_description_index: 1 }];
         let mut out = SampleIndex::reserve(3).unwrap();
-        build_samples(0, 3, &sizes, &stts, &ctts, &stsc, &[0], None, 5, 0, &mut out).unwrap();
+        build_samples(0, 3, &sizes, &stts, &ctts, &stsc, &[0], None, 5, SINGLE, &mut out).unwrap();
         let got: Vec<_> = out.iter().map(|s| (s.dts(), s.pts())).collect();
         let want = [(-5, i64::from(i32::MAX) - 5), (5, i64::from(i32::MIN) + 5), (15, 22)];
         assert_eq!(got, want);

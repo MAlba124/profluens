@@ -338,7 +338,8 @@ pub fn moov_chapters(
             .collect();
         return normalise(ChapterSource::ChapterTrack, one_edition(), raw, duration);
     }
-    let raw = profluens_containers::mp4::chapters::chpl(moov)
+    let moov = profluens_containers::mp4::plain_moov(moov).unwrap_or_default();
+    let raw = profluens_containers::mp4::chapters::chpl(&moov)
         .into_iter()
         .map(|e| {
             let text = String::from_utf8_lossy(e.title).into_owned();

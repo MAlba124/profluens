@@ -6,14 +6,19 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::io::{Read, Seek, SeekFrom};
+use std::process::ExitCode;
 use std::time::Instant;
 
 use profluens_containers::mkv::MatroskaReader;
+use profluens_containers::mp4::reader::Limits;
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader, Tables, Track};
 use profluens_core::id::ElementId;
 use profluens_core::memory::SIZED_TOP;
 use profluens_core::pipeline::Pipeline;
 use profluens_core_elements::io::{FileSink, FileSrc};
+
+#[path = "common/damage.rs"]
+mod damage;
 
 /// Bytes before `mdat`, plus `moov` when it lies behind `mdat` (ISO/IEC 14496-12 8.2.1).
 fn read_head(path: &str) -> std::io::Result<Vec<u8>> {
@@ -139,12 +144,12 @@ fn size_demux_pool(p: &mut Pipeline, demux: ElementId, tables: &Tables, tracks: 
     p.set_element_reserve(demux, largest as usize, pool.held);
 }
 
-fn main() {
+fn main() -> ExitCode {
     let verify = !std::env::args().any(|a| a == "--no-verify");
     let mut args = std::env::args().skip(1).filter(|a| a != "--no-verify");
     let Some(input) = args.next() else {
         eprintln!("usage: remux_to_mkv [--no-verify] <input.mp4> [output.mkv]");
-        std::process::exit(2);
+        return ExitCode::from(2);
     };
     let output = args.next().unwrap_or_else(|| format!("{}.mkv", input.trim_end_matches(".mp4")));
 
@@ -176,7 +181,9 @@ fn main() {
 
     let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&input));
-    let demux = p.add(Mp4Demux::passthrough(head));
+    let file_len = std::fs::metadata(&input).ok().map(|meta| meta.len());
+    let limits = Limits { file_len, ..Limits::default() };
+    let demux = p.add(Mp4Demux::passthrough(head).limits(limits));
     p.link(src.src(FileSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let added = p.preroll().expect("preroll").srcs;
     let mux = p.add(profluens_containers::mkv::MkvMux::multi(picked.len()));
@@ -211,7 +218,7 @@ fn main() {
     };
 
     let started = Instant::now();
-    p.run().expect("remux run");
+    let ran = p.run();
     // Sampled before joining the observer so the rate excludes shutdown.
     let secs = started.elapsed().as_secs_f64();
     done.store(true, std::sync::atomic::Ordering::Release);
@@ -224,7 +231,12 @@ fn main() {
         out_len as f64 / (1024.0 * 1024.0),
         out_len as f64 / (1024.0 * 1024.0) / secs.max(0.001),
     );
+    if let Err(error) = damage::outcome(ran, p.bus()) {
+        eprintln!("{input}, {error}");
+        return ExitCode::FAILURE;
+    }
     if verify {
         verify_prefix(&output, 16 << 20).expect("verify remuxed output");
     }
+    ExitCode::SUCCESS
 }

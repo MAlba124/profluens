@@ -187,15 +187,15 @@ fn huge_cues_are_not_read() {
 fn a_head_past_the_cap_is_refused_before_it_is_read() {
     let mut f = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska"));
     f.extend(SEGMENT_UNKNOWN);
-    // a Void of 2^40 bytes, the Cluster behind it
-    f.extend([0xEC, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    // Attachments of 2^40 bytes, the Cluster behind them
+    f.extend([0x19, 0x41, 0xA4, 0x69, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
     let (o, log) = open_with(&f, Want::ALL, Caps::default());
     assert!(matches!(o, Err(OpenError::MkvHead(MkvHeadError::TooLarge { .. }))), "{o:?}");
     assert!(log.iter().all(|n| n.at < f.len() as u64), "{log:?}");
     let mut f = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska"));
     f.extend(SEGMENT_UNKNOWN);
     for _ in 0..5000 {
-        f.extend([0xEC, 0x80]);
+        f.extend([0x12, 0x54, 0xC3, 0x67, 0x80]);
     }
     let (o, _) = open_with(&f, Want::ALL, Caps::default());
     assert!(matches!(o, Err(OpenError::MkvHead(MkvHeadError::TooMany { .. }))), "{o:?}");
@@ -360,19 +360,56 @@ fn a_two_octet_nal_length_is_stated() {
     b[at + 4] = 0xFD;
     let o = open(&b);
     assert_eq!(o.tracks[0].nal_length, 2);
-    // a record that does not parse is skipped, the rest described
+    // one that does not parse leaves the parameter sets in band, the demuxer plays it so
     let mut b = f.bytes.clone();
     b[at] = 9;
     let o = open(&b);
-    assert_eq!(o.tracks.len(), 2);
-    assert_eq!(
-        o.skipped,
-        [profluens_probe::Skipped {
-            id: 1,
-            family: "h264/annexb",
-            why: profluens_probe::SkipWhy::BadHead
-        }]
-    );
+    assert_eq!((o.tracks.len(), &o.skipped[..]), (3, &[][..]));
+    let broken = &o.tracks[0];
+    assert_eq!((broken.id, broken.family, broken.nal_length), (1, "h264/annexb", 4));
+    assert!(o.codec_head(broken).is_empty());
+}
+
+/// H.264 by a BITMAPINFOHEADER alone, as mencoder writes it, and with its parameter sets in Annex
+/// B behind the header or as the CodecPrivate, is described as the demuxer plays it.
+#[test]
+fn an_h264_track_without_a_record_is_described() {
+    let sets = [&[0, 0, 0, 1][..], &SPS, &[0, 0, 0, 1], &PPS].concat();
+    let vfw = |sets: &[u8]| {
+        let mut header = vec![0u8; 40];
+        header[0] = 40;
+        header[16..20].copy_from_slice(b"H264");
+        header.extend_from_slice(sets);
+        header
+    };
+    let cases = [
+        ("V_MS/VFW/FOURCC", vfw(&[]), &[][..], 4),
+        ("V_MS/VFW/FOURCC", vfw(&sets), &sets[..], 0),
+        ("V_MPEG4/ISO/AVC", sets.clone(), &sets[..], 0),
+        ("V_MPEG4/ISO/AVC", Vec::new(), &[][..], 4),
+    ];
+    for (codec, private, head, nal_length) in cases {
+        let entry = [
+            uel(&[0xD7], 1),
+            uel(&[0x83], 1),
+            el(&[0x86], codec.as_bytes()),
+            el(&[0x63, 0xA2], &private),
+            el(&[0xE0], &[uel(&[0xB0], 128), uel(&[0xBA], 96)].concat()),
+        ];
+        let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &entry.concat()));
+        let info = el(&[0x15, 0x49, 0xA9, 0x66], &uel(&[0x2A, 0xD7, 0xB1], 1_000_000));
+        let cluster = el(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &[uel(&[0xE7], 0), block(1, 0, 0x80, &avc_frame(&SPS))].concat(),
+        );
+        let ebml = el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x82], b"matroska"));
+        let segment = el(&[0x18, 0x53, 0x80, 0x67], &[info, tracks, cluster].concat());
+        let o = open(&[ebml, segment].concat());
+        assert!(o.skipped.is_empty(), "{codec} {:?}", o.skipped);
+        let t = &o.tracks[0];
+        assert_eq!((t.family, t.nal_length), ("h264/annexb", nal_length), "{codec}");
+        assert_eq!(o.codec_head(t), head, "{codec}");
+    }
 }
 
 /// Cues ahead of the Clusters are in the head, read with it and never again, whether the window

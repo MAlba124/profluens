@@ -659,14 +659,22 @@ struct Shape<'a> {
     ahead: u32,
     /// The text tracks, with the same cues.
     texts: u32,
-    /// Bytes each `moof` is filled up with, and those that part it from its `mdat`.
+    /// Bytes each `moof` is filled up with, and those that part it from its `mdat`, or that lie
+    /// ahead of the first sample in the `mdat` of one `behind`.
     pad: usize,
     parted: usize,
+    /// The captions of a fragment lie in an `mdat` of their own behind that of its pictures.
+    apart: bool,
     /// The fragments state no decode time.
     timeless: bool,
     /// The `moov` holds the samples of the first `every` seconds, no `moof` does.
     hybrid: bool,
+    /// It lies behind them, as AVFoundation records.
+    behind: bool,
 }
+
+/// The octets of the `ftyp`.
+const FTYP: usize = 20;
 
 struct Fragmented {
     file: Vec<u8>,
@@ -682,7 +690,8 @@ fn fragmented(every: u32, text: Option<&[(u32, u32, &str)]>, listed: Listed) -> 
 }
 
 fn shaped(shape: &Shape<'_>) -> Fragmented {
-    let &Shape { every, text, listed, ahead, texts, pad, parted, timeless, hybrid } = shape;
+    let &Shape { every, text, listed, ahead, texts, pad, parted, apart, timeless, hybrid, behind } =
+        shape;
     let texts = if text.is_some() { 2..2 + texts } else { 2..2 };
     let mut vp09 = vec![0u8; 78];
     vp09[7] = 1;
@@ -744,6 +753,12 @@ fn shaped(shape: &Shape<'_>) -> Fragmented {
                 cues.iter().zip(&words).map(|(cue, w)| (cue.1 * 1000, w.len() as u32)).collect();
             let data =
                 [vec![b'V'; WIDE * every as usize], words.concat().repeat(texts.len())].concat();
+            if behind && from == 0 {
+                file.truncate(FTYP);
+                let head = head(&pictures, &rows, (FTYP + 8 + parted) as u32);
+                let data = [vec![0; parted], data].concat();
+                return [&boxed(b"mdat", &data), &head[FTYP..]].concat();
+            }
             if hybrid && from == 0 {
                 let at = head(&pictures, &rows, 0).len() as u32 + 8;
                 file = head(&pictures, &rows, at);
@@ -751,7 +766,7 @@ fn shaped(shape: &Shape<'_>) -> Fragmented {
             }
             let moof = |head: u32| {
                 let mut body = traf(1, from, head, &pictures);
-                let mut at = head + every * WIDE as u32;
+                let mut at = head + every * WIDE as u32 + if apart { 8 } else { 0 };
                 for (id, first) in texts.clone().filter_map(|id| Some((id, cues.first()?))) {
                     body.extend(traf(id, first.0, at, &rows));
                     at += rows.iter().map(|row| row.1).sum::<u32>();
@@ -761,7 +776,9 @@ fn shaped(shape: &Shape<'_>) -> Fragmented {
             };
             let part = if parted > 0 { boxed(b"free", &vec![0; parted]) } else { Vec::new() };
             let moof = moof((moof(0).len() + part.len()) as u32 + 8);
-            [moof, part, boxed(b"mdat", &data)].concat()
+            let (seen, read) = data.split_at(if apart { WIDE * every as usize } else { 0 });
+            let seen = if apart { boxed(b"mdat", seen) } else { Vec::new() };
+            [moof, part, seen, boxed(b"mdat", read)].concat()
         })
         .collect();
 
@@ -782,7 +799,7 @@ fn shaped(shape: &Shape<'_>) -> Fragmented {
         let rows: Vec<(u32, u32)> = at
             .iter()
             .zip(0..)
-            .skip(hybrid.into())
+            .skip((hybrid || behind).into())
             .step_by(nth)
             .map(|(at, n)| (n * every * 1000, *at as u32))
             .collect();
@@ -1023,6 +1040,49 @@ fn a_seek_into_the_samples_the_moov_holds_puts_no_caption_out_twice() {
     assert_eq!((pushed.captions, ran.captions), (3, 0), "only a pushed run goes back for them");
 }
 
+/// The last caption a `moov` holds is up as long as its `stts` states, the fragments behind it
+/// name the next one only later.
+#[test]
+fn the_last_caption_a_moov_holds_lasts_as_it_states() {
+    let cues = [(0, 1, ""), (1, 2, "up"), (12, 4, "next")];
+    let shape = Shape { every: 6, text: Some(&cues), texts: 1, hybrid: true, ..Shape::default() };
+    let film = shaped(&shape);
+    let mut reader = film.reader();
+    reader.push_bytes(&film.file);
+    let samples = std::iter::from_fn(|| reader.next_sample());
+    let spans: Vec<_> =
+        samples.filter(|sample| sample.track_index == 1).map(|sample| sample.span).collect();
+    assert_eq!(spans, [Some(1000), Some(2000), Some(4000)]);
+}
+
+/// The head an open hands over leaves the `mdat` ahead of the `moov` out. A seek into the samples
+/// the tables hold goes back for them, one past them goes to its fragment. The first sample may
+/// lie further into the file than the `moov` is long.
+#[test]
+fn a_seek_reaches_the_samples_stored_ahead_of_a_moov() {
+    for parted in [0, 4096] {
+        let listed = Listed::Mfra(1);
+        let film = shaped(&Shape { every: 4, listed, behind: true, parted, ..Shape::default() });
+        let behind = &film.file[FTYP + 8 + parted + 4 * WIDE..];
+        let moov = u32::from_be_bytes(behind[..4].try_into().unwrap()) as usize;
+        let head = [&film.file[..FTYP], &behind[..moov]].concat();
+        assert_eq!(head.len() < FTYP + 8 + parted, parted > 0);
+        for (point, first, from) in [(0, 0, 0), (2_500, 2, 0), (9_500, 9, film.at[2])] {
+            let point = point * 1_000_000;
+            let mut reader = Mp4Reader::indexed(&head, &film.mfra).expect("resolves");
+            let restart = reader.tables().restart(point, point, &|_| true);
+            assert_eq!(restart.to_byte, from, "{parted}");
+            reader.seek_stream(restart.to_byte, Some(point), point);
+            reader.push_bytes(&film.file[from as usize..]);
+            let stamps: Vec<i64> = std::iter::from_fn(|| reader.next_sample())
+                .map(|sample| sample.pts / 1000)
+                .collect();
+            let want: Vec<i64> = (first..i64::from(PICTURES)).collect();
+            assert_eq!(stamps, want, "{point} {parted}");
+        }
+    }
+}
+
 /// Nothing lists a fragment. Those walked while it played are looked through for a seek back.
 #[test]
 fn a_seek_back_in_a_movie_without_an_index_looks_through_the_fragments_walked() {
@@ -1056,6 +1116,22 @@ fn a_head_parted_from_its_data_is_followed_to_the_caption_up() {
     let asked = ran.asked_below(parted.at[5]);
     assert_eq!(asked[..1], parted.heads(2, &[8]), "no fragment before the caption's");
     assert_eq!(asked.len(), 3, "the head, its data's and the caption, {asked:?}");
+}
+
+/// A `moof` whose captions lie in the second `mdat` behind it, with its time and without.
+#[test]
+fn a_caption_in_an_mdat_of_its_own_is_found() {
+    let cues = [(0, 4, "stale"), (4, 16, "up"), (20, 6, "next")];
+    for timeless in [false, true] {
+        let shape = Shape { every: 2, text: Some(&cues), texts: 1, ..Shape::default() };
+        let ran = shaped(&Shape { apart: true, timeless, ..shape }).seek(
+            true,
+            10_500,
+            SeekMode::Accurate,
+        );
+        assert_eq!(ran.after_flush(0).first(), Some(&(10 * S)), "timeless {timeless}");
+        assert_eq!(ran.after_flush(1), [4 * S, 20 * S], "timeless {timeless}");
+    }
 }
 
 /// Heads that state no time take it from the walk that came by them.

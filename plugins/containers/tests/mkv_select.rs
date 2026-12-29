@@ -79,10 +79,11 @@ impl Element for Feed {
     }
 }
 
-static SINK_OFFERS: [OfferDesc; 4] = [
+static SINK_OFFERS: [OfferDesc; 5] = [
     OfferDesc::any("vp8"),
     OfferDesc::any("aac"),
     OfferDesc::any("subtitle/srt"),
+    OfferDesc::any("mpeg2"),
     OfferDesc::any("bytes"),
 ];
 static SINK_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &SINK_OFFERS }];
@@ -337,6 +338,55 @@ fn a_switch_sends_the_source_back_for_the_new_track_alone() {
     );
 }
 
+/// Pictures timed by decode order wait for their order. Those of a track switched off are not to
+/// come out when it is on again.
+#[test]
+fn a_track_switched_on_again_has_no_picture_of_before() {
+    const PLACES: [u64; 10] = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8];
+    let mut bitmap = [40u32, 64, 48, 0x18_0001].map(u32::to_le_bytes).concat();
+    bitmap.extend(b"MPG2");
+    bitmap.extend([0; 20]);
+    let video = |number| TrackConfig::video(number, "V_MS/VFW/FOURCC", bitmap.clone(), 64, 48);
+    let mut writer = MatroskaWriter::new(vec![video(1), video(2)]);
+    writer.enable_cues();
+    let mut stream = Vec::new();
+    writer.write_header(&mut stream).unwrap();
+    for at in 0..END_MS / 40 {
+        // I P B B P B B P B B
+        let kind = [1, 2, 3, 3, 2, 3, 3, 2, 3, 3][at as usize % 10];
+        for track in 1..3 {
+            let picture = [track, at as u8, 0, 0, 1, 0, 0, kind << 3];
+            let time = at * 40_000_000;
+            writer.write_frame(&mut stream, track.into(), time, &picture, kind == 1).unwrap();
+        }
+    }
+    writer.finalize(&mut stream);
+    let mut r = Rig::new(&stream);
+    let (first, before) = r.play(0);
+    let mut run = r.p.step(Arc::new(r.clock.clone())).expect("step");
+    let reach = |taken: &Taken, ms: u64| {
+        let taken = Arc::clone(taken);
+        move || stamps(&taken).iter().any(|at| *at >= ms)
+    };
+    assert!(!r.run(&mut run, reach(&before, 280)));
+    let (second, other) = r.play(1);
+    r.p.remove(first, Leave::Cut).expect("remove");
+    r.p.commit().expect("commit");
+    assert!(!r.run(&mut run, reach(&other, 900)));
+    let &(key, byte) = cues_of(&stream).iter().rev().find(|cue| cue.0 <= 800_000_000).unwrap();
+    let (_, again) = r.play(0);
+    r.p.remove(second, Leave::Cut).expect("remove");
+    let targets = [(r.src, byte, Timestamp(key)), (r.demux, byte, Timestamp(key))];
+    r.p.commit_at(Timestamp(key), &targets).expect("commit");
+    assert!(r.run(&mut run, || false), "the run ends");
+    run.finish().expect("finish");
+    let again = again.lock().unwrap().clone();
+    let want: Vec<([u8; 2], u64)> = (20..END_MS as usize / 40)
+        .map(|at| ([1, at as u8], (at as u64 / 10 * 10 + PLACES[at % 10]) * 40))
+        .collect();
+    assert_eq!(again, want);
+}
+
 #[test]
 fn a_switch_that_names_no_target_starts_the_new_track_where_the_reader_is() {
     let stream = movie();
@@ -466,8 +516,7 @@ fn a_restart_drops_what_the_track_parked_and_the_other_tracks_keep_theirs() {
 /// The seek index of the Cues is computed once a set of linked tracks. A seek computes none, a
 /// link that changes the set computes it once, and one back to a set seen lately none. The
 /// captions are not computed again for any of them. What preroll logs is not handed to the
-/// writer, so the counts start at the start. The first buffer pushed computes the set once
-/// more, the captions placed by their cues are read aside only of a pulled source.
+/// writer, so the counts start at the start.
 #[test]
 fn the_cued_entries_are_computed_once_a_linked_set() {
     let stream = movie_with_text(&[100, 1_900, 2_200]);
@@ -487,20 +536,20 @@ fn the_cued_entries_are_computed_once_a_linked_set() {
     r.p.commit_at(Timestamp(at), &[(r.src, byte, Timestamp(at))]).expect("seek");
     assert!(!r.run(&mut run, past(1_000)));
     assert_eq!(*r.flushes.lock().unwrap(), [byte], "the seek went back");
-    assert_eq!(events.count("entries"), 2, "the set at start and pushed, none for the seek");
+    assert_eq!(events.count("entries"), 1, "the set at start, none for the seek");
     let entries = |r: &Rig| r.p.index(r.demux).expect("an index").entries.clone();
     let all = entries(&r);
     r.p.remove(text, Leave::Cut).expect("remove");
     r.p.commit().expect("commit");
     assert!(!r.run(&mut run, past(1_400)));
-    assert_eq!(events.count("entries"), 3, "the set without the captions");
+    assert_eq!(events.count("entries"), 2, "the set without the captions");
     assert_ne!(entries(&r), all, "the set without the captions is published");
     let (_, _again) = r.play(3);
     r.p.commit().expect("commit");
     assert!(r.run(&mut run, || false), "the run ends");
     run.finish().expect("finish");
     assert_eq!(events.count("relink"), 2, "the captions unlinked and linked again");
-    assert_eq!(events.count("entries"), 3, "the set at start is kept");
+    assert_eq!(events.count("entries"), 2, "the set at start is kept");
     assert_eq!(entries(&r), all, "the kept set is published again");
     assert_eq!(events.count("captions"), 0, "the captions once at preroll");
 }

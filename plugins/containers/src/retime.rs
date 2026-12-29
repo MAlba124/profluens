@@ -1,7 +1,8 @@
-//! Presentation stamps for an AVI's video. AVI places a chunk by its index alone, in decode
-//! order, so a stream with B-frames presents out of it. Each unit keeps its place in decode order
-//! and is stamped with the slot of the unit at its place in presentation order, the k-th picture
-//! shown takes the k-th unit's chunk time. DivX and XviD packed B-frames are unpacked first, the
+//! Presentation stamps for the video of an AVI, and of a Matroska track that took its codec and its
+//! times from one. AVI places a chunk by its index alone, in decode order, so a stream with
+//! B-frames presents out of it. Each unit keeps its place in decode order and is stamped with the
+//! slot of the unit at its place in presentation order, the k-th picture shown takes the k-th
+//! earliest chunk time. DivX and XviD packed B-frames are unpacked first, the
 //! second VOP of a packed chunk takes the place and the time of the chunk after it, the
 //! placeholder N-VOP that chunk holds is dropped.
 
@@ -10,22 +11,30 @@ use std::collections::VecDeque;
 use profluens_codec_parsers::annexb::start_code;
 use profluens_codec_parsers::bits::{BitReader, de_emulate};
 use profluens_codec_parsers::h264parse::{self, Nal, PocState, Pps, Sps};
+use profluens_codec_parsers::h265parse;
+use profluens_core::buffer::BufferFlags;
 
 /// How a stream's presentation order follows from its units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     /// MPEG-4 part 2, a B-VOP shows as it is decoded, an I, P or S VOP once the next of them is.
     Vop,
+    /// MPEG-1 and MPEG-2, as MPEG-4 part 2 by the picture_coding_type.
+    Picture,
     /// H.264 by picture order count, the lowest waiting shows once more than the reorder depth
     /// wait, an IDR shows all before it first.
     Poc,
+    /// HEVC the same way, an IRAP picture that starts a coded video sequence shows all before it.
+    HevcPoc,
 }
 
 impl Order {
     pub fn of(family: &str) -> Option<Self> {
         match family {
-            crate::avi::codec::FAMILY_MPEG4_ASP => Some(Self::Vop),
+            "mpeg4/asp" => Some(Self::Vop),
+            "mpeg1" | "mpeg2" => Some(Self::Picture),
             "h264/annexb" => Some(Self::Poc),
+            "h265/annexb" => Some(Self::HevcPoc),
             _ => None,
         }
     }
@@ -34,9 +43,8 @@ impl Order {
 /// What becomes of a chunk's bytes, in the order given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// Bytes `from..to` of the chunk are the next unit, `key` its keyframe flag, None to keep
-    /// the chunk's.
-    Unit { from: usize, to: usize, key: Option<bool> },
+    /// Bytes `from..to` of the chunk are the next unit, a key where the chunk is one.
+    Unit { from: usize, to: usize },
     /// The stashed B-VOP is the next unit, never a key.
     Unstash,
     /// Bytes `from..to` wait as the stash for the chunk that holds their place.
@@ -65,7 +73,8 @@ pub struct Retime {
     order: Order,
     /// Per unit not yet out, decode order, its stamp once shown.
     stamps: VecDeque<Option<u64>>,
-    /// Chunk times of the units not yet shown, decode order.
+    /// Chunk times of the units not yet shown, the earliest first. A muxer that wrote
+    /// presentation times gives them out of order, each picture then gets its own back.
     slots: VecDeque<u64>,
     /// Decode index of the first of `stamps`, and of the next unit.
     base: u64,
@@ -74,7 +83,9 @@ pub struct Retime {
     last: Option<u64>,
     /// The last chunk time given.
     last_in: Option<u64>,
+    /// How far chunks are apart, the last two where the stream states nothing.
     step: u64,
+    stated: bool,
     /// Bits of vop_time_increment, from the last VOL.
     time_bits: Option<u32>,
     /// The I, P or S VOP waiting for the next one.
@@ -89,11 +100,23 @@ pub struct Retime {
     sps: Vec<Sps>,
     pps: Vec<Pps>,
     nals: Vec<Nal>,
+    hevc: Hevc,
+}
+
+/// What orders an HEVC stream's pictures.
+#[derive(Default)]
+struct Hevc {
+    poc: h265parse::PocState,
+    sps: Vec<h265parse::Sps>,
+    pps: Vec<h265parse::Pps>,
+    nals: Vec<h265parse::Nal>,
+    /// No picture since the start or an end of sequence.
+    fresh: bool,
 }
 
 impl Retime {
-    /// A stream of `order` whose chunks are `step` ns apart, `head` its codec head, a VOL or
-    /// parameter sets, in band ones are read as they come.
+    /// A stream of `order` whose chunks are `step` ns apart, 0 when it does not say, `head` its
+    /// codec head, a VOL or parameter sets, in band ones are read as they come.
     // Cold path, once per stream.
     #[allow(clippy::disallowed_methods)]
     pub fn new(order: Order, step: u64, head: &[u8]) -> Self {
@@ -106,6 +129,7 @@ impl Retime {
             last: None,
             last_in: None,
             step,
+            stated: step > 0,
             time_bits: None,
             pending: None,
             stashed: false,
@@ -116,10 +140,13 @@ impl Retime {
             sps: Vec::new(),
             pps: Vec::new(),
             nals: Vec::with_capacity(16),
+            hevc: Hevc { fresh: true, ..Hevc::default() },
         };
         match order {
             Order::Vop => r.time_bits = starts(head).2.and_then(|at| vol_time_bits(head, at)),
+            Order::Picture => {}
             Order::Poc => r.param_sets(head),
+            Order::HevcPoc => r.hevc_param_sets(head),
         }
         r
     }
@@ -133,6 +160,8 @@ impl Retime {
         self.waiting.clear();
         (self.epoch, self.mmco5) = (0, false);
         self.poc.reset();
+        self.hevc.poc.reset();
+        self.hevc.fresh = true;
     }
 
     /// Units given and not yet out.
@@ -144,7 +173,12 @@ impl Retime {
     pub fn chunk(&mut self, data: &[u8], slot: u64, acts: &mut Vec<Act>) {
         match self.order {
             Order::Vop => self.vop_chunk(data, slot, acts),
-            Order::Poc => self.poc_chunk(data, slot, acts),
+            Order::Picture => {
+                acts.push(Act::Unit { from: 0, to: data.len() });
+                // no picture to order by, it shows as decoded
+                self.decoded(slot, Some(picture_kind(data).unwrap_or(Vop::B)));
+            }
+            Order::Poc | Order::HevcPoc => self.poc_chunk(data, slot, acts),
         }
         if self.stamps.len() > MOST_HELD {
             self.show_front();
@@ -177,17 +211,27 @@ impl Retime {
         Some(stamp)
     }
 
+    /// The slot a step behind the last chunk's.
+    fn follows(&self) -> u64 {
+        self.last_in.map_or(0, |last| last.saturating_add(self.step))
+    }
+
+    /// Every unit not yet out shows now.
+    fn show_all(&mut self) {
+        if let Some(before) = self.pending.take() {
+            self.show(before);
+        }
+        self.show_waiting(0);
+    }
+
     /// The stream ended, every unit is shown, a stash left goes as a unit onto `acts`.
     pub fn finish(&mut self, acts: &mut Vec<Act>) {
         if std::mem::take(&mut self.stashed) {
             acts.push(Act::Unstash);
-            let slot = self.last_in.map_or(0, |l| l + self.step);
+            let slot = self.follows();
             self.decoded(slot, Some(Vop::B));
         }
-        if let Some(p) = self.pending.take() {
-            self.show(p);
-        }
-        self.show_waiting(0);
+        self.show_all();
     }
 
     fn vop_chunk(&mut self, data: &[u8], slot: u64, acts: &mut Vec<Act>) {
@@ -211,7 +255,7 @@ impl Retime {
             0 if data.len() <= 1 => {}
             // no VOP to order by, it goes as it came and shows as decoded
             0 => {
-                acts.push(Act::Unit { from: 0, to: data.len(), key: None });
+                acts.push(Act::Unit { from: 0, to: data.len() });
                 self.decoded(slot, Some(Vop::B));
             }
             1 => {
@@ -231,7 +275,7 @@ impl Retime {
                     return;
                 }
                 let k = kind(vops[0]);
-                acts.push(Act::Unit { from: 0, to: data.len(), key: Some(k == Vop::I) });
+                acts.push(Act::Unit { from: 0, to: data.len() });
                 self.decoded(slot, Some(k));
             }
             _ => {
@@ -239,7 +283,7 @@ impl Retime {
                     acts.push(Act::Drop);
                 }
                 let k = kind(vops[0]);
-                acts.push(Act::Unit { from: 0, to: vops[1], key: Some(k == Vop::I) });
+                acts.push(Act::Unit { from: 0, to: vops[1] });
                 self.decoded(slot, Some(k));
                 acts.push(Act::Stash { from: vops[1], to: data.len() });
                 self.stashed = true;
@@ -269,7 +313,29 @@ impl Retime {
     }
 
     fn poc_chunk(&mut self, data: &[u8], slot: u64, acts: &mut Vec<Act>) {
-        acts.push(Act::Unit { from: 0, to: data.len(), key: None });
+        acts.push(Act::Unit { from: 0, to: data.len() });
+        let picture = match self.order {
+            Order::HevcPoc => self.hevc_picture(data),
+            _ => self.avc_picture(data),
+        };
+        let Some((epoch, poc, reorder)) = picture else {
+            // no picture to order, it keeps its time and those that wait wait on
+            self.unordered(slot);
+            return;
+        };
+        if epoch != self.epoch {
+            // ahead of the new slot, the times may start over there
+            self.show_waiting(0);
+            self.epoch = epoch;
+        }
+        let idx = self.decoded(slot, None);
+        let at = self.waiting.partition_point(|&(e, p, _)| (e, p) <= (epoch, poc));
+        self.waiting.insert(at, (epoch, poc, idx));
+        self.show_waiting(reorder);
+    }
+
+    /// The epoch, POC and reorder depth of the unit's picture, its parameter sets taken in.
+    fn avc_picture(&mut self, data: &[u8]) -> Option<(u32, i32, usize)> {
         let mut nals = std::mem::take(&mut self.nals);
         h264parse::split_nals_into(data, &mut nals);
         let mut picture = None;
@@ -283,20 +349,57 @@ impl Retime {
             }
         }
         self.nals = nals;
-        let idx = self.decoded(slot, None);
-        let Some(Some((epoch, poc, reorder))) = picture else {
-            // no picture to order, it shows after all before it
-            self.show_waiting(0);
-            self.show(idx);
-            return;
-        };
-        if epoch != self.epoch {
-            self.show_waiting(0);
-            self.epoch = epoch;
+        picture.flatten()
+    }
+
+    /// [`avc_picture`](Self::avc_picture) of HEVC.
+    fn hevc_picture(&mut self, data: &[u8]) -> Option<(u32, i32, usize)> {
+        let mut nals = std::mem::take(&mut self.hevc.nals);
+        h265parse::split_nals_into(data, &mut nals);
+        let mut picture = None;
+        for nal in &nals {
+            match nal.nal_type {
+                h265parse::NAL_SPS | h265parse::NAL_PPS => self.hevc.param_set(nal, data),
+                h265parse::NAL_EOS => self.hevc.fresh = true,
+                slice if h265parse::is_slice_nal(slice) && picture.is_none() => {
+                    picture = Some(self.hevc_order(nal, data));
+                }
+                _ => {}
+            }
         }
-        let at = self.waiting.partition_point(|&(e, p, _)| (e, p) <= (epoch, poc));
-        self.waiting.insert(at, (epoch, poc, idx));
-        self.show_waiting(reorder);
+        self.hevc.nals = nals;
+        picture.flatten()
+    }
+
+    /// The epoch, POC and reorder depth of the slice segment `nal`, None when its sets are
+    /// unknown. An IRAP picture with NoRaslOutputFlag starts an epoch (8.1.3, C.5.2.2).
+    fn hevc_order(&mut self, nal: &h265parse::Nal, data: &[u8]) -> Option<(u32, i32, usize)> {
+        let (raw, kind) = (nal.raw(data), nal.nal_type);
+        let mut prefix = [0u8; 8];
+        let len = de_emulate(raw.get(2..)?, &mut prefix);
+        let mut r = BitReader::new(&prefix[..len]);
+        r.flag();
+        if h265parse::is_irap(kind) {
+            r.flag();
+        }
+        let (pps_id, hevc) = (r.ue(), &mut self.hevc);
+        let pps = hevc.pps.iter().find(|set| set.pps_id == pps_id)?;
+        let sps = hevc.sps.iter().find(|set| set.sps_id == pps.sps_id)?;
+        let sh = h265parse::parse_slice_header(raw, kind, sps, pps)?;
+        let fresh = std::mem::take(&mut hevc.fresh);
+        let starts = h265parse::is_irap(kind)
+            && (fresh || h265parse::is_idr(kind) || h265parse::is_bla(kind));
+        let poc = hevc.poc.compute(sps, &sh, kind, starts, nal.temporal_id);
+        Some((self.epoch + u32::from(starts), poc, sps.reorder_frames() as usize))
+    }
+
+    fn hevc_param_sets(&mut self, head: &[u8]) {
+        let mut nals = std::mem::take(&mut self.hevc.nals);
+        h265parse::split_nals_into(head, &mut nals);
+        for nal in &nals {
+            self.hevc.param_set(nal, head);
+        }
+        self.hevc.nals = nals;
     }
 
     /// The epoch, POC and reorder depth of the slice `n`, None when its sets are unknown. An
@@ -319,7 +422,9 @@ impl Retime {
             self.mmco5 = true;
             self.poc.reset();
         }
-        let reorder = sps.reorder_frames() as usize;
+        // Baseline has no B slices and order type 2 is that of decoding (8.2.1.3)
+        let as_decoded = sps.profile_idc == 66 || sps.pic_order_cnt_type == 2;
+        let reorder = if as_decoded { 0 } else { sps.num_reorder_frames() as usize };
         Some((epoch, top.min(bottom), reorder))
     }
 
@@ -353,20 +458,35 @@ impl Retime {
         }
     }
 
+    /// A unit out of the order of the pictures, stamped by its own `slot`.
+    fn unordered(&mut self, slot: u64) {
+        self.next += 1;
+        self.stamps.push_back(Some(slot));
+        self.last_in = Some(slot);
+    }
+
     /// A unit at `slot` in decode order, shown at once or later by its kind. Its index.
     fn decoded(&mut self, slot: u64, kind: Option<Vop>) -> u64 {
+        let refers = kind.is_some_and(|kind| kind != Vop::B);
+        // ahead of the new slot, the times may start over there
+        if let Some(before) = self.pending.take_if(|_| refers) {
+            self.show(before);
+        }
         let idx = self.next;
         self.next += 1;
         self.stamps.push_back(None);
-        self.slots.push_back(slot);
+        let at = self.slots.iter().rposition(|held| *held <= slot).map_or(0, |at| at + 1);
+        self.slots.insert(at, slot);
+        if let Some(gap) = self.last_in.and_then(|last| slot.checked_sub(last))
+            && !self.stated
+            && gap > 0
+        {
+            self.step = gap;
+        }
         self.last_in = Some(slot);
         match kind {
             Some(Vop::B) => self.show(idx),
-            Some(_) => {
-                if let Some(p) = self.pending.replace(idx) {
-                    self.show(p);
-                }
-            }
+            Some(_) => self.pending = Some(idx),
             None => {}
         }
         idx
@@ -384,13 +504,190 @@ impl Retime {
     fn show(&mut self, idx: u64) {
         let slot = match self.slots.pop_front() {
             Some(s) => s,
-            None => self.last.map_or(0, |l| l + self.step),
+            None => self.last.map_or(0, |l| l.saturating_add(self.step)),
         };
         self.last = Some(slot);
         if let Some(s) = idx.checked_sub(self.base).and_then(|i| self.stamps.get_mut(i as usize)) {
             *s = Some(slot);
         }
     }
+}
+
+impl Hevc {
+    /// An SPS or PPS takes the place of the one of its id.
+    fn param_set(&mut self, nal: &h265parse::Nal, data: &[u8]) {
+        match nal.nal_type {
+            h265parse::NAL_SPS => {
+                if let Some(sps) = h265parse::parse_sps(nal.raw(data)) {
+                    self.sps.retain(|held| held.sps_id != sps.sps_id);
+                    self.sps.push(sps);
+                }
+            }
+            h265parse::NAL_PPS => {
+                if let Some(pps) = h265parse::parse_pps(nal.raw(data)) {
+                    self.pps.retain(|held| held.pps_id != pps.pps_id);
+                    self.pps.push(pps);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A unit of a [`Reorder`] on its way out.
+pub struct Unit<'a> {
+    pub bytes: &'a [u8],
+    pub flags: BufferFlags,
+    pub duration_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    at: usize,
+    len: usize,
+    flags: BufferFlags,
+    duration_ns: Option<u64>,
+}
+
+/// Bytes held at most before all units show at once, twice a second of 4K at 250 Mbit/s.
+const MOST_BYTES: usize = 64 << 20;
+
+/// A video stream's units on their way out, held in decode order until their presentation
+/// stamps are known (`Retime`), a packed B-VOP stashed for the chunk after it. Held as copies
+/// outside the pool, a pool buffer pinned while it waits would starve a small pool, the next
+/// chunk could never be taken to free it.
+pub struct Reorder {
+    rt: Retime,
+    /// The held units' bytes, `Span`s of it, compacted once its dead front outgrows the rest.
+    arena: Vec<u8>,
+    held: VecDeque<Span>,
+    stash: Option<Span>,
+    acts: Vec<Act>,
+    /// The flags of a B-VOP unpacked.
+    unpacked: BufferFlags,
+}
+
+impl Reorder {
+    // Cold path, once per stream at preroll.
+    #[allow(clippy::disallowed_methods)]
+    pub fn new(rt: Retime, unpacked: BufferFlags) -> Self {
+        Self {
+            rt,
+            arena: Vec::new(),
+            held: VecDeque::with_capacity(MOST_HELD + 4),
+            stash: None,
+            acts: Vec::with_capacity(8),
+            unpacked,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.rt.reset();
+        self.arena.clear();
+        self.held.clear();
+        self.stash = None;
+    }
+
+    /// Takes the chunk `data` at `slot` ns, a step behind the last without one, its key flag in
+    /// `flags`. False when it holds no unit of its own.
+    pub fn push(
+        &mut self,
+        data: &[u8],
+        slot: Option<u64>,
+        flags: BufferFlags,
+        duration_ns: Option<u64>,
+    ) -> bool {
+        self.acts.clear();
+        let slot = slot.unwrap_or_else(|| self.rt.follows());
+        self.rt.chunk(data, slot, &mut self.acts);
+        let Self { arena, held, stash, acts, unpacked, .. } = self;
+        let mut keep = |from: usize, to: usize, flags: BufferFlags| {
+            let at = arena.len();
+            arena.extend_from_slice(data.get(from..to).unwrap_or_default());
+            Span { at, len: arena.len() - at, flags, duration_ns }
+        };
+        let mut own = false;
+        for act in acts.iter() {
+            match *act {
+                Act::Unit { from, to } => {
+                    held.push_back(keep(from, to, flags));
+                    own = true;
+                }
+                Act::Unstash => held.extend(stash.take()),
+                Act::Stash { from, to } => *stash = Some(keep(from, to, *unpacked)),
+                Act::Drop => *stash = None,
+            }
+        }
+        if self.arena.len() > MOST_BYTES {
+            self.rt.show_all();
+        }
+        own
+    }
+
+    /// The stream ended, every unit is stamped.
+    pub fn finish(&mut self) {
+        self.acts.clear();
+        self.rt.finish(&mut self.acts);
+        if self.acts.contains(&Act::Unstash) {
+            self.held.extend(self.stash.take());
+        }
+    }
+
+    /// The first unit is stamped now, whatever may still show before it.
+    pub fn show_front(&mut self) {
+        self.rt.show_front();
+    }
+
+    /// Whether a stamped unit waits to go out.
+    pub fn backed_up(&self) -> bool {
+        self.rt.peek().is_some()
+    }
+
+    /// The first unit in decode order with its stamp, None until that is known.
+    pub fn front(&self) -> Option<(u64, Unit<'_>)> {
+        let (pts, span) = (self.rt.peek()?, self.held.front()?);
+        let bytes = self.arena.get(span.at..span.at + span.len).unwrap_or_default();
+        Some((pts, Unit { bytes, flags: span.flags, duration_ns: span.duration_ns }))
+    }
+
+    /// The unit [`front`](Self::front) gave is out.
+    pub fn pop(&mut self) {
+        if self.rt.take().is_some() {
+            self.held.pop_front();
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        let live =
+            self.held.front().map(|s| s.at).into_iter().chain(self.stash.map(|s| s.at)).min();
+        let Some(live) = live else {
+            self.arena.clear();
+            return;
+        };
+        if live > 0 && live >= self.arena.len() / 2 {
+            self.arena.copy_within(live.., 0);
+            self.arena.truncate(self.arena.len() - live);
+            self.held.iter_mut().chain(self.stash.as_mut()).for_each(|s| s.at -= live);
+        }
+    }
+}
+
+/// The picture_coding_type of the first picture of an MPEG-1 or MPEG-2 unit (ISO/IEC 13818-2
+/// Table 6-12), a D picture shows as decoded.
+fn picture_kind(data: &[u8]) -> Option<Vop> {
+    let mut at = 0usize;
+    while let Some(code) = start_code(data, at) {
+        if data.get(code + 3) == Some(&0) {
+            return Some(match data.get(code + 5)? >> 3 & 7 {
+                1 => Vop::I,
+                2 => Vop::P,
+                _ => Vop::B,
+            });
+        }
+        at = code + 3;
+    }
+    None
 }
 
 /// The VOP start codes of `data`, up to `MOST_VOPS` of them and how many, and where a VOL

@@ -8,9 +8,9 @@ use profluens_core::memory::{Memory, SIZED_TOP};
 
 use crate::mkv::ebml::{self, ReadError, id};
 use crate::mkv::reader::{
-    MAX_HELD_ELEMENT, Track, block_addition, block_frames, block_group_parts, block_pts_ns,
-    cluster_led, cluster_tick, find_subslice, lace_stamp, parse_block_header, parse_info,
-    parsed_max,
+    DEFAULT_TIMESTAMP_SCALE, MAX_HELD_ELEMENT, Stated, Track, block_addition, block_frames,
+    block_group_parts, block_pts_ns, cluster_led, cluster_tick, find_subslice, lace_stamp,
+    parse_block_header, parse_info, parsed_max,
 };
 
 /// The first window after a start or a seek, so the first frames wait on no more.
@@ -130,6 +130,22 @@ fn followed(
     }
 }
 
+/// Whether a Cluster led by its Timestamp lies in `body`, what an element not known holds of at
+/// most [`UNKNOWN_MAX`]. Its ID is then a damaged one, as a rule that of the Cluster before.
+pub(crate) fn holds_cluster(body: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = find_subslice(&body[from..], id::CLUSTER).map(|at| from + at) {
+        // the least a Timestamp takes
+        let sized = ebml::read_size(body, at + id::CLUSTER.len());
+        let sound = sized.is_ok_and(|(size, _)| size.is_none_or(|size| size >= 2));
+        if sound && cluster_led(body, at) == Some(true) {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
 /// [`followed`] for an element not known, which may also lie ahead of its Cluster's Timestamp.
 pub(crate) fn known_after(
     after: &[u8],
@@ -208,6 +224,7 @@ pub(crate) struct Walk {
     pub(crate) resync: bool,
     pub(crate) cluster_base_tick: i64,
     pub(crate) scale: u64,
+    scale_stated: Stated<u64>,
     pub(crate) duration_ns: Option<u64>,
     /// The next window's size, from [`WINDOW`] at a restart, kept across frames.
     pub(crate) window: u32,
@@ -216,9 +233,16 @@ pub(crate) struct Walk {
     pub(crate) cluster_at: Option<u64>,
     /// The Cluster the walk is in.
     pub(crate) cluster: u64,
+    /// Where its children start.
+    pub(crate) cluster_data: u64,
     cluster_end: Option<u64>,
-    /// End of a sized Segment, past which no element of it runs.
+    /// End of the sized Segment the walk is in, past which no element of it runs. None ahead of
+    /// its header, a Void or an element not known may lie there and the Segment follow it.
     pub(crate) end: Option<u64>,
+    /// The end of the first Segment as the head states it, known ahead of its header.
+    pub(crate) head_end: Option<u64>,
+    /// Where the head ends that was read ahead of the walk and is not walked again, 0 for none.
+    pub(crate) head_len: u64,
     /// The last damage walked past since asked, the walk resynced after it.
     pub(crate) damage: Option<ReadError>,
     /// Where that damage was.
@@ -228,7 +252,20 @@ pub(crate) struct Walk {
     /// Bytes were passed unread scanning for a Cluster since asked.
     pub(crate) skipped: bool,
     vetted: Option<Vetted>,
+    /// The element being walked past whose end is not read yet.
+    claim: Option<(u64, u64)>,
+    /// The start of one that claimed more than the file holds, scanned for a Cluster in it.
+    doubt: Option<u64>,
+    /// How many did since the restart.
+    doubts: u8,
+    /// The walk starts behind the Clusters of the first Segment and ends unless the head or
+    /// Segment of another file comes before anything but what [`PASSED`] names.
+    pub(crate) behind: bool,
 }
+
+/// The most elements claiming more than the file holds a walk goes back into. Each costs a read
+/// at its end and one at its start, a file made of them would be read many times over.
+const DOUBTS: u8 = 8;
 
 impl Walk {
     pub(crate) fn new() -> Walk {
@@ -239,25 +276,43 @@ impl Walk {
             resync,
             cluster_base_tick,
             scale,
+            scale_stated: Stated::new(),
             duration_ns,
             window,
             cap: most,
             most,
             cluster_at,
             cluster: 0,
+            cluster_data: 0,
             cluster_end: None,
             end: None,
+            head_end: None,
+            head_len: 0,
             damage: None,
             damage_at: 0,
             lead: 0,
             skipped: false,
             vetted: None,
+            claim: None,
+            doubt: None,
+            doubts: 0,
+            behind: false,
         }
     }
 
     pub(crate) fn restart(&mut self, pos: u64, resync: bool) {
         (self.pos, self.resync, self.cluster_base_tick, self.window) = (pos, resync, 0, WINDOW);
         (self.cluster_at, self.cluster_end, self.vetted) = (None, None, None);
+        // from the start of the file its header says
+        self.end = self.head_end.filter(|_| pos > 0);
+        (self.claim, self.doubt, self.doubts, self.behind) = (None, None, 0, false);
+        self.scale_stated.go(&mut self.scale, pos);
+    }
+
+    /// Starts over at `pos`, past the last Cluster of the Segment, for a file joined behind it.
+    pub(crate) fn restart_behind(&mut self, pos: u64) {
+        self.restart(pos, false);
+        self.behind = true;
     }
 
     /// Damage at `pos` is noted and the walk scans on from the next octet for a Cluster.
@@ -265,6 +320,28 @@ impl Walk {
         (self.damage, self.damage_at, self.skipped) = (Some(e), self.pos, true);
         (self.resync, self.cluster_end) = (true, None);
         Step::Skip { to: self.pos + 1 }
+    }
+
+    /// The file ends here. One cut in an element ends with it, unless a Cluster lies in what that
+    /// claims, then it is damage and read past.
+    fn ended(&mut self, win: &Window) -> Step {
+        let Some((from, to)) = self.claim.filter(|_| self.doubts < DOUBTS) else {
+            return Step::End;
+        };
+        // a window of nothing starts at the end or past it, the element's last octet tells
+        let whole = match win.mem.len() {
+            0 => self.vet(to, false),
+            len => Some(to <= win.base + len as u64),
+        };
+        match whole {
+            None => return Step::Probe { offset: to - 1 },
+            Some(true) => return Step::End,
+            Some(false) => {}
+        }
+        (self.claim, self.doubt, self.resync) = (None, Some(from), true);
+        self.doubts += 1;
+        (self.cluster_end, self.window) = (None, WINDOW);
+        Step::Skip { to: from + 1 }
     }
 
     /// A body that does not parse costs its element alone.
@@ -309,7 +386,7 @@ impl Walk {
         let end = win.base + data.len() as u64;
         if self.pos < win.base || self.pos >= end {
             if win.eof && self.pos >= end {
-                return Step::End;
+                return self.ended(win);
             }
             return self.ask(self.pos, None, 0);
         }
@@ -324,16 +401,37 @@ impl Walk {
             Ok(h) => h,
             Err(ReadError::Incomplete) if win.eof => return Step::End,
             Err(ReadError::Incomplete) => return self.ask(self.pos, None, 0),
+            Err(_) if self.behind => return Step::End,
             Err(e) => return self.lost(e),
         };
+        self.claim = None;
+        if self.pos < self.head_len {
+            self.end = self.head_end;
+            return Step::Skip { to: self.head_len };
+        }
         let id = header.id;
+        if self.behind {
+            // a Segment may follow without a head of its own
+            self.behind = id != id::EBML && id != id::SEGMENT;
+            if self.behind && !PASSED.contains(&id) {
+                return Step::End;
+            }
+        }
         let data_start = win.base + header.data_start as u64;
+        // the head of another file behind this one, whatever the sizes before it still claim
+        if id == id::EBML {
+            (self.cluster_end, self.end) = (None, None);
+        }
         if id == id::SEGMENT {
+            // one inside a sized Segment ends with it, as a pushed read takes it
+            let sized = || header.size.map(|size| data_start.saturating_add(size));
+            self.end = self.end.filter(|&end| self.pos < end).or_else(sized);
+            self.cluster_end = None;
             return Step::Skip { to: data_start };
         }
         if id == id::CLUSTER {
             (self.cluster_base_tick, self.cluster_at) = (0, Some(self.pos));
-            self.cluster = self.pos;
+            (self.cluster, self.cluster_data) = (self.pos, data_start);
             self.cluster_end = header.size.map(|size| data_start.saturating_add(size));
             return Step::Skip { to: data_start };
         }
@@ -372,6 +470,8 @@ impl Walk {
             let after = data.get((elem_end - win.base) as usize..);
             let sound = match after.filter(|after| win.eof || after.len() >= PROBE as usize) {
                 _ if size > UNKNOWN_MAX => Some(false),
+                // anything may follow the last element of a sized Segment
+                Some(_) if self.end == Some(elem_end) => Some(true),
                 Some(after) => {
                     Some(known_after(after, win.eof, elem_end, (None, self.end), tracks))
                 }
@@ -384,8 +484,13 @@ impl Walk {
                 }
                 None => return Step::Probe { offset: elem_end - 1 },
             }
+            let body = &data[header.data_start..data.len().min((elem_end - win.base) as usize)];
+            if holds_cluster(body) {
+                return self.lost(ReadError::Malformed("a Cluster in an element not known"));
+            }
         }
         if !parsed {
+            self.claim = (elem_end > end).then_some((self.pos, elem_end));
             return Step::Skip { to: elem_end };
         }
         if elem_end > end {
@@ -393,8 +498,9 @@ impl Walk {
                 return self
                     .lost(ReadError::Malformed("element larger than the reader will buffer"));
             }
+            self.claim = Some((self.pos, elem_end));
             if win.eof {
-                return Step::End;
+                return self.ended(win);
             }
             return self.past_window(win, id == id::SIMPLE_BLOCK, header.data_start, elem_end);
         }
@@ -405,9 +511,9 @@ impl Walk {
                 Ok(info) => info,
                 Err(e) => return self.spoilt(e, elem_end),
             };
-            if let Some(scale) = scale {
-                self.scale = scale;
-            }
+            // absent it is the default, not what the Info of a Segment before says
+            let scale = scale.unwrap_or(DEFAULT_TIMESTAMP_SCALE);
+            self.scale_stated.read(&mut self.scale, self.pos, scale, |_| size_of::<u64>());
             self.duration_ns = ticks.map(|t| (t * self.scale as f64).round() as u64);
         } else if id == id::TIMESTAMP {
             self.cluster_base_tick = cluster_tick(body);
@@ -503,7 +609,15 @@ impl Walk {
             match ebml::read_element_header(data, cand).map(|_| cluster_led(data, cand)) {
                 Ok(Some(true)) => {
                     (self.resync, self.cluster_base_tick) = (false, 0);
-                    return Step::Skip { to: win.base + cand as u64 };
+                    // past the Segment's end its size is wrong or another's Segment was read past
+                    let at = win.base + cand as u64;
+                    self.end = self.end.filter(|&end| at < end);
+                    self.scale_stated.go(&mut self.scale, at);
+                    if let Some(from) = self.doubt.take() {
+                        let past = ReadError::Malformed("element runs past the end of the stream");
+                        (self.damage, self.damage_at, self.skipped) = (Some(past), from, true);
+                    }
+                    return Step::Skip { to: at };
                 }
                 Ok(Some(false)) => from = cand + 1,
                 Ok(None) | Err(ReadError::Incomplete) if win.eof => from = cand + 1,
@@ -761,7 +875,7 @@ impl Plan {
     /// first or at the Segment's end.
     pub(crate) fn ahead(&self, walk: &Walk) -> Option<(u64, u32)> {
         let end = self.chain_end.filter(|_| self.links.len() < AHEAD && !self.asked_all)?;
-        let room = walk.end.map_or(u64::MAX, |e| e.saturating_sub(end));
+        let room = walk.end.or(walk.head_end).map_or(u64::MAX, |e| e.saturating_sub(end));
         let len = u64::from(walk.next_len()).min(room) as u32;
         (len > 0).then_some((end, len))
     }
@@ -1399,7 +1513,7 @@ mod tests {
             ebml::write_uint(&mut entry, id::TRACK_NUMBER, number);
             element(&mut body, id::TRACK_ENTRY, &entry);
         }
-        crate::mkv::reader::parse_tracks(&body).expect("tracks")
+        crate::mkv::reader::parse_tracks(&body, &mut 0).expect("tracks")
     }
 
     /// The Cluster's and the Segment's ends when known.
@@ -1413,6 +1527,24 @@ mod tests {
         assert_eq!(walker.vet(100, false), None, "a probe out");
         walker.probed(data, &tracks_of(&[1, 2]));
         walker.vet(100, false)
+    }
+
+    /// A scan that starts in one file and meets the first Cluster of the next goes by the Info it
+    /// passed, read before the seek.
+    #[test]
+    fn a_scan_into_the_next_file_takes_up_its_scale() {
+        let mut file = vec![0x55; 100];
+        file.extend_from_slice(id::CLUSTER);
+        file.extend_from_slice(&[0xFF, 0xE7, 0x81, 0]);
+        file.resize(200, 0);
+        let pool = Pool::new(1 << 16);
+        let win = window(&pool, &file, 0, 4096);
+        let mut walk = Walk::new();
+        walk.scale_stated.read(&mut walk.scale, 60, 7, |_| 8);
+        walk.restart(20, true);
+        assert_eq!(walk.scale, 1_000_000, "the first file's");
+        assert!(matches!(walk.next(Some(&win), &[]), Step::Skip { to: 100 }));
+        assert_eq!(walk.scale, 7);
     }
 
     /// A probe mid-file, the block's last octet, `next` and more.

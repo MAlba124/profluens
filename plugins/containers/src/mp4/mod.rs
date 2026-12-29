@@ -10,6 +10,8 @@ pub mod boxes;
 pub mod chapters;
 #[cfg(feature = "mp4_mux")]
 pub mod cmaf;
+#[cfg(feature = "mp4_demux")]
+pub mod cmov;
 pub mod codec;
 #[cfg(feature = "mp4_demux")]
 pub mod edit;
@@ -38,6 +40,8 @@ mod stbl;
 pub mod writer;
 
 pub use boxes::{BoxError, FourCc};
+#[cfg(feature = "mp4_demux")]
+pub use cmov::{MAX_MOOV, plain_head, plain_moov};
 pub use codec::{SampleEntry, family_for};
 #[cfg(feature = "mp4_demux")]
 pub use element::{EMITS, Mp4Demux};

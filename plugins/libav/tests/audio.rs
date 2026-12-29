@@ -1026,6 +1026,77 @@ fn a_parsed_frame_that_is_not_to_be_heard_is_decoded_and_left_out() {
     assert_eq!(got, [8, 9, 10, 11]);
 }
 
+/// What ends in padding is heard for its duration, a parsed buffer of more than one frame too,
+/// and the count goes on from there. A duration that is not marked so cuts nothing.
+#[test]
+fn a_padded_buffer_is_cut_to_its_duration() {
+    let frames: Vec<&[u8]> = include_bytes!("fixtures/st96k_20.ac3").chunks(384).collect();
+    let decode = |padded: bool| {
+        let mut h = Harness::with_slot_size(LibavAudioDec::ac3(), SLOT);
+        let (mut pcm, mut stamps) = (Vec::new(), Vec::new());
+        let mut take = |out: Vec<profluens_core::buffer::Buffer>| {
+            for b in out {
+                stamps.push(b.pts);
+                pcm.extend_from_slice(b.memory.data());
+            }
+        };
+        // the third and the fourth in one, the first and a quarter of the second to be heard
+        for (data, pts, frames_heard) in [
+            (frames[0].to_vec(), 0, 1.0),
+            (frames[1].to_vec(), 32, 0.5),
+            (frames[2..4].concat(), 48, 1.25),
+            (frames[4].to_vec(), 88, 1.0),
+        ] {
+            let mut buf = h.alloc(&data);
+            buf.pts = Timestamp::from_millis(pts);
+            buf.duration = Timestamp::from_nanos((32e6 * frames_heard) as u64);
+            if padded {
+                buf.flags = BufferFlags::PADDED;
+            }
+            h.push(buf).expect("push");
+            take(h.drain_outputs());
+        }
+        take(h.eos().expect("eos"));
+        (pcm, stamps)
+    };
+    let ((cut, stamps), (whole, _)) = (decode(true), decode(false));
+    let frame = whole.len() / 5;
+    assert_eq!(frame, 1536 * 4);
+    let want = [&whole[..frame * 3 / 2], &whole[frame * 2..frame * 13 / 4], &whole[frame * 4..]];
+    assert_eq!(cut, want.concat());
+    assert_eq!(stamps.first(), Some(&Timestamp::ZERO));
+    assert!(stamps.last().is_some_and(|last| last.0 <= 88_000_000), "{stamps:?}");
+}
+
+/// Packets that are not parsed are cut as well, one that is all padding is not heard.
+#[test]
+fn a_padded_packet_is_cut_to_its_duration() {
+    let Some(bytes) = stream("lc_pad.aac", 2, &["-c:a", "aac", "-b:a", "96k", "-f", "adts"]) else {
+        return;
+    };
+    let (asc, units) = support::adts_to_raw(&bytes);
+    let run = |heard: Option<u64>| {
+        let mut h = Harness::with_slot_size(LibavAudioDec::aac(), SLOT);
+        let mut pcm = Vec::new();
+        for (index, unit) in std::iter::once(&asc).chain(&units[..9]).enumerate() {
+            let mut buf = h.alloc(unit);
+            if let Some(ns) = heard.filter(|_| index == 9) {
+                (buf.duration, buf.flags) = (Timestamp::from_nanos(ns), BufferFlags::PADDED);
+            }
+            h.push(buf).expect("push");
+            h.drain_outputs().iter().for_each(|b| pcm.extend_from_slice(b.memory.data()));
+        }
+        h.eos().expect("eos").iter().for_each(|b| pcm.extend_from_slice(b.memory.data()));
+        pcm
+    };
+    let whole = run(None);
+    let frame = whole.len() / 9;
+    let rate = 48_000;
+    let (part, none) = (run(Some(256 * 1_000_000_000 / rate)), run(Some(0)));
+    assert_eq!(part, whole[..frame * 8 + frame / 4]);
+    assert_eq!(none, whole[..frame * 8]);
+}
+
 /// The packets of a program stream begin inside a frame and state the time of the next one.
 #[test]
 fn a_pause_in_ac3_cut_by_size_is_followed_by_the_stamps_of_the_frames_that_begin() {

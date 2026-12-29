@@ -19,7 +19,8 @@ use profluens_core::error::Error;
 use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc, Value, ValueDesc};
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
-use profluens_libav::{LibavMpeg2Dec, LibavMpeg4Dec};
+use profluens_core::time::Timestamp;
+use profluens_libav::{LibavAudioDec, LibavMpeg2Dec, LibavMpeg4Dec};
 
 const W: i64 = 128;
 const H: i64 = 96;
@@ -147,6 +148,8 @@ static RAW_FIELDS: [FieldDesc; 3] = [
 static RAW_OFFERS: [OfferDesc; 1] = [OfferDesc { family: "video/raw", fields: &RAW_FIELDS }];
 static CODED_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &CODED_OFFERS }];
 static RAW_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &RAW_OFFERS }];
+static SOUND_OFFERS: [OfferDesc; 1] = [OfferDesc::any("audio/raw")];
+static SOUND_PADS: [PadDesc; 1] = [PadDesc { name: "sink", offers: &SOUND_OFFERS }];
 const fn rec_desc(pads: &'static [PadDesc]) -> ElementDesc {
     ElementDesc {
         name: "recsink",
@@ -163,10 +166,12 @@ const fn rec_desc(pads: &'static [PadDesc]) -> ElementDesc {
 }
 static CODED_DESC: ElementDesc = rec_desc(&CODED_PADS);
 static RAW_DESC: ElementDesc = rec_desc(&RAW_PADS);
+static SOUND_DESC: ElementDesc = rec_desc(&SOUND_PADS);
 
 #[derive(Default)]
 struct Recorded {
     buffers: Vec<(BufferFlags, Vec<u8>)>,
+    stamps: Vec<Timestamp>,
     family: String,
     width: i64,
     height: i64,
@@ -197,6 +202,7 @@ impl Element for RecSink {
         }
         while let Some(buf) = inputs.pop() {
             rec.buffers.push((buf.flags, buf.memory.data().to_vec()));
+            rec.stamps.push(buf.pts);
         }
         Ok(Flow::Ok)
     }
@@ -204,16 +210,24 @@ impl Element for RecSink {
 
 /// `mp4demux` into `dec` when given, else straight into a sink of the coded family.
 fn run(name: &str, dec: Option<Box<dyn Element>>) -> Recorded {
-    let file = fixture(name);
+    let desc = if dec.is_some() { &RAW_DESC } else { &CODED_DESC };
+    run_file(name, fixture(name), dec, desc)
+}
+
+fn run_file(
+    name: &str,
+    file: Vec<u8>,
+    dec: Option<Box<dyn Element>>,
+    desc: &'static ElementDesc,
+) -> Recorded {
     let head = head_through_moov(&file);
     let mut p = Pipeline::new();
     let src = p.add(ByteSrc { data: file, pos: 0 });
     let demux = p.add(Mp4Demux::new(head));
     p.link(src.src(ByteSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let added = p.preroll().expect("preroll").srcs;
-    assert_eq!(added.len(), 1, "{name}: one video track");
+    assert_eq!(added.len(), 1, "{name}: one track");
     let rec = Arc::new(Mutex::new(Recorded::default()));
-    let desc = if dec.is_some() { &RAW_DESC } else { &CODED_DESC };
     let sink = p.add(RecSink { desc, rec: Arc::clone(&rec) });
     let from = added[0].element.src(added[0].pad);
     match dec {
@@ -262,7 +276,11 @@ fn the_demuxer_leads_with_the_decoder_specific_info_and_flags_the_sync_samples()
 }
 
 fn decodes(name: &str, dec: impl Element + 'static) {
-    let rec = run(name, Some(Box::new(dec)));
+    decodes_file(name, fixture(name), dec);
+}
+
+fn decodes_file(name: &str, file: Vec<u8>, dec: impl Element + 'static) {
+    let rec = run_file(name, file, Some(Box::new(dec)), &RAW_DESC);
     assert_eq!((rec.family.as_str(), rec.width, rec.height), ("video/raw", W, H), "{name}");
     assert_eq!(rec.buffers.len(), FRAMES, "{name}: every frame decodes");
     let i420 = (W * H + 2 * (W / 2) * (H / 2)) as usize;
@@ -281,4 +299,49 @@ fn mpeg1_and_mpeg2_in_mp4_decode_through_libav() {
 #[test]
 fn mpeg4_in_mp4_decodes_through_libav() {
     decodes("mp4v_mpeg4.mp4", LibavMpeg4Dec::new());
+}
+
+/// QuickTime names a picture codec by the entry alone, and FFmpeg puts what an `esds` leads it
+/// with into a `glbl`.
+#[test]
+fn quicktime_entries_of_the_same_codecs_decode_through_libav() {
+    let named = |name: &str, kind: &[u8; 4], config: &[u8; 4]| {
+        let mut file = fixture(name);
+        let place = |kind: &[u8; 4]| file.windows(4).position(|at| at == kind).expect("the box");
+        let (entry, esds) = (place(b"mp4v"), place(b"esds"));
+        file[entry..entry + 4].copy_from_slice(kind);
+        file[esds..esds + 4].copy_from_slice(config);
+        file
+    };
+    for kind in [b"m2v1", b"xdv7", b"mx5p"] {
+        decodes_file("mpeg2", named("mp4v_mpeg2.mp4", kind, b"free"), LibavMpeg2Dec::new());
+    }
+    decodes_file("mpeg1", named("mp4v_mpeg1.mp4", b"m1v ", b"free"), LibavMpeg2Dec::new());
+    decodes_file("esds", named("mp4v_mpeg4.mp4", b"DIVX", b"esds"), LibavMpeg4Dec::new());
+
+    // the head goes to the front of its box, what is left of that box behind it
+    let mut file = named("mp4v_mpeg4.mp4", b"XVID", b"glbl");
+    let reader = Mp4Reader::new(&head_through_moov(&fixture("mp4v_mpeg4.mp4"))).expect("resolves");
+    let head = &reader.tracks()[0].entry.config_record;
+    let glbl = file.windows(4).position(|at| at == b"glbl").expect("the box") - 4;
+    let size = u32::from_be_bytes(file[glbl..glbl + 4].try_into().unwrap()) as usize;
+    let rest = size - 8 - head.len();
+    file[glbl..glbl + 4].copy_from_slice(&(8 + head.len() as u32).to_be_bytes());
+    file[glbl + 8..glbl + 8 + head.len()].copy_from_slice(head);
+    let free = glbl + 8 + head.len();
+    file[free..free + 4].copy_from_slice(&(rest as u32).to_be_bytes());
+    file[free + 4..free + 8].copy_from_slice(b"free");
+    decodes_file("glbl", file, LibavMpeg4Dec::new());
+}
+
+/// Vorbis by the object type FFmpeg gives it, its headers laced. The first packet decodes to
+/// nothing and the edit cuts its 128 ticks, so the sound starts at 0.
+#[test]
+fn vorbis_in_mp4_decodes_from_where_its_edit_starts() {
+    let dec = Box::new(LibavAudioDec::vorbis());
+    let rec = run_file("vorbis", fixture("vorbis.mp4"), Some(dec), &SOUND_DESC);
+    assert_eq!(rec.stamps.first(), Some(&Timestamp::ZERO));
+    // the last packet decodes whole, 9600 are shown
+    let octets: usize = rec.buffers.iter().map(|(_, data)| data.len()).sum();
+    assert_eq!(octets, 2 * 9792);
 }

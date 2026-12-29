@@ -25,8 +25,14 @@ pub mod avi;
 pub mod bare;
 #[cfg(feature = "flv_demux")]
 pub mod flv;
+#[cfg(any(feature = "avi_demux", feature = "mkv_demux"))]
+mod fourcc;
 #[cfg(any(feature = "ps_demux", feature = "ts_demux"))]
 mod hunt;
+/// Outside semver, for the tests.
+#[cfg(any(feature = "mkv_demux", feature = "mp4_demux"))]
+#[doc(hidden)]
+pub mod inflate;
 #[cfg(any(
     feature = "mkv_demux",
     feature = "mkv_mux",
@@ -44,6 +50,8 @@ pub mod mpegts;
 pub mod ogg;
 #[cfg(feature = "ps_demux")]
 pub mod ps;
+#[cfg(any(feature = "avi_demux", feature = "mkv_demux"))]
+pub mod retime;
 #[cfg(any(feature = "mkv_mux", feature = "ogg_mux"))]
 mod spill;
 #[cfg(any(feature = "ps_demux", feature = "ts_demux"))]

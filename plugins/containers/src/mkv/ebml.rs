@@ -105,6 +105,7 @@ pub mod id {
 
     pub const CLUSTER: &[u8] = &[0x1F, 0x43, 0xB6, 0x75];
     pub const TIMESTAMP: &[u8] = &[0xE7];
+    pub const CRC_32: &[u8] = &[0xBF];
     pub const POSITION: &[u8] = &[0xA7];
     pub const PREV_SIZE: &[u8] = &[0xAB];
     pub const SIMPLE_BLOCK: &[u8] = &[0xA3];
@@ -306,6 +307,10 @@ pub fn read_vint(data: &[u8], at: usize) -> Result<(u64, usize, bool), ReadError
 
 /// An ID includes its length bits, so it is returned verbatim (RFC 8794 section 5).
 pub fn read_id(data: &[u8], at: usize) -> Result<(&[u8], usize), ReadError> {
+    // 1 to 4 octets, EBMLMaxIDLength is 4 in Matroska (RFC 9559 section 4.4)
+    if data.get(at).is_some_and(|first| first.leading_zeros() > 3) {
+        return Err(ReadError::VintTooLong);
+    }
     let (_v, len, _ao) = read_vint(data, at)?;
     Ok((&data[at..at + len], len))
 }
@@ -636,6 +641,17 @@ mod tests {
         assert_eq!(read_vint(&[0x1A, 0x45], 0), Err(ReadError::Incomplete));
         assert_eq!(read_vint(&[], 0), Err(ReadError::Incomplete));
         assert_eq!(read_vint(&[0x00, 0x01], 0), Err(ReadError::VintTooLong));
+    }
+
+    /// One of five octets is no ID of Matroska, damage read as one hid the Cluster behind it.
+    #[test]
+    fn an_id_is_four_octets_at_most() {
+        assert_eq!(read_id(id::CLUSTER, 0), Ok((id::CLUSTER, 4)));
+        for first in [0x08, 0x0B, 0x01, 0x00] {
+            let data = [first, 0x1F, 0x43, 0xB6, 0x75, 0x81, 0, 0, 0];
+            assert_eq!(read_id(&data, 0), Err(ReadError::VintTooLong));
+            assert_eq!(read_id(&data[..1], 0), Err(ReadError::VintTooLong), "no octet is awaited");
+        }
     }
 
     #[test]

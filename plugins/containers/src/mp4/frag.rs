@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use profluens_core::fetch::{Fetch, Need, Step};
 
 use crate::mp4::boxes::{self, BoxError, Cursor, boxtype, read_full_box_head};
+use crate::mp4::cmov;
 use crate::mp4::reader::{MAX_TRACKS, Mp4Error, Sample, Tally, Track, ticks_to_ns};
 
 pub const MAX_FRAGMENT_SAMPLES: usize = 1 << 20;
@@ -15,14 +16,21 @@ pub(crate) const MAX_FRAGMENT_HEAD: u64 = 16 << 20;
 
 const EMPTY_ROWS: u32 = 4096;
 
-/// `sample_is_non_sync_sample` (8.8.3.1).
-const NON_SYNC: u32 = 0x0001_0000;
+/// `sample_is_non_sync_sample` and a `sample_depends_on` of 1, no I picture (8.8.3.1, 8.6.4.3).
+/// Some muxers write the second alone, FFmpeg takes either.
+const NON_SYNC: u32 = 0x0101_0000;
+
+fn is_sync(flags: u32) -> bool {
+    flags & NON_SYNC == 0
+}
 
 /// Outside semver, for the tests.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trex {
     pub track_id: u32,
+    /// The `stsd` entry of its samples, counted from 1.
+    pub entry: u32,
     pub duration: u32,
     pub size: u32,
     pub flags: u32,
@@ -34,11 +42,11 @@ pub fn parse_trex(body: &[u8]) -> Result<Trex, BoxError> {
     let mut r = Cursor::new(body);
     read_full_box_head(&mut r)?;
     let track_id = r.u32("trex track_ID")?;
-    r.skip(4, "trex default_sample_description_index")?;
+    let entry = r.u32("trex default_sample_description_index")?;
     let duration = r.u32("trex default_sample_duration")?;
     let size = r.u32("trex default_sample_size")?;
     let flags = r.u32("trex default_sample_flags")?;
-    Ok(Trex { track_id, duration, size, flags })
+    Ok(Trex { track_id, entry, duration, size, flags })
 }
 
 /// Outside semver, for the tests.
@@ -58,6 +66,7 @@ pub fn parse_mehd(body: &[u8]) -> Result<u64, BoxError> {
 pub struct Tfhd {
     pub track_id: u32,
     pub base_data_offset: Option<u64>,
+    pub entry: Option<u32>,
     pub duration: Option<u32>,
     pub size: Option<u32>,
     pub flags: Option<u32>,
@@ -81,7 +90,7 @@ pub fn parse_tfhd(body: &[u8]) -> Result<Tfhd, BoxError> {
         out.base_data_offset = Some(r.u64("tfhd base_data_offset")?);
     }
     if flags & 0x02 != 0 {
-        r.skip(4, "tfhd sample_description_index")?;
+        out.entry = Some(r.u32("tfhd sample_description_index")?);
     }
     if flags & 0x08 != 0 {
         out.duration = Some(r.u32("tfhd default_sample_duration")?);
@@ -144,6 +153,8 @@ pub fn parse_trun(body: &[u8]) -> Result<Trun<'_>, BoxError> {
 }
 
 impl Trun<'_> {
+    // the walk of every sample, a call costs more than the read
+    #[inline(always)]
     pub fn row(&mut self) -> Result<TrunRow, BoxError> {
         let mut row = TrunRow::default();
         if self.flags & 0x100 != 0 {
@@ -161,6 +172,24 @@ impl Trun<'_> {
             row.offset = i64::from(self.rows.i32("trun sample_composition_time_offset")?);
         }
         Ok(row)
+    }
+
+    /// The octets and the ticks of the rows not read, `size` and `ticks` each where they do not
+    /// say. None past 64 bits, where the box cuts a row or without a size.
+    fn extent(mut self, size: Option<u32>, ticks: u32) -> Option<(u64, u64)> {
+        if self.flags & 0x300 == 0 {
+            // every row the same, none read
+            let all = |one: u32| u64::from(one).checked_mul(u64::from(self.count));
+            return Some((all(size?)?, all(ticks)?));
+        }
+        // each row holds a field, so the box bounds them
+        let mut sums = (0u64, 0u64);
+        for _ in 0..self.count {
+            let row = self.row().ok()?;
+            sums.0 = sums.0.checked_add(u64::from(row.size.or(size)?))?;
+            sums.1 = sums.1.checked_add(u64::from(row.duration.unwrap_or(ticks)))?;
+        }
+        Some(sums)
     }
 }
 
@@ -255,6 +284,19 @@ pub(crate) fn sidx_places(sidx: &Sidx, anchor: u64) -> impl Iterator<Item = (&Si
     places.filter(|(entry, ..)| !entry.index)
 }
 
+/// Where a chain that went on at `next` does behind a `sidx` read from `at` to `anchor`, past what
+/// it indexes. One that references others (8.16.3) goes on at the first of them, and each of those
+/// ends where the next one starts, so a tree reads as a chain does and never back.
+fn sidx_next(next: Option<u64>, sidx: &Sidx, (at, anchor): (u64, u64)) -> u64 {
+    let next = next.filter(|next| *next > at);
+    let Some(first) = sidx.refs.iter().position(|entry| entry.index) else {
+        return next.unwrap_or(0).max(sidx_past(sidx, anchor));
+    };
+    let before = sidx.refs[..first].iter().map(|entry| u64::from(entry.size)).sum::<u64>();
+    let place = anchor.saturating_add(sidx.first_offset).saturating_add(before);
+    next.map_or(place, |next| next.min(place))
+}
+
 /// `ticks` of a `sidx` in ns, a presentation time the edit list is already applied to (8.16.3),
 /// stamped as the samples of `track` are where it is the stream the index times in its own
 /// timescale.
@@ -318,6 +360,10 @@ pub fn mfra_size(tail: &[u8]) -> Option<u64> {
     Some(u64::from(u32::from_be_bytes([mfro[12], mfro[13], mfro[14], mfro[15]])))
 }
 
+pub(crate) const OUTSIDE: Mp4Error = Mp4Error::Inconsistent("a sample outside its mdat");
+
+const NOTHING: Mp4Error = Mp4Error::Inconsistent("a run of samples of no octets");
+
 /// Outside semver, for the tests.
 #[doc(hidden)]
 pub struct Movie<'a> {
@@ -331,15 +377,59 @@ pub struct Movie<'a> {
 pub struct Place {
     pub moof: u64,
     pub mdat: (u64, u64),
+    /// Another `mdat` was read with the `moof`, the runs ahead of this one lie there.
+    pub on: bool,
+    /// What lies before was not read, nor are the runs there.
+    pub from: u64,
+}
+
+/// What a row of a run states of its sample beside a [`Sample`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rest {
+    /// The ticks it lasts.
+    pub ticks: u32,
+    /// The place of its sample entry, see [`Track::entry_at`].
+    pub entry: u16,
+    /// The ticks its stamps were put off by to where an edit starts.
+    pub moved: i64,
 }
 
 /// Outside semver, for the tests.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct Expansion {
     pub first: Option<u64>,
     pub independent: bool,
+    /// A run starts behind the `mdat`, in one still to come.
+    pub later: bool,
+    /// The first byte such a run starts at.
+    pub next: u64,
+    /// One starts ahead of it.
+    pub ahead: bool,
+    /// What does not hold together in the first `traf` that does not, the others are read.
+    pub broken: Option<Mp4Error>,
 }
 
+/// The samples a `moof` may still put out, and those of no octets it held. One budget for the
+/// whole `moof`, a run of 16 octet truns is as cheap as one.
+struct Budget {
+    room: usize,
+    empty: u32,
+}
+
+/// A `traf` of a track read.
+struct Traf<'a> {
+    body: &'a [u8],
+    tfhd: Tfhd,
+    trex: Trex,
+    track: &'a Track,
+    index: u16,
+    base: u64,
+}
+
+/// The samples of the `moof` body `moof` that lie in the `mdat` of `place`. A run is one stretch of
+/// octets (8.8.8), so all of it lies in the `mdat` it starts in.
 /// Outside semver, for the tests.
 #[doc(hidden)]
 pub fn expand(
@@ -347,87 +437,169 @@ pub fn expand(
     movie: &Movie<'_>,
     place: Place,
     next_dts: &mut [u64],
-    out: &mut Vec<(Sample, u32)>,
-) -> Result<Expansion, Mp4Error> {
-    let mut independent = true;
+    out: &mut Vec<(Sample, Rest)>,
+) -> Expansion {
+    let mut read = Expansion {
+        first: None,
+        independent: true,
+        later: false,
+        next: u64::MAX,
+        ahead: false,
+        broken: None,
+    };
     // A sample holds an octet at least, and they are disjoint.
     let room = place.mdat.1.saturating_sub(place.mdat.0).min(MAX_FRAGMENT_SAMPLES as u64) as usize;
-    let mut first: Option<u64> = None;
-    // None behind a traf of a track not read whose data could not be measured.
-    let mut data_end = Some(place.moof);
-    let (mut at, mut trafs) = (0usize, 0usize);
-    // One budget for the whole moof, a run of 16 octet truns is as cheap as one.
-    let mut empty = 0u32;
+    let mut budget = Budget { room, empty: 0 };
+    // the traf before, its default size and its base, the next may start where its data ends
+    let mut before: Option<(&[u8], Option<u32>, Option<u64>)> = None;
+    let mut at = 0usize;
     while at + 8 <= moof.len() {
-        let h = boxes::read_box_header(moof, at)?;
+        let h = match boxes::read_box_header(moof, at) {
+            Ok(h) => h,
+            Err(e) => {
+                read.broken.get_or_insert(e.into());
+                break;
+            }
+        };
         at = h.end;
         if h.kind != boxtype::TRAF {
             continue;
         }
-        let traf = h.body(moof);
-        let Some(tfhd) = boxes::find_child(traf, boxtype::TFHD)? else {
-            return Err(Mp4Error::Missing("tfhd"));
-        };
-        let tfhd = parse_tfhd(tfhd.body(traf))?;
-        trafs += 1;
-        let base = match (tfhd.base_data_offset, tfhd.base_is_moof, trafs) {
-            (Some(base), _, _) => Some(base),
-            (None, true, _) | (None, false, 1) => Some(place.moof),
-            (None, false, _) => data_end,
-        };
-        let Some(index) = movie.tracks.iter().position(|t| t.track_id == tfhd.track_id) else {
-            // The next traf may start where this one's data ends (8.8.7.1).
-            data_end = base.and_then(|base| traf_end(traf, &tfhd, base));
-            continue;
-        };
-        let base = base.ok_or(Mp4Error::Inconsistent("a traf after one of unknown length"))?;
-        let (track, trex) =
-            (&movie.tracks[index], movie.trex.get(index).copied().unwrap_or_default());
-        let mut dts = match boxes::find_child(traf, boxtype::TFDT)? {
-            Some(tfdt) => parse_tfdt(tfdt.body(traf))?,
-            None => {
-                independent = false;
-                next_dts.get(index).copied().unwrap_or(0)
+        let body = h.body(moof);
+        let tfhd = match tfhd_of(body) {
+            Ok(tfhd) => tfhd,
+            Err(e) => {
+                read.broken.get_or_insert(e);
+                before = Some((body, None, None));
+                continue;
             }
         };
-        if !tfhd.empty {
-            let start =
-                crate::mp4::reader::ticks_to_ns(dts.min(i64::MAX as u64) as i64, track.timescale);
-            first = Some(first.map_or(start, |f| f.min(start)));
+        let base = match (tfhd.base_data_offset, tfhd.base_is_moof, before) {
+            (Some(base), _, _) => Some(base),
+            (None, true, _) | (None, false, None) => Some(place.moof),
+            // 8.8.7.1
+            (None, false, Some((traf, size, base))) => {
+                base.and_then(|base| traf_end(traf, size, base))
+            }
+        };
+        let Some(index) = movie.tracks.iter().position(|t| t.track_id == tfhd.track_id) else {
+            // a size it leaves to a trex the reader does not hold is not known
+            before = Some((body, tfhd.size, base));
+            continue;
+        };
+        let trex = movie.trex.get(index).copied().unwrap_or_default();
+        before = Some((body, tfhd.size.or(Some(trex.size)), base));
+        let Some(base) = base else {
+            read.broken.get_or_insert(Mp4Error::Inconsistent("a traf after one of unknown length"));
+            continue;
+        };
+        let track = &movie.tracks[index];
+        let traf = Traf { body, tfhd, trex, track, index: index as u16, base };
+        let mut dts = next_dts.get(index).copied().unwrap_or(0);
+        let whole = traf.expand(place, &mut dts, &mut budget, (&mut read, out));
+        if let Some(next) = next_dts.get_mut(index) {
+            *next = dts;
         }
-        let hidden_to = track.late_priming();
-        let shown_from = track.shown_from();
-        let mut offset = base;
+        if let Err(e) = whole {
+            read.broken.get_or_insert(e);
+        }
+        if budget.empty > EMPTY_ROWS || out.len() > budget.room {
+            break;
+        }
+    }
+    read
+}
+
+fn tfhd_of(traf: &[u8]) -> Result<Tfhd, Mp4Error> {
+    let tfhd = boxes::find_child(traf, boxtype::TFHD)?.ok_or(Mp4Error::Missing("tfhd"))?;
+    Ok(parse_tfhd(tfhd.body(traf))?)
+}
+
+impl Traf<'_> {
+    /// Puts the samples in the `mdat` of `place` into `out`, the first decoded at `dts` where the
+    /// traf does not state when. Leaves `dts` behind the last.
+    // a call costs a fragment of one sample more than the copy does
+    #[inline(always)]
+    fn expand(
+        &self,
+        place: Place,
+        dts: &mut u64,
+        budget: &mut Budget,
+        (read, out): (&mut Expansion, &mut Vec<(Sample, Rest)>),
+    ) -> Result<(), Mp4Error> {
+        let Traf { body, tfhd, trex, track, index, base } = self;
+        match boxes::find_child(body, boxtype::TFDT)? {
+            Some(tfdt) => *dts = parse_tfdt(tfdt.body(body))?,
+            None => read.independent = false,
+        }
+        if tfhd.empty {
+            return Ok(());
+        }
+        let start =
+            crate::mp4::reader::ticks_to_ns((*dts).min(i64::MAX as u64) as i64, track.timescale);
+        read.first = Some(read.first.map_or(start, |first| first.min(start)));
+        let entry = track.place_of(tfhd.entry.unwrap_or(trex.entry));
+        let (hidden_to, shown_from) = (track.late_priming(), track.shown_from());
+        let (all_size, all_ticks) =
+            (tfhd.size.unwrap_or(trex.size), tfhd.duration.unwrap_or(trex.duration));
+        let mut offset = *base;
         let mut child = 0usize;
-        while child + 8 <= traf.len() && !tfhd.empty {
-            let h = boxes::read_box_header(traf, child)?;
+        while child + 8 <= body.len() {
+            let h = boxes::read_box_header(body, child)?;
             child = h.end;
             if h.kind != boxtype::TRUN {
                 continue;
             }
-            let mut run = parse_trun(h.body(traf))?;
+            let mut run = parse_trun(h.body(body))?;
             if let Some(by) = run.data_offset {
                 offset = base
                     .checked_add_signed(i64::from(by))
                     .ok_or(Mp4Error::Inconsistent("trun data offset"))?;
             }
+            let ahead = offset < place.mdat.0;
+            let later = offset >= place.mdat.1;
+            if run.count > 0 && (ahead || later) {
+                let count = run.count;
+                let (octets, ticks) = run
+                    .extent(Some(all_size), all_ticks)
+                    .ok_or(Mp4Error::Inconsistent("a run past what 64 bits hold"))?;
+                // samples of no octets lie nowhere
+                if later && octets > 0 {
+                    (read.later, read.next) = (true, read.next.min(offset));
+                }
+                read.ahead |= ahead && octets > 0;
+                if ahead && octets > 0 && !place.on && offset >= place.from {
+                    return Err(OUTSIDE);
+                }
+                if ahead && octets == 0 && !place.on {
+                    budget.empty = budget.empty.saturating_add(count);
+                    if budget.empty > EMPTY_ROWS {
+                        return Err(NOTHING);
+                    }
+                }
+                (offset, *dts) = offset
+                    .checked_add(octets)
+                    .zip(dts.checked_add(ticks))
+                    .ok_or(Mp4Error::Inconsistent("a run past what 64 bits hold"))?;
+                continue;
+            }
             for n in 0..run.count {
                 let row = run.row()?;
-                let size = row.size.or(tfhd.size).unwrap_or(trex.size);
-                let duration = row.duration.or(tfhd.duration).unwrap_or(trex.duration);
+                let size = row.size.unwrap_or(all_size);
+                let ticks = row.duration.unwrap_or(all_ticks);
                 let flags = match (row.flags, n, run.first_flags) {
                     (Some(flags), _, _) | (None, 0, Some(flags)) => flags,
                     _ => tfhd.flags.unwrap_or(trex.flags),
                 };
-                let raw = i128::from(dts) - i128::from(track.ahead());
+                let raw = i128::from(*dts) - i128::from(track.ahead());
                 let stamp = |t: i128| t.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-                dts = dts
-                    .checked_add(u64::from(duration))
+                *dts = dts
+                    .checked_add(u64::from(ticks))
                     .ok_or(Mp4Error::Inconsistent("decode time overflow"))?;
                 if size == 0 {
-                    empty += 1;
-                    if empty > EMPTY_ROWS {
-                        return Err(Mp4Error::Inconsistent("a run of samples of no octets"));
+                    budget.empty += 1;
+                    if budget.empty > EMPTY_ROWS {
+                        return Err(NOTHING);
                     }
                     continue;
                 }
@@ -435,35 +607,34 @@ pub fn expand(
                     .checked_add(u64::from(size))
                     .ok_or(Mp4Error::Inconsistent("sample offset overflow"))?;
                 if offset < place.mdat.0 || end > place.mdat.1 {
-                    return Err(Mp4Error::Inconsistent("a sample outside its mdat"));
+                    return Err(OUTSIDE);
                 }
-                if out.len() >= room {
-                    return Err(Mp4Error::TooManySamples { limit: room });
+                if out.len() >= budget.room {
+                    budget.room = 0;
+                    return Err(Mp4Error::TooManySamples { limit: out.len() });
                 }
                 let pts = stamp(raw + i128::from(row.offset));
-                let sync = flags & NON_SYNC == 0;
-                let mut sample = Sample::new(index as u16, offset, size, stamp(raw), pts, sync)?;
-                let shown_to = pts.saturating_add(i64::from(duration));
+                let mut sample =
+                    Sample::new(*index, offset, size, stamp(raw), pts, is_sync(flags))?;
+                let shown_to = pts.saturating_add(i64::from(ticks));
                 if hidden_to.is_some_and(|to| shown_to <= to) {
                     sample.hide();
                 }
+                let mut moved = 0;
                 if let Some(from) = shown_from.filter(|&from| pts < from) {
                     // the picture up where the edit starts is shown from there
                     if shown_to <= from {
                         sample.hide();
                     }
                     sample.present_at(from);
+                    moved = from.saturating_sub(pts);
                 }
-                out.push((sample, duration));
+                out.push((sample, Rest { ticks, entry, moved }));
                 offset = end;
             }
         }
-        data_end = Some(offset);
-        if let Some(next) = next_dts.get_mut(index) {
-            *next = dts;
-        }
+        Ok(())
     }
-    Ok(Expansion { first, independent })
 }
 
 /// Tells `lacks` each track of `tracks` whose `traf` in the `moof` body states no decode time.
@@ -481,31 +652,22 @@ pub(crate) fn untimed(moof: &[u8], tracks: &[Track], mut lacks: impl FnMut(usize
     });
 }
 
-/// Where the data of a traf of a track not read ends, None when a size is the track's default
-/// from a `trex` the reader does not hold, or a box does not parse.
-fn traf_end(traf: &[u8], tfhd: &Tfhd, base: u64) -> Option<u64> {
+/// Where the data of a traf ends whose samples are `size` octets where a run does not say. None
+/// where neither does, or a box does not parse.
+fn traf_end(traf: &[u8], size: Option<u32>, base: u64) -> Option<u64> {
     let mut offset = base;
     let mut child = 0usize;
-    while child + 8 <= traf.len() && !tfhd.empty {
+    while child + 8 <= traf.len() {
         let h = boxes::read_box_header(traf, child).ok()?;
         child = h.end;
         if h.kind != boxtype::TRUN {
             continue;
         }
-        let mut run = parse_trun(h.body(traf)).ok()?;
+        let run = parse_trun(h.body(traf)).ok()?;
         if let Some(by) = run.data_offset {
             offset = base.checked_add_signed(i64::from(by))?;
         }
-        if run.flags & 0x200 == 0 {
-            // Every row the same size, none read.
-            let size = u64::from(tfhd.size?).checked_mul(u64::from(run.count))?;
-            offset = offset.checked_add(size)?;
-            continue;
-        }
-        // Each row holds its size, so the rows are bounded by the box.
-        for _ in 0..run.count {
-            offset = offset.checked_add(u64::from(run.row().ok()?.size?))?;
-        }
+        offset = offset.checked_add(run.extent(size, 0)?.0)?;
     }
     Some(offset)
 }
@@ -516,7 +678,7 @@ pub fn length_stated(head: &[u8]) -> Option<bool> {
     let mut at = 0usize;
     while let Ok(h) = boxes::read_box_header(head, at) {
         if h.kind == boxtype::MOOV {
-            let moov = h.body(head);
+            let moov = &*cmov::movie(h.body(head)).ok()?;
             let mvex = boxes::find_child(moov, boxtype::MVEX).ok().flatten()?;
             let mvex = mvex.body(moov);
             let mehd = boxes::find_child(mvex, boxtype::MEHD).ok().flatten();
@@ -562,7 +724,8 @@ pub fn movie_tracks(head: &[u8]) -> Vec<u32> {
     let mut tracks = Vec::new();
     while let Ok(header) = boxes::read_box_header(head, at) {
         if header.kind == boxtype::MOOV {
-            let moov = header.body(head);
+            let Ok(moov) = cmov::movie(header.body(head)) else { break };
+            let moov = &*moov;
             if let Ok(Some(mvex)) = boxes::find_child(moov, boxtype::MVEX) {
                 let mvex_body = mvex.body(moov);
                 let _ = boxes::for_each_child(mvex_body, |child| {
@@ -624,7 +787,7 @@ pub fn sidx_chain(head: &[u8]) -> Option<u64> {
             boxtype::MOOF | boxtype::MDAT => break,
             boxtype::SIDX if moov => {
                 if let Ok(sidx) = parse_sidx(h.body(head)) {
-                    next = next.max(Some(sidx_past(&sidx, h.end as u64)));
+                    next = Some(sidx_next(next, &sidx, (at as u64, h.end as u64)));
                 }
             }
             _ => {}
@@ -643,6 +806,8 @@ pub(crate) struct Brief {
     /// A `traf` holds samples of the track, each with a `tfdt` or not all.
     pub(crate) held: bool,
     pub(crate) timed: bool,
+    /// The entry of the `stsd` the first `traf` names, counted from 1.
+    pub(crate) entry: u32,
     pub(crate) first: Option<Stamp>,
     /// The first sync sample.
     pub(crate) key: Option<Stamp>,
@@ -679,6 +844,9 @@ pub(crate) fn summarize(
             Some(tfdt) => Some(i128::from(parse_tfdt(tfdt.body(traf))?)),
             None => None,
         };
+        if !brief.held {
+            brief.entry = tfhd.entry.unwrap_or(trex.entry);
+        }
         (brief.timed, brief.held) = (tfdt.is_some() && (brief.timed || !brief.held), true);
         let mut dts = tfdt.unwrap_or(0);
         let mut child = 0usize;
@@ -707,7 +875,7 @@ pub(crate) fn summarize(
                     (Some(flags), _, _) | (None, 0, Some(flags)) => flags,
                     _ => tfhd.flags.unwrap_or(trex.flags),
                 };
-                if flags & NON_SYNC == 0 {
+                if is_sync(flags) {
                     brief.key.get_or_insert(stamp);
                 }
                 brief.first.get_or_insert(stamp);
@@ -756,6 +924,10 @@ pub struct Tail {
     pub mfra: Vec<u8>,
     /// The last `moof` atom the `mfra` names, header and all.
     pub moof: Vec<u8>,
+    /// The `moof` the second row of the track [`TailAt::keyed`] is told names, and that row's
+    /// byte.
+    pub second: Vec<u8>,
+    pub second_at: u64,
     /// The `sidx` atoms the chain behind the head reached without an `mfra`, back to back.
     pub sidx: Vec<u8>,
     /// The file offset each of `sidx` ends at, its anchor.
@@ -805,6 +977,9 @@ pub struct TailAt {
     win: Vec<u8>,
     /// The caller wants the movie's length and not its fragments.
     length_only: bool,
+    /// See [`Self::keyed`], and the `moof` read for it once the last one is.
+    keyed: Option<u32>,
+    second: Second,
     /// Track IDs seen in head `sidx` atoms that the tail scan must cover before stopping early.
     sidx_tracks: Vec<u32>,
     /// Fragmented track IDs declared in `moov` that must appear in tail `sidx` or `moof`.
@@ -815,6 +990,14 @@ pub struct TailAt {
     fresh: usize,
     /// What the scan spent weighing the atoms its window holds.
     work: Work,
+}
+
+/// Where the read of [`Tail::second`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Second {
+    Off,
+    Wanted(u64),
+    Read,
 }
 
 /// Atoms stepped and rows read by the scan, `spent` of at most `limit`.
@@ -853,6 +1036,8 @@ impl TailAt {
             reads: 0,
             win: Vec::new(),
             length_only: false,
+            keyed: None,
+            second: Second::Off,
             sidx_tracks: Vec::new(),
             movie_tracks: Vec::new(),
             scan_at: 0,
@@ -865,6 +1050,13 @@ impl TailAt {
     /// `sidx` chain are read only where the scan for the last fragment finds none.
     pub fn length_only(mut self) -> Self {
         self.length_only = true;
+        self
+    }
+
+    /// The track whose `tfra` rows are taken for keys. The `moof` its second row names is read
+    /// too, it says whether the rows of a file cut by time or size are.
+    pub fn keyed(mut self, track: Option<u32>) -> Self {
+        self.keyed = track;
         self
     }
 
@@ -1035,8 +1227,7 @@ impl TailAt {
                 b"sidx" => {
                     let atom = &self.win[p..end as usize];
                     if let Ok(sidx) = parse_sidx(&atom[header as usize..]) {
-                        let past = sidx_past(&sidx, here + size);
-                        self.next = Some(self.next.map_or(past, |n| n.max(past)));
+                        self.next = Some(sidx_next(self.next, &sidx, (here, here + size)));
                         self.tail.sidx.extend_from_slice(atom);
                         self.tail.sidx_ends.push(here + size);
                     }
@@ -1072,7 +1263,22 @@ impl TailAt {
 
     fn done(&mut self) -> Step<Tail> {
         (self.step, self.next, self.reads) = (TailStep::Start, None, 0);
+        self.second = Second::Off;
         Step::Done(std::mem::take(&mut self.tail))
+    }
+
+    /// The `moof` in hand is read, or there is none. The last goes ahead of the second.
+    fn moof_done(&mut self) -> Step<Tail> {
+        if let Second::Wanted(at) = self.second {
+            self.second = Second::Read;
+            self.tail.second_at = at;
+            self.tail.second = std::mem::take(&mut self.tail.moof);
+            return self.read(TailStep::Moof { at }, at, MOOF_FIRST.min(self.len - at), true);
+        }
+        if self.second == Second::Read {
+            std::mem::swap(&mut self.tail.moof, &mut self.tail.second);
+        }
+        self.done()
     }
 
     /// The `moof` the first read at `at` holds, whole or read again by its size.
@@ -1091,7 +1297,7 @@ impl TailAt {
                 let end = from as u64 + size;
                 if end <= held.len() as u64 {
                     self.tail.moof = held[from..end as usize].to_vec();
-                    return self.done();
+                    return self.moof_done();
                 }
                 return self.read(TailStep::Whole, at + from as u64, size, true);
             }
@@ -1100,7 +1306,7 @@ impl TailAt {
                 None => break,
             };
         }
-        self.done()
+        self.moof_done()
     }
 }
 
@@ -1299,6 +1505,27 @@ fn last_moof(mfra: &[u8], len: u64) -> Option<u64> {
     last
 }
 
+/// The second `moof` offset the `tfra` of track `id` names, where that is below `last`.
+fn second_moof(mfra: &[u8], id: u32, last: u64) -> Option<u64> {
+    let h = boxes::read_box_header(mfra, 0).ok()?;
+    let body = h.body(mfra);
+    let (mut first, mut second) = (u64::MAX, u64::MAX);
+    let _ = boxes::for_each_child(body, |child| {
+        if child.kind == boxtype::TFRA {
+            let (track, rows) = parse_tfra(child.body(body))?;
+            for (_, at) in rows.into_iter().filter(|_| track == id) {
+                if at < first {
+                    (first, second) = (at, first);
+                } else if at > first {
+                    second = second.min(at);
+                }
+            }
+        }
+        Ok(())
+    });
+    (second < last).then_some(second)
+}
+
 impl Fetch for TailAt {
     type Out = Tail;
     type Err = Infallible;
@@ -1323,6 +1550,8 @@ impl Fetch for TailAt {
                 self.tail.mfra.truncate(self.got);
                 match last_moof(&self.tail.mfra, len) {
                     Some(at) => {
+                        let second = self.keyed.and_then(|id| second_moof(&self.tail.mfra, id, at));
+                        self.second = second.map_or(Second::Off, Second::Wanted);
                         self.read(TailStep::Moof { at }, at, MOOF_FIRST.min(len - at), true)
                     }
                     None => self.done(),
@@ -1336,7 +1565,7 @@ impl Fetch for TailAt {
                 if self.got < self.tail.moof.len() {
                     self.tail.moof.clear();
                 }
-                self.done()
+                self.moof_done()
             }
             TailStep::Sidx { at } => self.sidx_hop(at),
         })

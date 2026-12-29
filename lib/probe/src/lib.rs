@@ -178,6 +178,7 @@ pub struct TrackDesc {
     pub default: bool,
     pub forced: bool,
     pub channels: u16,
+    /// A Matroska track's that states 0 from its first block, 0 where that tells none.
     pub rate: u32,
     /// Bits a sample. A Matroska VP9 track's from its first block where its CodecPrivate states
     /// none, 0 where that is no plain keyframe.
@@ -1016,6 +1017,7 @@ mod tests {
                 tags: want.tags,
                 attachments: want.attachments,
                 chapters: want.chapters,
+                damaged: want.damaged,
             };
             let at = (want.head.len(), want.first_cluster, passed);
             assert_eq!(mkv::head_in(&b, 64 << 20), Some(at), "{rel}");

@@ -12,8 +12,9 @@ use std::io;
 #[cfg(test)]
 use std::io::{Read, Seek, SeekFrom};
 
-use profluens_containers::mkv::parse_seek_head;
 use profluens_containers::mkv::tags::{index_second, index_segment};
+use profluens_containers::mkv::top::{HeadWalk, Top};
+use profluens_containers::mkv::{Scan, parse_seek_head};
 use profluens_core::fetch::{Fetch, Need, Step};
 #[cfg(test)]
 use profluens_core::fetch::{FileError, drive_file};
@@ -168,6 +169,8 @@ pub struct MkvHead {
     pub first_cluster: u64,
     /// Where that Cluster ends, `u64::MAX` where it does not say. 0 where the walk met none.
     pub first_end: u64,
+    /// Damage lies between the head and the first Cluster, no size ahead of there is relied on.
+    pub damaged: bool,
     /// Where the walk passed the Attachments, for a head cut before them whose SeekHead names
     /// none.
     pub attachments: Option<u64>,
@@ -177,8 +180,8 @@ pub struct MkvHead {
     pub chapters: Option<u64>,
 }
 
-/// `TooLarge` is an element ending past the cap before Tracks is read, `TooMany` no Cluster among
-/// the first top level elements.
+/// `TooLarge` is an element ending past the cap before Tracks is read, or damage from `at` on with
+/// no element behind it up to there. `TooMany` is no Cluster among the first top level elements.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MkvHeadError {
     NotMatroska,
@@ -207,19 +210,25 @@ impl std::error::Error for MkvHeadError {}
 /// A 4 octet ID and an 8 octet size, the most an element header takes.
 const EL_HEAD: usize = 12;
 
+/// Read first while looking for an element behind damage, each read then doubles what was read, up
+/// to [`SCAN_MOST`].
+const SCAN_STEP: usize = 64 << 10;
+const SCAN_MOST: usize = 8 << 20;
+/// Read behind a whole head for the Cluster past damage. The demuxer looks on where none is found.
+const SCAN_WHOLE: u64 = 1 << 20;
+
 /// The read in flight of [`MkvHeadAt`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MkvState {
     Start,
-    /// The EBML header's head.
-    Ebml,
-    /// The Segment's head at `at`.
-    Segment {
-        at: u64,
-    },
-    /// A top level element's head at `at`.
+    /// The head at `at` of the EBML header, the Segment or an element in it.
     Top {
         at: u64,
+    },
+    /// The head up to `from` and what of it is read behind that, looked through for the next
+    /// element past damage.
+    Broken {
+        from: usize,
     },
     /// The head, the bytes before the first Cluster or the cut.
     Head,
@@ -238,11 +247,12 @@ enum MkvState {
 /// The head of a Matroska file. The top level elements are walked by their headers alone, so
 /// attached fonts are never read. Once Tracks is read, the Attachments or an element ending past
 /// `max` end the head before them and the walk goes on past for the first Cluster. An element
-/// past `max` before Tracks is refused. A
-/// walk that breaks past such a cut takes the cut as the first Cluster, the demuxer finds the real
-/// one by its id. A second SeekHead the first names is read behind the head, then Info or Tracks
-/// it lacks where either puts them. One that is not there, is cut by the file's end or passes `max`
-/// with the head is left out.
+/// past `max` before Tracks is refused. What a size may skip and where the walk goes on past damage
+/// is [`HeadWalk`]'s, which the demuxer reads the head by. Damage behind the Info and the Tracks
+/// takes the next Cluster near it, else that cut or where it starts as the first Cluster, the
+/// demuxer finds the real one by its id. A second SeekHead the first names is read behind the head,
+/// then Info or Tracks it lacks where either puts them. One that is not there, is cut by the file's
+/// end or passes `max` with the head is left out.
 #[derive(Debug)]
 pub struct MkvHeadAt {
     max: u64,
@@ -256,7 +266,8 @@ pub struct MkvHeadAt {
     /// Where the head read in flight starts, past the window's bytes.
     head_from: usize,
     got: usize,
-    tracks: bool,
+    walk: HeadWalk,
+    damaged: bool,
     first_cluster: u64,
     first_end: u64,
     behind: Vec<u8>,
@@ -287,7 +298,8 @@ impl MkvHeadAt {
             window,
             head_from: 0,
             got: 0,
-            tracks: false,
+            walk: HeadWalk::new(),
+            damaged: false,
             first_cluster: 0,
             first_end: 0,
             behind: Vec::new(),
@@ -338,6 +350,65 @@ impl MkvHeadAt {
         }
         self.tops += 1;
         Ok(self.ask(MkvState::Top { at }, at))
+    }
+
+    /// The walk met damage at `at`, in a file that ends there when `ended`.
+    fn broken(&mut self, at: u64, ended: bool) -> Result<Step<MkvHead>, MkvHeadError> {
+        self.damaged = self.cut.is_some() || self.walk.whole();
+        if self.cut.is_some() {
+            return self.finish(None, at);
+        }
+        // the rest of a file still written may come
+        if self.damaged && ended && !self.walk.unsure() {
+            return Err(MkvHeadError::Malformed { at });
+        }
+        self.walk.damaged(at);
+        self.scan_on(false)
+    }
+
+    /// Looks for the next element in what is read and asks for more, all up to there is the
+    /// head's. One that is whole ends ahead of the damage.
+    fn scan_on(&mut self, ended: bool) -> Result<Step<MkvHead>, MkvHeadError> {
+        let sound = self.walk.sound();
+        let (at, found) = match self.walk.scan(&self.window, 0, ended) {
+            Scan::Found(at) => (at as u64, true),
+            Scan::Wait(at) => (at as u64, false),
+        };
+        let whole = self.walk.whole();
+        if found && whole && self.walk.led_to(at) {
+            self.damaged = false;
+            return self.finish(Some((at, at)), at);
+        }
+        if found && whole {
+            return self.finish(Some((at, sound)), at);
+        }
+        if found {
+            self.walk.scanned(at, true);
+            return self.top(at);
+        }
+        let read = (self.window.len() as u64).saturating_sub(sound);
+        if whole && (ended || read >= SCAN_WHOLE) {
+            return self.finish(Some((sound, sound)), at);
+        }
+        if ended {
+            return Err(MkvHeadError::Malformed { at: sound });
+        }
+        if at > self.walk.from() {
+            self.walk.scanned(at, false);
+        }
+        let from = self.window.len();
+        let most = usize::try_from(self.max).unwrap_or(usize::MAX);
+        let start = usize::try_from(self.walk.from()).unwrap_or(usize::MAX).max(from);
+        let to = start.saturating_add((read as usize).clamp(SCAN_STEP, SCAN_MOST)).min(most);
+        if to <= from && whole {
+            return self.finish(Some((sound, sound)), at);
+        }
+        if to <= from {
+            return Err(MkvHeadError::TooLarge { at: sound, max: self.max });
+        }
+        self.window.resize(to, 0);
+        self.state = MkvState::Broken { from };
+        Ok(Step::Need(Need { at: from as u64, len: to - from }))
     }
 
     /// Asks for the head once the walk ended at `at`, `bounds` the first Cluster and the cut.
@@ -404,6 +475,7 @@ impl MkvHeadAt {
             behind: std::mem::take(&mut self.behind),
             first_cluster: self.first_cluster,
             first_end: self.first_end,
+            damaged: self.damaged,
             attachments: self.attachments,
             tags: self.tags,
             chapters: self.chapters,
@@ -424,41 +496,31 @@ impl MkvHeadAt {
         match self.state {
             MkvState::Start => {
                 self.behind.clear();
-                (self.tracks, self.cut, self.tops) = (false, None, 0);
+                (self.walk, self.cut, self.tops) = (HeadWalk::new(), None, 0);
+                self.damaged = false;
                 (self.attachments, self.tags, self.chapters) = (None, None, None);
-                Ok(self.ask(MkvState::Ebml, 0))
-            }
-            MkvState::Ebml => {
-                let (id, size, data) = self.element(0)?;
-                if id != EBML {
-                    return Err(MkvHeadError::NotMatroska);
-                }
-                let seg_at = size
-                    .and_then(|s| data.checked_add(s))
-                    .ok_or(MkvHeadError::Malformed { at: 0 })?;
-                Ok(self.ask(MkvState::Segment { at: seg_at }, seg_at))
-            }
-            MkvState::Segment { at } => {
-                let (id, _, data) = self.element(at)?;
-                if id != SEGMENT {
-                    return Err(MkvHeadError::Malformed { at });
-                }
-                self.top(data)
+                self.top(0)
             }
             MkvState::Top { at } => {
                 let (id, size, data) = match self.element(at) {
-                    Ok(h) => h,
-                    Err(_) if self.cut.is_some() => return self.finish(None, at),
-                    Err(e) => return Err(e),
+                    Ok(head) => head,
+                    Err(error) if at == 0 => return Err(error),
+                    Err(_) => return self.broken(at, self.got < EL_HEAD),
                 };
-                if id == CLUSTER {
-                    self.first_end = size.and_then(|s| data.checked_add(s)).unwrap_or(u64::MAX);
-                    return self.finish(Some((at, self.cut.unwrap_or(at))), at);
+                if at == 0 && id != EBML {
+                    return Err(MkvHeadError::NotMatroska);
                 }
-                let end = match size.and_then(|s| data.checked_add(s)) {
-                    Some(end) => end,
-                    None if self.cut.is_some() => return self.finish(None, at),
-                    None => return Err(MkvHeadError::Malformed { at }),
+                let name = id.to_be_bytes();
+                let name = &name[id.leading_zeros() as usize / 8..];
+                let end = match self.walk.take(name, size, at, data) {
+                    Top::Cluster => {
+                        let end = size.filter(|_| id == CLUSTER).and_then(|s| data.checked_add(s));
+                        self.first_end = end.unwrap_or(u64::MAX);
+                        return self.finish(Some((at, self.cut.unwrap_or(at))), at);
+                    }
+                    Top::Within => data,
+                    Top::Damage => return self.broken(at, false),
+                    Top::Element { end } => end,
                 };
                 match id {
                     ATTACHMENTS => self.attachments = self.attachments.or(Some(at)),
@@ -466,15 +528,19 @@ impl MkvHeadAt {
                     CHAPTERS => self.chapters = self.chapters.or(Some(at)),
                     _ => {}
                 }
-                let fonts = self.tracks && id == ATTACHMENTS;
-                if self.cut.is_none() && (fonts || end > self.max) {
-                    if !self.tracks {
+                let read = self.walk.tracks() && id != TRACKS;
+                if self.cut.is_none() && ((read && id == ATTACHMENTS) || end > self.max) {
+                    if !read {
                         return Err(MkvHeadError::TooLarge { at, max: self.max });
                     }
                     self.cut = Some(at);
                 }
-                self.tracks |= id == TRACKS;
                 self.top(end)
+            }
+            MkvState::Broken { from } => {
+                let ended = self.window.len() - from != self.got;
+                self.window.truncate(from + self.got);
+                self.scan_on(ended)
             }
             MkvState::Head => {
                 if self.head_from + self.got != self.head.len() {
@@ -518,6 +584,7 @@ impl Fetch for MkvHeadAt {
     fn buf(&mut self) -> &mut [u8] {
         match self.state {
             MkvState::Head => &mut self.head[self.head_from..],
+            MkvState::Broken { from } => &mut self.window[from..],
             MkvState::BehindBody { from, .. } => &mut self.behind[from..],
             _ => &mut self.hd,
         }
@@ -667,7 +734,7 @@ impl fmt::Display for Mp4HeadError {
 impl std::error::Error for Mp4HeadError {}
 
 /// More than any `moov` of a file that plays, and the most one read fetches.
-pub const MAX_MOOV: u64 = 64 << 20;
+pub const MAX_MOOV: u64 = profluens_containers::mp4::MAX_MOOV;
 /// Read behind the `mdat` in one go, so a trailing `moov` usually costs one request.
 const TAIL_FIRST: usize = 1 << 20;
 const MAX_BOXES: u32 = 256;
@@ -928,10 +995,14 @@ impl Mp4Walk {
                         self.state = Mp4State::Prefix;
                         continue;
                     }
-                    let Some(end) = at.checked_add(size).filter(|end| *end <= len) else {
-                        let end = at.saturating_add(size);
+                    let end = at.saturating_add(size);
+                    // a moov cut short with the file behind its media, the tracks it holds play
+                    let cut = &hdr[4..8] == b"moov" && self.mdat.is_some();
+                    if end > len && !cut {
                         return Err(Mp4HeadError::Truncated { at, end, len });
-                    };
+                    }
+                    let end = end.min(len);
+                    let size = end - at;
                     match &hdr[4..8] {
                         b"mdat" if self.mdat.is_none() => self.mdat = Some(at),
                         b"moov" if size > MAX_MOOV => {
@@ -1235,8 +1306,8 @@ mod tests {
         assert!(matches!(err, Err(Mp4HeadError::NoMoov)), "{err:?}");
         let mut file = boxes(&[(b"ftyp", b"isom"), (b"mdat", &media), (b"moov", b"MOOVDATA")]);
         file.truncate(file.len() - 5);
-        let err = drive_slice(&mut Mp4HeadAt::new(&file[..64], file.len() as u64), &file);
-        assert!(matches!(err, Err(Mp4HeadError::Truncated { .. })), "{err:?}");
+        let head = drive_slice(&mut Mp4HeadAt::new(&file[..64], file.len() as u64), &file);
+        assert_eq!(head.expect("what came of the moov"), [&file[..12], &file[1020..]].concat());
         // the box behind the window is the caller's read
         let file = boxes(&[(b"ftyp", b"isom"), (b"mdat", &media), (b"moov", b"MOOVDATA")]);
         let need = first_need(&mut Mp4HeadAt::new(&file[..64], file.len() as u64));
@@ -1425,6 +1496,95 @@ mod tests {
         assert_eq!(h.first_cluster, tracks_end as u64);
     }
 
+    #[test]
+    fn mkv_head_at_reads_on_past_damage_ahead_of_tracks() {
+        let mut lead = el(EBML, &el(0x4282, b"matroska"));
+        lead.extend([0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        let tracks = el(TRACKS, &el(0xAE, &[0xD7, 0x81, 0x01]));
+        let cluster = el(CLUSTER, b"media");
+        for junk in [1, 134, SCAN_STEP - 2, 3 * SCAN_STEP] {
+            let head = [&lead[..], &vec![0x0A; junk], &tracks].concat();
+            let file = [&head[..], &cluster, &[7; 4096]].concat();
+            for window in [0, lead.len() + 1, file.len()] {
+                let mut machine = MkvHeadAt::with_window(1 << 20, file[..window].to_vec());
+                let read = drive_slice(&mut machine, &file).expect("head");
+                assert_eq!((read.head, read.first_cluster), (head.clone(), head.len() as u64));
+            }
+            let err = drive_slice(&mut MkvHeadAt::new(junk as u64), &file);
+            assert!(err.is_err(), "no more than the cap is read");
+        }
+        let none = [&lead[..], &[0x0A; 500]].concat();
+        let err = drive_slice(&mut MkvHeadAt::new(1 << 20), &none);
+        assert!(matches!(err, Err(MkvHeadError::Malformed { .. })), "{err:?}");
+    }
+
+    /// Damage of the size of the cap was read 64 KiB at a time, and told of where the cap is and
+    /// not where it starts.
+    #[test]
+    fn mkv_head_at_reads_long_damage_in_few_steps_and_names_its_start() {
+        let mut file = el(EBML, &el(0x4282, b"matroska"));
+        file.extend([0x18, 0x53, 0x80, 0x67, 0xFF]);
+        let start = file.len() as u64;
+        let max = 24 << 20;
+        file.resize(file.len() + max as usize + 100, 0x0A);
+        for window in [0, 4096] {
+            let mut machine = MkvHeadAt::with_window(max, file[..window].to_vec());
+            let mut log = Vec::new();
+            let err = drive_slice_log(&mut machine, &file, &mut log).unwrap_err();
+            assert_eq!(err, MkvHeadError::TooLarge { at: start, max });
+            assert!(log.len() < 16, "{} reads", log.len());
+        }
+        let err = drive_slice(&mut MkvHeadAt::new(64 << 20), &file).unwrap_err();
+        assert_eq!(err, MkvHeadError::Malformed { at: start });
+    }
+
+    /// An element of unknown size ahead of the Tracks is damage and hides none of them, of an Info
+    /// the children are walked.
+    #[test]
+    fn mkv_head_at_finds_the_tracks_behind_an_unknown_size() {
+        let mut lead = el(EBML, &el(0x4282, b"matroska"));
+        lead.extend([0x18, 0x53, 0x80, 0x67, 0xFF]);
+        let scale = [0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40];
+        let tracks = el(TRACKS, &el(0xAE, &[0xD7, 0x81, 0x01]));
+        let cluster = el(CLUSTER, &[0xE7, 0x81, 0x00]);
+        let info = [&[0x15, 0x49, 0xA9, 0x66, 0xFF][..], &scale].concat();
+        for unsized_one in [&[0xEC, 0xFF, 0, 0][..], &[0x12, 0x54, 0xC3, 0x67, 0xFF], &info] {
+            let head = [&lead[..], unsized_one, &tracks].concat();
+            let file = [&head[..], &cluster].concat();
+            for window in [0, file.len()] {
+                let mut machine = MkvHeadAt::with_window(1 << 20, file[..window].to_vec());
+                let read = drive_slice(&mut machine, &file).expect("head");
+                assert_eq!((read.head, read.first_cluster), (head.clone(), head.len() as u64));
+            }
+        }
+    }
+
+    /// VirtualDubMod wrote its SeekHead over what follows Tracks.
+    #[test]
+    fn mkv_head_at_ends_at_damage_behind_tracks() {
+        let lead = mkv_lead();
+        let damage = [&[0x48, 0xB2, 0x00, 0x0F][..], &[0x70; 40]].concat();
+        let cluster = el(CLUSTER, b"media");
+        let file = [&lead[..], &damage, &cluster].concat();
+        let h = drive_slice(&mut MkvHeadAt::new(1 << 20), &file).expect("head");
+        assert_eq!((h.head, h.first_cluster), (lead.clone(), lead.len() as u64));
+        // an element there is of unknown size
+        let file = [&lead[..], &[0xEC, 0xFF], &damage, &cluster].concat();
+        let h = drive_slice(&mut MkvHeadAt::new(1 << 20), &file).expect("head");
+        assert_eq!(h.first_cluster, lead.len() as u64);
+        // the next one that has a Timestamp is found
+        let real = el(CLUSTER, &[0xE7, 0x81, 0x00]);
+        let file = [&lead[..], &damage, &cluster, &real].concat();
+        let h = drive_slice(&mut MkvHeadAt::new(1 << 20), &file).expect("head");
+        assert_eq!((h.head, h.damaged), (lead.clone(), true));
+        assert_eq!(h.first_cluster, (file.len() - real.len()) as u64);
+        // the rest of a file still written may come
+        for end in [&[][..], &[0x48], &damage[..4]] {
+            let err = drive_slice(&mut MkvHeadAt::new(1 << 20), &[&lead[..], end].concat());
+            assert!(matches!(err, Err(MkvHeadError::Malformed { .. })), "{err:?}");
+        }
+    }
+
     /// Attachments behind Tracks end the head under the cap too, so the fonts are never read and
     /// no head copy holds them. Ahead of Tracks they are part of the head.
     #[test]
@@ -1457,14 +1617,14 @@ mod tests {
         let mut f = el(EBML, &el(0x4282, b"matroska"));
         f.extend([0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
         let mut big = f.clone();
-        // a Void of 2^40 bytes before Tracks, the Cluster behind it
-        big.extend([0xEC, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        // Attachments of 2^40 bytes before Tracks, the Cluster behind them
+        big.extend([0x19, 0x41, 0xA4, 0x69, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]);
         let rest = el(CLUSTER, b"media");
         let err = sparse(&mut MkvHeadAt::new(64 << 20), &big, 1 << 40, &rest).unwrap_err();
         assert!(matches!(err, MkvHeadError::TooLarge { .. }), "{err:?}");
-        // more empty Voids than the walk takes
+        // more empty Tags than the walk takes
         for _ in 0..MKV_MAX_TOP + 10 {
-            f.extend([0xEC, 0x80]);
+            f.extend([0x12, 0x54, 0xC3, 0x67, 0x80]);
         }
         let err = sparse(&mut MkvHeadAt::new(64 << 20), &f, 0, &rest).unwrap_err();
         assert!(matches!(err, MkvHeadError::TooMany { .. }), "{err:?}");

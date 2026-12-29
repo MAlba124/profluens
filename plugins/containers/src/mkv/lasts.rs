@@ -1,0 +1,144 @@
+//! How long a frame of sound lasts by its own bytes. A `DiscardPadding` is taken off that, the
+//! durations and stamps of Matroska are rounded to its ticks.
+
+use profluens_codec_parsers::mpeg_audio::Header;
+use profluens_codec_parsers::{ac3, asc};
+
+use crate::mkv::codec;
+use crate::ogg::ident::VorbisBlocks;
+
+/// What tells the length of a track's frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lasts {
+    /// Nothing here does, its padding is heard.
+    Unknown,
+    Opus,
+    Mpeg,
+    Ac3,
+    Fixed {
+        samples: u32,
+        rate: u32,
+    },
+    /// `before` is the block size of the frame before, 0 where it is not known.
+    Vorbis {
+        blocks: VorbisBlocks,
+        before: u32,
+    },
+}
+
+fn ns(samples: u32, rate: u32) -> Option<u64> {
+    (rate > 0).then(|| u64::from(samples) * 1_000_000_000 / u64::from(rate))
+}
+
+impl Lasts {
+    // Cold path, once per track.
+    pub(crate) fn of(family: &str, codec_private: &[u8]) -> Lasts {
+        let found = match family {
+            "opus" => Some(Lasts::Opus),
+            "mp3" => Some(Lasts::Mpeg),
+            "ac3" | "eac3" => Some(Lasts::Ac3),
+            "aac" => asc::parse(codec_private).map(|asc| Lasts::Fixed {
+                samples: if asc.short_frame { 960 } else { 1024 },
+                rate: asc.rate,
+            }),
+            "vorbis" => vorbis(codec_private).map(|blocks| Lasts::Vorbis { blocks, before: 0 }),
+            _ => None,
+        };
+        found.unwrap_or(Lasts::Unknown)
+    }
+
+    /// Takes a frame of the track. How long it lasts, asked with `padded` or where it costs
+    /// nothing.
+    #[inline]
+    pub(crate) fn frame(&mut self, frame: &[u8], padded: bool) -> Option<u64> {
+        match self {
+            Lasts::Opus => codec::opus_ns(frame),
+            // a quarter of the block before and a quarter of its own (Vorbis I 4.3.8)
+            Lasts::Vorbis { blocks, before } => {
+                let own = blocks.block(frame)?;
+                let before = std::mem::replace(before, own);
+                (padded && before > 0).then(|| ns(before / 4 + own / 4, blocks.sample_rate))?
+            }
+            _ if !padded => None,
+            Lasts::Mpeg => {
+                Header::parse(frame).and_then(|h| ns(h.samples_per_frame(), h.sample_rate_hz))
+            }
+            Lasts::Ac3 => ac3::samples(frame).and_then(|(samples, rate)| ns(samples, rate)),
+            Lasts::Fixed { samples, rate } => ns(*samples, *rate),
+            Lasts::Unknown => None,
+        }
+    }
+
+    /// The next frame does not follow the last one.
+    pub(crate) fn restart(&mut self) {
+        if let Lasts::Vorbis { before, .. } = self {
+            *before = 0;
+        }
+    }
+}
+
+/// The blocks of the three Xiph laced headers of a Vorbis CodecPrivate (RFC 9559 12.2, `A_VORBIS`).
+fn vorbis(head: &[u8]) -> Option<VorbisBlocks> {
+    let mut at = 1;
+    let mut size = || {
+        let mut size = 0usize;
+        loop {
+            let octet = *head.get(at)?;
+            (at, size) = (at + 1, size + usize::from(octet));
+            if octet != 255 {
+                return Some(size);
+            }
+        }
+    };
+    let (ident, comment) = (size()?, size()?);
+    let blocks = VorbisBlocks::of_ident(head.get(at..at.checked_add(ident)?)?)?;
+    blocks.with_setup(head.get(at + ident + comment..)?)
+}
+
+#[cfg(test)]
+// Tests build codec heads.
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use crate::ogg::ident::vorbis_setup;
+
+    #[test]
+    fn a_frame_lasts_what_its_header_or_its_config_says() {
+        // MPEG-1 layer III at 48 kHz, MPEG-2 at 24 kHz, both 24 ms
+        for mp3 in [[0xFF, 0xFB, 0x94, 0], [0xFF, 0xF3, 0x84, 0]] {
+            assert_eq!(Lasts::of("mp3", &[]).frame(&mp3, true), Some(24_000_000));
+        }
+        assert_eq!(Lasts::of("mp3", &[]).frame(&[0; 4], true), None, "no header");
+        // LC at 48 kHz with frames of 1024 and of 960
+        assert_eq!(Lasts::of("aac", &[0x11, 0x90]).frame(&[], true), Some(21_333_333));
+        assert_eq!(Lasts::of("aac", &[0x11, 0x94]).frame(&[], true), Some(20_000_000));
+        let ac3 = [0x0B, 0x77, 0, 0, 30, 8 << 3];
+        assert_eq!(Lasts::of("ac3", &[]).frame(&ac3, true), Some(32_000_000));
+        assert_eq!(Lasts::of("dts", &[]).frame(&ac3, true), None);
+        // read for a padded frame alone, an Opus one is always timed by its bytes
+        assert_eq!(Lasts::of("ac3", &[]).frame(&ac3, false), None);
+        assert_eq!(Lasts::of("opus", &[]).frame(&[0xF8], false), Some(20_000_000));
+    }
+
+    #[test]
+    fn a_vorbis_frame_lasts_a_quarter_of_its_block_and_of_the_one_before() {
+        let mut ident = b"\x01vorbis\0\0\0\0\x01\x80\xBB\0\0".to_vec();
+        // blocks of 256 and 2048
+        ident.extend_from_slice(&[[0; 6], [0; 6]].concat());
+        ident.extend_from_slice(&[0xB8, 1]);
+        let comment = vec![3; 300];
+        let mut head = vec![2, ident.len() as u8, 255, 45];
+        head.extend([&ident[..], &comment, &vorbis_setup(&[false, true], 90)].concat());
+        let mut lasts = Lasts::of("vorbis", &head);
+        let (short, long) = ([0b00], [0b10]);
+        assert_eq!(lasts.frame(&short, true), None, "nothing before it");
+        assert_eq!(lasts.frame(&long, true), Some(12_000_000));
+        assert_eq!(lasts.frame(&long, false), None);
+        assert_eq!(lasts.frame(&short, true), Some(12_000_000));
+        lasts.restart();
+        assert_eq!(lasts.frame(&short, true), None);
+        for len in 0..head.len() {
+            let _ = Lasts::of("vorbis", &head[..len]);
+        }
+    }
+}

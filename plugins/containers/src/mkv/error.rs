@@ -3,12 +3,12 @@
 use std::fmt;
 
 #[cfg(feature = "mkv_demux")]
+use crate::inflate::InflateError;
+#[cfg(feature = "mkv_demux")]
 use crate::mkv::codec::ReframeError;
 use crate::mkv::ebml::ReadError;
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::encoding::Refusal;
-#[cfg(feature = "mkv_demux")]
-use crate::mkv::inflate::InflateError;
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::writer::WriteError;
 #[cfg(feature = "mkv_mux")]
@@ -52,6 +52,11 @@ pub enum DemuxError {
     /// prefixed nor Annex B, or stop reading as the framing they were told by. Its blocks drop.
     Unframed {
         track: u64,
+    },
+    /// The file of `len` octets ends ahead of the end `stated` of its Segment.
+    CutShort {
+        stated: u64,
+        len: u64,
     },
 }
 
@@ -250,6 +255,10 @@ impl fmt::Display for DemuxError {
             DemuxError::TrackRefused { track, codec, why } => {
                 write!(f, "track {track} ({codec}) is {why} and cannot be read")
             }
+            DemuxError::CutShort { stated, len } => write!(
+                f,
+                "the file is cut short, it ends at octet {len} and its Segment at {stated}"
+            ),
             DemuxError::Unframed { track } => write!(
                 f,
                 "track {track} has no configuration record and its blocks read as no one framing, \

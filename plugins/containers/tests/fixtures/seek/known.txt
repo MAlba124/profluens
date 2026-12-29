@@ -1,0 +1,24 @@
+# file | words of the difference in their order | why it stands
+#
+# built by the test
+fragments_listed_without_keys.mp4 | lands | limit, a place listed that was not read may hold no key, a seek lands there and is read from the key before
+every_other_key_cued.mkv | lands | the last key the Cues name, they need not name every one (RFC 9559 22)
+#
+# written by ffmpeg
+two_videos.mkv | video 1 late | limit, a seek goes to a key of the first video linked, another beside it waits for its own next one
+a_frame_each.mp4 | lands | limit, as fragments_listed_without_keys.mp4
+a_frame_each.mp4 | may pulled text 1 unshown | limit, a look back reads 16 heads, here a frame each
+a_frame_each.mp4 | may pushed text 1 lost | limit, no list says which captions are stored ahead of the fragment a pushed seek restarts at
+#
+# FFmpeg's FATE samples, with PF_SEEK_DIR
+fate_frag_overlap.mp4 | video 0 flags | a picture straight play hides as shown before (14496-12 8.8.12) is shown where a seek starts at it
+fate_mov-frag-encrypted.mp4 | video 0 lost | limit, the encrypted second half is left out
+fate_mov-frag-encrypted.mp4 | lands | limit, as above
+fate_mov-frag-encrypted.mp4 | straight video 0 unlike the reader | limit, as above
+#
+# made by `xtask seeds`, with PF_SEEK_DIR
+moof_untimed.mp4 | at once sound 1 foreign | limit, no tfdt or list says when its sound starts, it is taken to start near the pictures (14496-12 8.8.12)
+#
+# FFmpeg's sample collection, with PF_SEEK_DIR
+discont-frag.mp4 | lands | limit, as fragments_listed_without_keys.mp4
+bbc1sample.mp4 | lands | limit, its first sync sample is no random access point and the index names it until it was read

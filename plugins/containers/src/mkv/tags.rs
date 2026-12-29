@@ -5,6 +5,7 @@ use profluens_core::event::TagSink;
 
 use crate::mkv::ebml::{self, id};
 use crate::mkv::reader::{Track, parse_info, read_uint};
+use crate::mkv::top::Heads;
 
 /// `SimpleTag` nesting is unbounded (section 5.1.8.1.2), the cap bounds a crafted chain.
 pub const MAX_NEST: usize = 6;
@@ -34,43 +35,27 @@ impl SegmentIndex {
 }
 
 /// Where the Segment's metadata masters are in a `prefix` starting at byte 0. Elements in the
-/// window win over `SeekHead` claims, and the first two `SeekHead`s in the window are read. One a
-/// `SeekHead` points to past the window is for [`index_second`].
+/// window win over `SeekHead` claims, the one the window cuts too, and the first two `SeekHead`s
+/// in the window are read. One a `SeekHead` points to past the window is for [`index_second`].
 pub fn index_segment(prefix: &[u8]) -> Option<SegmentIndex> {
-    let mut at = 0usize;
-    let segment_data_start = loop {
-        let h = ebml::read_element_header(prefix, at).ok()?;
-        if h.id == id::SEGMENT {
-            break h.data_start as u64;
-        }
-        let end = h.data_end().ok()??;
-        if end <= at || end > prefix.len() {
-            return None; // truncated before the Segment, or a malformed size
-        }
-        at = end;
-    };
-
+    let mut heads = Heads::new(prefix);
+    let segment_data_start = heads.find(|head| head.id == id::SEGMENT)?.data_start as u64;
     let mut index = SegmentIndex { segment_data_start, ..SegmentIndex::default() };
     let mut seek_heads = 0usize;
-    let mut at = segment_data_start as usize;
-    // `seek_heads` bounds how many are read.
-    while let Some((h, body, end)) = next_child(prefix, at) {
-        if h.id == id::CLUSTER {
-            break; // frames begin; the front metadata is behind us
-        }
-        match h.id {
-            i if i == id::INFO => index.info = Some(at as u64),
-            i if i == id::TRACKS => index.tracks = Some(at as u64),
-            i if i == id::TAGS => index.tags = Some(at as u64),
-            i if i == id::ATTACHMENTS => index.attachments = Some(at as u64),
-            i if i == id::CHAPTERS => index.chapters = Some(at as u64),
+    for head in heads {
+        let at = Some(head.at as u64);
+        match head.id {
+            i if i == id::INFO => index.info = at,
+            i if i == id::TRACKS => index.tracks = at,
+            i if i == id::TAGS => index.tags = at,
+            i if i == id::ATTACHMENTS => index.attachments = at,
+            i if i == id::CHAPTERS => index.chapters = at,
             i if i == id::SEEK_HEAD && seek_heads < 2 => {
                 seek_heads += 1;
-                index_seek_head(body, segment_data_start, &mut index);
+                index_seek_head(head.body.unwrap_or_default(), segment_data_start, &mut index);
             }
             _ => {}
         }
-        at = end;
     }
     Some(index)
 }
@@ -363,7 +348,10 @@ fn target_of(tag: &[u8]) -> Target {
             return;
         }
         for_each_child(targets, |c, body| match c.id {
-            i if i == id::TARGET_TYPE_VALUE => target.level = read_uint(body),
+            // empty is the default (RFC 8794 section 6.1), 0 is out of range
+            i if i == id::TARGET_TYPE_VALUE => {
+                target.level = Some(read_uint(body)).filter(|&v| v > 0).unwrap_or(TARGET_DEFAULT)
+            }
             i if i == id::TAG_CHAPTER_UID
                 || i == id::TAG_EDITION_UID
                 || i == id::TAG_ATTACHMENT_UID =>
@@ -429,14 +417,30 @@ fn emit_one(simple: &[u8], album: bool, sink: &mut impl TagSink) {
 }
 
 fn canonical_key<'a>(name: &'a str, album: bool, buf: &'a mut [u8; MAX_KEY]) -> &'a str {
-    match name {
-        "TITLE" if album => return "ALBUM",
-        "ARTIST" if album => return "ALBUMARTIST",
-        "PART_NUMBER" => return if album { "DISCNUMBER" } else { "TRACKNUMBER" },
-        "TOTAL_PARTS" => return if album { "DISCTOTAL" } else { "TRACKTOTAL" },
-        "DATE_RELEASED" | "DATE_RECORDED" | "DATE_WRITTEN" | "DATE_DIGITIZED" => return "DATE",
-        _ => {}
+    match uppercased(name, buf) {
+        "TITLE" if album => "ALBUM",
+        "ARTIST" if album => "ALBUMARTIST",
+        "PART_NUMBER" => {
+            if album {
+                "DISCNUMBER"
+            } else {
+                "TRACKNUMBER"
+            }
+        }
+        "TOTAL_PARTS" => {
+            if album {
+                "DISCTOTAL"
+            } else {
+                "TRACKTOTAL"
+            }
+        }
+        "DATE_RELEASED" | "DATE_RECORDED" | "DATE_WRITTEN" | "DATE_DIGITIZED" => "DATE",
+        key => key,
     }
+}
+
+/// `name` with its ASCII letters uppercased in `buf`, as it is when longer than that.
+fn uppercased<'a>(name: &'a str, buf: &'a mut [u8; MAX_KEY]) -> &'a str {
     if name.len() > MAX_KEY || !name.bytes().any(|b| b.is_ascii_lowercase()) {
         return name; // already canonical, the common path, borrowed
     }
@@ -1192,5 +1196,38 @@ mod tests {
             }
         }
         assert!(c.text.is_empty() && c.pictures.is_empty(), "nothing valid was in any of that");
+    }
+
+    #[test]
+    fn an_empty_or_zero_target_level_is_the_default() {
+        for level in [binary(id::TARGET_TYPE_VALUE, b""), uint(id::TARGET_TYPE_VALUE, 0)] {
+            let tag = tag(master(id::TARGETS, &[level]), &[]);
+            let body = master_body(&tag, id::TAG).expect("a Tag");
+            assert_eq!(target_of(body).level, TARGET_DEFAULT);
+        }
+    }
+
+    #[test]
+    fn a_name_in_lower_case_maps_as_its_upper_case_does() {
+        for (name, album, key) in [
+            ("part_number", false, "TRACKNUMBER"),
+            ("Total_Parts", true, "DISCTOTAL"),
+            ("title", true, "ALBUM"),
+            ("artist", true, "ALBUMARTIST"),
+            ("date_released", false, "DATE"),
+            ("title", false, "TITLE"),
+        ] {
+            assert_eq!(canonical_key(name, album, &mut [0; MAX_KEY]), key, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_master_the_window_cuts_is_indexed() {
+        let head = [master(id::EBML, &[]), id::SEGMENT.to_vec(), vec![0xFF]].concat();
+        let tags =
+            tags_element(&[tag(targets(None, None, None), &[simple_tag("TITLE", "x", &[])])]);
+        let file = [head.clone(), tags].concat();
+        let index = index_segment(&file[..head.len() + 8]).expect("a Segment");
+        assert_eq!(index.tags, Some(head.len() as u64));
     }
 }

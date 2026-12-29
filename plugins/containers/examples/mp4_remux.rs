@@ -6,11 +6,16 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::path::Path;
+use std::process::ExitCode;
 
 use profluens_containers::mkv::{MatroskaReader, MkvDemux, MkvMux, MkvMuxN};
+use profluens_containers::mp4::reader::Limits;
 use profluens_containers::mp4::{Mode, Mp4Demux, Mp4Mux, Mp4Reader};
 use profluens_core::id::SinkPad;
 use profluens_core_elements::io::{FileSink, FileSrc};
+
+#[path = "common/damage.rs"]
+mod damage;
 
 fn mkv_head(file: &[u8]) -> Vec<u8> {
     let at = file.windows(4).position(|w| w == [0x1F, 0x43, 0xB6, 0x75]).unwrap_or(file.len());
@@ -46,12 +51,12 @@ fn mp4_head(file: &[u8]) -> Vec<u8> {
     head
 }
 
-fn main() {
+fn main() -> ExitCode {
     let fragmented = std::env::args().any(|a| a == "--fragmented");
     let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--fragmented").collect();
     let [input, output] = args.as_slice() else {
         eprintln!("usage: remux [--fragmented] <input.mkv|input.mp4> <output.mp4|output.mkv>");
-        std::process::exit(2);
+        return ExitCode::from(2);
     };
     let file = std::fs::read(input).expect("read the input");
     let to_mkv = Path::new(output).extension().is_some_and(|e| e == "mkv" || e == "webm");
@@ -72,7 +77,7 @@ fn main() {
             .filter(|t| wanted(&t.codec_id))
             .map(|t| format!("src_track{}", t.track_number))
             .collect();
-        let demux = p.add(MkvDemux::new(head));
+        let demux = p.add(MkvDemux::new(head).with_len(file.len() as u64));
         p.link(src.src(FileSrc::OUT), demux.sink(MkvDemux::IN)).expect("src -> demux");
         (names, demux)
     } else {
@@ -84,7 +89,8 @@ fn main() {
             .filter(|t| t.family() != "bytes" && (!to_mkv || !t.is_text()))
             .map(|t| format!("src_track{}", t.track_id))
             .collect();
-        let demux = p.add(Mp4Demux::new(head));
+        let limits = Limits { file_len: Some(file.len() as u64), ..Limits::default() };
+        let demux = p.add(Mp4Demux::new(head).limits(limits));
         p.link(src.src(FileSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
         let pool = tables.remux_pool(&(0..tables.tracks().len()).collect::<Vec<_>>());
         p.set_element_pool_bytes(demux, 64 << 10, 512, pool.bytes);
@@ -114,7 +120,12 @@ fn main() {
     let sink = p.add(FileSink::new(output));
     p.link(out, sink.sink(FileSink::IN)).expect("mux -> sink");
     let started = std::time::Instant::now();
-    p.run().expect("the remux runs");
+    let ran = p.run();
     let len = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     println!("wrote {output}, {len} bytes in {:.2} s", started.elapsed().as_secs_f64());
+    if let Err(error) = damage::outcome(ran, p.bus()) {
+        eprintln!("{input}, {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

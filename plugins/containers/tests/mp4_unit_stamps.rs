@@ -8,10 +8,12 @@
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::mp4::cmaf::{self, Rows, Scratch};
+use profluens_containers::mp4::reader::Limits;
 use profluens_containers::mp4::writer::{self, Edit, Entry, Sample, Table, TrackMoov};
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::BufferFlags;
+use profluens_core::bus::BusMessage;
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -21,6 +23,9 @@ use profluens_core::format::OfferDesc;
 use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::pipeline::Pipeline;
 use profluens_core::pull::Ask;
+
+#[path = "../examples/common/damage.rs"]
+mod damage;
 
 const MS: i64 = 1_000_000;
 /// 1024 samples at 48 kHz, floored to the ns as every stamp is.
@@ -69,8 +74,9 @@ impl Element for ByteSrc {
     }
 }
 
-/// Serves the demuxer's asks, a pulled run.
-struct RangeSrc(Vec<u8>);
+/// Serves the demuxer's asks, a pulled run, and pushes where it asks for none, as it does of a
+/// fragmented file without captions.
+struct RangeSrc(ByteSrc);
 
 impl Element for RangeSrc {
     fn desc(&self) -> &'static ElementDesc {
@@ -80,11 +86,15 @@ impl Element for RangeSrc {
         ctx.offer_ranges(SrcPad(0));
         Ok(())
     }
-    fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+    fn process(&mut self, ctx: &mut Ctx, inputs: Inputs<'_>) -> Result<Flow, Error> {
+        if !ctx.pulled(SrcPad(0)) {
+            return self.0.process(ctx, inputs);
+        }
+        let file = &self.0.0;
         while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(SrcPad(0)) {
-            let from = (offset as usize).min(self.0.len());
-            let to = (from + len as usize).min(self.0.len());
-            buf.memory.as_mut_full()[..to - from].copy_from_slice(&self.0[from..to]);
+            let from = (offset as usize).min(file.len());
+            let to = (from + len as usize).min(file.len());
+            buf.memory.as_mut_full()[..to - from].copy_from_slice(&file[from..to]);
             buf.memory.set_len(to - from);
             ctx.serve(SrcPad(0), tag, buf);
         }
@@ -115,7 +125,15 @@ struct Unit {
     dur: Option<u64>,
 }
 
-struct Record(Arc<Mutex<Vec<Unit>>>);
+/// What a pad put out, its media buffers, the bytes of its header buffers and those of the media.
+#[derive(Default)]
+struct Out {
+    units: Vec<Unit>,
+    heads: Vec<Vec<u8>>,
+    media: Vec<u8>,
+}
+
+struct Record(Arc<Mutex<Out>>);
 
 impl Element for Record {
     fn desc(&self) -> &'static ElementDesc {
@@ -125,9 +143,11 @@ impl Element for Record {
         let mut rec = self.0.lock().unwrap();
         while let Some(buf) = inputs.pop() {
             if buf.flags.0 & BufferFlags::HEADER.0 != 0 {
+                rec.heads.push(buf.memory.data().to_vec());
                 continue;
             }
-            rec.push(Unit {
+            rec.media.extend_from_slice(buf.memory.data());
+            rec.units.push(Unit {
                 pts: buf.pts.nanos(),
                 dts: buf.dts.nanos(),
                 dur: buf.duration.nanos(),
@@ -139,25 +159,142 @@ impl Element for Record {
 
 /// Every pad's units in track order, the file pushed or pulled.
 fn every_pad(file: &[u8], pull: bool) -> Vec<Vec<Unit>> {
+    every_out(file, pull).into_iter().map(|out| out.units).collect()
+}
+
+fn every_out(file: &[u8], pull: bool) -> Vec<Out> {
+    played(file, None, pull).0
+}
+
+/// Every pad's output and what the demuxer warns of `file`, which is known to be `len` octets long.
+fn played(file: &[u8], file_len: Option<u64>, pull: bool) -> (Vec<Out>, Vec<String>) {
     let mut p = Pipeline::new();
     let src = match pull {
-        true => p.add(RangeSrc(file.to_vec())),
+        true => p.add(RangeSrc(ByteSrc(file.to_vec(), 0))),
         false => p.add(ByteSrc(file.to_vec(), 0)),
     };
-    let demux = p.add(Mp4Demux::new(file.to_vec()));
+    let limits = Limits { file_len, ..Limits::default() };
+    let demux = p.add(Mp4Demux::new(file.to_vec()).limits(limits));
     p.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).expect("link");
     let added = p.preroll().expect("preroll").srcs;
     let recs: Vec<_> = added
         .iter()
         .map(|pad| {
-            let rec = Arc::new(Mutex::new(Vec::new()));
+            let rec = Arc::new(Mutex::new(Out::default()));
             let sink = p.add(Record(Arc::clone(&rec)));
             p.link(pad.element.src(pad.pad), sink.sink(SinkPad(0))).expect("link");
             rec
         })
         .collect();
     p.run().expect("run");
-    recs.iter().map(|rec| std::mem::take(&mut *rec.lock().unwrap())).collect()
+    let mut warnings = Vec::new();
+    while let Some(message) = p.bus().try_recv() {
+        if let BusMessage::Warning { error, .. } = message {
+            warnings.extend(Some(error.to_string()).filter(|said| said.contains("mp4demux")));
+        }
+    }
+    let out = recs.iter().map(|rec| std::mem::take(&mut *rec.lock().unwrap())).collect();
+    (out, warnings)
+}
+
+/// The remux and bench examples end in an error where a fragment is left out, the run ends well.
+#[test]
+fn the_examples_take_damage_for_a_failure() {
+    let whole = audio_movie(Entry::Mp3, 4, 1152, 1152, 6);
+    let moof = whole.windows(4).position(|w| w == b"moof").unwrap();
+    let mut broken = whole.clone();
+    broken[moof..moof + 4].copy_from_slice(&[0; 4]);
+    let outcome = |file: &[u8]| {
+        let mut p = Pipeline::new();
+        let src = p.add(ByteSrc(file.to_vec(), 0));
+        let demux = p.add(Mp4Demux::new(file.to_vec()));
+        p.link(src.src(SrcPad(0)), demux.sink(Mp4Demux::IN)).expect("link");
+        let pad = p.preroll().expect("preroll").srcs[0].pad;
+        let sink = p.add(Record(Arc::default()));
+        p.link(demux.src(pad), sink.sink(SinkPad(0))).expect("link");
+        let ran = p.run();
+        assert!(ran.is_ok(), "{ran:?}");
+        damage::outcome(ran, p.bus())
+    };
+    assert!(outcome(&whole).is_ok());
+    let said = outcome(&broken);
+    assert!(matches!(said, Err(damage::RunError::Damaged { count: 1 })), "{said:?}");
+}
+
+/// A file that ends ahead of what its tables or its fragments state says so once and plays what
+/// is there. One written on since it was opened says nothing of it, one of no known length only
+/// where it ends ahead of samples its last fragment states.
+#[test]
+fn a_file_cut_short_says_so_once() {
+    let plain = audio_movie(Entry::Mp3, 20, 1152, 1152, 0);
+    let mixed = audio_movie(Entry::Mp3, 10, 1152, 1152, 10);
+    let moof = mixed.windows(4).position(|w| w == b"moof").unwrap() - 4;
+    let mdat = moof + mixed[moof..].windows(4).position(|w| w == b"mdat").unwrap() - 4;
+    // a moof and an mdat that state more than the file has
+    let (mut long_moof, mut long_mdat) = (mixed.clone(), mixed.clone());
+    long_moof[moof + 1] = 1;
+    long_mdat[mdat + 1] = 1;
+    let cases: [(&str, &[u8], usize, bool); 9] = [
+        ("in the last sample", &plain[..plain.len() - 3], 19, false),
+        ("behind the tenth sample", &plain[..plain.len() - 80], 10, false),
+        ("in a fragment's last sample", &mixed[..mixed.len() - 3], 19, true),
+        ("in the head of a fragment's mdat box", &mixed[..mdat + 8], 10, true),
+        ("in a moof", &mixed[..mdat - 5], 10, true),
+        ("in the tables' last sample", &mixed[..moof - 3], 9, false),
+        ("a moof that states more", &long_moof, 10, true),
+        ("an mdat that states more", &long_mdat, 20, false),
+        ("behind the head of a moof", &mixed[..moof + 8], 10, true),
+    ];
+    for pull in [false, true] {
+        for (what, file, units, inside) in cases {
+            let (out, said) = played(file, Some(file.len() as u64), pull);
+            assert_eq!(out[0].units.len(), units, "{what}, pulled {pull}");
+            let end = format!("it ends at octet {}", file.len());
+            let once = said.len() == 1 && said[0].contains(&end);
+            assert!(once, "{what}, pulled {pull}: {said:?}");
+            let none = played(file, None, pull).1;
+            let cut = none.iter().filter(|said| said.contains("cut short")).count();
+            assert_eq!(cut, usize::from(inside), "{what}, {none:?}");
+        }
+        for whole in [&plain, &mixed] {
+            let known = |len: usize| played(whole, Some(len as u64), pull).1;
+            assert_eq!(known(whole.len()), [""; 0], "whole, pulled {pull}");
+            assert_eq!(known(whole.len() - 3), [""; 0], "written on, pulled {pull}");
+        }
+        assert_eq!(played(&mixed[..moof], Some(moof as u64), pull).1, [""; 0], "between boxes");
+    }
+}
+
+/// A picture whose size runs past the end of the file costs itself and the track's own behind it,
+/// which it lies over, not the sound. A push waited for its octets and put out no more.
+#[test]
+fn a_size_past_the_end_of_the_file_does_not_end_the_other_track() {
+    let whole = fixture("tiny_av.mp4");
+    let mut file = whole.clone();
+    let video_sizes = file.windows(4).position(|kind| kind == b"stsz").expect("an stsz");
+    let sixth = video_sizes + 16 + 4 * 5;
+    file[sixth..sixth + 4].copy_from_slice(&(1u32 << 20).to_be_bytes());
+    // the same with fragments announced, in an mdat that states more than the file has too
+    let mut hybrid = file.clone();
+    let udta = file.windows(4).position(|kind| kind == b"udta").expect("an udta") - 4;
+    let len = u32::from_be_bytes(file[udta..udta + 4].try_into().unwrap()) as usize;
+    let trex =
+        |track: u8| [&[0, 0, 0, 32][..], b"trex", &[0; 7], &[track, 0, 0, 0, 1], &[0; 12]].concat();
+    let mvex = [&[0, 0, 0, 72][..], b"mvex", &trex(1), &trex(2)].concat();
+    hybrid[udta..udta + 72].copy_from_slice(&mvex);
+    hybrid[udta + 72..udta + 76].copy_from_slice(&(len as u32 - 72).to_be_bytes());
+    hybrid[udta + 76..udta + 80].copy_from_slice(b"free");
+    let mdat = file.windows(4).position(|kind| kind == b"mdat").expect("an mdat");
+    hybrid[mdat - 3] = 0x20;
+    for (file, pull) in [(&file, false), (&file, true), (&hybrid, false), (&hybrid, true)] {
+        let (whole, cut) = (every_out(&whole, pull), every_out(file, pull));
+        assert_eq!(cut[0].units, whole[0].units[..5], "pulled {pull}");
+        assert_eq!(cut[1].units, whole[1].units, "pulled {pull}");
+        assert!(cut[1].media == whole[1].media, "pulled {pull}");
+        let known = played(file, Some(file.len() as u64), pull).0;
+        assert_eq!(known[1].units, whole[1].units, "of a known length, pulled {pull}");
+        assert_eq!(known[0].units.len(), whole[0].units.len() - 1, "pulled {pull}");
+    }
 }
 
 /// Stated decode times never go back.
@@ -498,6 +635,84 @@ fn an_opus_frame_lasts_what_the_tables_give_it_the_last_included() {
         durations(units),
         [frame_ns, frame_ns, frame_ns, frame_ns, frame_ns, frame_ns, frame_ns, last_ns]
     );
+}
+
+/// A clock of 1 ms rounds the 2.5 ms of a frame to 2 or 3. The decoder cuts a packet to what is
+/// stated, so half a millisecond of each was lost. A last one that is cut stays cut.
+#[test]
+fn an_opus_frame_a_coarse_clock_rounds_is_not_cut() {
+    let edit = Edit { empty: 0, media_time: 0, duration: 0 };
+    let opus = Entry::Opus(writer::dops(2, 0, 48_000));
+    let mut file = edited_movie(opus, 1000, edit, (5, 0), (2, 1));
+    let media = file.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+    // a CELT frame of 120 samples
+    file[media..].fill(0x80);
+    for pull in [false, true] {
+        let units = &every_pad(&file, pull)[0];
+        let whole = Some(2_500_000);
+        assert_eq!(durations(units), [whole, whole, whole, whole, Some(1_000_000)], "{pull}");
+    }
+}
+
+/// The decoder takes the channel mapping and the output gain from an OpusHead. Its pre-skip is
+/// what the edit list cuts, none without one and no more than a seek decodes ahead.
+#[test]
+fn an_opus_pad_leads_with_its_head() {
+    // 5.1 at a gain of -6 dB, 4 streams with 2 coupled (RFC 7845 5.1.1.2)
+    let mut dops = vec![0, 6, 1, 56, 0, 0, 0xBB, 0x80, 0xFA, 0x00, 1, 4, 2];
+    dops.extend_from_slice(&[0, 4, 1, 2, 3, 5]);
+    let want = |pre_skip: u16| {
+        let mut head = b"OpusHead\x01\x06".to_vec();
+        head.extend_from_slice(&pre_skip.to_le_bytes());
+        head.extend_from_slice(&[0x80, 0xBB, 0, 0, 0x00, 0xFA, 1, 4, 2, 0, 4, 1, 2, 3, 5]);
+        head
+    };
+    for (media_time, pre_skip) in [(312, 312), (0, 0), (100, 100), (9000, 3840)] {
+        let edit = Edit { empty: 0, media_time, duration: 0 };
+        let file = edited_movie(Entry::Opus(dops.clone()), 48_000, edit, (20, 0), (960, 960));
+        for pull in [false, true] {
+            let out = &every_out(&file, pull)[0];
+            assert_eq!(out.heads, [want(pre_skip)], "an edit at {media_time}, pulled {pull}");
+        }
+    }
+}
+
+/// No decoder comes behind PCM, so what the edit cuts of the sample it splits is cut here and the
+/// sound starts at its first frame (14496-12 8.6.6). Behind an edit that presents nothing all of
+/// it plays.
+#[test]
+fn pcm_starts_at_the_frame_its_edit_starts_at() {
+    // 8 octets a sample are two frames of 16 bit stereo
+    for (frames, fragment) in [(10, 0), (4, 6), (0, 10)] {
+        for (media_time, from) in [(0, 0), (2, 2), (3, 3), (5, 5), (100, 0)] {
+            if media_time == 100 && fragment != 0 {
+                continue;
+            }
+            let edit = Edit { empty: 0, media_time, duration: 0 };
+            let mut file = edited_movie(Entry::Mp3, 48_000, edit, (frames, fragment), (2, 2));
+            let entry = file.windows(4).position(|w| w == b"mp4a" || w == b".mp3").unwrap();
+            file[entry..entry + 4].copy_from_slice(b"sowt");
+            let mut want = Vec::new();
+            let mut at = 0;
+            while let Some(found) = file[at..].windows(4).position(|w| w == b"mdat") {
+                let start = at + found + 4;
+                let count = if want.is_empty() && frames != 0 { frames } else { fragment };
+                at = start + count as usize * 8;
+                file[start..at].iter_mut().zip(want.len() as u8..).for_each(|(to, n)| *to = n);
+                want.extend_from_slice(&file[start..at]);
+            }
+            assert_eq!(want.len(), 80);
+            for pull in [false, true] {
+                let what = format!("{frames} and {fragment}, edit at {media_time}, pulled {pull}");
+                let out = &every_out(&file, pull)[0];
+                assert_eq!(out.media, want[from * 4..], "{what}");
+                let start = if media_time == 100 { None } else { Some(0) };
+                assert!(start.is_none() || out.units[0].pts == start, "{what}");
+                let second = (from as u64 / 2 * 2 + 2 - from as u64) * 1_000_000_000 / 48_000;
+                assert!(start.is_none() || out.units[1].pts == Some(second), "{what}");
+            }
+        }
+    }
 }
 
 #[test]

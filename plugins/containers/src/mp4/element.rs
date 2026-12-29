@@ -23,7 +23,7 @@ use profluens_video::color::{COLOR_OFFER_FIELDS, StreamColor};
 use crate::mp4::boxes::FourCc;
 use crate::mp4::codec::{self, Reframer, SampleEntry};
 use crate::mp4::look::Look;
-use crate::mp4::pull::{AHEAD, GAP, Plan, RUN, SMALL, State, VIEW_MIN};
+use crate::mp4::pull::{AHEAD, End, GAP, Plan, RUN, SMALL, State, VIEW_MIN};
 use crate::mp4::reader::{
     IndexDrop, Keyed, Limits, MAX_TRACKS, Mp4Error, Mp4Reader, ResolvedSample, SamplePayload,
 };
@@ -60,12 +60,13 @@ static RAW_FIELDS: [FieldDesc; 3] = [
     },
 ];
 
-pub(crate) static DEMUX_SRC_OFFERS: [OfferDesc; 28] = [
+pub(crate) static DEMUX_SRC_OFFERS: [OfferDesc; 33] = [
     OfferDesc::any(FAMILY_BYTES),
     OfferDesc::any("h264/annexb"),
     OfferDesc::any("h265/annexb"),
     OfferDesc { family: "h264/annexb", fields: &COLOR_OFFER_FIELDS },
     OfferDesc { family: "h265/annexb", fields: &COLOR_OFFER_FIELDS },
+    OfferDesc { family: "vp8", fields: &COLOR_OFFER_FIELDS },
     OfferDesc { family: "vp9", fields: &COLOR_OFFER_FIELDS },
     OfferDesc { family: "av1", fields: &COLOR_OFFER_FIELDS },
     // `mp4v` by its esds, led in band by the DecoderSpecificInfo.
@@ -75,6 +76,7 @@ pub(crate) static DEMUX_SRC_OFFERS: [OfferDesc; 28] = [
     // Remux framings. Samples stay length-prefixed, led by the raw record (RFC 9559 12).
     OfferDesc::any("h264/avcc"),
     OfferDesc::any("h265/hvcc"),
+    OfferDesc::any("vp8"),
     OfferDesc::any("vp9"),
     OfferDesc::any("av1"),
     OfferDesc::any("mpeg4/asp"),
@@ -85,6 +87,10 @@ pub(crate) static DEMUX_SRC_OFFERS: [OfferDesc; 28] = [
     OfferDesc { family: "aac", fields: &DELAY_FIELDS },
     OfferDesc { family: "ac3", fields: &DELAY_FIELDS },
     OfferDesc { family: "eac3", fields: &DELAY_FIELDS },
+    OfferDesc { family: "dts", fields: &DELAY_FIELDS },
+    OfferDesc { family: "truehd", fields: &DELAY_FIELDS },
+    // Led in band by its three headers, Xiph laced (RFC 9559 12).
+    OfferDesc { family: "vorbis", fields: &DELAY_FIELDS },
     OfferDesc { family: "flac", fields: &DELAY_FIELDS },
     OfferDesc { family: "mp3", fields: &DELAY_FIELDS },
     OfferDesc::any("alac"),
@@ -98,6 +104,7 @@ pub(crate) static DEMUX_SRC_OFFERS: [OfferDesc; 28] = [
 pub static EMITS: &[&str] = &[
     "h264/annexb",
     "h265/annexb",
+    "vp8",
     "vp9",
     "av1",
     "mpeg4/asp",
@@ -109,6 +116,9 @@ pub static EMITS: &[&str] = &[
     "aac",
     "ac3",
     "eac3",
+    "dts",
+    "truehd",
+    "vorbis",
     "flac",
     "mp3",
     "alac",
@@ -145,6 +155,8 @@ struct PadTrack {
     announce: Announce,
     started: bool,
     delay_ticks: i64,
+    /// Of PCM the octets of a frame and its rate, which an edit cuts to the frame.
+    pcm: Option<(u32, u32)>,
     text: Option<FourCc>,
     duration_ns: u64,
     /// An AVC or HEVC track with its record, its units can leave as stored.
@@ -183,8 +195,59 @@ fn nameable(ctx: &Ctx, fields: &mut Vec<(&'static str, ValueDesc)>) {
     fields.retain(|(name, v)| ctx.field_id(name).is_some() && known(v));
 }
 
+/// What a seek decodes ahead of its target for Opus at 48 kHz, 80 ms (RFC 7845 4.6).
+const OPUS_ROLL: u64 = 3840;
+
+/// The length of the Opus `packet` the tables state as `ns`. The decoder cuts a packet to what is
+/// stated, so one less than a tick shorter than its frames is theirs, rounded and not cut.
+fn opus_span(ns: u64, packet: &[u8], timescale: u32) -> u64 {
+    let tick = 1_000_000_000 / u64::from(timescale.max(1));
+    let samples = profluens_codec_parsers::opus::packet_samples(packet).map(u64::from);
+    let frames = samples.map(|samples| samples * 1_000_000_000 / 48_000);
+    frames.filter(|frames| (ns..ns.saturating_add(tick)).contains(frames)).unwrap_or(ns)
+}
+
+/// The octets of a frame of `entry` and its rate where it is PCM.
+fn pcm_of(entry: &SampleEntry) -> Option<(u32, u32)> {
+    entry.pcm.map(|pcm| (pcm.frame, entry.sample_rate))
+}
+
+/// Takes the frames ahead of the edit off the PCM sample `s` that it splits (14496-12 8.6.6).
+fn cut_ahead(s: ResolvedSample, (frame, rate): (u32, u32), timescale: u32) -> ResolvedSample {
+    let (ahead, scale) = (u128::from(s.pts.unsigned_abs()), u128::from(timescale.max(1)));
+    let frames = match rate {
+        0 => ahead,
+        rate => (ahead * u128::from(rate) + scale / 2) / scale,
+    };
+    let len = s.payload.data().len();
+    let cut = usize::try_from(frames * u128::from(frame)).unwrap_or(len).min(len);
+    let payload = match s.payload {
+        SamplePayload::Slice(mem) => SamplePayload::Slice(mem.slice(cut, len - cut).unwrap_or(mem)),
+        SamplePayload::Copied(mut owned) => {
+            owned.drain(..cut);
+            SamplePayload::Copied(owned)
+        }
+    };
+    let (dts, span) = (s.dts.saturating_sub(s.pts), s.span.map(|span| (span + s.pts).max(0)));
+    ResolvedSample { pts: 0, dts, span, payload, ..s }
+}
+
+/// Puts what the edit list cuts at the start in the pre-skip of the OpusHead `head`. A decoder
+/// cuts that much behind a head, where in a `dOps` it is for information alone and the edit list
+/// does the cutting (Opus in ISOBMFF 4.3.2). A longer cut is by the stamps, so a head sent again
+/// at a seek costs nothing of what is to be heard.
+fn skip_the_edit(head: &mut [u8], delay_ns: u64) {
+    let samples = (u128::from(delay_ns) * 48_000 + 500_000_000) / 1_000_000_000;
+    let skip = samples.min(u128::from(OPUS_ROLL)) as u16;
+    if let Some(field) = head.get_mut(10..12) {
+        field.copy_from_slice(&skip.to_le_bytes());
+    }
+}
+
 fn text_of(entry: &SampleEntry) -> Option<FourCc> {
-    matches!(&entry.kind, b"tx3g" | b"wvtt").then_some(entry.kind)
+    // the titles of chapters are no cues
+    let cues = entry.family != "bytes" && matches!(&entry.kind, b"tx3g" | b"text" | b"wvtt");
+    cues.then_some(entry.kind)
 }
 
 #[derive(Clone, Copy)]
@@ -708,6 +771,7 @@ impl Mp4Demux {
     // Cold path, once per track.
     #[allow(clippy::disallowed_methods)]
     fn track_wiring(
+        track: &crate::mp4::reader::Track,
         entry: &SampleEntry,
         passthrough: bool,
     ) -> Result<(&'static str, Vec<u8>, Reframer), Mp4Error> {
@@ -720,7 +784,12 @@ impl Mp4Demux {
             let family = if is_hevc { "h265/hvcc" } else { "h264/avcc" };
             return Ok((family, entry.config_record.clone(), Reframer::Passthrough));
         }
-        Ok((entry.family, entry.codec_head.clone(), entry.reframer))
+        let mut head = entry.codec_head.clone();
+        if entry.family == "opus" {
+            let delay_ns = crate::mp4::reader::ticks_to_ns(track.delay_ticks(), track.timescale);
+            skip_the_edit(&mut head, delay_ns);
+        }
+        Ok((entry.family, head, entry.reframer))
     }
 
     fn announce_of(
@@ -774,7 +843,8 @@ impl Mp4Demux {
             pt.entry = 0;
             pt.can_store = Self::can_store_entry(&track.entry, passthrough);
             let stored = passthrough || (pt.stored && pt.can_store);
-            let Ok((family, codec_head, reframer)) = Self::track_wiring(&track.entry, stored)
+            let Ok((family, codec_head, reframer)) =
+                Self::track_wiring(track, &track.entry, stored)
             else {
                 let (id, fourcc) = (track.track_id, track.entry.kind);
                 log!(ctx, Level::Warn, "rewire_failed", track = id, fourcc = fourcc);
@@ -785,6 +855,7 @@ impl Mp4Demux {
             (pt.timescale, pt.delay_ticks, pt.started) =
                 (track.timescale, track.delay_ticks(), false);
             (pt.text, pt.duration_ns) = (text_of(&track.entry), track.duration_ns);
+            pt.pcm = pcm_of(&track.entry);
         }
     }
 
@@ -831,6 +902,17 @@ impl Mp4Demux {
         }
     }
 
+    /// The next sample once the stream is over, those it ended inside passed as a pull drops them.
+    fn last_sample(&mut self, ctx: &Ctx, pulled: bool) -> Option<(ResolvedSample, Own)> {
+        loop {
+            // nothing more is read at the end, a landing cannot go back
+            let next = self.next_sample(ctx, pulled, false);
+            if next.is_some() || pulled || !self.reader.as_mut()?.skip_cut() {
+                return next;
+            }
+        }
+    }
+
     /// The next sample read and its index in the tables, None for a fragment's.
     fn read_sample(
         &mut self,
@@ -845,12 +927,12 @@ impl Mp4Demux {
                     State::Ready(mem, true) => (SamplePayload::Slice(mem), Own::Whole),
                     State::Ready(mem, false) => (SamplePayload::Slice(mem), Own::Shared),
                     State::Empty => (SamplePayload::Copied(empty()), Own::Pushed),
-                    State::Refused => {
+                    State::Dropped => {
                         let track = self.pad_tracks.get_mut(s.track());
                         track.into_iter().for_each(|pt| pt.discont = true);
                         continue;
                     }
-                    State::Dropped | State::Waiting => continue,
+                    State::Waiting => continue,
                 };
                 let (track_index, pts, dts, sync, hidden) =
                     (s.track(), s.pts(), s.dts(), s.sync(), s.hidden());
@@ -874,8 +956,9 @@ impl Mp4Demux {
         Some((s, Own::Pushed, reader.last_index()))
     }
 
-    fn still_video(&self, ctx: &Ctx) -> bool {
-        ctx.still() && self.pad_tracks.iter().any(|pt| pt.linked && pt.video)
+    /// The track a Key seek shows one picture of, the first video linked.
+    fn still_track(&self, ctx: &Ctx) -> Option<usize> {
+        self.pad_tracks.iter().position(|pt| pt.linked && pt.video).filter(|_| ctx.still())
     }
 
     /// False while something waits on the pool or once an exact buffer ended the pass.
@@ -888,15 +971,13 @@ impl Mp4Demux {
             return true;
         }
         let pulled = self.planned(ctx);
-        let still_video = self.still_video(ctx);
+        let still = self.still_track(ctx);
         while let Some((s, own)) = self.next_sample(ctx, pulled, pulled) {
-            let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
-            if still_video && !(is_video && s.sync) {
+            if still.is_some_and(|track| track != s.track_index || !s.sync) {
                 continue;
             }
-            let sync = s.sync;
             let (free, emitted) = self.put_sample(ctx, s, own, Emit::Bounded);
-            if still_video && is_video && sync && emitted {
+            if still.is_some() && emitted {
                 self.still_done = true;
                 self.plan.reset().for_each(drop);
                 return free;
@@ -915,11 +996,18 @@ impl Mp4Demux {
     fn put_sample(
         &mut self,
         ctx: &mut Ctx,
-        s: ResolvedSample,
+        mut s: ResolvedSample,
         own: Own,
         how: Emit,
     ) -> (bool, bool) {
         let fmt = self.out_fmt;
+        // nothing to put out, so it starts no pad and leaves a discontinuity to the next. One past
+        // the end of a file is not told from one inside
+        if s.payload.data().is_empty()
+            && self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.text.is_none())
+        {
+            return (self.pending.is_empty() && !self.exact_out, false);
+        }
         if self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.entry != s.entry)
             && !self.turn(ctx, s.track_index, s.entry)
         {
@@ -947,6 +1035,11 @@ impl Mp4Demux {
         let Some(pt) = pad_tracks.get_mut(idx) else {
             return (true, false);
         };
+        if let Some(pcm) = pt.pcm
+            && s.pts.saturating_add(pt.delay_ticks) < 0
+        {
+            s = cut_ahead(s, pcm, pt.timescale);
+        }
         let mut out = Outbox { pending, ended, exact_max };
         let pts_ns =
             crate::mp4::reader::ticks_to_ns(s.pts.saturating_add(pt.delay_ticks), pt.timescale);
@@ -954,6 +1047,10 @@ impl Mp4Demux {
         let dts_ns = decode_ns(s.dts, pt.delay_ticks, pt.timescale, shift);
         // an audio sample's span is the ticks its frame decodes to, video states none
         let dur_ns = s.span.map(|ticks| crate::mp4::reader::ticks_to_ns(ticks, pt.timescale));
+        let dur_ns = match pt.family {
+            "opus" => dur_ns.map(|ns| opus_span(ns, s.payload.data(), pt.timescale)),
+            _ => dur_ns,
+        };
         let stamps = Stamps { pts: pts_ns, dts: dts_ns, dur: dur_ns };
         // DELTA is explicit. Untagged reads as unknown, which a muxer defaults to keyframe.
         let mut flags = if sync { BufferFlags::KEYFRAME } else { BufferFlags::DELTA };
@@ -1060,7 +1157,7 @@ impl Mp4Demux {
         stamps: Stamps,
         flags: BufferFlags,
         data: &[u8],
-        (how, vtt): (Emit, &mut Vec<u8>),
+        (how, scratch): (Emit, &mut Vec<u8>),
     ) -> bool {
         let mut cues: [core::ops::Range<usize>; codec::MAX_CUES] = Default::default();
         let count = codec::text_cues(kind, data, &mut cues);
@@ -1068,8 +1165,12 @@ impl Mp4Demux {
         for cue in &cues[..count] {
             let text = match &kind {
                 b"wvtt" => {
-                    codec::vtt_cue(&data[cue.clone()], vtt);
-                    &vtt[..]
+                    codec::vtt_cue(&data[cue.clone()], scratch);
+                    &scratch[..]
+                }
+                b"text" if core::str::from_utf8(&data[cue.clone()]).is_err() => {
+                    crate::mp4::ilst::roman_into(&data[cue.clone()], scratch);
+                    &scratch[..]
                 }
                 _ => &data[cue.clone()],
             };
@@ -1122,17 +1223,14 @@ impl Mp4Demux {
         if self.still_done {
             return;
         }
-        // nothing more is read at the end, a landing cannot go back
         let pulled = self.planned(ctx);
-        let still_video = self.still_video(ctx);
-        while let Some((s, own)) = self.next_sample(ctx, pulled, false) {
-            let is_video = self.pad_tracks.get(s.track_index).is_some_and(|pt| pt.video);
-            if still_video && !(is_video && s.sync) {
+        let still = self.still_track(ctx);
+        while let Some((s, own)) = self.last_sample(ctx, pulled) {
+            if still.is_some_and(|track| track != s.track_index || !s.sync) {
                 continue;
             }
-            let sync = s.sync;
             let (_, emitted) = self.put_sample(ctx, s, own, Emit::Exact);
-            if still_video && is_video && sync && emitted {
+            if still.is_some() && emitted {
                 self.still_done = true;
                 self.plan.reset().for_each(drop);
                 break;
@@ -1141,11 +1239,14 @@ impl Mp4Demux {
     }
 
     fn plan_ranges(&mut self, ctx: &mut Ctx) {
-        let still_video = self.still_video(ctx);
-        if self.still_done || (still_video && !self.plan.items.is_empty()) {
+        let still = self.still_track(ctx);
+        if self.still_done
+            || self.plan.probing()
+            || (still.is_some() && !self.plan.items.is_empty())
+        {
             return;
         }
-        let Some(reader) = self.reader.as_mut() else {
+        let Some(mut reader) = self.reader.as_mut() else {
             return;
         };
         let AskCaps { bytes, ranges, small: most, .. } = self.ask_caps;
@@ -1169,9 +1270,23 @@ impl Mp4Demux {
             && self.plan.ranges < ranges
             && !self.plan.full()
         {
-            let Some(first) = next_wanted_for(reader, pad_tracks, still_video) else {
+            let Some(first) = next_wanted_for(reader, pad_tracks, still) else {
                 // a landing may go back for an earlier sample while one is planned
                 let held = reader.is_landing() && !self.plan.items.is_empty();
+                // told where the file is no longer than it was known to be, it may be written yet
+                if let Some(len) = self.limits.file_len
+                    && !held
+                    && !self.plan.warned
+                    && reader.past_end()
+                {
+                    match self.plan.end(len + 1) {
+                        End::Unknown => return self.probe(ctx, len + 1),
+                        End::Past => self.cut_short(ctx, len),
+                        End::Held => {}
+                    }
+                    let Some(again) = self.reader.as_mut() else { return };
+                    reader = again;
+                }
                 if !self.plan.asked_all && !held {
                     reader.landed();
                     self.plan.asked_all = true;
@@ -1183,7 +1298,7 @@ impl Mp4Demux {
             let run = if in_order && !remux { self.plan.run() } else { RUN };
             let (offset, room) = (first.1.offset(), run.min(within(bytes - self.plan.held)));
             let next = |from: u64| {
-                if still_video {
+                if still.is_some() {
                     return None;
                 }
                 let next = reader.next_wanted()?;
@@ -1193,7 +1308,7 @@ impl Mp4Demux {
             past.inspect(|at| reader.rewind_to(*at));
             if len == 0 {
                 self.plan.asked(0);
-                if still_video {
+                if still.is_some() {
                     return;
                 }
                 continue;
@@ -1216,13 +1331,35 @@ impl Mp4Demux {
                 // A sample past the pool's sized budget is read into a buffer of its own. It
                 // is read alone and its charge is past what the plan holds, so it is the only
                 // one planned.
-                Err(_) => match exact_for(ctx, len as usize, self.exact_max) {
-                    Some(buf) => buf,
-                    None => {
-                        self.plan.drop_range();
-                        continue;
+                Err(_) => {
+                    let end = offset + u64::from(len);
+                    let told = self.limits.file_len.is_some_and(|file_len| end <= file_len);
+                    let probed = !told && len as usize <= self.exact_max;
+                    match self.plan.end(end) {
+                        End::Unknown if probed => {
+                            reader.rewind(self.plan.unplan());
+                            return self.probe(ctx, end);
+                        }
+                        End::Past if probed => {
+                            self.plan.drop_range();
+                            if !std::mem::replace(&mut self.plan.warned, true) {
+                                let element = ctx.element();
+                                let cut = Mp4Error::SamplePastEnd { offset, size: len };
+                                let error = Error::element_failed(element, cut);
+                                ctx.post(BusMessage::Warning { element, error });
+                            }
+                            continue;
+                        }
+                        _ => {}
                     }
-                },
+                    match exact_for(ctx, len as usize, self.exact_max) {
+                        Some(buf) => buf,
+                        None => {
+                            self.plan.drop_range();
+                            continue;
+                        }
+                    }
+                }
             };
             let charge = buf.memory.capacity().min(u32::MAX as usize) as u32;
             let ask = Ask { offset, len, tag: self.plan.next_tag, buf };
@@ -1232,10 +1369,60 @@ impl Mp4Demux {
                 return;
             }
             self.plan.asked(charge);
-            if still_video {
+            if still.is_some() {
                 return;
             }
         }
+    }
+
+    /// Says once that the file of `len` octets ends ahead of what it states.
+    fn cut_short(&mut self, ctx: &mut Ctx, len: u64) {
+        if !std::mem::replace(&mut self.plan.warned, true) {
+            let element = ctx.element();
+            let error = Error::element_failed(element, Mp4Error::CutShort { len });
+            ctx.post(BusMessage::Warning { element, error });
+        }
+    }
+
+    /// Asks the octet before `end`, the plan goes on once it is served.
+    fn probe(&mut self, ctx: &mut Ctx, end: u64) {
+        let buf = loop {
+            match ctx.try_alloc_sized(1) {
+                Ok(Some(buf)) => break buf,
+                _ if grow(ctx).is_some() => {}
+                _ => return,
+            }
+        };
+        let ask = Ask { offset: end - 1, len: 1, tag: self.plan.next_tag, buf };
+        if ctx.ask(Self::IN, ask).is_ok() {
+            self.plan.probe(end);
+        }
+    }
+
+    /// The bytes parked in front wait on the pool, and what the plan and the views parked behind
+    /// them hold of it goes only after them. Where they never fit beside those, as a codec head
+    /// ahead of a sample that takes the whole budget, they go out in a buffer outside the pool.
+    /// True when the drain may go on.
+    fn unpark(&mut self, ctx: &mut Ctx) -> bool {
+        let views = self.pending.iter().filter_map(|carry| match &carry.payload {
+            CarryPayload::Slice(mem) => Some(mem.capacity() as u64),
+            CarryPayload::Owned(_) => None,
+        });
+        let held = self.plan.held + views.sum::<u64>();
+        let owned = |carry: &mut Carry| matches!(carry.payload, CarryPayload::Owned(_));
+        let Some(front) = self.pending.pop_front_if(owned) else { return false };
+        let CarryPayload::Owned(bytes) = &front.payload else { return false };
+        let (len, budget) = (bytes.len() - front.off, ctx.pool_stats().bytes_budget);
+        // with nothing held the consumer's returns serve it
+        if held == 0 || held + charge_of(len.min(u32::MAX as usize) as u32) <= budget {
+            self.pending.push_front(front);
+            return false;
+        }
+        log!(&*ctx, Level::Debug, "unpooled", bytes = len, held = held, budget = budget);
+        if !Self::emit_exact(ctx, front.pad, front.stamps, front.flags, bytes, front.off) {
+            self.mark_next(front.pad);
+        }
+        true
     }
 
     /// A sample that waits for a slot while the demuxer holds some itself, ranges or windows read
@@ -1280,7 +1467,7 @@ impl Mp4Demux {
         loop {
             if !self.drain(ctx) {
                 // a pass an exact buffer ended puts out no more
-                if !self.exact_out && self.make_room(ctx) {
+                if !self.exact_out && (self.unpark(ctx) || self.make_room(ctx)) {
                     continue;
                 }
                 ctx.hold_end();
@@ -1308,12 +1495,12 @@ impl Mp4Demux {
 
     /// Reads a fragmented movie in windows, behind the captions its looks back find.
     fn pull_windows(&mut self, ctx: &mut Ctx, inputs: &mut Inputs<'_>) -> Flow {
-        if self.still_video(ctx) {
+        if self.still_track(ctx).is_some() {
             self.looks.clear();
         }
         loop {
             if !self.drain(ctx) {
-                if !self.exact_out && self.make_room(ctx) {
+                if !self.exact_out && (self.unpark(ctx) || self.make_room(ctx)) {
                     continue;
                 }
                 ctx.hold_end();
@@ -1492,7 +1679,7 @@ impl Mp4Demux {
         }
         for (pt, t) in self.pad_tracks.iter_mut().zip(reader.tracks()) {
             let entry = t.entry_at(pt.entry);
-            let wiring = Self::track_wiring(entry, self.passthrough || pt.stored);
+            let wiring = Self::track_wiring(t, entry, self.passthrough || pt.stored);
             pt.codec_head = wiring.map(|(_, head, _)| head).unwrap_or_default();
         }
         self.pending.clear();
@@ -1654,7 +1841,7 @@ impl Mp4Demux {
         pt.stored = pt.can_store && takes_stored(ctx, pt.pad, track);
         pt.text = text_of(entry);
         // a track that does not wire keeps its family and goes without a head
-        let wiring = Self::track_wiring(entry, self.passthrough || pt.stored);
+        let wiring = Self::track_wiring(track, entry, self.passthrough || pt.stored);
         let (family, head, reframer) = wiring.unwrap_or((pt.family, empty(), pt.reframer));
         (pt.family, pt.codec_head, pt.reframer) = (family, head, reframer);
         pt.announce = Self::announce_of(track, entry, family, self.passthrough);
@@ -1673,7 +1860,7 @@ impl Mp4Demux {
         };
         let entry = track.entry_at(place);
         if entry.family == track.family() {
-            (pt.entry, pt.started) = (place, false);
+            (pt.entry, pt.started, pt.pcm) = (place, false, pcm_of(entry));
             return true;
         }
         pt.discont = true;
@@ -1712,8 +1899,8 @@ impl Mp4Demux {
             return;
         }
         let stored = self.passthrough || pt.stored;
-        let entry = track.map(|t| t.entry_at(pt.entry));
-        if let Some((_, head, _)) = entry.and_then(|e| Self::track_wiring(e, stored).ok()) {
+        let wiring = track.map(|t| Self::track_wiring(t, t.entry_at(pt.entry), stored));
+        if let Some(Ok((_, head, _))) = wiring {
             Self::emit_exact(ctx, pad, Stamps::default(), BufferFlags::HEADER, &head, 0);
         }
     }
@@ -1736,8 +1923,9 @@ impl Element for Mp4Demux {
             }
         };
         for (i, track) in reader.tracks().iter().enumerate() {
-            let (family, codec_head, reframer) = Self::track_wiring(&track.entry, self.passthrough)
-                .map_err(|e| Error::element_failed(ctx.element(), e))?;
+            let (family, codec_head, reframer) =
+                Self::track_wiring(track, &track.entry, self.passthrough)
+                    .map_err(|e| Error::element_failed(ctx.element(), e))?;
             let announce = Self::announce_of(track, &track.entry, family, self.passthrough);
             log_track(ctx, track, family, announce);
             // remux mode stores every NAL track already, a track without a valid record falls back
@@ -1785,6 +1973,7 @@ impl Element for Mp4Demux {
                 announce,
                 started: false,
                 delay_ticks: track.delay_ticks(),
+                pcm: pcm_of(&track.entry),
                 text: text_of(&track.entry),
                 entry: 0,
                 refused: false,
@@ -1886,6 +2075,8 @@ impl Element for Mp4Demux {
             if !ctx.pulls(Self::IN) {
                 self.restart(ctx, ctx.seek_target())?;
             } else if let Some(feed) = &mut self.feed {
+                // the file may have grown past where a read came short
+                feed.set_end(None);
                 feed.restart(from.to_byte);
             }
         }
@@ -1963,11 +2154,20 @@ impl Element for Mp4Demux {
         match event {
             Event::Eos => {
                 if let Some(reader) = self.reader.as_mut() {
-                    reader.finish();
+                    // a still leaves the rest unread
+                    if !self.still_done {
+                        reader.finish();
+                    }
                 }
                 self.flush_exact(ctx);
                 self.publish_walked(ctx, true);
                 self.publish_stale(ctx, true);
+                let known = self.limits.file_len.filter(|_| !self.planned(ctx) && !self.still_done);
+                if let Some(len) = known
+                    && self.reader.as_ref().is_some_and(|reader| reader.cut_at(len))
+                {
+                    self.cut_short(ctx, len);
+                }
                 match self.dropped {
                     0 => log!(&*ctx, Level::Info, "eos", tracks = self.pad_tracks.len()),
                     n => {
@@ -2019,18 +2219,19 @@ fn shape_of(reader: &Mp4Reader, aside: bool) -> IndexShape {
 fn next_wanted_for(
     reader: &mut Mp4Reader,
     pad_tracks: &[PadTrack],
-    still_video: bool,
+    still: Option<usize>,
 ) -> Option<(crate::mp4::reader::SampleId, crate::mp4::reader::Sample)> {
     loop {
         let candidate = reader.next_wanted()?;
-        if !still_video {
-            return Some(candidate);
-        }
+        let Some(track) = still else { return Some(candidate) };
         let sample = &candidate.1;
+        if sample.track() != track {
+            continue;
+        }
         let Some(pt) = pad_tracks.get(sample.track()) else {
             continue;
         };
-        if pt.video && sample.size() > 0 && (sample.sync() || pt.nal_rap) {
+        if sample.size() > 0 && (sample.sync() || pt.nal_rap) {
             return Some(candidate);
         }
     }

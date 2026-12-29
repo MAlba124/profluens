@@ -283,6 +283,8 @@ pub struct LibavAudioDec {
     next_stamp: Timestamp,
     /// The bytes of the last buffers whose frames are decoded and not heard.
     unheard: std::ops::Range<u64>,
+    /// The input buffers that end in padding and are not parsed to their end.
+    paddings: std::collections::VecDeque<Padding>,
     /// Times the count moved to an input stamp.
     resyncs: u64,
     follow: Follow,
@@ -342,6 +344,7 @@ impl LibavAudioDec {
             frame_end: 0,
             next_stamp: Timestamp::NONE,
             unheard: 0..0,
+            paddings: std::collections::VecDeque::new(),
             resyncs: 0,
             follow: Follow::default(),
             waits: false,
@@ -475,6 +478,7 @@ impl LibavAudioDec {
         self.stamps.clear();
         (self.frame_end, self.resyncs) = (0, 0);
         (self.next_stamp, self.unheard) = (Timestamp::NONE, 0..0);
+        self.paddings.clear();
         self.follow = Follow::default();
         self.waits = false;
         self.pending.clear();
@@ -800,14 +804,14 @@ impl LibavAudioDec {
             self.drop_front(parsed.used);
             match parsed.sent {
                 Some((sent, _)) => {
-                    let Stated { due, inside, unheard } = self.stated(self.base, parsed.len);
+                    let Stated { due, inside, unheard, heard } = self.stated(self.base, parsed.len);
                     // The frames behind the first of a buffer carry no stamp.
                     if unheard {
                         self.clear_way(ctx);
                     } else if due.is_some() || self.ready() > (self.rate / 2) as usize {
                         self.settle(ctx, due, inside);
                     }
-                    self.after_send(ctx, sent, unheard);
+                    self.after_send(ctx, sent, unheard, heard);
                     return true;
                 }
                 None if parsed.used == 0 => return false,
@@ -838,7 +842,12 @@ impl LibavAudioDec {
         if start > behind && due.is_some() && self.rebase != Rebase::Counting {
             self.rebase = Rebase::At(due);
         }
-        Stated { due, inside, unheard: self.unheard.contains(&start) }
+        while self.paddings.front().is_some_and(|padding| padding.bytes.end <= start) {
+            self.paddings.pop_front();
+        }
+        let padding = self.paddings.front().filter(|padding| padding.bytes.start <= start);
+        let heard = padding.map(|padding| padding.heard_ns);
+        Stated { due, inside, unheard: self.unheard.contains(&start), heard }
     }
 
     /// Frames decoded and not put out.
@@ -913,8 +922,16 @@ impl LibavAudioDec {
         self.pending[self.pending_pos..self.pending_pos + fill].fill(silence);
     }
 
-    /// One not to be heard is decoded for the state and takes no place in the count.
-    fn decode_unit(&mut self, ctx: &mut Ctx, data: &[u8], pts: Timestamp, unheard: bool) {
+    /// One not to be heard is decoded for the state and takes no place in the count. `heard` is
+    /// what to hear of one that ends in padding, in ns.
+    fn decode_unit(
+        &mut self,
+        ctx: &mut Ctx,
+        data: &[u8],
+        pts: Timestamp,
+        unheard: bool,
+        heard: Option<u64>,
+    ) {
         match unheard {
             true => self.clear_way(ctx),
             false => self.settle(ctx, pts, false),
@@ -923,7 +940,7 @@ impl LibavAudioDec {
             return;
         };
         let sent = decoder.send(data, lav::NONE, lav::NONE, 0, &mut |_| None);
-        self.after_send(ctx, sent, unheard);
+        self.after_send(ctx, sent, unheard, heard);
     }
 
     /// Puts out what is pending ahead of a packet whose sound is thrown away.
@@ -932,7 +949,13 @@ impl LibavAudioDec {
         self.emit_pending(ctx, false);
     }
 
-    fn after_send(&mut self, ctx: &mut Ctx, sent: Result<lav::Sent, LavError>, unheard: bool) {
+    fn after_send(
+        &mut self,
+        ctx: &mut Ctx,
+        sent: Result<lav::Sent, LavError>,
+        unheard: bool,
+        heard: Option<u64>,
+    ) {
         let index = self.packets;
         self.packets += 1;
         let before = self.pending.len();
@@ -968,6 +991,25 @@ impl LibavAudioDec {
             self.pending.truncate(before);
             // a stamp waiting is that of a packet behind it
             self.primed = true;
+        } else if let Some(heard_ns) = heard {
+            self.cut_padding(ctx, before, heard_ns);
+        }
+    }
+
+    /// Leaves `heard_ns` of the packet pending from `from` on, what is over is for the packets of
+    /// its buffer behind it.
+    fn cut_padding(&mut self, ctx: &Ctx, from: usize, heard_ns: u64) {
+        let (stride, rate) = (self.stride(), u128::from(self.rate.max(1)));
+        let decoded = self.pending.len().saturating_sub(from) / stride;
+        let heard = (u128::from(heard_ns) * rate + 500_000_000) / 1_000_000_000;
+        let decoded_ns = (decoded as u128 * 1_000_000_000 / rate) as u64;
+        if let Some(padding) = self.paddings.front_mut() {
+            padding.heard_ns = heard_ns.saturating_sub(decoded_ns);
+        }
+        if heard < decoded as u128 {
+            log!(ctx, Level::Debug, "padding", samples = decoded - heard as usize, of = decoded);
+            self.pending.truncate(from + heard as usize * stride);
+            self.primed |= heard == 0;
         }
     }
 
@@ -1214,12 +1256,12 @@ impl LibavAudioDec {
                 match decoder.parse_send(&self.buf, lav::NONE, &mut |_| None) {
                     Ok(lav::Parsed { sent: Some((sent, _)), len, .. }) => {
                         let end = self.base + self.buf.len() as u64;
-                        let Stated { due, inside, unheard } = self.stated(end, len);
+                        let Stated { due, inside, unheard, heard } = self.stated(end, len);
                         match unheard {
                             true => self.clear_way(ctx),
                             false => self.settle(ctx, due, inside),
                         }
-                        self.after_send(ctx, sent, unheard);
+                        self.after_send(ctx, sent, unheard, heard);
                         self.release(ctx);
                         self.place(ctx);
                         self.emit_pending(ctx, false);
@@ -1286,6 +1328,8 @@ impl LibavAudioDec {
             let data = inbuf.memory.data();
             let head = inbuf.flags.contains(BufferFlags::HEADER);
             let unheard = inbuf.flags.contains(BufferFlags::DECODE_ONLY);
+            let padded = inbuf.flags.contains(BufferFlags::PADDED);
+            let heard = inbuf.duration.nanos().filter(|_| padded);
             if !head && !unheard && !self.framing.in_band_heads() {
                 self.rebase.input(inbuf.pts);
             }
@@ -1306,6 +1350,14 @@ impl LibavAudioDec {
                                 self.stamps.pop_front();
                             }
                             self.stamps.push_back((self.base + held as u64, inbuf.pts));
+                        }
+                        if let Some(heard_ns) = heard {
+                            let at = self.base + held as u64;
+                            let bytes = at..at + data.len() as u64;
+                            if self.paddings.len() == STAMPS {
+                                self.paddings.pop_front();
+                            }
+                            self.paddings.push_back(Padding { bytes, heard_ns });
                         }
                         self.take_bytes(data);
                         let walked =
@@ -1328,7 +1380,7 @@ impl LibavAudioDec {
                         self.reconfigure(ctx, data);
                         continue;
                     }
-                    self.decode_unit(ctx, data, inbuf.pts, unheard);
+                    self.decode_unit(ctx, data, inbuf.pts, unheard, heard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1345,7 +1397,7 @@ impl LibavAudioDec {
                         self.open_alac(ctx, data)?;
                         continue;
                     }
-                    self.decode_unit(ctx, data, inbuf.pts, unheard);
+                    self.decode_unit(ctx, data, inbuf.pts, unheard, heard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1358,7 +1410,7 @@ impl LibavAudioDec {
                     if !unheard {
                         self.rebase.input(inbuf.pts);
                     }
-                    self.decode_unit(ctx, data, inbuf.pts, unheard);
+                    self.decode_unit(ctx, data, inbuf.pts, unheard, heard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1371,7 +1423,7 @@ impl LibavAudioDec {
                     if !unheard {
                         self.rebase.input(inbuf.pts);
                     }
-                    self.decode_unit(ctx, data, inbuf.pts, unheard);
+                    self.decode_unit(ctx, data, inbuf.pts, unheard, heard);
                     if !self.after_packet(ctx, &mut emitted) {
                         ctx.hold_end();
                         return Ok(Flow::Ok);
@@ -1437,6 +1489,7 @@ impl Element for LibavAudioDec {
                 self.stamps.clear();
                 self.frame_end = self.base;
                 (self.next_stamp, self.unheard) = (Timestamp::NONE, 0..0);
+                self.paddings.clear();
                 self.coded = None;
                 if let Some(clock) = &mut self.clock {
                     clock.restart();
@@ -1550,6 +1603,16 @@ struct Stated {
     inside: bool,
     /// It is decoded and not heard.
     unheard: bool,
+    /// What to hear of it in ns, None for all of it.
+    heard: Option<u64>,
+}
+
+/// An input buffer whose sound ends in padding.
+struct Padding {
+    /// Where its bytes lie in what is parsed.
+    bytes: std::ops::Range<u64>,
+    /// What is left to hear of it.
+    heard_ns: u64,
 }
 
 /// The stamp after libavcodec drops `skip` front samples. A zero stamp is held.

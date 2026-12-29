@@ -9,6 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::mp4::Mp4Demux;
+use profluens_containers::mp4::reader::Limits;
 use profluens_containers::mp4::writer::{self, Entry, Table, TrackMoov};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
@@ -32,6 +33,8 @@ const SMALL_POOL: (usize, u32, u64) = (16 << 10, 16, BUDGET);
 const BUDGET: u64 = 256 << 10;
 /// A pool every sample of these files fits.
 const ROOMY_POOL: (usize, u32, u64) = (64 << 10, 512, 32 << 20);
+/// The pipeline's default pool.
+const DEFAULT_POOL: (usize, u32, u64) = (128 << 10, 64, 8 << 20);
 /// lib/probe's demuxer pool.
 const OPEN_POOL: (usize, u32, u64) = (128 << 10, 1024, 64 << 20);
 /// A quarter past the small budget.
@@ -63,6 +66,9 @@ fn movie(sizes: &[u32]) -> Vec<u8> {
         let pts = number as i64 * FRAME_TICKS;
         let row = writer::Sample { size, pts, hint: FRAME_TICKS as u32, sync: key };
         table.push(1, row, Some(file.len() as u64)).unwrap();
+        if size == 0 {
+            continue;
+        }
         let from = file.len();
         let byte = |at: u32| 1 + ((number as u32 * 7 + at) % 251) as u8;
         file.extend((0..size).map(byte));
@@ -119,6 +125,8 @@ struct Src {
     data: Arc<Vec<u8>>,
     pulled: bool,
     at: usize,
+    /// Each range asked, its offset and length.
+    asks: Arc<Mutex<Vec<(u64, u32)>>>,
 }
 
 impl Element for Src {
@@ -148,6 +156,7 @@ impl Element for Src {
             return Ok(Flow::Ok);
         }
         while let Some(Ask { offset, len, tag, mut buf }) = ctx.next_ask(SrcPad(0)) {
+            self.asks.lock().unwrap().push((offset, len));
             let from = (offset as usize).min(self.data.len());
             let to = (from + len as usize).min(self.data.len());
             buf.memory.as_mut_full()[..to - from].copy_from_slice(&self.data[from..to]);
@@ -207,8 +216,9 @@ struct Played {
     ended: bool,
     /// Buffers the demuxer put out, its codec head among them.
     out: u64,
-    /// The warnings of a sample refused for its size.
+    /// The warnings of a sample refused for its size or its place.
     warnings: Vec<String>,
+    asks: Vec<(u64, u32)>,
 }
 
 fn play(
@@ -221,7 +231,8 @@ fn play(
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let shared: Arc<dyn Clock> = Arc::new(clock.clone());
     let mut pipeline = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
-    let src = pipeline.add(Src { data: Arc::clone(file), pulled, at: 0 });
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let src = pipeline.add(Src { data: Arc::clone(file), pulled, at: 0, asks: Arc::clone(&asks) });
     let demux = pipeline.add(demux);
     let (slot, slots, bytes) = pool;
     pipeline.set_element_pool_bytes(demux, slot, slots, bytes);
@@ -241,13 +252,14 @@ fn play(
     let mut warnings = Vec::new();
     while let Some(message) = pipeline.bus().try_recv() {
         if let BusMessage::Warning { error, .. } = message
-            && error.to_string().contains("past what")
+            && ["past what", "past the end"].iter().any(|what| error.to_string().contains(what))
         {
             warnings.push(error.to_string());
         }
     }
     let took = std::mem::take(&mut *took.lock().unwrap());
-    Played { took, ended, out, warnings }
+    let asks = std::mem::take(&mut *asks.lock().unwrap());
+    Played { took, ended, out, warnings, asks }
 }
 
 /// Passes the groups of `run` in turn until nothing is left to do. Whether every group exited.
@@ -295,6 +307,24 @@ fn a_sample_past_the_budget_mid_track_goes_out_whole_pulled_and_pushed() {
     }
 }
 
+/// A first picture whose buffer is the whole budget, held behind the codec head that waited for
+/// room beside it. A pulled run stopped there with no error.
+#[test]
+fn a_first_sample_that_takes_the_whole_budget_goes_out_behind_its_codec_head() {
+    for (pool, size) in [(SMALL_POOL, 240 << 10), (SMALL_POOL, 256 << 10), (DEFAULT_POOL, 8 << 20)]
+    {
+        let mut sizes = vec![SMALL; 12];
+        (sizes[0], sizes[1]) = (size, size);
+        let file = Arc::new(movie(&sizes));
+        for pulled in [true, false] {
+            let played = play(&file, Mp4Demux::new(file.to_vec()), pulled, pool, Take::All);
+            assert!(played.ended, "pulled {pulled}, {size}, took {:?}", lens(&played.took));
+            assert!(played.took == roomy(&file, pulled), "pulled {pulled}, {size}");
+            assert!(played.warnings.is_empty(), "pulled {pulled}, {:?}", played.warnings);
+        }
+    }
+}
+
 /// Two pictures past the budget in a row, the first kept by the consumer until the end.
 #[test]
 fn two_samples_past_the_budget_reach_a_consumer_that_holds_the_first() {
@@ -334,12 +364,98 @@ fn a_20_mib_sample_goes_out_through_the_default_pool_and_lib_opens() {
     sizes[5] = 20 << 20;
     let file = Arc::new(movie(&sizes));
     for pulled in [true, false] {
-        for pool in [(128 << 10, 64, 8 << 20), OPEN_POOL] {
+        for pool in [DEFAULT_POOL, OPEN_POOL] {
             let played = play(&file, Mp4Demux::new(file.to_vec()), pulled, pool, Take::All);
             assert!(played.ended, "pulled {pulled}, {pool:?}");
             assert_eq!(lens(&played.took)[5], 20 << 20, "pulled {pulled}, {pool:?}");
             assert_eq!(played.took.len(), sizes.len(), "pulled {pulled}, {pool:?}");
         }
+    }
+}
+
+/// `file` with the size its `stsz` states of the picture `number` turned to `size`.
+fn sized(mut file: Vec<u8>, number: usize, size: u32) -> Vec<u8> {
+    let stsz = file.windows(4).rposition(|kind| kind == b"stsz").expect("an stsz");
+    let row = stsz + 4 + 12 + 4 * number;
+    file[row..row + 4].copy_from_slice(&size.to_be_bytes());
+    file
+}
+
+/// The table states a last picture of 200 MiB in a file of some KiB. Its buffer was taken before
+/// the read told that the file ends ahead of it.
+#[test]
+fn a_sample_past_the_end_of_the_file_is_dropped_before_a_buffer_is_taken_for_it() {
+    const STATED: u32 = 200 << 20;
+    let mut sizes = [SMALL; 12];
+    // a size of its own, else the table states one for all
+    sizes[11] = SMALL + 1;
+    let file = Arc::new(sized(movie(&sizes), 11, STATED));
+    let played = play(&file, Mp4Demux::new(file.to_vec()), true, SMALL_POOL, Take::All);
+    assert!(played.ended);
+    assert_eq!(lens(&played.took), vec![SMALL as usize; 11]);
+    assert_eq!(played.warnings.len(), 1, "{:?} {:?}", played.warnings, played.asks);
+    assert!(played.warnings[0].contains(&STATED.to_string()), "{:?}", played.warnings);
+    let most = played.asks.iter().map(|ask| ask.1).max();
+    assert!(most.is_some_and(|most| u64::from(most) <= BUDGET), "{:?}", played.asks);
+}
+
+/// The octet at its end is read ahead of a sample past the budget, and no more. A file of a
+/// length known reads none.
+#[test]
+fn a_sample_past_the_budget_costs_one_read_of_one_octet_more() {
+    let mut sizes = vec![SMALL; 30];
+    sizes[13] = LARGE;
+    let file = Arc::new(movie(&sizes));
+    let known = Limits { file_len: Some(file.len() as u64), ..Limits::default() };
+    let demux = || Mp4Demux::new(file.to_vec());
+    let probes = |demux: Mp4Demux| {
+        let played = play(&file, demux, true, SMALL_POOL, Take::All);
+        assert_eq!(played.took.len(), sizes.len());
+        let large = played.asks.iter().position(|ask| ask.1 == LARGE).expect("read once");
+        let end = played.asks[large].0 + u64::from(LARGE);
+        let probes = played.asks.iter().filter(|ask| ask.1 == 1).copied().collect::<Vec<_>>();
+        assert!(probes.iter().all(|ask| *ask == (end - 1, 1)), "{probes:?}");
+        (probes.len(), played.asks.len())
+    };
+    let ((probed, asked), (none, plain)) = (probes(demux()), probes(demux().limits(known)));
+    assert_eq!((probed, none), (1, 0));
+    assert_eq!(asked, plain + 1);
+}
+
+/// Samples past the end of the file put nothing out, an empty one among them no codec head.
+#[test]
+fn an_empty_sample_past_the_end_of_the_file_starts_no_pad() {
+    let mut file = movie(&[SMALL, 0, SMALL + 1, SMALL]);
+    let stco = file.windows(4).position(|kind| kind == b"stco").expect("an stco");
+    let chunks = u32::from_be_bytes(file[stco + 8..stco + 12].try_into().unwrap()) as usize;
+    for place in file[stco + 12..stco + 12 + 4 * chunks].chunks_mut(4) {
+        let far = 0xF000_0000 + u32::from_be_bytes(place.try_into().unwrap());
+        place.copy_from_slice(&far.to_be_bytes());
+    }
+    let file = Arc::new(file);
+    for pulled in [true, false] {
+        let played = play(&file, Mp4Demux::new(file.to_vec()), pulled, ROOMY_POOL, Take::All);
+        assert!(played.ended, "pulled {pulled}");
+        assert_eq!(played.out, 0, "pulled {pulled}");
+    }
+}
+
+/// An empty picture puts nothing out, so the mark of the one dropped before it stays for the next.
+#[test]
+fn a_discontinuity_ahead_of_an_empty_sample_marks_the_one_after_it() {
+    let mut sizes = vec![SMALL; 20];
+    (sizes[7], sizes[8]) = (LARGE, 0);
+    let file = Arc::new(movie(&sizes));
+    for pulled in [true, false] {
+        // as stored, a reframed picture left the mark already
+        let stored = Mp4Demux::passthrough(file.to_vec());
+        let mut want = play(&file, stored, pulled, ROOMY_POOL, Take::All).took;
+        assert_eq!(want.len(), 19);
+        want.remove(7);
+        want[7].1 |= BufferFlags::DISCONT;
+        let demux = Mp4Demux::passthrough(file.to_vec()).exact_max(1024);
+        let played = play(&file, demux, pulled, SMALL_POOL, Take::All);
+        assert!(played.took == want, "pulled {pulled}, took {:?}", lens(&played.took));
     }
 }
 

@@ -12,6 +12,8 @@ use crate::mkv::tags::{index_segment, is_cover_name};
 pub const MAX_CHAPTERS_LEN: u64 = 1 << 20;
 /// An attachment's name, media type or description past this is read as empty.
 const MAX_LABEL: u64 = 1 << 10;
+/// Children of an AttachedFile whose heads are read, each a read of its own. It has five.
+const MAX_FIELDS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WalkError {
@@ -119,7 +121,8 @@ enum MetaState {
 /// media type is read first and an image's other fields and data of `max_picture` bytes or less
 /// after it, fonts stay unread. Images past `max_picture_total` bytes in all are left out, a cover
 /// taking the room of those that are none, and the image data read, the dropped too, stays
-/// within twice `max_picture_total`. The walk ends past [`MAX_ATTACHMENTS`] attached files.
+/// within twice `max_picture_total`. The walk ends past [`MAX_ATTACHMENTS`] attached files, an
+/// attached file past its first children.
 /// Whatever the head holds is taken from it unread. An error in the Tags still walks the
 /// Attachments, one in the Attachments keeps the images before it.
 #[derive(Debug)]
@@ -226,6 +229,8 @@ struct MetaWalk {
     read: u64,
     /// Heads of the Attachments' children read.
     files: usize,
+    /// Heads of the AttachedFile's children read.
+    fields: usize,
     state: MetaState,
     hd: [u8; ELEMENT_HEAD],
     /// The Chapters, the Tags, a label or an image's data, read whole.
@@ -268,6 +273,7 @@ impl MetaWalk {
             held: 0,
             read: 0,
             files: 0,
+            fields: 0,
             state: MetaState::Start,
             hd: [0; ELEMENT_HEAD],
             whole: Vec::new(),
@@ -294,6 +300,14 @@ impl MetaWalk {
         self.whole.resize(len, 0);
         (self.state, self.len) = (state, len);
         Some(Need { at, len })
+    }
+
+    /// The bytes read into `whole`, without the room an earlier read or a file that ends early
+    /// left unused.
+    fn read_whole(&mut self) -> Vec<u8> {
+        self.whole.truncate(self.got);
+        self.whole.shrink_to_fit();
+        std::mem::take(&mut self.whole)
     }
 
     /// The element whose head was read at `at`.
@@ -332,7 +346,8 @@ impl MetaWalk {
 
     /// The AttachedFile's child at `at`, its fields once past them.
     fn field(&mut self, at: u64) -> Result<Option<Need>, WalkError> {
-        if at < self.file_end {
+        if at < self.file_end && self.fields < MAX_FIELDS {
+            self.fields += 1;
             return Ok(self.small_at(MetaState::Field { at }, at, ELEMENT_HEAD));
         }
         self.pic_from(MIME)
@@ -438,8 +453,7 @@ impl MetaWalk {
                 }
             }
             MetaState::Chapters => {
-                self.whole.truncate(self.got);
-                self.meta.chapters = std::mem::take(&mut self.whole);
+                self.meta.chapters = self.read_whole();
                 Ok(self.tags())
             }
             MetaState::TagsHead { at } => {
@@ -459,8 +473,7 @@ impl MetaWalk {
                 }
             }
             MetaState::Tags => {
-                self.whole.truncate(self.got);
-                self.meta.tags = std::mem::take(&mut self.whole);
+                self.meta.tags = self.read_whole();
                 Ok(self.attachments())
             }
             MetaState::AttHead { at } => {
@@ -478,7 +491,7 @@ impl MetaWalk {
                 if !file.is(id::ATTACHED_FILE) {
                     return Ok(self.file(fe));
                 }
-                (self.spans, self.pic) = ([None; 5], Attachment::default());
+                (self.spans, self.pic, self.fields) = ([None; 5], Attachment::default(), 0);
                 self.field(file.data)
             }
             MetaState::Field { at } => {
@@ -492,8 +505,7 @@ impl MetaWalk {
                 self.field(ge)
             }
             MetaState::Pic { field: DATA } => {
-                self.whole.truncate(self.got);
-                self.pic.data = std::mem::take(&mut self.whole);
+                self.pic.data = self.read_whole();
                 self.pic_from(DATA + 1)
             }
             MetaState::Pic { field } => {
@@ -892,5 +904,18 @@ mod tests {
         let read: u64 =
             log.iter().filter(|need| need.len >= 1_000).map(|need| need.len as u64).sum();
         assert!(read <= 2 * budget, "image bytes read {read}, budget {budget}");
+    }
+
+    #[test]
+    fn an_attached_file_of_a_flood_of_children_costs_a_bounded_run_of_reads() {
+        let flood = vec![leaf(&[0xEC], b""); 10_000];
+        let art = attached("art.png", "image/png", &[1, 2]);
+        let att = master(id::ATTACHMENTS, &[master(id::ATTACHED_FILE, &flood), art]);
+        let (file, head, ..) = meta_file(&att);
+        let mut log = Vec::new();
+        let mut meta = MetaAt::new(&file[..head], 1 << 20, 100, 1 << 20);
+        let got = drive_slice_log(&mut meta, &file, &mut log).unwrap();
+        assert_eq!(got.pictures.len(), 1, "the file behind it is read");
+        assert!(log.len() < 100, "{} reads", log.len());
     }
 }

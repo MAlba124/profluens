@@ -1191,11 +1191,94 @@ fn empty_sync_sample_does_not_complete_mp4_still_seek_without_a_picture() {
     let _ = run.finish();
 }
 
+/// Two VP9 tracks of ten pictures each in one fragment, the second stored whole ahead of the
+/// first. The first has keys at pictures 0 and 5, the second at 0 and 3.
+fn two_videos() -> (Vec<u8>, Vec<u8>) {
+    let mut vp09 = vec![0u8; 78];
+    vp09[7] = 1;
+    vp09[24..28].copy_from_slice(&[0, 64, 0, 48]);
+    let trak = |id: u32| {
+        let mut tkhd = vec![0u8; 8];
+        tkhd.extend(be32(&[id, 0, 0]));
+        tkhd.extend([0u8; 52]);
+        tkhd.extend(be32(&[64 << 16, 48 << 16]));
+        let mdhd = [vec![0u8; 8], be32(&[1_000, 0, 0])].concat();
+        let stbl = [
+            full(b"stsd", &[be32(&[1]), boxed(b"vp09", &vp09)].concat()),
+            full(b"stts", &be32(&[0])),
+            full(b"stsz", &be32(&[0, 0])),
+            full(b"stsc", &be32(&[0])),
+            full(b"stco", &be32(&[0])),
+        ];
+        let minf = boxed(b"minf", &boxed(b"stbl", &stbl.concat()));
+        let mdia = boxed(b"mdia", &[full(b"mdhd", &mdhd), minf].concat());
+        boxed(b"trak", &[full(b"tkhd", &tkhd), mdia].concat())
+    };
+    let trex = |id: u32| full(b"trex", &be32(&[id, 1, 40, SAMPLE as u32, 0]));
+    let mvex = boxed(b"mvex", &[trex(1), trex(2)].concat());
+    let moov = boxed(b"moov", &[trak(1), trak(2), mvex].concat());
+    let head = [boxed(b"ftyp", b"isom\0\0\0\0isom"), moov].concat();
+    // a trun of sample flags at the data offset `at`, the default base the moof
+    let traf = |id: u32, at: u32, key: u32| {
+        let flags = (0..10).map(|n| if n == 0 || n == key { 0x0200_0000 } else { 0x0101_0000 });
+        let flags: Vec<u32> = flags.collect();
+        let tfhd = boxed(b"tfhd", &be32(&[0x02_0000, id]));
+        let trun = boxed(b"trun", &[be32(&[0x401, 10, at]), be32(&flags)].concat());
+        boxed(b"traf", &[tfhd, full(b"tfdt", &be32(&[0])), trun].concat())
+    };
+    let moof = |at: u32| {
+        let trafs = [traf(1, at + 10 * SAMPLE as u32, 5), traf(2, at, 3)].concat();
+        boxed(b"moof", &[full(b"mfhd", &be32(&[1])), trafs].concat())
+    };
+    let moof = moof(moof(0).len() as u32 + 8);
+    let body: Vec<u8> = b"WV"
+        .map(|track| (0..10).map(move |n| sample(track, n)))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    (head.clone(), [head, moof, boxed(b"mdat", &body)].concat())
+}
+
+/// A Key seek shows the picture of the first video linked. The key of another one stored ahead of
+/// it was taken for it, and the first video showed none.
 #[test]
-fn pulled_still_seek_on_avc_inspects_unflagged_idr_past_false_sync() {
+fn a_still_is_of_the_first_video_linked_and_not_the_one_stored_first() {
     use profluens_core::clock::MockClock;
     use profluens_core::pipeline::SeekMode;
 
+    let (head, file) = two_videos();
+    for (first, to, want) in [
+        (0, 280, sample(b'V', 5)),
+        (0, 9_000, sample(b'V', 5)),
+        (1, 280, sample(b'W', 3)),
+        (1, 9_000, sample(b'W', 3)),
+    ] {
+        let clock = MockClock::starting_at(Timestamp::from_secs(1));
+        let debug = profluens_core::log::DebugSpec::default();
+        let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+        let src = pipeline.add(PushAllMp4Src { data: file.clone(), pos: 0 });
+        let demux = pipeline.add(Mp4Demux::new(head.clone()));
+        pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+        let pads = pipeline.preroll().expect("preroll").srcs;
+        let rec = Arc::new(Mutex::new(Recorded::default()));
+        for pad in &pads[first..] {
+            let sink = pipeline.add(RecSink { rec: Arc::clone(&rec) });
+            pipeline.link(pad.element.src(pad.pad), sink.sink(RecSink::IN)).expect("a video");
+        }
+        let control = pipeline.control();
+        let mut run = pipeline.step(Arc::new(clock)).expect("step");
+        control.seek(MS(to), SeekMode::Key).expect("still seek");
+        step_through(&mut run);
+        let bufs = &rec.lock().unwrap().bufs;
+        let took: Vec<&Vec<u8>> = bufs.iter().map(|out| &out.bytes).collect();
+        assert_eq!(took, [&want], "from video {first} to {to}");
+    }
+}
+
+/// The head and the whole of a movie of H.264 `samples` 40 ms apart, the sync samples `stss`
+/// names and the partial ones `stps` does.
+fn avc_movie(samples: &[&[u8]], stss: &[u32], stps: &[u32]) -> (Vec<u8>, Vec<u8>) {
     // Minimal avcC (length_size = 4, 1 SPS, 1 PPS).
     let sps = [0x67u8, 0x42, 0x00, 0x1E, 0xAB, 0x40, 0x50, 0x1E, 0xD0, 0x80];
     let pps = [0x68u8, 0xCE, 0x38, 0x80];
@@ -1206,11 +1289,7 @@ fn pulled_still_seek_on_avc_inspects_unflagged_idr_past_false_sync() {
     avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     avcc.extend_from_slice(&pps);
 
-    let non_idr = [0u8, 0, 0, 4, 0x41, 0x9A, 0x01, 0x02];
-    let idr = [0u8, 0, 0, 4, 0x65, 0x88, 0x84, 0x21];
-    assert_eq!(non_idr.len(), 8);
-    assert_eq!(idr.len(), 8);
-
+    let count = samples.len() as u32;
     let ftyp = boxed(b"ftyp", b"isom\0\0\0\0isom");
     let mut tkhd_body = vec![0u8; 8];
     tkhd_body.extend(be32(&[1, 0, 0]));
@@ -1218,39 +1297,98 @@ fn pulled_still_seek_on_avc_inspects_unflagged_idr_past_false_sync() {
     tkhd_body.extend(be32(&[64 << 16, 48 << 16]));
     let tkhd = full(b"tkhd", &tkhd_body);
     let mut mdhd_body = vec![0u8; 8];
-    mdhd_body.extend(be32(&[1_000, 160, 0]));
+    mdhd_body.extend(be32(&[1_000, count * 40, 0]));
     let mdhd = full(b"mdhd", &mdhd_body);
     let mut avc1 = vec![0u8; 78];
     avc1[7] = 1;
     avc1[24..28].copy_from_slice(&[0, 64, 0, 48]);
     avc1.extend(boxed(b"avcC", &avcc));
 
-    // Sample 1: true IDR (stss). Sample 2: false sync (non-IDR, listed in stss).
-    // Sample 3: unflagged IDR (NOT in stss). Sample 4: non-IDR.
-    // Wait: test forward scan past false sync at sample 1 (no prior sync) -> sample 2 unflagged
-    // IDR!
+    let list = |numbers: &[u32]| be32(&[&[numbers.len() as u32], numbers].concat());
+    let sizes: Vec<u32> = samples.iter().map(|sample| sample.len() as u32).collect();
     let make_head = |offset: u32| {
         let mut stsd = be32(&[1]);
         stsd.extend(boxed(b"avc1", &avc1));
         let mut stbl = full(b"stsd", &stsd);
-        stbl.extend(full(b"stts", &be32(&[1, 3, 40])));
-        stbl.extend(full(b"stsz", &be32(&[8, 3])));
-        stbl.extend(full(b"stsc", &be32(&[1, 1, 3, 1])));
+        stbl.extend(full(b"stts", &be32(&[1, count, 40])));
+        stbl.extend(full(b"stsz", &[be32(&[0]), list(&sizes)].concat()));
+        stbl.extend(full(b"stsc", &be32(&[1, 1, count, 1])));
         stbl.extend(full(b"stco", &be32(&[1, offset])));
-        // Only sample 1 (false sync) and sample 3 (later IDR) are in stss; sample 2 is unflagged
-        // IDR!
-        stbl.extend(full(b"stss", &be32(&[2, 1, 3])));
+        stbl.extend(full(b"stss", &list(stss)));
+        if !stps.is_empty() {
+            stbl.extend(full(b"stps", &list(stps)));
+        }
         let mdia = boxed(b"mdia", &[mdhd.clone(), boxed(b"minf", &boxed(b"stbl", &stbl))].concat());
         let moov = boxed(b"moov", &boxed(b"trak", &[tkhd.clone(), mdia].concat()));
         [ftyp.clone(), moov].concat()
     };
-    let data_offset = make_head(0).len() as u32 + 8;
-    let head = make_head(data_offset);
-    let mut body = Vec::new();
-    body.extend_from_slice(&non_idr);
-    body.extend_from_slice(&idr);
-    body.extend_from_slice(&idr);
-    let file = [head.clone(), boxed(b"mdat", &body)].concat();
+    let head = make_head(make_head(0).len() as u32 + 8);
+    let file = [head.clone(), boxed(b"mdat", &samples.concat())].concat();
+    (head, file)
+}
+
+const IDR: [u8; 8] = [0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21];
+const NON_IDR: [u8; 8] = [0, 0, 0, 4, 0x41, 0x9A, 0x01, 0x02];
+/// An I picture that is no IDR and that no recovery point leads, as QuickTime's encoder writes
+/// the start of an open group.
+const OPEN_I: [u8; 8] = [0, 0, 0, 4, 0x41, 0x88, 0x84, 0x21];
+
+/// A partial sync sample that is an I picture is a restart point for the index and for the
+/// demuxer, one the `stss` alone names stays none. It was indexed as a key and then refused, so a
+/// pushed seek to it put no picture out.
+#[test]
+fn a_seek_restarts_at_the_i_picture_a_partial_sync_table_names() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    // the sixth sample, its bytes and the table that names it, then where a seek past it starts
+    // pulled and pushed
+    let cases: [(&[u8], bool, u64, Option<u64>); 3] =
+        [(&OPEN_I, true, 200, Some(200)), (&OPEN_I, false, 0, None), (&NON_IDR, true, 0, None)];
+    for (sixth, partial, from, pushed_from) in cases {
+        let mut samples = vec![&NON_IDR[..]; 10];
+        (samples[0], samples[5]) = (&IDR[..], sixth);
+        let (stss, stps): (&[u32], &[u32]) = if partial { (&[1], &[6]) } else { (&[1, 6], &[]) };
+        let (head, file) = avc_movie(&samples, stss, stps);
+        for (pulled, from) in [(true, Some(from)), (false, pushed_from)] {
+            let clock = MockClock::starting_at(Timestamp::from_secs(1));
+            let debug = profluens_core::log::DebugSpec::default();
+            let mut pipeline = Pipeline::with(debug, false, Arc::new(clock.clone()));
+            let src = match pulled {
+                true => pipeline.add(PullAskSrc { data: file.clone(), asks: Arc::default() }),
+                false => pipeline.add(PushAllMp4Src { data: file.clone(), pos: 0 }),
+            };
+            let demux = pipeline.add(Mp4Demux::new(head.clone()));
+            pipeline.link(src.src(SeekSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
+            let pads = pipeline.preroll().expect("preroll").srcs;
+            let video = Arc::new(Mutex::new(Recorded::default()));
+            let sink = pipeline.add(RecSink { rec: Arc::clone(&video) });
+            pipeline.link(pads[0].element.src(pads[0].pad), sink.sink(RecSink::IN)).expect("v");
+            let control = pipeline.control();
+            let mut run = pipeline.step(Arc::new(clock)).expect("step");
+            control.seek(MS(280), SeekMode::Keyframe).expect("a seek");
+            assert!(step_through(&mut run), "pulled {pulled}, the run ends");
+            let video = video.lock().unwrap();
+            let bufs = video.bufs.iter().filter(|out| out.bytes.len() == NON_IDR.len());
+            let took: Vec<(u64, bool)> =
+                bufs.map(|out| (out.pts.unwrap() / 1_000_000, out.key)).collect();
+            let want: Vec<(u64, bool)> = from
+                .map(|from| (from..400).step_by(40).map(|at| (at, at == from)).collect())
+                .unwrap_or_default();
+            assert_eq!(took, want, "pulled {pulled}, partial {partial}");
+            let _ = run.finish();
+        }
+    }
+}
+
+#[test]
+fn pulled_still_seek_on_avc_inspects_unflagged_idr_past_false_sync() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::SeekMode;
+
+    // Sample 1 is a false sync with none before it, sample 2 an IDR no table names, sample 3 a
+    // later one in the stss. The scan goes forward past the false sync to the unnamed one.
+    let (head, file) = avc_movie(&[&NON_IDR, &IDR, &IDR], &[1, 3], &[]);
 
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let debug = profluens_core::log::DebugSpec::default();

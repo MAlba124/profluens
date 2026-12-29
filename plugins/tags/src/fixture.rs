@@ -647,6 +647,27 @@ pub fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     b
 }
 
+/// `file` with its `moov` in a `cmov`, zlib of stored blocks. The chunk offsets stay those of
+/// `file`.
+pub fn mp4_compressed(file: &[u8]) -> Vec<u8> {
+    let at = file.windows(4).position(|kind| kind == b"moov").expect("a moov") - 4;
+    let size = u32::from_be_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]) as usize;
+    let (moov, behind) = file[at..].split_at(size);
+    let mut cmvd = (moov.len() as u32).to_be_bytes().to_vec();
+    cmvd.extend_from_slice(&[0x78, 0x01]);
+    let mut blocks = moov.chunks(0xFFFF).peekable();
+    while let Some(block) = blocks.next() {
+        let len = block.len() as u16;
+        cmvd.push(u8::from(blocks.peek().is_none()));
+        cmvd.extend_from_slice(&len.to_le_bytes());
+        cmvd.extend_from_slice(&(!len).to_le_bytes());
+        cmvd.extend_from_slice(block);
+    }
+    cmvd.extend_from_slice(&profluens_containers::inflate::adler32(moov).to_be_bytes());
+    let cmov = [mp4_box(b"dcom", b"zlib"), mp4_box(b"cmvd", &cmvd)].concat();
+    [&file[..at], &mp4_box(b"moov", &mp4_box(b"cmov", &cmov)), behind].concat()
+}
+
 /// A four-character code. A leading copyright sign maps to Mac OS Roman octet 0xA9, not UTF-8.
 fn fourcc(key: &str) -> [u8; 4] {
     let mut out = [b' '; 4];

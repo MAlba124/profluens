@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use profluens_codec_parsers::config::{self, NalCodec, NalPrefix};
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
+use profluens_core::bus::BusMessage;
 use profluens_core::command::{CommandError, Control};
 use profluens_core::counters::TapHandle;
 use profluens_core::ctx::Ctx;
@@ -101,15 +102,32 @@ static STORED_DESC: ElementDesc = ElementDesc {
 
 #[derive(Debug)]
 enum BenchError {
+    /// Runs that failed or warned, each told on stderr.
+    Damaged {
+        count: usize,
+    },
     Io(std::io::Error),
     Open(String),
     Pipeline(String),
     Timeout(&'static str),
 }
 
+impl BenchError {
+    /// The file is at fault, not a mark the bench waited for.
+    fn is_damage(&self) -> bool {
+        matches!(self, BenchError::Damaged { .. })
+    }
+}
+
 impl fmt::Display for BenchError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            BenchError::Damaged { count } => {
+                write!(
+                    formatter,
+                    "damaged input, {count} warnings or failed runs, some is left out"
+                )
+            }
             BenchError::Io(err) => write!(formatter, "io error {err}"),
             BenchError::Open(msg) => write!(formatter, "open error {msg}"),
             BenchError::Pipeline(msg) => write!(formatter, "pipeline error {msg}"),
@@ -666,7 +684,8 @@ struct BuiltPipe {
     demux: ElementId,
     filesrc: Option<ElementId>,
     shared: Arc<SinkShared>,
-    thread: Option<thread::JoinHandle<Result<(), Error>>>,
+    /// Gives how many times the run warned or failed.
+    thread: Option<thread::JoinHandle<usize>>,
     preroll_ms: f64,
     run_started: Instant,
 }
@@ -678,21 +697,22 @@ impl BuiltPipe {
         src.max(demux)
     }
 
-    fn stop(mut self) {
-        self.shutdown();
+    fn stop(mut self) -> Result<(), BenchError> {
+        match self.shutdown() {
+            0 => Ok(()),
+            count => Err(BenchError::Damaged { count }),
+        }
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(&mut self) -> usize {
         self.ctl.stop();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
+        self.thread.take().map_or(0, |handle| handle.join().unwrap_or(1))
     }
 }
 
 impl Drop for BuiltPipe {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -743,7 +763,19 @@ fn build_streamer_pipe(
     let tap = pipeline.tap_handle();
     let preroll_ms = started.elapsed().as_secs_f64() * 1e3;
     let run_started = Instant::now();
-    let thread = Some(thread::spawn(move || pipeline.run()));
+    let thread = Some(thread::spawn(move || {
+        let ran = pipeline.run();
+        let mut count = 0;
+        while let Some(message) = pipeline.bus().try_recv() {
+            if let BusMessage::Warning { error: error @ Error::ElementFailed { .. }, .. } = message
+            {
+                eprintln!("  warning, {error}");
+                count += 1;
+            }
+        }
+        ran.inspect_err(|error| eprintln!("  the run failed, {error}"))
+            .map_or(count + 1, |()| count)
+    }));
     Ok(BuiltPipe { ctl, tap, demux, filesrc, shared, thread, preroll_ms, run_started })
 }
 
@@ -769,7 +801,7 @@ fn bench_pipeline_start(path: &Path, opened: &Opened) -> Result<(), BenchError> 
             "  [start {label}] preroll {:>5.2} ms | first video {:>6.2} ms | 2s buf {:>6.2} ms | read {:.0} KiB",
             pipe.preroll_ms, first_ms, buf2s_ms, read_kib
         );
-        pipe.stop();
+        pipe.stop()?;
     }
 
     if opened.duration_ns > 10_000_000_000 {
@@ -808,7 +840,7 @@ fn bench_pipeline_start(path: &Path, opened: &Opened) -> Result<(), BenchError> 
                 total_kib
             );
         }
-        pipe.stop();
+        pipe.stop()?;
     }
     Ok(())
 }
@@ -908,7 +940,7 @@ fn bench_scrub_key(
         let after_hold_bytes = pipe.read_bytes().saturating_sub(before_bytes);
         scrub_after_hold_kib.push(after_hold_bytes as f64 / 1024.0);
     }
-    pipe.stop();
+    pipe.stop()?;
     scrub_ms.sort_by(f64::total_cmp);
     flush_ms.sort_by(f64::total_cmp);
     decode_ms.sort_by(f64::total_cmp);
@@ -963,7 +995,7 @@ fn bench_accurate_seeks(path: &Path, opened: &Opened, points: &[u64]) -> Result<
         acc_lead.push(snap.lead_frames as f64);
         acc_kib.push(pipe.read_bytes().saturating_sub(before_bytes) as f64 / 1024.0);
     }
-    pipe.stop();
+    pipe.stop()?;
     acc_first_ms.sort_by(f64::total_cmp);
     acc_target_ms.sort_by(f64::total_cmp);
     acc_lead.sort_by(f64::total_cmp);
@@ -1021,7 +1053,7 @@ fn bench_reframe(path: &Path, opened: &Opened) -> Result<(), BenchError> {
         *out_ms = end.saturating_duration_since(pipe.run_started).as_secs_f64() * 1e3;
         *out_bytes = snap.reframed_bytes;
         *out_frames = snap.video_frames;
-        pipe.stop();
+        pipe.stop()?;
     }
     if annexb_frames != stored_frames || annexb_bytes != stored_bytes {
         return Err(BenchError::Pipeline(format!(
@@ -1052,6 +1084,7 @@ fn run() -> Result<(), BenchError> {
         bench_nvme_floor(largest)?;
     }
     println!("=== 2. Per-File Startup, Seek, Scrub & Reframe ===");
+    let mut damaged = 0;
     for path in &files {
         let size_mib = path.metadata().map_or(0.0, |m| m.len() as f64 / 1048576.0);
         println!("\n--- {} ({:.1} MiB) ---", display_name(path), size_mib);
@@ -1062,15 +1095,19 @@ fn run() -> Result<(), BenchError> {
                 continue;
             }
         };
-        if let Err(err) = bench_pipeline_start(path, &opened) {
-            println!("  start skipped ({err})");
+        for (what, ran) in [
+            ("start", bench_pipeline_start(path, &opened)),
+            ("seeks", bench_seeks(path, &opened)),
+            ("reframe", bench_reframe(path, &opened)),
+        ] {
+            if let Err(err) = ran {
+                println!("  {what} skipped ({err})");
+                damaged += usize::from(err.is_damage());
+            }
         }
-        if let Err(err) = bench_seeks(path, &opened) {
-            println!("  seeks skipped ({err})");
-        }
-        if let Err(err) = bench_reframe(path, &opened) {
-            println!("  reframe skipped ({err})");
-        }
+    }
+    if damaged > 0 {
+        return Err(BenchError::Damaged { count: damaged });
     }
     Ok(())
 }

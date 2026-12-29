@@ -35,7 +35,8 @@ pub enum Sparse {
     /// edit are unknown, and its frame duration is that of the first runs. Byte offsets in it
     /// are not the file's.
     Head(Vec<u8>),
-    /// The file needs its whole head, a fragmented movie or a layout the walk does not take.
+    /// The file needs its whole head, a fragmented or compressed movie or a layout the walk does
+    /// not take.
     Whole,
 }
 
@@ -233,7 +234,9 @@ impl Mp4SparseAt {
                 return Walk::Read { at: self.at, end };
             }
             (Level::Top, b"moov", _) if hdr.size > MAX_MOOV => return Walk::Whole,
-            (Level::Top, b"moof" | b"sidx", _) | (Level::Moov, b"mvex", _) => return Walk::Whole,
+            (Level::Top, b"moof" | b"sidx", _) | (Level::Moov, b"mvex" | b"cmov", _) => {
+                return Walk::Whole;
+            }
             (Level::Top, kind, _) if kind != b"moov" => {}
             (Level::Stbl, kind, Some(bytes)) => {
                 self.out.extend_from_slice(bytes);

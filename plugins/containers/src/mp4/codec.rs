@@ -21,13 +21,21 @@ pub struct Pcm {
     pub frame: u32,
 }
 
+/// A packet of sound, the frames it decodes to and its octets, 0 for unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Packet {
+    pub frames: u32,
+    pub octets: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct SampleEntry {
     pub kind: boxes::FourCc,
     pub family: &'static str,
     pub width: u32,
     pub height: u32,
-    /// The `pasp` pixel aspect ratio (12.1.4), 0 to 0 where the entry has none.
+    /// The pixel aspect ratio by the `pasp` (12.1.4), else by the headers of the track and the
+    /// movie, 0 to 0 where none states one.
     pub par: (u32, u32),
     pub sample_rate: u32,
     pub channels: u32,
@@ -39,6 +47,9 @@ pub struct SampleEntry {
     pub reframer: Reframer,
     pub colour: StreamColor,
     pub pcm: Option<Pcm>,
+    /// A packet as a sound entry of a QuickTime file states it, or as its codec fixes it. Says
+    /// nothing of an entry that is not of sound.
+    pub packet: Packet,
     /// Bits a second the entry states, its `btrt` avgBitrate (8.5.2.2), else the esds
     /// DecoderConfigDescriptor's (ISO/IEC 14496-1 7.2.6.6). 0 where neither does.
     pub avg_bitrate: u32,
@@ -52,8 +63,11 @@ pub struct SampleEntry {
 
 pub fn family_for(kind: boxes::FourCc) -> &'static str {
     match &kind {
-        b"avc1" | b"avc3" => "h264/annexb",
+        b"avc1" | b"avc2" | b"avc3" | b"avc4" => "h264/annexb",
+        // Video for Windows codes behind a `strf`. Not any case of all of them, `mp4s` is no video.
+        b"H264" | b"h264" | b"X264" | b"x264" => "h264/annexb",
         b"hvc1" | b"hev1" => "h265/annexb",
+        b"vp08" => "vp8",
         b"vp09" => "vp9",
         b"av01" => "av1",
         // Dolby Vision entries as FFmpeg `libavformat/isom.c` maps them. The base layer decodes
@@ -62,21 +76,37 @@ pub fn family_for(kind: boxes::FourCc) -> &'static str {
         b"dva1" | b"dvav" => "h264/annexb",
         b"dav1" => "av1",
         b"Opus" => "opus",
-        // ETSI TS 102 366 Annex F.
-        b"ac-3" => "ac3",
+        // ETSI TS 102 366 Annex F, Nero's and the wave format tag 0x2000.
+        b"ac-3" | b"sac3" | b"ms\x20\x00" => "ac3",
         b"ec-3" => "eac3",
+        // ETSI TS 102 114 Annex E and the wave format tag 0x2001.
+        b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" | b"DTS " | b"ms\x20\x01" => "dts",
+        b"mlpa" => "truehd",
         // Promoted to `aac` once the esds yields an AudioSpecificConfig.
         b"mp4a" => "bytes",
         // Promoted by the esds objectTypeIndication.
         b"mp4v" => "bytes",
+        // Promoted once its `glbl` yields the headers.
+        b"msVo" => "bytes",
+        // QuickTime entries as FFmpeg `libavformat/isom_tags.c` and `riff.c` map them.
+        b"DIVX" | b"divx" | b"XVID" | b"xvid" | b"DX50" | b"FMP4" | b"3IV2" => "mpeg4/asp",
+        b"m1v " | b"m1v1" | b"mpeg" | b"mp1v" => "mpeg1",
+        b"m2v1" | b"mp2v" | b"AVmp" => "mpeg2",
+        // HDV, IMX and XDCAM
+        [b'h', b'd', b'v', b'1'..=b'9' | b'a'] => "mpeg2",
+        [b'm', b'x', b'3'..=b'5', b'n' | b'p'] => "mpeg2",
+        [b'x', b'd', b'v', b'1'..=b'9' | b'a'..=b'f'] => "mpeg2",
+        [b'x', b'd', b'5', b'1' | b'4' | b'5' | b'9' | b'a'..=b'f'] => "mpeg2",
+        b"xdhd" | b"xdh2" => "mpeg2",
         b"fLaC" => "flac",
-        b".mp3" => "mp3",
+        // The decoder reads the layer off each frame.
+        b".mp1" | b".mp2" | b".mp3" | b"mp3 " | b"ms\x00\x50" | b"ms\x00\x55" => "mp3",
         b"alac" => "alac",
         // QTFF uncompressed sound and ISO/IEC 23003-5, back to `bytes` where no sample format fits.
-        b"twos" | b"sowt" | b"raw " | b"in24" | b"in32" | b"fl32" | b"fl64" | b"lpcm" | b"ipcm"
-        | b"fpcm" => "audio/raw",
-        // 3GPP TS 26.245 and ISO/IEC 14496-30.
-        b"tx3g" => "subtitle/srt",
+        b"twos" | b"sowt" | b"raw " | b"NONE" | b"in24" | b"42ni" | b"in32" | b"23ni" | b"fl32"
+        | b"fl64" | b"lpcm" | b"ipcm" | b"fpcm" => "audio/raw",
+        // 3GPP TS 26.245, the QuickTime text it is made after and ISO/IEC 14496-30.
+        b"tx3g" | b"text" => "subtitle/srt",
         b"wvtt" => "subtitle/vtt",
         b"stpp" => "subtitle/ttml",
         _ => "bytes",
@@ -94,7 +124,7 @@ pub fn text_cues(
     out: &mut [core::ops::Range<usize>; MAX_CUES],
 ) -> usize {
     match &kind {
-        b"tx3g" => {
+        b"tx3g" | b"text" => {
             let Some(&[a, b]) = sample.get(..2) else {
                 return 0;
             };
@@ -148,13 +178,29 @@ pub fn vtt_cue(vttc: &[u8], out: &mut Vec<u8>) {
 pub fn is_video_family(family: &str) -> bool {
     matches!(
         family,
-        "vp9" | "av1" | "h264/annexb" | "h265/annexb" | "mpeg4/asp" | "mpeg2" | "mpeg1"
+        "vp8" | "vp9" | "av1" | "h264/annexb" | "h265/annexb" | "mpeg4/asp" | "mpeg2" | "mpeg1"
     )
 }
 
 /// `avc3`/`hev1` also length-prefix their NALs, only their parameter sets are in band.
 pub(crate) fn is_nal_entry(kind: &boxes::FourCc) -> bool {
-    matches!(kind, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" | b"dva1" | b"dvav")
+    matches!(
+        kind,
+        b"avc1"
+            | b"avc2"
+            | b"avc3"
+            | b"avc4"
+            | b"H264"
+            | b"h264"
+            | b"X264"
+            | b"x264"
+            | b"hvc1"
+            | b"hev1"
+            | b"dvh1"
+            | b"dvhe"
+            | b"dva1"
+            | b"dvav"
+    )
 }
 
 pub(crate) fn is_hevc_entry(kind: &boxes::FourCc) -> bool {
@@ -313,19 +359,20 @@ fn parse_sample_entry(h: &BoxHeader, data: &[u8], within: Within) -> Result<Samp
         reframer: Reframer::Passthrough,
         colour: StreamColor::default(),
         pcm: None,
+        packet: packet_of(kind, payload, within.version),
         avg_bitrate: 0,
         bit_depth: 0,
         chroma_format_idc: None,
     };
-    if is_video_family(family) || is_nal_entry(&kind) {
+    if is_nal_entry(&kind) || matches!(&kind, b"vp09" | b"av01" | b"dav1") {
         parse_visual_entry(payload, &mut entry)?;
-    } else if &kind == b"mp4v" {
-        // A broken entry stays bytes, as an unknown entry does.
+    } else if is_video_family(family) || &kind == b"mp4v" {
+        // A broken entry is bytes, as an unknown entry is.
         if parse_visual_entry(payload, &mut entry).is_err() {
             entry.family = "bytes";
         }
-    } else if family == "audio/raw" {
-        // A broken uncompressed entry leaves its track as bytes, as an unknown entry does.
+    } else if matches!(family, "audio/raw" | "dts" | "truehd") || &kind == b"msVo" {
+        // A broken one leaves its track as bytes, as an unknown entry does.
         if parse_audio_entry(payload, &mut entry, within).is_err() {
             entry.family = "bytes";
         }
@@ -335,6 +382,34 @@ fn parse_sample_entry(h: &BoxHeader, data: &[u8], within: Within) -> Result<Samp
         parse_audio_entry(payload, &mut entry, within)?;
     }
     Ok(entry)
+}
+
+/// The packet of the sound entry `payload` of an `stsd` of version `stsd`. The codecs older than
+/// the version 1 description fix theirs, FFmpeg `mov_parse_stsd_audio`, others state it (QTFF
+/// Sound Sample Description Version 1 and 2).
+fn packet_of(kind: boxes::FourCc, payload: &[u8], stsd: u8) -> Packet {
+    let half = |at: usize| payload.get(at..at + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]));
+    let word = |at: usize| {
+        let word = payload.get(at..at + 4).and_then(|b| b.try_into().ok());
+        word.map_or(0, u32::from_be_bytes)
+    };
+    let version = half(8);
+    let channels = if version == 2 { word(40) } else { u32::from(half(16)) };
+    let (frames, octets) = match version {
+        1 if stsd == 0 => (word(28), word(36)),
+        2 => (word(60), word(56)),
+        _ => (0, 0),
+    };
+    let (frames, octets) = match &kind {
+        b"MAC3" => (6, channels.saturating_mul(2)),
+        b"MAC6" => (6, channels),
+        b"ima4" => (64, channels.saturating_mul(34)),
+        b"ulaw" | b"alaw" => (1, channels),
+        b"agsm" => (160, 33),
+        b"Qclp" | b"Qclq" | b"sqcp" => (160, if octets == 0 { 35 } else { octets }),
+        _ => (frames, octets),
+    };
+    Packet { frames, octets }
 }
 
 fn parse_visual_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), BoxError> {
@@ -351,21 +426,25 @@ fn parse_visual_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), Box
     if is_nal_entry(&entry.kind) {
         let is_hevc = is_hevc_entry(&entry.kind);
         let cfg_type: &[u8; 4] = if is_hevc { b"hvcC" } else { b"avcC" };
-        match boxes::find_child(children, boxes::fourcc(cfg_type))? {
+        let record = boxes::find_child(children, boxes::fourcc(cfg_type))?;
+        // a record states version 1 first, headers behind start codes do not
+        let behind = || strf_extra(children).filter(|extra| !is_hevc && extra.first() == Some(&1));
+        match record.map(|cfg| cfg.body(children)).or_else(behind) {
             Some(cfg) => {
-                entry.config_record = cfg.body(children).to_vec();
-                match nal_head_from_config(cfg.body(children), is_hevc) {
+                entry.config_record = cfg.to_vec();
+                match nal_head_from_config(cfg, is_hevc) {
                     Ok((head, length_size)) => {
                         entry.codec_head = head;
                         entry.reframer = Reframer::Nal { length_size };
                     }
                     // A broken config record must not kill the demuxer. The decoder resyncs in
                     // band.
+                    Err(_) if cfg.is_empty() => entry.reframer = Reframer::Untold,
                     Err(_) => entry.reframer = Reframer::Nal { length_size: 4 },
                 }
             }
-            // lengthSizeMinusOne is almost always 3 (ISO/IEC 14496-15 5.2.4.1.1).
-            None => entry.reframer = Reframer::Nal { length_size: 4 },
+            // no record, lengthSizeMinusOne is almost always 3 (ISO/IEC 14496-15 5.2.4.1.1).
+            None => entry.reframer = Reframer::Untold,
         }
     }
     // The av1C record is kept for the player's bit depth and as `V_AV1` CodecPrivate.
@@ -380,12 +459,23 @@ fn parse_visual_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), Box
         // 0 and 1 are 4:2:0 by where the samples lie
         entry.chroma_format_idc = Some(bits >> 1 & 0x07).filter(|c| *c <= 3).map(|c| c.max(1));
     }
-    if &entry.kind == b"mp4v" {
+    if &entry.kind == b"mp4v" || entry.family == "mpeg4/asp" {
         mp4v_esds(children, entry);
+    }
+    if entry.family == "mpeg4/asp" && entry.codec_head.is_empty() {
+        let head = child_body(children, b"glbl").or_else(|| strf_extra(children));
+        entry.codec_head = head.unwrap_or_default().to_vec();
+        entry.config_record = entry.codec_head.clone();
     }
     entry.avg_bitrate = btrt_avg(children).unwrap_or(entry.avg_bitrate);
     entry.par = pasp(children).unwrap_or((0, 0));
     Ok(())
+}
+
+/// The codec's own octets behind the BITMAPINFOHEADER of a `strf`, FFmpeg `mov_read_strf`.
+fn strf_extra(children: &[u8]) -> Option<&[u8]> {
+    const BITMAPINFOHEADER: usize = 40;
+    child_body(children, b"strf")?.get(BITMAPINFOHEADER..).filter(|extra| !extra.is_empty())
 }
 
 /// The hSpacing and vSpacing of a `pasp` among `children` (12.1.4), None without one or with a 0.
@@ -419,6 +509,11 @@ fn mp4v_esds(children: &[u8], entry: &mut SampleEntry) {
         0x20 => "mpeg4/asp",
         0x60..=0x65 => "mpeg2",
         0x6A => "mpeg1",
+        // The MP4 registration authority's, no DecoderSpecificInfo leads VP9.
+        0xB1 => {
+            entry.family = "vp9";
+            return;
+        }
         _ => return,
     };
     entry.config_record = dsi.clone();
@@ -446,11 +541,15 @@ fn pcm_entry<'a>(
     let depth = entry.bit_depth;
     // Bits, float, little-endian, signed.
     let shape = match &entry.kind {
-        b"raw " => Some((depth, false, true, false)),
+        // of 16 bits no offset binary, FFmpeg `mov_parse_stsd_audio`
+        b"raw " | b"NONE" if depth == 16 => Some((depth, false, false, true)),
+        b"raw " | b"NONE" => Some((depth, false, true, false)),
         b"twos" => Some((depth, false, false, true)),
         b"sowt" => Some((depth, false, true, true)),
         b"in24" => Some((24, false, le(), true)),
+        b"42ni" => Some((24, false, true, true)),
         b"in32" => Some((32, false, le(), true)),
+        b"23ni" => Some((32, false, true, true)),
         b"fl32" => Some((32, true, le(), true)),
         b"fl64" => Some((64, true, le(), true)),
         // Rate and channels come from the v2 fields in `qt_v2_fields`.
@@ -498,9 +597,16 @@ pub fn visual_colour(children: &[u8]) -> StreamColor {
     let child = |kind: &[u8; 4]| {
         boxes::find_child(children, boxes::fourcc(kind)).ok().flatten().map(|h| h.body(children))
     };
-    if let Some(b) =
-        child(b"colr").filter(|b| b.len() >= 10 && matches!(&b[..4], b"nclx" | b"nclc"))
-    {
+    // an ICC profile may stand in a `colr` of its own ahead of the one that names the colours
+    let mut colours = None;
+    let _ = boxes::for_each_child(children, |h| {
+        let body = h.body(children);
+        let names =
+            h.kind == *b"colr" && body.len() >= 10 && matches!(&body[..4], b"nclx" | b"nclc");
+        colours = colours.or(names.then_some(body));
+        Ok(())
+    });
+    if let Some(b) = colours {
         let point = |o: usize| u8::try_from(u16::from_be_bytes([b[o], b[o + 1]])).ok();
         c.primaries = point(4).and_then(Primaries::from_h273);
         c.transfer = point(6).and_then(TransferFn::from_h273);
@@ -612,10 +718,21 @@ fn parse_audio_entry(
                 entry.family = "bytes";
             }
         }
-        // Kept as the Matroska CodecPrivate and the open's head, the demuxer sends none.
+        // The decoder takes the channel mapping and the output gain from it.
         b"Opus" => {
             if let Some(head) = child(b"dOps").and_then(crate::mp4::writer::opus_head_from_dops) {
-                entry.config_record = head;
+                entry.config_record = head.clone();
+                entry.codec_head = head;
+            }
+        }
+        b"msVo" => vorbis_head(child(b"glbl").unwrap_or_default(), entry),
+        b"mlpa" => {
+            // its samplerate is no 16.16 but 32 bits whole
+            entry.sample_rate = payload[RATE_OFF..]
+                .first_chunk()
+                .map_or(0, |rate| rate_in_range(f64::from(u32::from_be_bytes(*rate))));
+            if let Some((rate, channels)) = child(b"dmlp").and_then(dmlp_format) {
+                (entry.sample_rate, entry.channels) = (rate, channels);
             }
         }
         b"alac" => {
@@ -629,15 +746,22 @@ fn parse_audio_entry(
         // A broken esds keeps the `bytes` fallback.
         if let Some((oti, asc, avg)) = child(b"esds").and_then(parse_esds) {
             entry.avg_bitrate = avg;
-            // 14496-1 7.2.6.6 Table 8. 0x40 and 0x66-0x68 are AAC and need the ASC. 0x6B and 0x69
+            // 14496-1 7.2.6.6 Table 8. 0x40 and 0x66-0x68 are AAC. 0x6B and 0x69
             // are MPEG audio with no DecoderSpecificInfo.
             match oti {
+                0x40 if other_than_aac(&asc) => entry.config_record = asc,
                 0x40 | 0x66 | 0x67 | 0x68 if !asc.is_empty() => {
                     entry.family = "aac";
                     entry.config_record = asc.clone();
                     entry.codec_head = asc;
                 }
+                // with no config the samples state it themselves, each behind an ADTS header
+                0x40 | 0x66 | 0x67 | 0x68 => entry.family = "aac",
                 0x69 | 0x6B => entry.family = "mp3",
+                0xA5 => entry.family = "ac3",
+                0xA6 => entry.family = "eac3",
+                0xA9 => entry.family = "dts",
+                0xDD => vorbis_head(&asc, entry),
                 _ => {}
             }
         }
@@ -717,6 +841,58 @@ fn alac_cookie(cookie: &[u8], entry: &mut SampleEntry) {
     entry.codec_head = cookie.to_vec();
 }
 
+/// The three Vorbis headers Xiph laced, as Matroska's CodecPrivate holds them (RFC 9559 12) and
+/// FFmpeg writes them, or each behind its 16 bit length, FFmpeg `avpriv_split_xiph_headers`.
+/// Without them nothing decodes, the entry stays `bytes`.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn vorbis_head(head: &[u8], entry: &mut SampleEntry) {
+    let relaced = laced_of(head);
+    let laced = relaced.as_deref().unwrap_or(head);
+    if laced.first() != Some(&2) || !laced.windows(7).take(1024).any(|at| at == b"\x01vorbis") {
+        return;
+    }
+    entry.family = "vorbis";
+    entry.config_record = laced.to_vec();
+    entry.codec_head = laced.to_vec();
+}
+
+/// The three headers of `head` Xiph laced, None where each does not follow its 16 bit length.
+// Cold path, once per track.
+#[allow(clippy::disallowed_methods)]
+fn laced_of(head: &[u8]) -> Option<Vec<u8>> {
+    let (mut rest, mut headers) = (head, [&[][..]; 3]);
+    for header in &mut headers {
+        let (length, behind) = rest.split_first_chunk::<2>()?;
+        (*header, rest) = behind.split_at_checked(usize::from(u16::from_be_bytes(*length)))?;
+    }
+    if !headers[0].starts_with(b"\x01vorbis") {
+        return None;
+    }
+    let mut laced = Vec::with_capacity(head.len() + head.len() / 255);
+    laced.push(2);
+    for header in &headers[..2] {
+        laced.resize(laced.len() + header.len() / 255, 255);
+        laced.push((header.len() % 255) as u8);
+    }
+    headers.iter().for_each(|header| laced.extend_from_slice(header));
+    Some(laced)
+}
+
+/// The rate and the channels of a `dmlp` body, its format_info, FFmpeg `mov_read_dmlp`. None for
+/// a rate or an assignment it has no value for.
+fn dmlp_format(dmlp: &[u8]) -> Option<(u32, u32)> {
+    /// The channels each bit of an assignment stands for.
+    const CHANNELS: [u32; 13] = [2, 1, 1, 2, 2, 2, 2, 1, 1, 2, 2, 1, 1];
+    let info = u32::from_be_bytes(*dmlp.first_chunk()?);
+    let (rate, eight, six) = (info >> 28, info & 0x1FFF, info >> 15 & 0x1F);
+    let base = if rate & 8 == 0 { 48_000 } else { 44_100 };
+    let assigned = if eight != 0 { eight } else { six };
+    let channels = (CHANNELS.iter().enumerate()).filter(|(bit, _)| assigned >> bit & 1 != 0);
+    let channels = channels.map(|(_, channels)| channels).sum();
+    (rate & 7 <= 2 && channels != 0).then_some((base << (rate & 7), channels))
+}
+
 /// Full bandwidth channels by `acmod`, 1+1 dual mono counted as two (A/52 Table 5.8).
 const ACMOD_CHANNELS: [u32; 8] = [2, 1, 2, 3, 3, 4, 4, 5];
 
@@ -762,7 +938,8 @@ const TAG_ES_DESCR: u8 = 0x03;
 const TAG_DECODER_CONFIG: u8 = 0x04;
 const TAG_DECODER_SPECIFIC_INFO: u8 = 0x05;
 
-/// Read one descriptor header at `data[at]` (ISO/IEC 14496-1 8.3.3), at most 4 size octets.
+/// Read one descriptor header at `data[at]` (ISO/IEC 14496-1 8.3.3), at most 4 size octets. The two
+/// that hold others end with `data` where writers count more than there is.
 fn read_descriptor(data: &[u8], at: usize) -> Option<(u8, core::ops::Range<usize>)> {
     let tag = *data.get(at)?;
     let mut size = 0usize;
@@ -779,10 +956,21 @@ fn read_descriptor(data: &[u8], at: usize) -> Option<(u8, core::ops::Range<usize
         }
     }
     let end = i.checked_add(size)?;
-    if end > data.len() {
-        return None;
+    let holds = matches!(tag, TAG_ES_DESCR | TAG_DECODER_CONFIG);
+    (holds || end <= data.len()).then_some((tag, i..end.min(data.len())))
+}
+
+/// Whether an AudioSpecificConfig names MPEG-1/2 layers 1 to 3 or ALS (ISO/IEC 14496-3 Table 1.17),
+/// which an AAC decoder does not take. The drafts of MP3onMP4 had 29 for the layers, told from
+/// parametric stereo by its extension bits as FFmpeg does.
+fn other_than_aac(asc: &[u8]) -> bool {
+    let word =
+        asc.iter().chain(&[0; 4]).take(4).fold(0u32, |word, &octet| word << 8 | u32::from(octet));
+    match word >> 27 {
+        29 => word >> 16 & 0x03 != 0 && word >> 10 & 0x3F == 0,
+        31 => matches!(32 + (word >> 21 & 0x3F), 32..=34 | 36),
+        _ => false,
     }
-    Some((tag, i..end))
 }
 
 /// `(objectTypeIndication, DecoderSpecificInfo, avgBitrate)` from an `esds` payload (ISO/IEC
@@ -865,6 +1053,8 @@ mod tests {
         let other =
             [bx(b"colr", b"prof\x00\x00\x00\x00\x00\x00\x00"), bx(b"mdcv", &mdcv[..20])].concat();
         assert_eq!(visual_colour(&other), StreamColor::default());
+        let behind = [bx(b"colr", b"prof\x00\x00\x00\x00\x00\x00\x00"), children].concat();
+        assert_eq!(visual_colour(&behind), c, "behind an ICC profile");
     }
 
     use super::*;
@@ -889,7 +1079,55 @@ mod tests {
         assert_eq!(family_for(*b"stpp"), "subtitle/ttml");
         assert_eq!(family_for(*b"twos"), "audio/raw");
         assert_eq!(family_for(*b"mp4v"), "bytes", "mp4v waits for its esds");
+        for (kinds, family) in [
+            (&[*b"m2v1", *b"hdv3", *b"mx5p", *b"xdva", *b"xd5c", *b"AVmp"][..], "mpeg2"),
+            (&[*b"m1v ", *b"mpeg"], "mpeg1"),
+            (&[*b"XVID", *b"DX50", *b"divx"], "mpeg4/asp"),
+            (&[*b"H264", *b"x264"], "h264/annexb"),
+            (&[*b"mp4s"], "bytes"),
+            (&[*b"vp08"], "vp8"),
+            (&[*b"avc2", *b"avc4"], "h264/annexb"),
+            (&[*b"sac3", *b"ms\x20\x00"], "ac3"),
+            (&[*b"dtsc", *b"dtsh", *b"dtsl", *b"dtse"], "dts"),
+            (&[*b".mp2", *b"mp3 ", *b"ms\x00\x55"], "mp3"),
+            (&[*b"mlpa"], "truehd"),
+            (&[*b"NONE", *b"42ni", *b"23ni"], "audio/raw"),
+            // no decoder has them
+            (&[*b"jpeg", *b"mjpa", *b"ima4", *b"MAC3", *b"ulaw", *b"samr", *b"s263"], "bytes"),
+            (&[*b"hdv0", *b"mx6n", *b"xd52"], "bytes"),
+        ] {
+            for kind in kinds {
+                assert_eq!(family_for(*kind), family, "{}", kind.escape_ascii());
+            }
+        }
         assert_eq!(family_for(*b"xxxx"), "bytes", "unknown, the bytes fallback");
+    }
+
+    /// QuickTime written from an AVI keeps its BITMAPINFOHEADER in a `strf`.
+    #[test]
+    fn a_strf_holds_the_config_behind_its_header() {
+        let avcc = [
+            &[1u8, 0x42, 0x00, 0x0A, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0x00, 0x0A, 1, 0, 4][..],
+            &[0x68, 0xCE, 0x3C, 0x80],
+        ]
+        .concat();
+        let of = |kind: &[u8; 4], extra: &[u8]| {
+            let strf = box_bytes(b"strf", &[&[0u8; 40][..], extra].concat());
+            stsd_of(kind, &[&[0u8; 78][..], &strf].concat())
+        };
+        let entry = of(b"H264", &avcc);
+        assert_eq!(
+            (entry.family, entry.reframer),
+            ("h264/annexb", Reframer::Nal { length_size: 4 })
+        );
+        assert_eq!(entry.config_record, avcc);
+        assert_eq!(entry.codec_head.len(), 16, "both sets behind start codes");
+        for extra in [&[][..], &[0, 0, 0, 1, 0x67]] {
+            assert_eq!(of(b"H264", extra).reframer, Reframer::Untold);
+        }
+        let entry = of(b"divx", &[0, 0, 1, 0xB0]);
+        assert_eq!((entry.family, &entry.codec_head[..]), ("mpeg4/asp", &[0, 0, 1, 0xB0][..]));
+        assert!(of(b"divx", &[]).codec_head.is_empty());
     }
 
     #[test]
@@ -981,7 +1219,7 @@ mod tests {
     fn esds_body(oti: u8, asc: &[u8], long_sizes: bool) -> Vec<u8> {
         let size = |v: &mut Vec<u8>, n: usize| {
             if long_sizes {
-                v.extend_from_slice(&[0x80, 0x80, 0x80, n as u8]);
+                v.extend_from_slice(&[0x80, 0x80, 0x80 | (n >> 7) as u8, n as u8 & 0x7F]);
             } else {
                 v.push(n as u8);
             }
@@ -1028,11 +1266,168 @@ mod tests {
         assert!(matches!(entry.reframer, Reframer::Passthrough), "raw AAC AUs, no reframe");
     }
 
+    #[test]
+    fn an_mp4a_is_of_the_codec_its_object_type_names() {
+        let headers =
+            [[&b"\x01vorbis"[..], &[0; 23]].concat(), vec![3; 260], b"\x05vorbis".to_vec()];
+        let laced = [&[2, 30, 255, 5][..], &headers.concat()].concat();
+        let told = headers
+            .map(|header| [&[(header.len() >> 8) as u8, header.len() as u8], &header[..]].concat());
+        let told = told.concat();
+        for (oti, config, family) in [
+            // ADTS samples state what the entry does not
+            (0x40, &[][..], "aac"),
+            (0x67, &[], "aac"),
+            (0xA5, &[], "ac3"),
+            (0xA6, &[], "eac3"),
+            (0xA9, &[], "dts"),
+            (0xDD, &laced, "vorbis"),
+            (0xDD, &told, "vorbis"),
+            (0xDD, &told[..told.len() - 1], "bytes"),
+            (0xDD, &[], "bytes"),
+            (0xE1, &[], "bytes"),
+        ] {
+            let entry = stsd_of(b"mp4a", &mp4a_entry(&esds_body(oti, config, true), 48_000, 6));
+            assert_eq!((entry.family, entry.channels), (family, 6), "{oti:#x}");
+            let head = if family == "vorbis" { &laced[..] } else { &[] };
+            assert_eq!((&entry.codec_head[..], &entry.config_record[..]), (head, head));
+        }
+    }
+
+    /// Every H.264 and H.265 entry holds NALs behind their length and no other does.
+    #[test]
+    fn the_entries_of_nals_are_those_of_their_families() {
+        let kinds = [b"avc1", b"avc2", b"avc3", b"avc4", b"hvc1", b"hev1", b"dvh1", b"dvhe"];
+        for kind in kinds.into_iter().chain([b"dva1", b"dvav", b"vp09", b"mp4v", b"mp4a"]) {
+            let nal = matches!(family_for(*kind), "h264/annexb" | "h265/annexb");
+            assert_eq!(is_nal_entry(kind), nal, "{}", kind.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn an_mp4v_of_vp9_has_no_head() {
+        let esds = box_bytes(b"esds", &esds_body(0xB1, &[1, 2, 3], false));
+        let entry = stsd_of(b"mp4v", &[&[0u8; 78][..], &esds].concat());
+        assert_eq!((entry.family, entry.codec_head.len()), ("vp9", 0));
+        assert!(entry.config_record.is_empty());
+    }
+
+    #[test]
+    fn an_msvo_is_vorbis_by_its_glbl() {
+        let laced = [&[2, 30, 1][..], b"\x01vorbis", &[0; 24], b"\x05vorbis"].concat();
+        let sound = |children: &[u8]| {
+            let mut entry = [0u8; 28];
+            entry[17] = 2;
+            entry[24..26].copy_from_slice(&44_100u16.to_be_bytes());
+            stsd_of(b"msVo", &[&entry[..], children].concat())
+        };
+        let entry = sound(&box_bytes(b"glbl", &laced));
+        assert_eq!((entry.family, &entry.codec_head), ("vorbis", &laced));
+        assert_eq!(sound(&[]).family, "bytes", "no headers");
+    }
+
+    /// `raw ` is offset binary of 8 bits, of 16 as `twos` (FFmpeg `mov_parse_stsd_audio`).
+    #[test]
+    fn raw_sound_of_16_bits_is_signed_and_big_endian() {
+        let shape = |kind: &[u8; 4], depth: u8| {
+            let mut entry = vec![0u8; 28];
+            (entry[17], entry[19]) = (1, depth);
+            entry[24..26].copy_from_slice(&8000u16.to_be_bytes());
+            let entry = stsd_of(kind, &entry);
+            (entry.pcm.expect("pcm"), entry.reframer)
+        };
+        for kind in [b"raw ", b"NONE"] {
+            let (pcm, reframer) = shape(kind, 16);
+            assert_eq!(pcm, Pcm { sample: "s16", frame: 2 });
+            assert!(matches!(reframer, Reframer::Swap { width: 2 }));
+            let (pcm, reframer) = shape(kind, 8);
+            assert_eq!(pcm, Pcm { sample: "u8", frame: 1 });
+            assert!(matches!(reframer, Reframer::Passthrough));
+        }
+    }
+
+    #[test]
+    fn a_truehd_entry_has_a_rate_of_32_bits_and_its_layout_in_the_dmlp() {
+        let entry = |rate: u32, format: Option<u32>| {
+            let mut entry = vec![0u8; 28];
+            entry[17] = 2;
+            entry[24..28].copy_from_slice(&rate.to_be_bytes());
+            let dmlp = format.map(|format| [&format.to_be_bytes()[..], &[0; 6]].concat());
+            entry.extend(dmlp.map_or(Vec::new(), |dmlp| box_bytes(b"dmlp", &dmlp)));
+            let entry = stsd_of(b"mlpa", &entry);
+            assert_eq!(entry.family, "truehd");
+            (entry.sample_rate, entry.channels)
+        };
+        assert_eq!(entry(192_000, None), (192_000, 2));
+        // 96 kHz, 5.1 in the assignment of six channels, 7.1 in that of eight
+        assert_eq!(entry(96_000, Some(1 << 28 | 0x0F << 15)), (96_000, 6));
+        assert_eq!(entry(96_000, Some(1 << 28 | 0x0F << 15 | 0x4F)), (96_000, 8));
+        assert_eq!(entry(88_200, Some(9 << 28 | 1)), (88_200, 2));
+        assert_eq!(entry(48_000, Some(0xF << 28 | 1)), (48_000, 2), "no rate");
+    }
+
+    /// An entry of one of these too short for its fields stays, as one not known does.
+    #[test]
+    fn a_broken_quicktime_entry_leaves_its_track_as_bytes() {
+        for kind in [b"m2v1", b"XVID", b"vp08", b"dtsc", b"mlpa"] {
+            assert_eq!(stsd_of(kind, &[0; 10]).family, "bytes", "{}", kind.escape_ascii());
+        }
+    }
+
     fn stsd_of(kind: &[u8; 4], entry: &[u8]) -> SampleEntry {
         let mut stsd = vec![0u8; 4];
         stsd.extend_from_slice(&1u32.to_be_bytes());
         stsd.extend_from_slice(&box_bytes(kind, entry));
         parse_stsd(&stsd).unwrap()
+    }
+
+    /// The configs of the MP3onMP4 conformance streams (ISO/IEC 14496-26) name layer 3 by 34 and,
+    /// of the draft, by 29, which is parametric stereo else.
+    #[test]
+    fn an_asc_of_another_codec_is_not_aac() {
+        let family = |asc: &[u8]| {
+            let entry = stsd_of(b"mp4a", &mp4a_entry(&esds_body(0x40, asc, false), 48_000, 2));
+            assert_eq!(entry.config_record, asc);
+            entry.family
+        };
+        // escaped types are 31 and six bits of the rest, here at 48 kHz in stereo
+        let escaped = |object: u16| {
+            let bits = u32::from(31 << 6 | (object - 32)) << 21 | 3 << 17 | 2 << 13;
+            family(&bits.to_be_bytes())
+        };
+        for object in [32, 33, 34, 36] {
+            assert_eq!(escaped(object), "bytes", "{object}");
+        }
+        assert_eq!(escaped(42), "aac");
+        assert_eq!((family(&[0xE8, 0x35]), family(&[0xE8, 0xB5])), ("bytes", "bytes"));
+        // HE-AAC v2, a 24 kHz mono core to 48 kHz
+        assert_eq!(family(&[0xEB, 0x09, 0x88, 0x00]), "aac");
+    }
+
+    #[test]
+    fn an_entry_without_a_record_takes_units_behind_start_codes_too() {
+        let unit = [0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0, 0, 1, 0x41, 0x9A];
+        let prefixed = [0u8, 0, 0, 3, 0x65, 0x88, 0x84, 0, 0, 0, 2, 0x41, 0x9A];
+        let framed = [0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0, 0, 0, 1, 0x41, 0x9A];
+        for record in [Vec::new(), box_bytes(b"avcC", &[])] {
+            let mut avc1 = [vec![0u8; 78], record].concat();
+            avc1[24..28].copy_from_slice(&[1, 0x90, 1, 0x30]);
+            let entry = stsd_of(b"avc1", &avc1);
+            assert_eq!(entry.reframer, Reframer::Untold);
+            let mut out = Vec::new();
+            assert_eq!(entry.reframer.reframe_into(&unit, &mut out).unwrap(), unit);
+            assert_eq!(entry.reframer.reframe_into(&unit[7..], &mut out).unwrap(), &unit[7..]);
+            assert_eq!(entry.reframer.reframe_into(&prefixed, &mut out).unwrap(), framed);
+            assert!(entry.reframer.reframe_into(&prefixed[..12], &mut out).is_err(), "cut");
+            let (mut whole, mut coded) = (prefixed, unit);
+            assert!(entry.reframer.reframe_in_place(&mut whole) && whole == framed);
+            assert!(!entry.reframer.reframe_in_place(&mut coded) && coded == unit);
+            // under a record that states lengths too
+            let stated = Reframer::Nal { length_size: 4 };
+            assert_eq!(stated.reframe_into(&unit, &mut out).unwrap(), unit);
+            assert_eq!(stated.reframe_into(&prefixed, &mut out).unwrap(), framed);
+            assert!(stated.reframe_into(&prefixed[..12], &mut out).is_err(), "cut");
+        }
     }
 
     #[test]
@@ -1091,8 +1486,24 @@ mod tests {
         assert_eq!(entry.config_record, asc);
     }
 
+    /// The outer sizes of QuickTime's sample files count a descriptor their `esds` lacks.
     #[test]
-    fn esds_mpeg_audio_is_mp3_and_other_oti_stays_bytes() {
+    fn an_esds_that_counts_too_much_is_read_to_its_end() {
+        for (at, more) in [(5, 5), (5, 0x40), (10, 1)] {
+            let mut esds = esds_body(0x40, &[0x12, 0x90], false);
+            assert!([TAG_ES_DESCR, TAG_DECODER_CONFIG].contains(&esds[at - 1]));
+            esds[at] += more;
+            let entry = stsd_of(b"mp4a", &mp4a_entry(&esds, 32_000, 2));
+            assert_eq!((entry.family, &entry.codec_head[..]), ("aac", &[0x12, 0x90][..]));
+        }
+        let mut esds = esds_body(0x40, &[0x12, 0x90], false);
+        esds.pop();
+        let entry = stsd_of(b"mp4a", &mp4a_entry(&esds, 32_000, 2));
+        assert_eq!(entry.family, "bytes", "a config cut short is none");
+    }
+
+    #[test]
+    fn esds_mpeg_audio_is_mp3() {
         let stsd_of = |esds: &[u8]| {
             let mut stsd = vec![0u8; 4];
             stsd.extend_from_slice(&1u32.to_be_bytes());
@@ -1109,11 +1520,6 @@ mod tests {
             0x15, 0, 0, 0, 0, 0, 0xFB, 0x89, 0, 0, 0xFB, 0x89, 0x06, 0x80, 0x80, 0x80, 0x01, 0x02,
         ];
         assert_eq!(stsd_of(&ffmpeg).family, "mp3");
-        assert_eq!(
-            stsd_of(&esds_body(0xA5, &[1], false)).family,
-            "bytes",
-            "AC-3 by OTI is not taken here"
-        );
     }
 
     fn mp4v_stsd(esds: Option<&[u8]>) -> Vec<u8> {
@@ -1345,6 +1751,7 @@ mod tests {
         tx3g.extend_from_slice(b"first cue");
         tx3g.extend_from_slice(&box_bytes(b"styl", &[0, 0]));
         assert_eq!(cue(&tx3g, b"tx3g", &mut out), ["first cue"]);
+        assert_eq!(cue(&tx3g, b"text", &mut out), ["first cue"]);
         assert!(cue(&[0, 0], b"tx3g", &mut out).is_empty(), "a gap");
         assert!(cue(&[0, 9, b'a'], b"tx3g", &mut out).is_empty(), "a length past the sample");
         assert!(cue(&[], b"tx3g", &mut out).is_empty());

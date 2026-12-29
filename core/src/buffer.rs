@@ -39,6 +39,9 @@ impl BufferFlags {
     /// A decoded picture its source coded without reference to another, most often a scene
     /// change, where an encoder after the decoder does well to start a GOP.
     pub const INTRA: Self = Self(1 << 8);
+    /// The end of its sound is padding, only what `duration` states of it is to be heard. A
+    /// duration without it may be rounded and cuts nothing.
+    pub const PADDED: Self = Self(1 << 9);
 
     pub const fn empty() -> Self {
         Self(0)

@@ -8,11 +8,16 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
+use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use profluens_containers::mp4::reader::Limits;
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader, Track};
 use profluens_core_elements::io::{FileSink, FileSrc};
+
+#[path = "common/damage.rs"]
+mod damage;
 
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -192,11 +197,11 @@ fn remuxable(t: &Track) -> Option<&'static str> {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(input) = args.next() else {
         eprintln!("usage: remux_alloc_check <input.mp4> [output.mkv]");
-        std::process::exit(2);
+        return ExitCode::from(2);
     };
     let output = args.next().unwrap_or_else(|| "/dev/null".to_string());
 
@@ -226,7 +231,9 @@ fn main() {
 
     let mut p = profluens_reactor::pipeline();
     let src = p.add(FileSrc::new(&input));
-    let demux = p.add(Mp4Demux::passthrough(head));
+    let file_len = std::fs::metadata(&input).ok().map(|meta| meta.len());
+    let limits = Limits { file_len, ..Limits::default() };
+    let demux = p.add(Mp4Demux::passthrough(head).limits(limits));
     p.link(src.src(FileSrc::OUT), demux.sink(Mp4Demux::IN)).expect("src -> demux");
     let t1 = ALLOCS.load(Ordering::Relaxed);
 
@@ -248,9 +255,11 @@ fn main() {
     if std::env::var_os("PF_ALLOC_PROFILE").is_some() {
         SAMPLING.store(true, Ordering::Relaxed);
     }
-    p.run().expect("remux run");
+    let ran = p.run();
     SAMPLING.store(false, Ordering::Relaxed);
     let t3 = ALLOCS.load(Ordering::Relaxed);
+    // behind the count, what is told allocates
+    let ran = damage::outcome(ran, p.bus());
 
     let s_src = tap.snapshot(src).unwrap_or_default();
     let s_demux = tap.snapshot(demux).unwrap_or_default();
@@ -322,4 +331,9 @@ fn main() {
             println!("SITE\t{}\t{}\t{}", n * every, sz / n.max(&1), site);
         }
     }
+    if let Err(error) = ran {
+        eprintln!("{input}, {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }

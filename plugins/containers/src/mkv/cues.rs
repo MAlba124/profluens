@@ -92,9 +92,10 @@ impl<'a> TrackView<'a> {
         narrow.or_else(|| self.ticks_wide.get(i).copied().filter(|&d| d != NONE_WIDE))
     }
 
-    /// The CueDuration of cue `i`.
+    /// The CueDuration of cue `i`, none for one of 0, which FFmpeg to 4.4 wrote for one it did not
+    /// know.
     pub fn duration_ns(&self, i: usize) -> Option<u64> {
-        self.ticks(i).map(|d| d.saturating_mul(self.tick))
+        self.ticks(i).filter(|&ticks| ticks > 0).map(|d| d.saturating_mul(self.tick))
     }
 
     /// Every cue places its block.

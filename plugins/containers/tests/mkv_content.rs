@@ -6,8 +6,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use profluens_containers::inflate::adler32;
 use profluens_containers::mkv::ebml::{self, id};
-use profluens_containers::mkv::inflate::adler32;
 use profluens_containers::mkv::{MatroskaReader, MkvDemux, MkvExtras, Refusal};
 use profluens_core::batch::Inputs;
 use profluens_core::bus::BusMessage;
@@ -623,4 +623,45 @@ fn a_strip_prefix_past_the_cap_refuses_the_track_and_lets_no_lace_multiply_it() 
     let (r, n, octets) = frames_out(&bomb);
     assert_eq!(r.tracks()[0].coding.refused, Some(Refusal::Strip(1 << 20)));
     assert_eq!((n, octets), (16 * 256, 0), "the frames pass as stored, not 4 GiB");
+}
+
+/// Three Tracks for track 1, each with a block behind it, zlib then plain then stripped, and a
+/// Tracks without it last.
+fn recoded() -> Vec<u8> {
+    let mut file = Vec::new();
+    master(&mut file, id::EBML, |b| ebml::write_string(b, id::DOC_TYPE, "matroska"));
+    ebml::write_id(&mut file, id::SEGMENT);
+    ebml::write_unknown_size(&mut file);
+    let text = "S_TEXT/UTF8";
+    let zlib = zlib_stored(b"one");
+    let mut coded = |number, codec: &str, algo: Option<(u64, &[u8])>, payload: &[u8]| {
+        master(&mut file, id::TRACKS, |b| {
+            track(b, number, 0x11, codec, |t| {
+                if let Some((algo, settings)) = algo {
+                    compression(t, 1, algo, settings);
+                }
+            });
+        });
+        element(&mut file, id::SIMPLE_BLOCK, &block(1, 0, 0x80, &[], &[payload]));
+    };
+    coded(1, text, Some((0, &[])), &zlib);
+    coded(1, text, None, b"two");
+    coded(1, text, Some((3, b"th")), b"ree");
+    coded(2, text, None, b"four");
+    file
+}
+
+#[test]
+fn a_frame_is_undone_by_the_tracks_it_was_read_under_however_the_file_is_cut() {
+    let file = recoded();
+    for piece in [file.len(), 1, 3, 64] {
+        let mut reader = MatroskaReader::new();
+        let mut frames = Vec::new();
+        for part in file.chunks(piece) {
+            reader.push(part).expect("the file reads");
+            frames.extend(std::iter::from_fn(|| reader.next_frame()).map(|f| f.data));
+        }
+        assert_eq!(frames, [&b"one"[..], b"two", b"three", b"four"], "cut by {piece}");
+        assert_eq!(reader.take_undecoded(), None, "cut by {piece}");
+    }
 }

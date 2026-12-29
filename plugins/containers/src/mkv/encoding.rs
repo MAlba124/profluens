@@ -1,8 +1,8 @@
 //! A track's `ContentEncodings` (RFC 9559 section 5.1.4.1.31). zlib and header stripping are
 //! undone, encryption, bzlib and lzo1x are refused by name. Steps run from the highest order down.
 
+use crate::inflate::{InflateError, zlib_inflate};
 use crate::mkv::ebml::{self, ReadError, id};
-use crate::mkv::inflate::{InflateError, zlib_inflate};
 use crate::mkv::reader::read_uint;
 
 pub const MAX_DECODED: usize = 64 << 20;
@@ -137,7 +137,7 @@ fn entry(data: &[u8]) -> Result<Entry, ReadError> {
     for_each(data, "ContentEncoding", |h, body| {
         if h == id::CONTENT_ENCODING_ORDER {
             order = read_uint(body);
-        } else if h == id::CONTENT_ENCODING_SCOPE {
+        } else if h == id::CONTENT_ENCODING_SCOPE && !body.is_empty() {
             scope = read_uint(body);
         } else if h == id::CONTENT_ENCODING_TYPE {
             kind = read_uint(body);

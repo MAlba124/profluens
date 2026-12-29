@@ -35,6 +35,9 @@ fn codec_names_follow_rfc_6381() {
         Some("avc1.640028")
     );
     assert_eq!(codecs(&Entry::Aac(vec![0x11, 0x90])).as_deref(), Some("mp4a.40.2"));
+    // xHE-AAC, 31 then 42 less 32 in 6 bits
+    assert_eq!(codecs(&Entry::Aac(vec![0xF9, 0x40])).as_deref(), Some("mp4a.40.42"));
+    assert_eq!(codecs(&Entry::Aac(vec![0xF9])), None, "cut in its object type");
     assert_eq!(codecs(&Entry::Opus(vec![])).as_deref(), Some("opus"));
     assert_eq!(codecs(&Entry::Tx3g), None);
     // Main, compatibility 0x60000000, level 3.1, progressive and frame only flags
@@ -112,6 +115,7 @@ fn vp9_levels_follow_size_and_rate() {
     assert_eq!(vp9_level(3840, 2160, 60_000), 51);
     assert_eq!(vp9_level(1920, 1080, 0), 40, "size alone without a rate");
     assert_eq!(vp9_level(0, 0, 25_000), 0);
+    assert_eq!(vp9_level(u32::MAX, u32::MAX, u32::MAX), 0, "past every level");
 }
 
 #[test]

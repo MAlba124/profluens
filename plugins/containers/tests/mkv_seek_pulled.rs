@@ -652,6 +652,35 @@ fn a_track_that_ends_early_ends_its_pad_while_the_others_play_on() {
     assert!(last >= 119 * S, "the sound played on to {last}");
 }
 
+/// The last picture of a track timed by decode order waits for the next, which never comes.
+#[test]
+fn a_track_that_ends_early_puts_out_the_pictures_that_wait_for_their_order() {
+    const OPUS_HEAD: &[u8; 19] = b"OpusHead\x01\x02\x38\x01\x80\xbb\x00\x00\x00\x00\x00";
+    let mut bitmap = [40u32, 64, 48, 0x18_0001].map(u32::to_le_bytes).concat();
+    bitmap.extend(b"MPG2");
+    bitmap.extend([0; 20]);
+    let opus = TrackConfig::audio(2, "A_OPUS", OPUS_HEAD.to_vec(), 48_000.0, 2, 0);
+    let video = TrackConfig::video(1, "V_MS/VFW/FOURCC", bitmap, 64, 48);
+    let mut writer = MatroskaWriter::new(vec![video, opus]);
+    writer.enable_cues();
+    let mut file = Vec::new();
+    writer.write_header(&mut file).unwrap();
+    for ms in (0..60_000).step_by(20) {
+        if ms < 2_000 && ms % 40 == 0 {
+            let kind = if ms % 400 == 0 { 1 } else { 2 };
+            let picture = [0, 0, 1, 0, 0, kind << 3, 0xFF];
+            writer.write_frame(&mut file, 1, ms * MS, &picture, kind == 1).unwrap();
+        }
+        writer.write_frame(&mut file, 2, ms * MS, &[0xFC, 0], true).unwrap();
+    }
+    writer.finalize(&mut file);
+    let ran = play(&file, &|_| true, None, &|_| false);
+    let video: Vec<u64> = ran.after_flush(0).iter().map(|frame| frame.0).collect();
+    assert_eq!(video, (0..50).map(|at| at * 40 * MS).collect::<Vec<_>>());
+    let end = eos_at(&ran, 0).expect("the video ended");
+    assert!(end < first_from(&ran, 1, 50 * S).expect("sound at 50 s"));
+}
+
 #[test]
 fn a_seek_past_a_tracks_end_ends_its_pad_before_the_target() {
     let Some(file) = short_video() else { return };
@@ -882,7 +911,7 @@ fn zlib_zeros(k: usize) -> Vec<u8> {
         out.push(acc.0 as u8);
     }
     out.extend_from_slice(
-        &profluens_containers::mkv::inflate::adler32(&vec![0; 1 + 258 * k]).to_be_bytes(),
+        &profluens_containers::inflate::adler32(&vec![0; 1 + 258 * k]).to_be_bytes(),
     );
     out
 }
@@ -1256,7 +1285,7 @@ fn still_seek_handles_audio_unlink_empty_keyframe_and_large_attachments() {
     use profluens_core::topology::Leave;
 
     // Build an MKV with a 0-byte video keyframe at 10s, a non-empty keyframe at 11s,
-    // an audio track, and a 96 KiB Attachments element past the head (> SIDE_FIRST = 64 KiB).
+    // an audio track, and a 600 KiB Attachments element past the head (> SIDE_FIRST = 64 KiB).
     let mut writer = MatroskaWriter::new(vec![
         TrackConfig::video(1, "V_VP9", Vec::new(), 64, 48),
         TrackConfig::audio(2, "A_OPUS", Vec::new(), 48_000.0, 2, 16),
@@ -1273,12 +1302,12 @@ fn still_seek_handles_audio_unlink_empty_keyframe_and_large_attachments() {
     }
     writer.finalize(&mut file);
 
-    // Append a 96 KiB Attachments element and patch the parsed SeekHead index so MkvDemux
-    // fetches it in two reads (64 KiB initial + 96 KiB continuation) while parked on a still.
+    // Append a 600 KiB Attachments element and patch the parsed SeekHead index so MkvDemux
+    // fetches it in three reads (64 KiB, 512 KiB, the whole) while parked on a still.
     let mut attached_file = Vec::new();
     ebml::write_string(&mut attached_file, id::FILE_NAME, "font.ttf");
     ebml::write_string(&mut attached_file, id::FILE_MEDIA_TYPE, "application/octet-stream");
-    ebml::write_binary(&mut attached_file, id::FILE_DATA, &vec![0xABu8; 96 << 10]);
+    ebml::write_binary(&mut attached_file, id::FILE_DATA, &vec![0xABu8; 600 << 10]);
     ebml::write_uint(&mut attached_file, id::FILE_UID, 42);
     let mut attachments_body = Vec::new();
     ebml::write_binary(&mut attachments_body, id::ATTACHED_FILE, &attached_file);
@@ -1349,7 +1378,7 @@ fn still_seek_handles_audio_unlink_empty_keyframe_and_large_attachments() {
     assert!(extras.settled(), "attachments continuation must settle while parked on still");
     let attachments = extras.attachments();
     assert_eq!(attachments.len(), 1);
-    assert_eq!(attachments[0].name, "font.ttf");
+    assert_eq!((attachments[0].name.as_str(), attachments[0].data.len()), ("font.ttf", 600 << 10));
 
     // Unlink audio while parked on the still; displayed video frame must not advance.
     pipeline.remove(audio_sink, Leave::Cut).expect("remove audio");

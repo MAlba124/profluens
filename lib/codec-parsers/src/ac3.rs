@@ -31,9 +31,37 @@ pub fn frame_len(data: &[u8]) -> Option<u32> {
     Some(words * 2)
 }
 
+/// The samples the frame `data` starts with decodes to and their rate, six blocks of 256 in AC-3
+/// (A/52 5.4.1.3) and one to six in E-AC-3, six at a halved rate (E.2.3.1.4 and .5). None where
+/// [`frame_len`] is.
+pub fn samples(data: &[u8]) -> Option<(u32, u32)> {
+    frame_len(data)?;
+    let (bsid, codes) = (data[5] >> 3, data[4]);
+    let rates = [48_000, 44_100, 32_000];
+    let named = |code: u8| rates.get(usize::from(code)).copied();
+    match (bsid, codes >> 6) {
+        // the half and quarter rates of the bsid past 8
+        (0..=10, code) => Some((1536, named(code)? >> bsid.saturating_sub(8))),
+        (_, 3) => Some((1536, named(codes >> 4 & 3)? / 2)),
+        (_, code) => Some(([1, 2, 3, 6][usize::from(codes >> 4 & 3)] * 256, named(code)?)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_follow_the_blocks_and_the_rate() {
+        let of = |byte: u8, bsid: u8| samples(&[0x0B, 0x77, 0, 1, byte, bsid << 3]);
+        assert_eq!((of(30, 8), of(0x40, 8)), (Some((1536, 48_000)), Some((1536, 44_100))));
+        assert_eq!(of(30, 9), Some((1536, 24_000)), "half rate");
+        assert_eq!(of(0b0011_0000, 16), Some((1536, 48_000)), "six blocks");
+        assert_eq!(of(0b0100_0000, 16), Some((256, 44_100)), "one block");
+        assert_eq!(of(0b1101_0000, 16), Some((1536, 22_050)), "a halved rate");
+        assert_eq!((of(0b1111_0000, 16), of(0xC0, 8)), (None, None), "reserved rates");
+        assert_eq!(samples(&[0, 0, 0, 0, 0, 0]), None, "no sync word");
+    }
 
     #[test]
     fn lengths_follow_the_rate_and_the_size_code() {

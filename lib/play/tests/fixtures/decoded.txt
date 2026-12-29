@@ -1,0 +1,33 @@
+# file, a * at its end takes any | track, by how it starts | difference, by how it starts | why it stands
+#
+# fixtures and films the test makes
+opus_5_1.mp4 | 1 opus | Shape { kind: "s16", sides: (48000, 6) } (19200, 19848) apart 0.000000 | ffmpeg plays the last packet past the end of the edit
+opus51.mp4 | 1 opus | Shape { kind: "s16", sides: (48000, 6) } (57600, 58248) apart 0.000000 | ffmpeg, as above
+h264_b_eac3_frag.mp4 | 2 eac3 | Shape | ffmpeg plays the 256 samples ahead of the edit
+cut_in_lead.mp4 | 1 mpeg4/asp | 19 pictures, theirs 30 | choice, those the edit shows. ffmpeg shows what lies ahead of the edit too
+h264_every.mp4 | 2 aac | Shape | ffmpeg drops half the packets of a file with a fragment a frame, it marks them discarded
+#
+# more of seeds/raw and FFmpeg's FATE samples, with PF_DECODED_DIR
+webm_vp8_resize.webm | 2 vorbis | Shape { kind: "s16", sides: (48000, 1) } (192144, 192576) | choice, the stamps behind the join of two files overlap by 9 ms and the decoder follows them, the raw output of ffmpeg does not
+fate_opus-timescale1000-full.mp4 | 1 opus | Shape { kind: "s16", sides: (48000, 6) } (1200, 1080) | choice, as fate_opus-timescale32000-trim.mp4
+fate_opus-timescale1000-trim.mp4 | 1 opus | Shape { kind: "s16", sides: (48000, 6) } (1128, 1080) | choice, as above, and ffmpeg leaves the last packet whole
+fate_opus-timescale32000-trim.mp4 | 1 opus | Shape | choice, without an edit list the pre-skip of the dOps is heard, 2.5 ms (Opus in ISOBMFF 4.3.2)
+opus.mp4 | 1 opus | Shape | ffmpeg plays the last packet past the end of the edit
+av1_opus.mp4 | 2 opus | Shape | ffmpeg, as above
+fate_dovi-p7.mp4 | | picture 9 at | ffmpeg moves the second of two pictures at one time
+fate_mov_editlist_reorder_delay.mp4 | 1 h264 | picture 58 at | ffmpeg, as above
+fate_frag-recording-negative-cts.mov | 1 h264 | picture 10 at | ffmpeg adds the least composition offset to the pts of a fragment
+fate_multi-stsd-edits.mov | 1 h264 | 2 pictures, theirs 4 | limit, an edit that goes back is not followed. ffmpeg decodes the samples of the second entry with the config of the first
+fate_multi-stsd-edits.mov | said | element | limit, as above
+fate_mov-frag-encrypted.mp4 | 1 h264 | 24 pictures, theirs 48 | limit, the encrypted entry is not read
+fate_mov-frag-encrypted.mp4 | said | element | limit, as above
+fate_mixed_two_mdats.mp4 | 1 aac | ffmpeg gives nothing | ffmpeg does not take samples across two mdat boxes
+fate_aac-eld-dual-rate.mp4 | | | limit, no decoder has it, ffmpeg neither
+fate_faststart-4gb-overflow.mov | 1 aac | no sound | the file holds no sample
+fate_faststart-4gb-overflow.mov | said | element 0 failed: mp4demux: the file is cut short | as above
+fate_displaymatrix.mov | said | element 0 failed: mp4demux: the file is cut short | the sample is cut
+fate_white_zombie_scrunch-part.mov | said | element 0 failed: mp4demux: the file is cut short | as above
+fate_1242-small.mkv | said | element 0 failed: mkvdemux: the file is cut short | the sample is cut
+zero_tail.mka | said | element | the file is damaged at its end, its sound is all there
+meta* | open | | made for the tags, holds no media
+moof_* | | | made for the demuxer, its samples are noise

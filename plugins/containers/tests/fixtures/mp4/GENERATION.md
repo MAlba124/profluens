@@ -65,6 +65,17 @@ done
 mv mp4v_mpeg2video.mp4 mp4v_mpeg2.mp4; mv mp4v_mpeg1video.mp4 mp4v_mpeg1.mp4
 ```
 
+## `vorbis.mp4` (5 KB)
+
+Vorbis in an `mp4a` entry of object type 0xDD, its three headers Xiph laced in the
+DecoderSpecificInfo. The edit list cuts the 128 ticks of the first packet, which decodes to
+nothing.
+
+```sh
+ffmpeg -v error -y -f lavfi -i "sine=440:sample_rate=48000:duration=0.2" -c:a libvorbis \
+  -q:a 0 -fflags +bitexact -flags:a +bitexact -movflags +faststart vorbis.mp4
+```
+
 ## `frag/` (fragmented, 220 KB in all)
 
 Made by one script, three seconds of the same 128x96 picture at 15 frames a second with

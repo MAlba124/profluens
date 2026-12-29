@@ -42,12 +42,14 @@ pub(crate) fn parse(
     let Some(moov) = at.checked_add(len).and_then(|end| window.get(at..end)) else {
         return props;
     };
-    let p = profluens_containers::mp4::ilst::props_from_moov(moov);
+    // inflated once for both, one that does not inflate gives neither
+    let Ok(moov) = profluens_containers::mp4::plain_moov(moov) else { return props };
+    let p = profluens_containers::mp4::ilst::props_from_moov(&moov);
     props.duration_ns = p.duration_ns;
     props.duration_exact = p.duration_ns.is_some();
     props.sample_rate = p.sample_rate;
     props.channels = p.channels;
-    profluens_containers::mp4::ilst::parse_moov_tags(moov, arena, sink);
+    profluens_containers::mp4::ilst::parse_moov_tags(&moov, arena, sink);
     props
 }
 
@@ -59,7 +61,7 @@ mod tests {
     use profluens_core::event::TagListSink;
     use profluens_core::memory::Pool;
 
-    use crate::fixture::{ilst_data, m4a, m4a_with, mp4_box};
+    use crate::fixture::{ilst_data, m4a, m4a_with, mp4_box, mp4_compressed};
 
     fn run(f: &[u8]) -> (Props, profluens_core::event::TagList) {
         let pool = Pool::bounded(4096, 8);
@@ -91,6 +93,23 @@ mod tests {
         assert_eq!(tags.get("TITLE"), Some("Title"));
         assert_eq!(tags.get("ARTIST"), Some("Artist"));
         assert_eq!(tags.get("TRACKNUMBER"), Some("7"));
+    }
+
+    #[test]
+    fn a_compressed_moov_gives_what_the_plain_one_does() {
+        let art = vec![0x5Au8; 2_048];
+        let (texts, cover) = ([("©nam", "Title")], Some(("image/jpeg", &art[..])));
+        let f = mp4_compressed(&m4a(44_100, 2, 44_100, &texts, None, cover, true));
+        let (props, tags) = run(&f);
+        assert_eq!((props.sample_rate, props.channels), (Some(44_100), Some(2)));
+        assert_eq!((props.duration_ns, tags.get("TITLE")), (Some(1_000_000_000), Some("Title")));
+        assert_eq!(tags.pictures()[0].data.data(), &art[..]);
+
+        let named = f.windows(4).position(|kind| kind == b"zlib").expect("a dcom");
+        let mut other = f;
+        other[named..named + 4].copy_from_slice(b"bzip");
+        let (props, tags) = run(&other);
+        assert!(props.duration_ns.is_none() && tags.get("TITLE").is_none());
     }
 
     #[test]

@@ -399,3 +399,205 @@ fn a_caption_read_at_its_cue_keeps_its_block_additions() {
         }
     }
 }
+
+fn at_cues(file: &[u8]) -> usize {
+    let info = parse_seek_head(&header(file)).expect("a SeekHead");
+    (info.segment_data_start + info.cues_pos.expect("Cues")) as usize
+}
+
+/// `file` with the caption cues of which `lost` tells by their number naming a track there is not.
+fn uncued(file: &[u8], lost: fn(usize) -> bool) -> Vec<u8> {
+    let (at, mut out) = (at_cues(file), file.to_vec());
+    let named = [id::CUE_TRACK[0], 0x81, 2];
+    let found: Vec<usize> = (at..out.len() - 2).filter(|&i| out[i..i + 3] == named).collect();
+    assert_eq!(found.len(), 9, "a cue for each caption");
+    found.iter().enumerate().filter(|(n, _)| lost(*n)).for_each(|(_, &i)| out[i + 2] = 9);
+    out
+}
+
+/// `file` with the MuxingApp another of the same length, or none.
+fn muxed_by(file: &[u8], app: Option<&str>) -> Vec<u8> {
+    let at = file.windows(2).position(|two| two == id::MUXING_APP).expect("a MuxingApp");
+    let len = usize::from(file[at + 2] & 0x7F);
+    let mut out = file.to_vec();
+    match app {
+        Some(app) => out[at + 3..at + 3 + len].copy_from_slice(app.as_bytes()),
+        // a Void as long
+        None => out[at..at + 2].copy_from_slice(&[0xEC, 0x80 | (len as u8 + 1)]),
+    }
+    out
+}
+
+/// Cues for each caption are only recommended (RFC 9559 section 22.1). A track read at its cues
+/// alone lost the lines without one, so that is left to a muxer known to cue each.
+#[test]
+fn captions_a_muxer_may_leave_uncued_are_walked() {
+    let file = film();
+    let (pushed, _) = run(&file, false, &[2]);
+    assert_eq!(pushed[0].len(), 9);
+    let half = |n: usize| n % 2 == 1;
+    for (name, film, walks) in [
+        ("ours", file.clone(), false),
+        ("another, all cued", muxed_by(&file, Some("someone-else1")), true),
+        ("another, half cued", muxed_by(&uncued(&file, half), Some("someone-else1")), true),
+        ("none, half cued", muxed_by(&uncued(&file, half), None), true),
+        ("none, all cued", muxed_by(&file, None), true),
+        ("ours, none cued", uncued(&file, |_| true), true),
+    ] {
+        let (got, served) = run(&film, true, &[2]);
+        assert_eq!(got[0], pushed[0], "{name}");
+        let len = film.len() as u64;
+        assert_eq!(served > len / 2, walks, "{name}, {served} of {len} octets read");
+        assert!(walks || served < len / 100, "{name}, {served} of {len} octets read");
+    }
+}
+
+/// A sound of a codec not known goes out as it is, no muxer cues each of its blocks.
+#[test]
+fn a_sound_of_an_unknown_codec_is_walked() {
+    let sound = TrackConfig::audio(2, "A_UNHEARD_OF", Vec::new(), 48_000.0, 2, 0);
+    let mut w = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240), sound]);
+    w.enable_cues();
+    let mut file = Vec::new();
+    w.write_header(&mut file).unwrap();
+    for t in (0..4_000u64).step_by(40) {
+        w.write_frame(&mut file, 1, t * MS, &[7; 400], t % 1_000 == 0).unwrap();
+        w.write_frame(&mut file, 2, t * MS, &t.to_be_bytes(), true).unwrap();
+    }
+    w.finalize(&mut file);
+    // the keyframes' cues named for the sound, with a place in their Clusters that is its block's
+    let info = parse_seek_head(&header(&file)).unwrap();
+    let mut cues = Vec::new();
+    for cluster in file.windows(4).enumerate().filter(|(_, four)| *four == id::CLUSTER) {
+        let start = ebml::read_element_header(&file, cluster.0).unwrap().data_start;
+        let end = file.len().min(start + 2_000);
+        let block = [id::SIMPLE_BLOCK[0], 0x8C, 0x82];
+        let Some(place) = file[start..end].windows(3).position(|three| three == block) else {
+            continue;
+        };
+        let (time_ns, byte) = (cues.len() as u64 * 1_000 * MS, cluster.0 as u64);
+        cues.push(Cue { time_ns, track: 2, byte, duration_ns: None, relative: Some(place as u64) });
+    }
+    assert!(cues.len() > 2 && info.cues_pos.is_some());
+    let demux = MkvDemux::new(header(&file)).with_cues(Cues::of(&cues), None);
+    let (got, _) = run_demux(demux, &file, true, &[2], None);
+    assert_eq!(got[0].len(), 100, "every packet, cued or not");
+}
+
+/// mkvmerge 103 cues each line of both tracks, three of them at one time, and is taken at its word.
+#[test]
+fn a_file_of_mkvmerge_is_read_by_its_cues() {
+    let file = include_bytes!("fixtures/mkv/mkvmerge.mks");
+    assert!(profluens_containers::mkv::Parsed::of(&header(file)).unwrap().cues_captions);
+    let info = parse_seek_head(&header(file)).unwrap();
+    let cues = parse_cue_tracks(&file[at_cues(file)..], info.segment_data_start, MS);
+    let (pushed, _) = run(file, false, &[1, 2]);
+    for (track, got) in (1..).zip(&pushed) {
+        let own = cues.iter().filter(|cue| cue.track == track && cue.relative.is_some());
+        assert_eq!((got.len(), own.count()), (30, 30), "track {track}");
+        assert_eq!(&run(file, true, &[track]).0[0], got, "track {track}");
+    }
+}
+
+/// The releases of ffmpeg taken at their word in `cues_every_caption`, by the one installed.
+#[test]
+fn the_ffmpeg_here_cues_every_caption_when_it_is_one_taken_at_its_word() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("mkv_cued");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut lines = String::new();
+    for n in 0..200u64 {
+        // some up together, some alike in time, some right after another
+        let (from, to) = (n / 3 * 700, n / 3 * 700 + 300 + n % 5 * 400);
+        let stamp =
+            |ms: u64| format!("00:{:02}:{:02},{:03}", ms / 60_000, ms / 1_000 % 60, ms % 1_000);
+        lines += &format!("{}\n{} --> {}\nline {n}\n\n", n + 1, stamp(from), stamp(to));
+    }
+    let (srt, made) = (dir.join("lines.srt"), dir.join(format!("{}.mkv", std::process::id())));
+    std::fs::write(&srt, lines).unwrap();
+    let ok = std::process::Command::new("ffmpeg")
+        .env_remove("LD_LIBRARY_PATH")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=d=50:s=64x48:r=5", "-i"])
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-map", "1", "-map", "1"])
+        .args(["-c:s:0", "srt", "-c:s:1", "ass", "-c:s:2", "webvtt"])
+        .arg(&made)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ok {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let file = std::fs::read(&made).unwrap();
+    let _ = std::fs::remove_file(&made);
+    if !profluens_containers::mkv::Parsed::of(&header(&file)).unwrap().cues_captions {
+        eprintln!("skipped: a release not taken at its word");
+        return;
+    }
+    let info = parse_seek_head(&header(&file)).unwrap();
+    let cues = parse_cue_tracks(&file[at_cues(&file)..], info.segment_data_start, MS);
+    let (pushed, _) = run(&file, false, &[2, 3, 4]);
+    for (track, got) in (2..).zip(&pushed) {
+        let own = cues.iter().filter(|cue| cue.track == track && cue.relative.is_some());
+        assert_eq!((got.len(), own.count()), (200, 200), "track {track}");
+        assert_eq!(&run(&file, true, &[track]).0[0], got, "track {track}");
+    }
+}
+
+/// The Cues of the first of two joined files name nothing of the second. Behind a single file one
+/// small read tells that nothing follows, whatever is appended to it.
+#[test]
+fn captions_alone_play_on_into_a_file_joined_behind() {
+    let file = film();
+    let first = run(&file, false, &[2]).0;
+    let segment = ebml::read_element_header(&file, 0).unwrap().data_end().unwrap().unwrap();
+    // the second with its EBML head and without
+    for from in [0, segment] {
+        let joined = [&file[..], &file[from..]].concat();
+        let (pushed, _) = run(&joined, false, &[2]);
+        assert_eq!(pushed[0].len(), 18);
+        let (pulled, _) = run(&joined, true, &[2]);
+        assert_eq!(pulled[0], pushed[0], "from {from}");
+    }
+    for junk in [0, b'A'] {
+        let padded = [&file[..], &vec![junk; 1 << 20]].concat();
+        let (pulled, served) = run(&padded, true, &[2]);
+        assert_eq!(pulled[0], first[0]);
+        // the read of the Cues takes in 64 KiB of it
+        assert!(served < 128 << 10, "{served} octets read");
+    }
+}
+
+/// The blocks of `film` up to 80 ms stamped 200 ms earlier, below zero, and the caption among
+/// them left out of the Cues. FFmpeg writes that with `-avoid_negative_ts disabled`.
+fn below_zero(film: &[u8]) -> Vec<u8> {
+    let mut out = uncued(film, |nth| nth == 0);
+    let mut at = header(film).len();
+    let cluster = ebml::read_element_header(film, at).expect("a Cluster");
+    at = cluster.data_start;
+    let mut moved = 0;
+    while moved < 4 {
+        let child = ebml::read_element_header(film, at).expect("a child");
+        if child.id == id::SIMPLE_BLOCK {
+            let rel = child.data_start + 1;
+            let ticks = i16::from_be_bytes([out[rel], out[rel + 1]]) - 200;
+            out[rel..rel + 2].copy_from_slice(&ticks.to_be_bytes());
+            moved += 1;
+        }
+        at = child.data_start + child.size.expect("a size") as usize;
+    }
+    out
+}
+
+/// A CueTime is unsigned (RFC 9559 section 5.1.5.1.1), so no Cues names a caption below zero. The
+/// first Cluster is walked for them while its blocks lie there, pictures alone a second on.
+#[test]
+fn captions_below_zero_no_cue_names_are_read_alone() {
+    let film = below_zero(&film());
+    let (pushed, _) = run_timed(&film, false, &[2], None);
+    assert_eq!((pushed[0].len(), pushed[0][0].0), (9, 0));
+    let (pulled, served) = run_timed(&film, true, &[2], None);
+    let got: Vec<_> = pulled[0].iter().map(|(pts, _, data)| (pts, data)).collect();
+    let want: Vec<_> = pushed[0].iter().map(|(pts, _, data)| (pts, data)).collect();
+    assert_eq!(got, want);
+    assert!(served < film.len() as u64 / 7, "{served} of {} octets read", film.len());
+}

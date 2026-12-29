@@ -306,6 +306,9 @@ fn an_mp4_chapter_track_wins_over_its_chpl() {
     let moov = chpl_moov(&[(0, "Nero one"), (2_000_000_000, "Nero two")]);
     let only_chpl = moov_chapters(&moov, &ChapterTrack::default(), 5_000_000_000);
     assert_eq!(only_chpl.source, ChapterSource::Chpl);
+    let packed = crate::fixture::mp4_compressed(&moov);
+    let unpacked = moov_chapters(&packed, &ChapterTrack::default(), 5_000_000_000);
+    assert_eq!(shape(&unpacked.editions[0]), shape(&only_chpl.editions[0]));
     assert_eq!(
         shape(&only_chpl.editions[0]),
         [

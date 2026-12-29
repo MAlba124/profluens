@@ -73,12 +73,25 @@ enum Listed {
     MfraAll,
 }
 
+/// Where a fragment stores its samples.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Laid {
+    Behind,
+    /// In an `mdat` ahead of the `moof`, as QuickTime records.
+    Ahead,
+    /// Each track in an `mdat` of its own.
+    Apart,
+    /// The later half of the pictures ahead of the first.
+    Turned,
+}
+
 #[derive(Clone)]
 struct Film {
     cuts: Vec<Cut>,
     /// The pictures that are access points.
     keys: Vec<u32>,
     listed: Listed,
+    laid: Laid,
     /// A text track without a caption, so the file is pulled where its source serves ranges.
     text: bool,
     /// The bytes of a picture.
@@ -137,6 +150,7 @@ impl Film {
             cuts: cuts.collect(),
             keys,
             listed,
+            laid: Laid::Behind,
             text: false,
             size: 4 * SIZE,
             segment: usize::MAX,
@@ -187,32 +201,55 @@ impl Film {
 
     fn fragment(&self, cut: &Cut) -> Vec<u8> {
         let Cut { pictures, packets, timed } = cut;
-        let traf = |id: u32, at: u32, data: u32, flags: &[u32]| {
-            if flags.is_empty() {
+        // a run of samples for each part, `data` where the first one's octets lie
+        let traf = |id: u32, at: u32, runs: &[(i32, &[u32])]| {
+            if runs.iter().all(|(_, flags)| flags.is_empty()) {
                 return Vec::new();
             }
-            let mut trun = be32(&[0x0000_0401, flags.len() as u32, data]);
-            trun.extend(be32(flags));
-            let tfhd = boxed(b"tfhd", &be32(&[0x0002_0000, id]));
-            let tfdt = if *timed { full(b"tfdt", &be32(&[at])) } else { Vec::new() };
-            boxed(b"traf", &[tfhd, tfdt, boxed(b"trun", &trun)].concat())
+            let mut body = boxed(b"tfhd", &be32(&[0x0002_0000, id]));
+            if *timed {
+                body.extend(full(b"tfdt", &be32(&[at])));
+            }
+            for (data, flags) in runs {
+                let head = be32(&[0x0000_0401, flags.len() as u32, *data as u32]);
+                body.extend(boxed(b"trun", &[head, be32(flags)].concat()));
+            }
+            boxed(b"traf", &body)
         };
         let shown: Vec<u32> = pictures
             .clone()
             .map(|n| if self.keys.contains(&n) { 0x0200_0000 } else { 0x0101_0000 })
             .collect();
         let heard = vec![0x0200_0000; packets.len()];
-        let moof = |data: u32| {
-            let sound = data + (shown.len() * self.size) as u32;
-            let mut body = traf(1, self.start + pictures.start * PICTURE, data, &shown);
+        let half = if self.laid == Laid::Turned { shown.len() / 2 } else { shown.len() };
+        let (first, last) = shown.split_at(half);
+        let octets = |pictures: usize| (pictures * self.size) as i32;
+        let gap = if self.laid == Laid::Apart { 8 } else { 0 };
+        let moof = |data: i32| {
+            let sound = data + octets(shown.len()) + gap;
+            let at = self.start + pictures.start * PICTURE;
+            let turned = [(data + octets(last.len()), first), (data, last)];
+            let runs = if last.is_empty() { &turned[..1] } else { &turned[..] };
+            let mut body = traf(1, at, runs);
             let at = self.start * 48 + packets.start * PACKET;
-            body.extend(traf(2, at, sound, &heard));
+            body.extend(traf(2, at, &[(sound, &heard)]));
             boxed(b"moof", &body)
         };
-        let moof = moof(moof(0).len() as u32 + 8);
-        let mut data: Vec<u8> = pictures.clone().flat_map(|n| sample(b'V', n, self.size)).collect();
-        data.extend(packets.clone().flat_map(|n| sample(b'A', n, SIZE)));
-        [moof, boxed(b"mdat", &data)].concat()
+        let (first, last) = (pictures.start, pictures.start + half as u32);
+        let stored = (last..pictures.end).chain(first..last);
+        let shown: Vec<u8> = stored.flat_map(|n| sample(b'V', n, self.size)).collect();
+        let heard: Vec<u8> = packets.clone().flat_map(|n| sample(b'A', n, SIZE)).collect();
+        let behind = moof(0).len() as i32 + 8;
+        match self.laid {
+            Laid::Behind | Laid::Turned => {
+                [moof(behind), boxed(b"mdat", &[shown, heard].concat())].concat()
+            }
+            Laid::Apart => [moof(behind), boxed(b"mdat", &shown), boxed(b"mdat", &heard)].concat(),
+            Laid::Ahead => {
+                let data = [shown, heard].concat();
+                [boxed(b"mdat", &data), moof(-(data.len() as i32))].concat()
+            }
+        }
     }
 
     fn sidx(&self, cuts: &[Cut], fragments: &[Vec<u8>]) -> Vec<u8> {
@@ -290,10 +327,12 @@ impl Made {
     fn tables(&self) -> Tables {
         let len = self.file.len() as u64;
         let head = &self.file[..self.head + 400.min(self.file.len() - self.head)];
-        let mut at = TailAt::new(len, frag::sidx_chain(head));
+        let at = TailAt::new(len, frag::sidx_chain(head));
+        let mut at = at.keyed(Tables::keyed_track(head));
         let tail = profluens_core::fetch::drive_slice(&mut at, &self.file).unwrap();
         let mut tables = Tables::resolve(head, &tail.mfra, Limits::default()).expect("resolves");
         tables.last_fragment(&tail.moof);
+        tables.second_fragment(tail.second_at, &tail.second);
         tables.sidx_chain(&tail, len);
         tables
     }
@@ -802,10 +841,74 @@ fn a_seek_past_fragments_listed_without_a_key_starts_at_the_key_before() {
     }
 }
 
+/// The last fragment starts with a key where the others an `mfra` lists do not all. The second one
+/// read at open tells, and a list that is right costs no way back.
+#[test]
+fn a_last_fragment_with_a_key_does_not_vouch_for_the_others_listed() {
+    let film = Film::even(45, 20, 5, Listed::MfraAll).made();
+    film.assert_seeks(&[700, 1_950, 2_450, 3_950, 4_450]);
+    let restart = |film: &Made| film.tables().restart(4_450 * MS, 4_450 * MS, &|_| true).at_ns;
+    assert_eq!(restart(&film), 0, "a key less than its reach before may be any");
+    let right = Film::even(45, 5, 5, Listed::MfraAll).made();
+    assert_eq!(restart(&right), 4_000 * MS);
+}
+
+/// A row that states another time than the fragment holds, FFmpeg wrote decode times once, is no
+/// key's either where the fragment has none.
+#[test]
+fn a_second_fragment_without_a_key_tells_whatever_time_its_row_states() {
+    let film = Film::even(45, 20, 5, Listed::MfraAll).made();
+    let head = &film.file[..film.head];
+    let at = TailAt::new(film.file.len() as u64, None).keyed(Tables::keyed_track(head));
+    let mut tail = profluens_core::fetch::drive_slice(&mut { at }, &film.file).unwrap();
+    let tfdt = tail.second.windows(4).position(|kind| kind == b"tfdt").unwrap();
+    tail.second[tfdt + 8..tfdt + 12].copy_from_slice(&9_000u32.to_be_bytes());
+    let mut tables = Tables::resolve(head, &tail.mfra, Limits::default()).expect("resolves");
+    let restart = |tables: &Tables| tables.restart(4_450 * MS, 4_450 * MS, &|_| true).at_ns;
+    assert_eq!(restart(&tables), 4_000 * MS);
+    tables.second_fragment(tail.second_at, &tail.second);
+    assert_eq!(restart(&tables), 0);
+}
+
+/// The packet up at the start of a fragment's pictures is the last of the fragment before, by the
+/// times the sound's own list states.
+#[test]
+fn a_seek_between_a_fragments_pictures_and_its_sound_starts_in_the_fragment_before() {
+    // the sound of the fragment at 1000 ms starts at 1002.7 ms, a packet warms the decoder up
+    Film::even(30, 10, 10, Listed::Mfra).made().assert_seeks(&[1_021, 1_022, 1_023, 1_025]);
+}
+
 /// The `mfra` counts from the first picture, which the fragments show at 3 s. The first fragment
 /// tells.
 #[test]
 fn a_seek_by_a_list_of_other_times_lands_by_those_of_the_fragments() {
     let film = Film { start: 3_000, ..Film::even(60, 20, 10, Listed::Mfra) }.made();
     film.assert_seeks(&[3_000, 3_700, 5_100, 6_950, 7_050]);
+}
+
+/// The samples of a fragment lie where its runs say (8.8.8), in an `mdat` ahead of the `moof`, in
+/// several behind it, or not in the order they are decoded.
+#[test]
+fn a_seek_finds_the_samples_wherever_a_fragment_stores_them() {
+    for laid in [Laid::Behind, Laid::Ahead, Laid::Apart, Laid::Turned] {
+        for listed in [Listed::Nowhere, Listed::Sidx, Listed::Mfra] {
+            // an `mfra` names the `moof`, a restart there is past data ahead of it
+            if (laid, listed) == (Laid::Ahead, Listed::Mfra) {
+                continue;
+            }
+            let film = Film { laid, ..Film::even(120, 12, 12, listed) };
+            film.made().assert_seeks(&[1500, 2300]);
+        }
+    }
+}
+
+/// Played from the start, every sample goes out once and in the order of its track.
+#[test]
+fn a_movie_plays_whole_wherever_its_fragments_store_the_samples() {
+    for laid in [Laid::Behind, Laid::Ahead, Laid::Apart, Laid::Turned] {
+        let film = Film { laid, ..Film::even(60, 12, 7, Listed::Nowhere) }.made();
+        for chunk in [1 << 20, 4000, 97, 1] {
+            assert_eq!(film.read(0, chunk), film.due(0), "{laid:?} in {chunk} bytes");
+        }
+    }
 }

@@ -684,6 +684,62 @@ fn samples_of_another_codec_are_left_out_and_told_once() {
     }
 }
 
+/// As many entries as an `stsd` counts in 16 bits, and the pictures turn between them all the time.
+/// Each is led by the head of its own, one past those read keeps the entry before it.
+#[test]
+fn a_track_of_very_many_entries_turns_to_the_one_each_chunk_names() {
+    let mut film = Film::plain();
+    film.video = (0..65_535).map(|at| avc1(16 + at as u16 % 4096, at as u8)).collect();
+    let mut want = Vec::new();
+    for (at, one) in film.pictures.iter_mut().enumerate() {
+        one.entry = match at {
+            0..10 => 1 + at as u32 * 113,
+            10..20 => 1024,
+            20..30 => 65_535 - at as u32,
+            _ => 1 + at as u32 % 2,
+        };
+        if !(11..30).contains(&at) {
+            want.push(((one.entry - 1) as u8, at as u64 * 100, 15 + i64::from(one.entry)));
+        }
+    }
+    let file = film.file();
+    assert!(file.len() > 65_535 * 100);
+    for way in WAYS {
+        let ran = run(&file, way, None);
+        let turned: Vec<_> = want.iter().map(|(last, ms, _)| (avc_head(*last), *ms)).collect();
+        assert_eq!(heads(&ran.seen[0]), turned, "{way:?}");
+        let widths: Vec<i64> = want.iter().map(|(.., width)| *width).collect();
+        assert_eq!(formats(&ran.seen[0]), widths, "{way:?}");
+        assert_eq!(stamps(&ran.seen[0]), TENTHS(0..40), "{way:?}");
+        assert!(ran.warned.is_empty(), "{way:?} {:?}", ran.warned);
+    }
+}
+
+/// Three codecs and two entries of the first in turn. Each picture that plays is led by the head
+/// of its own entry, also right behind one of another codec.
+#[test]
+fn a_track_that_turns_between_codecs_plays_its_first_with_the_right_head() {
+    let mut film = Film::plain();
+    let of = |kind: &[u8; 4]| {
+        let mut entry = avc1(64, 0x22);
+        entry[4..8].copy_from_slice(kind);
+        entry
+    };
+    film.video.extend([avc1(96, 0x21), of(b"m2v1"), of(b"jpeg")]);
+    let entries = [1, 3, 2, 4, 2, 3, 4, 1];
+    film.pictures.iter_mut().enumerate().for_each(|(at, one)| one.entry = entries[at / 5]);
+    let (first, second) = (avc_head(0x20), avc_head(0x21));
+    for way in WAYS {
+        let ran = run(&film.file(), way, None);
+        let want = [(first.clone(), 0), (second.clone(), 1000), (first.clone(), 3500)];
+        assert_eq!(heads(&ran.seen[0]), want, "{way:?}");
+        assert_eq!(formats(&ran.seen[0]), [128, 96, 128], "{way:?}");
+        let played = [TENTHS(0..5), TENTHS(10..15), TENTHS(20..25), TENTHS(35..40)].concat();
+        assert_eq!(stamps(&ran.seen[0]), played, "{way:?}");
+        assert_eq!(ran.warned.len(), 1, "{way:?} {:?}", ran.warned);
+    }
+}
+
 /// The stamps of `seen` that are keys, and those that are decoded and not shown.
 fn keys_and_hidden(seen: &[Seen]) -> (Vec<u64>, Vec<u64>) {
     let (mut keys, mut hidden) = (Vec::new(), Vec::new());

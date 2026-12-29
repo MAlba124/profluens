@@ -57,7 +57,7 @@ fn cued_once(refs: &mut Vec<Ref>) {
 enum Head {
     Unknown,
     Asked(u64),
-    Known { data: u64, tick: Option<i64> },
+    Known { data: u64, size: Option<u64>, tick: Option<i64> },
     Bad,
 }
 
@@ -102,11 +102,77 @@ pub(crate) struct Cued {
     asked_heads: Vec<(u64, usize)>,
 }
 
+/// The captions stamped below zero. A CueTime is unsigned (RFC 9559 section 5.1.5.1.1), so no
+/// Cues names one, they are walked for from the first Cluster on.
+#[derive(Default)]
+pub(crate) enum Below {
+    #[default]
+    Unread,
+    /// `seen` once a block of any track lay below zero.
+    Reading {
+        found: Vec<Ref>,
+        seen: bool,
+    },
+    Read(Vec<Ref>),
+}
+
+/// The most of them kept, a file that holds more is damaged.
+const BELOW_MAX: usize = 4096;
+
+/// A block walked past looking for those below zero.
+pub(crate) struct Passed {
+    pub(crate) place: Ref,
+    /// Stamped below zero.
+    pub(crate) early: bool,
+    pub(crate) caption: bool,
+    pub(crate) video: bool,
+}
+
+impl Below {
+    pub(crate) fn reading(&self) -> bool {
+        matches!(self, Below::Reading { .. })
+    }
+
+    pub(crate) fn found(&self) -> &[Ref] {
+        match self {
+            Below::Read(found) => found,
+            Below::Unread | Below::Reading { .. } => &[],
+        }
+    }
+
+    /// Takes `block` when it is a caption below zero. False once none can follow, at the first
+    /// block of a file that has none, else past what pictures are stored ahead of their time.
+    pub(crate) fn passed(&mut self, block: Passed) -> bool {
+        let Below::Reading { found, seen } = self else { return false };
+        *seen |= block.early;
+        if block.early && block.caption {
+            found.push(block.place);
+        }
+        let ahead = block.video && block.place.time_ns < crate::mkv::index::REORDER;
+        *seen && (block.early || ahead) && found.len() < BELOW_MAX
+    }
+
+    pub(crate) fn end(&mut self) {
+        if let Below::Reading { found, .. } = self {
+            *self = Below::Read(std::mem::take(found));
+        }
+    }
+
+    /// A read cut short starts over.
+    pub(crate) fn leave(&mut self) {
+        if self.reading() {
+            *self = Below::Unread;
+        }
+    }
+}
+
 impl Cued {
+    /// The cued blocks of `tracks` and theirs of `below`, None where one is not placed.
     // Cold path, once per cued read.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn refs(cues: &Cues, tracks: &[u64]) -> Option<Vec<Ref>> {
-        let mut refs = Vec::new();
+    pub(crate) fn refs(cues: &Cues, tracks: &[u64], below: &[Ref]) -> Option<Vec<Ref>> {
+        let mut refs: Vec<Ref> =
+            below.iter().filter(|r| tracks.contains(&r.track)).copied().collect();
         for &track in tracks {
             let v = cues.track(track).filter(|v| v.placed())?;
             refs.extend((0..v.len()).map(|i| Ref {
@@ -194,6 +260,11 @@ impl Cued {
 
     pub(crate) fn done(&self) -> bool {
         self.next >= self.refs.len() && self.slots.is_empty()
+    }
+
+    /// The Cluster furthest into the file.
+    pub(crate) fn last_cluster(&self) -> u64 {
+        self.heads.last().map_or(0, |head| head.0)
     }
 
     pub(crate) fn resume_byte(&self) -> Option<u64> {
@@ -289,11 +360,15 @@ impl Cued {
             return;
         };
         let r = self.refs[self.first + i];
-        let tick = match self.heads[self.head(r.cluster)].1 {
-            Head::Known { tick, .. } => tick,
-            _ => None,
+        let (tick, size) = match self.heads[self.head(r.cluster)].1 {
+            Head::Known { tick, size, .. } => (tick, size),
+            _ => (None, None),
         };
-        self.slots[i] = self.block_of(&r, tick, len, mem);
+        // one past the end of its Cluster is another's, whose time is not known here
+        self.slots[i] = match size.is_some_and(|size| r.relative >= size) {
+            true => Slot::Dropped,
+            false => self.block_of(&r, tick, len, mem),
+        };
     }
 
     fn block_of(&self, r: &Ref, tick: Option<i64>, asked: u32, mem: Memory) -> Slot {
@@ -363,6 +438,7 @@ fn head_of(at: u64, data: &[u8]) -> Head {
     match ebml::read_element_header(data, 0) {
         Ok(h) if h.id == id::CLUSTER => Head::Known {
             data: at + h.data_start as u64,
+            size: h.size,
             tick: data.get(h.data_start..).and_then(cluster_timestamp),
         },
         _ => Head::Bad,
@@ -457,7 +533,7 @@ mod tests {
             relative: Some(1),
         };
         let open = [cue(3, 1_000, None), cue(3, 3_000, None), cue(3, 5_000, None)];
-        let refs = Cued::refs(&Cues::of(&open), &[3]).expect("placed");
+        let refs = Cued::refs(&Cues::of(&open), &[3], &[]).expect("placed");
         let c = Cued::new(refs.clone(), &[], 1_000_000, 4_000_000_000);
         assert_eq!(c.resume_time(), Some(3_000_000_000), "the one up at 4 s");
         let c = Cued::new(refs.clone(), &[], 1_000_000, 5_000_000_000);
@@ -466,7 +542,7 @@ mod tests {
         assert_eq!(c.resume_time(), None, "past the reach");
         let timed = [cue(3, 1_000, Some(500)), cue(3, 3_000, Some(500)), cue(3, 5_000, Some(500))];
         let c = Cued::new(
-            Cued::refs(&Cues::of(&timed), &[3]).expect("placed"),
+            Cued::refs(&Cues::of(&timed), &[3], &[]).expect("placed"),
             &[],
             1_000_000,
             4_000_000_000,
@@ -475,13 +551,13 @@ mod tests {
         let two =
             [cue(3, 1_000, None), cue(7, 2_000, None), cue(3, 3_000, None), cue(7, 6_000, None)];
         let c = Cued::new(
-            Cued::refs(&Cues::of(&two), &[3, 7]).expect("placed"),
+            Cued::refs(&Cues::of(&two), &[3, 7], &[]).expect("placed"),
             &[],
             1_000_000,
             4_000_000_000,
         );
         assert_eq!(c.resume_time(), Some(2_000_000_000), "track 7's last before 4 s too");
-        let refs = Cued::refs(&Cues::of(&two), &[3, 7]).expect("placed");
+        let refs = Cued::refs(&Cues::of(&two), &[3, 7], &[]).expect("placed");
         let from = |ns| Cued::new(refs.clone(), &[3], 1_000_000, ns).resume_time();
         assert_eq!(from(4_000_000_000), Some(1_000_000_000), "a text may outlast its next");
         assert_eq!(from(22_000_000_000), Some(3_000_000_000), "within the reach");
@@ -490,7 +566,7 @@ mod tests {
     #[test]
     fn blocks_are_read_at_their_cues_in_order() {
         let (f, cues) = file(&[(1_000, &[(0, "a"), (700, "b")]), (5_000, &[(10, "c")])], 100);
-        let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("all placed");
+        let refs = Cued::refs(&Cues::of(&cues), &[3], &[]).expect("all placed");
         let mut c = Cued::new(refs, &[], 1_000_000, 0);
         let got = read(&mut c, &f);
         let ms = 1_000_000;
@@ -509,7 +585,7 @@ mod tests {
         let (f, mut cues) = file(&[(0, &[(0, "a"), (100, &long), (200, "c")])], 0);
         cues[2].relative = cues[2].relative.map(|r| r + 1);
         let mut c =
-            Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), &[], 1_000_000, 0);
+            Cued::new(Cued::refs(&Cues::of(&cues), &[3], &[]).expect("placed"), &[], 1_000_000, 0);
         let got = read(&mut c, &f);
         assert_eq!(got[0].1.as_deref(), Some("a"));
         assert_eq!(got[1].1.as_ref().map(|s| s.len()), Some(long.len()), "read again whole");
@@ -518,16 +594,28 @@ mod tests {
         assert!(!c.untrusted(), "blocks read before it");
         cues[0].relative = cues[0].relative.map(|r| r + 1);
         let mut c =
-            Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), &[], 1_000_000, 0);
+            Cued::new(Cued::refs(&Cues::of(&cues), &[3], &[]).expect("placed"), &[], 1_000_000, 0);
         read(&mut c, &f);
         assert!(c.untrusted(), "the first dropped");
+    }
+
+    #[test]
+    fn a_position_in_the_next_cluster_drops_its_block() {
+        // both blocks lie at the start of their Cluster, only that says their times apart
+        let (bytes, mut cues) = file(&[(0, &[(0, "a")]), (3_000, &[(0, "b")])], 0);
+        cues[0].relative = cues[1].relative.map(|at| at + cues[1].byte);
+        cues.truncate(1);
+        let refs = Cued::refs(&Cues::of(&cues), &[3], &[]).expect("placed");
+        let mut cued = Cued::new(refs, &[], 1_000_000, 0);
+        assert_eq!(read(&mut cued, &bytes), [(0, None)]);
+        assert!(cued.untrusted());
     }
 
     #[test]
     fn a_block_no_buffer_holds_is_dropped_and_the_cues_stay_trusted() {
         let long = "x".repeat(BLOCK_FIRST as usize * 2);
         let (bytes, cues) = file(&[(0, &[(0, &long), (100, "b")])], 0);
-        let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
+        let refs = Cued::refs(&Cues::of(&cues), &[3], &[]).expect("placed");
         let mut cued = Cued::new(refs, &[], 1_000_000, 0);
         let got = read_within(&mut cued, &bytes, BLOCK_FIRST);
         let texts: Vec<_> = got.iter().map(|frame| frame.1.as_deref()).collect();
@@ -543,11 +631,11 @@ mod tests {
         let ms = 1_000_000;
         let blocks: &[(i16, &str)] = &[(0, "a"), (1_000, "b"), (4_000, "c")];
         let (bytes, mut cues) = file(&[(0, blocks)], 0);
-        let clean = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
+        let clean = Cued::refs(&Cues::of(&cues), &[3], &[]).expect("placed");
         cues.push(Cue { time_ns: 3_000 * ms, ..cues[0] });
         // a tick on, so near that the read would take it for the same block and send it twice
         cues.push(Cue { time_ns: 1_001 * ms, ..cues[1] });
-        let refs = Cued::refs(&Cues::of(&cues), &[3]).expect("placed");
+        let refs = Cued::refs(&Cues::of(&cues), &[3], &[]).expect("placed");
         assert_eq!(refs, clean);
         for (from, want) in [(0, &["a", "b", "c"][..]), (2_000, &["c"][..])] {
             let mut cued = Cued::new(refs.clone(), &[], ms, from * ms);
@@ -601,7 +689,7 @@ mod tests {
             want.sort_by_key(|r| (r.cluster, r.relative, r.time_ns));
             want.dedup_by_key(|r| (r.cluster, r.relative));
             want.sort_by_key(|r| r.time_ns);
-            assert_eq!(Cued::refs(&packed, &[5, 3, 4]), Some(want), "round {round}");
+            assert_eq!(Cued::refs(&packed, &[5, 3, 4], &[]), Some(want), "round {round}");
         }
     }
 
@@ -619,7 +707,7 @@ mod tests {
             relative: Some(0),
         }));
         let mut c =
-            Cued::new(Cued::refs(&Cues::of(&cues), &[3]).expect("placed"), &[], 1_000_000, 0);
+            Cued::new(Cued::refs(&Cues::of(&cues), &[3], &[]).expect("placed"), &[], 1_000_000, 0);
         let got = read(&mut c, &f);
         assert_eq!(got.len(), n as usize + 1);
         assert_eq!(got[0].1.as_deref(), Some("a"));
@@ -631,16 +719,16 @@ mod tests {
     #[test]
     fn a_track_with_a_cue_that_does_not_place_its_block_is_walked() {
         let (_, mut cues) = file(&[(0, &[(0, "a"), (100, "b")])], 0);
-        assert!(Cued::refs(&Cues::of(&cues), &[3]).is_some());
-        assert!(Cued::refs(&Cues::of(&cues), &[4]).is_none(), "a track with no cue");
+        assert!(Cued::refs(&Cues::of(&cues), &[3], &[]).is_some());
+        assert!(Cued::refs(&Cues::of(&cues), &[4], &[]).is_none(), "a track with no cue");
         let twice = cues[0];
         cues.push(twice);
         assert_eq!(
-            Cued::refs(&Cues::of(&cues), &[3]).map(|r| r.len()),
+            Cued::refs(&Cues::of(&cues), &[3], &[]).map(|r| r.len()),
             Some(2),
             "a block cued twice once"
         );
         cues[1].relative = None;
-        assert!(Cued::refs(&Cues::of(&cues), &[3]).is_none());
+        assert!(Cued::refs(&Cues::of(&cues), &[3], &[]).is_none());
     }
 }

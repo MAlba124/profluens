@@ -109,6 +109,11 @@ name = "ogg_read_alloc_check"
 required-features = ["ogg_demux"]
 
 [[bench]]
+name = "mkv_mp4_demux_throughput"
+required-features = ["mkv_demux", "mp4_demux"]
+harness = false
+
+[[bench]]
 name = "mpegts_demux_throughput"
 required-features = ["ts_demux"]
 harness = false

@@ -47,12 +47,16 @@ fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
 }
 
 fn elst(entries: &[(u32, i32)]) -> Vec<u8> {
+    rated(&entries.iter().map(|&(segment, media)| (segment, media, 0x1_0000)).collect::<Vec<_>>())
+}
+
+fn rated(entries: &[(u32, i32, u32)]) -> Vec<u8> {
     let mut body = vec![0u8; 4];
     body.extend((entries.len() as u32).to_be_bytes());
-    for &(segment, media) in entries {
+    for &(segment, media, rate) in entries {
         body.extend(segment.to_be_bytes());
         body.extend(media.to_be_bytes());
-        body.extend(0x0001_0000u32.to_be_bytes());
+        body.extend(rate.to_be_bytes());
     }
     boxed(b"edts", &boxed(b"elst", &body))
 }
@@ -331,12 +335,10 @@ fn lengths(file: &[u8]) -> (u64, u64) {
 #[test]
 fn a_video_without_an_edits_end_lasts_to_the_end_of_its_last_picture() {
     let lead = 2 * PICTURE as i32;
-    let at_rate_2 = |file| patched(file, b"elst", |body| body[17..19].copy_from_slice(&[2, 0]));
     for (name, file, end) in [
         ("no edit list", unedited(|_| 0), 17),
         ("the first picture alone at 0", unedited(|row| if row == 0 { -2 } else { 0 }), 17),
         ("the last picture held back", unedited(|row| if row == 10 { 2 } else { 0 }), 18),
-        ("an edit at another rate", at_rate_2(edited("bframes_h264.mp4", &[(1000, lead)])), 17),
         ("an edit open from 0", edited("bframes_h264.mp4", &[(0, 0)]), 17),
         ("an open edit shown late", edited("bframes_h264.mp4", &[(1000, -1), (0, lead)]), 30),
         (
@@ -353,11 +355,13 @@ fn a_video_without_an_edits_end_lasts_to_the_end_of_its_last_picture() {
 fn a_video_whose_pictures_end_before_its_stated_length_keeps_it() {
     let lead = 2 * PICTURE as i32;
     let edit = |entries: &[(u32, i32)]| edited("bframes_h264.mp4", entries);
+    let at_rate_2 = |file| patched(file, b"elst", |body| body[17..19].copy_from_slice(&[2, 0]));
     let unstated = patched(unedited(|_| 0), b"mdhd", |body| body[16..20].fill(0));
     let more = patched(unedited(|_| 0), b"stts", |body| body[11] = 16);
     for (name, file, stated, end) in [
         ("offsets below 0", unedited(|_| -2), stamp(16), stamp(15)),
         ("an edit open from the first picture", edit(&[(0, lead)]), stamp(16), stamp(15)),
+        ("one at another rate", at_rate_2(edit(&[(1000, lead)])), stamp(16), stamp(15)),
         ("an edit from the first picture", edit(&[(1000, lead)]), stamp(15), stamp(15)),
         ("an edit from 0", edit(&[(1000, 0)]), stamp(15), stamp(15)),
         ("an edit shown late", edit(&[(200, -1), (1000, lead)]), stamp(18), stamp(18)),
@@ -382,4 +386,76 @@ fn a_sound_keeps_the_length_it_states() {
     let reader = Mp4Reader::new(&file).expect("the movie resolves");
     let lengths: Vec<_> = reader.tracks().iter().map(|track| track.duration_ns).collect();
     assert_eq!(lengths, [stamp(15), 500_000_000]);
+}
+
+/// The stamps in ms of the pictures and the sound shown when the tracks of `tiny_av.mp4` have
+/// these edits, media times in ms, and what the two last and refuse.
+fn beside(edits: [&[(u32, i32, u32)]; 2]) -> [(Vec<i64>, u64, bool); 2] {
+    let file = fixture("tiny_av.mp4");
+    let tops = boxes(&file);
+    let &(_, start, end) = tops.iter().find(|top| &top.0 == b"moov").expect("a moov");
+    let body = &file[start + 8..end];
+    let moov = |shift: i64| {
+        let mut lists = edits.iter().zip([(15_360, 0), (48_000, 1024)]);
+        let children = boxes(body).into_iter().flat_map(|(kind, from, to)| {
+            let mut edts = Vec::new();
+            if &kind == b"trak" {
+                let (list, (scale, priming)) = lists.next().expect("two tracks");
+                let media = |ms: i32| if ms < 0 { ms } else { ms * scale / 1000 + priming };
+                let list: Vec<_> = list.iter().map(|one| (one.0, media(one.1), one.2)).collect();
+                edts = rated(&list);
+            }
+            rebuild(&kind, &body[from + 8..to], &edts, shift)
+        });
+        boxed(b"moov", &children.collect::<Vec<u8>>())
+    };
+    let moov = moov(moov(0).len() as i64 - (end - start) as i64);
+    let reader = Mp4Reader::new(&[&file[..start], &moov, &file[end..]].concat()).expect("resolves");
+    [0, 1].map(|track| {
+        let own = &reader.tracks()[track];
+        let shown = reader.samples().filter(|one| one.track() == track && !one.hidden());
+        let stamps = shown.map(|one| one.pts() * 1000 / i64::from(own.timescale)).collect();
+        (stamps, own.duration_ns / 1_000_000, own.edit_refused.is_some())
+    })
+}
+
+const NORMAL: u32 = 0x1_0000;
+
+/// The edits ahead of one that goes back play and nothing behind them does. A track that goes back
+/// alone ends there and the other plays on, each where its own edits put it.
+#[test]
+fn tracks_that_go_back_in_the_media_stay_in_step() {
+    let back = &[(200, 400, NORMAL), (400, 0, NORMAL)][..];
+    let whole = &[(1000, 0, NORMAL)][..];
+    for (video, sound) in [(back, back), (back, whole), (whole, back)] {
+        let [pictures, frames] = beside([video, sound]);
+        for ((stamps, lasts, refused), list, sample) in [(pictures, video, 67), (frames, sound, 22)]
+        {
+            assert_eq!(refused, list.len() == 2);
+            let shown = i64::from(list[0].0);
+            // the priming of the sound is ahead of 0
+            assert!(
+                stamps.iter().find(|at| **at >= 0).is_some_and(|at| *at < sample),
+                "{stamps:?}"
+            );
+            let last = stamps.last().expect("samples");
+            assert!((shown - sample..shown).contains(last), "{stamps:?}");
+            assert_eq!(lasts, if refused { 600 } else { 1000 });
+        }
+    }
+}
+
+/// An edit at another rate that leads its track plays the media from its start on at the normal
+/// one, behind the empty edit ahead of it as the sound is.
+#[test]
+fn a_first_edit_at_another_rate_starts_where_the_list_puts_it() {
+    let sound = &[(300, -1, NORMAL), (700, 200, NORMAL)][..];
+    for rate in [NORMAL / 2, NORMAL * 2] {
+        let [(pictures, _, refused), (frames, ..)] =
+            beside([&[(300, -1, NORMAL), (700, 200, rate), (100, 0, NORMAL)], sound]);
+        assert!(refused);
+        assert!((300..367).contains(&pictures[0]), "{pictures:?}");
+        assert_eq!(pictures.len(), 12, "{pictures:?}");
+        assert!((278..=300).contains(&frames[0]), "{frames:?}");
+    }
 }

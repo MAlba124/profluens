@@ -718,13 +718,24 @@ fn the_driver_collects_what_the_element_puts_out() {
 fn drive_expand(case: &Case, tracks: &[profluens_containers::mp4::Track]) -> Result<(), Violation> {
     let mark = heap_mark();
     let trex = vec![
-        frag::Trex { track_id: 1, duration: 1, size: (case.knob & 3) as u32, flags: 0 };
+        frag::Trex {
+            track_id: 1,
+            entry: 1,
+            duration: 1,
+            size: (case.knob & 3) as u32,
+            flags: 0
+        };
         tracks.len()
     ];
     let movie = frag::Movie { tracks, trex: &trex };
     let moof = case.data.len() as u64;
     let room = case.knob >> 8 & 0xFFFF;
-    let place = frag::Place { moof: case.knob >> 40, mdat: (moof, moof + room) };
+    let place = frag::Place {
+        moof: case.knob >> 40,
+        mdat: (moof, moof + room),
+        on: case.knob & 4 != 0,
+        from: 0,
+    };
     let mut next_dts = vec![0u64; tracks.len()];
     let mut out = Vec::new();
     let _ = frag::expand(&case.data, &movie, place, &mut next_dts, &mut out);
@@ -796,7 +807,7 @@ fn a_table_claiming_four_billion_rows_reserves_only_what_its_box_holds() {
     let stsz = [0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
     let stz2 = [0, 0, 0, 0, 0, 0, 0, 4, 0xFF, 0xFF, 0xFF, 0xFF];
     let mark = heap_mark();
-    assert!(boxes::parse_elst(&counted).is_err());
+    assert_eq!(boxes::parse_elst(&counted), Ok(Vec::new()), "the entries the box holds");
     assert!(boxes::parse_stts(&counted).is_err());
     assert!(boxes::parse_ctts(&counted).is_err());
     assert!(boxes::parse_stsc(&counted).is_err());
@@ -917,7 +928,7 @@ fn a_reader_over_a_fragmented_moov_holds_none_of_its_samples() {
 
 /// Several samples naming the same bytes made output unbounded in the input.
 #[test]
-fn samples_pointing_at_the_same_bytes_are_refused() {
+fn a_sample_over_the_bytes_of_another_is_left_out() {
     let tables = |offsets: [u32; 3]| {
         [
             full(b"stts", 0, &be32(&[1, 3, 1])),
@@ -930,7 +941,7 @@ fn samples_pointing_at_the_same_bytes_are_refused() {
     let disjoint = Mp4Reader::new(&one_track_movie(&tables([100, 104, 108])));
     assert_eq!(disjoint.map(|r| r.samples().len()).ok(), Some(3));
     let overlapping = Mp4Reader::new(&one_track_movie(&tables([100, 102, 108])));
-    assert!(matches!(overlapping, Err(Mp4Error::Inconsistent(_))));
+    assert_eq!(overlapping.map(|r| r.samples().len()).ok(), Some(2));
 }
 
 /// A `trak` whose `track_ID` another took, stated or the index a `trak` without `tkhd` takes,

@@ -80,7 +80,11 @@ pub fn codecs(entry: &Entry) -> Option<String> {
             hevc_codecs(record, if *inband { "hev1" } else { "hvc1" })
         }
         Entry::Aac(asc) => {
-            let aot = asc.first()? >> 3;
+            // 31 escapes to 32 and the next 6 bits (ISO/IEC 14496-3 section 1.6.2.1)
+            let aot = match asc.first()? >> 3 {
+                31 => 32 + ((asc[0] & 0x07) << 3 | asc.get(1)? >> 5),
+                aot => aot,
+            };
             Some(format!("mp4a.40.{aot}"))
         }
         Entry::Mp3 => Some("mp4a.6B".into()),
@@ -173,8 +177,8 @@ pub fn vp9_level(width: u32, height: u32, fps_milli: u32) -> u8 {
     if size == 0 {
         return 0;
     }
-    let rate = size * u64::from(fps_milli) / 1000;
-    LEVELS.iter().find(|&&(r, s, _)| rate <= r && size <= s).map_or(0, |l| l.2)
+    let rate = u128::from(size) * u128::from(fps_milli) / 1000;
+    LEVELS.iter().find(|&&(r, s, _)| rate <= r.into() && size <= s).map_or(0, |l| l.2)
 }
 
 /// The sample entry of a VP9 track from a block that holds a keyframe.

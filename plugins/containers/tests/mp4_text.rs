@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use profluens_containers::mp4::reader::length_ns;
 use profluens_containers::mp4::{Mp4Demux, Mp4Reader};
 use profluens_core::batch::Inputs;
 use profluens_core::ctx::Ctx;
@@ -370,6 +371,57 @@ fn tx3g_cues_come_out_as_subrip_with_their_durations() {
         (MS * 1000, Some(500 * MS), "second\nline two".into()),
     ];
     assert_eq!(got, want);
+}
+
+/// QuickTime text, a `tx3g` sample of Mac OS Roman where it is no UTF-8.
+#[test]
+fn quicktime_text_comes_out_as_subrip() {
+    let mut entry = tx3g_entry();
+    entry[4..8].copy_from_slice(b"text");
+    let samples = [
+        (200, tx3g("")),
+        (700, [tx3g("caf\u{e9}"), boxed(b"encd", &[0, 0, 1, 0])].concat()),
+        (500, b"\x00\x04caf\x8E".to_vec()),
+    ];
+    let (got, family) = cues(movie(&entry, &samples));
+    assert_eq!(family.as_deref(), Some("subtitle/srt"));
+    let cue = |at: u64, dur: u64| (at * MS, Some(dur * MS), "caf\u{e9}".to_string());
+    assert_eq!(got, [cue(200, 700), cue(900, 500)]);
+}
+
+/// Titles a `chap` reference names are no captions, whatever they outlast.
+#[test]
+fn quicktime_text_of_chapters_is_no_caption() {
+    let mut file = movie_beside_video(&[(9_000, tx3g("Intro"))], 6);
+    let entry = file.windows(4).position(|kind| kind == b"tx3g").expect("an entry");
+    file[entry..entry + 4].copy_from_slice(b"text");
+    let family = |file: &[u8]| {
+        let reader = Mp4Reader::new(file).expect("resolves");
+        (reader.tracks()[1].family(), length_ns(reader.tracks()) / MS)
+    };
+    assert_eq!(family(&file), ("subtitle/srt", 9_000));
+    let tref = boxed(b"tref", &boxed(b"chap", &be32(&[2])));
+    let grow = |file: &mut [u8], at: usize| {
+        let size = u32::from_be_bytes(file[at..].first_chunk().copied().expect("a size"));
+        file[at..at + 4].copy_from_slice(&(size + tref.len() as u32).to_be_bytes());
+        size
+    };
+    for table in 0..file.len() - 4 {
+        if &file[table..table + 4] == b"stco" {
+            grow(&mut file, table + 12);
+        }
+    }
+    for kind in [b"moov", b"trak"] {
+        let at = file.windows(4).position(|name| name == kind).expect("a box") - 4;
+        let size = grow(&mut file, at);
+        if kind == b"trak" {
+            let end = at + size as usize;
+            file.splice(end..end, tref.iter().copied());
+        }
+    }
+    assert_eq!(family(&file), ("bytes", 6_000));
+    let titles = &every_pad(file, true)[1];
+    assert!(titles[0].2.ends_with("\u{5}Intro"), "as it is stored, {titles:?}");
 }
 
 #[test]

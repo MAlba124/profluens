@@ -8,7 +8,9 @@ use profluens_core::memory::Memory;
 use crate::mp4::boxes::{FourCc, boxtype};
 use crate::mp4::frag::{self, FragmentRef, box_head};
 use crate::mp4::list;
-use crate::mp4::reader::{CAPTION_REACH_NS, ResolvedSample, Sample, SamplePayload, Tables};
+use crate::mp4::reader::{
+    CAPTION_REACH_NS, MAX_MDATS, ResolvedSample, Sample, SamplePayload, Tables,
+};
 
 /// The heads a look reads at most, some 200 ms of a disk that seeks in 12 ms. The caption reach
 /// ends it first where fragments last over 1.3 s.
@@ -33,8 +35,8 @@ enum Step {
     Caption(usize),
 }
 
-/// A sample found and the ticks it lasts, 0 where unknown.
-type Found = (Sample, i64);
+/// A sample found, the ticks it is stated to last, none at 0, and the place of its sample entry.
+type Found = (Sample, i64, u16);
 
 pub(crate) struct Look {
     pub(crate) track: usize,
@@ -45,11 +47,17 @@ pub(crate) struct Look {
     decided: bool,
     left: u32,
     step: Step,
+    /// A fragment listed is one whose data lies ahead of it, back to the one listed before.
+    ahead: bool,
+    /// An `mdat` no `moof` of the stretch came before, its first byte and its data.
+    kept: Option<(u64, (u64, u64))>,
     /// The decode times the next `moof` of the stretch goes on from, none where one is not known.
     dts: Vec<u64>,
     /// A `moof` whose `mdat` fell past the end of the read that held it.
     moof_at: Option<u64>,
     moof_body: Vec<u8>,
+    /// How many `mdat` boxes the `moof` in hand was read with.
+    mdats: u32,
     /// The last sample found at or before the point, none where it says nothing is up.
     before: Option<Found>,
     /// The first shown of those behind the point, in that order. Behind the look all it puts out.
@@ -57,10 +65,11 @@ pub(crate) struct Look {
 }
 
 impl Look {
-    /// For the captions of track `track` up at `point`, ahead of a walk from byte `until`.
+    /// For the captions of track `track` up at `point`, ahead of a walk from byte `until`. With
+    /// `ahead` that is the first fragment listed whose data the walk reads.
     // An empty Vec allocates nothing.
     #[allow(clippy::disallowed_methods)]
-    pub(crate) fn new(track: usize, point: u64, until: u64) -> Look {
+    pub(crate) fn new(track: usize, point: u64, until: u64, ahead: bool) -> Look {
         let (left, step) = (HEADS, Step::Back);
         let (dts, moof_body, found) = (Vec::new(), Vec::new(), Vec::new());
         Look {
@@ -70,9 +79,12 @@ impl Look {
             decided: false,
             left,
             step,
+            ahead,
+            kept: None,
             dts,
             moof_at: None,
             moof_body,
+            mdats: 0,
             before: None,
             found,
         }
@@ -89,7 +101,7 @@ impl Look {
                     return Some((at, len.min(self.until - at) as u32));
                 }
                 Step::Caption(n) => {
-                    return self.found.get(n).map(|(sample, _)| (sample.offset(), sample.size()));
+                    return self.found.get(n).map(|(sample, ..)| (sample.offset(), sample.size()));
                 }
             }
         }
@@ -97,7 +109,7 @@ impl Look {
 
     /// The track went off or restarts, what is read for it goes nowhere.
     pub(crate) fn end(&mut self) {
-        self.moof_at = None;
+        (self.moof_at, self.kept) = (None, None);
         self.moof_body.clear();
         self.found.clear();
         self.step = Step::Caption(0);
@@ -129,15 +141,17 @@ impl Look {
             return None;
         };
         self.step = Step::Caption(n + 1);
-        let &(s, ticks) = self.found.get(n)?;
+        // one the file ends in is left out
+        let &(s, ticks, entry) =
+            self.found.get(n).filter(|(sample, ..)| mem.len() == sample.size() as usize)?;
         Some(ResolvedSample {
             track_index: s.track(),
             pts: s.pts(),
             dts: s.dts(),
             sync: s.sync(),
             hidden: s.hidden(),
-            span: (ticks > 0).then_some(ticks),
-            entry: 0,
+            span: Some(ticks),
+            entry,
             payload: SamplePayload::Slice(mem),
         })
     }
@@ -145,23 +159,26 @@ impl Look {
     /// Steps back to the fragment listed last before `until`, else to the samples the `moov`
     /// holds, those lie before every fragment.
     fn back(&mut self, tables: &Tables, walked: &[FragmentRef]) {
-        let before = |list: &[FragmentRef]| {
-            let n = list.partition_point(|f| f.offset < self.until).checked_sub(1)?;
-            list.get(n).copied()
+        // where the stretch of the last fragment before starts and where that is listed
+        let before = |list: &[FragmentRef], ahead: bool| {
+            let last = list.partition_point(|f| f.offset < self.until).checked_sub(1)?;
+            let from = match ahead {
+                true => last.checked_sub(1).map_or(tables.first_byte(), |prior| list[prior].offset),
+                false => list[last].offset,
+            };
+            Some((from, list[last].offset))
         };
         // the samples of the fragment before start before this one
         let after =
             |list: &[FragmentRef]| list.iter().find(|f| f.offset == self.until).map(|f| f.time_ns);
         let next_ns = after(walked).or_else(|| after(tables.fragments()));
         let near = next_ns.is_none_or(|ns| ns.saturating_add(CAPTION_REACH_NS) >= self.point);
-        match before(walked).or_else(|| before(tables.fragments())) {
+        match before(walked, false).or_else(|| before(tables.fragments(), self.ahead)) {
             _ if !near || self.decided => self.settle(),
-            Some(f) => {
-                self.step = Step::Head { at: f.offset, len: u64::from(HEAD), from: f.offset }
-            }
+            Some((at, from)) => self.step = Step::Head { at, len: u64::from(HEAD), from },
             None => {
                 let until = self.until;
-                let held = tables.lasting(self.track).filter(|(s, _)| s.offset() < until);
+                let held = tables.lasting(self.track).filter(|(s, ..)| s.offset() < until);
                 held.for_each(|found| self.sample(tables, found));
                 self.settle();
             }
@@ -170,7 +187,7 @@ impl Look {
 
     /// Nothing more is looked through, the captions found are read in the order shown.
     fn settle(&mut self) {
-        self.moof_at = None;
+        (self.moof_at, self.kept) = (None, None);
         self.moof_body.clear();
         self.before.take().into_iter().for_each(|up| self.found.insert(0, up));
         self.found.truncate(CAPTIONS);
@@ -180,7 +197,7 @@ impl Look {
     /// Goes through the boxes of `data`, read at the start of one, to the end of the stretch or
     /// of what was read.
     fn head(&mut self, tables: &Tables, found: Option<&list::Found>, data: &[u8]) {
-        let Step::Head { at, from, .. } = self.step else { return };
+        let Step::Head { at, len, from } = self.step else { return };
         let (mut here, mut moof) = (at, None);
         while here + 8 <= self.until {
             let rest = data.get((here - at) as usize..).unwrap_or_default();
@@ -202,55 +219,103 @@ impl Look {
             if kind == boxtype::MOOF {
                 self.moof_at = None;
                 self.moof_body.clear();
+                self.mdats = 0;
                 // whole, with the header of the `mdat` behind it that bounds its samples
                 let want = (size + 16).min(left);
                 if (rest.len() as u64) < want {
-                    if want > HEAD_MAX {
+                    // asked whole already, the file ends in it
+                    if want > HEAD_MAX || (here == at && want <= len) {
                         return self.settle();
                     }
                     self.step = Step::Head { at: here, len: want, from };
                     return;
                 }
-                moof = Some((here, &rest[header as usize..size as usize]));
-            } else if kind == boxtype::MDAT {
-                let matched = match moof.take() {
-                    Some((start, body)) => Some((start, body)),
-                    None => self.moof_at.take().map(|start| (start, self.moof_body.as_slice())),
-                };
-                if let Some((start, body)) = matched {
-                    let place = frag::Place { moof: start, mdat: (here + header, here + size) };
-                    if let Some(dts) =
-                        found.and_then(|found| found.clocks_at(start, tables.tracks().len()))
-                    {
-                        self.dts.clear();
-                        self.dts.extend_from_slice(dts);
-                    }
-                    let known = !self.dts.is_empty();
-                    let Some(rows) = tables.expanded(body, place, Some(&mut self.dts)) else {
+                let body = &rest[header as usize..size as usize];
+                moof = Some((here, body));
+                if let Some((at, mdat)) = self.kept.take() {
+                    let place = frag::Place { moof: here, mdat, on: false, from: u64::MAX };
+                    let came = self.dts.clone();
+                    let Some((rows, _)) = self.read(tables, found, (at, body, place)) else {
                         return self.settle();
                     };
-                    if !known && !rows.iter().any(|(sample, _)| sample.track() == self.track) {
-                        self.dts.clear();
+                    match rows.is_empty() {
+                        true => self.dts = came,
+                        false => moof = None,
                     }
-                    rows.into_iter().for_each(|(sample, ticks)| {
-                        self.sample(tables, (sample, i64::from(ticks)))
-                    });
-                    self.moof_body.clear();
+                    self.take(tables, rows);
+                }
+            } else if kind == boxtype::MDAT {
+                let own = moof.take();
+                let body = std::mem::take(&mut self.moof_body);
+                let matched = own.or(self.moof_at.take().map(|start| (start, body.as_slice())));
+                let mdat = (here + header, here + size);
+                self.kept = Some((here, mdat));
+                if let Some((start, held)) = matched {
+                    let place =
+                        frag::Place { moof: start, mdat, on: self.mdats > 0, from: u64::MAX };
+                    let came = self.dts.clone();
+                    let Some((rows, read)) = self.read(tables, found, (start, held, place)) else {
+                        return self.settle();
+                    };
+                    self.mdats += 1;
+                    if !rows.is_empty() || !read.ahead || read.later {
+                        self.kept = None;
+                    }
+                    if read.later && self.mdats < MAX_MDATS {
+                        // the next `mdat` is read from the times this one came with
+                        self.dts = came;
+                        match own {
+                            Some(_) => moof = own,
+                            None => (self.moof_at, self.moof_body) = (Some(start), body),
+                        }
+                    }
+                    self.take(tables, rows);
                 }
             }
             here += size;
         }
-        self.moof_at = None;
+        (self.moof_at, self.kept) = (None, None);
         self.moof_body.clear();
         self.dts.clear();
         (self.until, self.step) = (from, Step::Back);
+    }
+
+    /// The samples of the `moof` `body` that lie in the `mdat` of `place`, read on from the decode
+    /// times known. `at` is the first byte of the fragment.
+    // Cold path, a few times per seek.
+    #[allow(clippy::disallowed_methods)]
+    fn read(
+        &mut self,
+        tables: &Tables,
+        found: Option<&list::Found>,
+        (at, body, place): (u64, &[u8], frag::Place),
+    ) -> Option<(Vec<(Sample, frag::Rest)>, frag::Expansion)> {
+        let tracks = tables.tracks().len();
+        // a list may name it by its `moof`
+        let clocks = |at| found.and_then(|found| found.clocks_at(at, tracks));
+        if let Some(dts) = clocks(place.moof).or_else(|| clocks(at)) {
+            self.dts.clear();
+            self.dts.extend_from_slice(dts);
+        }
+        let known = !self.dts.is_empty();
+        let (rows, read) = tables.expanded(body, place, Some(&mut self.dts))?;
+        if !known && !rows.iter().any(|(sample, _)| sample.track() == self.track) {
+            self.dts.clear();
+        }
+        Some((rows, read))
+    }
+
+    fn take(&mut self, tables: &Tables, rows: Vec<(Sample, frag::Rest)>) {
+        rows.into_iter().for_each(|(sample, rest)| {
+            self.sample(tables, (sample, i64::from(rest.ticks), rest.entry));
+        });
     }
 
     /// Takes a sample of the track. One at or before the point takes the place of the one before,
     /// one behind it that of the last shown where there are too many.
     // Cold path, a few times per seek.
     #[allow(clippy::disallowed_methods)]
-    fn sample(&mut self, tables: &Tables, (s, ticks): Found) {
+    fn sample(&mut self, tables: &Tables, (s, ticks, entry): Found) {
         let Some(track) = tables.tracks().get(self.track).filter(|_| s.track() == self.track)
         else {
             return;
@@ -258,11 +323,12 @@ impl Look {
         let start = track.stamp_ns(s.pts());
         let ended = ticks > 0 && track.stamp_ns(s.pts().saturating_add(ticks)) <= self.point;
         let up = !ended && self.point.saturating_sub(start) <= CAPTION_REACH_NS;
-        let shown = (up && !is_gap(&track.entry.kind, s.size())).then_some((s, ticks));
+        let shown =
+            (up && !is_gap(&track.entry_at(entry).kind, s.size())).then_some((s, ticks, entry));
         if start <= self.point {
             (self.decided, self.before) = (true, shown);
         } else if let Some(found) = shown {
-            let at = self.found.partition_point(|(f, _)| f.pts() <= s.pts());
+            let at = self.found.partition_point(|(f, ..)| f.pts() <= s.pts());
             if at < CAPTIONS {
                 self.found.truncate(CAPTIONS - 1);
                 self.found.insert(at, found);
@@ -271,10 +337,10 @@ impl Look {
     }
 }
 
-/// Whether a text sample of `size` bytes holds no text, a `tx3g` length alone or a `vtte` box.
+/// Whether a text sample of `size` bytes holds no text, a length alone or a `vtte` box.
 fn is_gap(kind: &FourCc, size: u32) -> bool {
     let empty = match kind {
-        b"tx3g" => 2,
+        b"tx3g" | b"text" => 2,
         b"wvtt" => 8,
         _ => 0,
     };
@@ -395,8 +461,25 @@ mod tests {
     fn a_text_length_of_none_and_an_empty_cue_box_are_gaps() {
         let sizes = |kind: &[u8; 4]| [0, 2, 3, 8, 9].map(|size| is_gap(kind, size));
         assert_eq!(sizes(b"tx3g"), [true, true, false, false, false]);
+        assert_eq!(sizes(b"text"), sizes(b"tx3g"));
         assert_eq!(sizes(b"wvtt"), [true, true, true, true, false]);
         assert_eq!(sizes(b"stpp"), [true, false, false, false, false]);
+    }
+
+    /// Straight play puts the 0 ticks a `trun` states out as they are too.
+    #[test]
+    fn a_caption_stated_to_last_nothing_is_served_so() {
+        let tables = text_tables();
+        let mut look = Look::new(0, 1_000, 4096, false);
+        let caption = Sample::new(0, 64, 5, 0, 0, true).expect("a sample");
+        look.sample(&tables, (caption, 0, 0));
+        look.settle();
+        assert_eq!(look.want(&tables, &[]), Some((64, 5)));
+        let pool = profluens_core::memory::Pool::new(64);
+        let mut mem = pool.acquire_exact(5).expect("exact");
+        mem.set_len(5);
+        let served = look.served(&tables, None, mem).expect("the caption");
+        assert_eq!((served.pts, served.span), (0, Some(0)));
     }
 
     /// A box between `moof` and `mdat` that ends on a read boundary still fetches the `mdat`
@@ -429,7 +512,7 @@ mod tests {
             FragmentRef { time_ns: point - 1, offset: 0 },
             FragmentRef { time_ns: point, offset: 40_000 },
         ];
-        let mut look = Look::new(0, point, 40_000);
+        let mut look = Look::new(0, point, 40_000, false);
 
         assert_eq!(look.want(&tables, &walked), Some((0, HEAD)));
         look.head(&tables, None, &file[..32_768]);

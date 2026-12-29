@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use crate::mp4::boxes;
-use crate::mp4::frag::{self, Brief, FragmentRef, Sidx, SidxRef, Tail};
+use crate::mp4::frag::{self, Brief, FragmentRef, Rest, Sidx, SidxRef, Tail};
 use crate::mp4::reader::{
     MAX_INDEX_ENTRIES, Restart, Sample, Track, TrackKind, in_order, ticks_to_ns,
 };
@@ -163,13 +163,22 @@ impl Rows {
         ticks_to_ns(row.1.saturating_sub(self.bias), timescale)
     }
 
+    /// The last fragment a `tfra` lists.
+    pub(crate) fn last_moof(&self) -> Option<u64> {
+        self.at.last().filter(|_| self.is_tfra()).map(|row| row.0)
+    }
+
+    pub(crate) fn lists(&self, at: u64) -> bool {
+        self.row(at).is_some()
+    }
+
     fn row(&self, at: u64) -> Option<i64> {
         let row = self.at.binary_search_by_key(&at, |row| row.0).ok()?;
         Some(self.at[row].1)
     }
 
     /// The time of `track`'s samples in `run` that the list states, None without one.
-    fn seen(stated: Stated, track: usize, run: &[(Sample, u32)]) -> Option<i64> {
+    fn seen(stated: Stated, track: usize, run: &[(Sample, Rest)]) -> Option<i64> {
         let mut own = run.iter().map(|(sample, _)| sample).filter(|sample| sample.track() == track);
         match stated {
             Stated::Earliest => own.map(Sample::pts).min(),
@@ -247,6 +256,8 @@ pub(crate) struct Found {
     /// The most ns the sound stored from a fragment on starts behind its pictures, so much of it
     /// lies before the fragment. In whole [`SKEW_STEP`]s.
     skew: u64,
+    /// A `moof` listed has its data ahead of it, so a restart goes to the one before.
+    ahead: bool,
     /// A place listed holds no key at the time stated, so one not read may hold none.
     keyless: bool,
     /// The places listed that were read, ascending, and whether each holds its key.
@@ -262,6 +273,15 @@ impl Found {
     /// A fragment that states no decode time was read.
     pub(crate) fn bare(&mut self) {
         (self.bare, self.fresh) = (true, self.fresh || !self.bare);
+    }
+
+    /// A `moof` is listed at itself and its data lies ahead of it.
+    pub(crate) fn ahead(&mut self) {
+        (self.ahead, self.fresh) = (true, self.fresh || !self.ahead);
+    }
+
+    pub(crate) fn is_ahead(&self) -> bool {
+        self.ahead
     }
 
     /// Whether some fragments state no decode time.
@@ -424,7 +444,7 @@ fn counts(track: &Track) -> bool {
 pub(crate) fn decode_time(
     track: usize,
     at: u64,
-    run: &[(Sample, u32)],
+    run: &[(Sample, Rest)],
     (rows, tracks): (&[Rows], &[Track]),
     found: &Found,
 ) -> Option<u64> {
@@ -458,6 +478,8 @@ pub(crate) struct Places<'a> {
     pub(crate) skew: u64,
     /// The first byte a fragment may take.
     pub(crate) start: u64,
+    /// See [`Found::ahead`].
+    pub(crate) ahead: bool,
     /// The fragments whose decode times are known, None where each states its own.
     pub(crate) timed: Option<Vec<u64>>,
     /// The most bytes read to come from one of those, a fragment further on is taken to state its
@@ -536,16 +558,22 @@ fn floor(list: &[FragmentRef], time_ns: u64) -> Option<FragmentRef> {
 }
 
 impl Places<'_> {
-    /// `at` or the last place before it whose times are known.
+    /// `at` or the last place before it whose times are known, or that comes ahead of its data.
     fn known(&self, at: u64) -> u64 {
-        let Some(timed) = &self.timed else { return at };
-        // a walked fragment was timed when it was listed
+        // a walked fragment was timed when it was listed, at its data
         if self.walked.binary_search_by_key(&at, |fragment| fragment.offset).is_ok() {
             return at;
         }
-        let past = timed.partition_point(|place| *place <= at);
-        let from = past.checked_sub(1).map_or(self.start, |last| timed[last]);
-        if at.saturating_sub(from) > self.back { at } else { from }
+        let known = self.timed.as_ref().map_or(at, |timed| {
+            let past = timed.partition_point(|place| *place <= at);
+            let from = past.checked_sub(1).map_or(self.start, |last| timed[last]);
+            if at.saturating_sub(from) > self.back { at } else { from }
+        });
+        if !self.ahead {
+            return known;
+        }
+        let before = self.fragments.partition_point(|fragment| fragment.offset < known);
+        before.checked_sub(1).map_or(self.start, |last| self.fragments[last].offset)
     }
 
     /// Where pictures from the key at or before `video_from` on are read from.
@@ -583,9 +611,7 @@ impl Places<'_> {
         let walked = near(self.walked);
         let place = match rows {
             Some((rows, track)) if walked.is_none() => {
-                // see [`Found::skewed`]
-                let until = bound.saturating_add(packet_ns(track).max(1));
-                let past = rows.at.partition_point(|row| rows.shown(row, track.timescale) < until);
+                let past = rows.at.partition_point(|row| rows.shown(row, track.timescale) <= bound);
                 let last = past.checked_sub(1).map_or(self.start, |last| rows.at[last].0);
                 // never past the pictures shown then
                 let near =
@@ -602,10 +628,15 @@ impl Places<'_> {
     /// Where a seek to `point` reads from, pictures from the key at or before `video_from` and
     /// sound from `lead` ns ahead of the point.
     pub(crate) fn restart(&self, point: u64, video_from: u64, lead: u64) -> Restart {
+        self.restart_of(self.key(video_from), point, video_from, lead)
+    }
+
+    /// The same with the place [`Self::key`] gives for `video_from`.
+    pub(crate) fn restart_of(&self, key: u64, point: u64, video_from: u64, lead: u64) -> Restart {
         let bound = point.saturating_sub(lead);
         let least = self.sounds.iter().map(|rows| self.sound(*rows, bound)).min();
         let sound = least.unwrap_or_else(|| self.sound(None, bound));
-        let to_byte = self.key(video_from).min(sound);
+        let to_byte = key.min(sound);
         let shown = |list: &[FragmentRef]| {
             let past = list.partition_point(|fragment| fragment.offset <= to_byte);
             past.checked_sub(1).map(|last| list[last].time_ns)

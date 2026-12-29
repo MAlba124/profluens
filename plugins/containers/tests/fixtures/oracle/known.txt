@@ -1,0 +1,49 @@
+# file | difference, by how it starts | why it stands
+#
+# built by the test
+stts_short.mp4 | track 0 duration | ffmpeg sums the times stated, its last sample has one too
+chapters.mp4 | track 2 language | ffmpeg takes an unset code of 0 for the Macintosh English in any brand
+track_scale.mkv | track 0 pts | limit, TrackTimestampScale is deprecated and not read (RFC 9559 11.2)
+track_scale.mkv | track 0 lasts | limit, as above
+vfw_mjpeg.mkv | track 0 codec | limit, the FourCC is not known
+#
+# FFmpeg's FATE samples, with PF_ORACLE_DIR
+fate_frag-recording-negative-cts.mov | track 0 dts | ffmpeg moves the dts back by the least composition offset
+fate_frag-recording-negative-cts.mov | track 0 pts | ffmpeg adds that offset to the pts of a fragment too, ours go on where those of the moov end
+fate_displaymatrix.mov | track 0 aspect | ffmpeg states the shape of the turned pixel, ours is of the stored one, which the turn then lays down (14496-12 8.3.2)
+fate_tts10.mkv | track 0 pts | limit, as track_scale.mkv
+fate_tts10.mkv | track 0 lasts | limit, as track_scale.mkv
+fate_multi-stsd-edits.mov | track 0 count | limit, an edit that goes back in the media is not followed
+fate_multi-stsd-edits.mov | track 0 payload | limit, as above
+fate_displaymatrix.mov | track 0 count | ffmpeg puts out what is left of the packet the file ends in
+fate_displaymatrix.mov | track 0 payload | ffmpeg, as above
+fate_white_zombie_scrunch-part.mov | track 0 count | ffmpeg, as above
+fate_white_zombie_scrunch-part.mov | track 0 payload | ffmpeg, as above
+fate_mov_neg_first_pts_discard_vorbis.mp4 | track 0 delay | ffmpeg reads the sound from 1 s ahead of the edit, ours all of it
+fate_mov_neg_first_pts_discard_vorbis.mp4 | track 0 priming | ffmpeg, as above
+fate_mov_neg_first_pts_discard_vorbis.mp4 | track 0 count | ffmpeg drops the Vorbis packet the edit splits, ours is cut where the edit starts
+fate_mov_neg_first_pts_discard_vorbis.mp4 | track 0 extra packets | ffmpeg, as above
+fate_mov_neg_first_pts_discard_vorbis.mp4 | track 0 pts | ffmpeg moves the packets behind that one up to 0
+fate_mov_neg_first_pts_discard_vorbis.mp4 | track 0 dts | ffmpeg, as above
+fate_mov_neg_first_pts_discard_vorbis.mp4 | track 0 lasts | ffmpeg states what its parser finds, ours what the stts has
+fate_mov_editlist_reorder_delay.mp4 | track 0 pts | ffmpeg moves the first picture to where the movie starts
+fate_mov_editlist_reorder_delay.mp4 | track 0 dts | ffmpeg, as above
+fate_mov-3elist-encrypted.mov | track 0 codec | limit, encrypted samples have no family
+fate_mov-frag-encrypted.mp4 | pushed pad 0 sent 24 of 48 | limit, the clear start plays, the encrypted entry behind it is not read
+fate_mov-frag-encrypted.mp4 | pulled pad 0 sent 24 of 48 | limit, as above
+fate_mov-piff-cenc-hybrid.mp4 | track 0 codec | limit, as above
+fate_mov-piff-encrypted.mp4 | track 0 codec | limit, as above
+fate_mov-tenc-only-encrypted.mp4 | track 0 codec | limit, as above
+fate_aac-eld-dual-rate.mp4 | refused by ffmpeg | ffmpeg finds no stream parameters
+fate_mixed_two_mdats.mp4 | refused by ffmpeg | ffmpeg does not take samples across two mdat boxes
+fate_hdr10tags-both.mkv | track 0 language | ffmpeg reads Language and not LanguageBCP47 (RFC 9559 5.1.4.1.20)
+fate_hdr10tags-both.mkv | track 0 rotation | limit, a mirrored picture is no rotation
+fate_lzo.mka | track 0 codec | limit, only zlib and header stripping are undone
+fate_lzo.mka | track 0 octets | limit, as above
+fate_lzo.mka | track 0 payload | limit, as above
+fate_prores_bz2.mkv | track 1 | limit, as above
+fate_zero_length_block.mks | track 0 | limit, a bare reader pushed Clusters ahead of the Tracks does not undo their encodings, the element is given the Tracks first
+fate_zero_length_block.mks | pushed | limit, as above
+fate_zero_length_block.mks | pulled | limit, as above
+fate_440hz-10ms.m4a | track 0 language | ffmpeg, as chapters.mp4
+fate_alac.mov | track 0 language | ffmpeg does not read elng

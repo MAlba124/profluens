@@ -77,8 +77,8 @@ fn b_vops_take_the_times_of_the_pictures_they_show_between() {
     let want: Vec<u64> = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8].iter().map(|k| k * STEP).collect();
     assert_eq!(stamps, want);
     assert!(acts.iter().all(|a| matches!(a, Act::Unit { .. })));
-    assert_eq!(acts[0], Act::Unit { from: 0, to: chunks[0].0.len(), key: Some(true) });
-    assert_eq!(acts[1], Act::Unit { from: 0, to: chunks[1].0.len(), key: Some(false) });
+    assert_eq!(acts[0], Act::Unit { from: 0, to: chunks[0].0.len() });
+    assert_eq!(acts[1], Act::Unit { from: 0, to: chunks[1].0.len() });
 }
 
 /// A stream without B-VOPs keeps its chunk times.
@@ -111,8 +111,8 @@ fn packed_b_vops_are_unpacked_and_shown_where_their_chunks_stood() {
     assert_eq!(
         &acts[..5],
         [
-            Act::Unit { from: 0, to: chunks[0].0.len(), key: Some(true) },
-            Act::Unit { from: 0, to: p, key: Some(false) },
+            Act::Unit { from: 0, to: chunks[0].0.len() },
+            Act::Unit { from: 0, to: p },
             Act::Stash { from: p, to: chunks[1].0.len() },
             Act::Unstash,
             Act::Stash { from: 0, to: chunks[2].0.len() },
@@ -208,7 +208,101 @@ fn h264_pictures_are_stamped_in_presentation_order_from_their_poc() {
         840, 760, 800, 920, 880, 960,
     ];
     assert_eq!(stamps, want);
-    assert!(acts.iter().all(|a| matches!(a, Act::Unit { key: None, .. })));
+    assert!(acts.iter().all(|a| matches!(a, Act::Unit { .. })));
+}
+
+/// A unit of no picture, a delimiter alone, showed all that waited for their B-frames.
+#[test]
+fn a_unit_without_a_picture_leaves_the_order_of_the_others() {
+    let mut chunks = chunks_of(&fixture("h264_bf2.avi"));
+    let whole = chunks.len();
+    let mut retime = Retime::new(Order::Poc, STEP, &[]);
+    chunks.insert(2, vec![0, 0, 0, 1, 9, 0xF0]);
+    let (mut stamps, mut acts) = (Vec::new(), Vec::new());
+    for (at, chunk) in chunks.iter().enumerate() {
+        retime.chunk(chunk, at as u64 * STEP, &mut acts);
+        stamps.extend(std::iter::from_fn(|| retime.take()));
+    }
+    retime.finish(&mut acts);
+    stamps.extend(std::iter::from_fn(|| retime.take()));
+    assert_eq!(stamps.remove(2), 2 * STEP);
+    let mut order: Vec<usize> = (0..whole).collect();
+    order.sort_by_key(|&at| stamps[at]);
+    assert_eq!(order[..10], [0, 2, 3, 1, 5, 6, 4, 8, 9, 7]);
+}
+
+fn ue(bits: &mut BitWriter, value: u32) {
+    let width = 32 - (value + 1).leading_zeros();
+    bits.u(0, width - 1);
+    bits.u(value + 1, width);
+}
+
+/// Pictures of a Baseline stream, order type 0 and no VUI, which E.2.1 lets reorder as deep as
+/// its 16 references.
+#[test]
+fn a_baseline_stream_waits_for_nothing() {
+    let start = [0, 0, 0, 1];
+    let mut sps = BitWriter::new();
+    sps.u(0x67, 8);
+    sps.u(66, 8);
+    sps.u(0, 8);
+    sps.u(10, 8);
+    // id, frame_num and order count of 4 bits, 16 references, 4 by 3 macroblocks
+    [0, 0, 0, 0, 16].into_iter().for_each(|value| ue(&mut sps, value));
+    sps.flag(false);
+    [3, 2].into_iter().for_each(|value| ue(&mut sps, value));
+    sps.u(0b11000, 5);
+    sps.flag(true);
+    let mut pps = BitWriter::new();
+    pps.u(0x68, 8);
+    [0, 0].into_iter().for_each(|value| ue(&mut pps, value));
+    pps.u(0, 2);
+    [0, 0, 0].into_iter().for_each(|value| ue(&mut pps, value));
+    pps.u(0, 3);
+    [0, 0, 0].into_iter().for_each(|value| ue(&mut pps, value));
+    pps.u(0, 3);
+    pps.flag(true);
+    let head = [&start[..], sps.as_bytes(), &start, pps.as_bytes()].concat();
+    let mut retime = Retime::new(Order::Poc, STEP, &head);
+    assert_eq!(retime.sps.len(), 1);
+    let mut acts = Vec::new();
+    for nth in 0..12u32 {
+        let key = nth == 0;
+        let mut slice = BitWriter::new();
+        slice.u(if key { 0x65 } else { 0x41 }, 8);
+        [0, if key { 7 } else { 5 }, 0].into_iter().for_each(|value| ue(&mut slice, value));
+        slice.u(nth, 4);
+        if key {
+            ue(&mut slice, 0);
+        }
+        slice.u(2 * nth % 16, 4);
+        slice.u(0, 8);
+        slice.u(0xA5A5, 16);
+        let unit = [&start[..], slice.as_bytes()].concat();
+        retime.chunk(&unit, u64::from(nth) * STEP, &mut acts);
+        assert_eq!(retime.take(), Some(u64::from(nth) * STEP), "{nth}");
+    }
+}
+
+/// Large units that never show, as a hostile file has them, go out by their octets.
+#[test]
+fn what_waits_is_bounded_by_its_octets() {
+    let mut reorder = Reorder::new(Retime::new(Order::Poc, STEP, &[]), BufferFlags::DELTA);
+    // sets of a depth of 16, and slices that count up from the first shown last
+    let mut chunks = chunks_of(&fixture("h264_bf2.avi"));
+    chunks.truncate(2);
+    for (at, chunk) in chunks.iter_mut().enumerate() {
+        chunk.resize(MOST_BYTES * 2 / 3, 0xFF);
+        reorder.push(chunk, Some(at as u64 * STEP), BufferFlags::DELTA, None);
+    }
+    assert!(reorder.rt.waiting.is_empty(), "past the bound all show");
+    let out = std::iter::from_fn(|| {
+        let stamp = reorder.front()?.0;
+        reorder.pop();
+        Some(stamp)
+    });
+    assert_eq!(out.count(), 2);
+    assert!(reorder.arena.is_empty());
 }
 
 /// ffmpeg's MPEG-4 part 2 with two B-VOPs, an open GOP at the second I-VOP.
@@ -277,7 +371,7 @@ fn a_chunk_without_a_vop_goes_as_it_came() {
     let chunks = vec![(vec![7u8; 30], 0), (vec![0x7F], STEP), (vec![8u8; 30], 2 * STEP)];
     let (stamps, acts) = run(&[], &chunks);
     assert_eq!(stamps, [0, 2 * STEP]);
-    assert_eq!(acts, [Act::Unit { from: 0, to: 30, key: None }; 2]);
+    assert_eq!(acts, [Act::Unit { from: 0, to: 30 }; 2]);
 }
 
 /// Bytes of a small alphabet, start codes everywhere, against a walk of every byte.

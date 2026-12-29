@@ -24,7 +24,7 @@ impl std::fmt::Display for EditRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             EditRefusal::Rate => {
-                "an edit at a rate other than 1 or 0 and those after it are not followed"
+                "an edit at a rate other than 1 or 0 is not kept to and those after it not followed"
             }
             EditRefusal::Backwards => {
                 "an edit that goes back in media time and those after it are not followed"
@@ -100,12 +100,18 @@ pub(crate) fn follow(entries: &[ElstEntry], media: u32, movie: u32) -> Option<Ed
         if list.refused.is_some() {
             continue;
         }
-        if e.media_rate != RATE_ONE {
-            list.refused = Some(EditRefusal::Rate);
-            continue;
-        }
-        if n >= MAX_EDITS {
-            list.refused = Some(EditRefusal::TooMany);
+        let refused = match e.media_rate {
+            RATE_ONE if n < MAX_EDITS => None,
+            RATE_ONE => Some(EditRefusal::TooMany),
+            _ => Some(EditRefusal::Rate),
+        };
+        if refused.is_some() {
+            list.refused = refused;
+            // the first one says when the track starts all the same, or it is out of step
+            if list.edits.is_empty() {
+                list.edits.push(Edit { start, media: e.media_time.max(0), len: i64::MAX });
+                open = true;
+            }
             continue;
         }
         // A segment of zero runs to the end of the media, the form a fragmented movie uses.
@@ -206,19 +212,25 @@ pub(crate) fn apply_lead(
     }
     let mut needed: Vec<(usize, usize)> = Vec::new();
     if kind == TrackKind::Video {
-        let mut firsts: Vec<(usize, usize)> =
-            shown.iter().copied().filter(|r| r.0 != usize::MAX).collect();
-        firsts.sort_unstable();
-        let (mut key, mut at) = (0usize, 0usize);
+        let mut firsts: Vec<(usize, usize, Edit)> = (shown.iter().zip(edits))
+            .filter(|(range, _)| range.0 != usize::MAX)
+            .map(|(range, edit)| (range.0, range.1, *edit))
+            .collect();
+        firsts.sort_unstable_by_key(|&(first, last, _)| (first, last));
+        let (mut key, mut before, mut at) = (0usize, 0usize, 0usize);
         for (i, s) in samples.iter().enumerate() {
             if at == firsts.len() {
                 break;
             }
             if s.sync() {
-                key = i;
+                (before, key) = (key, i);
             }
-            while firsts.get(at).is_some_and(|f| f.0 == i) {
-                needed.push((key, firsts[at].1));
+            while let Some(&(_, last, edit)) = firsts.get(at).filter(|f| f.0 == i) {
+                // a picture the edit shows ahead of the key it follows needs the key before
+                let (shown, end) = (samples[key].pts(), edit.end_media());
+                let led = |s: &Sample| !s.sync() && (edit.media..end.min(shown)).contains(&s.pts());
+                let back = samples[key + 1..].iter().take(32).any(led);
+                needed.push((if back { before } else { key }, last));
                 at += 1;
             }
         }
@@ -309,6 +321,10 @@ mod tests {
         assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Rate)));
         let list = follow(&[entry(100, 500), entry(100, 0)], 1000, 1000).unwrap();
         assert_eq!((list.edits.len(), list.refused), (1, Some(EditRefusal::Backwards)));
+        // as the first one it says when the track starts
+        let list = follow(&[entry(200, -1), fast, entry(100, 900)], 1000, 1000).unwrap();
+        assert_eq!(list.edits, [Edit { start: 200, media: 500, len: i64::MAX }]);
+        assert_eq!((list.movie_len, list.refused), (0, Some(EditRefusal::Rate)));
         assert_eq!(follow(&[entry(1, 0)], 44_100, 1000).unwrap().edits[0].len, 45);
         assert_eq!(follow(&[entry(0, 7)], 1000, 1000).unwrap().edits[0].len, i64::MAX);
         assert!(follow(&[], 1000, 1000).is_none());

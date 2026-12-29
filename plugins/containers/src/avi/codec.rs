@@ -10,6 +10,7 @@ use profluens_core::format::{ConstraintDesc, FieldDesc, OfferDesc};
 use profluens_video::{FIELD_HEIGHT, FIELD_WIDTH};
 
 use crate::avi::riff::{Stream, StreamKind};
+use crate::fourcc::{H264_TAGS, MPEG4_TAGS};
 
 /// The `mpeg4/asp` family, MPEG-4 Part 2 Advanced Simple Profile (XviD/DivX).
 pub const FAMILY_MPEG4_ASP: &str = "mpeg4/asp";
@@ -66,25 +67,6 @@ fn video_family(handler: crate::avi::riff::FourCc, strf: &[u8]) -> &'static str 
         _ => FAMILY_BYTES,
     }
 }
-
-/// FFmpeg `riff.c` `ff_codec_bmp_tags` of AV_CODEC_ID_MPEG4 upper cased, and DX40.
-/// MP43, DIV3 and the like are MS-MPEG4 v3, which the MPEG-4 Part 2 decoder cannot take.
-#[rustfmt::skip]
-const MPEG4_TAGS: [crate::avi::riff::FourCc; 52] = [
-    *b"FMP4", *b"DIVX", *b"DX50", *b"XVID", *b"MP4S", *b"M4S2", [4, 0, 0, 0], *b"ZMP4", *b"DIV1",
-    *b"BLZ0", *b"MP4V", *b"UMP4", *b"WV1F", *b"SEDG", *b"RMP4", *b"3IV2", *b"WAWV", *b"FFDS",
-    *b"FVFW", *b"DCOD", *b"MVXM", *b"PM4V", *b"SMP4", *b"DXGM", *b"VIDM", *b"M4T3", *b"GEOX",
-    *b"G264", *b"HDX4", *b"DM4V", *b"DMK2", *b"DYM4", *b"DIGI", *b"EPHV", *b"EM4A", *b"M4CC",
-    *b"SN40", *b"VSPX", *b"ULDX", *b"GEOV", *b"SIPP", *b"SM4V", *b"XVIX", *b"DREX", *b"QMP4",
-    *b"PLV1", *b"GLV4", *b"GMP4", *b"MNM4", *b"GTM4", [4, 0, 0, 16], *b"DX40",
-];
-
-/// FFmpeg `riff.c` `ff_codec_bmp_tags` of AV_CODEC_ID_H264 upper cased.
-#[rustfmt::skip]
-const H264_TAGS: [crate::avi::riff::FourCc; 12] = [
-    *b"H264", *b"X264", *b"AVC1", *b"DAVC", *b"SMV2", *b"VSSH", *b"Q264", *b"V264", *b"GAVC",
-    *b"UMSV", *b"TSHD", *b"INMC",
-];
 
 fn audio_family(format_tag: u16, bits: u16) -> &'static str {
     match format_tag {

@@ -39,6 +39,7 @@ pub mod boxtype {
     pub const STCO: FourCc = fourcc(b"stco"); // 8.7.5 Chunk Offset (32-bit)
     pub const CO64: FourCc = fourcc(b"co64"); // 8.7.5 Chunk Offset (64-bit)
     pub const STSS: FourCc = fourcc(b"stss"); // 8.6.2 Sync Sample
+    pub const STPS: FourCc = fourcc(b"stps"); // QTFF Partial Sync Sample
     pub const SBGP: FourCc = fourcc(b"sbgp"); // 8.9.2 Sample to Group
     pub const SGPD: FourCc = fourcc(b"sgpd"); // 8.9.3 Sample Group Description
 
@@ -91,6 +92,14 @@ impl BoxHeader {
 
 /// Read one box header at `data[at]` (4.2). `size == 0` runs to the end of `data`.
 pub fn read_box_header(data: &[u8], at: usize) -> Result<BoxHeader, BoxError> {
+    match read_cut_header(data, at)? {
+        (h, false) => Ok(h),
+        _ => Err(BoxError::Truncated("box runs past the buffer")),
+    }
+}
+
+/// [`read_box_header`] of a box that may run past `data`, then ended there and true.
+pub(crate) fn read_cut_header(data: &[u8], at: usize) -> Result<(BoxHeader, bool), BoxError> {
     let mut r = Cursor::at(data, at);
     let size32 = r.u32("box size")? as u64;
     let kind_bytes = r.take(4, "box type")?;
@@ -113,10 +122,8 @@ pub fn read_box_header(data: &[u8], at: usize) -> Result<BoxHeader, BoxError> {
     let end = (at as u64)
         .checked_add(total)
         .ok_or(BoxError::Malformed("box end overflows the address space"))?;
-    if end > data.len() as u64 {
-        return Err(BoxError::Truncated("box runs past the buffer"));
-    }
-    Ok(BoxHeader { kind, body_start, end: end as usize })
+    let held = end.min(data.len() as u64);
+    Ok((BoxHeader { kind, body_start, end: held as usize }, end > held))
 }
 
 pub fn for_each_child<F: FnMut(&BoxHeader) -> Result<(), BoxError>>(
@@ -165,6 +172,8 @@ pub struct Mvhd {
     /// Movie timescale, the unit of `mvhd.duration` and `elst` segment durations.
     pub timescale: u32,
     pub duration: u64,
+    /// The `a b c d` of the matrix every track's is followed by (8.2.2), 0 where none is read.
+    pub matrix: [i32; 4],
 }
 
 pub fn parse_mvhd(body: &[u8]) -> Result<Mvhd, BoxError> {
@@ -175,16 +184,25 @@ pub fn parse_mvhd(body: &[u8]) -> Result<Mvhd, BoxError> {
             r.skip(8, "mvhd v0 creation/modification time")?;
             let timescale = r.u32("mvhd timescale")?;
             let duration = r.u32("mvhd duration")? as u64;
-            Ok(Mvhd { timescale, duration })
+            Ok(Mvhd { timescale, duration, matrix: mvhd_matrix(&mut r).unwrap_or_default() })
         }
         1 => {
             r.skip(16, "mvhd v1 creation/modification time")?;
             let timescale = r.u32("mvhd timescale")?;
             let duration = r.u64("mvhd duration")?;
-            Ok(Mvhd { timescale, duration })
+            Ok(Mvhd { timescale, duration, matrix: mvhd_matrix(&mut r).unwrap_or_default() })
         }
         _ => Err(BoxError::Malformed("unsupported mvhd version")),
     }
+}
+
+fn mvhd_matrix(r: &mut Cursor) -> Result<[i32; 4], BoxError> {
+    r.skip(16, "mvhd rate, volume and reserved")?;
+    let mut m = [0i32; 5];
+    for v in &mut m {
+        *v = r.i32("mvhd matrix")?;
+    }
+    Ok([m[0], m[1], m[3], m[4]])
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -194,13 +212,39 @@ pub struct Tkhd {
     pub height: u32,
     pub enabled: bool,
     pub alternate_group: i16,
-    /// Degrees clockwise the matrix turns the picture, 0 for none or one that also mirrors.
-    pub rotation: u16,
+    /// The `a b c d` of the matrix.
+    pub matrix: [i32; 4],
+}
+
+/// The matrix of a track followed by that of its movie, 0 for one that states none.
+pub(crate) fn followed(track: [i32; 4], movie: [i32; 4]) -> [i32; 4] {
+    if movie == [0; 4] {
+        return track;
+    }
+    let ([a, b, c, d], [p, q, r, s]) = (track.map(i64::from), movie.map(i64::from));
+    let sum = |one: i64, other: i64| ((one >> 16) + (other >> 16)) as i32;
+    [sum(a * p, b * r), sum(a * q, b * s), sum(c * p, d * r), sum(c * q, d * s)]
+}
+
+/// How wide a stored pixel is shown to how high by a matrix, None within a hundredth of square,
+/// where FFmpeg leaves it, and for a matrix that shows nothing.
+pub(crate) fn pixel_of([a, b, c, d]: [i32; 4]) -> Option<(u64, u64)> {
+    let long = |x: i32, y: i32| {
+        let square = |v: i32| u64::from(v.unsigned_abs()).pow(2);
+        (square(x) + square(y)).isqrt()
+    };
+    let (wide, high) = (long(a, b), long(c, d));
+    (wide > 1 && high > 1 && !near(wide.into(), high.into())).then_some((wide, high))
+}
+
+/// Whether two lengths are within a hundredth, which rounding and cropping make of the same.
+pub(crate) fn near(one: u128, other: u128) -> bool {
+    one.abs_diff(other) * 100 <= other
 }
 
 /// The quarter turn clockwise of a matrix's `a b c d`, 16.16 (8.3.2), a point (p, q) shown
 /// at (a p + c q, b p + d q). 0 for the identity and for any matrix that is no pure turn.
-pub(crate) fn rotation_of(a: i32, b: i32, c: i32, d: i32) -> u16 {
+pub(crate) fn rotation_of([a, b, c, d]: [i32; 4]) -> u16 {
     match (a.signum(), b.signum(), c.signum(), d.signum()) {
         (0, 1, -1, 0) => 90,
         (-1, 0, 0, -1) => 180,
@@ -237,10 +281,10 @@ pub fn parse_tkhd(body: &[u8]) -> Result<Tkhd, BoxError> {
     for v in &mut m {
         *v = r.u32("tkhd matrix")? as i32;
     }
-    let rotation = rotation_of(m[0], m[1], m[3], m[4]);
+    let matrix = [m[0], m[1], m[3], m[4]];
     let width = r.u32("tkhd width")? >> 16; // 16.16 fixed-point to integer pixels
     let height = r.u32("tkhd height")? >> 16;
-    Ok(Tkhd { track_id, width, height, enabled: head.flags & 1 != 0, alternate_group, rotation })
+    Ok(Tkhd { track_id, width, height, enabled: head.flags & 1 != 0, alternate_group, matrix })
 }
 
 #[cfg(feature = "mp4_demux")]
@@ -263,6 +307,25 @@ pub struct Mdhd {
     pub timescale: u32,
     pub duration: u64,
     pub language: [u8; 3],
+    /// What the language says where the file is a QuickTime one and it is a Macintosh code.
+    pub macintosh: Option<[u8; 3]>,
+}
+
+/// The ISO 639-2 codes of the Macintosh languages 0 to 94 and 128 on, by the table of FFmpeg.
+const MAC_LANGUAGES: &[u8] =
+    b"engfrageritadutswespadanpornorhebjpnarafingreicemltturhrvchiurdhinthakorlitpolhunestlavsmi\
+    faoperruschidutglealbroncesslkslvyidsrpmacbulukrbeluzbkazazeazearmgeoronkirtgktukmonmonpus\
+    kurkassndtibnepsanmarbenasmgujpanorimalkantamtelsinburkhmlaovieindtglmaymayamhtirormsomswa\
+    kinrunnyamlgepo";
+const MAC_LANGUAGES_128: &[u8] = b"welbaqcatlatquegrnaymtatuigdzojav";
+
+/// The language of a Macintosh code, which lie below where three letters start.
+fn mac_language(packed: u16) -> Option<[u8; 3]> {
+    let (table, from) = match packed {
+        128.. => (MAC_LANGUAGES_128, packed - 128),
+        _ => (MAC_LANGUAGES, packed),
+    };
+    table.as_chunks().0.get(usize::from(from)).copied()
 }
 
 /// Three 5-bit letters, each less 0x60 (8.4.2). Anything else reads as `und`.
@@ -291,8 +354,9 @@ pub fn parse_mdhd(body: &[u8]) -> Result<Mdhd, BoxError> {
                 u32::MAX => 0,
                 d => u64::from(d),
             };
-            let language = mdhd_language(r.u16("mdhd language").unwrap_or(0));
-            Ok(Mdhd { timescale, duration, language })
+            let packed = r.u16("mdhd language").unwrap_or(0x7FFF);
+            let (language, macintosh) = (mdhd_language(packed), mac_language(packed));
+            Ok(Mdhd { timescale, duration, language, macintosh })
         }
         1 => {
             r.skip(16, "mdhd v1 creation/modification time")?;
@@ -301,8 +365,9 @@ pub fn parse_mdhd(body: &[u8]) -> Result<Mdhd, BoxError> {
                 u64::MAX => 0,
                 d => d,
             };
-            let language = mdhd_language(r.u16("mdhd language").unwrap_or(0));
-            Ok(Mdhd { timescale, duration, language })
+            let packed = r.u16("mdhd language").unwrap_or(0x7FFF);
+            let (language, macintosh) = (mdhd_language(packed), mac_language(packed));
+            Ok(Mdhd { timescale, duration, language, macintosh })
         }
         _ => Err(BoxError::Malformed("unsupported mdhd version")),
     }
@@ -316,11 +381,13 @@ pub struct ElstEntry {
     pub media_rate: i32,
 }
 
+/// The entries the box holds, some writers state more.
 pub fn parse_elst(body: &[u8]) -> Result<Vec<ElstEntry>, BoxError> {
     let mut r = Cursor::new(body);
     let head = read_full_box_head(&mut r)?;
     let count = r.u32("elst entry_count")? as usize;
-    let mut entries = Vec::with_capacity(r.rows(count, 12));
+    let count = r.rows(count, if head.version == 1 { 20 } else { 12 });
+    let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let (segment_duration, media_time) = match head.version {
             0 => (r.u32("elst v0 segment_duration")? as u64, r.i32("elst v0 media_time")? as i64),
@@ -498,6 +565,10 @@ pub fn parse_stss(body: &[u8]) -> Result<Vec<u32>, BoxError> {
     if !out.is_sorted() {
         out.sort_unstable();
     }
+    // some writers number from 0, a 0 ahead of a 1 names none
+    if out.first() == Some(&0) && !out.contains(&1) {
+        out.iter_mut().for_each(|number| *number = number.saturating_add(1));
+    }
     Ok(out)
 }
 
@@ -597,7 +668,7 @@ mod tests {
                 height: 360,
                 enabled: true,
                 alternate_group: 2,
-                rotation: 0
+                matrix: [0; 4]
             }
         );
         tkhd[3] = 2;
@@ -614,11 +685,11 @@ mod tests {
     #[test]
     fn a_track_header_matrix_is_a_quarter_turn_or_none() {
         const ONE: i32 = 1 << 16;
-        assert_eq!(rotation_of(0, ONE, -ONE, 0), 90);
-        assert_eq!(rotation_of(0, -ONE, ONE, 0), 270);
-        assert_eq!(rotation_of(-ONE, 0, 0, -ONE), 180);
-        assert_eq!(rotation_of(ONE, 0, 0, ONE), 0);
-        assert_eq!(rotation_of(-ONE, 0, 0, ONE), 0, "a mirror is no turn");
+        assert_eq!(rotation_of([0, ONE, -ONE, 0]), 90);
+        assert_eq!(rotation_of([0, -ONE, ONE, 0]), 270);
+        assert_eq!(rotation_of([-ONE, 0, 0, -ONE]), 180);
+        assert_eq!(rotation_of([ONE, 0, 0, ONE]), 0);
+        assert_eq!(rotation_of([-ONE, 0, 0, ONE]), 0, "a mirror is no turn");
         let mut tkhd = vec![0, 0, 0, 3];
         tkhd.extend_from_slice(&[0; 8]);
         tkhd.extend_from_slice(&7u32.to_be_bytes());
@@ -631,7 +702,26 @@ mod tests {
         tkhd.extend_from_slice(&(1440u32 << 16).to_be_bytes());
         tkhd.extend_from_slice(&(1920u32 << 16).to_be_bytes());
         let t = parse_tkhd(&tkhd).unwrap();
-        assert_eq!((t.width, t.height, t.rotation), (1440, 1920, 270));
+        assert_eq!((t.width, t.height, rotation_of(t.matrix)), (1440, 1920, 270));
+    }
+
+    /// A stored pixel is as wide as the matrix makes it, also where that is then the height shown.
+    #[test]
+    fn the_matrices_of_a_track_and_its_movie_give_one_shape_and_turn() {
+        const ONE: i32 = 1 << 16;
+        let (plain, turn) = ([ONE, 0, 0, ONE], [0, ONE, -ONE, 0]);
+        assert_eq!(followed(turn, plain), turn);
+        assert_eq!(followed(turn, [0; 4]), turn, "a movie without a matrix");
+        assert_eq!(rotation_of(followed(plain, turn)), 90);
+        assert_eq!(rotation_of(followed(turn, turn)), 180);
+        assert_eq!(pixel_of([2 * ONE, 0, 0, ONE]), Some((2 << 16, 1 << 16)));
+        let tall = followed(turn, [ONE, 0, 0, 2 * ONE]);
+        assert_eq!((rotation_of(tall), pixel_of(tall)), (90, Some((2 << 16, 1 << 16))));
+        assert_eq!(pixel_of(turn), None);
+        assert_eq!(pixel_of([ONE, 0, 0, ONE + 300]), None);
+        assert_eq!(pixel_of([0; 4]), None);
+        assert!(pixel_of([i32::MIN, i32::MIN, 2, 2]).is_some());
+        followed([i32::MIN; 4], [i32::MIN; 4]);
     }
 
     #[test]

@@ -80,6 +80,55 @@ fn a_moov_behind_the_mdat_is_one_more_read() {
     assert_eq!(o.err(), Some(profluens_probe::OpenError::TooLarge));
 }
 
+/// `file` with its `moov` in a `cmov`, zlib of stored blocks.
+fn compressed(file: &[u8]) -> Vec<u8> {
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        [&((8 + body.len()) as u32).to_be_bytes()[..], kind, body].concat()
+    };
+    let at = find_nth(file, b"moov", 0) - 4;
+    let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let (moov, behind) = file[at..].split_at(size as usize);
+    let len = u16::try_from(moov.len()).unwrap();
+    let mut cmvd = [&size.to_be_bytes()[..], &[0x78, 0x01, 1]].concat();
+    cmvd.extend_from_slice(&len.to_le_bytes());
+    cmvd.extend_from_slice(&(!len).to_le_bytes());
+    cmvd.extend_from_slice(moov);
+    cmvd.extend_from_slice(&profluens_containers::inflate::adler32(moov).to_be_bytes());
+    let cmov = [boxed(b"dcom", b"zlib"), boxed(b"cmvd", &cmvd)].concat();
+    [&file[..at], &boxed(b"moov", &boxed(b"cmov", &cmov)), behind].concat()
+}
+
+#[test]
+fn a_compressed_moov_opens_as_the_plain_one() {
+    for name in ["moov_last.mp4", "tiny_av.mp4"] {
+        let plain = fixture(&format!("plugins/containers/tests/fixtures/mp4/{name}"));
+        let mut packed = compressed(&plain);
+        for want in [Want::ALL, Want::TRACKS] {
+            // a small window has the sparse walk and the head read it past what is held
+            for window in [100, Caps::default().window] {
+                let caps = Caps { window, ..Caps::default() };
+                let (ours, _) = open_with(&packed, want, caps);
+                let (theirs, _) = open_with(&plain, Want { index: true, ..want }, caps);
+                let (ours, theirs) = (ours.unwrap(), theirs.unwrap());
+                assert_eq!((&ours.tracks, &ours.arena), (&theirs.tracks, &theirs.arena), "{name}");
+                assert_eq!(ours.duration_ns, theirs.duration_ns, "{name}");
+                assert_eq!(&ours.head[..], &theirs.head[..], "the movie inflated in its place");
+                let counts = [&ours, &theirs].map(|opened| match opened.index().parts() {
+                    Index::Mp4(tables) => tables.sample_count(),
+                    _ => 0,
+                });
+                assert!(!want.index || (counts[0] > 0 && counts[0] == counts[1]), "{counts:?}");
+            }
+        }
+        let named = find_nth(&packed, b"zlib", 0);
+        packed[named..named + 4].copy_from_slice(b"bzip");
+        let (refused, _) = open_with(&packed, Want::ALL, Caps::default());
+        let error = refused.err().unwrap();
+        let cause = std::error::Error::source(&error).unwrap().to_string();
+        assert!(cause.contains("bzip"), "{cause}");
+    }
+}
+
 /// The AVI opener today, the head a step at a time, the demuxer reading the idx1 at each run.
 fn fhs_avi(b: &[u8]) -> Vec<Need> {
     let mut log = Vec::new();
@@ -293,4 +342,31 @@ fn an_mp4s_av1c_and_opus_head_are_its_tracks_heads() {
     want.extend_from_slice(&[1, 6, 0x38, 0x01, 0x80, 0xBB, 0, 0, 0, 0, 1, 4, 2, 0, 4, 1, 2, 3, 5]);
     assert_eq!(o.codec_head(t), want);
     assert_eq!(t.layout.count_ones(), 6, "the mapping family's layout");
+}
+
+/// A file from before `ftyp` opens as the same one with it does, whatever leads it.
+#[test]
+fn a_quicktime_file_without_ftyp_opens() {
+    let fixtures = "plugins/containers/tests/fixtures/mp4";
+    let (front, last) = (format!("{fixtures}/tiny_av.mp4"), format!("{fixtures}/moov_last.mp4"));
+    for (path, lead) in [(&front, b"free"), (&front, b"skip"), (&last, b"wide")] {
+        let with = fixture(path);
+        let mut without = with.clone();
+        without[4..8].copy_from_slice(lead);
+        let (with, without) = (open(&with), open(&without));
+        assert_eq!((without.kind, without.tracks), (Kind::Mp4, with.tracks), "{path}");
+        assert_eq!(without.duration_ns, with.duration_ns);
+    }
+    // an mdat of a 64 bit size from the first byte on, the moov behind it
+    let with = fixture(&last);
+    let moov = 40 + u32::from_be_bytes(with[40..44].try_into().unwrap()) as usize;
+    let mut large = with.clone();
+    large[..8].copy_from_slice(b"\0\0\0\x01mdat");
+    large[8..16].copy_from_slice(&(moov as u64).to_be_bytes());
+    assert_eq!(&large[moov + 4..moov + 8], b"moov");
+    for want in [Want::ALL, Want::TRACKS] {
+        let got = open_with(&large, want, Caps::default()).0.unwrap();
+        let had = open_with(&with, want, Caps::default()).0.unwrap();
+        assert_eq!((got.tracks, got.duration_ns), (had.tracks, had.duration_ns));
+    }
 }

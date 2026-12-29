@@ -2415,6 +2415,35 @@ fn an_unmarked_step_back_first_met_on_the_sound_moves_no_picture_back() {
     assert!(most < Some(100_000_000), "{most:?} ns off the read from the start");
 }
 
+/// As above where the sound would even lie ahead of the start of the stream. That tells it.
+#[test]
+fn an_unmarked_step_back_ahead_of_the_start_of_the_stream_is_one_to_a_sound() {
+    for back_to in [35, 0] {
+        let file = spliced_sound_ahead(&[40, 42, back_to], false);
+        let linear = drive(&file, &[]).remove(0);
+        let key = video_keyframe_offsets(&file, 0x100)[3];
+        let sought = Op::Seek { byte: key, time_ns: linear[45].0 };
+        let [played, heard] = drive_both(&file, &[Op::Play(3), sought]).remove(1);
+        assert!(never_steps_back(&played), "{played:?}");
+        let first = sound(&heard).iter().map(|unit| unit.0).min();
+        assert!(first >= Some(linear[45].0), "{back_to} s, sound from {first:?}");
+    }
+}
+
+/// The clock of a part not read yet is an hour ahead and nothing marks it. That is no hour of the
+/// film, the picture is shown at the time sought.
+#[test]
+fn an_unread_part_with_its_clock_far_ahead_is_shown_at_the_time_sought() {
+    for marked in [false, true] {
+        let file = spliced_sound_ahead(&[0, 3600], marked);
+        let linear = drive(&file, &[]).remove(0);
+        let byte = video_keyframe_offsets(&file, 0x100)[3];
+        let sought = Op::Seek { byte, time_ns: linear[45].0 };
+        let played = drive(&file, &[Op::Play(3), sought]).remove(1);
+        assert_eq!(played, linear[45..], "marked {marked}");
+    }
+}
+
 /// The sound of the clip ends behind its pictures, so the next part starts behind the sound. That
 /// was read ahead of the keyframe sought and is not heard again.
 #[test]

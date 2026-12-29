@@ -1079,6 +1079,40 @@ mod tests {
         assert_eq!(run(&Plan::decode(&[0xCA, 0, 0, 0, 0, 0, 6, 0, 0, 55, 4])), Ok(()));
     }
 
+    /// The sound comes first over an unmarked step back, not heard since the seek. It would lie
+    /// ahead of the start of the stream, so the clock broke, by hours or by less than ten seconds.
+    #[test]
+    fn a_sound_ahead_of_the_start_of_the_stream_is_a_break() {
+        let hours = [
+            202, 136, 0, 255, 255, 255, 255, 255, 255, 0, 38, 0, 255, 250, 255, 222, 191, 191, 191,
+            191, 219, 191, 191, 191, 191, 191, 191, 191, 87,
+        ];
+        assert_eq!(run(&Plan::decode(&hours)), Ok(()));
+        let mut seconds = [183; 32];
+        (seconds[0], seconds[18], seconds[19], seconds[21]) = (202, 192, 178, 14);
+        assert_eq!(run(&Plan::decode(&seconds)), Ok(()));
+    }
+
+    /// A landing that missed read on over an unmarked break, hours ahead on the line it landed on.
+    #[test]
+    fn a_landing_reads_no_hours_ahead_over_an_unmarked_break() {
+        let plan = [
+            206, 51, 183, 183, 183, 183, 183, 78, 183, 183, 183, 183, 183, 183, 183, 12, 0, 0, 0,
+            183, 183, 183, 183, 183, 183,
+        ];
+        assert_eq!(run(&Plan::decode(&plan)), Ok(()));
+    }
+
+    /// As a sound ahead of the start of the stream, by less than the reorder of pictures.
+    #[test]
+    fn a_sound_just_ahead_of_the_start_of_the_stream_is_a_break() {
+        let plan = [
+            255, 58, 58, 0, 126, 58, 0, 58, 58, 58, 58, 58, 40, 223, 255, 255, 1, 255, 53, 135, 99,
+            254, 114,
+        ];
+        assert_eq!(run(&Plan::decode(&plan)), Ok(()));
+    }
+
     /// The seek lands at the end of the file ahead of its base, then far back in what was read.
     #[test]
     fn a_landing_far_ahead_leaves_the_prefix_as_it_was() {

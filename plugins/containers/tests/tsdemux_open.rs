@@ -279,3 +279,24 @@ fn a_late_map_and_one_behind_a_damaged_one_are_read() {
         assert_eq!(play(&ts.out, None), Ok(pad(0x101)), "section {damaged} damaged");
     }
 }
+
+/// Joined recordings of one channel can number it anew and leave its streams on their PIDs, and a
+/// PAT can leave the program out for a while.
+#[test]
+fn a_program_the_pat_leaves_out_plays_on() {
+    let was = [sound(1, 0x101)];
+    let rows = [(MPEG_AUDIO, 0x101, &[][..])];
+    for (number, pid) in [(2, map_pid(0)), (2, map_pid(5))] {
+        let mut ts = Ts::new();
+        pat(&mut ts, &was);
+        maps(&mut ts, &was);
+        units(&mut ts, &was, 0, UNITS / 2);
+        ts.section(0, &pat_section(1, 1, &[(number, pid)]));
+        ts.section(pid, &pmt_section(number, 1, 0x101, &[], &rows));
+        units(&mut ts, &was, UNITS / 2, UNITS / 4);
+        ts.section(0, &pat_section(1, 2, &[(1, map_pid(0))]));
+        maps(&mut ts, &was);
+        units(&mut ts, &was, UNITS * 3 / 4, UNITS / 4);
+        assert_eq!(play(&ts.out, None), Ok(pad(0x101)), "map on {pid:#x}");
+    }
+}

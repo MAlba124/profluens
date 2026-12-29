@@ -297,6 +297,14 @@ impl Spans {
     pub fn line(&self, byte: u64, dts: u64) -> Option<Span> {
         let at = self.spans.partition_point(|span| span.byte <= byte).checked_sub(1)?;
         let span = self.spans[at];
+        // The first unit there came out behind one that began later and was on the line before.
+        if byte <= span.from
+            && byte > span.byte
+            && !span.near(dts)
+            && let Some(before) = at.checked_sub(1)
+        {
+            return Some(self.spans[before]);
+        }
         let Some(next) = self.spans.get(at + 1).filter(|next| byte > next.from && next.near(dts))
         else {
             return Some(span);
@@ -443,6 +451,23 @@ mod tests {
             assert_eq!(s.line(990, 100 * sec as u64), Some(first), "the last of the first");
             assert_eq!(s.line(1_000, 3 * sec as u64), Some(second));
         }
+    }
+
+    /// A picture was the first unit of the second time base and came out behind a sound that began
+    /// later, still on the first.
+    #[test]
+    fn a_unit_that_came_ahead_of_the_first_on_a_line_is_on_the_one_before() {
+        let sec: i64 = 90_000;
+        let first = Span { byte: 0, from: 0, ticks: sec, shift_ns: 1_000_000_000 };
+        let second = Span { byte: 1_000, from: 1_010, ticks: 900 * sec, shift_ns: 800_000_000_000 };
+        let mut s = Spans::default();
+        [first, second].into_iter().for_each(|noted| s.note(noted));
+        let (old, new) = (101 * sec as u64, 901 * sec as u64);
+        assert_eq!(s.line(1_010, old), Some(first));
+        assert_eq!(s.crossed(Some(990), 1_010, old), None);
+        assert_eq!(s.line(1_010, new), Some(second));
+        assert_eq!(s.crossed(Some(990), 1_010, new), Some(second));
+        assert_eq!(s.line(1_020, old), Some(second), "none came behind it");
     }
 
     #[test]

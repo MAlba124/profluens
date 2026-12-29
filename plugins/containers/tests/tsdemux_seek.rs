@@ -529,6 +529,41 @@ fn stray_stamps_of_one_track_leave_the_clock_as_it_was() {
     }
 }
 
+/// The clock starts over with no mark, the sound lies half a second behind its pictures and comes
+/// to it later, two units a picture. Read again it is on the time base it was on the first time.
+#[test]
+fn a_sound_that_comes_to_a_break_behind_the_pictures_keeps_its_time_when_read_again() {
+    let rows = [(0x02, VIDEO, &[][..]), (0x03, SOUND, &[][..])];
+    for (from, over) in [(1, 1_000), (1_000, 1)] {
+        let raw =
+            |tenth: u64| Some((if tenth < 300 { from } else { over }) * 90_000 + tenth * 9_000);
+        let mut ts = common::start(&rows, VIDEO);
+        for at in 3..400 {
+            let coding = if at % PICTURES_PER_S == 0 { 0x0F } else { 0x17 };
+            let mut picture = vec![0, 0, 1, 0, 0, coding, 0xFF];
+            picture.resize(900, 0x5A);
+            ts.pes(VIDEO, 0, &common::pes_bytes(0xE0, raw(at * 2), None, &picture, false));
+            for heard in [raw(at * 2 - 5), raw(at * 2 - 4)] {
+                ts.pes(SOUND, 0, &common::pes_bytes(0xC0, heard, None, &[0x5A; 100], false));
+            }
+        }
+        for pull in [false, true] {
+            let read = played_of(&ts.out, pull);
+            for to in [5, 25] {
+                let got = behind(&ts.out, pull, 200, Some(Timestamp(to * S)));
+                for (track, (read, got)) in read.iter().zip(&got).enumerate() {
+                    let ends = &read[read.len() - got.len()..];
+                    let off = ends.iter().zip(got).map(|(read, got)| (read - got).abs());
+                    let most = off.fold(0.0, f64::max);
+                    let case = format!("clock {from} then {over}, pulled {pull}, to {to} s");
+                    // the pictures up to where the sound comes to it may lie some tenths off
+                    assert!(most < 1.0, "{case}, track {track} is {most} s off");
+                }
+            }
+        }
+    }
+}
+
 /// The last picture stamped as the first is no place to start for a time close to the start.
 #[test]
 fn a_seek_near_the_start_starts_at_the_keyframe_of_pictures_that_share_its_stamp() {
@@ -715,7 +750,7 @@ fn joined_parts(pictures: u64, group: u64) -> Vec<u8> {
     let mut file = grouped_film(pictures, group);
     let mut counters = [0u8; 1 << 13];
     let mut starts = 0;
-    for packet in file.chunks_exact_mut(188) {
+    for packet in file.as_chunks_mut::<188>().0 {
         let pid = usize::from(packet[1] & 0x1F) << 8 | usize::from(packet[2]);
         let picture = packet[1] & 0x40 != 0 && pid == usize::from(VIDEO);
         if picture && starts % (group * PICTURES_PER_S) == 0 {
@@ -2512,6 +2547,37 @@ mod clocks {
                 for to in (6..secs - 2).step_by(27) {
                     let case = format!("{what}, mark {mark}, {size} bytes a picture, to {to} s");
                     sought_as_read(&file, &whole, Timestamp(to * S), &case);
+                }
+            }
+        }
+    }
+
+    /// The video joins a sound at any point of a pulled seek over breaks not read yet. Both start
+    /// for the seek and play as the read did.
+    #[test]
+    fn a_video_that_joins_amid_a_seek_over_clock_breaks_plays_as_the_read_did() {
+        let films =
+            [("on", [(30, 1), (30, 1_000), (20, 5_000)]), ("alike", [(30, 1), (30, 1), (20, 1)])];
+        for (what, parts) in films {
+            let file = spliced(&parts, 1, 9_000, 10);
+            let (video, sound) = (linear(&file, 0, true), linear(&file, 1, true));
+            for passes in 0..24 {
+                let mut play = Play::with(&file, of_length(&file, 400), true, 1, 16);
+                play.until(1);
+                let to = Timestamp(70_300_000_000);
+                let plan = play.control.seek_when_ready(to, SeekMode::Accurate);
+                let Some(Ok(SeekPlan::Seek { to_byte, key, .. })) = plan else {
+                    panic!("{plan:?}")
+                };
+                play.seen.lock().unwrap().clear();
+                (0..passes).for_each(|_| _ = play.pass());
+                let joined = play.join(0, to, (to_byte, key));
+                let heard = stamps(&play.end().1);
+                let shown = stamps(&joined.lock().unwrap());
+                for (whole, got) in [(&video, shown), (&sound, heard)] {
+                    let starts = got.first().map(|at| at.unwrap() / S);
+                    let case = format!("{what}, {passes} passes, starts at {starts:?} s");
+                    assert!(starts.is_some() && whole.ends_with(&got), "{case}");
                 }
             }
         }

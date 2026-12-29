@@ -1082,7 +1082,8 @@ impl Demux {
     }
 
     /// Called ahead of the first packet, the PAT rows of every program but `number` are passed over
-    /// and count for no limit, so one program takes the memory of one however many are listed.
+    /// and count for no limit, so one program takes the memory of one however many are listed. A
+    /// PAT that leaves it out later changes nothing.
     pub fn only(&mut self, number: u16) {
         self.only = Some(number);
     }
@@ -1909,6 +1910,12 @@ impl Demux {
         self.pat_version = h.version;
         self.pat_crc = h.crc;
         self.transport_stream_id = h.id;
+        // Renumbered or left out for a while its streams mostly stay on their PIDs, so its last
+        // map holds until the program is listed again.
+        let listed = |number| rows.iter().any(|row| pat_entry(row).program_number == number);
+        if self.only.is_some_and(|number| !listed(number)) && !self.programs.is_empty() {
+            return None;
+        }
 
         // Programs keeping number and map PID keep their map, the rest free their block first.
         for old in &mut self.programs {

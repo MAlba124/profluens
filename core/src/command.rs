@@ -559,8 +559,8 @@ impl Control {
         }
     }
 
-    /// Run `step` with no seek between its plan and the log, as a step that moves the graph
-    /// seeks are planned on needs. A seek is on one side of it whole.
+    /// Run `step` with no seek or branch flush between its plan and the log, as a step that moves
+    /// the graph they are planned on needs. Each is on one side of it whole.
     pub(crate) fn between_seeks<T>(&self, step: impl FnOnce() -> T) -> T {
         let _planner = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         step()
@@ -700,7 +700,7 @@ impl Control {
     }
 
     /// [`Self::branch_flush`] with a prebuilt [`BranchScope`], under the same contract. Expands the
-    /// flush set automatically if live topology edges reach elements outside `scope`. Past its
+    /// flush set automatically if edges data still runs on reach elements outside `scope`. Past its
     /// first calls it allocates only when `scope` misses an element below it.
     #[allow(clippy::disallowed_methods)]
     pub fn branch_flush_scope(
@@ -708,7 +708,11 @@ impl Control {
         to_time: Timestamp,
         scope: Arc<BranchScope>,
     ) -> Result<u64, CommandError> {
+        // To the log under it, a commit in between joins a producer the scope does not know.
+        let _planner = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let expanded = self.expand_branch_scope(scope);
+        #[cfg(all(test, not(loom)))]
+        tests::amid_seek();
         let mut writer = relock(&self.writer);
         if self.is_finished() {
             return Err(CommandError::Finished);
@@ -734,8 +738,7 @@ impl Control {
         };
         let extra = view.read(|snapshot| {
             let needs_expand = snapshot
-                .edges
-                .iter()
+                .running()
                 .any(|&(src, _, dst, _)| scope.contains(src) && !scope.contains(dst));
             if !needs_expand {
                 return None;
@@ -749,7 +752,7 @@ impl Control {
             while cursor < frontier.len() {
                 let current = frontier[cursor];
                 cursor += 1;
-                for &(src, _, dst, _) in snapshot.edges.iter() {
+                for &(src, _, dst, _) in snapshot.running() {
                     if src == current && !scope.pivots.contains(&dst) && !flush_list.contains(&dst)
                     {
                         flush_list.push(dst);
@@ -1367,9 +1370,14 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// Has the next seek of this thread run `step` between its plan and the log.
+    /// Has the next seek or branch flush of this thread run `step` between its plan and the log.
     pub(crate) fn at_next_seek(step: impl FnOnce() + 'static) {
         AMID_SEEK.set(Some(Box::new(step)));
+    }
+
+    /// The links kept for scoped flushes behind what changes took away.
+    pub(crate) fn parted(control: &Control) -> usize {
+        control.view.get().map_or(0, |view| view.read(|view| view.parted.len()))
     }
 
     pub(super) fn amid_seek() {

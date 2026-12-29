@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::clock::Clock;
 use crate::element::ElementDesc;
@@ -124,6 +124,9 @@ pub(crate) fn add_stats(
 /// A link by its ends.
 pub(crate) type Linked = (ElementId, SrcPad, ElementId, SinkPad);
 
+/// What still takes from a link, the consumer's end of its ring or the group that has both ends.
+pub(crate) type Life = Weak<dyn std::any::Any + Send + Sync>;
+
 pub(crate) struct View {
     pub(crate) rows: Chunks<Row>,
     pub(crate) slots: Arc<Vec<(u32, u32)>>,
@@ -138,6 +141,8 @@ pub(crate) struct View {
     /// The links from before the change in flight. They run until its splice, and are back where
     /// it fails.
     pub(crate) before: Option<Arc<Vec<Linked>>>,
+    /// The links changes took away, each until its consumer let go of it.
+    pub(crate) parted: Arc<Vec<(Linked, Life)>>,
     pub(crate) stream_pads: Chunks<Vec<(u32, SrcPad)>>,
 }
 
@@ -147,8 +152,14 @@ impl View {
     pub(crate) fn empty(clock: Arc<dyn Clock>) -> View {
         let (pools, retired) = (Arc::new(Vec::new()), crate::memory::PoolStats::default());
         let (slots, edges, stream_pads) = (Arc::default(), Arc::default(), Chunks::empty());
-        let (rows, before) = (Chunks::empty(), None);
-        View { rows, slots, count: 0, pools, retired, clock, edges, before, stream_pads }
+        let (rows, before, parted) = (Chunks::empty(), None, Arc::default());
+        View { rows, slots, count: 0, pools, retired, clock, edges, before, parted, stream_pads }
+    }
+
+    /// The links data runs on, those that drain behind a change too.
+    pub(crate) fn running(&self) -> impl Iterator<Item = &Linked> {
+        let held = self.parted.iter().filter(|(_, life)| life.strong_count() > 0);
+        self.edges.iter().chain(held.map(|(link, _)| link))
     }
 
     pub(crate) fn row(&self, el: ElementId) -> Option<&Row> {

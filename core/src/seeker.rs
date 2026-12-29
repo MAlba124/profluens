@@ -1194,6 +1194,87 @@ mod tests {
         drop(run);
     }
 
+    #[cfg(not(loom))]
+    use crate::command::tests::parted;
+
+    #[cfg(not(loom))]
+    fn flushed(p: &Pipeline, from: ElementId) -> Vec<ElementId> {
+        let control = p.control();
+        control.branch_flush(TO, &[], &[from]).expect("flushes");
+        control.branch_scope_of(control.seek_gen()).expect("a scope").flush().to_vec()
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn a_scoped_flush_reaches_the_chain_a_change_takes_out_until_it_is_gone() {
+        for fails in [false, true] {
+            let mut p = Pipeline::new();
+            let old = announcing(&mut p, false);
+            let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+            take_out(&mut p, old, Leave::Drain);
+            let next = announcing(&mut p, fails);
+            p.commit().expect("commits");
+            assert_eq!(flushed(&p, old[0]), old, "fails {fails}, in flight");
+            assert_eq!(flushed(&p, next[0]), next, "fails {fails}");
+            while p.changing() {
+                run.service();
+                pass_all(&mut run);
+            }
+            assert_eq!(p.failed_change().is_some(), fails);
+            (0..8).for_each(|_| pass_all(&mut run));
+            let left = if fails { &old[..] } else { &old[..1] };
+            assert_eq!(flushed(&p, old[0]), left, "fails {fails}, over");
+            assert_eq!(parted(&p.control()), if fails { 0 } else { 2 }, "kept to the next change");
+            p.control().stop();
+            drop(run);
+        }
+    }
+
+    #[cfg(not(loom))]
+    #[test]
+    fn the_links_of_chains_that_left_do_not_pile_up() {
+        let mut p = Pipeline::new();
+        let mut now = announcing(&mut p, false);
+        let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+        for _ in 0..8 {
+            take_out(&mut p, now, Leave::Drain);
+            now = announcing(&mut p, false);
+            p.commit().expect("commits");
+            assert_eq!(parted(&p.control()), 2, "those of this change");
+            change_through(&mut p, &mut run);
+            (0..8).for_each(|_| pass_all(&mut run));
+        }
+        p.control().stop();
+        drop(run);
+    }
+
+    /// In the log ahead of the commit, so what joins starts behind the flush.
+    #[cfg(not(loom))]
+    #[test]
+    fn a_commit_waits_for_a_scoped_flush_on_its_way_to_the_log() {
+        let mut p = Pipeline::new();
+        let old = announcing(&mut p, false);
+        let run = p.step(Arc::new(MockClock::new())).expect("runs");
+        let control = p.control();
+        take_out(&mut p, old, Leave::Drain);
+        announcing(&mut p, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::command::tests::at_next_seek(move || {
+            let committing = std::thread::spawn(move || p.commit().map(|_| p));
+            let started = std::time::Instant::now();
+            while !committing.is_finished() && started.elapsed().as_millis() < 100 {
+                std::thread::yield_now();
+            }
+            tx.send((committing.is_finished(), committing)).expect("the test waits");
+        });
+        control.branch_flush(TO, &[], &old[..1]).expect("flushes");
+        let (overtook, committing) = rx.recv().expect("a commit");
+        let p = committing.join().expect("no panic").expect("commits");
+        assert!(!overtook, "the scope does not know what the commit joined");
+        control.stop();
+        drop((run, p));
+    }
+
     /// An edit no commit took is part of the next run, so it is planned on once this one ended.
     #[test]
     fn the_end_of_a_run_leaves_what_is_built_to_plan_on() {

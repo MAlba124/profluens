@@ -3276,3 +3276,142 @@ fn an_element_an_edit_removes_leaves_with_the_link_a_failed_change_gave_back() {
     assert_eq!(r.rows(a), (0..400).collect::<Vec<_>>());
     assert_eq!((r.count(b, What::Stop), r.rows(late).last()), (1, Some(&399)));
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Swap {
+    None,
+    /// The change waits to splice.
+    Waits,
+    /// It spliced and the old producer drains.
+    Drains,
+    /// The one behind it was replaced too.
+    DrainsTwice,
+}
+
+/// A producer of two elements in one group between `src` and `sink`.
+fn between(r: &mut Rig, src: ElementId, sink: ElementId) -> [ElementId; 2] {
+    let (head, tail) = (r.add(&FWD, Role::Forward), r.add(&INLINE, Role::Forward));
+    r.link(src.src(OUT), head.sink(IN));
+    r.link(head.src(OUT), tail.sink(IN));
+    r.link(tail.src(OUT), sink.sink(IN));
+    [head, tail]
+}
+
+/// Passes of all but the group of `still` until the change spliced.
+fn splice_without(r: &mut Rig, run: &mut Stepped, still: ElementId) {
+    for _ in 0..1_000 {
+        if !r.p.changing() {
+            return;
+        }
+        run.service();
+        let ready: Vec<usize> = (0..run.groups())
+            .filter(|g| run.ready(*g) && !run.elements(*g).contains(&still))
+            .collect();
+        for group in ready {
+            run.pass(group).expect("pass");
+        }
+    }
+    panic!("the change goes on");
+}
+
+fn behind_the_flush(r: &Rig, el: ElementId) -> Vec<What> {
+    let of = r.of(el);
+    let at = of.iter().position(|what| *what == What::Flush).expect("flushed");
+    of[at + 1..].iter().copied().filter(|what| matches!(what, What::Row(..))).collect()
+}
+
+#[test]
+fn a_scoped_flush_reaches_a_producer_that_is_being_replaced() {
+    let whole: Vec<What> = (0..400).map(|seq| What::Row(0, seq)).collect();
+    for swap in [Swap::None, Swap::Waits, Swap::Drains, Swap::DrainsTwice] {
+        for seed in scaled(20) {
+            let mut r = Rig::new();
+            let (src, sink) = (r.add(&SRC2, Role::Source), r.add(&SINK, Role::Sink));
+            let mut now = between(&mut r, src, sink);
+            // Beside the scope, it keeps what it has.
+            let (other, side) = (r.add(&SRC, Role::Source), r.add(&SINK, Role::Sink));
+            r.link(other.src(OUT), side.sink(IN));
+            let (mut run, mut rng) = (r.step(), Rng(seed));
+            let passes = 60 + rng.below(40);
+            assert!(!r.run(&mut run, &mut rng, Some(passes)));
+            let swaps = match swap {
+                Swap::None => 0,
+                Swap::Waits | Swap::Drains => 1,
+                Swap::DrainsTwice => 2,
+            };
+            for _ in 0..swaps {
+                now.into_iter().for_each(|el| r.p.remove(el, Leave::Drain).expect("remove"));
+                now = between(&mut r, src, sink);
+                r.p.commit().expect("commit");
+                if swap != Swap::Waits {
+                    splice_without(&mut r, &mut run, sink);
+                }
+            }
+            let scope = BranchScope::new([], [src]);
+            run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+            assert!(r.run(&mut run, &mut rng, None), "{swap:?} {seed}: the run ends");
+            run.finish().expect("finish");
+            assert_eq!(behind_the_flush(&r, sink), whole, "{swap:?} {seed}: nothing from before");
+            assert_eq!(r.count(sink, What::Flush), 1, "{swap:?} {seed}");
+            assert_eq!(r.count(side, What::Flush), 0, "{swap:?} {seed}");
+            assert_eq!(r.rows(side), (0..400).collect::<Vec<_>>(), "{swap:?} {seed}");
+        }
+    }
+}
+
+/// Both ends of a level restart with the flush, or its time limit holds the producer for good.
+#[test]
+fn a_scoped_flush_of_a_producer_that_leaves_runs_on_under_a_time_limit() {
+    for (fails, spliced) in [(false, false), (true, false), (false, true)] {
+        for seed in scaled(20) {
+            let mut r = Rig::new();
+            let (src, sink) = (r.add(&SRC, Role::Source), r.add(&SINK, Role::Sink));
+            let old = between(&mut r, src, sink);
+            let limit = Limit::time(Timestamp::from_millis(40));
+            r.p.set_link_limit(sink, limit).expect("limit");
+            let (mut run, mut rng) = (r.step(), Rng(seed));
+            let passes = 40 + rng.below(40);
+            assert!(!r.run(&mut run, &mut rng, Some(passes)));
+            old.into_iter().for_each(|el| r.p.remove(el, Leave::Drain).expect("remove"));
+            let new = Node {
+                fail: if fails { Fail::Start } else { Fail::Never },
+                ..r.node(&FWD, Role::Forward)
+            };
+            let new = r.p.add(new);
+            r.link(src.src(OUT), new.sink(IN));
+            r.link(new.src(OUT), sink.sink(IN));
+            r.p.commit().expect("commit");
+            if spliced {
+                splice_without(&mut r, &mut run, sink);
+            }
+            let scope = BranchScope::new([], [old[0]]);
+            run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+            let case = format!("fails {fails} spliced {spliced} seed {seed}");
+            assert!(r.run(&mut run, &mut rng, Some(100_000)), "{case}: {:?}", run.check_stall());
+            run.finish().expect("finish");
+            assert_eq!(r.count(sink, What::Flush), 1, "{case}");
+            assert_eq!(r.rows(sink).last(), Some(&399), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_scoped_flush_of_a_producer_the_consumer_let_go_of_leaves_the_consumer_alone() {
+    let mut r = Rig::new();
+    let (src, sink) = (r.add(&SRC, Role::Source), r.add(&SINK, Role::Sink));
+    let old = between(&mut r, src, sink);
+    let (mut run, mut rng) = (r.step(), Rng(1));
+    assert!(!r.run(&mut run, &mut rng, Some(60)));
+    old.into_iter().for_each(|el| r.p.remove(el, Leave::Drain).expect("remove"));
+    let new = between(&mut r, src, sink);
+    r.p.commit().expect("commit");
+    while r.count(sink, What::Format(0, 0)) == 0 {
+        assert!(!r.run(&mut run, &mut rng, Some(1)), "handed over ahead of the end");
+    }
+    let scope = BranchScope::new([], [old[0]]);
+    run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+    assert!(r.run(&mut run, &mut rng, None), "the run ends");
+    run.finish().expect("finish");
+    assert_eq!((r.count(sink, What::Flush), r.count(new[0], What::Flush)), (0, 1), "its join");
+    assert_eq!(r.rows(sink), (0..400).collect::<Vec<_>>());
+}

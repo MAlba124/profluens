@@ -219,6 +219,8 @@ pub(crate) struct UpLink {
     pub(crate) next: Option<Box<(UpLink, Option<FixedFormat>)>>,
     pub(crate) slot: Arc<Slot>,
     pub(crate) in_seek_gen: Option<u64>,
+    /// Dropped with the link, see [`Life`](crate::counters::Life).
+    pub(crate) held: Arc<()>,
 }
 
 impl UpLink {
@@ -254,6 +256,7 @@ impl UpLink {
             next: None,
             slot,
             in_seek_gen: None,
+            held: Arc::default(),
         }
     }
 

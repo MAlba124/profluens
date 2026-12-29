@@ -1,6 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,8 @@ use crate::bus::{Bus, BusMessage, BusSender};
 use crate::clock::{Clock, InstantClock};
 use crate::command::{Control, Cursor, Target};
 use crate::counters::{
-    CHUNK, Chunks, CounterSnapshot, ElementCounters, LatencyReport, Linked, Roster, Row, TapHandle,
-    View,
+    CHUNK, Chunks, CounterSnapshot, ElementCounters, LatencyReport, Life, Linked, Roster, Row,
+    TapHandle, View,
 };
 use crate::couple::{Coupling, Rule};
 use crate::ctx::{AddedPad as DynPad, Ctx, PadFormats, PadOffers, PeerMenu, SeekTarget, Stream};
@@ -76,6 +76,8 @@ struct Edge {
     takes: Vec<(FieldId, Vec<Value>)>,
     menus: [u32; 2],
     slots: [u32; 2],
+    /// Dead ahead of a run.
+    life: Life,
 }
 
 struct Filter {
@@ -120,11 +122,12 @@ static VACANT: ElementDesc = ElementDesc {
 type Published =
     (Chunks<Row>, Chunks<Vec<(u32, SrcPad)>>, Arc<Vec<(u32, u32)>>, Arc<Vec<(u32, Pool)>>);
 
-/// The links seeks are planned on, see [`View::edges`] and [`View::before`].
+/// The links seeks and branch flushes are planned on, as in [`View`].
 #[derive(Default)]
 struct Graph {
     edges: Arc<Vec<Linked>>,
     before: Option<Arc<Vec<Linked>>>,
+    parted: Arc<Vec<(Linked, Life)>>,
     /// Links were made or taken since `edges` was.
     moved: bool,
 }
@@ -882,6 +885,7 @@ impl Pipeline {
             self.graph.moved = false;
         }
         let (edges, before) = (Arc::clone(&self.graph.edges), self.graph.before.clone());
+        let parted = Arc::clone(&self.graph.parted);
         let (clock, retired, count) =
             (Arc::clone(&self.clock), self.retired, self.slots.next() as usize);
         self.view.publish(View {
@@ -893,6 +897,7 @@ impl Pipeline {
             clock,
             edges,
             before,
+            parted,
             stream_pads,
         });
     }
@@ -1340,6 +1345,7 @@ impl Pipeline {
             takes,
             menus,
             slots,
+            life: Weak::<()>::new(),
         });
         self.put_edge(id, edge);
         let mut solver = self.solver.take().unwrap_or_default();
@@ -1907,6 +1913,14 @@ impl Pipeline {
 
     fn links(&self) -> impl Iterator<Item = &Edge> {
         self.edges.iter()
+    }
+
+    fn note_lives(&mut self, lives: Vec<(LinkId, Life)>) {
+        for (link, life) in lives {
+            if let Some(at) = self.edge_at(link) {
+                self.edges[at].life = life;
+            }
+        }
     }
 
     /// Take a link away, in a run as part of the next commit.
@@ -2551,11 +2565,12 @@ impl Pipeline {
         }
         let mut downstream: Vec<Vec<DownLink>> = groups.iter().map(|_| Vec::new()).collect();
         let mut upstream: Vec<Vec<UpLink>> = groups.iter().map(|_| Vec::new()).collect();
-        let part = self.part();
+        let (part, mut lives) = (self.part(), Vec::<(LinkId, Life)>::new());
         let links = self.edge_ids.iter().map(|i| LinkId(*i)).zip(&self.edges);
         for (link, edge) in links.filter(|(_, e)| has(&part, e.src)) {
             let (gs, gd) = (group_of[edge.slots[0] as usize], group_of[edge.slots[1] as usize]);
             if gs == gd {
+                lives.push((link, Arc::downgrade(&stations[gs]) as Life));
                 continue;
             }
             if groups[gs].last() != Some(&edge.src) {
@@ -2565,9 +2580,11 @@ impl Pipeline {
             let (down, up) = self.ring(edge, link, &stations[gs], &stations[gd]);
             let (slot, pad) = (edge.slots[1] as usize, edge.sink_pad);
             note_level((&mut self.rows, &mut self.dirty.0), slot, pad, &down.level);
+            lives.push((link, Arc::downgrade(&up.held) as Life));
             downstream[gs].push(down);
             upstream[gd].push(up);
         }
+        self.note_lives(lives);
         Ok((downstream, upstream))
     }
 
@@ -3405,6 +3422,7 @@ impl Pipeline {
         let control = Arc::clone(&self.control);
         control.between_seeks(|| {
             if let Some(before) = self.graph.before.take().filter(|_| how.is_err()) {
+                Arc::make_mut(&mut self.graph.parted).retain(|(link, _)| !before.contains(link));
                 self.graph.edges = before;
             }
             self.publish();
@@ -3665,7 +3683,7 @@ impl Pipeline {
         let (mut wait, mut prerolls) = (Vec::new(), true);
         let mut pad_counts: Vec<(u32, (usize, usize))> = Vec::new();
         // A level goes in view once the change lands, the live link's stays until then.
-        let mut levels = Vec::new();
+        let (mut levels, mut lives) = (Vec::new(), Vec::<(LinkId, Life)>::new());
         for el in fresh.iter().flat_map(|(_, e)| [e.src, e.sink]).filter(|el| stays(*el).is_some())
         {
             put(&mut pad_counts, el, self.pad_count(el));
@@ -3709,10 +3727,12 @@ impl Pipeline {
                 continue;
             };
             if from == to {
+                lives.push((LinkId(*i as u32), Arc::downgrade(station(from)) as Life));
                 continue;
             }
             let (d, u) = self.ring(e, LinkId(*i as u32), station(from), station(to));
             levels.push((e.sink, e.sink_pad, Arc::clone(&d.level)));
+            lives.push((LinkId(*i as u32), Arc::downgrade(&u.held) as Life));
             match from {
                 Place::New(g) => down[g].push(d),
                 Place::Run(g) => {
@@ -3810,6 +3830,10 @@ impl Pipeline {
         }
         self.dirty.3 = true;
         self.fold_pools();
+        let draining = self.graph.parted.iter().filter(|(_, life)| life.strong_count() > 0);
+        let ends = |edge: &Edge| (edge.src, edge.src_pad, edge.sink, edge.sink_pad);
+        let cut = cuts.iter().map(|(_, edge)| (ends(edge), edge.life.clone()));
+        let parted = Arc::new(draining.cloned().chain(cut).collect());
         let (edges, sinks, control) = (self.linked(), (self.sinks(), n), Arc::clone(&self.control));
         // A seek between the two would send a source that joins to a byte of the old index.
         let (cursors, seek_gen, paused, rate, position) = control.between_seeks(|| {
@@ -3818,6 +3842,7 @@ impl Pipeline {
             self.relinked_all();
             let before = Some(std::mem::replace(&mut self.graph.edges, edges));
             (self.graph.before, self.graph.moved) = (before, false);
+            self.graph.parted = parted;
             self.publish();
             joined
         });
@@ -3887,6 +3912,7 @@ impl Pipeline {
                 self.edges[k].live = true;
             }
         }
+        self.note_lives(lives);
         let Some(run) = self.live_run.as_mut() else {
             return refuse(TopologyError::NotRunning);
         };

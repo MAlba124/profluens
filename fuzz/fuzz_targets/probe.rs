@@ -82,7 +82,7 @@ fn typefind(file: &[u8]) {
     let fits = match got {
         Err(e) => return assert_eq!(e.lead(), at(0..prefix.len().min(8))),
         Ok(Kind::Mkv) => true,
-        Ok(Kind::Mp4) => at(4..8) == b"ftyp",
+        Ok(Kind::Mp4) => at(4..8) == b"ftyp" || first_boxes(prefix),
         Ok(Kind::Ogg) => prefix.starts_with(b"OggS"),
         Ok(Kind::Ps) => prefix.starts_with(&[0, 0, 1, 0xBA]) && prefix.len() > 4,
         Ok(Kind::Flv) => prefix.starts_with(b"FLV\x01"),
@@ -99,6 +99,26 @@ fn typefind(file: &[u8]) {
     // an ftyp and a run of TS packets go ahead of a tag
     if tagged && !matches!(got, Ok(Kind::Mp4 | Kind::Ts)) {
         assert_eq!(got, Ok(behind.map_or(Kind::Mp3, |(kind, _)| kind)), "not what the tag leads");
+    }
+}
+
+/// Whether `prefix` starts as a QuickTime file older than `ftyp` does, filler and preview boxes
+/// up to a `moov`, an `mdat` or an `ftyp`, or past the prefix.
+fn first_boxes(prefix: &[u8]) -> bool {
+    let mut rest = prefix;
+    loop {
+        let Some((head, body)) = rest.split_first_chunk::<8>() else {
+            return rest.len() < prefix.len();
+        };
+        let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        match &head[4..] {
+            b"mdat" => return size < 2 || size >= 8,
+            b"moov" | b"ftyp" => return size == 1 || size >= 8,
+            b"wide" | b"free" | b"skip" | b"pnot" | b"PICT" if size >= 8 => {
+                rest = body.get(size - 8..).unwrap_or_default();
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -211,6 +231,9 @@ fn walk(file: &[u8]) -> Walk {
             mdat = Some(at);
             break;
         }
+        // a moov cut short with the file behind its media is played by what it holds
+        let cut = &file[a + 4..a + 8] == b"moov" && mdat.is_some();
+        let size = if cut { size.min(len - at) } else { size };
         let Some(end) = at.checked_add(size).filter(|&e| e <= len) else {
             return Walk::Truncated;
         };

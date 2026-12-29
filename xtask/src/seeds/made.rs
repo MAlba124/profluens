@@ -252,7 +252,7 @@ fn film(film: &Film) -> Vec<u8> {
             if key {
                 cue(1, body.len(), None);
             }
-            let truly = key && (sec / film.key_every) % film.true_every == 0;
+            let truly = key && (sec / film.key_every).is_multiple_of(film.true_every);
             let len = if sec >= film.heavy_from { 400 } else { 40 };
             let mut picture = vec![sec as u8; len];
             picture[0] = u8::from(!truly);

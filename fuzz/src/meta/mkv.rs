@@ -246,27 +246,31 @@ fn reframed(file: &[u8], knob: u8) {
 fn said(reframer: Reframer, block: &[u8]) -> Option<usize> {
     match reframer {
         Reframer::Passthrough => Some(block.len()),
-        Reframer::Untold => {
-            let coded = block.starts_with(&[0, 0, 1]) || block.starts_with(&[0, 0, 0, 1]);
-            let lengths = said(Reframer::Nal { length_size: 4 }, block);
-            lengths.or_else(|| coded.then_some(block.len()))
-        }
+        Reframer::Untold => said(Reframer::Nal { length_size: 4 }, block),
         Reframer::Swap { width } | Reframer::Flip { width, .. } => {
             block.len().is_multiple_of(usize::from(width)).then_some(block.len())
         }
         Reframer::Narrow { .. } => block.len().is_multiple_of(8).then_some(block.len() / 2),
         Reframer::Nal { length_size } => {
-            let (mut at, mut len) = (0usize, 0usize);
-            // too few octets for a length behind a unit are left out
-            while at < block.len() && (at == 0 || block.len() - at >= length_size) {
-                let field = block.get(at..at + length_size)?;
-                let unit = field.iter().fold(0usize, |len, &b| len << 8 | usize::from(b));
-                at = at.checked_add(length_size + unit).filter(|&at| at <= block.len())?;
-                len += if unit > 0 { 4 + unit } else { 0 };
-            }
-            Some(len)
+            // units behind start codes pass as they are where they are no lengths
+            let coded = block.starts_with(&[0, 0, 1]) || block.starts_with(&[0, 0, 0, 1]);
+            lengths(block, length_size).or_else(|| coded.then_some(block.len()))
         }
     }
+}
+
+/// The length of units led by `length_size` octets each behind start codes, None where one runs
+/// past the block.
+fn lengths(block: &[u8], length_size: usize) -> Option<usize> {
+    let (mut at, mut len) = (0usize, 0usize);
+    // too few octets for a length behind a unit are left out
+    while at < block.len() && (at == 0 || block.len() - at >= length_size) {
+        let field = block.get(at..at + length_size)?;
+        let unit = field.iter().fold(0usize, |len, &b| len << 8 | usize::from(b));
+        at = at.checked_add(length_size + unit).filter(|&at| at <= block.len())?;
+        len += if unit > 0 { 4 + unit } else { 0 };
+    }
+    Some(len)
 }
 
 fn turned(reframer: Reframer, block: &[u8], out: &mut Vec<u8>) -> Option<Vec<u8>> {

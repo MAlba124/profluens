@@ -10,7 +10,7 @@ use std::fmt;
 use profluens_containers::mkv::MatroskaReader;
 use profluens_containers::mkv::ebml::{self, id};
 use profluens_containers::mkv::reader::PTS_NONE;
-use profluens_containers::mp4::Mp4Reader;
+use profluens_containers::mp4::{Mp4Reader, Track};
 use profluens_core::buffer::BufferFlags;
 use profluens_core::ctx::StreamKind;
 use profluens_core::time::Timestamp;
@@ -45,15 +45,23 @@ pub struct Format {
     pub seekable: fn(&[u8]) -> bool,
     /// What a seek of the plan in the file is held to, given its linear play.
     pub hold: fn(&Plan, &[u8], &Played) -> Hold,
+    /// Whether media is shown again, which a push cannot go back for. A pull is held to a pull.
+    pub again: fn(&[u8]) -> bool,
 }
 
-pub const MKV: Format =
-    Format { target: crate::mkv::TARGET, sound: sound_mkv, seekable, hold: crate::mkv::hold };
+pub const MKV: Format = Format {
+    target: crate::mkv::TARGET,
+    sound: sound_mkv,
+    seekable,
+    hold: crate::mkv::hold,
+    again: |_| false,
+};
 pub const MP4: Format = Format {
     target: crate::mp4::TARGET,
     sound: sound_mp4,
     seekable: seekable_mp4,
     hold: |_, _, _| Hold::Known,
+    again: |file| tracks_of(file).iter().any(|track| track.goes_back),
 };
 
 /// Sound beside a picture starts with the keyframe's Cluster, a muxer stores what is heard with
@@ -131,13 +139,20 @@ fn content(row: &Row) -> (usize, u64, bool, usize, u64) {
     (row.pad, pts, row.flags.contains(BufferFlags::KEYFRAME), row.len, row.hash)
 }
 
-/// The linear push every plan is held to, on the same pads and pools.
-fn linear(plan: &Plan) -> Plan {
-    Plan { pull: false, chunk_max: 1 << 20, delay_max: 0, seeks: [None, None], ..*plan }
+/// The linear play every plan is held to, on the same pads and pools, a push but for a pull of
+/// a file that shows media `again`.
+fn linear(plan: &Plan, again: bool) -> Plan {
+    Plan {
+        pull: plan.pull && again,
+        chunk_max: 1 << 20,
+        delay_max: 0,
+        seeks: [None, None],
+        ..*plan
+    }
 }
 
 pub fn check(plan: &Plan, file: &[u8], format: &Format) -> Result<(), Unlike> {
-    let (ran, reference) = run_rows(&linear(plan), file, &format.target)?;
+    let (ran, reference) = run_rows(&linear(plan, (format.again)(file)), file, &format.target)?;
     let (other, planned) = run_rows(plan, file, &format.target)?;
     if ran.failed != other.failed {
         return Err(Unlike::Failed { linear: ran.failed, planned: other.failed });
@@ -317,8 +332,12 @@ fn one_tracks(file: &[u8]) -> bool {
 
 /// A Matroska file read to its end with no damage under one Tracks, stated once or alike. A pulled
 /// walk and a pushed one may resume at other places behind damage, and a pulled one reads the
-/// first Tracks alone.
+/// first Tracks alone. One that does not start with its EBML header (RFC 8794 section 11.1) is
+/// refused by the opener, so no demuxer is built for it.
 pub fn sound_mkv(file: &[u8]) -> bool {
+    if !file.starts_with(id::EBML) {
+        return false;
+    }
     let mut reader = MatroskaReader::new();
     let read = reader.push(file).is_ok() && reader.finish().is_ok() && reader.tracks_ready();
     // a pull knows the Cues and ends such a pad sooner than a push does
@@ -368,9 +387,18 @@ fn buried(file: &[u8]) -> bool {
     false
 }
 
-/// An MP4 file a seek may land anywhere in, no fragment in another box and none of two times.
+/// The tracks of the MP4 `file` as its head has them.
+fn tracks_of(file: &[u8]) -> Vec<Track> {
+    let reader = crate::mp4::head(file).and_then(|head| Mp4Reader::new(&head).ok());
+    reader.map_or(Vec::new(), |reader| reader.tracks().to_vec())
+}
+
+/// An MP4 file a seek may land anywhere in, no fragment in another box and none of two times. A
+/// picture without a time of its own takes one by those around it, which a seek need not read.
 fn seekable_mp4(file: &[u8]) -> bool {
-    !untimed(file, b"sidx") && !buried(file)
+    !untimed(file, b"sidx")
+        && !buried(file)
+        && !tracks_of(file).iter().any(|track| track.decode_timed)
 }
 
 /// An MP4 file whose fragments, where it has any, read to the end.

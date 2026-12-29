@@ -371,7 +371,7 @@ queue check_baseline "EditSeek_Seeks" "$DIR/EditSeekSeeks.cfg" "$DIR/EditSeek.tl
 queue check_witness "EditSeek" "$DIR/EditSeekSeeks.cfg" "$DIR/EditSeek.tla" WitnessHeldOverFailure
 check_mutants "EditSeek" "$DIR/EditSeekSeeks.cfg" "$DIR/EditSeek.tla" \
   AsItWas StagedInView RevertInView AllInFlight DropsInFlight CommitAmidSeek MarksAtEdit \
-  SharedLinkUnseen HeldForAnyone FailureReadsBooks
+  SharedLinkUnseen HeldForAnyone FailureReadsBooks PutsBackFailed
 check_mutants "EditSeek_Ends" "$DIR/EditSeek.cfg" "$DIR/EditSeek.tla" NoLookAtSettle
 queue check_traces "EditSeek" "$DIR/EditSeekTrace.cfg" "$DIR/EditSeekTrace.tla" BadTraceSeeksTheEdit
 fi

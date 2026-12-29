@@ -6,8 +6,8 @@
 \* A chain is a source, its demuxer and what they feed. It says its index is coming as it is built.
 \* Left out: skips, the full log and the end of a run (ControlLifecycle), the steps of a splice
 \* (TopologySplice), when each group applies a seek, an index published again between a commit and
-\* its splice, and sources addressed by time. The links an edit takes from a chain that joined in a
-\* change that fails are gone here, abandon in the Rust still puts them back.
+\* its splice, sources addressed by time, and edits that link what a change that fails had made,
+\* which their commit refuses.
 
 EXTENDS Integers, FiniteSets
 
@@ -277,14 +277,14 @@ SettleFailed ==
     /\ UNCHANGED <<books, rows, base, before, gone, made, touched, nextChain, edits, view,
                    counterVars, groupVars, seekVars>>
 
-\* An edit since the commit stays an edit.
+\* An edit since the commit stays an edit, without what it did to a chain the change made.
 FailureEnds ==
     /\ NoPlanner
     /\ undo.why = "Change" /\ undo.drop = {} /\ undo.put = {}
     /\ undo' = NoUndo
     /\ flight' = "None"
     /\ base' = before /\ before' = {}
-    /\ gone' = gone \cap before
+    /\ gone' = IF Mutation = "PutsBackFailed" THEN gone ELSE gone \cap before
     /\ touched' = touched \cap before
     /\ relinked' = relinked \ unseen /\ unseen' = {}
     /\ view' = [edges |-> IF Was("StagedInView") \/ Mutation = "FailureReadsBooks" THEN books

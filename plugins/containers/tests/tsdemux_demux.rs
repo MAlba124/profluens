@@ -2148,3 +2148,157 @@ fn unvisited_backward_reset_relative_to_nonzero_span_start_anchors_transiently()
     );
     assert!(after_stamps.windows(2).all(|pair| pair[0] < pair[1]), "monotonic part 4 stamps");
 }
+
+/// `(presentation ns, bytes)` of each video unit handed out between two seeks.
+type Stamps = Vec<(u64, usize)>;
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    /// Runs until this many video units came since the last seek.
+    Play(usize),
+    Seek {
+        byte: u64,
+        time_ns: u64,
+    },
+}
+
+/// Copies of the fixture end to end, each shifted by seconds, a marked break ahead of all but
+/// the first. Also the byte of each break.
+fn spliced(shifts: &[u64]) -> (Vec<u8>, Vec<u64>) {
+    let base = fixture("h264_aac");
+    let (mut file, mut breaks) = (Vec::new(), Vec::new());
+    for (index, seconds) in shifts.iter().enumerate() {
+        let mut part = shifted(&base, seconds * 90_000);
+        if index > 0 {
+            breaks.push(file.len() as u64 + mark_first_pcr_discontinuity(&mut part, 0x100));
+        }
+        file.extend_from_slice(&part);
+    }
+    (file, breaks)
+}
+
+/// Plays `file` through `ops` and on to its end, the video per seek. A seek behind the end stops.
+fn drive(file: &[u8], ops: &[Op]) -> Vec<Stamps> {
+    use profluens_core::clock::MockClock;
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.to_vec(), 1880));
+    let demux = pipe.add(TsDemux::new(file.to_vec()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video = Arc::new(Mutex::new(Recorded::default()));
+    for stream in [0u32, 1] {
+        let pad = pipe.select(demux, stream).expect("select");
+        let rec = if stream == 0 { Arc::clone(&video) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+    let take = || -> Stamps {
+        let units = std::mem::take(&mut video.lock().unwrap().units);
+        units.iter().map(|unit| (unit.0.expect("stamped"), unit.1)).collect()
+    };
+    let mut phases = Vec::new();
+    for &op in ops {
+        match op {
+            Op::Play(count) => {
+                while video.lock().unwrap().units.len() < count {
+                    stepped.service();
+                    let Some(group) = (0..stepped.groups()).find(|idx| stepped.ready(*idx)) else {
+                        break;
+                    };
+                    stepped.pass(group).expect("pass");
+                }
+            }
+            Op::Seek { byte, time_ns } => {
+                let at = Timestamp(time_ns);
+                let played = take();
+                let sought = control.seek_bytes(at, &[(profluens_core::command::ALL, byte, at)]);
+                phases.push(played);
+                if sought.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(step_through(&mut stepped), "run ends");
+    stepped.finish().expect("finish");
+    phases.push(take());
+    phases
+}
+
+fn never_steps_back(stamps: &[(u64, usize)]) -> bool {
+    stamps.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+}
+
+/// A break crossed behind a seek to an unread one keeps time going on, though a break read
+/// earlier starts at the same raw stamps.
+#[test]
+fn a_break_behind_an_unread_one_does_not_take_an_older_time_base() {
+    let (file, breaks) = spliced(&[20, 0, 0, 0]);
+    let linear = drive(&file, &[]).remove(0);
+    let time_ns = linear[60].0;
+    let played = drive(&file, &[Op::Play(35), Op::Seek { byte: breaks[1], time_ns }]);
+    assert_eq!(played[1], linear[60..]);
+}
+
+/// A rewind behind a break crossed since a seek ahead stamps as the read did, whichever way the
+/// clock jumped there.
+#[test]
+fn a_rewind_keeps_a_break_crossed_behind_a_seek_ahead() {
+    for jumped in [3630, 54, 30] {
+        let (file, _) = spliced(&[30, 32, jumped]);
+        let linear = drive(&file, &[]).remove(0);
+        let keys = video_keyframe_offsets(&file, 0x100);
+        let to_key = |key: usize| Op::Seek { byte: keys[key], time_ns: linear[key * 15].0 };
+        let played = drive(&file, &[Op::Play(1), to_key(2), Op::Play(48), to_key(5)]);
+        assert_eq!(played[1][..48], linear[30..78], "clock at {jumped} s, read ahead");
+        assert_eq!(played[2], linear[75..], "clock at {jumped} s, rewound");
+    }
+}
+
+/// Random splices and seeks to keyframes. What was read on from the start is stamped as then,
+/// and no seek makes time step back.
+#[test]
+fn random_seeks_over_splices_stamp_as_the_linear_read() {
+    const SEEDS: u64 = 400;
+    const SHIFTS: [u64; 7] = [0, 0, 5, 20, 40, 3600, 90_000];
+    let mut reread = 0;
+    for seed in 1..=SEEDS {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % bound
+        };
+        let shifts: Vec<u64> = (0..2 + below(3)).map(|_| SHIFTS[below(SHIFTS.len())]).collect();
+        let (file, _) = spliced(&shifts);
+        let linear = drive(&file, &[]).remove(0);
+        let keys = video_keyframe_offsets(&file, 0x100);
+        let (mut ops, mut sought) = (Vec::new(), Vec::new());
+        for _ in 0..1 + below(3) {
+            ops.push(Op::Play(1 + below(50)));
+            let key = below(keys.len());
+            ops.push(Op::Seek { byte: keys[key], time_ns: linear[key * 15].0 });
+            sought.push(key * 15);
+        }
+        let played = drive(&file, &ops);
+        let mut reached = played[0].len();
+        for (stamps, &start) in played[1..].iter().zip(&sought) {
+            let case = format!("seed {seed} shifts {shifts:?} ops {ops:?}");
+            assert!(never_steps_back(stamps), "{case} stepped back {stamps:?}");
+            if start < reached && !stamps.is_empty() {
+                assert_eq!(stamps[..], linear[start..start + stamps.len()], "{case}");
+                reread += 1;
+            }
+            if start <= reached {
+                reached = reached.max(start + stamps.len());
+            }
+        }
+    }
+    assert!(reread > 100, "only {reread} seeks into what was read");
+}

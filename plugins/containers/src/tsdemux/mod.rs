@@ -316,10 +316,9 @@ struct Clock {
     heard: Heard,
     /// Furthest file byte reached contiguously from stream start.
     contiguous_end: u64,
-    /// True while reading linearly inside or continuing past the contiguous prefix.
+    /// Whether the read goes on from that prefix on a time base read there. Else the time bases
+    /// noted are tentative, gone when a seek lands in the prefix again.
     contiguous: bool,
-    /// True after an unvisited seek anchored transiently on an estimated target time.
-    transient: bool,
     /// Target stream time and byte from the latest seek flush.
     seek_ns: Option<u64>,
     seek_byte: Option<u64>,
@@ -419,6 +418,9 @@ impl Clock {
             if file {
                 self.contiguous = unit.offset <= self.contiguous_end
                     || seek_byte.is_some_and(|byte| byte <= self.contiguous_end);
+                if self.contiguous {
+                    self.spans.prune_after(self.contiguous_end);
+                }
             }
             if self.broke {
                 let visited = file && unit.offset <= self.contiguous_end;
@@ -426,14 +428,12 @@ impl Clock {
                     visited.then(|| self.spans.break_at(unit.offset, dts, None)).flatten()
                 {
                     self.broke = false;
-                    self.transient = false;
                     self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
                     self.shift = span.shift_ns;
                 } else {
-                    // Unvisited discontinuity on seek starts a transient time base without
-                    // persisting the estimated seek target into spans.
+                    // An unread break starts a tentative time base at the seek target.
                     self.broke = false;
-                    self.transient = true;
+                    self.contiguous = false;
                     self.unwrap.reset();
                     if self.anchor.is_none() {
                         self.anchor = Some(seek_ns.unwrap_or(self.last_ns));
@@ -460,19 +460,17 @@ impl Clock {
                                     i128::from(target) >= span_start_ns.max(0) + 1_000_000_000
                                 }));
                         if unvisited && (wrapped_forward || negative_reset) {
-                            self.transient = true;
+                            self.contiguous = false;
                             self.unwrap.reset();
                             if self.anchor.is_none() {
                                 self.anchor = Some(seek_ns.unwrap_or(self.last_ns));
                             }
                         } else {
-                            self.transient = false;
                             self.unwrap.prime(candidate_ticks);
                             self.shift = span.shift_ns;
                         }
                     }
                     None => {
-                        self.transient = false;
                         if let Some(origin) = self.origin {
                             self.unwrap.prime(congruent(origin - ORIGIN_SLACK, dts));
                         }
@@ -494,8 +492,9 @@ impl Clock {
         let behind = *last_dts != (0, 0) && last_dts.0 == self.stretch && placed.ticks < last_dts.1;
         let broke = std::mem::take(&mut self.broke) || placed.step == Step::Discontinuity || behind;
         if broke && self.anchor.is_none() {
-            if let Some(span) =
-                file.then(|| self.spans.break_at(unit.offset, dts, Some(self.shift))).flatten()
+            if let Some(span) = (file && unit.offset <= self.contiguous_end)
+                .then(|| self.spans.break_at(unit.offset, dts, Some(self.shift)))
+                .flatten()
             {
                 self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
                 placed = self.unwrap.unwrap(dts);
@@ -511,7 +510,7 @@ impl Clock {
             self.marked = false;
             self.shift = decode.saturating_sub(i64::try_from(lands).unwrap_or(i64::MAX));
             self.bump();
-            if file && !self.transient {
+            if file && (self.contiguous || unit.offset > self.contiguous_end) {
                 self.spans.note(Span {
                     byte: unit.offset,
                     from: self.placed.map_or(unit.offset, |placed| placed.byte),
@@ -591,7 +590,7 @@ impl Clock {
         self.passed = self.placed.filter(ahead).or(self.passed);
         self.known = self.passed.map(|passed| passed.byte);
         // Same time base, so the track read again is not behind itself.
-        (self.sought, self.broke, self.transient) = (true, false, false);
+        (self.sought, self.broke) = (true, false);
         (self.seek_ns, self.seek_byte) = (None, None);
         self.bump();
     }
@@ -676,7 +675,6 @@ impl TsDemux {
                 heard: Heard::default(),
                 contiguous_end: 0,
                 contiguous: true,
-                transient: false,
                 seek_ns: None,
                 seek_byte: None,
             },
@@ -1615,10 +1613,9 @@ impl Element for TsDemux {
         (
             self.clock.contiguous_end,
             self.clock.contiguous,
-            self.clock.transient,
             self.clock.seek_ns,
             self.clock.seek_byte,
-        ) = (0, true, false, None, None);
+        ) = (0, true, None, None);
         (self.feeding, self.ending, self.anomalies) = (None, false, 0);
         (self.paired, self.rejoined, self.seeking, self.began) = (false, None, false, 0);
         (self.bisect, self.probe, self.hunt) = (None, None, None);
@@ -1919,9 +1916,7 @@ impl TsDemux {
                 }
                 self.break_stream(None);
                 (self.bisect, self.probe, self.hunt) = (None, None, None);
-                self.clock.spans.prune_after(self.clock.contiguous_end);
-                (self.clock.seek_ns, self.clock.seek_byte, self.clock.transient) =
-                    (None, None, false);
+                (self.clock.seek_ns, self.clock.seek_byte) = (None, None);
                 if self.grown.placed != Placed::Segments {
                     let target = ctx.seek_target();
                     let at = target.map_or(0, |t| t.to_byte);

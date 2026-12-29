@@ -10,6 +10,7 @@ use crate::util;
 
 mod codec;
 mod made;
+mod mpegts;
 
 const FORMATS: [&str; 7] = ["mkv", "mp4", "ts", "avi", "ogg", "flv", "ps"];
 

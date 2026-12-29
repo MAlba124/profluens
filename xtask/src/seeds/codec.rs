@@ -221,13 +221,22 @@ pub const TARGETS: [&str; 9] = [
     "mpegts_demux",
 ];
 
-/// mpegts_demux knob pairs covering chunk sizes, config presets, lifecycle modes, and seek sizing.
-const MPEGTS_KNOBS: [[u8; 2]; 4] = [[0x04, 0x03], [0x0A, 0x20], [0x53, 0x4B], [0x99, 0x67]];
+/// Rotating 4-byte orthogonal knobs for raw TS clips, covering presets, modes, and CRC repair.
+const MPEGTS_CLIP_KNOBS: [[u8; 4]; 8] = [
+    [0x04, 0x03, 0x01, 0x03],
+    [0x0A, 0x0B, 0x80, 0x00],
+    [0x53, 0x13, 0x0D, 0x01],
+    [0x99, 0x1F, 0x11, 0x02],
+    [0x24, 0x23, 0x25, 0x00],
+    [0xE5, 0x2B, 0x4D, 0x03],
+    [0x36, 0x33, 0x69, 0x01],
+    [0x3F, 0x3B, 0x81, 0x02],
+];
 
-const MPEGTS_M2TS_KNOB: [u8; 2] = [0xED, 0x31];
-const MPEGTS_FEC_KNOB: [u8; 2] = [0x0E, 0x52];
-const MPEGTS_SEED_MAX: usize = 64 << 10;
-const MPEGTS_REFRAME_PACKETS: usize = 64;
+const MPEGTS_M2TS_KNOB: [u8; 4] = [0xED, 0x11, 0x01, 0x00];
+const MPEGTS_FEC_KNOB: [u8; 4] = [0x0E, 0x1A, 0x01, 0x03];
+const MPEGTS_SEED_MAX: usize = 8 << 10;
+const MPEGTS_REFRAME_PACKETS: usize = 32;
 
 /// opus_dec knobs: s16 at 48 kHz, f32, s16 at 16 kHz with a sink delay, f32 at 24 kHz in batches
 /// of two.
@@ -293,7 +302,7 @@ pub fn seeds(raw: &Path, out: &Path) -> Result<(), Error> {
         }
     }
     probe(&mut w, raw)?;
-    mpegts(&mut w, raw)?;
+    mpegts_seeds(&mut w, raw)?;
     for (t, n) in TARGETS.iter().zip(w.count) {
         println!("seeds: {t} {n} inputs");
     }
@@ -316,18 +325,21 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn put_pair(
+    fn put_knobs(
         &mut self,
         target: &str,
         name: &str,
-        knobs: [u8; 2],
+        knobs: [u8; 4],
         body: &[u8],
     ) -> Result<(), Error> {
         let index = TARGETS.iter().position(|entry| *entry == target).unwrap_or(0);
-        let mut seed = Vec::with_capacity(2 + body.len());
+        let mut seed = Vec::with_capacity(4 + body.len());
         seed.extend_from_slice(&knobs);
         seed.extend_from_slice(body);
-        let path = self.out.join(target).join(format!("{name}.{:02x}{:02x}", knobs[0], knobs[1]));
+        let path = self.out.join(target).join(format!(
+            "{name}.{:02x}{:02x}{:02x}{:02x}",
+            knobs[0], knobs[1], knobs[2], knobs[3]
+        ));
         util::write(&path, &seed)?;
         self.count[index] += 1;
         Ok(())
@@ -705,30 +717,34 @@ fn reframe_ts(bytes: &[u8], m2ts: bool) -> Vec<u8> {
     framed
 }
 
-/// Raw TS files and reframed 192/204-byte variants behind mpegts_demux knob pairs.
-fn mpegts(writer: &mut Writer<'_>, raw: &Path) -> Result<(), Error> {
+/// Raw TS files, reframed 192/204-byte variants, and synthetic TS seeds behind 4-byte knobs.
+fn mpegts_seeds(writer: &mut Writer<'_>, raw: &Path) -> Result<(), Error> {
+    for (name, knobs, bytes) in super::mpegts::synthetic_seeds() {
+        writer.put_knobs("mpegts_demux", name, knobs, &bytes)?;
+    }
     let ts_dir = raw.join("ts");
     if !ts_dir.is_dir() {
         return Ok(());
     }
-    for file_path in util::glob(&ts_dir, "") {
+    for (clip_index, file_path) in util::glob(&ts_dir, "").into_iter().enumerate() {
         let bytes = util::read(&file_path)?;
         let name = util::file_name(&file_path).to_string_lossy().into_owned();
         let body = &bytes[..bytes.len().min(MPEGTS_SEED_MAX)];
-        for knobs in MPEGTS_KNOBS {
-            writer.put_pair("mpegts_demux", &name, knobs, body)?;
-        }
+        let first_knob = MPEGTS_CLIP_KNOBS[(clip_index * 2) % MPEGTS_CLIP_KNOBS.len()];
+        let second_knob = MPEGTS_CLIP_KNOBS[(clip_index * 2 + 1) % MPEGTS_CLIP_KNOBS.len()];
+        writer.put_knobs("mpegts_demux", &name, first_knob, body)?;
+        writer.put_knobs("mpegts_demux", &name, second_knob, body)?;
         let is_ts188 = bytes.len() >= 188 * 2 && bytes[0] == 0x47 && bytes[188] == 0x47;
         if is_ts188 {
             let m2ts_bytes = reframe_ts(body, true);
-            writer.put_pair(
+            writer.put_knobs(
                 "mpegts_demux",
                 &format!("{name}.m2ts"),
                 MPEGTS_M2TS_KNOB,
                 &m2ts_bytes,
             )?;
             let fec_bytes = reframe_ts(body, false);
-            writer.put_pair(
+            writer.put_knobs(
                 "mpegts_demux",
                 &format!("{name}.fec204"),
                 MPEGTS_FEC_KNOB,
@@ -874,9 +890,9 @@ mod tests {
         }
         assert!(util::write(&ts_dir.join("sample.ts"), &sample).is_ok());
         let mut writer = Writer { out: &out_dir, count: [0; TARGETS.len()] };
-        assert!(mpegts(&mut writer, &raw_dir).is_ok());
+        assert!(mpegts_seeds(&mut writer, &raw_dir).is_ok());
         let target_index = TARGETS.iter().position(|entry| *entry == "mpegts_demux").unwrap_or(99);
-        assert_eq!(writer.count[target_index], MPEGTS_KNOBS.len() + 2);
+        assert_eq!(writer.count[target_index], crate::seeds::mpegts::synthetic_seeds().len() + 4);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

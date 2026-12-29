@@ -2431,6 +2431,229 @@ fn quiesce(run: &mut Stepped) {
     panic!("the run never settled");
 }
 
+/// A source of `total` rows, which also picks its rate.
+fn queued_source(r: &mut Rig, total: u64) -> ElementId {
+    let node = Node { total, ..r.node(&RATED_SRC[(total % 2) as usize], Role::Source) };
+    r.p.add(node)
+}
+
+/// A paced sink on row 0 of twenty that a source gave which drains, one of three rows queued
+/// behind it.
+fn queued_behind_a_drain(limited: bool) -> (Rig, Stepped, ElementId, ElementId) {
+    let mut r = Rig::new();
+    let sink = r.p.add(Node { paced: true, ..r.node(&RATED_SINK, Role::Sink) });
+    r.p.set_queue_capacity(sink, 32);
+    if limited {
+        r.p.set_link_limit(sink, Limit::time(Timestamp::from_millis(40))).expect("limit");
+    }
+    let first = queued_source(&mut r, 20);
+    r.link(first.src(OUT), sink.sink(IN));
+    let mut run = r.step();
+    quiesce(&mut run);
+    let queued = swap_queued(&mut r, &mut run, (first, Leave::Drain), sink, Some(3));
+    (r, run, sink, queued.expect("queued"))
+}
+
+/// Take `old` off the sink, for a source of `total` rows if any, while the first row still shows.
+fn swap_queued(
+    r: &mut Rig,
+    run: &mut Stepped,
+    (old, how): (ElementId, Leave),
+    sink: ElementId,
+    total: Option<u64>,
+) -> Option<ElementId> {
+    r.p.remove(old, how).expect("remove");
+    let new = total.map(|total| queued_source(r, total));
+    if let Some(new) = new {
+        r.link(new.src(OUT), sink.sink(IN));
+    }
+    r.p.commit().expect("commit");
+    quiesce(run);
+    assert!(!r.p.changing(), "spliced");
+    assert_eq!(r.rows(sink), [0], "the first producer is still ahead");
+    new
+}
+
+/// The rows and formats of `sink` once the run ended, on one end of stream and no new link.
+fn played_out(r: &Rig, mut run: Stepped, sink: ElementId) -> Vec<What> {
+    assert!(r.run(&mut run, &mut Rng(0), None), "the run ends, {:?}", outcomes(&run));
+    run.finish().expect("finish");
+    let saw = r.of(sink);
+    assert_eq!(r.count(sink, What::Eos), 1, "{saw:?}");
+    assert_eq!(r.count(sink, What::SinkLinked(0, true)), 0, "{saw:?}");
+    saw.into_iter().filter(|what| matches!(what, What::Row(..) | What::Format(..))).collect()
+}
+
+/// What a sink sees of a producer of `total` rows once it was handed over to.
+fn handed_over(total: u64) -> impl Iterator<Item = What> {
+    let format = What::Format(0, total as i64 % 2 + 1);
+    std::iter::once(format).chain((0..total).map(|seq| What::Row(0, seq)))
+}
+
+#[test]
+fn a_cut_of_a_queued_producer_leaves_the_ones_ahead_and_behind_it() {
+    use Leave::{Cut, Drain};
+    let chain = |hows: &[Leave], limited: bool| {
+        let (mut r, mut run, sink, mut last) = queued_behind_a_drain(limited);
+        for (how, total) in hows.iter().zip(4..) {
+            let next = swap_queued(&mut r, &mut run, (last, *how), sink, Some(total));
+            last = next.expect("queued");
+        }
+        played_out(&r, run, sink)
+    };
+    let cases: [&[Leave]; 7] = [
+        &[Cut],
+        &[Cut, Cut],
+        &[Cut, Drain],
+        &[Drain, Cut],
+        &[Drain, Cut, Drain],
+        &[Drain, Drain, Cut],
+        &[Cut, Drain, Cut],
+    ];
+    for limited in [false, true] {
+        for hows in cases {
+            let whole = chain(&vec![Drain; hows.len()], limited);
+            // Each producer behind the first starts with its format.
+            let mut by_producer: Vec<&[What]> =
+                whole.chunk_by(|_, next| !matches!(next, What::Format(..))).collect();
+            assert_eq!(by_producer.len(), hows.len() + 2, "{whole:?}");
+            if !limited {
+                assert_eq!(whole[..20], handed_over(20).skip(1).collect::<Vec<_>>());
+            }
+            let mut producer = 0;
+            by_producer.retain(|_| {
+                producer += 1;
+                producer < 2 || hows.get(producer - 2) != Some(&Cut)
+            });
+            assert_eq!(chain(hows, limited), by_producer.concat(), "{hows:?} limited {limited}");
+        }
+    }
+}
+
+#[test]
+fn a_queued_producer_cut_for_no_other_lets_the_one_ahead_play_out() {
+    for how in [Leave::Cut, Leave::Drain] {
+        for joins_later in [false, true] {
+            let (mut r, mut run, sink, queued) = queued_behind_a_drain(false);
+            swap_queued(&mut r, &mut run, (queued, how), sink, None);
+            let mut want: Vec<What> = handed_over(20).skip(1).collect();
+            if joins_later {
+                let late = queued_source(&mut r, 5);
+                r.link(late.src(OUT), sink.sink(IN));
+                r.p.commit().expect("commit");
+                quiesce(&mut run);
+                want.extend(handed_over(5));
+            }
+            assert_eq!(played_out(&r, run, sink), want, "{how:?} joins later {joins_later}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_cut_of_a_queued_producer_leaves_it_queued() {
+    let (mut r, mut run, sink, queued) = queued_behind_a_drain(false);
+    r.p.remove(queued, Leave::Cut).expect("remove");
+    let bad = Node { fail: Fail::Start, ..r.node(&RATED_SRC[0], Role::Source) };
+    let bad = r.p.add(bad);
+    r.link(bad.src(OUT), sink.sink(IN));
+    r.p.commit().expect("commit");
+    quiesce(&mut run);
+    let want: Vec<What> = handed_over(20).skip(1).chain(handed_over(3)).collect();
+    assert_eq!(played_out(&r, run, sink), want);
+}
+
+#[test]
+fn a_flush_of_the_sink_beside_a_cut_leaves_what_the_ring_ahead_holds() {
+    for flushed_first in [true, false] {
+        let (mut r, mut run, sink, queued) = queued_behind_a_drain(false);
+        let flush = |run: &mut Stepped| {
+            let scope = BranchScope::new([], [sink]);
+            run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+        };
+        if flushed_first {
+            flush(&mut run);
+        }
+        r.p.remove(queued, Leave::Cut).expect("remove");
+        let last = queued_source(&mut r, 4);
+        r.link(last.src(OUT), sink.sink(IN));
+        r.p.commit().expect("commit");
+        if !flushed_first {
+            quiesce(&mut run);
+            flush(&mut run);
+        }
+        let saw = played_out(&r, run, sink);
+        // The flush took the rows that waited in the sink, one played and eight held at most.
+        let ring_ahead = handed_over(20).skip(1 + 9);
+        let want: Vec<What> =
+            [What::Row(0, 0)].into_iter().chain(ring_ahead).chain(handed_over(4)).collect();
+        assert_eq!(saw, want, "flushed first {flushed_first}");
+    }
+}
+
+/// Twelve rows wait on the sink's second pad, the source queued behind them is cut for no other
+/// and the first pad plays on. What the sink saw of the second pad from the cut on.
+fn cut_beside_a_pad_that_plays_on(seed: u64, seeks: bool) -> Vec<What> {
+    let mut r = Rig::new();
+    let sink = r.add(&SINK2, Role::Sink);
+    r.p.set_queue_capacity(sink, 16);
+    let long = r.add(&SRC, Role::Source);
+    let first = r.p.add(Node { total: 12, ..r.node(&SRC2, Role::Source) });
+    r.link(long.src(OUT), sink.sink(IN));
+    r.link(first.src(OUT_B), sink.sink(IN_B));
+    let (mut run, mut rng) = (r.step(), Rng(seed));
+    let others = |run: &mut Stepped| {
+        for _ in 0..100 {
+            run.service();
+            for group in 0..run.groups() {
+                if !run.elements(group).contains(&sink) && run.ready(group) {
+                    run.pass(group).expect("pass");
+                }
+            }
+        }
+    };
+    others(&mut run);
+    r.p.remove(first, Leave::Drain).expect("remove");
+    let queued = r.p.add(Node { total: 3, ..r.node(&SRC2, Role::Source) });
+    r.link(queued.src(OUT_B), sink.sink(IN_B));
+    r.p.commit().expect("commit");
+    others(&mut run);
+    r.p.remove(queued, Leave::Cut).expect("remove");
+    r.p.commit().expect("commit");
+    others(&mut run);
+    if seeks {
+        let passes = rng.below(12);
+        assert!(!r.run(&mut run, &mut rng, Some(passes)));
+        run.control().seek_bytes(Timestamp::ZERO, &[(ALL, 0, Timestamp::ZERO)]).expect("seek");
+    }
+    while r.count(sink, What::SinkLinked(1, false)) == 0 {
+        assert!(!r.run(&mut run, &mut rng, Some(1)), "seed {seed}: the pad closes in the run");
+    }
+    let late = r.p.add(Node { total: 3, ..r.node(&SRC2, Role::Source) });
+    r.link(late.src(OUT_B), sink.sink(IN_B));
+    r.p.commit().expect("commit");
+    assert!(r.run(&mut run, &mut rng, None), "seed {seed}: the run ends");
+    run.finish().expect("finish");
+    let of_second = |what: &What| {
+        matches!(what, What::Row(1, _) | What::Dropped(1, _) | What::SinkLinked(1, _))
+    };
+    r.of(sink).into_iter().filter(of_second).collect()
+}
+
+#[test]
+fn a_pad_cut_behind_a_drain_closes_once_that_played_out() {
+    let relinked = [What::SinkLinked(1, false), What::SinkLinked(1, true)];
+    let late = (0..3).map(|seq| What::Row(1, seq));
+    let behind: Vec<What> = relinked.into_iter().chain(late).collect();
+    for seed in scaled(20) {
+        let saw = cut_beside_a_pad_that_plays_on(seed, false);
+        let ahead: Vec<What> = (0..12).map(|seq| What::Row(1, seq)).collect();
+        assert_eq!(saw, [ahead, behind.clone()].concat(), "seed {seed}");
+        // What drained ahead of a seek is stale, and the pad closes all the same.
+        let saw = cut_beside_a_pad_that_plays_on(seed, true);
+        assert!(saw.ends_with(&behind), "seed {seed}: {saw:?}");
+    }
+}
+
 #[test]
 fn a_producer_that_leaves_hands_on_the_batch_it_staged_for_a_cut_link() {
     let rows = |second: bool| {

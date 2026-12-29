@@ -1503,6 +1503,12 @@ impl Ctx {
             && self.pad_inputs.iter().all(|b| b.is_empty() && !b.has_events())
     }
 
+    /// Nothing waits on `pad`, or on the one input for `None`, no row and no event.
+    pub(crate) fn input_spent(&self, pad: Option<SinkPad>) -> bool {
+        let Some(pad) = pad else { return self.input.is_inert() };
+        self.pad_inputs.get(pad.0 as usize).is_none_or(Batch::is_inert)
+    }
+
     pub(crate) fn append_input_on(&mut self, pad: SinkPad, other: &mut Batch) {
         let i = pad.0 as usize;
         if self.pad_inputs.len() <= i {

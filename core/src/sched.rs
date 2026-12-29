@@ -492,6 +492,8 @@ pub(crate) struct Group {
     undone: bool,
     cut_head: bool,
     cut_pads: Vec<SinkPad>,
+    /// Pads cut behind a producer that drains, closed once it played out.
+    cuts_due: Vec<SinkPad>,
     fan_out: bool,
     io_woke: bool,
     restart: Restart,
@@ -509,6 +511,15 @@ fn queue_behind(up: &mut UpLink, link: UpLink, format: Option<FixedFormat>) {
         last = &mut next.0.next;
     }
     *last = Some(Box::new((link, format)));
+}
+
+/// Take the link queued last behind `up`, the only one a change can cut.
+fn unqueue_last(up: &mut UpLink) -> Option<UpLink> {
+    let mut ahead = up;
+    while ahead.next.as_ref()?.0.next.is_some() {
+        ahead = &mut ahead.next.as_mut()?.0;
+    }
+    ahead.next.take().map(|next| next.0)
 }
 
 fn fans_out(links: &[DownLink]) -> bool {
@@ -710,7 +721,8 @@ impl Group {
             setup.elements.iter().map(|e| e.desc().sinks.first().map(|_| SinkPad(0))).collect();
         // One Vec of each per group at setup, reused across passes.
         #[allow(clippy::disallowed_methods)]
-        let (completions, cut_pads, closing) = (Vec::new(), Vec::new(), Vec::new());
+        let (completions, cut_pads, cuts_due, closing) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let GroupSetup {
             shared,
             cursor,
@@ -768,6 +780,7 @@ impl Group {
             undone: false,
             cut_head: false,
             cut_pads,
+            cuts_due,
             fan_out,
             io_woke: false,
             restart: Restart::Idle,
@@ -864,6 +877,7 @@ impl Group {
     }
 
     fn pass_rest(&mut self) -> Result<Outcome, Error> {
+        self.close_played_out()?;
         if self.phase == Phase::Ended {
             return self.rest_ended();
         }
@@ -1119,10 +1133,11 @@ impl Group {
         self.splice_cuts(down_cut, up_cut, &up_add, leave)?;
         #[allow(clippy::disallowed_methods)]
         let (mut formats, mut changed) = (Vec::new(), Vec::new());
-        let head = &mut self.ctxs[0];
+        let (head, upstream) = (&mut self.ctxs[0], &self.upstream);
         edits.retain(|(_, edit)| {
             let PadEdit::SinkFormat(pad, format) = edit else { return true };
-            if handover.contains(pad) {
+            // What a cut left ahead of its own hands over as a drained one does.
+            if handover.contains(pad) || upstream.iter().any(|up| up.pad == *pad) {
                 formats.push((*pad, format.clone()));
                 return false;
             }
@@ -1164,19 +1179,49 @@ impl Group {
             }
         }
         for pad in up.into_iter().filter(|_| leave != Some(Leave::Drain)) {
+            let replaced = up_add.iter().any(|u| u.pad == pad);
             if let Some(at) = self.upstream.iter().position(|u| u.pad == pad) {
-                let up = self.upstream.remove(at);
+                let queued = unqueue_last(&mut self.upstream[at]);
+                let plays_out = queued.is_some();
+                let up = queued.unwrap_or_else(|| self.upstream.remove(at));
                 while up.data.try_pop().is_some() {}
                 if up.room.take() {
                     up.peer.signal();
                 }
+                if plays_out {
+                    self.cuts_due.extend((!replaced).then_some(pad));
+                    continue;
+                }
             }
             self.ctxs[0].discard_input(self.fan_in.then_some(pad));
-            if up_add.iter().all(|u| u.pad != pad) {
-                self.cut_pads.push(pad);
-                self.ctxs[0].set_pad_closed(pad);
-                self.elements[0].event(&mut self.ctxs[0], &Event::SinkLinked { pad, on: false })?;
+            if !replaced {
+                self.close_cut_pad(pad)?;
             }
+        }
+        Ok(())
+    }
+
+    fn close_cut_pad(&mut self, pad: SinkPad) -> Result<(), Error> {
+        self.cut_pads.push(pad);
+        self.ctxs[0].set_pad_closed(pad);
+        self.elements[0].event(&mut self.ctxs[0], &Event::SinkLinked { pad, on: false })
+    }
+
+    /// Close each pad of `cuts_due` whose last producer is over and has its rows and events taken.
+    fn close_played_out(&mut self) -> Result<(), Error> {
+        for at in (0..self.cuts_due.len()).rev() {
+            let pad = self.cuts_due[at];
+            let spent = self.ctxs[0].input_spent(self.fan_in.then_some(pad));
+            let over = |up: &UpLink| (up.ended || up.data.is_closed()) && up.data.is_empty();
+            let last = |up: &UpLink| up.pad == pad && up.next.is_none() && over(up);
+            if !(spent && self.upstream.iter().any(last)) {
+                continue;
+            }
+            self.cuts_due.swap_remove(at);
+            self.upstream.retain(|up| up.pad != pad);
+            self.close_cut_pad(pad)?;
+            self.recount_inputs();
+            self.splice_verdict(false)?;
         }
         Ok(())
     }
@@ -1383,6 +1428,7 @@ impl Group {
         }
         self.fan_out = fans_out(&self.downstream);
         let mut joins = up;
+        self.cuts_due.retain(|due| joins.iter().all(|up| up.pad != *due));
         let mut i = 0;
         while i < joins.len() {
             let pad = joins[i].pad;
@@ -1414,6 +1460,11 @@ impl Group {
             self.upstream.push(up);
             self.elements[0].event(&mut self.ctxs[0], &Event::SinkLinked { pad, on: true })?;
         }
+        self.recount_inputs();
+        Ok(())
+    }
+
+    fn recount_inputs(&mut self) {
         let fan_in = self.upstream.len() > 1;
         let head_pad = if self.upstream.len() == 1 { Some(self.upstream[0].pad) } else { None };
         match (self.fan_in, fan_in, self.head_sink_pad, head_pad) {
@@ -1422,7 +1473,6 @@ impl Group {
             _ => {}
         }
         (self.fan_in, self.head_sink_pad) = (fan_in, head_pad);
-        Ok(())
     }
 
     fn splice_verdict(&mut self, joined: bool) -> Result<(), Error> {

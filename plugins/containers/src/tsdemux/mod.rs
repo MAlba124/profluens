@@ -452,9 +452,13 @@ impl Clock {
                                 (i128::from(candidate_ns) - i128::from(target)).abs()
                                     > 10_000_000_000
                             });
-                        let negative_reset = candidate_ns < 0
-                            && (candidate_ns < -2_000_000_000
-                                || seek_ns.is_some_and(|target| target >= 1_000_000_000));
+                        let span_start_ns = i128::from(span.start());
+                        let rel_ns = i128::from(candidate_ns) - span_start_ns;
+                        let negative_reset = rel_ns < 0
+                            && (rel_ns < -2_000_000_000
+                                || seek_ns.is_some_and(|target| {
+                                    i128::from(target) >= span_start_ns.max(0) + 1_000_000_000
+                                }));
                         if unvisited && (wrapped_forward || negative_reset) {
                             self.transient = true;
                             self.unwrap.reset();
@@ -1857,10 +1861,15 @@ impl TsDemux {
             }
             // Nothing of the key stream at or before the aim past the lower bound.
             seek::Step::Land(landing) => {
+                let at_start = landing.is_none_or(|land| land.ticks <= 0)
+                    && floor <= self.clock.contiguous_end;
                 let Landing { at, ticks } = landing.unwrap_or(Landing { at: floor, ticks: 0 });
                 let probes = bisect.probes();
                 log!(&*ctx, Level::Debug, "seek_landed", at = at, ticks = ticks, probes = probes);
                 self.land(at);
+                if at_start {
+                    self.clock.seek_byte = Some(floor);
+                }
             }
         }
     }
@@ -1910,6 +1919,7 @@ impl TsDemux {
                 }
                 self.break_stream(None);
                 (self.bisect, self.probe, self.hunt) = (None, None, None);
+                self.clock.spans.prune_after(self.clock.contiguous_end);
                 (self.clock.seek_ns, self.clock.seek_byte, self.clock.transient) =
                     (None, None, false);
                 if self.grown.placed != Placed::Segments {

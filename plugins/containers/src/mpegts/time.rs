@@ -128,7 +128,7 @@ pub struct Span {
 
 impl Span {
     /// The stream time in ns it starts at.
-    fn start(&self) -> i64 {
+    pub fn start(&self) -> i64 {
         ticks_ns(self.ticks).saturating_sub(self.shift_ns)
     }
 
@@ -234,6 +234,16 @@ pub struct Spans {
 impl Spans {
     pub fn clear(&mut self) {
         self.spans.clear();
+    }
+
+    /// Drops spans recorded past `byte` while keeping the initial span, clearing tentative
+    /// entries learned beyond the contiguous prefix before a fresh seek.
+    pub fn prune_after(&mut self, byte: u64) {
+        if self.spans.len() <= 1 {
+            return;
+        }
+        let keep = self.spans.partition_point(|span| span.byte <= byte).max(1);
+        self.spans.truncate(keep);
     }
 
     /// One starting at the same byte is replaced. Past [`SPANS_MAX`] nothing new is kept.
@@ -637,5 +647,16 @@ mod tests {
         nonzero_start.note(start_span);
         assert_eq!(nonzero_start.break_at(376, 90_000, None), Some(start_span));
         assert_eq!(nonzero_start.break_at(564, 90_000, None), None);
+
+        // prune_after keeps the initial span and contiguous spans while dropping tentative ones.
+        let mut pruned = Spans::default();
+        pruned.note(start_span);
+        pruned.note(recorded);
+        pruned.prune_after(0);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned.at(376), Some(start_span));
+        pruned.note(recorded);
+        pruned.prune_after(21_244);
+        assert_eq!(pruned.len(), 2);
     }
 }

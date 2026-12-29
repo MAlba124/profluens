@@ -59,6 +59,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "mpegts_demux"
+path = "fuzz_targets/mpegts_demux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ps_demux"
 path = "fuzz_targets/ps_demux.rs"
 test = false

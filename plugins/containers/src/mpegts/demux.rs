@@ -1131,16 +1131,14 @@ impl Demux {
                     None => continue,
                 }
             }
-            let has_more = if self.locked {
-                self.hunt
+            let has_more = self.locked
+                && self
+                    .hunt
                     .len()
                     .saturating_sub(self.hunt_at)
                     .saturating_add(self.carry_len)
                     .saturating_add(input.len())
-                    >= framed_len(self.size)
-            } else {
-                !input.is_empty()
-            };
+                    >= framed_len(self.size);
             match self.step {
                 Step::Packet if self.map_dirty && (has_more || self.ending) => {
                     self.reselect(has_more);
@@ -1491,7 +1489,8 @@ impl Demux {
         if kind == KIND_PES {
             let Some(s) = self.pes.get_mut(slot) else { return Step::Packet };
             // A legal splice on a new PES start ends a prior unbounded unit cleanly.
-            let clean_splice = !s.bounded
+            let clean_splice = s.state == PesState::Payload
+                && !s.bounded
                 && pkt.scrambling == 0
                 && pkt.flags & (PF_DISCONTINUITY | PF_UNIT_START)
                     == (PF_DISCONTINUITY | PF_UNIT_START);

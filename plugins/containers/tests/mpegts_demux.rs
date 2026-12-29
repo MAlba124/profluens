@@ -768,6 +768,24 @@ fn unbounded_pes_before_discontinuity_splice_is_not_corrupt() {
 }
 
 #[test]
+fn split_pes_header_interrupted_by_discontinuity_splice_recovers_cleanly() {
+    let mut ts = av();
+    // Emit a bounded PES first, then start a split PES header (only 4 bytes) interrupted by a
+    // discontinuity_indicator + PUSI splice with a CC jump.
+    ts.pes(VIDEO, 0, &pes_bytes(0xE0, Some(1), None, &pattern(1, 40), true));
+    ts.packet(VIDEO, true, 0, None, &[0x00, 0x00, 0x01, 0xE0], Fill::Adaptation);
+    ts.skip_cc(VIDEO, 5);
+    ts.pes(VIDEO, AF_DISCONTINUITY, &pes_bytes(0xE0, Some(2), None, &pattern(2, 60), false));
+    ts.tail();
+    let (events, _) = run(Config::default(), &ts.out);
+    assert_eq!(anomalies(&events), []);
+    let units = units_of(&events, VIDEO);
+    assert_eq!(units.len(), 2);
+    assert_eq!((units[0].pts, units[0].flags), (Some(1), 0));
+    assert_eq!((units[1].pts, units[1].flags), (Some(2), UF_DISCONTINUITY));
+}
+
+#[test]
 fn scrambled_packets_are_counted_and_skipped() {
     let mut ts = av();
     let at = ts.pes(AUDIO, 0, &pes_bytes(0xC0, Some(1), None, &pattern(1, 500), true));

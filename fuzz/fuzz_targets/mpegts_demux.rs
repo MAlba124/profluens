@@ -953,12 +953,14 @@ impl SpanModel {
         }
     }
 
-    fn prune_after(&mut self, byte: u64) {
-        let Some(first) = self.first() else { return };
-        self.keep(|span| span.byte <= byte || span.byte == first.byte);
+    fn prune_after(&mut self, byte: u64) -> Option<u64> {
+        let first = self.first()?;
+        self.keep(|span| span.byte <= byte || span.byte == first.byte)
     }
 
-    fn keep(&mut self, stays: impl Fn(&Span) -> bool) {
+    /// The byte of the first that went.
+    fn keep(&mut self, stays: impl Fn(&Span) -> bool) -> Option<u64> {
+        let gone = self.all().filter(|span| !stays(span)).map(|span| span.byte).min();
         let mut kept = 0;
         for index in 0..self.len {
             let span = self.noted[index];
@@ -968,6 +970,7 @@ impl SpanModel {
             }
         }
         self.len = kept;
+        gone
     }
 
     fn around(&self, ns: u64) -> Option<(Span, Option<u64>)> {
@@ -1020,12 +1023,13 @@ fn check_span_ops(data: &[u8], spans: &mut Spans) {
         let &[kind, low, high, back, ticks, start, probe, stamp] = op;
         let byte = place(low, high);
         if kind & 7 == 0 {
-            spans.prune_after(byte);
-            model.prune_after(byte);
+            assert_eq!(spans.prune_after(byte), model.prune_after(byte));
         } else if kind & 7 == 1 {
             let from = place(back, start);
-            spans.drop_passed(from, byte);
-            model.keep(|span| span.byte <= from || span.byte > byte);
+            let shift = model.at(place(probe, high >> 2)).map_or(0, |span| span.shift_ns);
+            let stays =
+                |span: &Span| span.byte <= from || span.byte > byte || span.shift_ns == shift;
+            assert_eq!(spans.drop_passed(from, byte, shift), model.keep(stays));
         } else {
             let wraps = i64::from(kind >> 3 & 1) * TS_MODULUS as i64;
             let ticks = ticks_of(ticks) + wraps;

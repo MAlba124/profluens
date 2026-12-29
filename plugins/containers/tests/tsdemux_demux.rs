@@ -2362,8 +2362,12 @@ fn sound_ahead(part: &mut [u8]) {
 /// Copies of the fixture with the sound ahead, each shifted by seconds, breaks marked or not. Null
 /// packets between them keep a read from running into the next part.
 fn spliced_sound_ahead(shifts: &[u64], marked: bool) -> Vec<u8> {
+    spliced_sound_ahead_of("h264_aac", shifts, marked)
+}
+
+fn spliced_sound_ahead_of(name: &str, shifts: &[u64], marked: bool) -> Vec<u8> {
     let part = |(index, seconds): (usize, &u64)| {
-        let mut part = shifted(&fixture("h264_aac"), seconds * 90_000);
+        let mut part = shifted(&fixture(name), seconds * 90_000);
         if marked && index > 0 {
             let _ = mark_first_pcr_discontinuity(&mut part, 0x100);
         }
@@ -2409,6 +2413,20 @@ fn an_unmarked_step_back_first_met_on_the_sound_moves_no_picture_back() {
     let off = |(unit, was): (&(u64, usize), &(u64, usize))| unit.0.abs_diff(was.0);
     let most = played.iter().zip(&linear[45..]).map(off).max();
     assert!(most < Some(100_000_000), "{most:?} ns off the read from the start");
+}
+
+/// The sound of the clip ends behind its pictures, so the next part starts behind the sound. That
+/// was read ahead of the keyframe sought and is not heard again.
+#[test]
+fn a_break_behind_a_seek_back_starts_behind_a_sound_read_before_it() {
+    for marked in [false, true] {
+        let file = spliced_sound_ahead_of("wrap", &[0, 3600], marked);
+        let linear = drive(&file, &[]).remove(0);
+        let key = video_keyframe_offsets(&file, 0x100)[1];
+        let back = Op::Seek { byte: key, time_ns: linear[15].0 };
+        let played = drive(&file, &[Op::Play(20), back]).remove(1);
+        assert_eq!(played, linear[15..], "marked {marked}");
+    }
 }
 
 /// The last picture of a part ends at the packet that marks the break and is of the old clock.

@@ -263,6 +263,8 @@ struct Track {
     run: Option<(u64, u64)>,
     /// Last decode time in ticks, and the stretch it was read in.
     last_dts: (u32, i64),
+    /// Decode time in stream ns of its last unit on the read from the start.
+    prefix_ns: u64,
     /// The clock when its last unit was handed out, where one without a length begins.
     began: Option<Mark>,
     /// Start lag behind the program's earliest stream in the head, ns.
@@ -482,7 +484,7 @@ impl Clock {
     fn place(
         &mut self,
         unit: &PesUnit<'_>,
-        last_dts: &mut (u32, i64),
+        (last_dts, prefix_ns): (&mut (u32, i64), &mut u64),
         lead_ns: u64,
         file: bool,
     ) -> Option<(u64, u64)> {
@@ -594,9 +596,16 @@ impl Clock {
                     first: self.first,
                 });
                 // Another track met the break first and may have taken it for a step back.
-                let own = Some(last_dts.1).filter(|_| last_dts.0 == self.stretch);
-                let own = own.map_or(0, |ticks| ticks_ns(ticks).saturating_sub(self.shift));
-                self.anchor = Some(self.last_ns.max(own.max(0) as u64));
+                // One not heard since a seek was read before it.
+                let goes_on = file && self.contiguous && unit.offset > self.contiguous_end;
+                let own = if last_dts.0 == self.stretch {
+                    ticks_ns(last_dts.1).saturating_sub(self.shift).max(0) as u64
+                } else if goes_on {
+                    *prefix_ns
+                } else {
+                    0
+                };
+                self.anchor = Some(self.last_ns.max(own));
             }
         }
         let decode = ticks_ns(placed.ticks);
@@ -639,8 +648,8 @@ impl Clock {
         };
         self.placed = Some(mark);
         self.first = self.first.filter(|first| first.shift_ns == mark.shift_ns).or(Some(mark));
-        if file && self.contiguous {
-            self.contiguous_end = self.contiguous_end.max(unit.offset);
+        if file && self.contiguous && unit.offset >= self.contiguous_end {
+            (self.contiguous_end, *prefix_ns) = (unit.offset, decode);
         }
         Some((decode, present))
     }
@@ -999,7 +1008,12 @@ impl TsDemux {
         if track.resume.is_some_and(|last| last.covers(unit.offset, ns)) {
             // The clock goes over it, it would step where the next one comes.
             if clock.passed.is_none() {
-                _ = clock.place(unit, &mut track.last_dts, track.lead_ns, file);
+                _ = clock.place(
+                    unit,
+                    (&mut track.last_dts, &mut track.prefix_ns),
+                    track.lead_ns,
+                    file,
+                );
             }
             return;
         }
@@ -1014,9 +1028,9 @@ impl TsDemux {
             track.owed = true;
             return;
         }
-        let stamps = clock
-            .place_held(unit, &mut track.last_dts, track.began)
-            .or_else(|| clock.place(unit, &mut track.last_dts, track.lead_ns, file));
+        let stamps = clock.place_held(unit, &mut track.last_dts, track.began).or_else(|| {
+            clock.place(unit, (&mut track.last_dts, &mut track.prefix_ns), track.lead_ns, file)
+        });
         track.began = clock.mark();
         if let Some(byte) = clock.forgot.take()
             && grown.forget(byte)
@@ -1681,6 +1695,7 @@ impl Element for TsDemux {
                 carry: Vec::with_capacity(es::ADTS_FRAME_MAX),
                 run: None,
                 last_dts: (0, 0),
+                prefix_ns: 0,
                 began: None,
                 lead_ns: {
                     let first = found
@@ -1738,6 +1753,7 @@ impl Element for TsDemux {
             track.pid = track.label;
             track.pad = ctx.stream_pad(track.stream).filter(|pad| ctx.pad_linked(*pad));
             demux.select(track.pid, track.pad.is_some());
+            track.prefix_ns = 0;
         }
         self.demux = Some(demux);
         self.grown.placed = Placed::File;

@@ -10,5 +10,6 @@ pub mod ogg;
 pub mod ps;
 pub mod rig;
 pub mod ts;
+pub mod ts_seek;
 
 pub use rig::{Bounds, Broke, CONTROL, Made, Plan, Ran, Target, fuzz, run};

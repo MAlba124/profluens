@@ -196,11 +196,11 @@ const fn desc(
 }
 
 static SRC: ElementDesc = desc("memsrc", &[], &SRC_PADS);
-static SINK: ElementDesc = desc("countsink", &SINK_PADS, &[]);
+pub(crate) static SINK: ElementDesc = desc("countsink", &SINK_PADS, &[]);
 
-const OUT: SrcPad = SrcPad(0);
+pub(crate) const OUT: SrcPad = SrcPad(0);
 
-struct MemSrc {
+pub(crate) struct MemSrc {
     file: Arc<[u8]>,
     pull: bool,
     pos: usize,
@@ -212,6 +212,21 @@ struct MemSrc {
 }
 
 impl MemSrc {
+    /// Pushes `file` in pieces of up to `chunk_max` bytes.
+    #[allow(dead_code)]
+    pub(crate) fn pushed(file: Arc<[u8]>, chunk_max: usize) -> Self {
+        Self {
+            file,
+            pull: false,
+            pos: 0,
+            stamp: Timestamp::NONE,
+            chunk_max,
+            delay_max: 0,
+            prng: Prng::new(1),
+            held: Vec::new(),
+        }
+    }
+
     fn serve(&mut self, ctx: &mut Ctx) -> Flow {
         while let Some(ask) = ctx.next_ask(OUT) {
             let wait = self.prng.below(u64::from(self.delay_max) + 1) as u8;

@@ -36,6 +36,7 @@ const FINE_CHUNK_PREFIX: usize = 512;
 const SELECT_BATCH_MAX: usize = 32;
 const REPAIR_SLOTS: usize = 16;
 const PRESET_COUNT: usize = 8;
+const SPAN_OPS_MAX: usize = 32;
 const SYNTH_MAX_OPS: usize = 192;
 const SYNTH_MAX_BYTES: usize = 32 << 10;
 const ALL_UNIT_FLAGS: u8 = UF_RANDOM_ACCESS
@@ -305,10 +306,14 @@ impl TimeTracker {
         if let Some(found) = self.spans.at(offset) {
             assert!(found.byte <= offset);
         }
-        assert_eq!(
-            self.spans.again((offset, dts_raw), None, u64::MAX, false),
-            self.spans.line(offset, dts_raw)
-        );
+        // On from the unit before only a time base that starts behind it is taken up.
+        if let Some(prev) = self.last_mark
+            && let Some(next) =
+                self.spans.again((offset, dts_raw), Some(prev.byte), u64::MAX, false)
+        {
+            assert!(prev.byte < next.byte && next.byte <= offset);
+            assert!(span_near(&next, dts_raw));
+        }
         self.last_dts = (self.stretch, unwrapped.ticks);
         self.last_mark = Some(mark);
     }
@@ -909,6 +914,144 @@ fn check_parsers(data: &[u8], knobs: Knobs) {
     }
 }
 
+/// Whether `dts` lies within a step of the start of `span` on the 33 bit circle.
+fn span_near(span: &Span, dts: u64) -> bool {
+    let ahead = (i128::from(dts) - i128::from(span.ticks)).rem_euclid(i128::from(TS_MODULUS));
+    ahead.min(i128::from(TS_MODULUS) - ahead) <= i128::from(DEFAULT_MAX_STEP)
+}
+
+/// [`Spans`] by a scan of a table in no order, to hold its answers against.
+struct SpanModel {
+    noted: [Span; SPAN_OPS_MAX],
+    len: usize,
+}
+
+impl SpanModel {
+    fn all(&self) -> impl Iterator<Item = Span> + '_ {
+        self.noted[..self.len].iter().copied()
+    }
+
+    fn first(&self) -> Option<Span> {
+        self.all().min_by_key(|span| span.byte)
+    }
+
+    fn at(&self, byte: u64) -> Option<Span> {
+        self.all().filter(|span| span.byte <= byte).max_by_key(|span| span.byte)
+    }
+
+    fn behind(&self, byte: u64) -> Option<Span> {
+        self.all().filter(|span| span.byte > byte).min_by_key(|span| span.byte)
+    }
+
+    fn note(&mut self, span: Span) {
+        match self.noted[..self.len].iter_mut().find(|noted| noted.byte == span.byte) {
+            Some(noted) => *noted = span,
+            None => {
+                self.noted[self.len] = span;
+                self.len += 1;
+            }
+        }
+    }
+
+    fn prune_after(&mut self, byte: u64) {
+        let Some(first) = self.first() else { return };
+        let mut kept = 0;
+        for index in 0..self.len {
+            let span = self.noted[index];
+            if span.byte <= byte || span.byte == first.byte {
+                self.noted[kept] = span;
+                kept += 1;
+            }
+        }
+        self.len = kept;
+    }
+
+    fn around(&self, ns: u64) -> Option<(Span, Option<u64>)> {
+        let begun = self.all().filter(|span| i128::from(span.start()) <= i128::from(ns));
+        let span = begun.max_by_key(|span| span.byte).or_else(|| self.first())?;
+        Some((span, self.behind(span.byte).map(|next| next.byte)))
+    }
+
+    fn line(&self, byte: u64, dts: u64) -> Option<Span> {
+        let span = self.at(byte)?;
+        let Some(next) = self.behind(byte) else { return Some(span) };
+        if byte <= next.from || !span_near(&next, dts) {
+            return Some(span);
+        }
+        let (from, to) = (i128::from(span.start()), i128::from(next.start()));
+        let due =
+            from + (to - from) * i128::from(byte - span.byte) / i128::from(next.byte - span.byte);
+        let off = |candidate: &Span| (i128::from(candidate.time(dts)) - due).abs();
+        Some(if off(&next) < off(&span) { next } else { span })
+    }
+
+    fn again(&self, byte: u64, dts: u64, last: u64, upto: u64, jumped: bool) -> Option<Span> {
+        let near = || self.all().filter(|span| span.byte > last && span_near(span, dts));
+        let started = near().filter(|span| span.byte <= byte).max_by_key(|span| span.byte);
+        if started.is_some() || !jumped {
+            return started;
+        }
+        let sooner = near().filter(|span| span.byte > byte && span.byte <= upto);
+        sooner.min_by_key(|span| span.byte).or_else(|| self.at(byte))
+    }
+
+    fn break_at(&self, byte: u64, dts: u64, shift: Option<i64>) -> Option<Span> {
+        let span = self.line(byte, dts).filter(|span| span_near(span, dts))?;
+        let other = self.first() != Some(span)
+            && byte.abs_diff(span.byte) <= 256 << 10
+            && shift != Some(span.shift_ns);
+        (span.byte == byte || other).then_some(span)
+    }
+}
+
+/// Eight bytes an op, a span noted or the table cut, then every question asked of both.
+fn check_span_ops(data: &[u8], spans: &mut Spans) {
+    spans.clear();
+    let empty = Span { byte: 0, from: 0, ticks: 0, shift_ns: 0 };
+    let mut model = SpanModel { noted: [empty; SPAN_OPS_MAX], len: 0 };
+    // Few places and times, so that they meet. Half a second and about a kilobyte apart.
+    let place = |low: u8, high: u8| u64::from(u16::from_le_bytes([low, high]) & 0x3FF) * 1009;
+    let ticks_of = |half_seconds: u8| i64::from(half_seconds as i8) * 45_000;
+    for op in data.as_chunks::<8>().0.iter().take(SPAN_OPS_MAX) {
+        let &[kind, low, high, back, ticks, start, probe, stamp] = op;
+        let byte = place(low, high);
+        if kind & 7 == 0 {
+            spans.prune_after(byte);
+            model.prune_after(byte);
+        } else {
+            let wraps = i64::from(kind >> 3 & 1) * TS_MODULUS as i64;
+            let ticks = ticks_of(ticks) + wraps;
+            let span = Span {
+                byte,
+                from: byte.saturating_sub(u64::from(back) * 512),
+                ticks,
+                shift_ns: ticks_ns(ticks) - i64::from(start as i8) * 1_000_000_000,
+            };
+            spans.note(span);
+            model.note(span);
+        }
+        assert_eq!(spans.len(), model.len);
+        let dts = ticks_of(stamp).rem_euclid(TS_MODULUS as i64) as u64;
+        let (asked, last) = (place(probe, high >> 2), place(back, kind >> 6));
+        for asked in [asked, byte] {
+            assert_eq!(spans.at(asked), model.at(asked));
+            assert_eq!(spans.line(asked, dts), model.line(asked, dts));
+            for jumped in [false, true] {
+                assert_eq!(
+                    spans.again((asked, dts), Some(last), byte, jumped),
+                    model.again(asked, dts, last, byte, jumped)
+                );
+            }
+            let shift = model.at(last).map(|span| span.shift_ns);
+            assert_eq!(spans.break_at(asked, dts, shift), model.break_at(asked, dts, shift));
+            assert_eq!(spans.break_at(asked, dts, None), model.break_at(asked, dts, None));
+        }
+        let ns = u64::from(probe) * 500_000_000;
+        assert_eq!(spans.around(ns), model.around(ns));
+    }
+    spans.clear();
+}
+
 fn check_time(data: &[u8], spans: &mut Spans) {
     let mut cursor = data;
     let take_u64 = |slice: &mut &[u8]| -> Option<u64> {
@@ -984,10 +1127,10 @@ fn check_time(data: &[u8], spans: &mut Spans) {
     }
     assert!(spans.around(u64::MAX).is_some());
     assert!(spans.around(i64::MAX as u64 + 1).is_some());
-    assert_eq!(
-        spans.again((seed_c, seed_b), None, u64::MAX, seed_a & 1 != 0),
-        spans.line(seed_c, seed_b)
-    );
+    if let Some(found) = spans.again((seed_c, seed_b), Some(seed_a), u64::MAX, seed_a & 1 != 0) {
+        assert_eq!(spans.at(found.byte), Some(found));
+    }
+    let _ = spans.break_at(seed_c, seed_b, Some(seed_a as i64));
     let _ = spans.line(u64::MAX - 1, seed_b);
 
     // Realistic multi-span table exercises line() interpolation (byte > next.from && next.near).
@@ -1002,7 +1145,6 @@ fn check_time(data: &[u8], spans: &mut Spans) {
     let interp_dts = (180_000 + (seed_b % 90_000)) % TS_MODULUS;
     let chosen = spans.line(interp_byte, interp_dts);
     assert!(chosen == Some(first) || chosen == Some(second));
-    assert_eq!(spans.again((interp_byte, interp_dts), None, 5000, false), chosen);
     if let Some((found, Some(next_byte))) = spans.around(seed_c % 5_000_000_000) {
         assert!(next_byte > found.byte);
     }
@@ -1788,7 +1930,6 @@ struct PollState<'a> {
     poll_calls: usize,
     poll_limit: usize,
     peak_pes_pids: usize,
-    peak_pes_cap: usize,
     digest: &'a mut Digest,
     hint: &'a mut SeekHint,
     time_tracker: Option<&'a mut TimeTracker>,
@@ -1801,20 +1942,12 @@ fn poll_chunk(demux: &mut Demux, mut chunk: &[u8], state: &mut PollState<'_>) {
         assert!(state.poll_calls <= state.poll_limit, "poll amplification exceeded");
         let mut select_batch = SelectBatch::new();
         let mut pat_emitted: Option<u16> = None;
-        let mut check_peak = false;
         {
             let Some(event) = demux.poll(&mut chunk) else {
                 break;
             };
-            match event {
-                Event::Pat { transport_stream_id, .. } => {
-                    pat_emitted = Some(transport_stream_id);
-                    check_peak = true;
-                }
-                Event::Pmt { .. } | Event::Pes(_) => {
-                    check_peak = true;
-                }
-                Event::Pcr { .. } | Event::Anomaly(_) => {}
+            if let Event::Pat { transport_stream_id, .. } = event {
+                pat_emitted = Some(transport_stream_id);
             }
             record_event(
                 state.digest,
@@ -1832,13 +1965,9 @@ fn poll_chunk(demux: &mut Demux, mut chunk: &[u8], state: &mut PollState<'_>) {
         for &(pid, enable) in &select_batch.entries[..select_batch.len] {
             demux.select(pid, enable);
         }
-        if check_peak || select_batch.len > 0 {
-            state.peak_pes_pids = state.peak_pes_pids.max(demux.pes_pids());
-            state.peak_pes_cap = state.peak_pes_cap.max(demux.pes_buffer_capacity());
-        }
+        state.peak_pes_pids = state.peak_pes_pids.max(demux.pes_pids());
     }
     state.peak_pes_pids = state.peak_pes_pids.max(demux.pes_pids());
-    state.peak_pes_cap = state.peak_pes_cap.max(demux.pes_buffer_capacity());
 }
 
 fn feed_slice(demux: &mut Demux, data: &[u8], chunk_size: usize, state: &mut PollState<'_>) {
@@ -1942,7 +2071,6 @@ struct RunOutcome {
     packet_size: Option<PacketSize>,
     hint: SeekHint,
     peak_pes_pids: usize,
-    peak_pes_cap: usize,
 }
 
 fn split_offset(len: usize, knobs: Knobs) -> usize {
@@ -1992,7 +2120,6 @@ fn run_demux(
     let mut secondary = Digest::default();
     let mut hint = SeekHint::default();
     let mut peak_pes_pids = 0usize;
-    let mut peak_pes_cap = 0usize;
 
     let make_ctx = |base: u64, max_rel: u64| EventContext {
         base_offset: base,
@@ -2009,7 +2136,6 @@ fn run_demux(
             poll_calls: 0,
             poll_limit,
             peak_pes_pids: 0,
-            peak_pes_cap: 0,
             digest: &mut primary,
             hint: &mut hint,
             time_tracker,
@@ -2018,7 +2144,6 @@ fn run_demux(
         feed_slice(demux, data, chunk_size, &mut state);
         finish_and_drain(demux, &mut state);
         peak_pes_pids = state.peak_pes_pids;
-        peak_pes_cap = state.peak_pes_cap;
         assert_limits_and_state(demux, &primary);
         assert_exact_accounting(demux, &primary, base_offset, total_len);
     } else if mode == 1 {
@@ -2029,7 +2154,6 @@ fn run_demux(
             poll_calls: 0,
             poll_limit,
             peak_pes_pids: 0,
-            peak_pes_cap: 0,
             digest: &mut primary,
             hint: &mut hint,
             time_tracker,
@@ -2050,7 +2174,6 @@ fn run_demux(
         feed_slice(demux, &data[split..], chunk_size, &mut state);
         finish_and_drain(demux, &mut state);
         peak_pes_pids = state.peak_pes_pids;
-        peak_pes_cap = state.peak_pes_cap;
         assert_limits_and_state(demux, &primary);
         let stats_after = *demux.stats();
         let accounted_after =
@@ -2070,7 +2193,6 @@ fn run_demux(
                 poll_calls: 0,
                 poll_limit,
                 peak_pes_pids: 0,
-                peak_pes_cap: 0,
                 digest: &mut primary,
                 hint: &mut hint,
                 time_tracker: time_tracker.as_deref_mut(),
@@ -2078,7 +2200,6 @@ fn run_demux(
             };
             feed_slice(demux, &data[..split], chunk_size, &mut state);
             peak_pes_pids = peak_pes_pids.max(state.peak_pes_pids);
-            peak_pes_cap = peak_pes_cap.max(state.peak_pes_cap);
             assert_limits_and_state(demux, &primary);
         }
         demux.reset();
@@ -2095,7 +2216,6 @@ fn run_demux(
             poll_calls: 0,
             poll_limit,
             peak_pes_pids: 0,
-            peak_pes_cap: 0,
             digest: &mut secondary,
             hint: &mut hint,
             time_tracker,
@@ -2104,7 +2224,6 @@ fn run_demux(
         feed_slice(demux, &data[split..], chunk_size, &mut second_state);
         finish_and_drain(demux, &mut second_state);
         peak_pes_pids = peak_pes_pids.max(second_state.peak_pes_pids);
-        peak_pes_cap = peak_pes_cap.max(second_state.peak_pes_cap);
         assert_limits_and_state(demux, &secondary);
         assert_exact_accounting(demux, &secondary, 0, second_len);
     } else {
@@ -2114,7 +2233,6 @@ fn run_demux(
             poll_calls: 0,
             poll_limit,
             peak_pes_pids: 0,
-            peak_pes_cap: 0,
             digest: &mut primary,
             hint: &mut hint,
             time_tracker,
@@ -2128,7 +2246,6 @@ fn run_demux(
         feed_slice(demux, &data[split..], chunk_size, &mut state);
         finish_and_drain(demux, &mut state);
         peak_pes_pids = state.peak_pes_pids;
-        peak_pes_cap = state.peak_pes_cap;
         assert_limits_and_state(demux, &primary);
         assert_exact_accounting(demux, &primary, base_offset, total_len);
     }
@@ -2140,7 +2257,6 @@ fn run_demux(
         packet_size: demux.packet_size(),
         hint,
         peak_pes_pids,
-        peak_pes_cap,
     }
 }
 
@@ -2187,7 +2303,6 @@ fn check_interrupt(demux: &mut Demux, data: &[u8], knobs: Knobs) {
                 poll_calls: 0,
                 poll_limit,
                 peak_pes_pids: 0,
-                peak_pes_cap: 0,
                 digest: &mut digest,
                 hint: &mut hint,
                 time_tracker: None,
@@ -2217,7 +2332,6 @@ fn check_interrupt(demux: &mut Demux, data: &[u8], knobs: Knobs) {
                 poll_calls: 0,
                 poll_limit,
                 peak_pes_pids: 0,
-                peak_pes_cap: 0,
                 digest: &mut digest,
                 hint: &mut hint,
                 time_tracker: None,
@@ -2244,7 +2358,6 @@ fn check_interrupt(demux: &mut Demux, data: &[u8], knobs: Knobs) {
                 poll_calls: 0,
                 poll_limit,
                 peak_pes_pids: 0,
-                peak_pes_cap: 0,
                 digest: &mut digest,
                 hint: &mut hint,
                 time_tracker: None,
@@ -2533,29 +2646,16 @@ fn check_bisect_virtual(data: &[u8], knob_seek: u8, probe_buf: &mut Vec<u8>) {
     panic!("virtual bisect did not land within {PROBES_MAX} probes");
 }
 
-fn check_heap_bound(
-    limits: Limits,
-    data_len: usize,
-    peak_pes_pids: usize,
-    peak_pes_cap: usize,
-    largest_unit: usize,
-    dropped_possible: bool,
-    grew: usize,
-) {
-    let reserve = limits.pes_reserve_bytes.max(MIN_PES_BYTES) as usize;
-    let unit_cap = if dropped_possible {
-        (limits.max_pes_bytes as usize).min(data_len.saturating_mul(2).max(reserve))
-    } else {
-        largest_unit
-            .saturating_add(pes::PES_HEADER_MAX)
-            .next_power_of_two()
-            .max(peak_pes_cap)
-            .max(reserve)
-            .min(limits.max_pes_bytes as usize)
-    };
-    let active = peak_pes_pids.max(1);
-    let cap_bound = 2usize.saturating_mul(active).saturating_mul(unit_cap).saturating_add(4096);
-    assert!(grew <= cap_bound, "warmed Demux heap grew {grew} bytes, bound {cap_bound}");
+/// Every byte buffered is one of the input and in one buffer, which at most doubles to take it. A
+/// buffer that moves is there twice for a moment. So this holds whatever became of the units.
+fn check_heap_bound(limits: Limits, data_len: usize, peak_pes_pids: usize, grew: usize) {
+    // The PIDs of a new table may take slots before those of the one before give theirs up.
+    let slots = usize::from(limits.max_pes_pids).min(2 * peak_pes_pids);
+    let (reserve, unit_max) =
+        (limits.pes_reserve_bytes.max(MIN_PES_BYTES) as usize, limits.max_pes_bytes as usize);
+    let buffered = data_len.saturating_mul(3).min((slots + 1) * unit_max);
+    let bound = slots * reserve + buffered;
+    assert!(grew <= bound, "Demux heap grew {grew} bytes on {data_len}, bound {bound}");
 }
 
 fuzz_target!(|input: &[u8]| {
@@ -2570,6 +2670,7 @@ fuzz_target!(|input: &[u8]| {
         let pool = &mut *pool_ref;
 
         check_time(raw_data, &mut pool.time_spans);
+        check_span_ops(raw_data, &mut pool.time_spans);
 
         let preset = knobs.preset_index();
         let config = config_for(preset);
@@ -2610,6 +2711,7 @@ fuzz_target!(|input: &[u8]| {
             Some(&mut pool.pid_offsets),
         );
         let whole_grew = heap_growth(whole_mark);
+        check_heap_bound(config.limits, data.len(), whole.peak_pes_pids, whole_grew);
 
         let saw_too_large = anomaly_count(&whole.stats, AnomalyKind::PesTooLarge) > 0;
         let saw_alloc_err = anomaly_count(&whole.stats, AnomalyKind::PesAlloc) > 0;
@@ -2620,19 +2722,7 @@ fuzz_target!(|input: &[u8]| {
             let chunked =
                 run_demux(&mut pool.demux_chunked[preset], data, chunk_size, knobs, 0, None, None);
             let grew = heap_growth(heap_before);
-            let dropped_possible = saw_too_large
-                || knobs.lifecycle_mode() == 1
-                || knobs.lifecycle_mode() == 2
-                || chunked.primary.most_programs > 0;
-            check_heap_bound(
-                config.limits,
-                data.len(),
-                chunked.peak_pes_pids,
-                chunked.peak_pes_cap,
-                chunked.primary.largest_unit.max(chunked.secondary.largest_unit),
-                dropped_possible,
-                grew,
-            );
+            check_heap_bound(config.limits, data.len(), chunked.peak_pes_pids, grew);
             assert_eq!(whole.primary, chunked.primary, "chunking changed primary digest");
             assert_eq!(whole.secondary, chunked.secondary, "chunking changed secondary digest");
             assert_eq!(whole.stats, chunked.stats, "chunking changed stats");
@@ -2670,8 +2760,17 @@ fuzz_target!(|input: &[u8]| {
             let split = split_offset(data.len(), knobs);
             let mut fresh = Demux::new(config).expect("valid preset config");
             let fresh_knobs = Knobs { flow: knobs.flow & 0x3F, ..knobs };
+            // No buffer is warm here, so the bound is at its tightest.
+            let fresh_mark = heap_mark();
             let fresh_out =
                 run_demux(&mut fresh, &data[split..], usize::MAX, fresh_knobs, 0, None, None);
+            let fresh_grew = heap_growth(fresh_mark);
+            check_heap_bound(
+                config.limits,
+                data.len() - split,
+                fresh_out.peak_pes_pids,
+                fresh_grew,
+            );
             assert_eq!(whole.secondary, fresh_out.primary, "reset left stale state");
             assert_eq!(whole.stats, fresh_out.stats, "reset left stale stats");
         }

@@ -465,6 +465,18 @@ fn seed_resync_size_change() -> Vec<u8> {
     out
 }
 
+/// One unit that is most of the file, all of it behind the split a fresh demuxer starts at, so a
+/// buffer grown too far shows against the size of the input.
+fn seed_one_unit() -> Vec<u8> {
+    let mut ts = TsWriter::new();
+    ts.null_packets(5);
+    ts.section(PID_PAT, &pat_section(1, 0, true, 0, &[(1, 0x1000)]));
+    ts.section(0x1000, &pmt_section(1, 0, true, 0x0100, &[], &[(0x1B, 0x0100, &[])]));
+    ts.pes(0x0100, 0x40, &pes_packet(0xE0, Some(90_000), None, &[0x5A; 4200], true), 180);
+    ts.null_packets(1);
+    ts.out
+}
+
 /// Synthetic `(name, knobs, bytes)` corpus entries for `mpegts_demux`.
 pub fn synthetic_seeds() -> Vec<(&'static str, [u8; 4], Vec<u8>)> {
     vec![
@@ -476,6 +488,7 @@ pub fn synthetic_seeds() -> Vec<(&'static str, [u8; 4], Vec<u8>)> {
         ("syn_multi_psi", [0x01, 0x03, 0x00, 0x00], seed_multi_section_psi()),
         ("syn_table_debt", [0x04, 0x03, 0x00, 0x00], seed_table_debt_hold()),
         ("syn_pes_edges", [0x02, 0x17, 0x4C, 0x02], seed_pes_edge_cases()),
+        ("syn_one_unit", [0x84, 0x03, 0x00, 0x03], seed_one_unit()),
         ("syn_resync_size", [0x04, 0x03, 0x00, 0x03], seed_resync_size_change()),
         // Structured synthesis opcode seeds (1-byte size selector + 4-byte opcodes).
         (
@@ -512,7 +525,7 @@ mod tests {
     #[test]
     fn synthetic_seeds_are_non_empty_and_framed() {
         let seeds = synthetic_seeds();
-        assert_eq!(seeds.len(), 11);
+        assert_eq!(seeds.len(), 12);
         for (name, knobs, bytes) in &seeds {
             assert!(!bytes.is_empty(), "{name} should not be empty");
             if knobs[2] & 0x02 != 0 {
@@ -521,7 +534,7 @@ mod tests {
         }
         let debt = &seeds[6].2;
         assert!(debt.len() >= 26 * PACKET_LEN);
-        let resync = &seeds[8].2;
+        let resync = &seeds[9].2;
         assert!(resync.len() > 17 * 1024);
     }
 }

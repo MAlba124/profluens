@@ -30,8 +30,9 @@ const TICK_NS: u64 = 11_111;
 const CLIP_UNITS: usize = 30;
 const GROUP_UNITS: usize = 15;
 const AAC_CONFIG_LEN: usize = 2;
-/// The sound of the clip ends this far behind its last picture, where the next part starts.
-const AUDIO_TAIL_NS: u64 = 72_000_000;
+/// The sound of the clip ends this far behind its last picture, where the next part starts, and
+/// two ticks as a base may be noted at either.
+const AUDIO_TAIL_NS: u64 = 72_000_000 + 2 * TICK_NS;
 const TICKS_WRAP: u64 = 1 << 33;
 
 const PARTS_MAX: usize = 5;
@@ -64,6 +65,8 @@ pub struct Plan {
     chunk: usize,
     /// The demuxer reads the ranges it asks for and seeks by time, else by byte.
     pull: bool,
+    /// The demuxer knows how long the file is, without that a pulled seek never bisects.
+    len_known: bool,
 }
 
 impl Plan {
@@ -76,6 +79,7 @@ impl Plan {
         let seek_count = 1 + usize::from((head >> 2) & 3);
         let chunk = CHUNKS[usize::from((head >> 4) & 3)];
         let pull = head & 0x40 != 0;
+        let len_known = head & 0x80 != 0;
         let mut parts = [Part::default(); PARTS_MAX];
         for part in &mut parts[..part_count] {
             let knob = next();
@@ -91,7 +95,7 @@ impl Plan {
             seek.after = 1 + usize::from(next()) % (3 * CLIP_UNITS);
             seek.key = usize::from(next()) % (part_count * CLIP_UNITS / GROUP_UNITS);
         }
-        Plan { parts, part_count, seeks, seek_count, chunk, pull }
+        Plan { parts, part_count, seeks, seek_count, chunk, pull, len_known }
     }
 }
 
@@ -296,14 +300,18 @@ fn splice(plan: &Plan) -> (Vec<u8>, Vec<u64>) {
 fn drive(
     file: &Arc<[u8]>,
     chunk: usize,
-    pull: bool,
+    (pull, len_known): (bool, bool),
     seeks: &[(usize, u64, u64)],
 ) -> Result<Vec<Phase>, Broke> {
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let shared: Arc<dyn Clock> = Arc::new(clock);
     let mut pipe = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
     let src = pipe.add(MemSrc::of(Arc::clone(file), chunk, pull));
-    let demux = pipe.add(TsDemux::new(file[..CLIP.len()].to_vec()));
+    let mut demux = TsDemux::new(file[..CLIP.len()].to_vec());
+    if len_known {
+        demux = demux.with_len(file.len() as u64);
+    }
+    let demux = pipe.add(demux);
     pipe.link(src.src(OUT), demux.sink(TsDemux::IN)).map_err(|_| Broke::Setup("link"))?;
     pipe.set_select_all(false);
     pipe.preroll().map_err(|_| Broke::Setup("preroll"))?;
@@ -389,7 +397,8 @@ fn check(
     linear: &Phase,
     sought: usize,
     (pull, last): (bool, bool),
-) -> Result<(), Broke> {
+) -> Result<usize, Broke> {
+    let mut end = 0;
     for ((stream, units), (_, whole)) in phase.streams().into_iter().zip(linear.streams()) {
         let spot = place(units, whole).map_err(|unit| Broke::Restamped {
             stream,
@@ -411,17 +420,40 @@ fn check(
         if stream == Stream::Video && !units.is_empty() && !lands {
             return Err(Broke::Landed { phase: index, at: spot.start, want: sought });
         }
+        end = if stream == Stream::Video { spot.end } else { end };
+    }
+    Ok(end)
+}
+
+fn ascends((index, phase): (usize, &Phase)) -> Result<(), Broke> {
+    for (stream, units) in phase.streams() {
+        let slack = if stream == Stream::Audio { AUDIO_TAIL_NS } else { 0 };
+        if let Some(unit) = stepped_back(units, slack) {
+            return Err(Broke::SteppedBack { stream, phase: index, unit });
+        }
     }
     Ok(())
 }
 
+/// Whether the pictures of a last phase are the last of the file by their bytes, whatever the
+/// stamps. The sound of a landing that missed may be out ahead of its own.
+fn ends_alike(phase: &Phase, linear: &Phase) -> Result<(), Broke> {
+    let (units, want) = (phase.video.len(), linear.video.len());
+    let tail = linear.video.get(want.saturating_sub(units)..).unwrap_or(&[]);
+    match phase.video.iter().map(|unit| unit.1).eq(tail.iter().map(|unit| unit.1)) {
+        true => Ok(()),
+        false => Err(Broke::Units { stream: Stream::Video, units, want }),
+    }
+}
+
 /// Time never steps back and a seek plays on to the end. What was read on from the start is
-/// stamped as then, and what a seek ahead of that stamped right stays right. A pulled seek finds
-/// its own way, so it is right wherever it goes.
+/// stamped as then, and what a seek ahead of that stamped right stays right. A pulled seek goes by
+/// what was read, so it is right wherever it goes. With the length known it bisects over bytes
+/// not read, where a break it cannot know of may hold the same stamps.
 pub fn run(plan: &Plan) -> Result<(), Broke> {
     let (file, keys) = splice(plan);
     let file: Arc<[u8]> = Arc::from(file);
-    let linear = drive(&file, plan.chunk, false, &[])?.pop().unwrap_or_default();
+    let linear = drive(&file, plan.chunk, (false, false), &[])?.pop().unwrap_or_default();
     let want = plan.part_count * CLIP_UNITS;
     if linear.video.len() != want {
         return Err(Broke::Units { stream: Stream::Video, units: linear.video.len(), want });
@@ -431,26 +463,30 @@ pub fn run(plan: &Plan) -> Result<(), Broke> {
         .iter()
         .map(|seek| (seek.after, keys[seek.key], time_of(seek.key * GROUP_UNITS)))
         .collect();
-    let phases = drive(&file, plan.chunk, plan.pull, &seeks)?;
-    for (index, phase) in std::iter::once(&linear).chain(&phases).enumerate() {
-        for (stream, units) in phase.streams() {
-            let slack = if stream == Stream::Audio { AUDIO_TAIL_NS } else { 0 };
-            if let Some(unit) = stepped_back(units, slack) {
-                return Err(Broke::SteppedBack { stream, phase: index.saturating_sub(1), unit });
-            }
-        }
-    }
+    let phases = drive(&file, plan.chunk, (plan.pull, plan.len_known), &seeks)?;
+    ascends((0, &linear))?;
     let (mut reached, mut ahead) = (0, 0..0);
     let starts = std::iter::once(0).chain(plan.seeks.iter().map(|seek| seek.key * GROUP_UNITS));
     for (index, (phase, start)) in phases.iter().zip(starts).enumerate() {
         let last = index + 1 == phases.len();
         let held = check((index, phase), &linear, start, (plan.pull, last));
         let end = start + phase.video.len();
-        if index == 0 || start < reached {
-            held?;
-            (reached, ahead) = (reached.max(end), 0..0);
-        } else if plan.pull {
-            held?;
+        if plan.pull && plan.len_known && index > 0 && start >= reached {
+            // it landed in what was read and is right, so what it read on is known
+            if let Ok(end) = held
+                && end > 0
+                && end - phase.video.len() <= reached
+            {
+                reached = reached.max(end);
+            }
+            if last {
+                ends_alike(phase, &linear)?;
+            }
+            continue;
+        }
+        ascends((index, phase))?;
+        if index == 0 || start < reached || plan.pull {
+            (reached, ahead) = (reached.max(held?), 0..0);
         } else if ahead.contains(&start) {
             held?;
             ahead.end = ahead.end.max(end);
@@ -507,13 +543,61 @@ mod tests {
         assert_eq!(run(&Plan::decode(&[0x42, 3, 0, 0, 0, 34, 4])), Ok(()));
     }
 
+    /// With the length known it bisects, a landing that missed is read again further back.
+    #[test]
+    fn a_bisected_seek_over_breaks_plays_as_the_read_did() {
+        assert_eq!(run(&Plan::decode(&[0xC5, 3, 4, 5, 0, 2, 47, 5])), Ok(()));
+        assert_eq!(run(&Plan::decode(&[0xC2, 0, 0, 0, 0, 0, 6])), Ok(()));
+    }
+
+    /// Parts alike. A seek to an unread one is a guess stamped as one ahead of it, its keyframe
+    /// makes way in the index for the one the read on from the start finds there.
+    #[test]
+    fn a_keyframe_of_a_wrong_guess_leaves_the_index() {
+        assert_eq!(run(&Plan::decode(&[0xCA, 0, 0, 0, 0, 0, 6, 0, 0, 55, 4])), Ok(()));
+    }
+
+    /// The seek lands at the end of the file ahead of its base, then far back in what was read.
+    #[test]
+    fn a_landing_far_ahead_leaves_the_prefix_as_it_was() {
+        let plan = [0xCB, 0, 0, 0x80, 0, 0xD7, 0, 0, 0x1A, 7, 0x22, 7, 0x36, 1, 0x4A, 0];
+        assert_eq!(run(&Plan::decode(&plan)), Ok(()));
+    }
+
+    /// A landing that missed is read again from the prefix on over breaks, and sought again.
+    #[test]
+    fn what_a_second_landing_read_on_stays_known() {
+        assert_eq!(run(&Plan::decode(&[0xCB, 0, 0, 0, 0, 0, 0, 9, 89, 0, 0, 7])), Ok(()));
+    }
+
+    /// A landing ahead takes its keyframe for one of the time base before, which none tells wrong
+    /// until the keyframe that is of that time is read.
+    #[test]
+    fn a_keyframe_read_outdoes_one_of_the_same_time_further_on() {
+        let plans: [&[u8]; 2] = [
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF7, 0xFF,
+                0xFF, 0xFF, 0xFF, 0x67, 0x77, 0x6D, 0x07, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x40, 0x02,
+                0x41, 0xEF, 0x54, 0xEA,
+            ],
+            &[
+                0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x67,
+                0x77, 0x6D, 0x07, 0x00, 0xFF, 0xFF,
+            ],
+        ];
+        for plan in plans {
+            assert_eq!(run(&Plan::decode(plan)), Ok(()));
+        }
+    }
+
     /// The sound of a part runs one frame of 1024 samples a unit.
     #[test]
     fn a_shifted_clip_is_stamped_from_zero() {
         let mut plan = Plan::decode(&[]);
         plan.parts[0].shift = 40 * 90_000;
         let (file, _) = splice(&plan);
-        let read = drive(&Arc::from(file), plan.chunk, false, &[]).expect("read").remove(0);
+        let read =
+            drive(&Arc::from(file), plan.chunk, (false, false), &[]).expect("read").remove(0);
         let frame = |unit: usize| (unit as u64 * 1024 * 1_000_000_000) / 48_000;
         for unit in 0..95 {
             let stamp = read.audio[unit].0.expect("stamped");

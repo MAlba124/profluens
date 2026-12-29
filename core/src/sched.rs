@@ -1192,8 +1192,9 @@ impl Group {
                 let plays_out = queued.is_some();
                 if plays_out || self.ctxs[0].keep_input_ahead(input, head.rows_in) {
                     if !plays_out {
-                        // It stands in on a dead ring until the rows ahead of its own are taken.
-                        (head.data, head.marked) = (spsc(1).1, false);
+                        // It stands in on a dead ring until the rows ahead of its own are taken,
+                        // for no flush of its feeder to reach the head by.
+                        (head.data, head.marked, head.held) = (spsc(1).1, false, Arc::default());
                     }
                     self.cuts_due.extend((!replaced).then_some(pad));
                     continue;

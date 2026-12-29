@@ -2550,8 +2550,9 @@ fn a_queued_producer_cut_for_no_other_lets_the_one_ahead_play_out() {
 }
 
 /// Six rows that a paced sink holds while the source of them has drained, and the one of `total`
-/// rows that took its place is removed as `how` says, for one of four rows if `replaced`.
-fn cut_once_handed_over(how: Leave, total: u64, replaced: bool) -> Vec<What> {
+/// rows that took its place is removed as `how` says, for one of four rows if `replaced`. A flush
+/// of the removed one follows if `flushed`.
+fn cut_once_handed_over(how: Leave, total: u64, replaced: bool, flushed: bool) -> Vec<What> {
     let mut r = Rig::new();
     let sink = r.p.add(Node { paced: true, ..r.node(&RATED_SINK, Role::Sink) });
     r.p.set_queue_capacity(sink, 32);
@@ -2567,8 +2568,12 @@ fn cut_once_handed_over(how: Leave, total: u64, replaced: bool) -> Vec<What> {
         }
     }
     let next = swap_queued(&mut r, &mut run, (first, Leave::Drain), sink, Some(total));
-    let gone = (next.expect("queued"), how);
-    swap_queued(&mut r, &mut run, gone, sink, replaced.then_some(4));
+    let gone = next.expect("queued");
+    swap_queued(&mut r, &mut run, (gone, how), sink, replaced.then_some(4));
+    if flushed {
+        let scope = BranchScope::new([], [gone]);
+        run.control().branch_flush_scope(Timestamp::ZERO, scope).expect("flush");
+    }
     assert!(r.run(&mut run, &mut Rng(0), None), "the run ends, {:?}", outcomes(&run));
     run.finish().expect("finish");
     assert_eq!(r.count(sink, What::Eos), 1);
@@ -2582,9 +2587,19 @@ fn a_cut_leaves_the_rows_the_sink_holds_of_the_producer_before() {
         for (how, replaced) in [(Leave::Cut, true), (Leave::Cut, false), (Leave::Drain, false)] {
             let mut want: Vec<What> = handed_over(6).skip(1).collect();
             want.extend(replaced.then(|| handed_over(4)).into_iter().flatten());
-            let saw = cut_once_handed_over(how, total, replaced);
+            let saw = cut_once_handed_over(how, total, replaced, false);
             assert_eq!(saw, want, "{how:?} {total} replaced {replaced}");
         }
+    }
+}
+
+#[test]
+fn a_flush_of_a_cut_producer_leaves_the_rows_the_sink_holds_of_the_one_before() {
+    for (total, replaced) in [(1, true), (1, false), (30, true), (30, false)] {
+        let mut want: Vec<What> = handed_over(6).skip(1).collect();
+        want.extend(replaced.then(|| handed_over(4)).into_iter().flatten());
+        let saw = cut_once_handed_over(Leave::Cut, total, replaced, true);
+        assert_eq!(saw, want, "{total} replaced {replaced}");
     }
 }
 

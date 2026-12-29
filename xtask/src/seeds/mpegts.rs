@@ -301,6 +301,8 @@ fn seed_descriptors_crypto_conflict() -> Vec<u8> {
     let dvb_ac3: &[u8] = &[0x6A, 0x01, 0x00, 0x0A, 0x04, b'd', b'e', b'u', 0x00];
     let dvb_eac3: &[u8] = &[0x7A, 0x01, 0x00];
     let id3_desc: &[u8] = &[0x26, 0x09, 0x01, 0x00, 0xFF, b'I', b'D', b'3', b' ', 0x00, 0x0F];
+    let id3_ext_desc: &[u8] =
+        &[0x26, 0x0D, 0xFF, 0xFF, b'I', b'D', b'3', b' ', 0xFF, b'I', b'D', b'3', b' ', 0x00, 0x0F];
     let sample_ac3: &[u8] = &[0x0F, 0x04, b'a', b'c', b'3', b'd'];
     let sample_eac3: &[u8] = &[0x0F, 0x04, b'e', b'c', b'3', b'd'];
     let trunc_desc: &[u8] = &[0x0A, 0x20, b'f', b'r', b'a'];
@@ -312,6 +314,7 @@ fn seed_descriptors_crypto_conflict() -> Vec<u8> {
         (0x06, 0x0103, dvb_ac3),
         (0x06, 0x0104, dvb_eac3),
         (0x15, 0x0105, id3_desc),
+        (0x15, 0x010B, id3_ext_desc),
         (0xDB, 0x0106, &[]),
         (0xCF, 0x0107, &[]),
         (0xC1, 0x0108, sample_ac3),
@@ -371,17 +374,25 @@ fn seed_multi_section_psi() -> Vec<u8> {
     ts.out
 }
 
-/// Rapid PAT/PMT churn exceeding TABLE_WORK_ALLOWANCE to exercise hold() and release_held().
+/// Rapid packed PAT/PMT burst exceeding TABLE_WORK_ALLOWANCE (1 MiB) across all presets.
 fn seed_table_debt_hold() -> Vec<u8> {
     let mut ts = TsWriter::new();
-    for step in 0..48u8 {
-        let pmt_pid = 0x1000 + u16::from(step & 0x03);
-        ts.section(PID_PAT, &pat_section(u16::from(step), step & 0x1F, true, 0, &[(1, pmt_pid)]));
-        ts.section(
-            pmt_pid,
-            &pmt_section(1, step & 0x1F, true, 0x0100, &[], &[(0x1B, 0x0100, &[])]),
-        );
+    // 26 packets * 11 back-to-back 16-byte PAT sections = 286 applied PATs (> 1.17M base work).
+    for packet_index in 0..26u16 {
+        let mut body = [0xFFu8; 184];
+        body[0] = 0;
+        let mut pos = 1usize;
+        for sec_index in 0..11u16 {
+            let seq = packet_index * 11 + sec_index;
+            let pmt_pid = 0x1000 + (seq & 0x03);
+            let pat = pat_section(seq, (seq & 0x1F) as u8, true, 0, &[(1, pmt_pid)]);
+            body[pos..pos + pat.len()].copy_from_slice(&pat);
+            pos += pat.len();
+        }
+        let pkt = ts.build_packet(PID_PAT, true, 0, None, &body, 0);
+        ts.emit(pkt);
     }
+    ts.section(0x1000, &pmt_section(1, 1, true, 0x0100, &[], &[(0x1B, 0x0100, &[])]));
     ts.null_packets(12);
     ts.out
 }
@@ -458,19 +469,20 @@ fn seed_resync_size_change() -> Vec<u8> {
 pub fn synthetic_seeds() -> Vec<(&'static str, [u8; 4], Vec<u8>)> {
     vec![
         ("syn_pmt_follow", [0x04, 0x03, 0x00, 0x00], seed_pmt_follow()),
-        ("syn_pmt_follow_sel", [0x12, 0x0B, 0x24, 0x08], seed_pmt_follow()),
+        ("syn_pmt_follow_sel", [0x12, 0x0B, 0x24, 0x00], seed_pmt_follow()),
         ("syn_shared_pmt_swap", [0x03, 0x07, 0x08, 0x03], seed_shared_pmt_pat_swap()),
         ("syn_desc_crypto", [0x04, 0x03, 0x00, 0x01], seed_descriptors_crypto_conflict()),
         ("syn_desc_crypto_clean", [0x0B, 0x13, 0x80, 0x03], seed_descriptors_crypto_conflict()),
         ("syn_multi_psi", [0x01, 0x03, 0x00, 0x00], seed_multi_section_psi()),
-        ("syn_table_debt", [0x08, 0x03, 0x00, 0x00], seed_table_debt_hold()),
+        ("syn_table_debt", [0x04, 0x03, 0x00, 0x00], seed_table_debt_hold()),
         ("syn_pes_edges", [0x02, 0x17, 0x4C, 0x02], seed_pes_edge_cases()),
         ("syn_resync_size", [0x04, 0x03, 0x00, 0x03], seed_resync_size_change()),
-        // Structured synthesis opcode seeds (knob_mut bit 1 set).
+        // Structured synthesis opcode seeds (1-byte size selector + 4-byte opcodes).
         (
             "syn_opcodes_a",
             [0x04, 0x0B, 0x02, 0x00],
             vec![
+                0, // initial_size Ts188
                 0, 0, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 2, 0, 0x88, 64, 3, 1, 0x04, 32, 4, 0, 0x08, 40,
                 6, 0, 1, 3, 7, 0, 9, 1, 9, 2, 0, 0, 10, 0, 0, 0, 11, 1, 0, 0,
             ],
@@ -479,7 +491,8 @@ pub fn synthetic_seeds() -> Vec<(&'static str, [u8; 4], Vec<u8>)> {
             "syn_opcodes_b",
             [0x99, 0x2F, 0x42, 0x01],
             vec![
-                1, 0, 0, 1, 1, 1, 1, 0x0D, 2, 0, 0x08, 80, 5, 0, 0, 0, 8, 0, 0x55, 0x05, 12, 16,
+                1, // initial_size M2ts192
+                0, 0, 0, 1, 1, 1, 1, 0x0D, 2, 0, 0x08, 80, 5, 0, 0, 0, 8, 0, 0x55, 0x05, 12, 16,
                 0x22, 0, 15, 1, 0, 0, 0, 2, 0, 1, 1, 2, 0, 0x0A, 2, 0, 0x04, 48,
             ],
         ),
@@ -500,9 +513,14 @@ mod tests {
     fn synthetic_seeds_are_non_empty_and_framed() {
         let seeds = synthetic_seeds();
         assert_eq!(seeds.len(), 11);
-        for (name, _, bytes) in &seeds {
+        for (name, knobs, bytes) in &seeds {
             assert!(!bytes.is_empty(), "{name} should not be empty");
+            if knobs[2] & 0x02 != 0 {
+                assert!(bytes.len() > 1 && (bytes.len() - 1).is_multiple_of(4), "{name} alignment");
+            }
         }
+        let debt = &seeds[6].2;
+        assert!(debt.len() >= 26 * PACKET_LEN);
         let resync = &seeds[8].2;
         assert!(resync.len() > 17 * 1024);
     }

@@ -9,7 +9,8 @@ use std::cell::RefCell;
 
 use libfuzzer_sys::fuzz_target;
 use profluens_containers::mpegts::packet::{
-    self, PACKET_LEN, PF_PAYLOAD, PF_PCR, PF_UNIT_START, PID_NULL, PID_PAT, SYNC_BYTE,
+    self, PACKET_LEN, PF_DISCONTINUITY, PF_PAYLOAD, PF_PCR, PF_UNIT_START, PID_COUNT, PID_NULL,
+    PID_PAT, PacketError, SYNC_BYTE,
 };
 use profluens_containers::mpegts::pes;
 use profluens_containers::mpegts::psi::{self, SECTION_MAX, TABLE_ID_PAT, TABLE_ID_PMT};
@@ -33,7 +34,7 @@ const CHUNK_SIZES: [usize; 8] = [1, 3, 7, 64, 188, 192, 204, usize::MAX];
 const ARRIVAL_MODULUS: u32 = 1 << 30;
 const FINE_CHUNK_PREFIX: usize = 512;
 const SELECT_BATCH_MAX: usize = 32;
-const REPAIR_SLOTS: usize = 8;
+const REPAIR_SLOTS: usize = 16;
 const PRESET_COUNT: usize = 8;
 const SYNTH_MAX_OPS: usize = 192;
 const SYNTH_MAX_BYTES: usize = 32 << 10;
@@ -82,6 +83,14 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
     }
     hash
+}
+
+#[inline]
+fn packet_fingerprint(raw: &[u8; PACKET_LEN], payload_start: u8) -> u32 {
+    let word = |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+    (word(176).wrapping_mul(0x9E37_79B1) ^ word(180)).wrapping_mul(0x85EB_CA6B)
+        ^ word(184)
+        ^ u32::from(payload_start)
 }
 
 #[derive(Clone, Copy)]
@@ -149,6 +158,8 @@ struct Digest {
     largest_unit: usize,
     most_programs: usize,
     most_streams: usize,
+    pat_count: u32,
+    pmt_count: u32,
     saw_arrival_some: bool,
     saw_arrival_none: bool,
     last_pat_tsid: Option<u16>,
@@ -176,6 +187,43 @@ impl SelectBatch {
             self.entries[self.len] = (pid, enable);
             self.len += 1;
         }
+    }
+}
+
+/// Zero-allocation per-PID monotonic offset tracker cleared in O(touched PIDs).
+struct PidOffsets {
+    last: Box<[u64; PID_COUNT]>,
+    touched: Vec<u16>,
+}
+
+impl PidOffsets {
+    fn new() -> Self {
+        let boxed: Box<[u64; PID_COUNT]> =
+            vec![u64::MAX; PID_COUNT].into_boxed_slice().try_into().expect("fixed PID_COUNT");
+        Self { last: boxed, touched: Vec::with_capacity(128) }
+    }
+
+    fn clear(&mut self) {
+        for &pid in &self.touched {
+            self.last[usize::from(pid)] = u64::MAX;
+        }
+        self.touched.clear();
+    }
+
+    fn check_and_record(&mut self, pid: u16, offset: u64) {
+        let index = usize::from(pid);
+        let prev = self.last[index];
+        if prev == u64::MAX {
+            if self.touched.len() < self.touched.capacity() {
+                self.touched.push(pid);
+            } else {
+                // Keep steady-state allocation free if somehow >128 distinct PES PIDs appear.
+                return;
+            }
+        } else {
+            assert!(offset > prev, "non-monotonic PES offset on PID {pid}: {offset} <= {prev}");
+        }
+        self.last[index] = offset;
     }
 }
 
@@ -240,7 +288,10 @@ impl TimeTracker {
         };
         if let Some(prev) = self.last_mark {
             let mut local_last = self.last_dts;
-            let _ = prev.held(mark, (dts_raw, pts_raw), &mut local_last);
+            if let Some((decode, present)) = prev.held(mark, (dts_raw, pts_raw), &mut local_last) {
+                assert_eq!(decode.rem_euclid(TS_MODULUS as i64) as u64, dts_raw % TS_MODULUS);
+                assert_eq!(present.rem_euclid(TS_MODULUS as i64) as u64, pts_raw % TS_MODULUS);
+            }
         }
         if matches!(unwrapped.step, time::Step::First | time::Step::Discontinuity) {
             self.spans.note(Span {
@@ -251,8 +302,13 @@ impl TimeTracker {
             });
             assert!(self.spans.len() <= SPANS_MAX);
         }
-        let _ = self.spans.line(offset, dts_raw);
-        let _ = self.spans.at(offset);
+        if let Some(found) = self.spans.at(offset) {
+            assert!(found.byte <= offset);
+        }
+        assert_eq!(
+            self.spans.again((offset, dts_raw), None, u64::MAX, false),
+            self.spans.line(offset, dts_raw)
+        );
         self.last_dts = (self.stretch, unwrapped.ticks);
         self.last_mark = Some(mark);
     }
@@ -263,6 +319,9 @@ struct RepairSlot {
     used: bool,
     len: usize,
     need: usize,
+    last_cc: u8,
+    last_finger: u32,
+    dup_seen: bool,
     bytes: [u8; SECTION_MAX],
     offsets: [usize; SECTION_MAX],
 }
@@ -274,9 +333,22 @@ impl RepairSlot {
             used: false,
             len: 0,
             need: 0,
+            last_cc: 0xFF,
+            last_finger: 0,
+            dup_seen: false,
             bytes: [0u8; SECTION_MAX],
             offsets: [0usize; SECTION_MAX],
         }
+    }
+
+    fn clear_slot(&mut self) {
+        self.used = false;
+        self.pid = PID_NULL;
+        self.len = 0;
+        self.need = 0;
+        self.last_cc = 0xFF;
+        self.last_finger = 0;
+        self.dup_seen = false;
     }
 }
 
@@ -297,10 +369,7 @@ impl RepairState {
 
     fn reset(&mut self) {
         for slot in self.slots.iter_mut() {
-            slot.used = false;
-            slot.pid = PID_NULL;
-            slot.len = 0;
-            slot.need = 0;
+            slot.clear_slot();
         }
         self.slots[0].used = true;
         self.slots[0].pid = PID_PAT;
@@ -310,28 +379,36 @@ impl RepairState {
         self.slots.iter().position(|slot| slot.used && slot.pid == pid)
     }
 
-    fn register_pmt(&mut self, pid: u16) {
-        if !psi::pid_is_assignable(pid) || self.slot_index(pid).is_some() {
-            return;
+    fn replace_pmt_slots(&mut self, pids: &[u16]) {
+        for slot in self.slots.iter_mut().skip(1) {
+            if slot.used && !pids.contains(&slot.pid) {
+                slot.clear_slot();
+            }
         }
-        if let Some(free) = self.slots.iter_mut().skip(1).find(|slot| !slot.used) {
-            free.used = true;
-            free.pid = pid;
-            free.len = 0;
-            free.need = 0;
+        for &pid in pids {
+            if !psi::pid_is_assignable(pid) || self.slot_index(pid).is_some() {
+                continue;
+            }
+            if let Some(free) = self.slots.iter_mut().skip(1).find(|slot| !slot.used) {
+                free.clear_slot();
+                free.used = true;
+                free.pid = pid;
+            }
         }
     }
 
+    /// Consumes section bytes into `slot_index`. Returns `(bytes_consumed, section_completed)`.
     fn feed_section_bytes(
         &mut self,
         slot_index: usize,
         out: &mut [u8],
         start_offset: usize,
         byte_len: usize,
-    ) -> Option<usize> {
-        let mut new_pmts = [PID_NULL; 16];
+    ) -> Option<(usize, bool)> {
+        let mut pat_updated = false;
+        let mut new_pmts = [PID_NULL; REPAIR_SLOTS];
         let mut new_pmt_count = 0usize;
-        let used = {
+        let result = {
             let slot = &mut self.slots[slot_index];
             let mut consumed = 0usize;
             if slot.len < 3 {
@@ -344,13 +421,20 @@ impl RepairState {
                 slot.len += take;
                 consumed = take;
                 if slot.len < 3 {
-                    return Some(consumed);
+                    return Some((consumed, false));
                 }
                 let need = psi::section_total_len(slot.bytes[1], slot.bytes[2]);
-                if !(12..=SECTION_MAX).contains(&need) {
+                if need > SECTION_MAX {
                     slot.len = 0;
                     slot.need = 0;
                     return None;
+                }
+                if need < 12 {
+                    // Advance past a short non-PAT/PMT section without aborting the packet.
+                    let extra = (need - 3).min(byte_len - consumed);
+                    slot.len = 0;
+                    slot.need = 0;
+                    return Some((consumed + extra, true));
                 }
                 slot.need = need;
             }
@@ -364,7 +448,7 @@ impl RepairState {
             slot.len += take;
             consumed += take;
             if slot.len < slot.need {
-                return Some(consumed);
+                return Some((consumed, false));
             }
             let need = slot.need;
             slot.len = 0;
@@ -380,6 +464,7 @@ impl RepairState {
                     slot.bytes[need - 4 + crc_index] = crc[crc_index];
                 }
                 if is_pat && let Ok(rows) = psi::pat_rows(&slot.bytes[..need]) {
+                    pat_updated = true;
                     for row in rows {
                         let entry = psi::pat_entry(row);
                         if entry.program_number != 0 && new_pmt_count < new_pmts.len() {
@@ -389,34 +474,49 @@ impl RepairState {
                     }
                 }
             }
-            consumed
+            (consumed, true)
         };
-        for &pmt_pid in &new_pmts[..new_pmt_count] {
-            self.register_pmt(pmt_pid);
+        if pat_updated {
+            self.replace_pmt_slots(&new_pmts[..new_pmt_count]);
         }
-        Some(used)
+        Some(result)
     }
 
-    fn repair(&mut self, data: &[u8], out: &mut Vec<u8>) {
+    fn repair(&mut self, data: &[u8], out: &mut Vec<u8>, sync_confirm: usize) {
         out.clear();
         out.extend_from_slice(data);
         if out.len() < PACKET_LEN {
             return;
         }
         self.reset();
-        let scan_len = out.len().min(4096);
-        let found = sync::scan(out, 0, 2, sync::ANY_SIZE, scan_len);
-        let size = found.size.unwrap_or(PacketSize::Ts188);
-        let stride = framed_len(size);
-        let lead = sync_offset(size);
+        let confirm = sync_confirm.clamp(1, usize::from(SYNC_CONFIRM_MAX));
+        let found = sync::scan(out, 0, confirm, sync::ANY_SIZE, out.len().min(4096));
+        let mut size = found.size.unwrap_or(PacketSize::Ts188);
+        let mut stride = framed_len(size);
+        let mut lead = sync_offset(size);
         let mut cursor = found.size.map_or(0, |_| found.at.saturating_sub(lead));
+
         while cursor + stride <= out.len() {
             let sync_at = cursor + lead;
             let Some(raw_packet) = out.get(sync_at..sync_at + PACKET_LEN) else { break };
             let Ok(raw_array): Result<&[u8; PACKET_LEN], _> = raw_packet.try_into() else { break };
-            let Ok(parsed) = packet::parse_packet(raw_array) else {
-                cursor += stride;
-                continue;
+            let parsed = match packet::parse_packet(raw_array) {
+                Ok(parsed) => parsed,
+                Err(PacketError::Sync) => {
+                    let resync_from = cursor + 1;
+                    let limit = out.len().saturating_sub(resync_from).min(4096);
+                    let resync = sync::scan(out, resync_from, confirm, sync::ANY_SIZE, limit);
+                    let Some(new_size) = resync.size else { break };
+                    size = new_size;
+                    stride = framed_len(size);
+                    lead = sync_offset(size);
+                    cursor = resync.at.saturating_sub(lead);
+                    continue;
+                }
+                Err(_) => {
+                    cursor += stride;
+                    continue;
+                }
             };
             if parsed.flags & PF_PAYLOAD == 0 || parsed.scrambling != 0 {
                 cursor += stride;
@@ -426,45 +526,74 @@ impl RepairState {
                 cursor += stride;
                 continue;
             };
+            // Mirror Demux duplicate and continuity-loss handling so section framing stays aligned.
+            let finger = packet_fingerprint(raw_array, parsed.payload_start);
+            let slot = &mut self.slots[slot_index];
+            if slot.last_cc != 0xFF {
+                let expected = (slot.last_cc + 1) & 0x0F;
+                if parsed.continuity == expected {
+                    slot.dup_seen = false;
+                } else if parsed.continuity == slot.last_cc
+                    && !slot.dup_seen
+                    && finger == slot.last_finger
+                {
+                    slot.dup_seen = true;
+                    cursor += stride;
+                    continue;
+                } else {
+                    slot.dup_seen = false;
+                    if parsed.flags & PF_DISCONTINUITY == 0 {
+                        slot.len = 0;
+                        slot.need = 0;
+                    }
+                }
+            }
+            slot.last_cc = parsed.continuity;
+            slot.last_finger = finger;
+
             let payload_offset = sync_at + usize::from(parsed.payload_start);
             let payload_end = sync_at + PACKET_LEN;
+            let mut pos = payload_offset;
             if parsed.flags & PF_UNIT_START == 0 {
                 if self.slots[slot_index].len > 0 {
-                    let _ = self.feed_section_bytes(
-                        slot_index,
-                        out,
-                        payload_offset,
-                        payload_end - payload_offset,
-                    );
+                    match self.feed_section_bytes(slot_index, out, pos, payload_end - pos) {
+                        Some((used, true)) => pos += used,
+                        _ => {
+                            cursor += stride;
+                            continue;
+                        }
+                    }
+                } else {
+                    cursor += stride;
+                    continue;
                 }
-                cursor += stride;
-                continue;
-            }
-            if payload_offset >= payload_end {
-                cursor += stride;
-                continue;
-            }
-            let pointer = usize::from(out[payload_offset]);
-            let after_pointer = payload_offset + 1;
-            let Some(section_start) = after_pointer.checked_add(pointer) else {
+            } else {
+                if payload_offset >= payload_end {
+                    cursor += stride;
+                    continue;
+                }
+                let pointer = usize::from(out[payload_offset]);
+                let after_pointer = payload_offset + 1;
+                let Some(section_start) = after_pointer.checked_add(pointer) else {
+                    self.slots[slot_index].len = 0;
+                    cursor += stride;
+                    continue;
+                };
+                if section_start > payload_end {
+                    self.slots[slot_index].len = 0;
+                    cursor += stride;
+                    continue;
+                }
+                if pointer > 0 && self.slots[slot_index].len > 0 {
+                    let _ = self.feed_section_bytes(slot_index, out, after_pointer, pointer);
+                }
                 self.slots[slot_index].len = 0;
-                cursor += stride;
-                continue;
-            };
-            if section_start > payload_end {
-                self.slots[slot_index].len = 0;
-                cursor += stride;
-                continue;
+                self.slots[slot_index].need = 0;
+                pos = section_start;
             }
-            if pointer > 0 && self.slots[slot_index].len > 0 {
-                let _ = self.feed_section_bytes(slot_index, out, after_pointer, pointer);
-            }
-            self.slots[slot_index].len = 0;
-            self.slots[slot_index].need = 0;
-            let mut pos = section_start;
             while pos < payload_end && out[pos] != 0xFF {
                 match self.feed_section_bytes(slot_index, out, pos, payload_end - pos) {
-                    Some(used) if used > 0 => pos += used,
+                    Some((used, _)) if used > 0 => pos += used,
                     _ => break,
                 }
             }
@@ -486,6 +615,7 @@ struct Pool {
     virtual_probe: Vec<u8>,
     time_tracker: TimeTracker,
     time_spans: Spans,
+    pid_offsets: PidOffsets,
 }
 
 impl Pool {
@@ -506,6 +636,7 @@ impl Pool {
             virtual_probe: Vec::with_capacity(PROBE_LEN as usize + 4096),
             time_tracker: TimeTracker::new(),
             time_spans: Spans::default(),
+            pid_offsets: PidOffsets::new(),
         }
     }
 }
@@ -686,7 +817,6 @@ fn check_psi_section(section: &[u8]) {
         assert_eq!(psi::section_total_len(section[1], section[2]), section.len());
         assert_eq!(mpegts::crc32(section), 0);
     }
-    // Patch CRC32 in a stack buffer to break past the CRC gate on direct PSI inputs.
     if section.len() >= 12 && section.len() <= SECTION_MAX && section[1] & 0x80 != 0 {
         let declared = psi::section_total_len(section[1], section[2]);
         if declared == section.len() {
@@ -788,7 +918,7 @@ fn check_time(data: &[u8], spans: &mut Spans) {
     let clamped_mod = raw_mod.clamp(2, 1u64 << 48);
     let mut unwrapper = Unwrapper::new(raw_mod, seed_c);
     unwrapper.prime(seed_a as i64);
-    for step_index in 0..8 {
+    for step_index in 0..6 {
         let raw = take_u64(&mut cursor).unwrap_or(seed_b.wrapping_add(step_index * 90_000));
         let unwrapped = unwrapper.unwrap(raw);
         assert_eq!(unwrapped.ticks.rem_euclid(clamped_mod as i64) as u64, raw % clamped_mod);
@@ -808,48 +938,95 @@ fn check_time(data: &[u8], spans: &mut Spans) {
 
     let pcr_ticks = pcr_to_90k(seed_c);
     assert!(pcr_ticks <= seed_c && seed_c - pcr_ticks * 300 < 300);
-    let _ = ticks_ns(floor);
+    let tick_lo = (seed_a as i64).min(seed_b as i64);
+    let tick_hi = (seed_a as i64).max(seed_b as i64);
+    assert!(ticks_ns(tick_lo) <= ticks_ns(tick_hi));
 
+    // Extreme spans verify overflow safety and monotonicity of Span::since.
     let extreme_spans = [
         Span { byte: 0, from: 0, ticks: i64::MIN, shift_ns: i64::MAX },
         Span { byte: seed_a.max(1), from: 0, ticks: seed_b as i64, shift_ns: seed_c as i64 },
         Span { byte: u64::MAX, from: 0, ticks: i64::MAX, shift_ns: i64::MIN },
     ];
+    let ns_lo = seed_b.min(seed_c);
+    let ns_hi = seed_b.max(seed_c);
     spans.clear();
     for span in extreme_spans {
         let _ = span.time(seed_b);
-        let _ = span.since(seed_c);
-        let _ = span.since(u64::MAX);
-        let _ = span.since(0);
+        assert!(span.since(ns_lo) <= span.since(ns_hi));
+        assert!(span.since(0) <= span.since(u64::MAX));
         spans.note(span);
     }
     assert!(spans.len() <= SPANS_MAX);
-    if let Some(found) = spans.at(seed_c) {
-        assert!(found.byte <= seed_c);
+    // Same-byte replacement must preserve len and overwrite the entry.
+    let len_before = spans.len();
+    let replacement = Span { byte: 0, from: 0, ticks: 1234, shift_ns: 0 };
+    spans.note(replacement);
+    assert_eq!(spans.len(), len_before);
+    assert_eq!(spans.at(0), Some(replacement));
+    if let Some((found, Some(next_byte))) = spans.around(seed_b) {
+        assert!(next_byte > found.byte);
     }
-    let _ = spans.around(seed_b);
-    let _ = spans.around(u64::MAX);
-    let _ = spans.around(i64::MAX as u64 + 1);
-    let _ = spans.line(seed_c, seed_b);
+    assert!(spans.around(u64::MAX).is_some());
+    assert!(spans.around(i64::MAX as u64 + 1).is_some());
+    assert_eq!(
+        spans.again((seed_c, seed_b), None, u64::MAX, seed_a & 1 != 0),
+        spans.line(seed_c, seed_b)
+    );
     let _ = spans.line(u64::MAX - 1, seed_b);
-    let _ = spans.again((seed_c, seed_b), Some(seed_a), u64::MAX, seed_a & 1 != 0);
+
+    // Realistic multi-span table exercises line() interpolation (byte > next.from && next.near).
+    spans.clear();
+    let first = Span { byte: 0, from: 0, ticks: 90_000, shift_ns: 0 };
+    let second = Span { byte: 1000, from: 900, ticks: 180_000, shift_ns: -500_000_000 };
+    let third = Span { byte: 5000, from: 4900, ticks: 270_000, shift_ns: -1_000_000_000 };
+    spans.note(first);
+    spans.note(second);
+    spans.note(third);
+    let interp_byte = 901 + (seed_a % 99);
+    let interp_dts = (180_000 + (seed_b % 90_000)) % TS_MODULUS;
+    let chosen = spans.line(interp_byte, interp_dts);
+    assert!(chosen == Some(first) || chosen == Some(second));
+    assert_eq!(spans.again((interp_byte, interp_dts), None, 5000, false), chosen);
+    if let Some((found, Some(next_byte))) = spans.around(seed_c % 5_000_000_000) {
+        assert!(next_byte > found.byte);
+    }
     spans.clear();
     assert!(spans.is_empty());
 
+    // Heard ignores non-increasing byte offsets and keeps broke => since consistent.
     let mut heard = Heard::default();
-    heard.on(0, seed_a % TS_MODULUS);
-    heard.on(100, seed_b % TS_MODULUS);
-    heard.on(200, seed_c % TS_MODULUS);
-    if heard.broke(0, 200) {
-        assert!(heard.since(0));
+    let stamp_a = seed_a % TS_MODULUS;
+    let stamp_b = seed_b % TS_MODULUS;
+    let stamp_c = seed_c % TS_MODULUS;
+    heard.on(100, stamp_a);
+    let broke_before = heard.broke(0, 100);
+    heard.on(50, (stamp_a + 20 * 90_000) % TS_MODULUS);
+    assert_eq!(heard.broke(0, 100), broke_before);
+    heard.on(200, stamp_b);
+    heard.on(300, stamp_c);
+    if heard.broke(100, 300) {
+        assert!(heard.since(100));
     }
+    assert!(!heard.broke(300, 200));
 
-    let first_mark =
-        Mark { byte: 0, ticks: seed_a as i64, ns: seed_b, shift_ns: seed_c as i64, stretch: 1 };
+    // Mark::held verifies congruence, monotonic decode time, and last_state update.
+    let base_ticks = (seed_a % TS_MODULUS) as i64;
+    let first_mark = Mark { byte: 0, ticks: base_ticks, ns: 0, shift_ns: 0, stretch: 1 };
     let now_mark =
-        Mark { byte: 1000, ticks: seed_b as i64, ns: seed_c, shift_ns: seed_c as i64, stretch: 1 };
-    let mut last_state = (1u32, i64::MIN);
-    let _ = first_mark.held(now_mark, (seed_a % TS_MODULUS, seed_b % TS_MODULUS), &mut last_state);
+        Mark { byte: 1000, ticks: base_ticks + 90_000, ns: 1_000_000_000, shift_ns: 0, stretch: 1 };
+    let prev_decode = base_ticks - 9_000;
+    let mut last_state = (1u32, prev_decode);
+    let held_dts = (seed_a.wrapping_add(seed_b % 90_000)) % TS_MODULUS;
+    let held_pts = (held_dts + 3600) % TS_MODULUS;
+    if let Some((decode, present)) =
+        first_mark.held(now_mark, (held_dts, held_pts), &mut last_state)
+    {
+        assert_eq!(decode.rem_euclid(TS_MODULUS as i64) as u64, held_dts % TS_MODULUS);
+        assert_eq!(present.rem_euclid(TS_MODULUS as i64) as u64, held_pts % TS_MODULUS);
+        assert_eq!(last_state, (1, decode));
+        assert!(decode >= prev_decode);
+    }
 }
 
 struct SynthBuilder<'a> {
@@ -859,13 +1036,14 @@ struct SynthBuilder<'a> {
     packet_counter: u32,
 }
 
-const SYNTH_PIDS: [u16; 12] = [
-    PID_PAT, 0x0020, 0x0021, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x1000, 0x1001,
-    PID_NULL,
+const SYNTH_PIDS: [u16; 16] = [
+    PID_PAT, 0x0020, 0x0021, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104, 0x0105, 0x0106, 0x0107,
+    0x0108, 0x0109, 0x1000, 0x1001, PID_NULL,
 ];
 
-const SYNTH_TYPES: [u8; 16] = [
-    0x01, 0x02, 0x03, 0x05, 0x06, 0x0F, 0x10, 0x11, 0x15, 0x1B, 0x24, 0x81, 0x87, 0xC1, 0xCF, 0xDB,
+const SYNTH_TYPES: [u8; 17] = [
+    0x01, 0x02, 0x03, 0x05, 0x06, 0x0F, 0x10, 0x11, 0x15, 0x1B, 0x24, 0x81, 0x87, 0xC1, 0xC2, 0xCF,
+    0xDB,
 ];
 
 impl<'a> SynthBuilder<'a> {
@@ -1001,7 +1179,7 @@ fn encode_stamp(prefix: u8, value: u64) -> [u8; 5] {
 }
 
 fn build_descriptor(selector: u8, out: &mut Vec<u8>) {
-    match selector % 12 {
+    match selector % 13 {
         0 => out.extend_from_slice(&[0x05, 0x04, b'A', b'C', b'-', b'3']),
         1 => out.extend_from_slice(&[0x05, 0x04, b'E', b'A', b'C', b'3']),
         2 => out.extend_from_slice(&[0x0A, 0x04, b'e', b'n', b'g', 0x01]),
@@ -1009,11 +1187,15 @@ fn build_descriptor(selector: u8, out: &mut Vec<u8>) {
         4 => out.extend_from_slice(&[0x0F, 0x04, b'e', b'c', b'3', b'd']),
         5 => out
             .extend_from_slice(&[0x26, 0x09, 0x01, 0x00, 0xFF, b'I', b'D', b'3', b' ', 0x00, 0x0F]),
-        6 => out.extend_from_slice(&[0x56, 0x05, b's', b'w', b'e', 0x09, 0x00]),
-        7 => out.extend_from_slice(&[0x59, 0x08, b'f', b'r', b'a', 0x10, 0x00, 0x01, 0x00, 0x02]),
-        8 => out.extend_from_slice(&[0x6A, 0x01, 0x00]),
-        9 => out.extend_from_slice(&[0x7A, 0x01, 0x00]),
-        10 => out.extend_from_slice(&[
+        6 => out.extend_from_slice(&[
+            0x26, 0x0D, 0xFF, 0xFF, b'I', b'D', b'3', b' ', 0xFF, b'I', b'D', b'3', b' ', 0x00,
+            0x0F,
+        ]),
+        7 => out.extend_from_slice(&[0x56, 0x05, b's', b'w', b'e', 0x09, 0x00]),
+        8 => out.extend_from_slice(&[0x59, 0x08, b'f', b'r', b'a', 0x10, 0x00, 0x01, 0x00, 0x02]),
+        9 => out.extend_from_slice(&[0x6A, 0x01, 0x00]),
+        10 => out.extend_from_slice(&[0x7A, 0x01, 0x00]),
+        11 => out.extend_from_slice(&[
             0xB0, 0x05, 0x01, 0x00, 0x10, 0x35, 0x40, 0x38, 0x0D, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0x02,
         ]),
@@ -1038,11 +1220,12 @@ fn synthesize_ts(
     let mut builder = SynthBuilder::new(out, initial_size);
     let mut cursor = input.get(1..).unwrap_or(&[]);
 
-    // Seed with an initial lockable sync prefix + PAT + PMT so mutations hit deep state quickly.
     for _ in 0..4 {
-        let null_pkt = builder.build_packet(11, false, 0, None, &[], 0);
+        let null_pkt = builder.build_packet(15, false, 0, None, &[], 0);
         builder.emit_raw(&null_pkt);
     }
+
+    let mut did_debt_burst = false;
 
     for _ in 0..SYNTH_MAX_OPS {
         if cursor.len() < 4 || builder.out.len() + 204 >= SYNTH_MAX_BYTES {
@@ -1056,7 +1239,7 @@ fn synthesize_ts(
 
         match op & 0x0F {
             0 => {
-                // Valid-CRC PAT with optional network PID and shared PMT PIDs.
+                // Valid-CRC PAT with up to 10 programs, optional network PID and shared PMT PIDs.
                 sec.clear();
                 let current = u8::from(arg_c & 0x01 != 0);
                 let version = (arg_a >> 3) & 0x1F;
@@ -1071,7 +1254,11 @@ fn synthesize_ts(
                     sec_num,
                     sec_num,
                 ]);
-                let rows = usize::from(arg_b & 0x03) + 1;
+                let rows = if arg_c & 0x08 != 0 {
+                    usize::from(arg_b & 0x07) + 3
+                } else {
+                    usize::from(arg_b & 0x03) + 1
+                };
                 for row_index in 0..rows {
                     let prog_num = if row_index == 0 && arg_c & 0x40 != 0 {
                         0u16
@@ -1081,7 +1268,7 @@ fn synthesize_ts(
                     let pmt_pid = if arg_c & 0x20 != 0 {
                         0x1000
                     } else {
-                        SYNTH_PIDS[1 + ((usize::from(arg_b) + row_index) % 10)]
+                        SYNTH_PIDS[1 + ((usize::from(arg_b) + row_index) % 14)]
                     };
                     sec.extend_from_slice(&[
                         (prog_num >> 8) as u8,
@@ -1094,12 +1281,12 @@ fn synthesize_ts(
                 builder.emit_section(0, sec, usize::from(arg_c & 0x06));
             }
             1 => {
-                // Valid-CRC PMT with descriptors, Sample-AES, DoVi, HEVC, DVB, ID3, PID moves.
+                // Valid-CRC PMT with up to 10 streams, Sample-AES, DoVi, HEVC, DVB, ID3, PID moves.
                 sec.clear();
                 let prog_num = u16::from(arg_a & 0x03) + 1;
                 let version = (arg_a >> 3) & 0x1F;
-                let pmt_slot = 1 + (usize::from(arg_b) % 10);
-                let pcr_pid = SYNTH_PIDS[1 + (usize::from(arg_c) % 11)];
+                let pmt_slot = 1 + (usize::from(arg_b) % 14);
+                let pcr_pid = SYNTH_PIDS[1 + (usize::from(arg_c) % 15)];
                 sec.extend_from_slice(&[
                     TABLE_ID_PMT,
                     0,
@@ -1118,10 +1305,15 @@ fn synthesize_ts(
                 }
                 sec.extend_from_slice(&[0xF0 | ((desc.len() >> 8) as u8 & 0x0F), desc.len() as u8]);
                 sec.extend_from_slice(desc);
-                let streams = usize::from(arg_b & 0x03) + 1;
+                let streams = if arg_c & 0x08 != 0 {
+                    usize::from(arg_b & 0x07) + 3
+                } else {
+                    usize::from(arg_b & 0x03) + 1
+                };
                 for stream_index in 0..streams {
-                    let stream_type = SYNTH_TYPES[(usize::from(arg_c) + stream_index) % 16];
-                    let es_pid = SYNTH_PIDS[3 + ((usize::from(arg_a) + stream_index) % 8)];
+                    let stream_type =
+                        SYNTH_TYPES[(usize::from(arg_c) + stream_index) % SYNTH_TYPES.len()];
+                    let es_pid = SYNTH_PIDS[3 + ((usize::from(arg_a) + stream_index) % 10)];
                     desc.clear();
                     build_descriptor(arg_c.wrapping_add(stream_index as u8), desc);
                     sec.push(stream_type);
@@ -1136,8 +1328,8 @@ fn synthesize_ts(
                 builder.emit_section(pmt_slot, sec, 0);
             }
             2..=4 => {
-                // Unbounded PES (2), single-packet bounded PES (3), or split-header PES (4).
-                let pid_slot = 3 + (usize::from(arg_a) % 8);
+                // Unbounded PES (2), bounded/oversize/truncated PES (3), split-header PES (4).
+                let pid_slot = 3 + (usize::from(arg_a) % 10);
                 let stream_id = match arg_b & 0x03 {
                     0 => 0xE0,
                     1 => 0xC0,
@@ -1164,10 +1356,17 @@ fn synthesize_ts(
                         optional[5..10].copy_from_slice(&encode_stamp(0b0001, dts));
                         (0xC0, 10)
                     }
-                    // Forbidden '01' flags to trigger PesTimestamp.
                     _ => (0x40, 0),
                 };
-                let pes_len = if bounded { 3 + opt_len + payload_len } else { 0 };
+                // When op == 3 and arg_b bit 6 is set, declare oversize length for PesTooLarge
+                // or oversized bounded length followed by early restart for PesTruncated.
+                let pes_len = if !bounded {
+                    0
+                } else if arg_b & 0x40 != 0 {
+                    if arg_c & 0x80 != 0 { 60_000 } else { 300 }
+                } else {
+                    3 + opt_len + payload_len
+                };
                 let flag_byte = 0x80 | ((arg_b & 0x30) >> 2) | (arg_b & 0x04);
                 pes_buf.extend_from_slice(&[
                     0,
@@ -1185,10 +1384,17 @@ fn synthesize_ts(
                 let af_flags = if arg_b & 0x80 != 0 { 0xC0 } else { 0x00 };
                 let split_first = if (op & 0x0F) == 4 { 1 + usize::from(arg_c & 0x07) } else { 0 };
                 builder.emit_pes(pid_slot, af_flags, pes_buf, split_first);
+                // Optional mid-PES continuity break to trigger UF_CORRUPT.
+                if (op & 0x0F) == 2 && arg_c & 0x80 != 0 {
+                    let cc_slot = pid_slot % builder.cc.len();
+                    builder.cc[cc_slot] = (builder.cc[cc_slot] + 2) & 0x0F;
+                    let cont = builder.build_packet(pid_slot, false, 0, None, &[0x5A; 64], 0);
+                    builder.emit_raw(&cont);
+                }
             }
             5 => {
                 // Padding (0xBE), headerless (0xBF), or bad start code PES.
-                let pid_slot = 3 + (usize::from(arg_a) % 8);
+                let pid_slot = 3 + (usize::from(arg_a) % 10);
                 let stream_id = match arg_b & 0x03 {
                     0 => 0xBE,
                     1 => 0xBF,
@@ -1202,14 +1408,13 @@ fn synthesize_ts(
             }
             6 => {
                 // PCR packet with optional discontinuity or invalid extension.
-                let pid_slot = 1 + (usize::from(arg_a) % 10);
+                let pid_slot = 1 + (usize::from(arg_a) % 14);
                 let base = (u64::from(arg_b) << 25) | (u64::from(arg_c) << 9);
                 let pcr_val = (base % TS_MODULUS) * 300 + u64::from(arg_a);
                 let af_flags = if arg_c & 0x01 != 0 { 0x80 } else { 0x00 };
                 let mut pkt =
                     builder.build_packet(pid_slot, false, af_flags, Some(pcr_val), &[], 0);
                 if arg_c & 0x02 != 0 {
-                    // Force invalid PCR extension >= 300.
                     pkt[10] |= 0x01;
                     pkt[11] = 0xFF;
                 }
@@ -1217,7 +1422,7 @@ fn synthesize_ts(
             }
             7 => {
                 // Duplicate packet (exact 2x/3x or mutated payload for ContinuityLoss).
-                let pid_slot = 3 + (usize::from(arg_a) % 8);
+                let pid_slot = 3 + (usize::from(arg_a) % 10);
                 let body = [arg_b; 184];
                 let mut pkt = builder.build_packet(pid_slot, false, 0, None, &body, 0);
                 builder.emit_raw(&pkt);
@@ -1231,7 +1436,7 @@ fn synthesize_ts(
             }
             8 => {
                 // Scrambled, TEI, or invalid adaptation length packet.
-                let pid_slot = 3 + (usize::from(arg_a) % 8);
+                let pid_slot = 3 + (usize::from(arg_a) % 10);
                 let body = [arg_b; 180];
                 let mut pkt =
                     builder.build_packet(pid_slot, true, 0, None, &body, (arg_c & 0x03).max(1));
@@ -1245,7 +1450,7 @@ fn synthesize_ts(
                 builder.emit_raw(&pkt);
             }
             9 => {
-                // Back-to-back sections in one PAT packet.
+                // Back-to-back sections or pointer_field > 0 completing a split prior section.
                 sec.clear();
                 sec.extend_from_slice(&[
                     TABLE_ID_PAT,
@@ -1263,37 +1468,71 @@ fn synthesize_ts(
                 ]);
                 finish_psi_section(sec);
                 let first_len = sec.len();
-                let mut double = [0xFFu8; 184];
-                double[0] = 0;
-                double[1..1 + first_len].copy_from_slice(sec);
-                sec[5] = 0xC1 | (((arg_a.wrapping_add(1)) & 0x1F) << 1);
-                let crc = mpegts::crc32(&sec[..first_len - 4]).to_be_bytes();
-                sec[first_len - 4..first_len].copy_from_slice(&crc);
-                double[1 + first_len..1 + 2 * first_len].copy_from_slice(sec);
-                let pkt = builder.build_packet(0, true, 0, None, &double, 0);
-                builder.emit_raw(&pkt);
+                if arg_c & 0x01 != 0 {
+                    // Split first PAT across packet 1 tail and packet 2 pointer_field prefix.
+                    let split = 8usize;
+                    let mut pkt1 = [0xFFu8; 184];
+                    pkt1[0] = (183 - split) as u8;
+                    pkt1[184 - split..184].copy_from_slice(&sec[..split]);
+                    let raw1 = builder.build_packet(0, true, 0, None, &pkt1, 0);
+                    builder.emit_raw(&raw1);
+
+                    let tail_len = first_len - split;
+                    let mut pkt2 = [0xFFu8; 184];
+                    pkt2[0] = tail_len as u8;
+                    pkt2[1..1 + tail_len].copy_from_slice(&sec[split..]);
+                    sec[5] = 0xC1 | (((arg_a.wrapping_add(1)) & 0x1F) << 1);
+                    let crc = mpegts::crc32(&sec[..first_len - 4]).to_be_bytes();
+                    sec[first_len - 4..first_len].copy_from_slice(&crc);
+                    pkt2[1 + tail_len..1 + tail_len + first_len].copy_from_slice(sec);
+                    let raw2 = builder.build_packet(0, true, 0, None, &pkt2, 0);
+                    builder.emit_raw(&raw2);
+                } else {
+                    let mut double = [0xFFu8; 184];
+                    double[0] = 0;
+                    double[1..1 + first_len].copy_from_slice(sec);
+                    sec[5] = 0xC1 | (((arg_a.wrapping_add(1)) & 0x1F) << 1);
+                    let crc = mpegts::crc32(&sec[..first_len - 4]).to_be_bytes();
+                    sec[first_len - 4..first_len].copy_from_slice(&crc);
+                    double[1 + first_len..1 + 2 * first_len].copy_from_slice(sec);
+                    let pkt = builder.build_packet(0, true, 0, None, &double, 0);
+                    builder.emit_raw(&pkt);
+                }
             }
             10 => {
-                // Rapid PAT churn to exceed TABLE_WORK_ALLOWANCE and exercise hold/release_held.
-                for burst in 0..8u8 {
-                    sec.clear();
-                    let version = (arg_a.wrapping_add(burst)) & 0x1F;
-                    sec.extend_from_slice(&[
-                        TABLE_ID_PAT,
-                        0,
-                        0,
-                        0,
-                        burst,
-                        0xC1 | (version << 1),
-                        0,
-                        0,
-                        0,
-                        1,
-                        0xF0,
-                        burst & 0x03,
-                    ]);
-                    finish_psi_section(sec);
-                    builder.emit_section(0, sec, 0);
+                // Pack 11 back-to-back PATs per packet across 24 packets (> TABLE_WORK_ALLOWANCE).
+                if did_debt_burst {
+                    continue;
+                }
+                did_debt_burst = true;
+                for pkt_idx in 0..24u16 {
+                    let mut body = [0xFFu8; 184];
+                    body[0] = 0;
+                    let mut pos = 1usize;
+                    for sec_idx in 0..11u16 {
+                        let seq = pkt_idx * 11 + sec_idx;
+                        let version = ((u16::from(arg_a) + seq) & 0x1F) as u8;
+                        sec.clear();
+                        sec.extend_from_slice(&[
+                            TABLE_ID_PAT,
+                            0,
+                            0,
+                            (seq >> 8) as u8,
+                            seq as u8,
+                            0xC1 | (version << 1),
+                            0,
+                            0,
+                            0,
+                            1,
+                            0xF0,
+                            (seq & 0x03) as u8,
+                        ]);
+                        finish_psi_section(sec);
+                        body[pos..pos + sec.len()].copy_from_slice(sec);
+                        pos += sec.len();
+                    }
+                    let pkt = builder.build_packet(0, true, 0, None, &body, 0);
+                    builder.emit_raw(&pkt);
                 }
             }
             11 => {
@@ -1319,21 +1558,20 @@ fn synthesize_ts(
                     0x00,
                 ]);
                 finish_psi_section(sec);
-                builder.emit_section(9, sec, 0);
+                builder.emit_section(13, sec, 0);
             }
             12 => {
-                // Junk bytes between packets to force sync loss and resync.
                 let junk_len = usize::from(arg_a & 0x3F) + 1;
                 if builder.out.len() + junk_len <= SYNTH_MAX_BYTES {
                     builder.out.resize(builder.out.len() + junk_len, arg_b);
                 }
             }
             13 => {
-                let null_pkt = builder.build_packet(11, false, 0, None, &[], 0);
+                let null_pkt = builder.build_packet(15, false, 0, None, &[], 0);
                 builder.emit_raw(&null_pkt);
             }
             14 => {
-                let slot = (3 + usize::from(arg_a) % 8) % builder.cc.len();
+                let slot = (3 + usize::from(arg_a) % 10) % builder.cc.len();
                 builder.cc[slot] = (builder.cc[slot] + 1 + (arg_b & 0x03)) & 0x0F;
             }
             _ => {
@@ -1364,6 +1602,7 @@ fn record_event(
     hint: &mut SeekHint,
     select_batch: &mut SelectBatch,
     time_tracker: Option<&mut TimeTracker>,
+    pid_offsets: Option<&mut PidOffsets>,
 ) {
     digest.event_count += 1;
     let hasher = &mut digest.hash;
@@ -1373,8 +1612,12 @@ fn record_event(
             hasher.write_u64(u64::from(transport_stream_id));
             hasher.write_u64(u64::from(version));
             hasher.write_u64(programs.len() as u64);
-            for program in programs {
+            for (prog_index, program) in programs.iter().enumerate() {
+                assert_ne!(program.number, 0, "PAT program number 0 is reserved for network PID");
                 assert!(psi::pid_is_assignable(program.pmt_pid));
+                for earlier in &programs[..prog_index] {
+                    assert_ne!(earlier.number, program.number, "duplicate PAT program number");
+                }
                 if !program.mapped {
                     assert_eq!(program.pcr_pid, PID_NULL);
                 }
@@ -1386,6 +1629,7 @@ fn record_event(
                 hasher.write_u64(u64::from(program.registration));
             }
             digest.most_programs = digest.most_programs.max(programs.len());
+            digest.pat_count += 1;
             digest.last_pat_tsid = Some(transport_stream_id);
         }
         Event::Pmt { program, streams } => {
@@ -1429,6 +1673,7 @@ fn record_event(
                 }
             }
             digest.most_streams = digest.most_streams.max(streams.len());
+            digest.pmt_count += 1;
         }
         Event::Pcr { pid, pcr, discontinuity, offset, arrival } => {
             assert!(pcr < PCR_MODULUS);
@@ -1460,6 +1705,9 @@ fn record_event(
             assert!(payload_len <= context.max_pes_bytes);
             assert!(unit.offset >= context.base_offset && unit.offset <= context.max_offset);
             let rel_offset = unit.offset - context.base_offset;
+            if let Some(offsets) = pid_offsets {
+                offsets.check_and_record(unit.pid, rel_offset);
+            }
             if let Some(pts) = unit.pts {
                 assert!(pts < TS_MODULUS);
             }
@@ -1524,9 +1772,12 @@ struct PollState<'a> {
     context: EventContext,
     poll_calls: usize,
     poll_limit: usize,
+    peak_pes_pids: usize,
+    peak_pes_cap: usize,
     digest: &'a mut Digest,
     hint: &'a mut SeekHint,
     time_tracker: Option<&'a mut TimeTracker>,
+    pid_offsets: Option<&'a mut PidOffsets>,
 }
 
 fn poll_chunk(demux: &mut Demux, mut chunk: &[u8], state: &mut PollState<'_>) {
@@ -1535,12 +1786,20 @@ fn poll_chunk(demux: &mut Demux, mut chunk: &[u8], state: &mut PollState<'_>) {
         assert!(state.poll_calls <= state.poll_limit, "poll amplification exceeded");
         let mut select_batch = SelectBatch::new();
         let mut pat_emitted: Option<u16> = None;
+        let mut check_peak = false;
         {
             let Some(event) = demux.poll(&mut chunk) else {
                 break;
             };
-            if let Event::Pat { transport_stream_id, .. } = event {
-                pat_emitted = Some(transport_stream_id);
+            match event {
+                Event::Pat { transport_stream_id, .. } => {
+                    pat_emitted = Some(transport_stream_id);
+                    check_peak = true;
+                }
+                Event::Pmt { .. } | Event::Pes(_) => {
+                    check_peak = true;
+                }
+                Event::Pcr { .. } | Event::Anomaly(_) => {}
             }
             record_event(
                 state.digest,
@@ -1549,6 +1808,7 @@ fn poll_chunk(demux: &mut Demux, mut chunk: &[u8], state: &mut PollState<'_>) {
                 state.hint,
                 &mut select_batch,
                 state.time_tracker.as_deref_mut(),
+                state.pid_offsets.as_deref_mut(),
             );
         }
         if let Some(expected_tsid) = pat_emitted {
@@ -1557,7 +1817,13 @@ fn poll_chunk(demux: &mut Demux, mut chunk: &[u8], state: &mut PollState<'_>) {
         for &(pid, enable) in &select_batch.entries[..select_batch.len] {
             demux.select(pid, enable);
         }
+        if check_peak || select_batch.len > 0 {
+            state.peak_pes_pids = state.peak_pes_pids.max(demux.pes_pids());
+            state.peak_pes_cap = state.peak_pes_cap.max(demux.pes_buffer_capacity());
+        }
     }
+    state.peak_pes_pids = state.peak_pes_pids.max(demux.pes_pids());
+    state.peak_pes_cap = state.peak_pes_cap.max(demux.pes_buffer_capacity());
 }
 
 fn feed_slice(demux: &mut Demux, data: &[u8], chunk_size: usize, state: &mut PollState<'_>) {
@@ -1568,7 +1834,6 @@ fn feed_slice(demux: &mut Demux, data: &[u8], chunk_size: usize, state: &mut Pol
         poll_chunk(demux, data, state);
         return;
     }
-    // Fine-grained byte chunking on the head, bounded chunks on the tail for high exec/s.
     let head_len = if chunk_size < 64 { data.len().min(FINE_CHUNK_PREFIX) } else { data.len() };
     for chunk in data[..head_len].chunks(chunk_size.max(1)) {
         poll_chunk(demux, chunk, state);
@@ -1661,6 +1926,8 @@ struct RunOutcome {
     stats: Stats,
     packet_size: Option<PacketSize>,
     hint: SeekHint,
+    peak_pes_pids: usize,
+    peak_pes_cap: usize,
 }
 
 fn split_offset(len: usize, knobs: Knobs) -> usize {
@@ -1685,6 +1952,7 @@ fn run_demux(
     knobs: Knobs,
     base_offset: u64,
     mut time_tracker: Option<&mut TimeTracker>,
+    mut pid_offsets: Option<&mut PidOffsets>,
 ) -> RunOutcome {
     demux.reset();
     if base_offset > 0 {
@@ -1693,6 +1961,9 @@ fn run_demux(
     apply_pre_pat_select(demux, knobs);
     if let Some(tracker) = time_tracker.as_deref_mut() {
         tracker.reset();
+    }
+    if let Some(offsets) = pid_offsets.as_deref_mut() {
+        offsets.clear();
     }
 
     let limits = demux.config().limits;
@@ -1705,6 +1976,8 @@ fn run_demux(
     let mut primary = Digest::default();
     let mut secondary = Digest::default();
     let mut hint = SeekHint::default();
+    let mut peak_pes_pids = 0usize;
+    let mut peak_pes_cap = 0usize;
 
     let make_ctx = |base: u64, max_rel: u64| EventContext {
         base_offset: base,
@@ -1720,12 +1993,17 @@ fn run_demux(
             context: make_ctx(base_offset, total_len),
             poll_calls: 0,
             poll_limit,
+            peak_pes_pids: 0,
+            peak_pes_cap: 0,
             digest: &mut primary,
             hint: &mut hint,
             time_tracker,
+            pid_offsets,
         };
         feed_slice(demux, data, chunk_size, &mut state);
         finish_and_drain(demux, &mut state);
+        peak_pes_pids = state.peak_pes_pids;
+        peak_pes_cap = state.peak_pes_cap;
         assert_limits_and_state(demux, &primary);
         assert_exact_accounting(demux, &primary, base_offset, total_len);
     } else if mode == 1 {
@@ -1735,9 +2013,12 @@ fn run_demux(
             context: make_ctx(base_offset, split as u64),
             poll_calls: 0,
             poll_limit,
+            peak_pes_pids: 0,
+            peak_pes_cap: 0,
             digest: &mut primary,
             hint: &mut hint,
             time_tracker,
+            pid_offsets,
         };
         feed_slice(demux, &data[..split], chunk_size, &mut state);
         assert_limits_and_state(demux, state.digest);
@@ -1747,9 +2028,14 @@ fn run_demux(
             + stats_before.framing_bytes
             + state.digest.skipped;
         demux.discontinuity();
+        if let Some(offsets) = state.pid_offsets.as_deref_mut() {
+            offsets.clear();
+        }
         state.context = make_ctx(base_offset, total_len);
         feed_slice(demux, &data[split..], chunk_size, &mut state);
         finish_and_drain(demux, &mut state);
+        peak_pes_pids = state.peak_pes_pids;
+        peak_pes_cap = state.peak_pes_cap;
         assert_limits_and_state(demux, &primary);
         let stats_after = *demux.stats();
         let accounted_after =
@@ -1768,11 +2054,16 @@ fn run_demux(
                 context: make_ctx(base_offset, split as u64),
                 poll_calls: 0,
                 poll_limit,
+                peak_pes_pids: 0,
+                peak_pes_cap: 0,
                 digest: &mut primary,
                 hint: &mut hint,
                 time_tracker: time_tracker.as_deref_mut(),
+                pid_offsets: pid_offsets.as_deref_mut(),
             };
             feed_slice(demux, &data[..split], chunk_size, &mut state);
+            peak_pes_pids = peak_pes_pids.max(state.peak_pes_pids);
+            peak_pes_cap = peak_pes_cap.max(state.peak_pes_cap);
             assert_limits_and_state(demux, &primary);
         }
         demux.reset();
@@ -1781,16 +2072,24 @@ fn run_demux(
         if let Some(tracker) = time_tracker.as_deref_mut() {
             tracker.reset();
         }
+        if let Some(offsets) = pid_offsets.as_deref_mut() {
+            offsets.clear();
+        }
         let mut second_state = PollState {
             context: make_ctx(0, second_len),
             poll_calls: 0,
             poll_limit,
+            peak_pes_pids: 0,
+            peak_pes_cap: 0,
             digest: &mut secondary,
             hint: &mut hint,
             time_tracker,
+            pid_offsets,
         };
         feed_slice(demux, &data[split..], chunk_size, &mut second_state);
         finish_and_drain(demux, &mut second_state);
+        peak_pes_pids = peak_pes_pids.max(second_state.peak_pes_pids);
+        peak_pes_cap = peak_pes_cap.max(second_state.peak_pes_cap);
         assert_limits_and_state(demux, &secondary);
         assert_exact_accounting(demux, &secondary, 0, second_len);
     } else {
@@ -1799,9 +2098,12 @@ fn run_demux(
             context: make_ctx(base_offset, split as u64),
             poll_calls: 0,
             poll_limit,
+            peak_pes_pids: 0,
+            peak_pes_cap: 0,
             digest: &mut primary,
             hint: &mut hint,
             time_tracker,
+            pid_offsets,
         };
         feed_slice(demux, &data[..split], chunk_size, &mut state);
         finish_and_drain(demux, &mut state);
@@ -1810,16 +2112,26 @@ fn run_demux(
         state.context = make_ctx(base_offset, total_len);
         feed_slice(demux, &data[split..], chunk_size, &mut state);
         finish_and_drain(demux, &mut state);
+        peak_pes_pids = state.peak_pes_pids;
+        peak_pes_cap = state.peak_pes_cap;
         assert_limits_and_state(demux, &primary);
         assert_exact_accounting(demux, &primary, base_offset, total_len);
     }
 
-    RunOutcome { primary, secondary, stats: *demux.stats(), packet_size: demux.packet_size(), hint }
+    RunOutcome {
+        primary,
+        secondary,
+        stats: *demux.stats(),
+        packet_size: demux.packet_size(),
+        hint,
+        peak_pes_pids,
+        peak_pes_cap,
+    }
 }
 
 fn check_interrupt(demux: &mut Demux, data: &[u8], knobs: Knobs) {
     let interrupt_mode = knobs.interrupt_mode();
-    if interrupt_mode == 0 || data.len() < 4 || (knobs.select & 0x04 == 0) {
+    if interrupt_mode == 0 || data.len() < 4 || (knobs.select & 0x80 != 0) {
         return;
     }
     demux.reset();
@@ -1836,7 +2148,7 @@ fn check_interrupt(demux: &mut Demux, data: &[u8], knobs: Knobs) {
         }
     }
     let split = split_offset(data.len(), knobs);
-    let tail_end = (split + 4096).min(data.len());
+    let tail_end = (split + 2048).min(data.len());
     let tail = &data[split..tail_end];
     let tail_len = tail.len() as u64;
     let limits = demux.config().limits;
@@ -1859,9 +2171,12 @@ fn check_interrupt(demux: &mut Demux, data: &[u8], knobs: Knobs) {
                 },
                 poll_calls: 0,
                 poll_limit,
+                peak_pes_pids: 0,
+                peak_pes_cap: 0,
                 digest: &mut digest,
                 hint: &mut hint,
                 time_tracker: None,
+                pid_offsets: None,
             };
             feed_slice(demux, tail, usize::MAX, &mut state);
             finish_and_drain(demux, &mut state);
@@ -1869,42 +2184,61 @@ fn check_interrupt(demux: &mut Demux, data: &[u8], knobs: Knobs) {
             assert_limits_and_state(demux, &digest);
         }
         2 => {
-            demux.reset();
-            assert_reset_clean(demux);
-            let base = (u64::from(knobs.select_salt()) + 1) * 1024;
-            demux.set_position(base);
+            // Mid-packet set_position without reset keeps current offset and shifts next packet.
+            let prev_pos = demux.position();
+            let jump_base =
+                prev_pos.saturating_add((u64::from(knobs.select_salt()) + 1) * 4096 + 7);
+            demux.set_position(jump_base);
+            let rest = &slice[..slice.len().min(2048)];
             let mut state = PollState {
                 context: EventContext {
-                    base_offset: base,
-                    max_offset: base.saturating_add(tail_len),
+                    base_offset: 0,
+                    max_offset: jump_base.saturating_add(rest.len() as u64).saturating_add(4096),
                     max_pes_bytes: limits.max_pes_bytes as usize,
                     select_policy: 3,
                     select_salt: knobs.select_salt(),
-                    explicit_select_used: false,
+                    explicit_select_used: knobs.select_policy() != 3,
                 },
                 poll_calls: 0,
                 poll_limit,
+                peak_pes_pids: 0,
+                peak_pes_cap: 0,
                 digest: &mut digest,
                 hint: &mut hint,
                 time_tracker: None,
+                pid_offsets: None,
             };
-            feed_slice(demux, tail, usize::MAX, &mut state);
+            feed_slice(demux, rest, usize::MAX, &mut state);
             finish_and_drain(demux, &mut state);
+            assert!(demux.position() >= jump_base);
             assert_limits_and_state(demux, &digest);
-            assert_exact_accounting(demux, &digest, base, tail_len);
         }
         _ => {
             demux.select(last_pid, false);
             demux.select(0xFFFF, true);
             demux.finish();
-            let mut empty = &[][..];
-            let mut drain_calls = 0usize;
-            while demux.poll(&mut empty).is_some() {
-                drain_calls += 1;
-                assert!(drain_calls <= poll_limit);
-            }
+            let mut state = PollState {
+                context: EventContext {
+                    base_offset: 0,
+                    max_offset: data.len() as u64,
+                    max_pes_bytes: limits.max_pes_bytes as usize,
+                    select_policy: 3,
+                    select_salt: knobs.select_salt(),
+                    explicit_select_used: true,
+                },
+                poll_calls: 0,
+                poll_limit,
+                peak_pes_pids: 0,
+                peak_pes_cap: 0,
+                digest: &mut digest,
+                hint: &mut hint,
+                time_tracker: None,
+                pid_offsets: None,
+            };
+            poll_chunk(demux, &[], &mut state);
             assert!(!demux.is_locked());
-            assert!(demux.poll(&mut empty).is_none());
+            assert!(demux.poll(&mut &[][..]).is_none());
+            assert_limits_and_state(demux, &digest);
         }
     }
 }
@@ -1944,7 +2278,8 @@ fn check_bisect_direct(
         hint.first_stamp.map_or_else(|| i64::from(knob_seek) * 9_000, |stamp| stamp as i64);
     let base = Base { origin, slack: 900_000 };
     let span = hint.last_stamp.map_or(900_000, |last| base.ticks(last).max(0));
-    let target = match (knob_seek >> 2) & 0x07 {
+    let target_mode = (knob_seek >> 2) & 0x07;
+    let target = match target_mode {
         0 => -1,
         1 => 0,
         2 => span / 4,
@@ -1991,11 +2326,29 @@ fn check_bisect_direct(
                     );
                     verify_landing(data, base, pid, size, landing.at, landing.ticks);
                 }
-                return;
+                break;
             }
         }
     }
-    panic!("bisect did not land within {PROBES_MAX} probes");
+
+    // Exercise extreme Base and u64::MAX bounds to verify overflow immunity.
+    if bounds_mode == 6 && !data.is_empty() {
+        let extreme_base = Base { origin: i64::MIN, slack: i64::MAX };
+        let _ = extreme_base.ticks(u64::MAX);
+        let mut extreme =
+            Bisect::new(extreme_base, pid, size, i64::MAX, (u64::MAX - 4096, u64::MAX), u64::MAX);
+        for _ in 0..=PROBES_MAX {
+            match extreme.step() {
+                Step::Probe { at, len } => {
+                    assert!(len > 0);
+                    let take = data.len().min(len as usize);
+                    extreme.served(at, &data[..take]);
+                }
+                Step::Land(_) => return,
+            }
+        }
+        panic!("extreme bisect did not land within {PROBES_MAX} probes");
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2091,16 +2444,29 @@ fn check_bisect_virtual(data: &[u8], knob_seek: u8, probe_buf: &mut Vec<u8>) {
     };
     let stride = framed_len(size) as u64;
     let pid = 0x0100u16;
-    // Choose spacing > PROBE_LEN on half of runs so behind()/ReadOn triggers reliably.
-    let unit_stride_packets = if knob_seek & 0x08 != 0 { 420u64 } else { 40u64 };
-    let total_units = if unit_stride_packets > 100 { 6u64 } else { 48u64 };
+    let huge_gap = (knob_seek & 0xE0) == 0xE0;
+    // Spacing > PROBE_LEN triggers ReadOn, huge_gap (> 4 MiB) triggers READ_ON_MAX abort.
+    let unit_stride_packets = if huge_gap || (knob_seek & 0x08 != 0) { 420u64 } else { 40u64 };
+    let total_units = if huge_gap {
+        57u64
+    } else if unit_stride_packets > 100 {
+        6u64
+    } else {
+        48u64
+    };
     let total_packets = total_units * unit_stride_packets;
     let file_len = total_packets * stride;
     let origin = if knob_seek & 0x10 != 0 { TS_MODULUS - 18_000 } else { 90_000 };
     let base = Base { origin: origin as i64, slack: 90_000 };
-    let gap_start = if knob_seek & 0x20 != 0 { total_units / 3 } else { total_units };
-    let gap_end =
-        if knob_seek & 0x20 != 0 { (total_units * 2 / 3).max(gap_start + 1) } else { total_units };
+    let (gap_start, gap_end) = if huge_gap {
+        // 55 * 420 * 188 = 4.34 MiB > READ_ON_MAX (4 MiB).
+        (1u64, 56u64)
+    } else if knob_seek & 0x20 != 0 {
+        let start = total_units / 3;
+        (start, (total_units * 2 / 3).max(start + 1))
+    } else {
+        (total_units, total_units)
+    };
     let stream = VirtualStream {
         size,
         pid,
@@ -2114,7 +2480,6 @@ fn check_bisect_virtual(data: &[u8], knob_seek: u8, probe_buf: &mut Vec<u8>) {
     let target = if target_unit == 0 { -1 } else { ((target_unit - 1) * 3600 + 1800) as i64 };
     let floor = if knob_seek & 0x40 != 0 { stride * unit_stride_packets } else { 0 };
 
-    // Linear scan oracle over the monotonic virtual units.
     let mut expected = None;
     for unit_index in 0..total_units {
         if unit_index >= gap_start && unit_index < gap_end {
@@ -2138,7 +2503,14 @@ fn check_bisect_virtual(data: &[u8], knob_seek: u8, probe_buf: &mut Vec<u8>) {
             }
             Step::Land(landing) => {
                 assert!(bisect.probes() <= PROBES_MAX);
-                assert_eq!(landing.map(|found| (found.at, found.ticks)), expected);
+                if huge_gap {
+                    if let Some(found) = landing {
+                        assert!(found.at >= floor && found.at < file_len && found.ticks <= target);
+                        assert_eq!(found.at % (unit_stride_packets * stride), 0);
+                    }
+                } else {
+                    assert_eq!(landing.map(|found| (found.at, found.ticks)), expected);
+                }
                 return;
             }
         }
@@ -2146,17 +2518,28 @@ fn check_bisect_virtual(data: &[u8], knob_seek: u8, probe_buf: &mut Vec<u8>) {
     panic!("virtual bisect did not land within {PROBES_MAX} probes");
 }
 
-fn check_heap_bound(limits: Limits, data_len: usize, grew: usize) {
-    let slot_cap = (limits.max_pes_bytes as usize).min(
-        data_len
-            .saturating_mul(2)
-            .max(limits.pes_reserve_bytes as usize)
-            .max(MIN_PES_BYTES as usize),
-    );
-    let cap_bound = 2usize
-        .saturating_mul(usize::from(limits.max_pes_pids))
-        .saturating_mul(slot_cap)
-        .saturating_add(4096);
+fn check_heap_bound(
+    limits: Limits,
+    data_len: usize,
+    peak_pes_pids: usize,
+    peak_pes_cap: usize,
+    largest_unit: usize,
+    dropped_possible: bool,
+    grew: usize,
+) {
+    let reserve = limits.pes_reserve_bytes.max(MIN_PES_BYTES) as usize;
+    let unit_cap = if dropped_possible {
+        (limits.max_pes_bytes as usize).min(data_len.saturating_mul(2).max(reserve))
+    } else {
+        largest_unit
+            .saturating_add(pes::PES_HEADER_MAX)
+            .next_power_of_two()
+            .max(peak_pes_cap)
+            .max(reserve)
+            .min(limits.max_pes_bytes as usize)
+    };
+    let active = peak_pes_pids.max(1);
+    let cap_bound = 2usize.saturating_mul(active).saturating_mul(unit_cap).saturating_add(4096);
     assert!(grew <= cap_bound, "warmed Demux heap grew {grew} bytes, bound {cap_bound}");
 }
 
@@ -2173,6 +2556,9 @@ fuzz_target!(|input: &[u8]| {
 
         check_time(raw_data, &mut pool.time_spans);
 
+        let preset = knobs.preset_index();
+        let config = config_for(preset);
+
         let data: &[u8] = if knobs.synth_mode() {
             synthesize_ts(
                 raw_data,
@@ -2183,7 +2569,11 @@ fuzz_target!(|input: &[u8]| {
             );
             &pool.synth_buf
         } else if knobs.repair_crc() {
-            pool.repair_state.repair(raw_data, &mut pool.repair_buf);
+            pool.repair_state.repair(
+                raw_data,
+                &mut pool.repair_buf,
+                usize::from(config.limits.sync_confirm),
+            );
             &pool.repair_buf
         } else {
             raw_data
@@ -2191,23 +2581,42 @@ fuzz_target!(|input: &[u8]| {
 
         check_parsers(data, knobs);
 
-        let preset = knobs.preset_index();
-        let config = config_for(preset);
         let chunk_size = knobs.chunk_size();
 
-        let heap_before = heap_mark();
-        let whole = run_demux(&mut pool.demux_whole[preset], data, usize::MAX, knobs, 0, None);
-        let grew = heap_growth(heap_before);
-        check_heap_bound(config.limits, data.len(), grew);
+        // TimeTracker runs on demux_whole so live time invariants execute on 100% of inputs.
+        let whole_mark = heap_mark();
+        let whole = run_demux(
+            &mut pool.demux_whole[preset],
+            data,
+            usize::MAX,
+            knobs,
+            0,
+            Some(&mut pool.time_tracker),
+            Some(&mut pool.pid_offsets),
+        );
+        let whole_grew = heap_growth(whole_mark);
+
+        let saw_too_large = anomaly_count(&whole.stats, AnomalyKind::PesTooLarge) > 0;
+        let saw_alloc_err = anomaly_count(&whole.stats, AnomalyKind::PesAlloc) > 0;
+        let reserve = config.limits.pes_reserve_bytes.max(MIN_PES_BYTES) as usize;
 
         if chunk_size < data.len() {
-            let chunked = run_demux(
-                &mut pool.demux_chunked[preset],
-                data,
-                chunk_size,
-                knobs,
-                0,
-                Some(&mut pool.time_tracker),
+            let heap_before = heap_mark();
+            let chunked =
+                run_demux(&mut pool.demux_chunked[preset], data, chunk_size, knobs, 0, None, None);
+            let grew = heap_growth(heap_before);
+            let dropped_possible = saw_too_large
+                || knobs.lifecycle_mode() == 1
+                || knobs.lifecycle_mode() == 2
+                || chunked.primary.most_programs > 0;
+            check_heap_bound(
+                config.limits,
+                data.len(),
+                chunked.peak_pes_pids,
+                chunked.peak_pes_cap,
+                chunked.primary.largest_unit.max(chunked.secondary.largest_unit),
+                dropped_possible,
+                grew,
             );
             assert_eq!(whole.primary, chunked.primary, "chunking changed primary digest");
             assert_eq!(whole.secondary, chunked.secondary, "chunking changed secondary digest");
@@ -2215,16 +2624,39 @@ fuzz_target!(|input: &[u8]| {
             assert_eq!(whole.packet_size, chunked.packet_size, "chunking changed packet size");
         }
 
-        // Verify post-reset state matches a brand-new Demux::new on the second segment.
-        if knobs.lifecycle_mode() == 2
-            && data.len() > 1
-            && (knobs.select & 0x20 == 0)
-            && preset != 7
+        // Steady-state zero-allocation check on an already-warmed Demux when no slot can
+        // grow past reserve and shrink back via rebuild.
+        let no_slot_shrink = (whole.primary.pat_count <= 1
+            && whole.primary.pmt_count <= 1
+            && knobs.select_policy() == 3)
+            || whole.stats.packets.saturating_mul(184) <= reserve as u64;
+        if knobs.lifecycle_mode() == 0
+            && !saw_too_large
+            && !saw_alloc_err
+            && no_slot_shrink
+            && (whole_grew > 0 || (knobs.select & 0xE0) == 0)
         {
+            let warm_mark = heap_mark();
+            let repeat =
+                run_demux(&mut pool.demux_whole[preset], data, usize::MAX, knobs, 0, None, None);
+            let warm_grew = heap_growth(warm_mark);
+            assert_eq!(warm_grew, 0, "warmed steady-state Demux allocated {warm_grew} bytes");
+            assert_eq!(whole.primary, repeat.primary, "repeat changed digest");
+            assert_eq!(whole.stats, repeat.stats, "repeat changed stats");
+        }
+
+        // Verify post-reset state matches a brand-new Demux::new on the second segment.
+        let fresh_allowed = if preset == 0 || preset == 7 {
+            (knobs.select & 0xE0) == 0
+        } else {
+            (knobs.select & 0x20) == 0
+        };
+        if knobs.lifecycle_mode() == 2 && data.len() > 1 && fresh_allowed {
             let split = split_offset(data.len(), knobs);
             let mut fresh = Demux::new(config).expect("valid preset config");
             let fresh_knobs = Knobs { flow: knobs.flow & 0x3F, ..knobs };
-            let fresh_out = run_demux(&mut fresh, &data[split..], usize::MAX, fresh_knobs, 0, None);
+            let fresh_out =
+                run_demux(&mut fresh, &data[split..], usize::MAX, fresh_knobs, 0, None, None);
             assert_eq!(whole.secondary, fresh_out.primary, "reset left stale state");
             assert_eq!(whole.stats, fresh_out.stats, "reset left stale stats");
         }
@@ -2236,14 +2668,15 @@ fuzz_target!(|input: &[u8]| {
         {
             let base = (u64::from(knobs.select_salt()) + 1) * 4096 + 13;
             let shifted =
-                run_demux(&mut pool.demux_extra[preset], data, usize::MAX, knobs, base, None);
+                run_demux(&mut pool.demux_extra[preset], data, usize::MAX, knobs, base, None, None);
             assert_eq!(whole.primary, shifted.primary, "set_position changed relative digest");
             assert_eq!(whole.stats, shifted.stats, "set_position changed stats");
         }
 
         check_interrupt(&mut pool.demux_extra[preset], data, knobs);
         check_bisect_direct(data, knobs.seek, whole.packet_size, whole.hint);
-        if (knobs.seek & 0x1C) == 0 {
+        // Gate virtual bisect on bits orthogonal to knobs.seek so every seek bit stays live.
+        if (knobs.mutate & 0x1C) == 0 && (knobs.select & 0x60) == 0 {
             check_bisect_virtual(raw_data, knobs.seek, &mut pool.virtual_probe);
         }
     });

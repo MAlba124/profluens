@@ -257,7 +257,8 @@ fn a_program_not_heard_yet_goes_ahead_of_a_scrambled_one() {
     }
 }
 
-/// A map far into the head, and a damaged PAT and PMT with a good repeat behind.
+/// A map far into the head, the units ahead of it come too, and a damaged PAT and PMT with a good
+/// repeat behind.
 #[test]
 fn a_late_map_and_one_behind_a_damaged_one_are_read() {
     let progs = [sound(1, 0x101)];
@@ -266,7 +267,7 @@ fn a_late_map_and_one_behind_a_damaged_one_are_read() {
     pat(&mut late, &progs);
     maps(&mut late, &progs);
     units(&mut late, &progs, 5000, UNITS);
-    assert_eq!(play(&late.out, None), Ok(pad(0x101)));
+    assert_eq!(play(&late.out, None), Ok(vec![("src_257".to_string(), 5000 + UNITS)]));
     for damaged in [0usize, 1] {
         let mut ts = Ts::new();
         for _ in 0..2 {

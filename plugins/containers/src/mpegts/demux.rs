@@ -1094,6 +1094,29 @@ impl Demux {
         self.ending = true;
     }
 
+    /// Reads `head` for the first map of the program [`Demux::only`] names and keeps it for a read
+    /// from the start of `head`. Nothing counts as read or missed, the position is the map's end.
+    /// False where the map does not hold from the start on, there is none or the first PAT leaves
+    /// the program out, its PIDs may be another's there.
+    pub fn learn(&mut self, mut head: &[u8]) -> bool {
+        let (stats, debt) = (self.stats, self.table_debt);
+        let (mut listed, mut mapped) = (None, false);
+        self.finish();
+        while !mapped && let Some(event) = self.poll(&mut head) {
+            match event {
+                Event::Pat { programs, .. } => _ = listed.get_or_insert(!programs.is_empty()),
+                Event::Pmt { .. } => mapped = true,
+                _ => {}
+            }
+        }
+        self.discontinuity();
+        self.pes.iter_mut().for_each(|slot| slot.pending = 0);
+        self.held.fill((0, 0));
+        self.held_count = 0;
+        (self.stats, self.table_debt) = (stats, debt);
+        mapped && listed == Some(true)
+    }
+
     /// The next event in stream order, `None` once `input` is used up. Chunk boundaries never
     /// change the events. A packet with events left stays at the front of `input`, so what is
     /// left of it goes into the next call until there is none.

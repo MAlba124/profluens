@@ -335,9 +335,6 @@ struct Clock {
     spans: Spans,
     /// A stream time waiting for the first decode time behind a mark or a break.
     anchor: Option<u64>,
-    /// The byte behind the program map. The first read of a file knows no unit that began ahead
-    /// of it, one behind a seek is left out too.
-    opens: u64,
     /// The first decode time of a file in ticks, kept across seeks.
     origin: Option<i64>,
     sought: bool,
@@ -753,8 +750,11 @@ struct Hop {
 /// One sink pad, one src pad per elementary stream.
 #[cfg(feature = "ts_demux")]
 pub struct TsDemux {
-    /// Read at preroll for the program map and kept up to it, for a seek ahead of the first read.
+    /// Read at preroll for the program map and kept past it, for the first read or a seek ahead
+    /// of that.
     head: Vec<u8>,
+    /// Whether that map holds from the first byte on.
+    early: bool,
     /// The program to play. `None` is the one [`pick::Pick`] finds.
     program: Option<u16>,
     limits: Limits,
@@ -807,6 +807,7 @@ impl TsDemux {
     pub fn new(head: Vec<u8>) -> Self {
         Self {
             head,
+            early: false,
             program: None,
             limits: limits(),
             demux: None,
@@ -816,7 +817,6 @@ impl TsDemux {
                 shift: 0,
                 spans: Spans::default(),
                 anchor: None,
-                opens: 0,
                 origin: None,
                 sought: false,
                 last_ns: 0,
@@ -1035,9 +1035,6 @@ impl TsDemux {
             return;
         }
         let file = grown.placed == Placed::File;
-        if file && unit.offset < clock.opens {
-            return;
-        }
         tracks.iter_mut().for_each(|track| track.began = track.began.or(clock.mark()));
         let Some(track) = tracks.iter_mut().find(|track| track.pid == unit.pid) else { return };
         let Some(pad) = track.pad else { return };
@@ -1303,9 +1300,23 @@ impl TsDemux {
         self.clock.placed = None;
     }
 
+    /// The first bytes of a file come, units ahead of its program map are read by the head's.
+    fn know(&mut self, data: &[u8]) {
+        let file = self.early && self.grown.placed == Placed::File && !data.is_empty();
+        if let Some(demux) = self.demux.as_mut().filter(|_| file)
+            && demux.stats().bytes == 0
+            && demux.programs().is_empty()
+        {
+            let at = demux.position();
+            demux.learn(&self.head);
+            demux.set_position(at);
+        }
+    }
+
     /// Behind a seek a packet at a time up to the start of a key stream unit, its stamp is known
     /// ahead of the unit and of any sound that ends sooner.
     fn feed(&mut self, ctx: &mut Ctx, mut data: &[u8], end: bool) {
+        self.know(data);
         while self.clock.seek_ns.is_some() && self.clock.aim.is_none() && !data.is_empty() {
             let (packet, rest) = data.split_at(data.len().min(PACKET_LEN));
             self.feed_piece(ctx, packet, false);
@@ -1595,55 +1606,37 @@ fn pages_of(info: &StreamInfo) -> Option<Pages> {
 #[cfg(feature = "ts_demux")]
 #[derive(Default)]
 struct Found {
-    mapped: bool,
-    /// How much of the head was read for the map.
-    mapped_by: usize,
     streams: Vec<StreamInfo>,
     seen: Vec<(u16, i64)>,
     clock: Option<Unwrapper>,
     opening: Option<(i64, i64)>,
-    pcr_pid: u16,
     /// MPEG-1 or MPEG-2 video by the first sequence header, under either stream type.
     mpeg12: Vec<(u16, Codec)>,
 }
 
 #[cfg(feature = "ts_demux")]
 impl Found {
-    /// Takes what the head says of the program played, `fed` bytes in.
+    /// Takes a unit of the program played in the head.
     #[allow(clippy::disallowed_methods)] // once per element
-    fn event(&mut self, event: &crate::mpegts::Event<'_>, fed: usize) {
-        match event {
-            crate::mpegts::Event::Pmt { program, streams } if !self.mapped => {
-                self.mapped = true;
-                self.pcr_pid = program.pcr_pid;
-                self.mapped_by = fed;
-                self.streams = streams.to_vec();
-            }
-            crate::mpegts::Event::Pes(unit) => {
-                let at = self.streams.iter().position(|s| s.pid == unit.pid);
-                let mpeg12 = at
-                    .map(|at| self.streams[at].codec)
-                    .is_some_and(|codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video));
-                if mpeg12
-                    && !self.mpeg12.iter().any(|(pid, _)| *pid == unit.pid)
-                    && let Some(mpeg1) = es::sequence_is_mpeg1(unit.payload)
-                {
-                    let codec = if mpeg1 { Codec::Mpeg1Video } else { Codec::Mpeg2Video };
-                    self.mpeg12.push((unit.pid, codec));
-                }
-                // One unwrapper, so all streams share a timeline.
-                let stamp = unit.dts.or(unit.pts).filter(|_| at.is_some());
-                if let Some(raw) =
-                    stamp.filter(|_| !self.seen.iter().any(|(pid, _)| *pid == unit.pid))
-                {
-                    let ticks =
-                        self.clock.get_or_insert_with(Unwrapper::for_timestamps).unwrap(raw).ticks;
-                    self.seen.push((unit.pid, ticks));
-                    let (first, least) = self.opening.unwrap_or((ticks, ticks));
-                    self.opening = Some((first, least.min(ticks)));
-                }
-            }
-            _ => {}
+    fn unit(&mut self, unit: &PesUnit<'_>) {
+        let at = self.streams.iter().position(|s| s.pid == unit.pid);
+        let mpeg12 = at
+            .map(|at| self.streams[at].codec)
+            .is_some_and(|codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video));
+        if mpeg12
+            && !self.mpeg12.iter().any(|(pid, _)| *pid == unit.pid)
+            && let Some(mpeg1) = es::sequence_is_mpeg1(unit.payload)
+        {
+            let codec = if mpeg1 { Codec::Mpeg1Video } else { Codec::Mpeg2Video };
+            self.mpeg12.push((unit.pid, codec));
+        }
+        // One unwrapper, so all streams share a timeline.
+        let stamp = unit.dts.or(unit.pts).filter(|_| at.is_some());
+        if let Some(raw) = stamp.filter(|_| !self.seen.iter().any(|(pid, _)| *pid == unit.pid)) {
+            let ticks = self.clock.get_or_insert_with(Unwrapper::for_timestamps).unwrap(raw).ticks;
+            self.seen.push((unit.pid, ticks));
+            let (first, least) = self.opening.unwrap_or((ticks, ticks));
+            self.opening = Some((first, least.min(ticks)));
         }
     }
 }
@@ -1663,33 +1656,29 @@ impl Element for TsDemux {
         let config = Config { limits: self.limits, select_all: true };
         let mut probe = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
         probe.only(number);
-        let mut found = Found::default();
-        let mut fed = 0;
-        self.clock.opens = 0;
-        for piece in self.head.chunks(PIECE) {
-            fed += piece.len();
-            let mut rest = piece;
-            while let Some(event) = probe.poll(&mut rest) {
-                let mapped = found.mapped;
-                found.event(&event, fed);
-                if found.mapped && !mapped {
-                    self.clock.opens = probe.position();
-                }
-            }
+        self.early = probe.learn(&self.head);
+        let Some(program) = probe.programs().iter().find(|program| program.mapped) else {
+            return Err(Self::failed(ctx, TsError::NoSuchProgram { number }));
+        };
+        self.pcr_pid = program.pcr_pid;
+        let mut found = Found { streams: probe.streams(program).to_vec(), ..Found::default() };
+        // Past the map by what a lock on the packets ahead of it takes.
+        let mapped_by = probe.position() as usize + PIECE;
+        if !self.early {
+            probe.reset();
         }
         probe.finish();
-        while let Some(event) = probe.poll(&mut &[][..]) {
-            found.event(&event, fed);
+        let mut rest = &self.head[..];
+        while let Some(event) = probe.poll(&mut rest) {
+            if let crate::mpegts::Event::Pes(unit) = event {
+                found.unit(&unit);
+            }
         }
-        if !found.mapped {
-            return Err(Self::failed(ctx, TsError::NoSuchProgram { number }));
-        }
-        self.head.truncate(found.mapped_by);
+        self.head.truncate(mapped_by);
         self.head.shrink_to_fit();
         ctx.will_index();
         self.opening = found.opening;
         self.number = number;
-        self.pcr_pid = found.pcr_pid;
         self.tracks.clear();
         for (at, info) in found.streams.iter().enumerate() {
             let same = |s: &&StreamInfo| s.stream_type == info.stream_type;
@@ -2175,9 +2164,8 @@ impl TsDemux {
     fn learn(&mut self) {
         let Some(demux) = self.demux.as_mut() else { return };
         if !demux.programs().iter().any(|p| p.mapped && p.number == self.number) {
-            demux.finish();
-            let mut head = &self.head[..];
-            while demux.poll(&mut head).is_some() {}
+            demux.learn(&self.head);
+            demux.discontinuity();
         }
     }
 
@@ -2272,22 +2260,25 @@ pub fn aac_configs(head: &[u8]) -> Vec<(Box<str>, [u8; 2])> {
     };
     let Some(number) = pick::program_of(head) else { return Vec::new() };
     probe.only(number);
-    let (mut aac, mut found): (Vec<u16>, Vec<(u16, [u8; 2])>) = (Vec::new(), Vec::new());
+    let early = probe.learn(head);
+    let Some(program) = probe.programs().iter().find(|program| program.mapped) else {
+        return Vec::new();
+    };
+    let streams = probe.streams(program).iter();
+    let aac: Vec<u16> = streams.filter(|s| s.codec == Codec::AacAdts).map(|s| s.pid).collect();
+    let mut found: Vec<(u16, [u8; 2])> = Vec::new();
+    if !early {
+        probe.reset();
+    }
     probe.finish();
     let mut rest = head;
     while let Some(event) = probe.poll(&mut rest) {
-        match event {
-            crate::mpegts::Event::Pmt { streams, .. } if aac.is_empty() => {
-                aac = streams.iter().filter(|s| s.codec == Codec::AacAdts).map(|s| s.pid).collect();
-            }
-            crate::mpegts::Event::Pes(unit)
-                if aac.contains(&unit.pid) && !found.iter().any(|(pid, _)| *pid == unit.pid) =>
-            {
-                if let Some(h) = Adts::parse(unit.payload) {
-                    found.push((unit.pid, h.config()));
-                }
-            }
-            _ => {}
+        if let crate::mpegts::Event::Pes(unit) = event
+            && aac.contains(&unit.pid)
+            && !found.iter().any(|(pid, _)| *pid == unit.pid)
+            && let Some(h) = Adts::parse(unit.payload)
+        {
+            found.push((unit.pid, h.config()));
         }
     }
     found.into_iter().map(|(pid, config)| (format!("src_{pid}").into(), config)).collect()

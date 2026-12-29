@@ -128,6 +128,15 @@ impl Scan {
     fn play(&mut self, number: u16, head: &[u8]) {
         self.pick = None;
         self.demux.only(number);
+        // the map holds for the units ahead of it too, as tsdemux reads them
+        let early = self.demux.learn(head);
+        if let Some(program) = self.demux.programs().iter().find(|program| program.mapped) {
+            self.st.map(self.demux.streams(program));
+        }
+        if !early {
+            self.demux.reset();
+        }
+        self.demux.set_position(0);
         self.read(head);
     }
 
@@ -163,22 +172,23 @@ impl Scan {
 }
 
 impl State {
+    /// The map of the program played, its first in the head.
+    fn map(&mut self, streams: &[StreamInfo]) {
+        self.mapped = true;
+        self.streams = streams.to_vec();
+        for s in streams {
+            let (family, kind) = family_of(s.codec);
+            let wanted = matches!(kind, TrackKind::Video | TrackKind::Audio);
+            if wanted && s.encryption == Encryption::None {
+                self.seen.push(Seen { pid: s.pid, family, sniff: Vec::new(), settled: false });
+            }
+        }
+        let of = |kind| streams.iter().find(|s| family_of(s.codec).1 == kind);
+        self.key = of(TrackKind::Video).or_else(|| of(TrackKind::Audio)).map(|s| s.pid);
+    }
+
     fn event(&mut self, e: Event<'_>) {
         match e {
-            Event::Pmt { streams, .. } if !self.mapped => {
-                self.mapped = true;
-                self.streams = streams.to_vec();
-                for s in streams {
-                    let (family, kind) = family_of(s.codec);
-                    let wanted = matches!(kind, TrackKind::Video | TrackKind::Audio);
-                    if wanted && s.encryption == Encryption::None {
-                        let sniff = Vec::new();
-                        self.seen.push(Seen { pid: s.pid, family, sniff, settled: false });
-                    }
-                }
-                let of = |kind| streams.iter().find(|s| family_of(s.codec).1 == kind);
-                self.key = of(TrackKind::Video).or_else(|| of(TrackKind::Audio)).map(|s| s.pid);
-            }
             Event::Pes(u) => {
                 let Some(at) = self.streams.iter().position(|s| s.pid == u.pid) else { return };
                 let codec = self.streams[at].codec;
@@ -393,6 +403,27 @@ mod tests {
         let tail = [data[half..].to_vec(), later.clone()].concat();
         let summed = lasts(&data[..half], &tail);
         assert!(summed.abs_diff(2 * whole) < 100_000_000, "{summed} for twice {whole}");
+    }
+
+    /// Units ahead of the program map count from the first, as `tsdemux` plays them.
+    #[test]
+    fn a_map_behind_the_first_units_leaves_the_duration_as_it_was() {
+        let path =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/containers/tests/fixtures/mpegts");
+        let data = std::fs::read(format!("{path}/h264_aac.ts")).expect("fixture");
+        let whole = lasts(&data, &[]);
+        assert!((1_850_000_000..2_100_000_000).contains(&whole), "{whole}");
+        let table = |packet: &[u8]| matches!(packet[1..3], [0x40 | 0x50, 0x00]);
+        let (tables, units): (Vec<&[u8]>, Vec<&[u8]>) = data
+            .as_chunks::<188>()
+            .0
+            .iter()
+            .map(|packet| &packet[..])
+            .partition(|packet| table(packet));
+        assert!(tables.len() >= 2, "{}", tables.len());
+        let half = units.len() / 2;
+        let late = [&units[..half], &tables[..2], &units[half..]].concat().concat();
+        assert_eq!(lasts(&late, &[]), whole);
     }
 
     /// The end of a large multiplex can hold no unit of the program played, the file then lasts

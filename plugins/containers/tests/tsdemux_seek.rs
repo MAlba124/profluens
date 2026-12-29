@@ -451,22 +451,42 @@ fn behind(file: &[u8], pull: bool, units: usize, to: Option<Timestamp>) -> [Vec<
     [seconds(&video), sound]
 }
 
-/// The units of a film cut from a longer one lie ahead of its first tables, where the first read
-/// does not know them. Known behind a seek they would come ahead of the start.
+/// The units of a film cut from a longer one lie ahead of its first tables. The head told their
+/// streams, so the first read and one behind a seek give them all, the first of them at zero.
 #[test]
-fn units_ahead_of_the_map_stay_out_behind_a_seek_to_the_start() {
+fn units_ahead_of_the_map_come_in_the_first_read_and_behind_a_seek_to_the_start() {
     let at = |at: u64| Some((at, [900_000 + at * 18_000; 2]));
-    let file = stamped((0..2).map(at).chain([None]).chain((2..80).map(at)));
-    let whole: Vec<f64> = (0..78).map(|at| f64::from(at) / 5.0).collect();
+    let film = |tables| stamped((0..tables).map(at).chain([None]).chain((tables..80).map(at)));
+    let whole: Vec<f64> = (0..80).map(|at| f64::from(at) / 5.0).collect();
+    let file = film(2);
     for pull in [false, true] {
         let read = played_of(&file, pull);
-        assert_eq!(read, [whole[3..].to_vec(), whole.clone()], "read, pulled {pull}");
+        assert_eq!(read, [whole.clone(), whole.clone()], "read, pulled {pull}");
         for units in [1, 30] {
             assert_eq!(behind(&file, pull, units, None), read, "{units} read, pulled {pull}");
         }
+        let late = film(80);
+        let (_, video) = Play::of(&late, TsDemux::new(late.clone()), pull).end();
+        assert_eq!(seconds(&video), whole, "tables at the end, pulled {pull}");
     }
     let (got, _) = sought(&file, Timestamp(3 * S));
-    assert_eq!(got.map(|units| seconds(&units)), [whole[3..].to_vec(), whole], "none read");
+    assert_eq!(got.map(|units| seconds(&units)), [whole.clone(), whole], "none read");
+}
+
+/// The first table leaves the program out, so what lies ahead on its PIDs is another's.
+#[test]
+fn units_of_a_program_gone_ahead_of_the_map_stay_out() {
+    let at = |at: u64| Some((at, [900_000 + at * 18_000; 2]));
+    let mut file = stamped((0..2).map(at).chain([None]).chain((2..80).map(at)));
+    let mut other = Ts::new();
+    other.section(0, &common::pat_section(1, 1, &[(2, 0x1001)]));
+    other.out[3] |= 0x0F; // the counter ahead of the next table's
+    file.splice(7 * 188..7 * 188, other.out);
+    let whole: Vec<f64> = (0..78).map(|at| f64::from(at) / 5.0).collect();
+    for pull in [false, true] {
+        let read = played_of(&file, pull);
+        assert_eq!(read, [whole[3..].to_vec(), whole.clone()], "pulled {pull}");
+    }
 }
 
 /// A muxer took the mean of two stamps around the wrap for one between them, as in FFmpeg's

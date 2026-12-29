@@ -212,12 +212,12 @@ pub(crate) struct MemSrc {
 }
 
 impl MemSrc {
-    /// Pushes `file` in pieces of up to `chunk_max` bytes.
+    /// `file` in pieces of up to `chunk_max` bytes, or in the ranges asked for with `pull`.
     #[allow(dead_code)]
-    pub(crate) fn pushed(file: Arc<[u8]>, chunk_max: usize) -> Self {
+    pub(crate) fn of(file: Arc<[u8]>, chunk_max: usize, pull: bool) -> Self {
         Self {
             file,
-            pull: false,
+            pull,
             pos: 0,
             stamp: Timestamp::NONE,
             chunk_max,

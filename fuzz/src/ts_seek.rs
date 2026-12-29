@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use profluens_containers::tsdemux::TsDemux;
@@ -15,7 +16,7 @@ use profluens_core::ctx::Ctx;
 use profluens_core::element::{Element, ElementDesc, Flow};
 use profluens_core::error::Error;
 use profluens_core::log::DebugSpec;
-use profluens_core::pipeline::Pipeline;
+use profluens_core::pipeline::{Pipeline, SeekMode};
 use profluens_core::time::Timestamp;
 
 use crate::rig::{MemSrc, OUT, SINK};
@@ -28,6 +29,9 @@ const TICK_NS: u64 = 11_111;
 /// Video units in the clip and in each of its groups, one keyframe a group.
 const CLIP_UNITS: usize = 30;
 const GROUP_UNITS: usize = 15;
+const AAC_CONFIG_LEN: usize = 2;
+/// The sound of the clip ends this far behind its last picture, where the next part starts.
+const AUDIO_TAIL_NS: u64 = 72_000_000;
 const TICKS_WRAP: u64 = 1 << 33;
 
 const PARTS_MAX: usize = 5;
@@ -58,6 +62,8 @@ pub struct Plan {
     seeks: [Jump; SEEKS_MAX],
     seek_count: usize,
     chunk: usize,
+    /// The demuxer reads the ranges it asks for and seeks by time, else by byte.
+    pull: bool,
 }
 
 impl Plan {
@@ -69,6 +75,7 @@ impl Plan {
         let part_count = 2 + usize::from(head & 3);
         let seek_count = 1 + usize::from((head >> 2) & 3);
         let chunk = CHUNKS[usize::from((head >> 4) & 3)];
+        let pull = head & 0x40 != 0;
         let mut parts = [Part::default(); PARTS_MAX];
         for part in &mut parts[..part_count] {
             let knob = next();
@@ -84,7 +91,7 @@ impl Plan {
             seek.after = 1 + usize::from(next()) % (3 * CLIP_UNITS);
             seek.key = usize::from(next()) % (part_count * CLIP_UNITS / GROUP_UNITS);
         }
-        Plan { parts, part_count, seeks, seek_count, chunk }
+        Plan { parts, part_count, seeks, seek_count, chunk, pull }
     }
 }
 
@@ -92,21 +99,31 @@ impl Plan {
 pub enum Broke {
     Setup(&'static str),
     Stalled,
-    /// Video units of the read from the start.
-    Linear {
+    /// Units up to the end of the file.
+    Units {
+        stream: Stream,
         units: usize,
         want: usize,
     },
-    /// The seek, none for the read from the start, and the unit behind it.
+    /// The phase, zero ahead of the first seek, and the unit in it.
     SteppedBack {
-        seek: Option<usize>,
+        stream: Stream,
+        phase: usize,
         unit: usize,
     },
+    /// `want` is none for a unit the read from the start has not.
     Restamped {
-        seek: usize,
+        stream: Stream,
+        phase: usize,
         unit: usize,
         got: Unit,
-        want: Unit,
+        want: Option<Unit>,
+    },
+    /// The video unit a pulled seek landed on, no keyframe or behind the one sought.
+    Landed {
+        phase: usize,
+        at: usize,
+        want: usize,
     },
 }
 
@@ -115,12 +132,17 @@ impl fmt::Display for Broke {
         match self {
             Broke::Setup(what) => write!(f, "{what} failed"),
             Broke::Stalled => write!(f, "the run stalled"),
-            Broke::Linear { units, want } => write!(f, "{units} units read, {want} in the file"),
-            Broke::SteppedBack { seek, unit } => {
-                write!(f, "time stepped back at unit {unit} behind seek {seek:?}")
+            Broke::Units { stream, units, want } => {
+                write!(f, "{units} {stream:?} units read, {want} in the file")
             }
-            Broke::Restamped { seek, unit, got, want } => {
-                write!(f, "unit {unit} behind seek {seek} is {got:?}, was {want:?}")
+            Broke::SteppedBack { stream, phase, unit } => {
+                write!(f, "{stream:?} time stepped back at unit {unit} of phase {phase}")
+            }
+            Broke::Restamped { stream, phase, unit, got, want } => {
+                write!(f, "{stream:?} unit {unit} of phase {phase} is {got:?}, was {want:?}")
+            }
+            Broke::Landed { phase, at, want } => {
+                write!(f, "phase {phase} starts at video unit {at}, sought {want}")
             }
         }
     }
@@ -128,11 +150,31 @@ impl fmt::Display for Broke {
 
 impl std::error::Error for Broke {}
 
-/// `(presentation ns, bytes)` of a video unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Video,
+    Audio,
+}
+
+/// `(presentation ns, bytes)` of a unit.
 pub type Unit = (Option<u64>, usize);
 
+/// The units put out between two seeks.
+#[derive(Default)]
+struct Phase {
+    video: Vec<Unit>,
+    audio: Vec<Unit>,
+}
+
+impl Phase {
+    fn streams(&self) -> [(Stream, &[Unit]); 2] {
+        [(Stream::Video, &self.video), (Stream::Audio, &self.audio)]
+    }
+}
+
 struct UnitSink {
-    units: Arc<Mutex<Vec<Unit>>>,
+    phase: Arc<Mutex<Phase>>,
+    stream: Stream,
 }
 
 impl Element for UnitSink {
@@ -141,9 +183,16 @@ impl Element for UnitSink {
     }
 
     fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
-        let mut units = self.units.lock().unwrap_or_else(|held| held.into_inner());
+        let mut phase = self.phase.lock().unwrap_or_else(|held| held.into_inner());
+        let units = match self.stream {
+            Stream::Video => &mut phase.video,
+            Stream::Audio => &mut phase.audio,
+        };
         while let Some(buf) = inputs.pop() {
-            units.push((buf.pts.nanos(), buf.memory.len()));
+            // The config goes out ahead of the first sound, wherever that is.
+            if self.stream == Stream::Video || buf.memory.len() != AAC_CONFIG_LEN {
+                units.push((buf.pts.nanos(), buf.memory.len()));
+            }
         }
         Ok(Flow::Ok)
     }
@@ -242,43 +291,47 @@ fn splice(plan: &Plan) -> (Vec<u8>, Vec<u64>) {
     (file, keys)
 }
 
-/// Plays `file` through the seeks, each with the time it lands at, and on to its end. The video
-/// units up to each seek and behind the last.
+/// Plays `file` through the seeks, each the video units ahead of it, its byte and its time, and on
+/// to its end. What came up to each seek and behind the last.
 fn drive(
     file: &Arc<[u8]>,
     chunk: usize,
+    pull: bool,
     seeks: &[(usize, u64, u64)],
-) -> Result<Vec<Vec<Unit>>, Broke> {
+) -> Result<Vec<Phase>, Broke> {
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let shared: Arc<dyn Clock> = Arc::new(clock);
     let mut pipe = Pipeline::with(DebugSpec::default(), false, Arc::clone(&shared));
-    let src = pipe.add(MemSrc::pushed(Arc::clone(file), chunk));
-    let demux = pipe.add(TsDemux::new(CLIP.to_vec()));
+    let src = pipe.add(MemSrc::of(Arc::clone(file), chunk, pull));
+    let demux = pipe.add(TsDemux::new(file[..CLIP.len()].to_vec()));
     pipe.link(src.src(OUT), demux.sink(TsDemux::IN)).map_err(|_| Broke::Setup("link"))?;
     pipe.set_select_all(false);
     pipe.preroll().map_err(|_| Broke::Setup("preroll"))?;
-    let units: Arc<Mutex<Vec<Unit>>> = Arc::default();
-    for stream in [0u32, 1] {
-        let pad = pipe.select(demux, stream).map_err(|_| Broke::Setup("select"))?;
-        let kept = if stream == 0 { Arc::clone(&units) } else { Arc::default() };
-        let sink = pipe.add(UnitSink { units: kept });
+    let phase: Arc<Mutex<Phase>> = Arc::default();
+    for (index, stream) in [(0u32, Stream::Video), (1, Stream::Audio)] {
+        let pad = pipe.select(demux, index).map_err(|_| Broke::Setup("select"))?;
+        let sink = pipe.add(UnitSink { phase: Arc::clone(&phase), stream });
         pipe.link(demux.src(pad), sink.sink(profluens_core::id::SinkPad(0)))
             .map_err(|_| Broke::Setup("link sink"))?;
     }
     let control = pipe.control();
     let mut run = pipe.step(shared).map_err(|_| Broke::Setup("step"))?;
-    let lock = || units.lock().unwrap_or_else(|held| held.into_inner());
+    let lock = || phase.lock().unwrap_or_else(|held| held.into_inner());
     let mut phases = Vec::with_capacity(seeks.len() + 1);
     let mut left = seeks.iter();
     let mut seek = left.next();
     loop {
         run.service();
         if let Some(&(after, byte, time_ns)) = seek
-            && lock().len() >= after
+            && lock().video.len() >= after
         {
             let at = Timestamp(time_ns);
             // Refused once the run is over.
-            if control.seek_bytes(at, &[(ALL, byte, at)]).is_err() {
+            let sought = match pull {
+                true => control.seek(at, SeekMode::Keyframe).map(drop),
+                false => control.seek_bytes(at, &[(ALL, byte, at)]).map(drop),
+            };
+            if sought.is_err() {
                 break;
             }
             phases.push(std::mem::take(&mut *lock()));
@@ -299,8 +352,13 @@ fn drive(
     Ok(phases)
 }
 
-fn stepped_back(units: &[Unit]) -> Option<usize> {
-    units.windows(2).position(|pair| pair[1].0 < pair[0].0).map(|at| at + 1)
+/// The first unit more than `slack` ns ahead of the one before.
+fn stepped_back(units: &[Unit], slack: u64) -> Option<usize> {
+    let back = |pair: &[Unit]| match (pair[0].0, pair[1].0) {
+        (Some(before), Some(stamp)) => stamp.saturating_add(slack) < before,
+        (before, stamp) => stamp < before,
+    };
+    units.windows(2).position(back).map(|at| at + 1)
 }
 
 /// Whether two units are the same one at the same tick.
@@ -312,49 +370,97 @@ fn alike(unit: &Unit, was: &Unit) -> bool {
     stamps && unit.1 == was.1
 }
 
+/// Where `units` lie in a read of the whole stream, or the first of them that does not fit there.
+fn place(units: &[Unit], whole: &[Unit]) -> Result<Range<usize>, usize> {
+    let Some(first) = units.first() else { return Ok(0..0) };
+    let from = whole.iter().position(|was| alike(first, was)).ok_or(0usize)?;
+    let rest = &whole[from..];
+    match units.iter().zip(rest).position(|(unit, was)| !alike(unit, was)) {
+        Some(unit) => Err(unit),
+        None if units.len() > rest.len() => Err(rest.len()),
+        None => Ok(from..from + units.len()),
+    }
+}
+
+/// Holds one phase to the read from the start, `sought` the video unit it was to start at. A
+/// pushed one starts there, a pulled one at a keyframe up to there.
+fn check(
+    (index, phase): (usize, &Phase),
+    linear: &Phase,
+    sought: usize,
+    (pull, last): (bool, bool),
+) -> Result<(), Broke> {
+    for ((stream, units), (_, whole)) in phase.streams().into_iter().zip(linear.streams()) {
+        let spot = place(units, whole).map_err(|unit| Broke::Restamped {
+            stream,
+            phase: index,
+            unit,
+            got: units[unit],
+            want: units
+                .first()
+                .and_then(|first| whole.iter().position(|was| alike(first, was)))
+                .and_then(|from| whole.get(from + unit).copied()),
+        })?;
+        if last && spot.end != whole.len() {
+            return Err(Broke::Units { stream, units: spot.end, want: whole.len() });
+        }
+        let lands = match pull {
+            true => spot.start <= sought && spot.start.is_multiple_of(GROUP_UNITS),
+            false => spot.start == sought,
+        };
+        if stream == Stream::Video && !units.is_empty() && !lands {
+            return Err(Broke::Landed { phase: index, at: spot.start, want: sought });
+        }
+    }
+    Ok(())
+}
+
 /// Time never steps back and a seek plays on to the end. What was read on from the start is
-/// stamped as then, and what a seek ahead of that stamped right stays right.
+/// stamped as then, and what a seek ahead of that stamped right stays right. A pulled seek finds
+/// its own way, so it is right wherever it goes.
 pub fn run(plan: &Plan) -> Result<(), Broke> {
     let (file, keys) = splice(plan);
     let file: Arc<[u8]> = Arc::from(file);
-    let linear = drive(&file, plan.chunk, &[])?.pop().unwrap_or_default();
+    let linear = drive(&file, plan.chunk, false, &[])?.pop().unwrap_or_default();
     let want = plan.part_count * CLIP_UNITS;
-    if linear.len() != want {
-        return Err(Broke::Linear { units: linear.len(), want });
+    if linear.video.len() != want {
+        return Err(Broke::Units { stream: Stream::Video, units: linear.video.len(), want });
     }
-    if let Some(unit) = stepped_back(&linear) {
-        return Err(Broke::SteppedBack { seek: None, unit });
-    }
+    let time_of = |unit: usize| linear.video[unit].0.unwrap_or(0);
     let seeks: Vec<(usize, u64, u64)> = plan.seeks[..plan.seek_count]
         .iter()
-        .map(|seek| (seek.after, keys[seek.key], linear[seek.key * GROUP_UNITS].0.unwrap_or(0)))
+        .map(|seek| (seek.after, keys[seek.key], time_of(seek.key * GROUP_UNITS)))
         .collect();
-    let phases = drive(&file, plan.chunk, &seeks)?;
-    let mut reached = phases.first().map_or(0, Vec::len);
-    let mut ahead = 0..0;
-    for (seek, (units, jump)) in phases.iter().skip(1).zip(&plan.seeks).enumerate() {
-        if let Some(unit) = stepped_back(units) {
-            return Err(Broke::SteppedBack { seek: Some(seek), unit });
+    let phases = drive(&file, plan.chunk, plan.pull, &seeks)?;
+    for (index, phase) in std::iter::once(&linear).chain(&phases).enumerate() {
+        for (stream, units) in phase.streams() {
+            let slack = if stream == Stream::Audio { AUDIO_TAIL_NS } else { 0 };
+            if let Some(unit) = stepped_back(units, slack) {
+                return Err(Broke::SteppedBack { stream, phase: index.saturating_sub(1), unit });
+            }
         }
-        let start = jump.key * GROUP_UNITS;
-        let read = &linear[start..];
-        let last = seek + 2 == phases.len();
-        if units.len() > read.len() || (last && units.len() != read.len()) {
-            return Err(Broke::Linear { units: units.len(), want: read.len() });
-        }
-        let end = start + units.len();
-        let differs = units.iter().zip(read).position(|(unit, was)| !alike(unit, was));
-        if let Some(unit) = differs
-            && (start < reached || ahead.contains(&start))
-        {
-            return Err(Broke::Restamped { seek, unit, got: units[unit], want: read[unit] });
-        }
-        if start < reached {
+    }
+    let (mut reached, mut ahead) = (0, 0..0);
+    let starts = std::iter::once(0).chain(plan.seeks.iter().map(|seek| seek.key * GROUP_UNITS));
+    for (index, (phase, start)) in phases.iter().zip(starts).enumerate() {
+        let last = index + 1 == phases.len();
+        let held = check((index, phase), &linear, start, (plan.pull, last));
+        let end = start + phase.video.len();
+        if index == 0 || start < reached {
+            held?;
             (reached, ahead) = (reached.max(end), 0..0);
+        } else if plan.pull {
+            held?;
         } else if ahead.contains(&start) {
+            held?;
             ahead.end = ahead.end.max(end);
         } else {
-            ahead = if differs.is_none() { start..end } else { 0..0 };
+            let want = linear.video.len() - start;
+            if last && phase.video.len() != want {
+                let (stream, units) = (Stream::Video, phase.video.len());
+                return Err(Broke::Units { stream, units, want });
+            }
+            ahead = if held.is_ok() { start..end } else { 0..0 };
         }
     }
     Ok(())
@@ -377,7 +483,7 @@ mod tests {
         let plan = Plan::decode(&[]);
         assert_eq!((plan.part_count, plan.seek_count, plan.chunk), (2, 1, 1880));
         let plan = Plan::decode(&[0xFF; 64]);
-        assert_eq!((plan.part_count, plan.seek_count), (PARTS_MAX, SEEKS_MAX));
+        assert_eq!((plan.part_count, plan.seek_count, plan.pull), (PARTS_MAX, SEEKS_MAX, true));
         assert_eq!(plan.parts[0], Part { shift: TICKS_WRAP - 2, gap: 1400 });
         assert!(plan.seeks.iter().all(|seek| seek.key < 2 * PARTS_MAX && seek.after > 0));
     }
@@ -392,5 +498,36 @@ mod tests {
     #[test]
     fn a_rewind_over_a_break_read_behind_a_seek_plays_as_the_read_did() {
         assert_eq!(run(&Plan::decode(&[0x05, 3, 4, 5, 0, 2, 47, 5])), Ok(()));
+    }
+
+    /// A pulled seek bisects by the clock, over parts it has not read.
+    #[test]
+    fn a_pulled_seek_over_breaks_plays_as_the_read_did() {
+        assert_eq!(run(&Plan::decode(&[0x45, 3, 4, 5, 0, 2, 47, 5])), Ok(()));
+        assert_eq!(run(&Plan::decode(&[0x42, 3, 0, 0, 0, 34, 4])), Ok(()));
+    }
+
+    /// The sound of a part runs one frame of 1024 samples a unit.
+    #[test]
+    fn a_shifted_clip_is_stamped_from_zero() {
+        let mut plan = Plan::decode(&[]);
+        plan.parts[0].shift = 40 * 90_000;
+        let (file, _) = splice(&plan);
+        let read = drive(&Arc::from(file), plan.chunk, false, &[]).expect("read").remove(0);
+        let frame = |unit: usize| (unit as u64 * 1024 * 1_000_000_000) / 48_000;
+        for unit in 0..95 {
+            let stamp = read.audio[unit].0.expect("stamped");
+            assert!(stamp.abs_diff(frame(unit)) < TICK_NS, "unit {unit} at {stamp}");
+        }
+    }
+
+    #[test]
+    fn a_phase_is_placed_by_its_first_unit() {
+        let whole = [(Some(0), 9), (Some(100_000), 9), (Some(200_000), 7)];
+        assert_eq!(place(&[], &whole), Ok(0..0));
+        assert_eq!(place(&[(Some(100_001), 9), (Some(200_000), 7)], &whole), Ok(1..3));
+        assert_eq!(place(&[(Some(100_000), 9), (Some(300_000), 7)], &whole), Err(1));
+        assert_eq!(place(&[(Some(50_000), 9)], &whole), Err(0));
+        assert_eq!(place(&[(Some(200_000), 7), (Some(300_000), 7)], &whole), Err(1));
     }
 }

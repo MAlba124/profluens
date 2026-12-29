@@ -29,7 +29,7 @@ CONSTANTS
     Backstop,       \* "Never" or "Any", when a park runs out by itself. "Slow" is a pass that is over
                     \* and a look taken before the next park runs out
     Watch,          \* The stall look is on
-    Fixed,          \* Fixes the Rust does not have yet, HolderHearsWait and WeighsBoth
+    Fixed,          \* Fixes the Rust does not have yet, HolderHearsWait
     Mutation
 
 End == 0
@@ -44,8 +44,8 @@ B1(at) == Frame("B", 1, 1, at)
 FarApart == <<A1(1), A1(2), A1(3), A1(4), B1(1), B1(2)>>
 Interleaved == <<A1(1), A1(2), A1(3), B1(1)>>
 TwoFrames == <<A1(1), B1(1)>>
-\* Fits the budget once and not twice.
-OneLarge == <<Frame("A", 5, 5, 1)>>
+\* A frame that fits the budget twice, and once beside the small one the muxer keeps.
+KeptThenLarge == <<A1(1), Frame("A", 4, 4, 2)>>
 OneTrack == <<A1(1), A1(2), A1(3)>>
 \* Small views of large windows, half the budget each.
 Windows == <<Frame("A", 4, 1, 1), Frame("A", 4, 1, 2), Frame("A", 4, 1, 3), Frame("A", 4, 1, 4)>>
@@ -407,7 +407,9 @@ Serve ==
                    lookVars>>
 
 Need == IF goal = "Window" THEN 1 ELSE Stream[next].cost
-Twice == Joined /\ ("WeighsBoth" \in Fixed => 2 * Need <= cap)
+Twice == Joined /\ (Mutation = "WeighsBoth" => 2 * Need <= cap)
+\* The first of two buffers went back to wait for both.
+HandsBack == Mutation \in {"HandsBackFirst", "WeighsBoth"}
 
 \* One take under the pool's lock. A frame copied out of its window gives the window back, by the
 \* demuxer itself, so that wake is its own.
@@ -431,8 +433,9 @@ Take ==
                       /\ want' = FALSE /\ enlisted' = FALSE
                       /\ Signals({"Demux"})
                   ELSE UNCHANGED <<want, enlisted, wakeVars>>
+               /\ goal' = "Out"
                /\ Goto("Demux", "Run", {})
-               /\ UNCHANGED <<asked, goal>>
+               /\ UNCHANGED asked
        ELSE
            /\ Goto("Demux", IF pc["Demux"] = "Take" THEN "Enlist" ELSE "Refused", {})
            /\ UNCHANGED <<out, want, enlisted, next, own, asked, goal, box, wakeVars>>
@@ -451,8 +454,8 @@ Enlist ==
     /\ UNCHANGED <<cap, out, demuxVars, linkVars, takerVars, prog, rest, tickVars, lookVars>>
 
 \* A refused take ends the process call, unless the demuxer grows its pool. By what it holds itself
-\* for a frame to put out (make_room), by half while a track starves (grow_pool). The first of two
-\* buffers goes back, which wakes who is enlisted, the demuxer itself.
+\* for a frame to put out (make_room), by half while a track starves (grow_pool). With one buffer of
+\* two the frame is read whole into it. Handed back it wakes who is enlisted, the demuxer itself.
 Refused ==
     /\ pc["Demux"] = "Refused"
     /\ starved' = TRUE
@@ -460,20 +463,26 @@ Refused ==
            makes == goal = "Out" /\ own + asked > 0 /\ mine > cap /\ Mutation # "NoMakeRoom"
            half == Min(cap + cap \div 2, CapMost)
            grows == Behind /\ half > cap /\ Mutation # "NoGrowBehind"
-       IN IF goal = "Rest" THEN
+       IN IF goal = "Rest" /\ HandsBack THEN
               /\ out' = out - Need /\ goal' = "Out"
               /\ want' = FALSE /\ enlisted' = FALSE
               /\ IF want THEN Signals({"Demux"}) ELSE UNCHANGED wakeVars
               /\ ToRoute("Demux", box)
-              /\ UNCHANGED cap
+              /\ UNCHANGED <<cap, box, next>>
+          ELSE IF goal = "Rest" THEN
+              /\ box' = [box EXCEPT ![Stream[next].pad] = Append(@, next)]
+              /\ next' = next + 1 /\ goal' = "Out"
+              /\ Goto("Demux", "Run", {})
+              /\ UNCHANGED <<poolVars, wakeVars>>
           ELSE
               /\ IF makes \/ grows THEN
                      /\ cap' = IF makes THEN mine ELSE half
                      /\ IF Mutation = "GrowThenRest" THEN ToRoute("Demux", box)
                         ELSE Goto("Demux", "Take", {})
                  ELSE ToRoute("Demux", box) /\ UNCHANGED cap
-              /\ UNCHANGED <<out, want, enlisted, goal, wakeVars>>
-    /\ UNCHANGED <<next, own, asked, ended, linkVars, takerVars, prog, rest, tickVars, lookVars>>
+              /\ UNCHANGED <<out, want, enlisted, goal, box, next, wakeVars>>
+    /\ UNCHANGED <<own, asked, ended, staged, ring, room, fed, taken, grown, takerVars, prog, rest,
+                   tickVars, lookVars>>
 
 \* -------------------- Consumers --------------------
 

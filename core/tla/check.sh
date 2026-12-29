@@ -432,10 +432,10 @@ queue check_witness "PoolBackpressure" "$POOL.cfg" "$POOL.tla" WitnessWaitsForBo
 queue check_witness "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" WitnessGrownAndDone
 queue check_witness "PoolBackpressure_Stall" "${POOL}Stall.cfg" "$POOL.tla" WitnessReported
 queue check_open_bug "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" INVARIANTS NoHang '"HolderHearsWait"'
-queue check_open_bug "PoolBackpressure_Joined" "${POOL}Joined.cfg" "$POOL.tla" PROPERTIES HangIsReported '"WeighsBoth"'
 check_mutants "PoolBackpressure" "$POOL.cfg" "$POOL.tla" \
   NoLookPastRaise PopTellsNoRoom NoTakePastEnlist NeverEnlists ReturnWakesNobody NeverWeighs AppGrowsCap
 check_mutants "PoolBackpressure_Pulled" "${POOL}Pulled.cfg" "$POOL.tla" NoMakeRoom GrowThenRest
+check_mutants "PoolBackpressure_Joined" "${POOL}Joined.cfg" "$POOL.tla" HandsBackFirst WeighsBoth
 check_mutants "PoolBackpressure_Bytes" "${POOL}Bytes.cfg" "$POOL.tla" WeighsViews
 check_mutants "PoolBackpressure_Hold" "${POOL}Hold.cfg" "$POOL.tla" KeepsOneMore
 check_mutants "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" NoGrowBehind NoMeasure

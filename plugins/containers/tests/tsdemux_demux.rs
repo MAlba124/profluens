@@ -1348,3 +1348,83 @@ fn the_picture_of_a_segment_keeps_its_time_however_long_the_sound_goes_on_behind
     let sounds = |from: u64| (0..=28).map(move |at| from * SECOND + at * SECOND / 2);
     assert_eq!(stamps(1), sounds(4).chain(sounds(30)).collect::<Vec<_>>());
 }
+
+/// Seeking onto or ahead of a PCR discontinuity_indicator reuses the recorded time base instead
+/// of re-anchoring onto stale pre-seek timestamps.
+#[test]
+fn a_seek_onto_a_pcr_discontinuity_keeps_its_recorded_time_base() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    // Set discontinuity_indicator on the first PCR packet of part 2.
+    let marked = part2.as_chunks_mut::<188>().0.iter_mut().any(|packet| {
+        let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+        let afc = (packet[3] >> 4) & 3;
+        if pid == 0x100 && afc >= 2 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+            packet[5] |= 0x80;
+            true
+        } else {
+            false
+        }
+    });
+    assert!(marked, "first PCR packet of part 2 found");
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+
+    let build = |pipe: &mut Pipeline| {
+        let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+        let demux = pipe.add(TsDemux::new(file.clone()));
+        pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+        pipe.set_select_all(false);
+        let _ = pipe.preroll().expect("preroll");
+        let video_rec = Arc::new(Mutex::new(Recorded::default()));
+        for stream_idx in [0u32, 1] {
+            let pad = pipe.select(demux, stream_idx).expect("select");
+            let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+            let sink = pipe.add(RecSink { rec });
+            pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+        }
+        (demux, video_rec)
+    };
+
+    let mut linear = Pipeline::new();
+    let (demux_id, linear_rec) = build(&mut linear);
+    linear.run().expect("linear run");
+    let index = linear.index(demux_id).expect("grown index");
+    let linear_units = linear_rec.lock().unwrap().units.clone();
+    let to_stamps = |list: &[(Option<u64>, usize, u32)]| -> Vec<(Option<u64>, usize)> {
+        list.iter().map(|entry| (entry.0, entry.1)).collect()
+    };
+    let expected_all = to_stamps(&linear_units);
+    let half = base.len() as u64;
+    let keys: Vec<(u64, u64)> =
+        index.entries.iter().map(|entry| (entry.byte, entry.time_ns)).collect();
+    assert!(keys.iter().any(|entry| entry.0 < half) && keys.iter().any(|entry| entry.0 >= half));
+
+    for &(byte, time_ns) in &keys {
+        let clock = MockClock::starting_at(Timestamp::from_secs(1));
+        let debug = profluens_core::log::DebugSpec::default();
+        let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+        let (_, rec) = build(&mut pipe);
+        let control = pipe.control();
+        let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+        while rec.lock().unwrap().units.len() < 36 {
+            stepped.service();
+            let group =
+                (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready before seek");
+            stepped.pass(group).expect("pass");
+        }
+        let before = rec.lock().unwrap().units.len();
+        let target_ts = Timestamp(time_ns);
+        control
+            .seek_bytes(target_ts, &[(profluens_core::command::ALL, byte, target_ts)])
+            .expect("seek_bytes");
+        assert!(step_through(&mut stepped), "seek run ends");
+        stepped.finish().expect("finish");
+        let after = to_stamps(&rec.lock().unwrap().units[before..]);
+        let start = linear_units
+            .iter()
+            .position(|unit| unit.0 == Some(time_ns) && (unit.2 & BufferFlags::KEYFRAME.0 != 0))
+            .expect("matching keyframe");
+        assert_eq!(after, expected_all[start..], "seek to {time_ns} at byte {byte}");
+    }
+}

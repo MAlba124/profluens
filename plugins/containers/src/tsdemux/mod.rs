@@ -403,6 +403,8 @@ impl Clock {
             self.follow(unit.offset, dts, passed, *last_dts);
         }
         if std::mem::take(&mut self.sought) {
+            // A PCR discontinuity on the landing packet belongs to the sought time base.
+            self.broke = false;
             // The congruent value at or past the start of the time base, less the slack.
             match self.spans.line(unit.offset, dts).filter(|_| file) {
                 Some(span) => {
@@ -426,11 +428,20 @@ impl Clock {
             }
             self.unwrap.prime(ticks);
         }
-        let placed = self.unwrap.unwrap(dts);
+        let mut placed = self.unwrap.unwrap(dts);
         let behind = *last_dts != (0, 0) && last_dts.0 == self.stretch && placed.ticks < last_dts.1;
         let broke = std::mem::take(&mut self.broke) || placed.step == Step::Discontinuity || behind;
         if broke && self.anchor.is_none() {
-            self.anchor = Some(self.last_ns);
+            if let Some(span) =
+                self.spans.at(unit.offset).filter(|span| file && span.byte == unit.offset)
+            {
+                self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
+                placed = self.unwrap.unwrap(dts);
+                self.shift = span.shift_ns;
+                self.bump();
+            } else {
+                self.anchor = Some(self.last_ns);
+            }
         }
         let decode = ticks_ns(placed.ticks);
         if let Some(stream) = self.anchor.take() {

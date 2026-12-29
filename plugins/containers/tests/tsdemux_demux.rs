@@ -2165,7 +2165,11 @@ enum Op {
 /// Copies of the fixture end to end, each shifted by seconds, a marked break ahead of all but
 /// the first. Also the byte of each break.
 fn spliced(shifts: &[u64]) -> (Vec<u8>, Vec<u64>) {
-    let base = fixture("h264_aac");
+    spliced_of("h264_aac", shifts)
+}
+
+fn spliced_of(name: &str, shifts: &[u64]) -> (Vec<u8>, Vec<u64>) {
+    let base = fixture(name);
     let (mut file, mut breaks) = (Vec::new(), Vec::new());
     for (index, seconds) in shifts.iter().enumerate() {
         let mut part = shifted(&base, seconds * 90_000);
@@ -2179,6 +2183,11 @@ fn spliced(shifts: &[u64]) -> (Vec<u8>, Vec<u64>) {
 
 /// Plays `file` through `ops` and on to its end, the video per seek. A seek behind the end stops.
 fn drive(file: &[u8], ops: &[Op]) -> Vec<Stamps> {
+    drive_both(file, ops).into_iter().map(|[video, _]| video).collect()
+}
+
+/// As [`drive`], the video and the sound.
+fn drive_both(file: &[u8], ops: &[Op]) -> Vec<[Stamps; 2]> {
     use profluens_core::clock::MockClock;
     let clock = MockClock::starting_at(Timestamp::from_secs(1));
     let debug = profluens_core::log::DebugSpec::default();
@@ -2188,18 +2197,20 @@ fn drive(file: &[u8], ops: &[Op]) -> Vec<Stamps> {
     pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
     pipe.set_select_all(false);
     let _ = pipe.preroll().expect("preroll");
-    let video = Arc::new(Mutex::new(Recorded::default()));
-    for stream in [0u32, 1] {
+    let recs: [Arc<Mutex<Recorded>>; 2] = Default::default();
+    let video = &recs[0];
+    for (stream, rec) in (0..pipe.streams(demux).len() as u32).zip(&recs) {
         let pad = pipe.select(demux, stream).expect("select");
-        let rec = if stream == 0 { Arc::clone(&video) } else { Arc::default() };
-        let sink = pipe.add(RecSink { rec });
+        let sink = pipe.add(RecSink { rec: Arc::clone(rec) });
         pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
     }
     let control = pipe.control();
     let mut stepped = pipe.step(Arc::new(clock)).expect("step");
-    let take = || -> Stamps {
-        let units = std::mem::take(&mut video.lock().unwrap().units);
-        units.iter().map(|unit| (unit.0.expect("stamped"), unit.1)).collect()
+    let take = || {
+        recs.each_ref().map(|rec| -> Stamps {
+            let units = std::mem::take(&mut rec.lock().unwrap().units);
+            units.iter().map(|unit| (unit.0.expect("stamped"), unit.1)).collect()
+        })
     };
     let mut phases = Vec::new();
     for &op in ops {
@@ -2276,6 +2287,20 @@ fn a_guessed_time_base_goes_once_the_read_passes_it() {
     }
 }
 
+/// A seek into a part not read is told when the keyframe there is shown. A sound that comes out
+/// ahead of it, or the reorder of its pictures, moves nothing.
+#[test]
+fn the_time_of_a_seek_to_an_unread_part_is_that_of_the_picture_there() {
+    for (name, key) in [("h264_aac", 2), ("h264_aac", 3), ("bframes", 2), ("bframes", 3)] {
+        let (file, _) = spliced_of(name, &[30, 0]);
+        let linear = drive(&file, &[]).remove(0);
+        let byte = video_keyframe_offsets(&file, 0x100)[key];
+        let time_ns = linear[key * 15].0;
+        let played = drive(&file, &[Op::Play(3), Op::Seek { byte, time_ns }]);
+        assert_eq!(played[1], linear[key * 15..], "{name} at keyframe {key}");
+    }
+}
+
 /// Random splices and seeks to keyframes. What was read on from the start is stamped as then,
 /// and no seek makes time step back.
 #[test]
@@ -2317,4 +2342,84 @@ fn random_seeks_over_splices_stamp_as_the_linear_read() {
         }
     }
     assert!(reread > 100, "only {reread} seeks into what was read");
+}
+
+/// Moves the sound packets of each group ahead of its pictures, so a break is met on the sound and
+/// none follows the last keyframe. The first packet of a part holds its PCR and stays.
+fn sound_ahead(part: &mut [u8]) {
+    let mut bounds = video_keyframe_offsets(part, 0x100);
+    bounds.push(part.len() as u64);
+    for (group, bound) in bounds.windows(2).enumerate() {
+        let from = bound[0] as usize + if group == 0 { 188 } else { 0 };
+        let (sound, rest): (Vec<_>, Vec<_>) = part[from..bound[1] as usize]
+            .chunks(188)
+            .partition(|packet| (packet[1] & 0x1F, packet[2]) == (1, 1));
+        let packets = [sound.concat(), rest.concat()].concat();
+        part[from..bound[1] as usize].copy_from_slice(&packets);
+    }
+}
+
+/// Copies of the fixture with the sound ahead, each shifted by seconds, breaks marked or not. Null
+/// packets between them keep a read from running into the next part.
+fn spliced_sound_ahead(shifts: &[u64], marked: bool) -> Vec<u8> {
+    let part = |(index, seconds): (usize, &u64)| {
+        let mut part = shifted(&fixture("h264_aac"), seconds * 90_000);
+        if marked && index > 0 {
+            let _ = mark_first_pcr_discontinuity(&mut part, 0x100);
+        }
+        sound_ahead(&mut part);
+        let mut null = [0xFF; 188];
+        null[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+        part.extend(null.repeat(1400));
+        part
+    };
+    shifts.iter().enumerate().flat_map(part).collect()
+}
+
+/// The sound without the config, which goes out ahead of the first unit wherever that is.
+fn sound(units: &Stamps) -> &[(u64, usize)] {
+    &units[units.iter().take_while(|unit| unit.1 == 2).count()..]
+}
+
+/// Behind a seek to the last keyframe of a part no sound is heard ahead of the break, so its
+/// stamp alone does not show one. The break is known where the read came by it before.
+#[test]
+fn an_unmarked_break_read_before_is_one_to_a_sound_not_heard_since_a_seek() {
+    for shifts in [[3600, 0], [40, 33], [40, 25]] {
+        let file = spliced_sound_ahead(&shifts, false);
+        let [linear, linear_sound] = drive_both(&file, &[]).remove(0);
+        let key = video_keyframe_offsets(&file, 0x100)[1];
+        let back = Op::Seek { byte: key, time_ns: linear[15].0 };
+        let [played, heard] = drive_both(&file, &[Op::Play(40), back]).remove(1);
+        assert_eq!(played, linear[15..], "clocks at {shifts:?} s");
+        assert_eq!(sound(&heard), &sound(&linear_sound)[95..], "clocks at {shifts:?} s");
+    }
+}
+
+/// A step back not read before can not be told from a late sound, the pictures show it. They go
+/// on from their own last one and the time bases behind it are not moved back for good.
+#[test]
+fn an_unmarked_step_back_first_met_on_the_sound_moves_no_picture_back() {
+    let file = spliced_sound_ahead(&[0, 8, 5, 5], false);
+    let linear = drive(&file, &[]).remove(0);
+    let key = video_keyframe_offsets(&file, 0x100)[3];
+    let back = Op::Seek { byte: key, time_ns: linear[45].0 };
+    let played = drive(&file, &[Op::Play(46), back]).remove(1);
+    assert!(never_steps_back(&played), "{played:?}");
+    let off = |(unit, was): (&(u64, usize), &(u64, usize))| unit.0.abs_diff(was.0);
+    let most = played.iter().zip(&linear[45..]).map(off).max();
+    assert!(most < Some(100_000_000), "{most:?} ns off the read from the start");
+}
+
+/// The last picture of a part ends at the packet that marks the break and is of the old clock.
+#[test]
+fn a_picture_that_ends_at_a_marked_break_leaves_the_break_to_the_next() {
+    for shifts in [[0, 3600], [0, 5], [40, 37]] {
+        let file = spliced_sound_ahead(&shifts, true);
+        let linear = drive(&file, &[]).remove(0);
+        let last = linear[29].0 - linear[28].0;
+        assert!((66_000_000..67_000_000).contains(&last), "{shifts:?} last picture {last} ns on");
+        let next = linear[30].0.checked_sub(linear[28].0);
+        assert!(next.is_some_and(|ns| ns < 100_000_000), "{shifts:?} next part {next:?} ns on");
+    }
 }

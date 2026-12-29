@@ -1047,6 +1047,12 @@ impl Demux {
         self.pes.iter().filter(|s| s.state != PesState::Free).count()
     }
 
+    /// The raw presentation stamp of the unit of `pid` in progress, once its header is in.
+    pub fn begun(&self, pid: u16) -> Option<u64> {
+        let slot = self.pes.iter().find(|slot| slot.pid == pid)?;
+        slot.pts.filter(|_| slot.state == PesState::Payload)
+    }
+
     /// Overrides [`Config::select_all`] from the next packet read, one with events left goes on
     /// as it was. The only way to get the units of an encrypted stream.
     pub fn select(&mut self, pid: u16, on: bool) {

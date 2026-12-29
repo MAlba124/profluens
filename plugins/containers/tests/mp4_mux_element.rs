@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use profluens_codec_parsers::config::{NalCodec, ParamSets};
-use profluens_containers::mkv::mux_multi::{HELD_BUFS, WAIT_NS};
+use profluens_containers::mkv::mux_multi::{HELD_BUFS, STALL_NS, WAIT_NS};
 use profluens_containers::mkv::{MatroskaReader, MkvMux, MkvMuxN};
 use profluens_containers::mp4::Mp4Reader;
 use profluens_containers::mp4::mux::{Mode, Mp4Mux, short_free};
@@ -70,16 +70,20 @@ struct Settling {
     since: Instant,
     count: usize,
     moved: Instant,
+    rest: Duration,
 }
 
 impl Settling {
     /// The sink runs when it is scheduled, so its count says what the mux let go once it rests.
     const REST: Duration = Duration::from_millis(100);
-    /// Under the second a mux waits for a stalled pad, else that would let go what it holds.
-    const MOST: Duration = Duration::from_millis(700);
+    /// `mkvmuxn` waits up to `STALL_NS` for a stalled pad, from the header on where that came late.
+    const REST_PAST_STALL: Duration = Duration::from_millis(STALL_NS / 1_000_000 + 200);
+    /// The most a wait takes past its rest.
+    const MOST: Duration = Duration::from_millis(600);
 
     fn over(&self) -> bool {
-        self.since.elapsed() > Self::MOST || self.count > 0 && self.moved.elapsed() > Self::REST
+        self.since.elapsed() > Self::MOST + self.rest
+            || self.count > 0 && self.moved.elapsed() > self.rest
     }
 }
 
@@ -94,6 +98,7 @@ struct Src {
     done: Option<Arc<AtomicBool>>,
     watch: Option<(usize, Arc<AtomicUsize>, Arc<AtomicUsize>)>,
     settling: Option<Settling>,
+    rest: Duration,
     /// Set once frame `.0` is sent.
     signal: Option<(usize, Arc<AtomicBool>)>,
     /// Passes in a row on a dry pool before the source fails, so a stall ends the run.
@@ -139,6 +144,7 @@ impl Src {
             done: None,
             watch: None,
             settling: None,
+            rest: Settling::REST,
             signal: None,
             give_up: None,
             dry: 0,
@@ -214,7 +220,8 @@ impl Element for Src {
             && self.at == *i
         {
             let (now, count) = (Instant::now(), sink.load(Ordering::Acquire));
-            let at = self.settling.get_or_insert(Settling { since: now, count, moved: now });
+            let rest = self.rest;
+            let at = self.settling.get_or_insert(Settling { since: now, count, moved: now, rest });
             if at.count != count {
                 (at.count, at.moved) = (count, now);
             }
@@ -556,7 +563,8 @@ fn a_sparse_input_and_an_early_end_hold_mp4mux_back_by_a_bound() {
 
 #[test]
 fn a_stalled_input_holds_mkvmuxn_back_by_a_bound() {
-    let (srcs, count, seen) = sparse_sources(false);
+    let (mut srcs, count, seen) = sparse_sources(false);
+    srcs[0].rest = Settling::REST_PAST_STALL;
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let mut p = Pipeline::new();
     let m = p.add(MkvMux::multi(3));

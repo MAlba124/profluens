@@ -1490,7 +1490,12 @@ impl Demux {
         let lost = broke || pkt.scrambling != 0;
         if kind == KIND_PES {
             let Some(s) = self.pes.get_mut(slot) else { return Step::Packet };
-            if lost && pes_break(s) {
+            // A legal splice on a new PES start ends a prior unbounded unit cleanly.
+            let clean_splice = !s.bounded
+                && pkt.scrambling == 0
+                && pkt.flags & (PF_DISCONTINUITY | PF_UNIT_START)
+                    == (PF_DISCONTINUITY | PF_UNIT_START);
+            if lost && !clean_splice && pes_break(s) {
                 return Step::Ended;
             }
             if pkt.scrambling != 0 {

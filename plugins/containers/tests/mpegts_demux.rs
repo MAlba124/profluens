@@ -753,6 +753,21 @@ fn random_access_and_discontinuity_indicators() {
 }
 
 #[test]
+fn unbounded_pes_before_discontinuity_splice_is_not_corrupt() {
+    let mut ts = av();
+    ts.pes(VIDEO, 0, &pes_bytes(0xE0, Some(1), None, &pattern(1, 300), false));
+    ts.skip_cc(VIDEO, 5);
+    ts.pes(VIDEO, AF_DISCONTINUITY, &pes_bytes(0xE0, Some(2), None, &pattern(2, 300), false));
+    ts.tail();
+    let (events, _) = run(Config::default(), &ts.out);
+    assert_eq!(anomalies(&events), []);
+    let units = units_of(&events, VIDEO);
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0].flags, 0);
+    assert_eq!(units[1].flags, UF_DISCONTINUITY);
+}
+
+#[test]
 fn scrambled_packets_are_counted_and_skipped() {
     let mut ts = av();
     let at = ts.pes(AUDIO, 0, &pes_bytes(0xC0, Some(1), None, &pattern(1, 500), true));

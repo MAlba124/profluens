@@ -426,17 +426,20 @@ queue check_baseline "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" \
 queue check_baseline "PoolBackpressure_Level" "${POOL}Level.cfg" "$POOL.tla" LookLevel LookLevelAgain RestOnRing TellRoom
 queue check_baseline "PoolBackpressure_Stall" "${POOL}Stall.cfg" "$POOL.tla" RunOut LookStart LookPark LookRest
 queue check_baseline "PoolBackpressure_Look" "${POOL}Look.cfg" "$POOL.tla" RunOut LookStart LookPark LookRest
-queue check_baseline "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" Take Enlist Refused Mux
+queue check_baseline "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" Take Enlist TellHolders Refused Hear TimerOut Mux
+queue check_baseline "PoolBackpressure_Two" "${POOL}Two.cfg" "$POOL.tla" TellHolders Refused Hear TimerOut Holder
 queue check_baseline "PoolBackpressure_Joined" "${POOL}Joined.cfg" "$POOL.tla" Take Enlist Refused
 queue check_witness "PoolBackpressure" "$POOL.cfg" "$POOL.tla" WitnessWaitsForBoth
 queue check_witness "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" WitnessGrownAndDone
 queue check_witness "PoolBackpressure_Stall" "${POOL}Stall.cfg" "$POOL.tla" WitnessReported
-queue check_open_bug "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" INVARIANTS NoHang '"HolderHearsWait"'
 check_mutants "PoolBackpressure" "$POOL.cfg" "$POOL.tla" \
   NoLookPastRaise PopTellsNoRoom NoTakePastEnlist NeverEnlists ReturnWakesNobody NeverWeighs AppGrowsCap
 check_mutants "PoolBackpressure_Pulled" "${POOL}Pulled.cfg" "$POOL.tla" NoMakeRoom GrowThenRest
 check_mutants "PoolBackpressure_Joined" "${POOL}Joined.cfg" "$POOL.tla" HandsBackFirst WeighsBoth
 check_mutants "PoolBackpressure_Bytes" "${POOL}Bytes.cfg" "$POOL.tla" WeighsViews
+check_mutants "PoolBackpressure_Large" "${POOL}Large.cfg" "$POOL.tla" \
+  NeverHears TellsNoHolder NoTimer
+check_mutants "PoolBackpressure_Two" "${POOL}Two.cfg" "$POOL.tla" NoLookPastJoin
 check_mutants "PoolBackpressure_Hold" "${POOL}Hold.cfg" "$POOL.tla" KeepsOneMore
 check_mutants "PoolBackpressure_Sinks" "${POOL}Sinks.cfg" "$POOL.tla" NoGrowBehind NoMeasure
 check_mutants "PoolBackpressure_Look" "${POOL}Look.cfg" "$POOL.tla" LookOnce

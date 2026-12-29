@@ -26,7 +26,7 @@ VARIABLES
     \* Pool accounting + Starved wakeups
     poolOut,          \* Pool's tracked out count (may lag behind returnStack/drained)
     drainedCount,     \* Atomic pool.drained[0] counter
-    starvedAny,       \* Starved.any atomic flag
+    starvedAny,       \* Starved.turn is odd
     starvedList,      \* Whether acquirer's station is in Starved.list
     \* Acquirer Station eventcount
     epoch,

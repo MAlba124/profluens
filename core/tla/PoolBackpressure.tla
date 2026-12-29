@@ -6,9 +6,11 @@
 \*   Mux    two links into a muxer that holds a pad's frames until the other pad brings one.
 \*   Hold   a relay passes the views on, a last element holds Keep of them back.
 \*   Sinks  two links limited in time, sink A plays on the clock sink B drives.
+\*   Two    each link has a last element that holds Keep of its views back.
 \* The return stack and the regions are in MemoryPoolRegion, a wake there is one step here. Left out:
 \* seeks, splices, other pools (what a muxer writes comes back alone), the row cap of a head's input,
-\* the lowering of a grown time limit, and what a look skips (paused, changing, not timed out).
+\* the lowering of a grown time limit, what a look skips (paused, changing, not timed out), and how
+\* long the timer of a holder is, so it may let go of what would have come back alone.
 
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -23,13 +25,14 @@ CONSTANTS
     RingCap,        \* Batches a ring holds
     Keep,           \* Views a consumer holds before it lets go whatever comes
     Weighs,         \* The consumer looks at the pool it holds of, as mkvmux and mp4mux do
+    Hears,          \* It also hears a group wait and lets go once that lasts, as they do. Off where
+                    \* what it weighs must do alone
     Base,           \* Time limit of a link
     MaxInterleave,  \* What the weave grows it to at most
     CapMost,        \* What a demuxer grows its pool to while a track starves
     Backstop,       \* "Never" or "Any", when a park runs out by itself. "Slow" is a pass that is over
                     \* and a look taken before the next park runs out
     Watch,          \* The stall look is on
-    Fixed,          \* Fixes the Rust does not have yet, HolderHearsWait
     Mutation
 
 End == 0
@@ -52,19 +55,23 @@ Windows == <<Frame("A", 4, 1, 1), Frame("A", 4, 1, 2), Frame("A", 4, 1, 3), Fram
 \* Small frames, then one that fits the budget and not what they leave of it.
 LargeNext == <<Frame("A", 1, 1, 1), Frame("A", 1, 1, 2), Frame("A", 1, 1, 3), Frame("A", 6, 6, 4),
                Frame("A", 1, 1, 5)>>
+\* The last one needs what both holders keep.
+LargeForTwo == <<A1(1), B1(2), Frame("A", 8, 8, 3)>>
 
 Groups ==
     CASE Shape = "Mux" -> {"Demux", "Mux"}
       [] Shape = "Hold" -> {"Demux", "Relay", "Holder"}
       [] Shape = "Sinks" -> {"Demux", "SinkA", "SinkB"}
+      [] Shape = "Two" -> {"Demux", "HoldA", "HoldB"}
+Holders == {"Mux", "Holder", "HoldA", "HoldB"} \cap Groups
 Outs(grp) ==
     CASE grp = "Demux" -> IF Shape = "Hold" THEN {"A"} ELSE Links
       [] grp = "Relay" -> {"B"}
       [] OTHER -> {}
 Ins(grp) ==
     CASE grp = "Mux" -> Links
-      [] grp \in {"Relay", "SinkA"} -> {"A"}
-      [] grp \in {"Holder", "SinkB"} -> {"B"}
+      [] grp \in {"Relay", "SinkA", "HoldA"} -> {"A"}
+      [] grp \in {"Holder", "SinkB", "HoldB"} -> {"B"}
       [] OTHER -> {}
 Feeder(lnk) == CHOOSE grp \in Groups : lnk \in Outs(grp)
 Taker(lnk) == CHOOSE grp \in Groups : lnk \in Ins(grp)
@@ -75,6 +82,7 @@ VARIABLES
     cap, out,
     want,       \* WANT is up on the return stacks
     enlisted,   \* The demuxer's station is in Starved
+    listens,    \* The groups in the pool's holders
     \* Demuxer
     next,       \* The frame it puts out next
     own,        \* Windows read ahead, each a slot
@@ -92,6 +100,8 @@ VARIABLES
     held, over,
     loose,      \* Let go of in this pass, not back in the pool yet
     clock,
+    knows,      \* The wait that goes on is the one it saw at its last pass
+    timer,      \* Off, Armed or Fired, how long that wait lasts
     \* Each group
     pc, todo, prog, rest,
     signaled,   \* The epoch moved since the group sampled it
@@ -107,7 +117,9 @@ takerVars == <<held, over, loose, clock>>
 lookVars == <<lookAt, halfRead, last, now, same, passed, reported>>
 groupVars == <<pc, todo, prog, rest>>
 wakeVars == <<signaled, still, stillNow>>
-tickVars == <<ticked, tickedNow>>
+hearVars == <<listens, knows, timer>>
+ownTicks == <<ticked, tickedNow>>
+tickVars == <<ownTicks, hearVars>>
 vars == <<poolVars, demuxVars, linkVars, takerVars, groupVars, wakeVars, tickVars, lookVars>>
 
 \* -------------------- Helpers --------------------
@@ -134,7 +146,8 @@ Signals(grps) ==
     /\ still' = [grp \in Groups |-> still[grp] /\ grp \notin grps]
     /\ stillNow' = [grp \in Groups |-> stillNow[grp] /\ grp \notin grps]
 
-AtRest == asked = 0 /\ \A grp \in Groups : pc[grp] = "Parked" /\ ~signaled[grp]
+AtRest ==
+    asked = 0 /\ \A grp \in Groups : pc[grp] = "Parked" /\ ~signaled[grp] /\ timer[grp] = "Off"
 
 Goto(grp, step, lnks) ==
     /\ pc' = [pc EXCEPT ![grp] = step]
@@ -190,6 +203,7 @@ Init ==
     /\ last = [grp \in Groups |-> "None"] /\ now = [grp \in Groups |-> "None"]
     /\ still = [grp \in Groups |-> FALSE] /\ stillNow = [grp \in Groups |-> FALSE]
     /\ ticked = [grp \in Groups |-> FALSE] /\ tickedNow = [grp \in Groups |-> FALSE]
+    /\ listens = {} /\ knows = [grp \in Groups |-> FALSE] /\ timer = [grp \in Groups |-> "Off"]
 
 \* -------------------- The pass of every group --------------------
 
@@ -328,7 +342,8 @@ Route(grp) ==
 
 \* What the group rests on, None where a read in flight or the clock ends it (sched.rs rest_on).
 RestOf(grp) ==
-    CASE grp = "Demux" /\ ended -> "Input"
+    CASE timer[grp] # "Off" -> "None"
+      [] grp = "Demux" /\ ended -> "Input"
       [] grp = "Demux" /\ (asked > 0 \/ ~starved) -> "None"
       [] grp = "Demux" -> "Pool"
       [] grp = "SinkA" /\ held["A"] # <<>> -> "None"
@@ -345,11 +360,11 @@ Settle(grp) ==
 
 Park(grp) ==
     /\ pc[grp] = "Park"
-    /\ Goto(grp, IF signaled[grp] THEN "Sample" ELSE "Parked", {})
+    /\ Goto(grp, IF signaled[grp] \/ timer[grp] = "Fired" THEN "Sample" ELSE "Parked", {})
     /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, prog, rest, wakeVars, tickVars, lookVars>>
 
 Resume(grp) ==
-    /\ pc[grp] = "Parked" /\ signaled[grp]
+    /\ pc[grp] = "Parked" /\ (signaled[grp] \/ timer[grp] = "Fired")
     /\ Goto(grp, "Sample", {})
     /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, prog, rest, wakeVars, tickVars, lookVars>>
 
@@ -360,7 +375,7 @@ RunOut(grp) ==
     /\ Goto(grp, "Sample", {})
     /\ ticked' = [ticked EXCEPT ![grp] = Watch]
     /\ tickedNow' = [tickedNow EXCEPT ![grp] = Watch]
-    /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, prog, rest, wakeVars, lookVars>>
+    /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, prog, rest, wakeVars, lookVars, hearVars>>
 
 \* -------------------- The demuxer --------------------
 
@@ -406,10 +421,15 @@ Serve ==
     /\ UNCHANGED <<poolVars, next, goal, starved, ended, linkVars, takerVars, groupVars, tickVars,
                    lookVars>>
 
+Hearing == Hears /\ Mutation # "NeverHears"
+
 Need == IF goal = "Window" THEN 1 ELSE Stream[next].cost
 Twice == Joined /\ (Mutation = "WeighsBoth" => 2 * Need <= cap)
 \* The first of two buffers went back to wait for both.
 HandsBack == Mutation \in {"HandsBackFirst", "WeighsBoth"}
+
+\* A wait that was signaled is not the one a holder saw, whatever comes next (station.rs turn).
+WaitEnds == knows' = [grp \in Groups |-> knows[grp] /\ enlisted']
 
 \* One take under the pool's lock. A frame copied out of its window gives the window back, by the
 \* demuxer itself, so that wake is its own.
@@ -439,19 +459,26 @@ Take ==
        ELSE
            /\ Goto("Demux", IF pc["Demux"] = "Take" THEN "Enlist" ELSE "Refused", {})
            /\ UNCHANGED <<out, want, enlisted, next, own, asked, goal, box, wakeVars>>
+    /\ WaitEnds
     /\ UNCHANGED <<cap, starved, ended, staged, ring, room, fed, taken, grown, takerVars, prog,
-                   rest, tickVars, lookVars>>
-
-HoldsBack(grp) == \E lnk \in Ins(grp) : held[lnk] # <<>>
+                   rest, ownTicks, listens, timer, lookVars>>
 
 \* Enlisted and raised ahead of the second take, so a slot returned past it signals the group.
 Enlist ==
     /\ pc["Demux"] = "Enlist"
-    /\ Goto("Demux", IF Mutation = "NoTakePastEnlist" THEN "Refused" ELSE "TakeAgain", {})
+    /\ Goto("Demux", IF Hearing THEN "TellHolders"
+                     ELSE IF Mutation = "NoTakePastEnlist" THEN "Refused" ELSE "TakeAgain", {})
     /\ want' = (Mutation # "NeverEnlists") /\ enlisted' = (Mutation # "NeverEnlists")
-    /\ IF "HolderHearsWait" \in Fixed THEN Signals({grp \in Groups : HoldsBack(grp)})
-       ELSE UNCHANGED wakeVars
-    /\ UNCHANGED <<cap, out, demuxVars, linkVars, takerVars, prog, rest, tickVars, lookVars>>
+    /\ UNCHANGED <<cap, out, demuxVars, linkVars, takerVars, prog, rest, wakeVars, tickVars, lookVars>>
+
+\* Past the enlisting, so a holder is among them or sees the wait.
+TellHolders ==
+    /\ pc["Demux"] = "TellHolders"
+    /\ Goto("Demux", "TakeAgain", {})
+    /\ listens' = {}
+    /\ IF Mutation = "TellsNoHolder" THEN UNCHANGED wakeVars ELSE Signals(listens)
+    /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, prog, rest, ownTicks, knows, timer,
+                   lookVars>>
 
 \* A refused take ends the process call, unless the demuxer grows its pool. By what it holds itself
 \* for a frame to put out (make_room), by half while a track starves (grow_pool). With one buffer of
@@ -481,8 +508,9 @@ Refused ==
                         ELSE Goto("Demux", "Take", {})
                  ELSE ToRoute("Demux", box) /\ UNCHANGED cap
               /\ UNCHANGED <<out, want, enlisted, goal, box, next, wakeVars>>
+    /\ WaitEnds
     /\ UNCHANGED <<own, asked, ended, staged, ring, room, fed, taken, grown, takerVars, prog, rest,
-                   tickVars, lookVars>>
+                   ownTicks, listens, timer, lookVars>>
 
 \* -------------------- Consumers --------------------
 
@@ -517,9 +545,43 @@ Short(batch) ==
         share == IF Mutation = "WeighsViews" THEN 3 ELSE 8
         slots == count >= cap \div 2 /\ cap - out <= ShortFree
         bytes == weight * share >= cap /\ cap - out < widest + widest \div 4
-    IN /\ batch # <<>>
-       /\ \/ Weighs /\ Mutation # "NeverWeighs" /\ (IF ByBytes THEN bytes ELSE slots)
-          \/ "HolderHearsWait" \in Fixed /\ enlisted
+    IN batch # <<>> /\ Weighs /\ Mutation # "NeverWeighs" /\ (IF ByBytes THEN bytes ELSE slots)
+
+HoldsBack(grp) == \E lnk \in Ins(grp) : held[lnk] # <<>>
+
+\* HeldPools::lets_go. A holder that sees no wait joins the pool's holders and looks once more. One
+\* that sees a wait times it, and lets go when the same one outlasts the timer.
+Hear(grp) ==
+    /\ Hearing /\ grp \in Holders /\ pc[grp] \in {"Run", "Join", "HearAgain"}
+    /\ LET again == pc[grp] = "HearAgain"
+           waits == enlisted /\ (again => Mutation # "NoLookPastJoin")
+           forgets == /\ knows' = [knows EXCEPT ![grp] = FALSE]
+                      /\ timer' = [timer EXCEPT ![grp] = "Off"]
+                      /\ Goto(grp, "Weigh", {})
+                      /\ UNCHANGED listens
+       IN IF pc[grp] = "Join" THEN
+              /\ listens' = listens \cup {grp}
+              /\ Goto(grp, "HearAgain", {})
+              /\ UNCHANGED <<knows, timer>>
+          ELSE IF ~HoldsBack(grp) THEN forgets
+          ELSE IF waits THEN
+              /\ knows' = [knows EXCEPT ![grp] = TRUE]
+              /\ timer' = [timer EXCEPT ![grp] = IF Mutation = "NoTimer" THEN "Off" ELSE "Armed"]
+              /\ Goto(grp, IF knows[grp] /\ timer[grp] = "Fired" THEN "LetGo" ELSE "Weigh", {})
+              /\ UNCHANGED listens
+          ELSE IF ~again THEN
+              /\ Goto(grp, "Join", {})
+              /\ UNCHANGED hearVars
+          ELSE forgets
+    /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, prog, rest, wakeVars, ownTicks, lookVars>>
+
+TimerOut(grp) ==
+    /\ timer[grp] = "Armed"
+    /\ timer' = [timer EXCEPT ![grp] = "Fired"]
+    /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, groupVars, wakeVars, ownTicks, listens,
+                   knows, lookVars>>
+
+Weighing(grp) == pc[grp] \in (IF Hearing THEN {"Weigh", "LetGo"} ELSE {"Run"})
 
 PastRun(grp, gone) ==
     /\ loose' = [loose EXCEPT ![grp] = gone]
@@ -527,10 +589,10 @@ PastRun(grp, gone) ==
     /\ Goto(grp, IF gone # <<>> THEN "GiveBack" ELSE IF Timed THEN "Tell" ELSE "Settle", {})
 
 Mux ==
-    /\ "Mux" \in Groups /\ pc["Mux"] = "Run"
+    /\ "Mux" \in Groups /\ Weighing("Mux")
     /\ LET all == held["A"] \o held["B"]
            merged == Merge(held["A"], held["B"], <<>>)
-       IN IF Short(all) THEN
+       IN IF Short(all) \/ pc["Mux"] = "LetGo" THEN
               /\ held' = [lnk \in Links |-> <<>>]
               /\ PastRun("Mux", all)
           ELSE
@@ -544,12 +606,13 @@ Relay ==
     /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, prog, rest, wakeVars, tickVars, lookVars>>
 
 \* Lets go of all once it has Keep, as an open Cluster does at its block cap.
-Holder ==
-    /\ "Holder" \in Groups /\ pc["Holder"] = "Run"
-    /\ LET most == IF Mutation = "KeepsOneMore" THEN Keep + 1 ELSE Keep
-           lets == over["B"] \/ Len(held["B"]) >= most \/ Short(held["B"])
-       IN IF lets THEN held' = [held EXCEPT !["B"] = <<>>] /\ PastRun("Holder", held["B"])
-          ELSE UNCHANGED held /\ PastRun("Holder", <<>>)
+Holder(grp) ==
+    /\ grp \in Holders \ {"Mux"} /\ Weighing(grp)
+    /\ LET lnk == First(Ins(grp))
+           most == IF Mutation = "KeepsOneMore" THEN Keep + 1 ELSE Keep
+           lets == over[lnk] \/ Len(held[lnk]) >= most \/ Short(held[lnk]) \/ pc[grp] = "LetGo"
+       IN IF lets THEN held' = [held EXCEPT ![lnk] = <<>>] /\ PastRun(grp, held[lnk])
+          ELSE UNCHANGED held /\ PastRun(grp, <<>>)
     /\ UNCHANGED <<poolVars, demuxVars, linkVars, over, clock, rest, wakeVars, tickVars, lookVars>>
 
 \* Sink B plays what it has and drives the clock, which runs free past its end.
@@ -589,7 +652,9 @@ Wake(grp) ==
     /\ enlisted' = FALSE
     /\ IF enlisted /\ Mutation # "ReturnWakesNobody" THEN Signals({"Demux"}) ELSE UNCHANGED wakeVars
     /\ Goto(grp, IF loose[grp] # <<>> THEN "GiveBack" ELSE IF Timed THEN "Tell" ELSE "Settle", {})
-    /\ UNCHANGED <<cap, out, want, demuxVars, linkVars, takerVars, prog, rest, tickVars, lookVars>>
+    /\ WaitEnds
+    /\ UNCHANGED <<cap, out, want, demuxVars, linkVars, takerVars, prog, rest, ownTicks,
+                   listens, timer, lookVars>>
 
 \* Where the taker stands goes into the gauge, then the room flag is looked at (sched.rs tell_taken).
 Tell(grp) ==
@@ -665,7 +730,7 @@ LookRest ==
               /\ reported' = (lastOne /\ (alike \/ Mutation = "LookOnce") /\ ran)
               /\ IF lastOne /\ ~alike THEN last' = read /\ still' = stillNow /\ ticked' = ticks
                  ELSE UNCHANGED <<last, still, ticked>>
-    /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, groupVars, signaled, stillNow>>
+    /\ UNCHANGED <<poolVars, demuxVars, linkVars, takerVars, groupVars, signaled, stillNow, hearVars>>
 
 \* -------------------- Next --------------------
 
@@ -678,7 +743,7 @@ AppGrows ==
                    lookVars>>
 
 DemuxSteps ==
-    \/ Demux \/ EndProcess \/ AskAhead \/ Take \/ Enlist \/ Refused \/ LookLevel \/ LookLevelAgain
+    \/ Demux \/ EndProcess \/ AskAhead \/ Take \/ Enlist \/ TellHolders \/ Refused \/ LookLevel \/ LookLevelAgain
 
 Pass(grp) ==
     \/ Sample(grp) \/ PushStaged(grp) \/ Pop(grp) \/ TakeRoom(grp) \/ RestOnRing(grp) \/ Route(grp)
@@ -687,7 +752,7 @@ Pass(grp) ==
     \/ grp = "Demux" /\ DemuxSteps
     \/ grp = "Mux" /\ Mux
     \/ grp = "Relay" /\ Relay
-    \/ grp = "Holder" /\ Holder
+    \/ Hear(grp) \/ Holder(grp)
     \/ grp = "SinkA" /\ SinkA
     \/ grp = "SinkB" /\ SinkB
 
@@ -697,13 +762,13 @@ Next ==
     \/ \E grp \in Groups :
         \/ Sample(grp) \/ PushStaged(grp) \/ Pop(grp) \/ TakeRoom(grp) \/ RestOnRing(grp)
         \/ Route(grp) \/ Settle(grp) \/ Park(grp) \/ Resume(grp) \/ RunOut(grp) \/ GiveBack(grp)
-        \/ Wake(grp) \/ Tell(grp) \/ TellRoom(grp)
-    \/ DemuxSteps \/ Mux \/ Relay \/ Holder \/ SinkA \/ SinkB
+        \/ Wake(grp) \/ Tell(grp) \/ TellRoom(grp) \/ Hear(grp) \/ TimerOut(grp) \/ Holder(grp)
+    \/ DemuxSteps \/ Mux \/ Relay \/ SinkA \/ SinkB
     \/ Serve \/ Look \/ AppGrows
     \/ (AtRest /\ UNCHANGED vars)
 
 Fairness ==
-    /\ \A grp \in Groups : WF_vars(Pass(grp)) /\ SF_vars(RunOut(grp))
+    /\ \A grp \in Groups : WF_vars(Pass(grp)) /\ SF_vars(RunOut(grp)) /\ WF_vars(TimerOut(grp))
     /\ WF_vars(Serve) /\ SF_vars(Look)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -712,9 +777,10 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* among them changes nothing. An ACTION_CONSTRAINT, off with the look, which reads what groups own.
 Local(grp) ==
     CASE Watch -> FALSE
-      [] pc[grp] \in {"RestOnRing", "Ask"} -> TRUE
+      [] pc[grp] \in {"RestOnRing", "Ask", "LetGo"} -> TRUE
       [] pc[grp] = "Settle" -> grp = "Demux" => asked = 0 /\ ~Timed
-      [] pc[grp] = "Run" -> grp = "Relay" \/ (grp = "Demux" /\ asked = 0) \/ (grp = "Holder" /\ ~Weighs)
+      [] pc[grp] = "Run" -> grp = "Relay" \/ (grp = "Demux" /\ asked = 0)
+                                 \/ (grp = "Holder" /\ ~Weighs /\ ~Hears)
       [] OTHER -> FALSE
 LocalFirst ==
     LET ready == {grp \in Groups : Local(grp)}
@@ -729,11 +795,14 @@ TypeOK ==
     /\ goal \in {"Out", "Rest", "Window"}
     /\ {want, enlisted, starved, ended, reported, halfRead, same, passed} \subseteq BOOLEAN
     /\ \A lnk \in Links : Len(ring[lnk]) <= RingCap /\ room[lnk] \in BOOLEAN /\ over[lnk] \in BOOLEAN
+    /\ listens \subseteq Holders
     /\ grown \in 0..Max(MaxInterleave, Base)
     /\ \A grp \in Groups :
         /\ pc[grp] \in {"Sample", "Staged", "Raise", "StagedAgain", "Feed", "TakeRoom", "Level", "LevelAgain",
-                        "RestOnRing", "Run", "Ask", "Take", "Enlist", "TakeAgain", "Refused", "Route",
-                        "RouteAgain", "Settle", "Park", "Parked", "GiveBack", "Wake", "Tell", "TellRoom"}
+                        "RestOnRing", "Run", "Ask", "Take", "Enlist", "TellHolders", "TakeAgain", "Refused", "Route",
+                        "RouteAgain", "Settle", "Park", "Parked", "GiveBack", "Wake", "Tell", "TellRoom",
+                        "Join", "HearAgain", "Weigh", "LetGo"}
+        /\ knows[grp] \in BOOLEAN /\ timer[grp] \in {"Off", "Armed", "Fired"}
         /\ todo[grp] \subseteq Links
         /\ rest[grp] \in {"None", "Input", "Ring", "Pool"}
         /\ last[grp] \in {"None", "Input", "Ring", "Pool"}
@@ -755,6 +824,12 @@ NoHang == AtRest => Done
 NoLostSlot ==
     pc["Demux"] = "Parked" /\ ~signaled["Demux"] /\ rest["Demux"] = "Pool" /\ out + Need <= cap =>
         \E grp \in Groups : pc[grp] = "Wake"
+
+\* A parked holder times the wait of a group, unless its wake is on the way.
+NoUnheardWait ==
+    \A grp \in Holders :
+        pc[grp] = "Parked" /\ ~signaled[grp] /\ HoldsBack(grp) /\ enlisted =>
+            timer[grp] # "Off" \/ pc["Demux"] = "TellHolders"
 
 \* A group parked on a full link has no room, unless its wake is on the way.
 NoLostRoom ==

@@ -595,7 +595,8 @@ Mux ==
     /\ "Mux" \in Groups /\ Weighing("Mux")
     /\ LET all == held["A"] \o held["B"]
            merged == Merge(held["A"], held["B"], <<>>)
-           \* What goes in order goes first, the rest only where it alone keeps the pool short.
+           \* What goes in order goes first. The rest gives its slots back, by a copy or a write, only
+           \* where it alone keeps the pool short.
            short == Short(all) /\ Short(merged.left \o merged.right)
        IN IF short \/ pc["Mux"] = "LetGo" THEN
               /\ held' = [lnk \in Links |-> <<>>]

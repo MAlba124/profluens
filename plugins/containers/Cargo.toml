@@ -42,7 +42,8 @@ mp4_mux = ["mkv_mux", "dep:stein-arena"]
 # The Ogg demuxer and reader.
 ogg_demux = []
 # The Ogg muxers and writer.
-ogg_mux = []
+# oggmuxn weighs the pools it holds of as the Matroska muxer does.
+ogg_mux = ["mkv_mux"]
 # The MPEG program stream demuxer.
 ps_demux = []
 # The MPEG-TS demuxer.

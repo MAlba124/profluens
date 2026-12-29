@@ -13,7 +13,7 @@
 //! - `mp4_demux`: the MP4 demuxer, its reader and the tag and chapter readers.
 //! - `mp4_mux`: the MP4 muxer and writer, turns on `mkv_mux`.
 //! - `ogg_demux`: the Ogg demuxer and reader.
-//! - `ogg_mux`: the Ogg muxers and writer.
+//! - `ogg_mux`: the Ogg muxers and writer, turns on `mkv_mux`.
 //! - `ps_demux`: the MPEG program stream demuxer.
 //! - `ts_demux`: the MPEG-TS demuxer.
 

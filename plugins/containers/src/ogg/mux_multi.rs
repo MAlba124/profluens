@@ -16,6 +16,7 @@ use profluens_core::id::{SinkPad, SrcPad};
 use profluens_core::log;
 use profluens_core::log::Level;
 
+use crate::mkv::mux_multi::HeldPools;
 use crate::ogg::element::DEFAULT_SERIAL;
 use crate::ogg::ident::{
     Mapping, flac_frame_samples, opus_packet_samples, parse_flac_ident, parse_speex_head,
@@ -95,6 +96,12 @@ enum Phase {
     Done,
 }
 
+enum Packet {
+    Pooled(Buffer),
+    /// Its length, the bytes are in `Lane::kept`.
+    Kept(usize),
+}
+
 struct Lane {
     pad: SinkPad,
     writer: OggWriter,
@@ -103,7 +110,10 @@ struct Lane {
     heads: Vec<Vec<u8>>,
     rate: u32,
     granule: u64,
-    queue: VecDeque<(u64, u64, Buffer)>,
+    queue: VecDeque<(u64, u64, Packet)>,
+    /// The bytes of the queue's `Packet::Kept` in order, those before `kept_from` written.
+    kept: Vec<u8>,
+    kept_from: usize,
     gap: u64,
     last: Option<u64>,
     page_from: Option<u64>,
@@ -158,6 +168,20 @@ impl Lane {
                 self.granule.max((u128::from(end) * u128::from(self.rate) / 1_000_000_000) as u64);
         }
         (at, self.granule)
+    }
+
+    /// Gives the queued packets' slots back, the packets wait on as copies. Written now they would
+    /// put pages ahead of earlier ones of the pad waited for. The kept ones always lead the queue.
+    fn let_go(&mut self) {
+        self.kept.drain(..self.kept_from);
+        self.kept_from = 0;
+        for (_, _, packet) in &mut self.queue {
+            if let Packet::Pooled(buf) = packet {
+                let data = buf.memory.data();
+                self.kept.extend_from_slice(data);
+                *packet = Packet::Kept(data.len());
+            }
+        }
     }
 }
 
@@ -243,7 +267,7 @@ impl OggMuxN {
             return;
         }
         let (at, granule) = lane.stamp(&buf);
-        lane.queue.push_back((at, granule, buf));
+        lane.queue.push_back((at, granule, Packet::Pooled(buf)));
         self.held += 1;
     }
 
@@ -298,6 +322,18 @@ impl OggMuxN {
         self.emit(ctx);
     }
 
+    /// Whether a pool the queued packets came from runs short. An open page keeps no slot, the
+    /// writer copies.
+    fn short(&self) -> bool {
+        let mut pools = HeldPools::default();
+        for (_, _, packet) in self.lanes.iter().flat_map(|lane| lane.queue.iter()) {
+            if let Packet::Pooled(buf) = packet {
+                pools.add(&buf.memory);
+            }
+        }
+        pools.short()
+    }
+
     fn merge(&mut self, ctx: &mut Ctx, at_eos: bool) {
         if self.phase != Phase::Data {
             return;
@@ -330,10 +366,18 @@ impl OggMuxN {
                 break;
             };
             let l = &mut self.lanes[i];
-            let (_, granule, buf) = l.queue.pop_front().expect("head just seen");
+            let (_, granule, packet) = l.queue.pop_front().expect("head just seen");
             self.held -= 1;
             l.last = Some(at);
-            let _ = l.writer.write_packet(&mut self.scratch, buf.memory.data(), granule);
+            let data = match &packet {
+                Packet::Pooled(buf) => buf.memory.data(),
+                Packet::Kept(len) => {
+                    let from = l.kept_from;
+                    l.kept_from += len;
+                    &l.kept[from..l.kept_from]
+                }
+            };
+            let _ = l.writer.write_packet(&mut self.scratch, data, granule);
             let from = *l.page_from.get_or_insert(at);
             if at.saturating_sub(from) >= PAGE_NS {
                 l.writer.flush(&mut self.scratch);
@@ -348,6 +392,8 @@ impl OggMuxN {
         }
         if at_eos {
             self.phase = Phase::Done;
+        } else if self.short() {
+            self.lanes.iter_mut().for_each(Lane::let_go);
         }
         self.emit(ctx);
     }
@@ -375,6 +421,8 @@ impl Element for OggMuxN {
                 rate: 0,
                 granule: 0,
                 queue: VecDeque::new(),
+                kept: Vec::new(),
+                kept_from: 0,
                 gap: 0,
                 last: None,
                 page_from: None,

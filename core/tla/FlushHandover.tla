@@ -28,7 +28,6 @@ CONSTANTS
     MaxRows,    \* [Producers -> Nat] rows a producer has to give from each start
     RingCap,
     MaxHolds,   \* How often the consumer leaves a row in its input, as a paced one does
-    Fixed,      \* Bugs of the Rust taken as fixed
     Mutation
 
 SINK == 100     \* The consumer in a scope

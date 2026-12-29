@@ -3114,3 +3114,165 @@ fn what_a_join_prerolled_is_stale_once_a_flush_ahead_of_its_splice_reached_it() 
         }
     }
 }
+
+/// A source, a forwarder and a sink that run, and a change in flight that puts `new` in the
+/// forwarder's place. It fails, as `new` or what it feeds does at its start.
+fn replacing(fail: Fail) -> (Rig, Stepped, [ElementId; 4], LinkId) {
+    let mut r = Rig::new();
+    let (src, old, sink) =
+        (r.add(&SRC, Role::Source), r.add(&FWD, Role::Forward), r.add(&SINK2, Role::Sink));
+    r.link(src.src(OUT), old.sink(IN));
+    let held = r.link(old.src(OUT), sink.sink(IN));
+    let mut run = r.step();
+    assert!(!r.run(&mut run, &mut Rng(1), Some(40)));
+    r.p.remove(old, Leave::Drain).expect("remove");
+    let new = r.p.add(Node { fail, ..r.node(&FWD, Role::Forward) });
+    r.link(src.src(OUT), new.sink(IN));
+    r.link(new.src(OUT), sink.sink(IN));
+    (r, run, [src, old, new, sink], held)
+}
+
+fn until_settled(r: &mut Rig, run: &mut Stepped) {
+    let mut rng = Rng(2);
+    while r.p.changing() {
+        r.run(run, &mut rng, Some(1));
+    }
+}
+
+#[test]
+fn an_edit_that_removes_what_a_failed_change_made_is_done() {
+    for abandons in [false, true] {
+        let (mut r, mut run, [_, old, new, sink], held) = replacing(Fail::Start);
+        let failing = r.p.commit().expect("commit");
+        r.p.remove(new, Leave::Drain).expect("remove");
+        until_settled(&mut r, &mut run);
+        assert_eq!(r.p.failed_change(), Some(failing), "abandons {abandons}");
+        if abandons {
+            r.p.abandon();
+        }
+        assert_eq!(r.p.link_into(sink, IN), Some((held, old, OUT)), "abandons {abandons}");
+        r.p.commit().expect("an edit with nothing left to do");
+        assert!(r.run(&mut run, &mut Rng(3), None));
+        run.finish().expect("finish");
+        assert_eq!(r.rows(sink), (0..400).collect::<Vec<_>>(), "abandons {abandons}");
+    }
+}
+
+/// The elements a link is between stay, the link goes with the change.
+#[test]
+fn a_link_a_failed_change_made_between_elements_that_stay_is_not_put_back() {
+    for abandons in [false, true] {
+        let (mut r, mut run, [src, old, _, sink], held) = replacing(Fail::Start);
+        let direct = r.link(src.src(OUT), sink.sink(IN_B));
+        r.p.commit().expect("commit");
+        r.p.unlink(direct).expect("unlink");
+        until_settled(&mut r, &mut run);
+        if abandons {
+            r.p.abandon();
+        }
+        assert_eq!(r.p.link_into(sink, IN_B), None, "abandons {abandons}");
+        assert_eq!(r.p.link_into(sink, IN), Some((held, old, OUT)), "abandons {abandons}");
+        r.p.commit().expect("commit");
+        assert!(r.run(&mut run, &mut Rng(3), None));
+        run.finish().expect("finish");
+        assert_eq!(r.rows(sink), (0..400).collect::<Vec<_>>(), "abandons {abandons}");
+    }
+}
+
+#[test]
+fn an_edit_that_links_what_a_failed_change_made_is_refused_and_the_next_one_is_taken() {
+    for moves in [false, true] {
+        let (mut r, mut run, [src, old, new, sink], held) = replacing(Fail::Start);
+        let direct = r.link(src.src(OUT), sink.sink(IN_B));
+        r.p.commit().expect("commit");
+        let end = r.add(&SINK, Role::Sink);
+        let refused = match moves {
+            false => {
+                r.link(new.src(OUT), end.sink(IN));
+                TopologyError::Gone { element: new }
+            }
+            true => {
+                r.p.relink(direct, end.sink(IN)).expect("relink");
+                TopologyError::NoSuchLink { link: direct }
+            }
+        };
+        until_settled(&mut r, &mut run);
+        // It takes the slot the failed one had, and none of its links.
+        let late = r.add(&SINK, Role::Sink);
+        assert_eq!(r.p.link_into(late, IN), None, "moves {moves}");
+        assert_eq!(topology(r.p.commit()), refused, "moves {moves}");
+        assert_eq!(r.p.link_into(sink, IN), Some((held, old, OUT)), "moves {moves}");
+        let branch = r.add(&SINK, Role::Sink);
+        r.link(src.src(OUT), branch.sink(IN));
+        r.p.commit().expect("the next edit");
+        assert!(r.run(&mut run, &mut Rng(3), None), "moves {moves}");
+        run.finish().expect("finish");
+        assert_eq!(r.rows(sink), (0..400).collect::<Vec<_>>(), "moves {moves}");
+        assert_eq!(r.rows(branch).last(), Some(&399), "moves {moves}");
+    }
+}
+
+/// The link is as before the failed change for an abandon, and as the edit has it for a commit.
+#[test]
+fn an_edit_of_a_link_a_failed_change_moved_is_one_of_the_link_as_it_was() {
+    for (moves, abandons) in [(false, false), (false, true), (true, false), (true, true)] {
+        let at = format!("moves {moves} abandons {abandons}");
+        let (mut r, mut run, [src, _, _, sink], _) = replacing(Fail::Start);
+        r.p.abandon();
+        let end = r.add(&SINK2, Role::Sink);
+        let link = r.link(src.src(OUT), end.sink(IN));
+        r.p.commit().expect("commit");
+        until_settled(&mut r, &mut run);
+        r.p.relink(link, end.sink(IN_B)).expect("relink");
+        let bad = r.p.add(Node { fail: Fail::Start, ..r.node(&SINK, Role::Sink) });
+        r.link(src.src(OUT), bad.sink(IN));
+        let failing = r.p.commit().expect("commit");
+        match moves {
+            false => r.p.unlink(link).expect("unlink"),
+            true => r.p.relink(link, sink.sink(IN_B)).expect("relink"),
+        }
+        until_settled(&mut r, &mut run);
+        assert_eq!(r.p.failed_change(), Some(failing), "{at}");
+        let fed = |r: &Rig, el: ElementId, pad: SinkPad| r.p.link_into(el, pad).map(|it| it.0);
+        assert_eq!((fed(&r, end, IN), fed(&r, end, IN_B)), (None, None), "{at}");
+        assert_eq!(fed(&r, sink, IN_B), moves.then_some(link), "{at}");
+        if abandons {
+            r.p.abandon();
+            assert_eq!((fed(&r, end, IN), fed(&r, end, IN_B)), (Some(link), None), "{at}");
+        }
+        r.p.commit().expect("commit");
+        assert!(r.run(&mut run, &mut Rng(3), None), "{at}");
+        run.finish().expect("finish");
+        assert_eq!(r.rows(end).last() == Some(&399), abandons, "{at}");
+        let last = r.rows(sink).iter().filter(|row| **row == 399).count();
+        assert_eq!(last, 1 + (moves && !abandons) as usize, "{at}");
+    }
+}
+
+/// The failed change had the link moved off the element the edit takes out, so the edit saw none.
+#[test]
+fn an_element_an_edit_removes_leaves_with_the_link_a_failed_change_gave_back() {
+    let mut r = Rig::new();
+    let (src, a, b) =
+        (r.add(&SRC2, Role::Source), r.add(&SINK, Role::Sink), r.add(&SINK, Role::Sink));
+    r.link(src.src(OUT), a.sink(IN));
+    let moved = r.link(src.src(OUT_B), b.sink(IN));
+    let mut run = r.step();
+    assert!(!r.run(&mut run, &mut Rng(1), Some(40)));
+    let bad = r.p.add(Node { fail: Fail::Start, ..r.node(&SINK, Role::Sink) });
+    r.p.relink(moved, bad.sink(IN)).expect("relink");
+    r.p.commit().expect("commit");
+    r.p.remove(b, Leave::Cut).expect("remove");
+    until_settled(&mut r, &mut run);
+    assert_eq!(r.p.link_into(b, IN), None, "the edit has it out");
+    r.p.commit().expect("commit");
+    until_settled(&mut r, &mut run);
+    assert!(r.p.element_desc(b).is_none() && r.p.negotiated(moved).is_none());
+    let late = r.add(&SINK, Role::Sink);
+    r.link(src.src(OUT_B), late.sink(IN));
+    r.p.commit().expect("commit");
+    assert!(r.run(&mut run, &mut Rng(3), None));
+    run.finish().expect("finish");
+    assert_eq!(r.rows(a), (0..400).collect::<Vec<_>>());
+    assert_eq!((r.count(b, What::Stop), r.rows(late).last()), (1, Some(&399)));
+}

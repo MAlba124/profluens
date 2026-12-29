@@ -177,6 +177,8 @@ struct LiveRun {
     pads: Vec<(u32, (usize, usize))>,
     journal: Vec<Undo>,
     leaving: Vec<(ElementId, Leave)>,
+    /// Why the edit can no longer be committed, a change under it failed and took a part of it.
+    lost: Option<TopologyError>,
     flight: Option<Pending>,
     spawned: usize,
     gate: Option<LogGate>,
@@ -2624,6 +2626,7 @@ impl Pipeline {
             pads,
             journal,
             leaving,
+            lost: None,
             flight,
             spawned: 0,
             gate,
@@ -3280,6 +3283,7 @@ impl Pipeline {
             None => return Err(Error::Topology(TopologyError::NotRunning)),
             Some(_) if self.control.is_stopped() => Err(Error::Topology(TopologyError::NotRunning)),
             Some(run) if run.flight.is_some() => Err(Error::Topology(TopologyError::Busy)),
+            Some(LiveRun { lost: Some(lost), .. }) => Err(Error::Topology(lost.clone())),
             Some(_) => self.plan(to_time, targets),
         };
         if planned.is_err() {
@@ -3434,11 +3438,27 @@ impl Pipeline {
         }
     }
 
+    /// Take `journal` back, from under the edit made since it. The edit stays, now on the graph of
+    /// before. It loses what it did to what the journal made, and is lost where it has that linked.
     fn revert(&mut self, journal: Vec<Undo>) {
+        let Some(run) = self.live_run.as_mut() else {
+            return;
+        };
+        let (mut edit, mut lost) = (std::mem::take(&mut run.journal), None);
+        let mut leaving = std::mem::take(&mut run.leaving);
+        let is_of = |undo: &Undo, link| matches!(undo, Undo::Restore(of, _) if *of == link);
         for undo in journal.into_iter().rev() {
             match undo {
-                Undo::Unlink(link) => self.put_edge(link, None),
-                Undo::Restore(link, edge) => self.put_edge(link, Some(edge)),
+                Undo::Unlink(link) => {
+                    let had = edit.len();
+                    edit.retain(|undo| !is_of(undo, link));
+                    let moved = self.take_edge(link).is_some() && edit.len() < had;
+                    lost = lost.or(moved.then_some(TopologyError::NoSuchLink { link }));
+                }
+                Undo::Restore(link, edge) => match edit.iter_mut().find(|undo| is_of(undo, link)) {
+                    Some(was) => *was = Undo::Restore(link, edge),
+                    None => self.put_edge(link, Some(edge)),
+                },
                 Undo::Forget(el) => self.forget(el),
                 Undo::Auto(el, _) => {
                     if let Some(t) = self.tune_of(el) {
@@ -3451,6 +3471,29 @@ impl Pipeline {
                     }
                 }
             }
+        }
+        let gone = |el: &ElementId| self.slots.get(el.0).is_none();
+        leaving.retain(|(el, _)| !gone(el));
+        for at in (0..self.edges.len()).rev() {
+            let (edge, ends) = (&self.edges[at], [self.edges[at].src, self.edges[at].sink]);
+            match ends.into_iter().find(gone) {
+                Some(element) if !edge.live => lost = Some(TopologyError::Gone { element }),
+                // Back at an element that never ran, forgotten as it was removed.
+                Some(_) => {}
+                // Back at an element the edit takes out.
+                None if edge.live && leaving.iter().any(|(el, _)| ends.contains(el)) => {}
+                None => continue,
+            }
+            let (link, edge) = (LinkId(self.edge_ids.remove(at)), self.edges.remove(at));
+            edit.push(Undo::Restore(link, edge));
+        }
+        edit.retain(|undo| match undo {
+            Undo::Restore(_, edge) => !gone(&edge.src) && !gone(&edge.sink),
+            Undo::Auto(el, _) => !gone(el),
+            _ => true,
+        });
+        if let Some(run) = &mut self.live_run {
+            (run.journal, run.leaving, run.lost) = (edit, leaving, lost);
         }
     }
 
@@ -4164,6 +4207,7 @@ mod change_hook_tests {
             pads: Vec::new(),
             journal: Vec::new(),
             leaving: Vec::new(),
+            lost: None,
             flight: Some(Pending {
                 change: change_id,
                 journal: Vec::new(),
@@ -4238,5 +4282,212 @@ mod change_hook_tests {
         }
         pipeline.settle();
         assert!(fired.lock().unwrap().is_empty());
+    }
+}
+
+/// Edits staged on a change in flight, in any order with how that change ends.
+#[cfg(all(test, not(loom)))]
+#[allow(clippy::disallowed_methods)]
+mod edit_tests {
+    use super::*;
+    use crate::batch::Inputs;
+    use crate::clock::MockClock;
+    use crate::element::Flow;
+    use crate::format::OfferDesc;
+    use crate::sched::Stepped;
+
+    static BYTES_IN: [OfferDesc; 1] = [OfferDesc::any("bytes")];
+    static IN: [PadDesc; 2] =
+        [PadDesc { name: "a", offers: &BYTES_IN }, PadDesc { name: "b", offers: &BYTES_IN }];
+    static OUT: [PadDesc; 1] = [PadDesc { name: "src", offers: &BYTES_IN }];
+
+    const fn desc(
+        name: &'static str,
+        sinks: &'static [PadDesc],
+        srcs: &'static [PadDesc],
+    ) -> ElementDesc {
+        ElementDesc { name, sinks, srcs, ..VACANT }
+    }
+
+    static SOURCE: ElementDesc = desc("source", &[], &OUT);
+    static MERGE: ElementDesc =
+        ElementDesc { inputs: InputPolicy::Any, ..desc("merge", &IN, &OUT) };
+    static SINK: ElementDesc = ElementDesc { inputs: InputPolicy::Any, ..desc("sink", &IN, &[]) };
+
+    struct Node {
+        desc: &'static ElementDesc,
+        fails: bool,
+    }
+
+    impl Element for Node {
+        fn desc(&self) -> &'static ElementDesc {
+            self.desc
+        }
+
+        fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+            match self.fails {
+                true => Err(Error::element_failed(ctx.element(), std::fmt::Error)),
+                false => Ok(()),
+            }
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+            while let Some(buffer) = inputs.pop() {
+                if !self.desc.srcs.is_empty() {
+                    ctx.out(SrcPad(0)).push(buffer);
+                }
+            }
+            if self.desc.sinks.is_empty() {
+                match ctx.try_alloc() {
+                    Some(mut buffer) => {
+                        buffer.memory.set_len(1);
+                        ctx.out(SrcPad(0)).push(buffer);
+                    }
+                    None => ctx.await_recycle(),
+                }
+            }
+            Ok(Flow::Ok)
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len())]
+        }
+    }
+
+    type Books = Vec<(u32, Linked)>;
+
+    fn books(p: &Pipeline) -> Books {
+        let ends = |edge: &Edge| (edge.src, edge.src_pad, edge.sink, edge.sink_pad);
+        p.edge_ids.iter().copied().zip(p.edges.iter().map(ends)).collect()
+    }
+
+    /// No link of the books, nor one an abandon puts back, ends at an element that is gone.
+    fn check(p: &Pipeline, at: &str) {
+        let whole = |edge: &Edge| {
+            assert_eq!(edge.slots.map(|slot| p.id_of(slot)), [edge.src, edge.sink], "{at}");
+        };
+        p.edges.iter().for_each(whole);
+        let Some(run) = &p.live_run else { return };
+        for undo in &run.journal {
+            // One the edit both linked and removed is never put back.
+            if let Undo::Restore(_, edge) = undo
+                && (edge.live || [edge.src, edge.sink].iter().all(|el| p.slot(*el).is_some()))
+            {
+                whole(edge);
+            }
+        }
+        assert!(run.leaving.iter().all(|(el, _)| p.slot(*el).is_some()), "{at}");
+    }
+
+    fn passes(p: &mut Pipeline, run: &mut Stepped, rng: &mut Rng, count: usize) {
+        for _ in 0..count {
+            run.service();
+            let ready: Vec<usize> = (0..run.groups()).filter(|group| run.ready(*group)).collect();
+            if ready.is_empty() {
+                break;
+            }
+            run.pass(rng.pick(&ready)).expect("pass");
+        }
+        while p.bus().try_recv().is_some() {}
+    }
+
+    fn add(p: &mut Pipeline, desc: &'static ElementDesc, fails: bool) -> ElementId {
+        p.add(Node { desc, fails })
+    }
+
+    /// What the edit is taken back to is what the last change that did not fail left.
+    #[test]
+    fn an_abandon_gives_back_the_last_commit_that_held_in_any_order() {
+        let (mut failed, mut held, mut lost) = (0, 0, 0);
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut p = Pipeline::new();
+            p.set_pool(64, 8);
+            let mut els: Vec<ElementId> = [&SOURCE, &MERGE, &MERGE, &SINK]
+                .iter()
+                .map(|desc| add(&mut p, desc, false))
+                .collect();
+            for pair in els.windows(2) {
+                p.link(pair[0].src(SrcPad(0)), pair[1].sink(SinkPad(0))).expect("links");
+            }
+            let mut run = p.step(Arc::new(MockClock::new())).expect("runs");
+            let mut committed = books(&p);
+            let mut flight: Option<(u32, Books)> = None;
+            for step in 0..60 {
+                let (op, el, other) = (rng.below(12), rng.pick(&els), rng.pick(&els));
+                let sink = other.sink(SinkPad(rng.below(2) as u32));
+                let link = LinkId(if p.edge_ids.is_empty() { 0 } else { rng.pick(&p.edge_ids) });
+                let mut told = None;
+                match op {
+                    0 | 1 => {
+                        let desc = rng.pick(&[&SOURCE, &MERGE, &SINK]);
+                        let new = add(&mut p, desc, rng.below(2) == 0);
+                        els.push(new);
+                        let _ = p.link(new.src(SrcPad(0)), sink);
+                        let _ = p.link(el.src(SrcPad(0)), new.sink(SinkPad(0)));
+                    }
+                    2 | 3 => drop(p.link(el.src(SrcPad(0)), sink)),
+                    4 => drop(p.unlink(link)),
+                    5 => drop(p.relink(link, sink)),
+                    6 => drop(p.remove(el, rng.pick(&[Leave::Cut, Leave::Drain]))),
+                    7 | 8 => told = Some(p.commit()),
+                    9 => p.abandon(),
+                    10 => drop(p.cancel()),
+                    _ => passes(&mut p, &mut run, &mut rng, 6),
+                }
+                let at = format!("seed {seed} step {step} op {op}");
+                let flies =
+                    p.live_run.as_ref().and_then(|run| run.flight.as_ref()).map(|it| it.change);
+                if let Some((change, after)) = flight.take_if(|(change, _)| flies != Some(*change))
+                {
+                    match p.failed_change() == Some(change) {
+                        true => failed += 1,
+                        false => (committed, held) = (after, held + 1),
+                    }
+                }
+                check(&p, &at);
+                lost += p.live_run.as_ref().is_some_and(|run| run.lost.is_some()) as u32;
+                if let Some(Ok(change)) = &told {
+                    flight = Some((*change, books(&p)));
+                }
+                if op == 9 || matches!(told, Some(Err(_))) {
+                    let base = flight.as_ref().map_or(&committed, |(_, after)| after);
+                    assert_eq!(books(&p), *base, "{at}");
+                }
+            }
+            p.control().stop();
+            drop(run);
+        }
+        assert!(
+            failed > 100 && held > 100 && lost > 5,
+            "{failed} failed, {held} held, {lost} lost"
+        );
+    }
+
+    #[test]
+    fn an_abandon_does_not_put_back_the_link_of_an_element_that_never_ran() {
+        let mut p = Pipeline::new();
+        let [source, sink, unfed, end] =
+            [&SOURCE, &SINK, &MERGE, &SINK].map(|desc| add(&mut p, desc, false));
+        p.link(source.src(SrcPad(0)), sink.sink(SinkPad(0))).expect("links");
+        p.link(unfed.src(SrcPad(0)), end.sink(SinkPad(0))).expect("links");
+        let run = p.step(Arc::new(MockClock::new())).expect("runs");
+        p.remove(unfed, Leave::Cut).expect("removes");
+        p.abandon();
+        check(&p, "abandoned");
+        p.commit().expect("commits");
+        p.control().stop();
+        drop(run);
     }
 }

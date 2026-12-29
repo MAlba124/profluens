@@ -171,7 +171,7 @@ pub enum TopologyError {
         src: bool,
         pad: u32,
     },
-    /// The element was removed, or is of a run that is over.
+    /// The element was removed, joined in a change that failed, or is of a run that is over.
     Gone {
         element: ElementId,
     },

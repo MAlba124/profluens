@@ -1068,6 +1068,53 @@ fn a_padded_buffer_is_cut_to_its_duration() {
     assert!(stamps.last().is_some_and(|last| last.0 <= 88_000_000), "{stamps:?}");
 }
 
+/// The frame behind one that is all padding has its own stamp and not that of the padding.
+#[test]
+fn sound_behind_a_first_frame_of_padding_keeps_its_stamp() {
+    let frames: Vec<&[u8]> = include_bytes!("fixtures/st96k_20.ac3").chunks(384).collect();
+    // parsed out of a buffer each, and with the second buffer there when the first is decoded
+    for cut in [384, 380] {
+        let bytes = frames[..3].concat();
+        let mut h = Harness::with_slot_size(LibavAudioDec::ac3(), SLOT);
+        let mut out = Vec::new();
+        for (piece, pts) in [(&bytes[..cut], 0), (&bytes[cut..768], 500), (&bytes[768..], 532)] {
+            let mut buf = h.alloc(piece);
+            buf.pts = Timestamp::from_millis(pts);
+            if pts == 0 {
+                (buf.duration, buf.flags) = (Timestamp::ZERO, BufferFlags::PADDED);
+            }
+            h.push(buf).expect("push");
+            out.extend(h.drain_outputs());
+        }
+        out.extend(h.eos().expect("eos"));
+        let heard: usize = out.iter().map(|buf| buf.memory.len()).sum();
+        assert_eq!(heard, 2 * 1536 * 4, "cut at {cut}");
+        assert_eq!(out[0].pts, Timestamp::from_millis(500), "cut at {cut}");
+    }
+}
+
+/// What was to be cut of a buffer goes with it at a flush, the frames behind it are whole.
+#[test]
+fn a_flush_forgets_the_padding_of_the_buffers_before_it() {
+    let frames: Vec<&[u8]> = include_bytes!("fixtures/st96k_20.ac3").chunks(384).collect();
+    let mut h = Harness::with_slot_size(LibavAudioDec::ac3(), SLOT);
+    // most of a frame, all of it padding, which never ends
+    let mut buf = h.alloc(&frames[0][..300]);
+    (buf.pts, buf.duration) = (Timestamp::ZERO, Timestamp::ZERO);
+    buf.flags = BufferFlags::PADDED;
+    h.push(buf).expect("push");
+    h.seek(0, Timestamp::ZERO).expect("seek");
+    let mut heard = 0;
+    for (frame, nth) in frames[..4].iter().zip(0..) {
+        let mut buf = h.alloc(frame);
+        buf.pts = Timestamp::from_millis(32 * nth);
+        h.push(buf).expect("push");
+        heard += h.drain_outputs().iter().map(|buf| buf.memory.len()).sum::<usize>();
+    }
+    heard += h.eos().expect("eos").iter().map(|buf| buf.memory.len()).sum::<usize>();
+    assert_eq!(heard, 4 * 1536 * 4);
+}
+
 /// Packets that are not parsed are cut as well, one that is all padding is not heard.
 #[test]
 fn a_padded_packet_is_cut_to_its_duration() {

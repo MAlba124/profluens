@@ -3,6 +3,7 @@
 // Test code. The allocation ban is for element hot paths.
 #![allow(clippy::disallowed_methods)]
 
+use profluens_core::buffer::BufferFlags;
 use profluens_core::harness::Harness;
 use profluens_core::time::Timestamp;
 use profluens_libflac::{FlacDec, FlacEncoder, SampleFormat};
@@ -88,6 +89,45 @@ fn after_a_seek_to_a_packet_the_first_sample_out_is_the_one_at_the_point() {
     let last = pieces.len() - 1;
     let restarts = [1, 2, 4, last / 2, last - 1];
     stream.check_seeks(&new, (1, &restarts), &start_of, Settle { frames: 0, within: 0 });
+}
+
+/// A packet that ends in padding is heard for its duration, one that is all padding not at all.
+#[test]
+fn a_padded_packet_is_cut_to_its_duration() {
+    const BLOCK: usize = 1152;
+    let source = pcm(4 * BLOCK);
+    let (mut enc, header) =
+        FlacEncoder::new_streaming(RATE, CHANNELS, SampleFormat::S16, BLOCK as u32)
+            .expect("encoder");
+    let owned = per_frame(&mut enc, header, &source);
+    assert_eq!(owned.len(), 5);
+    let run = |heard: [Option<usize>; 4]| {
+        let mut h = new();
+        let head = h.alloc(&owned[0]);
+        h.push(head).expect("push");
+        let mut out = Vec::new();
+        for ((packet, heard), nth) in owned[1..].iter().zip(heard).zip(0..) {
+            let mut buffer = h.alloc(packet);
+            buffer.pts = grid(nth * BLOCK as u64, RATE);
+            if let Some(samples) = heard {
+                buffer.duration = grid(samples as u64, RATE);
+                buffer.flags = BufferFlags::PADDED;
+            }
+            h.push(buffer).expect("push");
+            out.extend(h.drain_outputs());
+        }
+        out.extend(h.eos().expect("eos"));
+        let pcm: Vec<u8> = out.iter().flat_map(|buffer| buffer.memory.data().to_vec()).collect();
+        (out[0].pts, pcm)
+    };
+    let of = |from: usize, to: usize| &source[from * STRIDE..to * STRIDE];
+    let (_, last) = run([None, None, None, Some(500)]);
+    assert!(last == of(0, 3 * BLOCK + 500), "{}", last.len());
+    let (_, none) = run([None, None, None, Some(0)]);
+    assert!(none == of(0, 3 * BLOCK), "{}", none.len());
+    let (from, rest) = run([Some(0), None, None, None]);
+    assert!(rest == of(BLOCK, 4 * BLOCK), "{}", rest.len());
+    assert_eq!(from, grid(BLOCK as u64, RATE), "by its own stamp");
 }
 
 #[test]
@@ -220,4 +260,36 @@ fn a_loss_an_overlap_and_a_wrong_stamp_leave_the_sound_where_the_stamps_say() {
 fn a_packet_that_is_not_to_be_heard_is_left_out() {
     let (head, stamped) = stamped_frames();
     pause::check_unheard(&new, Some(&head), &stamped);
+}
+
+/// A head stamped as the packet left out behind it does not place the first one heard. The sound
+/// went out a packet early and a seek lost as much of its start.
+#[test]
+fn a_head_stamped_as_a_packet_left_out_does_not_place_the_sound() {
+    let (head, stamped) = stamped_frames();
+    let play = |point: Option<Timestamp>| {
+        let mut harness = new();
+        if let Some(point) = point {
+            harness.seek(0, point).expect("seek");
+        }
+        let mut buffer = harness.alloc(&head);
+        (buffer.pts, buffer.flags) = (stamped[0].1, BufferFlags::HEADER);
+        harness.push(buffer).expect("push");
+        for (index, (packet, pts)) in stamped.iter().enumerate().take(4) {
+            let mut buffer = harness.alloc(packet);
+            buffer.pts = *pts;
+            if index == 0 {
+                buffer.flags = BufferFlags::DECODE_ONLY;
+            }
+            harness.push(buffer).expect("push");
+        }
+        let mut out = harness.drain_outputs();
+        out.extend(harness.eos().expect("eos"));
+        let frames: usize = out.iter().map(|buffer| buffer.memory.data().len() / STRIDE).sum();
+        (out[0].pts, frames)
+    };
+    assert_eq!(play(None), (stamped[1].1, 3 * 1152));
+    // a hundred samples into the first packet heard
+    let point = grid(1152 + 100, RATE);
+    assert_eq!(play(Some(point)), (point, 3 * 1152 - 100));
 }

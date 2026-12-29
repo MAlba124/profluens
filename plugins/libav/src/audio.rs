@@ -1009,7 +1009,14 @@ impl LibavAudioDec {
         if heard < decoded as u128 {
             log!(ctx, Level::Debug, "padding", samples = decoded - heard as usize, of = decoded);
             self.pending.truncate(from + heard as usize * stride);
-            self.primed |= heard == 0;
+        }
+        // the frame behind one all padding has its own stamp, given ahead of it where it is parsed
+        let begun = Some(self.next_stamp).filter(|pts| pts.is_some());
+        if heard == 0
+            && self.rebase != Rebase::Counting
+            && let Some(pts) = begun.or_else(|| self.stamps.front().map(|&(_, pts)| pts))
+        {
+            (self.rebase, self.primed) = (Rebase::At(pts), true);
         }
     }
 
@@ -1346,18 +1353,12 @@ impl LibavAudioDec {
                             };
                             self.unheard = from..at + data.len() as u64;
                         } else if inbuf.pts.is_some() {
-                            if self.stamps.len() == STAMPS {
-                                self.stamps.pop_front();
-                            }
-                            self.stamps.push_back((self.base + held as u64, inbuf.pts));
+                            keep_last(&mut self.stamps, (self.base + held as u64, inbuf.pts));
                         }
                         if let Some(heard_ns) = heard {
                             let at = self.base + held as u64;
                             let bytes = at..at + data.len() as u64;
-                            if self.paddings.len() == STAMPS {
-                                self.paddings.pop_front();
-                            }
-                            self.paddings.push_back(Padding { bytes, heard_ns });
+                            keep_last(&mut self.paddings, Padding { bytes, heard_ns });
                         }
                         self.take_bytes(data);
                         let walked =
@@ -1613,6 +1614,15 @@ struct Padding {
     bytes: std::ops::Range<u64>,
     /// What is left to hear of it.
     heard_ns: u64,
+}
+
+/// `entry` behind the last [`STAMPS`] of `queue`, buffers a parser never gets a frame out of are
+/// without end.
+fn keep_last<T>(queue: &mut std::collections::VecDeque<T>, entry: T) {
+    if queue.len() == STAMPS {
+        queue.pop_front();
+    }
+    queue.push_back(entry);
 }
 
 /// The stamp after libavcodec drops `skip` front samples. A zero stamp is held.
@@ -1880,6 +1890,13 @@ mod tests {
         assert_eq!(vorbis_header(b"\x03vorbis"), Some(3));
         assert_eq!(vorbis_header(b"\x02vorbis"), None);
         assert_eq!(vorbis_header(b"\x01vorbi"), None);
+    }
+
+    #[test]
+    fn what_waits_for_a_frame_is_bounded() {
+        let mut queue = std::collections::VecDeque::new();
+        (0..100).for_each(|entry| keep_last(&mut queue, entry));
+        assert!(queue.iter().copied().eq(100 - STAMPS..100), "{queue:?}");
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub mod av1;
 pub mod bits;
 pub mod color;
 pub mod config;
+pub mod dts;
 pub mod fields;
 #[cfg(any(test, feature = "fixture"))]
 #[doc(hidden)]

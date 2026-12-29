@@ -70,6 +70,8 @@ enum {
 #define PF_LAV_FRAME_MASTERING 4
 #define PF_LAV_FRAME_LIGHT 8
 #define PF_LAV_FRAME_INTRA 16
+/* No unit's picture, a grey one h263dec.c refers to where the stream has none. */
+#define PF_LAV_FRAME_STANDIN 32
 
 typedef struct pf_lav_mv {
     int32_t source;

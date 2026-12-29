@@ -55,6 +55,30 @@ pub fn vol_body(head: &[u8]) -> Option<&[u8]> {
     Some(&head[at + 4..])
 }
 
+/// Whether `unit` is an MPEG-4 Part 2 configuration alone, from its first octet the headers of
+/// ISO/IEC 14496-2 6.2.2 and 6.2.3 through a VOL and no VOP behind. A damaged picture has the
+/// start code of a VOL somewhere too.
+pub fn is_vol_config(unit: &[u8]) -> bool {
+    let mut codes = start_codes(unit).peekable();
+    let mut from = 0;
+    let vol = loop {
+        let Some((at, &code)) = codes.next().and_then(|at| Some((at, unit.get(at + 3)?))) else {
+            break false;
+        };
+        // a video object start code is all there is of its header
+        if from <= at && unit[from..at].iter().any(|&octet| octet != 0) {
+            break false;
+        }
+        match code {
+            code if is_vol(code) => break true,
+            0x00..=0x1F => from = at + 4,
+            0xB0 | 0xB2 | 0xB5 => from = codes.peek().copied().unwrap_or(unit.len()),
+            _ => break false,
+        }
+    };
+    vol && codes.all(|at| unit.get(at + 3) != Some(&0xB6))
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // test fixtures
 mod tests {
@@ -88,6 +112,25 @@ mod tests {
         assert_eq!(sequence_is_mpeg1(&seq), None, "cut");
         assert_eq!(sequence_is_mpeg1(&gop), None, "no sequence header");
         assert_eq!(sequence_is_mpeg1(&[&seq[..], &ext[..4]].concat()), None, "cut in the code");
+    }
+
+    #[test]
+    fn a_configuration_is_headers_from_its_first_octet() {
+        let vos = [0, 0, 1, 0xB0, 0xF5, 0, 0, 1, 0xB5, 0x09];
+        let told = [0, 0, 1, 0xB2, b'x', 0, 0, 1, 0xB2, b'y'];
+        let object = [0, 0, 1, 0x00];
+        let vol = [0, 0, 1, 0x20, 0x00, 0xC4];
+        let vop = [0, 0, 1, 0xB6, 0x10];
+        let of = |parts: &[&[u8]]| is_vol_config(&parts.concat());
+        assert!(of(&[&vol]) && of(&[&[0], &object, &vol]) && of(&[&object, &[0, 0], &vol]));
+        assert!(of(&[&vos, &told, &object, &vol, &told]), "user data and a second object layer");
+        assert!(of(&[&vos, &object, &vol, &object, &vol]));
+        assert!(!of(&[&vos, &object, &vol, &vop]) && !of(&[&vos, &object]) && !of(&[]));
+        assert!(!of(&[&[0, 0, 1]]) && !of(&[&vos, &[0, 0, 1]]), "a cut start code");
+        // what damage leaves of a picture
+        assert!(!of(&[&[0x66, 0x01], &vol]), "octets ahead of the first");
+        assert!(!of(&[&object, &[0x21], &vol]), "octets in the object header");
+        assert!(!of(&[&[0, 0, 1, 0xB7, 0x01], &vol]), "a slice ahead");
     }
 
     #[test]

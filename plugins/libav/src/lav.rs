@@ -728,6 +728,11 @@ impl Frame {
         self.raw.flags & ffi::PF_LAV_FRAME_INTRA != 0
     }
 
+    /// No unit's picture but a grey one a first P picture refers to.
+    pub fn stands_in(&self) -> bool {
+        self.raw.flags & ffi::PF_LAV_FRAME_STANDIN != 0
+    }
+
     pub fn is_key(&self) -> bool {
         self.raw.flags & ffi::PF_LAV_FRAME_KEY != 0
     }

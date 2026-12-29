@@ -107,6 +107,8 @@ pub struct FlacDec {
     follow: Follow,
     /// Pending is the frame of one packet that waits for the next stamp.
     waits: bool,
+    /// What to hear of the last packet given, in ns, where it ends in padding.
+    heard: Option<u64>,
     indexing: Option<Option<u64>>,
     index: Indexed,
     input: ByteIn,
@@ -289,11 +291,27 @@ impl FlacDec {
         self.take_info(ctx)?; // first frame, so the header is known
         self.index_table(ctx);
         self.index_frame(ctx);
+        self.cut_padding(ctx);
+        if self.pending.is_empty() {
+            self.rebase.dropped();
+            return Ok(());
+        }
         if let Some(at) = self.rebase.place_first(ctx, Self::IN, self.rate) {
             log!(&*ctx, Level::Debug, "place", position = at.position, lead = at.lead);
             self.at = at;
         }
         Ok(())
+    }
+
+    fn cut_padding(&mut self, ctx: &Ctx) {
+        let Some(heard_ns) = self.heard.take() else { return };
+        let heard = (u128::from(heard_ns) * u128::from(self.rate) + 500_000_000) / 1_000_000_000;
+        let keep = usize::try_from(heard).unwrap_or(usize::MAX).saturating_mul(self.channels);
+        if keep < self.pending.len() {
+            let (heard, whole) = (keep / self.channels, self.pending.len() / self.channels);
+            log!(ctx, Level::Debug, "padding", samples = whole - heard, of = whole);
+            self.pending.truncate(keep);
+        }
     }
 
     /// Moves the count to the stamp `pts` of the packet decoded next where the two part. Without
@@ -456,7 +474,13 @@ impl FlacDec {
                             Framing::Native | Framing::OggBody => {}
                         }
                         self.rebase.input(buf.pts);
+                        // a head may be stamped as a packet behind it that is not heard
+                        if buf.flags.contains(BufferFlags::HEADER) {
+                            self.rebase.dropped();
+                        }
                         self.settle(ctx, buf.pts)?;
+                        let padded = buf.flags.contains(BufferFlags::PADDED);
+                        self.heard = buf.duration.nanos().filter(|_| padded);
                         self.dec.push(data); // `buf` recycles on drop
                         self.index_head(ctx);
                     }
@@ -507,6 +531,7 @@ impl Element for FlacDec {
         self.rebase = Rebase::Open;
         self.follow = Follow::default();
         self.waits = false;
+        self.heard = None;
         self.index = if self.indexing.is_some() { Indexed::Head } else { Indexed::Off };
         self.errors = 0;
         // A new run opens with the mapping packet.

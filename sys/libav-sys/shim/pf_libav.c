@@ -444,6 +444,10 @@ int pf_lav_receive(pf_lav_dec *d, pf_lav_frame *f)
         f->flags |= PF_LAV_FRAME_KEY;
     if (src->pict_type == AV_PICTURE_TYPE_I)
         f->flags |= PF_LAV_FRAME_INTRA;
+    /* mpegvideo_dec.c alloc_dummy_frame leaves it untyped, a decoded picture never is. MPEG-1 and
+     * MPEG-2 keep theirs to themselves (mpeg12dec.c), MPEG-4 puts it out. */
+    if (d->ctx->codec_id == AV_CODEC_ID_MPEG4 && src->pict_type == AV_PICTURE_TYPE_NONE)
+        f->flags |= PF_LAV_FRAME_STANDIN;
 
     if (d->ctx->codec_type == AVMEDIA_TYPE_VIDEO) {
         f->in_slot = src->buf[0] && d->slots.acquire && av_buffer_get_opaque(src->buf[0]) == d->slots.opaque;

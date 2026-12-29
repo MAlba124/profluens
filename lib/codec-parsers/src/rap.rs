@@ -67,8 +67,8 @@ pub fn leads_open(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> bool {
     }
 }
 
-/// Whether every slice of the H.264 picture `sample` is an I or SI one, so it decodes by itself.
-/// False for HEVC, a slice header there needs its PPS.
+/// Whether every slice of the H.264 picture `sample`, or of the first field of a pair, is an I or
+/// SI one, so it decodes by itself. False for HEVC, a slice header there needs its PPS.
 pub fn is_intra(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> bool {
     if syntax != NalSyntax::Avc {
         return false;
@@ -82,15 +82,19 @@ pub fn is_intra(syntax: NalSyntax, len_size: u8, sample: &[u8]) -> bool {
 fn all_intra<'a>(nals: impl Iterator<Item = &'a [u8]>) -> bool {
     let mut slices = nals.filter(|nal| nal.first().is_some_and(|head| head & 0x1b == 1)).peekable();
     slices.peek().is_some()
-        && slices.all(|nal| {
-            // the two Exp-Golomb codes ahead of the type and the type end in these
-            let mut body = [0u8; 16];
-            let len = de_emulate(&nal[1..], &mut body);
-            let mut bits = BitReader::new(&body[..len]);
-            bits.ue();
-            let kind = bits.ue() % 5;
-            !bits.overran() && matches!(kind, 2 | 4)
-        })
+        && slices
+            .enumerate()
+            .map_while(|(n, nal)| {
+                // the two Exp-Golomb codes ahead of the type and the type end in these
+                let mut body = [0u8; 16];
+                let len = de_emulate(&nal[1..], &mut body);
+                let mut bits = BitReader::new(&body[..len]);
+                let (first_mb, kind) = (bits.ue(), bits.ue() % 5);
+                // the second field of a pair refers to the first
+                let second = n > 0 && first_mb == 0;
+                (!second).then(|| !bits.overran() && matches!(kind, 2 | 4))
+            })
+            .all(|intra| intra)
 }
 
 fn tiles(len_size: u8, sample: &[u8]) -> bool {
@@ -290,7 +294,11 @@ mod tests {
             (&[0x41, 0x88], &[0x41, 0xB0], &[0x41, 0x9A], &[1, 0xE0]);
         assert!(intra(&[AVC_SEI_OTHER, all_i]) && intra(&[all_i, one_i]));
         assert!(!intra(&[all_p]) && !intra(&[one_p]));
-        assert!(!intra(&[one_i, one_p]), "one slice refers to another picture");
+        // first_mb 1
+        let next_p = &[1, 0x50];
+        assert!(!intra(&[one_i, next_p]), "one slice refers to another picture");
+        assert!(intra(&[one_i, one_p]), "a second field refers to the first");
+        assert!(!intra(&[one_i, next_p, one_p]) && !intra(&[one_p, one_i]));
         assert!(!intra(&[AVC_SPS]), "no picture");
         assert!(!intra(&[&[0x41]]), "a header cut short");
         assert!(!is_intra(NalSyntax::Hevc, 4, &prefixed(4, &[HEVC_TRAIL_R])));

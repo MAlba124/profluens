@@ -61,6 +61,7 @@ pub const PF_LAV_FRAME_KEY: i32 = 2;
 pub const PF_LAV_FRAME_MASTERING: i32 = 4;
 pub const PF_LAV_FRAME_LIGHT: i32 = 8;
 pub const PF_LAV_FRAME_INTRA: i32 = 16;
+pub const PF_LAV_FRAME_STANDIN: i32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

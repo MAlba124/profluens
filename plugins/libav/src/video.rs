@@ -2,7 +2,7 @@
 //! Theora decoders in the shared [`VideoDec`] shell. VP6 in FLV (`vp6f`, `vp6a`) leads each frame
 //! with the byte that crops its 16-pixel grid, libavcodec takes the first as extradata. An MPEG-4
 //! Part 2 configuration unit (a demuxer's DSI or CodecPrivate) is extradata too, see
-//! [`config_unit`]. The decoder opens at the first unit, never in [`Codec::new`], which builds
+//! [`vol_unit`]. The decoder opens at the first unit, never in [`Codec::new`], which builds
 //! throwaway instances.
 
 use std::cmp::Reverse;
@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use profluens_codec_parsers::annexb::start_codes;
-use profluens_codec_parsers::mpeg::vol_body;
+use profluens_codec_parsers::mpeg::{is_vol_config, vol_prefix};
 use profluens_codec_parsers::{h264parse, h265parse};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{Element, ElementDesc, PadDesc, PropDesc};
@@ -301,9 +301,7 @@ pub struct LavVideo<const KIND: u8> {
     /// Units refused and pictures lost since start, for the end of stream summary.
     failed: u64,
     lost: u64,
-    /// The stamps of units sent and not yet given to a picture, smallest first, see
-    /// [`decode_order`].
-    stamps: BinaryHeap<Reverse<i64>>,
+    stamps: Stamps,
     /// Where the last picture put out ends in show order, for one that comes without a stamp. A
     /// PES states the time of the first picture beginning in it alone (H.222.0 2.4.3.7).
     due: Option<i64>,
@@ -339,6 +337,45 @@ const fn decode_order(kind: u8) -> bool {
 
 /// Stamps held past this many, a unit that made no picture, drop from the smallest.
 const STAMPS: usize = 32;
+
+/// The stamps of units sent and not yet given to a picture, smallest first, see
+/// [`decode_order`].
+struct Stamps {
+    /// Behind the run each is of.
+    waiting: BinaryHeap<Reverse<(u32, i64)>>,
+    /// Counts up where the times start over, as in a file joined from two. What waits from
+    /// before shows ahead of them.
+    run: u32,
+    shown: Option<(u32, i64)>,
+}
+
+impl Stamps {
+    fn push(&mut self, pts: i64) {
+        // each picture that waits shows behind the last, so does the one of this unit
+        if self.shown.is_some_and(|(run, last)| run == self.run && pts < last) {
+            self.run += 1;
+        }
+        self.waiting.push(Reverse((self.run, pts)));
+        self.keep(STAMPS);
+    }
+
+    fn show(&mut self) -> Option<i64> {
+        let Reverse(next) = self.waiting.pop()?;
+        self.shown = Some(next);
+        Some(next.1)
+    }
+
+    fn keep(&mut self, most: usize) {
+        while self.waiting.len() > most {
+            self.waiting.pop();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.waiting.clear();
+        (self.run, self.shown) = (0, None);
+    }
+}
 
 impl<const KIND: u8> LavVideo<KIND> {
     /// Opens with the held configuration unit as extradata, else with `lead`. H.264 opens at the
@@ -450,9 +487,11 @@ impl<const KIND: u8> LavVideo<KIND> {
             let got = decoder.receive(&mut |bytes| out.frame_memory(bytes));
             check_short(supply, out);
             match got {
+                // it would take the stamp of the unit that refers to it
+                Ok(Received::Frame(frame)) if frame.stands_in() => {}
                 Ok(Received::Frame(frame)) => {
                     let at = match decode_order(KIND) {
-                        true => stamps.pop().map_or(frame.pts(), |Reverse(s)| s),
+                        true => stamps.show().unwrap_or(frame.pts()),
                         false => frame.pts(),
                     };
                     let at = match (at, *due) {
@@ -542,9 +581,7 @@ impl<const KIND: u8> LavVideo<KIND> {
             return;
         }
         let delay = self.decoder.as_ref().map_or(0, Decoder::delay);
-        while self.stamps.len() > delay {
-            self.stamps.pop();
-        }
+        self.stamps.keep(delay);
     }
 
     /// Count a unit not decoded, `true` for the first few, which are logged.
@@ -630,13 +667,25 @@ fn codes_picture(kind: u8, unit: &[u8]) -> bool {
     start_codes(unit).filter_map(|at| unit.get(at + 3)).any(|&code| picture(code))
 }
 
+/// What a unit with a VOL and no picture is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Vol {
+    Config,
+    /// A damaged picture, libavcodec would take the VOL in it for the pictures behind.
+    Damaged,
+}
+
 /// A unit of stream configuration alone, which libavcodec takes only as extradata. An MPEG-4
 /// Part 2 VOL with no VOP in its packet is parsed, then its size reverted (h263dec.c
 /// ff_h263_decode_frame), so every VOP after it fails to get a buffer. A VOL is
 /// video_object_layer_start_code 0x120 to 0x12F (14496-2 Table 6-3). H.264, H.265 and MPEG-1/2
-/// keep parameter sets taken in band, VP6 in FLV is split per unit, the rest carry none.
-fn config_unit(kind: u8, unit: &[u8]) -> bool {
-    kind == MPEG4 && !codes_picture(kind, unit) && vol_body(unit).is_some()
+/// keep parameter sets taken in band, VP6 in FLV is split per unit, the rest carry none. A decoder
+/// that is `open` gives its configuration up for a whole one alone.
+fn vol_unit(kind: u8, unit: &[u8], open: bool) -> Option<Vol> {
+    if kind != MPEG4 || codes_picture(kind, unit) || vol_prefix(unit).is_none() {
+        return None;
+    }
+    Some(if !open || is_vol_config(unit) { Vol::Config } else { Vol::Damaged })
 }
 
 /// What an H.264 unit holds for the open, see [`LavVideo::ensure_open`].
@@ -814,7 +863,7 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
             sei_scratch: vec![0u8; 8192].into_boxed_slice(),
             failed: 0,
             lost: 0,
-            stamps: BinaryHeap::with_capacity(STAMPS + 1),
+            stamps: Stamps { waiting: BinaryHeap::with_capacity(STAMPS + 1), run: 0, shown: None },
             due: None,
             ident: Vec::new(),
             laced: Vec::new(),
@@ -864,8 +913,15 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
             VP6F | VP6A => unit.split_at(unit.len().min(1)),
             _ => (&[][..], unit),
         };
-        if config_unit(KIND, unit) {
-            return self.configure(unit, out);
+        match vol_unit(KIND, unit, self.decoder.is_some()) {
+            Some(Vol::Config) => return self.configure(unit, out),
+            Some(Vol::Damaged) => {
+                if self.count_failed() {
+                    log!(out.ctx(), Level::Warn, "unit_damaged", bytes = unit.len(), pts = pts);
+                }
+                return;
+            }
+            None => {}
         }
         if KIND == H265
             && let Some(top) = h265_sps_top_sub_layer(unit)
@@ -878,10 +934,7 @@ impl<const KIND: u8> Codec for LavVideo<KIND> {
         let stamp = pts;
         let (pts, duration) = (to_lav(pts), to_lav(duration));
         if decode_order(KIND) && pts != lav::NONE {
-            self.stamps.push(Reverse(pts));
-            if self.stamps.len() > STAMPS {
-                self.stamps.pop();
-            }
+            self.stamps.push(pts);
         }
         // Frame threads report a unit that codes no picture as failed on a later unit's call, so
         // parameter sets alone ride in front of the next unit instead.
@@ -1035,17 +1088,24 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn only_an_mpeg4_vol_without_a_vop_is_config() {
         let vol = [0, 0, 1, 0xB0, 0xF5, 0, 0, 1, 0x00, 0, 0, 1, 0x20, 0x00];
-        assert!(config_unit(MPEG4, &vol));
         let vol_vop = [0, 0, 1, 0x20, 0x00, 0, 0, 1, 0xB6, 0x10];
-        assert!(!config_unit(MPEG4, &vol_vop));
-        // A packed bitstream placeholder and a lone GOV code no picture yet configure nothing.
-        assert!(!config_unit(MPEG4, &[0x7F]));
-        assert!(!config_unit(MPEG4, &[0, 0, 1, 0xB3, 0x00]));
         let seq = [0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24];
-        assert!(!config_unit(MPEG2, &seq));
-        assert!(!config_unit(H264, &[0, 0, 0, 1, 0x67, 0x42]));
+        for open in [false, true] {
+            assert_eq!(vol_unit(MPEG4, &vol, open), Some(Vol::Config));
+            assert_eq!(vol_unit(MPEG4, &vol_vop, open), None);
+            // A packed bitstream placeholder and a lone GOV code no picture yet configure nothing.
+            assert_eq!(vol_unit(MPEG4, &[0x7F], open), None);
+            assert_eq!(vol_unit(MPEG4, &[0, 0, 1, 0xB3, 0x00], open), None);
+            assert_eq!(vol_unit(MPEG2, &seq, open), None);
+            assert_eq!(vol_unit(H264, &[0, 0, 0, 1, 0x67, 0x42], open), None);
+        }
+        let behind = [&[0x66, 0x01][..], &vol].concat();
+        let first = vol_unit(MPEG4, &behind, false);
+        assert_eq!(first, Some(Vol::Config), "all there is to open with");
+        assert_eq!(vol_unit(MPEG4, &behind, true), Some(Vol::Damaged));
     }
 
     #[test]

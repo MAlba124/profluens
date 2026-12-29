@@ -317,6 +317,71 @@ fn mpeg4_a_unit_that_makes_no_picture_leaves_the_stamps_after_it() {
     }
 }
 
+/// Two films joined, the times of the second start over. The picture held at the join has the last
+/// time of the first, which stayed behind and moved every other one of the second.
+#[test]
+fn mpeg4_times_that_start_over_leave_each_picture_its_stamp() {
+    let args = &["-c:v", "mpeg4", "-q:v", "4", "-bf", "2", "-g", "12"];
+    let Some(bytes) = stream("mpeg4_gap.m4v", "320x240", 30, "yuv420p", args, "m4v") else {
+        return;
+    };
+    let units = support::mpeg4_units(&bytes);
+    for threads in [1, 4] {
+        let decoder = || {
+            let mut h = Harness::with_slot_size(LibavMpeg4Dec::new(), SLOT);
+            assert!(h.set_prop("threads", Value::Int(threads)));
+            h
+        };
+        let once: Vec<_> = decode_all(&mut decoder(), &units).iter().map(|one| one.pts).collect();
+        assert!(once.is_sorted() && once.len() == units.len());
+        let mut h = decoder();
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            for (nth, unit) in units.iter().enumerate() {
+                let mut buf = h.alloc(unit);
+                buf.pts = at(nth);
+                h.push(buf).expect("push");
+                out.extend(take(h.drain_outputs()));
+            }
+        }
+        out.extend(take(h.eos().expect("eos")));
+        let stamps: Vec<_> = out.iter().map(|one| one.pts).collect();
+        assert_eq!(stamps, once.repeat(3), "{threads} threads");
+    }
+}
+
+/// A start on no key picture. The decoder puts out a grey picture for the one the first P picture
+/// refers to, which took the stamp of that and left every other one stamped as a later one.
+#[test]
+fn mpeg4_from_behind_the_key_leaves_each_picture_its_stamp() {
+    let args = &["-c:v", "mpeg4", "-q:v", "4", "-bf", "2", "-g", "12"];
+    let Some(bytes) = stream("mpeg4_gap.m4v", "320x240", 30, "yuv420p", args, "m4v") else {
+        return;
+    };
+    let units = support::mpeg4_units(&bytes);
+    let whole = decode_all(&mut Harness::with_slot_size(LibavMpeg4Dec::new(), SLOT), &units);
+    let vol = units[0].windows(4).position(|code| code == [0, 0, 1, 0xB6]).expect("a VOP");
+    let key = (1..units.len()).find(|&at| vop_type(&units[at]) == Some(0)).expect("a second key");
+    let is_p = |at: &usize| vop_type(&units[*at]) == Some(1);
+    for from in (1..key).filter(is_p) {
+        // the units before go without their pictures, each still has its place
+        let mut cut = units.clone();
+        cut[0].truncate(vol);
+        cut[1..from].iter_mut().for_each(|unit| *unit = vec![0, 0, 1, 0xB2, b'p', b'f']);
+        let mut h = Harness::with_slot_size(LibavMpeg4Dec::new(), SLOT);
+        let out = decode_all(&mut h, &cut);
+        assert!(out.is_sorted_by(|one, next| one.pts < next.pts), "from {from}");
+        let same = |one: &&Out| whole.iter().any(|other| other.bytes == one.bytes);
+        let known: Vec<_> = out.iter().filter(same).collect();
+        // all that show from the second key on, 12 behind the first
+        assert!(known.len() >= units.len() - 12, "from {from}, {} known", known.len());
+        for one in known {
+            let other = whole.iter().find(|other| other.bytes == one.bytes);
+            assert_eq!(other.map(|other| other.pts), Some(one.pts), "from {from}");
+        }
+    }
+}
+
 #[test]
 fn vp8_matches_ffmpeg() {
     let args = &["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-g", "10"];
@@ -480,6 +545,30 @@ fn mpeg4_with_a_new_header_unit_reopens_on_it() {
     }
     assert_eq!(warnings(&mut h), 0);
     assert_eq!(announced_int(&h, "width"), Some(128));
+}
+
+/// A damaged unit with the start code of a VOL in it and no VOP's is no header unit. Taken as
+/// one it ended every picture behind it.
+#[test]
+fn mpeg4_plays_on_behind_a_damaged_unit_that_holds_a_vol_start_code() {
+    let Some(ConfigCase { head, mut units, oracle }) =
+        mpeg4_config_case("mpeg4_dsi.m4v", (320, 240), 30)
+    else {
+        return;
+    };
+    let damaged = (1..12).find(|&nth| vop_type(&units[nth]) == Some(2)).expect("a B unit");
+    units[damaged] = [&[0x66, 0x01, 0xC0][..], &[0, 0, 1, 0x26], &[0x5A; 64]].concat();
+    let mut h = Harness::with_slot_size(LibavMpeg4Dec::new(), SLOT);
+    push_header(&mut h, &head, at(0));
+    let mut out = feed(&mut h, &units, 0..units.len());
+    out.extend(take(h.eos().expect("eos")));
+    assert_eq!(out.len(), 29);
+    let size = i420(320, 240);
+    let key = (12..30).find(|&nth| vop_type(&units[nth]) == Some(0)).expect("a second key");
+    // the last picture shows last, from the key's group on each is as ffmpeg decodes it
+    for (one, want) in out.iter().rev().zip(oracle.chunks(size).rev()).take(30 - key) {
+        assert!(one.bytes == want, "the picture at {:?}", one.pts);
+    }
 }
 
 fn reduced(frame: &[u8], (w, h): (usize, usize), shift: (u32, u32), bits: u32) -> Vec<u8> {

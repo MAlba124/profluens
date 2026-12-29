@@ -140,6 +140,8 @@ fn committed(root: &Path, raw: &Path) -> Result<(), Error> {
     }
     copy_all(&formats.join("mpegts"), ".ts", &raw.join("ts"))?;
     copy_all(&formats.join("tsdemux"), ".ts", &raw.join("ts"))?;
+    copy_all(&formats.join("tsduck"), ".ts", &raw.join("ts"))?;
+    copy_all(&formats.join("tsduck"), ".m2ts", &raw.join("ts"))?;
     copy_all(&formats.join("avi"), ".avi", &raw.join("avi"))?;
     copy_all(&formats.join("flv"), ".flv", &raw.join("flv"))?;
     copy_all(&formats.join("ps"), ".vob", &raw.join("ps"))?;

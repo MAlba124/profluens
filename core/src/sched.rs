@@ -211,6 +211,8 @@ pub(crate) struct UpLink {
     pub(crate) level: Arc<Gauge>,
     pub(crate) marked: bool,
     pub(crate) popped: u64,
+    /// Rows it put in the head's input. More waiting there are of the feeder before it.
+    pub(crate) rows_in: u64,
     pub(crate) end: Timestamp,
     pub(crate) told: (u64, Timestamp),
     pub(crate) seen: (u64, usize, Timestamp),
@@ -245,6 +247,7 @@ impl UpLink {
             level,
             marked,
             popped,
+            rows_in: 0,
             end,
             told,
             seen,
@@ -1619,8 +1622,13 @@ impl Group {
             }
             up.seen = (up.popped, rows, up.end);
             let (left, front) = self.ctxs[0].input_left(pad);
-            let now =
-                (up.popped - left.min(up.popped), if front.is_some() { front } else { up.end });
+            let at = match front {
+                // The rows of the feeder before it say nothing of where this link is taken to.
+                _ if rows as u64 > up.rows_in => Timestamp::NONE,
+                Timestamp::NONE => up.end,
+                front => front,
+            };
+            let now = (up.popped - left.min(up.popped), at);
             if now == up.told {
                 continue;
             }
@@ -1786,6 +1794,7 @@ impl Group {
     }
 
     fn head_append(&mut self, link: usize, batch: &mut Batch) {
+        self.upstream[link].rows_in += batch.len() as u64;
         if self.fan_in {
             self.ctxs[0].append_input_on(self.upstream[link].pad, batch);
         } else {
@@ -7442,6 +7451,152 @@ mod tests {
         );
         queue_behind(&mut rig.group.upstream[0], next, Some(audio(rate)));
         data_tx
+    }
+
+    /// Feeders that follow each other on link 0, each at stamps far behind the one before it.
+    fn followed(seed: u64, fan_in: bool) {
+        // A closed gate leaves the rows in the head's input, taken here row by row.
+        let shut = Some(Arc::new(AtomicBool::new(false)));
+        let (desc, ups) = if fan_in { (&MUX, &[0, 1][..]) } else { (&SINK, &[0][..]) };
+        let mut rig = rig(vec![Probe { gate: shut, ..probe(desc) }], ups, &[]);
+        let head = rig.group.ids[0];
+        let base = |feeder: usize| 1_000 * (100 - feeder as u64);
+        let mut feeders =
+            vec![(rig.up.remove(0).0, Arc::clone(&rig.group.upstream[0].level), 0u64)];
+        // Rows fed and rows taken of each feeder.
+        let mut rows = vec![(0u64, 0u64)];
+        let mut ended = 0;
+        let mut dice = Dice(seed);
+        for step in 0..200 {
+            match dice.below(8) {
+                0..=2 if ended < feeders.len() => {
+                    let feeder = ended + dice.below((feeders.len() - ended) as u64) as usize;
+                    let (data, level, seek_gen) = &feeders[feeder];
+                    if data.len() < data.capacity() {
+                        let count = dice.below(4);
+                        let mut out = timed(&rig.pool, base(feeder) + rows[feeder].0, count);
+                        out.seek_gen = *seek_gen;
+                        let last = feeder + 1 == feeders.len();
+                        out.eos = feeder == ended && dice.below(if last { 8 } else { 2 }) == 0;
+                        ended += usize::from(out.eos);
+                        let (bytes, from, to) = out.span();
+                        level.feed(bytes, from, to);
+                        assert!(data.try_push(out).is_ok());
+                        rows[feeder].0 += count;
+                    }
+                }
+                // Queued, or in the place of one that ended with its rows still in the input.
+                3 if feeders.len() < 100 => {
+                    let (data, consumer) = spsc::<Batch>(4);
+                    let (shells, _) = spsc::<Batch>(4);
+                    let level: Arc<Gauge> = Arc::default();
+                    let (peer, room) = (Arc::new(Station::new()), Arc::new(Room::new()));
+                    let (told, slot) = (Arc::clone(&level), Arc::default());
+                    let up = UpLink::new(FEEDER, IN, consumer, shells, peer, room, told, slot);
+                    let seek_gen = rig.group.seek_gen;
+                    level.restart(seek_gen);
+                    let formats = [(IN, audio(feeders.len() as i64))];
+                    rig.group.splice_adds(vec![], vec![up], None, &formats, seek_gen).unwrap();
+                    rig.group.splice_verdict(true).unwrap();
+                    feeders.push((data, level, seek_gen));
+                    rows.push((0, 0));
+                }
+                4 if dice.below(4) == 0 => {
+                    rig.control.branch_flush(MS(0), &[], &[head]).unwrap();
+                    rig.group.apply_commands().unwrap();
+                    let live = chain(&rig.group, IN);
+                    let current = feeders.len() - live.len();
+                    rows[..current].iter_mut().for_each(|(fed, taken)| *taken = *fed);
+                    rows[current].1 = live[0].popped / 8;
+                }
+                _ => {
+                    let ctx = &mut rig.group.ctxs[0];
+                    let taken = match fan_in {
+                        true => ctx.pop_input_on(IN),
+                        false => {
+                            let mut input = ctx.take_input();
+                            let taken = input.pop_front();
+                            ctx.set_input(input);
+                            taken
+                        }
+                    };
+                    if let Some(row) = taken {
+                        rows[100 - (row.pts.0 / MS(10_000).0) as usize].1 += 1;
+                    }
+                }
+            }
+            rig.group.pass().unwrap();
+            if rig.group.phase != Phase::Running {
+                return;
+            }
+            let live = chain(&rig.group, IN);
+            let current = feeders.len() - live.len();
+            for (feeder, up) in live.iter().enumerate().map(|(at, up)| (current + at, up)) {
+                let left = rows[feeder].0 - rows[feeder].1;
+                assert_eq!(
+                    up.level.held(),
+                    Held { bytes: 8 * left, time: MS(10 * left) },
+                    "seed {seed} step {step} fan-in {fan_in}, feeder {feeder} of {current}.."
+                );
+            }
+        }
+    }
+
+    /// The link that feeds `pad` now and those queued behind it.
+    fn chain(group: &Group, pad: SinkPad) -> Vec<&UpLink> {
+        let first = group.upstream.iter().find(|up| up.pad == pad);
+        std::iter::successors(first, |up| up.next.as_ref().map(|next| &next.0)).collect()
+    }
+
+    #[test]
+    fn a_link_holds_its_own_rows_alone_before_at_and_after_a_hand_over() {
+        for seed in 0..200 {
+            followed(seed, false);
+            followed(seed, true);
+        }
+    }
+
+    /// The next item starts over in time while the sink holds the last rows of the one before.
+    #[test]
+    fn an_item_queued_behind_another_keeps_to_the_limit_and_marks_of_its_link() {
+        use crate::pipeline::Pipeline;
+        use crate::topology::Leave;
+        let late = |row: u64| (0, MS(1_000 + 10 * row));
+        let mut pipe = Pipeline::new();
+        let old = pipe.add(Probe { lay: Some(late), ..source(3) });
+        let sink = pipe.add(Probe { paced: true, ..probe(&A_SINK) });
+        pipe.link((old, OUT), (sink, IN)).unwrap();
+        pipe.set_queue_capacity(sink, 32);
+        pipe.set_link_limit(sink, Limit::time(MS(40))).unwrap();
+        pipe.set_link_marks(sink, Limit::time(MS(10)), Limit::time(MS(30)));
+        let mut run = pipe.step(Arc::new(MockClock::new())).unwrap();
+        let settle = |run: &mut Stepped| {
+            for _ in 0..200 {
+                run.service();
+                for group in run.running().to_vec() {
+                    if run.ready(group) {
+                        run.pass(group).unwrap();
+                    }
+                }
+            }
+        };
+        pipe.remove(old, Leave::Drain).unwrap();
+        let new = pipe.add(Probe { pts_step: MS(10), ..source(100) });
+        pipe.link((new, OUT), (sink, IN)).unwrap();
+        pipe.commit().unwrap();
+        settle(&mut run);
+        let group = run.seats.iter().filter_map(|seat| seat.group.as_ref());
+        let head = group.clone().find(|group| group.ids[0] == sink).unwrap();
+        assert_eq!(head.upstream[0].src, new, "handed over");
+        assert_eq!(head.ctxs[0].input_left(None).1, MS(1_000), "the old rows are not due yet");
+        let fed = group.clone().find(|group| group.ids[0] == new).unwrap();
+        let rows = fed.counters[0].snapshot().buffers_out;
+        assert!(rows <= 5, "{rows} rows of 10 ms put on a link limited to 40 ms");
+        let said = std::iter::from_fn(|| pipe.bus().try_recv()).filter_map(|msg| match msg {
+            BusMessage::Buffering { fill, .. } => Some(fill),
+            _ => None,
+        });
+        assert_eq!(said.last(), Some(Fill::High), "a player paused on low plays again");
     }
 
     #[test]

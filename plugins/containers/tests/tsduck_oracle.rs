@@ -95,6 +95,17 @@ fn read_text(stem: &str, ext: &str) -> String {
 
 // Minimal hand-written JSON reader for tsanalyze --json oracles.
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonError {
+    UnexpectedEof,
+    UnexpectedByte(usize, Option<u8>),
+    UnknownEscape(u8),
+    InvalidUnicodeEscape(usize),
+    InvalidUtf8,
+    InvalidNumber,
+    TrailingBytes(usize),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum JsonValue {
     Null,
@@ -168,95 +179,115 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn expect_byte(&mut self, expected: u8) {
+    fn expect_byte(&mut self, expected: u8) -> Result<(), JsonError> {
         self.skip_ws();
-        assert_eq!(self.peek(), Some(expected), "json syntax error at byte {}", self.pos);
+        if self.peek() != Some(expected) {
+            return Err(JsonError::UnexpectedByte(self.pos, self.peek()));
+        }
         self.pos += 1;
+        Ok(())
     }
 
-    fn parse_value(&mut self) -> JsonValue {
+    fn parse_value(&mut self) -> Result<JsonValue, JsonError> {
         self.skip_ws();
-        match self.peek().expect("unexpected end of json") {
+        match self.peek().ok_or(JsonError::UnexpectedEof)? {
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
-            b'"' => JsonValue::Str(self.parse_string()),
+            b'"' => self.parse_string().map(JsonValue::Str),
             b't' => {
-                assert!(self.bytes[self.pos..].starts_with(b"true"));
+                if !self.bytes[self.pos..].starts_with(b"true") {
+                    return Err(JsonError::UnexpectedByte(self.pos, self.peek()));
+                }
                 self.pos += 4;
-                JsonValue::Bool(true)
+                Ok(JsonValue::Bool(true))
             }
             b'f' => {
-                assert!(self.bytes[self.pos..].starts_with(b"false"));
+                if !self.bytes[self.pos..].starts_with(b"false") {
+                    return Err(JsonError::UnexpectedByte(self.pos, self.peek()));
+                }
                 self.pos += 5;
-                JsonValue::Bool(false)
+                Ok(JsonValue::Bool(false))
             }
             b'n' => {
-                assert!(self.bytes[self.pos..].starts_with(b"null"));
+                if !self.bytes[self.pos..].starts_with(b"null") {
+                    return Err(JsonError::UnexpectedByte(self.pos, self.peek()));
+                }
                 self.pos += 4;
-                JsonValue::Null
+                Ok(JsonValue::Null)
             }
             _ => self.parse_number(),
         }
     }
 
-    fn parse_object(&mut self) -> JsonValue {
-        self.expect_byte(b'{');
+    fn parse_object(&mut self) -> Result<JsonValue, JsonError> {
+        self.expect_byte(b'{')?;
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return JsonValue::Object(map);
+            return Ok(JsonValue::Object(map));
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string();
-            self.expect_byte(b':');
-            let value = self.parse_value();
+            let key = self.parse_string()?;
+            self.expect_byte(b':')?;
+            let value = self.parse_value()?;
             map.insert(key, value);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    return JsonValue::Object(map);
+                    return Ok(JsonValue::Object(map));
                 }
-                other => panic!("unexpected byte {other:?} in object at {}", self.pos),
+                other => return Err(JsonError::UnexpectedByte(self.pos, other)),
             }
         }
     }
 
-    fn parse_array(&mut self) -> JsonValue {
-        self.expect_byte(b'[');
+    fn parse_array(&mut self) -> Result<JsonValue, JsonError> {
+        self.expect_byte(b'[')?;
         let mut items = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return JsonValue::Array(items);
+            return Ok(JsonValue::Array(items));
         }
         loop {
-            items.push(self.parse_value());
+            items.push(self.parse_value()?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return JsonValue::Array(items);
+                    return Ok(JsonValue::Array(items));
                 }
-                other => panic!("unexpected byte {other:?} in array at {}", self.pos),
+                other => return Err(JsonError::UnexpectedByte(self.pos, other)),
             }
         }
     }
 
-    fn parse_string(&mut self) -> String {
-        self.expect_byte(b'"');
+    fn parse_hex4(&mut self) -> Result<u16, JsonError> {
+        let start = self.pos;
+        let slice =
+            self.bytes.get(start..start + 4).ok_or(JsonError::InvalidUnicodeEscape(start))?;
+        let hex = std::str::from_utf8(slice).map_err(|_| JsonError::InvalidUnicodeEscape(start))?;
+        let code =
+            u16::from_str_radix(hex, 16).map_err(|_| JsonError::InvalidUnicodeEscape(start))?;
+        self.pos += 4;
+        Ok(code)
+    }
+
+    fn parse_string(&mut self) -> Result<String, JsonError> {
+        self.expect_byte(b'"')?;
         let mut out = Vec::new();
         while let Some(&byte) = self.bytes.get(self.pos) {
             self.pos += 1;
             if byte == b'"' {
-                return String::from_utf8(out).expect("valid utf8 json string");
+                return String::from_utf8(out).map_err(|_| JsonError::InvalidUtf8);
             }
             if byte == b'\\' {
-                let esc = *self.bytes.get(self.pos).expect("json escape");
+                let esc = *self.bytes.get(self.pos).ok_or(JsonError::UnexpectedEof)?;
                 self.pos += 1;
                 match esc {
                     b'"' => out.push(b'"'),
@@ -268,24 +299,40 @@ impl<'a> JsonParser<'a> {
                     b'r' => out.push(b'\r'),
                     b't' => out.push(b'\t'),
                     b'u' => {
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .expect("utf8 hex");
-                        self.pos += 4;
-                        let code = u32::from_str_radix(hex, 16).expect("unicode escape");
-                        let scalar = char::from_u32(code).unwrap_or('\u{FFFD}');
+                        let first = self.parse_hex4()?;
+                        let scalar = if (0xD800..=0xDBFF).contains(&first) {
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                let saved = self.pos;
+                                self.pos += 2;
+                                let second = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&second) {
+                                    let combined = 0x10000
+                                        + ((u32::from(first - 0xD800)) << 10)
+                                        + u32::from(second - 0xDC00);
+                                    char::from_u32(combined).unwrap_or('\u{FFFD}')
+                                } else {
+                                    self.pos = saved;
+                                    '\u{FFFD}'
+                                }
+                            } else {
+                                '\u{FFFD}'
+                            }
+                        } else {
+                            char::from_u32(u32::from(first)).unwrap_or('\u{FFFD}')
+                        };
                         let mut encoded = [0u8; 4];
                         out.extend_from_slice(scalar.encode_utf8(&mut encoded).as_bytes());
                     }
-                    other => panic!("unknown json escape {other:#x}"),
+                    other => return Err(JsonError::UnknownEscape(other)),
                 }
             } else {
                 out.push(byte);
             }
         }
-        panic!("unterminated json string");
+        Err(JsonError::UnexpectedEof)
     }
 
-    fn parse_number(&mut self) -> JsonValue {
+    fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
         let start = self.pos;
         let mut is_float = false;
         while let Some(&byte) = self.bytes.get(self.pos) {
@@ -298,21 +345,28 @@ impl<'a> JsonParser<'a> {
                 break;
             }
         }
-        let token = std::str::from_utf8(&self.bytes[start..self.pos]).expect("number utf8");
+        let token = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| JsonError::InvalidNumber)?;
         if is_float {
-            JsonValue::Float(token.parse().expect("json float"))
+            token.parse().map(JsonValue::Float).map_err(|_| JsonError::InvalidNumber)
         } else {
-            JsonValue::Int(token.parse().expect("json int"))
+            token.parse().map(JsonValue::Int).map_err(|_| JsonError::InvalidNumber)
         }
     }
 }
 
-fn parse_json(input: &str) -> JsonValue {
+fn try_parse_json(input: &str) -> Result<JsonValue, JsonError> {
     let mut parser = JsonParser::new(input);
-    let value = parser.parse_value();
+    let value = parser.parse_value()?;
     parser.skip_ws();
-    assert_eq!(parser.pos, parser.bytes.len(), "trailing json bytes");
-    value
+    if parser.pos != parser.bytes.len() {
+        return Err(JsonError::TrailingBytes(parser.pos));
+    }
+    Ok(value)
+}
+
+fn parse_json(input: &str) -> JsonValue {
+    try_parse_json(input).expect("valid json")
 }
 
 #[derive(Debug)]
@@ -899,13 +953,17 @@ fn ticks_to_ns(ticks: i64, origin: i64) -> u64 {
 
 #[test]
 fn json_reader_parses_nested_tsanalyze_shapes() {
-    let sample = r#"{"a": [1, -2, true, false, null, "hi\"x"], "b": {"c": 3.5}, "u": "caf\u00e9", "raw": "café 日本語"}"#;
+    let sample = r#"{"a": [1, -2, true, false, null, "hi\"x"], "b": {"c": 3.5}, "u": "caf\u00e9", "raw": "café 日本語", "clef": "\uD834\uDD1E"}"#;
     let parsed = parse_json(sample);
     assert_eq!(parsed.field("a").as_array()[0].as_u64(), 1);
     assert_eq!(parsed.field("a").as_array()[5].as_str(), "hi\"x");
     assert_eq!(parsed.field("b").field("c"), &JsonValue::Float(3.5));
     assert_eq!(parsed.field("u").as_str(), "café");
     assert_eq!(parsed.field("raw").as_str(), "café 日本語");
+    assert_eq!(parsed.field("clef").as_str(), "\u{1D11E}");
+    assert_eq!(try_parse_json("\"\\u12\""), Err(JsonError::InvalidUnicodeEscape(3)));
+    assert_eq!(try_parse_json("\"\\u12"), Err(JsonError::InvalidUnicodeEscape(3)));
+    assert_eq!(parse_json("\"\\uD834x\"").as_str(), "\u{FFFD}x");
 }
 
 #[test]
@@ -1079,25 +1137,48 @@ fn every_tsduck_fixture_matches_tsanalyze_json_oracle() {
             assert_eq!(anomaly_count(&stats, AnomalyKind::Duplicate), 1);
         } else if case.stem == "scrambled_burst" {
             assert!(oracle_scrambled > 50);
-            assert!(anomaly_count(&stats, AnomalyKind::Scrambled) > 0);
+            assert_eq!(anomaly_count(&stats, AnomalyKind::Scrambled), 2);
             assert_eq!(anomaly_count(&stats, AnomalyKind::ContinuityLoss), 0);
         }
 
-        // Verify M2TS 30-bit 27 MHz arrival timestamps are present and incrementing.
+        // Verify M2TS 30-bit 27 MHz arrival timestamps are present and monotonically advancing
+        // in file-offset order (PES events emit their starting packet's arrival when closed).
         if case.packet_size == PacketSize::M2ts192 {
-            let arrivals: Vec<u32> = events
+            let pcr_arrivals: Vec<u32> = events
                 .iter()
                 .filter_map(|event| match event {
-                    Owned::Pcr { arrival, .. } => *arrival,
-                    Owned::Pes(unit) => unit.arrival,
+                    Owned::Pcr { arrival: Some(ats), .. } => Some(*ats),
                     _ => None,
                 })
                 .collect();
-            assert!(arrivals.len() > 20, "expected M2TS arrival timestamps");
-            assert!(arrivals.iter().any(|&ats| ats > 0), "M2TS arrivals must be non-zero");
+            assert!(pcr_arrivals.len() > 10, "expected M2TS PCR arrival timestamps");
             assert!(
-                arrivals.windows(2).any(|pair| pair[1] > pair[0]),
-                "M2TS arrivals must advance"
+                pcr_arrivals.windows(2).all(|pair| pair[1] >= pair[0]),
+                "M2TS PCR arrivals must be monotonically non-decreasing"
+            );
+            assert!(
+                pcr_arrivals.last() > pcr_arrivals.first(),
+                "M2TS PCR arrivals must advance across the clip"
+            );
+
+            let mut by_offset: Vec<(u64, u32)> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Owned::Pcr { offset, arrival: Some(ats), .. } => Some((*offset, *ats)),
+                    Owned::Pes(unit) => unit.arrival.map(|ats| (unit.offset, ats)),
+                    _ => None,
+                })
+                .collect();
+            by_offset.sort_unstable_by_key(|&(offset, _)| offset);
+            assert!(by_offset.len() > 20, "expected M2TS arrival timestamps");
+            assert!(by_offset.iter().any(|&(_, ats)| ats > 0), "M2TS arrivals must be non-zero");
+            assert!(
+                by_offset.windows(2).all(|pair| pair[1].1 >= pair[0].1),
+                "M2TS arrivals must be monotonically non-decreasing in packet order"
+            );
+            assert!(
+                by_offset.last().unwrap().1 > by_offset.first().unwrap().1,
+                "M2TS arrivals must advance across the clip"
             );
         }
     }
@@ -1570,24 +1651,37 @@ fn pulled_mode_seeks_match_linear_stamps_across_tsduck_fixtures() {
         units.iter().map(|entry| (entry.0, entry.1)).collect()
     };
 
-    for (stem, ext, play_before, target_ns) in [
-        ("pcr_wrap", "ts", 4usize, 1_200_000_000u64),
-        ("pcr_wrap", "ts", 20usize, 300_000_000u64),
-        ("m2ts_h264_aac", "m2ts", 4usize, 1_200_000_000u64),
-        ("m2ts_h264_aac", "m2ts", 20usize, 300_000_000u64),
-        ("fec204_h264_aac", "ts", 4usize, 1_200_000_000u64),
-        ("fec204_h264_aac", "ts", 20usize, 300_000_000u64),
-        ("pmt_remap", "ts", 4usize, 1_200_000_000u64),
-        ("pmt_remap", "ts", 20usize, 300_000_000u64),
+    // Use Some(ns) as explicit target or None for the clip's exact second keyframe stamp.
+    for (stem, ext, play_before, target_override) in [
+        ("pcr_wrap", "ts", 4usize, Some(1_200_000_000u64)),
+        ("pcr_wrap", "ts", 20usize, None),
+        ("pcr_wrap", "ts", 20usize, Some(300_000_000u64)),
+        ("m2ts_h264_aac", "m2ts", 4usize, Some(1_200_000_000u64)),
+        ("m2ts_h264_aac", "m2ts", 20usize, None),
+        ("m2ts_h264_aac", "m2ts", 20usize, Some(300_000_000u64)),
+        ("fec204_h264_aac", "ts", 4usize, Some(1_200_000_000u64)),
+        ("fec204_h264_aac", "ts", 20usize, None),
+        ("fec204_h264_aac", "ts", 20usize, Some(300_000_000u64)),
+        ("pmt_remap", "ts", 4usize, Some(1_200_000_000u64)),
+        ("pmt_remap", "ts", 20usize, None),
+        ("pmt_remap", "ts", 20usize, Some(300_000_000u64)),
         // clock_reset before Part 2 is visited and after Part 2 is visited.
-        ("clock_reset", "ts", 2usize, 1_200_000_000u64),
-        ("clock_reset", "ts", 22usize, 1_200_000_000u64),
-        ("clock_reset", "ts", 22usize, 300_000_000u64),
+        ("clock_reset", "ts", 2usize, Some(1_200_000_000u64)),
+        ("clock_reset", "ts", 22usize, None),
+        ("clock_reset", "ts", 22usize, Some(300_000_000u64)),
     ] {
         let data = read_bytes(stem, ext);
         let linear = run_tsdemux(&data, 4096, None);
         let linear_video = &linear[0].2.units;
         let linear_stamps = to_stamps(linear_video);
+        let target_ns = target_override.unwrap_or_else(|| {
+            linear_video
+                .iter()
+                .filter(|unit| unit.2 & BufferFlags::KEYFRAME.0 != 0)
+                .nth(1)
+                .and_then(|unit| unit.0)
+                .expect("second linear keyframe")
+        });
 
         for mode in [SeekMode::Keyframe, SeekMode::Accurate] {
             let (post_video, post_audio) =
@@ -1605,6 +1699,37 @@ fn pulled_mode_seeks_match_linear_stamps_across_tsduck_fixtures() {
                 !post_audio.units.is_empty(),
                 "{stem} {mode:?} play_before={play_before} target={target_ns} yielded no audio"
             );
+            let audio_pts: Vec<u64> = post_audio
+                .units
+                .iter()
+                .filter(|unit| unit.2 & BufferFlags::HEADER.0 == 0)
+                .filter_map(|unit| unit.0)
+                .collect();
+            assert!(!audio_pts.is_empty(), "{stem} {mode:?} expected stamped audio after seek");
+            if stem == "clock_reset" {
+                let linear_audio: Vec<u64> = linear[1]
+                    .2
+                    .units
+                    .iter()
+                    .filter(|unit| unit.2 & BufferFlags::HEADER.0 == 0)
+                    .filter_map(|unit| unit.0)
+                    .collect();
+                if play_before >= 18 && target_ns < 500_000_000 {
+                    // Rewinding to Part 1 reproduces the full linear audio timeline across the
+                    // splice.
+                    assert_eq!(audio_pts, linear_audio, "clock_reset {mode:?} audio parity");
+                } else {
+                    assert!(
+                        audio_pts.windows(2).filter(|pair| pair[0] > pair[1]).count() <= 1,
+                        "clock_reset {mode:?} audio monotonic within each half: {audio_pts:?}"
+                    );
+                }
+            } else {
+                assert!(
+                    audio_pts.windows(2).all(|pair| pair[0] <= pair[1]),
+                    "{stem} {mode:?} post-seek audio PTS must be monotonic: {audio_pts:?}"
+                );
+            }
 
             let post_stamps = to_stamps(&post_video.units);
             if stem == "clock_reset" && play_before == 2 {
@@ -1630,6 +1755,32 @@ fn pulled_mode_seeks_match_linear_stamps_across_tsduck_fixtures() {
                     "clock_reset unvisited {mode:?} reached clip end"
                 );
             } else {
+                let expected_lead = linear_video
+                    .iter()
+                    .rev()
+                    .find(|unit| {
+                        (unit.2 & BufferFlags::KEYFRAME.0 != 0)
+                            && unit.0.is_some_and(|stamp| stamp <= target_ns)
+                    })
+                    .unwrap_or_else(|| panic!("{stem} missing linear keyframe <= {target_ns}"));
+                let expected_stamp = expected_lead.0.expect("expected keyframe stamp");
+                let actual_stamp = lead.0.expect("landed keyframe stamp");
+                if play_before >= 18 {
+                    assert_eq!(
+                        actual_stamp, expected_stamp,
+                        "{stem} {mode:?} indexed play_before={play_before} target={target_ns} \
+                         must land on exact keyframe <= target"
+                    );
+                } else {
+                    // Unindexed pulled bisect looks back up to 4s to guarantee a keyframe <=
+                    // target.
+                    let floor = expected_stamp.saturating_sub(4 * SECOND_NS);
+                    assert!(
+                        (floor..=expected_stamp).contains(&actual_stamp),
+                        "{stem} {mode:?} unindexed play_before={play_before} target={target_ns} \
+                         landed at {actual_stamp} outside {floor}..={expected_stamp}"
+                    );
+                }
                 let start_idx = linear_video
                     .iter()
                     .position(|unit| {
@@ -1651,6 +1802,68 @@ fn pulled_mode_seeks_match_linear_stamps_across_tsduck_fixtures() {
             }
         }
     }
+
+    // Seeking back to 0 after an unvisited clock_reset seek must match the linear run verbatim.
+    let reset_data = read_bytes("clock_reset", "ts");
+    let reset_linear = to_stamps(&run_tsdemux(&reset_data, 4096, None)[0].2.units);
+    let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+    let mut pipe = Pipeline::with(DebugSpec::default(), false, clock.clone());
+    let src = pipe.add(SliceSrc::pulled(reset_data.clone()));
+    let demux = pipe.add(
+        TsDemux::new(reset_data.clone())
+            .with_len(reset_data.len() as u64)
+            .with_duration(2 * SECOND_NS),
+    );
+    pipe.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
+    pipe.link(src.src(SliceSrc::OUT), demux.sink(TsDemux::IN)).expect("link pulled src");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for (stream_idx, target_rec) in [(0u32, Arc::clone(&video_rec)), (1u32, Arc::default())] {
+        let pad = pipe.select(demux, stream_idx).expect("select stream");
+        let sink = pipe.add(RecSink::clearing_on_flush(target_rec));
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(clock).expect("step");
+    while video_rec.lock().unwrap().units.len() < 2 {
+        stepped.service();
+        let ready: Vec<usize> =
+            (0..stepped.groups()).filter(|group| stepped.ready(*group)).collect();
+        for group in ready {
+            stepped.pass(group).expect("pre-seek pass");
+        }
+    }
+    assert!(matches!(
+        control.seek_when_ready(Timestamp(1_200_000_000), SeekMode::Accurate),
+        Some(Ok(SeekPlan::Seek { .. }))
+    ));
+    while video_rec.lock().unwrap().units.len() < 3 {
+        stepped.service();
+        let ready: Vec<usize> =
+            (0..stepped.groups()).filter(|group| stepped.ready(*group)).collect();
+        for group in ready {
+            stepped.pass(group).expect("mid-seek pass");
+        }
+    }
+    assert!(matches!(
+        control.seek_when_ready(Timestamp::ZERO, SeekMode::Accurate),
+        Some(Ok(SeekPlan::Seek { .. }))
+    ));
+    loop {
+        stepped.service();
+        let ready: Vec<usize> =
+            (0..stepped.groups()).filter(|group| stepped.ready(*group)).collect();
+        if ready.is_empty() {
+            break;
+        }
+        for group in ready {
+            stepped.pass(group).expect("rewind pass");
+        }
+    }
+    stepped.finish().expect("finish rewind");
+    let rewind_stamps = to_stamps(&video_rec.lock().unwrap().units);
+    assert_eq!(rewind_stamps, reset_linear, "rewind to 0 after unvisited clock_reset seek");
 }
 
 #[test]
@@ -1750,6 +1963,7 @@ fn clean_tsduck_fixtures_decode_end_to_end_via_libav() {
         ("mpts", "ts", Some(101), 30),
         ("mpts", "ts", Some(202), 30),
         ("mpts_other_pcr_jump", "ts", Some(101), 30),
+        ("mpts_other_pcr_jump", "ts", Some(202), 30),
         ("dvb_descriptors", "ts", None, 30),
         ("pcr_wrap", "ts", None, 30),
         ("pmt_remap", "ts", None, 30),
@@ -1782,11 +1996,12 @@ fn clean_tsduck_fixtures_decode_end_to_end_via_libav() {
         );
         let video_stamps: Vec<u64> = video.units.iter().filter_map(|unit| unit.0).collect();
         assert_eq!(video_stamps.len(), expected_frames);
-        let monotonic = if stem == "clock_reset" {
-            video_stamps.windows(2).all(|pair| pair[0] <= pair[1])
-        } else {
-            video_stamps.windows(2).all(|pair| pair[0] < pair[1])
-        };
+        let monotonic =
+            if stem == "clock_reset" || (stem == "mpts_other_pcr_jump" && program == Some(202)) {
+                video_stamps.windows(2).all(|pair| pair[0] <= pair[1])
+            } else {
+                video_stamps.windows(2).all(|pair| pair[0] < pair[1])
+            };
         assert!(monotonic, "{stem} prog {program:?} decoded video PTS must be monotonic");
 
         let audio_bytes: usize = audio.units.iter().map(|unit| unit.1).sum();
@@ -1794,6 +2009,12 @@ fn clean_tsduck_fixtures_decode_end_to_end_via_libav() {
             audio_bytes > 0 && audio.units.len() >= 15,
             "{stem} prog {program:?} expected decoded audio buffers, got {} ({audio_bytes} bytes)",
             audio.units.len()
+        );
+        let audio_stamps: Vec<u64> = audio.units.iter().filter_map(|unit| unit.0).collect();
+        assert_eq!(audio_stamps.len(), audio.units.len(), "{stem} prog {program:?} audio stamps");
+        assert!(
+            audio_stamps.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{stem} prog {program:?} decoded audio PTS must be monotonic"
         );
         assert!(
             audio.nonzero_frames > 0,

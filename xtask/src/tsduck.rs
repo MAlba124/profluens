@@ -194,14 +194,14 @@ fn find_video_keyframes(bytes: &[u8], video_pid: u16) -> Vec<usize> {
 
 /// Strip volatile wall-clock `time` object from tsanalyze JSON so fixtures stay reproducible.
 fn strip_json_time_block(json_text: &str) -> String {
-    let mut output = String::with_capacity(json_text.len());
+    let mut lines: Vec<String> = Vec::new();
     let mut skipping = false;
     let mut brace_depth = 0usize;
     for line in json_text.lines() {
-        if !skipping && line.trim_start().starts_with("\"time\": {") {
+        let trimmed = line.trim();
+        if !skipping && trimmed.starts_with("\"time\": {") {
             skipping = true;
-            brace_depth = 1;
-            continue;
+            brace_depth = 0;
         }
         if skipping {
             for ch in line.chars() {
@@ -212,11 +212,22 @@ fn strip_json_time_block(json_text: &str) -> String {
                 }
             }
             if brace_depth == 0 {
+                let block_had_trailing_comma = trimmed.ends_with(',');
                 skipping = false;
+                if !block_had_trailing_comma
+                    && let Some(prev) = lines.iter_mut().rev().find(|item| !item.trim().is_empty())
+                    && let Some(stripped) = prev.strip_suffix(',')
+                {
+                    *prev = stripped.to_string();
+                }
             }
             continue;
         }
-        output.push_str(line);
+        lines.push(line.to_string());
+    }
+    let mut output = String::with_capacity(json_text.len());
+    for line in lines {
+        output.push_str(&line);
         output.push('\n');
     }
     output
@@ -956,6 +967,18 @@ mod tests {
         assert!(!cleaned.contains("\"time\""));
         assert!(cleaned.contains("\"tables\": []"));
         assert!(cleaned.contains("\"ts\": {"));
+
+        // Single-line time object in the middle.
+        let single_line = "{\n  \"tables\": [],\n  \"time\": {},\n  \"ts\": {\"id\": 1}\n}\n";
+        let cleaned_single = strip_json_time_block(single_line);
+        assert_eq!(cleaned_single, "{\n  \"tables\": [],\n  \"ts\": {\"id\": 1}\n}\n");
+
+        // Last-key time block removes the preceding line's trailing comma.
+        let trailing_multi = "{\n  \"ts\": {\"id\": 1},\n  \"time\": {\n    \"a\": 2\n  }\n}\n";
+        assert_eq!(strip_json_time_block(trailing_multi), "{\n  \"ts\": {\"id\": 1}\n}\n");
+
+        let trailing_single = "{\n  \"ts\": {\"id\": 1},\n  \"time\": {}\n}\n";
+        assert_eq!(strip_json_time_block(trailing_single), "{\n  \"ts\": {\"id\": 1}\n}\n");
     }
 
     #[test]

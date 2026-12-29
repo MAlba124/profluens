@@ -236,6 +236,7 @@ const MPEGTS_CLIP_KNOBS: [[u8; 4]; 8] = [
 const MPEGTS_M2TS_KNOB: [u8; 4] = [0xED, 0x11, 0x01, 0x00];
 const MPEGTS_FEC_KNOB: [u8; 4] = [0x0E, 0x1A, 0x01, 0x03];
 const MPEGTS_SEED_MAX: usize = 8 << 10;
+const MPEGTS_TSDUCK_SEED_MAX: usize = 96 << 10;
 const MPEGTS_REFRAME_PACKETS: usize = 32;
 
 /// opus_dec knobs: s16 at 48 kHz, f32, s16 at 16 kHz with a sink delay, f32 at 24 kHz in batches
@@ -729,7 +730,9 @@ fn mpegts_seeds(writer: &mut Writer<'_>, raw: &Path) -> Result<(), Error> {
     for (clip_index, file_path) in util::glob(&ts_dir, "").into_iter().enumerate() {
         let bytes = util::read(&file_path)?;
         let name = util::file_name(&file_path).to_string_lossy().into_owned();
-        let body = &bytes[..bytes.len().min(MPEGTS_SEED_MAX)];
+        let max_len =
+            if name.starts_with("tsduck_") { MPEGTS_TSDUCK_SEED_MAX } else { MPEGTS_SEED_MAX };
+        let body = &bytes[..bytes.len().min(max_len)];
         let first_knob = MPEGTS_CLIP_KNOBS[(clip_index * 2) % MPEGTS_CLIP_KNOBS.len()];
         let second_knob = MPEGTS_CLIP_KNOBS[(clip_index * 2 + 1) % MPEGTS_CLIP_KNOBS.len()];
         writer.put_knobs("mpegts_demux", &name, first_knob, body)?;
@@ -893,6 +896,40 @@ mod tests {
         assert!(mpegts_seeds(&mut writer, &raw_dir).is_ok());
         let target_index = TARGETS.iter().position(|entry| *entry == "mpegts_demux").unwrap_or(99);
         assert_eq!(writer.count[target_index], crate::seeds::mpegts::synthetic_seeds().len() + 4);
+
+        // Verify >8 KiB TSDuck fixtures are kept whole while plain TS clips stay capped at 8 KiB.
+        let large_len = 188 * 100;
+        let mut large = vec![0x22u8; large_len];
+        for packet_index in 0..100 {
+            large[packet_index * 188] = 0x47;
+        }
+        assert!(util::write(&ts_dir.join("tsduck_clock_reset.ts"), &large).is_ok());
+        assert!(util::write(&ts_dir.join("plain_long.ts"), &large).is_ok());
+        let out_dir2 = base.join("out2");
+        assert!(util::mkdir_p(&out_dir2.join("mpegts_demux")).is_ok());
+        let mut writer2 = Writer { out: &out_dir2, count: [0; TARGETS.len()] };
+        assert!(mpegts_seeds(&mut writer2, &raw_dir).is_ok());
+        let seed_files = util::glob(&out_dir2.join("mpegts_demux"), "");
+        let tsduck_seed = seed_files.iter().find(|path| {
+            let name = util::file_name(path).to_string_lossy();
+            name.starts_with("tsduck_clock_reset.ts")
+                && !name.contains(".m2ts")
+                && !name.contains(".fec204")
+        });
+        let plain_seed = seed_files.iter().find(|path| {
+            let name = util::file_name(path).to_string_lossy();
+            name.starts_with("plain_long.ts")
+                && !name.contains(".m2ts")
+                && !name.contains(".fec204")
+        });
+        assert_eq!(
+            tsduck_seed.and_then(|path| util::read(path).ok()).map(|buf| buf.len()),
+            Some(4 + large_len)
+        );
+        assert_eq!(
+            plain_seed.and_then(|path| util::read(path).ok()).map(|buf| buf.len()),
+            Some(4 + MPEGTS_SEED_MAX)
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

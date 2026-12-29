@@ -9,8 +9,8 @@ use std::cell::RefCell;
 
 use libfuzzer_sys::fuzz_target;
 use profluens_containers::mpegts::packet::{
-    self, PACKET_LEN, PF_DISCONTINUITY, PF_PAYLOAD, PF_PCR, PF_UNIT_START, PID_COUNT, PID_NULL,
-    PID_PAT, PacketError, SYNC_BYTE,
+    self, PACKET_LEN, PF_PAYLOAD, PF_PCR, PF_UNIT_START, PID_COUNT, PID_NULL, PID_PAT, PacketError,
+    SYNC_BYTE,
 };
 use profluens_containers::mpegts::pes;
 use profluens_containers::mpegts::psi::{self, SECTION_MAX, TABLE_ID_PAT, TABLE_ID_PMT};
@@ -319,6 +319,7 @@ struct RepairSlot {
     used: bool,
     len: usize,
     need: usize,
+    skip: usize,
     last_cc: u8,
     last_finger: u32,
     dup_seen: bool,
@@ -333,6 +334,7 @@ impl RepairSlot {
             used: false,
             len: 0,
             need: 0,
+            skip: 0,
             last_cc: 0xFF,
             last_finger: 0,
             dup_seen: false,
@@ -346,9 +348,16 @@ impl RepairSlot {
         self.pid = PID_NULL;
         self.len = 0;
         self.need = 0;
+        self.skip = 0;
         self.last_cc = 0xFF;
         self.last_finger = 0;
         self.dup_seen = false;
+    }
+
+    fn reset_section(&mut self) {
+        self.len = 0;
+        self.need = 0;
+        self.skip = 0;
     }
 }
 
@@ -411,6 +420,11 @@ impl RepairState {
         let result = {
             let slot = &mut self.slots[slot_index];
             let mut consumed = 0usize;
+            if slot.skip > 0 {
+                let drop_bytes = slot.skip.min(byte_len);
+                slot.skip -= drop_bytes;
+                return Some((drop_bytes, slot.skip == 0));
+            }
             if slot.len < 3 {
                 let take = (3 - slot.len).min(byte_len);
                 for delta in 0..take {
@@ -425,16 +439,17 @@ impl RepairState {
                 }
                 let need = psi::section_total_len(slot.bytes[1], slot.bytes[2]);
                 if need > SECTION_MAX {
-                    slot.len = 0;
-                    slot.need = 0;
+                    slot.reset_section();
                     return None;
                 }
                 if need < 12 {
-                    // Advance past a short non-PAT/PMT section without aborting the packet.
-                    let extra = (need - 3).min(byte_len - consumed);
+                    // Advance past a short non-PAT/PMT section even when split across packets.
+                    let remain = need - 3;
+                    let extra = remain.min(byte_len - consumed);
                     slot.len = 0;
                     slot.need = 0;
-                    return Some((consumed + extra, true));
+                    slot.skip = remain - extra;
+                    return Some((consumed + extra, slot.skip == 0));
                 }
                 slot.need = need;
             }
@@ -542,10 +557,9 @@ impl RepairState {
                     continue;
                 } else {
                     slot.dup_seen = false;
-                    if parsed.flags & PF_DISCONTINUITY == 0 {
-                        slot.len = 0;
-                        slot.need = 0;
-                    }
+                    // Mirror Demux PSI reset on any continuity jump regardless of
+                    // discontinuity_indicator.
+                    slot.reset_section();
                 }
             }
             slot.last_cc = parsed.continuity;
@@ -555,7 +569,7 @@ impl RepairState {
             let payload_end = sync_at + PACKET_LEN;
             let mut pos = payload_offset;
             if parsed.flags & PF_UNIT_START == 0 {
-                if self.slots[slot_index].len > 0 {
+                if self.slots[slot_index].len > 0 || self.slots[slot_index].skip > 0 {
                     match self.feed_section_bytes(slot_index, out, pos, payload_end - pos) {
                         Some((used, true)) => pos += used,
                         _ => {
@@ -575,20 +589,21 @@ impl RepairState {
                 let pointer = usize::from(out[payload_offset]);
                 let after_pointer = payload_offset + 1;
                 let Some(section_start) = after_pointer.checked_add(pointer) else {
-                    self.slots[slot_index].len = 0;
+                    self.slots[slot_index].reset_section();
                     cursor += stride;
                     continue;
                 };
                 if section_start > payload_end {
-                    self.slots[slot_index].len = 0;
+                    self.slots[slot_index].reset_section();
                     cursor += stride;
                     continue;
                 }
-                if pointer > 0 && self.slots[slot_index].len > 0 {
+                if pointer > 0
+                    && (self.slots[slot_index].len > 0 || self.slots[slot_index].skip > 0)
+                {
                     let _ = self.feed_section_bytes(slot_index, out, after_pointer, pointer);
                 }
-                self.slots[slot_index].len = 0;
-                self.slots[slot_index].need = 0;
+                self.slots[slot_index].reset_section();
                 pos = section_start;
             }
             while pos < payload_end && out[pos] != 0xFF {

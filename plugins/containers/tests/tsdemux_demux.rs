@@ -1428,3 +1428,227 @@ fn a_seek_onto_a_pcr_discontinuity_keeps_its_recorded_time_base() {
         assert_eq!(after, expected_all[start..], "seek to {time_ns} at byte {byte}");
     }
 }
+
+/// Seeking directly onto an unvisited PCR discontinuity_indicator with a backward clock reset
+/// anchors cleanly instead of wrapping +26.5 hours against the initial span.
+#[test]
+fn a_seek_to_an_unvisited_pcr_discontinuity_does_not_wrap() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    let splice_rel = part2
+        .as_chunks_mut::<188>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .find_map(|(idx, packet)| {
+            let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+            let afc = (packet[3] >> 4) & 3;
+            if pid == 0x100 && afc >= 2 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+                packet[5] |= 0x80;
+                Some((idx * 188) as u64)
+            } else {
+                None
+            }
+        })
+        .expect("first PCR packet of part 2");
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+    let splice_byte = base.len() as u64 + splice_rel;
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for stream_idx in [0u32, 1] {
+        let pad = pipe.select(demux, stream_idx).expect("select");
+        let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    // Read only 2 frames of part 1 so part 2 at splice_byte is completely unvisited.
+    while video_rec.lock().unwrap().units.len() < 2 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let before = video_rec.lock().unwrap().units.len();
+    assert!(before < 10);
+
+    let target_ns = 2 * SECOND;
+    let target_ts = Timestamp(target_ns);
+    control
+        .seek_bytes(target_ts, &[(profluens_core::command::ALL, splice_byte, target_ts)])
+        .expect("seek to unvisited break");
+    assert!(step_through(&mut stepped), "run ends");
+    stepped.finish().expect("finish");
+
+    let after_stamps: Vec<u64> =
+        video_rec.lock().unwrap().units[before..].iter().filter_map(|unit| unit.0).collect();
+    assert_eq!(after_stamps.len(), 30, "all 30 frames of part 2 emitted");
+    assert_eq!(after_stamps[0], target_ns, "anchored cleanly at seek target without wrap");
+    assert!(after_stamps.windows(2).all(|pair| pair[0] < pair[1]), "monotonic part 2 stamps");
+    assert!(*after_stamps.last().unwrap() < 5 * SECOND, "no 26.5-hour wrap");
+}
+
+/// Replaying across a recorded PCR discontinuity when a different track arrives first reuses
+/// the recorded break span rather than re-anchoring or inserting a duplicate span.
+#[test]
+fn a_replayed_pcr_discontinuity_with_different_first_track_reuses_span() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    let splice_rel = part2
+        .as_chunks_mut::<188>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .find_map(|(idx, packet)| {
+            let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+            let afc = (packet[3] >> 4) & 3;
+            if pid == 0x100 && afc >= 2 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+                packet[5] |= 0x80;
+                Some((idx * 188) as u64)
+            } else {
+                None
+            }
+        })
+        .expect("first PCR packet of part 2");
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+    let splice_byte = base.len() as u64 + splice_rel;
+
+    // Pass 1 records the break span on video at splice_byte.
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    let audio_rec = Arc::new(Mutex::new(Recorded::default()));
+    let video_pad = pipe.select(demux, 0).expect("select video");
+    let audio_pad = pipe.select(demux, 1).expect("select audio");
+    let video_sink = pipe.add(RecSink { rec: Arc::clone(&video_rec) });
+    let audio_sink = pipe.add(RecSink { rec: Arc::clone(&audio_rec) });
+    pipe.link(demux.src(video_pad), video_sink.sink(RecSink::IN)).expect("link video");
+    pipe.link(demux.src(audio_pad), audio_sink.sink(RecSink::IN)).expect("link audio");
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    // Play well past the splice so both video and audio timestamps of part 2 are recorded.
+    while video_rec.lock().unwrap().units.len() < 40 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let part2_video_pts = video_rec.lock().unwrap().units[30].0.expect("part 2 video pts");
+    // In h264_aac.ts, audio leads video by 1920 ticks (21_333_333 ns).
+    let expected_part2_audio_pts = part2_video_pts - 21_333_333;
+    assert!(
+        audio_rec.lock().unwrap().units.iter().any(|unit| unit.0 == Some(expected_part2_audio_pts)),
+        "pass 1 emitted part 2 first audio at {expected_part2_audio_pts}"
+    );
+
+    // Seek 1 packet past splice_byte so the video keyframe at splice_byte is skipped and
+    // audio is the first track to arrive on the recorded break span.
+    let audio_before = audio_rec.lock().unwrap().units.len();
+    let land_byte = splice_byte + 188;
+    let land_ts = Timestamp(part2_video_pts);
+    control
+        .seek_bytes(land_ts, &[(profluens_core::command::ALL, land_byte, land_ts)])
+        .expect("seek just past video start");
+    assert!(step_through(&mut stepped), "replay ends");
+    stepped.finish().expect("finish");
+
+    let replay_audio: Vec<u64> = audio_rec.lock().unwrap().units[audio_before..]
+        .iter()
+        .filter(|unit| unit.2 & BufferFlags::HEADER.0 == 0)
+        .filter_map(|unit| unit.0)
+        .collect();
+    assert!(!replay_audio.is_empty(), "audio emitted after replay seek");
+    assert_eq!(
+        replay_audio[0], expected_part2_audio_pts,
+        "different first track reused the recorded break span on direct seek"
+    );
+    assert!(replay_audio.windows(2).all(|pair| pair[0] < pair[1]), "replay audio monotonic");
+
+    // Also test non-sought linear crossing of the recorded PCR discontinuity with audio only
+    // (video sink removed so audio is the first unit to hit broke == true at splice_byte + delta).
+    let clock2 = MockClock::starting_at(Timestamp::from_secs(1));
+    let mut pipe2 =
+        Pipeline::with(profluens_core::log::DebugSpec::default(), false, Arc::new(clock2.clone()));
+    let src2 = pipe2.add(PieceSrc::file(file.clone(), 1880));
+    let demux2 = pipe2.add(TsDemux::new(file.clone()));
+    pipe2.link(src2.src(PieceSrc::OUT), demux2.sink(TsDemux::IN)).expect("link");
+    pipe2.set_select_all(false);
+    let _ = pipe2.preroll().expect("preroll");
+    let vrec2 = Arc::new(Mutex::new(Recorded::default()));
+    let arec2 = Arc::new(Mutex::new(Recorded::default()));
+    let vpad2 = pipe2.select(demux2, 0).expect("select video");
+    let apad2 = pipe2.select(demux2, 1).expect("select audio");
+    let vsink2 = pipe2.add(RecSink { rec: Arc::clone(&vrec2) });
+    let asink2 = pipe2.add(RecSink { rec: Arc::clone(&arec2) });
+    pipe2.link(demux2.src(vpad2), vsink2.sink(RecSink::IN)).expect("link video");
+    pipe2.link(demux2.src(apad2), asink2.sink(RecSink::IN)).expect("link audio");
+    let control2 = pipe2.control();
+    let mut stepped2 = pipe2.step(Arc::new(clock2)).expect("step");
+    while vrec2.lock().unwrap().units.len() < 40 {
+        stepped2.service();
+        let group = (0..stepped2.groups()).find(|idx| stepped2.ready(*idx)).expect("ready");
+        stepped2.pass(group).expect("pass");
+    }
+    // Remove video sink, then seek back into part 1 and cross splice_byte linearly on audio alone.
+    pipe2.remove(vsink2, profluens_core::topology::Leave::Cut).expect("remove video");
+    pipe2.commit().expect("commit removal");
+    while pipe2.changing() {
+        stepped2.service();
+        for group in 0..stepped2.groups() {
+            if stepped2.ready(group) {
+                stepped2.pass(group).expect("drain removal");
+            }
+        }
+    }
+    let audio_before2 = arec2.lock().unwrap().units.len();
+    let part1_back_byte = (base.len() - 188 * 40) as u64;
+    let part1_back_ts = Timestamp(1_500_000_000);
+    control2
+        .seek_bytes(
+            part1_back_ts,
+            &[(profluens_core::command::ALL, part1_back_byte, part1_back_ts)],
+        )
+        .expect("seek into part 1");
+    assert!(step_through(&mut stepped2), "audio-only crossing ends");
+    stepped2.finish().expect("finish");
+    let crossed_audio: Vec<u64> = arec2.lock().unwrap().units[audio_before2..]
+        .iter()
+        .filter(|unit| unit.2 & BufferFlags::HEADER.0 == 0)
+        .filter_map(|unit| unit.0)
+        .collect();
+    let part2_start = crossed_audio
+        .iter()
+        .rposition(|&stamp| stamp == expected_part2_audio_pts)
+        .unwrap_or_else(|| {
+            panic!(
+                "audio-only linear crossing reused recorded break span at {expected_part2_audio_pts}, got {:?}",
+                &crossed_audio[..crossed_audio.len().min(30)]
+            )
+        });
+    assert!(
+        crossed_audio[part2_start..].windows(2).all(|pair| pair[0] < pair[1]),
+        "part 2 crossed audio strictly monotonic"
+    );
+    assert_eq!(
+        crossed_audio[part2_start..],
+        replay_audio[..],
+        "audio-only linear crossing matches direct seek replay exactly"
+    );
+}

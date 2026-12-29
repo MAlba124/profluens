@@ -298,6 +298,25 @@ impl Spans {
         started.or(sooner).copied().or_else(|| self.at(byte).filter(|_| jumped))
     }
 
+    /// A recorded break span matching a discontinuity at `byte` stamped `dts`.
+    /// When `current_shift` is `Some`, refuses the active span unless it starts at `byte`.
+    pub fn break_at(&self, byte: u64, dts: u64, current_shift: Option<i64>) -> Option<Span> {
+        let candidate = self.line(byte, dts)?;
+        if !candidate.near(dts) {
+            return None;
+        }
+        if candidate.byte == byte {
+            return Some(candidate);
+        }
+        if candidate.byte == 0 {
+            return None;
+        }
+        if current_shift.is_some_and(|shift| shift == candidate.shift_ns) {
+            return None;
+        }
+        Some(candidate)
+    }
+
     pub fn len(&self) -> usize {
         self.spans.len()
     }
@@ -579,5 +598,27 @@ mod tests {
         reversed.note(high_first);
         reversed.note(low_second);
         assert!(reversed.line(u64::MAX - 1, 0).is_some());
+    }
+
+    #[test]
+    fn break_at_distinguishes_recorded_breaks_from_unvisited_and_active_spans() {
+        let mut spans = Spans::default();
+        let initial = Span { byte: 0, from: 0, ticks: 1_926_000, shift_ns: 21_400_000_000 };
+        let recorded = Span { byte: 21_244, from: 19_928, ticks: 127_920, shift_ns: 466_666_667 };
+        spans.note(initial);
+
+        // Unvisited break at 21_244 must not match initial span even if near or far.
+        assert_eq!(spans.break_at(21_244, 127_920, None), None);
+        assert_eq!(spans.break_at(21_244, 1_900_000, None), None);
+
+        spans.note(recorded);
+        // Exact landing on recorded break and nearby different-track landings both match.
+        assert_eq!(spans.break_at(21_244, 127_920, None), Some(recorded));
+        assert_eq!(spans.break_at(21_432, 126_000, None), Some(recorded));
+        assert_eq!(spans.break_at(21_432, 126_000, Some(initial.shift_ns)), Some(recorded));
+        // Already active span does not match a fresh discontinuity further along the stream.
+        assert_eq!(spans.break_at(25_000, 150_000, Some(recorded.shift_ns)), None);
+        // Unrelated timestamp at a later byte does not match recorded break.
+        assert_eq!(spans.break_at(25_000, 3_000_000, None), None);
     }
 }

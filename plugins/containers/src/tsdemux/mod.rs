@@ -312,6 +312,10 @@ struct Clock {
     known: Option<u64>,
     /// The units read again since.
     heard: Heard,
+    /// Furthest file byte placed so far, separating visited breaks from unvisited ones.
+    furthest: u64,
+    /// Target stream time from the latest seek flush, used if landing on an unvisited break.
+    seek_ns: Option<u64>,
 }
 
 #[cfg(feature = "ts_demux")]
@@ -403,17 +407,35 @@ impl Clock {
             self.follow(unit.offset, dts, passed, *last_dts);
         }
         if std::mem::take(&mut self.sought) {
-            // A PCR discontinuity on the landing packet belongs to the sought time base.
-            self.broke = false;
-            // The congruent value at or past the start of the time base, less the slack.
-            match self.spans.line(unit.offset, dts).filter(|_| file) {
-                Some(span) => {
+            let seek_ns = self.seek_ns.take();
+            if self.broke {
+                let visited = file && unit.offset <= self.furthest;
+                if let Some(span) =
+                    visited.then(|| self.spans.break_at(unit.offset, dts, None)).flatten()
+                {
+                    self.broke = false;
                     self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
                     self.shift = span.shift_ns;
+                } else {
+                    // Unvisited discontinuity on seek starts a fresh time base instead of
+                    // wrapping against a stale earlier span.
+                    self.broke = false;
+                    self.unwrap.reset();
+                    if self.anchor.is_none() {
+                        self.anchor = Some(seek_ns.unwrap_or(self.last_ns));
+                    }
                 }
-                None => {
-                    if let Some(origin) = self.origin {
-                        self.unwrap.prime(congruent(origin - ORIGIN_SLACK, dts));
+            } else {
+                // The congruent value at or past the start of the time base, less the slack.
+                match self.spans.line(unit.offset, dts).filter(|_| file) {
+                    Some(span) => {
+                        self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
+                        self.shift = span.shift_ns;
+                    }
+                    None => {
+                        if let Some(origin) = self.origin {
+                            self.unwrap.prime(congruent(origin - ORIGIN_SLACK, dts));
+                        }
                     }
                 }
             }
@@ -433,7 +455,7 @@ impl Clock {
         let broke = std::mem::take(&mut self.broke) || placed.step == Step::Discontinuity || behind;
         if broke && self.anchor.is_none() {
             if let Some(span) =
-                self.spans.at(unit.offset).filter(|span| file && span.byte == unit.offset)
+                file.then(|| self.spans.break_at(unit.offset, dts, Some(self.shift))).flatten()
             {
                 self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
                 placed = self.unwrap.unwrap(dts);
@@ -483,6 +505,9 @@ impl Clock {
         };
         self.placed = Some(mark);
         self.first = self.first.filter(|first| first.shift_ns == mark.shift_ns).or(Some(mark));
+        if file {
+            self.furthest = self.furthest.max(unit.offset);
+        }
         Some((decode, present))
     }
 
@@ -608,6 +633,8 @@ impl TsDemux {
                 passed: None,
                 known: None,
                 heard: Heard::default(),
+                furthest: 0,
+                seek_ns: None,
             },
             park: Park::default(),
             feeding: None,
@@ -1541,6 +1568,7 @@ impl Element for TsDemux {
         (self.clock.sought, self.clock.last_ns, self.clock.broke, self.clock.marked) =
             (false, 0, false, false);
         (self.clock.placed, self.clock.passed, self.clock.known) = (None, None, None);
+        (self.clock.furthest, self.clock.seek_ns) = (0, None);
         (self.feeding, self.ending, self.anomalies) = (None, false, 0);
         (self.paired, self.rejoined, self.seeking, self.began) = (false, None, false, 0);
         (self.bisect, self.probe, self.hunt) = (None, None, None);
@@ -1843,6 +1871,7 @@ impl TsDemux {
                     let from = self.demux.as_ref().map_or(0, Demux::position);
                     self.grown.jump(from, target.map(|t| t.to_byte));
                     (self.rejoined, self.seeking) = (None, target.is_some());
+                    self.clock.seek_ns = target.and_then(|seek| seek.at.nanos());
                     if let Some(target) = target {
                         self.learn();
                         (self.paired, self.began) = (true, target.to_byte);

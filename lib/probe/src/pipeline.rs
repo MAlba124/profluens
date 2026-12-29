@@ -177,13 +177,12 @@ fn add_container_demuxer(
             if let Index::Avi(ix) = index {
                 built = built.with_index(Arc::clone(ix));
             }
-            // the VOL the open read past the header, the demuxer sends it ahead of each start. A
-            // head without one leaves the demuxer what it finds itself
-            let vols = opened.tracks.iter().filter(|track| track.family == "mpeg4/asp");
-            for (track, vol) in vols.filter_map(|track| {
-                Some((track, profluens_containers::avi::vol_prefix(opened.codec_head(track))?))
-            }) {
-                built = built.with_codec_head(track.stream as usize, vol.to_vec());
+            // the VOL or parameter sets the open read past the header, the demuxer sends them
+            // ahead of each start. A head without one leaves the demuxer what it finds itself
+            for track in opened.tracks.iter() {
+                let head =
+                    profluens_containers::avi::head_in(track.family, opened.codec_head(track));
+                built = built.with_codec_head(track.stream as usize, head);
             }
             (pipeline.add(built), AviDemux::IN)
         }

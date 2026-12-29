@@ -413,7 +413,7 @@ impl OpenAt {
                 self.ogg_more()
             }
             (Kind::Avi, _) => {
-                self.avi_vol();
+                self.avi_heads();
                 self.avi_tail()
             }
             (Kind::Ts, _) => {
@@ -682,12 +682,12 @@ impl OpenAt {
     fn avi(&mut self, head: Arc<[u8]>) -> Result<Option<Need>, OpenError> {
         let (duration, movi) = avi::describe(&head, &mut self.desc)?;
         (self.duration, self.head, self.movi) = (duration, head, movi);
-        // the VOL of an MPEG-4 stream from the bytes held past movi, else one read of them
+        // the codec head of a stream from the bytes held past movi, else one read of them
         if let Some(m) = movi
-            && avi::wants_vol(&self.desc)
-            && !self.avi_vol()
+            && avi::wants_head(&self.desc)
+            && !self.avi_heads()
         {
-            let to = m.movi_data_start.saturating_add(avi::VOL_WINDOW).min(self.len);
+            let to = m.movi_data_start.saturating_add(avi::HEAD_WINDOW).min(self.len);
             if to > self.window.len() as u64 {
                 if self.window.len() < self.head.len() {
                     self.window = self.head.to_vec();
@@ -698,12 +698,12 @@ impl OpenAt {
         self.avi_tail()
     }
 
-    /// The VOL of an MPEG-4 track from the window past `movi`, whether the tracks are settled.
-    fn avi_vol(&mut self) -> bool {
+    /// The codec heads from the window past `movi`, whether the tracks are settled.
+    fn avi_heads(&mut self) -> bool {
         let Some(m) = self.movi else { return true };
         let at = usize::try_from(m.movi_data_start).unwrap_or(usize::MAX);
         match self.window.get(at..) {
-            Some(movi) if !movi.is_empty() => avi::vol_from_movi(movi, &mut self.desc),
+            Some(movi) if !movi.is_empty() => avi::head_from_movi(movi, &mut self.desc),
             _ => false,
         }
     }

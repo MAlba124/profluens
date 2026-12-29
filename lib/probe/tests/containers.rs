@@ -265,6 +265,23 @@ fn an_avi_with_the_vol_in_its_strf_has_it_whole_as_the_head() {
     assert!(!b[movi..].windows(4).any(in_band), "no VOL in a chunk");
 }
 
+/// The parameter sets of H.264 lie in the first chunk alone as a rule, without them as its head
+/// nothing decoded behind a seek past that.
+#[test]
+fn an_avi_has_the_parameter_sets_of_its_first_chunk_as_the_head() {
+    let Some(b) = ffmpeg_avi("h264", 48_000, &["-c:v", "libx264", "-an"]) else { return };
+    let small = Caps { window: 4096, ..Caps::default() };
+    let heads = [Caps::default(), small].map(|caps| {
+        let o = open_with(&b, Want::TRACKS, caps).0.unwrap();
+        assert_eq!(o.tracks[0].family, "h264/annexb");
+        o.codec_head(&o.tracks[0]).to_vec()
+    });
+    assert_eq!(heads[0], heads[1], "read past the head too");
+    let kinds: Vec<u8> =
+        heads[0].windows(5).filter(|w| w[..4] == [0, 0, 0, 1]).map(|w| w[4] & 0x1F).collect();
+    assert_eq!(kinds, [7, 8], "an SPS and a PPS, {:x?}", heads[0]);
+}
+
 #[test]
 fn an_flv_describes_what_its_head_states() {
     let b = fixture("plugins/containers/tests/fixtures/flv/h264_aac.flv");

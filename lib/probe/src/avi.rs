@@ -1,43 +1,47 @@
 use profluens_containers::avi::{
-    AviError, MoviLocation, StreamKind, family_for, first_chunk_of, probe_header, vol_prefix,
+    AviError, MoviLocation, StreamKind, family_for, first_chunk_of, head_ahead, head_in,
+    probe_header,
 };
 
 use crate::{Desc, OpenError, SkipWhy, TrackDesc, TrackKind, id_of};
 
-/// Bytes read past `movi` for the VOL of an MPEG-4 stream whose `strf` carries none, the
+/// Bytes read past `movi` for the head of a stream whose `strf` carries none, the
 /// first video chunk's start lies within them in a file XviD or ffmpeg wrote.
-pub(crate) const VOL_WINDOW: u64 = 64 << 10;
+pub(crate) const HEAD_WINDOW: u64 = 64 << 10;
 
-/// Whether a described MPEG-4 Part 2 track has no VOL in its head, XviD files keep it in the
-/// first key chunk only.
-pub(crate) fn wants_vol(d: &Desc) -> bool {
-    d.tracks.iter().any(|t| t.family == "mpeg4/asp" && vol_prefix(head_of(d, t)).is_none())
+/// Whether a described track has no VOL or parameter sets in its head where its family needs
+/// them, XviD and x264 files keep them in the first key chunk only.
+pub(crate) fn wants_head(d: &Desc) -> bool {
+    d.tracks.iter().any(|t| headless(d, t))
+}
+
+fn headless(d: &Desc, t: &TrackDesc) -> bool {
+    matches!(t.family, "mpeg4/asp" | "h264/annexb") && head_in(t.family, head_of(d, t)).is_empty()
 }
 
 fn head_of<'a>(d: &'a Desc, t: &TrackDesc) -> &'a [u8] {
     d.arena.get(t.head.range()).unwrap_or_default()
 }
 
-/// The VOL of each such track from `movi`, the bytes behind the list's four-CC, as its head.
+/// The head of each such track from `movi`, the bytes behind the list's four-CC.
 /// Whether every one was found or ruled out, a chunk cut by the slice's end decides nothing.
-pub(crate) fn vol_from_movi(movi: &[u8], d: &mut Desc) -> bool {
+pub(crate) fn head_from_movi(movi: &[u8], d: &mut Desc) -> bool {
     let mut settled = true;
     for i in 0..d.tracks.len() {
         let t = &d.tracks[i];
-        if t.family != "mpeg4/asp" || vol_prefix(head_of(d, t)).is_some() {
+        if !headless(d, t) {
             continue;
         }
         let Some(chunk) = first_chunk_of(movi, t.stream as usize) else {
             settled = false;
             continue;
         };
-        match vol_prefix(chunk) {
-            Some(vol) => {
-                let head = d.put(vol);
-                d.tracks[i].head = head;
-            }
-            None => settled = false,
+        let head = head_ahead(t.family, chunk);
+        if head.is_empty() {
+            settled = false;
+            continue;
         }
+        d.tracks[i].head = d.put(&head);
     }
     settled
 }

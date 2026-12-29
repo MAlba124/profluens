@@ -1350,6 +1350,22 @@ mod tests {
         assert!(matches!(err, Err(Mp4HeadError::Truncated { at: 12, .. })), "{err:?}");
     }
 
+    /// A moov cut short with the file behind its media is the head by what the file holds of it.
+    #[test]
+    fn mp4_head_behind_the_media_is_cut_with_its_file() {
+        let lead = boxes(&[(b"ftyp", b"isom")]);
+        let file = boxes(&[(b"ftyp", b"isom"), (b"mdat", &[0x55; 1000]), (b"moov", &[0x4D; 1000])]);
+        let moov = lead.len() + 1008;
+        for held in [16, 500, 1007, 1008] {
+            let file = &file[..moov + held];
+            for window in [0, 64, moov + 4, file.len()] {
+                let mut machine = Mp4HeadAt::new(&file[..window], file.len() as u64);
+                let head = drive_slice(&mut machine, file).expect("head");
+                assert_eq!(head, [&lead, &file[moov..]].concat(), "{held} octets, {window} read");
+            }
+        }
+    }
+
     #[test]
     fn a_fragmented_file_gives_its_mfra() {
         let mfra_body = b"tfra-entries";

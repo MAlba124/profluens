@@ -195,6 +195,16 @@ fn a_track_of_an_unknown_codec_states_its_channels_or_its_size_by_its_handler() 
     assert_eq!(forms(&renamed(b"avc1", b"ulaw")), [named[0], sound]);
 }
 
+/// Without an avcC nothing states how long the NAL lengths are, four octets is what files have.
+#[test]
+fn a_track_without_a_record_states_nal_lengths_of_four_octets() {
+    let mut file = fixture("plugins/containers/tests/fixtures/mp4/tiny_av.mp4");
+    let at = find_nth(&file, b"avcC", 0);
+    file[at..at + 4].copy_from_slice(b"free");
+    let track = &open(&file).tracks[0];
+    assert_eq!((track.family, track.nal_length), ("h264/annexb", 4));
+}
+
 /// The JPEG track of an audiobook's chapter images is no video of the file.
 #[test]
 fn a_chapter_image_track_states_no_size() {

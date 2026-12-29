@@ -160,6 +160,7 @@ const MOV_LEAD_MAX: u64 = 1 << 24;
 /// too, so what follows one in the prefix has to be a box of a movie as well. A size of 0 is an
 /// `mdat` to the file's end, 1 is a 64 bit size, ISO/IEC 14496-12 section 4.2.
 fn is_quicktime(prefix: &[u8]) -> bool {
+    let prefix = &prefix[..prefix.len().min(PREFIX_LEN)];
     let mut at = 0usize;
     for lead in 0..MOV_LEAD {
         let Some(hdr) = prefix.get(at..).and_then(|rest| rest.first_chunk::<8>()) else {
@@ -365,6 +366,14 @@ mod tests {
         for (name, file) in cases {
             assert_eq!(probe(file), Ok(Kind::Mp4), "{name}");
         }
+    }
+
+    #[test]
+    fn what_lies_past_the_prefix_tells_no_quicktime() {
+        let mut file = mov(&[(PREFIX_LEN as u32 + 32, b"skip", b"")]);
+        file.resize(PREFIX_LEN + 64, 0);
+        assert_eq!(probe(&file[..PREFIX_LEN]), Ok(Kind::Mp4));
+        assert_eq!(probe(&file), Ok(Kind::Mp4), "no box behind the skip");
     }
 
     /// The words of a box at the fourth byte are not one, nor are other files made of boxes.

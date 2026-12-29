@@ -24,7 +24,7 @@ use profluens_containers::mpegts::{
     UF_DATA_ALIGNED, UF_DISCONTINUITY, UF_ENCRYPTED, UF_RANDOM_ACCESS, UF_SCRAMBLED, UF_TRUNCATED,
     Unwrapper, anomaly_count, anomaly_total, congruent, ticks_ns,
 };
-use profluens_containers::tsdemux::seek::{Base, Bisect, PROBE_LEN, PROBES_MAX, Step};
+use profluens_containers::tsdemux::seek::{Base, Bisect, Landing, PROBE_LEN, PROBES_MAX, Step};
 use profluens_sim::corrupt::{Tracking, heap_growth, heap_mark};
 
 #[global_allocator]
@@ -2441,53 +2441,65 @@ fn check_bisect_direct(
     let expected_floor = bounds.0.min(file_len);
     let expected_hi = bounds.1.min(file_len).max(expected_floor);
 
-    let mut bisect = Bisect::new(base, pid, size, target, bounds, file_len);
-    assert_eq!(bisect.floor(), expected_floor);
-    for _ in 0..=PROBES_MAX {
-        match bisect.step() {
-            Step::Probe { at, len } => {
-                assert!(at < file_len && len > 0, "probe out of bounds at {at} len {len}");
-                let full_end = (at + u64::from(len)).min(file_len);
-                let end = if short_reads && full_end - at > 16 {
-                    at + (full_end - at) / 2
-                } else {
-                    full_end
-                };
-                bisect.served(at, &data[at as usize..end as usize]);
-            }
-            Step::Land(landing) => {
-                assert!(bisect.probes() <= PROBES_MAX);
-                if let Some(landing) = landing {
-                    assert!(
-                        landing.at >= expected_floor
-                            && landing.at < expected_hi
-                            && landing.ticks <= target,
-                        "bad landing {landing:?} for floor {expected_floor} hi {expected_hi} target {target}"
-                    );
-                    verify_landing(data, base, pid, size, landing.at, landing.ticks);
+    let plain = Bisect::new(base, pid, size, target, bounds, file_len);
+    assert_eq!(plain.floor(), expected_floor);
+    let verify = |landing: Landing| {
+        assert!(
+            landing.at >= expected_floor && landing.at < expected_hi && landing.ticks <= target,
+            "bad landing {landing:?} for floor {expected_floor} hi {expected_hi} target {target}"
+        );
+        verify_landing(data, base, pid, size, landing.at, landing.ticks);
+    };
+    for checked in [false, true] {
+        let mut bisect = if checked { plain.checked() } else { plain };
+        let mut landed = false;
+        for _ in 0..=PROBES_MAX {
+            match bisect.step() {
+                Step::Probe { at, len } => {
+                    assert!(at < file_len && len > 0, "probe out of bounds at {at} len {len}");
+                    let full_end = (at + u64::from(len)).min(file_len);
+                    let end = if short_reads && full_end - at > 16 {
+                        at + (full_end - at) / 2
+                    } else {
+                        full_end
+                    };
+                    bisect.served(at, &data[at as usize..end as usize]);
                 }
+                Step::Land(landing) => {
+                    landing.into_iter().for_each(verify);
+                    landed = true;
+                }
+                Step::Break { last, next } => {
+                    assert!(checked && last.at < next && next < expected_hi, "{last:?} to {next}");
+                    verify(last);
+                    landed = true;
+                }
+            }
+            if landed {
                 break;
             }
         }
+        assert!(landed && bisect.probes() <= PROBES_MAX, "{} probes", bisect.probes());
     }
 
     // Exercise extreme Base and u64::MAX bounds to verify overflow immunity.
     if bounds_mode == 6 && !data.is_empty() {
         let extreme_base = Base { origin: i64::MIN, slack: i64::MAX };
         let _ = extreme_base.ticks(u64::MAX);
-        let mut extreme =
+        let plain =
             Bisect::new(extreme_base, pid, size, i64::MAX, (u64::MAX - 4096, u64::MAX), u64::MAX);
-        for _ in 0..=PROBES_MAX {
-            match extreme.step() {
+        for mut extreme in [plain, plain.checked()] {
+            let landed = (0..=PROBES_MAX).any(|_| match extreme.step() {
                 Step::Probe { at, len } => {
                     assert!(len > 0);
                     let take = data.len().min(len as usize);
                     extreme.served(at, &data[..take]);
+                    false
                 }
-                Step::Land(_) => return,
-            }
+                Step::Land(_) | Step::Break { .. } => true,
+            });
+            assert!(landed, "extreme bisect did not land within {PROBES_MAX} probes");
         }
-        panic!("extreme bisect did not land within {PROBES_MAX} probes");
     }
 }
 
@@ -2632,30 +2644,32 @@ fn check_bisect_virtual(data: &[u8], knob_seek: u8, probe_buf: &mut Vec<u8>) {
         }
     }
 
-    let mut bisect = Bisect::new(base, pid, size, target, (floor, file_len), file_len);
-    for _ in 0..=PROBES_MAX {
-        match bisect.step() {
+    // One clock, so a look for breaks finds none and lands alike.
+    let plain = Bisect::new(base, pid, size, target, (floor, file_len), file_len);
+    for mut bisect in [plain, plain.checked()] {
+        let landed = (0..=PROBES_MAX).any(|_| match bisect.step() {
             Step::Probe { at, len } => {
                 assert!(at < file_len && len > 0);
                 let actual_len = (at + u64::from(len)).min(file_len) - at;
                 fill_virtual_window(probe_buf, at, actual_len as usize, stream);
                 bisect.served(at, probe_buf);
+                false
+            }
+            Step::Land(landing) if huge_gap => {
+                if let Some(found) = landing {
+                    assert!(found.at >= floor && found.at < file_len && found.ticks <= target);
+                    assert_eq!(found.at % (unit_stride_packets * stride), 0);
+                }
+                true
             }
             Step::Land(landing) => {
-                assert!(bisect.probes() <= PROBES_MAX);
-                if huge_gap {
-                    if let Some(found) = landing {
-                        assert!(found.at >= floor && found.at < file_len && found.ticks <= target);
-                        assert_eq!(found.at % (unit_stride_packets * stride), 0);
-                    }
-                } else {
-                    assert_eq!(landing.map(|found| (found.at, found.ticks)), expected);
-                }
-                return;
+                assert_eq!(landing.map(|found| (found.at, found.ticks)), expected);
+                true
             }
-        }
+            Step::Break { last, next } => panic!("no break at {last:?} to {next}"),
+        });
+        assert!(landed, "virtual bisect did not land within {PROBES_MAX} probes");
     }
-    panic!("virtual bisect did not land within {PROBES_MAX} probes");
 }
 
 /// Every byte buffered is one of the input and in one buffer, which at most doubles to take it. A

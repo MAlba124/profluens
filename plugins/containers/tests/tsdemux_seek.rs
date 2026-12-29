@@ -2090,6 +2090,8 @@ mod clocks {
         size: usize,
         nulls: usize,
         flagged: bool,
+        /// The PCR lies in the packet that picture starts in, else in one ahead.
+        inside: bool,
         /// Pictures a unit of sound.
         sound_every: u64,
     }
@@ -2103,6 +2105,7 @@ mod clocks {
         size: 900,
         nulls: 0,
         flagged: false,
+        inside: false,
         sound_every: 1,
     };
 
@@ -2119,14 +2122,22 @@ mod clocks {
             starts.push(ts.out.len() as u64);
             for at in 0..of.pictures {
                 let ticks = of.clock_s * 90_000 + at * of.every_ms * 90;
-                if at == 0 && of.flagged {
-                    let pcr = Some((ticks - 45_000) * 300);
+                let pcr = Some((ticks - 45_000) * 300);
+                if at == 0 && of.flagged && !of.inside {
                     ts.packet(VIDEO, false, 0x80, pcr, &[], Fill::Adaptation);
                 }
                 let coding = if at % of.group == 0 { 0x0F } else { 0x17 };
                 let mut picture = vec![0, 0, 1, 0, 0, coding, 0xFF];
                 picture.resize(if at == 0 { of.first_size } else { of.size }, 0x5A);
-                ts.pes(VIDEO, 0, &common::pes_bytes(0xE0, Some(ticks), None, &picture, false));
+                let picture = common::pes_bytes(0xE0, Some(ticks), None, &picture, false);
+                if at == 0 && of.flagged && of.inside {
+                    ts.packet(VIDEO, true, 0x80, pcr, &picture[..100], Fill::Adaptation);
+                    for chunk in picture[100..].chunks(184) {
+                        ts.packet(VIDEO, false, 0, None, chunk, Fill::Adaptation);
+                    }
+                } else {
+                    ts.pes(VIDEO, 0, &picture);
+                }
                 if sound && at % of.sound_every == of.sound_every - 1 {
                     let heard = &common::pes_bytes(0xC0, Some(ticks), None, &[0x5A; 100], true);
                     ts.pes(SOUND, 0, heard);
@@ -2303,6 +2314,22 @@ mod clocks {
     /// read from the start then still stamps as it does alone.
     #[test]
     fn a_pulled_seek_onto_a_later_part_leaves_the_linear_read_its_stamps() {
+        in_parts_alike(1, 5_100, false);
+    }
+
+    /// The same film sought ahead of the first read. A target within reach of the start plays from
+    /// there, whatever the later parts hold.
+    #[test]
+    fn a_pulled_seek_near_the_start_ahead_of_the_first_read_starts_there() {
+        for to_ms in [0, 2_000, 5_000] {
+            in_parts_alike(0, to_ms, true);
+        }
+    }
+
+    /// Once `ahead` pictures came a seek to `to_ms`, that `starts` the film if told so, then one to
+    /// its start.
+    #[track_caller]
+    fn in_parts_alike(ahead: usize, to_ms: u64, starts: bool) {
         let (mut failed, mut ran) = (Vec::new(), 0);
         for parts in 2..12usize {
             for size in [900, 3_000, 9_000] {
@@ -2312,12 +2339,15 @@ mod clocks {
                 let (file, _) = joined(&stretches, false);
                 let whole = linear(&file, 0, true);
                 let mut play = Play::of(&file, known(&file), true);
-                play.until(1);
-                let to = Timestamp(51 * S / 10);
+                play.until(ahead);
+                let to = Timestamp(to_ms * S / 1_000);
                 play.control.seek_when_ready(to, SeekMode::Accurate).unwrap().unwrap();
                 flushed(&mut play);
                 while play.pass() && play.seen.lock().unwrap().len() < 120 {}
                 let sought = stamps(&play.seen.lock().unwrap());
+                if starts && !whole.starts_with(&sought) {
+                    failed.push((parts, size, sought.first().copied(), sought.len(), None, None));
+                }
                 if (0..play.run.groups()).all(|g| play.run.outcome(g) == Some(Outcome::Exit)) {
                     continue;
                 }
@@ -2334,6 +2364,152 @@ mod clocks {
             }
         }
         assert!(failed.is_empty(), "{} of {ran} off, {:?}", failed.len(), failed.first());
+    }
+
+    /// The sound sought back to a break read before, 100 KB pictures lie between it and the first
+    /// one there. It is stamped as when it was read beside the pictures.
+    #[test]
+    fn a_sound_far_behind_a_break_takes_the_base_read_there() {
+        for size in [900, 100_000] {
+            let all = Stretch { size, first_size: size, sound_every: 5, ..PLAIN };
+            let part = Stretch { clock_s: 1_000, flagged: true, ..all };
+            let (file, starts) = joined(&[all, part], true);
+            // ten sounds a part, sought to right at the break or read on over it
+            for (byte, ns) in [(starts[1], 12 * S), (starts[1] / 2, 5 * S)] {
+                let mut play = Play::with(&file, known(&file), false, 1, 16);
+                play.until(3);
+                let _video = play.join(0, Timestamp::ZERO, (0, Timestamp::ZERO));
+                play.until(16);
+                let read = stamps(&play.seen.lock().unwrap());
+                play.leave();
+                seek(&mut play, byte, ns);
+                let got = stamps(&play.end().1);
+                let from = 20 - got.len();
+                assert_eq!(got[..15 - from], read[from..15], "{size} bytes a picture, from {byte}");
+            }
+        }
+    }
+
+    /// Sought ahead over a break and read on over the next, then sought to right behind that. The
+    /// index out lags behind the keyframe read there, the seek starts at that one and its time.
+    #[test]
+    fn a_seek_to_a_keyframe_right_at_a_break_read_ahead_keeps_its_time() {
+        let part = |clock_s| Stretch { clock_s, flagged: true, inside: true, ..PLAIN };
+        let (file, _) = joined(&[PLAIN, part(1_000), part(5_000), part(9_000)], true);
+        let whole = linear(&file, 0, true);
+        for read in (50..90).step_by(4) {
+            let mut play = Play::with(&file, known(&file), true, 0, 2);
+            play.until(1);
+            for (units, to) in [(1, 12 * S), (read, 19_900_000_000)] {
+                play.until(units);
+                play.control.seek_when_ready(Timestamp(to), SeekMode::Accurate).unwrap().unwrap();
+                flushed(&mut play);
+            }
+            ends_as(&stamps(&play.end().1), &whole);
+        }
+    }
+
+    /// No keyframe lies between the first landing and the target right ahead of a break, so the
+    /// seek lands again further back and reads over the break from there.
+    #[test]
+    fn a_break_right_behind_a_landing_that_missed_is_still_seen() {
+        for clock_s in [1, 9_000] {
+            for sound in [false, true] {
+                let first = Stretch { clock_s: 7_000, pictures: 350, group: 50, ..PLAIN };
+                let (file, _) = joined(&[first, Stretch { clock_s, ..PLAIN }], sound);
+                let whole = linear(&file, 0, true);
+                for to_ms in [69_700, 69_740, 69_800] {
+                    let mut play = Play::of(&file, known(&file), true);
+                    play.until(1);
+                    let to = Timestamp(to_ms * S / 1_000);
+                    play.control.seek_when_ready(to, SeekMode::Accurate).unwrap().unwrap();
+                    flushed(&mut play);
+                    ends_as(&stamps(&play.end().1), &whole);
+                }
+            }
+        }
+    }
+
+    /// A film of `parts`, the seconds of each and where its clock starts. The breaks are marked in
+    /// a packet of their own, in that of the picture there or not at all.
+    fn spliced(parts: &[(u64, u64)], mark: usize, size: usize, group: u64) -> Vec<u8> {
+        let part = |(at, &(secs, clock_s)): (usize, &(u64, u64))| Stretch {
+            clock_s,
+            pictures: secs * PICTURES_PER_S,
+            // the rate of every other part is another one
+            size: size * (1 + at % 2),
+            first_size: size,
+            group,
+            flagged: at > 0 && mark > 0,
+            inside: mark == 2,
+            ..PLAIN
+        };
+        joined(&parts.iter().enumerate().map(part).collect::<Vec<_>>(), true).0
+    }
+
+    /// Sought ahead of all but the first picture, played on, then sought to the start.
+    #[track_caller]
+    fn sought_as_read(file: &[u8], whole: &[Option<u64>], to: Timestamp, case: &str) {
+        let mut play = Play::of(file, known(file), true);
+        play.until(1);
+        play.control.seek_when_ready(to, SeekMode::Accurate).unwrap().unwrap();
+        flushed(&mut play);
+        while play.seen.lock().unwrap().len() < 20 && play.pass() {}
+        if let Some(Ok(_)) = play.control.seek_when_ready(Timestamp::ZERO, SeekMode::Accurate) {
+            flushed(&mut play);
+            assert_eq!(stamps(&play.end().1), whole, "{case}, then from the start");
+        }
+        let mut play = Play::of(file, known(file), true);
+        play.until(1);
+        play.control.seek_when_ready(to, SeekMode::Accurate).unwrap().unwrap();
+        flushed(&mut play);
+        let got = stamps(&play.end().1);
+        let starts = got.first().map(|at| at.unwrap());
+        assert!(starts.is_some_and(|at| at <= to.0), "{case} starts at {starts:?}");
+        // a few seconds ahead for the keyframe, or on from the last unit of a part
+        assert!(starts.is_some_and(|at| at + 17 * S >= to.0), "{case} starts at {starts:?}");
+        assert!(whole.ends_with(&got), "{case} starts at {starts:?}, stamped unlike the read");
+    }
+
+    /// The parts behind the first are not read. Whatever their clocks say, a seek into them plays
+    /// what the read on from the start has at that time.
+    #[test]
+    fn a_pulled_seek_past_clock_breaks_not_read_yet_plays_as_the_read_did() {
+        let films: [(&str, &[(u64, u64)]); 7] = [
+            ("alike", &[(60, 1), (60, 1)]),
+            ("alike and short", &[(10, 1); 12]),
+            ("on", &[(40, 1), (40, 1_000), (40, 5_000)]),
+            ("back to the start", &[(60, 1_000), (60, 1)]),
+            ("back by a part of it", &[(60, 100), (60, 130)]),
+            ("on by a part of it", &[(60, 1), (60, 90)]),
+            ("on and back", &[(40, 500), (30, 100), (50, 3_000), (40, 100)]),
+        ];
+        for (what, parts) in films {
+            for (mark, size) in [(0, 900), (1, 9_000), (2, 9_000), (0, 20_000)] {
+                let file = spliced(parts, mark, size, 10);
+                let whole = linear(&file, 0, true);
+                let secs: u64 = parts.iter().map(|part| part.0).sum();
+                for to in (6..secs - 2).step_by(27) {
+                    let case = format!("{what}, mark {mark}, {size} bytes a picture, to {to} s");
+                    sought_as_read(&file, &whole, Timestamp(to * S), &case);
+                }
+            }
+        }
+    }
+
+    /// The read over a break starts at one noted on the way, or the seek lands at one. That is
+    /// marked in the very packet read first.
+    #[test]
+    fn a_read_from_the_start_of_a_part_read_over_keeps_its_time() {
+        for size in [900, 9_000] {
+            let file = spliced(&[(10, 1); 12], 2, size, 10);
+            let whole = linear(&file, 0, true);
+            // 29.4 s is where the fourth part starts, 5 s ahead of the first of these
+            for to_ms in [34_400, 91_000] {
+                let case = format!("{size} bytes a picture, to {to_ms} ms");
+                sought_as_read(&file, &whole, Timestamp(to_ms * S / 1_000), &case);
+            }
+        }
     }
 
     /// A track joined ahead of the first unit restarts the read at 0. All of it is read on from

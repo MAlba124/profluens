@@ -867,12 +867,21 @@ pub fn run(plan: &Plan) -> Result<(), Broke> {
         // A pulled one that is nowhere in the read fails for that below.
         let first = phase.video.first().filter(|_| plan.pull);
         let landed = first.and_then(|first| linear.video.iter().position(|was| alike(first, was)));
-        let landed = landed.unwrap_or(start);
+        // Off the read by its stamps, the lengths still tell which picture it is.
+        let same = |from: &usize| {
+            let was = linear.video[*from..].iter().chain(&linear.video);
+            phase.video.iter().zip(was).all(|(unit, was)| unit.1 == was.1)
+        };
+        let by_len = || first.and_then(|_| (0..linear.video.len()).find(same));
+        let landed = landed.or_else(by_len).unwrap_or(start);
         // A part starts behind the sound of the one before where that outlasts the pictures, which
         // a read that did not hear it can not know.
         let over = unheard(plan, phase, landed, reached);
         let late = over.is_some_and(shows_late);
         let loose = late || (over.is_some() && landed > reached && clip.outlasts);
+        if plan.pull && plan.len_known && index > 0 {
+            ascends(plan, (index, phase), landed, late)?;
+        }
         if plan.pull && plan.len_known && index > 0 && start >= reached {
             // it landed in what was read and is right, so what it read on is known
             if let Ok(end) = held

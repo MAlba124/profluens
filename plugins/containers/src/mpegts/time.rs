@@ -354,6 +354,14 @@ impl Spans {
         Some(candidate)
     }
 
+    /// The one behind a break between the last unit at `last` and the one at `byte` stamped `dts`,
+    /// where all up to there was read, so a unit may come any way behind the break.
+    pub fn crossed(&self, last: Option<u64>, byte: u64, dts: u64) -> Option<Span> {
+        let first = self.spans.first()?.byte;
+        self.line(byte, dts)
+            .filter(|span| span.byte > first && last.is_none_or(|last| last < span.byte))
+    }
+
     pub fn len(&self) -> usize {
         self.spans.len()
     }
@@ -659,6 +667,13 @@ mod tests {
         assert_eq!(spans.break_at(25_000, 3_000_000, None), None);
         // Distant byte beyond the interleaving window does not alias the earlier break.
         assert_eq!(spans.break_at(21_244 + BREAK_WINDOW_BYTES + 188, 127_920, None), None);
+
+        // Read up to there, the break holds however far behind it the unit comes.
+        let far = 21_244 + BREAK_WINDOW_BYTES + 188;
+        assert_eq!(spans.crossed(None, far, 127_920), Some(recorded));
+        assert_eq!(spans.crossed(Some(19_928), far, 3_000_000), Some(recorded));
+        assert_eq!(spans.crossed(Some(21_244), far, 127_920), None, "on it already");
+        assert_eq!(spans.crossed(None, 19_000, 1_900_000), None, "no break ahead of it");
 
         // Non-zero initial span (after PAT and PMT) is still refused as a break match.
         let mut nonzero_start = Spans::default();

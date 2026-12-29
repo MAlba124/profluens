@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use profluens_containers::mkv::ebml::{self, id};
 use profluens_containers::mkv::{Cues, MatroskaWriter, MkvDemux, TrackConfig, parse_seek_head};
 use profluens_core::batch::Inputs;
+use profluens_core::clock::{Clock, MockClock};
 use profluens_core::ctx::Ctx;
 use profluens_core::element::{
     Element, ElementDesc, Flow, InputPolicy, LatencyDesc, PadDesc, SchedHint,
@@ -126,12 +127,10 @@ static SRC: ElementDesc = ElementDesc {
 #[derive(Default)]
 struct Seen {
     rows: Vec<Option<u64>>,
-    lengths: Vec<usize>,
 }
 
 struct Rec {
     seen: Arc<Mutex<Seen>>,
-    index: Option<(profluens_core::counters::TapHandle, ElementId)>,
 }
 
 impl Rec {
@@ -148,12 +147,6 @@ impl Element for Rec {
         while let Some(buf) = inputs.pop() {
             if buf.memory.data() != AAC_HEAD {
                 seen.rows.push(buf.pts.nanos());
-            }
-        }
-        if let Some((tap, demux)) = &self.index {
-            let n = tap.index(*demux).map_or(0, |index| index.entries.len());
-            if seen.lengths.last() != Some(&n) {
-                seen.lengths.push(n);
             }
         }
         Ok(Flow::Ok)
@@ -277,10 +270,9 @@ fn build(
     p.link(src.src(SrcPad(0)), demux.sink(MkvDemux::IN)).expect("src ! demux");
     let added = p.preroll().expect("preroll").srcs;
     let mut seen = Vec::new();
-    for (n, pad) in added.iter().enumerate().filter(|(n, _)| link(*n)) {
+    for (_, pad) in added.iter().enumerate().filter(|(n, _)| link(*n)) {
         let rec = Arc::new(Mutex::new(Seen::default()));
-        let index = (n == 0).then(|| (p.tap_handle(), demux));
-        let sink = p.add(Rec { seen: Arc::clone(&rec), index });
+        let sink = p.add(Rec { seen: Arc::clone(&rec) });
         p.link(pad.element.src(pad.pad), sink.sink(Rec::IN)).expect("pad ! sink");
         seen.push(rec);
     }
@@ -347,35 +339,60 @@ fn a_cueless_file_grows_its_index_from_the_clusters_read() {
     assert_eq!(index.file_len, Some(file.len() as u64));
 }
 
+/// One pass at a time, the index looked at after each. A sink on a thread of its own missed some.
 #[test]
 fn a_pushed_stream_grows_its_index_and_publishes_it_as_it_goes() {
+    const CHUNK: usize = 96;
     let file = film(8_000, 40, false, true);
     let at = clusters(&file);
     assert_eq!(at.len(), 200);
     let mut p = Pipeline::new();
-    // few buffers in flight, so a look at the sink is at most those behind
-    p.set_pool(128 << 10, 8);
-    let src = p.add(MemSrc { data: file.clone(), chunk: 96, pos: 0, pull: None });
-    let (demux, seen) = build(&mut p, src, MkvDemux::new(header(&file)), &|_| true);
+    let src = p.add(MemSrc { data: file.clone(), chunk: CHUNK, pos: 0, pull: None });
+    let (demux, _) = build(&mut p, src, MkvDemux::new(header(&file)), &|_| true);
     assert_eq!(
         p.index(demux).map(|index| index.entries.len()),
         Some(0),
         "published at preroll, empty"
     );
-    p.run().expect("run");
+    let clock = MockClock::new();
+    let shared: Arc<dyn Clock> = Arc::new(clock.clone());
+    let tap = p.tap_handle();
+    let mut run = p.step(shared).expect("step");
+    let mut lengths = vec![0];
+    while !run.running().is_empty() {
+        run.service();
+        // the last ready group, so each piece is read before the next is sent
+        let Some(group) = (0..run.groups()).rfind(|group| run.ready(*group)) else {
+            let due = run.next_deadline().expect("a group is ready or waits for a time");
+            clock.advance(Timestamp(due.0.saturating_sub(clock.now().0).max(1)));
+            continue;
+        };
+        run.pass(group).expect("pass");
+        let length = tap.index(demux).map_or(0, |index| index.entries.len());
+        if lengths.last() != Some(&length) {
+            lengths.push(length);
+        }
+    }
+    run.finish().expect("the run ends clean");
     let index = p.index(demux).expect("published");
     let keys: Vec<IndexEntry> =
         at.iter().map(|&(byte, time)| IndexEntry::key(time, byte)).collect();
     assert_eq!(index.entries, keys);
     assert!(!index.complete);
-    let lengths = seen[0].lock().unwrap().lengths.clone();
-    // a piece read holds a few keys, so one may come out late by those
-    let step = |from: usize| from.clamp(1, 64) + 16;
-    let grown = lengths.windows(2).all(|w| w[1] > w[0] && w[1] <= w[0] + step(w[0]));
-    assert!(
-        grown && lengths.len() > 2 && lengths.last() == Some(&200),
-        "published as it grew, {lengths:?}"
-    );
+    // Each comes a step on from the last, late by at most the keys of the piece it was due in. The
+    // end brings the rest.
+    let piece =
+        |from: u64| at.iter().filter(|c| (from..from + CHUNK as u64).contains(&c.0)).count();
+    let most = at.iter().map(|c| piece(c.0)).max().expect("Clusters");
+    let step = |from: usize| from.clamp(1, 64).max(from / 2);
+    let (end, grown) = lengths.split_last().expect("published at preroll");
+    for pair in grown.windows(2) {
+        let steps = pair[0] + step(pair[0])..pair[0] + step(pair[0]) + most;
+        assert!(steps.contains(&pair[1]), "{pair:?} not in {steps:?}, {lengths:?}");
+    }
+    assert!(grown.len() > 4, "published as it grew, {lengths:?}");
+    let last = grown[grown.len() - 1];
+    assert!(*end == 200 && end - last < step(last) + most, "the end brings the rest, {lengths:?}");
 }
 
 #[test]

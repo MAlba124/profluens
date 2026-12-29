@@ -1131,9 +1131,10 @@ impl Demux {
                     None => continue,
                 }
             }
+            let has_more = !input.is_empty() || (self.locked && !self.hunt.is_empty());
             match self.step {
-                Step::Packet if self.map_dirty => {
-                    self.reselect(!self.ending || !input.is_empty());
+                Step::Packet if self.map_dirty && (has_more || self.ending) => {
+                    self.reselect(has_more);
                 }
                 Step::Packet => {
                     if self.read(input) || !self.raised.is_empty() {

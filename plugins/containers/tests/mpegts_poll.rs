@@ -393,3 +393,33 @@ fn a_selection_applies_from_the_next_packet() {
     assert_eq!(stamps, [Some(1), Some(2)], "the packet at hand goes on, the next is left out");
     assert_eq!(pmts(&events).len(), 0);
 }
+
+#[test]
+fn select_during_finish_does_not_emit_on_subsequent_empty_poll() {
+    let mut ts = Ts::new();
+    // Drive table debt past TABLE_WORK_ALLOWANCE so the conflicting PMT is held until finish.
+    for version in 0..40u8 {
+        ts.section(0, &pat_section(u16::from(version), version & 0x1F, &[(1, 0x1000)]));
+        ts.section(
+            0x1000,
+            &pmt_section(
+                1,
+                version & 0x1F,
+                0x0100,
+                &[],
+                &[(0x1B, 0x0100, &[]), (0x1B, 0x1000, &[])],
+            ),
+        );
+    }
+    let mut demux = Demux::new(Config::default()).unwrap();
+    let mut input = ts.out.as_slice();
+    while demux.poll(&mut input).is_some() {}
+    demux.finish();
+    let mut empty = &[][..];
+    while let Some(event) = demux.poll(&mut empty) {
+        if matches!(event, Event::Pmt { .. }) {
+            demux.select(0x0100, false);
+        }
+    }
+    assert!(demux.poll(&mut empty).is_none());
+}

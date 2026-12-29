@@ -147,7 +147,7 @@ impl Span {
     /// `ns` of the stream in ticks since its first.
     pub fn since(&self, ns: u64) -> i64 {
         let ticks = (i128::from(ns) + i128::from(self.shift_ns)) * 9 / 100_000;
-        ticks.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64 - self.ticks
+        (ticks - i128::from(self.ticks)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
 
@@ -251,23 +251,29 @@ impl Spans {
 
     /// The last that starts at or before `ns` of the stream, and the byte the next one starts at.
     pub fn around(&self, ns: u64) -> Option<(Span, Option<u64>)> {
-        let at = self.spans.iter().rposition(|s| s.start() <= ns as i64).unwrap_or(0);
+        let at = self
+            .spans
+            .iter()
+            .rposition(|span| i128::from(span.start()) <= i128::from(ns))
+            .unwrap_or(0);
         Some((*self.spans.get(at)?, self.spans.get(at + 1).map(|next| next.byte)))
     }
 
     /// The one a unit at `byte` stamped `dts` is on. One that began just ahead of the first unit
     /// placed on the next is on that one, where its time there fits its place in the file better.
     pub fn line(&self, byte: u64, dts: u64) -> Option<Span> {
-        let at = self.spans.partition_point(|s| s.byte <= byte).checked_sub(1)?;
+        let at = self.spans.partition_point(|span| span.byte <= byte).checked_sub(1)?;
         let span = self.spans[at];
         let Some(next) = self.spans.get(at + 1).filter(|next| byte > next.from && next.near(dts))
         else {
             return Some(span);
         };
         let (from, to) = (i128::from(span.start()), i128::from(next.start()));
-        let (into, len) = (i128::from(byte - span.byte), i128::from(next.byte - span.byte));
-        let due = from + (to - from) * into / len;
-        let off = |s: &Span| (i128::from(s.time(dts)) - due).abs();
+        let delta = to - from;
+        let step = (delta.unsigned_abs() * u128::from(byte - span.byte))
+            / u128::from(next.byte - span.byte);
+        let due = if delta < 0 { from - step as i128 } else { from + step as i128 };
+        let off = |candidate: &Span| (i128::from(candidate.time(dts)) - due).abs();
         Some(if off(next) < off(&span) { *next } else { span })
     }
 
@@ -543,5 +549,35 @@ mod tests {
         let mut u = Unwrapper::new(0, 0);
         u.unwrap(1);
         u.unwrap(u64::MAX);
+    }
+
+    #[test]
+    fn span_since_around_and_line_handle_extreme_values() {
+        let max_neg = Span { byte: 0, from: 0, ticks: i64::MIN, shift_ns: i64::MAX };
+        assert_eq!(max_neg.since(u64::MAX), i64::MAX);
+        let max_pos = Span { byte: 0, from: 0, ticks: i64::MAX, shift_ns: i64::MIN };
+        assert_eq!(max_pos.since(0), i64::MIN);
+
+        let mut spans = Spans::default();
+        let first = Span { byte: 0, from: 0, ticks: 0, shift_ns: 0 };
+        let second = Span { byte: 100, from: 0, ticks: 90_000, shift_ns: 0 };
+        spans.note(first);
+        spans.note(second);
+        assert_eq!(spans.around(u64::MAX), Some((second, None)));
+        assert_eq!(spans.around(i64::MAX as u64 + 1), Some((second, None)));
+
+        let mut extreme = Spans::default();
+        let low = Span { byte: 0, from: 0, ticks: i64::MIN, shift_ns: i64::MAX };
+        let high = Span { byte: u64::MAX, from: 0, ticks: 0, shift_ns: i64::MIN };
+        extreme.note(low);
+        extreme.note(high);
+        assert!(extreme.line(u64::MAX - 1, 0).is_some());
+
+        let mut reversed = Spans::default();
+        let high_first = Span { byte: 0, from: 0, ticks: 0, shift_ns: i64::MIN };
+        let low_second = Span { byte: u64::MAX, from: 0, ticks: 0, shift_ns: i64::MAX };
+        reversed.note(high_first);
+        reversed.note(low_second);
+        assert!(reversed.line(u64::MAX - 1, 0).is_some());
     }
 }

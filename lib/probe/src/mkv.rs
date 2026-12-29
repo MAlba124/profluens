@@ -2,12 +2,17 @@
 #![allow(clippy::disallowed_methods)]
 
 use profluens_containers::mkv::ebml::{id, read_element_header, read_vint};
+use profluens_containers::mkv::encoding::Step;
 use profluens_containers::mkv::reader::block_addition;
 use profluens_containers::mkv::{
     DemuxError, Parsed, Track, is_audio_family, is_video_family, parse_seek_head, track_family,
 };
+use profluens_containers::mp4::es::vp9_head;
 
-use crate::{Desc, Hdr10Plus, OpenError, SkipWhy, TrackDesc, TrackKind, id_of, plus, ratio};
+use crate::at::BEGIN_READ;
+use crate::{
+    Chroma, Desc, Hdr10Plus, OpenError, SkipWhy, TrackDesc, TrackKind, id_of, plus, ratio,
+};
 
 /// Top level elements walked for the first Cluster, as `crate::sniff::head::MkvHeadAt` walks them.
 const MAX_TOP: usize = 4096;
@@ -171,8 +176,17 @@ fn track(t: &Track, d: &mut Desc) {
     {
         out.rate = asc.out_rate;
     }
-    out.depth = match kind {
-        TrackKind::Video => profluens_codec_parsers::config::config_depth(family, &t.codec_private),
+    out.depth = match (kind, family) {
+        (TrackKind::Video, "vp9") => {
+            // what it leaves out is read from the first block, see `Walk`
+            let stated = profluens_codec_parsers::config::vp9_features(&t.codec_private);
+            let idc = stated.chroma_format_idc;
+            out.chroma = idc.map_or(Chroma::Unknown, |idc| Chroma::from_idc(u32::from(idc)));
+            stated.depth.unwrap_or(0)
+        }
+        (TrackKind::Video, _) => {
+            profluens_codec_parsers::config::config_depth(family, &t.codec_private)
+        }
         _ => t.bit_depth.min(255) as u8,
     };
     (out.width, out.height, out.crop) = (t.pixel_width, t.pixel_height, t.crop);
@@ -262,8 +276,9 @@ fn block_at(block: &[u8], tracks: &[TrackDesc]) -> Option<(usize, i16)> {
     Some((track, i16::from_be_bytes([rel[0], rel[1]])))
 }
 
-/// The walk of the first Cluster for [`TrackDesc::hdr10plus`], an element head at a time. A block
-/// is read for its frame's lead and its BlockAdditions alone, the frame's bulk is jumped over.
+/// The walk of the first Cluster for [`TrackDesc::hdr10plus`] and for the depth and chroma a VP9
+/// CodecPrivate left out, an element head at a time. A block is read for its frame's lead and its
+/// BlockAdditions alone, the frame's bulk is jumped over.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Walk {
     /// The file offset of the next element head.
@@ -272,8 +287,10 @@ pub(crate) struct Walk {
     end: u64,
     /// Whether the Cluster's head was read.
     inside: bool,
-    /// The video tracks undecided, a bit by place among the first 64.
+    /// The video tracks whose HDR10+ is undecided, a bit by place among the first 64.
     left: u64,
+    /// The VP9 tracks whose first block is still to state the depth or the chroma, as `left`.
+    heads: u64,
     group: Option<Group>,
     reads: u8,
 }
@@ -292,16 +309,26 @@ struct Group {
 const WALK_READS: u8 = 8;
 
 impl Walk {
-    pub(crate) fn new(first: u64, len: u64, tracks: &[TrackDesc]) -> Walk {
-        let video = tracks.iter().take(64).enumerate().filter(|(_, track)| plus::may_carry(track));
-        let left = video.fold(0u64, |mask, (idx, _)| mask | 1 << idx);
-        Walk { at: first, end: len, inside: false, left, group: None, reads: 0 }
+    pub(crate) fn new(first: u64, len: u64, tracks: &[TrackDesc], hdr10plus: bool) -> Walk {
+        let mask = |of: &dyn Fn(&TrackDesc) -> bool| {
+            let places = tracks.iter().take(64).enumerate().filter(|(_, track)| of(track));
+            places.fold(0u64, |mask, (idx, _)| mask | 1 << idx)
+        };
+        let left = mask(&|track| hdr10plus && plus::may_carry(track));
+        let unstated = |t: &TrackDesc| t.depth == 0 || t.chroma == Chroma::Unknown;
+        let heads = mask(&|track| track.family == "vp9" && unstated(track));
+        Walk { at: first, end: len, inside: false, left, heads, group: None, reads: 0 }
+    }
+
+    /// The most of a read, a VP9 frame's header is its first few bytes.
+    fn room(&self) -> usize {
+        if self.left == 0 { BEGIN_READ } else { plus::KEY_READ }
     }
 
     /// The bytes wanted from the next element head on, None when the walk is over.
     pub(crate) fn want(&self) -> Option<(u64, usize)> {
-        (self.left != 0 && self.at < self.end && self.reads < WALK_READS)
-            .then(|| (self.at, (self.end - self.at).min(plus::KEY_READ as u64) as usize))
+        (self.left | self.heads != 0 && self.at < self.end && self.reads < WALK_READS)
+            .then(|| (self.at, (self.end - self.at).min(self.room() as u64) as usize))
     }
 
     /// Whether `b`, the bytes from the next element head on, `eof` when they run to the file's
@@ -311,11 +338,13 @@ impl Walk {
         let Ok(h) = read_element_header(b, 0) else { return eof || b.len() >= EL_HEAD };
         let Some(size) = h.size.filter(|_| self.inside) else { return true };
         let total = (h.data_start as u64).saturating_add(size).min(self.end - self.at);
+        let room = self.room() as u64;
         let need = match (h.id, self.group.is_some()) {
-            (i, false) if i == id::SIMPLE_BLOCK => total.min(plus::LEAD as u64),
-            (i, true) if i == id::BLOCK => total.min(plus::LEAD as u64),
+            // a read starts at the element's head, so half of it holds the lead
+            (i, false) if i == id::SIMPLE_BLOCK => total.min(room / 2),
+            (i, true) if i == id::BLOCK => total.min(room / 2),
             // a longer one never comes whole and is passed over
-            (i, true) if i == id::BLOCK_ADDITIONS && total <= plus::KEY_READ as u64 => total,
+            (i, true) if i == id::BLOCK_ADDITIONS && total <= room => total,
             _ => 0,
         };
         eof || b.len() as u64 >= need
@@ -349,9 +378,13 @@ impl Walk {
         let next = self.at.saturating_add(n);
         match (h.id, self.group.as_mut()) {
             (i, None) if i == id::SIMPLE_BLOCK => {
-                if let Some((t, stream)) = block_lead(body(n), p, tracks, self.left) {
-                    tracks[t].hdr10plus = if stream { Hdr10Plus::Stream } else { Hdr10Plus::None };
-                    self.left &= !(1 << t);
+                if let Some(lead) = block_lead(body(n), p, tracks, self.left | self.heads) {
+                    let t = lead.track;
+                    self.heads &= !lead.head_into(&mut tracks[t], self.heads);
+                    if self.left & 1 << t != 0 {
+                        tracks[t].hdr10plus = lead.hdr10plus(&tracks[t]);
+                        self.left &= !(1 << t);
+                    }
                 }
             }
             (i, None) if i == id::BLOCK_GROUP => {
@@ -360,14 +393,19 @@ impl Walk {
                 self.at += h.data_start as u64;
                 return;
             }
-            (i, Some(g)) if i == id::BLOCK => match block_lead(body(n), p, tracks, self.left) {
-                Some((t, stream)) => (g.track, g.stream) = (Some(t), stream),
-                // another track's group, or one decided before
-                None => {
+            (i, Some(g)) if i == id::BLOCK => {
+                let lead = block_lead(body(n), p, tracks, self.left | self.heads);
+                if let Some(lead) = &lead {
+                    self.heads &= !lead.head_into(&mut tracks[lead.track], self.heads);
+                }
+                let Some(lead) = lead.filter(|lead| self.left & 1 << lead.track != 0) else {
+                    // another track's group, or one decided by now
                     self.at = g.end;
                     return self.group = None;
-                }
-            },
+                };
+                g.stream = lead.hdr10plus(&tracks[lead.track]) == Hdr10Plus::Stream;
+                g.track = Some(lead.track);
+            }
             (i, Some(g)) if i == id::BLOCK_ADDITIONS && n <= b.len() as u64 => {
                 g.added |= added(body(n), p, tracks, self.left);
             }
@@ -400,9 +438,60 @@ impl Walk {
     }
 }
 
-/// The place of the undecided video track `block` belongs to and whether its frame's lead, the
-/// bytes of it in `block`, carries HDR10+. A laced or coded frame is not read.
-fn block_lead(block: &[u8], p: &Parsed, tracks: &[TrackDesc], left: u64) -> Option<(usize, bool)> {
+/// A block of an undecided video track.
+struct Lead<'a> {
+    /// The place of its track.
+    track: usize,
+    /// The bytes of its frame that were read, none of a laced one.
+    frame: &'a [u8],
+    /// How the frame is coded, nothing for one stored as it is.
+    steps: &'a [Step],
+}
+
+/// Enough for a VP9 keyframe's header behind the few octets header stripping takes off.
+const VP9_JOINED: usize = 64;
+
+impl Lead<'_> {
+    /// A coded frame is not looked at.
+    fn hdr10plus(&self, t: &TrackDesc) -> Hdr10Plus {
+        let frame = if self.steps.is_empty() { self.frame } else { &[] };
+        plus::stream(t.family, t.nal_length, frame)
+    }
+
+    /// Fills the depth and the chroma `t` has not stated from a VP9 keyframe's header, when its bit
+    /// is among `heads`. The bit, the first block settles it whatever it is.
+    fn head_into(&self, t: &mut TrackDesc, heads: u64) -> u64 {
+        let bit = heads & 1 << self.track;
+        if bit == 0 {
+            return 0;
+        }
+        let mut joined = [0u8; VP9_JOINED];
+        let head = match self.steps {
+            [] => vp9_head(self.frame),
+            [Step::Strip(prefix)] => {
+                let bytes = prefix.iter().chain(self.frame);
+                let len = joined.iter_mut().zip(bytes).map(|(to, from)| *to = *from).count();
+                vp9_head(&joined[..len])
+            }
+            _ => None,
+        };
+        if let Some(head) = head {
+            t.depth = if t.depth == 0 { head.depth } else { t.depth };
+            if t.chroma == Chroma::Unknown {
+                t.chroma = Chroma::from_idc(u32::from(head.chroma));
+            }
+        }
+        bit
+    }
+}
+
+/// `block` when it is of a track among `left`.
+fn block_lead<'a>(
+    block: &'a [u8],
+    p: &'a Parsed,
+    tracks: &[TrackDesc],
+    left: u64,
+) -> Option<Lead<'a>> {
     let (number, n, _) = read_vint(block, 0).ok()?;
     let flags = *block.get(n + 2)?;
     let i = tracks.iter().take(64).position(|t| u64::from(t.id) == number)?;
@@ -410,10 +499,10 @@ fn block_lead(block: &[u8], p: &Parsed, tracks: &[TrackDesc], left: u64) -> Opti
         return None;
     }
     let mt = p.tracks.iter().find(|t| t.track_number == number);
-    let readable = flags & 0x06 == 0 && mt.is_some_and(|m| !m.coding.transforms());
+    let steps = mt.map_or(&[][..], |mt| &mt.coding.frames);
+    let readable = flags & 0x06 == 0 && mt.is_some_and(|mt| mt.coding.refused.is_none());
     let frame = block.get(n + 3..).filter(|_| readable).unwrap_or_default();
-    let t = &tracks[i];
-    Some((i, plus::in_unit(t.family, t.nal_length, frame)))
+    Some(Lead { track: i, frame, steps })
 }
 
 /// The undecided video tracks whose T.35 BlockAddID `additions` carries HDR10+ at, a bit by place.

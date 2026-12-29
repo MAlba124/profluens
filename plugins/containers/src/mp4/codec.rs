@@ -43,8 +43,11 @@ pub struct SampleEntry {
     /// DecoderConfigDescriptor's (ISO/IEC 14496-1 7.2.6.6). 0 where neither does.
     pub avg_bitrate: u32,
     /// Bits a sample of an audio entry, a PCM entry's depth, FLAC's or ALAC's from its config,
-    /// else the AudioSampleEntry samplesize (12.2.3), 16 for most coded audio. 0 for video.
+    /// else the AudioSampleEntry samplesize (12.2.3), 16 for most coded audio. A video entry's by
+    /// its `vpcC`, 0 without one.
     pub bit_depth: u32,
+    /// What a `vpcC` states, 1 for 4:2:0, 2 for 4:2:2, 3 for 4:4:4.
+    pub chroma_format_idc: Option<u8>,
 }
 
 pub fn family_for(kind: boxes::FourCc) -> &'static str {
@@ -312,6 +315,7 @@ fn parse_sample_entry(h: &BoxHeader, data: &[u8], within: Within) -> Result<Samp
         pcm: None,
         avg_bitrate: 0,
         bit_depth: 0,
+        chroma_format_idc: None,
     };
     if is_video_family(family) || is_nal_entry(&kind) {
         parse_visual_entry(payload, &mut entry)?;
@@ -371,6 +375,11 @@ fn parse_visual_entry(payload: &[u8], entry: &mut SampleEntry) -> Result<(), Box
         entry.config_record = cfg.body(children).to_vec();
     }
     entry.colour = visual_colour(children);
+    if let Some(bits) = child_body(children, b"vpcC").and_then(vpcc_bits) {
+        entry.bit_depth = u32::from(bits >> 4);
+        // 0 and 1 are 4:2:0 by where the samples lie
+        entry.chroma_format_idc = Some(bits >> 1 & 0x07).filter(|c| *c <= 3).map(|c| c.max(1));
+    }
     if &entry.kind == b"mp4v" {
         mp4v_esds(children, entry);
     }
@@ -511,9 +520,8 @@ pub fn visual_colour(children: &[u8]) -> StreamColor {
         .into_iter()
         .find_map(&child)
         .and_then(|b| DoviConfig::from_record(b).ok());
-    // `vpcC` version 1 (VP Codec ISO Media File Format Binding 2.3.3). A `colr` wins.
-    if let Some(b) = child(b"vpcC").filter(|b| b.len() >= 10 && b[0] == 1) {
-        let bits = b[6];
+    // A `colr` wins over a `vpcC`.
+    if let Some((b, bits)) = child(b"vpcC").and_then(|b| Some((b, vpcc_bits(b)?))) {
         c.chroma = c.chroma.or(match bits >> 1 & 0x07 {
             0 => Some(ChromaSite::Left),
             1 => Some(ChromaSite::TopLeft),
@@ -529,6 +537,12 @@ pub fn visual_colour(children: &[u8]) -> StreamColor {
         c.chroma = c.chroma.or(ChromaSite::from_av1(u32::from(b[2] & 0x03)));
     }
     c
+}
+
+/// The octet of bitDepth, chromaSubsampling and videoFullRangeFlag of a `vpcC` of version 1, long
+/// enough for its colour (VP Codec ISO Media File Format Binding 2.3.3).
+fn vpcc_bits(body: &[u8]) -> Option<u8> {
+    (body.len() >= 10 && body[0] == 1).then(|| body[6])
 }
 
 fn parse_audio_entry(
@@ -1415,6 +1429,31 @@ mod tests {
             None,
             "a short record states none"
         );
+    }
+
+    #[test]
+    fn a_vpcc_states_the_depth_and_the_chroma_of_its_entry() {
+        let of = |children: &[u8]| {
+            let mut entry = vec![0u8; 78];
+            entry.extend_from_slice(children);
+            let entry = stsd_of(b"vp09", &entry);
+            assert!(entry.config_record.is_empty(), "a vpcC is no CodecPrivate");
+            (entry.family, entry.bit_depth, entry.chroma_format_idc)
+        };
+        for (depth, stated, idc) in [
+            (8u8, 0u8, Some(1)),
+            (10, 1, Some(1)),
+            (12, 2, Some(2)),
+            (10, 3, Some(3)),
+            (8, 5, None),
+        ] {
+            let vpcc = [1, 0, 0, 0, 2, 10, depth << 4 | stated << 1, 9, 16, 9, 0, 0];
+            let want = ("vp9", u32::from(depth), idc);
+            assert_eq!(of(&box_bytes(b"vpcC", &vpcc)), want);
+        }
+        assert_eq!(of(&[]), ("vp9", 0, None), "no vpcC");
+        let old = [0, 0, 0, 0, 2, 10, 10 << 4, 9, 16, 9, 0, 0];
+        assert_eq!(of(&box_bytes(b"vpcC", &old)), ("vp9", 0, None), "another version's layout");
     }
 
     #[test]

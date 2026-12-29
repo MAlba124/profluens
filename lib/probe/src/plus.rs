@@ -27,8 +27,6 @@ pub(crate) fn may_carry(track: &TrackDesc) -> bool {
 /// The most of a key unit read, a longer one is scanned on its lead. HDR10+ leads a unit, an SEI
 /// before its slices, a metadata OBU before its frame.
 pub(crate) const KEY_READ: usize = 64 << 10;
-/// The lead of a Matroska block scanned, a read starts at its element head and holds it.
-pub(crate) const LEAD: usize = KEY_READ / 2;
 /// SEI bytes unescaped at once, an HDR10+ message is under 1 KiB but may follow an encoder's
 /// options string in the same NAL.
 const SEI_READ: usize = 16 << 10;

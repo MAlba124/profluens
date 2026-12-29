@@ -522,3 +522,49 @@ pub fn ps_file(secs: u64, scr: bool, pts: bool) -> Vec<u8> {
     out.extend_from_slice(&[0, 0, 1, 0xB9]);
     out
 }
+
+/// What a Matroska track entry of `codec` states past its number.
+pub struct MkvTrack<'a> {
+    pub codec: &'a [u8],
+    pub private: &'a [u8],
+    /// A BlockAdditionMapping, its BlockAddIDValue and BlockAddIDType.
+    pub mapping: Option<(u64, u64)>,
+    /// More elements of the entry, as they are.
+    pub extra: &'a [u8],
+}
+
+/// A Matroska file of one video track and one Cluster of `children`.
+pub fn mkv(t: &MkvTrack<'_>, children: &[Vec<u8>]) -> (Vec<u8>, u64) {
+    let ebml = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska"));
+    let info = el(&[0x15, 0x49, 0xA9, 0x66], &uel(&[0x2A, 0xD7, 0xB1], 1_000_000));
+    let mut entry = [
+        uel(&[0xD7], 1),
+        uel(&[0x73, 0xC5], 101),
+        uel(&[0x83], 1),
+        el(&[0x86], t.codec),
+        el(&[0xE0], &[uel(&[0xB0], 64), uel(&[0xBA], 64)].concat()),
+    ]
+    .concat();
+    if !t.private.is_empty() {
+        entry.extend(el(&[0x63, 0xA2], t.private));
+    }
+    if let Some((value, kind)) = t.mapping {
+        let m = [uel(&[0x41, 0xF0], value), uel(&[0x41, 0xE7], kind)].concat();
+        entry.extend(el(&[0x41, 0xE4], &m));
+    }
+    entry.extend_from_slice(t.extra);
+    let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &entry));
+    let cluster =
+        el(&[0x1F, 0x43, 0xB6, 0x75], &[&uel(&[0xE7], 0)[..], &children.concat()].concat());
+    let mut b = ebml;
+    b.extend(SEGMENT_UNKNOWN);
+    b.extend(info);
+    b.extend(tracks);
+    let first_cluster = b.len() as u64;
+    b.extend(cluster);
+    (b, first_cluster)
+}
+
+pub fn simple_block(track: u8, frame: &[u8]) -> Vec<u8> {
+    el(&[0xA3], &block(track, 0, 0x80, frame))
+}

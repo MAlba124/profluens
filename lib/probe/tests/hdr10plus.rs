@@ -46,56 +46,14 @@ fn video(o: &Opened) -> &profluens_probe::TrackDesc {
     o.tracks.iter().find(|t| t.kind == TrackKind::Video).unwrap()
 }
 
-/// What a Matroska track entry of `codec` states past its number.
-struct MkvTrack<'a> {
-    codec: &'a [u8],
-    private: &'a [u8],
-    /// A BlockAdditionMapping, its BlockAddIDValue and BlockAddIDType.
-    mapping: Option<(u64, u64)>,
-}
-
-/// A Matroska file of one video track and one Cluster of `children`.
-fn mkv(t: &MkvTrack<'_>, children: &[Vec<u8>]) -> (Vec<u8>, u64) {
-    let ebml = el(&EBML_ID, &el(&[0x42, 0x82], b"matroska"));
-    let info = el(&[0x15, 0x49, 0xA9, 0x66], &uel(&[0x2A, 0xD7, 0xB1], 1_000_000));
-    let mut entry = [
-        uel(&[0xD7], 1),
-        uel(&[0x73, 0xC5], 101),
-        uel(&[0x83], 1),
-        el(&[0x86], t.codec),
-        el(&[0xE0], &[uel(&[0xB0], 64), uel(&[0xBA], 64)].concat()),
-    ]
-    .concat();
-    if !t.private.is_empty() {
-        entry.extend(el(&[0x63, 0xA2], t.private));
-    }
-    if let Some((value, kind)) = t.mapping {
-        let m = [uel(&[0x41, 0xF0], value), uel(&[0x41, 0xE7], kind)].concat();
-        entry.extend(el(&[0x41, 0xE4], &m));
-    }
-    let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &entry));
-    let cluster =
-        el(&[0x1F, 0x43, 0xB6, 0x75], &[&uel(&[0xE7], 0)[..], &children.concat()].concat());
-    let mut b = ebml;
-    b.extend(SEGMENT_UNKNOWN);
-    b.extend(info);
-    b.extend(tracks);
-    let first_cluster = b.len() as u64;
-    b.extend(cluster);
-    (b, first_cluster)
-}
-
-fn simple_block(track: u8, frame: &[u8]) -> Vec<u8> {
-    el(&[0xA3], &block(track, 0, 0x80, frame))
-}
-
 /// A BlockGroup whose BlockAdditions hold `msg` at BlockAddID `id`.
 fn group(frame: &[u8], id: u64, msg: &[u8]) -> Vec<u8> {
     let more = el(&[0xA6], &[uel(&[0xEE], id), el(&[0xA5], msg)].concat());
     el(&[0xA0], &[el(&[0xA1], &block(1, 0, 0, frame)), el(&[0x75, 0xA1], &more)].concat())
 }
 
-const AVC: MkvTrack<'static> = MkvTrack { codec: b"V_MPEG4/ISO/AVC", private: &[], mapping: None };
+const AVC: MkvTrack<'static> =
+    MkvTrack { codec: b"V_MPEG4/ISO/AVC", private: &[], mapping: None, extra: &[] };
 
 fn avc_track(rec: &[u8]) -> MkvTrack<'_> {
     MkvTrack { private: rec, ..AVC }
@@ -128,7 +86,7 @@ fn a_matroska_key_frame_sei_marks_the_track() {
 /// the value a type 4 BlockAdditionMapping names.
 #[test]
 fn a_matroska_block_additional_marks_a_vp9_track() {
-    let vp9 = MkvTrack { codec: b"V_VP9", private: &[], mapping: None };
+    let vp9 = MkvTrack { codec: b"V_VP9", private: &[], mapping: None, extra: &[] };
     let frame = [0x82, 0x49, 0x83, 0x42, 0x00];
     let o = open(&mkv(&vp9, &[group(&frame, 4, &PLUS)]).0);
     assert_eq!((video(&o).family, video(&o).hdr10plus), ("vp9", Hdr10Plus::Addition));
@@ -149,7 +107,7 @@ fn a_matroska_block_additional_marks_a_vp9_track() {
 /// An AV1 track's metadata OBU carries it.
 #[test]
 fn a_matroska_av1_metadata_obu_marks_the_track() {
-    let av1 = MkvTrack { codec: b"V_AV1", private: &[0x81, 0, 0x0C, 0], mapping: None };
+    let av1 = MkvTrack { codec: b"V_AV1", private: &[0x81, 0, 0x0C, 0], mapping: None, extra: &[] };
     let obu = |kind: u8, p: &[u8]| [&[kind << 3 | 0x02, p.len() as u8][..], p].concat();
     let tu = |msg: &[u8]| {
         let meta = [&[4][..], msg, &[0x80]].concat();
@@ -182,7 +140,7 @@ fn the_first_cluster_is_walked_in_bounded_reads() {
     let held = Caps::default().window as u64;
     assert!(log.iter().all(|n| n.at + n.len as u64 <= held), "{log:?}");
     // a VP9 frame of 1.5 MiB, its addition behind it is one small read at its head
-    let vp9 = MkvTrack { codec: b"V_VP9", private: &[], mapping: None };
+    let vp9 = MkvTrack { codec: b"V_VP9", private: &[], mapping: None, extra: &[] };
     let (b, _) = mkv(&vp9, &[group(&vec![0x82; 3 * MIB / 2], 4, &PLUS)]);
     let adds = b.windows(2).rposition(|w| w == [0x75, 0xA1]).unwrap() as u64;
     let (o, log) = open_with(&b, Want::ALL, Caps::default());

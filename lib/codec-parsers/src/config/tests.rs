@@ -552,3 +552,21 @@ fn depth_from_the_codec_configs() {
     assert_eq!(config_depth("h264/annexb", &[1, 100, 0, 31]), 8);
     assert_eq!(config_depth("vp8", &[]), 8);
 }
+
+#[test]
+fn a_vp9_private_says_what_it_states_and_what_its_profile_settles() {
+    let of = |private: &[u8]| {
+        let features = vp9_features(private);
+        (features.depth, features.chroma_format_idc)
+    };
+    assert_eq!(of(&[]), (None, None));
+    assert_eq!(of(&[1, 1, 2, 2, 1, 31, 3, 1, 10, 4, 1, 1]), (Some(10), Some(1)));
+    assert_eq!(of(&[4, 1, 0]), (None, Some(1)));
+    assert_eq!(of(&[4, 1, 3, 3, 1, 12]), (Some(12), Some(3)));
+    assert_eq!(of(&[1, 1, 0]), (Some(8), Some(1)), "profile 0 is 8 bit 4:2:0");
+    assert_eq!(of(&[1, 1, 1]), (Some(8), None), "profile 1 is not 4:2:0");
+    assert_eq!(of(&[1, 1, 2]), (None, Some(1)), "profile 2 is 10 or 12 bit");
+    assert_eq!(of(&[1, 1, 3]), (None, None));
+    assert_eq!(of(&[3, 0, 4, 1]), (None, None), "an empty value and one cut off");
+    assert_eq!(of(&[4, 1, 9]), (None, None), "a value it does not define");
+}

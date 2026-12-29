@@ -31,7 +31,8 @@ use profluens_video::color::{HdrStatic, StreamColor};
 pub use sniff::Kind;
 use sniff::{AviHeadError, MkvHeadError, Mp4HeadError};
 
-/// What an open reads past the tracks.
+/// What an open reads past the tracks. A Matroska VP9 track whose CodecPrivate leaves out its depth
+/// or chroma has its first block read for them whatever is asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Want {
     /// The Matroska Cues, the AVI idx1 and the MP4 sample tables, for demuxers that then read
@@ -178,6 +179,8 @@ pub struct TrackDesc {
     pub forced: bool,
     pub channels: u16,
     pub rate: u32,
+    /// Bits a sample. A Matroska VP9 track's from its first block where its CodecPrivate states
+    /// none, 0 where that is no plain keyframe.
     pub depth: u8,
     pub width: u32,
     pub height: u32,
@@ -197,7 +200,7 @@ pub struct TrackDesc {
     /// Decode this much before a seek target.
     pub seek_preroll_ns: u64,
     pub colour: StreamColor,
-    /// What the head's SPS or AV1 config states.
+    /// What the head's SPS, AV1 config or VP9 stream header states.
     pub chroma: Chroma,
     /// The speakers of an audio track as its head states them, a WAVE `dwChannelMask` bit each
     /// (`profluens_audio::layout`), as many as its channels.

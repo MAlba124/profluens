@@ -7,7 +7,7 @@ use profluens_containers::mp4::{Limits, Tables, Track, TrackKind as Mp4Kind, Unn
 
 use crate::parts::Index;
 use crate::plus::{KEY_READ, Key};
-use crate::{Brand, Desc, OpenError, TrackDesc, TrackKind, Want};
+use crate::{Brand, Chroma, Desc, OpenError, TrackDesc, TrackKind, Want};
 
 /// RFC 7845 section 4.6 asks Opus for 80 ms of decoding ahead of a seek target, the Opus in
 /// ISOBMFF mapping states the same roll.
@@ -126,7 +126,7 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
                 "h265/annexb" | "av1" => {
                     profluens_codec_parsers::config::config_depth(family, &e.config_record)
                 }
-                _ => 0,
+                _ => e.bit_depth.min(255) as u8,
             },
             _ => e.bit_depth.min(255) as u8,
         };
@@ -151,6 +151,8 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
         out.colour = e.colour;
         if family == "av1" {
             out.chroma = crate::sps::av1c_chroma(&e.config_record);
+        } else if let Some(idc) = e.chroma_format_idc {
+            out.chroma = Chroma::from_idc(u32::from(idc));
         }
         if let Reframer::Nal { length_size } = e.reframer {
             out.nal_length = length_size.min(255) as u8;

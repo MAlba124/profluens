@@ -567,21 +567,41 @@ pub fn config_depth(family: &str, codec_private: &[u8]) -> u8 {
             Some(b) if b & 0x40 != 0 => 10,
             _ => 8,
         },
-        "vp9" => {
-            let mut at = 0;
-            while let (Some(&id), Some(&len)) = (codec_private.get(at), codec_private.get(at + 1)) {
-                let value = codec_private.get(at + 2..at + 2 + usize::from(len));
-                if id == 3
-                    && let Some(&d) = value.and_then(|v| v.first())
-                {
-                    return d;
-                }
-                at += 2 + usize::from(len);
-            }
-            8
-        }
+        "vp9" => vp9_features(codec_private).depth.unwrap_or(8),
         _ => 8,
     }
+}
+
+/// What a Matroska VP9 CodecPrivate states, a list of features each an id, a length and a value
+/// (WebM codec mapping). It is optional and may leave any of them out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Vp9Features {
+    pub depth: Option<u8>,
+    /// As H.264's `chroma_format_idc`, 1 for 4:2:0, 2 for 4:2:2, 3 for 4:4:4.
+    pub chroma_format_idc: Option<u8>,
+}
+
+pub fn vp9_features(codec_private: &[u8]) -> Vp9Features {
+    let (mut out, mut profile, mut at) = (Vp9Features::default(), None, 0);
+    while let (Some(&id), Some(&len)) = (codec_private.get(at), codec_private.get(at + 1)) {
+        let value = codec_private.get(at + 2..at + 2 + usize::from(len)).and_then(|v| v.first());
+        match (id, value) {
+            (1, Some(&stated)) => profile = Some(stated),
+            (3, Some(&stated)) => out.depth = Some(stated),
+            // 0 and 1 are 4:2:0 by where the samples lie
+            (4, Some(&stated @ 0..=3)) => out.chroma_format_idc = Some(stated.max(1)),
+            _ => {}
+        }
+        at += 2 + usize::from(len);
+    }
+    // profiles 0 and 1 are 8 bit, 0 and 2 are 4:2:0 (VP9 bitstream section 7.2)
+    if matches!(profile, Some(0 | 1)) {
+        out.depth = out.depth.or(Some(8));
+    }
+    if matches!(profile, Some(0 | 2)) {
+        out.chroma_format_idc = out.chroma_format_idc.or(Some(1));
+    }
+    out
 }
 
 /// The luma depth the first SPS of an avcC or hvcC states.

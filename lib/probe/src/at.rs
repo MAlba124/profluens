@@ -46,7 +46,7 @@ enum Stage {
     Idx1(Idx1At),
     Bare(Box<profluens_containers::bare::OpenAt>),
     /// A first key unit past the `pre` bytes of it held, or the bytes a Matroska walk wants, for
-    /// [`crate::TrackDesc::hdr10plus`].
+    /// [`crate::TrackDesc::hdr10plus`] and a VP9 track's depth and chroma.
     Key {
         pre: usize,
     },
@@ -120,7 +120,7 @@ pub struct OpenAt {
 }
 
 /// The read of a first Cluster's Timestamp, room for the elements ahead of it.
-const BEGIN_READ: usize = 4 << 10;
+pub(crate) const BEGIN_READ: usize = 4 << 10;
 
 impl OpenAt {
     pub fn new(len: u64, want: Want, caps: Caps) -> OpenAt {
@@ -556,8 +556,9 @@ impl OpenAt {
 
     fn mkv_done(&mut self) -> Result<Option<Need>, OpenError> {
         let first = self.mkv.parsed.first_cluster;
-        if self.want.hdr10plus && first > 0 && first < self.len {
-            self.walk = Some(mkv::Walk::new(first, self.len, &self.desc.tracks));
+        if first > 0 && first < self.len {
+            let hdr10plus = self.want.hdr10plus;
+            self.walk = Some(mkv::Walk::new(first, self.len, &self.desc.tracks, hdr10plus));
         }
         self.index = Index::Mkv(Arc::new(take(&mut self.mkv.parsed)));
         self.begin = Some(first).filter(|&at| self.want.index && at > 0 && at < self.len);

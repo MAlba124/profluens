@@ -221,6 +221,12 @@ impl State {
             if let Some(codec) = nal {
                 t.colour.hdr = sps::sei_hdr(codec, sniff);
             }
+            if kind == TrackKind::Video && info.dovi_len > 0 {
+                t.colour.dovi = profluens_video::dovi::DoviConfig::from_ts_descriptor(
+                    &info.dovi[..usize::from(info.dovi_len)],
+                )
+                .ok();
+            }
             if let Some((rate, channels)) = es::audio(family, sniff) {
                 (t.rate, t.channels) = (rate, channels);
             }
@@ -342,5 +348,25 @@ mod tests {
         let tail = [data[half..].to_vec(), later.clone()].concat();
         let summed = lasts(&data[..half], &tail);
         assert!(summed.abs_diff(2 * whole) < 100_000_000, "{summed} for twice {whole}");
+    }
+
+    #[test]
+    fn dovi_descriptor_in_pmt_reaches_track_colour() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../plugins/containers/tests/fixtures/tsduck/dvb_descriptors.ts"
+        );
+        let data = std::fs::read(path).expect("dvb_descriptors fixture");
+        let mut scan = Scan::new().expect("scan");
+        scan.push(&data);
+        let mut desc = Desc::default();
+        let _ = scan.finish(&mut desc, false).expect("describe");
+        let video =
+            desc.tracks.iter().find(|track| track.kind == TrackKind::Video).expect("video track");
+        let dovi = video.colour.dovi.expect("PMT Dolby Vision descriptor surfaced");
+        assert_eq!(
+            (dovi.profile, dovi.level, dovi.rpu, dovi.el, dovi.bl, dovi.compat_id),
+            (8, 6, true, false, true, 1)
+        );
     }
 }

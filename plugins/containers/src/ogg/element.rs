@@ -46,7 +46,7 @@ use crate::ogg::page::GRANULE_NONE;
 #[cfg(feature = "ogg_demux")]
 use crate::ogg::reader::{OggReader, Packet};
 #[cfg(feature = "ogg_demux")]
-use crate::ogg::seek::{Bisect, Landing, Step};
+use crate::ogg::seek::{Bisect, Landing, PROBE_LEN, Step};
 #[cfg(feature = "ogg_demux")]
 use crate::ogg::streams::{channels_of, scan_head};
 #[cfg(feature = "ogg_mux")]
@@ -1504,9 +1504,16 @@ impl OggDemux {
             return;
         }
         let (step, from) = (bisect.step(), *from);
+        let budget = ctx.pool_stats().bytes_budget;
+        let step = match step {
+            Step::Probe { at, len } if budget >= u64::from(PROBE_LEN) => {
+                Step::Probe { at, len: u64::from(len).min(budget) as u32 }
+            }
+            step => step,
+        };
         match step {
             // A pool that cannot hold the probe never will, so the seek lands as planned.
-            Step::Probe { len, .. } if u64::from(len) > ctx.pool_stats().bytes_budget => {
+            Step::Probe { len, .. } if u64::from(len) > budget => {
                 log!(&*ctx, Level::Warn, "seek_probe_unread", bytes = len, at = from.to_byte);
                 self.land(None, from)
             }

@@ -310,3 +310,87 @@ fn a_bitrate_ten_times_another_halfway_still_lands_within_the_cap() {
         assert!(most.max(known) <= 14, "heavy first {heavy}: {most} probes, {known} known");
     }
 }
+
+/// The pages of one packet of `len` bytes, the one it ends on alone has a granule, as libogg
+/// writes them.
+fn packet(out: &mut Vec<u8>, granule: u64, len: usize, seq: &mut u32) {
+    let mut lacing = vec![255u8; len / 255];
+    lacing.push((len % 255) as u8);
+    let count = lacing.len().div_ceil(255);
+    for (nth, part) in lacing.chunks(255).enumerate() {
+        let body = vec![0x55; part.iter().map(|&lace| usize::from(lace)).sum()];
+        let granule = if nth + 1 == count { granule } else { GRANULE_NONE };
+        write_page(out, u8::from(nth > 0), granule, KEY, *seq, part, &body);
+        *seq += 1;
+    }
+}
+
+/// Three minutes, a page a second, behind tags of `art` bytes, a packet of `large` bytes at every
+/// 30th second. With where the page a seek to each second lands on starts.
+fn covered(art: usize, large: usize) -> (Vec<u8>, Vec<(u64, u64)>) {
+    let (mut data, mut pages, mut seq) = (Vec::new(), Vec::new(), 1);
+    write_page(&mut data, 2, 0, KEY, 0, &[19], &[1; 19]);
+    packet(&mut data, 0, art, &mut seq);
+    for second in 1..=180u64 {
+        let len = if second % 30 == 0 { large } else { 16_000 };
+        packet(&mut data, second * 1000, len, &mut seq);
+        let last = len / 255 % 255 * 255 + len % 255 + len / 255 % 255 + 1 + 27;
+        pages.push((data.len() as u64 - last as u64, second * 1000));
+    }
+    (data, pages)
+}
+
+/// A probe that fell into a cover once took all behind it for later than the target, every seek
+/// up to the 46th second went to the start of the file.
+#[test]
+fn a_seek_reads_on_through_a_packet_longer_than_a_probe() {
+    let mut most = 0;
+    for (art, large) in [(300, 16_000), (300_000, 16_000), (1 << 20, 16_000), (5_000, 400_000)] {
+        let (data, pages) = covered(art, large);
+        for target in (1_000..181_000).step_by(500) {
+            for end in [None, Some(180_000_000_000)] {
+                let (got, probes) = land_ending(CLOCK, &data, target * 1_000_000, end);
+                let got = got.map(|l| (l.at, l.granule));
+                assert_eq!(got, want(&pages, target), "{art} {large} target {target} {end:?}");
+                most = most.max(probes);
+            }
+        }
+    }
+    assert!(most <= PROBES_MAX / 2, "{most} probes");
+}
+
+/// A cover is read through once a seek at most, whatever probes fall into it.
+#[test]
+fn a_seek_behind_a_cover_reads_it_once() {
+    let (data, _) = covered(4 << 20, 16_000);
+    for target in [0, 1_000, 5_000, 60_000] {
+        let mut bisect = Bisect::new(KEY, CLOCK, target * 1_000_000, data.len() as u64)
+            .ending(Some(180_000_000_000));
+        let mut bytes = 0;
+        while let Step::Probe { at, len } = bisect.step() {
+            assert!(u64::from(len) <= ONWARD_MAX);
+            bytes += len as usize;
+            bisect.served(at, &data[at as usize..at as usize + len as usize]);
+        }
+        assert!(bytes <= (4 << 20) + (2 << 20), "target {target}, {bytes} bytes");
+    }
+}
+
+/// Probes come back cut to a page's size where the pool holds no more.
+#[test]
+fn a_seek_goes_on_from_reads_shorter_than_asked() {
+    let (data, pages) = covered(300_000, 200_000);
+    for target in (1_000..181_000).step_by(1_700) {
+        let mut bisect = Bisect::new(KEY, CLOCK, target * 1_000_000, data.len() as u64);
+        let landing = loop {
+            match bisect.step() {
+                Step::Land(landing) => break landing,
+                Step::Probe { at, len } => {
+                    let from = at as usize;
+                    bisect.served(at, &data[from..from + len.min(PROBE_LEN) as usize]);
+                }
+            }
+        };
+        assert_eq!(landing.map(|l| (l.at, l.granule)), want(&pages, target), "target {target}");
+    }
+}

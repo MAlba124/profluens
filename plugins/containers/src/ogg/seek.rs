@@ -12,6 +12,9 @@ pub const PROBE_LEN: u32 = 64 << 10;
 /// Probes a seek takes at most before landing on the best page found.
 pub const PROBES_MAX: u32 = 48;
 
+/// The bytes a read behind a probe without a time grows to.
+const ONWARD_MAX: u64 = 512 << 10;
+
 /// A page a seek lands on, its first byte, granule and that granule's stream time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Landing {
@@ -44,6 +47,16 @@ enum Phase {
     Keyframe { found: Landing },
 }
 
+/// A probe that met no page with a time, read on until one or `hi`. The pages of a packet longer
+/// than a probe have none, a cover in the tags is one.
+#[derive(Clone, Copy, Debug)]
+struct Onward {
+    /// Where the probe started.
+    origin: u64,
+    at: u64,
+    len: u64,
+}
+
 /// A seek's search for its landing page.
 #[derive(Clone, Debug)]
 pub struct Bisect {
@@ -64,7 +77,7 @@ pub struct Bisect {
     /// The bracket's width before the last probe.
     span: u64,
     probes: u32,
-    whole: Option<u64>,
+    onward: Option<Onward>,
     phase: Phase,
     /// Where the stream's pages start, a chained link's first byte.
     floor: u64,
@@ -87,7 +100,7 @@ impl Bisect {
             halve: false,
             span: len,
             probes: 0,
-            whole: None,
+            onward: None,
             phase: Phase::Target,
             floor: 0,
         }
@@ -127,8 +140,8 @@ impl Bisect {
         if self.lo >= self.hi || self.probes >= PROBES_MAX {
             return None;
         }
-        let (at, len) = match self.whole {
-            Some(at) => (at, MAX_PAGE_SIZE as u64),
+        let (at, len) = match self.onward {
+            Some(on) => (on.at, on.len.min(self.hi.saturating_sub(on.at) + MAX_PAGE_SIZE as u64)),
             None if self.hi - self.lo <= PROBE_LEN as u64 => {
                 (self.lo, self.hi - self.lo + PROBE_LEN as u64)
             }
@@ -163,12 +176,12 @@ impl Bisect {
 
     /// The bytes read at `at` for the last probe.
     pub fn served(&mut self, at: u64, data: &[u8]) {
-        if self.whole.is_none() {
+        if self.onward.is_none() {
             self.span = self.hi.saturating_sub(self.lo);
         }
         self.read(at, data);
-        // a page read again finishes the probe it was cut from
-        if self.whole.is_none() {
+        // the reads on from a probe finish it
+        if self.onward.is_none() {
             self.halve = !self.halve && self.hi.saturating_sub(self.lo) > self.span / 2;
         }
         self.rewind();
@@ -185,14 +198,15 @@ impl Bisect {
             return;
         };
         self.phase = Phase::Keyframe { found };
-        (self.target, self.lo, self.hi, self.best, self.whole) =
+        (self.target, self.lo, self.hi, self.best, self.onward) =
             (key, self.floor, found.at, None, None);
         (self.lo_ns, self.hi_ns, self.halve) = (0, Some(found.ns), false);
     }
 
     fn read(&mut self, at: u64, data: &[u8]) {
         self.probes += 1;
-        let reread = self.whole.take();
+        let last = self.onward.take();
+        let origin = last.map_or(at, |on| on.origin);
         let sweeps = at <= self.lo;
         let mut found = false;
         let mut covered = at + data.len() as u64 >= self.hi;
@@ -215,9 +229,9 @@ impl Bisect {
                 // now, the read is cut in turn and a target far past creeps on a read a probe.
                 Err(PageError::NeedMoreHeader | PageError::NeedMoreBody) if found => return,
                 Err(PageError::NeedMoreHeader | PageError::NeedMoreBody) => {
-                    match reread == Some(start) {
-                        true => self.hi = self.hi.min(start),
-                        false => self.whole = Some(start),
+                    match last.is_some() && start == at {
+                        true => self.hi = self.hi.min(origin),
+                        false => self.go_on(origin, start, last),
                     }
                     return;
                 }
@@ -243,7 +257,7 @@ impl Bisect {
                 continue;
             };
             if ns > self.target {
-                self.hi = self.hi.min(if found { start } else { at });
+                self.hi = self.hi.min(if found { start } else { origin });
                 self.hi_ns = Some(self.hi_ns.map_or(ns, |h| h.min(ns)));
                 return;
             }
@@ -252,11 +266,19 @@ impl Bisect {
             (self.lo, self.lo_ns) = (self.lo.max(end), ns);
         }
         if !found {
-            match covered || reread == Some(at) || data.len() >= MAX_PAGE_SIZE {
-                true => self.hi = self.hi.min(at),
-                false => self.whole = Some(at),
+            // a capture pattern cut at the end is met by the next read
+            let next = from.max(data.len().saturating_sub(CAPTURE_PATTERN.len() - 1));
+            match covered || next == 0 {
+                true => self.hi = self.hi.min(origin),
+                false => self.go_on(origin, at + next as u64, last),
             }
         }
+    }
+
+    /// Reads on at `at` from the probe at `origin`, twice as much as the read before.
+    fn go_on(&mut self, origin: u64, at: u64, last: Option<Onward>) {
+        let len = last.map_or(MAX_PAGE_SIZE as u64, |on| (on.len * 2).min(ONWARD_MAX));
+        self.onward = Some(Onward { origin, at, len });
     }
 }
 

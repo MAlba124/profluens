@@ -1288,6 +1288,33 @@ fn an_audio_seek_before_the_first_page_ends_reads_the_headers_again() {
     }
 }
 
+/// A comment of many pages, as a cover is, lies where the first probes fall. The seek reads on
+/// behind it to the page of its target, in a pool that holds two pages too.
+#[test]
+fn a_pulled_seek_lands_behind_a_comment_of_600_kib() {
+    let tags = std::env::temp_dir().join("pf_ogg_pull_cover.ffmeta");
+    let part = std::env::temp_dir().join(format!("pf_ogg_pull_cover_{}", std::process::id()));
+    std::fs::write(&part, format!(";FFMETADATA1\ncomment={}\n", "x".repeat(600 << 10))).unwrap();
+    std::fs::rename(&part, &tags).unwrap();
+    let noise = "anoisesrc=d=60:a=0.4:r=48000:seed=3";
+    let tags = tags.to_str().unwrap();
+    let args = ["-f", "lavfi", "-i", noise, "-i", tags, "-map_metadata", "1", "-map", "0:a"];
+    let codec = ["-c:a", "libopus", "-b:a", "96k"];
+    let Some(path) = ffmpeg_args("cover.opus", &[&args[..], &codec].concat()) else { return };
+    let data = std::fs::read(&path).unwrap();
+    assert!(data.len() > 1 << 20, "the comment is in");
+    for pools in [Pools::Player, Pools::Tight] {
+        for seconds in [2, 5, 20, 50] {
+            let target = seconds * 1_000_000_000;
+            let want = landed(&data, target);
+            let seek = Seek { after: 4, to_byte: data.len() as u64 / 2, at: Timestamp(target) };
+            let pull = demux(&path, Opts { stepped: Some(1), seek: Some(seek), pools, ..PULL });
+            assert!(pull.evs.contains(&Ev::Flush), "{seconds} s: sought before the end");
+            assert_same(&want, behind_flush(&pull.evs), &format!("{seconds} s"));
+        }
+    }
+}
+
 /// The key stream's timed pages, their first byte and granule, walked from byte 0.
 fn timed_pages(data: &[u8], key: u32) -> Vec<(u64, u64)> {
     let (mut at, mut out) = (0, Vec::new());

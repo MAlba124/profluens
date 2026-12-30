@@ -1,5 +1,8 @@
+// SPDX-FileCopyrightText: 2006-2008 Tim-Philipp Müller <tim centricular net>
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported to Rust and changed in 2026, from GStreamer's `tmplayerparse.c`, LGPL-2.0-or-later.
+// Test inputs are from its `tests/check/elements/subparse.c`.
 
 //! TMPlayer parser, a port of the C `tmplayer_parse_line`. See `specs/tmplayer.md`.
 

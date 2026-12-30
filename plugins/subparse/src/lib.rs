@@ -7,7 +7,8 @@
 //! # License
 //!
 //! This crate is LGPL-2.1-or-later, the text is in its `LICENSE` file. Its parsers are ports of
-//! the GStreamer subparse elements. The rest of the profluens workspace is MIT.
+//! the GStreamer subparse elements, changed since, with some of GLib's markup escaping. Each ported
+//! file names its source and the authors of it. The rest of the profluens workspace is MIT.
 
 // The one audited exception is `pod`, the record casts of the wire layouts.
 #![deny(unsafe_code)]

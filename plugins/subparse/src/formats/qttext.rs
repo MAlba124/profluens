@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: 2009 Thiago Santos <thiago.sousa.santos collabora co uk>
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported to Rust and changed in 2026, from GStreamer's `qttextparse.c`, LGPL-2.0-or-later.
 
 //! QTtext parser, a port of `qttextparse.c`. See `specs/qttext.md`.
 

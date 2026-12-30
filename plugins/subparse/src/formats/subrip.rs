@@ -1,5 +1,16 @@
+// SPDX-FileCopyrightText: 1999 Erik Walthinsen <omega@cse.ogi.edu>
+// SPDX-FileCopyrightText: 2004 Ronald S. Bultje <rbultje@ronald.bitfreak.net>
+// SPDX-FileCopyrightText: 2006 Tim-Philipp Müller <tim centricular net>
+// SPDX-FileCopyrightText: 2016 Philippe Normand <pnormand@igalia.com>
+// SPDX-FileCopyrightText: 2016 Jan Schmidt <jan@centricular.com>
+// SPDX-FileCopyrightText: 2000, 2003 Red Hat, Inc.
+// SPDX-FileCopyrightText: 2007, 2008 Ryan Lortie <desrt@desrt.ca>
+// SPDX-FileCopyrightText: 2006-2008 Tim-Philipp Müller <tim centricular net>
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported to Rust and changed in 2026, from GStreamer's `gstsubparse.c`, LGPL-2.0-or-later.
+// `g_markup_escape_text` is from GLib's `gmarkup.c`, LGPL-2.1-or-later.
+// Test inputs are from GStreamer's `tests/check/elements/subparse.c`.
 
 //! SubRip (`.srt`) parser, a port of the C `parse_subrip`. See `specs/subrip.md`.
 

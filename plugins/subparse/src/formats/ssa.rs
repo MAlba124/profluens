@@ -1,5 +1,7 @@
+// SPDX-FileCopyrightText: 2006 Tim-Philipp Müller <tim centricular net>
 // SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported to Rust and changed in 2026, from GStreamer's `gstssaparse.c`, LGPL-2.0-or-later.
 
 //! SSA / ASS parser, a port of the C `ssaparse`. See `specs/ssa.md`.
 

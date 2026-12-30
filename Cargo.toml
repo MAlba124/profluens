@@ -33,9 +33,9 @@ members = [
 
 [workspace.dependencies]
 # From git until its next release, a patch would not reach a build outside the workspace.
-stein-arena = { version = "0.2.0", git = "https://github.com/MAlba124/steinlibs", rev = "c0f9ba9b6269ba16799998a5e40083cdd68398c9" }
+stein-arena = { version = "0.2.0", git = "https://github.com/MAlba124/steinlibs", rev = "4ce953d0162ee763cc3dec853d4b34296a6f79a4" }
 # No default driver feature.
-stein-io = { version = "0.2.0", git = "https://github.com/MAlba124/steinlibs", rev = "c0f9ba9b6269ba16799998a5e40083cdd68398c9", default-features = false }
+stein-io = { version = "0.2.0", git = "https://github.com/MAlba124/steinlibs", rev = "4ce953d0162ee763cc3dec853d4b34296a6f79a4", default-features = false }
 
 # A stub stands in for what a Kani proof leaves out of its claim.
 [workspace.metadata.kani.unstable]

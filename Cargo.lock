@@ -963,7 +963,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 [[package]]
 name = "stein-arena"
 version = "0.2.0"
-source = "git+https://github.com/MAlba124/steinlibs?rev=c0f9ba9b6269ba16799998a5e40083cdd68398c9#c0f9ba9b6269ba16799998a5e40083cdd68398c9"
+source = "git+https://github.com/MAlba124/steinlibs?rev=4ce953d0162ee763cc3dec853d4b34296a6f79a4#4ce953d0162ee763cc3dec853d4b34296a6f79a4"
 dependencies = [
  "rustix",
 ]
@@ -971,7 +971,7 @@ dependencies = [
 [[package]]
 name = "stein-io"
 version = "0.2.0"
-source = "git+https://github.com/MAlba124/steinlibs?rev=c0f9ba9b6269ba16799998a5e40083cdd68398c9#c0f9ba9b6269ba16799998a5e40083cdd68398c9"
+source = "git+https://github.com/MAlba124/steinlibs?rev=4ce953d0162ee763cc3dec853d4b34296a6f79a4#4ce953d0162ee763cc3dec853d4b34296a6f79a4"
 dependencies = [
  "io-uring",
  "libc",

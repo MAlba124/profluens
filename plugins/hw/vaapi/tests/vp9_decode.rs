@@ -4,8 +4,8 @@
 //! - `resilient_176x144.ivf`: 12 frames, `-error-resilient 1 -aq-mode 3 -deadline realtime`
 //! - `lossless_96x64.ivf`: 6 frames, `-lossless 1`
 //! - `p2_160x96.ivf`: 16 frames, `-pix_fmt yuv420p10le -profile:v 2 -crf 30 -g 8`
-//! - `svc_1280x720.ivf`: the first 3 superframes of libvpx's vp90-2-22-svc_1280x720_3.ivf, spatial
-//!   layers of 320x180, 640x360 and 1280x720 each
+//! - `svc_1280x720.ivf`: 3 superframes of `gen/vp9_svc.c` with libvpx 1.17.0, spatial layers of
+//!   320x180, 640x360 and 1280x720 each
 
 // Test code.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -335,7 +335,7 @@ fn inter_frames_outgrowing_the_key_frame_decode_and_a_superframe_shows_its_top_l
     assert_eq!(pts, [0, FRAME_NS, 2 * FRAME_NS], "one frame per superframe");
     // libvpx's frames, iHD decodes VP9 bit exact
     let sums: Vec<u64> = got.frames.iter().map(|(_, f)| fnv(f)).collect();
-    assert_eq!(sums, [0x179d_90ee_cb56_2302, 0x15d7_cae8_7036_0e13, 0x3335_03d2_898f_d9b2]);
+    assert_eq!(sums, [0x83ce_14d3_e90b_064c, 0x6e44_2655_e8e2_d65f, 0x69a2_9999_e48c_71fb]);
 }
 
 struct Importer {

@@ -1,5 +1,5 @@
-//! `vaapivp9enc`, VP9 Profile 0 and 2 through VA-API on the [`encshell`],
-//! after ffmpeg's `vaapi_encode_vp9.c`. Not yet run on VP9 encode hardware.
+//! `vaapivp9enc`, VP9 Profile 0 and 2 through VA-API on the [`encshell`]. The parameters are those
+//! of `va_enc_vp9.h`, the driver writes the headers. Not yet run on VP9 encode hardware.
 
 // the elements are public over a codec trait and an engine that stay this crate's
 #![allow(private_bounds, private_interfaces)]
@@ -21,6 +21,7 @@ use crate::gpuframe::GpuFrameChannel;
 use crate::va::{Buffer as VaBuffer, Display, VaResult};
 
 const CTRL_LAST: u32 = 1;
+/// The defaults of FFmpeg's `vp9_vaapi`, this and the sharpness.
 const LOOP_FILTER: u8 = 16;
 const SHARPNESS: u8 = 4;
 const MAX_TILE_WIDTH: u32 = 4096;

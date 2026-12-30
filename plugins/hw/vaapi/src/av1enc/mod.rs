@@ -1,5 +1,6 @@
-//! `vaapiav1enc`, AV1 Main through VA-API on the [`encshell`], after
-//! ffmpeg's `vaapi_encode_av1.c`. Not yet run on AV1 encode hardware.
+//! `vaapiav1enc`, AV1 Main through VA-API on the [`encshell`]. The parameters are those of
+//! `va_enc_av1.h`, the headers those of the AV1 specification. Where a choice is also the one
+//! FFmpeg's `av1_vaapi` makes it says so. Not yet run on AV1 encode hardware.
 
 // the elements are public over a codec trait and an engine that stay this crate's
 #![allow(private_bounds, private_interfaces)]
@@ -100,6 +101,15 @@ pub(crate) struct State {
 
 pub struct Av1;
 
+/// Whether frames state TX_MODE_SELECT, None where the driver takes neither mode they can state.
+/// The header has one bit to tell it from TX_MODE_LARGEST (AV1 5.9.21). ONLY_4X4 is that of a
+/// lossless frame, and `base_q_idx` is never 0 here. Bit n of `support` is mode n.
+fn tx_select(support: u32) -> Option<bool> {
+    let taken = |mode: &u32| support >> mode & 1 == 1;
+    let mode = [TX_MODE_SELECT, TX_MODE_LARGEST].into_iter().find(taken)?;
+    Some(mode == TX_MODE_SELECT)
+}
+
 pub(crate) fn state(
     ext2: u32,
     cfg: &Settings,
@@ -107,20 +117,15 @@ pub(crate) fn state(
     coded: (u32, u32),
 ) -> Result<State, K> {
     let size_len = field(ext2, l::EXT2_OBU_SIZE_BYTES_MINUS1) as usize + 1;
-    let tx = field(ext2, l::EXT2_TX_MODE_SUPPORT);
-    // ONLY_4X4 left out, coded lossless is not done
-    let tx_select = match (tx & 0x04 != 0, tx & 0x02 != 0) {
-        (true, _) => true,
-        (false, true) => false,
-        _ => return Err(K::DriverLacks("an AV1 transform mode this encoder writes")),
-    };
+    let tx_select = tx_select(field(ext2, l::EXT2_TX_MODE_SUPPORT))
+        .ok_or(K::DriverLacks("an AV1 transform mode this encoder writes"))?;
     let tiles = Tiles::single(fmt.width, fmt.height)
         .ok_or(K::DriverLacks("an AV1 frame of more than one tile"))?;
     let fps = if fmt.fps.0 > 0 { f64::from(fmt.fps.0) / f64::from(fmt.fps.1.max(1)) } else { 0.0 };
     let level_idx = obu::level_idx(coded.0, coded.1, fps);
     let seq = Sequence {
         level_idx,
-        // past the table, the maximum parameters level at the high tier, as ffmpeg has it
+        // level 31 has no constraints a tier could change (AV1 A.3), FFmpeg says high too
         tier: u8::from(level_idx == 31),
         width: fmt.width,
         height: fmt.height,
@@ -150,6 +155,8 @@ pub(crate) fn seq_param(st: &State, cfg: &Settings) -> SeqParam {
     s
 }
 
+/// Each picture refers to the one before alone and takes the slot that one is not in. FFmpeg's
+/// `av1_vaapi` lays its P frames out the same way.
 pub(crate) fn frame(p: &Picture, prev_slot: u8, st: &State, cfg: &Settings) -> (Frame, u8) {
     let slot = if p.key { 0 } else { 1 - prev_slot };
     let f = Frame {
@@ -355,6 +362,17 @@ mod tests {
                 .unwrap();
         assert!(!largest.tx_select);
         assert!(state(0, &Settings::default(), fmt(), (1920, 1088)).is_err(), "no transform mode");
+    }
+
+    #[test]
+    fn frames_state_the_best_transform_mode_the_driver_takes() {
+        // only 4x4, largest and select from the low bit up
+        let want = [None, None, Some(false), Some(false)];
+        for support in 0..8 {
+            let select = support & 1 << TX_MODE_SELECT != 0;
+            let want = if select { Some(true) } else { want[support as usize] };
+            assert_eq!(tx_select(support), want, "{support:03b}");
+        }
     }
 
     #[test]

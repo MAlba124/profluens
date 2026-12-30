@@ -1,6 +1,6 @@
 //! What every encoder shares, the pads, the display, the input and output ends in a [`Shell`], the
 //! rate control in a [`Rate`]. And the element of VP9 and AV1, a `Codec` gives the profile and the
-//! parameter buffers. Written after ffmpeg's `vp9_vaapi` and `av1_vaapi`.
+//! parameter buffers.
 
 // the elements are public over a codec trait and an engine that stay this crate's
 #![allow(private_bounds, private_interfaces)]
@@ -571,6 +571,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
+        // the quantizer is the default of FFmpeg's `vp9_vaapi`
         Settings { qindex: 100, gop: 60, bitrate_kbps: 0, low_power: true }
     }
 }

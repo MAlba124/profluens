@@ -1348,3 +1348,1128 @@ fn the_picture_of_a_segment_keeps_its_time_however_long_the_sound_goes_on_behind
     let sounds = |from: u64| (0..=28).map(move |at| from * SECOND + at * SECOND / 2);
     assert_eq!(stamps(1), sounds(4).chain(sounds(30)).collect::<Vec<_>>());
 }
+
+/// Seeking onto or ahead of a PCR discontinuity_indicator reuses the recorded time base instead
+/// of re-anchoring onto stale pre-seek timestamps.
+#[test]
+fn a_seek_onto_a_pcr_discontinuity_keeps_its_recorded_time_base() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    // Set discontinuity_indicator on the first PCR packet of part 2.
+    let marked = part2.as_chunks_mut::<188>().0.iter_mut().any(|packet| {
+        let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+        let afc = (packet[3] >> 4) & 3;
+        if pid == 0x100 && afc >= 2 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+            packet[5] |= 0x80;
+            true
+        } else {
+            false
+        }
+    });
+    assert!(marked, "first PCR packet of part 2 found");
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+
+    let build = |pipe: &mut Pipeline| {
+        let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+        let demux = pipe.add(TsDemux::new(file.clone()));
+        pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+        pipe.set_select_all(false);
+        let _ = pipe.preroll().expect("preroll");
+        let video_rec = Arc::new(Mutex::new(Recorded::default()));
+        for stream_idx in [0u32, 1] {
+            let pad = pipe.select(demux, stream_idx).expect("select");
+            let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+            let sink = pipe.add(RecSink { rec });
+            pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+        }
+        (demux, video_rec)
+    };
+
+    let mut linear = Pipeline::new();
+    let (demux_id, linear_rec) = build(&mut linear);
+    linear.run().expect("linear run");
+    let index = linear.index(demux_id).expect("grown index");
+    let linear_units = linear_rec.lock().unwrap().units.clone();
+    let to_stamps = |list: &[(Option<u64>, usize, u32)]| -> Vec<(Option<u64>, usize)> {
+        list.iter().map(|entry| (entry.0, entry.1)).collect()
+    };
+    let expected_all = to_stamps(&linear_units);
+    let half = base.len() as u64;
+    let keys: Vec<(u64, u64)> =
+        index.entries.iter().map(|entry| (entry.byte, entry.time_ns)).collect();
+    assert!(keys.iter().any(|entry| entry.0 < half) && keys.iter().any(|entry| entry.0 >= half));
+
+    for &(byte, time_ns) in &keys {
+        let clock = MockClock::starting_at(Timestamp::from_secs(1));
+        let debug = profluens_core::log::DebugSpec::default();
+        let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+        let (_, rec) = build(&mut pipe);
+        let control = pipe.control();
+        let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+        while rec.lock().unwrap().units.len() < 36 {
+            stepped.service();
+            let group =
+                (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready before seek");
+            stepped.pass(group).expect("pass");
+        }
+        let before = rec.lock().unwrap().units.len();
+        let target_ts = Timestamp(time_ns);
+        control
+            .seek_bytes(target_ts, &[(profluens_core::command::ALL, byte, target_ts)])
+            .expect("seek_bytes");
+        assert!(step_through(&mut stepped), "seek run ends");
+        stepped.finish().expect("finish");
+        let after = to_stamps(&rec.lock().unwrap().units[before..]);
+        let start = linear_units
+            .iter()
+            .position(|unit| unit.0 == Some(time_ns) && (unit.2 & BufferFlags::KEYFRAME.0 != 0))
+            .expect("matching keyframe");
+        assert_eq!(after, expected_all[start..], "seek to {time_ns} at byte {byte}");
+    }
+}
+
+/// Seeking directly onto an unvisited PCR discontinuity_indicator with a backward clock reset
+/// anchors cleanly instead of wrapping +26.5 hours against the initial span.
+#[test]
+fn a_seek_to_an_unvisited_pcr_discontinuity_does_not_wrap() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    let splice_rel = part2
+        .as_chunks_mut::<188>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .find_map(|(idx, packet)| {
+            let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+            let afc = (packet[3] >> 4) & 3;
+            if pid == 0x100 && afc >= 2 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+                packet[5] |= 0x80;
+                Some((idx * 188) as u64)
+            } else {
+                None
+            }
+        })
+        .expect("first PCR packet of part 2");
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+    let splice_byte = base.len() as u64 + splice_rel;
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for stream_idx in [0u32, 1] {
+        let pad = pipe.select(demux, stream_idx).expect("select");
+        let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    // Read only 2 frames of part 1 so part 2 at splice_byte is completely unvisited.
+    while video_rec.lock().unwrap().units.len() < 2 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let before = video_rec.lock().unwrap().units.len();
+    assert!(before < 10);
+
+    let target_ns = 2 * SECOND;
+    let target_ts = Timestamp(target_ns);
+    control
+        .seek_bytes(target_ts, &[(profluens_core::command::ALL, splice_byte, target_ts)])
+        .expect("seek to unvisited break");
+    assert!(step_through(&mut stepped), "run ends");
+    stepped.finish().expect("finish");
+
+    let after_stamps: Vec<u64> =
+        video_rec.lock().unwrap().units[before..].iter().filter_map(|unit| unit.0).collect();
+    assert_eq!(after_stamps.len(), 30, "all 30 frames of part 2 emitted");
+    assert_eq!(after_stamps[0], target_ns, "anchored cleanly at seek target without wrap");
+    assert!(after_stamps.windows(2).all(|pair| pair[0] < pair[1]), "monotonic part 2 stamps");
+    assert!(*after_stamps.last().unwrap() < 5 * SECOND, "no 26.5-hour wrap");
+}
+
+/// Replaying across a recorded PCR discontinuity when a different track arrives first reuses
+/// the recorded break span rather than re-anchoring or inserting a duplicate span.
+#[test]
+fn a_replayed_pcr_discontinuity_with_different_first_track_reuses_span() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    let splice_rel = part2
+        .as_chunks_mut::<188>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .find_map(|(idx, packet)| {
+            let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+            let afc = (packet[3] >> 4) & 3;
+            if pid == 0x100 && afc >= 2 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+                packet[5] |= 0x80;
+                Some((idx * 188) as u64)
+            } else {
+                None
+            }
+        })
+        .expect("first PCR packet of part 2");
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+    let splice_byte = base.len() as u64 + splice_rel;
+
+    // Pass 1 records the break span on video at splice_byte.
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    let audio_rec = Arc::new(Mutex::new(Recorded::default()));
+    let video_pad = pipe.select(demux, 0).expect("select video");
+    let audio_pad = pipe.select(demux, 1).expect("select audio");
+    let video_sink = pipe.add(RecSink { rec: Arc::clone(&video_rec) });
+    let audio_sink = pipe.add(RecSink { rec: Arc::clone(&audio_rec) });
+    pipe.link(demux.src(video_pad), video_sink.sink(RecSink::IN)).expect("link video");
+    pipe.link(demux.src(audio_pad), audio_sink.sink(RecSink::IN)).expect("link audio");
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    // Play well past the splice so both video and audio timestamps of part 2 are recorded.
+    while video_rec.lock().unwrap().units.len() < 40 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let part2_video_pts = video_rec.lock().unwrap().units[30].0.expect("part 2 video pts");
+    // In h264_aac.ts, audio leads video by 1920 ticks (21_333_333 ns).
+    let expected_part2_audio_pts = part2_video_pts - 21_333_333;
+    assert!(
+        audio_rec.lock().unwrap().units.iter().any(|unit| unit.0 == Some(expected_part2_audio_pts)),
+        "pass 1 emitted part 2 first audio at {expected_part2_audio_pts}"
+    );
+
+    // Seek 1 packet past splice_byte so the video keyframe at splice_byte is skipped and
+    // audio is the first track to arrive on the recorded break span.
+    let audio_before = audio_rec.lock().unwrap().units.len();
+    let land_byte = splice_byte + 188;
+    let land_ts = Timestamp(part2_video_pts);
+    control
+        .seek_bytes(land_ts, &[(profluens_core::command::ALL, land_byte, land_ts)])
+        .expect("seek just past video start");
+    assert!(step_through(&mut stepped), "replay ends");
+    stepped.finish().expect("finish");
+
+    let replay_audio: Vec<u64> = audio_rec.lock().unwrap().units[audio_before..]
+        .iter()
+        .filter(|unit| unit.2 & BufferFlags::HEADER.0 == 0)
+        .filter_map(|unit| unit.0)
+        .collect();
+    assert!(!replay_audio.is_empty(), "audio emitted after replay seek");
+    assert_eq!(
+        replay_audio[0], expected_part2_audio_pts,
+        "different first track reused the recorded break span on direct seek"
+    );
+    assert!(replay_audio.windows(2).all(|pair| pair[0] < pair[1]), "replay audio monotonic");
+
+    // Also test non-sought linear crossing of the recorded PCR discontinuity with audio only
+    // (video sink removed so audio is the first unit to hit broke == true at splice_byte + delta).
+    let clock2 = MockClock::starting_at(Timestamp::from_secs(1));
+    let mut pipe2 =
+        Pipeline::with(profluens_core::log::DebugSpec::default(), false, Arc::new(clock2.clone()));
+    let src2 = pipe2.add(PieceSrc::file(file.clone(), 1880));
+    let demux2 = pipe2.add(TsDemux::new(file.clone()));
+    pipe2.link(src2.src(PieceSrc::OUT), demux2.sink(TsDemux::IN)).expect("link");
+    pipe2.set_select_all(false);
+    let _ = pipe2.preroll().expect("preroll");
+    let vrec2 = Arc::new(Mutex::new(Recorded::default()));
+    let arec2 = Arc::new(Mutex::new(Recorded::default()));
+    let vpad2 = pipe2.select(demux2, 0).expect("select video");
+    let apad2 = pipe2.select(demux2, 1).expect("select audio");
+    let vsink2 = pipe2.add(RecSink { rec: Arc::clone(&vrec2) });
+    let asink2 = pipe2.add(RecSink { rec: Arc::clone(&arec2) });
+    pipe2.link(demux2.src(vpad2), vsink2.sink(RecSink::IN)).expect("link video");
+    pipe2.link(demux2.src(apad2), asink2.sink(RecSink::IN)).expect("link audio");
+    let control2 = pipe2.control();
+    let mut stepped2 = pipe2.step(Arc::new(clock2)).expect("step");
+    while vrec2.lock().unwrap().units.len() < 40 {
+        stepped2.service();
+        let group = (0..stepped2.groups()).find(|idx| stepped2.ready(*idx)).expect("ready");
+        stepped2.pass(group).expect("pass");
+    }
+    // Remove video sink, then seek back into part 1 and cross splice_byte linearly on audio alone.
+    pipe2.remove(vsink2, profluens_core::topology::Leave::Cut).expect("remove video");
+    pipe2.commit().expect("commit removal");
+    while pipe2.changing() {
+        stepped2.service();
+        for group in 0..stepped2.groups() {
+            if stepped2.ready(group) {
+                stepped2.pass(group).expect("drain removal");
+            }
+        }
+    }
+    let audio_before2 = arec2.lock().unwrap().units.len();
+    let part1_back_byte = (base.len() - 188 * 40) as u64;
+    let part1_back_ts = Timestamp(1_500_000_000);
+    control2
+        .seek_bytes(
+            part1_back_ts,
+            &[(profluens_core::command::ALL, part1_back_byte, part1_back_ts)],
+        )
+        .expect("seek into part 1");
+    assert!(step_through(&mut stepped2), "audio-only crossing ends");
+    stepped2.finish().expect("finish");
+    let crossed_audio: Vec<u64> = arec2.lock().unwrap().units[audio_before2..]
+        .iter()
+        .filter(|unit| unit.2 & BufferFlags::HEADER.0 == 0)
+        .filter_map(|unit| unit.0)
+        .collect();
+    let part2_start = crossed_audio
+        .iter()
+        .rposition(|&stamp| stamp == expected_part2_audio_pts)
+        .unwrap_or_else(|| {
+            panic!(
+                "audio-only linear crossing reused recorded break span at {expected_part2_audio_pts}, got {:?}",
+                &crossed_audio[..crossed_audio.len().min(30)]
+            )
+        });
+    assert!(
+        crossed_audio[part2_start..].windows(2).all(|pair| pair[0] < pair[1]),
+        "part 2 crossed audio strictly monotonic"
+    );
+    assert_eq!(
+        crossed_audio[part2_start..],
+        replay_audio[..],
+        "audio-only linear crossing matches direct seek replay exactly"
+    );
+}
+
+fn mark_first_pcr_discontinuity(bytes: &mut [u8], video_pid: u16) -> u64 {
+    bytes
+        .as_chunks_mut::<188>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .find_map(|(idx, packet)| {
+            let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+            let afc = (packet[3] >> 4) & 3;
+            if pid == video_pid && afc >= 2 && packet[4] >= 7 && packet[5] & 0x10 != 0 {
+                packet[5] |= 0x80;
+                Some((idx * 188) as u64)
+            } else {
+                None
+            }
+        })
+        .expect("first PCR packet")
+}
+
+/// Seeking to an unvisited PCR discontinuity with a skewed target estimate does not poison
+/// recorded spans when seeking back to zero and playing linearly across the splice.
+#[test]
+fn unvisited_discontinuity_seek_does_not_poison_linear_replay() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    let splice_rel = mark_first_pcr_discontinuity(&mut part2, 0x100);
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+    let splice_byte = base.len() as u64 + splice_rel;
+
+    let linear_video = run(PieceSrc::file(file.clone(), 1880), &file, None)[0].2.units.clone();
+    let linear_stamps: Vec<Option<u64>> = linear_video.iter().map(|unit| unit.0).collect();
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for stream_idx in [0u32, 1] {
+        let pad = pipe.select(demux, stream_idx).expect("select");
+        let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    while video_rec.lock().unwrap().units.is_empty() {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+
+    // Jump to the unvisited splice with a deliberately skewed target estimate (0.2s).
+    let skewed_ts = Timestamp(200_000_000);
+    control
+        .seek_bytes(skewed_ts, &[(profluens_core::command::ALL, splice_byte, skewed_ts)])
+        .expect("skewed seek to unvisited break");
+    let after_jump_base = video_rec.lock().unwrap().units.len();
+    while video_rec.lock().unwrap().units.len() < after_jump_base + 3 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass after skewed seek");
+    }
+
+    // Seek back to byte 0 and play linearly across the splice.
+    let before_linear = video_rec.lock().unwrap().units.len();
+    control
+        .seek_bytes(Timestamp::ZERO, &[(profluens_core::command::ALL, 0, Timestamp::ZERO)])
+        .expect("seek back to start");
+    assert!(step_through(&mut stepped), "linear replay ends");
+    stepped.finish().expect("finish");
+
+    let replay_stamps: Vec<Option<u64>> =
+        video_rec.lock().unwrap().units[before_linear..].iter().map(|unit| unit.0).collect();
+    assert_eq!(replay_stamps, linear_stamps, "linear playback unpoisoned by skewed unvisited seek");
+}
+
+/// Seeking directly to an unvisited keyframe past a PCR discontinuity (so broke == false)
+/// anchors cleanly instead of wrapping +26.5 hours against the earlier span.
+#[test]
+fn unvisited_seek_landing_past_pcr_discontinuity_does_not_wrap() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    let _ = mark_first_pcr_discontinuity(&mut part2, 0x100);
+    // Find the second video keyframe inside part 2, well past the discontinuity packet.
+    let mut key_offsets = Vec::new();
+    for (idx, packet) in part2.as_chunks::<188>().0.iter().enumerate() {
+        let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+        let pusi = packet[1] & 0x40 != 0;
+        let afc = (packet[3] >> 4) & 3;
+        let random_access = afc >= 2 && packet[4] >= 1 && packet[5] & 0x40 != 0;
+        if pid == 0x100 && pusi && random_access {
+            key_offsets.push((idx * 188) as u64);
+        }
+    }
+    assert!(key_offsets.len() >= 2, "expected at least 2 keyframes in part 2");
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+    let late_key_byte = base.len() as u64 + key_offsets[1];
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for stream_idx in [0u32, 1] {
+        let pad = pipe.select(demux, stream_idx).expect("select");
+        let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    while video_rec.lock().unwrap().units.is_empty() {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let before = video_rec.lock().unwrap().units.len();
+    let target_ns = 3 * SECOND;
+    let target_ts = Timestamp(target_ns);
+    control
+        .seek_bytes(target_ts, &[(profluens_core::command::ALL, late_key_byte, target_ts)])
+        .expect("seek past discontinuity");
+    assert!(step_through(&mut stepped), "run ends");
+    stepped.finish().expect("finish");
+
+    let after_stamps: Vec<u64> =
+        video_rec.lock().unwrap().units[before..].iter().filter_map(|unit| unit.0).collect();
+    assert!(!after_stamps.is_empty(), "emitted part 2 frames after late seek");
+    assert!(
+        (target_ns..target_ns + SECOND).contains(&after_stamps[0]),
+        "anchored near seek target without +26.5h wrap, got {}",
+        after_stamps[0]
+    );
+    assert!(after_stamps.windows(2).all(|pair| pair[0] < pair[1]), "monotonic part 2 stamps");
+    assert!(*after_stamps.last().unwrap() < 6 * SECOND, "no wrap");
+}
+
+/// Jumping over an unvisited break in a 3-part stream does not misclassify the skipped break as
+/// visited or alias it onto an earlier break sharing identical raw timestamps.
+#[test]
+fn jumping_over_unvisited_second_break_does_not_alias_first_break() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let mut part2 = base.clone();
+    let _ = mark_first_pcr_discontinuity(&mut part2, 0x100);
+    let mut part3 = base.clone();
+    let break2_rel = mark_first_pcr_discontinuity(&mut part3, 0x100);
+    // Part 1 shifted by +20s while Part 2 and Part 3 share the same raw base timestamps.
+    let part1 = shifted(&base, 20 * 90_000);
+    let break2_byte = (part1.len() + part2.len()) as u64 + break2_rel;
+    let mut part3_keys = Vec::new();
+    for (idx, packet) in part3.as_chunks::<188>().0.iter().enumerate() {
+        let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+        let pusi = packet[1] & 0x40 != 0;
+        let afc = (packet[3] >> 4) & 3;
+        let random_access = afc >= 2 && packet[4] >= 1 && packet[5] & 0x40 != 0;
+        if pid == 0x100 && pusi && random_access {
+            part3_keys.push((idx * 188) as u64);
+        }
+    }
+    let past_break2_byte = (part1.len() + part2.len()) as u64 + part3_keys[1];
+    let file = [part1, part2, part3].concat();
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for stream_idx in [0u32, 1] {
+        let pad = pipe.select(demux, stream_idx).expect("select");
+        let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    // Play through Part 1 and into Part 2 (recording Break 1), stopping ahead of Break 2.
+    while video_rec.lock().unwrap().units.len() < 35 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let break1_pts = video_rec.lock().unwrap().units[30].0.expect("break 1 pts");
+
+    // Jump past Break 2 into Part 3 (leaving Break 2 unvisited).
+    let past_ts = Timestamp(5 * SECOND);
+    control
+        .seek_bytes(past_ts, &[(profluens_core::command::ALL, past_break2_byte, past_ts)])
+        .expect("jump past break 2");
+    let after_jump = video_rec.lock().unwrap().units.len();
+    while video_rec.lock().unwrap().units.len() < after_jump + 2 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass in part 3");
+    }
+
+    // Seek to unvisited Break 2 with target 4s and assert it does not alias Break 1 (~2s).
+    let before_break2 = video_rec.lock().unwrap().units.len();
+    let target_ns = 4 * SECOND;
+    let target_ts = Timestamp(target_ns);
+    control
+        .seek_bytes(target_ts, &[(profluens_core::command::ALL, break2_byte, target_ts)])
+        .expect("seek to unvisited break 2");
+    assert!(step_through(&mut stepped), "part 3 finishes");
+    stepped.finish().expect("finish");
+
+    let break2_stamps: Vec<u64> =
+        video_rec.lock().unwrap().units[before_break2..].iter().filter_map(|unit| unit.0).collect();
+    assert_eq!(break2_stamps.len(), 30, "all 30 frames of part 3 emitted");
+    assert_ne!(break2_stamps[0], break1_pts, "unvisited break 2 must not alias break 1");
+    assert_eq!(break2_stamps[0], target_ns, "unvisited break 2 anchored at target");
+}
+
+fn video_keyframe_offsets(bytes: &[u8], video_pid: u16) -> Vec<u64> {
+    bytes
+        .as_chunks::<188>()
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, packet)| {
+            let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+            let pusi = packet[1] & 0x40 != 0;
+            let afc = (packet[3] >> 4) & 3;
+            let random_access = afc >= 2 && packet[4] >= 1 && packet[5] & 0x40 != 0;
+            (pid == video_pid && pusi && random_access).then_some((idx * 188) as u64)
+        })
+        .collect()
+}
+
+/// Seeking non-contiguously into an unvisited forward-shifted part and then crossing a
+/// downstream break must not note a poisoned span into `self.spans`.
+#[test]
+fn non_contiguous_seek_does_not_poison_downstream_break_span() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    let part1 = base.clone();
+    let mut part2 = shifted(&base, 5 * 90_000);
+    let _ = mark_first_pcr_discontinuity(&mut part2, 0x100);
+    let mut part3 = base.clone();
+    let _ = mark_first_pcr_discontinuity(&mut part3, 0x100);
+
+    let part2_keys = video_keyframe_offsets(&part2, 0x100);
+    assert!(part2_keys.len() >= 2, "part 2 has at least 2 keyframes");
+    let part2_mid_byte = part1.len() as u64 + part2_keys[1];
+    let file = [part1, part2, part3].concat();
+
+    let linear_stamps: Vec<Option<u64>> = run(PieceSrc::file(file.clone(), 1880), &file, None)[0]
+        .2
+        .units
+        .iter()
+        .map(|unit| unit.0)
+        .collect();
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for stream_idx in [0u32, 1] {
+        let pad = pipe.select(demux, stream_idx).expect("select");
+        let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    // Play 1 frame of Part 1, then jump into unvisited Part 2 (non-contiguous, non-transient).
+    while video_rec.lock().unwrap().units.is_empty() {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let part2_ts = Timestamp(3 * SECOND);
+    control
+        .seek_bytes(part2_ts, &[(profluens_core::command::ALL, part2_mid_byte, part2_ts)])
+        .expect("seek into unvisited part 2");
+    // Play across Break 2 well into Part 3 (would previously note a poisoned Break 2 span).
+    let after_jump = video_rec.lock().unwrap().units.len();
+    while video_rec.lock().unwrap().units.len() < after_jump + 25 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass across break 2");
+    }
+
+    // Rewind to byte 0 and play linearly across Parts 1, 2, and 3.
+    let before_linear = video_rec.lock().unwrap().units.len();
+    control
+        .seek_bytes(Timestamp::ZERO, &[(profluens_core::command::ALL, 0, Timestamp::ZERO)])
+        .expect("seek back to 0");
+    assert!(step_through(&mut stepped), "linear replay finishes");
+    stepped.finish().expect("finish");
+
+    let replay_stamps: Vec<Option<u64>> =
+        video_rec.lock().unwrap().units[before_linear..].iter().map(|unit| unit.0).collect();
+    assert_eq!(replay_stamps, linear_stamps, "Break 2 span was not poisoned by non-contiguous run");
+}
+
+/// A pulled seek to Timestamp::ZERO before any unit is placed lands on the first PES packet
+/// after PAT/PMT without freezing contiguous tracking.
+#[test]
+fn pulled_seek_to_zero_before_first_unit_keeps_contiguous_tracking() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::pipeline::{SeekMode, SeekPlan, Serves};
+
+    struct PulledFileSrc {
+        data: Vec<u8>,
+    }
+
+    impl Element for PulledFileSrc {
+        fn desc(&self) -> &'static ElementDesc {
+            &SRC_DESC
+        }
+
+        fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+            ctx.publish_serves(Serves::FILE);
+            Ok(())
+        }
+
+        fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+            ctx.offer_ranges(PieceSrc::OUT);
+            Ok(())
+        }
+
+        fn process(&mut self, ctx: &mut Ctx, _inputs: Inputs<'_>) -> Result<Flow, Error> {
+            while let Some(ask) = ctx.next_ask(PieceSrc::OUT) {
+                let mut buffer = ask.buf;
+                let from = (ask.offset as usize).min(self.data.len());
+                let take =
+                    (ask.len as usize).min(self.data.len() - from).min(buffer.memory.capacity());
+                buffer.memory.as_mut_full()[..take].copy_from_slice(&self.data[from..from + take]);
+                buffer.memory.set_len(take);
+                ctx.serve(PieceSrc::OUT, ask.tag, buffer);
+            }
+            Ok(if ctx.asks_over(PieceSrc::OUT) { Flow::Eos } else { Flow::Ok })
+        }
+    }
+
+    // Strip audio PID 0x101 packets so video PID 0x100 starts at ticks == 0 after PAT/PMT,
+    // making Bisect at Timestamp::ZERO land on byte > 0 (the first video PES packet).
+    let base_full = fixture("h264_aac");
+    let mut base = Vec::with_capacity(base_full.len());
+    for packet in base_full.as_chunks::<188>().0 {
+        let pid = u16::from(packet[1] & 0x1F) << 8 | u16::from(packet[2]);
+        if pid != 0x101 {
+            base.extend_from_slice(packet);
+        }
+    }
+    let first_video_offset = video_keyframe_offsets(&base, 0x100)[0];
+    assert!(first_video_offset > 0, "first video PES sits after PAT/PMT");
+
+    let mut part2 = base.clone();
+    let _ = mark_first_pcr_discontinuity(&mut part2, 0x100);
+    let file = [shifted(&base, 20 * 90_000), part2].concat();
+
+    let clock = Arc::new(MockClock::starting_at(Timestamp::from_secs(1)));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, clock.clone());
+    let src = pipe.add(PulledFileSrc { data: file.clone() });
+    let demux =
+        pipe.add(TsDemux::new(file.clone()).with_len(file.len() as u64).with_duration(4 * SECOND));
+    pipe.set_element_pool_bytes(demux, 64 << 10, 16, 4 << 20);
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    let video_pad = pipe.select(demux, 0).expect("select video");
+    let video_sink = pipe.add(RecSink { rec: Arc::clone(&video_rec) });
+    pipe.link(demux.src(video_pad), video_sink.sink(RecSink::IN)).expect("link video");
+    let control = pipe.control();
+    let mut stepped = pipe.step(clock).expect("step");
+
+    // Immediately issue a pulled seek to Timestamp::ZERO before any unit is placed.
+    let plan = control.seek_when_ready(Timestamp::ZERO, SeekMode::Accurate);
+    assert!(matches!(plan, Some(Ok(SeekPlan::Seek { .. }))), "expected seek plan, got {plan:?}");
+
+    // Play linearly across the PCR break well into Part 2 (past both Part 2 keyframes).
+    while video_rec.lock().unwrap().units.len() < 48 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let linear_units = video_rec.lock().unwrap().units.clone();
+    let recorded_part2_pts = linear_units[30].0.expect("part 2 kf1 pts");
+    let part2_kf2_pts = linear_units[45].0.expect("part 2 kf2 pts");
+    assert!(recorded_part2_pts < 4 * SECOND, "recorded part 2 pts {recorded_part2_pts}");
+    assert!(part2_kf2_pts > recorded_part2_pts, "part 2 kf2 past kf1");
+
+    // Pulled seek into Part 2 (just past kf2). Without contiguous tracking surviving the initial
+    // t=0 pulled seek, S1 is never noted so Bisect wraps Part 2 timestamps and lands back in Part
+    // 1.
+    let before_replay = video_rec.lock().unwrap().units.len();
+    let target = Timestamp(part2_kf2_pts + 200_000_000);
+    let plan2 = control.seek_when_ready(target, SeekMode::Accurate);
+    assert!(matches!(plan2, Some(Ok(SeekPlan::Seek { .. }))), "expected part 2 seek plan");
+    assert!(step_through(&mut stepped), "replay finishes");
+    stepped.finish().expect("finish");
+
+    let replay_pts = video_rec.lock().unwrap().units[before_replay].0.expect("replayed pts");
+    assert!(
+        replay_pts >= recorded_part2_pts && replay_pts <= part2_kf2_pts,
+        "pulled seek into Part 2 reused recorded break span S1, landed at {replay_pts}"
+    );
+}
+
+/// Seeking past an unvisited backward reset whose raw DTS is below the active non-zero span's
+/// start (but still >= 0 in stream time) anchors transiently near seek_ns instead of jumping back.
+#[test]
+fn unvisited_backward_reset_relative_to_nonzero_span_start_anchors_transiently() {
+    use profluens_core::clock::MockClock;
+    let base = fixture("h264_aac");
+    // Part 1 + Part 2 advance stream time to ~4s so Part 3's recorded span starts around 4s.
+    let part1 = base.clone();
+    let part2 = shifted(&base, 2 * 90_000);
+    // Part 3 jumps raw timestamps to ~21.4s (recorded span S1 starts at ~4s, shift ~17.4s).
+    let mut part3 = shifted(&base, 20 * 90_000);
+    let _ = mark_first_pcr_discontinuity(&mut part3, 0x100);
+    // Part 4 resets raw timestamps backward by 4s to ~17.4s (within ORIGIN_SLACK of S1, so
+    // candidate_ns is ~0s..1s >= 0, while candidate_ns - S1.start() is ~ -3s < -2s).
+    let mut part4 = shifted(&base, 16 * 90_000);
+    let _ = mark_first_pcr_discontinuity(&mut part4, 0x100);
+
+    let part4_keys = video_keyframe_offsets(&part4, 0x100);
+    assert!(part4_keys.len() >= 2, "part 4 has at least 2 keyframes");
+    let part4_late_byte = (part1.len() + part2.len() + part3.len()) as u64 + part4_keys[1];
+    let file = [part1, part2, part3, part4].concat();
+
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.clone(), 1880));
+    let demux = pipe.add(TsDemux::new(file.clone()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let video_rec = Arc::new(Mutex::new(Recorded::default()));
+    for stream_idx in [0u32, 1] {
+        let pad = pipe.select(demux, stream_idx).expect("select");
+        let rec = if stream_idx == 0 { Arc::clone(&video_rec) } else { Arc::default() };
+        let sink = pipe.add(RecSink { rec });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+
+    // Play through Part 1 (30), Part 2 (30), and 3 frames of Part 3 so S1 is recorded at ~4s.
+    while video_rec.lock().unwrap().units.len() < 63 {
+        stepped.service();
+        let group = (0..stepped.groups()).find(|idx| stepped.ready(*idx)).expect("ready");
+        stepped.pass(group).expect("pass");
+    }
+    let s1_start = video_rec.lock().unwrap().units[60].0.expect("part 3 start pts");
+    assert!(s1_start >= 3 * SECOND, "expected S1 start >= 3s, got {s1_start}");
+
+    // Seek directly to Part 4's second keyframe (past Break 2 so broke == false, unvisited).
+    let before = video_rec.lock().unwrap().units.len();
+    let target_ns = 7 * SECOND;
+    let target_ts = Timestamp(target_ns);
+    control
+        .seek_bytes(target_ts, &[(profluens_core::command::ALL, part4_late_byte, target_ts)])
+        .expect("seek into unvisited part 4");
+    assert!(step_through(&mut stepped), "part 4 finishes");
+    stepped.finish().expect("finish");
+
+    let after_stamps: Vec<u64> =
+        video_rec.lock().unwrap().units[before..].iter().filter_map(|unit| unit.0).collect();
+    assert!(!after_stamps.is_empty(), "emitted part 4 frames");
+    assert!(
+        (target_ns..target_ns + SECOND).contains(&after_stamps[0]),
+        "anchored transiently near 7s instead of jumping back to ~1s, got {}",
+        after_stamps[0]
+    );
+    assert!(after_stamps.windows(2).all(|pair| pair[0] < pair[1]), "monotonic part 4 stamps");
+}
+
+/// `(presentation ns, bytes)` of each video unit handed out between two seeks.
+type Stamps = Vec<(u64, usize)>;
+
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    /// Runs until this many video units came since the last seek.
+    Play(usize),
+    Seek {
+        byte: u64,
+        time_ns: u64,
+    },
+}
+
+/// Copies of the fixture end to end, each shifted by seconds, a marked break ahead of all but
+/// the first. Also the byte of each break.
+fn spliced(shifts: &[u64]) -> (Vec<u8>, Vec<u64>) {
+    spliced_of("h264_aac", shifts)
+}
+
+fn spliced_of(name: &str, shifts: &[u64]) -> (Vec<u8>, Vec<u64>) {
+    let base = fixture(name);
+    let (mut file, mut breaks) = (Vec::new(), Vec::new());
+    for (index, seconds) in shifts.iter().enumerate() {
+        let mut part = shifted(&base, seconds * 90_000);
+        if index > 0 {
+            breaks.push(file.len() as u64 + mark_first_pcr_discontinuity(&mut part, 0x100));
+        }
+        file.extend_from_slice(&part);
+    }
+    (file, breaks)
+}
+
+/// Plays `file` through `ops` and on to its end, the video per seek. A seek behind the end stops.
+fn drive(file: &[u8], ops: &[Op]) -> Vec<Stamps> {
+    drive_both(file, ops).into_iter().map(|[video, _]| video).collect()
+}
+
+/// As [`drive`], the video and the sound.
+fn drive_both(file: &[u8], ops: &[Op]) -> Vec<[Stamps; 2]> {
+    use profluens_core::clock::MockClock;
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut pipe = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = pipe.add(PieceSrc::file(file.to_vec(), 1880));
+    let demux = pipe.add(TsDemux::new(file.to_vec()));
+    pipe.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("link");
+    pipe.set_select_all(false);
+    let _ = pipe.preroll().expect("preroll");
+    let recs: [Arc<Mutex<Recorded>>; 2] = Default::default();
+    let video = &recs[0];
+    for (stream, rec) in (0..pipe.streams(demux).len() as u32).zip(&recs) {
+        let pad = pipe.select(demux, stream).expect("select");
+        let sink = pipe.add(RecSink { rec: Arc::clone(rec) });
+        pipe.link(demux.src(pad), sink.sink(RecSink::IN)).expect("link sink");
+    }
+    let control = pipe.control();
+    let mut stepped = pipe.step(Arc::new(clock)).expect("step");
+    let take = || {
+        recs.each_ref().map(|rec| -> Stamps {
+            let units = std::mem::take(&mut rec.lock().unwrap().units);
+            units.iter().map(|unit| (unit.0.expect("stamped"), unit.1)).collect()
+        })
+    };
+    let mut phases = Vec::new();
+    for &op in ops {
+        match op {
+            Op::Play(count) => {
+                while video.lock().unwrap().units.len() < count {
+                    stepped.service();
+                    let Some(group) = (0..stepped.groups()).find(|idx| stepped.ready(*idx)) else {
+                        break;
+                    };
+                    stepped.pass(group).expect("pass");
+                }
+            }
+            Op::Seek { byte, time_ns } => {
+                let at = Timestamp(time_ns);
+                let played = take();
+                let sought = control.seek_bytes(at, &[(profluens_core::command::ALL, byte, at)]);
+                phases.push(played);
+                if sought.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(step_through(&mut stepped), "run ends");
+    stepped.finish().expect("finish");
+    phases.push(take());
+    phases
+}
+
+fn never_steps_back(stamps: &[(u64, usize)]) -> bool {
+    stamps.windows(2).all(|pair| pair[0].0 <= pair[1].0)
+}
+
+/// A break crossed behind a seek to an unread one keeps time going on, though a break read
+/// earlier starts at the same raw stamps.
+#[test]
+fn a_break_behind_an_unread_one_does_not_take_an_older_time_base() {
+    let (file, breaks) = spliced(&[20, 0, 0, 0]);
+    let linear = drive(&file, &[]).remove(0);
+    let time_ns = linear[60].0;
+    let played = drive(&file, &[Op::Play(35), Op::Seek { byte: breaks[1], time_ns }]);
+    assert_eq!(played[1], linear[60..]);
+}
+
+/// A rewind behind a break crossed since a seek ahead stamps as the read did, whichever way the
+/// clock jumped there.
+#[test]
+fn a_rewind_keeps_a_break_crossed_behind_a_seek_ahead() {
+    for jumped in [3630, 54, 30] {
+        let (file, _) = spliced(&[30, 32, jumped]);
+        let linear = drive(&file, &[]).remove(0);
+        let keys = video_keyframe_offsets(&file, 0x100);
+        let to_key = |key: usize| Op::Seek { byte: keys[key], time_ns: linear[key * 15].0 };
+        let played = drive(&file, &[Op::Play(1), to_key(2), Op::Play(48), to_key(5)]);
+        assert_eq!(played[1][..48], linear[30..78], "clock at {jumped} s, read ahead");
+        assert_eq!(played[2], linear[75..], "clock at {jumped} s, rewound");
+    }
+}
+
+/// A seek ahead into the middle of a part guesses its time base. A read that passes there
+/// without a break shows the guess wrong, so a seek back there takes the base of that read.
+#[test]
+fn a_guessed_time_base_goes_once_the_read_passes_it() {
+    for jumped in [3630, 54, 5] {
+        let (file, _) = spliced(&[30, 32, jumped]);
+        let linear = drive(&file, &[]).remove(0);
+        let keys = video_keyframe_offsets(&file, 0x100);
+        let to_key = |key: usize| Op::Seek { byte: keys[key], time_ns: linear[key * 15].0 };
+        let ops = [Op::Play(1), to_key(5), Op::Play(6), to_key(4), Op::Play(27), to_key(5)];
+        let played = drive(&file, &ops);
+        assert_eq!(played[2], linear[60..60 + played[2].len()], "clock at {jumped} s, passed");
+        assert_eq!(played[3], linear[75..], "clock at {jumped} s, sought again");
+    }
+}
+
+/// A seek into a part not read is told when the keyframe there is shown. A sound that comes out
+/// ahead of it, or the reorder of its pictures, moves nothing.
+#[test]
+fn the_time_of_a_seek_to_an_unread_part_is_that_of_the_picture_there() {
+    for (name, key) in [("h264_aac", 2), ("h264_aac", 3), ("bframes", 2), ("bframes", 3)] {
+        let (file, _) = spliced_of(name, &[30, 0]);
+        let linear = drive(&file, &[]).remove(0);
+        let byte = video_keyframe_offsets(&file, 0x100)[key];
+        let time_ns = linear[key * 15].0;
+        let played = drive(&file, &[Op::Play(3), Op::Seek { byte, time_ns }]);
+        assert_eq!(played[1], linear[key * 15..], "{name} at keyframe {key}");
+    }
+}
+
+/// Random splices and seeks to keyframes. What was read on from the start is stamped as then,
+/// and no seek makes time step back.
+#[test]
+fn random_seeks_over_splices_stamp_as_the_linear_read() {
+    const SEEDS: u64 = 400;
+    const SHIFTS: [u64; 7] = [0, 0, 5, 20, 40, 3600, 90_000];
+    let mut reread = 0;
+    for seed in 1..=SEEDS {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % bound
+        };
+        let shifts: Vec<u64> = (0..2 + below(3)).map(|_| SHIFTS[below(SHIFTS.len())]).collect();
+        let (file, _) = spliced(&shifts);
+        let linear = drive(&file, &[]).remove(0);
+        let keys = video_keyframe_offsets(&file, 0x100);
+        let (mut ops, mut sought) = (Vec::new(), Vec::new());
+        for _ in 0..1 + below(3) {
+            ops.push(Op::Play(1 + below(50)));
+            let key = below(keys.len());
+            ops.push(Op::Seek { byte: keys[key], time_ns: linear[key * 15].0 });
+            sought.push(key * 15);
+        }
+        let played = drive(&file, &ops);
+        let mut reached = played[0].len();
+        for (stamps, &start) in played[1..].iter().zip(&sought) {
+            let case = format!("seed {seed} shifts {shifts:?} ops {ops:?}");
+            assert!(never_steps_back(stamps), "{case} stepped back {stamps:?}");
+            if start < reached && !stamps.is_empty() {
+                assert_eq!(stamps[..], linear[start..start + stamps.len()], "{case}");
+                reread += 1;
+            }
+            if start <= reached {
+                reached = reached.max(start + stamps.len());
+            }
+        }
+    }
+    assert!(reread > 100, "only {reread} seeks into what was read");
+}
+
+/// Moves the sound packets of each group ahead of its pictures, so a break is met on the sound and
+/// none follows the last keyframe. The first packet of a part holds its PCR and stays.
+fn sound_ahead(part: &mut [u8]) {
+    let mut bounds = video_keyframe_offsets(part, 0x100);
+    bounds.push(part.len() as u64);
+    for (group, bound) in bounds.windows(2).enumerate() {
+        let from = bound[0] as usize + if group == 0 { 188 } else { 0 };
+        let (sound, rest): (Vec<_>, Vec<_>) = part[from..bound[1] as usize]
+            .chunks(188)
+            .partition(|packet| (packet[1] & 0x1F, packet[2]) == (1, 1));
+        let packets = [sound.concat(), rest.concat()].concat();
+        part[from..bound[1] as usize].copy_from_slice(&packets);
+    }
+}
+
+/// Copies of the fixture with the sound ahead, each shifted by seconds, breaks marked or not. Null
+/// packets between them keep a read from running into the next part.
+fn spliced_sound_ahead(shifts: &[u64], marked: bool) -> Vec<u8> {
+    spliced_sound_ahead_of("h264_aac", shifts, marked)
+}
+
+fn spliced_sound_ahead_of(name: &str, shifts: &[u64], marked: bool) -> Vec<u8> {
+    let part = |(index, seconds): (usize, &u64)| {
+        let mut part = shifted(&fixture(name), seconds * 90_000);
+        if marked && index > 0 {
+            let _ = mark_first_pcr_discontinuity(&mut part, 0x100);
+        }
+        sound_ahead(&mut part);
+        let mut null = [0xFF; 188];
+        null[..4].copy_from_slice(&[0x47, 0x1F, 0xFF, 0x10]);
+        part.extend(null.repeat(1400));
+        part
+    };
+    shifts.iter().enumerate().flat_map(part).collect()
+}
+
+/// The sound without the config, which goes out ahead of the first unit wherever that is.
+fn sound(units: &Stamps) -> &[(u64, usize)] {
+    &units[units.iter().take_while(|unit| unit.1 == 2).count()..]
+}
+
+/// Behind a seek to the last keyframe of a part no sound is heard ahead of the break, so its
+/// stamp alone does not show one. The break is known where the read came by it before.
+#[test]
+fn an_unmarked_break_read_before_is_one_to_a_sound_not_heard_since_a_seek() {
+    for shifts in [[3600, 0], [40, 33], [40, 25]] {
+        let file = spliced_sound_ahead(&shifts, false);
+        let [linear, linear_sound] = drive_both(&file, &[]).remove(0);
+        let key = video_keyframe_offsets(&file, 0x100)[1];
+        let back = Op::Seek { byte: key, time_ns: linear[15].0 };
+        let [played, heard] = drive_both(&file, &[Op::Play(40), back]).remove(1);
+        assert_eq!(played, linear[15..], "clocks at {shifts:?} s");
+        assert_eq!(sound(&heard), &sound(&linear_sound)[95..], "clocks at {shifts:?} s");
+    }
+}
+
+/// A step back not read before looks like a late sound, but the sound was read further than that
+/// ahead of the keyframe. All goes on as read from the start, there again too.
+#[test]
+fn an_unmarked_step_back_first_met_on_the_sound_is_held_to_the_sound_read_before() {
+    let file = spliced_sound_ahead(&[0, 8, 5, 5], false);
+    let [linear, linear_sound] = drive_both(&file, &[]).remove(0);
+    let key = video_keyframe_offsets(&file, 0x100)[3];
+    let back = Op::Seek { byte: key, time_ns: linear[45].0 };
+    let start = Op::Seek { byte: 0, time_ns: 0 };
+    let mut runs = drive_both(&file, &[Op::Play(46), back, Op::Play(60), start]);
+    let [again, again_sound] = runs.remove(2);
+    let [played, heard] = runs.remove(1);
+    assert_eq!(played, linear[45..45 + played.len()]);
+    let heard = sound(&heard);
+    assert!(linear_sound.windows(heard.len()).any(|read| read == heard), "{heard:?}");
+    assert_eq!((again, again_sound), (linear, linear_sound));
+}
+
+/// As above where the sound would even lie ahead of the start of the stream. That tells it.
+#[test]
+fn an_unmarked_step_back_ahead_of_the_start_of_the_stream_is_one_to_a_sound() {
+    for back_to in [35, 0] {
+        let file = spliced_sound_ahead(&[40, 42, back_to], false);
+        let linear = drive(&file, &[]).remove(0);
+        let key = video_keyframe_offsets(&file, 0x100)[3];
+        let sought = Op::Seek { byte: key, time_ns: linear[45].0 };
+        let [played, heard] = drive_both(&file, &[Op::Play(3), sought]).remove(1);
+        assert!(never_steps_back(&played), "{played:?}");
+        let first = sound(&heard).iter().map(|unit| unit.0).min();
+        assert!(first >= Some(linear[45].0), "{back_to} s, sound from {first:?}");
+    }
+}
+
+/// The clock of a part not read yet is an hour ahead and nothing marks it. That is no hour of the
+/// film, the picture is shown at the time sought.
+#[test]
+fn an_unread_part_with_its_clock_far_ahead_is_shown_at_the_time_sought() {
+    for marked in [false, true] {
+        let file = spliced_sound_ahead(&[0, 3600], marked);
+        let linear = drive(&file, &[]).remove(0);
+        let byte = video_keyframe_offsets(&file, 0x100)[3];
+        let sought = Op::Seek { byte, time_ns: linear[45].0 };
+        let played = drive(&file, &[Op::Play(3), sought]).remove(1);
+        assert_eq!(played, linear[45..], "marked {marked}");
+    }
+}
+
+/// The sound of the clip ends behind its pictures, so the next part starts behind the sound. That
+/// was read ahead of the keyframe sought and is not heard again.
+#[test]
+fn a_break_behind_a_seek_back_starts_behind_a_sound_read_before_it() {
+    for marked in [false, true] {
+        let file = spliced_sound_ahead_of("wrap", &[0, 3600], marked);
+        let linear = drive(&file, &[]).remove(0);
+        let key = video_keyframe_offsets(&file, 0x100)[1];
+        let back = Op::Seek { byte: key, time_ns: linear[15].0 };
+        let played = drive(&file, &[Op::Play(20), back]).remove(1);
+        assert_eq!(played, linear[15..], "marked {marked}");
+    }
+}
+
+/// The last picture of a part ends at the packet that marks the break and is of the old clock.
+#[test]
+fn a_picture_that_ends_at_a_marked_break_leaves_the_break_to_the_next() {
+    for shifts in [[0, 3600], [0, 5], [40, 37]] {
+        let file = spliced_sound_ahead(&shifts, true);
+        let linear = drive(&file, &[]).remove(0);
+        let last = linear[29].0 - linear[28].0;
+        assert!((66_000_000..67_000_000).contains(&last), "{shifts:?} last picture {last} ns on");
+        let next = linear[30].0.checked_sub(linear[28].0);
+        assert!(next.is_some_and(|ns| ns < 100_000_000), "{shifts:?} next part {next:?} ns on");
+    }
+}

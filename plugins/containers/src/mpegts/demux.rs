@@ -249,6 +249,8 @@ pub struct Program {
     pub pcr_pid: u16,
     pub version: u8,
     pub mapped: bool,
+    /// Programs mapped ahead of it, valid when `mapped`.
+    pub nth: u32,
     stream_count: u16,
     block: u16,
     seen_crc: u32,
@@ -329,6 +331,10 @@ const EF_DUP: u8 = 0x02;
 const EF_SCRAMBLED: u8 = 0x04;
 const EF_ON: u8 = 0x08;
 const EF_OFF: u8 = 0x10;
+/// A payload came in the clear, on any PID and ahead of its map too.
+const EF_CLEAR: u8 = 0x20;
+/// The same of a scrambled one, [`EF_SCRAMBLED`] is of the last run of them alone.
+const EF_HIDDEN: u8 = 0x40;
 
 #[derive(Clone, Copy)]
 struct PidEntry {
@@ -537,6 +543,8 @@ fn note(
 
 pub struct Demux {
     cfg: Config,
+    /// See [`Demux::only`].
+    only: Option<u16>,
     step: Step,
     table: Table,
     source: Source,
@@ -569,9 +577,12 @@ pub struct Demux {
     pat_crc: u32,
     transport_stream_id: u16,
     network_pid: u16,
+    /// First maps read, for [`Program::nth`].
+    maps: u32,
     programs: Vec<Program>,
     programs_next: Vec<Program>,
-    /// `max_streams_per_program` rows per program, indexed by `Program::block`.
+    /// `max_streams_per_program` rows per program, indexed by `Program::block`. Reserved for all
+    /// and written up to the last block given out, so a high limit costs address space alone.
     streams: Vec<StreamInfo>,
     /// A program's map before a new version, PID and stream type of each stream.
     was: Vec<(u16, u8)>,
@@ -835,7 +846,6 @@ impl Demux {
         // One per row of a section, at least four bytes, one per stream of every program in the
         // rebuild behind it, and a few of the packet itself or the table as a whole.
         let raised = usize::from(l.max_section_bytes) / 4 + programs * streams + 8;
-        let blank_stream = stream_info(0, PID_NULL, &[]);
         let mut pes = Vec::with_capacity(usize::from(l.max_pes_pids));
         for _ in 0..l.max_pes_pids {
             pes.push(PesSlot {
@@ -857,6 +867,7 @@ impl Demux {
         }
         let mut d = Demux {
             cfg,
+            only: None,
             step: Step::Packet,
             table: Table::Idle,
             source: Source::Input,
@@ -887,9 +898,10 @@ impl Demux {
             pat_crc: 0,
             transport_stream_id: 0,
             network_pid: PID_NULL,
+            maps: 0,
             programs: Vec::with_capacity(programs),
             programs_next: Vec::with_capacity(programs),
-            streams: vec![blank_stream; programs * streams],
+            streams: Vec::with_capacity(programs * streams),
             was: Vec::with_capacity(streams),
             free_blocks: Vec::with_capacity(programs),
             pes,
@@ -903,8 +915,8 @@ impl Demux {
         Ok(d)
     }
 
-    /// Back to the state after [`Demux::new`], keeping all memory. Events not polled yet are
-    /// dropped.
+    /// Back to the state after [`Demux::new`], keeping all memory and [`Demux::only`]. Events not
+    /// polled yet are dropped.
     pub fn reset(&mut self) {
         self.step = Step::Packet;
         self.table = Table::Idle;
@@ -929,6 +941,7 @@ impl Demux {
         self.pat_seen = false;
         self.transport_stream_id = 0;
         self.network_pid = PID_NULL;
+        self.maps = 0;
         self.programs.clear();
         self.programs_next.clear();
         self.free_blocks.clear();
@@ -1047,6 +1060,18 @@ impl Demux {
         self.pes.iter().filter(|s| s.state != PesState::Free).count()
     }
 
+    /// The raw presentation stamp of the unit of `pid` in progress, once its header is in.
+    pub fn begun(&self, pid: u16) -> Option<u64> {
+        let slot = self.pes.iter().find(|slot| slot.pid == pid)?;
+        slot.pts.filter(|_| slot.state == PesState::Payload)
+    }
+
+    /// Whether all payload read on `pid` so far was scrambled, mapped or not, `None` before any.
+    pub fn scrambled(&self, pid: u16) -> Option<bool> {
+        let flags = self.pids.get(usize::from(pid))?.flags;
+        (flags & (EF_CLEAR | EF_HIDDEN) != 0).then_some(flags & EF_CLEAR == 0)
+    }
+
     /// Overrides [`Config::select_all`] from the next packet read, one with events left goes on
     /// as it was. The only way to get the units of an encrypted stream.
     pub fn select(&mut self, pid: u16, on: bool) {
@@ -1056,11 +1081,41 @@ impl Demux {
         }
     }
 
+    /// Called ahead of the first packet, the PAT rows of every program but `number` are passed over
+    /// and count for no limit, so one program takes the memory of one however many are listed. A
+    /// PAT that leaves it out later changes nothing.
+    pub fn only(&mut self, number: u16) {
+        self.only = Some(number);
+    }
+
     /// The input ends with what [`Demux::poll`] is given until its next `None`. Units in progress
     /// and held tables follow it and leftover bytes are counted, then all is as after
     /// [`Demux::discontinuity`].
     pub fn finish(&mut self) {
         self.ending = true;
+    }
+
+    /// Reads `head` for the first map of the program [`Demux::only`] names and keeps it for a read
+    /// from the start of `head`. Nothing counts as read or missed, the position is the map's end.
+    /// False where the map does not hold from the start on, there is none or the first PAT leaves
+    /// the program out, its PIDs may be another's there.
+    pub fn learn(&mut self, mut head: &[u8]) -> bool {
+        let (stats, debt) = (self.stats, self.table_debt);
+        let (mut listed, mut mapped) = (None, false);
+        self.finish();
+        while !mapped && let Some(event) = self.poll(&mut head) {
+            match event {
+                Event::Pat { programs, .. } => _ = listed.get_or_insert(!programs.is_empty()),
+                Event::Pmt { .. } => mapped = true,
+                _ => {}
+            }
+        }
+        self.discontinuity();
+        self.pes.iter_mut().for_each(|slot| slot.pending = 0);
+        self.held.fill((0, 0));
+        self.held_count = 0;
+        (self.stats, self.table_debt) = (stats, debt);
+        mapped && listed == Some(true)
     }
 
     /// The next event in stream order, `None` once `input` is used up. Chunk boundaries never
@@ -1131,9 +1186,17 @@ impl Demux {
                     None => continue,
                 }
             }
+            let has_more = self.locked
+                && self
+                    .hunt
+                    .len()
+                    .saturating_sub(self.hunt_at)
+                    .saturating_add(self.carry_len)
+                    .saturating_add(input.len())
+                    >= framed_len(self.size);
             match self.step {
-                Step::Packet if self.map_dirty => {
-                    self.reselect(!self.ending || !input.is_empty());
+                Step::Packet if self.map_dirty && (has_more || self.ending) => {
+                    self.reselect(has_more);
                 }
                 Step::Packet => {
                     if self.read(input) || !self.raised.is_empty() {
@@ -1480,7 +1543,13 @@ impl Demux {
         let lost = broke || pkt.scrambling != 0;
         if kind == KIND_PES {
             let Some(s) = self.pes.get_mut(slot) else { return Step::Packet };
-            if lost && pes_break(s) {
+            // A legal splice on a new PES start ends a prior unbounded unit cleanly.
+            let clean_splice = s.state == PesState::Payload
+                && !s.bounded
+                && pkt.scrambling == 0
+                && pkt.flags & (PF_DISCONTINUITY | PF_UNIT_START)
+                    == (PF_DISCONTINUITY | PF_UNIT_START);
+            if lost && !clean_splice && pes_break(s) {
                 return Step::Ended;
             }
             if pkt.scrambling != 0 {
@@ -1570,12 +1639,12 @@ impl Demux {
         if pkt.scrambling != 0 {
             self.stats.scrambled_packets += 1;
             if entry.flags & EF_SCRAMBLED == 0 {
-                entry.flags |= EF_SCRAMBLED;
+                entry.flags |= EF_SCRAMBLED | EF_HIDDEN;
                 let (kind, detail) = (AnomalyKind::Scrambled, u32::from(pkt.scrambling));
                 note(&mut self.stats, &mut self.raised, kind, pkt.pid, offset, detail);
             }
         } else {
-            entry.flags &= !EF_SCRAMBLED;
+            entry.flags = (entry.flags & !EF_SCRAMBLED) | EF_CLEAR;
         }
         if entry.kind == KIND_NONE {
             return Err(Step::Packet);
@@ -1841,6 +1910,12 @@ impl Demux {
         self.pat_version = h.version;
         self.pat_crc = h.crc;
         self.transport_stream_id = h.id;
+        // Renumbered or left out for a while its streams mostly stay on their PIDs, so its last
+        // map holds until the program is listed again.
+        let listed = |number| rows.iter().any(|row| pat_entry(row).program_number == number);
+        if self.only.is_some_and(|number| !listed(number)) && !self.programs.is_empty() {
+            return None;
+        }
 
         // Programs keeping number and map PID keep their map, the rest free their block first.
         for old in &mut self.programs {
@@ -1860,6 +1935,9 @@ impl Demux {
         for e in rows.iter().map(pat_entry) {
             if e.program_number == 0 {
                 network_pid = e.pid;
+                continue;
+            }
+            if self.only.is_some_and(|number| number != e.program_number) {
                 continue;
             }
             // 2.4.4.5, map PIDs are assignable and a program_number appears once per table.
@@ -1894,6 +1972,11 @@ impl Demux {
                         ignored += 1;
                         continue;
                     };
+                    let rows = (usize::from(block) + 1)
+                        * usize::from(self.cfg.limits.max_streams_per_program);
+                    if rows > self.streams.len() {
+                        self.streams.resize(rows, stream_info(0, PID_NULL, &[]));
+                    }
                     Program {
                         registration: 0,
                         number: e.program_number,
@@ -1901,6 +1984,7 @@ impl Demux {
                         pcr_pid: PID_NULL,
                         version: 0,
                         mapped: false,
+                        nth: 0,
                         stream_count: 0,
                         block,
                         seen_crc: 0,
@@ -2014,6 +2098,10 @@ impl Demux {
         p.pcr_pid = head.pcr_pid;
         p.registration = registration_of(head.program_info);
         p.version = h.version;
+        if !p.mapped {
+            p.nth = self.maps;
+            self.maps = self.maps.saturating_add(1);
+        }
         p.mapped = true;
         p.stream_count = count as u16;
         if ignored > 0 {

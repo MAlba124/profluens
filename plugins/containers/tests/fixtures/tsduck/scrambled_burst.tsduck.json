@@ -1,0 +1,320 @@
+{
+  "pids": [
+    {
+      "audio": false,
+      "bitrate": 11903,
+      "bitrate-204": 12916,
+      "description": "PAT",
+      "ecm": false,
+      "emm": false,
+      "global": true,
+      "id": 0,
+      "iip": false,
+      "is-scrambled": false,
+      "packets": {
+        "af": 0,
+        "clear": 24,
+        "discontinuities": 0,
+        "dts": 0,
+        "dts-leap": 0,
+        "duplicated": 0,
+        "invalid-scrambling": 0,
+        "pcr": 0,
+        "pcr-leap": 0,
+        "pts": 0,
+        "pts-leap": 0,
+        "scrambled": 0,
+        "total": 24
+      },
+      "pmt": false,
+      "service-count": 0,
+      "t2mi": false,
+      "unit-start": 24,
+      "unreferenced": false,
+      "video": false
+    },
+    {
+      "audio": false,
+      "bitrate": 2976,
+      "bitrate-204": 3229,
+      "description": "SDT/BAT",
+      "ecm": false,
+      "emm": false,
+      "global": true,
+      "id": 17,
+      "iip": false,
+      "is-scrambled": false,
+      "packets": {
+        "af": 0,
+        "clear": 6,
+        "discontinuities": 0,
+        "dts": 0,
+        "dts-leap": 0,
+        "duplicated": 0,
+        "invalid-scrambling": 0,
+        "pcr": 0,
+        "pcr-leap": 0,
+        "pts": 0,
+        "pts-leap": 0,
+        "scrambled": 0,
+        "total": 6
+      },
+      "pmt": false,
+      "service-count": 0,
+      "t2mi": false,
+      "unit-start": 6,
+      "unreferenced": false,
+      "video": false
+    },
+    {
+      "audio": false,
+      "bitrate": 86294,
+      "bitrate-204": 93638,
+      "description": "AVC video (128x96, baseline profile, level 1.0, 4:2:0)",
+      "ecm": false,
+      "emm": false,
+      "first-pcr": 19476000,
+      "first-pts": 127920,
+      "global": false,
+      "id": 256,
+      "iip": false,
+      "invalid-pes-prefix": 0,
+      "is-scrambled": true,
+      "last-pcr": 98676000,
+      "last-pts": 391920,
+      "packets": {
+        "af": 90,
+        "clear": 119,
+        "discontinuities": 0,
+        "dts": 0,
+        "dts-leap": 0,
+        "duplicated": 0,
+        "invalid-scrambling": 0,
+        "pcr": 45,
+        "pcr-leap": 0,
+        "pts": 30,
+        "pts-leap": 0,
+        "scrambled": 55,
+        "total": 174
+      },
+      "pes": 45,
+      "pes-stream-id": 224,
+      "pmt": false,
+      "service-count": 1,
+      "services": [
+        1
+      ],
+      "t2mi": false,
+      "unreferenced": false,
+      "video": true
+    },
+    {
+      "audio": true,
+      "bitrate": 53562,
+      "bitrate-204": 58120,
+      "description": "MPEG-2 AAC Audio (eng)",
+      "ecm": false,
+      "emm": false,
+      "first-pts": 126000,
+      "global": false,
+      "id": 257,
+      "iip": false,
+      "invalid-pes-prefix": 0,
+      "is-scrambled": true,
+      "language": "eng",
+      "languages": [
+        "eng"
+      ],
+      "last-pts": 387120,
+      "packets": {
+        "af": 18,
+        "clear": 69,
+        "discontinuities": 0,
+        "dts": 0,
+        "dts-leap": 0,
+        "duplicated": 0,
+        "invalid-scrambling": 0,
+        "pcr": 0,
+        "pcr-leap": 0,
+        "pts": 6,
+        "pts-leap": 0,
+        "scrambled": 39,
+        "total": 108
+      },
+      "pes": 9,
+      "pes-stream-id": 192,
+      "pmt": false,
+      "service-count": 1,
+      "services": [
+        1
+      ],
+      "t2mi": false,
+      "unreferenced": false,
+      "video": false
+    },
+    {
+      "audio": false,
+      "bitrate": 11903,
+      "bitrate-204": 12916,
+      "description": "PMT",
+      "ecm": false,
+      "emm": false,
+      "global": false,
+      "id": 4096,
+      "iip": false,
+      "is-scrambled": false,
+      "packets": {
+        "af": 0,
+        "clear": 24,
+        "discontinuities": 0,
+        "dts": 0,
+        "dts-leap": 0,
+        "duplicated": 0,
+        "invalid-scrambling": 0,
+        "pcr": 0,
+        "pcr-leap": 0,
+        "pts": 0,
+        "pts-leap": 0,
+        "scrambled": 0,
+        "total": 24
+      },
+      "pmt": true,
+      "service-count": 1,
+      "services": [
+        1
+      ],
+      "t2mi": false,
+      "unit-start": 24,
+      "unreferenced": false,
+      "video": false
+    }
+  ],
+  "services": [
+    {
+      "bitrate": 151758,
+      "bitrate-204": 164674,
+      "components": {
+        "clear": 1,
+        "scrambled": 2,
+        "total": 3
+      },
+      "hidden": false,
+      "id": 1,
+      "is-scrambled": true,
+      "name": "Service01",
+      "original-network-id": 65281,
+      "packets": 306,
+      "pcr-pid": 256,
+      "pids": [
+        256,
+        257,
+        4096
+      ],
+      "pmt-pid": 4096,
+      "provider": "FFmpeg",
+      "ssu": false,
+      "t2mi": false,
+      "tsid": 1,
+      "type": 1,
+      "type-name": "Digital television service"
+    }
+  ],
+  "tables": [
+    {
+      "first-version": 0,
+      "last-version": 0,
+      "max-repetition-ms": 298,
+      "max-repetition-pkt": 33,
+      "min-repetition-ms": 45,
+      "min-repetition-pkt": 5,
+      "pid": 0,
+      "repetition-ms": 126,
+      "repetition-pkt": 14,
+      "sections": 24,
+      "tables": 24,
+      "tid": 0,
+      "tid-ext": 1,
+      "versions": [
+        0
+      ]
+    },
+    {
+      "first-version": 0,
+      "last-version": 0,
+      "max-repetition-ms": 560,
+      "max-repetition-pkt": 62,
+      "min-repetition-ms": 514,
+      "min-repetition-pkt": 57,
+      "pid": 17,
+      "repetition-ms": 533,
+      "repetition-pkt": 59,
+      "sections": 6,
+      "tables": 6,
+      "tid": 66,
+      "tid-ext": 1,
+      "versions": [
+        0
+      ]
+    },
+    {
+      "first-version": 0,
+      "last-version": 0,
+      "max-repetition-ms": 298,
+      "max-repetition-pkt": 33,
+      "min-repetition-ms": 45,
+      "min-repetition-pkt": 5,
+      "pid": 4096,
+      "repetition-ms": 126,
+      "repetition-pkt": 14,
+      "sections": 24,
+      "tables": 24,
+      "tid": 2,
+      "tid-ext": 1,
+      "versions": [
+        0
+      ]
+    }
+  ],
+  "ts": {
+    "bitrate": 166636,
+    "bitrate-204": 180818,
+    "bytes": 63168,
+    "duration": 3,
+    "id": 1,
+    "packets": {
+      "invalid-syncs": 0,
+      "suspect-ignored": 0,
+      "total": 336,
+      "transport-errors": 0
+    },
+    "pcr-bitrate": 166636,
+    "pcr-bitrate-204": 180818,
+    "pids": {
+      "clear": 3,
+      "global": {
+        "bitrate": 14878,
+        "bitrate-204": 16144,
+        "clear": 2,
+        "is-scrambled": false,
+        "packets": 30,
+        "pids": [
+          0,
+          17
+        ],
+        "scrambled": 0,
+        "total": 2
+      },
+      "pcr": 1,
+      "scrambled": 2,
+      "total": 5,
+      "unreferenced": 0
+    },
+    "services": {
+      "clear": 0,
+      "scrambled": 1,
+      "total": 1
+    },
+    "user-bitrate": 0,
+    "user-bitrate-204": 0
+  }
+}

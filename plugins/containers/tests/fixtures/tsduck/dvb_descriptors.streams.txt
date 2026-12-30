@@ -1,0 +1,9 @@
+program|program_id=1|stream|index=0|codec_name=hevc|codec_type=video|id=0x100|
+stream|index=1|codec_name=eac3|codec_type=audio|id=0x101
+stream|index=2|codec_name=dvb_subtitle|codec_type=subtitle|id=0x102
+stream|index=3|codec_name=dvb_teletext|codec_type=subtitle|id=0x103
+
+stream|index=0|codec_name=hevc|codec_type=video|id=0x100|
+stream|index=1|codec_name=eac3|codec_type=audio|id=0x101|tag:language=fra
+stream|index=2|codec_name=dvb_subtitle|codec_type=subtitle|id=0x102|tag:language=nor
+stream|index=3|codec_name=dvb_teletext|codec_type=subtitle|id=0x103|tag:language=eng

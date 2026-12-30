@@ -2,7 +2,7 @@
 
 use profluens_containers::mp4::boxes::{self, FourCc, boxtype};
 use profluens_containers::mpegts::{Config, Demux, Event, Media, StreamInfo, media_of};
-use profluens_containers::tsdemux::limits;
+use profluens_containers::tsdemux::{limits, pick::program_of};
 
 use crate::{Kind, Opened};
 
@@ -46,6 +46,8 @@ fn ts_may_have_sound(head: &[u8]) -> bool {
     let Ok(mut demux) = Demux::new(Config { limits: limits(), select_all: false }) else {
         return true;
     };
+    let Some(number) = program_of(head) else { return true };
+    demux.only(number);
     let mut unread = head;
     while let Some(event) = demux.poll(&mut unread) {
         if let Event::Pmt { program, streams } = event {

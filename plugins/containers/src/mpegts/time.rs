@@ -120,7 +120,8 @@ pub fn congruent(floor: i64, raw: u64) -> i64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub byte: u64,
-    /// The last byte known to lie on the line before, a unit behind it may be on this one.
+    /// The last byte known to lie on the line before, a unit behind it may be on this one. Past
+    /// `byte` where a track comes to the break behind another.
     pub from: u64,
     pub ticks: i64,
     pub shift_ns: i64,
@@ -128,7 +129,7 @@ pub struct Span {
 
 impl Span {
     /// The stream time in ns it starts at.
-    fn start(&self) -> i64 {
+    pub fn start(&self) -> i64 {
         ticks_ns(self.ticks).saturating_sub(self.shift_ns)
     }
 
@@ -147,7 +148,7 @@ impl Span {
     /// `ns` of the stream in ticks since its first.
     pub fn since(&self, ns: u64) -> i64 {
         let ticks = (i128::from(ns) + i128::from(self.shift_ns)) * 9 / 100_000;
-        ticks.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64 - self.ticks
+        (ticks - i128::from(self.ticks)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 }
 
@@ -221,6 +222,10 @@ impl Heard {
 /// Bounds what hostile input with a break in every packet keeps.
 pub const SPANS_MAX: usize = 4096;
 
+/// Maximum byte distance from a recorded break start where a different track's first packet
+/// may still belong to that same break.
+const BREAK_WINDOW_BYTES: u64 = 256 * 1024;
+
 /// The time bases read so far by file byte, so a seek resumes on the one it lands in.
 #[derive(Clone, Debug, Default)]
 pub struct Spans {
@@ -230,6 +235,44 @@ pub struct Spans {
 impl Spans {
     pub fn clear(&mut self) {
         self.spans.clear();
+    }
+
+    /// Drops spans recorded past `byte` while keeping the initial span, clearing tentative
+    /// entries learned beyond the contiguous prefix before a fresh seek. The first that went.
+    pub fn prune_after(&mut self, byte: u64) -> Option<Span> {
+        let keep = self.spans.partition_point(|span| span.byte <= byte).max(1);
+        let gone = *self.spans.get(keep)?;
+        self.spans.truncate(keep);
+        Some(gone)
+    }
+
+    /// Drops those starting past `from` up to `to`, a stretch read over on `shift_ns` without
+    /// one. Those of the same shift stay. The first that went.
+    pub fn drop_passed(&mut self, from: u64, to: u64, shift_ns: i64) -> Option<Span> {
+        if to <= from || self.spans.last()?.byte <= from {
+            return None;
+        }
+        let wrong = |span: &Span| from < span.byte && span.byte <= to && span.shift_ns != shift_ns;
+        let gone = *self.spans.iter().find(|span| wrong(span))?;
+        self.spans.retain(|span| !wrong(span));
+        Some(gone)
+    }
+
+    /// Drops the one starting at `byte`, that one if there was one.
+    pub fn remove(&mut self, byte: u64) -> Option<Span> {
+        let at = self.spans.iter().rposition(|span| span.byte == byte)?;
+        Some(self.spans.remove(at))
+    }
+
+    /// The unit at `byte` stamped `dts` came once a line had begun. It is on the one before where
+    /// it lies about the end of that.
+    pub fn lagged(&mut self, byte: u64, dts: u64) {
+        let begun = self.spans.partition_point(|span| span.byte < byte);
+        let Some([before, span]) = self.spans[..begun].last_chunk_mut() else { return };
+        let off = before.time(dts).abs_diff(span.start());
+        if !span.near(dts) && off <= ticks_ns(DEFAULT_MAX_STEP as i64) as u64 {
+            span.from = span.from.max(byte);
+        }
     }
 
     /// One starting at the same byte is replaced. Past [`SPANS_MAX`] nothing new is kept.
@@ -251,23 +294,37 @@ impl Spans {
 
     /// The last that starts at or before `ns` of the stream, and the byte the next one starts at.
     pub fn around(&self, ns: u64) -> Option<(Span, Option<u64>)> {
-        let at = self.spans.iter().rposition(|s| s.start() <= ns as i64).unwrap_or(0);
+        let at = self
+            .spans
+            .iter()
+            .rposition(|span| i128::from(span.start()) <= i128::from(ns))
+            .unwrap_or(0);
         Some((*self.spans.get(at)?, self.spans.get(at + 1).map(|next| next.byte)))
     }
 
     /// The one a unit at `byte` stamped `dts` is on. One that began just ahead of the first unit
     /// placed on the next is on that one, where its time there fits its place in the file better.
     pub fn line(&self, byte: u64, dts: u64) -> Option<Span> {
-        let at = self.spans.partition_point(|s| s.byte <= byte).checked_sub(1)?;
+        let at = self.spans.partition_point(|span| span.byte <= byte).checked_sub(1)?;
         let span = self.spans[at];
+        // A track was on the line before up to there.
+        if byte <= span.from
+            && byte > span.byte
+            && !span.near(dts)
+            && let Some(before) = at.checked_sub(1)
+        {
+            return Some(self.spans[before]);
+        }
         let Some(next) = self.spans.get(at + 1).filter(|next| byte > next.from && next.near(dts))
         else {
             return Some(span);
         };
         let (from, to) = (i128::from(span.start()), i128::from(next.start()));
-        let (into, len) = (i128::from(byte - span.byte), i128::from(next.byte - span.byte));
-        let due = from + (to - from) * into / len;
-        let off = |s: &Span| (i128::from(s.time(dts)) - due).abs();
+        let delta = to - from;
+        let step = (delta.unsigned_abs() * u128::from(byte - span.byte))
+            / u128::from(next.byte - span.byte);
+        let due = if delta < 0 { from - step as i128 } else { from + step as i128 };
+        let off = |candidate: &Span| (i128::from(candidate.time(dts)) - due).abs();
         Some(if off(next) < off(&span) { *next } else { span })
     }
 
@@ -290,6 +347,37 @@ impl Spans {
         let started = behind.iter().rev().find(near);
         let sooner = ahead.iter().take_while(|s| s.byte <= upto).filter(|_| jumped).find(near);
         started.or(sooner).copied().or_else(|| self.at(byte).filter(|_| jumped))
+    }
+
+    /// A recorded break span matching a discontinuity at `byte` stamped `dts`.
+    /// When `current_shift` is `Some`, refuses the active span unless it starts at `byte`.
+    pub fn break_at(&self, byte: u64, dts: u64, current_shift: Option<i64>) -> Option<Span> {
+        let candidate = self.line(byte, dts)?;
+        if !candidate.near(dts) {
+            return None;
+        }
+        if candidate.byte == byte {
+            return Some(candidate);
+        }
+        // Refuse the initial span recorded at stream start even when its byte is non-zero.
+        if self.spans.first().is_some_and(|first| first.byte == candidate.byte) {
+            return None;
+        }
+        if byte.abs_diff(candidate.byte) > BREAK_WINDOW_BYTES {
+            return None;
+        }
+        if current_shift.is_some_and(|shift| shift == candidate.shift_ns) {
+            return None;
+        }
+        Some(candidate)
+    }
+
+    /// The one behind a break between the last unit at `last` and the one at `byte` stamped `dts`,
+    /// where all up to there was read, so a unit may come any way behind the break.
+    pub fn crossed(&self, last: Option<u64>, byte: u64, dts: u64) -> Option<Span> {
+        let first = self.spans.first()?.byte;
+        self.line(byte, dts)
+            .filter(|span| span.byte > first && last.is_none_or(|last| last < span.byte))
     }
 
     pub fn len(&self) -> usize {
@@ -373,6 +461,47 @@ mod tests {
             assert_eq!(s.line(990, 100 * sec as u64), Some(first), "the last of the first");
             assert_eq!(s.line(1_000, 3 * sec as u64), Some(second));
         }
+    }
+
+    /// A picture was the first unit of the second time base and came out behind a sound that began
+    /// later, still on the first.
+    #[test]
+    fn a_unit_that_came_ahead_of_the_first_on_a_line_is_on_the_one_before() {
+        let sec: i64 = 90_000;
+        let first = Span { byte: 0, from: 0, ticks: sec, shift_ns: 1_000_000_000 };
+        let second = Span { byte: 1_000, from: 1_010, ticks: 900 * sec, shift_ns: 800_000_000_000 };
+        let mut s = Spans::default();
+        [first, second].into_iter().for_each(|noted| s.note(noted));
+        let (old, new) = (101 * sec as u64, 901 * sec as u64);
+        assert_eq!(s.line(1_010, old), Some(first));
+        assert_eq!(s.crossed(Some(990), 1_010, old), None);
+        assert_eq!(s.line(1_010, new), Some(second));
+        assert_eq!(s.crossed(Some(990), 1_010, new), Some(second));
+        assert_eq!(s.line(1_020, old), Some(second), "none came behind it");
+    }
+
+    /// The units of one track come up to 1500 bytes behind the start of a second time base 100 s
+    /// in, still on the first.
+    #[test]
+    fn a_track_behind_the_others_at_a_break_is_on_the_line_before_up_to_there() {
+        let sec: i64 = 90_000;
+        let first = Span { byte: 0, from: 0, ticks: sec, shift_ns: 1_000_000_000 };
+        let second = Span { byte: 1_000, from: 990, ticks: 900 * sec, shift_ns: 800_000_000_000 };
+        let mut s = Spans::default();
+        s.lagged(500, 0);
+        s.note(first);
+        s.lagged(500, 0);
+        s.note(second);
+        for (byte, at) in [(1_200, 40), (900, 101), (1_200, 901), (1_000, 101)] {
+            s.lagged(byte, at * sec as u64);
+            assert_eq!(s.at(2_000), Some(second), "{at} s at {byte}");
+        }
+        s.lagged(1_500, 102 * sec as u64);
+        s.lagged(1_300, 101 * sec as u64);
+        assert_eq!(s.at(2_000).unwrap().from, 1_500);
+        assert_eq!(s.line(1_400, 102 * sec as u64), Some(first));
+        assert_eq!(s.line(1_600, 103 * sec as u64).unwrap().byte, 1_000);
+        assert_eq!(s.line(1_400, 902 * sec as u64).unwrap().byte, 1_000);
     }
 
     #[test]
@@ -543,5 +672,95 @@ mod tests {
         let mut u = Unwrapper::new(0, 0);
         u.unwrap(1);
         u.unwrap(u64::MAX);
+    }
+
+    #[test]
+    fn span_since_around_and_line_handle_extreme_values() {
+        let max_neg = Span { byte: 0, from: 0, ticks: i64::MIN, shift_ns: i64::MAX };
+        assert_eq!(max_neg.since(u64::MAX), i64::MAX);
+        let max_pos = Span { byte: 0, from: 0, ticks: i64::MAX, shift_ns: i64::MIN };
+        assert_eq!(max_pos.since(0), i64::MIN);
+
+        let mut spans = Spans::default();
+        let first = Span { byte: 0, from: 0, ticks: 0, shift_ns: 0 };
+        let second = Span { byte: 100, from: 0, ticks: 90_000, shift_ns: 0 };
+        spans.note(first);
+        spans.note(second);
+        assert_eq!(spans.around(u64::MAX), Some((second, None)));
+        assert_eq!(spans.around(i64::MAX as u64 + 1), Some((second, None)));
+
+        let mut extreme = Spans::default();
+        let low = Span { byte: 0, from: 0, ticks: i64::MIN, shift_ns: i64::MAX };
+        let high = Span { byte: u64::MAX, from: 0, ticks: 0, shift_ns: i64::MIN };
+        extreme.note(low);
+        extreme.note(high);
+        assert!(extreme.line(u64::MAX - 1, 0).is_some());
+
+        let mut reversed = Spans::default();
+        let high_first = Span { byte: 0, from: 0, ticks: 0, shift_ns: i64::MIN };
+        let low_second = Span { byte: u64::MAX, from: 0, ticks: 0, shift_ns: i64::MAX };
+        reversed.note(high_first);
+        reversed.note(low_second);
+        assert!(reversed.line(u64::MAX - 1, 0).is_some());
+    }
+
+    #[test]
+    fn break_at_distinguishes_recorded_breaks_from_unvisited_and_active_spans() {
+        let mut spans = Spans::default();
+        let initial = Span { byte: 0, from: 0, ticks: 1_926_000, shift_ns: 21_400_000_000 };
+        let recorded = Span { byte: 21_244, from: 19_928, ticks: 127_920, shift_ns: 466_666_667 };
+        spans.note(initial);
+
+        // Unvisited break at 21_244 must not match initial span even if near or far.
+        assert_eq!(spans.break_at(21_244, 127_920, None), None);
+        assert_eq!(spans.break_at(21_244, 1_900_000, None), None);
+
+        spans.note(recorded);
+        // Exact landing on recorded break and nearby different-track landings both match.
+        assert_eq!(spans.break_at(21_244, 127_920, None), Some(recorded));
+        assert_eq!(spans.break_at(21_432, 126_000, None), Some(recorded));
+        assert_eq!(spans.break_at(21_432, 126_000, Some(initial.shift_ns)), Some(recorded));
+        // Already active span does not match a fresh discontinuity further along the stream.
+        assert_eq!(spans.break_at(25_000, 150_000, Some(recorded.shift_ns)), None);
+        // Unrelated timestamp at a later byte does not match recorded break.
+        assert_eq!(spans.break_at(25_000, 3_000_000, None), None);
+        // Distant byte beyond the interleaving window does not alias the earlier break.
+        assert_eq!(spans.break_at(21_244 + BREAK_WINDOW_BYTES + 188, 127_920, None), None);
+
+        // Read up to there, the break holds however far behind it the unit comes.
+        let far = 21_244 + BREAK_WINDOW_BYTES + 188;
+        assert_eq!(spans.crossed(None, far, 127_920), Some(recorded));
+        assert_eq!(spans.crossed(Some(19_928), far, 3_000_000), Some(recorded));
+        assert_eq!(spans.crossed(Some(21_244), far, 127_920), None, "on it already");
+        assert_eq!(spans.crossed(None, 19_000, 1_900_000), None, "no break ahead of it");
+
+        // Non-zero initial span (after PAT and PMT) is still refused as a break match.
+        let mut nonzero_start = Spans::default();
+        let start_span = Span { byte: 376, from: 376, ticks: 90_000, shift_ns: 1_000_000_000 };
+        nonzero_start.note(start_span);
+        assert_eq!(nonzero_start.break_at(376, 90_000, None), Some(start_span));
+        assert_eq!(nonzero_start.break_at(564, 90_000, None), None);
+
+        // prune_after keeps the initial span and contiguous spans while dropping tentative ones.
+        let mut pruned = Spans::default();
+        pruned.note(start_span);
+        pruned.note(recorded);
+        assert_eq!(pruned.prune_after(0), Some(recorded));
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned.at(376), Some(start_span));
+        pruned.note(recorded);
+        assert_eq!(pruned.prune_after(21_244), None);
+        assert_eq!(pruned.len(), 2);
+
+        // Passed over only from behind the one the read is on, up to the unit read, and only
+        // where that is on another line.
+        let line = start_span.shift_ns;
+        assert_eq!(pruned.drop_passed(21_244, 90_000, line), None);
+        assert_eq!(pruned.drop_passed(376, 21_243, line), None);
+        assert_eq!(pruned.drop_passed(21_244, 376, line), None);
+        assert_eq!(pruned.drop_passed(376, 21_244, recorded.shift_ns), None);
+        assert_eq!(pruned.len(), 2);
+        assert_eq!(pruned.drop_passed(376, 21_244, line), Some(recorded));
+        assert_eq!((pruned.len(), pruned.at(90_000)), (1, Some(start_span)));
     }
 }

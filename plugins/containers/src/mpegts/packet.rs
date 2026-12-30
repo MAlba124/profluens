@@ -49,7 +49,7 @@ pub fn payload<'a>(raw: &'a [u8; PACKET_LEN], pkt: &Packet) -> &'a [u8] {
 }
 
 /// Fixed header (H.222.0 Table 2-2) and adaptation field (Table 2-6).
-#[inline]
+#[inline(always)]
 pub fn parse_packet(raw: &[u8; PACKET_LEN]) -> Result<Packet, PacketError> {
     if raw[0] != SYNC_BYTE {
         return Err(PacketError::Sync);

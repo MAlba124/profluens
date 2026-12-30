@@ -8,6 +8,8 @@
 pub mod es;
 pub mod index;
 #[cfg(feature = "ts_demux")]
+pub mod pick;
+#[cfg(feature = "ts_demux")]
 pub mod seek;
 
 #[cfg(feature = "ts_demux")]
@@ -19,6 +21,14 @@ use std::sync::Arc;
 
 #[cfg(feature = "ts_demux")]
 use crate::hunt::{Hunt, Rejoin, Taken};
+#[cfg(feature = "ts_demux")]
+use crate::mpegts::packet::PACKET_LEN;
+#[cfg(feature = "ts_demux")]
+use crate::mpegts::psi::PSI_SECTION_MAX;
+#[cfg(feature = "ts_demux")]
+use crate::mpegts::sync::framed_len;
+#[cfg(feature = "ts_demux")]
+use crate::mpegts::time::{DEFAULT_MAX_STEP, TS_MODULUS};
 #[cfg(feature = "ts_demux")]
 use crate::mpegts::{
     Codec, Config, ConfigError, Demux, Encryption, Heard, Limits, Mark, PesUnit, Span, Spans, Step,
@@ -193,6 +203,16 @@ const WINDOW_DEPTH: u32 = 4;
 #[cfg(feature = "ts_demux")]
 const PROBE_TAG: u32 = 1;
 
+/// Clock breaks a seek reads over on its way to the target, and the packets ahead of one that
+/// starts, some 512 KiB, so every track is heard on the line before.
+#[cfg(feature = "ts_demux")]
+const HOPS_MAX: u32 = 16;
+#[cfg(feature = "ts_demux")]
+const HOP_PACKETS: u64 = 2_800;
+/// Read at least, the windows out at once twice.
+#[cfg(feature = "ts_demux")]
+const HOP_READ: u64 = 2 * WINDOW as u64 * WINDOW_DEPTH as u64;
+
 /// The PCR_PID of a program without a PCR (2.4.4.9).
 #[cfg(feature = "ts_demux")]
 const PID_NONE: u16 = 0x1FFF;
@@ -200,6 +220,19 @@ const PID_NONE: u16 = 0x1FFF;
 /// Slack below a file's first decode time for a stamp behind a seek, streams start within 1 s.
 #[cfg(feature = "ts_demux")]
 const ORIGIN_SLACK: i64 = 10 * 90_000;
+
+/// A track steps back this far where its muxer left out the decode times of reordered pictures.
+#[cfg(feature = "ts_demux")]
+const REORDER_SLACK: i64 = 90_000 / 2;
+
+/// A unit placed further than this from the time sought came by a wrap that was none. Far past
+/// what a proportional estimate of a long file is off by.
+#[cfg(feature = "ts_demux")]
+const WRAP_DOUBT_NS: i128 = (TS_MODULUS as i128 / 4) * 100_000 / 9;
+
+/// Further behind the unit landed at than any other track is stored ahead of it.
+#[cfg(feature = "ts_demux")]
+const FAR_NS: u64 = 60_000_000_000;
 
 /// The families `crate::ps` and `crate::mkv` emit for the same codecs. MPEG-1 video is `mpeg1`,
 /// which libavmpeg2dec takes beside `mpeg2`.
@@ -246,6 +279,8 @@ struct Track {
     run: Option<(u64, u64)>,
     /// Last decode time in ticks, and the stretch it was read in.
     last_dts: (u32, i64),
+    /// Decode time in stream ns of its last unit on the read from the start.
+    prefix_ns: u64,
     /// The clock when its last unit was handed out, where one without a length begins.
     began: Option<Mark>,
     /// Start lag behind the program's earliest stream in the head, ns.
@@ -281,6 +316,18 @@ struct Park {
     rows: VecDeque<Parked>,
 }
 
+/// The line left for a time base that so far only the units of `pid` from `byte` on are on, the
+/// last unit placed there, its first and the stretch read again ahead of it.
+#[cfg(feature = "ts_demux")]
+#[derive(Clone, Copy)]
+struct Left {
+    pid: u16,
+    byte: u64,
+    last: Mark,
+    first: Option<Mark>,
+    again: u32,
+}
+
 /// A file's earliest decode time is zero across seeks. A segment mark with a `pts` anchors the next
 /// decode time there. A new time base (PCR discontinuity, a 10 s step, DTS going back) resumes,
 /// and a seek takes up the one read at its byte.
@@ -301,7 +348,17 @@ struct Clock {
     top: u32,
     /// The last stretch a track began in with a unit far behind the clock.
     lone: u32,
+    /// The stretch units were read again in up to where this one goes on.
+    again: u32,
     broke: bool,
+    /// The byte of a marked break, a unit that began ahead of it is on the time base before.
+    breaks_at: Option<u64>,
+    left: Option<Left>,
+    /// The line the same track left before that and came back to since.
+    older: Option<Left>,
+    /// The track whose jump did not hold and the time of its last unit there. It jumps again where
+    /// it is ahead of the others.
+    strayed: Option<(u16, u64)>,
     marked: bool,
     /// The last unit placed, those handed out late aside, and the first of its line.
     placed: Option<Mark>,
@@ -312,13 +369,32 @@ struct Clock {
     known: Option<u64>,
     /// The units read again since.
     heard: Heard,
+    /// Furthest file byte reached contiguously from stream start.
+    contiguous_end: u64,
+    /// Whether the read goes on from that prefix on a time base read there. Else the time bases
+    /// noted are tentative, gone when a seek lands in the prefix again.
+    contiguous: bool,
+    /// Target stream time and byte from the latest seek flush.
+    seek_ns: Option<u64>,
+    seek_byte: Option<u64>,
+    /// Whether that time is the one of a unit read there.
+    landed: bool,
+    /// The byte of the first time base dropped since the index was told.
+    forgot: Option<u64>,
+    /// Raw presentation stamp of the first key stream unit behind the seek, the one at that time.
+    aim: Option<u64>,
 }
 
 #[cfg(feature = "ts_demux")]
 impl Clock {
     fn bump(&mut self) {
         self.top = self.top.wrapping_add(1).max(1);
-        self.stretch = self.top;
+        (self.stretch, self.again) = (self.top, 0);
+    }
+
+    /// Whether a track last read in `stretch` goes on in the one now.
+    fn goes_on_in(&self, stretch: u32) -> bool {
+        stretch == self.stretch || (self.again != 0 && stretch == self.again)
     }
 
     /// `(decode, presentation)` of a unit in stream ns by the time base read at its byte, as a
@@ -332,7 +408,7 @@ impl Clock {
 
     /// Where a unit begins that comes next, unknown until the first behind a break is placed.
     fn mark(&self) -> Option<Mark> {
-        self.placed.filter(|_| !self.broke && !self.sought)
+        self.placed.filter(|_| !self.broke && self.breaks_at.is_none() && !self.sought)
     }
 
     /// The place of a unit handed out behind later ones, on the line it `began` on or else the one
@@ -344,6 +420,9 @@ impl Clock {
         began: Option<Mark>,
     ) -> Option<(u64, u64)> {
         let pts = unit.pts?;
+        let jumped = self.left.is_some() || self.older.is_some();
+        let healed = jumped && self.heal(unit, unit.dts.unwrap_or(pts), *last_dts);
+        let began = began.filter(|_| !healed);
         let now = self.placed.filter(|now| unit.offset < now.byte)?;
         let stamps = (unit.dts.unwrap_or(pts), pts);
         // Read before the reader went back and ahead of both marks, on the line noted there. It
@@ -377,15 +456,111 @@ impl Clock {
         if shared.step != Step::Discontinuity {
             return None;
         }
-        if last_dts.0 == self.stretch {
+        if self.goes_on_in(last_dts.0) {
             let mut own = Unwrapper::for_timestamps();
             own.prime(last_dts.1);
             let own = own.unwrap(dts);
             return matches!(own.step, Step::Forward | Step::Rollover).then_some(own.ticks);
         }
-        let back = self.unwrap.last().is_some_and(|last| shared.ticks < last);
+        // None lies ahead of the start of the stream, there the clock broke.
+        let back = self.unwrap.last().is_some_and(|last| shared.ticks < last)
+            && ticks_ns(shared.ticks) >= self.shift;
         (back && std::mem::replace(&mut self.lone, self.stretch) != self.stretch)
             .then_some(shared.ticks)
+    }
+
+    /// Whether a unit of another track shows the time base last begun to be the stray stamp of one
+    /// track. It began behind that and goes on where its track was, so the line left never ended.
+    fn regain(&mut self, unit: &PesUnit<'_>, dts: u64, last_dts: (u32, i64)) {
+        let other = |left: &mut Left| left.pid != unit.pid && left.byte < unit.offset;
+        let Some(left) = self.left.take_if(other) else { return };
+        let mut own = Unwrapper::for_timestamps();
+        own.prime(last_dts.1);
+        let goes_on = matches!(own.unwrap(dts).step, Step::Forward | Step::Rollover);
+        let off = { self.unwrap }.unwrap(dts).step == Step::Discontinuity;
+        let on = last_dts.0 == left.last.stretch || (left.again != 0 && last_dts.0 == left.again);
+        if !(off && goes_on && on) {
+            return;
+        }
+        let stray = self.placed;
+        self.unwrap.prime(left.last.ticks);
+        (self.last_ns, self.shift, self.stretch) =
+            (left.last.ns, left.last.shift_ns, left.last.stretch);
+        (self.placed, self.first, self.again) = (Some(left.last), left.first, left.again);
+        let noted = self.spans.remove(left.byte);
+        // what was read ahead of it was on the line that goes on
+        self.forget(|_, _| noted.map(|span| Span { from: span.byte, ..span }));
+        // The line left was dropped where the stray unit began ahead of it.
+        let on = |span: Option<Span>| span.is_some_and(|span| span.shift_ns == left.last.shift_ns);
+        let gone = noted.is_some() && !on(self.spans.at(left.last.byte));
+        let begun = left.first.filter(|first| gone && first.shift_ns == left.last.shift_ns);
+        if let Some(Mark { byte, ticks, shift_ns, .. }) = begun {
+            self.spans.note(Span { byte, from: byte, ticks, shift_ns });
+        }
+        // Or that of a track still ahead of a break the others are past.
+        if let Some(stray) = stray {
+            let at = ticks_ns(stray.ticks).saturating_sub(stray.shift_ns).max(0) as u64;
+            self.strayed = Some((left.pid, at));
+            self.spans.lagged(stray.byte, stray.ticks.rem_euclid(TS_MODULUS as i64) as u64);
+        }
+    }
+
+    /// Whether a unit of another track shows that a line one track left and came back to never
+    /// ended, what that track was on since is this line then. Its last unit is placed on it anew.
+    fn heal(&mut self, unit: &PesUnit<'_>, dts: u64, last_dts: (u32, i64)) -> bool {
+        let other = |left: &mut Left| left.pid != unit.pid && left.byte < unit.offset;
+        let mut own = Unwrapper::for_timestamps();
+        own.prime(last_dts.1);
+        let goes_on = matches!(own.unwrap(dts).step, Step::Forward | Step::Rollover);
+        if !goes_on {
+            // it left the line too
+            self.left.take_if(other);
+        }
+        let on = |left: &Left| {
+            last_dts.0 == left.last.stretch || (left.again != 0 && last_dts.0 == left.again)
+        };
+        let older = self.older.take_if(other).filter(|left| goes_on && on(left));
+        let Some((Left { byte, last, first, again, .. }, placed)) = older.zip(self.placed) else {
+            return false;
+        };
+        self.unwrap.prime(last.ticks);
+        let ticks = self.unwrap.unwrap(placed.ticks.rem_euclid(TS_MODULUS as i64) as u64).ticks;
+        let time = |ticks, shift_ns| ticks_ns(ticks).saturating_sub(shift_ns);
+        let late = time(placed.ticks, placed.shift_ns).saturating_sub(time(ticks, last.shift_ns));
+        let ns = placed.ns.saturating_add_signed(late.saturating_neg());
+        (self.last_ns, self.shift, self.stretch) = (ns, last.shift_ns, last.stretch);
+        self.placed = Some(Mark { byte: placed.byte, ticks, ns, ..last });
+        (self.first, self.again, self.left) = (first, again, None);
+        let from = byte.saturating_sub(1);
+        self.forget(|spans, shift| {
+            let gone = spans.drop_passed(from, placed.byte, shift);
+            gone.map(|span| Span { from: span.byte, ..span })
+        });
+        true
+    }
+
+    /// The first unit behind a landing is at `byte`. On from the start again, what was read past
+    /// the prefix was a guess and is read anew.
+    fn landed(&mut self, byte: u64) {
+        let end = self.contiguous_end;
+        self.contiguous = byte <= end || self.seek_byte.is_some_and(|from| from <= end);
+        if self.contiguous && self.passed.is_some_and(|mark| mark.byte > end) {
+            (self.passed, self.known) = (None, None);
+        }
+    }
+
+    /// Starts a tentative time base at the first unit behind a seek, stamped `dts`. The key stream
+    /// is presented at the time sought, a sound that comes out first lies as far off as it does
+    /// in the file.
+    fn guess(&mut self, seek_ns: Option<u64>, dts: u64) {
+        self.contiguous = false;
+        self.unwrap.reset();
+        let (first, half) = ((dts % TS_MODULUS) as i64, TS_MODULUS as i64 / 2);
+        let shown = self.aim.map(|aim| congruent(first - half, aim));
+        let near = |shown: &i64| (shown - first).abs() <= DEFAULT_MAX_STEP as i64;
+        let ahead = shown.filter(near).map_or(0, |shown| ticks_ns(shown) - ticks_ns(first));
+        let at = seek_ns.map_or(self.last_ns, |sought| sought.saturating_add_signed(-ahead));
+        self.anchor.get_or_insert(at);
     }
 
     /// `(decode, presentation)` in stream time ns, `None` for a unit without timestamps. `file`
@@ -393,29 +568,94 @@ impl Clock {
     fn place(
         &mut self,
         unit: &PesUnit<'_>,
-        last_dts: &mut (u32, i64),
+        (last_dts, prefix_ns): (&mut (u32, i64), &mut u64),
         lead_ns: u64,
         file: bool,
     ) -> Option<(u64, u64)> {
         let pts = unit.pts?;
         let dts = unit.dts.unwrap_or(pts);
+        if self.older.is_none() || !self.heal(unit, dts, *last_dts) {
+            self.regain(unit, dts, *last_dts);
+        }
         if let Some(passed) = self.passed.filter(|_| file) {
             self.follow(unit.offset, dts, passed, *last_dts);
         }
         if std::mem::take(&mut self.sought) {
-            // The congruent value at or past the start of the time base, less the slack.
-            match self.spans.line(unit.offset, dts).filter(|_| file) {
-                Some(span) => {
+            let (seek_ns, landed) = (self.seek_ns.take(), std::mem::take(&mut self.landed));
+            self.seek_byte = None;
+            if file && self.contiguous {
+                let end = self.contiguous_end;
+                self.forget(|spans, _| spans.prune_after(end));
+            }
+            if self.broke {
+                let byte = unit.offset;
+                let read = byte <= self.contiguous_end;
+                // One noted right here holds ahead of the prefix too.
+                let here = || self.spans.at(byte).is_some_and(|span| span.byte == byte);
+                if let Some(span) = (file && (read || here()))
+                    .then(|| self.spans.break_at(byte, dts, None))
+                    .and_then(|noted| noted.or_else(|| self.spans.crossed(None, byte, dts)))
+                {
+                    self.broke = false;
                     self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
                     self.shift = span.shift_ns;
+                } else {
+                    self.broke = false;
+                    self.guess(seek_ns, dts);
                 }
-                None => {
-                    if let Some(origin) = self.origin {
-                        self.unwrap.prime(congruent(origin - ORIGIN_SLACK, dts));
+            } else {
+                // The congruent value at or past the start of the time base, less the slack.
+                match self.spans.line(unit.offset, dts).filter(|_| file) {
+                    Some(span) => {
+                        let candidate_ticks = congruent(span.ticks - ORIGIN_SLACK, dts);
+                        let candidate_ns = ticks_ns(candidate_ticks).saturating_sub(span.shift_ns);
+                        let unvisited = unit.offset > self.contiguous_end;
+                        let wrapped_forward = candidate_ticks.saturating_sub(span.ticks)
+                            > (TS_MODULUS as i64 / 2)
+                            && seek_ns.is_none_or(|target| {
+                                (i128::from(candidate_ns) - i128::from(target)).abs()
+                                    > WRAP_DOUBT_NS
+                            });
+                        let span_start_ns = i128::from(span.start());
+                        let rel_ns = i128::from(candidate_ns) - span_start_ns;
+                        let negative_reset = rel_ns < 0
+                            && (rel_ns < -2_000_000_000
+                                || seek_ns.is_some_and(|target| {
+                                    i128::from(target) >= span_start_ns.max(0) + 1_000_000_000
+                                }));
+                        // Far past the time sought an unmarked break lies ahead of it. A byte
+                        // sought by rate may be off by as much again.
+                        let far = seek_ns.is_some_and(|target| {
+                            let most = if landed { FAR_NS } else { target.max(15 * FAR_NS) };
+                            i128::from(candidate_ns) - i128::from(target) > i128::from(most)
+                        });
+                        if unvisited && (wrapped_forward || negative_reset || far) {
+                            self.guess(seek_ns, dts);
+                        } else {
+                            self.unwrap.prime(candidate_ticks);
+                            self.shift = span.shift_ns;
+                        }
+                    }
+                    None => {
+                        if let Some(origin) = self.origin {
+                            self.unwrap.prime(congruent(origin - ORIGIN_SLACK, dts));
+                        }
                     }
                 }
             }
         }
+        // A tentative time base read over is a guess that was wrong, a break here is noted anew.
+        // One read again was followed above, and one on this line was none.
+        if let Some(placed) = self.placed.filter(|_| file && self.passed.is_none()) {
+            let from = placed.byte.max(self.contiguous_end);
+            self.forget(|spans, shift| spans.drop_passed(from, unit.offset, shift));
+        }
+        // The stamps need not show a break read before to a track not heard since a seek.
+        let noted = self.placed.filter(|_| file && unit.offset <= self.contiguous_end);
+        let noted = noted
+            .and_then(|placed| self.spans.crossed(Some(placed.byte), unit.offset, dts))
+            .filter(|span| span.shift_ns != self.shift);
+        self.broke |= noted.is_some();
         if let Some(ticks) = self.goes_on(dts, *last_dts) {
             if self.unwrap.last().is_some_and(|last| ticks < last) {
                 *last_dts = (self.stretch, ticks);
@@ -426,11 +666,60 @@ impl Clock {
             }
             self.unwrap.prime(ticks);
         }
-        let placed = self.unwrap.unwrap(dts);
-        let behind = *last_dts != (0, 0) && last_dts.0 == self.stretch && placed.ticks < last_dts.1;
-        let broke = std::mem::take(&mut self.broke) || placed.step == Step::Discontinuity || behind;
+        let mut placed = self.unwrap.unwrap(dts);
+        let late = placed.ticks.saturating_add(REORDER_SLACK);
+        // One not heard since a seek is held to the start of the stream, and past the prefix to
+        // its last unit there.
+        let ahead = || {
+            let last = if self.contiguous { *prefix_ns as i64 } else { 0 };
+            file && unit.offset > self.contiguous_end
+                && (ticks_ns(placed.ticks) < self.shift
+                    || ticks_ns(late).saturating_sub(self.shift) < last)
+        };
+        let on = self.goes_on_in(last_dts.0);
+        let behind = *last_dts != (0, 0) && if on { late < last_dts.1 } else { ahead() };
+        let told = std::mem::take(&mut self.broke);
+        let broke = told || placed.step == Step::Discontinuity || behind;
         if broke && self.anchor.is_none() {
-            self.anchor = Some(self.last_ns);
+            // The line before is over, its last units come as they did.
+            let begun = self.spans.at(unit.offset).map_or(0, |span| span.byte);
+            let begins = |span: &Span| span.byte >= begun;
+            if let Some(span) = (file && unit.offset <= self.contiguous_end)
+                .then(|| self.spans.break_at(unit.offset, dts, Some(self.shift)).filter(begins))
+                .and_then(|found| found.or(noted))
+            {
+                self.unwrap.prime(congruent(span.ticks - ORIGIN_SLACK, dts));
+                placed = self.unwrap.unwrap(dts);
+                self.shift = span.shift_ns;
+                self.bump();
+            } else {
+                let jumped = placed.step == Step::Discontinuity && !told;
+                let back = |left: &Left| {
+                    let mut line = Unwrapper::for_timestamps();
+                    line.prime(left.last.ticks);
+                    left.pid == unit.pid && line.unwrap(dts).step != Step::Discontinuity
+                };
+                self.older = self.left.filter(|left| jumped && back(left));
+                self.left = self.placed.filter(|_| jumped).map(|last| Left {
+                    pid: unit.pid,
+                    byte: unit.offset,
+                    last,
+                    first: self.first,
+                    again: self.again,
+                });
+                // Another track met the break first and may have taken it for a step back.
+                // One not heard since a seek was read before it.
+                let goes_on = file && self.contiguous && unit.offset > self.contiguous_end;
+                let own = if self.goes_on_in(last_dts.0) {
+                    ticks_ns(last_dts.1).saturating_sub(self.shift).max(0) as u64
+                } else if goes_on {
+                    *prefix_ns
+                } else {
+                    let own = self.strayed.filter(|strayed| strayed.0 == unit.pid);
+                    own.map_or(0, |strayed| strayed.1)
+                };
+                self.anchor = Some(self.last_ns.max(own));
+            }
         }
         let decode = ticks_ns(placed.ticks);
         if let Some(stream) = self.anchor.take() {
@@ -438,7 +727,7 @@ impl Clock {
             self.marked = false;
             self.shift = decode.saturating_sub(i64::try_from(lands).unwrap_or(i64::MAX));
             self.bump();
-            if file {
+            if file && (self.contiguous || unit.offset > self.contiguous_end) {
                 self.spans.note(Span {
                     byte: unit.offset,
                     from: self.placed.map_or(unit.offset, |placed| placed.byte),
@@ -463,6 +752,11 @@ impl Clock {
         let stamp = |ns: i64| ns.saturating_sub(self.shift).max(0) as u64;
         let (decode, present) = (stamp(decode), stamp(present));
         self.last_ns = present;
+        // One that came sooner from behind it was the last of the line before.
+        let sooner = self.placed.filter(|sooner| file && broke && unit.offset < sooner.byte);
+        if let Some(sooner) = sooner {
+            self.forget(|spans, shift| spans.drop_passed(unit.offset, sooner.byte, shift));
+        }
         let mark = Mark {
             byte: unit.offset,
             ticks: placed.ticks,
@@ -472,14 +766,26 @@ impl Clock {
         };
         self.placed = Some(mark);
         self.first = self.first.filter(|first| first.shift_ns == mark.shift_ns).or(Some(mark));
+        if file && self.contiguous && unit.offset >= self.contiguous_end {
+            (self.contiguous_end, *prefix_ns) = (unit.offset, decode);
+        }
         Some((decode, present))
+    }
+
+    /// Drops time bases by `of`, the keyframes read on them are to go too. One stored ahead of the
+    /// unit a time base was noted at is among them.
+    fn forget(&mut self, of: impl FnOnce(&mut Spans, i64) -> Option<Span>) {
+        let Some(gone) = of(&mut self.spans, self.shift) else { return };
+        let first = gone.byte.min(gone.from.saturating_add(1));
+        self.forgot = Some(self.forgot.map_or(first, |byte| byte.min(first)));
     }
 
     /// Takes up the time base noted for a unit read again, or behind them the one the read was on.
     fn follow(&mut self, byte: u64, dts: u64, passed: Mark, last_dts: (u32, i64)) {
         if byte > passed.byte {
             self.unwrap.prime(passed.ticks);
-            // a step back right behind it is seen against the units of then
+            // a step back right behind it is seen against the units of then, if on this line
+            self.again = if self.shift == passed.shift_ns { self.stretch } else { 0 };
             (self.last_ns, self.shift, self.stretch) = (passed.ns, passed.shift_ns, passed.stretch);
             (self.passed, self.sought) = (None, false);
             return;
@@ -508,6 +814,15 @@ impl Clock {
         }
     }
 
+    /// The read goes on somewhere else, on the time base noted there.
+    fn afresh(&mut self) {
+        // Same time base, so no stream is behind itself.
+        (self.sought, self.broke, self.first) = (true, false, None);
+        (self.breaks_at, self.left, self.older, self.strayed) = (None, None, None, None);
+        (self.placed, self.passed, self.known) = (None, None, None);
+        self.bump();
+    }
+
     /// The reader goes back, what is read again stays on the line it is on.
     fn back(&mut self) {
         (self.first, self.heard) = (None, Heard::default());
@@ -515,17 +830,32 @@ impl Clock {
         self.passed = self.placed.filter(ahead).or(self.passed);
         self.known = self.passed.map(|passed| passed.byte);
         // Same time base, so the track read again is not behind itself.
-        (self.sought, self.broke) = (true, false);
+        (self.sought, self.broke, self.breaks_at) = (true, false, None);
+        (self.left, self.older, self.strayed) = (None, None, None);
+        (self.seek_ns, self.seek_byte, self.aim, self.landed) = (None, None, None, false);
         self.bump();
     }
+}
+
+/// A read over a clock break between the start and the target of a seek, for the time base behind
+/// it. Nothing of it goes out, the seek bisects on from there.
+#[cfg(feature = "ts_demux")]
+struct Hop {
+    hunt: Hunt,
+    planned: SeekTarget,
+    from: u64,
+    until: u64,
 }
 
 /// One sink pad, one src pad per elementary stream.
 #[cfg(feature = "ts_demux")]
 pub struct TsDemux {
-    /// Read at preroll for the program map and kept up to it, for a seek ahead of the first read.
+    /// Read at preroll for the program map and kept past it, for the first read or a seek ahead
+    /// of that.
     head: Vec<u8>,
-    /// The program to play. `None` is the first one mapped.
+    /// Whether that map holds from the first byte on.
+    early: bool,
+    /// The program to play. `None` is the one [`pick::Pick`] finds.
     program: Option<u16>,
     limits: Limits,
     demux: Option<Demux>,
@@ -559,6 +889,8 @@ pub struct TsDemux {
     probe: Option<u64>,
     /// From a bisected seek until the keyframe it starts at came.
     hunt: Option<Hunt>,
+    hop: Option<Hop>,
+    hops: u32,
     rejoined: Option<Rejoin>,
     /// A flush came for a seek and the pull did not start over for it yet.
     seeking: bool,
@@ -575,6 +907,7 @@ impl TsDemux {
     pub fn new(head: Vec<u8>) -> Self {
         Self {
             head,
+            early: false,
             program: None,
             limits: limits(),
             demux: None,
@@ -590,13 +923,25 @@ impl TsDemux {
                 stretch: 1,
                 top: 1,
                 lone: 0,
+                again: 0,
                 broke: false,
+                breaks_at: None,
+                left: None,
+                older: None,
+                strayed: None,
                 marked: false,
                 placed: None,
                 first: None,
                 passed: None,
                 known: None,
                 heard: Heard::default(),
+                contiguous_end: 0,
+                contiguous: true,
+                seek_ns: None,
+                seek_byte: None,
+                landed: false,
+                forgot: None,
+                aim: None,
             },
             park: Park::default(),
             feeding: None,
@@ -615,6 +960,8 @@ impl TsDemux {
             bisect: None,
             probe: None,
             hunt: None,
+            hop: None,
+            hops: 0,
             rejoined: None,
             seeking: false,
             began: 0,
@@ -783,13 +1130,14 @@ impl TsDemux {
         (measured, teller): (&mut rate::ByteRate, &mut rate::Teller),
         heads: Option<&AacHeads>,
         exact: bool,
-        hunt: &mut Option<Hunt>,
+        (hunt, hops): (&mut Option<Hunt>, bool),
         unit: &PesUnit<'_>,
     ) {
         // Read again behind the landing further back.
         if hunt.as_ref().is_some_and(Hunt::missed) {
             return;
         }
+        let file = grown.placed == Placed::File;
         tracks.iter_mut().for_each(|track| track.began = track.began.or(clock.mark()));
         let Some(track) = tracks.iter_mut().find(|track| track.pid == unit.pid) else { return };
         let Some(pad) = track.pad else { return };
@@ -797,12 +1145,25 @@ impl TsDemux {
         if std::mem::take(&mut track.quiet) {
             bits &= !UF_DISCONTINUITY;
         }
+        if clock.sought && file && unit.pts.is_some() {
+            clock.landed(unit.offset);
+        }
+        clock.broke |= clock.breaks_at.take_if(|at| *at <= unit.offset).is_some();
         // Read again behind a restart for another track, it went out the first time.
         let ns = clock.since_first(unit).map(|at| at.0);
         if let Some(dts) = unit.dts.or(unit.pts).filter(|_| clock.passed.is_some()) {
             clock.heard.on(unit.offset, dts);
         }
         if track.resume.is_some_and(|last| last.covers(unit.offset, ns)) {
+            // The clock goes over it, it would step where the next one comes.
+            if clock.passed.is_none() {
+                _ = clock.place(
+                    unit,
+                    (&mut track.last_dts, &mut track.prefix_ns),
+                    track.lead_ns,
+                    file,
+                );
+            }
             return;
         }
         let before = (track.resume, track.read);
@@ -816,11 +1177,19 @@ impl TsDemux {
             track.owed = true;
             return;
         }
-        let file = grown.placed == Placed::File;
-        let stamps = clock
-            .place_held(unit, &mut track.last_dts, track.began)
-            .or_else(|| clock.place(unit, &mut track.last_dts, track.lead_ns, file));
+        let stamps = clock.place_held(unit, &mut track.last_dts, track.began).or_else(|| {
+            clock.place(unit, (&mut track.last_dts, &mut track.prefix_ns), track.lead_ns, file)
+        });
         track.began = clock.mark();
+        if let Some(byte) = clock.forgot.take()
+            && grown.forget(byte)
+        {
+            Self::publish(ctx, grown);
+        }
+        if hops {
+            (track.resume, track.read) = before;
+            return;
+        }
         // Paid by this unit even where it brings a break of its own.
         let broke = std::mem::take(&mut track.owed) || bits & UF_DISCONTINUITY != 0;
         let mut flags = if broke { BufferFlags::DISCONT } else { BufferFlags::empty() };
@@ -866,13 +1235,17 @@ impl TsDemux {
                 flags |= BufferFlags::KEYFRAME;
             }
         }
-        if let Some((_, present)) = stamps.filter(|_| entry)
-            && grown.keyframe(present, unit.offset)
-        {
-            Self::publish(ctx, grown);
+        if let Some((_, present)) = stamps.filter(|_| entry) {
+            let settled = clock.contiguous && grown.settle(present, unit.offset);
+            if grown.keyframe(present, unit.offset) || settled {
+                Self::publish(ctx, grown);
+            }
         }
         if hunt.as_ref().is_some_and(Hunt::missed) {
             return;
+        }
+        if let Some((decode, _)) = stamps.filter(|_| keys) {
+            grown.read_on(decode);
         }
         // Measured at the key unit's byte, so neither feeding ahead nor other streams move it.
         if let Some((_, present)) =
@@ -1030,7 +1403,36 @@ impl TsDemux {
         self.clock.placed = None;
     }
 
-    fn feed(&mut self, ctx: &mut Ctx, data: &[u8], end: bool) {
+    /// The first bytes of a file come, units ahead of its program map are read by the head's.
+    fn know(&mut self, data: &[u8]) {
+        let file = self.early && self.grown.placed == Placed::File && !data.is_empty();
+        if let Some(demux) = self.demux.as_mut().filter(|_| file)
+            && demux.stats().bytes == 0
+            && demux.programs().is_empty()
+        {
+            let at = demux.position();
+            demux.learn(&self.head);
+            demux.set_position(at);
+        }
+    }
+
+    /// Behind a seek a packet at a time up to the start of a key stream unit, its stamp is known
+    /// ahead of the unit and of any sound that ends sooner.
+    fn feed(&mut self, ctx: &mut Ctx, mut data: &[u8], end: bool) {
+        self.know(data);
+        while self.clock.seek_ns.is_some() && self.clock.aim.is_none() && !data.is_empty() {
+            let (packet, rest) = data.split_at(data.len().min(PACKET_LEN));
+            self.feed_piece(ctx, packet, false);
+            let (demux, key) = (self.demux.as_ref(), self.grown.key);
+            self.clock.aim = demux.zip(key).and_then(|(demux, key)| demux.begun(key.pid));
+            data = rest;
+        }
+        if end || !data.is_empty() {
+            self.feed_piece(ctx, data, end);
+        }
+    }
+
+    fn feed_piece(&mut self, ctx: &mut Ctx, data: &[u8], end: bool) {
         let Self {
             demux,
             tracks,
@@ -1046,8 +1448,10 @@ impl TsDemux {
             pcr_pid,
             moved,
             hunt,
+            hop,
             ..
         } = self;
+        let hops = hop.is_some();
         let heads = heads.as_deref();
         let Some(demux) = demux.as_mut() else { return };
         let exact = *ending;
@@ -1066,7 +1470,7 @@ impl TsDemux {
                     (measured, teller),
                     heads,
                     exact,
-                    hunt,
+                    (&mut *hunt, hops),
                     &unit,
                 ),
                 // Another program's PCR is another time base (2.4.4.9), it moves nothing played.
@@ -1074,7 +1478,9 @@ impl TsDemux {
                     if pid == *pcr_pid =>
                 {
                     log!(&*ctx, Level::Debug, "pcr_break", pid = pid, at = offset);
-                    clock.broke |= clock.passed.is_none_or(|passed| offset > passed.byte);
+                    if clock.passed.is_none_or(|passed| offset > passed.byte) {
+                        clock.breaks_at.get_or_insert(offset);
+                    }
                 }
                 crate::mpegts::Event::Pat { version, programs, .. } => {
                     log!(&*ctx, Level::Debug, "pat", version = version, programs = programs.len());
@@ -1139,6 +1545,7 @@ impl TsDemux {
         };
         if let Some(target) = restart.filter(|_| on) {
             self.rejoin(ctx, at, pad, target);
+            self.clock.seek_byte = Some(self.began);
         }
         let track = &mut self.tracks[at];
         track.pad = on.then_some(pad);
@@ -1153,7 +1560,8 @@ impl TsDemux {
         }
         let gone = track.stream;
         self.grown.rekey(key_of(&self.tracks));
-        if let Some(hunt) = self.hunt.as_mut().filter(|_| !on) {
+        let hopping = self.hop.as_mut().map(|hop| &mut hop.hunt);
+        if let Some(hunt) = self.hunt.as_mut().or(hopping).filter(|_| !on) {
             let next = |t: &&Track| t.pad.is_some() && t.need_key;
             hunt.leave(gone, self.tracks.iter().find(next).map(|t| t.stream));
         }
@@ -1177,7 +1585,11 @@ impl TsDemux {
             track.resume = track.resume.map(Taken::whole);
         }
         self.input.restart(self.began);
-        (self.bisect, self.probe, self.hunt) = (None, None, None);
+        // Nothing of a break read over went out, the reader may land far ahead of it.
+        if self.hop.is_some() {
+            self.clock.afresh();
+        }
+        (self.bisect, self.probe, self.hunt, self.hop) = (None, None, None, None);
         if let Some(demux) = self.demux.as_mut()
             && self.grown.placed != Placed::Segments
         {
@@ -1193,7 +1605,8 @@ impl TsDemux {
         let sought = self
             .seeking
             .then(|| (ctx.presentation_point().unwrap_or(target.at), self.grown.video()));
-        let mut rejoin = Rejoin::new(target, video, self.rejoined, self.hunt.as_ref(), sought)
+        let hunt = self.hunt.as_ref().or(self.hop.as_ref().map(|hop| &hop.hunt));
+        let mut rejoin = Rejoin::new(target, video, self.rejoined, hunt, sought)
             .filter(|_| ctx.pulls(Self::IN))?;
         let reader = self.demux.as_ref().map_or(0, Demux::position);
         for (n, track) in self.tracks.iter().enumerate() {
@@ -1300,58 +1713,37 @@ fn pages_of(info: &StreamInfo) -> Option<Pages> {
 #[cfg(feature = "ts_demux")]
 #[derive(Default)]
 struct Found {
-    mapped: bool,
-    /// How much of the head was read for the map.
-    mapped_by: usize,
     streams: Vec<StreamInfo>,
     seen: Vec<(u16, i64)>,
     clock: Option<Unwrapper>,
     opening: Option<(i64, i64)>,
-    program: u16,
-    pcr_pid: u16,
     /// MPEG-1 or MPEG-2 video by the first sequence header, under either stream type.
     mpeg12: Vec<(u16, Codec)>,
 }
 
 #[cfg(feature = "ts_demux")]
 impl Found {
-    /// Takes what the head says of program `want` or else the first mapped, `fed` bytes in.
+    /// Takes a unit of the program played in the head.
     #[allow(clippy::disallowed_methods)] // once per element
-    fn event(&mut self, event: &crate::mpegts::Event<'_>, want: Option<u16>, fed: usize) {
-        match event {
-            crate::mpegts::Event::Pmt { program, streams } if !self.mapped => {
-                if want.is_none_or(|number| number == program.number) {
-                    (self.mapped, self.program) = (true, program.number);
-                    self.pcr_pid = program.pcr_pid;
-                    self.mapped_by = fed;
-                    self.streams = streams.to_vec();
-                }
-            }
-            crate::mpegts::Event::Pes(unit) => {
-                let at = self.streams.iter().position(|s| s.pid == unit.pid);
-                let mpeg12 = at
-                    .map(|at| self.streams[at].codec)
-                    .is_some_and(|codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video));
-                if mpeg12
-                    && !self.mpeg12.iter().any(|(pid, _)| *pid == unit.pid)
-                    && let Some(mpeg1) = es::sequence_is_mpeg1(unit.payload)
-                {
-                    let codec = if mpeg1 { Codec::Mpeg1Video } else { Codec::Mpeg2Video };
-                    self.mpeg12.push((unit.pid, codec));
-                }
-                // One unwrapper, so all streams share a timeline.
-                let stamp = unit.dts.or(unit.pts).filter(|_| at.is_some());
-                if let Some(raw) =
-                    stamp.filter(|_| !self.seen.iter().any(|(pid, _)| *pid == unit.pid))
-                {
-                    let ticks =
-                        self.clock.get_or_insert_with(Unwrapper::for_timestamps).unwrap(raw).ticks;
-                    self.seen.push((unit.pid, ticks));
-                    let (first, least) = self.opening.unwrap_or((ticks, ticks));
-                    self.opening = Some((first, least.min(ticks)));
-                }
-            }
-            _ => {}
+    fn unit(&mut self, unit: &PesUnit<'_>) {
+        let at = self.streams.iter().position(|s| s.pid == unit.pid);
+        let mpeg12 = at
+            .map(|at| self.streams[at].codec)
+            .is_some_and(|codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video));
+        if mpeg12
+            && !self.mpeg12.iter().any(|(pid, _)| *pid == unit.pid)
+            && let Some(mpeg1) = es::sequence_is_mpeg1(unit.payload)
+        {
+            let codec = if mpeg1 { Codec::Mpeg1Video } else { Codec::Mpeg2Video };
+            self.mpeg12.push((unit.pid, codec));
+        }
+        // One unwrapper, so all streams share a timeline.
+        let stamp = unit.dts.or(unit.pts).filter(|_| at.is_some());
+        if let Some(raw) = stamp.filter(|_| !self.seen.iter().any(|(pid, _)| *pid == unit.pid)) {
+            let ticks = self.clock.get_or_insert_with(Unwrapper::for_timestamps).unwrap(raw).ticks;
+            self.seen.push((unit.pid, ticks));
+            let (first, least) = self.opening.unwrap_or((ticks, ticks));
+            self.opening = Some((first, least.min(ticks)));
         }
     }
 }
@@ -1364,36 +1756,36 @@ impl Element for TsDemux {
 
     #[allow(clippy::disallowed_methods)] // once per element
     fn preroll(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
+        let number = self
+            .program
+            .or_else(|| pick::program_of(&self.head))
+            .ok_or_else(|| Self::failed(ctx, TsError::NoProgram))?;
         let config = Config { limits: self.limits, select_all: true };
         let mut probe = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
-        let mut found = Found::default();
-        let (mut fed, want) = (0, self.program);
-        for piece in self.head.chunks(PIECE) {
-            fed += piece.len();
-            let mut rest = piece;
-            while let Some(event) = probe.poll(&mut rest) {
-                found.event(&event, want, fed);
-            }
+        probe.only(number);
+        self.early = probe.learn(&self.head);
+        let Some(program) = probe.programs().iter().find(|program| program.mapped) else {
+            return Err(Self::failed(ctx, TsError::NoSuchProgram { number }));
+        };
+        self.pcr_pid = program.pcr_pid;
+        let mut found = Found { streams: probe.streams(program).to_vec(), ..Found::default() };
+        // Past the map by what a lock on the packets ahead of it takes.
+        let mapped_by = probe.position() as usize + PIECE;
+        if !self.early {
+            probe.reset();
         }
         probe.finish();
-        while let Some(event) = probe.poll(&mut &[][..]) {
-            found.event(&event, want, fed);
+        let mut rest = &self.head[..];
+        while let Some(event) = probe.poll(&mut rest) {
+            if let crate::mpegts::Event::Pes(unit) = event {
+                found.unit(&unit);
+            }
         }
-        if !found.mapped {
-            return Err(Self::failed(
-                ctx,
-                match want {
-                    Some(number) => TsError::NoSuchProgram { number },
-                    None => TsError::NoProgram,
-                },
-            ));
-        }
-        self.head.truncate(found.mapped_by);
+        self.head.truncate(mapped_by);
         self.head.shrink_to_fit();
         ctx.will_index();
         self.opening = found.opening;
-        self.number = found.program;
-        self.pcr_pid = found.pcr_pid;
+        self.number = number;
         self.tracks.clear();
         for (at, info) in found.streams.iter().enumerate() {
             let same = |s: &&StreamInfo| s.stream_type == info.stream_type;
@@ -1456,6 +1848,7 @@ impl Element for TsDemux {
                 carry: Vec::with_capacity(es::ADTS_FRAME_MAX),
                 run: None,
                 last_dts: (0, 0),
+                prefix_ns: 0,
                 began: None,
                 lead_ns: {
                     let first = found
@@ -1494,7 +1887,7 @@ impl Element for TsDemux {
             &*ctx,
             Level::Info,
             "opened",
-            program = found.program,
+            program = number,
             streams = found.streams.len(),
             tracks = self.tracks.len(),
             timed = found.opening.is_some(),
@@ -1508,10 +1901,12 @@ impl Element for TsDemux {
     fn start(&mut self, ctx: &mut Ctx) -> Result<(), Error> {
         let config = Config { limits: self.limits, select_all: false };
         let mut demux = Demux::new(config).map_err(|e| Self::failed(ctx, TsError::Config(e)))?;
+        demux.only(self.number);
         for track in &mut self.tracks {
             track.pid = track.label;
             track.pad = ctx.stream_pad(track.stream).filter(|pad| ctx.pad_linked(*pad));
             demux.select(track.pid, track.pad.is_some());
+            track.prefix_ns = 0;
         }
         self.demux = Some(demux);
         self.grown.placed = Placed::File;
@@ -1529,10 +1924,19 @@ impl Element for TsDemux {
         }
         (self.clock.sought, self.clock.last_ns, self.clock.broke, self.clock.marked) =
             (false, 0, false, false);
+        (self.clock.breaks_at, self.clock.left) = (None, None);
+        (self.clock.older, self.clock.strayed) = (None, None);
         (self.clock.placed, self.clock.passed, self.clock.known) = (None, None, None);
+        (
+            self.clock.contiguous_end,
+            self.clock.contiguous,
+            self.clock.seek_ns,
+            self.clock.seek_byte,
+            self.clock.aim,
+        ) = (0, true, None, None, None);
         (self.feeding, self.ending, self.anomalies) = (None, false, 0);
         (self.paired, self.rejoined, self.seeking, self.began) = (false, None, false, 0);
-        (self.bisect, self.probe, self.hunt) = (None, None, None);
+        (self.bisect, self.probe, self.hunt, self.hop) = (None, None, None, None);
         self.input.restart(0);
         ctx.want_ranges(Self::IN);
         self.park.rows.clear();
@@ -1561,7 +1965,7 @@ impl Element for TsDemux {
 
     fn stop(&mut self, _ctx: &mut Ctx) {
         (self.demux, self.feeding) = (None, None);
-        (self.bisect, self.probe, self.hunt) = (None, None, None);
+        (self.bisect, self.probe, self.hunt, self.hop) = (None, None, None, None);
         self.park.rows.clear();
         self.park.bytes.clear();
     }
@@ -1622,7 +2026,9 @@ impl TsDemux {
                             self.clock.unwrap.reset();
                             (self.clock.anchor, self.clock.sought, self.clock.broke) =
                                 (Some(stream), false, false);
-                            self.clock.marked = true;
+                            (self.clock.marked, self.clock.breaks_at) = (true, None);
+                            (self.clock.left, self.clock.older) = (None, None);
+                            self.clock.strayed = None;
                         }
                     }
                     (buf.memory, 0)
@@ -1646,6 +2052,10 @@ impl TsDemux {
         loop {
             if self.hunt.as_ref().is_some_and(Hunt::missed) {
                 self.hunt_on(ctx);
+            }
+            let read = self.demux.as_ref().map_or(0, Demux::position);
+            if self.hop.as_ref().is_some_and(|hop| read >= hop.until) {
+                self.hopped(ctx);
             }
             if !self.unpark(ctx) {
                 held = true;
@@ -1672,6 +2082,10 @@ impl TsDemux {
                     self.ask_probe(ctx);
                 }
                 Some(Fed::Aside { .. }) => {}
+                None if self.hop.is_some() && self.input.ended() => {
+                    self.feed(ctx, &[], true);
+                    self.hopped(ctx);
+                }
                 None if self.hunt.is_some() && self.bisect.is_none() && self.input.ended() => {
                     self.feed(ctx, &[], true);
                     self.hunt.iter_mut().for_each(Hunt::end);
@@ -1683,7 +2097,7 @@ impl TsDemux {
             (_, true) => {}
             (true, false) => ctx.hold_end(),
             (false, false) => {
-                self.input.hold_end(self.hunt.is_some());
+                self.input.hold_end(self.hunt.is_some() || self.hop.is_some());
                 self.input.ask(ctx, Self::IN)
             }
         }
@@ -1692,6 +2106,8 @@ impl TsDemux {
 
     fn restart_pull(&mut self, ctx: &mut Ctx, from: SeekTarget) {
         (self.bisect, self.probe, self.hunt, self.seeking) = (None, None, None, false);
+        (self.hop, self.hops) = (None, 0);
+        let mut to_byte = from.to_byte;
         let rejoin = self.rejoined.filter(|_| ctx.pulls(Self::IN));
         if std::mem::replace(&mut self.paired, true) || rejoin.is_some() {
             let point = ctx.presentation_point().unwrap_or(from.at).nanos();
@@ -1703,26 +2119,40 @@ impl TsDemux {
             };
             let video = rejoin.and_then(|rejoin| rejoin.video).filter(waits);
             let video = video.or(self.grown.video().filter(waits)).filter(|_| hunts);
+            // A keyframe read is known here before the index out says so.
+            let read = target
+                .filter(|_| ctx.pulls(Self::IN) && rejoin.is_none())
+                .filter(|_| video == self.grown.video() && self.grown.placed == Placed::File)
+                .and_then(|target| self.grown.read_key(target));
+            if let Some((byte, ns)) = read {
+                (to_byte, self.clock.seek_ns) = (byte, Some(ns));
+            }
+            let target = target.filter(|_| read.is_none());
             let hunt = target.filter(|_| ctx.pulls(Self::IN)).and_then(|target| {
                 let near = video == self.grown.video().filter(|_| hunts)
                     && self.grown.near_key(from.to_byte, from.at.nanos()?, target);
                 let back = if hunts { self.grown.back() } else { REORDER };
                 (!near).then(|| Hunt::new(target, back, video))
             });
-            self.bisect_for(hunt, from, rejoin.map_or(u64::MAX, |rejoin| rejoin.most));
+            let most = rejoin.map_or(u64::MAX, |rejoin| rejoin.most);
+            // One that joined ahead of all units behind a seek, the seek starts over whole.
+            let anew = rejoin.is_none() || self.tracks.iter().all(|track| track.resume.is_none());
+            self.bisect_for(hunt, from, most, anew);
             self.hunt = self.hunt.take().filter(|_| hunts);
             let bisect = self.bisect.is_some();
             log!(&*ctx, Level::Debug, "seek", target = from.at, at = from.to_byte, bisect = bisect);
         }
         if self.bisect.is_none() {
-            self.land(from.to_byte);
+            self.land(to_byte);
         }
     }
 
     /// Bisects ahead of `most` for where the hunt aims, without a bisection there is none. Behind
-    /// it an unread time base may hold the same stamps.
-    fn bisect_for(&mut self, hunt: Option<Hunt>, from: SeekTarget, most: u64) {
-        self.bisect = hunt.as_ref().and_then(|hunt| self.bisector(hunt, most)).map(|b| (b, from));
+    /// it an unread time base may hold the same stamps, `checked` it looks for one ahead too.
+    fn bisect_for(&mut self, hunt: Option<Hunt>, from: SeekTarget, most: u64, checked: bool) {
+        let bisect = hunt.as_ref().and_then(|hunt| self.bisector(hunt, most));
+        let bisect = bisect.map(|plain| if checked { plain.checked() } else { plain });
+        self.bisect = bisect.map(|bisect| (bisect, from));
         self.hunt = hunt.filter(|_| self.bisect.is_some());
     }
 
@@ -1734,9 +2164,15 @@ impl TsDemux {
         let size = self.demux.as_ref()?.packet_size()?;
         let (lo, hi) = self.grown.bracket(hunt.aim(), hunt.target(), len);
         let (span, next) = self.clock.spans.around(hunt.aim())?;
-        let bounds = (lo.max(span.byte), hi.min(next.unwrap_or(len)).min(most));
+        let floor = lo.max(span.byte);
+        // Up to there the units of this track may be on the line before.
+        let lo = floor.max(span.from);
+        // Aimed at the start it lands there, more than the first unit may share its stamp.
+        let hi = if hunt.aim() == 0 { floor } else { hi.min(next.unwrap_or(len)).min(most) };
+        let bounds = (if lo < hi { lo } else { floor }, hi);
         let base = Base { origin: span.ticks, slack: ORIGIN_SLACK };
-        Some(Bisect::new(base, pid, size, span.since(hunt.aim()), bounds, len))
+        let target = span.since(hunt.aim());
+        Some(Bisect::new(base, pid, size, target, bounds, len).landing_from(floor))
     }
 
     /// The hunt missed. It lands further back, else the read goes on for the next keyframe.
@@ -1749,7 +2185,7 @@ impl TsDemux {
         self.read_again(at);
         (self.tracks[at].need_key, self.tracks[at].began) = (true, None);
         let most = hunt.until();
-        self.bisect_for(Some(hunt), from, most);
+        self.bisect_for(Some(hunt), from, most, false);
     }
 
     fn ask_probe(&mut self, ctx: &mut Ctx) {
@@ -1770,13 +2206,73 @@ impl TsDemux {
                     false => ctx.wake_within(std::time::Duration::from_millis(1)),
                 }
             }
-            // Nothing of the key stream at or before the aim past the lower bound.
-            seek::Step::Land(landing) => {
-                let Landing { at, ticks } = landing.unwrap_or(Landing { at: floor, ticks: 0 });
-                let probes = bisect.probes();
-                log!(&*ctx, Level::Debug, "seek_landed", at = at, ticks = ticks, probes = probes);
-                self.land(at);
+            seek::Step::Break { last, next } if self.hops < HOPS_MAX && self.hunt.is_some() => {
+                let sought = self.landing_ns(last, floor);
+                let hunt = self.hunt.take();
+                self.bisect = None;
+                self.hops += 1;
+                let size = self.demux.as_ref().and_then(Demux::packet_size);
+                let ahead = HOP_PACKETS * size.map_or(PACKET_LEN, framed_len) as u64;
+                let at = last.at.saturating_sub(ahead).max(floor);
+                log!(&*ctx, Level::Debug, "seek_break", at = next, last = last.at, from = at);
+                self.go_to(at, sought);
+                // short parts follow each other
+                let until = next.saturating_add(u64::from(WINDOW)).max(at.saturating_add(HOP_READ));
+                self.hop = hunt.map(|hunt| Hop { hunt, planned: from, from: at, until });
             }
+            // It reads on from the last unit ahead of the break.
+            seek::Step::Break { last, .. } => self.land_on(ctx, Some(last), floor),
+            seek::Step::Land(landing) => self.land_on(ctx, landing, floor),
+        }
+    }
+
+    /// The stream time of a unit found by bisecting from `floor` on.
+    fn landing_ns(&self, landing: Landing, floor: u64) -> Option<u64> {
+        let span = self.clock.spans.at(floor)?;
+        let ticks = span.ticks.saturating_add(landing.ticks);
+        Some(ticks_ns(ticks).saturating_sub(span.shift_ns).max(0) as u64)
+    }
+
+    /// Nothing taken in stays, the read goes on at `at`, that of `ns` in the stream.
+    fn go_to(&mut self, at: u64, ns: Option<u64>) {
+        self.break_stream(None);
+        self.feeding = None;
+        self.clock.afresh();
+        (self.clock.seek_ns, self.clock.seek_byte, self.clock.aim) = (ns, Some(at), None);
+        self.clock.landed = false;
+        self.input.restart(at);
+        if let Some(demux) = self.demux.as_mut() {
+            demux.set_position(at);
+        }
+    }
+
+    /// A break was read over. The seek bisects again with the time base behind it, or without a
+    /// look for breaks where the clock took it for none.
+    fn hopped(&mut self, ctx: &mut Ctx) {
+        let Some(Hop { hunt, planned, from, until }) = self.hop.take() else { return };
+        let noted = self.clock.spans.at(until).is_some_and(|span| span.byte > from);
+        self.go_to(planned.to_byte, Some(hunt.target()));
+        self.bisect_for(Some(hunt), planned, u64::MAX, noted);
+        match self.bisect.is_some() {
+            true => self.ask_probe(ctx),
+            false => self.land(planned.to_byte),
+        }
+    }
+
+    /// Lands at a unit found, `None` where none of the key stream lies at or before the aim past
+    /// the lower bound `floor`.
+    fn land_on(&mut self, ctx: &Ctx, landing: Option<Landing>, floor: u64) {
+        let at_start = landing.is_none() && floor <= self.clock.contiguous_end;
+        // The time of the unit it lands at, the entry planned from may be far off it.
+        let sought = landing.and_then(|landing| self.landing_ns(landing, floor));
+        self.clock.seek_ns = sought.or(self.clock.seek_ns);
+        self.clock.landed = sought.is_some();
+        let probes = self.bisect.as_ref().map_or(0, |(bisect, _)| bisect.probes());
+        let Landing { at, ticks } = landing.unwrap_or(Landing { at: floor, ticks: 0 });
+        log!(ctx, Level::Debug, "seek_landed", at = at, ticks = ticks, probes = probes);
+        self.land(at);
+        if at_start {
+            self.clock.seek_byte = Some(floor);
         }
     }
 
@@ -1784,9 +2280,8 @@ impl TsDemux {
     fn learn(&mut self) {
         let Some(demux) = self.demux.as_mut() else { return };
         if !demux.programs().iter().any(|p| p.mapped && p.number == self.number) {
-            demux.finish();
-            let mut head = &self.head[..];
-            while demux.poll(&mut head).is_some() {}
+            demux.learn(&self.head);
+            demux.discontinuity();
         }
     }
 
@@ -1797,6 +2292,7 @@ impl TsDemux {
         self.hunt = self.hunt.take().and_then(|mut hunt| hunt.land(at).then_some(hunt));
         self.input.restart(at);
         self.grown.jump(0, Some(at));
+        self.clock.seek_byte = Some(at);
         if let Some(demux) = self.demux.as_mut() {
             demux.set_position(at);
         }
@@ -1823,7 +2319,9 @@ impl TsDemux {
                     Self::publish(ctx, &mut self.grown);
                 }
                 self.break_stream(None);
-                (self.bisect, self.probe, self.hunt) = (None, None, None);
+                (self.bisect, self.probe, self.hunt, self.hop) = (None, None, None, None);
+                (self.clock.seek_ns, self.clock.seek_byte, self.clock.aim) = (None, None, None);
+                self.clock.landed = false;
                 if self.grown.placed != Placed::Segments {
                     let target = ctx.seek_target();
                     let at = target.map_or(0, |t| t.to_byte);
@@ -1832,6 +2330,9 @@ impl TsDemux {
                     let from = self.demux.as_ref().map_or(0, Demux::position);
                     self.grown.jump(from, target.map(|t| t.to_byte));
                     (self.rejoined, self.seeking) = (None, target.is_some());
+                    self.clock.seek_ns = target.and_then(|seek| seek.at.nanos());
+                    self.clock.seek_byte = target.map(|seek| seek.to_byte);
+                    self.clock.landed = false;
                     if let Some(target) = target {
                         self.learn();
                         (self.paired, self.began) = (true, target.to_byte);
@@ -1848,10 +2349,7 @@ impl TsDemux {
                 (self.feeding, self.ending) = (None, false);
                 self.park.rows.clear();
                 self.park.bytes.clear();
-                // Same time base, so no stream is behind itself.
-                (self.clock.sought, self.clock.broke) = (true, false);
-                (self.clock.placed, self.clock.passed, self.clock.known) = (None, None, None);
-                self.clock.bump();
+                self.clock.afresh();
             }
             Event::SrcLinked { pad, on, restart } => self.relink(ctx, *pad, *on, *restart),
             _ => {}
@@ -1860,11 +2358,15 @@ impl TsDemux {
     }
 }
 
-/// What the demuxer and an opener of the same file read the head with, so both find the same
-/// program and streams.
+/// The most programs one PAT section lists.
+#[cfg(feature = "ts_demux")]
+const PROGRAMS_MAX: u16 = ((PSI_SECTION_MAX - 12) / 4) as u16;
+
+/// What the demuxer and an opener of the same file read the program [`pick::Pick`] found with,
+/// told to the [`Demux`] by [`Demux::only`].
 #[cfg(feature = "ts_demux")]
 pub fn limits() -> Limits {
-    Limits { max_programs: 16, max_streams_per_program: 32, max_pes_pids: 16, ..Limits::default() }
+    Limits { max_programs: 1, max_streams_per_program: 32, max_pes_pids: 16, ..Limits::default() }
 }
 
 /// Each ADTS stream's AudioSpecificConfig in `head` by pad name `src_<pid>`, from its first frame.
@@ -1874,22 +2376,27 @@ pub fn aac_configs(head: &[u8]) -> Vec<(Box<str>, [u8; 2])> {
     let Ok(mut probe) = Demux::new(Config { limits: limits(), select_all: true }) else {
         return Vec::new();
     };
-    let (mut aac, mut found): (Vec<u16>, Vec<(u16, [u8; 2])>) = (Vec::new(), Vec::new());
+    let Some(number) = pick::program_of(head) else { return Vec::new() };
+    probe.only(number);
+    let early = probe.learn(head);
+    let Some(program) = probe.programs().iter().find(|program| program.mapped) else {
+        return Vec::new();
+    };
+    let streams = probe.streams(program).iter();
+    let aac: Vec<u16> = streams.filter(|s| s.codec == Codec::AacAdts).map(|s| s.pid).collect();
+    let mut found: Vec<(u16, [u8; 2])> = Vec::new();
+    if !early {
+        probe.reset();
+    }
     probe.finish();
     let mut rest = head;
     while let Some(event) = probe.poll(&mut rest) {
-        match event {
-            crate::mpegts::Event::Pmt { streams, .. } if aac.is_empty() => {
-                aac = streams.iter().filter(|s| s.codec == Codec::AacAdts).map(|s| s.pid).collect();
-            }
-            crate::mpegts::Event::Pes(unit)
-                if aac.contains(&unit.pid) && !found.iter().any(|(pid, _)| *pid == unit.pid) =>
-            {
-                if let Some(h) = Adts::parse(unit.payload) {
-                    found.push((unit.pid, h.config()));
-                }
-            }
-            _ => {}
+        if let crate::mpegts::Event::Pes(unit) = event
+            && aac.contains(&unit.pid)
+            && !found.iter().any(|(pid, _)| *pid == unit.pid)
+            && let Some(h) = Adts::parse(unit.payload)
+        {
+            found.push((unit.pid, h.config()));
         }
     }
     found.into_iter().map(|(pid, config)| (format!("src_{pid}").into(), config)).collect()

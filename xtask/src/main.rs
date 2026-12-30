@@ -12,6 +12,7 @@ mod play_guards;
 mod ps;
 mod seeds;
 mod streams;
+mod tsduck;
 mod util;
 
 use std::ffi::OsString;
@@ -29,6 +30,7 @@ commands:
                             (FORCE=1 rebuilds, FFMPEG and FFPROBE pick the tools)
   fixtures-opus             plugins/audio/opus/tests/fixtures/sines_5_1.mka
   fixtures-ts <out>         the ts fixtures and their ffprobe oracles into <out>
+  fixtures-tsduck <out>     the TSDuck broadcast TS fixtures and dual oracles into <out>
   fixtures-tsdemux <out>    the tsdemux fixture into <out>
   fixtures-ps <out>         the program stream fixtures and their ffprobe oracles into <out>
   fixtures-flv <out>        the flv fixtures and their ffprobe packet tables into <out>
@@ -53,6 +55,7 @@ enum Cmd {
     Fixtures,
     FixturesOpus,
     FixturesTs(PathBuf),
+    FixturesTsduck(PathBuf),
     FixturesTsdemux(PathBuf),
     FixturesPs(PathBuf),
     FixturesFlv(PathBuf),
@@ -94,6 +97,7 @@ fn parse(args: &[OsString]) -> Result<Cmd, Error> {
         "fixtures-opus" => none(cmd, rest, Cmd::FixturesOpus),
         "fixtures-av1" => none(cmd, rest, Cmd::FixturesAv1),
         "fixtures-ts" => Ok(Cmd::FixturesTs(one(cmd, rest)?.into())),
+        "fixtures-tsduck" => Ok(Cmd::FixturesTsduck(one(cmd, rest)?.into())),
         "fixtures-tsdemux" => Ok(Cmd::FixturesTsdemux(one(cmd, rest)?.into())),
         "fixtures-ps" => Ok(Cmd::FixturesPs(one(cmd, rest)?.into())),
         "fixtures-flv" => Ok(Cmd::FixturesFlv(one(cmd, rest)?.into())),
@@ -135,6 +139,7 @@ fn run(cmd: Cmd) -> Result<(), Error> {
         Cmd::Fixtures => fixtures::corpus(&root),
         Cmd::FixturesOpus => streams::opus(&root),
         Cmd::FixturesTs(out) => streams::ts(&out),
+        Cmd::FixturesTsduck(out) => tsduck::fixtures(&out),
         Cmd::FixturesTsdemux(out) => streams::tsdemux(&out),
         Cmd::FixturesPs(out) => ps::fixtures(&out),
         Cmd::FixturesFlv(out) => streams::flv(&out),
@@ -184,6 +189,10 @@ mod tests {
         assert_eq!(parse(&args(&["seeds", "out"])).ok(), Some(Cmd::Seeds("out".into())));
         assert_eq!(parse(&args(&["samples", "out"])).ok(), Some(Cmd::Samples("out".into())));
         assert_eq!(parse(&args(&["fixtures-ts", "/t"])).ok(), Some(Cmd::FixturesTs("/t".into())));
+        assert_eq!(
+            parse(&args(&["fixtures-tsduck", "/td"])).ok(),
+            Some(Cmd::FixturesTsduck("/td".into()))
+        );
         assert_eq!(parse(&args(&["fixtures-ps", "/p"])).ok(), Some(Cmd::FixturesPs("/p".into())));
         assert_eq!(parse(&args(&["fixtures-flv", "/f"])).ok(), Some(Cmd::FixturesFlv("/f".into())));
         assert_eq!(

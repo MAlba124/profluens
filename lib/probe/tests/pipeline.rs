@@ -232,6 +232,48 @@ fn a_transport_or_program_stream_seeks_where_nothing_was_read() {
     }
 }
 
+/// The last of 40 programs in a multiplex cut to a few of them, behind one of private data and a
+/// scrambled one, is described and played alike, however small the first read.
+#[test]
+fn a_transport_stream_plays_the_first_program_it_can() {
+    let file = common::ts_file(8, 900_000);
+    let row = |number: u16, pid: u16| {
+        let ([high, low], [pid_high, pid_low]) = (number.to_be_bytes(), pid.to_be_bytes());
+        [high, low, 0xE0 | pid_high, pid_low]
+    };
+    let mut rows: Vec<u8> = (2..41).flat_map(|number| row(number, 0x1800 + number)).collect();
+    rows.extend_from_slice(&row(1, 0x1000));
+    let map = |kind: u8, pid: u8| [0xFF, 0xFF, 0xF0, 0, kind, 0xE3, pid, 0xF0, 0];
+    let mut mux = Vec::new();
+    let mut counters = [0u8; 4];
+    for packet in file.as_chunks::<188>().0 {
+        if packet[1] & 0x1F != 0 || packet[2] != 0 {
+            mux.extend_from_slice(packet);
+            continue;
+        }
+        common::packets(0, &mut counters[0], &common::section(0, 1, &rows), &mut mux);
+        common::packets(0x1802, &mut counters[1], &common::section(2, 2, &map(0xC1, 2)), &mut mux);
+        common::packets(0x1803, &mut counters[2], &common::section(2, 3, &map(0x03, 3)), &mut mux);
+        let at = mux.len();
+        common::packets(0x303, &mut counters[3], &common::pes(0xC0, None, &[7; 100]), &mut mux);
+        mux[at + 3] |= 0x80;
+    }
+    let of = |bytes: &[u8], window: usize| {
+        let caps = Caps { window, ..Caps::default() };
+        common::open_with(bytes, Want::ALL, caps).0.unwrap()
+    };
+    let plain = of(&file, 256 << 10);
+    for window in [1000, 9_999, 256 << 10] {
+        let opened = of(&mux, window);
+        assert_eq!(opened.tracks, plain.tracks, "a window of {window}");
+        assert_eq!(opened.duration_ns, plain.duration_ns, "a window of {window}");
+    }
+    let path = std::env::temp_dir().join(format!("pf-probe-{}-programs.ts", std::process::id()));
+    std::fs::write(&path, &mux).unwrap();
+    plays_at(&path, Kind::Ts);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// A transport stream whose rate climbs lands an accurate seek where the stamps say, not where
 /// its mean rate puts the target, which is seconds past it.
 #[test]

@@ -209,7 +209,7 @@ mod lav {
     pub const AGAIN: u8 = 0x40;
 }
 
-pub const TARGETS: [&str; 8] = [
+pub const TARGETS: [&str; 9] = [
     "vaapi_h264",
     "vaapi_h265",
     "vaapi_av1",
@@ -218,7 +218,26 @@ pub const TARGETS: [&str; 8] = [
     "libav_dec",
     "opus_dec",
     "probe",
+    "mpegts_demux",
 ];
+
+/// Rotating 4-byte orthogonal knobs for raw TS clips, covering presets, modes, and CRC repair.
+const MPEGTS_CLIP_KNOBS: [[u8; 4]; 8] = [
+    [0x04, 0x03, 0x01, 0x03],
+    [0x0A, 0x0B, 0x80, 0x00],
+    [0x53, 0x13, 0x0D, 0x01],
+    [0x99, 0x1F, 0x11, 0x02],
+    [0x24, 0x23, 0x25, 0x00],
+    [0xE5, 0x2B, 0x4D, 0x03],
+    [0x36, 0x33, 0x69, 0x01],
+    [0x3F, 0x3B, 0x81, 0x02],
+];
+
+const MPEGTS_M2TS_KNOB: [u8; 4] = [0xED, 0x11, 0x01, 0x00];
+const MPEGTS_FEC_KNOB: [u8; 4] = [0x0E, 0x1A, 0x01, 0x03];
+const MPEGTS_SEED_MAX: usize = 8 << 10;
+const MPEGTS_TSDUCK_SEED_MAX: usize = 96 << 10;
+const MPEGTS_REFRAME_PACKETS: usize = 32;
 
 /// opus_dec knobs: s16 at 48 kHz, f32, s16 at 16 kHz with a sink delay, f32 at 24 kHz in batches
 /// of two.
@@ -284,6 +303,7 @@ pub fn seeds(raw: &Path, out: &Path) -> Result<(), Error> {
         }
     }
     probe(&mut w, raw)?;
+    mpegts_seeds(&mut w, raw)?;
     for (t, n) in TARGETS.iter().zip(w.count) {
         println!("seeds: {t} {n} inputs");
     }
@@ -303,6 +323,26 @@ impl Writer<'_> {
         seed.extend_from_slice(body);
         util::write(&self.out.join(target).join(format!("{name}.{knob:02x}")), &seed)?;
         self.count[i] += 1;
+        Ok(())
+    }
+
+    fn put_knobs(
+        &mut self,
+        target: &str,
+        name: &str,
+        knobs: [u8; 4],
+        body: &[u8],
+    ) -> Result<(), Error> {
+        let index = TARGETS.iter().position(|entry| *entry == target).unwrap_or(0);
+        let mut seed = Vec::with_capacity(4 + body.len());
+        seed.extend_from_slice(&knobs);
+        seed.extend_from_slice(body);
+        let path = self.out.join(target).join(format!(
+            "{name}.{:02x}{:02x}{:02x}{:02x}",
+            knobs[0], knobs[1], knobs[2], knobs[3]
+        ));
+        util::write(&path, &seed)?;
+        self.count[index] += 1;
         Ok(())
     }
 
@@ -659,6 +699,65 @@ fn probe(w: &mut Writer<'_>, raw: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Reframe whole 188-byte TS packets into 192-byte M2TS or 204-byte FEC packets.
+fn reframe_ts(bytes: &[u8], m2ts: bool) -> Vec<u8> {
+    let stride = if m2ts { 192 } else { 204 };
+    let (packets, _) = bytes.as_chunks::<188>();
+    let count = packets.len().min(MPEGTS_REFRAME_PACKETS);
+    let mut framed = Vec::with_capacity(count * stride);
+    for (packet_index, packet) in packets[..count].iter().enumerate() {
+        if m2ts {
+            let arrival = (packet_index as u32).wrapping_mul(1500) & 0x3FFF_FFFF;
+            framed.extend_from_slice(&arrival.to_be_bytes());
+            framed.extend_from_slice(packet);
+        } else {
+            framed.extend_from_slice(packet);
+            framed.extend_from_slice(&[0u8; 16]);
+        }
+    }
+    framed
+}
+
+/// Raw TS files, reframed 192/204-byte variants, and synthetic TS seeds behind 4-byte knobs.
+fn mpegts_seeds(writer: &mut Writer<'_>, raw: &Path) -> Result<(), Error> {
+    for (name, knobs, bytes) in super::mpegts::synthetic_seeds() {
+        writer.put_knobs("mpegts_demux", name, knobs, &bytes)?;
+    }
+    let ts_dir = raw.join("ts");
+    if !ts_dir.is_dir() {
+        return Ok(());
+    }
+    for (clip_index, file_path) in util::glob(&ts_dir, "").into_iter().enumerate() {
+        let bytes = util::read(&file_path)?;
+        let name = util::file_name(&file_path).to_string_lossy().into_owned();
+        let max_len =
+            if name.starts_with("tsduck_") { MPEGTS_TSDUCK_SEED_MAX } else { MPEGTS_SEED_MAX };
+        let body = &bytes[..bytes.len().min(max_len)];
+        let first_knob = MPEGTS_CLIP_KNOBS[(clip_index * 2) % MPEGTS_CLIP_KNOBS.len()];
+        let second_knob = MPEGTS_CLIP_KNOBS[(clip_index * 2 + 1) % MPEGTS_CLIP_KNOBS.len()];
+        writer.put_knobs("mpegts_demux", &name, first_knob, body)?;
+        writer.put_knobs("mpegts_demux", &name, second_knob, body)?;
+        let is_ts188 = bytes.len() >= 188 * 2 && bytes[0] == 0x47 && bytes[188] == 0x47;
+        if is_ts188 {
+            let m2ts_bytes = reframe_ts(body, true);
+            writer.put_knobs(
+                "mpegts_demux",
+                &format!("{name}.m2ts"),
+                MPEGTS_M2TS_KNOB,
+                &m2ts_bytes,
+            )?;
+            let fec_bytes = reframe_ts(body, false);
+            writer.put_knobs(
+                "mpegts_demux",
+                &format!("{name}.fec204"),
+                MPEGTS_FEC_KNOB,
+                &fec_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// The 36 byte `alac` atom from CAF's `kuki` and the packets `pakt` sizes out of `data`.
 fn alac(w: &mut Writer<'_>, name: &str, b: &[u8]) -> Result<(), Error> {
     let (mut kuki, mut pakt, mut data) = (None, None, None);
@@ -763,5 +862,74 @@ mod tests {
         let p = ogg_packets(&page);
         assert_eq!(p.len(), 2);
         assert_eq!((p[0].len(), p[1].as_slice()), (256, &[8, 9][..]));
+    }
+
+    #[test]
+    fn reframe_ts_builds_m2ts_and_fec_packets() {
+        let mut raw = vec![0xAAu8; 188 * 2 + 13];
+        raw[0] = 0x47;
+        raw[188] = 0x47;
+        let m2ts = reframe_ts(&raw, true);
+        assert_eq!(m2ts.len(), 192 * 2);
+        assert_eq!(m2ts[4], 0x47);
+        assert_eq!(m2ts[192 + 4], 0x47);
+        let fec = reframe_ts(&raw, false);
+        assert_eq!(fec.len(), 204 * 2);
+        assert_eq!(fec[0], 0x47);
+        assert_eq!(fec[204], 0x47);
+    }
+
+    #[test]
+    fn mpegts_seeds_write_raw_and_reframed_variants() {
+        let base = std::env::temp_dir().join(format!("xtask_mpegts_seeds_{}", std::process::id()));
+        let raw_dir = base.join("raw");
+        let out_dir = base.join("out");
+        let ts_dir = raw_dir.join("ts");
+        assert!(util::mkdir_p(&ts_dir).is_ok());
+        assert!(util::mkdir_p(&out_dir.join("mpegts_demux")).is_ok());
+        let mut sample = vec![0x11u8; 188 * 3];
+        for packet_index in 0..3 {
+            sample[packet_index * 188] = 0x47;
+        }
+        assert!(util::write(&ts_dir.join("sample.ts"), &sample).is_ok());
+        let mut writer = Writer { out: &out_dir, count: [0; TARGETS.len()] };
+        assert!(mpegts_seeds(&mut writer, &raw_dir).is_ok());
+        let target_index = TARGETS.iter().position(|entry| *entry == "mpegts_demux").unwrap_or(99);
+        assert_eq!(writer.count[target_index], crate::seeds::mpegts::synthetic_seeds().len() + 4);
+
+        // Verify >8 KiB TSDuck fixtures are kept whole while plain TS clips stay capped at 8 KiB.
+        let large_len = 188 * 100;
+        let mut large = vec![0x22u8; large_len];
+        for packet_index in 0..100 {
+            large[packet_index * 188] = 0x47;
+        }
+        assert!(util::write(&ts_dir.join("tsduck_clock_reset.ts"), &large).is_ok());
+        assert!(util::write(&ts_dir.join("plain_long.ts"), &large).is_ok());
+        let out_dir2 = base.join("out2");
+        assert!(util::mkdir_p(&out_dir2.join("mpegts_demux")).is_ok());
+        let mut writer2 = Writer { out: &out_dir2, count: [0; TARGETS.len()] };
+        assert!(mpegts_seeds(&mut writer2, &raw_dir).is_ok());
+        let seed_files = util::glob(&out_dir2.join("mpegts_demux"), "");
+        let tsduck_seed = seed_files.iter().find(|path| {
+            let name = util::file_name(path).to_string_lossy();
+            name.starts_with("tsduck_clock_reset.ts")
+                && !name.contains(".m2ts")
+                && !name.contains(".fec204")
+        });
+        let plain_seed = seed_files.iter().find(|path| {
+            let name = util::file_name(path).to_string_lossy();
+            name.starts_with("plain_long.ts")
+                && !name.contains(".m2ts")
+                && !name.contains(".fec204")
+        });
+        assert_eq!(
+            tsduck_seed.and_then(|path| util::read(path).ok()).map(|buf| buf.len()),
+            Some(4 + large_len)
+        );
+        assert_eq!(
+            plain_seed.and_then(|path| util::read(path).ok()).map(|buf| buf.len()),
+            Some(4 + MPEGTS_SEED_MAX)
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

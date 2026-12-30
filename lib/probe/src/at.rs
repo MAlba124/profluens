@@ -369,7 +369,7 @@ impl OpenAt {
             Kind::Flv => self.flv_more(),
             Kind::Ts => {
                 let mut scan = ts::Scan::new()?;
-                scan.push(&self.window);
+                scan.push(&self.window, 0);
                 self.ts = Some(Box::new(scan));
                 self.ts_more()
             }
@@ -418,7 +418,7 @@ impl OpenAt {
             }
             (Kind::Ts, _) => {
                 if let Some(scan) = self.ts.as_mut() {
-                    scan.push(&self.window[from..]);
+                    scan.push(&self.window, from);
                 }
                 self.ts_more()
             }
@@ -806,6 +806,7 @@ impl OpenAt {
 
     fn ts_done(&mut self) -> Result<Option<Need>, OpenError> {
         let mut scan = self.ts.take().ok_or(OpenError::NoStreams)?;
+        scan.settle(&self.window);
         if !self.tail.is_empty() {
             scan.tail(self.tail_at, &self.tail);
         }

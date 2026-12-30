@@ -393,3 +393,161 @@ fn a_selection_applies_from_the_next_packet() {
     assert_eq!(stamps, [Some(1), Some(2)], "the packet at hand goes on, the next is left out");
     assert_eq!(pmts(&events).len(), 0);
 }
+
+#[test]
+fn select_during_finish_does_not_emit_on_subsequent_empty_poll() {
+    let mut ts = Ts::new();
+    // Drive table debt past TABLE_WORK_ALLOWANCE so the conflicting PMT is held until finish.
+    for version in 0..40u8 {
+        ts.section(0, &pat_section(u16::from(version), version & 0x1F, &[(1, 0x1000)]));
+        ts.section(
+            0x1000,
+            &pmt_section(
+                1,
+                version & 0x1F,
+                0x0100,
+                &[],
+                &[(0x1B, 0x0100, &[]), (0x1B, 0x1000, &[])],
+            ),
+        );
+    }
+    let mut demux = Demux::new(Config::default()).unwrap();
+    let mut input = ts.out.as_slice();
+    while demux.poll(&mut input).is_some() {}
+    demux.finish();
+    let mut empty = &[][..];
+    while let Some(event) = demux.poll(&mut empty) {
+        if matches!(event, Event::Pmt { .. }) {
+            demux.select(0x0100, false);
+        }
+    }
+    assert!(demux.poll(&mut empty).is_none());
+}
+
+#[test]
+fn select_before_trailing_partial_bytes_is_chunk_invariant() {
+    let mut ts = Ts::new();
+    ts.section(0, &pat_section(1, 0, &[(1, 0x1000)]));
+    ts.section(
+        0x1000,
+        &pmt_section(1, 0, 0x0100, &[], &[(0x1B, 0x0100, &[]), (0x1B, 0x1000, &[])]),
+    );
+    for _ in 0..3 {
+        ts.null();
+    }
+    // Partial trailing packet inside the initial lock window (< 1024 bytes total).
+    ts.out.extend_from_slice(&[0x47, 0x01, 0x00, 0x10, 0xAA, 0xBB, 0xCC]);
+
+    let run_chunked = |chunk_size: usize| {
+        let mut demux = Demux::new(Config { select_all: false, ..Config::default() }).unwrap();
+        let mut events = Vec::new();
+        for chunk in ts.out.chunks(chunk_size) {
+            let mut slice = chunk;
+            while let Some(event) = demux.poll(&mut slice) {
+                let is_pmt = matches!(event, Event::Pmt { .. });
+                events.push(own(event));
+                if is_pmt {
+                    demux.select(0x0100, true);
+                }
+            }
+        }
+        demux.finish();
+        let mut empty = &[][..];
+        while let Some(event) = demux.poll(&mut empty) {
+            events.push(own(event));
+        }
+        // Feed a follow-up burst to verify table_debt did not diverge across chunking.
+        let mut follow = Ts::new();
+        for version in 1..40u8 {
+            follow.section(0, &pat_section(u16::from(version), version & 0x1F, &[(1, 0x1000)]));
+            follow.section(
+                0x1000,
+                &pmt_section(1, version & 0x1F, 0x0100, &[], &[(0x1B, 0x0100, &[])]),
+            );
+        }
+        let mut slice = follow.out.as_slice();
+        while let Some(event) = demux.poll(&mut slice) {
+            events.push(own(event));
+        }
+        demux.finish();
+        while let Some(event) = demux.poll(&mut empty) {
+            events.push(own(event));
+        }
+        (events, *demux.stats())
+    };
+
+    let whole = run_chunked(ts.out.len());
+    for chunk_size in [1, 7, 188] {
+        assert_eq!(run_chunked(chunk_size), whole, "chunk size {chunk_size}");
+    }
+}
+
+#[test]
+fn select_on_sync_skipped_while_unlocked_is_chunk_invariant() {
+    let mut ts = Ts::new();
+    ts.section(0, &pat_section(1, 0, &[(1, 0x1000)]));
+    ts.section(
+        0x1000,
+        &pmt_section(1, 0, 0x0100, &[], &[(0x1B, 0x0100, &[]), (0x1B, 0x1000, &[])]),
+    );
+    for _ in 0..3 {
+        ts.null();
+    }
+    // Corrupt sync and append > 16 KiB of junk so SyncSkipped fires while unlocked.
+    ts.out.extend(std::iter::repeat_n(0x55u8, 16_384 + 50));
+
+    let run_chunked = |chunk_size: usize, call_discontinuity: bool| {
+        let mut demux = Demux::new(Config { select_all: false, ..Config::default() }).unwrap();
+        let mut events = Vec::new();
+        for chunk in ts.out.chunks(chunk_size) {
+            let mut slice = chunk;
+            while let Some(event) = demux.poll(&mut slice) {
+                let is_sync_skipped = matches!(
+                    event,
+                    Event::Anomaly(anomaly) if anomaly.kind == K::SyncSkipped
+                );
+                events.push(own(event));
+                if is_sync_skipped {
+                    demux.select(0x0100, true);
+                }
+            }
+        }
+        if call_discontinuity {
+            demux.discontinuity();
+        }
+        demux.finish();
+        let mut empty = &[][..];
+        while let Some(event) = demux.poll(&mut empty) {
+            events.push(own(event));
+        }
+        // Follow-up burst ensures table_debt matches identically across chunking.
+        let mut follow = Ts::new();
+        for version in 1..40u8 {
+            follow.section(0, &pat_section(u16::from(version), version & 0x1F, &[(1, 0x1000)]));
+            follow.section(
+                0x1000,
+                &pmt_section(1, version & 0x1F, 0x0100, &[], &[(0x1B, 0x0100, &[])]),
+            );
+        }
+        let mut slice = follow.out.as_slice();
+        while let Some(event) = demux.poll(&mut slice) {
+            events.push(own(event));
+        }
+        demux.finish();
+        while let Some(event) = demux.poll(&mut empty) {
+            events.push(own(event));
+        }
+        (events, *demux.stats())
+    };
+
+    for call_discontinuity in [false, true] {
+        let whole = run_chunked(ts.out.len(), call_discontinuity);
+        for chunk_size in [1, 7, 188] {
+            assert_eq!(
+                run_chunked(chunk_size, call_discontinuity),
+                whole,
+                "chunk {chunk_size}, discontinuity {call_discontinuity}"
+            );
+        }
+    }
+}

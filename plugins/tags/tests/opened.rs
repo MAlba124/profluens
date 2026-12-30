@@ -94,6 +94,35 @@ fn a_matroskas_tags_are_the_scanners() {
     assert_eq!(read.get("TITLE"), Some("Tagged tones"), "the Info Title, no tag states one");
 }
 
+/// Attachments damaged at the first or the second attached file leave every text tag, and the
+/// cover where it was read before the damage.
+#[test]
+fn damaged_attachments_leave_a_matroskas_tags() {
+    use profluens_containers::mkv::ebml::id::ATTACHED_FILE;
+    let rel = "lib/probe/tests/fixtures/tagged.mkv";
+    let sound = tags(rel);
+    let file = std::fs::read(path(rel)).unwrap();
+    let is_file = |at: &usize| file[*at..].starts_with(ATTACHED_FILE);
+    let places: Vec<usize> = (0..file.len()).filter(is_file).collect();
+    assert_eq!(places.len(), 2, "the font and the cover");
+    let mut covers = 0;
+    for at in places {
+        let mut damaged = file.clone();
+        damaged[at] = 0;
+        let open = &mut OpenAt::new(damaged.len() as u64, Want::ALL, Caps::default());
+        let opened = drive_slice(open, &damaged).unwrap();
+        let profluens_probe::parts::Meta::Mkv(meta) = opened.meta().parts() else {
+            panic!("no Matroska meta")
+        };
+        assert!(meta.error.is_some(), "the walk stops at {at}");
+        let read = profluens_tags::of(&opened);
+        assert_eq!(read.tags, sound.tags, "damaged at {at}");
+        covers += read.pictures.len();
+        assert!(read.pictures.is_empty() || read.pictures == sound.pictures);
+    }
+    assert!(covers <= 1, "none behind the damage");
+}
+
 /// What ffmpeg writes from `args` as `name`, None when it cannot, the test then skips.
 fn ffmpeg(name: &str, args: &[&str]) -> Option<Vec<u8>> {
     let path = std::env::temp_dir().join(format!("pf_tags_opened_{}_{name}", std::process::id()));

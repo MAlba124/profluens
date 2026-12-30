@@ -424,7 +424,7 @@ fn attachment(mime: &str, data: Vec<u8>) -> profluens_containers::mkv::Attachmen
 }
 
 #[test]
-fn matroska_tags_and_attachments_read_all_or_nothing() {
+fn matroska_tags_and_attachments_are_kept_behind_an_error() {
     let meta = profluens_containers::mkv::walk::Meta {
         tags: mkv_tags(&[("title", "A film"), ("BPS", "1"), ("year", "1999")]),
         pictures: vec![
@@ -446,10 +446,10 @@ fn matroska_tags_and_attachments_read_all_or_nothing() {
         error: Some(profluens_containers::mkv::walk::WalkError::Malformed { at: 7 }),
         ..meta
     };
-    assert_eq!(mkv(broken), ItemTags::default());
+    assert_eq!(mkv(broken), t);
 }
 
-/// The Segment's title stands in for the TITLE no tag states, a broken walk keeps it.
+/// The Segment's title stands in for the TITLE no tag states, in a broken walk too.
 #[test]
 fn a_matroska_segment_title_is_the_title_no_tag_states() {
     let meta = |tags: &[(&str, &str)]| profluens_containers::mkv::walk::Meta {
@@ -463,9 +463,10 @@ fn a_matroska_segment_title_is_the_title_no_tag_states() {
     assert_eq!(mkv_titled(meta(&[]), None), ItemTags::default());
     let broken = profluens_containers::mkv::walk::Meta {
         error: Some(profluens_containers::mkv::walk::WalkError::Malformed { at: 7 }),
-        ..meta(&[("TITLE", "Tagged")])
+        ..meta(&[("ARTIST", "Band")])
     };
-    assert_eq!(mkv_titled(broken, Some("Segment")).tags, [pair("TITLE", "Segment")]);
+    let t = mkv_titled(broken, Some("Segment"));
+    assert_eq!(t.tags, [pair("TITLE", "Segment"), pair("ARTIST", "Band")]);
 }
 
 /// INFO subchunks with and without their NUL, of odd size with the pad byte, Latin-1 text.

@@ -334,23 +334,18 @@ pub fn ogg(comment: &[u8], scratch: &Arena) -> ItemTags {
 }
 
 /// The tags and image attachments of a Matroska file as its
-/// [`profluens_containers::mkv::walk::MetaAt`] read them. All or nothing, a walk that stopped on an
-/// error gives none.
+/// [`profluens_containers::mkv::walk::MetaAt`] read them. A walk that stopped on an error
+/// gives what it read before it.
 pub fn mkv(meta: profluens_containers::mkv::walk::Meta) -> ItemTags {
     mkv_titled(meta, None)
 }
 
-/// [`mkv`] with the Segment's `title` as the TITLE no tag states, whether the walk failed or not.
+/// [`mkv`] with the Segment's `title` as the TITLE no tag states.
 fn mkv_titled(meta: profluens_containers::mkv::walk::Meta, title: Option<&str>) -> ItemTags {
     let mut c = Collect::default();
-    if meta.error.is_none() {
-        profluens_containers::mkv::tags::parse_tags(&meta.tags, &mut MkvText(&mut c));
-        c.pictures = meta
-            .pictures
-            .into_iter()
-            .map(|a| picture(KIND_UNKNOWN, &a.media_type, a.data))
-            .collect();
-    }
+    profluens_containers::mkv::tags::parse_tags(&meta.tags, &mut MkvText(&mut c));
+    c.pictures =
+        meta.pictures.into_iter().map(|a| picture(KIND_UNKNOWN, &a.media_type, a.data)).collect();
     if let Some(t) = title.filter(|_| !c.text.iter().any(|t| t.0 == "TITLE")) {
         c.text("TITLE", t);
     }

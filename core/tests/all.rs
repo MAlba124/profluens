@@ -38,11 +38,6 @@ mod sched_override;
 #[path = "seek_plan.rs"]
 mod seek_plan;
 
-// Reads core/src off disk.
-#[allow(clippy::disallowed_methods)]
-#[path = "budget.rs"]
-mod budget;
-
 // Test fixtures and assertions allocate freely.
 #[allow(clippy::disallowed_methods)]
 #[path = "sized.rs"]

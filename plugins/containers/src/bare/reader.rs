@@ -16,7 +16,7 @@ use profluens_core::fetch::{Fetch, Need, Step};
 pub(crate) const CHUNK: u64 = 128 << 10;
 /// The window never holds more, a FLAC frame is far below it.
 const MAX_WINDOW: usize = 32 << 20;
-/// How far a FLAC frame's end or a resync is looked for.
+/// How far a FLAC frame's end is looked for, and a resync at a time.
 const MAX_SCAN: u64 = 4 << 20;
 /// A FLAC seek bisects until the bracket is this small, then walks.
 const BISECT_STOP: u64 = 64 << 10;
@@ -523,15 +523,18 @@ enum Check {
 /// A frame header at or after `from` and before `to` a successor confirms, its byte.
 #[derive(Debug, Clone, Copy)]
 struct Resync {
+    /// The stretch searched now ends here, the whole search at `end`.
     to: u64,
+    end: u64,
     sync: Sync,
     check: Check,
 }
 
 impl Resync {
     fn new(h: &BareHead, from: u64, to: u64) -> Resync {
-        let to = to.min(from.saturating_add(MAX_SCAN));
-        Resync { to, sync: Sync::new(h, from, from, to), check: Check::None }
+        let end = to.min(h.end);
+        let to = end.min(from.saturating_add(MAX_SCAN));
+        Resync { to, end, sync: Sync::new(h, from, from, to), check: Check::None }
     }
 
     fn step(&mut self, cx: &mut Cx<'_>) -> Go<Option<(u64, Hdr)>> {
@@ -556,6 +559,13 @@ impl Resync {
             }
             let (b, hd) = match self.sync.step(cx)? {
                 Step::Need(need) => return Ok(Step::Need(need)),
+                // the damage goes on, unless the file is shorter than it was
+                Step::Done(None) if self.to < self.end && cx.win.end() >= self.to => {
+                    let from = self.to - 1;
+                    self.to = self.end.min(self.to.saturating_add(MAX_SCAN));
+                    self.sync = Sync::new(cx.h, from, from, self.to);
+                    continue;
+                }
                 Step::Done(None) => return Ok(Step::Done(None)),
                 Step::Done(Some(found)) => found,
             };
@@ -882,7 +892,8 @@ impl SeekAt<'_> {
                     Step::Done(Some((b, hd))) if hd.sample.unwrap_or(0) <= want => {
                         lo = (hd.sample.unwrap_or(0), b);
                     }
-                    Step::Done(Some((b, hd))) => hi = (hd.sample.unwrap_or(u64::MAX), b),
+                    // no frame starts between, so a probe never goes through a hole twice
+                    Step::Done(Some((_, hd))) => hi = (hd.sample.unwrap_or(u64::MAX), guess),
                     Step::Done(None) => hi.1 = guess,
                 }
                 self.bisect(i + 1, lo, hi);

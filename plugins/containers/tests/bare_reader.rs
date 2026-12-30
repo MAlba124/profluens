@@ -575,3 +575,87 @@ fn a_machine_dropped_half_way_leaves_the_reader_whole() {
     assert_eq!(rest.len(), 399);
     assert!(rest.iter().all(|(u, b)| b[..] == f.bytes[u.off as usize..][..u.len as usize]));
 }
+
+/// The bytes of a frame of 128 kbit/s at 48 kHz.
+const FRAME: usize = 384;
+
+/// `frames` MPEG frames of 128 kbit/s with `hole` of zeros in place of those behind the 100th.
+fn holed_mp3(frames: usize, hole: usize) -> (Vec<u8>, BareHead, usize) {
+    let mut bytes = vec![0; frames * FRAME];
+    bytes.chunks_mut(FRAME).for_each(|frame| frame[..4].copy_from_slice(&[0xFF, 0xFB, 0x94, 0]));
+    let head = head(&bytes, BareKind::Mp3);
+    let lost = hole.div_ceil(FRAME);
+    bytes[100 * FRAME..(100 + lost) * FRAME].fill(0);
+    (bytes, head, lost)
+}
+
+/// The search behind damage once ended after 4 MiB, the file was over there and a seek into the
+/// hole went to its end.
+#[test]
+fn frames_behind_a_hole_of_many_mib_play_and_are_sought() {
+    for hole in [1_usize << 20, 5 << 20, 17 << 20] {
+        let (bytes, h, lost) = holed_mp3(100 + hole.div_ceil(FRAME) + 500, hole);
+        let units = drain(&h, &mut Reader::new(&h), &bytes);
+        assert_eq!(units.len(), 600, "hole of {hole}");
+        assert_eq!(units[100].0.off, (100 + lost as u64) * FRAME as u64);
+        // a stream of one bitrate is sought by the line, into the hole and behind it
+        for (frame, landed) in [(110, 100 + lost), (100 + lost + 50, 100 + lost + 50)] {
+            let at = h.ns(frame as u64 * 1152) + MS;
+            let unit = seek_to(&h, &bytes, &mut Reader::new(&h), at);
+            assert_eq!(unit.off, (landed * FRAME) as u64, "hole of {hole}, frame {frame}");
+        }
+    }
+}
+
+#[test]
+fn flac_frames_behind_a_hole_of_many_mib_play_and_are_sought() {
+    let f = flac_file(9_000, 4096, &[], false);
+    let h = head(&f.bytes, BareKind::Flac);
+    let mut bytes = f.bytes.clone();
+    let (first, behind) = (2_000, 7_500);
+    assert!(f.frames[behind].0 - f.frames[first].0 > 10 << 20);
+    bytes[f.frames[first].0 as usize..f.frames[behind].0 as usize].fill(0);
+    let pts: Vec<i64> =
+        drain(&h, &mut Reader::new(&h), &bytes).iter().map(|unit| unit.0.pts_ns).collect();
+    let played = (0..first - 1).chain(behind..9_000);
+    // the last frame ahead of the hole has no end
+    assert_eq!(pts, played.map(|frame| h.ns(frame as u64 * 4096)).collect::<Vec<_>>());
+    for (frame, landed) in [(1_000, 1_000), (3_000, behind), (7_000, behind), (8_500, 8_500)] {
+        let unit = seek_to(&h, &bytes, &mut Reader::new(&h), h.ns(frame * 4096) + MS);
+        assert_eq!(unit.pts_ns, h.ns(landed as u64 * 4096), "frame {frame}");
+    }
+}
+
+/// A hole past what one call may scan is an error, not the end of the file.
+#[test]
+fn a_hole_past_the_scan_budget_is_an_error() {
+    let (bytes, _, _) = holed_mp3(200, 0);
+    let len = bytes.len() as u64 + (80 << 20);
+    let h = BareHead { end: len, ..head(&bytes, BareKind::Mp3) };
+    let mut rd = Reader::new(&h);
+    let mut read = 0;
+    let ended = loop {
+        let mut op = rd.next(&h);
+        let step = loop {
+            match op.poll() {
+                Ok(Step::Need(need)) => {
+                    let buf = op.buf();
+                    buf.fill(0);
+                    let held = bytes.get(need.at as usize..).unwrap_or_default();
+                    let count = held.len().min(buf.len());
+                    buf[..count].copy_from_slice(&held[..count]);
+                    op.filled(need.len);
+                }
+                Ok(Step::Done(unit)) => break Ok(unit),
+                Err(err) => break Err(err),
+            }
+        };
+        match step {
+            Ok(Some(_)) => read += 1,
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
+        }
+    };
+    assert_eq!(read, 200);
+    assert!(matches!(ended, Err(BareError::Malformed(_))), "{ended:?}");
+}

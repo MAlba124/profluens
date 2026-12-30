@@ -1,3 +1,8 @@
+// SPDX-FileCopyrightText: 2005-2009 The Musepack Development Team
+// SPDX-FileCopyrightText: 2026 Marcus Hanestad <marlhan@proton.me>
+// SPDX-License-Identifier: MIT AND BSD-3-Clause
+// The SV7 sample count is from libmpc's `streaminfo.c`, its license is `spec/libmpc-COPYING.txt`.
+
 //! Musepack properties from the SV8 `SH` packet or the SV7 fixed header (in-tree `spec/MPC.md`).
 //! Tags are the APEv2 and ID3v1 trailer, handled by `tail.rs`.
 
@@ -140,7 +145,7 @@ fn sv7(h: &[u8], props: &mut Props) {
     let true_gapless = (w5 >> 31) & 1 == 1;
     let last_frame_samples = u64::from((w5 >> 20) & 0x7FF);
 
-    // `streaminfo_read_header_sv7` verbatim. The 0 to `FRAME_LENGTH` normalisation precedes the
+    // As `streaminfo_read_header_sv7` counts. The 0 to `FRAME_LENGTH` normalisation precedes the
     // branch.
     let last = if last_frame_samples == 0 {
         FRAME_LENGTH

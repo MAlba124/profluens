@@ -3,9 +3,9 @@ name = "profluens-tags"
 description = "Media tag and metadata reader for profluens"
 version = "0.3.0"
 edition.workspace = true
-license.workspace = true
+license = "MIT AND BSD-3-Clause" # BSD for the lines of libmpc in src/mpc.rs
 repository.workspace = true
-include = ["/src/**", "/LICENSE"]
+include = ["/src/**", "/LICENSE", "/spec/libmpc-COPYING.txt"]
 
 [lib]
 name = "profluens_tags"

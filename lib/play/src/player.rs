@@ -8632,7 +8632,7 @@ mod tests {
     #[test]
     fn an_item_a_failed_change_gives_back_behind_a_seek_is_on_the_timeline() {
         // The third fails behind the second, which was moved on the timeline.
-        let (mut player, mut renderer, dir) = two_items("giveback", [48_000, 96_000], |_| {});
+        let (mut player, mut renderer, dir) = two_items("giveback", [48_000, 960_000], |_| {});
         let path_3 = dir.join("3.wav");
         write_test_wav(&path_3, 240_000, 22_000);
         player.play();

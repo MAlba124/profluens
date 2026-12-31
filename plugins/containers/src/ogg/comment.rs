@@ -7,6 +7,11 @@ use profluens_core::scratch::Arena;
 /// Cover art, a FLAC picture block (RFC 9639 section 8.8) base64-encoded into the value.
 const PICTURE_FIELD: &str = "METADATA_BLOCK_PICTURE";
 
+/// The speakers of a FLAC stream's channels where they are not its default ones (RFC 9639 8.6.2).
+const MASK_FIELD: &str = "WAVEFORMATEXTENSIBLE_CHANNEL_MASK";
+/// Table 8 of it ends with bit 17.
+const MASK_BITS: u64 = 0x3FFFF;
+
 /// Longest field name uppercased on the stack. Longer ones fall back to the scratch arena, so
 /// hostile input forces neither an allocation nor a truncation.
 const KEY_STACK_MAX: usize = 64;
@@ -24,6 +29,23 @@ pub fn parse_comment_body_lossy(body: &[u8], scratch: &Arena, sink: &mut impl Ta
 /// The decoded `METADATA_BLOCK_PICTURE` blocks of a comment body in file order, unchecked.
 pub fn picture_blocks<'a>(body: &'a [u8], scratch: &'a Arena) -> PictureBlocks<'a> {
     PictureBlocks { entries: Entries::new(body), scratch }
+}
+
+/// The channel mask a FLAC comment body states (RFC 9639 section 8.6.2), 0 for channels at no
+/// speakers. `None` without one or with one that names bits the table lacks.
+pub fn flac_channel_mask(body: &[u8]) -> Option<u64> {
+    let value = Entries::new(body).find_map(|entry| {
+        let eq = entry.iter().position(|&b| b == b'=')?;
+        entry[..eq].eq_ignore_ascii_case(MASK_FIELD.as_bytes()).then_some(&entry[eq + 1..])
+    })?;
+    let digits = value.strip_prefix(b"0x").or_else(|| value.strip_prefix(b"0X"))?;
+    if digits.is_empty() {
+        return None;
+    }
+    digits.iter().try_fold(0u64, |mask, &digit| {
+        let mask = mask << 4 | u64::from(char::from(digit).to_digit(16)?);
+        (mask <= MASK_BITS).then_some(mask)
+    })
 }
 
 /// What [`picture_blocks`] returns, FLAC `PICTURE` block bodies (RFC 9639 section 8.8).

@@ -27,8 +27,8 @@ pub mod writer;
 pub use chain::{ChainScan, Link, Links};
 #[cfg(feature = "ogg_demux")]
 pub use comment::{
-    PictureBlocks, parse_comment_body, parse_comment_body_lossy, parse_opus_tags,
-    parse_vorbis_comments, picture_blocks,
+    PictureBlocks, flac_channel_mask, parse_comment_body, parse_comment_body_lossy,
+    parse_opus_tags, parse_vorbis_comments, picture_blocks,
 };
 pub use crc::{Crc32, crc32};
 pub use duration::OPUS_GRANULE_RATE;

@@ -10,7 +10,7 @@ use profluens_core::event::TagSink;
 use profluens_core::scratch::Arena;
 
 use crate::mp4::OPUS_PREROLL_NS;
-use crate::{Desc, OpenError, SkipWhy, Span, TrackDesc, TrackKind};
+use crate::{Desc, OpenError, SkipWhy, Span, TrackDesc, TrackKind, layout};
 
 /// Opus decodes at 48 kHz whatever the input was (RFC 7845 section 5.1).
 const OPUS_RATE: u32 = 48_000;
@@ -38,6 +38,8 @@ struct Stream {
     title: Span,
     /// The Vorbis comment body, kept for the tags.
     comment: Option<Span>,
+    /// The speakers a FLAC stream's comment states.
+    layout: Option<u64>,
     /// The most the data packets of its first page last in ticks of its granules.
     lasts: u64,
     /// What it plays starts here or later by that page's granule, `None` while it is not read.
@@ -208,6 +210,7 @@ impl Scan {
                     language: empty,
                     title: empty,
                     comment: None,
+                    layout: None,
                     lasts: 0,
                     begins: None,
                     last: 0..0,
@@ -233,6 +236,11 @@ impl Scan {
                     let mut names =
                         Names { d: &mut *d, language: &mut s.language, title: &mut s.title };
                     parse_comment_body(body, &self.scratch, &mut names);
+                    if s.mapping == Mapping::Flac {
+                        let ident = d.arena.get(s.ident.range()).unwrap_or_default();
+                        s.layout = parse_flac_ident(ident)
+                            .and_then(|info| layout::of_comment(body, u32::from(info.channels)));
+                    }
                     if keep {
                         s.comment = Some(d.put(body));
                     }
@@ -252,6 +260,17 @@ impl Scan {
         };
         let first = self.streams.first();
         !self.chained && first.is_some_and(|s| s.packets < 2 && commented(s.mapping))
+    }
+
+    /// The comment of a FLAC stream of more than two channels, which may state its speakers, is not
+    /// read yet. One of fewer has the default ones, its cover art is not read past for that.
+    pub fn wants_layout(&self, d: &Desc) -> bool {
+        let several = |s: &Stream| {
+            let ident = d.arena.get(s.ident.range()).unwrap_or_default();
+            parse_flac_ident(ident).is_some_and(|info| info.channels > 2)
+        };
+        let due = |s: &Stream| s.mapping == Mapping::Flac && s.packets < 2 && several(s);
+        !self.chained && self.streams.iter().any(due)
     }
 
     /// A Vorbis or Theora stream of the first link lacks a header packet yet, its head needs
@@ -299,6 +318,9 @@ impl Scan {
             }
             duration = duration.max(ns);
             d.push(t);
+            if let (Some(t), Some(layout)) = (d.tracks.last_mut(), s.layout) {
+                t.layout = layout;
+            }
         }
         if d.tracks.is_empty() {
             return Err(OpenError::NoStreams);

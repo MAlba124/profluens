@@ -203,8 +203,8 @@ pub struct TrackDesc {
     pub colour: StreamColor,
     /// What the head's SPS, AV1 config or VP9 stream header states.
     pub chroma: Chroma,
-    /// The speakers of an audio track as its head states them, a WAVE `dwChannelMask` bit each
-    /// (`profluens_audio::layout`), as many as its channels.
+    /// The speakers of an audio track as its head or a FLAC's comment states them, a WAVE
+    /// `dwChannelMask` bit each (`profluens_audio::layout`), as many as its channels.
     pub layout: u64,
     /// The NAL length prefix size of the stored units, 0 for Annex B or codecs without NALs.
     pub nal_length: u8,

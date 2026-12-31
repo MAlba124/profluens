@@ -726,13 +726,14 @@ impl OpenAt {
         self.done()
     }
 
-    /// The window grown while the first stream's comment or a Vorbis header may follow, then the
-    /// last page's granule.
+    /// The window grown while the first stream's comment, one that states speakers or a Vorbis
+    /// header may follow, then the last page's granule.
     fn ogg_more(&mut self) -> Result<Option<Need>, OpenError> {
         let have = self.window.len() as u64;
         let Some(scan) = self.ogg.as_ref() else { return self.ogg_done() };
         let wants_heads = scan.wants_heads();
-        let wants_comment = (self.want.meta || self.want.chapters) && scan.wants_comment();
+        let wants_comment = (self.want.meta || self.want.chapters) && scan.wants_comment()
+            || scan.wants_layout(&self.desc);
         let extra = match wants_heads || self.want.meta {
             true => self.caps.max_tags.max(self.caps.max_picture),
             false => self.caps.max_tags,
@@ -848,7 +849,7 @@ impl OpenAt {
 
     /// The track, then a WAV file's chunks behind its data when its INFO is not in the head.
     fn bare(&mut self, h: BareHead, raw: RawTags) -> Result<Option<Need>, OpenError> {
-        bare::describe(&h, &mut self.desc);
+        bare::describe(&h, &raw, &mut self.desc);
         self.duration = h.duration_ns.max(0) as u64;
         self.index = Index::Bare(Arc::new(h));
         if !self.want.meta {

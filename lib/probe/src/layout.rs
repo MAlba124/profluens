@@ -3,15 +3,18 @@
 use profluens_audio::layout::{
     BC, BL, BR, FC, FL, FLC, FR, FRC, LFE, SL, SR, STEREO, TFL, TFR, default_layout,
 };
+use profluens_containers::ogg::flac_channel_mask;
 
 /// The layout of a `family` track of `channels` whose codec head is `head`, 0 when the head
 /// states none or one of another count. Vorbis and FLAC fix the order of each count (Vorbis I
-/// 4.3.9, RFC 9639 9.1.3), Opus by its mapping family (RFC 7845 5.1.1.2), AAC by the
-/// AudioSpecificConfig's channelConfiguration (ISO/IEC 14496-3 1.6.3.4), MPEG audio is mono or
-/// stereo. AC-3, DTS and TrueHD state theirs in the frames, not the head.
+/// 4.3.9, RFC 9639 9.1.3), a FLAC comment states another ([`of_comment`]), Opus by its mapping
+/// family (RFC 7845 5.1.1.2), AAC by the AudioSpecificConfig's channelConfiguration (ISO/IEC
+/// 14496-3 1.6.3.4), MPEG audio is mono or stereo. AC-3, DTS and TrueHD state theirs in the frames,
+/// not the head.
 pub(crate) fn of(family: &str, head: &[u8], channels: u32) -> u64 {
     let said = match family {
-        "vorbis" | "flac" | "flac/ogg" => default_layout(channels),
+        "flac" => flac(head).unwrap_or(default_layout(channels)),
+        "vorbis" | "flac/ogg" => default_layout(channels),
         "opus" => opus(head),
         "aac" => {
             profluens_codec_parsers::asc::parse(head).map_or(0, |a| match a.ps && a.config == 1 {
@@ -23,6 +26,27 @@ pub(crate) fn of(family: &str, head: &[u8], channels: u32) -> u64 {
         _ => 0,
     };
     if said.count_ones() == channels { said } else { 0 }
+}
+
+/// The layout the comment of a FLAC track of `channels` states, `None` when it states none, 0 for
+/// one of another count, whose channels are not all at speakers.
+pub(crate) fn of_comment(comment: &[u8], channels: u32) -> Option<u64> {
+    let mask = flac_channel_mask(comment)?;
+    Some(if mask.count_ones() == channels { mask } else { 0 })
+}
+
+/// The channel mask in the comment block of a native FLAC head (RFC 9639 8.1).
+fn flac(head: &[u8]) -> Option<u64> {
+    let mut blocks = head.strip_prefix(b"fLaC")?;
+    while let Some((&[kind, high, mid, low], rest)) = blocks.split_first_chunk() {
+        let (body, next) =
+            rest.split_at_checked(u32::from_be_bytes([0, high, mid, low]) as usize)?;
+        if kind & 0x7F == 4 {
+            return flac_channel_mask(body);
+        }
+        blocks = next;
+    }
+    None
 }
 
 /// An OpusHead's mapping family 0 is mono or stereo, 1 the Vorbis order, others unpositioned.
@@ -96,6 +120,43 @@ mod tests {
         for c in [1, 2, 3, 4, 5, 6, 7, 11, 12, 14] {
             let n = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8][c as usize];
             assert_eq!(aac(c).count_ones(), n, "config {c}");
+        }
+    }
+
+    /// A native FLAC head, a STREAMINFO and a comment block of `entries`.
+    #[allow(clippy::disallowed_methods)]
+    fn flac_head(entries: &[&[u8]]) -> Vec<u8> {
+        let mut comment = 0u32.to_le_bytes().to_vec();
+        comment.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            comment.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            comment.extend_from_slice(entry);
+        }
+        let mut head = b"fLaC\0\0\0\x22".to_vec();
+        head.extend_from_slice(&[0; 34]);
+        head.extend_from_slice(&[0x84, 0, 0, comment.len() as u8]);
+        head.extend_from_slice(&comment);
+        head
+    }
+
+    #[test]
+    fn a_flac_heads_comment_states_other_speakers() {
+        let stated =
+            |entry: &[u8], channels| of("flac", &flac_head(&[b"TITLE=x", entry]), channels);
+        // the examples of RFC 9639 8.6.2
+        assert_eq!(stated(b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x8", 1), LFE);
+        assert_eq!(stated(b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x5003", 4), FL | FR | TFL | TFR);
+        assert_eq!(stated(b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x12104", 4), 0x12104);
+        assert_eq!(stated(b"waveformatextensible_channel_mask=0X0000060F", 6), 0x60F);
+        assert_eq!(stated(b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x0", 4), 0, "no speakers");
+        assert_eq!(stated(b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x3", 4), 0, "two of four");
+        for wrong in [&b"0x40003"[..], b"0x", b"", b"3", b"0xg", b"0x+3", b"0x10000000000000003"] {
+            let entry = [b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=", wrong].concat();
+            assert_eq!(stated(&entry, 2), STEREO, "{}", wrong.escape_ascii());
+        }
+        let head = flac_head(&[b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x8"]);
+        for cut in 0..head.len() {
+            assert_eq!(of("flac", &head[..cut], 1), FC, "cut at {cut}");
         }
     }
 

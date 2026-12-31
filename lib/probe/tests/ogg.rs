@@ -48,6 +48,84 @@ fn opens_the_tracks_from_the_head_and_the_duration_from_the_tail() {
     assert!(o.bytes(c).ends_with(b"LANGUAGE=nor"));
 }
 
+/// The comment packet of an Ogg FLAC stream states the speakers (RFC 9639 8.6.2 and 10.1).
+#[test]
+fn an_ogg_flac_comment_states_the_speakers() {
+    // 48 kHz, one channel of 16 bits
+    let mut streaminfo = [0u8; 34];
+    streaminfo[..4].copy_from_slice(&[0x10, 0, 0x10, 0]);
+    streaminfo[10..14].copy_from_slice(&[0x0B, 0xB8, 0x00, 0xF0]);
+    let ident = [&b"\x7FFLAC\x01\0\0\x01fLaC\0\0\0\x22"[..], &streaminfo].concat();
+    for (entry, want) in [(&b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x8"[..], 0x8), (b"TITLE=0x8", 0x4)]
+    {
+        let mut comment = b"\x84\0\0".to_vec();
+        comment.push(12 + entry.len() as u8);
+        for part in [0, 1, entry.len() as u32] {
+            comment.extend_from_slice(&part.to_le_bytes());
+        }
+        comment.extend_from_slice(entry);
+        let mut w = profluens_containers::ogg::OggWriter::new(9);
+        let mut file = Vec::new();
+        for (packet, granule) in [(&ident, 0), (&comment, 0), (&vec![0u8; 8], 4_096)] {
+            w.write_packet(&mut file, packet, granule).unwrap();
+            w.flush(&mut file);
+        }
+        w.finish(&mut file);
+        let opened = open_with(&file, Want::PLAYBACK, Caps::default()).0.unwrap();
+        let track = &opened.tracks[0];
+        assert_eq!((track.family, track.channels, track.layout), ("flac/ogg", 1, want));
+    }
+}
+
+/// A comment past the window is read for the speakers of a FLAC stream, the first or not, where
+/// it has more than two channels.
+#[test]
+fn a_flac_comment_past_the_window_is_read_for_its_speakers() {
+    let file = |channels: u8, behind_another: bool| {
+        let mut streaminfo = [0u8; 34];
+        streaminfo[..4].copy_from_slice(&[0x10, 0, 0x10, 0]);
+        streaminfo[10..14].copy_from_slice(&[0x0B, 0xB8, (channels - 1) << 1, 0xF0]);
+        let ident = [&b"\x7FFLAC\x01\0\0\x01fLaC\0\0\0\x22"[..], &streaminfo].concat();
+        let art = [&b"ART="[..], &vec![b'x'; 1 << 20]].concat();
+        // four at the front and the sides, not the back
+        let mask = if channels == 4 { "0x603" } else { "0x3" };
+        let mask = format!("WAVEFORMATEXTENSIBLE_CHANNEL_MASK={mask}");
+        let mut body = [0u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
+        for entry in [&art[..], mask.as_bytes()] {
+            body.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+            body.extend_from_slice(entry);
+        }
+        let comment = [&[0x84][..], &(body.len() as u32).to_be_bytes()[1..], &body].concat();
+        let mut other = profluens_containers::ogg::OggWriter::new(3);
+        let mut flac = profluens_containers::ogg::OggWriter::new(9);
+        let mut out = Vec::new();
+        if behind_another {
+            let head = [&b"Speex   1.2"[..], &[0; 69]].concat();
+            other.write_packet(&mut out, &head, 0).unwrap();
+            other.flush(&mut out);
+        }
+        for (packet, granule) in [(&ident, 0), (&comment, 0), (&vec![0u8; 8], 4_096)] {
+            flac.write_packet(&mut out, packet, granule).unwrap();
+            flac.flush(&mut out);
+        }
+        flac.finish(&mut out);
+        out
+    };
+    for want in [Want::TRACKS, Want::PLAYBACK] {
+        for behind_another in [false, true] {
+            let (opened, _) = open_with(&file(4, behind_another), want, Caps::default());
+            let opened = opened.unwrap();
+            let track = opened.tracks.iter().find(|track| track.family == "flac/ogg").unwrap();
+            assert_eq!((track.channels, track.layout), (4, 0x603), "behind {behind_another}");
+        }
+    }
+    let stereo = file(2, false);
+    let (opened, needs) = open_with(&stereo, Want::TRACKS, Caps::default());
+    assert_eq!(opened.unwrap().tracks[0].layout, 0x3);
+    let read: usize = needs.iter().map(|need| need.len).sum();
+    assert!(read < 512 << 10, "{read} octets, the art is not read past");
+}
+
 #[test]
 fn a_file_longer_than_the_window_reads_only_its_ends() {
     let f = opus_file(7, 6_000, 0, 0);

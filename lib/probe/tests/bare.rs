@@ -193,6 +193,29 @@ fn flac_chapter_comment() -> Vec<u8> {
     comment
 }
 
+/// The speakers a FLAC's comment states, in its head or past a picture that is not read.
+#[test]
+fn a_flac_comment_states_the_speakers() {
+    let (streaminfo, audio_frames) = flac_parts();
+    let entry = b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x8";
+    let mut comment = [0u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+    comment.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+    comment.extend_from_slice(entry);
+    for picture in [0, 1 << 20] {
+        let mut flac = b"fLaC".to_vec();
+        push_flac_block(&mut flac, false, 0, &streaminfo);
+        push_flac_block(&mut flac, false, 6, &vec![0x5A; picture]);
+        push_flac_block(&mut flac, true, 4, &comment);
+        flac.extend_from_slice(&audio_frames);
+        for want in [Want::ALL, Want::PLAYBACK] {
+            let opened = open_with(&flac, want, Caps::default()).0.unwrap();
+            assert_eq!(opened.tracks[0].layout, 0x8, "{picture} octets of picture, {want:?}");
+        }
+    }
+    let plain = open_with(&bare("tone.flac"), Want::ALL, Caps::default()).0.unwrap();
+    assert_eq!(plain.tracks[0].layout, 0x4, "one channel is the centre");
+}
+
 /// Playback open skips FLAC PICTURE blocks past the initial window without reading their bytes,
 /// while still reading a following VORBIS_COMMENT block for chapters.
 #[test]

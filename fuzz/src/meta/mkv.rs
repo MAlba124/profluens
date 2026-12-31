@@ -147,6 +147,12 @@ fn walked(file: &[u8], cut: usize, caps: Caps) {
     chapters_hold(&item::mkv_chapters(&meta.chapters, &meta.tags, 1 << 40));
     let shown = item::mkv(meta);
     assert!(shown.tags.len() <= item::MAX_TAGS && shown.pictures.len() <= item::MAX_PICTURES);
+    assert_eq!(shown.tags.len(), shown.about.len());
+    let mut most = 0;
+    for about in &shown.about {
+        assert!(about.depth <= most, "a tag of none before it");
+        most = about.depth + 1;
+    }
 }
 
 fn holds(meta: &Meta, log: &[Need], file: &[u8], held: usize, caps: Caps) {

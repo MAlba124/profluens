@@ -1,10 +1,10 @@
 //! `Tags` and `Attachments` (RFC 9559 sections 5.1.7, 5.1.8) parsed from a borrowed byte window,
 //! with the front `SeekHead` locating masters written after the Clusters. Allocates nothing.
 
-use profluens_core::event::TagSink;
+use profluens_core::event::{TagAt, TagSink};
 
 use crate::mkv::ebml::{self, id};
-use crate::mkv::reader::{Track, parse_info, read_uint};
+use crate::mkv::reader::{MAX_TRACKS, Track, parse_info, read_uint};
 use crate::mkv::top::Heads;
 
 /// `SimpleTag` nesting is unbounded (section 5.1.8.1.2), the cap bounds a crafted chain.
@@ -16,6 +16,10 @@ pub const TARGET_TRACK: u64 = 30;
 pub const TARGET_DEFAULT: u64 = 50;
 
 const MAX_KEY: usize = 64;
+
+/// The bytes of `Tag`s read again for the further tracks they name, a `Tag` past that is not. A
+/// crafted `Tags` names many tracks in a large one.
+const MAX_AGAIN: usize = 1 << 20;
 
 /// Absolute offsets of each master's ID octet, as far as a prefix reveals them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -188,21 +192,79 @@ pub fn audio_format(tracks: &[u8]) -> Option<(u32, u32)> {
     found
 }
 
+/// The tracks `tracks`, a `Tracks` element, holds.
+pub fn track_count(tracks: &[u8]) -> usize {
+    let mut count = 0;
+    if let Some(body) = master_body(tracks, id::TRACKS) {
+        for_each_child(body, |h, _| count += usize::from(h.id == id::TRACK_ENTRY));
+    }
+    count
+}
+
 /// Parse a `Tags` element (RFC 9559 section 5.1.8) into `sink`. A `Tag` aimed below track level
 /// or at a chapter, edition or attachment is left out.
 /// At album level `TITLE` and `ARTIST` become `ALBUM` and `ALBUMARTIST`, only when some `Tag`
 /// declares a level below 50, since a lone untargeted block defaults to 50 but means the recording.
-/// Nested `SimpleTag`s are flattened, parent first.
+/// Nested `SimpleTag`s are flattened, parent first, under their own names. Each comes with the
+/// first TrackUID, the TargetTypeValue, the nesting and the language it has. Behind all of them
+/// those of several tracks come again for each further one, marked [`TagAt::again`].
 pub fn parse_tags(tags: &[u8], sink: &mut impl TagSink) {
     let Some(body) = master_body(tags, id::TAGS) else {
         return;
     };
     let album_scope = has_track_level(body);
+    let mut several = false;
     for_each_child(body, |h, tag| {
         if h.id == id::TAG {
-            parse_tag(tag, album_scope, sink);
+            let target = target_of(tag);
+            several |= target.several;
+            parse_tag(tag, target, album_scope, false, sink);
         }
     });
+    if several {
+        parse_again(body, album_scope, sink);
+    }
+}
+
+/// The tags of several tracks once more for each but the first.
+fn parse_again(body: &[u8], album_scope: bool, sink: &mut impl TagSink) {
+    let mut left = MAX_AGAIN;
+    for_each_child(body, |h, tag| {
+        if h.id != id::TAG {
+            return;
+        }
+        let target = target_of(tag);
+        if !target.several {
+            return;
+        }
+        let (uids, count) = track_uids(tag);
+        for (at, &uid) in uids[..count].iter().enumerate().skip(1) {
+            if uids[..at].contains(&uid) {
+                continue;
+            }
+            let Some(rest) = left.checked_sub(tag.len()) else { return };
+            left = rest;
+            let target = Target { track: Some(uid), ..target };
+            parse_tag(tag, target, album_scope, true, sink);
+        }
+    });
+}
+
+/// The first TagTrackUIDs of `tag` and how many, as many as a file has tracks.
+fn track_uids(tag: &[u8]) -> ([u64; MAX_TRACKS], usize) {
+    let (mut uids, mut count) = ([0; MAX_TRACKS], 0);
+    for_each_child(tag, |h, targets| {
+        if h.id != id::TARGETS {
+            return;
+        }
+        for_each_child(targets, |c, body| {
+            if c.id == id::TAG_TRACK_UID && count < MAX_TRACKS {
+                uids[count] = read_uint(body);
+                count += 1;
+            }
+        });
+    });
+    (uids, count)
 }
 
 /// Sets each track's `bitrate` from the `BPS` statistics tag of a `Tags` element that names it
@@ -327,11 +389,15 @@ fn has_track_level(body: &[u8]) -> bool {
 struct Target {
     level: u64,
     pinned: bool,
+    /// The first TagTrackUID, 0 for all of the file, which one of 0 among them says too.
+    track: Option<u64>,
+    /// More than one track is named and none is 0.
+    several: bool,
 }
 
 impl Default for Target {
     fn default() -> Self {
-        Self { level: TARGET_DEFAULT, pinned: false }
+        Self { level: TARGET_DEFAULT, pinned: false, track: None, several: false }
     }
 }
 
@@ -352,6 +418,12 @@ fn target_of(tag: &[u8]) -> Target {
             i if i == id::TARGET_TYPE_VALUE => {
                 target.level = Some(read_uint(body)).filter(|&v| v > 0).unwrap_or(TARGET_DEFAULT)
             }
+            i if i == id::TAG_TRACK_UID => {
+                let uid = read_uint(body);
+                target.several = uid != 0
+                    && (target.several || target.track.is_some_and(|had| had != 0 && had != uid));
+                target.track = target.track.filter(|_| uid != 0).or(Some(uid));
+            }
             i if i == id::TAG_CHAPTER_UID
                 || i == id::TAG_EDITION_UID
                 || i == id::TAG_ATTACHMENT_UID =>
@@ -364,56 +436,63 @@ fn target_of(tag: &[u8]) -> Target {
     target
 }
 
-fn parse_tag(tag: &[u8], album_scope: bool, sink: &mut impl TagSink) {
-    let target = target_of(tag);
+fn parse_tag(tag: &[u8], target: Target, album_scope: bool, again: bool, sink: &mut impl TagSink) {
     if !emits_for_file(target.level, target.pinned) {
         return;
     }
     let album = album_scope && target.level >= TARGET_DEFAULT;
+    let level = u8::try_from(target.level).unwrap_or(u8::MAX);
+    let at = TagAt { track: target.track.unwrap_or(0), level, again, ..TagAt::default() };
     for_each_child(tag, |h, simple| {
         if h.id == id::SIMPLE_TAG {
-            emit_simple_tag(simple, album, sink);
+            emit_simple_tag(simple, album, at, sink);
         }
     });
 }
 
 /// A SimpleTag and the ones nested in it, depth first, at most [`MAX_NEST`] deep.
-fn emit_simple_tag(simple: &[u8], album: bool, sink: &mut impl TagSink) {
-    emit_one(simple, album, sink);
+fn emit_simple_tag(simple: &[u8], album: bool, at: TagAt<'_>, sink: &mut impl TagSink) {
+    emit_one(simple, album, at, sink);
     // per open SimpleTag, its body and where its next child starts
     let mut open = [(&[][..], 0usize); MAX_NEST];
     open[0] = (simple, 0);
     let mut n = 1;
     while n > 0 {
-        let (body, at) = open[n - 1];
-        let Some((h, nested, next)) = next_child(body, at) else {
+        let (body, from) = open[n - 1];
+        let Some((h, nested, next)) = next_child(body, from) else {
             n -= 1;
             continue;
         };
         open[n - 1].1 = next;
         if h.id == id::SIMPLE_TAG && n < MAX_NEST {
-            emit_one(nested, album, sink);
+            emit_one(nested, album, TagAt { depth: n as u8, ..at }, sink);
             open[n] = (nested, 0);
             n += 1;
         }
     }
 }
 
-fn emit_one(simple: &[u8], album: bool, sink: &mut impl TagSink) {
-    let mut name: Option<&str> = None;
-    let mut value: Option<&str> = None;
+/// One without a name or a value goes out too, what is nested in it may have both.
+fn emit_one(simple: &[u8], album: bool, at: TagAt<'_>, sink: &mut impl TagSink) {
+    let text = |body| core::str::from_utf8(ebml::read_string(body)).unwrap_or_default();
+    let (mut name, mut value, mut language, mut bcp47) = ("", "", "", "");
     for_each_child(simple, |h, body| match h.id {
-        i if i == id::TAG_NAME => name = core::str::from_utf8(ebml::read_string(body)).ok(),
-        i if i == id::TAG_STRING => value = core::str::from_utf8(ebml::read_string(body)).ok(),
+        i if i == id::TAG_NAME => name = text(body),
+        i if i == id::TAG_STRING => value = text(body),
+        i if i == id::TAG_LANGUAGE => language = text(body),
+        i if i == id::TAG_LANGUAGE_BCP47 => bcp47 = text(body),
         _ => {}
     });
-    if let (Some(name), Some(value)) = (name, value)
-        && !name.is_empty()
-        && !value.is_empty()
-    {
-        let mut buf = [0u8; MAX_KEY];
-        sink.text(canonical_key(name, album, &mut buf), value);
-    }
+    // the BCP 47 one overrides the other, whose default is und
+    let language = if bcp47.is_empty() { language } else { bcp47 };
+    let language = if language.eq_ignore_ascii_case("und") { "" } else { language };
+    let mut buf = [0u8; MAX_KEY];
+    // what is nested describes its parent, it is no title or part of the file
+    let key = match at.depth {
+        0 => canonical_key(name, album, &mut buf),
+        _ => uppercased(name, &mut buf),
+    };
+    sink.text_at(TagAt { language, ..at }, key, value);
 }
 
 fn canonical_key<'a>(name: &'a str, album: bool, buf: &'a mut [u8; MAX_KEY]) -> &'a str {
@@ -878,6 +957,122 @@ mod tests {
         );
         assert_eq!(c.get("ARTIST"), Some("The Beatles"));
         assert_eq!(c.get("SORT_WITH"), Some("Beatles, The"));
+    }
+
+    /// At album level too, it is the title and the part of what it is nested in.
+    #[test]
+    fn a_nested_tag_keeps_its_own_name() {
+        let inner = ["title", "ARTIST", "PART_NUMBER", "TOTAL_PARTS", "DATE_RELEASED"]
+            .map(|name| simple_tag(name, "x", &[]));
+        let t = tags_element(&[
+            tag(targets(Some(50), None, None), &[simple_tag("ORIGINAL", "film", &inner)]),
+            tag(targets(Some(30), None, None), &[simple_tag("PART_NUMBER", "7", &inner[2..3])]),
+        ]);
+        let want = ["ORIGINAL", "TITLE", "ARTIST", "PART_NUMBER", "TOTAL_PARTS", "DATE_RELEASED"];
+        assert_eq!(parse(&t).keys(), [&want[..], &["TRACKNUMBER", "PART_NUMBER"]].concat());
+    }
+
+    /// The BCP 47 language over the older one, and "und" is none.
+    #[test]
+    fn a_tag_comes_with_its_language_and_its_target() {
+        #[derive(Default)]
+        struct Told(Vec<(u64, u8, u8, String)>);
+        impl TagSink for Told {
+            fn text(&mut self, _key: &str, _value: &str) {}
+            fn text_at(&mut self, at: TagAt<'_>, _key: &str, _value: &str) {
+                self.0.push((at.track, at.level, at.depth, at.language.to_string()));
+            }
+            fn picture(&mut self, _mime: &str, _data: &[u8]) {}
+        }
+        let old = |code: &str| utf8(id::TAG_LANGUAGE, code);
+        let new = utf8(id::TAG_LANGUAGE_BCP47, "pt-BR");
+        let nested = simple_tag("SORT", "x", &[new.clone(), old("por")]);
+        let t = tags_element(&[
+            tag(
+                targets(Some(30), Some(9), None),
+                &[simple_tag("TITLE", "x", &[old("ger"), nested])],
+            ),
+            tag(targets(None, None, None), &[simple_tag("TITLE", "x", &[old("und")])]),
+            tag(targets(Some(1 << 40), None, None), &[simple_tag("TITLE", "x", &[old("UND")])]),
+        ]);
+        let mut told = Told::default();
+        parse_tags(&t, &mut told);
+        let want = [(9, 30, 0, "ger"), (9, 30, 1, "pt-BR"), (0, 50, 0, ""), (0, 255, 0, "")];
+        assert_eq!(told.0, want.map(|(track, level, depth, of)| (track, level, depth, of.into())));
+    }
+
+    /// A TagTrackUID of 0 is every track (RFC 9559 section 5.1.8.1.1.3), wherever it stands.
+    #[test]
+    fn a_track_uid_of_0_among_others_is_the_whole_file() {
+        for (uids, want) in
+            [(&[][..], 0), (&[0], 0), (&[5], 5), (&[5, 6], 5), (&[0, 5], 0), (&[5, 0], 0)]
+        {
+            let uids: Vec<_> = uids.iter().map(|&uid| uint(id::TAG_TRACK_UID, uid)).collect();
+            let tag = master(id::TAG, &[master(id::TARGETS, &uids)]);
+            let body = master_body(&tag, id::TAG).unwrap();
+            assert_eq!(target_of(body).track.unwrap_or(0), want, "{uids:?}");
+        }
+    }
+
+    /// The UID, whether it is a repeat, the depth and the key.
+    type Tagged = (u64, bool, u8, String);
+
+    /// The tags with what they are about, and the keys a sink that keeps none of that gets.
+    fn told(tags: &[u8]) -> (Vec<Tagged>, Vec<String>) {
+        #[derive(Default)]
+        struct Told(Vec<Tagged>);
+        impl TagSink for Told {
+            fn text(&mut self, _key: &str, _value: &str) {}
+            fn text_at(&mut self, at: TagAt<'_>, key: &str, _value: &str) {
+                self.0.push((at.track, at.again, at.depth, key.to_string()));
+            }
+            fn picture(&mut self, _mime: &str, _data: &[u8]) {}
+        }
+        let mut told = Told::default();
+        parse_tags(tags, &mut told);
+        (told.0, parse(tags).keys().into_iter().map(str::to_string).collect())
+    }
+
+    fn aimed(uids: impl IntoIterator<Item = u64>, simples: &[Vec<u8>]) -> Vec<u8> {
+        let uids: Vec<_> = uids.into_iter().map(|uid| uint(id::TAG_TRACK_UID, uid)).collect();
+        tag(master(id::TARGETS, &uids), simples)
+    }
+
+    #[test]
+    fn a_tag_of_several_tracks_comes_again_for_each_behind_the_others() {
+        let title = [simple_tag("TITLE", "x", &[simple_tag("SORT", "y", &[])])];
+        let genre = [simple_tag("GENRE", "z", &[])];
+        let (all, plain) =
+            told(&tags_element(&[aimed([5, 6, 5, 7, 6], &title), aimed([], &genre)]));
+        let tag = |uid, again, depth, key: &str| (uid, again, depth, key.to_string());
+        let mut want = vec![tag(5, false, 0, "TITLE"), tag(5, false, 1, "SORT")];
+        want.push(tag(0, false, 0, "GENRE"));
+        for uid in [6, 7] {
+            want.extend([tag(uid, true, 0, "TITLE"), tag(uid, true, 1, "SORT")]);
+        }
+        assert_eq!(all, want);
+        assert_eq!(plain, ["TITLE", "SORT", "GENRE"], "once for one that keeps no track");
+        for uids in [&[5, 0, 6][..], &[0, 5, 6], &[5, 6, 0], &[5, 5]] {
+            let (all, _) = told(&tags_element(&[aimed(uids.iter().copied(), &genre)]));
+            assert_eq!(all.len(), 1, "{uids:?}");
+        }
+    }
+
+    #[test]
+    fn a_crafted_tag_of_many_tracks_is_repeated_up_to_a_cap() {
+        let genre = simple_tag("GENRE", "z", &[]);
+        let repeats = |tags: &[Vec<u8>]| {
+            told(&tags_element(tags)).0.iter().filter(|(_, again, ..)| *again).count()
+        };
+        assert_eq!(repeats(&[aimed(1..=400, std::slice::from_ref(&genre))]), MAX_TRACKS - 1);
+        let large = aimed(1..=200, &vec![genre.clone(); 1_000]);
+        let body = master_body(&large, id::TAG).unwrap().len();
+        let times = MAX_AGAIN / body;
+        assert!((2..199).contains(&times), "{times}");
+        assert_eq!(repeats(&[large.clone(), large]), times * 1_000);
+        let small = aimed([1, 2], std::slice::from_ref(&genre));
+        let huge = aimed([1, 2], &vec![genre; MAX_AGAIN / 8]);
+        assert_eq!(repeats(&[huge, small]), 1, "one too large leaves the room to the next");
     }
 
     #[test]

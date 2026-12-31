@@ -1,7 +1,7 @@
 //! Matroska / WebM metadata, located through the SeekHead and parsed by
 //! [`profluens_containers::mkv::tags`].
 
-use profluens_core::event::TagSink;
+use profluens_core::event::{TagAt, TagSink};
 
 use profluens_containers::mkv::ebml::{self, id};
 use profluens_containers::mkv::tags::{self, Extent, SegmentIndex};
@@ -79,23 +79,25 @@ pub(crate) fn parse(views: &[View<'_>], sink: &mut impl TagSink) -> Props {
         props.duration_ns = tags::info_duration_ns(info);
         props.duration_exact = props.duration_ns.is_some();
     }
-    if let Some(tracks) = index.tracks.and_then(|at| view_at(views, at))
-        && let Some((rate, channels)) = tags::audio_format(tracks)
-    {
+    let tracks = index.tracks.and_then(|at| view_at(views, at)).unwrap_or_default();
+    if let Some((rate, channels)) = tags::audio_format(tracks) {
         props.sample_rate = (rate != 0).then_some(rate);
         props.channels = (channels != 0).then_some(channels);
     }
-    let mut sink = Titled { sink, title: false };
-    if let Some(t) = index.tags.and_then(|at| view_at(views, at)) {
-        tags::parse_tags(t, &mut sink);
-    }
-    if !sink.title
-        && let Some(title) = index.info.and_then(|at| view_at(views, at)).and_then(info_title)
+    let stated = index.tags.and_then(|at| view_at(views, at)).unwrap_or_default();
+    // first, and what is nested last, a sink without the nesting takes the first of a key
+    if let Some(title) = index.info.and_then(|at| view_at(views, at)).and_then(info_title)
+        && !states_title(stated, tags::track_count(tracks))
     {
-        sink.sink.text("TITLE", title);
+        sink.text("TITLE", title);
+    }
+    let mut own = Depth { sink, nested: false, left: false };
+    tags::parse_tags(stated, &mut own);
+    if own.left {
+        tags::parse_tags(stated, &mut Depth { nested: true, ..own });
     }
     if let Some(a) = index.attachments.and_then(|at| view_at(views, at)) {
-        tags::parse_attachments(a, sink.sink);
+        tags::parse_attachments(a, sink);
     }
     props
 }
@@ -120,25 +122,51 @@ pub(crate) fn info_title(info: &[u8]) -> Option<&str> {
     None
 }
 
-/// Passes tags on and notes whether one was a TITLE.
-struct Titled<'s, S> {
+/// Passes on the nested tags or the others.
+struct Depth<'s, S> {
     sink: &'s mut S,
-    title: bool,
+    nested: bool,
+    /// One was not passed on.
+    left: bool,
 }
 
-impl<S: TagSink> TagSink for Titled<'_, S> {
+impl<S: TagSink> TagSink for Depth<'_, S> {
     fn text(&mut self, key: &str, value: &str) {
-        self.title |= key == "TITLE";
-        self.sink.text(key, value);
+        self.text_at(TagAt::default(), key, value);
     }
 
-    fn picture(&mut self, mime: &str, data: &[u8]) {
-        self.sink.picture(mime, data);
+    fn text_at(&mut self, at: TagAt<'_>, key: &str, value: &str) {
+        if (at.depth > 0) == self.nested {
+            self.sink.text_at(at, key, value);
+        } else {
+            self.left = true;
+        }
     }
 
-    fn picture_typed(&mut self, kind: u8, mime: &str, data: &[u8]) {
-        self.sink.picture_typed(kind, mime, data);
+    fn picture(&mut self, _mime: &str, _data: &[u8]) {}
+}
+
+/// Whether `tags` states the TITLE of a file of `tracks`, its own or its only track's.
+pub(crate) fn states_title(tags: &[u8], tracks: usize) -> bool {
+    let mut titled = Titled { found: false, one_track: tracks == 1 };
+    tags::parse_tags(tags, &mut titled);
+    titled.found
+}
+
+struct Titled {
+    found: bool,
+    one_track: bool,
+}
+
+impl TagSink for Titled {
+    fn text(&mut self, _key: &str, _value: &str) {}
+
+    fn text_at(&mut self, at: TagAt<'_>, key: &str, value: &str) {
+        let of_file = at.depth == 0 && (at.track == 0 || self.one_track);
+        self.found |= of_file && key == "TITLE" && !value.trim().is_empty();
     }
+
+    fn picture(&mut self, _mime: &str, _data: &[u8]) {}
 }
 
 #[cfg(test)]
@@ -272,6 +300,82 @@ mod tests {
         assert_eq!(run(&[(&f[..], 0)]).1.get("TITLE"), Some("Padded"), "NUL padded and trimmed");
         let f = titled(b"  ", &[]);
         assert_eq!(run(&[(&f[..], 0)]).1.get("TITLE"), None, "blank");
+    }
+
+    /// The scanner's sink has no nesting, the file's title is the first it gets.
+    #[test]
+    fn a_nested_or_a_tracks_title_does_not_stand_in_for_the_info_title() {
+        use crate::fixture::{mkv_cluster, mkv_master, mkv_segment, mkv_tracks};
+        let bytes = |of: &[u8], text: &str| mkv_master(of, &[text.as_bytes().to_vec()]);
+        let simple = |name: &str, value: &str, nested: &[Vec<u8>]| {
+            let own = [bytes(id::TAG_NAME, name), bytes(id::TAG_STRING, value)];
+            mkv_master(id::SIMPLE_TAG, &[&own, nested].concat())
+        };
+        let titles = |track: u8, tag: Vec<u8>, count: usize| {
+            let uid = mkv_master(id::TAG_TRACK_UID, &[vec![track]]);
+            let tag = mkv_master(id::TAG, &[mkv_master(id::TARGETS, &[uid]), tag]);
+            let entry = mkv_master(id::TRACK_ENTRY, &[]);
+            let tracks = match count {
+                1 => mkv_tracks(48_000.0, 2),
+                _ => mkv_master(id::TRACKS, &vec![entry; count]),
+            };
+            let info = mkv_master(id::INFO, &[bytes(TITLE, "Segment")]);
+            let level1 = [info, tracks, mkv_master(id::TAGS, &[tag]), mkv_cluster(16)];
+            let file = mkv_segment("matroska", &level1).0;
+            let tags = run(&[(&file[..], 0)]).1;
+            let all = tags.iter().filter(|(key, _)| *key == "TITLE");
+            all.map(|(_, title)| title.to_string()).collect::<Vec<_>>()
+        };
+        let original = simple("ORIGINAL", "1960 film", &[simple("TITLE", "Psycho", &[])]);
+        assert_eq!(titles(0, original, 1), ["Segment", "Psycho"]);
+        let song = simple("TITLE", "Song", &[]);
+        assert_eq!(titles(7, song.clone(), 2), ["Segment", "Song"]);
+        assert_eq!(titles(7, song, 1), ["Song"], "of the only track");
+        assert_eq!(titles(0, simple("TITLE", " ", &[]), 1)[0], "Segment", "blank");
+    }
+
+    /// The names of an original a song covers do not go ahead of its own.
+    #[test]
+    fn nested_tags_come_behind_the_files_own() {
+        use crate::fixture::{mkv_cluster, mkv_master, mkv_segment, mkv_tracks};
+        let bytes = |of: &[u8], text: &str| mkv_master(of, &[text.as_bytes().to_vec()]);
+        let simple = |name: &str, value: &str, nested: &[Vec<u8>]| {
+            let own = [bytes(id::TAG_NAME, name), bytes(id::TAG_STRING, value)];
+            mkv_master(id::SIMPLE_TAG, &[&own, nested].concat())
+        };
+        let aimed = |level: u8, simples: &[Vec<u8>]| {
+            let level = mkv_master(id::TARGET_TYPE_VALUE, &[vec![level]]);
+            mkv_master(id::TAG, &[&[mkv_master(id::TARGETS, &[level])], simples].concat())
+        };
+        let old = [simple("TITLE", "Old", &[]), simple("ARTIST", "First Band", &[])];
+        let album = [simple("TITLE", "Album", &[]), simple("ORIGINAL", "1960", &old)];
+        let song = [simple("TITLE", "Song", &[]), simple("ARTIST", "Cover Band", &[])];
+        let stated = mkv_master(id::TAGS, &[aimed(50, &album), aimed(30, &song)]);
+        let level1 = [mkv_tracks(48_000.0, 2), stated, mkv_cluster(16)];
+        let file = mkv_segment("matroska", &level1).0;
+        let tags = run(&[(&file[..], 0)]).1;
+        assert_eq!((tags.get("TITLE"), tags.get("ARTIST")), (Some("Song"), Some("Cover Band")));
+        let all: Vec<_> = tags.iter().map(|(_, value)| value).collect();
+        assert_eq!(all, ["Album", "1960", "Song", "Cover Band", "Old", "First Band"]);
+    }
+
+    /// The scanner's sink keeps no track.
+    #[test]
+    fn a_tag_of_several_tracks_is_listed_once() {
+        use crate::fixture::{mkv_cluster, mkv_master, mkv_segment, mkv_tracks};
+        let bytes = |of: &[u8], text: &str| mkv_master(of, &[text.as_bytes().to_vec()]);
+        let sort = [bytes(id::TAG_NAME, "SORT"), bytes(id::TAG_STRING, "B")];
+        let artist = [
+            bytes(id::TAG_NAME, "ARTIST"),
+            bytes(id::TAG_STRING, "Band"),
+            mkv_master(id::SIMPLE_TAG, &sort),
+        ];
+        let uids = [3u8, 4].map(|uid| mkv_master(id::TAG_TRACK_UID, &[vec![uid]]));
+        let tag = [mkv_master(id::TARGETS, &uids), mkv_master(id::SIMPLE_TAG, &artist)];
+        let stated = mkv_master(id::TAGS, &[mkv_master(id::TAG, &tag)]);
+        let file = mkv_segment("matroska", &[mkv_tracks(48_000.0, 2), stated, mkv_cluster(16)]).0;
+        let tags = run(&[(&file[..], 0)]).1;
+        assert_eq!(tags.iter().collect::<Vec<_>>(), [("ARTIST", "Band"), ("SORT", "B")]);
     }
 
     #[test]

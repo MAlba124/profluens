@@ -400,7 +400,10 @@ fn the_track_statistics_are_left_out() {
 
 fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
     let mut b = id.to_vec();
-    b.push(0x80 | body.len() as u8);
+    match body.len() {
+        len @ ..127 => b.push(0x80 | len as u8),
+        len => b.extend((0x4000 | len as u16).to_be_bytes()),
+    }
     b.extend(body);
     b
 }
@@ -449,6 +452,162 @@ fn matroska_tags_and_attachments_are_kept_behind_an_error() {
     assert_eq!(mkv(broken), t);
 }
 
+/// A `SimpleTag` with a language, if one is given, and `nested` ones.
+fn simple(key: &str, value: &str, language: &str, nested: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = el(&[0x45, 0xA3], key.as_bytes());
+    if !value.is_empty() {
+        body.extend(el(&[0x44, 0x87], value.as_bytes()));
+    }
+    if !language.is_empty() {
+        body.extend(el(&[0x44, 0x7A], language.as_bytes()));
+    }
+    body.extend(nested.concat());
+    el(&[0x67, 0xC8], &body)
+}
+
+/// A `Tag` of a TargetTypeValue and, unless 0, a TagTrackUID.
+fn aimed(level: u8, track: u8, simples: &[Vec<u8>]) -> Vec<u8> {
+    aimed_at(level, &[track][..usize::from(track > 0)], simples)
+}
+
+/// A `Tag` of a TargetTypeValue and a TagTrackUID for each of `tracks`.
+fn aimed_at(level: u8, tracks: &[u8], simples: &[Vec<u8>]) -> Vec<u8> {
+    let mut targets = el(&[0x68, 0xCA], &[level]);
+    for &track in tracks {
+        targets.extend(el(&[0x63, 0xC5], &[track]));
+    }
+    el(&[0x73, 0x73], &[el(&[0x63, 0xC0], &targets), simples.concat()].concat())
+}
+
+fn read_tags(tags: &[Vec<u8>]) -> ItemTags {
+    let tags = el(&[0x12, 0x54, 0xC3, 0x67], &tags.concat());
+    mkv(profluens_containers::mkv::walk::Meta { tags, ..Default::default() })
+}
+
+type Told<'t> = (&'t str, &'t str, u64, u8, u8, &'t str);
+
+fn told(tags: &ItemTags) -> Vec<Told<'_>> {
+    assert_eq!(tags.tags.len(), tags.about.len());
+    tags.tags
+        .iter()
+        .zip(&tags.about)
+        .map(|(tag, at)| {
+            (tag.0.as_str(), tag.1.as_str(), at.track, at.level, at.depth, at.language.as_str())
+        })
+        .collect()
+}
+
+/// One title of three levels, the comment of a track, two actors with their parts.
+#[test]
+fn a_matroska_tag_keeps_what_it_is_about() {
+    let part = |of: &str| simple("CHARACTER", of, "", &[]);
+    let tags = read_tags(&[
+        aimed(70, 0, &[simple("TITLE", "Same", "eng", &[])]),
+        aimed(60, 0, &[simple("PART_NUMBER", "2", "", &[])]),
+        aimed(
+            50,
+            0,
+            &[
+                simple(
+                    "ACTOR",
+                    "Anna",
+                    "",
+                    &[simple("SORT", "A", "", &[part("low")]), part("Cook")],
+                ),
+                simple("ACTOR", "Carl", "", &[part("Cook")]),
+                simple("TITLE", "Same", "ger", &[simple("SORT", "Same, The", "", &[])]),
+                simple("TITLE", "Same", "ger", &[]),
+            ],
+        ),
+        aimed(50, 7, &[simple("COMMENT", "Dub", "", &[]), simple("BPS", "1", "", &[])]),
+    ]);
+    assert_eq!(
+        told(&tags),
+        [
+            ("TITLE", "Same", 0, 70, 0, "eng"),
+            ("TITLE", "Same", 0, 50, 0, "ger"),
+            ("SORT", "Same, The", 0, 50, 1, ""),
+            ("TRACKNUMBER", "2", 0, 60, 0, ""),
+            ("ACTOR", "Anna", 0, 50, 0, ""),
+            ("SORT", "A", 0, 50, 1, ""),
+            ("CHARACTER", "low", 0, 50, 2, ""),
+            ("CHARACTER", "Cook", 0, 50, 1, ""),
+            ("ACTOR", "Carl", 0, 50, 0, ""),
+            ("CHARACTER", "Cook", 0, 50, 1, ""),
+            ("COMMENT", "Dub", 7, 50, 0, ""),
+        ],
+    );
+}
+
+/// An actor of two parts is there twice, one told again in the same words or in none is not.
+#[test]
+fn a_tag_described_anew_is_no_repeat() {
+    let actor = |parts: &[&str]| {
+        let parts: Vec<_> = parts.iter().map(|part| simple("CHARACTER", part, "", &[])).collect();
+        simple("ACTOR", "John", "", &parts)
+    };
+    let told = [actor(&["A"]), actor(&["B"]), actor(&["A"]), actor(&["A", "B"]), actor(&[])];
+    let tags = read_tags(&[aimed(50, 0, &told)]).tags;
+    let (john, part) = (pair("ACTOR", "John"), |of| pair("CHARACTER", of));
+    let want = [&john, &part("A"), &john, &part("B"), &john, &part("A"), &part("B")];
+    assert_eq!(tags, want.map(Clone::clone));
+}
+
+#[test]
+fn a_tag_of_several_tracks_is_kept_for_each() {
+    let song = [
+        simple("YEAR", "1999", "", &[]),
+        simple("ARTIST", "Band", "eng", &[simple("SORT", "B", "", &[])]),
+    ];
+    let tags = read_tags(&[
+        aimed_at(30, &[3, 4, 5], &song),
+        aimed(30, 5, &song[1..]),
+        aimed(50, 0, &[simple("GENRE", "Folk", "", &[])]),
+    ]);
+    let artist = |track| [("ARTIST", "Band", track, 30, 0, "eng"), ("SORT", "B", track, 30, 1, "")];
+    let date = |track| [("DATE", "1999", track, 30, 0, "")];
+    let genre = [("GENRE", "Folk", 0, 50, 0, "")];
+    // the artist of 5 is stated for it alone too, which makes the repeat none
+    let want = [&artist(3)[..], &artist(5), &date(3), &genre, &artist(4), &date(4), &date(5)];
+    let want = want.concat();
+    assert_eq!(told(&tags), want);
+    assert_eq!((tags.get("ARTIST"), tags.get("DATE")), (Some("Band"), Some("1999")));
+}
+
+/// What is repeated for another track takes no room from the rest, titles neither.
+#[test]
+fn repeats_get_the_room_the_other_tags_leave() {
+    let titles: Vec<_> = (0..30).map(|n| simple("TITLE", &format!("t{n}"), "", &[])).collect();
+    let notes: Vec<_> = (0..30).map(|n| simple("NOTE", &format!("n{n}"), "", &[])).collect();
+    let tags = read_tags(&[aimed_at(30, &[3, 4, 5], &titles), aimed(50, 0, &notes)]);
+    let count = |key: &str, track: u64| {
+        let of = tags.tags.iter().zip(&tags.about);
+        of.filter(|(tag, at)| tag.0 == key && at.track == track).count()
+    };
+    assert_eq!(tags.tags.len(), MAX_TAGS);
+    assert_eq!((count("TITLE", 3), count("NOTE", 0), count("TITLE", 4)), (30, 30, 4));
+}
+
+/// What describes a tag that is not shown would describe the one before that.
+#[test]
+fn a_nested_tag_goes_with_the_one_it_describes() {
+    let inner = [simple("TITLE", "Inner", "", &[simple("SORT", "x", "", &[])])];
+    let long = "K".repeat(MAX_KEY + 1);
+    let tags = read_tags(&[aimed(
+        50,
+        0,
+        &[
+            simple("ARTIST", "Band", "", &[]),
+            simple("ORIGINAL", "", "", &inner),
+            simple("BPS", "1", "", &inner),
+            simple(&long, "long", "", &inner),
+            simple("CHAPTER001", "00:00:00.000", "", &inner),
+            simple("GENRE", "Folk", "", &[]),
+        ],
+    )]);
+    assert_eq!(told(&tags), [("ARTIST", "Band", 0, 50, 0, ""), ("GENRE", "Folk", 0, 50, 0, "")]);
+}
+
 /// The Segment's title stands in for the TITLE no tag states, in a broken walk too.
 #[test]
 fn a_matroska_segment_title_is_the_title_no_tag_states() {
@@ -456,17 +615,61 @@ fn a_matroska_segment_title_is_the_title_no_tag_states() {
         tags: mkv_tags(tags),
         ..profluens_containers::mkv::walk::Meta::default()
     };
-    let t = mkv_titled(meta(&[("ARTIST", "Band")]), Some("Segment"));
+    let t = mkv_titled(meta(&[("ARTIST", "Band")]), Some("Segment"), 1);
     assert_eq!(t.tags, [pair("TITLE", "Segment"), pair("ARTIST", "Band")]);
-    let t = mkv_titled(meta(&[("title", "Tagged"), ("ARTIST", "Band")]), Some("Segment"));
+    let t = mkv_titled(meta(&[("title", "Tagged"), ("ARTIST", "Band")]), Some("Segment"), 1);
     assert_eq!(t.tags, [pair("TITLE", "Tagged"), pair("ARTIST", "Band")]);
-    assert_eq!(mkv_titled(meta(&[]), None), ItemTags::default());
+    assert_eq!(mkv_titled(meta(&[]), None, 1), ItemTags::default());
     let broken = profluens_containers::mkv::walk::Meta {
         error: Some(profluens_containers::mkv::walk::WalkError::Malformed { at: 7 }),
         ..meta(&[("ARTIST", "Band")])
     };
-    let t = mkv_titled(broken, Some("Segment"));
+    let t = mkv_titled(broken, Some("Segment"), 1);
     assert_eq!(t.tags, [pair("TITLE", "Segment"), pair("ARTIST", "Band")]);
+}
+
+/// A nested TITLE is not the file's, and a track's is where the file has no other track.
+#[test]
+fn a_nested_or_a_tracks_title_leaves_the_segment_title() {
+    let of = |tag: Vec<u8>, tracks: usize| {
+        let tags = el(&[0x12, 0x54, 0xC3, 0x67], &tag);
+        let meta = profluens_containers::mkv::walk::Meta { tags, ..Default::default() };
+        mkv_titled(meta, Some("Segment"), tracks)
+    };
+    let nested = [simple("ORIGINAL", "1960 film", "", &[simple("TITLE", "Psycho", "", &[])])];
+    let tags = of(aimed(50, 0, &nested), 1);
+    assert_eq!(tags.get("TITLE"), Some("Segment"));
+    assert_eq!(tags.tags[0], pair("TITLE", "Segment"));
+    assert!(tags.tags.contains(&pair("TITLE", "Psycho")));
+    let song = || aimed(50, 7, &[simple("TITLE", "Song", "", &[])]);
+    let tags = of(song(), 2);
+    assert_eq!(tags.tags, [pair("TITLE", "Segment"), pair("TITLE", "Song")]);
+    assert_eq!(of(song(), 1).tags, [pair("TITLE", "Song")]);
+}
+
+#[test]
+fn a_tag_is_looked_up_of_the_file_then_of_a_track() {
+    let inner = [simple("TITLE", "Inner", "", &[]), simple("LABEL", "Inner", "", &[])];
+    let tags = read_tags(&[
+        aimed(50, 7, &[simple("TITLE", "Song", "", &[]), simple("GENRE", "Folk", "", &[])]),
+        aimed(50, 0, &[simple("ARTIST", "Band", "", &inner), simple("TITLE", "Film", "", &[])]),
+    ]);
+    assert_eq!(tags.get("TITLE"), Some("Film"));
+    assert_eq!(tags.get("GENRE"), Some("Folk"), "a track's where the file has none");
+    assert_eq!(tags.get("LABEL"), None, "of the artist alone");
+}
+
+/// The date of what a tag describes neither is the file's nor keeps its YEAR from being it.
+#[test]
+fn a_nested_date_or_year_is_not_the_files() {
+    let dated = |inner: &str, own: &[Vec<u8>]| {
+        let original = simple("ORIGINAL", "film", "", &[simple(inner, "1960", "", &[])]);
+        read_tags(&[aimed(50, 0, &[&[original], own].concat())])
+    };
+    let year = [simple("YEAR", "1998", "", &[])];
+    assert_eq!(dated("DATE", &year).get("DATE"), Some("1998"));
+    let tags = dated("YEAR", &[]);
+    assert_eq!(tags.tags, [pair("ORIGINAL", "film"), pair("YEAR", "1960")]);
 }
 
 /// INFO subchunks with and without their NUL, of odd size with the pad byte, Latin-1 text.

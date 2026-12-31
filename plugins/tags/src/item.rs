@@ -7,7 +7,7 @@ pub use crate::chapters::{
     MAX_LANGUAGE, RawChapter, chapters, is_chapter_key, mkv_chapters, moov_chapters, normalise,
     vorbis_chapters,
 };
-use profluens_core::event::TagSink;
+use profluens_core::event::{TagAt, TagSink};
 use profluens_core::scratch::Arena;
 
 /// At most this many tags are kept.
@@ -50,17 +50,36 @@ pub struct ItemPicture {
     pub bytes: Vec<u8>,
 }
 
+/// What a tag is about, as [`TagAt`] has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagAbout {
+    /// The UID of the track it is about, 0 for the file.
+    pub track: u64,
+    /// The Matroska TargetTypeValue, 0 where none is stated.
+    pub level: u8,
+    /// Above 0 it describes the nearest tag before it of a smaller depth.
+    pub depth: u8,
+    /// Cut to [`MAX_LANGUAGE`], empty for none.
+    pub language: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ItemTags {
     /// Canonical uppercase keys, keys may repeat.
     pub tags: Vec<(String, String)>,
+    /// What each of `tags` is about.
+    pub about: Vec<TagAbout>,
     /// Front covers first, then file order.
     pub pictures: Vec<ItemPicture>,
 }
 
 impl ItemTags {
+    /// The first `key` of the file, else of a track. One that describes another tag is neither.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.tags.iter().find(|t| t.0 == key).map(|t| t.1.as_str())
+        let about = |i: usize| self.about.get(i).map_or((0, 0), |at| (at.depth, at.track));
+        let own = |&(i, tag): &(usize, &(String, String))| tag.0 == key && about(i).0 == 0;
+        let found = self.tags.iter().enumerate().filter(own);
+        found.min_by_key(|&(i, _)| about(i).1 != 0).map(|(_, tag)| tag.1.as_str())
     }
 
     /// Bytes of keys and values.
@@ -81,38 +100,96 @@ pub fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// The tags and pictures read, cut to the caps. Priority keys first, empty values and exact
-/// repeats dropped, values cut, a tag the text budget has no room for left out.
+/// [`capped_about`] of tags no container states more of.
 // Owned result, once per item.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn capped(mut text: Vec<(String, String)>, mut pictures: Vec<ItemPicture>) -> ItemTags {
+pub(crate) fn capped(text: Vec<(String, String)>, pictures: Vec<ItemPicture>) -> ItemTags {
+    let again = text.len();
+    capped_about(text, Vec::new(), again, pictures)
+}
+
+/// The tags and pictures read, cut to the caps. Priority keys first, empty values and exact
+/// repeats dropped, values cut, a tag the text budget has no room for left out. The tags that
+/// describe another stay behind it and are left out with it, one described anew is no repeat.
+/// `about` is filled up to `text`. Those from `again` on repeat ones before for another track, they
+/// get the room the others leave.
+// Owned result, once per item.
+#[allow(clippy::disallowed_methods)]
+fn capped_about(
+    mut text: Vec<(String, String)>,
+    mut about: Vec<TagAbout>,
+    again: usize,
+    mut pictures: Vec<ItemPicture>,
+) -> ItemTags {
+    about.resize_with(text.len(), TagAbout::default);
     // a YEAR comment, as some taggers write it, is the DATE a tv looks for
-    if !text.iter().any(|t| t.0 == "DATE")
-        && let Some(t) = text.iter_mut().find(|t| t.0 == "YEAR")
+    let own = |key| text.iter().zip(&about).position(|(t, at)| at.depth == 0 && t.0 == key);
+    if own("DATE").is_none()
+        && let Some(year) = own("YEAR")
     {
-        t.0 = "DATE".to_string();
+        text[year].0 = "DATE".to_string();
+        // for its other tracks too
+        for i in again..text.len() {
+            if about[i].depth == 0 && text[i].0 == "YEAR" && text[i].1 == text[year].1 {
+                text[i].0 = "DATE".to_string();
+            }
+        }
     }
     let rank = |k: &str| FIRST.iter().position(|f| *f == k).unwrap_or(FIRST.len());
-    // chapter comments are read as chapters
-    let mut order: Vec<usize> = (0..text.len()).filter(|&i| !is_chapter_key(&text[i].0)).collect();
-    order.sort_by_key(|&i| rank(&text[i].0));
+    // the rank of the tag it is or describes, by which the sort keeps the two together
+    let mut order: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (i, at) in about.iter().enumerate() {
+        let of_parent = order.last().filter(|_| at.depth > 0).map(|&(rank, _)| rank);
+        order.push((of_parent.unwrap_or_else(|| rank(&text[i].0)), i));
+    }
+    order.sort_by_key(|&(rank, i)| (i >= again, rank));
     let mut out = ItemTags::default();
     let mut used = 0;
-    for i in order {
+    // the depth of a tag left out, what is deeper describes it
+    let mut left_out = None;
+    for (place, &(_, i)) in order.iter().enumerate() {
         if out.tags.len() >= MAX_TAGS {
             break;
         }
         let (k, v) = &text[i];
+        let at = &about[i];
+        if left_out.is_some_and(|depth| at.depth > depth) {
+            continue;
+        }
+        left_out = Some(at.depth);
         let v = cut(v.trim(), MAX_VALUE);
-        if k.is_empty() || k.len() > MAX_KEY || v.is_empty() || used + k.len() + v.len() > MAX_TEXT
-        {
+        // chapter comments are read as chapters
+        if k.is_empty() || k.len() > MAX_KEY || v.is_empty() || is_chapter_key(k) {
             continue;
         }
-        if out.tags.iter().any(|t| t.0 == *k && t.1 == v) {
+        let language = cut(&at.language, MAX_LANGUAGE);
+        let len = k.len() + v.len() + language.len();
+        if used + len > MAX_TEXT {
             continue;
         }
-        used += k.len() + v.len();
+        let same = |(tag, of): (&(String, String), &TagAbout)| {
+            tag.0 == *k
+                && tag.1 == v
+                && (of.track, of.level, of.depth) == (at.track, at.level, at.depth)
+                && of.language == language
+        };
+        let nested = |&(_, depth): &(&(String, String), u8)| depth > 0;
+        let inner = || {
+            order[place + 1..].iter().map(|&(_, i)| (&text[i], about[i].depth)).take_while(nested)
+        };
+        let told = |kept: usize| {
+            let behind = out.tags.iter().zip(out.about.iter().map(|of| of.depth)).skip(kept + 1);
+            inner().next().is_none() || behind.take_while(nested).eq(inner())
+        };
+        // two tags may be described in the same words
+        let mut kept = out.tags.iter().zip(&out.about).enumerate();
+        if at.depth == 0 && kept.any(|(kept, tag)| same(tag) && told(kept)) {
+            continue;
+        }
+        left_out = None;
+        used += len;
         out.tags.push((k.clone(), v.to_string()));
+        out.about.push(TagAbout { language: language.to_string(), ..*at });
     }
     pictures.retain(|p| p.bytes.len() <= MAX_PICTURE && image_info(&p.bytes).is_some());
     pictures.sort_by_key(|p| p.kind != FRONT_COVER);
@@ -210,6 +287,12 @@ pub(crate) fn picture(kind: u8, mime: &str, bytes: Vec<u8>) -> ItemPicture {
 #[derive(Debug, Default)]
 pub(crate) struct Collect {
     pub text: Vec<(String, String)>,
+    /// What each of `text` is about.
+    about: Vec<TagAbout>,
+    /// How many of `text` are no repeats for another track, those are behind them.
+    firsts: usize,
+    /// The depth of a tag dropped, what is deeper describes it.
+    dropped: Option<u8>,
     pub pictures: Vec<ItemPicture>,
     /// Pictures come from elsewhere, the sink drops them.
     pub no_pictures: bool,
@@ -218,7 +301,7 @@ pub(crate) struct Collect {
 impl Collect {
     /// What was collected, cut to the caps.
     pub fn finish(self) -> ItemTags {
-        capped(self.text, self.pictures)
+        capped_about(self.text, self.about, self.firsts, self.pictures)
     }
 
     // One copy per picture kept.
@@ -237,12 +320,27 @@ impl Collect {
 }
 
 impl TagSink for Collect {
+    fn text(&mut self, key: &str, value: &str) {
+        self.text_at(TagAt::default(), key, value);
+    }
+
     // Owned result, at most MAX_TAGS * 4 entries.
     #[allow(clippy::disallowed_methods)]
-    fn text(&mut self, key: &str, value: &str) {
-        if self.text.len() < MAX_TAGS * 4 && key.len() <= MAX_KEY && !is_chapter_key(key) {
-            self.text.push((key.to_string(), cut(value.trim(), MAX_VALUE).to_string()));
+    fn text_at(&mut self, at: TagAt<'_>, key: &str, value: &str) {
+        if self.dropped.is_some_and(|depth| at.depth > depth) {
+            return;
         }
+        let value = cut(value.trim(), MAX_VALUE);
+        let kept = !key.is_empty() && key.len() <= MAX_KEY && !is_chapter_key(key);
+        if !kept || value.is_empty() || self.text.len() >= MAX_TAGS * 4 {
+            self.dropped = Some(at.depth);
+            return;
+        }
+        self.dropped = None;
+        self.text.push((key.to_string(), value.to_string()));
+        self.firsts += usize::from(!at.again);
+        let language = cut(at.language, MAX_LANGUAGE).to_string();
+        self.about.push(TagAbout { track: at.track, level: at.level, depth: at.depth, language });
     }
 
     fn picture(&mut self, _mime: &str, data: &[u8]) {
@@ -259,18 +357,20 @@ struct MkvText<'c>(&'c mut Collect);
 
 impl TagSink for MkvText<'_> {
     fn text(&mut self, key: &str, value: &str) {
-        if key.len() > MAX_KEY {
-            return;
-        }
+        self.text_at(TagAt::default(), key, value);
+    }
+
+    fn text_at(&mut self, at: TagAt<'_>, key: &str, value: &str) {
         let mut buf = [0u8; MAX_KEY];
-        let up = &mut buf[..key.len()];
-        up.copy_from_slice(key.as_bytes());
-        up.make_ascii_uppercase();
-        let Ok(key) = std::str::from_utf8(up) else { return };
-        if key.starts_with("_STATISTICS") || STATISTICS.contains(&key) {
-            return;
-        }
-        self.0.text(key, value);
+        let up = buf.get_mut(..key.len()).map(|up| {
+            up.copy_from_slice(key.as_bytes());
+            up.make_ascii_uppercase();
+            &*up
+        });
+        let shown = |key: &&str| !key.starts_with("_STATISTICS") && !STATISTICS.contains(key);
+        let key = up.and_then(|up| std::str::from_utf8(up).ok()).filter(shown);
+        // without a key it is dropped, and with it what describes it
+        self.0.text_at(at, key.unwrap_or_default(), value);
     }
 
     fn picture(&mut self, _mime: &str, _data: &[u8]) {}
@@ -337,18 +437,22 @@ pub fn ogg(comment: &[u8], scratch: &Arena) -> ItemTags {
 /// [`profluens_containers::mkv::walk::MetaAt`] read them. A walk that stopped on an error
 /// gives what it read before it.
 pub fn mkv(meta: profluens_containers::mkv::walk::Meta) -> ItemTags {
-    mkv_titled(meta, None)
+    mkv_titled(meta, None, 0)
 }
 
-/// [`mkv`] with the Segment's `title` as the TITLE no tag states.
-fn mkv_titled(meta: profluens_containers::mkv::walk::Meta, title: Option<&str>) -> ItemTags {
+/// [`mkv`] of a file of `tracks`, with the Segment's `title` as the TITLE no tag states of it.
+fn mkv_titled(
+    meta: profluens_containers::mkv::walk::Meta,
+    title: Option<&str>,
+    tracks: usize,
+) -> ItemTags {
     let mut c = Collect::default();
+    if let Some(t) = title.filter(|_| !crate::mkv::states_title(&meta.tags, tracks)) {
+        c.text("TITLE", t);
+    }
     profluens_containers::mkv::tags::parse_tags(&meta.tags, &mut MkvText(&mut c));
     c.pictures =
         meta.pictures.into_iter().map(|a| picture(KIND_UNKNOWN, &a.media_type, a.data)).collect();
-    if let Some(t) = title.filter(|_| !c.text.iter().any(|t| t.0 == "TITLE")) {
-        c.text("TITLE", t);
-    }
     c.finish()
 }
 
@@ -371,7 +475,9 @@ pub fn riff_info(body: &[u8]) -> ItemTags {
 /// states.
 pub fn of(o: &profluens_probe::Opened) -> ItemTags {
     match o.meta().parts() {
-        profluens_probe::parts::Meta::Mkv(m) => mkv_titled(m.clone(), segment_title(o)),
+        profluens_probe::parts::Meta::Mkv(m) => {
+            mkv_titled(m.clone(), segment_title(o), o.tracks.len())
+        }
         meta => read(o, meta),
     }
 }
@@ -379,7 +485,7 @@ pub fn of(o: &profluens_probe::Opened) -> ItemTags {
 /// [`of`] with the tag bytes moved out of the open.
 pub fn taken(o: &mut profluens_probe::Opened) -> ItemTags {
     match o.take_meta().into_parts() {
-        profluens_probe::parts::Meta::Mkv(m) => mkv_titled(m, segment_title(o)),
+        profluens_probe::parts::Meta::Mkv(m) => mkv_titled(m, segment_title(o), o.tracks.len()),
         meta => read(o, &meta),
     }
 }

@@ -159,7 +159,7 @@ pub(crate) const MAX_BLOCK: u64 = profluens_core::memory::SIZED_TOP as u64;
 
 /// A block's 1-octet track VINT reaches 126, so this is well above any real file.
 #[cfg(feature = "mkv_demux")]
-const MAX_TRACKS: usize = 256;
+pub(crate) const MAX_TRACKS: usize = 256;
 
 /// Largest Info taken, a title and a few apps' names are hundreds of octets.
 #[cfg(feature = "mkv_demux")]

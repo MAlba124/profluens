@@ -158,9 +158,35 @@ impl TagList {
     }
 }
 
+/// What a tag is about, for a container that states it. The default is what one that does not
+/// comes with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TagAt<'a> {
+    /// The UID of the track it is about, 0 for the file.
+    pub track: u64,
+    /// The Matroska TargetTypeValue, 30 a track or song, 50 an album, film or episode, 60 a
+    /// season, 70 a collection. 0 where none is stated.
+    pub level: u8,
+    /// 0 for a tag of its own, one more than the tag it describes for one nested in that.
+    pub depth: u8,
+    /// As stated, a BCP 47 tag or an ISO 639-2 code, empty for none.
+    pub language: &'a str,
+    /// It came before for another track, the tag names several.
+    pub again: bool,
+}
+
 /// Receives tag entries as a parser decodes them. Arguments are borrowed for the call only.
 pub trait TagSink {
     fn text(&mut self, key: &str, value: &str);
+
+    /// A tag with what it is about. The ones that describe it follow it, so one without a key or
+    /// a value comes too, that one empty. Forwards the others to [`TagSink::text`], once each,
+    /// unless the sink keeps `at`.
+    fn text_at(&mut self, at: TagAt<'_>, key: &str, value: &str) {
+        if !at.again && !key.is_empty() && !value.is_empty() {
+            self.text(key, value);
+        }
+    }
 
     fn picture(&mut self, mime: &str, data: &[u8]);
 

@@ -46,6 +46,25 @@ pub const fn default_layout(channels: u32) -> u64 {
     }
 }
 
+/// The speakers of an AAC channelConfiguration (ISO/IEC 14496-3 1.6.3.4), as FFmpeg's decoder lays
+/// them out. 0, a program config element, and 13, 22.2, state none here.
+pub const fn aac_layout(config: u8) -> u64 {
+    let back = FL | FR | FC | LFE | BL | BR;
+    match config {
+        1 => FC,
+        2 => STEREO,
+        3 => FL | FR | FC,
+        4 => FL | FR | FC | BC,
+        5 => FL | FR | FC | BL | BR,
+        6 => back,
+        7 => back | FLC | FRC,
+        11 => back | BC,
+        12 => back | SL | SR,
+        14 => back | TFL | TFR,
+        _ => 0,
+    }
+}
+
 /// `said` where it names `channels` positions, else the default of the count.
 pub const fn layout_or_default(said: Option<u64>, channels: u32) -> u64 {
     match said {
@@ -78,6 +97,17 @@ mod tests {
         }
         assert_eq!(default_layout(0), 0);
         assert_eq!(default_layout(9), 0, "unpositioned");
+    }
+
+    #[test]
+    fn an_aac_configuration_names_as_many_positions_as_channels() {
+        assert_eq!(aac_layout(7), FL | FR | FC | LFE | BL | BR | FLC | FRC);
+        assert_eq!(aac_layout(12), FL | FR | FC | LFE | BL | BR | SL | SR);
+        assert_eq!(aac_layout(13), 0, "22.2");
+        let channels = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8, 0];
+        for (config, want) in channels.into_iter().enumerate() {
+            assert_eq!(aac_layout(config as u8).count_ones(), want, "config {config}");
+        }
     }
 
     #[test]

@@ -1,8 +1,6 @@
 //! The speakers an audio track's head states, as a WAVE `dwChannelMask`.
 
-use profluens_audio::layout::{
-    BC, BL, BR, FC, FL, FLC, FR, FRC, LFE, SL, SR, STEREO, TFL, TFR, default_layout,
-};
+use profluens_audio::layout::{STEREO, aac_layout, default_layout};
 use profluens_containers::ogg::flac_channel_mask;
 
 /// The layout of a `family` track of `channels` whose codec head is `head`, 0 when the head
@@ -19,7 +17,7 @@ pub(crate) fn of(family: &str, head: &[u8], channels: u32) -> u64 {
         "aac" => {
             profluens_codec_parsers::asc::parse(head).map_or(0, |a| match a.ps && a.config == 1 {
                 true => STEREO,
-                false => aac(a.config),
+                false => aac_layout(a.config),
             })
         }
         "mp3" if channels <= 2 => default_layout(channels),
@@ -58,28 +56,10 @@ fn opus(head: &[u8]) -> u64 {
     }
 }
 
-/// The speakers of a channelConfiguration, as FFmpeg's AAC decoder lays them out. 0, a program
-/// config element, and 13, 22.2, state none here.
-fn aac(config: u8) -> u64 {
-    let back = FL | FR | FC | LFE | BL | BR;
-    match config {
-        1 => FC,
-        2 => STEREO,
-        3 => FL | FR | FC,
-        4 => FL | FR | FC | BC,
-        5 => FL | FR | FC | BL | BR,
-        6 => back,
-        7 => back | FLC | FRC,
-        11 => back | BC,
-        12 => back | SL | SR,
-        14 => back | TFL | TFR,
-        _ => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use profluens_audio::layout::{BL, BR, FC, FL, FR, LFE, TFL, TFR};
 
     fn opus_head(channels: u8, family: u8) -> [u8; 19] {
         let mut h = [0u8; 19];
@@ -114,13 +94,6 @@ mod tests {
         assert_eq!(of("aac", &[0x11, 0x88], 2), 0);
         assert_eq!(of("aac", &[0xEB, 0x09, 0x88, 0x00], 2), STEREO, "signalled stereo");
         assert_eq!(of("aac", &[0x11], 2), 0, "cut");
-        assert_eq!(aac(7), FL | FR | FC | LFE | BL | BR | FLC | FRC);
-        assert_eq!(aac(12), FL | FR | FC | LFE | BL | BR | SL | SR);
-        assert_eq!(aac(13), 0, "22.2");
-        for c in [1, 2, 3, 4, 5, 6, 7, 11, 12, 14] {
-            let n = [0, 1, 2, 3, 4, 5, 6, 8, 0, 0, 0, 7, 8, 0, 8][c as usize];
-            assert_eq!(aac(c).count_ones(), n, "config {c}");
-        }
     }
 
     /// A native FLAC head, a STREAMINFO and a comment block of `entries`.

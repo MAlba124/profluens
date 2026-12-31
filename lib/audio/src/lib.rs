@@ -39,7 +39,7 @@ pub use format::{
 pub use gain::{AudioGain, GAIN_MAX, GAIN_MIN, RAMP_MS};
 pub use join::AudioJoin;
 pub use layout::{
-    FIELD_LAYOUT, LAYOUT_FIELD, default_layout, layout_or_default, negotiated_layout,
+    FIELD_LAYOUT, LAYOUT_FIELD, aac_layout, default_layout, layout_or_default, negotiated_layout,
 };
 pub use resample::{ChannelResampler, PolyphaseFilter, gcd, output_len};
 pub use resample_element::AudioResample;

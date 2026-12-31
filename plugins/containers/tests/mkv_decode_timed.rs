@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use profluens_containers::avi::AviDemux;
@@ -292,8 +293,11 @@ const WITHOUT: [Case; 4] = [
 ];
 
 fn films(cases: &'static [Case]) -> impl Iterator<Item = Films> {
-    cases.iter().enumerate().filter_map(|(nth, &(what, tag, decoder))| {
-        let name = format!("{}_{}_{nth}.mkv", std::process::id(), cases.len());
+    // tests that run at once encode the same cases, each into a file of its own
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    cases.iter().filter_map(|&(what, tag, decoder)| {
+        let nth = MADE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{}_{nth}.mkv", std::process::id());
         let (track, frames) = encoded(&name, what)?;
         let place = |pts: u64| frames.iter().filter(|other| other.pts_ns < pts).count() as u64;
         let shown: Vec<u64> = frames.iter().map(|frame| place(frame.pts_ns) * FRAME).collect();

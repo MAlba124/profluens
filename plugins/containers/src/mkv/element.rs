@@ -42,7 +42,7 @@ use crate::mkv::codec::{self, NalFraming, Reframer, Unstated};
 #[cfg(feature = "mkv_mux")]
 use crate::mkv::config::{self, SampleError};
 #[cfg(feature = "mkv_demux")]
-use crate::mkv::cued::{BLOCK_FIRST, Below, Cued, CuedFrame, Passed, Ref};
+use crate::mkv::cued::{BLOCK_FIRST, Below, Cued, CuedFrame, Passed, Place, Ref};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::cues::Cues;
 #[cfg(feature = "mkv_demux")]
@@ -57,7 +57,8 @@ use crate::mkv::false_keys::{FalseCues, near};
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::index::{
     BACK_FAR, CAPTION_BYTES, CAPTION_REACH, CaptionSpan, CueEnd, Grown, UP_MAX, audio_lead,
-    cue_end, cue_ends, cue_entries_of, is_caption, key_track, overlaps, placed, up_at, warm_up,
+    builds_on, cue_end, cue_ends, cue_entries_of, is_caption, key_track, overlaps, placed, up_at,
+    warm_up,
 };
 #[cfg(feature = "mkv_demux")]
 use crate::mkv::lasts::Lasts;
@@ -1358,6 +1359,8 @@ pub struct MkvDemux {
     cued: Option<Cued>,
     cued_off: bool,
     cued_from: u64,
+    /// The tracks that stayed at a link change and where the cued read got to for each.
+    had: Vec<(u64, Place)>,
     /// The captions up at a restart whose blocks lie before it, read by their cues. Nothing
     /// walked goes out before them.
     up: Option<Cued>,
@@ -1655,6 +1658,7 @@ impl MkvDemux {
             cued: None,
             cued_off: false,
             cued_from: 0,
+            had: Vec::new(),
             up: None,
             up_off: false,
             input: Input::Unknown,
@@ -2586,15 +2590,15 @@ impl MkvDemux {
     }
 
     /// None for a block dropped, one that does not decode and a caption over before the point
-    /// the run started for. Only its block says when a text cued without a duration ends, one of 0
-    /// says nothing.
+    /// the run started for, but for one the next may build on. Only its block says when a text cued
+    /// without a duration ends, one of 0 says nothing.
     fn cued_out(&mut self, f: CuedFrame) -> Option<Out> {
         let view = f.mem?;
+        let coded = self.seek.parsed.tracks.iter().find(|t| t.track_number == f.track);
         let over = |d: &u64| *d > 0 && f.pts_ns.saturating_add(*d) <= self.cued_from;
-        if f.duration_ns.as_ref().is_some_and(over) {
+        if f.duration_ns.as_ref().is_some_and(over) && !coded.is_some_and(builds_on) {
             return None;
         }
-        let coded = self.seek.parsed.tracks.iter().find(|t| t.track_number == f.track);
         let addition = coded.zip(f.additions).and_then(|(track, body)| {
             let at = block_addition(body.data(), track.t35_add_id)?;
             body.slice(at.start, at.len())
@@ -3568,9 +3572,10 @@ impl MkvDemux {
             self.still_done = false;
             self.held_false_keys = [None; 8];
         }
-        self.leave_cued();
+        self.leave_cued(idx);
         let tick = self.tick(ctx.pulls(Self::IN));
         if restart.is_some() && on {
+            self.had.clear();
             let old = self.pad_tracks[idx].pad;
             for _ in 0..self.pending.len() {
                 let Some(c) = self.pending.pop_front() else { break };
@@ -3908,6 +3913,7 @@ impl MkvDemux {
         }
         self.side.read.iter_mut().for_each(asked_again);
         self.sets.iter_mut().for_each(asked_again);
+        self.had.clear();
         if let Some(c) = self.cued.as_mut() {
             c.restart(self.cued_from);
         }
@@ -4002,7 +4008,7 @@ impl MkvDemux {
             log!(ctx, Level::Warn, "captions_up_cut", from = from, left_out = over, max = UP_MAX);
             refs.drain(..over);
         }
-        (!refs.is_empty()).then(|| Cued::new(refs, &[], seek.tick, 0))
+        (!refs.is_empty()).then(|| Cued::new(refs, [&[], &[]], seek.tick, 0))
     }
 
     /// The lead of a seek to `at`, none without a linked video track.
@@ -4192,12 +4198,13 @@ impl MkvDemux {
             Some(refs) => {
                 log!(ctx, Level::Debug, "cued", blocks = refs.len() as u64, from = self.cued_from);
                 self.up = None;
-                let mut texts = numbers;
-                texts.retain(|&n| {
-                    let mut tracks = self.seek.parsed.tracks.iter();
-                    tracks.any(|t| t.track_number == n && overlaps(t))
-                });
-                self.cued = Some(Cued::new(refs, &texts, self.seek.tick, self.cued_from));
+                let of = |is: fn(&Track) -> bool| -> Vec<u64> {
+                    let tracks = self.seek.parsed.tracks.iter().filter(|t| is(t));
+                    tracks.map(|t| t.track_number).filter(|n| numbers.contains(n)).collect()
+                };
+                let shown = [&of(overlaps)[..], &of(builds_on)];
+                let cued = Cued::new(refs, shown, self.seek.tick, self.cued_from);
+                self.cued = Some(cued.past(std::mem::take(&mut self.had)));
                 Read::Cued
             }
             None => {
@@ -4325,8 +4332,11 @@ impl MkvDemux {
         }
     }
 
-    fn leave_cued(&mut self) {
+    /// The link of track `idx` changes, the others go on where they are.
+    fn leave_cued(&mut self, idx: usize) {
         self.cued_off = self.cued_over;
+        let changed = self.pad_tracks[idx].track_number;
+        self.had.retain(|had| had.0 != changed);
         if self.below.reading() {
             self.below.leave();
             self.pull.plan.reset();
@@ -4334,6 +4344,8 @@ impl MkvDemux {
             self.pull.walk.restart(self.walk_from, self.mid_segment(self.walk_from));
         }
         let Some(c) = self.cued.take() else { return };
+        let stay = self.pad_tracks.iter().filter(|pt| pt.linked && pt.track_number != changed);
+        self.had = c.got_to(stay.map(|pt| pt.track_number));
         if let Some((byte, at)) = c.resume_byte().zip(c.resume_time()) {
             self.cued_from = at;
             self.pull.plan.reset();
@@ -5162,6 +5174,7 @@ impl Element for MkvDemux {
         self.pull.walk.set_cap((stats.bytes_budget / 4).clamp(256, u32::MAX as u64) as u32);
         (self.cued, self.cued_off, self.cued_from, self.walk_from) = (None, false, 0, 0);
         self.cued_over = false;
+        self.had.clear();
         self.below.leave();
         self.up = None;
         (self.read_to, self.restart_ns, self.false_key, self.reach) = (None, 0, None, None);

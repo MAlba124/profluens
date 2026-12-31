@@ -601,3 +601,94 @@ fn captions_below_zero_no_cue_names_are_read_alone() {
     assert_eq!(got, want);
     assert!(served < film.len() as u64 / 7, "{served} of {} octets read", film.len());
 }
+
+/// Two caption tracks of `codec` beside pictures, a caption of `parts` each every 40 ms on both,
+/// with their number of ms and track behind the first part's.
+fn two_captioned(codec: &str, parts: &dyn Fn(u64, u64) -> Vec<Vec<u8>>) -> Vec<u8> {
+    let text = |track| TrackConfig::audio(track, codec, Vec::new(), 0.0, 0, 0);
+    let mut w = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240), text(2), text(3)]);
+    w.enable_cues();
+    w.set_duration_ns(24_000 * MS);
+    let mut out = Vec::new();
+    w.write_header(&mut out).unwrap();
+    for t in (0..24_000u64).step_by(40) {
+        w.write_frame(&mut out, 1, t * MS, &[7; 500], t % 1_000 == 0).unwrap();
+        for track in [2, 3] {
+            for part in parts(t, track) {
+                w.write_frame(&mut out, track, t * MS, &part, true).unwrap();
+            }
+        }
+    }
+    w.finalize(&mut out);
+    out
+}
+
+/// What the first caption track of `file`, read alone with the second, puts out where that one
+/// leaves behind `count` captions, or joins there when it `joins`, and what the second does.
+fn beside_a_change(file: &[u8], count: usize, joins: bool) -> [Timed; 2] {
+    use profluens_core::clock::{Clock, MockClock};
+    use profluens_core::time::Timestamp;
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let shared = Arc::new(clock.clone());
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut p = profluens_core::pipeline::Pipeline::with(debug, false, shared.clone());
+    p.set_select_all(false);
+    let served = Arc::default();
+    let src = p.add(MemSrc { data: file.to_vec(), pull: true, pos: 0, served });
+    let demux = p.add(MkvDemux::new(header(file)));
+    p.link(src.src(SrcPad(0)), demux.sink(MkvDemux::IN)).expect("src ! demux");
+    p.preroll().expect("preroll");
+    let got = <[Got; 2]>::default();
+    let link = |p: &mut profluens_core::pipeline::Pipeline, of: usize| {
+        let pad = p.select(demux, of as u32 + 1).expect("select");
+        let rec = p.add(Rec(Arc::clone(&got[of])));
+        p.link(demux.src(pad), rec.sink(SinkPad(0))).expect("demux ! rec");
+        rec
+    };
+    link(&mut p, 0);
+    let second = (!joins).then(|| link(&mut p, 1));
+    let mut run = p.step(shared).expect("step");
+    let mut changed = false;
+    loop {
+        if !changed && got[0].lock().unwrap().len() >= count {
+            match second {
+                Some(rec) => p.remove(rec, profluens_core::topology::Leave::Cut).expect("remove"),
+                None => _ = link(&mut p, 1),
+            }
+            p.commit().expect("commit");
+            changed = true;
+        }
+        run.service();
+        let ready: Vec<usize> = (0..run.groups()).filter(|group| run.ready(*group)).collect();
+        ready.iter().for_each(|group| _ = run.pass(*group).expect("pass"));
+        if ready.is_empty() {
+            let Some(to) = run.next_deadline() else { break };
+            clock.advance(Timestamp(to.0.saturating_sub(clock.now().0).max(1)));
+        }
+    }
+    run.finish().expect("finish");
+    assert!(changed, "the link changed");
+    got.map(|got| got.lock().unwrap().clone())
+}
+
+/// A caption track read by its cues goes on where it was when another one leaves or joins, and
+/// the one that joins gets those up there.
+#[test]
+fn a_caption_track_goes_on_when_another_leaves_or_joins() {
+    for codec in ["S_HDMV/PGS", "S_DVBSUB", "S_TEXT/UTF8"] {
+        let file = two_captioned(codec, &|t, track| vec![format!("{track} at {t}").into_bytes()]);
+        let alone = run_timed(&file, true, &[2], None).0.remove(0);
+        assert_eq!(alone.len(), 600);
+        for (count, joins) in [(1, false), (20, false), (150, false), (20, true), (150, true)] {
+            let how = format!("{codec}, joins {joins} behind {count}");
+            let [first, second] = beside_a_change(&file, count, joins);
+            assert_eq!(first, alone, "{how}");
+            if joins {
+                assert!(second.is_sorted_by_key(|text| text.0), "{how}");
+                assert_eq!(second.last().map(|text| text.0), Some(23_960 * MS), "{how}");
+            } else {
+                assert!(second.len() < alone.len(), "it left ahead of the end, {how}");
+            }
+        }
+    }
+}

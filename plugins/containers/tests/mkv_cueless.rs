@@ -201,6 +201,8 @@ struct Film<'a> {
     picture: &'a dyn Fn(u64) -> usize,
     /// `(start, duration)` in ms.
     captions: &'a [(u64, u64)],
+    /// The CodecID of the captions.
+    text: &'a str,
     /// Its Clusters say no size, as a browser leaves them.
     open: bool,
     /// The seconds each sound block lies ahead of the pictures beside it.
@@ -217,6 +219,7 @@ const FILM: Film<'static> = Film {
     apart: 1_000,
     picture: &|_| 2 << 10,
     captions: &[],
+    text: "S_TEXT/UTF8",
     open: false,
     ahead: 0,
 };
@@ -226,7 +229,7 @@ impl Film<'_> {
         let mut writer = MatroskaWriter::new(vec![
             TrackConfig::vp8(1, 320, 240),
             TrackConfig::audio(2, "A_AC3", Vec::new(), 48_000.0, 2, 0),
-            TrackConfig::audio(3, "S_TEXT/UTF8", Vec::new(), 0.0, 0, 0),
+            TrackConfig::audio(3, self.text, Vec::new(), 0.0, 0, 0),
         ]);
         if self.lasts {
             writer.set_duration_ns(self.secs * S);
@@ -1743,6 +1746,31 @@ fn a_caption_its_block_ends_before_the_target_is_not_sent_at_a_seek() {
         let sent = |text: &&(u64, u64)| text.0 > 15_600 || text.1 == 0;
         let want: Vec<u64> = captions.iter().filter(sent).map(|text| text.0).collect();
         assert_eq!(texts, want, "{streams:?}");
+    }
+}
+
+/// A PGS display set or DVB page may build on the sets back to the last one that is whole, and no
+/// Cues says which is. So the last eight before the target are sent, over or not.
+#[test]
+fn a_seek_goes_back_for_the_sets_a_bitmap_caption_builds_on() {
+    let captions: Vec<(u64, u64)> = (0..20).map(|n| (1_000 + n * 700, 300)).collect();
+    for text in ["S_HDMV/PGS", "S_DVBSUB"] {
+        let film = Film { secs: 30, key: &|s| s % 2 == 0, captions: &captions, text, ..FILM };
+        let file = film.build();
+        let cues = untimed_cues(&file, &film, true);
+        for streams in [&[VIDEO, TEXT][..], &[SOUND, TEXT], &[TEXT]] {
+            for to_ms in [3_000, 10_500, 10_800] {
+                let set = |demux: MkvDemux| demux.with_cues(cues.clone(), Some(0));
+                let mut play = Play::with(Serving::Ranges, None, &file, streams, set);
+                play.seek(to_ms);
+                play.until(|_| false);
+                let sent: Vec<u64> = play.taken(TEXT).iter().map(|text| text.0).collect();
+                let before = captions.iter().filter(|set| set.0 <= to_ms).count();
+                let from = before.saturating_sub(8);
+                let want: Vec<u64> = captions[from..].iter().map(|set| set.0).collect();
+                assert_eq!(sent, want, "{text} at {to_ms} ms, {streams:?}");
+            }
+        }
     }
 }
 

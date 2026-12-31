@@ -2622,7 +2622,8 @@ fn pgs_film(app: &str, cue_ticks: Option<u8>, block_ticks: Option<u8>) -> Vec<u8
 }
 
 /// FFmpeg up to 4.4 writes a duration of 0 for one it does not know. The composition is up until
-/// the next, a seek between the two shows it, read alone or walked or beside the pictures.
+/// the next, a seek between the two shows it, read alone or walked or beside the pictures. The
+/// one before it in reach comes too, it may build on that.
 #[test]
 fn a_composition_of_no_known_duration_is_up_until_the_next() {
     for (app, cue, block) in [
@@ -2636,10 +2637,11 @@ fn a_composition_of_no_known_duration_is_up_until_the_next() {
             let to = Seek::Time { to: Timestamp(515 * S), mode: SeekMode::Accurate };
             let ran = play_as((&film, false), (true, 0), 0, to, Some(only));
             assert!(!ran.failed);
-            let shown = ran.frames.iter().find(|frame| frame.first == 0x16);
-            let shown = shown.map(|frame| (frame.pts, frame.dur));
+            let sets = ran.frames.iter().filter(|frame| frame.first == 0x16).take(2);
+            let shown: Vec<_> = sets.map(|frame| (frame.pts, frame.dur)).collect();
             let how = format!("{app} {cue:?} {block:?}, {only:?}");
-            assert_eq!(shown, Some((Some(510 * S), Some(10 * S))), "{how}");
+            let lasts = [500, 510].map(|sec| (Some(sec * S), Some(10 * S)));
+            assert_eq!(shown, lasts, "{how}");
         }
     }
 }

@@ -271,6 +271,17 @@ pub(crate) fn overlaps(track: &Track) -> bool {
     matches!(family_for(&track.codec_id), "subtitle/srt" | "subtitle/ass" | "subtitle/vtt")
 }
 
+/// How many captions of a track that [`builds_on`] them a restart goes back, those of one time are
+/// one.
+pub(crate) const SETS_BEFORE: usize = 8;
+
+/// Whether a caption of `track` may show only with the ones before it. A PGS display set of
+/// composition_state 0 uses the objects of its epoch, a DVB page of page_state 0 the regions of
+/// the last whole one (FFmpeg pgssubdec.c, dvbsubdec.c). The Cues do not say which are whole.
+pub(crate) fn builds_on(track: &Track) -> bool {
+    matches!(family_for(&track.codec_id), "subtitle/pgs" | "subtitle/dvb")
+}
+
 /// Every cue of every caption track as `(track, start, end, byte)` in cue order, and the
 /// caption tracks the Cues leave out. A cue without a duration (RFC 9559 section 5.1.5.1.2.4) is
 /// up until its track's next cue for a bitmap composition. A text may outlast the next, only
@@ -314,7 +325,8 @@ pub(crate) const UP_MAX: usize = 4096;
 
 /// The blocks a restart at `byte` reads past of the `aside` tracks' captions still to show at
 /// `point`, ascending by time. One up at the point, and one a remux stored ahead of its time,
-/// both in a Cluster before `byte`. One without a duration is up as [`captions`] takes it.
+/// both in a Cluster before `byte`. One without a duration is up as [`captions`] takes it. Of a
+/// track that [`builds_on`] them the last [`SETS_BEFORE`] too, over or not.
 // Cold path, once per restart.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn up_at(
@@ -329,7 +341,13 @@ pub(crate) fn up_at(
     let mut refs: Vec<Ref> = Vec::new();
     for v in cues.tracks().filter(|v| aside(v.track())) {
         let track = v.track();
-        let text = tracks.iter().any(|t| t.track_number == track && overlaps(t));
+        let own = tracks.iter().find(|t| t.track_number == track);
+        let text = own.is_some_and(overlaps);
+        let started = v.times().partition_point(|&t| t <= point);
+        let sets = match own.is_some_and(builds_on) {
+            true => sets_from(&v.times()[..started])..started,
+            false => 0..0,
+        };
         let within = v.times().partition_point(|&t| t < reach(point));
         for (i, (time_ns, cluster)) in points(v).take(within).enumerate() {
             let duration_ns = v.duration_ns(i);
@@ -338,7 +356,8 @@ pub(crate) fn up_at(
                 None if text => reach(time_ns),
                 None => cue_end(ends, track, time_ns).unwrap_or(reach(time_ns)),
             };
-            if let Some(relative) = v.relative(i).filter(|_| cluster < byte && end > point) {
+            let shows = end > point || (sets.contains(&i) && reach(time_ns) >= point);
+            if let Some(relative) = v.relative(i).filter(|_| cluster < byte && shows) {
                 refs.push(Ref { track, time_ns, cluster, relative, duration_ns });
             }
         }
@@ -346,6 +365,14 @@ pub(crate) fn up_at(
     let mut refs = in_order(&refs);
     refs.dedup_by_key(|r| (r.cluster, r.relative));
     refs
+}
+
+/// Where the last [`SETS_BEFORE`] of `times` begin, each with every block cued at it.
+fn sets_from(times: &[u64]) -> usize {
+    (0..SETS_BEFORE).fold(times.len(), |end, _| match times[..end].last() {
+        Some(&last) => times[..end].partition_point(|&time| time < last),
+        None => 0,
+    })
 }
 
 /// A caption cue as `(track, start, end)`.
@@ -1481,16 +1508,35 @@ mod tests {
             refs.iter().map(|r| (r.track, r.time_ns / S)).collect()
         };
         let both = |_: u64| true;
-        // the text of 2 s ended, the one of 6 s lasts, the bitmap of 9 s is up until 12 s,
-        // and the one of 12 s was stored ahead
-        assert_eq!(up(&both, 200, 11), [(3, 6), (4, 9), (4, 12)]);
-        assert_eq!(up(&both, 200, 12), [(3, 6), (4, 12)], "ended where the next starts");
+        // the text of 2 s ended, the one of 6 s lasts, the bitmap of 9 s is up until 12 s and
+        // may build on that of 3 s, and the one of 12 s was stored ahead
+        assert_eq!(up(&both, 200, 11), [(4, 3), (3, 6), (4, 9), (4, 12)]);
+        assert_eq!(up(&both, 200, 12), [(4, 3), (3, 6), (4, 9), (4, 12)]);
+        assert_eq!(up(&|t| t == 4, 200, 30), [(4, 12)], "within the reach");
         assert_eq!(up(&|t| t == 3, 200, 11), [(3, 6)], "the linked track alone");
         assert_eq!(up(&both, 100, 11), [], "nothing lies before the first Cluster");
         assert_eq!(up(&both, 300, 40), [], "the last bitmap is past its reach");
         let mut unplaced = cues;
         unplaced[3].relative = None;
         assert_eq!(placed(&Cues::of(&unplaced), &tracks), [4]);
+    }
+
+    /// Every block of the last eight sets, each with a cue for each of its three.
+    #[test]
+    fn a_restart_reads_aside_every_block_of_the_sets_a_set_builds_on() {
+        let tracks = [track(1, "V_VP9"), track(4, "S_HDMV/PGS")];
+        let cues: Vec<Cue> = (0..60)
+            .map(|n| Cue { relative: Some(n % 3), ..cue(4, n / 3 * S, 100, None) })
+            .collect();
+        let packed = Cues::of(&cues);
+        let ends = cue_ends(&packed, &tracks);
+        for (at, sets) in [(12, 5..13), (3, 0..4)] {
+            let refs = up_at(&packed, &tracks, &ends, &|_| true, 200, at * S);
+            let read: Vec<_> = refs.iter().map(|r| (r.time_ns / S, r.relative)).collect();
+            let blocks = |set| (0..3).map(move |part| (set, part));
+            let want: Vec<_> = sets.chain(at + 1..20).flat_map(blocks).collect();
+            assert_eq!(read, want, "{at} s, those stored ahead too");
+        }
     }
 
     /// A caption stored before the first keyframe has no key below it and must not shadow

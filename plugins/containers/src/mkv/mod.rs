@@ -29,6 +29,8 @@ mod false_keys;
 #[cfg(feature = "mkv_demux")]
 pub mod index;
 #[cfg(feature = "mkv_demux")]
+pub mod key;
+#[cfg(feature = "mkv_demux")]
 mod lasts;
 #[cfg(feature = "mkv_mux")]
 pub mod mux_multi;

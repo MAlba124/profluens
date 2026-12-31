@@ -1245,7 +1245,7 @@ impl Tables {
     }
 
     /// The place of sample `id`'s entry, see [`Track::entry_at`].
-    pub(crate) fn entry_of(&self, id: SampleId) -> u16 {
+    pub fn entry_of(&self, id: SampleId) -> u16 {
         self.table(id.track()).entry_at(id.number())
     }
 

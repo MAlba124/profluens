@@ -42,6 +42,9 @@ impl BufferFlags {
     /// The end of its sound is padding, only what `duration` states of it is to be heard. A
     /// duration without it may be rounded and cuts nothing.
     pub const PADDED: Self = Self(1 << 9);
+    /// The source states no duration for the caption, `duration` is the time to the next one of
+    /// its track.
+    pub const UNTIL_NEXT: Self = Self(1 << 10);
 
     pub const fn empty() -> Self {
         Self(0)

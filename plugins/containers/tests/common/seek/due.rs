@@ -325,7 +325,14 @@ fn captions(asked: &Asked, line: &[Unit], heard: &[Unit], say: Say<'_>) {
             || near(unit.lasts, own.lasts)
             || (own.lasts.is_none() && near(unit.lasts, until));
         let lasts = if given { unit.lasts } else { own.lasts };
-        alike(unit, &Unit { lasts, ..own }, None, say);
+        let mut flags = own.flags;
+        if own.lasts.is_none() || own.is(BufferFlags::UNTIL_NEXT) {
+            flags.remove(BufferFlags::UNTIL_NEXT);
+            if unit.lasts.is_some() {
+                flags.insert(BufferFlags::UNTIL_NEXT);
+            }
+        }
+        alike(unit, &Unit { lasts, flags, ..own }, None, say);
     }
     for (at, own) in line.iter().enumerate().filter(|(at, _)| !came[*at]) {
         let Some(pts) = own.pts else { continue };

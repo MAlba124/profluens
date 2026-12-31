@@ -1069,6 +1069,8 @@ struct Out {
     /// Its time lies before zero.
     early: bool,
     duration_ns: Option<u64>,
+    /// `duration_ns` is the time to the track's next caption.
+    until_next: bool,
     keyframe: bool,
     bytes: Bytes,
     t35: Bytes,
@@ -1087,6 +1089,7 @@ impl Out {
             pts_ns,
             early,
             duration_ns,
+            until_next: false,
             keyframe,
             bytes: Bytes::Owned(data),
             t35: Bytes::Owned(t35),
@@ -2580,6 +2583,7 @@ impl MkvDemux {
                 pts_ns,
                 early,
                 duration_ns,
+                until_next: false,
                 keyframe,
                 bytes,
                 t35,
@@ -2615,6 +2619,7 @@ impl MkvDemux {
             pts_ns: f.pts_ns,
             early: false,
             duration_ns: f.duration_ns,
+            until_next: false,
             keyframe: true,
             bytes,
             t35: addition.map_or(Bytes::Owned(empty()), |view| Bytes::View(view, false)),
@@ -2761,7 +2766,8 @@ impl MkvDemux {
         }
         if frame.duration_ns.is_none() {
             let end = cue_end(&self.seek.ends, frame.track_number, pts);
-            frame.duration_ns = end.map(|end| end - pts);
+            frame.duration_ns = end.map(|(end, _)| end - pts);
+            frame.until_next = end.is_some_and(|(_, stated)| !stated);
         }
         if pt.cue.as_ref().is_some_and(|c| c.pts_ns == pts && c.data() == frame.data()) {
             Self::recycle(&mut self.reader, frame);
@@ -2779,6 +2785,7 @@ impl MkvDemux {
             return out.map(|frame| (idx, frame));
         };
         cue.duration_ns = pts.checked_sub(cue.pts_ns).filter(|&d| d > 0);
+        cue.until_next = cue.duration_ns.is_some();
         if let Some(frame) = out {
             self.front.push_front(frame);
         }
@@ -2844,6 +2851,7 @@ impl MkvDemux {
             pts_ns,
             early,
             duration_ns,
+            until_next,
             keyframe,
             mut bytes,
             t35,
@@ -2952,6 +2960,9 @@ impl MkvDemux {
                 }
                 if padded {
                     flags |= BufferFlags::PADDED;
+                }
+                if until_next {
+                    flags |= BufferFlags::UNTIL_NEXT;
                 }
                 let stamp = Stamp { pad: pt.pad, pts_ns, duration_ns, flags };
                 let sent = if reordered {

@@ -354,7 +354,7 @@ pub(crate) fn up_at(
             let end = match duration_ns {
                 Some(d) => time_ns.saturating_add(d),
                 None if text => reach(time_ns),
-                None => cue_end(ends, track, time_ns).unwrap_or(reach(time_ns)),
+                None => cue_end(ends, track, time_ns).map_or(reach(time_ns), |end| end.0),
             };
             let shows = end > point || (sets.contains(&i) && reach(time_ns) >= point);
             if let Some(relative) = v.relative(i).filter(|_| cluster < byte && shows) {
@@ -375,8 +375,8 @@ fn sets_from(times: &[u64]) -> usize {
     })
 }
 
-/// A caption cue as `(track, start, end)`.
-pub(crate) type CueEnd = (u64, u64, Option<u64>);
+/// A caption cue as `(track, start, end)`, the end with whether its CueDuration states it.
+pub(crate) type CueEnd = (u64, u64, Option<(u64, bool)>);
 
 /// Every cue of every caption track by track then start, ending at its CueDuration, else at its
 /// track's next cue, where a block that states no duration ends (section 5.1.3.5.3). A track's
@@ -389,7 +389,7 @@ pub(crate) fn cue_ends(cues: &Cues, tracks: &[Track]) -> Vec<CueEnd> {
     // by track then start as the tables hold them
     for v in cues.tracks().filter(|v| caption(v.track())) {
         let end = |(i, &start): (usize, &u64)| {
-            (v.track(), start, v.duration_ns(i).map(|d| start.saturating_add(d)))
+            (v.track(), start, v.duration_ns(i).map(|d| (start.saturating_add(d), true)))
         };
         ends.extend(v.times().iter().enumerate().map(end));
     }
@@ -398,18 +398,18 @@ pub(crate) fn cue_ends(cues: &Cues, tracks: &[Track]) -> Vec<CueEnd> {
         let (track, start, _) = ends[i];
         let prev = &mut ends[i - 1];
         if prev.0 == track && prev.2.is_none() {
-            prev.2 = Some(start);
+            prev.2 = Some((start, false));
         }
     }
     ends
 }
 
-/// The end of the caption cue of `track` at exactly `pts`. A block the Cues do not name has
-/// none, its next cue may not be its next block.
-pub(crate) fn cue_end(ends: &[CueEnd], track: u64, pts: u64) -> Option<u64> {
+/// The end of the caption cue of `track` at exactly `pts`, and whether it is stated. A block the
+/// Cues do not name has none, its next cue may not be its next block.
+pub(crate) fn cue_end(ends: &[CueEnd], track: u64, pts: u64) -> Option<(u64, bool)> {
     let at = ends.partition_point(|&(t, start, _)| (t, start) < (track, pts));
     let &(t, start, end) = ends.get(at)?;
-    end.filter(|&end| t == track && start == pts && end > pts)
+    end.filter(|&(end, _)| t == track && start == pts && end > pts)
 }
 
 /// Where the first Cluster lies in `header`, its end without one, and the end of the Segment.
@@ -1102,9 +1102,13 @@ mod tests {
         cues.push(cue(4, 7 * S, 4_500, None));
         cues.sort_by_key(|c| c.time_ns);
         let ends = cue_ends(&Cues::of(&cues), &tracks);
-        assert_eq!(cue_end(&ends, 3, 55 * S / 10), Some(9 * S), "up until the next composition");
+        assert_eq!(
+            cue_end(&ends, 3, 55 * S / 10),
+            Some((9 * S, false)),
+            "up until the next composition"
+        );
         assert_eq!(cue_end(&ends, 3, 9 * S), None, "the last one");
-        assert_eq!(cue_end(&ends, 4, 6 * S), Some(65 * S / 10), "its CueDuration");
+        assert_eq!(cue_end(&ends, 4, 6 * S), Some((65 * S / 10, true)), "its CueDuration");
         assert_eq!(cue_end(&ends, 4, 7 * S), None, "another track's cue is not its end");
         assert_eq!(cue_end(&ends, 3, 6 * S), None, "a block the Cues do not name");
         assert_eq!(cue_end(&ends, 1, 2 * S), None, "video is no caption");

@@ -145,6 +145,7 @@ struct Rec {
     key: bool,
     unheard: bool,
     padded: bool,
+    until_next: bool,
     len: usize,
     first: u8,
     head: Vec<u8>,
@@ -172,6 +173,7 @@ impl Element for RecSink {
                 key: buf.flags.contains(BufferFlags::KEYFRAME),
                 unheard: buf.flags.contains(BufferFlags::DECODE_ONLY),
                 padded: buf.flags.contains(BufferFlags::PADDED),
+                until_next: buf.flags.contains(BufferFlags::UNTIL_NEXT),
                 len: buf.memory.len(),
                 first: buf.memory.data().first().copied().unwrap_or(0),
                 head: buf.memory.data()[..buf.memory.len().min(4)].to_vec(),
@@ -2642,6 +2644,38 @@ fn a_composition_of_no_known_duration_is_up_until_the_next() {
             let how = format!("{app} {cue:?} {block:?}, {only:?}");
             let lasts = [500, 510].map(|sec| (Some(sec * S), Some(10 * S)));
             assert_eq!(shown, lasts, "{how}");
+        }
+    }
+}
+
+/// A duration the block or its cue states is told apart from the time to the next caption, by the
+/// Cues or by the block read behind it.
+#[test]
+fn a_duration_the_file_does_not_state_is_flagged() {
+    let ms = |ns: Option<u64>| ns.map(|ns| ns / MS);
+    for (cue, block, lasts, filled) in [
+        (None, None, 10_000, true),
+        (Some(0), Some(0), 10_000, true),
+        (None, Some(100), 100, false),
+        (Some(100), None, 100, false),
+        (Some(100), Some(90), 90, false),
+    ] {
+        let film = pgs_film("Lavf62.12.100", cue, block);
+        for (pull, only) in [(true, &[1][..]), (true, &[0, 1]), (false, &[1])] {
+            // a pushed run knows no Cues
+            let (lasts, filled) = match (pull, block) {
+                (false, None | Some(0)) => (10_000, true),
+                _ => (lasts, filled),
+            };
+            let ran = play_as((&film, false), (pull, 4096), 0, Seek::None, Some(only));
+            assert!(!ran.failed);
+            let sets: Vec<_> = ran.frames.iter().filter(|frame| frame.first == 0x16).collect();
+            let how = format!("{cue:?} {block:?}, pull {pull}, {only:?}");
+            assert_eq!(sets.len(), 60, "{how}");
+            for set in &sets[..59] {
+                assert_eq!((ms(set.dur), set.until_next), (Some(lasts), filled), "{how}");
+            }
+            assert!(!sets[59].until_next, "{how}, the last has no next");
         }
     }
 }

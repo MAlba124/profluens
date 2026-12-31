@@ -1,6 +1,7 @@
 //! `Mp4Demux`, the ISO-BMFF demuxer element. Tracks resolve from a head given at
 //! construction, since a mid-pipeline element gets no input during preroll.
 
+use profluens_codec_parsers::ac3;
 use profluens_core::batch::Inputs;
 use profluens_core::buffer::{Buffer, BufferFlags};
 use profluens_core::bus::BusMessage;
@@ -553,6 +554,10 @@ fn charge_of(n: u32) -> u64 {
 /// most once per a quarter of their count in samples read.
 const READS_PER_COPY: u64 = 4;
 
+/// The units a sample is split into at most, the last one takes the rest. One of six blocks has
+/// no more than six.
+const UNITS_MAX: usize = 16;
+
 /// Entries and captions an index is copied at once with to publish its false keys, twice
 /// what a pulled run's entries reach.
 const PUBLISH_AT_ONCE: u64 = 2 * crate::mp4::reader::MAX_INDEX_ENTRIES as u64;
@@ -1038,7 +1043,7 @@ impl Mp4Demux {
             if still.is_some_and(|track| track != s.track_index || !s.sync) {
                 continue;
             }
-            let (free, emitted) = self.put_sample(ctx, s, own, Emit::Bounded);
+            let (free, emitted) = self.put_units(ctx, s, own, Emit::Bounded);
             if still.is_some() && emitted {
                 self.still_done = true;
                 self.plan.reset().for_each(drop);
@@ -1049,6 +1054,60 @@ impl Mp4Demux {
             }
         }
         true
+    }
+
+    /// [`Self::put_sample`], an E-AC-3 sample a unit at a time. A sample holds six blocks of every
+    /// substream (ETSI TS 102 366 F.2), several units where their frames have fewer. A remux keeps
+    /// it whole.
+    fn put_units(&mut self, ctx: &mut Ctx, s: ResolvedSample, own: Own, how: Emit) -> (bool, bool) {
+        let data = s.payload.data();
+        let several = |pt: &&PadTrack| {
+            pt.family == "eac3" && ac3::unit(data).is_some_and(|first| first.len < data.len())
+        };
+        let track = self.pad_tracks.get(s.track_index).filter(|_| !self.passthrough);
+        match track.filter(several).map(|pt| pt.timescale) {
+            Some(timescale) => self.put_split(ctx, s, own, (how, timescale)),
+            None => self.put_sample(ctx, s, own, how),
+        }
+    }
+
+    // Out of line, few files have such samples.
+    #[cold]
+    fn put_split(
+        &mut self,
+        ctx: &mut Ctx,
+        s: ResolvedSample,
+        own: Own,
+        (how, timescale): (Emit, u32),
+    ) -> (bool, bool) {
+        let own = if own == Own::Whole { Own::Shared } else { own };
+        let (mut at, mut samples, mut done) = (0, 0, (true, false));
+        for left in (0..UNITS_MAX).rev() {
+            let rest = &s.payload.data()[at..];
+            let Some(mut unit) = ac3::unit(rest) else { break };
+            let ticks = |samples: u32| {
+                (u64::from(samples) * u64::from(timescale) / u64::from(unit.rate.max(1))) as i64
+            };
+            let (from, mut to) = (ticks(samples), ticks(samples + unit.samples));
+            if left == 0 && unit.len < rest.len() {
+                (unit.len, to) = (rest.len(), to.max(s.span.unwrap_or(0)));
+            }
+            let payload = match &s.payload {
+                SamplePayload::Slice(mem) => mem.slice(at, unit.len).map(SamplePayload::Slice),
+                // a pushed one that lay over two buffers
+                #[allow(clippy::disallowed_methods)]
+                SamplePayload::Copied(data) => {
+                    Some(SamplePayload::Copied(data[at..at + unit.len].to_vec()))
+                }
+            };
+            let Some(payload) = payload else { break };
+            let (pts, dts) = (s.pts.saturating_add(from), s.dts.saturating_add(from));
+            let part = ResolvedSample { pts, dts, span: Some(to - from), payload, ..s };
+            let (free, emitted) = self.put_sample(ctx, part, own, how);
+            done = (free, done.1 | emitted);
+            (at, samples) = (at + unit.len, samples + unit.samples);
+        }
+        done
     }
 
     /// While anything is parked a sample parks behind it, so a pad's bytes never leave out of
@@ -1362,7 +1421,7 @@ impl Mp4Demux {
             if still.is_some_and(|track| track != s.track_index || !s.sync) {
                 continue;
             }
-            let (_, emitted) = self.put_sample(ctx, s, own, Emit::Exact);
+            let (_, emitted) = self.put_units(ctx, s, own, Emit::Exact);
             if still.is_some() && emitted {
                 self.still_done = true;
                 self.plan.reset().for_each(drop);

@@ -656,6 +656,98 @@ fn a_sample_of_several_audio_frames_lasts_what_the_tables_give_it() {
     }
 }
 
+/// An E-AC-3 track at 48 kHz of `samples`, each 1536 ticks, in the tables or in a `moof`.
+fn eac3_movie(samples: &[Vec<u8>], fragment: bool) -> Vec<u8> {
+    let head = writer::audio_head(1, Entry::Mp3, 48_000, 6);
+    let edit = Edit { empty: 0, media_time: 0, duration: 0 };
+    let sizes: Vec<u32> = samples.iter().map(|data| data.len() as u32).collect();
+    let count = samples.len();
+    let build = |offset: u64| {
+        let (mut table, mut dts) = (Table::new(1).expect("table"), Vec::new());
+        for (n, &size) in sizes.iter().enumerate().filter(|_| !fragment) {
+            let pts = n as i64 * 1536;
+            let sample = Sample { size, pts, hint: 1536, sync: true };
+            table.push(1, sample, (n == 0).then_some(offset)).expect("push");
+            dts.push(pts);
+        }
+        let media_duration = dts.len() as u64 * 1536;
+        let track = TrackMoov { head: &head, edit, table: Some(&table), dts: &dts, media_duration };
+        let mut out = Vec::new();
+        writer::ftyp(&mut out, fragment);
+        writer::moov(&mut out, &[track], fragment);
+        out
+    };
+    let mut file = build(build(0).len() as u64 + 8);
+    let data = samples.concat();
+    if fragment {
+        let (durations, cts, sync) = (vec![1536; count], vec![0; count], vec![true; count]);
+        let (durations, sizes) = (&durations[..], &sizes[..]);
+        let run = writer::Run { track: 1, base_dts: 0, sizes, durations, cts: &cts, sync: &sync };
+        writer::moof(&mut file, 1, &[run]);
+    } else {
+        file.extend_from_slice(&(8 + data.len() as u32).to_be_bytes());
+        file.extend_from_slice(b"mdat");
+    }
+    file.extend_from_slice(&data);
+    let entry = file.windows(4).position(|w| w == b"mp4a").unwrap();
+    file[entry..entry + 4].copy_from_slice(b"ec-3");
+    file
+}
+
+/// A sample holds six blocks of every substream (ETSI TS 102 366 F.2), several frames of each where
+/// they have fewer, and a unit one.
+#[test]
+fn an_eac3_sample_goes_out_a_frame_of_its_first_substream_at_a_time() {
+    use profluens_containers::bare::fixture::eac3_frame;
+    // `code` blocks, 0 to 3 for 1, 2, 3 and 6
+    let frame = |len: usize, stream: u8, code: u8| {
+        let mut frame = eac3_frame(len, stream, 0);
+        frame[4] = frame[4] & 0xCF | code << 4;
+        frame
+    };
+    for small in [64, 4_000] {
+        let half = [frame(small, 0, 2), frame(32, 1, 2)].concat();
+        let samples = [
+            half.repeat(2),
+            [frame(small, 0, 3), frame(32, 1, 3)].concat(),
+            frame(small, 0, 0).repeat(6),
+            [half.clone(), vec![0; 40]].concat(),
+            half.repeat(2),
+        ];
+        let at = |sample: u64, blocks: u64| (sample * 1536 + blocks * 256) * 1_000_000_000 / 48_000;
+        let mut want = vec![(at(0, 0), at(0, 3)), (at(0, 3), at(0, 3)), (at(1, 0), at(0, 6))];
+        want.extend((0..6).map(|n| (at(2, n), at(0, 1))));
+        want.push((at(3, 0), at(0, 6)));
+        want.extend([(at(4, 0), at(0, 3)), (at(4, 3), at(0, 3))]);
+        for (fragment, pull) in [(false, false), (false, true), (true, false)] {
+            let out = &every_out(&eac3_movie(&samples, fragment), pull)[0];
+            let how = format!("{small} octets, fragment {fragment}, pulled {pull}");
+            let got: Vec<_> = out.units.iter().map(|u| (u.pts.unwrap(), u.dur.unwrap())).collect();
+            assert_eq!(got, want, "{how}");
+            assert!(out.units.iter().all(|u| u.dts == u.pts), "{how}");
+            assert!(out.media == samples.concat(), "{how}");
+        }
+    }
+}
+
+/// A damaged sample of far more frames than six blocks have goes out in a bounded count of units,
+/// the last with all that is left.
+#[test]
+fn an_eac3_sample_of_too_many_frames_goes_out_in_a_bounded_count() {
+    let mut frame = profluens_containers::bare::fixture::eac3_frame(64, 0, 0);
+    frame[4] &= 0xCF;
+    let samples = [frame.repeat(400), frame.repeat(6)];
+    for (fragment, pull) in [(false, false), (false, true), (true, false)] {
+        let out = &every_out(&eac3_movie(&samples, fragment), pull)[0];
+        let how = format!("fragment {fragment}, pulled {pull}");
+        assert_eq!(out.units.len(), 16 + 6, "{how}");
+        let at = |blocks: u64| blocks * 256 * 1_000_000_000 / 48_000;
+        assert_eq!(out.units[15].pts, Some(at(15)), "{how}");
+        assert_eq!(out.units[16].pts, Some(at(6)), "the next sample keeps its time, {how}");
+        assert!(out.media == samples.concat(), "nothing is lost, {how}");
+    }
+}
+
 /// Opus frames vary, the timing tables give each its ticks, the last's as stated.
 #[test]
 fn an_opus_frame_lasts_what_the_tables_give_it_the_last_included() {

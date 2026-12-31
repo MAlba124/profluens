@@ -25,6 +25,8 @@ pub fn frame_len(data: &[u8]) -> Option<u32> {
                 _ => return None,
             }
         }
+        // both rate codes reserved
+        11..=16 if h[4] >> 4 == 0x0F => return None,
         11..=16 => (u32::from(h[2] & 7) << 8 | u32::from(h[3])) + 1,
         _ => return None,
     };
@@ -47,8 +49,41 @@ pub fn samples(data: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+/// What decodes on its own in E-AC-3, a frame of the first independent substream, which can be an
+/// AC-3 one, and those of the other substreams behind it, all of the same time (A/52 Annex E).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unit {
+    pub len: usize,
+    pub samples: u32,
+    pub rate: u32,
+}
+
+/// The unit `data` starts with, None where no frame does. One that is cut or has something else
+/// behind it goes on to the end of `data`.
+pub fn unit(data: &[u8]) -> Option<Unit> {
+    let (samples, rate) = samples(data)?;
+    let mut len = 0;
+    loop {
+        let rest = &data[len..];
+        let Some(frame) = frame_len(rest).map(|frame| frame as usize) else {
+            return Some(Unit { len: data.len(), samples, rate });
+        };
+        // bsid, then strmtyp 1 for a dependent one and the substream id
+        let first = rest[5] >> 3 <= 10 || rest[2] >> 6 != 1 && rest[2] >> 3 & 7 == 0;
+        if first && len > 0 {
+            return Some(Unit { len, samples, rate });
+        }
+        len += frame;
+        if len >= data.len() {
+            return Some(Unit { len: data.len(), samples, rate });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::disallowed_methods)] // test fixtures
+
     use super::*;
 
     #[test]
@@ -63,6 +98,49 @@ mod tests {
         assert_eq!(samples(&[0, 0, 0, 0, 0, 0]), None, "no sync word");
     }
 
+    /// An E-AC-3 frame of 16 bytes at 48 kHz.
+    fn eac3(stream: u8, substream: u8, blocks: u8) -> [u8; 16] {
+        let mut frame = [0x33; 16];
+        frame[..6].copy_from_slice(&[
+            0x0B,
+            0x77,
+            stream << 6 | substream << 3,
+            7,
+            blocks << 4,
+            128,
+        ]);
+        frame
+    }
+
+    #[test]
+    fn a_unit_ends_ahead_of_the_next_frame_of_its_first_substream() {
+        let of = |frames: &[[u8; 16]]| unit(frames.as_flattened()).map(|u| (u.len, u.samples));
+        let (own, dependent, second) = (eac3(0, 0, 2), eac3(1, 0, 2), eac3(0, 1, 2));
+        assert_eq!(of(&[own]), Some((16, 768)));
+        assert_eq!(of(&[own, own]), Some((16, 768)));
+        assert_eq!(of(&[own, dependent, second, own, dependent]), Some((48, 768)));
+        assert_eq!(of(&[eac3(2, 0, 3), dependent, eac3(2, 0, 3)]), Some((32, 1536)), "from AC-3");
+        // an AC-3 frame as the first substream, 32 kbit/s at 48 kHz
+        let mut core = vec![0x33; 128];
+        core[..6].copy_from_slice(&[0x0B, 0x77, 0, 0, 0, 8 << 3]);
+        let twice = [&core[..], &dependent, &core, &dependent].concat();
+        assert_eq!(unit(&twice).map(|u| (u.len, u.samples, u.rate)), Some((144, 1536, 48_000)));
+        // what does not parse on goes with the unit, what does not start with a frame is none
+        let mut broken = [own, dependent, own].as_flattened().to_vec();
+        broken[16] = 0;
+        assert_eq!(unit(&broken).map(|u| u.len), Some(48));
+        assert_eq!(
+            unit(&[own, own].as_flattened()[..30]).map(|u| u.len),
+            Some(16),
+            "the next is cut"
+        );
+        assert_eq!(unit(&own[..15]).map(|u| u.len), Some(15), "cut itself");
+        let mut reserved = own;
+        reserved[4] = 0xF0;
+        assert_eq!(of(&[own, reserved, own]), Some((48, 768)), "a reserved rate is no next unit");
+        assert_eq!(unit(&broken[16..]), None);
+    }
+
     #[test]
     fn lengths_follow_the_rate_and_the_size_code() {
         let ac3 = |byte: u8| frame_len(&[0x0B, 0x77, 0, 0, byte, 8 << 3]);
@@ -71,6 +149,7 @@ mod tests {
         assert_eq!(ac3(0x80), Some(192), "32 kHz");
         assert_eq!((ac3(38), ac3(0xC0)), (None, None), "reserved codes");
         assert_eq!(frame_len(&[0x0B, 0x77, 0x01, 0xFE, 0, 16 << 3]), Some(1022), "E-AC-3");
+        assert_eq!(frame_len(&[0x0B, 0x77, 0, 0, 0xF0, 16 << 3]), None, "a reserved E-AC-3 rate");
         assert_eq!(frame_len(&[0x0B, 0x77, 0, 0, 0, 17 << 3]), None, "a bsid past both");
         assert_eq!(frame_len(&[0x0B, 0x77, 0, 0, 30]), None, "cut");
     }

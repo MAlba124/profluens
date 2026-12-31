@@ -11,7 +11,7 @@ pub struct Restart {
     pub packet: u32,
 }
 
-pub static RESTARTS: [Restart; 7] = [
+pub static RESTARTS: [Restart; 9] = [
     // Longest block a stream may have (RFC 9639 section 8.2).
     Restart { family: "flac", clock: 0, primed: 0, packet: 65_535 },
     // One block of 256 of the six in a syncframe (ATSC A/52, from memory).
@@ -26,6 +26,10 @@ pub static RESTARTS: [Restart; 7] = [
     Restart { family: "opus", clock: 48_000, primed: 9_600, packet: 5_760 },
     // Half a long block, 2048 at the 4096 libvorbis may take (Vorbis I 4.2.2).
     Restart { family: "vorbis", clock: 0, primed: 2_048, packet: 2_048 },
+    // Decoding starts at a major sync, at most 128 access units apart (FFmpeg mlpenc.c
+    // MAX_HEADER_INTERVAL). A unit is 40 samples at 44.1 or 48 kHz, as long at their multiples.
+    Restart { family: "truehd", clock: 44_100, primed: 128 * 40, packet: 40 },
+    Restart { family: "mlp", clock: 44_100, primed: 128 * 40, packet: 40 },
 ];
 
 /// How far ahead of a seek's target an audio track is read from, in nanoseconds.
@@ -66,6 +70,12 @@ mod tests {
         assert_eq!(lead("opus", 0, 300_000_000).pre_roll, 300_000_000);
         assert_eq!(lead("vorbis", 48_000, 0), Lead { pre_roll: 42_666_667, packet: 42_666_667 });
         assert_eq!(lead("dts", 48_000, 7_000_000), Lead { pre_roll: 7_000_000, packet: 0 });
+        for family in ["truehd", "mlp"] {
+            // 128 access units of 40 samples at 44.1 kHz, 80 at 88.2 kHz and so on
+            for rate in [44_100, 48_000, 96_000, 192_000] {
+                assert_eq!(lead(family, rate, 0).pre_roll, 116_099_774, "{family} at {rate}");
+            }
+        }
     }
 
     #[test]

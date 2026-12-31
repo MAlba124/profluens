@@ -18,10 +18,10 @@ use crate::mkv::top::Heads;
 pub(crate) type CaptionSpan = (u64, u64, u64, u64);
 
 /// The longest pre-roll an audio track may go without beside linked video, its restart then the
-/// video keyframe's own Cluster. AC3, E-AC3, AAC, DTS and FLAC are under it. MP3, Vorbis and Opus
-/// are over and go back only within `PRE_ROLL_BYTES`. Audio may then start up to a packet after
-/// the picture, the read saved is the whole group before (megabytes, a cold disk seek). An audio
-/// only run keeps every lead.
+/// video keyframe's own Cluster. AC3, E-AC3, AAC, DTS and FLAC are under it. MP3, Vorbis, Opus,
+/// TrueHD and MLP are over and go back only within `PRE_ROLL_BYTES`. Audio may then start up to a
+/// packet after the picture, the read saved is the whole group before (megabytes, a cold disk
+/// seek). An audio only run keeps every lead.
 pub(crate) const SHORT_PRE_ROLL: u64 = 25_000_000;
 
 /// The most a long pre-roll steps back of the keyframe's Cluster beside linked video, read in
@@ -796,7 +796,7 @@ mod tests {
             let alone = cue_entries(&cues, &tracks, &|n| n == 2, 1_000_000);
             assert_ne!(restarts(&alone), keys, "{codec} alone keeps its lead");
         }
-        for codec in ["A_OPUS", "A_MPEG/L3", "A_VORBIS"] {
+        for codec in ["A_OPUS", "A_MPEG/L3", "A_VORBIS", "A_TRUEHD", "A_MLP"] {
             tracks[1] = track(2, codec);
             let entries = cue_entries(&cues, &tracks, &|_| true, 1_000_000);
             assert_ne!(restarts(&entries), keys, "{codec} keeps its pre-roll");
@@ -868,7 +868,7 @@ mod tests {
         entries.iter().map(|e| (e.restart, e.restart_ns)).collect()
     }
 
-    const LONG: [&str; 3] = ["A_OPUS", "A_VORBIS", "A_MPEG/L3"];
+    const LONG: [&str; 5] = ["A_OPUS", "A_VORBIS", "A_MPEG/L3", "A_TRUEHD", "A_MLP"];
 
     #[test]
     fn long_pre_roll_beside_video_goes_back_only_within_the_cap() {

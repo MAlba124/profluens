@@ -13,6 +13,8 @@ fn hex(text: &str) -> Vec<u8> {
 }
 
 const AV1_SEQUENCE: &str = "0a0a00000002afff9b5f2008";
+/// metadata_hdr_cll, 1000 and 400 cd/m2 (AV1 5.8.3).
+const AV1_LIGHT_LEVEL: &str = "2a06 01 03e8 0190 80";
 const FLAC_STREAMINFO: &str =
     "1000 1000 000000 000000 0ac442f000000000 00000000000000000000000000000000";
 const ALAC_COOKIE: &str = "00001000 00 10 28 0a 0e 02 00ff 00000000 00000000 0000ac44";
@@ -57,6 +59,12 @@ fn each_family_s_head_takes_its_one_form() {
         ("av1", format!("81000c1a {AV1_SEQUENCE}"), format!("81000c00 {AV1_SEQUENCE}")),
         ("av1", "81000c1a".into(), "81000c00".into()),
         ("av1", "81000c1a 1200".into(), "81000c00".into()),
+        (
+            "av1",
+            format!("81000c00 {AV1_SEQUENCE} {AV1_LIGHT_LEVEL} 1200 {AV1_LIGHT_LEVEL}"),
+            format!("81000c00 {AV1_SEQUENCE} {AV1_LIGHT_LEVEL} {AV1_LIGHT_LEVEL}"),
+        ),
+        ("av1", format!("81000c1a {AV1_LIGHT_LEVEL}"), format!("81000c00 {AV1_LIGHT_LEVEL}")),
         ("opus", opus_head(2, 0, ""), opus_head(2, 0, "")),
         ("opus", opus_head(6, 1, "04 02 000401020305"), opus_head(6, 1, "04 02 000401020305")),
         ("opus", opus_head(3, 1, "02 01 0001ff"), opus_head(3, 1, "02 01 0001ff")),
@@ -578,4 +586,138 @@ fn the_profile_and_level_a_codec_head_states_are_told() {
     for (name, family, head, expected) in cases {
         assert_eq!(<[u8; 2]>::from(profile_level(family, head)), expected, "{name}");
     }
+}
+
+/// seq_parameter_set_extension_rbsp of SPS 0 (H.264 7.3.2.1.2), without an auxiliary picture and
+/// with one of alpha.
+const SPS_EXT: [u8; 2] = [0x6d, 0xd0];
+const SPS_EXT_NEXT: [u8; 5] = [0x6d, 0xa9, 0xfe, 0x00, 0x40];
+
+/// The avcC of `sps` and `pps` of a High profile, 4:2:0 of 8 bits, with its SPS extensions.
+fn avcc_high(sps: &[u8], pps: &[u8], exts: &[&[u8]]) -> Vec<u8> {
+    let tail = [&[0xfd, 0xf8, 0xf8, exts.len() as u8][..], &prefixed(2, exts)].concat();
+    [avcc(4, &[sps], &[pps]), tail].concat()
+}
+
+#[test]
+fn an_sps_extension_is_a_parameter_set_of_the_head() {
+    let rec = avcc_high(&X264_SPS, &X264_PPS, &[&SPS_EXT]);
+    let sets = annexb(&[&X264_SPS, &SPS_EXT, &X264_PPS]);
+    let changed = annexb(&[&SPS_EXT_NEXT, &IDR]);
+    let changed_rec = avcc_high(&X264_SPS, &X264_PPS, &[&SPS_EXT_NEXT]);
+
+    for raw in [&rec, &sets, &annexb_sets(NalCodec::H264, &rec)] {
+        assert_eq!(head(H264, raw).as_ref(), Ok(&rec));
+    }
+    assert!(!sets_differ(NalCodec::H264, &rec, &annexb(&[&SPS_EXT, &IDR])));
+    assert!(sets_differ(NalCodec::H264, &rec, &changed));
+    assert_eq!(run_head_over(H264, &rec, &changed), changed_rec);
+    let stored = prefixed(4, &[&SPS_EXT_NEXT, &IDR]);
+    assert!(sets_differ_prefixed(NalCodec::H264, &rec, &stored, 4));
+    assert_eq!(run_head_over_prefixed(H264, &rec, &stored, 4), changed_rec);
+    // a profile whose record has no room for one
+    assert_eq!(head(H264, &annexb(&[&SPS, &SPS_EXT, &PPS])), Ok(avcc(4, &[&SPS], &[&PPS])));
+}
+
+/// The avcC of a Main profile has no place for an SPS extension, so one in every unit changes
+/// nothing. A set it has a place for still does.
+#[test]
+fn an_sps_extension_the_record_cannot_hold_is_no_difference() {
+    let rec = avcc(4, &[&SPS], &[&PPS]);
+    for (nals, differs) in [
+        (&[&SPS_EXT[..], &IDR][..], false),
+        (&[&SPS, &SPS_EXT, &PPS, &IDR], false),
+        (&[&SPS_EXT, &SPS_FIELDS_ALLOWED, &IDR], true),
+        (&[&SPS_EXT, &X264_PPS, &IDR], true),
+    ] {
+        let au = annexb(nals);
+        let mut kept = Vec::new();
+        config::scan_unit(NalCodec::H264, &au, &mut kept);
+        assert_eq!(sets_differ(NalCodec::H264, &rec, &au), differs, "{nals:x?}");
+        assert_eq!(sets_differ_around(NalCodec::H264, &rec, &au, &kept), differs, "{nals:x?}");
+        let stored = prefixed(4, nals);
+        assert_eq!(sets_differ_prefixed(NalCodec::H264, &rec, &stored, 4), differs, "{nals:x?}");
+    }
+}
+
+#[test]
+fn an_sps_extension_does_not_stay_in_the_unit() {
+    let au = annexb(&[&SPS_EXT, &IDR]);
+    let mut kept = Vec::new();
+    assert!(config::scan_unit(NalCodec::H264, &au, &mut kept).param_sets);
+    assert_eq!(kept_wire(&au, &kept), prefixed(4, &[&IDR]));
+    let mut sets = Vec::new();
+    config::annexb_param_sets(NalCodec::H264, &au, &mut sets);
+    assert_eq!(sets, annexb(&[&SPS_EXT]));
+}
+
+/// content_light_level_info of 1000 and 400 cd/m2 and of 600 and 200 (H.265 D.2.35).
+const HEVC_LIGHT_LEVEL: [u8; 9] = [0x4e, 0x01, 0x90, 0x04, 0x03, 0xe8, 0x01, 0x90, 0x80];
+const HEVC_LIGHT_LEVEL_NEXT: [u8; 9] = [0x4e, 0x01, 0x90, 0x04, 0x02, 0x58, 0x00, 0xc8, 0x80];
+/// user_data_unregistered as a suffix SEI, cut short of its UUID.
+const HEVC_SUFFIX_SEI: [u8; 6] = [0x50, 0x01, 0x05, 0x01, 0xaa, 0x80];
+
+/// `rec` with the SEI messages of `arrays` behind its three arrays.
+fn with_sei(mut rec: Vec<u8>, arrays: &[(u8, &[&[u8]])]) -> Vec<u8> {
+    rec[22] += arrays.len() as u8;
+    for (nal_type, nals) in arrays {
+        rec.push(*nal_type);
+        rec.extend_from_slice(&(nals.len() as u16).to_be_bytes());
+        rec.extend(prefixed(2, nals));
+    }
+    rec
+}
+
+#[test]
+fn the_sei_messages_of_an_hvcc_stay_in_the_head() {
+    let bare = hevc_record(&HEVC_SPS);
+    let light = with_sei(bare.clone(), &[(39, &[&HEVC_LIGHT_LEVEL])]);
+    let both = with_sei(bare.clone(), &[(39, &[&HEVC_LIGHT_LEVEL]), (40, &[&HEVC_SUFFIX_SEI])]);
+    let next = with_sei(bare.clone(), &[(39, &[&HEVC_LIGHT_LEVEL_NEXT])]);
+
+    for rec in [&bare, &light, &both] {
+        assert_eq!(head(HEVC, rec).as_ref(), Ok(rec));
+        assert_eq!(head(HEVC, &annexb_sets(NalCodec::H265, rec)).as_ref(), Ok(rec));
+    }
+    let pps = hevc_pps(1);
+    let unit = annexb(&[&pps, &HEVC_LIGHT_LEVEL_NEXT, &HEVC_IDR]);
+    let sets = annexb(&[&HEVC_VPS, &HEVC_SPS, &pps, &HEVC_PPS]);
+    let with_pps = head(HEVC, &sets).unwrap_or_default();
+    assert_eq!(
+        run_head_over(HEVC, &light, &unit),
+        with_sei(with_pps, &[(39, &[&HEVC_LIGHT_LEVEL])]),
+        "the head's own, not that of the unit"
+    );
+    let unit = [annexb(&[&HEVC_VPS, &HEVC_SPS, &HEVC_PPS]), unit].concat();
+    assert!(!run_head(HEVC, &unit).windows(9).any(|at| at == HEVC_LIGHT_LEVEL_NEXT));
+    assert_eq!(run_head_over_buffer(HEVC, &light, &next), next, "a new head has its own");
+    assert_eq!(run_head_over_buffer(HEVC, &light, &bare), light, "or leaves those of the last");
+}
+
+#[test]
+fn sei_messages_never_cost_the_head() {
+    let bare = hevc_record(&HEVC_SPS);
+    let sei: Vec<Vec<u8>> =
+        (0..200u8).map(|level| [&HEVC_LIGHT_LEVEL[..7], &[level, 0x80]].concat()).collect();
+    let sei: Vec<&[u8]> = sei.iter().map(Vec::as_slice).collect();
+    let many = with_sei(bare.clone(), &[(39, &sei)]);
+    let first = with_sei(bare.clone(), &[(39, &sei[..64])]);
+    assert_eq!(head(HEVC, &many), Ok(first), "as many as of a parameter set");
+    // as many sets as are taken, the repeats of one without an id
+    let mut upper_layer = HEVC_PPS;
+    upper_layer[1] |= 1 << 3;
+    let sets = |copies| {
+        hvcc([&[HEVC_VPS.to_vec()], &[HEVC_SPS.to_vec()], &vec![upper_layer.to_vec(); copies]])
+    };
+    let light = |rec| head(HEVC, &with_sei(rec, &[(39, &[&HEVC_LIGHT_LEVEL])]));
+    assert_eq!(light(sets(574)), light(sets(1)), "nor do the sets cost a message");
+    assert!(light(sets(1)).is_ok_and(|made| made.ends_with(&HEVC_LIGHT_LEVEL)));
+    let ahead: Vec<Vec<u8>> =
+        (0..600u16).map(|n| [&[0x4e, 0x01][..], &n.to_be_bytes(), &[0x80]].concat()).collect();
+    let ahead: Vec<&[u8]> = ahead.iter().map(Vec::as_slice).collect();
+    let raw = annexb(&[&ahead[..], &[&HEVC_VPS, &HEVC_SPS, &HEVC_PPS]].concat());
+    assert_eq!(head(HEVC, &raw), Ok(with_sei(bare.clone(), &[(39, &ahead[..64])])));
+    let long = [&[0x4e, 0x01, 0x05][..], &[0xaa; 70_000]].concat();
+    let raw = [annexb(&[&HEVC_VPS, &HEVC_SPS, &HEVC_PPS]), annexb(&[&long])].concat();
+    assert_eq!(head(HEVC, &raw), Ok(bare));
 }

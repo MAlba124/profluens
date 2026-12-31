@@ -16,6 +16,8 @@ const HEVC_SPS_ID_MAX: u32 = 15;
 const HEVC_PPS_ID_MAX: u32 = 63;
 const AVCC_SPS_MAX: usize = 31;
 const AVCC_PPS_MAX: usize = 255;
+const HEVC_PREFIX_SEI: u8 = 39;
+const HEVC_SUFFIX_SEI: u8 = 40;
 const HVCC_ARRAY_MAX: usize = HEVC_PPS_ID_MAX as usize + 1;
 /// The parameter sets of one unit that are looked at, every id H.264 has.
 pub(crate) const UNIT_SETS_MAX: usize = (H264_SPS_ID_MAX + 1 + H264_PPS_ID_MAX + 1) as usize;
@@ -36,7 +38,8 @@ struct Span {
     end: usize,
 }
 
-/// The latest set of each id, in the order the ids came.
+/// The latest set of each id, in the order the ids came. The SEI messages of an hvcC are held as
+/// [`NalKind::Other`].
 #[derive(Clone, Debug)]
 pub struct ParamSets {
     codec: NalCodec,
@@ -64,9 +67,32 @@ impl ParamSets {
             return Ok(());
         };
         let kind = self.codec.kind(first);
-        if !matches!(kind, NalKind::Vps | NalKind::Sps | NalKind::Pps) {
+        if !kind.is_param_set() {
             return Ok(());
         }
+        self.hold(kind, nal, put)
+    }
+
+    /// [`ParamSets::put`] for a unit of a codec head. An hvcC states the stream by SEI messages
+    /// too (ISO/IEC 14496-15 section 8.3.3.1), those past what it holds are left out.
+    pub(crate) fn put_of_head(&mut self, nal: &[u8], put: Put) -> Result<(), ConfigError> {
+        if nal.first().is_some_and(|&first| is_sei(self.codec, first)) {
+            if self.count(NalKind::Other) < HVCC_ARRAY_MAX {
+                // no part of what bounds the parameter sets
+                let puts = std::mem::take(&mut self.puts);
+                let _ = self.hold(NalKind::Other, nal, put);
+                self.puts = puts;
+            }
+            return Ok(());
+        }
+        self.put(nal, put)
+    }
+
+    pub(crate) fn has_sei(&self) -> bool {
+        self.count(NalKind::Other) > 0
+    }
+
+    fn hold(&mut self, kind: NalKind, nal: &[u8], put: Put) -> Result<(), ConfigError> {
         if nal.len() > usize::from(u16::MAX) {
             return Err(ConfigError::SetTooLarge { len: nal.len() });
         }
@@ -175,7 +201,8 @@ impl ParamSets {
             out.push(0xFC | info.chroma);
             out.push(0xF8 | info.luma_bits);
             out.push(0xF8 | info.chroma_bits);
-            out.push(0);
+            out.push(self.count(NalKind::SpsExt) as u8);
+            self.extend_sets(NalKind::SpsExt, &mut out);
         }
         Ok(out)
     }
@@ -205,21 +232,42 @@ impl ParamSets {
         out.push(0xF8 | info.chroma_bits);
         out.extend_from_slice(&[0, 0]);
         out.push((layers << 3) | (u8::from(nested) << 2) | 3);
+        let arrays = out.len();
         out.push(3);
         for (kind, nal_type) in [(NalKind::Vps, 32u8), (NalKind::Sps, 33), (NalKind::Pps, 34)] {
             out.push(nal_type);
             out.extend_from_slice(&(self.count(kind) as u16).to_be_bytes());
             self.extend_sets(kind, &mut out);
         }
+        for nal_type in [HEVC_PREFIX_SEI, HEVC_SUFFIX_SEI] {
+            let sei = || self.sets(NalKind::Other).filter(move |nal| hevc_type(nal[0]) == nal_type);
+            let count = sei().count();
+            if count > 0 {
+                out[arrays] += 1;
+                out.push(nal_type);
+                out.extend_from_slice(&(count as u16).to_be_bytes());
+                sei().for_each(|nal| extend_prefixed(nal, &mut out));
+            }
+        }
         Ok(out)
     }
 
     fn extend_sets(&self, kind: NalKind, out: &mut Vec<u8>) {
-        for set in self.sets(kind) {
-            out.extend_from_slice(&(set.len() as u16).to_be_bytes());
-            out.extend_from_slice(set);
-        }
+        self.sets(kind).for_each(|set| extend_prefixed(set, out));
     }
+}
+
+fn extend_prefixed(nal: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+    out.extend_from_slice(nal);
+}
+
+fn hevc_type(first: u8) -> u8 {
+    (first >> 1) & 0x3F
+}
+
+fn is_sei(codec: NalCodec, first: u8) -> bool {
+    codec == NalCodec::H265 && matches!(hevc_type(first), HEVC_PREFIX_SEI | HEVC_SUFFIX_SEI)
 }
 
 pub(crate) fn avcc_extended(profile: u8) -> bool {
@@ -285,6 +333,7 @@ fn set_id(codec: NalCodec, kind: NalKind, nal: &[u8]) -> Option<u16> {
             reader.u(24);
             (reader.ue(), H264_SPS_ID_MAX)
         }
+        (NalCodec::H264, NalKind::SpsExt) => (reader.ue(), H264_SPS_ID_MAX),
         (NalCodec::H264, NalKind::Pps) => (reader.ue(), H264_PPS_ID_MAX),
         (NalCodec::H265, NalKind::Vps) => (reader.u(4), HEVC_VPS_ID_MAX),
         (NalCodec::H265, NalKind::Sps) => {

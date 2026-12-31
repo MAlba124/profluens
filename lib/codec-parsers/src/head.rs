@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use profluens_video::av1::obus;
+use profluens_video::av1::{OBU_METADATA, next_obu, obus};
 
 use crate::annexb::start_codes;
 use crate::bits::{BitReader, de_emulate};
@@ -65,7 +65,7 @@ pub fn nal_codec(family: &str) -> Option<NalCodec> {
 /// without one.
 pub fn head(family: &str, raw: &[u8]) -> Result<Vec<u8>, HeadError> {
     if let Some(codec) = nal_codec(family) {
-        return nal(codec, raw);
+        return nal(codec, raw, Source::Head);
     }
     match family {
         "av1" => av1(raw),
@@ -87,7 +87,7 @@ pub fn in_band(family: &str) -> bool {
 /// The head the sets of `bytes` make alone, empty where they make none.
 pub fn run_head(family: &str, bytes: &[u8]) -> Vec<u8> {
     if let Some(codec) = nal_codec(family) {
-        return nal(codec, bytes).unwrap_or_default();
+        return nal(codec, bytes, Source::Unit).unwrap_or_default();
     }
     match family {
         "mpeg4/asp" => vol_prefix(bytes).unwrap_or(&[]).to_vec(),
@@ -95,13 +95,14 @@ pub fn run_head(family: &str, bytes: &[u8]) -> Vec<u8> {
     }
 }
 
-fn avcc_extension_whole(rec: &[u8]) -> bool {
-    let entries_end = |at: usize, count: usize| {
-        (0..count).try_fold(at, |at, _| {
-            let len = usize::from(u16::from_be_bytes([*rec.get(at)?, *rec.get(at + 1)?]));
-            Some(at + 2 + len).filter(|&end| end <= rec.len())
-        })
+/// Calls `visit` with each SPS extension of the avcC `rec`. False for one cut short.
+fn avcc_extensions<'a>(rec: &'a [u8], mut visit: impl FnMut(&'a [u8])) -> bool {
+    let entry = |at: usize| {
+        let len = usize::from(u16::from_be_bytes([*rec.get(at)?, *rec.get(at + 1)?]));
+        rec.get(at + 2..at + 2 + len)
     };
+    let entries_end =
+        |at: usize, count: usize| (0..count).try_fold(at, |at, _| Some(at + 2 + entry(at)?.len()));
     let Some(sps_count) = rec.get(5).map(|byte| usize::from(byte & 0x1F)) else {
         return false;
     };
@@ -117,20 +118,29 @@ fn avcc_extension_whole(rec: &[u8]) -> bool {
     if sets_end == rec.len() || !avcc_extended(profile) {
         return true;
     }
-    let ext_count = rec.get(sets_end + 3).map(|&count| usize::from(count));
-    ext_count.and_then(|count| entries_end(sets_end + 4, count)).is_some()
+    let Some(&ext_count) = rec.get(sets_end + 3) else {
+        return false;
+    };
+    let ends = (0..ext_count).try_fold(sets_end + 4, |at, _| {
+        let ext = entry(at)?;
+        if ext.first().is_some_and(|&b0| NalCodec::H264.kind(b0) == NalKind::SpsExt) {
+            visit(ext);
+        }
+        Some(at + 2 + ext.len())
+    });
+    ends.is_some()
 }
 
-/// Calls `visit` with each parameter set of the avcC or hvcC `rec`. The length size, `None` for one
-/// cut short, an avcC in its SPS extensions too.
+/// Calls `visit` with each NAL unit of the avcC or hvcC `rec`. The length size, `None` for one cut
+/// short, an avcC in its SPS extensions too.
 fn each_set<'a>(codec: NalCodec, rec: &'a [u8], mut visit: impl FnMut(&'a [u8])) -> Option<u8> {
-    let each = |start: usize, end: usize| {
+    let mut each = |start: usize, end: usize| {
         if start < end {
             visit(&rec[start..end]);
         }
     };
     match codec {
-        NalCodec::H264 => prefixed::avcc(rec, each).filter(|_| avcc_extension_whole(rec)),
+        NalCodec::H264 => prefixed::avcc(rec, &mut each).filter(|_| avcc_extensions(rec, visit)),
         NalCodec::H265 => prefixed::hvcc(rec, each),
     }
 }
@@ -141,7 +151,7 @@ fn hevc_sub_layers(sps: &[u8]) -> Option<u8> {
 }
 
 fn is_param_set(codec: NalCodec, nal: &[u8]) -> bool {
-    matches!(codec.kind(nal[0]), NalKind::Vps | NalKind::Sps | NalKind::Pps)
+    codec.kind(nal[0]).is_param_set()
 }
 
 fn is_sps(codec: NalCodec, nal: &[u8]) -> bool {
@@ -202,10 +212,13 @@ fn over_record(mut sets: ParamSets, codec: NalCodec, rec: &[u8]) -> Vec<u8> {
     }
     if each_set(codec, rec, |_| {}).is_some() {
         let mut carried = Ok(());
+        let own_sei = sets.has_sei();
         let _ = each_set(codec, rec, |set| {
-            if carried.is_ok() {
-                carried = sets.put(set, Put::Keep);
-            }
+            carried = match carried {
+                Ok(()) if own_sei => sets.put(set, Put::Keep),
+                Ok(()) => sets.put_of_head(set, Put::Keep),
+                failed => failed,
+            };
         });
         if carried.is_err() {
             return Vec::new();
@@ -215,6 +228,11 @@ fn over_record(mut sets: ParamSets, codec: NalCodec, rec: &[u8]) -> Vec<u8> {
 }
 
 fn record_holds(codec: NalCodec, rec: &[u8], nal: &[u8]) -> bool {
+    // the avcC of such a profile has no place for one
+    let unheld = rec.get(1).is_some_and(|&profile| !avcc_extended(profile));
+    if codec == NalCodec::H264 && unheld && codec.kind(nal[0]) == NalKind::SpsExt {
+        return true;
+    }
     let mut found = false;
     let whole = each_set(codec, rec, |set| found = found || set == nal).is_some();
     whole && found
@@ -435,11 +453,19 @@ pub fn annexb_sets(codec: NalCodec, raw: &[u8]) -> Vec<u8> {
     }
 }
 
-fn nal(codec: NalCodec, raw: &[u8]) -> Result<Vec<u8>, HeadError> {
+/// What parameter sets come from. The SEI messages of a unit are of its picture, those of a head
+/// of the stream.
+#[derive(Clone, Copy)]
+enum Source {
+    Head,
+    Unit,
+}
+
+fn nal(codec: NalCodec, raw: &[u8], from: Source) -> Result<Vec<u8>, HeadError> {
     if raw.is_empty() {
         return Ok(Vec::new());
     }
-    match table_of(codec, raw)?.record() {
+    match table_of(codec, raw, from)?.record() {
         Err(ConfigError::NoSps) => Ok(Vec::new()),
         other => other.map_err(HeadError::ParamSets),
     }
@@ -450,21 +476,25 @@ pub fn run_head_over_buffer(family: &str, rec: &[u8], bytes: &[u8]) -> Vec<u8> {
     let Some(codec) = nal_codec(family) else {
         return run_head(family, bytes);
     };
-    match table_of(codec, bytes) {
+    match table_of(codec, bytes, Source::Head) {
         Ok(sets) => over_record(sets, codec, rec),
         Err(_) => Vec::new(),
     }
 }
 
-fn table_of(codec: NalCodec, raw: &[u8]) -> Result<ParamSets, HeadError> {
+fn table_of(codec: NalCodec, raw: &[u8], from: Source) -> Result<ParamSets, HeadError> {
     let mut sets = ParamSets::new(codec);
+    let mut hold = |nal: &[u8]| match from {
+        Source::Head => sets.put_of_head(nal, Put::Replace),
+        Source::Unit => sets.put(nal, Put::Replace),
+    };
     match raw.first() {
         None => {}
         Some(&NAL_RECORD_VERSION) => {
             let mut put = Ok(());
             let whole = each_set(codec, raw, |set| {
                 if put.is_ok() {
-                    put = sets.put(set, Put::Replace);
+                    put = hold(set);
                 }
             });
             whole.ok_or(HeadError::Record)?;
@@ -472,7 +502,7 @@ fn table_of(codec: NalCodec, raw: &[u8]) -> Result<ParamSets, HeadError> {
         }
         Some(_) => {
             for (start, end) in config::nal_ranges(raw) {
-                sets.put(&raw[start..end], Put::Replace).map_err(HeadError::ParamSets)?;
+                hold(&raw[start..end]).map_err(HeadError::ParamSets)?;
             }
         }
     }
@@ -500,20 +530,28 @@ const VORBIS_FRAMING_BIT: u8 = 1;
 const OPUS_SILENT: u8 = 255;
 
 fn av1(raw: &[u8]) -> Result<Vec<u8>, HeadError> {
-    let Some((rec, obus)) = raw.split_first_chunk::<4>() else {
+    let Some((rec, framed)) = raw.split_first_chunk::<4>() else {
         return match raw.is_empty() {
             true => Ok(Vec::new()),
             false => Err(HeadError::Av1),
         };
     };
-    if rec[0] != AV1C_MARKER || !obus_framed(obus) {
+    if rec[0] != AV1C_MARKER || !obus_framed(framed) {
         return Err(HeadError::Av1);
     }
-    match config::av1c(obus) {
-        Ok((config, _)) => Ok(config),
-        Err(ConfigError::NoSequenceHeader) => Ok(vec![rec[0], rec[1], rec[2], 0]),
-        Err(_) => Err(HeadError::Av1),
+    let mut out = match config::av1c(framed) {
+        Ok((config, _)) => config,
+        Err(ConfigError::NoSequenceHeader) => vec![rec[0], rec[1], rec[2], 0],
+        Err(_) => return Err(HeadError::Av1),
+    };
+    let mut at = 0;
+    while let Ok((obu, len)) = next_obu(&framed[at..]) {
+        if obu.obu_type == OBU_METADATA {
+            out.extend_from_slice(&framed[at..at + len]);
+        }
+        at += len;
     }
+    Ok(out)
 }
 
 /// Whether an av1C may hold the OBUs of `data`, each with its size field (AV1 in ISOBMFF 2.3.3).

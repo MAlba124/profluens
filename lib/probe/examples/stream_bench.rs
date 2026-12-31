@@ -343,10 +343,7 @@ impl BenchSink {
 }
 
 fn is_param_set(codec: NalCodec, first_byte: u8) -> bool {
-    matches!(
-        codec.kind(first_byte),
-        config::NalKind::Vps | config::NalKind::Sps | config::NalKind::Pps
-    )
+    codec.kind(first_byte).is_param_set()
 }
 
 impl Element for BenchSink {

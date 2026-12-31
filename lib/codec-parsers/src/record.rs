@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+use crate::config::{NalCodec, NalKind};
+use crate::param_sets::avcc_extended;
+
 const START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
 /// An avcC or hvcC record that does not parse, with the field where it stops.
@@ -51,7 +54,26 @@ fn parse_avcc(data: &[u8]) -> Result<(Vec<u8>, usize), RecordError> {
     for _ in 0..num_pps {
         append_nal(&mut head, r.length_prefixed_u16("avcC PPS")?);
     }
+    // muxers leave the fields behind the sets out or broken, so what does not parse is none
+    let sets_len = head.len();
+    let whole = !avcc_extended(data[1]) || append_extensions(&mut head, &mut r).is_ok();
+    if !whole {
+        head.truncate(sets_len);
+    }
     Ok((head, length_size))
+}
+
+/// The SPS extensions of an avcC behind its chroma format and bit depths.
+fn append_extensions(head: &mut Vec<u8>, r: &mut Cursor<'_>) -> Result<(), RecordError> {
+    r.skip(3, "avcC chroma format and bit depths")?;
+    for _ in 0..r.u8("avcC numOfSequenceParameterSetExt")? {
+        let ext = r.length_prefixed_u16("avcC SPS extension")?;
+        if ext.first().is_none_or(|&b0| NalCodec::H264.kind(b0) != NalKind::SpsExt) {
+            return Err(RecordError::Malformed("avcC SPS extension type"));
+        }
+        append_nal(head, ext);
+    }
+    Ok(())
 }
 
 /// `HEVCDecoderConfigurationRecord` (ISO/IEC 14496-15 section 8.3.3.1).
@@ -154,6 +176,24 @@ mod tests {
         want.extend_from_slice(&START_CODE);
         want.extend_from_slice(&pps);
         assert_eq!(head, want, "SPS then PPS as 4-byte start-code NALs");
+    }
+
+    #[test]
+    fn the_sps_extensions_of_an_avcc_follow_its_sets_where_they_are_whole() {
+        let sets = [1, 100, 0, 10, 0xFF, 0xE1, 0, 2, 0x67, 1, 1, 0, 2, 0x68, 2];
+        let tail = [0xFD, 0xF8, 0xF8, 1, 0, 2, 0x6D, 0xD0];
+        let (head, _) = parse_avcc(&sets).expect("avcC parses");
+        let (extended, _) = parse_avcc(&[&sets[..], &tail].concat()).expect("avcC parses");
+        assert_eq!(extended, [&head[..], &START_CODE, &tail[6..]].concat());
+        for cut in 0..tail.len() {
+            assert_eq!(parse_avcc(&[&sets[..], &tail[..cut]].concat()), Ok((head.clone(), 4)));
+        }
+        let mut junk = tail;
+        junk[6] = 0x67;
+        assert_eq!(parse_avcc(&[&sets[..], &junk].concat()), Ok((head.clone(), 4)), "no type 13");
+        let mut main = [&sets[..], &tail].concat();
+        main[1] = 77;
+        assert_eq!(parse_avcc(&main), Ok((head, 4)), "a profile without them");
     }
 
     #[test]

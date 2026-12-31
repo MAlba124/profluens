@@ -46,9 +46,7 @@ fn is_aud(codec: NalCodec, b0: u8) -> bool {
 pub fn length_prefixed(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) {
     for (a, b) in nal_ranges(au) {
         let nal = &au[a..b];
-        if matches!(codec.kind(nal[0]), NalKind::Vps | NalKind::Sps | NalKind::Pps)
-            || is_aud(codec, nal[0])
-        {
+        if codec.kind(nal[0]).is_param_set() || is_aud(codec, nal[0]) {
             continue;
         }
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());

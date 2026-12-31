@@ -53,9 +53,18 @@ pub enum NalCodec {
 pub enum NalKind {
     Vps,
     Sps,
+    /// H.264's sequence parameter set extension.
+    SpsExt,
     Pps,
     Vcl,
     Other,
+}
+
+impl NalKind {
+    /// Whether the codec head holds the unit in place of the pictures.
+    pub fn is_param_set(self) -> bool {
+        matches!(self, Self::Vps | Self::Sps | Self::SpsExt | Self::Pps)
+    }
 }
 
 impl NalCodec {
@@ -65,6 +74,7 @@ impl NalCodec {
                 1..=5 => NalKind::Vcl,
                 7 => NalKind::Sps,
                 8 => NalKind::Pps,
+                13 => NalKind::SpsExt,
                 _ => NalKind::Other,
             },
             Self::H265 => match (b0 >> 1) & 0x3F {
@@ -165,7 +175,7 @@ pub fn to_length_prefixed(data: &[u8], out: &mut [u8]) -> usize {
 }
 
 fn is_param_set(codec: NalCodec, b0: u8) -> bool {
-    matches!(codec.kind(b0), NalKind::Vps | NalKind::Sps | NalKind::Pps)
+    codec.kind(b0).is_param_set()
 }
 
 /// The parameter sets of an Annex B access unit onto `out`, each behind a four byte start code,
@@ -199,7 +209,7 @@ pub fn strip_param_sets(codec: NalCodec, au: &[u8], out: &mut Vec<u8>) -> bool {
 /// What a sink needs of an Annex B access unit, from one pass over it (`scan_unit`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnitScan {
-    /// It carries a VPS, SPS or PPS.
+    /// It carries a VPS, SPS, SPS extension or PPS.
     pub param_sets: bool,
     /// The TemporalId all its pictures share when each is one nothing at that sub-layer refers
     /// to, H.264 slices with nal_ref_idc 0 at 0, HEVC _N types (7.4.2.2). None without one.
@@ -214,7 +224,7 @@ impl UnitScan {
     fn add(&mut self, codec: NalCodec, nal: &[u8], vcl: &mut bool) -> bool {
         let head = nal[0];
         match codec.kind(head) {
-            NalKind::Vps | NalKind::Sps | NalKind::Pps => {
+            NalKind::Vps | NalKind::Sps | NalKind::SpsExt | NalKind::Pps => {
                 self.param_sets = true;
                 return false;
             }

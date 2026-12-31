@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use profluens_codec_parsers::config::{NalCodec, NalKind, nal_ranges};
+use profluens_codec_parsers::config::{NalCodec, nal_ranges};
 use profluens_containers::mkv::Reframer;
 use profluens_containers::mp4::chapters::{
     self, ChapterTrack, MAX_SAMPLE_READ, MAX_SAMPLES, TextAt,
@@ -143,7 +143,7 @@ fn streams(file: &[u8], knob: u8) {
     let kept: Vec<&[u8]> = nal_ranges(units).map(|(from, to)| &units[from..to]).collect();
     let stated: Vec<&[u8]> = nal_ranges(head)
         .map(|(from, to)| &head[from..to])
-        .filter(|unit| !matches!(codec.kind(unit[0]), NalKind::Vps | NalKind::Sps | NalKind::Pps))
+        .filter(|unit| !codec.kind(unit[0]).is_param_set())
         .filter(|unit| match codec {
             NalCodec::H264 => unit[0] & 0x1F != 9,
             NalCodec::H265 => unit[0] >> 1 & 0x3F != 35,

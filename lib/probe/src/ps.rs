@@ -47,6 +47,7 @@ pub(crate) fn describe(head: &[u8], tail: &[u8], d: &mut Desc) -> Result<u64, Op
                 if let Some((rate, channels)) = es::audio(family, &s.sniff) {
                     (t.rate, t.channels) = (rate, channels);
                 }
+                t.mpeg_layer = es::mpeg_layer(family, &s.sniff);
             }
         }
         d.push(t);

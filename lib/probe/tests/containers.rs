@@ -317,6 +317,117 @@ fn an_flv_describes_what_its_head_states() {
     assert_eq!(log, [Need { at: 0, len: 1000 }, Need { at: 1000, len: b.len() - 1000 }]);
 }
 
+fn layers(file: &[u8]) -> Vec<(&'static str, u8)> {
+    open(file).tracks.iter().map(|track| (track.family, track.mpeg_layer)).collect()
+}
+
+/// The three layers of MPEG audio share a family, a decoder may know only the third.
+#[test]
+fn a_track_of_mpeg_audio_states_its_layer() {
+    use profluens_containers::mkv::{MatroskaWriter, TrackConfig};
+
+    let mkv = |codec: &'static str, rate: f64, frame: &[u8]| {
+        let mut w = MatroskaWriter::new(vec![TrackConfig::audio(1, codec, Vec::new(), rate, 2, 0)]);
+        let mut file = Vec::new();
+        w.write_header(&mut file).unwrap();
+        w.write_frame(&mut file, 1, 0, frame, true).unwrap();
+        w.finalize(&mut file);
+        file
+    };
+    for (codec, layer) in [("A_MPEG/L1", 1), ("A_MPEG/L2", 2), ("A_MPEG/L3", 3)] {
+        assert_eq!(layers(&mkv(codec, 48_000.0, &[1; 32])), [("mp3", layer)], "{codec}");
+    }
+    assert_eq!(layers(&mkv("A_AC3", 48_000.0, &[1; 32])), [("ac3", 0)]);
+    // layer II at 192 kbit/s and 48 kHz, read as the track states no rate
+    let mut frame = vec![0u8; 576];
+    frame[..4].copy_from_slice(&[0xFF, 0xFD, 0xA4, 0x00]);
+    assert_eq!(layers(&mkv("A_MPEG/L3", 0.0, &frame)), [("mp3", 2)], "its frame over its id");
+
+    let containers = "plugins/containers/tests/fixtures";
+    for (name, at, layer) in [
+        ("bare/tone.mp3", 0, 3),
+        ("flv/flv1_mp3.flv", 1, 3),
+        ("mpegts/audio_mp2.ts", 0, 2),
+        ("ps/mpeg2_mp2.vob", 1, 2),
+    ] {
+        assert_eq!(layers(&fixture(&format!("{containers}/{name}")))[at], ("mp3", layer), "{name}");
+    }
+
+    // the esds of an MP4 names MPEG audio and no layer, a QuickTime entry does
+    let mut mp4 = fixture(&format!("{containers}/mp4/tiny_av.mp4"));
+    let entry = mp4.windows(4).position(|w| w == b"mp4a").unwrap();
+    for (kind, layer) in [(b".mp1", 1), (b".mp2", 2), (b".mp3", 3), (b"ms\0\x55", 3)] {
+        mp4[entry..entry + 4].copy_from_slice(kind);
+        assert_eq!(layers(&mp4)[1], ("mp3", layer), "{}", kind.escape_ascii());
+    }
+
+    let avi = fixture(&format!("{containers}/avi/tiny.avi"));
+    let strf = avi.windows(4).rposition(|w| w == b"strf").unwrap() + 8;
+    let junk = u32::from_le_bytes(avi[strf + 22..strf + 26].try_into().unwrap());
+    let tagged = |tag: u16, head_layer: u16| {
+        let mut avi = avi.clone();
+        // the 22 octets behind a WAVEFORMATEX taken from the JUNK that follows
+        avi[strf - 4..strf].copy_from_slice(&40u32.to_le_bytes());
+        avi[strf + 18..strf + 40].fill(0);
+        avi[strf + 40..strf + 44].copy_from_slice(b"JUNK");
+        avi[strf + 44..strf + 48].copy_from_slice(&(junk - 22).to_le_bytes());
+        avi[strf..strf + 2].copy_from_slice(&tag.to_le_bytes());
+        avi[strf + 18..strf + 20].copy_from_slice(&head_layer.to_le_bytes());
+        layers(&avi)[1]
+    };
+    assert_eq!(tagged(0x55, 1), ("mp3", 3), "WAVE_FORMAT_MPEGLAYER3");
+    assert_eq!(tagged(0x50, 2), ("mp3", 2), "WAVE_FORMAT_MPEG by its fwHeadLayer");
+    assert_eq!(tagged(0x50, 4), ("mp3", 3), "a bit a layer");
+    assert_eq!(tagged(0x50, 0), ("mp3", 0), "none stated");
+}
+
+/// The size of a frame of 576 octets in a Xiph lace reads as the header of a layer I one.
+#[test]
+fn the_sizes_of_a_lace_are_no_mpeg_audio_header() {
+    use profluens_containers::mkv::{MatroskaWriter, TrackConfig};
+
+    let mut frame = vec![0u8; 576];
+    frame[..4].copy_from_slice(&[0xFF, 0xFD, 0xA4, 0x00]);
+    let laced = [&[1, 0xFF, 0xFF, 0x42][..], &frame, &frame].concat();
+    // no rate stated, so the first block is read for it
+    let track = TrackConfig::audio(1, "A_MPEG/L2", Vec::new(), 0.0, 2, 0);
+    let mut writer = MatroskaWriter::new(vec![track]);
+    let mut file = Vec::new();
+    writer.write_header(&mut file).unwrap();
+    writer.write_frame(&mut file, 1, 0, &laced, true).unwrap();
+    writer.finalize(&mut file);
+    let at = file.windows(laced.len()).position(|bytes| bytes == laced).unwrap();
+    // the flags of the block, Xiph lacing
+    file[at - 1] |= 0x02;
+    let opened = open(&file);
+    let track = &opened.tracks[0];
+    assert_eq!((track.family, track.mpeg_layer, track.rate), ("mp3", 2, 48_000));
+}
+
+/// The times in the text of a cue count from the cue in Matroska's own WebVTT, which WebM's shares
+/// a family with.
+#[test]
+fn the_webvtt_whose_times_count_from_the_cue_is_told_apart() {
+    use profluens_containers::mkv::{MatroskaWriter, TrackConfig};
+
+    for (codec, family, relative) in [
+        ("S_TEXT/WEBVTT", "subtitle/vtt", true),
+        ("D_WEBVTT/SUBTITLES", "subtitle/vtt", false),
+        ("D_WEBVTT/CAPTIONS", "subtitle/vtt", false),
+        ("S_TEXT/UTF8", "subtitle/srt", false),
+    ] {
+        let track = TrackConfig::audio(1, codec, Vec::new(), 0.0, 0, 0);
+        let mut w = MatroskaWriter::new(vec![track]);
+        let mut file = Vec::new();
+        w.write_header(&mut file).unwrap();
+        w.write_frame(&mut file, 1, 0, b"a <00:00:01.000>b", true).unwrap();
+        w.finalize(&mut file);
+        let opened = open(&file);
+        let track = &opened.tracks[0];
+        assert_eq!((track.family, track.cue_relative), (family, relative), "{codec}");
+    }
+}
+
 /// Every kind the sniff tells opens, none is refused as unsupported.
 #[test]
 fn every_kind_the_sniff_tells_opens() {

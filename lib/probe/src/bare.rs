@@ -1,4 +1,4 @@
-use profluens_containers::bare::{BareHead, RawTags};
+use profluens_containers::bare::{BareHead, Codec, RawTags};
 
 use crate::{Desc, TrackDesc, TrackKind, layout};
 
@@ -14,6 +14,9 @@ pub(crate) fn describe(h: &BareHead, raw: &RawTags, d: &mut Desc) {
     t.delay_ns = h.ns(u64::from(h.gapless.0)).max(0) as u64;
     t.duration_ns = h.duration_ns.max(0) as u64;
     t.audio_end_ns = h.audio_end_ns();
+    if let Codec::Mpa { stream } = h.codec {
+        t.mpeg_layer = stream.layer;
+    }
     d.push(t);
     let Some(t) = d.tracks.last_mut() else { return };
     // `Desc::push` reads codec heads only, a FLAC's comments are not in its head

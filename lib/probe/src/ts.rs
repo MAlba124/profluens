@@ -274,6 +274,7 @@ impl State {
             if let Some((rate, channels)) = es::audio(family, sniff) {
                 (t.rate, t.channels) = (rate, channels);
             }
+            t.mpeg_layer = es::mpeg_layer(family, sniff);
             d.push(t);
             if hdr10plus
                 && nal.is_some()

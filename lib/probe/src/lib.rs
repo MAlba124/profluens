@@ -206,6 +206,12 @@ pub struct TrackDesc {
     /// The speakers of an audio track as its head or a FLAC's comment states them, a WAVE
     /// `dwChannelMask` bit each (`profluens_audio::layout`), as many as its channels.
     pub layout: u64,
+    /// The layer of an `mp3` track, 1 to 3, by its frames where the container leaves that to them.
+    /// 0 where none is stated, as an MP4 `esds` names MPEG audio alone.
+    pub mpeg_layer: u8,
+    /// The times in the text of its cues count from the start of the cue, as a Matroska
+    /// `S_TEXT/WEBVTT` track has them. False for any other, WebM's `D_WEBVTT` too.
+    pub cue_relative: bool,
     /// The NAL length prefix size of the stored units, 0 for Annex B or codecs without NALs.
     pub nal_length: u8,
     /// Its units are PES payloads a frame may lie across, a parser frames them. The program
@@ -277,6 +283,8 @@ impl TrackDesc {
             colour: StreamColor::default(),
             chroma: Chroma::Unknown,
             layout: 0,
+            mpeg_layer: 0,
+            cue_relative: false,
             nal_length: 0,
             unframed: false,
             duration_ns: 0,

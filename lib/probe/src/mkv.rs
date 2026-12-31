@@ -174,6 +174,13 @@ fn track(t: &Track, d: &mut Desc) {
     out.default = t.flag_default;
     out.forced = t.flag_forced;
     out.channels = t.channels.min(u32::from(u16::MAX)) as u16;
+    out.mpeg_layer = match t.codec_id.as_str() {
+        "A_MPEG/L1" => 1,
+        "A_MPEG/L2" => 2,
+        "A_MPEG/L3" => 3,
+        _ => 0,
+    };
+    out.cue_relative = t.codec_id == "S_TEXT/WEBVTT";
     // an HE-AAC track decodes at its output rate, twice its core rate, stated or signalled, and one
     // with parametric stereo to two channels
     let output = t.output_sampling_frequency;
@@ -501,6 +508,9 @@ impl Lead<'_> {
         };
         if sound {
             t.rate = crate::es::audio(t.family, bytes).map_or(0, |(rate, _)| rate);
+            if let layer @ 1.. = crate::es::mpeg_layer(t.family, bytes) {
+                t.mpeg_layer = layer;
+            }
         } else if let Some(head) = vp9_head(bytes) {
             t.depth = if t.depth == 0 { head.depth } else { t.depth };
             if t.chroma == Chroma::Unknown {

@@ -156,6 +156,8 @@ pub(crate) fn describe(head: &[u8], d: &mut Desc) -> Result<(u64, u64), OpenErro
                 if a != Audio::Pcm && a != Audio::PcmLe {
                     t.depth = 0;
                 }
+                // the codec id names layer III
+                t.mpeg_layer = if family == "mp3" { 3 } else { 0 };
                 d.push(t);
             }
             None => d.skip(2, "bytes", SkipWhy::NoFamily),

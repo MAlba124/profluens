@@ -83,6 +83,13 @@ pub(crate) fn describe(
             out.rate = s.samples_per_sec;
             out.depth = s.valid_bits().min(255) as u8;
             out.bitrate = u64::from(s.avg_bytes_per_sec) * 8;
+            out.mpeg_layer = match (s.format_tag, s.strf.get(18..20)) {
+                (0x0055, _) => 3,
+                // the fwHeadLayer of an MPEG1WAVEFORMAT, a bit a layer
+                (0x0050, Some(&[layer @ (1 | 2), 0])) => layer,
+                (0x0050, Some(&[4, 0])) => 3,
+                _ => 0,
+            };
         }
         (out.width, out.height) = (s.width, s.height);
         if kind == TrackKind::Video {

@@ -6,6 +6,7 @@ use profluens_codec_parsers::annexb::{start_code, start_codes};
 use profluens_codec_parsers::bits::BitReader;
 use profluens_codec_parsers::config::{NalCodec, nal_ranges};
 use profluens_codec_parsers::mpeg::{vol_body, vol_prefix};
+use profluens_codec_parsers::mpeg_audio::Header;
 use profluens_containers::bare::sync::{self, SyncKind};
 
 use crate::TrackDesc;
@@ -168,15 +169,34 @@ fn adts_at(payload: &[u8]) -> Option<Adts> {
     Adts::parse(&payload[at..]).filter(|a| a.channel_config > 0)
 }
 
+/// The header of the first MPEG audio frame in `payload` with the next one behind it. Where none
+/// has, the first that parses, which the bytes ahead of a frame can do too.
+fn mpeg_audio(payload: &[u8]) -> Option<Header> {
+    let mut alone = None;
+    for at in 0..payload.len().saturating_sub(3) {
+        let Some(header) = Header::parse(&payload[at..]) else { continue };
+        let Some(len) = header.frame_len() else { continue };
+        let next = payload.get(at + len..).and_then(Header::parse);
+        if next.is_some_and(|next| next.same_stream(&header)) {
+            return Some(header);
+        }
+        alone = alone.or(Some(header));
+    }
+    alone
+}
+
+/// The layer of the first frame in `payload` for an `mp3` track, 0 where none is.
+pub(crate) fn mpeg_layer(family: &str, payload: &[u8]) -> u8 {
+    let header = if family == "mp3" { mpeg_audio(payload) } else { None };
+    header.map_or(0, |header| header.layer)
+}
+
 /// The rate and channels the first frame of `family` audio in `payload` states.
 pub(crate) fn audio(family: &str, payload: &[u8]) -> Option<(u32, u16)> {
     let kind = match family {
         "aac" => return adts_at(payload).map(|a| (a.rate(), a.channels() as u16)),
         "mp3" => {
-            let h = (0..payload.len().saturating_sub(3)).find_map(|i| {
-                let h = profluens_codec_parsers::mpeg_audio::Header::parse(&payload[i..])?;
-                h.frame_len().map(|_| h)
-            })?;
+            let h = mpeg_audio(payload)?;
             return Some((h.sample_rate_hz, u16::from(h.channel_count())));
         }
         "ac3" => SyncKind::Ac3,
@@ -243,5 +263,18 @@ mod tests {
         assert_eq!(audio("mp3", &mp2), Some((48_000, 2)));
         assert_eq!(audio("dts", &[0x7F, 0xFE]), None);
         assert_eq!(audio("vorbis", &[]), None);
+    }
+
+    #[test]
+    fn a_header_with_the_next_frame_behind_it_goes_ahead_of_one_alone() {
+        // layer II at 192 kbit/s and 48 kHz
+        let mut frame = [0u8; 576];
+        frame[..4].copy_from_slice(&[0xFF, 0xFD, 0xA4, 0x00]);
+        // reads as layer I at 44.1 kHz, padded
+        let stray = [0xFF, 0xFF, 0x42, 0xFF];
+        let read = |payload: &[u8]| (audio("mp3", payload), mpeg_layer("mp3", payload));
+        assert_eq!(read(&[&stray[..], &frame, &frame].concat()), (Some((48_000, 2)), 2));
+        assert_eq!(read(&[&[0; 3][..], &frame].concat()), (Some((48_000, 2)), 2), "one frame");
+        assert_eq!(read(&frame[..64]), (Some((48_000, 2)), 2), "the start of one");
     }
 }

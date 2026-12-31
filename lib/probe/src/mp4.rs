@@ -122,6 +122,12 @@ fn tracks_into(tracks: &[Track], d: &mut Desc) -> Result<u64, OpenError> {
         out.forced = t.forced;
         out.channels = e.channels.min(u32::from(u16::MAX)) as u16;
         out.rate = e.sample_rate;
+        out.mpeg_layer = match &e.kind {
+            b".mp1" => 1,
+            b".mp2" => 2,
+            b".mp3" | b"mp3 " | b"ms\0\x55" => 3,
+            _ => 0,
+        };
         out.depth = match kind {
             TrackKind::Video => match family {
                 "h265/annexb" | "av1" => {

@@ -835,8 +835,14 @@ struct PadTrack {
     gap: Option<u64>,
     /// A track of captions, see `is_caption`.
     caption: bool,
-    /// A caption without a duration, waiting for its track's next block to end it.
+    /// A caption without a duration, waiting for its track's next block to end it, or the start of
+    /// a PGS display set, whose rest is in the next blocks.
     cue: Option<Out>,
+    pgs: bool,
+    /// `cue` is a PGS display set without its end yet.
+    open: bool,
+    /// The last display set had no end, so none is waited for until one has.
+    endless: bool,
     /// A frame of the track was dropped, the next one out is marked a discontinuity.
     discont: bool,
     /// Its blocks are timed in decode order and it may show out of it, its frames held until
@@ -846,6 +852,20 @@ struct PadTrack {
 
 #[cfg(feature = "mkv_demux")]
 impl PadTrack {
+    /// The caption that waited, a PGS display set as far as it came.
+    fn let_go(&mut self) -> Option<Out> {
+        let cue = self.cue.take()?;
+        self.endless |= std::mem::take(&mut self.open);
+        Some(cue)
+    }
+
+    /// A restart went back, the blocks of a display set that waits may come again.
+    fn went_back(&mut self) {
+        if let Some(cue) = self.cue.as_mut().filter(|_| self.pgs) {
+            cue.again = Some(0);
+        }
+    }
+
     /// Whether every consumer of the pad names the stored family ahead of Annex B. Then the
     /// blocks go out untouched, neither rewritten here nor scanned for start codes there. A
     /// consumer that takes any family is one of Annex B, as it always was.
@@ -1077,6 +1097,10 @@ struct Out {
     discard_ns: u64,
     /// The Cluster it was walked in, 0 for one pushed or read by its cue.
     cluster: u64,
+    /// The blocks joined in it.
+    blocks: u16,
+    /// Up to where its blocks were read again, none when no restart went back since.
+    again: Option<usize>,
 }
 
 #[cfg(feature = "mkv_demux")]
@@ -1095,6 +1119,8 @@ impl Out {
             t35: Bytes::Owned(t35),
             discard_ns,
             cluster: 0,
+            blocks: 1,
+            again: None,
         }
     }
 
@@ -1103,6 +1129,34 @@ impl Out {
             Bytes::Owned(data) => data,
             Bytes::View(view, _) => view.data(),
         }
+    }
+
+    /// Whether `next` has the time and the size to be of the PGS display set this one starts.
+    fn takes_on(&self, next: &Out) -> bool {
+        self.pts_ns == next.pts_ns && self.data().len() + next.data().len() <= codec::PGS_SET_MAX
+    }
+
+    /// `more` behind its bytes, which are its own as one that waits has them.
+    fn join(&mut self, more: &[u8]) {
+        if let Bytes::Owned(data) = &mut self.bytes {
+            data.extend_from_slice(more);
+        }
+        (self.blocks, self.again) = (self.blocks.saturating_add(1), None);
+    }
+
+    /// Whether `block` is one joined in this PGS display set, read again behind a restart. They
+    /// come in their order, the first ones not where the restart lies among them.
+    fn holds(&mut self, block: &[u8]) -> bool {
+        let Some(mut at) = self.again else { return false };
+        let data = self.data();
+        while let Some(&[_, high, low]) = data.get(at..).and_then(<[u8]>::first_chunk) {
+            if data[at..].starts_with(block) {
+                self.again = Some(at + block.len());
+                return true;
+            }
+            at += 3 + usize::from(u16::from_be_bytes([high, low]));
+        }
+        false
     }
 
     /// Views into a window let go, the bytes copied into the reader's recycled buffers.
@@ -2589,6 +2643,8 @@ impl MkvDemux {
                 t35,
                 discard_ns,
                 cluster: p.cluster,
+                blocks: 1,
+                again: None,
             });
         }
     }
@@ -2625,6 +2681,8 @@ impl MkvDemux {
             t35: addition.map_or(Bytes::Owned(empty()), |view| Bytes::View(view, false)),
             discard_ns: 0,
             cluster: 0,
+            blocks: 1,
+            again: None,
         })
     }
 
@@ -2744,13 +2802,14 @@ impl MkvDemux {
     /// A caption without a duration ends at its track's next cue, by the Cues at once, else held
     /// until that block is read. It goes without one once a frame of another track is
     /// [`CUE_WAIT_NS`] past it and past the presentation `point`, so a seek's run up to its
-    /// target still ends the captions it passes. `None` when `frame` was held or a copy of the
+    /// target still ends the captions it passes. The blocks of a PGS display set wait for its end
+    /// the same way and go out as one. `None` when `frame` was held or a copy of the
     /// held one.
     fn cue_out(&mut self, idx: usize, mut frame: Out, point: u64) -> Option<(usize, Out)> {
         let pts = frame.pts_ns;
         if pts == PTS_NONE {
             // it follows the held one in its lace
-            let Some(cue) = self.pad_tracks[idx].cue.take() else { return Some((idx, frame)) };
+            let Some(cue) = self.pad_tracks[idx].let_go() else { return Some((idx, frame)) };
             self.front.push_front(frame);
             return Some((idx, cue));
         }
@@ -2758,7 +2817,7 @@ impl MkvDemux {
         let due = |(i, pt): (usize, &PadTrack)| i != idx && pt.cue.as_ref().is_some_and(past);
         if let Some(late) = self.pad_tracks.iter().enumerate().position(due) {
             self.front.push_front(frame);
-            return self.pad_tracks[late].cue.take().map(|cue| (late, cue));
+            return self.pad_tracks[late].let_go().map(|cue| (late, cue));
         }
         let pt = &mut self.pad_tracks[idx];
         if !pt.caption {
@@ -2769,14 +2828,30 @@ impl MkvDemux {
             frame.duration_ns = end.map(|(end, _)| end - pts);
             frame.until_next = end.is_some_and(|(_, stated)| !stated);
         }
-        if pt.cue.as_ref().is_some_and(|c| c.pts_ns == pts && c.data() == frame.data()) {
+        let copy =
+            |c: &mut Out| c.pts_ns == pts && (c.data() == frame.data() || c.holds(frame.data()));
+        if pt.cue.as_mut().is_some_and(copy) {
             Self::recycle(&mut self.reader, frame);
             return None;
         }
-        let waiting = pt.cue.take();
+        let ends = if pt.pgs { codec::pgs_ends(frame.data()) } else { None };
+        if pt.open
+            && ends.is_some()
+            && pt.cue.as_ref().is_some_and(|cue| cue.takes_on(&frame))
+            && let Some(mut set) = pt.cue.take()
+        {
+            pt.open = false;
+            set.join(frame.data());
+            Self::recycle(&mut self.reader, frame);
+            frame = set;
+        }
+        let waiting = pt.let_go();
+        pt.endless &= ends != Some(true);
+        let goes_on = ends == Some(false) && !pt.endless;
+        pt.open = goes_on;
         let out = match frame.duration_ns {
-            Some(_) => Some(frame),
-            None => {
+            Some(_) if !goes_on => Some(frame),
+            _ => {
                 pt.cue = Some(frame.owned_in(&mut self.reader));
                 None
             }
@@ -2784,8 +2859,10 @@ impl MkvDemux {
         let Some(mut cue) = waiting else {
             return out.map(|frame| (idx, frame));
         };
-        cue.duration_ns = pts.checked_sub(cue.pts_ns).filter(|&d| d > 0);
-        cue.until_next = cue.duration_ns.is_some();
+        if cue.duration_ns.is_none() {
+            cue.duration_ns = pts.checked_sub(cue.pts_ns).filter(|&d| d > 0);
+            cue.until_next = cue.duration_ns.is_some();
+        }
         if let Some(frame) = out {
             self.front.push_front(frame);
         }
@@ -2857,6 +2934,8 @@ impl MkvDemux {
             t35,
             discard_ns,
             cluster,
+            blocks,
+            again: _,
         } = frame;
         // A picture stands on past zero. A block of sound that starts before it is not played,
         // the part behind zero neither (RFC 9559 section 11.2).
@@ -2941,13 +3020,14 @@ impl MkvDemux {
             Ok(reframed) => {
                 self.start_pad(ctx, idx, pts_ns, how, leads);
                 let pt = &mut self.pad_tracks[idx];
-                // An unstamped laced frame counts with the stamped one before it.
+                // An unstamped laced frame counts with the stamped one before it, a display set as
+                // the blocks a restart reads again.
                 pt.last = match pt.last {
                     Some((pts, n)) if pts == pts_ns || pts_ns == PTS_NONE => {
-                        Some((pts, n.saturating_add(1)))
+                        Some((pts, n.saturating_add(blocks)))
                     }
                     last if pts_ns == PTS_NONE => last,
-                    _ => Some((pts_ns, 1)),
+                    _ => Some((pts_ns, blocks)),
                 };
                 pt.last_cluster = cluster;
                 // An untagged buffer reads as unknown, which a muxer takes for a keyframe.
@@ -3431,6 +3511,7 @@ impl MkvDemux {
             // what is held is read again from `byte` on
             let kept = pt.held.partition_point(|frame| frame.cluster < byte);
             pt.held.drain(kept..).for_each(|frame| Self::recycle(&mut self.reader, frame));
+            pt.went_back();
         }
         self.pull.walk.lead = self.lead(Timestamp(at));
     }
@@ -3601,6 +3682,7 @@ impl MkvDemux {
             // A held caption stays, its block may lie before the restart, cue_out drops a copy
             // read again.
             for pt in self.pad_tracks.iter_mut().filter(|pt| pt.linked) {
+                pt.went_back();
                 pt.held.drain(..).for_each(|frame| Self::recycle(&mut self.reader, frame));
                 if let Some((pts, left)) = pt.last {
                     pt.gate = Gate::Resume { pts, left, inside: false };
@@ -5117,6 +5199,9 @@ impl Element for MkvDemux {
                 held: Vec::new(),
                 caption: is_caption(track),
                 cue: None,
+                pgs: track.codec_id == "S_HDMV/PGS",
+                open: false,
+                endless: false,
                 discont: false,
                 reorder,
             });

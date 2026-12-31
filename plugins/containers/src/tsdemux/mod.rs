@@ -301,7 +301,26 @@ struct Track {
     quiet: bool,
     /// A unit was dropped here, the next one put out carries the discontinuity.
     owed: bool,
+    /// The start of a DVB display set whose rest is in the next PES packets, its bytes in `carry`.
+    split: Option<Split>,
+    /// Its display sets come without an end segment, so none is waited for.
+    endless: bool,
 }
+
+/// The stamp and the flags of a display set joined, and the time it goes out as it is past.
+#[cfg(feature = "ts_demux")]
+#[derive(Clone, Copy)]
+struct Split {
+    pts: u64,
+    flags: BufferFlags,
+    until: u64,
+}
+
+/// How far the clock goes past a display set without its end segment. Its rest arrives before its
+/// stamp, and what moves the clock is stamped up to a second ahead of its arrival (ISO/IEC 13818-1
+/// 2.4.2.6).
+#[cfg(feature = "ts_demux")]
+const SPLIT_WAIT_NS: u64 = 1_000_000_000;
 
 #[cfg(feature = "ts_demux")]
 enum Parked {
@@ -1275,7 +1294,69 @@ impl TsDemux {
         if let Some(pages) = track.pages.filter(|_| std::mem::take(&mut track.pages_due)) {
             Self::put(ctx, park, exact, pad, stamps.map(|s| s.1), BufferFlags::HEADER, &pages);
         }
+        if track.codec == Codec::DvbSubtitle {
+            let now = clock.last_ns;
+            return Self::on_dvb(ctx, track, park, exact, now, stamps.map(|s| s.1), flags, unit);
+        }
         Self::put(ctx, park, exact, pad, stamps.map(|s| s.1), flags, unit.payload);
+    }
+
+    /// The PES packets of one stamp hold one display set (EN 300 743), which goes out whole.
+    #[allow(clippy::too_many_arguments)]
+    fn on_dvb(
+        ctx: &mut Ctx,
+        track: &mut Track,
+        park: &mut Park,
+        exact: bool,
+        now: u64,
+        pts: Option<u64>,
+        flags: BufferFlags,
+        unit: &PesUnit<'_>,
+    ) {
+        let field = unit.payload;
+        let found = es::dvb_segments(field);
+        if let Some(split) = track.split.as_mut() {
+            match found {
+                Some((end, whole))
+                    if pts == Some(split.pts) && track.carry.len() + end <= es::DVB_SET_MAX =>
+                {
+                    split.flags |= flags;
+                    track.carry.extend_from_slice(&field[2..end]);
+                    if whole {
+                        Self::let_go(ctx, track, park, exact);
+                    }
+                    return;
+                }
+                _ => {
+                    track.endless = true;
+                    Self::let_go(ctx, track, park, exact);
+                }
+            }
+        }
+        match (found, pts) {
+            (Some((end, false)), Some(pts)) if !track.endless => {
+                let until = pts.max(now).saturating_add(SPLIT_WAIT_NS);
+                track.carry.extend_from_slice(&field[..end]);
+                track.split = Some(Split { pts, flags, until });
+            }
+            _ => {
+                track.endless &= !found.is_some_and(|(_, whole)| whole);
+                if let Some(pad) = track.pad {
+                    Self::put(ctx, park, exact, pad, pts, flags, field);
+                }
+            }
+        }
+    }
+
+    /// The display set a track holds goes out as far as it came.
+    fn let_go(ctx: &mut Ctx, track: &mut Track, park: &mut Park, exact: bool) {
+        let Some(split) = track.split.take() else { return };
+        // the end marker
+        track.carry.push(0xFF);
+        if let Some(pad) = track.pad {
+            Self::put(ctx, park, exact, pad, Some(split.pts), split.flags, &track.carry);
+        }
+        track.carry.clear();
     }
 
     /// The PES stamp is the first frame starting in it (2.4.3.7), the rest follow by duration.
@@ -1398,6 +1479,7 @@ impl TsDemux {
             track.need_key = track.kind == StreamKind::Video;
             track.pages_due |= flushed;
             track.carry.clear();
+            track.split = None;
             (track.read, track.resume, track.quiet, track.owed) = (None, None, false, false);
         }
         self.clock.placed = None;
@@ -1461,18 +1543,26 @@ impl TsDemux {
         let mut rest = data;
         while let Some(event) = demux.poll(&mut rest) {
             match event {
-                crate::mpegts::Event::Pes(unit) => Self::on_unit(
-                    ctx,
-                    tracks,
-                    clock,
-                    park,
-                    grown,
-                    (measured, teller),
-                    heads,
-                    exact,
-                    (&mut *hunt, hops),
-                    &unit,
-                ),
+                crate::mpegts::Event::Pes(unit) => {
+                    Self::on_unit(
+                        ctx,
+                        tracks,
+                        clock,
+                        park,
+                        grown,
+                        (measured, teller),
+                        heads,
+                        exact,
+                        (&mut *hunt, hops),
+                        &unit,
+                    );
+                    let now = clock.last_ns;
+                    let late = |t: &&mut Track| t.split.is_some_and(|split| split.until < now);
+                    for track in tracks.iter_mut().filter(late) {
+                        track.endless = true;
+                        Self::let_go(ctx, track, park, exact);
+                    }
+                }
                 // Another program's PCR is another time base (2.4.4.9), it moves nothing played.
                 crate::mpegts::Event::Pcr { discontinuity: true, pid, offset, .. }
                     if pid == *pcr_pid =>
@@ -1512,6 +1602,9 @@ impl TsDemux {
                 }
                 _ => {}
             }
+        }
+        if end {
+            tracks.iter_mut().for_each(|track| Self::let_go(ctx, track, park, exact));
         }
         // From the next feed, what was read past the map in this one is lost.
         if !moved.is_empty() {
@@ -1553,6 +1646,7 @@ impl TsDemux {
         (track.need_key, track.owed) = (track.kind == StreamKind::Video, false);
         track.pages_due = on;
         track.carry.clear();
+        track.split = None;
         if let Some(demux) = self.demux.as_mut()
             && track.pid != PID_NONE
         {
@@ -1624,6 +1718,9 @@ impl TsDemux {
             let on = track.pad.is_some();
             track.resume = track.read.or(track.resume).filter(|_| on && n != at);
             (track.read, track.quiet) = (None, on || n == at);
+            if n == at && track.split.take().is_some() {
+                track.carry.clear();
+            }
         }
         self.feeding = None;
         if let Some(demux) = self.demux.as_mut() {
@@ -1652,7 +1749,7 @@ fn follow(tracks: &mut [Track], streams: &[StreamInfo], moved: &mut Vec<(u16, u1
         let old_pid = track.pid;
         track.pid = PID_NONE;
         track.need_key = track.kind == StreamKind::Video;
-        (track.run, track.read, track.resume) = (None, None, None);
+        (track.run, track.read, track.resume, track.split) = (None, None, None, None);
         track.carry.clear();
         if let Ok(slot) = u16::try_from(index) {
             moved.push((old_pid, slot));
@@ -1846,6 +1943,8 @@ impl Element for TsDemux {
                 need_key: kind == StreamKind::Video,
                 adts: None,
                 carry: Vec::with_capacity(es::ADTS_FRAME_MAX),
+                split: None,
+                endless: false,
                 run: None,
                 last_dts: (0, 0),
                 prefix_ns: 0,

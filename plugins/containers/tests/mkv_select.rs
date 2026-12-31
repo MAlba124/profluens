@@ -79,10 +79,11 @@ impl Element for Feed {
     }
 }
 
-static SINK_OFFERS: [OfferDesc; 5] = [
+static SINK_OFFERS: [OfferDesc; 6] = [
     OfferDesc::any("vp8"),
     OfferDesc::any("aac"),
     OfferDesc::any("subtitle/srt"),
+    OfferDesc::any("subtitle/pgs"),
     OfferDesc::any("mpeg2"),
     OfferDesc::any("bytes"),
 ];
@@ -455,6 +456,90 @@ fn a_switch_puts_out_a_caption_read_again_once() {
     assert!(r.run(&mut run, || false), "the run ends");
     run.finish().expect("finish");
     assert_eq!(stamps(&text), [800, 1_900], "once each");
+}
+
+type Whole = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
+/// Keeps the stamp in ms and the octets of what it takes.
+struct Sets(Whole);
+
+/// The time of a set of four blocks in ms and those its blocks are stored at.
+type Stored = (u64, [u64; 4]);
+
+impl Element for Sets {
+    fn desc(&self) -> &'static ElementDesc {
+        &SINK_DESC
+    }
+
+    fn process(&mut self, _ctx: &mut Ctx, mut inputs: Inputs<'_>) -> Result<Flow, Error> {
+        while let Some(buf) = inputs.pop() {
+            self.0.lock().unwrap().push((buf.pts.0 / 1_000_000, buf.memory.data().to_vec()));
+        }
+        Ok(Flow::Ok)
+    }
+}
+
+/// A PGS display set of several blocks that waits at a switch, or went out before it, comes out
+/// whole and once, whichever of its blocks the restart at 800 ms reads again.
+#[test]
+fn a_switch_puts_out_a_set_of_several_blocks_read_again_once() {
+    let segment = |kind: u8, len: u8| [&[kind, 0, len][..], &vec![kind; len as usize]].concat();
+    let set = [segment(0x16, 19), segment(0x17, 10), segment(0x15, 90), segment(0x80, 0)];
+    let films: [(&str, &[Stored]); 6] = [
+        ("whole and read again", &[(860, [860; 4])]),
+        ("without its end yet", &[(1_100, [900, 940, 980, 1_200])]),
+        ("behind one that went out", &[(820, [820; 4]), (900, [900; 4])]),
+        ("whole, its last blocks read again", &[(860, [760, 780, 820, 840])]),
+        ("without its end, some read again", &[(1_100, [760, 780, 820, 1_200])]),
+        ("ahead of the restart", &[(700, [700; 4])]),
+    ];
+    for (how, sets) in films {
+        let sound = |n| TrackConfig::audio(n, "A_AAC", HEAD.to_vec(), 48_000.0, 2, 0);
+        let pgs = TrackConfig::audio(4, "S_HDMV/PGS", Vec::new(), 0.0, 0, 0);
+        let tracks = vec![TrackConfig::vp8(1, 320, 240), sound(2), sound(3), pgs];
+        let mut writer = MatroskaWriter::new(tracks);
+        writer.enable_cues();
+        let mut stream = Vec::new();
+        writer.write_header(&mut stream).unwrap();
+        let sets = [sets, &[(1_900, [1_900; 4])]].concat();
+        for ms in (0..END_MS).step_by(20) {
+            let mut put = |track, at: u64, data: &[u8], key| {
+                writer.write_frame(&mut stream, track, at * 1_000_000, data, key).unwrap();
+            };
+            if ms % 40 == 0 {
+                put(1, ms, &[1, (ms / 40) as u8], ms % 400 == 0);
+            }
+            put(2, ms, &[2, (ms / 20) as u8], true);
+            put(3, ms, &[3, (ms / 20) as u8], true);
+            for (at, stored) in &sets {
+                for (part, _) in set.iter().zip(stored).filter(|(_, stored)| **stored == ms) {
+                    put(4, *at, part, true);
+                }
+            }
+        }
+        writer.finalize(&mut stream);
+        let mut r = Rig::new(&stream);
+        let ((_, video), (old, first)) = (r.play(0), r.play(1));
+        let taken = Arc::default();
+        let pad = r.p.select(r.demux, 3).expect("select");
+        let sink = r.p.add(Sets(Arc::clone(&taken)));
+        r.p.link(r.demux.src(pad), sink.sink(SinkPad(0))).expect("pad -> sink");
+        let mut run = r.p.step(Arc::new(r.clock.clone())).expect("step");
+        let played = Arc::clone(&first);
+        assert!(!r.run(&mut run, || stamps(&played).last().is_some_and(|ms| *ms >= 1_000)));
+        let key = 800_000_000;
+        let &(_, byte) = cues_of(&stream).iter().find(|cue| cue.0 == key).expect("the key's cue");
+        let (_, _second) = r.play(2);
+        r.p.remove(old, Leave::Cut).expect("remove");
+        let position = Timestamp(1_000_000_000);
+        let targets = [(r.src, byte, Timestamp(key)), (r.demux, byte, position)];
+        r.p.commit_at(position, &targets).expect("commit");
+        assert!(r.run(&mut run, || false), "the run ends");
+        run.finish().expect("finish");
+        let want: Vec<_> = sets.iter().map(|(at, _)| (*at, set.concat())).collect();
+        assert_eq!(*taken.lock().unwrap(), want, "{how}");
+        assert_eq!(stamps(&video), every(40, 0), "{how}");
+    }
 }
 
 /// Keeps every buffer it takes until it is taken out, a sink whose link waits.

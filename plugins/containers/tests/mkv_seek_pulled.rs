@@ -470,12 +470,21 @@ fn a_grown_index_takes_random_access_points_by_their_nal_types() {
 /// Pictures 40 ms apart, a flagged and cued key each `per` of them, `rap` of the key's count
 /// saying whether it is an IDR or a non-IDR I slice with no recovery point SEI.
 fn avc_keyed(keys: u64, per: u64, rap: &dyn Fn(u64) -> bool) -> Vec<u8> {
+    avc_beside(keys, per, rap, &[])
+}
+
+/// [`avc_keyed`] with a PGS display set of a block for each of `parts` behind picture 22 of every
+/// second before 16 s.
+fn avc_beside(keys: u64, per: u64, rap: &dyn Fn(u64) -> bool, parts: &[Vec<u8>]) -> Vec<u8> {
     const AVCC: [u8; 21] = [
         1, 0x42, 0xC0, 0x1E, 0xFF, 0xE1, 0, 5, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 1, 0, 5, 0x68, 0xCB,
         0x83, 0xCB, 0x20,
     ];
-    let mut w =
-        MatroskaWriter::new(vec![TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 96, 64)]);
+    let mut tracks = vec![TrackConfig::video(1, "V_MPEG4/ISO/AVC", AVCC.to_vec(), 96, 64)];
+    if !parts.is_empty() {
+        tracks.push(TrackConfig::audio(2, "S_HDMV/PGS", Vec::new(), 0.0, 0, 0));
+    }
+    let mut w = MatroskaWriter::new(tracks);
     w.enable_cues();
     let mut out = Vec::new();
     w.write_header(&mut out).unwrap();
@@ -489,6 +498,9 @@ fn avc_keyed(keys: u64, per: u64, rap: &dyn Fn(u64) -> bool) -> Vec<u8> {
         let key = n % per == 0;
         let header = if key && rap(n / per) { 0x65 } else { 0x41 };
         w.write_frame(&mut out, 1, n * 40 * MS, &unit(header), key).unwrap();
+        for part in parts.iter().filter(|_| n % 25 == 22 && n < 400) {
+            w.write_frame(&mut out, 2, n * 40 * MS, part, true).unwrap();
+        }
     }
     w.finalize(&mut out);
     sized(out)
@@ -594,6 +606,27 @@ fn a_seek_past_false_keys_walks_back_to_the_idr_within_the_steps_back() {
     assert_eq!(out.first(), Some(&(v.times()[78], true)), "the IDR two cues back first");
     let at = |t: u64| out.iter().find(|f| f.0 == t).map(|f| f.1);
     assert_eq!((at(v.times()[79]), at(v.times()[80])), (Some(false), Some(false)));
+}
+
+/// The walk back reads the set ahead of the false key again, which waits for one behind it, as the
+/// last cued.
+#[test]
+fn a_walk_back_past_a_false_key_puts_out_a_set_of_several_blocks_once() {
+    let segment = |kind: u8, len: u8| [&[kind, 0, len][..], &vec![kind; len as usize]].concat();
+    let parts = [segment(0x16, 19), segment(0x17, 10), segment(0x15, 90), segment(0x80, 0)];
+    let file = avc_beside(100, 5, &|k| k % 3 == 0, &parts);
+    let ran = play_capped(&file, 16_100 * MS);
+    assert_eq!(ran.after_flush(0).first(), Some(&(15_600 * MS, true)), "the IDR two cues back");
+    let from = ran.seen.iter().rposition(|(pad, seen)| *pad == 1 && *seen == Seen::Flush).unwrap();
+    let sets: Vec<(u64, usize)> = ran.seen[from..]
+        .iter()
+        .filter_map(|(pad, seen)| match seen {
+            Seen::Frame { pts: Some(pts), len, .. } if *pad == 1 => Some((pts / MS, *len)),
+            _ => None,
+        })
+        .collect();
+    let want: Vec<_> = (8..16).map(|sec| (sec * 1_000 + 880, parts.concat().len())).collect();
+    assert_eq!(sets, want);
 }
 
 /// 10 s of pictures, a keyframe each 2 s, beside 120 s of sound.

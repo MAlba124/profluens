@@ -311,6 +311,57 @@ fn a_caption_without_a_block_duration_ends_at_its_tracks_next_by_the_cues() {
     }
 }
 
+/// Old files have a block for each segment of a PGS set, all of one time. They go out as one with
+/// the duration of the first, however the captions are read.
+#[test]
+fn a_pgs_set_of_several_blocks_goes_out_whole() {
+    let segment = |kind: u8, len: u8| [&[kind, 0, len][..], &vec![kind; len as usize]].concat();
+    let set = [segment(0x16, 19), segment(0x17, 10), segment(0x15, 90), segment(0x80, 0)];
+    // the sets behind `endless` have an end
+    let film = |endless: u64, cues: bool| {
+        let pgs = TrackConfig::audio(2, "S_HDMV/PGS", Vec::new(), 0.0, 0, 0);
+        let mut w = MatroskaWriter::new(vec![TrackConfig::vp8(1, 320, 240), pgs]);
+        if cues {
+            w.enable_cues();
+        }
+        w.set_duration_ns(10_000 * MS);
+        let mut out = Vec::new();
+        w.write_header(&mut out).unwrap();
+        for t in (0..10_000u64).step_by(40) {
+            w.write_frame(&mut out, 1, t * MS, &[7; 2_000], t % 1_000 == 0).unwrap();
+            if t % 800 == 0 {
+                for part in &set[..if t < endless { 3 } else { 4 }] {
+                    w.write_frame(&mut out, 2, t * MS, part, true).unwrap();
+                }
+            }
+        }
+        w.finalize(&mut out);
+        out
+    };
+    for (cues, pull, tracks) in [
+        (false, false, &[1u64, 2][..]),
+        (false, true, &[1, 2]),
+        (true, true, &[1, 2]),
+        (true, true, &[2]),
+    ] {
+        let how = format!("cues {cues}, pull {pull}, {tracks:?}");
+        let (got, _) = run_timed(&film(0, cues), pull, tracks, None);
+        let pgs = got.last().unwrap();
+        assert_eq!(spans(pgs), each_until_the_next(800), "{how}");
+        assert!(pgs.iter().all(|(_, _, bytes)| *bytes == set.concat()), "{how}");
+        // the first shows that the track has no end segments, the others wait for none
+        let (got, _) = run_timed(&film(u64::MAX, cues), pull, tracks, None);
+        let pgs = got.last().unwrap();
+        assert_eq!(pgs[0].2, set[..3].concat(), "{how}");
+        assert_eq!(pgs.len(), 1 + 12 * 3, "{how}");
+        // the end of the third is not joined to it, the ones behind it are whole again
+        let (got, _) = run_timed(&film(1_600, cues), pull, tracks, None);
+        let pgs = got.last().unwrap();
+        assert_eq!(pgs.len(), 1 + 3 + 4 + 10, "{how}");
+        assert!(pgs[8..].iter().all(|(_, _, bytes)| *bytes == set.concat()), "{how}");
+    }
+}
+
 #[test]
 fn an_uncued_caption_ends_at_its_next_block_read_within_the_wait() {
     let file = captioned(800, false);
@@ -689,6 +740,22 @@ fn a_caption_track_goes_on_when_another_leaves_or_joins() {
             } else {
                 assert!(second.len() < alone.len(), "it left ahead of the end, {how}");
             }
+        }
+    }
+}
+
+/// A display set that waits, whole or not, is not joined with its own blocks at a link change.
+#[test]
+fn a_set_of_several_blocks_goes_out_once_when_another_caption_track_leaves() {
+    let segment = |kind: u8, len: u8| [&[kind, 0, len][..], &vec![kind; len as usize]].concat();
+    let set = [segment(0x16, 19), segment(0x17, 10), segment(0x15, 90), segment(0x80, 0)];
+    let file = two_captioned("S_HDMV/PGS", &|_, _| set.to_vec());
+    let alone = run_timed(&file, true, &[2], None).0.remove(0);
+    assert_eq!(alone.len(), 600);
+    for count in [1, 5, 20, 50, 150] {
+        for joins in [false, true] {
+            let [first, _] = beside_a_change(&file, count, joins);
+            assert_eq!(first, alone, "joins {joins} behind {count}");
         }
     }
 }

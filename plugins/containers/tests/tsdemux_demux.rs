@@ -405,6 +405,173 @@ fn dvb_subtitles_leave_whole_behind_their_page_ids() {
     }
 }
 
+/// A DVB subtitle PES data field of a segment of each of `types`, each with `len` octets.
+fn dvb_field(types: &[u8], len: usize) -> Vec<u8> {
+    let mut field = vec![0x20, 0x00];
+    for &kind in types {
+        field.extend_from_slice(&[0x0F, kind, 0, 1, (len >> 8) as u8, len as u8]);
+        field.extend(std::iter::repeat_n(kind, len));
+    }
+    field.push(0xFF);
+    field
+}
+
+/// MPEG audio on 0x101, a unit every 24 ms for `ms`, and DVB subtitles on 0x102, each field sent
+/// ahead of the audio unit at its first number of ms with its second as its stamp.
+fn captioned_ts(ms: u64, fields: &[(u64, u64, Vec<u8>)]) -> Vec<u8> {
+    let mut out = ts_section(0, &[0, 0, 0, 0, 1, 0xC1, 0, 0, 0, 1, 0xF0, 0x00]);
+    let map = [2, 0, 0, 0, 1, 0xC1, 0, 0, 0xE1, 0x01, 0xF0, 0, 0x03, 0xE1, 0x01, 0xF0, 0];
+    let subtitling = [0x59, 8, b'e', b'n', b'g', 0x10, 0, 1, 0, 1];
+    let entry = [0x06, 0xE1, 0x02, 0xF0, subtitling.len() as u8];
+    out.extend(ts_section(0x1000, &[&map[..], &entry, &subtitling].concat()));
+    let (mut audio, mut text) = (0, 0);
+    let mut fields = fields.iter().peekable();
+    for at in (0..ms).step_by(24) {
+        while let Some((_, pts, field)) = fields.next_if(|field| field.0 <= at) {
+            let pes = pes_with_pts(0xBD, 900_000 + pts * 90, field, true);
+            pes_packets(&mut out, 0x102, &mut text, &pes);
+        }
+        let pes = pes_with_pts(0xC0, 900_000 + at * 90, &[0x55; 100], true);
+        pes_packets(&mut out, 0x101, &mut audio, &pes);
+    }
+    out
+}
+
+/// A display set in several PES packets of one stamp (EN 300 743) goes out whole once its end
+/// segment came, or without one at the next stamp, a little past its own or at the end.
+#[test]
+fn a_dvb_display_set_in_several_packets_goes_out_whole() {
+    const MS: u64 = 1_000_000;
+    let captions = |ms: u64, fields: &[(u64, u64, Vec<u8>)]| {
+        let file = captioned_ts(ms, fields);
+        [188, 4096].map(|chunk| {
+            let out = run(PieceSrc::file(file.clone(), chunk), &file, None);
+            let subs = &out[1].2;
+            let mut at = subs.units[0].1;
+            let took = |&(pts, len, _): &(Option<u64>, usize, u32)| {
+                at += len;
+                (pts.unwrap() / MS, subs.bytes[at - len..at].to_vec())
+            };
+            subs.units[1..].iter().map(took).collect::<Vec<_>>()
+        })
+    };
+    let whole = dvb_field(&[0x10, 0x11, 0x12, 0x13, 0x80], 200);
+    let parts = |at: u64, pts: u64| {
+        [&[0x10, 0x11][..], &[0x12], &[0x13, 0x80]].map(|types| (at, pts, dvb_field(types, 200)))
+    };
+    let fields = [&parts(240, 480)[..], &[(960, 1200, whole.clone())], &parts(1440, 1440)].concat();
+    for got in captions(2_400, &fields) {
+        assert_eq!(got, [(480, whole.clone()), (1200, whole.clone()), (1440, whole.clone())]);
+    }
+
+    let open = |at: u64, pts: u64, kind: u8| (at, pts, dvb_field(&[0x10, kind], 50));
+    let fields = [open(240, 480, 0x11), open(264, 600, 0x12), open(288, 600, 0x13)];
+    for got in captions(960, &fields) {
+        let each = fields.clone().map(|(_, pts, field)| (pts, field));
+        assert_eq!(got, each, "no end segment and another stamp, the stream has none then");
+    }
+    // the sound is stamped ahead of what arrives beside it
+    let slow = [open(1200, 1300, 0x11), (2000, 1300, dvb_field(&[0x80], 0))];
+    for got in captions(2_400, &slow) {
+        let mut whole = dvb_field(&[0x10, 0x11], 50);
+        whole.splice(whole.len() - 1.., dvb_field(&[0x80], 0).split_off(2));
+        assert_eq!(got, [(1300, whole)], "the rest comes 700 ms of sound past the stamp");
+    }
+    let late = [open(240, 480, 0x11), (1800, 480, dvb_field(&[0x80], 0))];
+    for got in captions(2_400, &late) {
+        assert_eq!(got, late.clone().map(|(_, pts, field)| (pts, field)), "well past its stamp");
+    }
+    for got in captions(480, &[open(240, 480, 0x11)]) {
+        assert_eq!(got, [(480, dvb_field(&[0x10, 0x11], 50))], "the end");
+    }
+    // a field that does not read as segments is no part of one
+    let odd = [open(240, 480, 0x11), (240, 480, vec![0x20, 0, 0x0F, 0x80, 0, 1, 9, 9, 0xFF])];
+    for got in captions(960, &odd) {
+        assert_eq!(got, odd.clone().map(|(_, pts, field)| (pts, field)), "cut short");
+    }
+}
+
+/// The stamp in ms and the bytes of each unit behind the page ids.
+fn sets_of(subs: &Recorded) -> Vec<(u64, Vec<u8>)> {
+    let mut at = 0;
+    let took = subs.units.iter().map(|&(pts, len, flags)| {
+        at += len;
+        (pts.unwrap_or(0) / 1_000_000, flags, subs.bytes[at - len..at].to_vec())
+    });
+    took.filter(|unit| unit.1 & BufferFlags::HEADER.0 == 0).map(|unit| (unit.0, unit.2)).collect()
+}
+
+/// The start of a display set is dropped with the PID it came on, and what the new one has is no
+/// rest of it.
+#[test]
+fn a_dvb_stream_moved_inside_a_display_set_starts_anew() {
+    let rest = dvb_field(&[0x13, 0x80], 50);
+    let whole = dvb_field(&[0x10, 0x80], 50);
+    for (pts, behind) in [(480, rest), (720, whole)] {
+        let fields = [(240, 480, dvb_field(&[0x10, 0x11], 50)), (288, pts, behind.clone())];
+        let file = captioned_ts(960, &fields);
+        let starts = |packet: &[u8]| packet[1] == 0x41 && packet[2] == 0x02;
+        let packets = file.as_chunks::<188>().0;
+        let cut = packets.iter().enumerate().filter(|(_, packet)| starts(&packet[..])).nth(1);
+        let cut = cut.expect("the second field").0 * 188;
+        // the tables lead again, one version on
+        let tail = moved(&[&file[..2 * 188], &file[cut..]].concat(), 0x102, 0x103);
+        for chunk in [188, 4096] {
+            let src = PieceSrc::file([&file[..cut], &tail].concat(), chunk);
+            let out = run(src, &file, None);
+            assert_eq!(sets_of(&out[1].2), [(pts, behind.clone())], "{pts} ms in {chunk}");
+        }
+    }
+}
+
+/// A sink linked anew inside a display set gets none of the start read ahead of it.
+#[test]
+fn a_dvb_track_linked_anew_inside_a_display_set_starts_anew() {
+    use profluens_core::clock::MockClock;
+    use profluens_core::topology::Leave;
+    let whole = dvb_field(&[0x10, 0x80], 50);
+    let fields = [(240, 480, dvb_field(&[0x10, 0x11], 50)), (432, 720, whole.clone())];
+    let file = captioned_ts(960, &fields);
+    let clock = MockClock::starting_at(Timestamp::from_secs(1));
+    let debug = profluens_core::log::DebugSpec::default();
+    let mut p = Pipeline::with(debug, false, Arc::new(clock.clone()));
+    let src = p.add(PieceSrc::file(file.clone(), 188));
+    let demux = p.add(TsDemux::new(file));
+    p.link(src.src(PieceSrc::OUT), demux.sink(TsDemux::IN)).expect("src to demux");
+    p.set_select_all(false);
+    p.preroll().expect("preroll");
+    let (sound, before, after) = (Arc::default(), Arc::default(), Arc::default());
+    let pad = p.select(demux, 0).expect("select the sound");
+    let sink = p.add(RecSink { rec: Arc::clone(&sound) });
+    p.link(demux.src(pad), sink.sink(RecSink::IN)).expect("pad to sink");
+    let pad = p.select(demux, 1).expect("select the captions");
+    let old = p.add(RecSink { rec: Arc::clone(&before) });
+    p.link(demux.src(pad), old.sink(RecSink::IN)).expect("pad to sink");
+    let mut run = p.step(Arc::new(clock)).expect("step");
+    let pass = |run: &mut profluens_core::sched::Stepped| {
+        run.service();
+        let group = (0..run.groups()).find(|group| run.ready(*group)).expect("a ready group");
+        run.pass(group).expect("pass");
+    };
+    let heard = |sound: &Arc<Mutex<Recorded>>| sound.lock().unwrap().units.len();
+    // the start of the set is read and its rest is not
+    while heard(&sound) < 12 {
+        pass(&mut run);
+    }
+    p.remove(old, Leave::Cut).expect("remove");
+    let sink = p.add(RecSink { rec: Arc::clone(&after) });
+    p.link(demux.src(pad), sink.sink(RecSink::IN)).expect("pad to sink");
+    p.commit().expect("commit");
+    while p.changing() {
+        pass(&mut run);
+    }
+    assert!(heard(&sound) < 18, "the link is made ahead of the next set");
+    assert!(step_through(&mut run), "the run ends");
+    run.finish().expect("finish");
+    assert_eq!(sets_of(&before.lock().unwrap()), []);
+    assert_eq!(sets_of(&after.lock().unwrap()), [(720, whole)]);
+}
+
 #[test]
 fn timestamps_go_on_across_the_rollover() {
     let theirs = packets("wrap");

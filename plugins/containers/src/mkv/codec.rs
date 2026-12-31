@@ -831,6 +831,22 @@ pub(crate) fn webm_vtt(text: &[u8], addition: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(text);
 }
 
+/// The most octets a PGS display set joined of several blocks has.
+#[cfg(feature = "mkv_demux")]
+pub(crate) const PGS_SET_MAX: usize = 4 << 20;
+
+/// Whether the PGS segments of `block`, each a type, a length and that many octets, end their
+/// display set. Old files have a block for each segment. None for what is no whole segments.
+#[cfg(feature = "mkv_demux")]
+pub(crate) fn pgs_ends(block: &[u8]) -> Option<bool> {
+    let (mut at, mut last) = (0, None);
+    while let Some(&[kind, high, low]) = block.get(at..).and_then(<[u8]>::first_chunk) {
+        at += 3 + usize::from(u16::from_be_bytes([high, low]));
+        last = Some(kind);
+    }
+    last.filter(|_| at == block.len()).map(|kind| kind == 0x80)
+}
+
 /// Samples of `width` octets to little-endian in place, the top octet of each xored with `sign`.
 /// `false` when `block` is not a whole number of them.
 fn to_little(block: &mut [u8], width: u8, big: bool, sign: u8) -> bool {

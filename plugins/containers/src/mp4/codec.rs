@@ -906,12 +906,21 @@ fn dac3_channels(dac3: &[u8]) -> Option<u32> {
     Some(ACMOD_CHANNELS[(v >> 11 & 7) as usize] + (v >> 10 & 1))
 }
 
-/// The channels of a `dec3` body's first independent substream, its acmod and lfeon (ETSI TS
-/// 102 366 F.6). Dependent substreams are not counted, as FFmpeg's demuxer counts none.
+/// The channels of a `dec3` body's first independent substream, its acmod and lfeon, and those its
+/// dependent ones add by chan_loc (ETSI TS 102 366 F.6), as a decoder puts them out.
 fn dec3_channels(dec3: &[u8]) -> Option<u32> {
+    /// The channels each bit of chan_loc stands for. FFmpeg's muxer writes the first five the other
+    /// way round, which adds up to the same.
+    const LOCATIONS: [u32; 9] = [2, 2, 1, 1, 2, 2, 2, 1, 1];
     let b = dec3.get(2..5)?;
     let v = u32::from_be_bytes([0, b[0], b[1], b[2]]);
-    Some(ACMOD_CHANNELS[(v >> 9 & 7) as usize] + (v >> 8 & 1))
+    let own = ACMOD_CHANNELS[(v >> 9 & 7) as usize] + (v >> 8 & 1);
+    let added = match dec3.get(5) {
+        Some(&low) if v >> 1 & 0xF != 0 => (v & 1) << 8 | u32::from(low),
+        _ => 0,
+    };
+    let added = LOCATIONS.iter().enumerate().filter(|(bit, _)| added >> bit & 1 != 0);
+    Some(own + added.map(|(_, channels)| channels).sum::<u32>())
 }
 
 /// A native FLAC stream head from a `dfLa` body (RFC 9639 8.1). The first block must be
@@ -1475,6 +1484,20 @@ mod tests {
         assert_eq!(e.channels, 1);
         let e = stsd_of(b"ec-3", &ac3_entry(b"ec-3", &[0x14, 0x00]));
         assert_eq!(e.channels, 2, "a cut dec3 leaves the entry's count");
+        // 5.1 or stereo and one dependent substream at chan_loc
+        let extended = |acmod_lfe: u8, chan_loc: u16| {
+            let [high, low] = (1 << 9 | chan_loc).to_be_bytes();
+            let config = [0x14, 0x00, 0x20, acmod_lfe, high, low];
+            stsd_of(b"ec-3", &ac3_entry(b"ec-3", &config)).channels
+        };
+        assert_eq!(extended(0x0F, 0x002), 8, "7.1, the rear pair");
+        assert_eq!(extended(0x0F, 0x010), 8, "7.1 as FFmpeg writes it");
+        assert_eq!(extended(0x0F, 0x004), 7, "6.1");
+        assert_eq!(extended(0x0F, 0x042), 10, "two pairs");
+        assert_eq!(extended(0x0F, 0x100), 7, "a second LFE, the ninth bit");
+        assert_eq!(extended(0x0F, 0), 6, "its channels take the place of the first's");
+        let cut = stsd_of(b"ec-3", &ac3_entry(b"ec-3", &[0x14, 0x00, 0x20, 0x0F, 0x02]));
+        assert_eq!(cut.channels, 6, "cut ahead of chan_loc");
     }
 
     #[test]

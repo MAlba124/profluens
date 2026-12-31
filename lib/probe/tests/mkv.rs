@@ -436,6 +436,32 @@ fn cues_in_the_head_are_not_read_again() {
     }
 }
 
+/// The ASC states the channels where the track has those of the mono core or none, a program config
+/// element leaves the track's.
+#[test]
+fn an_aac_track_has_the_channels_its_config_decodes_to() {
+    use profluens_containers::mkv::{MatroskaWriter, TrackConfig};
+
+    let opened = |asc: &[u8], channels| {
+        let track = TrackConfig::audio(1, "A_AAC", asc.to_vec(), 24_000.0, channels, 0);
+        let mut w = MatroskaWriter::new(vec![track]);
+        let mut file = Vec::new();
+        w.write_header(&mut file).unwrap();
+        w.write_frame(&mut file, 1, 0, &[1u8; 32], true).unwrap();
+        w.finalize(&mut file);
+        let opened = open_with(&file, Want::ALL, Caps::default()).0.unwrap();
+        (opened.tracks[0].channels, opened.tracks[0].layout)
+    };
+    // object type 29, a mono core whose parametric stereo decodes to two
+    assert_eq!(opened(&[0xEB, 0x09, 0x88, 0x00], 1), (2, 0x3), "HE-AAC v2");
+    // AAC LC of one channel at 24 kHz, as a remux of ADTS has it
+    assert_eq!(opened(&[0x13, 0x08], 2), (2, 0), "HE-AAC v2 only the track tells");
+    assert_eq!(opened(&[0x13, 0x08], 1), (1, 0x4), "mono");
+    // AAC LC of 6 channels
+    assert_eq!(opened(&[0x11, 0xB0], 1), (6, 0x3F));
+    assert_eq!(opened(&[0x11, 0x80], 4), (4, 0), "a program config element");
+}
+
 /// HE-AAC stated at its 24 kHz core by the track, the ASC signals SBR at 48 kHz explicitly.
 #[test]
 fn an_he_aac_track_is_described_at_its_output_rate() {

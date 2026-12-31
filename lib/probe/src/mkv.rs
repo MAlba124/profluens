@@ -174,14 +174,21 @@ fn track(t: &Track, d: &mut Desc) {
     out.default = t.flag_default;
     out.forced = t.flag_forced;
     out.channels = t.channels.min(u32::from(u16::MAX)) as u16;
-    // an HE-AAC track decodes at its output rate, twice its core rate, stated or signalled
+    // an HE-AAC track decodes at its output rate, twice its core rate, stated or signalled, and one
+    // with parametric stereo to two channels
     let output = t.output_sampling_frequency;
     out.rate = if output > 0.0 { output } else { t.sampling_frequency } as u32;
     if family == "aac"
-        && output <= 0.0
-        && let Some(asc) = profluens_codec_parsers::asc::parse(&t.codec_private).filter(|a| a.sbr)
+        && let Some(asc) = profluens_codec_parsers::asc::parse(&t.codec_private)
     {
-        out.rate = asc.out_rate;
+        if asc.sbr && output <= 0.0 {
+            out.rate = asc.out_rate;
+        }
+        // parametric stereo the config does not signal, the track alone tells
+        let unsignalled = asc.config == 1 && !asc.ps && out.channels == 2;
+        if let Some(channels) = asc.channels().filter(|_| !unsignalled) {
+            out.channels = channels as u16;
+        }
     }
     out.depth = match (kind, family) {
         (TrackKind::Video, "vp9") => {
